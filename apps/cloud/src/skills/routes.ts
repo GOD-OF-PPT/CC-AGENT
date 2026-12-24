@@ -22,6 +22,7 @@ import {
   type WorkspaceFileAttempt,
 } from '../lib/workspaceFilePath.js';
 import { AUTHORITATIVE_HANDOFF_ARGUMENT_HINT } from './handoffSkill.js';
+import { AUTHORITATIVE_LEARN_ARGUMENT_HINT } from './learnSkill.js';
 
 const BUILTIN_SKILLS: SkillCatalogEntry[] = [
   {
@@ -61,6 +62,14 @@ const BUILTIN_SKILLS: SkillCatalogEntry[] = [
     source: 'builtin',
     argumentHint: AUTHORITATIVE_HANDOFF_ARGUMENT_HINT,
     disableModelInvocation: true,
+  },
+  {
+    trigger: '/learn',
+    name: 'learn',
+    description: '从近期交互纠偏、故障修复或成功方案中提炼可复用规范（Rule）或技能（Skill）并持久化',
+    source: 'builtin',
+    argumentHint: AUTHORITATIVE_LEARN_ARGUMENT_HINT,
+    disableModelInvocation: false,
   },
 ];
 

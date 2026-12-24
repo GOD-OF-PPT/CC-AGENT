@@ -279,6 +279,21 @@ export function ModelTpsBadge({
                 )}
               </div>
             )}
+            <div className="v3-tps-pop-foot">
+              <button
+                type="button"
+                className="v3-tps-board-link"
+                onClick={() => {
+                  setOpen(false);
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('cc-agent:open-subscriptions'));
+                  }
+                }}
+              >
+                <ZapIcon size={11} />
+                <span>查看 5h / 周订阅额度看板 →</span>
+              </button>
+            </div>
           </div>,
           document.body,
         )}

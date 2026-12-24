@@ -47,6 +47,7 @@ import {
   SidebarIcon,
   SunIcon,
   WorkflowIcon,
+  ZapIcon,
 } from '../ui/icons';
 import { DesktopTooltipLayer } from '../ui/IconFirst';
 
@@ -97,7 +98,7 @@ interface AppShellProps {
   onOpenSettings: (tab?: 'hosts' | 'models' | 'quotas' | 'security' | 'appearance') => void;
   onOpenJumpPalette: () => void;
   onOpenShortcutsHelp?: () => void;
-  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'usage') => void;
+  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'subscriptions' | 'usage') => void;
   onProbeWs?: () => void;
   onProbeOrReconnect: () => void;
   onJumpToPendingApproval?: () => void;
@@ -588,17 +589,30 @@ export function AppShell({
                   <div className="v5-host-popover-quotas">
                     <div className="v5-host-popover-q-head">
                       <span>配额余量</span>
-                      <button
-                        type="button"
-                        className="cc-mini-btn"
-                        onClick={() => {
-                          setHostMenuOpen(false);
-                          closeMobileSidebarIfOpen();
-                          onOpenSettings('quotas');
-                        }}
-                      >
-                        详情
-                      </button>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => {
+                            setHostMenuOpen(false);
+                            closeMobileSidebarIfOpen();
+                            onOpenSecondaryView('subscriptions');
+                          }}
+                        >
+                          额度看板
+                        </button>
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => {
+                            setHostMenuOpen(false);
+                            closeMobileSidebarIfOpen();
+                            onOpenSettings('quotas');
+                          }}
+                        >
+                          详情
+                        </button>
+                      </div>
                     </div>
                     {topQuotas.map((disp) => {
                       const toneCls = disp.exhausted ? 'danger' : disp.warning ? 'warn' : '';
@@ -833,8 +847,25 @@ export function AppShell({
           </button>
         </div>
       ) : (
-        /* Desktop 2-Tier Rail Footer: Secondary Workspaces Row + System Controls Row */
+        /* Desktop 2-Tier Rail Footer: Subscription Quota Strip + Secondary Workspaces Row + System Controls Row */
         <div className="v5-desktop-rail-footer cc-layered-rail-footer" role="toolbar" aria-label="工作台工具栏">
+          <button
+            type="button"
+            className={`cc-rail-sub-board-btn ${warningQuotas.length > 0 ? 'is-warn' : ''}`}
+            onClick={() => onOpenSecondaryView('subscriptions')}
+            data-tip="打开 5h / 周订阅额度与 TPS 吞吐看板"
+            aria-label="订阅额度看板"
+          >
+            <span className="cc-rail-sub-board-left">
+              <ZapIcon size={12} />
+              <span>订阅额度看板</span>
+            </span>
+            <span className="cc-rail-sub-board-pill mono">
+              {topQuotas[0] && topQuotas[0].effectiveRemainingPct !== null
+                ? `${topQuotas[0].overviewLabel} 余 ${topQuotas[0].effectiveRemainingPct}%`
+                : '5h · 周 · TPS'}
+            </span>
+          </button>
           <div className="cc-rail-views-grid">
             <button
               type="button"
@@ -1104,6 +1135,15 @@ export function AppShell({
                 onClick={() => onOpenSecondaryView('automations')}
               >
                 <ClockIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className="v4-rail-icon-btn"
+                data-tip="订阅额度与 TPS 看板"
+                aria-label="订阅额度看板"
+                onClick={() => onOpenSecondaryView('subscriptions')}
+              >
+                <ZapIcon size={15} />
               </button>
               <button
                 type="button"

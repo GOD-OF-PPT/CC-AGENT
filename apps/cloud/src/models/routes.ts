@@ -18,6 +18,7 @@ import type { AuthEnv } from '../auth/middleware.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, modelCatalogs } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import { FALLBACK_FACTORY_DROID_MODELS } from '../channels/factorySubscription.js';
 
 export interface StoredHarnessCatalog extends HarnessModelCatalog {
   hostId: string;
@@ -57,7 +58,7 @@ export function serializeCatalog(catalog: HarnessModelCatalog): unknown[] {
   return [meta, ...cleanModels];
 }
 
-function deserializeCatalog(
+export function deserializeCatalog(
   hostId: string,
   harness: string,
   modelsJson: unknown[],
@@ -253,6 +254,7 @@ export class ModelCatalogService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
   private readonly refreshingHosts = new Set<string>();
+  private readonly lastSelfHealAtMs = new Map<string, number>();
 
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
@@ -285,20 +287,22 @@ export class ModelCatalogService {
         models: cleanModels,
         probedAt: cat.probedAt || now.toISOString(),
       };
-      // If a host reports an empty RPC error for installed Droid (e.g. older droid 0.188.0
-      // lacking `droid.list_models`), fall back to reading local ~/.factory/settings.json
-      // or preserving any previously discovered non-empty catalog.
-      if (cat.harness === 'droid' && cat.installed && cat.source === 'error' && cleanModels.length === 0) {
+      // Universal non-destructive catalog guard: if a host reports an empty RPC error
+      // (e.g. transient `context canceled` on `agy` reconnect, or older `droid` lacking
+      // `droid.list_models`) for ANY installed harness, never wipe existing DB models!
+      // Preserve existing `(hostId, harness)` models first, else reuse a healthy cross-host
+      // catalog for the same harness, else fall back to legacy local config/baselines.
+      if (cat.installed && (cat.source === 'error' || cleanModels.length === 0)) {
         const existingRows = await this.db
           .select()
           .from(modelCatalogs)
-          .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, 'droid')))
+          .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, cat.harness)))
           .limit(1);
         const existingDeserialized =
           existingRows.length > 0
             ? deserializeCatalog(
                 hostId,
-                'droid',
+                cat.harness,
                 Array.isArray(existingRows[0].modelsJson) ? existingRows[0].modelsJson : [],
                 existingRows[0].updatedAt,
               )
@@ -307,11 +311,51 @@ export class ModelCatalogService {
           cleanCat = {
             ...existingDeserialized,
             probedAt: now.toISOString(),
+            ...(cat.error ? { error: cat.error } : {}),
           };
         } else {
-          const fallback = await this.probeLegacyHostModels(hostId, 'droid').catch(() => []);
-          if (fallback.length > 0 && fallback[0].models.length > 0) {
-            cleanCat = fallback[0];
+          const peerRows = await this.db
+            .select()
+            .from(modelCatalogs)
+            .where(eq(modelCatalogs.harness, cat.harness))
+            .orderBy(desc(modelCatalogs.updatedAt))
+            .limit(10);
+          const peerCatalogs = peerRows
+            .filter((r) => r.hostId !== hostId)
+            .map((r) =>
+              deserializeCatalog(
+                r.hostId,
+                r.harness,
+                Array.isArray(r.modelsJson) ? r.modelsJson : [],
+                r.updatedAt,
+              ),
+            )
+            .filter((c) => c.models.length > 0 && c.source !== 'error')
+            .sort((a, b) => b.models.length - a.models.length);
+          if (peerCatalogs.length > 0) {
+            const bestPeer = peerCatalogs[0]!;
+            cleanCat = {
+              harness: cat.harness,
+              installed: true,
+              authenticated: bestPeer.authenticated ?? true,
+              source: 'cross_host_cache',
+              defaultModel: bestPeer.defaultModel,
+              defaultEffort: bestPeer.defaultEffort,
+              models: bestPeer.models,
+              probedAt: now.toISOString(),
+              ...(cat.error ? { error: cat.error } : {}),
+            };
+          } else {
+            const fallback = await this.probeLegacyHostModels(
+              hostId,
+              cat.harness as HarnessKind,
+            ).catch(() => []);
+            if (fallback.length > 0 && fallback[0].models.length > 0) {
+              cleanCat = {
+                ...fallback[0],
+                ...(cat.error ? { error: cat.error } : {}),
+              };
+            }
           }
         }
       }
@@ -498,6 +542,13 @@ export class ModelCatalogService {
           { id: 'opus', displayName: 'Claude Opus (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
           { id: 'sonnet', displayName: 'Claude Sonnet (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
           { id: 'haiku', displayName: 'Claude Haiku (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', supportsImageInput: true },
+          { id: 'fable', displayName: 'Claude Fable (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-fable-5', displayName: 'Claude Fable 5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-opus-4-7', displayName: 'Claude Opus 4.7', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-sonnet-5', displayName: 'Claude Sonnet 5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+          { id: 'claude-haiku-4-5-20251001', displayName: 'Claude Haiku 4.5', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', supportsImageInput: true },
         ];
         const outSeen = new Set<string>();
         const models: ModelCatalogEntry[] = [];
@@ -554,11 +605,23 @@ export class ModelCatalogService {
           }
         }
         const builtinFallback: ModelCatalogEntry[] = [
+          ...FALLBACK_FACTORY_DROID_MODELS.map((m) => ({
+            id: m.id,
+            displayName: m.displayName || m.id,
+            provider: m.id.startsWith('claude-')
+              ? 'anthropic'
+              : m.id.startsWith('gpt-')
+                ? 'openai'
+                : m.id.startsWith('gemini-')
+                  ? 'google'
+                  : 'factory',
+            efforts: m.efforts ? [...m.efforts] : ['low', 'medium', 'high'],
+            defaultEffort: m.defaultEffort || 'high',
+            supportsImageInput: m.supportsImageInput ?? true,
+          })),
           { id: 'claude-opus-4-6', displayName: 'Opus 4.6', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
           { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
           { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', supportsImageInput: true },
-          { id: 'claude-opus-5-5', displayName: 'Opus 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
-          { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
           { id: 'claude-fable-5.1', displayName: 'Fable 5.1', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
         ];
         if (configuredDefault && !builtinFallback.some((m) => m.id.toLowerCase() === configuredDefault!.toLowerCase())) {
@@ -594,12 +657,17 @@ export class ModelCatalogService {
           installed: true,
           authenticated: Boolean(cli?.credentialPresent),
           source: 'local_config',
-          defaultModel: 'gemini-4-carbon-high',
+          defaultModel: 'gemini-4-neon',
           defaultEffort: 'high',
           models: [
-            { id: 'gemini-4-carbon-high', displayName: 'Gemini 4 Carbon (High)', provider: 'google', efforts: ['high'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
-            { id: 'gemini-4-neon-xhigh', displayName: 'Gemini 4 Neon (XHigh)', provider: 'google', efforts: ['xhigh'], defaultEffort: 'xhigh', supportsImageInput: true },
-            { id: 'claude-opus-5-5-high', displayName: 'Claude Opus 5.5 (High)', provider: 'anthropic', efforts: ['high'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'gemini-4-neon', displayName: 'Gemini Neon', provider: 'google', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+            { id: 'gemini-4-carbon', displayName: 'Gemini Carbon', provider: 'google', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'gemini-helium', displayName: 'Gemini Helium', provider: 'google', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'gemini-4-hydrogen', displayName: 'Gemini Hydrogen', provider: 'google', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)', provider: 'google', supportsImageInput: true },
+            { id: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', provider: 'google', supportsImageInput: true },
+            { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', supportsImageInput: true },
           ],
           probedAt: nowIso,
         });
@@ -612,9 +680,10 @@ export class ModelCatalogService {
           defaultModel: 'deepseek-official/deepseek-v4-flash',
           defaultEffort: 'high',
           models: [
-            { id: 'deepseek-official/deepseek-v4-flash', displayName: 'DeepSeek V4 Flash · DeepSeek API', provider: 'deepseek-official', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
-            { id: 'deepseek-official/deepseek-v4-pro', displayName: 'DeepSeek V4 Pro · DeepSeek API', provider: 'deepseek-official', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
-            { id: 'deepseek-account/deepseek-flash', displayName: 'DeepSeek Flash · DeepSeek Account', provider: 'deepseek-account', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'deepseek-official/deepseek-v4-flash', displayName: 'DeepSeek V4 Flash · DeepSeek API', provider: 'deepseek-official', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+            { id: 'deepseek-official/deepseek-v4-pro', displayName: 'DeepSeek V4 Pro · DeepSeek API', provider: 'deepseek-official', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+            { id: 'deepseek-official/deepseek-reasoner', displayName: 'DeepSeek Reasoner · DeepSeek API', provider: 'deepseek-official', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: false },
+            { id: 'deepseek-account/deepseek-flash', displayName: 'DeepSeek Flash · DeepSeek Account', provider: 'deepseek-account', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
           ],
           probedAt: nowIso,
         });
@@ -679,15 +748,42 @@ export class ModelCatalogService {
     const allHosts = targetHostId
       ? await this.db.select().from(hosts).where(eq(hosts.id, targetHostId))
       : await this.db.select().from(hosts);
+    const nowMs = Date.now();
     for (const h of allHosts) {
       if (h.revokedAt || !this.hub.isHostOnline(h.id)) continue;
       const existing = await this.db
-        .select({ id: modelCatalogs.id })
+        .select({
+          id: modelCatalogs.id,
+          harness: modelCatalogs.harness,
+          modelsJson: modelCatalogs.modelsJson,
+          updatedAt: modelCatalogs.updatedAt,
+        })
         .from(modelCatalogs)
-        .where(eq(modelCatalogs.hostId, h.id))
-        .limit(1);
+        .where(eq(modelCatalogs.hostId, h.id));
       if (existing.length === 0) {
         await this.refreshHostModels(h.id).catch(() => {});
+        continue;
+      }
+      const stuckHarnesses: HarnessKind[] = [];
+      for (const row of existing) {
+        const cat = deserializeCatalog(
+          h.id,
+          row.harness,
+          Array.isArray(row.modelsJson) ? row.modelsJson : [],
+          row.updatedAt,
+        );
+        if (cat.installed && (cat.source === 'error' || cat.models.length === 0)) {
+          stuckHarnesses.push(cat.harness as HarnessKind);
+        }
+      }
+      if (stuckHarnesses.length > 0) {
+        const lastTry = this.lastSelfHealAtMs.get(h.id) ?? 0;
+        if (nowMs - lastTry >= 60_000) {
+          this.lastSelfHealAtMs.set(h.id, nowMs);
+          for (const stuck of stuckHarnesses) {
+            await this.refreshHostModels(h.id, { harness: stuck, force: true }).catch(() => {});
+          }
+        }
       }
     }
   }

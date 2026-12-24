@@ -10,6 +10,69 @@ export const EMERGENCY_BASELINES: Record<HarnessKind, { model: string; effort: s
   pty: { model: '', effort: '' },
 };
 
+export const KNOWN_HARNESS_MODELS: Record<HarnessKind, ReadonlyArray<ModelCatalogEntry>> = {
+  codex: [
+    { id: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'xhigh', supportsImageInput: true, isDefault: true },
+    { id: 'gpt-6.2-astra', displayName: 'GPT-6.2-Astra', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-6.1-terra', displayName: 'GPT-6.1 Terra', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-6.1-sol', displayName: 'GPT-6.1-Sol', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-6-astra', displayName: 'GPT-6-Astra', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-6-sol', displayName: 'GPT-6-Sol', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-6-luna', displayName: 'GPT-6-Luna', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-5.6-sol', displayName: 'GPT-5.6-Sol', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-5.5', displayName: 'GPT-5.5', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-5.3-codex', displayName: 'GPT-5.3-Codex', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'xhigh', supportsImageInput: true },
+  ],
+  claude: [
+    { id: 'opus', displayName: 'Claude Opus (Default Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+    { id: 'sonnet', displayName: 'Claude Sonnet (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'haiku', displayName: 'Claude Haiku (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', supportsImageInput: true },
+    { id: 'fable', displayName: 'Claude Fable (Alias)', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-fable-5', displayName: 'Claude Fable 5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-opus-4-7', displayName: 'Claude Opus 4.7', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-sonnet-5', displayName: 'Claude Sonnet 5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-haiku-4-5-20251001', displayName: 'Claude Haiku 4.5', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', supportsImageInput: true },
+  ],
+  droid: [
+    { id: 'claude-opus-5-5', displayName: 'Opus 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+    { id: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-fable-5.2', displayName: 'Fable 5.2', provider: 'anthropic', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'xhigh', supportsImageInput: true },
+    { id: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'gpt-6.1-sol', displayName: 'GPT-6.1 Sol', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon', provider: 'google', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'deepseek-v4.1-flash-1017', displayName: 'DeepSeek V4.1 Flash 1017 (Droid Core)', provider: 'factory', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: false },
+    { id: 'deepseek-v4.1-flash-1214', displayName: 'DeepSeek V4.1 Flash 1214 (Droid Core)', provider: 'factory', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: false },
+    { id: 'qwen3.8-max', displayName: 'Qwen 3.8 Max (Droid Core)', provider: 'factory', efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh', supportsImageInput: false },
+    { id: 'kimi-k3', displayName: 'Kimi K3 (Droid Core)', provider: 'factory', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: false },
+    { id: 'glm-5.3', displayName: 'GLM-5.3 (Droid Core)', provider: 'factory', efforts: ['low', 'high', 'max'], defaultEffort: 'max', supportsImageInput: false },
+    { id: 'minimax-m3.1-flash', displayName: 'MiniMax M3.1 Flash (Droid Core)', provider: 'factory', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'max', supportsImageInput: false },
+    { id: 'claude-opus-4-6', displayName: 'Opus 4.6', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6', provider: 'anthropic', efforts: ['off', 'low', 'medium', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'gpt-5.4', displayName: 'GPT-5.4', provider: 'openai', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', supportsImageInput: true },
+  ],
+  antigravity: [
+    { id: 'gemini-4-neon', displayName: 'Gemini Neon', provider: 'google', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+    { id: 'gemini-4-carbon', displayName: 'Gemini Carbon', provider: 'google', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'gemini-helium', displayName: 'Gemini Helium', provider: 'google', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'gemini-4-hydrogen', displayName: 'Gemini Hydrogen', provider: 'google', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'gemini-pro-orchestrator-neon', displayName: 'Orchestrator (Neon)', provider: 'google', supportsImageInput: true },
+    { id: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', provider: 'google', supportsImageInput: true },
+    { id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'claude-sonnet-5-5', displayName: 'Claude Sonnet 5.5', provider: 'anthropic', efforts: ['low', 'medium', 'high'], defaultEffort: 'high', supportsImageInput: true },
+  ],
+  dsh: [
+    { id: 'deepseek-official/deepseek-v4-flash', displayName: 'DeepSeek V4 Flash · DeepSeek API', provider: 'deepseek-official', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true, isDefault: true },
+    { id: 'deepseek-official/deepseek-v4-pro', displayName: 'DeepSeek V4 Pro · DeepSeek API', provider: 'deepseek-official', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+    { id: 'deepseek-official/deepseek-reasoner', displayName: 'DeepSeek Reasoner · DeepSeek API', provider: 'deepseek-official', efforts: ['low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: false },
+    { id: 'deepseek-account/deepseek-flash', displayName: 'DeepSeek Flash · DeepSeek Account', provider: 'deepseek-account', efforts: ['off', 'low', 'high', 'max'], defaultEffort: 'high', supportsImageInput: true },
+  ],
+  pty: [],
+};
+
 export const EFFORT_LABELS: Record<string, string> = {
   none: '推理 · 关闭',
   off: '推理 · 关闭',
@@ -26,6 +89,11 @@ function stripModelOrgPrefix(modelId: string): string {
   const norm = modelId.trim().toLowerCase();
   const slashIdx = norm.lastIndexOf('/');
   return slashIdx >= 0 ? norm.slice(slashIdx + 1) : norm;
+}
+
+export function stripModelDateSnapshotSuffix(modelId: string): string {
+  const short = stripModelOrgPrefix(modelId);
+  return short.replace(/-(?:20\d{6}|\d{4})$/, '');
 }
 
 export function isLegacyGenericThreeTierEfforts(efforts?: readonly string[] | null): boolean {
@@ -58,6 +126,17 @@ function matchCatalogEntryById(
   const short = stripModelOrgPrefix(norm);
   const byShort = models.find((m) => stripModelOrgPrefix(m.id) === short);
   if (byShort) return byShort;
+
+  const baseNoDate = stripModelDateSnapshotSuffix(short);
+  if (baseNoDate && baseNoDate !== short) {
+    const byBase = models.find(
+      (m) => stripModelOrgPrefix(m.id) === baseNoDate || stripModelDateSnapshotSuffix(m.id) === baseNoDate,
+    );
+    if (byBase) return byBase;
+  } else if (baseNoDate) {
+    const byLiveDate = models.find((m) => stripModelDateSnapshotSuffix(m.id) === baseNoDate);
+    if (byLiveDate) return byLiveDate;
+  }
 
   if (harness === 'claude' && (norm === 'opus' || norm === 'sonnet' || norm === 'haiku')) {
     return models.find((m) => m.id.toLowerCase().includes(norm));
@@ -102,7 +181,13 @@ export function inferModelEffortLadder(
 
     for (const cat of orderedCatalogs) {
       const hit = matchCatalogEntryById(cat.models ?? [], norm, cat.harness);
-      if (hit?.efforts && hit.efforts.length > 0 && !isLegacyGenericThreeTierEfforts(hit.efforts)) {
+      const isAuthoritativeLive =
+        Boolean(cat.source) && cat.source !== 'pending' && cat.source !== 'fallback';
+      if (
+        hit?.efforts &&
+        hit.efforts.length > 0 &&
+        (isAuthoritativeLive || !isLegacyGenericThreeTierEfforts(hit.efforts))
+      ) {
         return {
           efforts: [...hit.efforts],
           defaultEffort: pickPreferredEffort(hit.efforts, hit.defaultEffort || 'high'),
@@ -236,14 +321,59 @@ export function resolveHarnessModels(
   const exact = hostId
     ? catalogs.find((c) => c.hostId === hostId && c.harness === harness)
     : undefined;
-  const fallbackAny = exact ?? catalogs.find((c) => c.harness === harness);
 
+  // Gather all non-empty catalogs for this harness across hosts: prefer `exact` first if it has
+  // real models, followed by peer hosts ordered by catalog richness (models.length DESC) so a
+  // transient 0-model error or partial catalog on one host never hides models discovered elsewhere.
+  const nonEmptyForHarness = catalogs
+    .filter((c) => c.harness === harness && Array.isArray(c.models) && c.models.length > 0)
+    .sort((a, b) => {
+      const aExact = hostId && a.hostId === hostId ? 1 : 0;
+      const bExact = hostId && b.hostId === hostId ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+      return (b.models?.length ?? 0) - (a.models?.length ?? 0);
+    });
+
+  const primaryCat = nonEmptyForHarness[0] ?? exact ?? catalogs.find((c) => c.harness === harness);
   const baseline = EMERGENCY_BASELINES[harness] ?? EMERGENCY_BASELINES.codex;
-  const rawModels = fallbackAny?.models ? [...fallbackAny.models] : [];
-  const installed = fallbackAny ? fallbackAny.installed : true;
-  const source = fallbackAny?.source ?? 'pending';
+  const installed = exact ? exact.installed : (primaryCat ? primaryCat.installed : true);
+  const source =
+    nonEmptyForHarness.length > 0
+      ? (nonEmptyForHarness[0]!.source ?? 'live_rpc')
+      : (primaryCat?.source ?? 'pending');
 
-  if (rawModels.length === 0 && installed && baseline.model) {
+  const rawModels: ModelCatalogEntry[] = [];
+  const seenIds = new Set<string>();
+  const appendModel = (m: ModelCatalogEntry) => {
+    const id = (m?.id ?? '').trim();
+    if (!id) return;
+    const key = id.toLowerCase();
+    if (seenIds.has(key)) return;
+    seenIds.add(key);
+    rawModels.push({
+      ...m,
+      id,
+      displayName: m.displayName || id,
+      efforts: Array.isArray(m.efforts) ? [...m.efforts] : undefined,
+    });
+  };
+
+  for (const cat of nonEmptyForHarness) {
+    for (const m of cat.models) {
+      appendModel(m);
+    }
+  }
+
+  // Enrich Claude (whose local config only lists previously used models) and any empty/stub
+  // harness catalog with curated known subscription models so dropdowns are never empty.
+  const knownFallback = KNOWN_HARNESS_MODELS[harness] ?? [];
+  if (knownFallback.length > 0 && (harness === 'claude' || rawModels.length <= 1)) {
+    for (const km of knownFallback) {
+      appendModel(km);
+    }
+  }
+
+  if (rawModels.length === 0 && baseline.model) {
     const inferred = inferModelEffortLadder(baseline.model, harness, undefined, catalogs, hostId);
     rawModels.push({
       id: baseline.model,
@@ -254,7 +384,11 @@ export function resolveHarnessModels(
     });
   }
 
-  if (currentModel && currentModel.trim() && !rawModels.some((m) => m.id === currentModel)) {
+  if (
+    currentModel &&
+    currentModel.trim() &&
+    !rawModels.some((m) => m.id.toLowerCase() === currentModel.trim().toLowerCase())
+  ) {
     const inferred = inferModelEffortLadder(currentModel, harness, undefined, catalogs, hostId);
     rawModels.unshift({
       id: currentModel,
@@ -265,13 +399,16 @@ export function resolveHarnessModels(
   }
 
   const defaultModel =
-    fallbackAny?.defaultModel ||
+    (primaryCat?.defaultModel &&
+    rawModels.some((m) => m.id.toLowerCase() === primaryCat.defaultModel!.toLowerCase())
+      ? rawModels.find((m) => m.id.toLowerCase() === primaryCat.defaultModel!.toLowerCase())!.id
+      : '') ||
     rawModels.find((m) => m.isDefault)?.id ||
     rawModels[0]?.id ||
     baseline.model;
 
   const defaultEffort =
-    fallbackAny?.defaultEffort ||
+    primaryCat?.defaultEffort ||
     rawModels.find((m) => m.id === defaultModel)?.defaultEffort ||
     baseline.effort;
 
@@ -312,42 +449,256 @@ export function resolveChannelModels(
 
   const baseline = EMERGENCY_BASELINES[channel.carrierHarness] ?? EMERGENCY_BASELINES.claude;
   const isFactorySub = channel.wireProtocol === 'factory_subscription';
-  const rawModels: ModelCatalogEntry[] = (channel.models ?? []).map((m) => {
-    const hasCustomNonLegacy =
-      Array.isArray(m.efforts) &&
-      m.efforts.length > 0 &&
-      (isFactorySub || !isLegacyGenericThreeTierEfforts(m.efforts));
-    const inferred = hasCustomNonLegacy
-      ? null
-      : inferModelEffortLadder(m.id, channel.carrierHarness, channel.wireProtocol, liveCatalogs, hostId);
-    const efforts = hasCustomNonLegacy ? m.efforts! : inferred!.efforts;
-    const defaultEffort = pickPreferredEffort(
-      efforts,
-      m.defaultEffort || inferred?.defaultEffort || baseline.effort,
-    );
-    return {
-      id: m.id,
-      displayName: m.displayName || m.id,
-      efforts,
-      defaultEffort,
-      supportsImageInput: m.supportsImageInput,
-      isDefault: m.isDefault,
-    };
-  });
+  const liveCatsForCarrier = (liveCatalogs ?? [])
+    .filter(
+      (c) =>
+        c.harness === channel.carrierHarness &&
+        Array.isArray(c.models) &&
+        c.models.length > 0 &&
+        c.source !== 'pending' &&
+        c.source !== 'error',
+    )
+    .sort((a, b) => {
+      if (isFactorySub) {
+        // For Factory Droid subscriptions, prefer the richest live catalog first (e.g. authenticated
+        // host with 77 models) ahead of a sparser local catalog so newer models lead ordering.
+        if (b.models.length !== a.models.length) return b.models.length - a.models.length;
+      }
+      const aExact = hostId && a.hostId === hostId ? 1 : 0;
+      const bExact = hostId && b.hostId === hostId ? 1 : 0;
+      if (aExact !== bExact) return bExact - aExact;
+      return b.models.length - a.models.length;
+    });
 
-  if (currentModel && currentModel.trim() && !rawModels.some((m) => m.id === currentModel)) {
-    const inferred = inferModelEffortLadder(
-      currentModel,
-      channel.carrierHarness,
-      channel.wireProtocol,
-      liveCatalogs,
-      hostId,
+  const liveCat = liveCatsForCarrier[0];
+  const isLiveCatAuthoritative =
+    Boolean(liveCat?.source) && liveCat?.source !== 'pending' && liveCat?.source !== 'fallback';
+
+  const savedModels = Array.isArray(channel.models) ? channel.models : [];
+  const savedDefaultId = savedModels.find((m) => m.isDefault)?.id?.trim() ?? '';
+  const savedDefaultLow = savedDefaultId.toLowerCase();
+
+  let rawModels: ModelCatalogEntry[];
+  if (isFactorySub) {
+    // Union ALL live Droid catalogs across hosts + explicit channel.models + known Droid baselines
+    // so configured/entitled models like `deepseek-v4.1-flash-1017` are NEVER wiped by a single host's subset.
+    const liveById = new Map<string, { entry: ModelCatalogEntry; authoritative: boolean }>();
+    const orderedLiveModels: ModelCatalogEntry[] = [];
+    for (const cat of liveCatsForCarrier) {
+      const auth = Boolean(cat.source) && cat.source !== 'pending' && cat.source !== 'fallback';
+      for (const lm of cat.models) {
+        const id = (lm?.id ?? '').trim();
+        if (!id) continue;
+        const key = id.toLowerCase();
+        if (!liveById.has(key)) {
+          liveById.set(key, { entry: lm, authoritative: auth });
+          orderedLiveModels.push(lm);
+        }
+      }
+    }
+
+    const merged: ModelCatalogEntry[] = [];
+    const seen = new Set<string>();
+
+    const toResolvedEntry = (
+      id: string,
+      saved?: ModelChannelItem['models'][number],
+      liveRec?: { entry: ModelCatalogEntry; authoritative: boolean },
+    ): ModelCatalogEntry => {
+      const liveHit = liveRec?.entry;
+      const liveHasAuthEfforts =
+        Boolean(liveHit?.efforts && liveHit.efforts.length > 0) &&
+        (Boolean(liveRec?.authoritative) || !isLegacyGenericThreeTierEfforts(liveHit?.efforts));
+      const savedHasCustomNonLegacy =
+        Boolean(saved?.efforts && saved.efforts.length > 0) &&
+        !isLegacyGenericThreeTierEfforts(saved?.efforts);
+      const inferred =
+        liveHasAuthEfforts || savedHasCustomNonLegacy
+          ? null
+          : inferModelEffortLadder(
+              id,
+              channel.carrierHarness,
+              channel.wireProtocol,
+              liveCatalogs,
+              hostId,
+            );
+      const efforts = liveHasAuthEfforts
+        ? [...liveHit!.efforts!]
+        : savedHasCustomNonLegacy
+          ? [...saved!.efforts!]
+          : inferred!.efforts;
+      const defaultEffort = pickPreferredEffort(
+        efforts,
+        (liveHasAuthEfforts ? liveHit?.defaultEffort : undefined) ||
+          saved?.defaultEffort ||
+          inferred?.defaultEffort ||
+          baseline.effort,
+      );
+      const savedDisp = saved?.displayName?.trim() || '';
+      const liveDisp = liveHit?.displayName?.trim() || '';
+      const displayName =
+        savedDisp && (savedDisp.includes('Droid Core') || !liveDisp || liveDisp.toLowerCase() === id.toLowerCase())
+          ? savedDisp
+          : liveDisp || savedDisp || id;
+      return {
+        id,
+        displayName,
+        efforts,
+        defaultEffort,
+        supportsImageInput: liveHit?.supportsImageInput ?? saved?.supportsImageInput ?? true,
+        isDefault: savedDefaultLow ? id.toLowerCase() === savedDefaultLow : Boolean(liveHit?.isDefault ?? saved?.isDefault),
+      };
+    };
+
+    // 1. Saved channel models first (guarantees channel-pinned models like `deepseek-v4.1-flash-1017`
+    // are always present and immediately discoverable)
+    for (const sm of savedModels) {
+      const id = (sm?.id ?? '').trim();
+      if (!id) continue;
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(toResolvedEntry(id, sm, liveById.get(key)));
+    }
+
+    // 2. All live RPC models discovered across online hosts
+    for (const lm of orderedLiveModels) {
+      const id = (lm?.id ?? '').trim();
+      if (!id) continue;
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(toResolvedEntry(id, undefined, liveById.get(key)));
+    }
+
+    // 3. Curated Droid baseline entries (ensures critical Droid Core / flagship IDs remain available)
+    for (const km of KNOWN_HARNESS_MODELS.droid) {
+      const key = km.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ ...km, efforts: km.efforts ? [...km.efforts] : undefined, isDefault: false });
+    }
+
+    if (savedDefaultLow && !merged.some((m) => m.isDefault)) {
+      const savedBase = stripModelDateSnapshotSuffix(savedDefaultLow);
+      const fallbackDef = merged.find((m) => stripModelDateSnapshotSuffix(m.id) === savedBase);
+      if (fallbackDef) fallbackDef.isDefault = true;
+    }
+
+    rawModels = merged;
+  } else {
+    const channelEntries = savedModels.map((m) => {
+      const liveHit = liveCat
+        ? matchCatalogEntryById(liveCat.models, m.id, channel.carrierHarness)
+        : undefined;
+      const hasLiveEfforts =
+        Boolean(liveHit?.efforts && liveHit.efforts.length > 0) &&
+        (isLiveCatAuthoritative || !isLegacyGenericThreeTierEfforts(liveHit?.efforts));
+      const hasCustomNonLegacy =
+        Array.isArray(m.efforts) &&
+        m.efforts.length > 0 &&
+        !isLegacyGenericThreeTierEfforts(m.efforts);
+      const inferred =
+        hasLiveEfforts || hasCustomNonLegacy
+          ? null
+          : inferModelEffortLadder(
+              m.id,
+              channel.carrierHarness,
+              channel.wireProtocol,
+              liveCatalogs,
+              hostId,
+            );
+      const efforts = hasLiveEfforts
+        ? [...liveHit!.efforts!]
+        : hasCustomNonLegacy
+          ? m.efforts!
+          : inferred!.efforts;
+      const defaultEffort = pickPreferredEffort(
+        efforts,
+        (hasLiveEfforts ? liveHit?.defaultEffort : undefined) ||
+          m.defaultEffort ||
+          inferred?.defaultEffort ||
+          baseline.effort,
+      );
+      return {
+        id: m.id,
+        displayName: m.displayName || m.id,
+        efforts,
+        defaultEffort,
+        supportsImageInput: m.supportsImageInput,
+        isDefault: m.isDefault,
+      };
+    });
+
+    if (channelEntries.length === 0 && channel.slotMapping) {
+      const slotIds = [
+        channel.slotMapping.defaultModel,
+        channel.slotMapping.opusModel,
+        channel.slotMapping.sonnetModel,
+        channel.slotMapping.haikuModel,
+        channel.slotMapping.smallFastModel,
+      ]
+        .map((s) => s?.trim() || '')
+        .filter(Boolean);
+      const seenSlots = new Set<string>();
+      for (const sid of slotIds) {
+        if (seenSlots.has(sid.toLowerCase())) continue;
+        seenSlots.add(sid.toLowerCase());
+        const inferred = inferModelEffortLadder(
+          sid,
+          channel.carrierHarness,
+          channel.wireProtocol,
+          liveCatalogs,
+          hostId,
+        );
+        channelEntries.push({
+          id: sid,
+          displayName: sid,
+          efforts: inferred.efforts,
+          defaultEffort: inferred.defaultEffort,
+          supportsImageInput: true,
+          isDefault: channelEntries.length === 0,
+        });
+      }
+    }
+    rawModels = channelEntries;
+  }
+
+  if (
+    currentModel &&
+    currentModel.trim() &&
+    !rawModels.some((m) => m.id.toLowerCase() === currentModel.trim().toLowerCase())
+  ) {
+    const liveHit = liveCat
+      ? matchCatalogEntryById(liveCat.models, currentModel, channel.carrierHarness)
+      : undefined;
+    const savedHit = savedModels.find(
+      (m) => m.id.trim().toLowerCase() === currentModel.trim().toLowerCase(),
     );
+    const hasLiveEfforts =
+      Boolean(liveHit?.efforts && liveHit.efforts.length > 0) &&
+      (isLiveCatAuthoritative || !isLegacyGenericThreeTierEfforts(liveHit?.efforts));
+    const inferred = hasLiveEfforts
+      ? null
+      : inferModelEffortLadder(
+          currentModel,
+          channel.carrierHarness,
+          channel.wireProtocol,
+          liveCatalogs,
+          hostId,
+        );
+    const efforts = hasLiveEfforts ? [...liveHit!.efforts!] : inferred!.efforts;
     rawModels.unshift({
       id: currentModel,
-      displayName: currentModel,
-      efforts: inferred.efforts,
-      defaultEffort: pickPreferredEffort(inferred.efforts, baseline.effort || inferred.defaultEffort),
+      displayName: savedHit?.displayName || liveHit?.displayName || currentModel,
+      efforts,
+      defaultEffort: pickPreferredEffort(
+        efforts,
+        (hasLiveEfforts ? liveHit?.defaultEffort : undefined) ||
+          savedHit?.defaultEffort ||
+          baseline.effort ||
+          inferred?.defaultEffort,
+      ),
     });
   }
 

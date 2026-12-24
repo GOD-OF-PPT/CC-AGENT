@@ -877,6 +877,13 @@ func (m *Manager) ListAllModels(
 		return string(list[i].Kind()) < string(list[j].Kind())
 	})
 
+	m.catalogMu.RLock()
+	prevByHarness := make(map[protocol.HarnessKind]protocol.HarnessModelCatalog, len(m.cachedCatalogs))
+	for _, cat := range m.cachedCatalogs {
+		prevByHarness[cat.Harness] = cat
+	}
+	m.catalogMu.RUnlock()
+
 	results := make([]protocol.HarnessModelCatalog, len(list))
 	var wg sync.WaitGroup
 	for idx, adapter := range list {
@@ -893,6 +900,15 @@ func (m *Manager) ListAllModels(
 				notInstalled := errors.Is(err, exec.ErrNotFound) ||
 					strings.Contains(strings.ToLower(errStr), "not found") ||
 					strings.Contains(strings.ToLower(errStr), "executable file not found")
+				if !notInstalled {
+					if prev, ok := prevByHarness[a.Kind()]; ok && len(prev.Models) > 0 {
+						preserved := prev
+						preserved.ProbedAt = nowISO
+						preserved.Error = errStr
+						results[i] = preserved
+						return
+					}
+				}
 				src := "error"
 				if notInstalled {
 					src = "not_installed"
@@ -953,7 +969,7 @@ func (m *Manager) ListAllModels(
 	}
 	wg.Wait()
 
-	if filterHarness == "" {
+	if filterHarness == "" && ctx.Err() == nil {
 		m.catalogMu.Lock()
 		m.cachedCatalogs = make([]protocol.HarnessModelCatalog, len(results))
 		copy(m.cachedCatalogs, results)

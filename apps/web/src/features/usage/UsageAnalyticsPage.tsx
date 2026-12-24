@@ -21,13 +21,14 @@ import {
   StudioSelect,
   type StudioSelectOption,
 } from '../../components/ui/primitives';
-import { CloseIcon, DownloadIcon, RefreshIcon, SlidersIcon } from '../../components/ui/icons';
+import { CloseIcon, DownloadIcon, RefreshIcon, SlidersIcon, ZapIcon } from '../../components/ui/icons';
 
 export interface UsageAnalyticsPageProps {
   projects: ProjectItem[];
   hosts?: HostItem[];
   modelChannels?: ModelChannelItem[];
   embedded?: boolean;
+  onOpenSubscriptionBoard?: () => void;
   onOpenTask: (taskId: string) => void;
 }
 
@@ -133,6 +134,7 @@ export function UsageAnalyticsPage({
   hosts = [],
   modelChannels = [],
   embedded = false,
+  onOpenSubscriptionBoard,
   onOpenTask,
 }: UsageAnalyticsPageProps) {
   const [period, setPeriod] = useState<PeriodPreset>('30');
@@ -423,6 +425,12 @@ export function UsageAnalyticsPage({
               </p>
             </div>
             <div className="cc-usage-actions">
+              {onOpenSubscriptionBoard && (
+                <Button type="button" size="sm" variant="primary" onClick={onOpenSubscriptionBoard}>
+                  <ZapIcon size={12} />
+                  <span>5h / 周订阅额度</span>
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"

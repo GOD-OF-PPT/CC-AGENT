@@ -104,7 +104,9 @@ func Stop() error {
 	return nil
 }
 
-func RequestStopFromDaemon() {}
+func RequestStopFromDaemon(activeConfigPath string) {
+	_ = activeConfigPath
+}
 
 func Uninstall() error {
 	m, err := mgr.Connect()

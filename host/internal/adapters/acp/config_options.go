@@ -462,7 +462,11 @@ func MatchModeConfigOption(
 	} else {
 		switch permLevel {
 		case protocol.PermissionLevelReadOnly:
-			tryOrder = []string{"plan", "read-only", "default"}
+			// Never hijack read_only sessions into ACP "plan" mode unless collaborationMode=="plan":
+			// Antigravity's internal plan-mode sandbox blocks audited cc_agent/* MCP tools before
+			// consulting cc-host's Layer 0.75 policy. Falling back to "default" delegates tool
+			// permissions to cc-host policy.Evaluate (allows cc_agent/* + read-only, denies writes).
+			tryOrder = []string{"read-only", "default"}
 		case protocol.PermissionLevelApproveWrites:
 			tryOrder = []string{"default"}
 		case protocol.PermissionLevelAutoInWorktree:

@@ -328,6 +328,10 @@ export interface StudioSelectProps {
   className?: string;
   style?: CSSProperties;
   id?: string;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  allowCustomValue?: boolean;
+  customValueLabel?: (raw: string) => string;
 }
 
 export function StudioSelect({
@@ -343,8 +347,13 @@ export function StudioSelect({
   className = '',
   style,
   id,
+  searchable,
+  searchPlaceholder = '搜索模型或选项…',
+  allowCustomValue = false,
+  customValueLabel,
 }: StudioSelectProps) {
   const [open, setOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(-1);
   const [menuPos, setMenuPos] = useState<{
     left: number;
@@ -356,21 +365,57 @@ export function StudioSelect({
   } | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchQueryRef = useRef('');
   const typeaheadRef = useRef<{ buf: string; timer: number | null }>({ buf: '', timer: null });
   const listboxId = useId();
+
+  const isSearchEnabled = searchable === true || (searchable !== false && options.length >= 10);
+
+  useEffect(() => {
+    searchQueryRef.current = searchQuery;
+  }, [searchQuery]);
 
   const selectedOption = useMemo(
     () => options.find((o) => o.value === value) ?? null,
     [options, value],
   );
 
+  const visibleOptions = useMemo<ReadonlyArray<StudioSelectOption>>(() => {
+    if (!isSearchEnabled) return options;
+    const trimmed = searchQuery.trim();
+    if (!trimmed) return options;
+    const q = trimmed.toLowerCase();
+    const filtered = options.filter(
+      (opt) =>
+        opt.label.toLowerCase().includes(q) ||
+        opt.value.toLowerCase().includes(q) ||
+        (opt.group && opt.group.toLowerCase().includes(q)),
+    );
+    if (
+      allowCustomValue &&
+      !options.some((opt) => opt.value.trim().toLowerCase() === q)
+    ) {
+      return [
+        ...filtered,
+        {
+          value: trimmed,
+          label: customValueLabel ? customValueLabel(trimmed) : `◎ 使用自定义模型 ID：${trimmed}`,
+          group: '手动指定模型 ID',
+          mono: true,
+        },
+      ];
+    }
+    return filtered;
+  }, [isSearchEnabled, options, searchQuery, allowCustomValue, customValueLabel]);
+
   const enabledIndices = useMemo(() => {
     const idxs: number[] = [];
-    options.forEach((opt, idx) => {
+    visibleOptions.forEach((opt, idx) => {
       if (!opt.disabled) idxs.push(idx);
     });
     return idxs;
-  }, [options]);
+  }, [visibleOptions]);
 
   const computeMenuPosition = () => {
     const el = triggerRef.current;
@@ -382,22 +427,41 @@ export function StudioSelect({
     const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
     const margin = 8;
     const availW = Math.max(120, vw - margin * 2);
-    const minWidth = Math.min(availW, Math.max(rect.width, 168));
-    const maxWidth = Math.min(availW, Math.max(minWidth, 340));
+    const minWidth = Math.min(availW, Math.max(rect.width, isSearchEnabled ? 220 : 168));
+    const maxWidth = Math.min(availW, Math.max(minWidth, isSearchEnabled ? 440 : 340));
     const measuredW = menuRef.current ? Math.min(maxWidth, Math.max(minWidth, Math.ceil(menuRef.current.getBoundingClientRect().width))) : minWidth;
     const left = Math.max(margin, Math.min(rect.left, vw - measuredW - margin));
     const visibleTop = offsetTop + margin;
     const visibleBottom = offsetTop + vh - margin;
     const spaceBelow = Math.max(0, visibleBottom - rect.bottom - 4);
     const spaceAbove = Math.max(0, rect.top - visibleTop - 4);
-    const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+    const openUp = spaceBelow < (isSearchEnabled ? 220 : 180) && spaceAbove > spaceBelow;
     const rawAvail = Math.floor(openUp ? spaceAbove : spaceBelow);
-    const maxHeight = Math.min(280, Math.max(48, rawAvail));
-    if (openUp) {
-      setMenuPos({ left, minWidth, maxWidth, bottom: (window.innerHeight || vh) - rect.top + 4, maxHeight });
-    } else {
-      setMenuPos({ left, minWidth, maxWidth, top: rect.bottom + 4, maxHeight });
-    }
+    const maxHeight = Math.min(isSearchEnabled ? 360 : 280, Math.max(isSearchEnabled ? 140 : 48, rawAvail));
+    const nextPos: {
+      left: number;
+      minWidth: number;
+      maxWidth: number;
+      top?: number;
+      bottom?: number;
+      maxHeight: number;
+    } = openUp
+      ? { left, minWidth, maxWidth, bottom: (window.innerHeight || vh) - rect.top + 4, maxHeight }
+      : { left, minWidth, maxWidth, top: rect.bottom + 4, maxHeight };
+    setMenuPos((prev) => {
+      if (
+        prev &&
+        Math.abs(prev.left - nextPos.left) < 0.5 &&
+        Math.abs(prev.minWidth - nextPos.minWidth) < 0.5 &&
+        Math.abs(prev.maxWidth - nextPos.maxWidth) < 0.5 &&
+        Math.abs(prev.maxHeight - nextPos.maxHeight) < 0.5 &&
+        prev.top === nextPos.top &&
+        prev.bottom === nextPos.bottom
+      ) {
+        return prev;
+      }
+      return nextPos;
+    });
   };
 
   useBackDismiss(open, () => setOpen(false), 'studio-select');
@@ -408,10 +472,25 @@ export function StudioSelect({
     }
   }, [disabled, open]);
 
+  useEffect(() => {
+    if (!open) {
+      setSearchQuery('');
+      return;
+    }
+    if (!isSearchEnabled || typeof window === 'undefined') return;
+    const isFinePointer =
+      typeof window.matchMedia === 'function' ? window.matchMedia('(pointer: fine)').matches : false;
+    if (!isFinePointer) return;
+    const raf = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, isSearchEnabled]);
+
   useLayoutEffect(() => {
     if (!open) return;
     computeMenuPosition();
-    const activeIdx = options.findIndex((o) => o.value === value && !o.disabled);
+    const activeIdx = visibleOptions.findIndex((o) => o.value === value && !o.disabled);
     setHighlightIdx(activeIdx >= 0 ? activeIdx : (enabledIndices[0] ?? -1));
   }, [open]);
 
@@ -427,20 +506,26 @@ export function StudioSelect({
       const clampedLeft = Math.max(margin, Math.min(tRect.left, vw - Math.ceil(mRect.width) - margin));
       setMenuPos((prev) => (prev && Math.abs(prev.left - clampedLeft) > 1 ? { ...prev, left: clampedLeft } : prev));
     }
-  }, [open, options.length]);
+  }, [open, visibleOptions.length]);
 
-  // Re-clamp highlightIdx whenever dynamic options change while menu is open
+  // Re-clamp highlightIdx whenever dynamic or filtered options change while menu is open
   useEffect(() => {
     if (!open) return;
-    if (highlightIdx >= 0 && highlightIdx < options.length && !options[highlightIdx]?.disabled) return;
-    const activeIdx = options.findIndex((o) => o.value === value && !o.disabled);
-    setHighlightIdx(activeIdx >= 0 ? activeIdx : (enabledIndices[0] ?? -1));
-  }, [open, options, enabledIndices, value, highlightIdx]);
+    if (highlightIdx >= 0 && highlightIdx < visibleOptions.length && !visibleOptions[highlightIdx]?.disabled) return;
+    const activeIdx = visibleOptions.findIndex((o) => o.value === value && !o.disabled);
+    const nextIdx = activeIdx >= 0 ? activeIdx : (enabledIndices[0] ?? -1);
+    setHighlightIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+  }, [open, visibleOptions, enabledIndices, value, highlightIdx]);
 
   useEffect(() => {
     if (!open || !menuRef.current) return;
-    return attachTouchScrollGuard(menuRef.current, { allowSelfVerticalScroll: true });
-  }, [open, Boolean(menuPos)]);
+    return attachTouchScrollGuard(
+      menuRef.current,
+      isSearchEnabled
+        ? { verticalScrollSelectors: ['.cc-studio-select-list'] }
+        : { allowSelfVerticalScroll: true },
+    );
+  }, [open, Boolean(menuPos), isSearchEnabled]);
 
   useEffect(() => {
     return () => {
@@ -453,7 +538,17 @@ export function StudioSelect({
   useEffect(() => {
     if (!open || highlightIdx < 0 || !menuRef.current) return;
     const highlighted = menuRef.current.querySelector<HTMLElement>('.cc-studio-select-opt.highlighted');
-    highlighted?.scrollIntoView?.({ block: 'nearest' });
+    if (!highlighted) return;
+    const listEl =
+      menuRef.current.querySelector<HTMLElement>('.cc-studio-select-list') ?? menuRef.current;
+    if (!listEl || listEl.clientHeight <= 0) return;
+    const itemTop = highlighted.offsetTop;
+    const itemBottom = itemTop + highlighted.offsetHeight;
+    if (itemTop < listEl.scrollTop) {
+      listEl.scrollTop = itemTop;
+    } else if (itemBottom > listEl.scrollTop + listEl.clientHeight) {
+      listEl.scrollTop = Math.max(0, itemBottom - listEl.clientHeight);
+    }
   }, [open, highlightIdx]);
 
   useEffect(() => {
@@ -469,6 +564,10 @@ export function StudioSelect({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        if (searchQueryRef.current && document.activeElement === searchInputRef.current) {
+          setSearchQuery('');
+          return;
+        }
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -556,7 +655,7 @@ export function StudioSelect({
     } else if (e.key === 'Enter' || e.key === ' ') {
       if (open) {
         e.preventDefault();
-        commitOption(options[highlightIdx]);
+        commitOption(visibleOptions[highlightIdx]);
       } else {
         e.preventDefault();
         setOpen(true);
@@ -584,18 +683,37 @@ export function StudioSelect({
           ...enabledIndices.slice(open ? startPos : 0),
           ...enabledIndices.slice(0, open ? startPos : 0),
         ];
-        const prefixHit = ordered.find((i) => options[i]!.label.toLowerCase().startsWith(nextBuf));
+        const prefixHit = ordered.find((i) => visibleOptions[i]!.label.toLowerCase().startsWith(nextBuf));
         const containsHit =
-          prefixHit ?? ordered.find((i) => options[i]!.label.toLowerCase().includes(nextBuf));
+          prefixHit ?? ordered.find((i) => visibleOptions[i]!.label.toLowerCase().includes(nextBuf));
         if (containsHit !== undefined) {
           e.preventDefault();
           if (open) {
             setHighlightIdx(containsHit);
           } else {
-            onChange(options[containsHit]!.value);
+            onChange(visibleOptions[containsHit]!.value);
           }
         }
       }
+    }
+  };
+
+  const handleSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      moveHighlight(1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveHighlight(-1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const targetOpt =
+        visibleOptions[highlightIdx] ??
+        (enabledIndices.length > 0 ? visibleOptions[enabledIndices[0]!] : undefined);
+      commitOption(targetOpt);
+    } else if (e.key === 'Tab') {
+      setOpen(false);
     }
   };
 
@@ -614,6 +732,46 @@ export function StudioSelect({
 
   const activeDescId = open && highlightIdx >= 0 ? `${listboxId}-opt-${highlightIdx}` : undefined;
 
+  const renderedOptions =
+    visibleOptions.length === 0 ? (
+      <div className="cc-studio-select-empty">
+        {searchQuery.trim() ? `未找到匹配「${searchQuery.trim()}」的选项` : placeholder}
+      </div>
+    ) : (
+      visibleOptions.map((opt, idx) => {
+        const prevGroup = idx > 0 ? visibleOptions[idx - 1]?.group : undefined;
+        const showGroupHeader = Boolean(opt.group && opt.group !== prevGroup);
+        const isSelected = opt.value === value;
+        const isHighlighted = idx === highlightIdx;
+        return (
+          <div key={`${opt.group ?? ''}:${opt.value}:${idx}`}>
+            {showGroupHeader && (
+              <div className="cc-studio-select-group" role="presentation">
+                {opt.group}
+              </div>
+            )}
+            <button
+              id={`${listboxId}-opt-${idx}`}
+              type="button"
+              role="option"
+              tabIndex={-1}
+              aria-selected={isSelected}
+              disabled={opt.disabled}
+              className={`cc-studio-select-opt ${isSelected ? 'selected' : ''} ${isHighlighted ? 'highlighted' : ''} ${opt.mono || mono ? 'mono' : ''}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => {
+                if (!opt.disabled) setHighlightIdx(idx);
+              }}
+              onClick={() => commitOption(opt)}
+            >
+              <span className="cc-studio-select-opt-label">{opt.label}</span>
+              {isSelected && <CheckIcon size={12} className="cc-studio-select-opt-check" />}
+            </button>
+          </div>
+        );
+      })
+    );
+
   const menuEl =
     open && menuPos ? (
       <div
@@ -621,52 +779,55 @@ export function StudioSelect({
         id={listboxId}
         role="listbox"
         aria-label={ariaLabel}
-        className="cc-studio-select-menu"
+        className={`cc-studio-select-menu${isSearchEnabled ? ' is-searchable' : ''}`}
         style={{
           left: menuPos.left,
           minWidth: menuPos.minWidth,
           maxWidth: menuPos.maxWidth,
-          width: 'max-content',
+          width: isSearchEnabled ? menuPos.maxWidth : 'max-content',
           ...(menuPos.top !== undefined ? { top: menuPos.top } : {}),
           ...(menuPos.bottom !== undefined ? { bottom: menuPos.bottom } : {}),
           maxHeight: menuPos.maxHeight,
         }}
       >
-        {options.length === 0 ? (
-          <div className="cc-studio-select-empty">{placeholder}</div>
-        ) : (
-          options.map((opt, idx) => {
-            const prevGroup = idx > 0 ? options[idx - 1]?.group : undefined;
-            const showGroupHeader = Boolean(opt.group && opt.group !== prevGroup);
-            const isSelected = opt.value === value;
-            const isHighlighted = idx === highlightIdx;
-            return (
-              <div key={`${opt.group ?? ''}:${opt.value}:${idx}`}>
-                {showGroupHeader && (
-                  <div className="cc-studio-select-group" role="presentation">
-                    {opt.group}
-                  </div>
-                )}
+        {isSearchEnabled ? (
+          <>
+            <div className="cc-studio-select-search-bar">
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="cc-studio-select-search-input"
+                value={searchQuery}
+                placeholder={searchPlaceholder}
+                aria-label={ariaLabel ? `搜索 ${ariaLabel}` : '搜索选项'}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setHighlightIdx(0);
+                }}
+                onKeyDown={handleSearchKeyDown}
+              />
+              {searchQuery && (
                 <button
-                  id={`${listboxId}-opt-${idx}`}
                   type="button"
-                  role="option"
-                  tabIndex={-1}
-                  aria-selected={isSelected}
-                  disabled={opt.disabled}
-                  className={`cc-studio-select-opt ${isSelected ? 'selected' : ''} ${isHighlighted ? 'highlighted' : ''} ${opt.mono || mono ? 'mono' : ''}`}
+                  className="cc-studio-select-search-clear"
+                  aria-label="清空搜索"
                   onMouseDown={(e) => e.preventDefault()}
-                  onMouseEnter={() => {
-                    if (!opt.disabled) setHighlightIdx(idx);
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
                   }}
-                  onClick={() => commitOption(opt)}
                 >
-                  <span className="cc-studio-select-opt-label">{opt.label}</span>
-                  {isSelected && <CheckIcon size={12} className="cc-studio-select-opt-check" />}
+                  <CloseIcon size={11} />
                 </button>
-              </div>
-            );
-          })
+              )}
+              <span className="cc-studio-select-search-meta mono">
+                {searchQuery.trim() ? `${visibleOptions.length}/${options.length}` : `${options.length}`}
+              </span>
+            </div>
+            <div className="cc-studio-select-list">{renderedOptions}</div>
+          </>
+        ) : (
+          renderedOptions
         )}
       </div>
     ) : null;

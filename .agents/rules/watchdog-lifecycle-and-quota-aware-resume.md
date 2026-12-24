@@ -1,0 +1,6 @@
+# Watchdog Lifecycle & Quota-Aware Resume
+
+- Supervisor/monitor timers (recall 总控巡检, session watchdogs, standby pollers) must be process/global-scoped like Codex's scheduler: never bound to a single conversation turn, never silently die when a turn ends. On startup and after every handoff, assert the watchdog is armed and log its next tick; a paused long-running session with no live monitor is a defect to surface, not a normal state.
+- Before switching a session back to a "recovered" subscription, probe that channel for live `429`/rate-limit first. If 429 is still observed, stay on the current fallback (e.g. droid/deepseek) and keep working; do not bounce back and forth.
+- When resuming on a fallback or after any stop, the first reply must state the cause of the previous stop (quota exhausted, 429, watchdog gap, handoff) with evidence (ledger/handoff timestamps, last event), then continue the original task, session and quota lineage without resetting progress or re-planning from zero.
+- Cross-harness takeover reads `.agents/task/ledger.md` (structured progress) first and `handoff.md` only as supplementary detail; formally un-pause from the paused-state file, then continue the pending items in the recorded order.

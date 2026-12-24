@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 )
 
 const systemdUnitName = "cc-agent-host.service"
@@ -75,12 +77,20 @@ func Stop() error {
 	return exec.Command("systemctl", "--user", "stop", systemdUnitName).Run()
 }
 
-func RequestStopFromDaemon() {
+func RequestStopFromDaemon(activeConfigPath string) {
+	_ = activeConfigPath
+	if strings.TrimSpace(os.Getenv("CC_HOST_NO_SERVICE_CONTROL")) == "1" {
+		return
+	}
 	p, err := unitPath()
 	if err != nil {
 		return
 	}
 	if _, err := os.Stat(p); err != nil {
+		return
+	}
+	out, err := exec.Command("systemctl", "--user", "show", "--property", "MainPID", "--value", systemdUnitName).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != strconv.Itoa(os.Getpid()) {
 		return
 	}
 	cmd := exec.Command("sh", "-c", `sleep 0.3 && systemctl --user stop cc-agent-host.service >/dev/null 2>&1`)

@@ -70,6 +70,7 @@ export interface SettingsModalProps {
   onToggleTheme: () => void;
   onSelectThemePreset?: (preset: ThemePreset) => void;
   onOpenShortcutsHelp?: () => void;
+  onOpenSubscriptionBoard?: () => void;
   onLogout?: () => Promise<void> | void;
   onToast?: (msg: string) => void;
 }
@@ -122,6 +123,7 @@ export function SettingsModal({
   onToggleTheme,
   onSelectThemePreset,
   onOpenShortcutsHelp,
+  onOpenSubscriptionBoard,
   onLogout,
   onToast,
 }: SettingsModalProps) {
@@ -875,6 +877,11 @@ export function SettingsModal({
                       modelChannels={modelChannels}
                       modelCatalogs={modelCatalogs}
                       onNavigateHosts={() => requestActionWithDirtyGuard(() => onTabChange('hosts'))}
+                      onOpenSubscriptionBoard={
+                        onOpenSubscriptionBoard
+                          ? () => requestActionWithDirtyGuard(onOpenSubscriptionBoard)
+                          : undefined
+                      }
                       onToast={onToast}
                     />
                     </div>

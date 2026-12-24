@@ -88,9 +88,9 @@ export async function buildTeamOrchestratorInitialPrompt(
   return [
     `[TEAM_ORCHESTRATOR] 你正在以「编排者 (orchestrator)」身份统筹任务 ${task.id}（团队模板：${tpl?.name ?? task.teamTemplateId ?? '默认编码团队'}）。`,
     '当前会话已自动注入 `cc_agent` MCP 编排工具（如当前 CLI 启用了延迟工具加载，请先通过 `ToolSearch` 搜索 `cc_agent` 或 `submit_plan`）：',
-    '- `list_agents`：查看可用订阅 CLI、自定义渠道与实时额度',
+    '- `list_agents`：查看宿主机所有可用官方订阅、多账号/自定义渠道、各订阅下的真实模型目录与实时额度',
     '- `submit_plan`：提交多步骤拆解计划（含 role 与 dependsOn）供用户确认后自动派发',
-    '- `dispatch` / `wait_result`：按角色派发独立 worktree 子任务并追踪进度',
+    '- `dispatch` / `create_task` / `wait_result`：按角色或指定任意订阅模型（`harness` / `channelId` / `model`）新开子任务或独立会话并追踪进度',
     '- `get_diff` / `get_artifact` / `ask_human`：检查子任务代码 Diff、读写 `.agents/task/` 产物或向用户发起确认',
     '- `create_schedule` / `list_schedules` / `delete_schedule`：注册云端全局持久化定时器（周期 Cron、单次延时 `delaySeconds`、或 24h+ 防停守护 `watchdog_task`；跨回合与进程回收持续生效，切勿使用随子进程销毁的内存 timer）',
     rosterLines ? `当前团队角色映射：\n${rosterLines}` : '',
@@ -248,16 +248,18 @@ export async function resolveLiveHarnessModel(
   const catalogs = await db
     .select()
     .from(modelCatalogs)
-    .where(eq(modelCatalogs.hostId, hostId));
-  const row = catalogs.find((c) => c.harness === harness);
+    .where(eq(modelCatalogs.harness, harness));
+  const row = catalogs.find((c) => c.hostId === hostId);
   const rawItems: unknown[] = Array.isArray(row?.modelsJson) ? row.modelsJson : [];
-  const liveModels = rawItems.filter(
-    (m): m is LiveCatalogEntry =>
-      Boolean(m) &&
-      typeof m === 'object' &&
-      typeof (m as { id?: unknown }).id === 'string' &&
-      ((m as { id: string }).id).trim() !== '',
-  );
+  const parseEntries = (items: unknown[]): LiveCatalogEntry[] =>
+    items.filter(
+      (m): m is LiveCatalogEntry =>
+        Boolean(m) &&
+        typeof m === 'object' &&
+        typeof (m as { id?: unknown }).id === 'string' &&
+        ((m as { id: string }).id).trim() !== '',
+    );
+  const liveModels = parseEntries(rawItems);
   if (liveModels.length === 0) {
     return { model: reqM, effort: reqE };
   }
@@ -322,6 +324,22 @@ export async function resolveLiveHarnessModel(
       model: matchedLive.id.trim(),
       effort: clampEffortForModel(effectiveReqEffort, matchedLive.efforts, matchedLive.defaultEffort),
     };
+  }
+  // For Factory Droid, if a peer host discovered the exact dated snapshot ID (e.g.
+  // `deepseek-v4.1-flash-1214`), preserve the user's explicit model ID verbatim.
+  if (reqM && harness === 'droid') {
+    for (const peer of catalogs) {
+      if (peer.hostId === hostId) continue;
+      const peerMatch = parseEntries(Array.isArray(peer.modelsJson) ? peer.modelsJson : []).find(
+        (m) => m.id.trim().toLowerCase() === normReq,
+      );
+      if (peerMatch) {
+        return {
+          model: peerMatch.id.trim(),
+          effort: clampEffortForModel(reqE, peerMatch.efforts, peerMatch.defaultEffort),
+        };
+      }
+    }
   }
   // Claude CLI always accepts its canonical aliases (`opus`, `sonnet`, `haiku`)
   if (harness === 'claude' && ['opus', 'sonnet', 'haiku'].includes(normReq)) {

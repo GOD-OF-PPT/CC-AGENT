@@ -146,6 +146,19 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		}
 	}
 	if err != nil && (params.Channel == nil || isFactorySub) && model != "" && isInvalidModelErr(err) {
+		// If a dated snapshot suffix (e.g. deepseek-v4.1-flash-1017) is rejected by an older local
+		// droid CLI binary, first try the date-stripped base model (e.g. deepseek-v4.1-flash) so
+		// Droid Core selections stay on Droid Core instead of falling back to default Standard Opus.
+		if baseModel := stripDroidDateSnapshotSuffix(model); baseModel != "" && !strings.EqualFold(baseModel, model) {
+			if retryHandle, retryErr := startWith(baseModel, effort); retryErr == nil {
+				return retryHandle, nil
+			}
+			if effort != "" {
+				if retryHandle, retryErr := startWith(baseModel, ""); retryErr == nil {
+					return retryHandle, nil
+				}
+			}
+		}
 		// Older droid CLIs (e.g. v0.188.0) reject newer model IDs like claude-opus-5-5;
 		// retry once without -m so droid uses the session's or local default supported model.
 		if retryHandle, retryErr := startWith("", effort); retryErr == nil {
@@ -199,7 +212,16 @@ func inferDroidProvider(modelID string) string {
 var (
 	helpModelRowRe    = regexp.MustCompile(`^\s{2,}([A-Za-z0-9][A-Za-z0-9._:-]*)\s{2,}(.+?)\s*$`)
 	helpDetailLineRe  = regexp.MustCompile(`^\s*-\s+(.+?):\s+supports reasoning:.*supported:\s*\[([^\]]*)\];\s*default:\s*([A-Za-z0-9_-]+)`)
+	droidDateSuffixRe = regexp.MustCompile(`-(?:20\d{6}|\d{4})$`)
 )
+
+func stripDroidDateSnapshotSuffix(modelID string) string {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return ""
+	}
+	return droidDateSuffixRe.ReplaceAllString(trimmed, "")
+}
 
 func parseDroidHelpOutput(raw string, defaultModel string) []adapters.ModelInfo {
 	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")

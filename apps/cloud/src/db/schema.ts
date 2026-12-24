@@ -116,6 +116,7 @@ export const hostEvents = pgTable(
     uniqueIndex('uq_host_events_host_seq').on(table.hostId, table.seq),
     index('idx_host_events_session_id').on(table.sessionId),
     index('idx_host_events_task_id').on(table.taskId),
+    index('idx_host_events_task_created_seq').on(table.taskId, table.createdAt, table.seq),
   ],
 );
 
@@ -889,6 +890,272 @@ export const modelPricingOverrides = pgTable('model_pricing_overrides', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+export const subscriptionPlanConfigs = pgTable('subscription_plan_configs', {
+  id: text('id').primaryKey(),
+  scopeKey: text('scope_key').notNull().unique(),
+  hostId: text('host_id'),
+  harness: text('harness').notNull(),
+  channelId: text('channel_id'),
+  planId: text('plan_id').notNull(),
+  custom5hCostUsd: doublePrecision('custom_5h_cost_usd'),
+  customWeeklyCostUsd: doublePrecision('custom_weekly_cost_usd'),
+  custom5hTokens: bigint('custom_5h_tokens', { mode: 'number' }),
+  customWeeklyTokens: bigint('custom_weekly_tokens', { mode: 'number' }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ================= Institutional Learning & Self-Evolution Tables =================
+
+export const learningItems = pgTable(
+  'learning_items',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').notNull().default('project'), // 'global' | 'project'
+    scopeKey: text('scope_key').notNull().default(''), // '__global__' | project_id
+    category: text('category').notNull().default('project_rule'), // 'persona_style' | 'defect_guardrail' | 'portable_skill' | 'project_rule' | 'project_skill'
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'cascade' }),
+    hostId: text('host_id').references(() => hosts.id, { onDelete: 'cascade' }),
+    sourceTaskId: text('source_task_id').references(() => tasks.id, { onDelete: 'set null' }),
+    sourceSessionId: text('source_session_id'),
+    kind: text('kind').notNull(), // 'rule' | 'skill'
+    status: text('status').notNull().default('proposed'), // 'proposed' | 'applied' | 'archived'
+    slug: text('slug').notNull(),
+    title: text('title').notNull(),
+    targetPath: text('target_path').notNull(),
+    problemSummary: text('problem_summary').notNull().default(''),
+    rootCause: text('root_cause').notNull().default(''),
+    fixSummary: text('fix_summary').notNull().default(''),
+    contentMarkdown: text('content_markdown').notNull().default(''),
+    confidence: integer('confidence').notNull().default(85),
+    hitCount: integer('hit_count').notNull().default(1),
+    evidenceJson: jsonb('evidence_json').$type<unknown[]>().notNull().default([]),
+    currentRevisionId: text('current_revision_id'),
+    injectionTier: text('injection_tier').notNull().default('turn1_core'), // 'turn1_core' | 'domain_triggered' | 'on_demand_skill'
+    triggerGlobsJson: jsonb('trigger_globs_json').$type<string[]>().notNull().default([]),
+    exposureCount: integer('exposure_count').notNull().default(0),
+    positiveOutcomeCount: integer('positive_outcome_count').notNull().default(0),
+    negativeOutcomeCount: integer('negative_outcome_count').notNull().default(0),
+    utilityScore: doublePrecision('utility_score').notNull().default(0.6),
+    declarativeCheckJson: jsonb('declarative_check_json').$type<Record<string, unknown> | null>(),
+    appliedAt: timestamp('applied_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_learning_items_project_status').on(table.projectId, table.status),
+    index('idx_learning_items_scope_status').on(table.scope, table.status),
+    uniqueIndex('uq_learning_items_scope_kind_slug').on(table.scopeKey, table.kind, table.slug),
+  ],
+);
+
+export const learningEpisodes = pgTable(
+  'learning_episodes',
+  {
+    id: text('id').primaryKey(),
+    dedupKey: text('dedup_key').notNull(),
+    scopeHint: text('scope_hint').notNull().default('project'), // 'global' | 'project'
+    categoryHint: text('category_hint').notNull().default('project_rule'),
+    sourceKind: text('source_kind').notNull().default('live_session'), // 'live_session' | 'cloud_history' | 'external_transcript' | 'local_corpus'
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+    taskId: text('task_id').references(() => tasks.id, { onDelete: 'set null' }),
+    sessionId: text('session_id'),
+    clusterKey: text('cluster_key').notNull().default(''),
+    signalType: text('signal_type').notNull(), // 'user_correction' | 'mid_turn_steer' | 'checkpoint_rewind' | 'interrupt_redirect' | 'review_rejection' | 'executor_override' | 'workflow_preference' | 'correlated_arc'
+    signalWeight: integer('signal_weight').notNull().default(1),
+    iterationDepth: integer('iteration_depth').notNull().default(1),
+    harness: text('harness').notNull().default(''),
+    model: text('model').notNull().default(''),
+    userExcerpt: text('user_excerpt').notNull().default(''),
+    arcJson: jsonb('arc_json').$type<Record<string, unknown>>().notNull().default({}),
+    status: text('status').notNull().default('pending'), // 'pending' | 'distilled' | 'skipped'
+    learningItemIdsJson: jsonb('learning_item_ids_json').$type<string[]>().notNull().default([]),
+    distilledAt: timestamp('distilled_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_learning_episodes_dedup_key').on(table.dedupKey),
+    index('idx_learning_episodes_status_created').on(table.status, table.createdAt),
+    index('idx_learning_episodes_cluster_key').on(table.clusterKey),
+    index('idx_learning_episodes_task_id').on(table.taskId),
+  ],
+);
+
+export interface ExecutorFallbackSlot {
+  hostId?: string | null;
+  hostName?: string | null;
+  harness: string;
+  channelId: string | null;
+  channelName?: string | null;
+  model: string;
+  effort: string;
+}
+
+export const selfEvolutionConfig = pgTable('self_evolution_config', {
+  id: text('id').primaryKey(),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  harness: text('harness').notNull().default('codex'),
+  channelId: text('channel_id'),
+  model: text('model').notNull().default('gpt-5.4'),
+  effort: text('effort').notNull().default('high'),
+  fallbackExecutorsJson: jsonb('fallback_executors_json')
+    .$type<ExecutorFallbackSlot[]>()
+    .notNull()
+    .default([]),
+  autoPoolFallbackEnabled: boolean('auto_pool_fallback_enabled').notNull().default(true),
+  autoRefineEnabled: boolean('auto_refine_enabled').notNull().default(true),
+  autoInjectProjects: boolean('auto_inject_projects').notNull().default(true),
+  lastRefinedAt: timestamp('last_refined_at', { withTimezone: true }),
+  lastRefineStatus: text('last_refine_status'),
+  lastRefineNote: text('last_refine_note'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ================= RSI Evolution Kernel, Attribution, MGM Routing & Multi-Project Optimizer Tables =================
+
+export const learningRevisions = pgTable(
+  'learning_revisions',
+  {
+    id: text('id').primaryKey(),
+    learningItemId: text('learning_item_id')
+      .notNull()
+      .references(() => learningItems.id, { onDelete: 'cascade' }),
+    parentRevisionId: text('parent_revision_id'),
+    versionNo: integer('version_no').notNull().default(1),
+    mutationKind: text('mutation_kind').notNull().default('ai_create'), // 'seed' | 'ai_create' | 'ai_revise' | 'semantic_merge' | 'promotion' | 'rollback' | 'manual'
+    title: text('title').notNull(),
+    fixSummary: text('fix_summary').notNull().default(''),
+    contentMarkdown: text('content_markdown').notNull().default(''),
+    declarativeCheckJson: jsonb('declarative_check_json').$type<Record<string, unknown> | null>(),
+    gateReportJson: jsonb('gate_report_json').$type<Record<string, unknown>>().notNull().default({}),
+    createdBy: text('created_by').notNull().default('system'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_learning_revisions_item_ver').on(table.learningItemId, table.versionNo)],
+);
+
+export const sessionLearningAttributions = pgTable(
+  'session_learning_attributions',
+  {
+    id: text('id').primaryKey(),
+    sessionId: text('session_id').notNull(),
+    taskId: text('task_id')
+      .notNull()
+      .references(() => tasks.id, { onDelete: 'cascade' }),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+    harness: text('harness').notNull().default(''),
+    channelId: text('channel_id'),
+    model: text('model').notNull().default(''),
+    effort: text('effort').notNull().default(''),
+    taskDomain: text('task_domain').notNull().default('general'),
+    injectedLearningIdsJson: jsonb('injected_learning_ids_json').$type<string[]>().notNull().default([]),
+    invokedSkillsJson: jsonb('invoked_skills_json').$type<string[]>().notNull().default([]),
+    steerCount: integer('steer_count').notNull().default(0),
+    rewindCount: integer('rewind_count').notNull().default(0),
+    switchAway: boolean('switch_away').notNull().default(false),
+    verifiedPass: boolean('verified_pass').notNull().default(false),
+    settledAt: timestamp('settled_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_session_learning_attr_session').on(table.sessionId),
+    index('idx_session_learning_attr_task').on(table.taskId),
+  ],
+);
+
+export const harnessRoutingPriors = pgTable(
+  'harness_routing_priors',
+  {
+    id: text('id').primaryKey(),
+    hostId: text('host_id')
+      .notNull()
+      .references(() => hosts.id, { onDelete: 'cascade' }),
+    taskDomain: text('task_domain').notNull(),
+    harness: text('harness').notNull(),
+    channelId: text('channel_id'),
+    channelKey: text('channel_key').notNull().default('native'),
+    channelName: text('channel_name'),
+    model: text('model').notNull(),
+    sampleCount: integer('sample_count').notNull().default(0),
+    oneShotCount: integer('one_shot_count').notNull().default(0),
+    rescueWinCount: integer('rescue_win_count').notNull().default(0),
+    switchAwayCount: integer('switch_away_count').notNull().default(0),
+    oneShotSuccessRate: doublePrecision('one_shot_success_rate').notNull().default(0),
+    switchInWinRate: doublePrecision('switch_in_win_rate').notNull().default(0),
+    switchOutFailRate: doublePrecision('switch_out_fail_rate').notNull().default(0),
+    avgTokensPerResolve: bigint('avg_tokens_per_resolve', { mode: 'number' }).notNull().default(0),
+    compositeScore: doublePrecision('composite_score').notNull().default(0),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_harness_routing_prior').on(
+      table.hostId,
+      table.taskDomain,
+      table.harness,
+      table.channelKey,
+      table.model,
+    ),
+  ],
+);
+
+export const projectOptimizationConfigs = pgTable('project_optimization_configs', {
+  projectId: text('project_id')
+    .primaryKey()
+    .references(() => projects.id, { onDelete: 'cascade' }),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  enabled: boolean('enabled').notNull().default(true),
+  residentTaskId: text('resident_task_id'),
+  automationId: text('automation_id'),
+  cronExpr: text('cron_expr').notNull().default('0 */6 * * *'),
+  executionMode: text('execution_mode').notNull().default('isolated_worktree'), // 'isolated_worktree' | 'main_dir_readonly_report'
+  disposalPolicy: text('disposal_policy').notNull().default('auto_merge_low_risk'), // 'auto_merge_low_risk' | 'review_card'
+  primaryExecutorJson: jsonb('primary_executor_json').$type<ExecutorFallbackSlot | null>(),
+  fallbackExecutorsJson: jsonb('fallback_executors_json')
+    .$type<ExecutorFallbackSlot[]>()
+    .notNull()
+    .default([]),
+  autoPoolFallbackEnabled: boolean('auto_pool_fallback_enabled').notNull().default(true),
+  verifyCommandsJson: jsonb('verify_commands_json').$type<string[]>().notNull().default([]),
+  invariantsJson: jsonb('invariants_json').$type<Record<string, unknown>>().notNull().default({}),
+  hotspotSummaryJson: jsonb('hotspot_summary_json').$type<Record<string, unknown>>().notNull().default({}),
+  failureBlacklistJson: jsonb('failure_blacklist_json').$type<unknown[]>().notNull().default([]),
+  rotationCursor: integer('rotation_cursor').notNull().default(0),
+  lastSynthesizedAt: timestamp('last_synthesized_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const projectOptimizationRuns = pgTable(
+  'project_optimization_runs',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+    candidateTaskId: text('candidate_task_id').references(() => tasks.id, { onDelete: 'set null' }),
+    sessionId: text('session_id'),
+    auditDimension: text('audit_dimension').notNull(),
+    branchName: text('branch_name'),
+    worktreePath: text('worktree_path'),
+    harness: text('harness').notNull().default(''),
+    channelId: text('channel_id'),
+    model: text('model').notNull().default(''),
+    usedFallback: boolean('used_fallback').notNull().default(false),
+    status: text('status').notNull().default('running'), // 'running' | 'verifying' | 'auto_merged' | 'review_ready' | 'clean_noop' | 'gate_failed' | 'merged_manual' | 'discarded'
+    disposalPolicy: text('disposal_policy').notNull().default('auto_merge_low_risk'),
+    touchedFilesCount: integer('touched_files_count').notNull().default(0),
+    additions: integer('additions').notNull().default(0),
+    deletions: integer('deletions').notNull().default(0),
+    gateReportJson: jsonb('gate_report_json').$type<Record<string, unknown>>().notNull().default({}),
+    summary: text('summary').notNull().default(''),
+    mergedCommitSha: text('merged_commit_sha'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+  },
+  (table) => [index('idx_proj_opt_runs_project_created').on(table.projectId, table.createdAt)],
+);
+
 export const schema = {
   users,
   credentials,
@@ -926,6 +1193,15 @@ export const schema = {
   taskHandoffContracts,
   tokenUsageLedger,
   modelPricingOverrides,
+  subscriptionPlanConfigs,
+  learningItems,
+  learningEpisodes,
+  selfEvolutionConfig,
+  learningRevisions,
+  sessionLearningAttributions,
+  harnessRoutingPriors,
+  projectOptimizationConfigs,
+  projectOptimizationRuns,
 };
 
 export type Schema = typeof schema;
@@ -948,4 +1224,13 @@ export type SessionMessageRow = typeof sessionMessages.$inferSelect;
 export type TaskHandoffContractRow = typeof taskHandoffContracts.$inferSelect;
 export type TokenUsageLedgerRow = typeof tokenUsageLedger.$inferSelect;
 export type ModelPricingOverrideRow = typeof modelPricingOverrides.$inferSelect;
+export type SubscriptionPlanConfigRow = typeof subscriptionPlanConfigs.$inferSelect;
+export type LearningItemRow = typeof learningItems.$inferSelect;
+export type LearningEpisodeRow = typeof learningEpisodes.$inferSelect;
+export type SelfEvolutionConfigRow = typeof selfEvolutionConfig.$inferSelect;
+export type LearningRevisionRow = typeof learningRevisions.$inferSelect;
+export type SessionLearningAttributionRow = typeof sessionLearningAttributions.$inferSelect;
+export type HarnessRoutingPriorRow = typeof harnessRoutingPriors.$inferSelect;
+export type ProjectOptimizationConfigRow = typeof projectOptimizationConfigs.$inferSelect;
+export type ProjectOptimizationRunRow = typeof projectOptimizationRuns.$inferSelect;
 export { integer };

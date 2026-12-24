@@ -519,8 +519,10 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 
 	var p struct {
 		ToolCall struct {
+			Name     string          `json:"name"`
 			Title    string          `json:"title"`
 			Kind     string          `json:"kind"`
+			Args     json.RawMessage `json:"args"`
 			RawInput json.RawMessage `json:"rawInput"`
 		} `json:"toolCall"`
 		Options []struct {
@@ -533,15 +535,56 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 
 	cmdText := ""
 	targetPath := ""
+	mcpServer := ""
+	mcpTool := ""
 	var rawMap map[string]any
-	if len(p.ToolCall.RawInput) > 0 && json.Unmarshal(p.ToolCall.RawInput, &rawMap) == nil {
-		if v, ok := rawMap["command"].(string); ok {
-			cmdText = v
+	if len(p.ToolCall.RawInput) > 0 {
+		_ = json.Unmarshal(p.ToolCall.RawInput, &rawMap)
+	}
+	if len(rawMap) == 0 && len(p.ToolCall.Args) > 0 {
+		_ = json.Unmarshal(p.ToolCall.Args, &rawMap)
+	}
+	if len(rawMap) > 0 {
+		searchMaps := []map[string]any{rawMap}
+		if nested, ok := rawMap["args"].(map[string]any); ok && len(nested) > 0 {
+			searchMaps = append(searchMaps, nested)
 		}
-		for _, k := range []string{"file_path", "path", "target_file"} {
-			if v, ok := rawMap[k].(string); ok && v != "" {
-				targetPath = v
-				break
+		for _, m := range searchMaps {
+			if cmdText == "" {
+				for _, k := range []string{"CommandLine", "command", "cmd", "script"} {
+					if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+						cmdText = v
+						break
+					}
+				}
+			}
+			if targetPath == "" {
+				for _, k := range []string{"file_path", "path", "Path", "TargetFile", "target_file", "filePath"} {
+					if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+						targetPath = v
+						break
+					}
+				}
+			}
+			if mcpServer == "" {
+				for _, k := range []string{"ServerName", "serverName", "server_name", "server", "mcpServer"} {
+					if v, ok := m[k].(string); ok {
+						if cleaned := strings.Trim(strings.TrimSpace(v), `"' `); cleaned != "" {
+							mcpServer = cleaned
+							break
+						}
+					}
+				}
+			}
+			if mcpTool == "" {
+				for _, k := range []string{"ToolName", "toolName", "tool_name", "tool"} {
+					if v, ok := m[k].(string); ok {
+						if cleaned := strings.Trim(strings.TrimSpace(v), `"' `); cleaned != "" {
+							mcpTool = cleaned
+							break
+						}
+					}
+				}
 			}
 		}
 	}
@@ -583,10 +626,25 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 
 	policyTool := strings.TrimSpace(p.ToolCall.Kind)
 	titleTrim := strings.TrimSpace(p.ToolCall.Title)
+	nameTrim := strings.TrimSpace(p.ToolCall.Name)
 	lowTitle := strings.ToLower(titleTrim)
-	if titleTrim != "" && (strings.Contains(lowTitle, "cc_agent") || strings.Contains(lowTitle, "cc-agent")) {
-		// Droid classifies e.g. `cc_agent___submit_plan` as kind="think" or `edit_image` as kind="edit";
-		// always preserve the MCP tool title so Layer 0.75 policy recognizes cc_agent control tools.
+	if strings.EqualFold(mcpServer, "cc_agent") || strings.EqualFold(mcpServer, "cc-agent") {
+		// Antigravity ACP sends `call_mcp_tool` with kind="execute", title="MCP Tool <name>",
+		// and quoted ServerName="\"cc_agent\"" in rawInput/args; normalize to `cc_agent/<tool>`
+		// so Layer 0.75 policy allows audited cc_agent MCP tools in read_only sessions.
+		if mcpTool != "" {
+			policyTool = "cc_agent/" + mcpTool
+		} else {
+			policyTool = "cc_agent/call"
+		}
+	} else if titleTrim != "" && (strings.Contains(lowTitle, "cc_agent") ||
+		strings.Contains(lowTitle, "cc-agent") ||
+		strings.HasPrefix(lowTitle, "mcp tool ") ||
+		strings.HasPrefix(lowTitle, "mcp(") ||
+		strings.EqualFold(nameTrim, "call_mcp_tool")) {
+		// Droid classifies e.g. `cc_agent___submit_plan` as kind="think", and Antigravity sends
+		// `MCP Tool <name>` with kind="execute"; always preserve the MCP tool title so Layer 0.75
+		// policy recognizes cc_agent control tools (while still rejecting non-cc_agent MCP tools).
 		policyTool = titleTrim
 	} else if policyTool == "" || strings.EqualFold(policyTool, "other") || strings.EqualFold(policyTool, "mcp") {
 		if titleTrim != "" {
@@ -1272,7 +1330,8 @@ func isACPInvalidModelErr(err error) bool {
 		strings.Contains(low, "invalid model") ||
 		strings.Contains(low, "unsupported model") ||
 		strings.Contains(low, "model not found") ||
-		strings.Contains(low, "model not recognized")
+		strings.Contains(low, "model not recognized") ||
+		strings.Contains(low, "-32602")
 }
 
 func fallbackSetModelCandidates(model, effort string) []string {

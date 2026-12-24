@@ -37,6 +37,7 @@ import {
   buildLazyEventDetail,
   coalesceTaskEventsForWire,
   sortAndFilterTaskEvents,
+  type WireTaskEvent,
 } from '../sessions/wireProjection.js';
 import type { GoalEngine } from '../goals/engine.js';
 import {
@@ -45,8 +46,124 @@ import {
   type TaskGoalContract,
 } from '../goals/types.js';
 import { extractHandoffSkillInvocation } from '../skills/handoffSkill.js';
+import {
+  getResidentKind,
+  isResidentEvolutionTask,
+  type LearningAndEvolutionService,
+} from '../learning/service.js';
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
+
+async function loadTaskDetailWireEvents(
+  db: AppDb,
+  taskId: string,
+  harness: string,
+  eventsLimit: number,
+): Promise<{
+  pageEvents: WireTaskEvent[];
+  hasMoreEvents: boolean;
+  totalEvents: number;
+}> {
+  if (eventsLimit <= 0) {
+    const events = await db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, taskId))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+    const orderedEvents = sortAndFilterTaskEvents(events, harness);
+    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+    return {
+      pageEvents: allWireEvents,
+      hasMoreEvents: false,
+      totalEvents: allWireEvents.length,
+    };
+  }
+
+  const tailCap = Math.max(4000, eventsLimit * 60);
+  const tailDesc = await db
+    .select()
+    .from(hostEvents)
+    .where(eq(hostEvents.taskId, taskId))
+    .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+    .limit(tailCap);
+
+  if (tailDesc.length < tailCap) {
+    const eventsAsc = tailDesc.reverse();
+    const orderedEvents = sortAndFilterTaskEvents(eventsAsc, harness);
+    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+    const startIdx = Math.max(0, allWireEvents.length - eventsLimit);
+    return {
+      pageEvents: allWireEvents.slice(startIdx),
+      hasMoreEvents: startIdx > 0,
+      totalEvents: allWireEvents.length,
+    };
+  }
+
+  // Tail window reached cap: fetch lightweight status events across the task for exact ACP pre-ready filtering
+  const statusRows = await db
+    .select({
+      sessionId: hostEvents.sessionId,
+      seq: hostEvents.seq,
+      payloadJson: hostEvents.payloadJson,
+    })
+    .from(hostEvents)
+    .where(and(eq(hostEvents.taskId, taskId), eq(hostEvents.eventType, 'status')));
+
+  const readySeqBySession = new Map<string, number>();
+  for (const row of statusRows) {
+    const seqNum = Number(row.seq);
+    if (seqNum <= 0 || !row.sessionId) continue;
+    const p =
+      row.payloadJson && typeof row.payloadJson === 'object'
+        ? (row.payloadJson as Record<string, unknown>)
+        : null;
+    if (!p || p.status !== 'ready') continue;
+    const h = typeof p.harness === 'string' ? p.harness.toLowerCase() : harness.toLowerCase();
+    if (h !== 'droid' && h !== 'antigravity' && h !== 'dsh') continue;
+    const prev = readySeqBySession.get(row.sessionId);
+    if (prev === undefined || seqNum < prev) {
+      readySeqBySession.set(row.sessionId, seqNum);
+    }
+  }
+
+  const tailAsc = tailDesc.reverse();
+  const filteredTail =
+    readySeqBySession.size === 0
+      ? tailAsc
+      : tailAsc.filter((row) => {
+          const seqNum = Number(row.seq);
+          if (seqNum <= 0 || !row.sessionId) return true;
+          const readySeq = readySeqBySession.get(row.sessionId);
+          return readySeq === undefined || seqNum >= readySeq;
+        });
+
+  const orderedTail = sortAndFilterTaskEvents(filteredTail, harness);
+  const coalescedTail = coalesceTaskEventsForWire(orderedTail);
+
+  if (coalescedTail.length > eventsLimit) {
+    const startIdx = coalescedTail.length - eventsLimit;
+    return {
+      pageEvents: coalescedTail.slice(startIdx),
+      hasMoreEvents: true,
+      totalEvents: coalescedTail.length,
+    };
+  }
+
+  // Fallback for extreme single-message delta runs exceeding tailCap
+  const events = await db
+    .select()
+    .from(hostEvents)
+    .where(eq(hostEvents.taskId, taskId))
+    .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+  const orderedEvents = sortAndFilterTaskEvents(events, harness);
+  const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+  const startIdx = Math.max(0, allWireEvents.length - eventsLimit);
+  return {
+    pageEvents: allWireEvents.slice(startIdx),
+    hasMoreEvents: startIdx > 0,
+    totalEvents: allWireEvents.length,
+  };
+}
 
 const composerChipSchema = z.object({
   id: z.string().min(1).max(160),
@@ -139,6 +256,7 @@ const patchTaskLifecycleSchema = z.object({
   pinned: z.boolean().optional(),
   pinOrder: z.number().int().nullable().optional(),
   markVisited: z.boolean().optional(),
+  forceResidentOverride: z.boolean().optional(),
 });
 
 const addCommentSchema = z.object({
@@ -340,6 +458,8 @@ function formatTask(t: TaskRow) {
     role: t.role ?? null,
     teamTemplateId: t.teamTemplateId ?? null,
     lifecycleState: (t.lifecycleState === 'settled' ? 'settled' : 'active') as 'active' | 'settled',
+    isResident: isResidentEvolutionTask(t),
+    residentKind: getResidentKind(t),
     pinnedAt: t.pinnedAt instanceof Date ? t.pinnedAt.toISOString() : (t.pinnedAt ?? null),
     pinOrder: t.pinOrder ?? null,
     lastVisitedAt:
@@ -419,6 +539,7 @@ export function createTaskRoutes(
   externalService?: ExternalSessionService,
   automationScheduler?: AutomationScheduler,
   goalEngine?: GoalEngine,
+  learningService?: LearningAndEvolutionService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
   if (mcpService) {
@@ -599,7 +720,7 @@ export function createTaskRoutes(
 
     const [
       taskSessions,
-      events,
+      wireEventsRes,
       taskApprovals,
       comments,
       taskArtifacts,
@@ -609,11 +730,7 @@ export function createTaskRoutes(
       handoffOverview,
     ] = await Promise.all([
       db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
-      db
-        .select()
-        .from(hostEvents)
-        .where(eq(hostEvents.taskId, id))
-        .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq)),
+      loadTaskDetailWireEvents(db, id, task.harness, eventsLimit),
       db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
       db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
       db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
@@ -623,12 +740,8 @@ export function createTaskRoutes(
       mcpService ? mcpService.getTaskHandoffOverview(id) : Promise.resolve(null),
     ]);
 
-    const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
-    const startIdx = eventsLimit > 0 ? Math.max(0, allWireEvents.length - eventsLimit) : 0;
-    const pageEvents = allWireEvents.slice(startIdx);
+    const { pageEvents, hasMoreEvents, totalEvents } = wireEventsRes;
     const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
-    const hasMoreEvents = startIdx > 0;
     const nextCursor = hasMoreEvents
       ? `ev:${pageEvents[0]!.id}`
       : canLoadExternalHistory
@@ -642,7 +755,7 @@ export function createTaskRoutes(
       eventsPagination: {
         hasMore: hasMoreEvents || canLoadExternalHistory,
         nextCursor,
-        totalEvents: allWireEvents.length,
+        totalEvents,
         historyTruncatedByHost: false,
       },
       approvals: taskApprovals,
@@ -784,18 +897,29 @@ export function createTaskRoutes(
 
     const updates: Partial<typeof tasks.$inferInsert> = {};
     let shouldNotify = false;
+    const protectResident = isResidentEvolutionTask(task) && !parsed.data.forceResidentOverride;
+    const effectiveLifecycleState =
+      protectResident && parsed.data.lifecycleState === 'settled'
+        ? 'active'
+        : parsed.data.lifecycleState;
 
-    if (parsed.data.lifecycleState !== undefined) {
-      updates.lifecycleState = parsed.data.lifecycleState;
-      if (parsed.data.lifecycleState === 'active') {
+    if (effectiveLifecycleState !== undefined) {
+      updates.lifecycleState = effectiveLifecycleState;
+      if (effectiveLifecycleState === 'active') {
+        updates.archivedAt = null;
         updates.updatedAt = new Date();
       }
       shouldNotify = true;
     }
     if (parsed.data.pinned !== undefined) {
-      updates.pinnedAt = parsed.data.pinned ? new Date() : null;
-      if (!parsed.data.pinned) {
-        updates.pinOrder = null;
+      if (protectResident && !parsed.data.pinned) {
+        updates.pinnedAt = task.pinnedAt ?? new Date();
+        updates.pinOrder = task.pinOrder ?? -1;
+      } else {
+        updates.pinnedAt = parsed.data.pinned ? new Date() : null;
+        if (!parsed.data.pinned) {
+          updates.pinOrder = null;
+        }
       }
       shouldNotify = true;
     }
@@ -812,7 +936,7 @@ export function createTaskRoutes(
       await db.update(tasks).set(updates).where(eq(tasks.id, id));
     }
 
-    if (parsed.data.lifecycleState === 'settled' && sessionService) {
+    if (effectiveLifecycleState === 'settled' && sessionService) {
       if (task.status === 'running') {
         await sessionService.interruptTask(task, c.get('auth').user.username).catch(() => {});
       }
@@ -820,7 +944,7 @@ export function createTaskRoutes(
         .releaseTaskSession(task, c.get('auth').user.username, 'task_settled', getClientIp(c), c.req.header('user-agent'))
         .catch(() => {});
     }
-    if (parsed.data.lifecycleState === 'settled' && automationScheduler && task.watchdogEnabled) {
+    if (effectiveLifecycleState === 'settled' && automationScheduler && task.watchdogEnabled) {
       await automationScheduler
         .syncTaskWatchdog(id, {
           enabled: false,
@@ -828,6 +952,11 @@ export function createTaskRoutes(
           ip: getClientIp(c),
           userAgent: c.req.header('user-agent'),
         })
+        .catch(() => {});
+    }
+    if (effectiveLifecycleState === 'settled' && learningService && !protectResident) {
+      void learningService
+        .scheduleAutoDistillationIfReady(id, { immediate: true, notifyResident: false })
         .catch(() => {});
     }
 
@@ -1208,6 +1337,24 @@ export function createTaskRoutes(
     const id = c.req.param('id');
     const items = await sessionService.listQueue(id);
     return c.json({ items, paused: items.some((i) => i.status === 'paused') });
+  });
+
+  router.post('/:id/queue/reorder', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const id = c.req.param('id');
+    const parsed = z
+      .object({ orderedIds: z.array(z.string().min(1)).min(1).max(100) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid queue reorder payload' }, 400);
+    const res = await sessionService.reorderQueueItems(id, parsed.data.orderedIds);
+    return c.json(res);
+  });
+
+  router.delete('/:id/queue', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const id = c.req.param('id');
+    const res = await sessionService.clearUserQueueItems(id);
+    return c.json(res);
   });
 
   router.patch('/:id/queue/:itemId', async (c) => {

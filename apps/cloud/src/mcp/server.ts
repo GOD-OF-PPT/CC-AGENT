@@ -7,6 +7,7 @@ import {
   type HarnessKind,
   type McpToolCallCommand,
   type McpToolResultPayload,
+  type ModelCatalogEntry,
   type PermissionLevel,
   type WorktreeMode,
 } from '@cc-agent/protocol';
@@ -15,6 +16,7 @@ import type { ApprovalService } from '../approvals/routes.js';
 import { recordAudit } from '../audit/service.js';
 import type { AutomationMode, AutomationScheduler } from '../automations/routes.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
+import type { ModelChannelService } from '../channels/service.js';
 import { evaluateSwitchPreflight, normalizeWorkspacePathForCompare } from '../context/preflight.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
@@ -36,8 +38,10 @@ import {
   taskPlans,
   tasks,
   threadQueueItems,
+  type ChannelModelDef,
   type CrossSessionMessageMeta,
   type HarnessThreadAnchor,
+  type ModelChannelRow,
   type SessionMessageRow,
   type TaskHandoffContractRow,
   type TaskPlanRow,
@@ -48,11 +52,14 @@ import { redactSecrets } from '../external/transcript.js';
 import type { GithubService } from '../github/routes.js';
 import type { GoalEngine } from '../goals/engine.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { LearningAndEvolutionService } from '../learning/service.js';
+import { deserializeCatalog, type ModelCatalogService } from '../models/routes.js';
 import type { PushService } from '../push/service.js';
-import { lookupHarnessAnchor, type SessionService } from '../sessions/service.js';
+import { isSideChannelSessionRole, lookupHarnessAnchor, type SessionService } from '../sessions/service.js';
 import { coalesceTaskEventsForWire, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
 import {
+  isHarnessInstalledOnHost,
   resolveLiveHarnessModel,
   STANDARD_ROLES,
   type StandardRole,
@@ -121,10 +128,210 @@ export interface McpToolDefinition {
   };
 }
 
+export const MCP_SERVER_INSTRUCTIONS = [
+  '当前会话运行在 CC-AGENT 多订阅跨引擎协同平台中，已连接 `cc_agent` MCP 编排服务。',
+  '宿主机除当前 CLI 自身订阅外，还可同时挂载其他官方原生订阅（`claude` Claude Code、`codex` OpenAI Codex、`antigravity` Google Antigravity、`droid` Factory Droid、`dsh` DeepSeek CLI）以及多账号订阅（如 Factory `fk-...`）和自定义 API 模型渠道（`model_channels`）。',
+  '重要规则：当用户询问「其他订阅/账号下有哪些可用模型」或要求「新开会话 / 派发任务使用另一个订阅或渠道下的模型」时，切勿局限于当前 CLI 内置的同订阅子代理（例如 Codex 内置的 `spawn_agent` / `create_thread` 仅能访问当前单一订阅），必须：',
+  '1. 先调用 `list_agents` 获取宿主机全部可用订阅、多账号/自定义渠道、各订阅下的真实模型目录（`subscriptions` / `nativeCatalogs` / `customChannels`）、当前会话所属订阅（`currentSession`）与实时剩余额度；',
+  '2. 再调用 `dispatch`（新开子任务会话，完成后自动回调唤醒当前会话）或 `create_task`（新开完全独立并行的托管会话并自动下发首轮任务指令），传入目标 `harness`、`channelId`（多账号/自定义渠道必填，原生官方订阅传 `"native"` 或省略）与 `model`（及可选 `effort`）。',
+  '3. 经验沉淀与自进化：执行 `/learn` 或完成问题修复后，可调用 `list_learnings`、`inspect_learning_signals`、`record_learning` 沉淀跨引擎规范（`AGENTS.md` 自动同步 `CLAUDE.md` 与 `GEMINI.md`）或便携技能（`.agents/skills/<slug>/SKILL.md`）；若在任意会话发现 CC-AGENT 平台自身缺陷，可调用 `report_issue_to_resident` 投递给常驻问题反馈与自进化会话。',
+].join('\n');
+
+const NATIVE_HARNESSES: readonly HarnessKind[] = ['claude', 'codex', 'antigravity', 'droid', 'dsh'];
+const SUPPORTED_CHANNEL_CARRIER_HARNESSES = new Set<HarnessKind>(['codex', 'claude', 'droid', 'dsh']);
+
+const NATIVE_SUBSCRIPTION_TITLES: Record<string, string> = {
+  claude: 'Claude Code 官方订阅',
+  codex: 'OpenAI Codex 官方订阅',
+  antigravity: 'Google Antigravity 官方订阅',
+  droid: 'Factory Droid 官方订阅',
+  dsh: 'DeepSeek CLI (DSH) 订阅',
+};
+
+const FALLBACK_DEFAULT_MODEL_BY_HARNESS: Record<HarnessKind, { model: string; effort: string }> = {
+  codex: { model: 'gpt-5.4', effort: 'high' },
+  claude: { model: 'opus', effort: 'high' },
+  antigravity: { model: 'gemini-4-carbon-high', effort: 'high' },
+  droid: { model: 'claude-opus-4-6', effort: 'high' },
+  dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
+  pty: { model: '', effort: '' },
+};
+
+const FALLBACK_CATALOG_MODELS_BY_HARNESS: Record<string, ModelCatalogEntry[]> = {
+  codex: [
+    {
+      id: 'gpt-5.4',
+      displayName: 'GPT-5.4',
+      provider: 'openai',
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+      isDefault: true,
+    },
+  ],
+  claude: [
+    {
+      id: 'opus',
+      displayName: 'Claude Opus (Alias)',
+      provider: 'anthropic',
+      efforts: ['low', 'medium', 'high', 'max'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+      isDefault: true,
+    },
+    {
+      id: 'sonnet',
+      displayName: 'Claude Sonnet (Alias)',
+      provider: 'anthropic',
+      efforts: ['low', 'medium', 'high', 'max'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+    },
+    {
+      id: 'haiku',
+      displayName: 'Claude Haiku (Alias)',
+      provider: 'anthropic',
+      efforts: ['low', 'medium', 'high'],
+      defaultEffort: 'medium',
+      supportsImageInput: true,
+    },
+  ],
+  antigravity: [
+    {
+      id: 'gemini-4-carbon-high',
+      displayName: 'Gemini 4 Carbon (High)',
+      provider: 'google',
+      efforts: ['high'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+      isDefault: true,
+    },
+    {
+      id: 'gemini-4-neon-xhigh',
+      displayName: 'Gemini 4 Neon (XHigh)',
+      provider: 'google',
+      efforts: ['xhigh'],
+      defaultEffort: 'xhigh',
+      supportsImageInput: true,
+    },
+    {
+      id: 'claude-opus-5-5-high',
+      displayName: 'Claude Opus 5.5 (High)',
+      provider: 'anthropic',
+      efforts: ['high'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+    },
+  ],
+  droid: [
+    {
+      id: 'claude-opus-4-6',
+      displayName: 'Opus 4.6',
+      provider: 'anthropic',
+      efforts: ['off', 'low', 'medium', 'high', 'max'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+      isDefault: true,
+    },
+    {
+      id: 'claude-sonnet-4-6',
+      displayName: 'Sonnet 4.6',
+      provider: 'anthropic',
+      efforts: ['off', 'low', 'medium', 'high', 'max'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+    },
+    {
+      id: 'gpt-5.4',
+      displayName: 'GPT-5.4',
+      provider: 'openai',
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: 'medium',
+      supportsImageInput: true,
+    },
+  ],
+  dsh: [
+    {
+      id: 'deepseek-official/deepseek-v4-flash',
+      displayName: 'DeepSeek V4 Flash',
+      provider: 'deepseek-official',
+      efforts: ['low', 'high', 'max'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+      isDefault: true,
+    },
+    {
+      id: 'deepseek-official/deepseek-v4-pro',
+      displayName: 'DeepSeek V4 Pro',
+      provider: 'deepseek-official',
+      efforts: ['low', 'high', 'max'],
+      defaultEffort: 'high',
+      supportsImageInput: true,
+    },
+  ],
+};
+
+function extractSafeQuotaAccountMeta(detailJson: unknown): Record<string, unknown> | null {
+  if (!detailJson || typeof detailJson !== 'object') return null;
+  const d = detailJson as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of ['accountEmail', 'planType', 'accountType', 'workspaceName', 'orgName', 'channelId', 'channelName']) {
+    if (typeof d[key] === 'string' && d[key].trim()) {
+      out[key] = d[key].trim();
+    }
+  }
+  const win5h =
+    typeof d.window5hPercent === 'number' && Number.isFinite(d.window5hPercent)
+      ? d.window5hPercent
+      : typeof d.primaryUsedPercent === 'number' && Number.isFinite(d.primaryUsedPercent)
+        ? d.primaryUsedPercent
+        : null;
+  if (win5h !== null) out.window5hPercent = win5h;
+  const weekly =
+    typeof d.weeklyPercent === 'number' && Number.isFinite(d.weeklyPercent)
+      ? d.weeklyPercent
+      : typeof d.secondaryUsedPercent === 'number' && Number.isFinite(d.secondaryUsedPercent)
+        ? d.secondaryUsedPercent
+        : null;
+  if (weekly !== null) out.weeklyPercent = weekly;
+  if (d.factoryPools && typeof d.factoryPools === 'object') {
+    const fp = d.factoryPools as Record<string, unknown>;
+    const pickPool = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return null;
+      const p = raw as Record<string, unknown>;
+      return {
+        ...(typeof p.effectiveUsedPct === 'number' ? { effectiveUsedPct: p.effectiveUsedPct } : {}),
+        ...(typeof p.exhausted === 'boolean' ? { exhausted: p.exhausted } : {}),
+        ...(typeof p.warning === 'boolean' ? { warning: p.warning } : {}),
+        ...(typeof p.primaryResetAt === 'string' && p.primaryResetAt ? { resetAt: p.primaryResetAt } : {}),
+      };
+    };
+    const std = pickPool(fp.standard);
+    const core = pickPool(fp.core);
+    if (std || core) {
+      out.factoryPools = { ...(std ? { standard: std } : {}), ...(core ? { core } : {}) };
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+type ResolvedChannelRef =
+  | { kind: 'omitted' }
+  | { kind: 'native'; nativeHarness?: HarnessKind }
+  | {
+      kind: 'channel';
+      row: ModelChannelRow;
+      carrierHarness: HarnessKind;
+      models: ChannelModelDef[];
+      defaultModel: string;
+      defaultEffort: string;
+    };
+
 export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'list_agents',
-    description: '列出当前宿主机可用 CLI 执行器、实时额度状态及团队模板角色映射。',
+    description:
+      '列出当前宿主机所有可用订阅与模型目录：包含 Claude Code、Codex、Antigravity、Factory Droid、DSH 等各官方原生订阅已探测到的真实模型清单（subscriptions / nativeCatalogs）、Factory 多订阅账号与自定义 API 渠道的模型清单（customChannels）、当前会话所属订阅（currentSession）、各订阅实时剩余额度与账号套餐信息及团队角色映射。凡用户询问其他订阅/账号下的可用模型，或要求跨订阅/换模型新开会话下发任务时，必须优先调用此工具（勿局限于当前 CLI 内置单订阅视图）。',
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
@@ -170,16 +377,44 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: 'create_task',
-    description: '在指定项目下创建一个新的隔离 worktree 任务。',
+    description:
+      '在当前项目（省略 projectId 时自动沿用当前会话所属项目）新开一个完全独立并行的托管会话并下发任务，支持指定任意其他官方订阅引擎（harness：claude / codex / antigravity / droid / dsh）、多账号订阅或自定义渠道（channelId，支持 ID/slug/名称，原生订阅传 "native" 或省略）及该订阅下的模型（model / effort）。传入 description（或 prompt）后将自动启动新会话执行该任务；若需作为子任务并在完成后自动回调唤醒当前会话，请改用 dispatch。',
     inputSchema: {
       type: 'object',
-      required: ['projectId', 'title'],
+      required: ['title'],
       properties: {
-        projectId: { type: 'string' },
-        title: { type: 'string' },
-        description: { type: 'string' },
-        harness: { type: 'string' },
-        model: { type: 'string' },
+        projectId: { type: 'string', description: '目标项目 ID（省略时自动沿用当前会话所属项目）。' },
+        title: { type: 'string', description: '新会话标题。' },
+        description: {
+          type: 'string',
+          description: '下发给新会话的首轮任务指令（非空时创建后立即自动启动新会话执行）。',
+        },
+        prompt: {
+          type: 'string',
+          description: 'description 的别名：下发给新会话的首轮任务指令。',
+        },
+        harness: {
+          type: 'string',
+          enum: [...HARNESS_KINDS],
+          description: '目标订阅 CLI 引擎（claude / codex / antigravity / droid / dsh）。',
+        },
+        channelId: {
+          type: 'string',
+          description: '目标多订阅账号或自定义渠道 ID / slug（原生官方订阅传 "native" 或省略）。',
+        },
+        model: {
+          type: 'string',
+          description: '目标订阅或渠道下的模型 ID（省略时自动选取目标订阅/渠道的默认模型）。',
+        },
+        effort: {
+          type: 'string',
+          description: '推理强度（如 low / medium / high / xhigh / max）。',
+        },
+        worktreeMode: {
+          type: 'string',
+          enum: ['worktree', 'main_dir'],
+          description: '工作区模式（默认 worktree 隔离分支；共享主目录传 main_dir）。',
+        },
         role: { type: 'string' },
         teamTemplateId: { type: 'string' },
       },
@@ -188,19 +423,36 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'dispatch',
     description:
-      '按角色非阻塞派发子任务至隔离 worktree 或指定目录，若主控已跨引擎切换则自动沿用主控当前引擎（如 Antigravity）与已桥接的 MCP/Skill，立即返回 subtaskId。',
+      '新开子任务会话并非阻塞下发任务至隔离 worktree 或指定目录（子任务完成后自动 resume 唤醒当前会话汇报结果），支持跨订阅显式指定任意其他官方订阅引擎（harness）、多账号/自定义渠道（channelId）及该订阅下的模型（model / effort）；也可省略模型参数按团队角色（role，默认 implementer）或已切换主控引擎自动匹配。立即返回 subtaskId。',
     inputSchema: {
       type: 'object',
-      required: ['role', 'title', 'goal'],
+      required: ['title', 'goal'],
       properties: {
         parentTaskId: { type: 'string' },
-        role: { type: 'string', enum: [...STANDARD_ROLES] },
-        title: { type: 'string' },
-        goal: { type: 'string' },
-        harness: { type: 'string', enum: [...HARNESS_KINDS] },
-        channelId: { type: 'string' },
-        model: { type: 'string' },
-        effort: { type: 'string' },
+        role: {
+          type: 'string',
+          enum: [...STANDARD_ROLES],
+          description: '子任务角色（可选，默认 implementer）。',
+        },
+        title: { type: 'string', description: '子任务会话标题。' },
+        goal: { type: 'string', description: '下发给新开子会话的完整任务目标与指令。' },
+        harness: {
+          type: 'string',
+          enum: [...HARNESS_KINDS],
+          description: '目标订阅 CLI 引擎（claude / codex / antigravity / droid / dsh）。',
+        },
+        channelId: {
+          type: 'string',
+          description: '目标多订阅账号或自定义渠道 ID / slug（原生官方订阅传 "native" 或省略）。',
+        },
+        model: {
+          type: 'string',
+          description: '目标订阅或渠道下的模型 ID（省略时自动选取目标订阅/渠道的默认模型）。',
+        },
+        effort: {
+          type: 'string',
+          description: '推理强度（如 low / medium / high / xhigh / max）。',
+        },
         worktreeMode: { type: 'string', enum: ['worktree', 'main_dir'] },
         cwd: { type: 'string' },
         designArtifactId: { type: 'string' },
@@ -551,6 +803,10 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
           enum: [...HARNESS_KINDS],
           description: '自动新建验收会话时的可选首选引擎。',
         },
+        reviewerChannelId: {
+          type: 'string',
+          description: '自动新建验收会话时的可选目标订阅/自定义渠道 ID 或 slug。',
+        },
         reviewerModel: { type: 'string', description: '自动新建验收会话时的可选模型。' },
         summary: { type: 'string', description: '本次已完成工作、自测结果与交接说明。' },
         criteria: { type: 'string', description: '验收标准与重点核查项。' },
@@ -655,6 +911,138 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'inspect_learning_signals',
+    description:
+      '只读扫描 CC-AGENT 平台近期运行遥测信号（失败任务、错误/限流/中断事件、用户纠偏反馈、跨会话验收驳回、待确认学习提案及本轮轮换审计维度），用于 `/learn` 提炼与定时全局自我优化扫描。',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', description: '目标项目 ID（省略时自动解析当前会话项目或 CC-AGENT 项目）。' },
+        sinceHours: { type: 'integer', description: '回溯窗口小时数（默认 72，最大 720）。' },
+        limit: { type: 'integer', description: '每类信号返回条数上限（默认 15，最大 50）。' },
+      },
+    },
+  },
+  {
+    name: 'list_learnings',
+    description:
+      '列出 System 1 自进化记忆底座（persona_style / expression_defect / defect_guardrail / portable_skill）或项目专属记忆（project_rule / project_skill），用于执行 `/learn` 前去重、更新或精炼既有规范与技能。',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', enum: ['all', 'global', 'project'], description: '作用域：all（默认，返回全局+当前项目）、global（仅个人跨项目自进化底座）或 project（仅单项目）。' },
+        category: { type: 'string', enum: ['persona_style', 'expression_defect', 'defect_guardrail', 'portable_skill', 'project_rule', 'project_skill'] },
+        projectId: { type: 'string', description: '目标项目 ID（省略时默认当前会话项目或 CC-AGENT）。' },
+        status: { type: 'string', enum: ['proposed', 'applied', 'archived'] },
+        kind: { type: 'string', enum: ['rule', 'skill'] },
+        query: { type: 'string', description: '按标题、slug、路径或内容关键词过滤。' },
+      },
+    },
+  },
+  {
+    name: 'record_learning',
+    description:
+      '持久化一条提炼的经验（Rule 或 Skill）至双层记忆库；支持 scope="global"（System 1 自进化底座：个人风格/人类表达缺陷转译/工程盲区护栏/跨项目技能，apply=true 自动同步至在线宿主机 ~/.agents/）或 scope="project"（单项目规范/技能，自动同步 CLAUDE.md 与 GEMINI.md）。',
+    inputSchema: {
+      type: 'object',
+      required: ['kind', 'title'],
+      properties: {
+        scope: { type: 'string', enum: ['global', 'project'], description: 'global（跨项目自进化记忆底座）或 project（单项目专属，默认）。' },
+        category: { type: 'string', enum: ['persona_style', 'expression_defect', 'defect_guardrail', 'portable_skill', 'project_rule', 'project_skill'] },
+        projectId: { type: 'string', description: '目标项目 ID（scope=project 时生效；省略默认当前会话项目或 CC-AGENT）。' },
+        kind: { type: 'string', enum: ['rule', 'skill'], description: 'rule（通用约束/不变量）或 skill（多步流程/排障手册）。' },
+        slug: { type: 'string', description: '唯一标识符（小写字母、数字、连字符）。' },
+        title: { type: 'string', description: '简明经验标题。' },
+        targetPath: {
+          type: 'string',
+          description: '目标路径（global 仅允许 .agents/rules/<slug>.md 或 .agents/skills/<slug>/SKILL.md；project 默认 AGENTS.md 或 .agents/...）。',
+        },
+        problemSummary: { type: 'string', description: '触发本次学习的问题或现象摘要。' },
+        rootCause: { type: 'string', description: '定位到的根本原因。' },
+        fixSummary: { type: 'string', description: '关键修复方案与防止复发的约定。' },
+        contentMarkdown: {
+          type: 'string',
+          description:
+            '写入目标文件的 Markdown。targetPath=AGENTS.md 时：以 `<coding_guidelines>`/`#` 开头视为完整文档并整体覆盖；否则视为规则片段，幂等合并进现有 AGENTS.md（绝不覆盖既有条目）。',
+        },
+        confidence: { type: 'integer', description: '置信度 10-99（默认 88）。' },
+        apply: {
+          type: 'boolean',
+          description: 'false（默认）：仅登记待确认提案；true：立即写入/同步目标文件并刷新 Skills 目录。',
+        },
+        writeMode: {
+          type: 'string',
+          enum: ['auto', 'verify_on_disk', 'metadata_only'],
+          description: 'auto（默认）：经 cc-host 安全写入并同步；verify_on_disk：本地已编辑文件后仅校验同步与刷新目录；metadata_only：仅更新云端账本。',
+        },
+        injectionTier: {
+          type: 'string',
+          enum: ['turn1_core', 'domain_triggered', 'on_demand_skill'],
+          description: '上下文挂载层级：turn1_core（首轮必注）、domain_triggered（按领域/路径按需挂载）、on_demand_skill（按需技能）。',
+        },
+        triggerGlobs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'domain_triggered 挂载时的领域标签或路径片段（如 ["ui_pwa", "apps/web/"]）。',
+        },
+      },
+    },
+  },
+  {
+    name: 'manage_learning',
+    description:
+      '管理既有学习记忆条目的状态：支持单条或批量（ids，最多 25 条）归档（archive，归档全局条目时会同步清理宿主机 ~/.agents/ 对应文件）、立即应用生效（apply）或退回待确认提案（propose）。用于在巡检中发现误晋升、重复或过期记忆时当场清理闭环。',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        id: { type: 'string', description: '单条 learning_items ID（lrn_...）。' },
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '批量处理的 learning_items ID 列表（最多 25 条，与 id 至少提供其一）。',
+        },
+        action: {
+          type: 'string',
+          enum: ['archive', 'apply', 'propose'],
+          description: 'archive（归档并清理全局宿主机文件）、apply（应用生效并同步）或 propose（转为待确认提案）。',
+        },
+        reason: { type: 'string', description: '可选审计说明（如：同仓双机误晋升清理）。' },
+      },
+    },
+  },
+  {
+    name: 'consume_learning_episodes',
+    description:
+      '读取待提炼的清洗关联操作因果弧（action="list"），或在完成 `/learn` 沉淀后将对应物料标记为已转化或跳过（action="mark"）。',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['list', 'mark'] },
+        episodeIds: { type: 'array', items: { type: 'string' }, description: 'action="mark" 时要标记的 episode ID 列表。' },
+        status: { type: 'string', enum: ['distilled', 'skipped'], description: '默认 distilled。' },
+        learningItemIds: { type: 'array', items: { type: 'string' }, description: '转化生成的 learning_items ID 列表。' },
+        limit: { type: 'integer', description: 'action="list" 返回条数上限（默认 30）。' },
+      },
+    },
+  },
+  {
+    name: 'report_issue_to_resident',
+    description:
+      '将使用过程中发现的 CC-AGENT 平台 Bug、报错或交互体验问题投递至常驻问题反馈与自进化会话（CC-AGENT 问题反馈与自进化管家）进行根因修复与 /learn 沉淀。',
+    inputSchema: {
+      type: 'object',
+      required: ['message'],
+      properties: {
+        message: { type: 'string', description: '具体问题描述、复现步骤或错误现象。' },
+        projectId: { type: 'string', description: '可选 CC-AGENT 项目 ID。' },
+      },
+    },
+  },
 ];
 
 export interface McpOrchestrationDeps {
@@ -670,18 +1058,23 @@ export interface McpOrchestrationDeps {
   approvalService?: ApprovalService;
   externalService?: ExternalSessionService;
   automationScheduler?: AutomationScheduler;
+  modelService?: ModelCatalogService;
+  channelService?: ModelChannelService;
+  learningService?: LearningAndEvolutionService;
 }
 
 export class McpOrchestrationService {
   private readonly deps: McpOrchestrationDeps;
   private supervisorHandler: SupervisorToolHandler | null = null;
   private goalEngine: GoalEngine | null = null;
+  private learningService: LearningAndEvolutionService | null = null;
   private readonly settledSubtaskKeys = new Set<string>();
   private readonly settledHandoffKeys = new Set<string>();
   private readonly parentWakeChains = new Map<string, Promise<unknown>>();
 
   constructor(deps: McpOrchestrationDeps) {
     this.deps = deps;
+    this.learningService = deps.learningService ?? null;
     this.deps.hub.setMcpCallHandler((hostId, cmd) => this.handleHostMcpCall(hostId, cmd));
     this.deps.sessionService.onTaskTurnSettled((info) => this.handleSubtaskTurnSettled(info));
     this.deps.sessionService.onTaskTurnSettled((info) => this.handleHandoffContractTurnSettled(info));
@@ -698,6 +1091,10 @@ export class McpOrchestrationService {
 
   setGoalEngine(engine: GoalEngine): void {
     this.goalEngine = engine;
+  }
+
+  setLearningService(service: LearningAndEvolutionService): void {
+    this.learningService = service;
   }
 
   private async handleHostMcpCall(hostId: string, cmd: McpToolCallCommand): Promise<McpToolResultPayload> {
@@ -740,6 +1137,7 @@ export class McpOrchestrationService {
             protocolVersion: '2024-11-05',
             capabilities: { tools: { listChanged: false } },
             serverInfo: { name: 'cc-agent-orchestrator', version: '0.5.0' },
+            instructions: MCP_SERVER_INSTRUCTIONS,
           },
         };
       }
@@ -772,12 +1170,21 @@ export class McpOrchestrationService {
         }
 
         const out = await this.callTool(name, args, ctx);
+        const callerTaskId =
+          ctx.taskId || (await this.resolveCallerTaskId(undefined, ctx).catch(() => null)) || undefined;
+        const deliveredEvents = callerTaskId
+          ? await this.drainPendingSubtaskEventsForMcpCaller(callerTaskId, name).catch(() => [])
+          : [];
+        const finalOut =
+          deliveredEvents.length > 0
+            ? { ...out, pendingSubtaskEvents: deliveredEvents }
+            : out;
         return {
           jsonrpc: '2.0',
           id,
           result: {
-            content: [{ type: 'text', text: JSON.stringify(out) }],
-            structuredContent: out,
+            content: [{ type: 'text', text: JSON.stringify(finalOut) }],
+            structuredContent: finalOut,
             isError: false,
           },
         };
@@ -834,37 +1241,280 @@ export class McpOrchestrationService {
       }
 
       case 'list_agents': {
-        const hostId = (typeof args.hostId === 'string' && args.hostId) || ctx.hostId;
+        const [selfTask] = effectiveTaskId
+          ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
+          : [];
+        const allHosts = (await db.select().from(hosts).orderBy(desc(hosts.createdAt))).filter(
+          (h) => !h.revokedAt,
+        );
+        let resolvedHostId =
+          (typeof args.hostId === 'string' && args.hostId.trim()) ||
+          ctx.hostId ||
+          selfTask?.hostId ||
+          undefined;
+        if (!resolvedHostId && allHosts.length > 0) {
+          resolvedHostId =
+            allHosts.find((h) => this.deps.hub.isHostOnline(h.id))?.id ?? allHosts[0]?.id;
+        }
+        if (resolvedHostId && this.deps.modelService) {
+          await this.deps.modelService.ensureOnlineHostsPopulated(resolvedHostId).catch(() => {});
+        }
+
         const tplId = typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined;
-        const [quotas, tpl, channels] = await Promise.all([
-          hostId
-            ? db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId))
+        const [catalogRows, quotas, tpl, channels] = await Promise.all([
+          resolvedHostId
+            ? db.select().from(modelCatalogs).where(eq(modelCatalogs.hostId, resolvedHostId))
+            : db.select().from(modelCatalogs),
+          resolvedHostId
+            ? db.select().from(quotaStates).where(eq(quotaStates.hostId, resolvedHostId))
             : db.select().from(quotaStates),
           this.deps.teamService.getTemplate(tplId),
-          db.select().from(modelChannels),
+          db.select().from(modelChannels).orderBy(asc(modelChannels.sortOrder), asc(modelChannels.createdAt)),
         ]);
+
+        const targetHost =
+          (resolvedHostId ? allHosts.find((h) => h.id === resolvedHostId) : undefined) ?? allHosts[0];
+        const hostClis = Array.isArray(targetHost?.clisJson)
+          ? (targetHost.clisJson as Array<{
+              kind?: string;
+              installed?: boolean;
+              credentialPresent?: boolean;
+              version?: string;
+            }>)
+          : [];
+        const cliByKind = new Map<
+          string,
+          { kind?: string; installed?: boolean; credentialPresent?: boolean; version?: string }
+        >();
+        for (const cli of hostClis) {
+          if (cli?.kind) cliByKind.set(cli.kind.toLowerCase(), cli);
+        }
+
+        const catalogByHarness = new Map<string, ReturnType<typeof deserializeCatalog>>();
+        for (const row of catalogRows) {
+          const parsed = deserializeCatalog(
+            row.hostId,
+            row.harness,
+            Array.isArray(row.modelsJson) ? row.modelsJson : [],
+            row.updatedAt,
+          );
+          const key = row.harness.toLowerCase();
+          if (!catalogByHarness.has(key) || parsed.models.length > (catalogByHarness.get(key)?.models.length ?? 0)) {
+            catalogByHarness.set(key, parsed);
+          }
+        }
+
+        const summarizeQuotas = (rows: Array<typeof quotaStates.$inferSelect>) => {
+          if (rows.length === 0) return { quota: null, account: null };
+          let status: 'normal' | 'warning' | 'exhausted' = 'normal';
+          let maxUsed: number | null = null;
+          let earliestReset: string | null = null;
+          let account: Record<string, unknown> | null = null;
+          for (const q of rows) {
+            if (q.status === 'exhausted') status = 'exhausted';
+            else if (q.status === 'warning' && status !== 'exhausted') status = 'warning';
+            if (typeof q.usedPercent === 'number' && Number.isFinite(q.usedPercent)) {
+              maxUsed = maxUsed === null ? q.usedPercent : Math.max(maxUsed, q.usedPercent);
+            }
+            const rIso = q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt ? String(q.resetAt) : null;
+            if (rIso && (!earliestReset || rIso < earliestReset)) earliestReset = rIso;
+            if (!account) {
+              account = extractSafeQuotaAccountMeta(q.detailJson);
+            }
+          }
+          return {
+            quota: {
+              status,
+              usedPercent: maxUsed,
+              remainingPercent:
+                maxUsed !== null ? Math.max(0, Math.round((100 - maxUsed) * 10) / 10) : null,
+              resetAt: earliestReset,
+            },
+            account,
+          };
+        };
+
+        const nativeCatalogs: Array<Record<string, unknown>> = [];
+        const subscriptions: Array<Record<string, unknown>> = [];
+
+        for (const harness of NATIVE_HARNESSES) {
+          const cat = catalogByHarness.get(harness);
+          const cli = cliByKind.get(harness);
+          const nativeQuotas = quotas.filter(
+            (q) => q.harness.toLowerCase() === harness && !q.modelKey.startsWith('channel:'),
+          );
+          const { quota, account } = summarizeQuotas(nativeQuotas);
+          const installed = cat
+            ? Boolean(cat.installed)
+            : cli
+              ? cli.installed !== false
+              : nativeQuotas.length > 0;
+          const authenticated =
+            cat?.authenticated ?? cli?.credentialPresent ?? (nativeQuotas.length > 0 ? true : undefined);
+          const models =
+            cat && cat.models.length > 0
+              ? cat.models
+              : !cat && installed
+                ? (FALLBACK_CATALOG_MODELS_BY_HARNESS[harness] ?? [])
+                : [];
+          const defaultModel =
+            cat?.defaultModel ??
+            models.find((m) => m.isDefault)?.id ??
+            models[0]?.id ??
+            (installed ? FALLBACK_DEFAULT_MODEL_BY_HARNESS[harness]?.model : null) ??
+            null;
+          const defaultEffort =
+            cat?.defaultEffort ??
+            models.find((m) => m.isDefault)?.defaultEffort ??
+            models[0]?.defaultEffort ??
+            (installed ? FALLBACK_DEFAULT_MODEL_BY_HARNESS[harness]?.effort : null) ??
+            null;
+          const isCurrentSubscription = Boolean(
+            selfTask && !selfTask.channelId && selfTask.harness.toLowerCase() === harness,
+          );
+          const available = installed && quota?.status !== 'exhausted';
+
+          nativeCatalogs.push({
+            harness,
+            installed,
+            authenticated: authenticated ?? null,
+            source: cat?.source ?? (installed ? 'host_probe' : 'not_installed'),
+            defaultModel,
+            defaultEffort,
+            models,
+            ...(cli?.version ? { cliVersion: cli.version } : {}),
+            ...(cat?.probedAt ? { probedAt: cat.probedAt } : {}),
+          });
+
+          if (installed || models.length > 0 || nativeQuotas.length > 0 || isCurrentSubscription) {
+            subscriptions.push({
+              subscriptionId: `native:${harness}`,
+              kind: 'native_subscription',
+              title: NATIVE_SUBSCRIPTION_TITLES[harness] ?? `${harness} 官方订阅`,
+              harness,
+              channelId: null,
+              installed,
+              authenticated: authenticated ?? null,
+              available,
+              isCurrentSubscription,
+              defaultModel,
+              defaultEffort,
+              models,
+              ...(account ? { account } : {}),
+              quota,
+            });
+          }
+        }
+
+        const droidNativeModels = catalogByHarness.get('droid')?.models ?? [];
+        let cachedFactoryFallbackModels: ChannelModelDef[] | null = null;
+        const enrichedCustomChannels: Array<Record<string, unknown>> = [];
+
+        for (const ch of channels.filter((c) => c.enabled)) {
+          const isFactorySub = ch.wireProtocol === 'factory_subscription';
+          const effectiveHarness = (isFactorySub ? 'droid' : ch.carrierHarness) as HarnessKind;
+          let chModels: ChannelModelDef[] = Array.isArray(ch.modelsJson) ? ch.modelsJson : [];
+          if (isFactorySub && chModels.length === 0) {
+            if (droidNativeModels.length > 0) {
+              chModels = droidNativeModels.map((m) => ({
+                id: m.id,
+                displayName: m.displayName,
+                efforts: m.efforts,
+                defaultEffort: m.defaultEffort,
+                supportsImageInput: m.supportsImageInput,
+                isDefault: m.isDefault,
+              }));
+            } else {
+              if (!cachedFactoryFallbackModels) {
+                cachedFactoryFallbackModels = this.deps.channelService
+                  ? await this.deps.channelService.resolveDroidCatalogModels().catch(() => [])
+                  : [];
+              }
+              chModels =
+                cachedFactoryFallbackModels.length > 0
+                  ? cachedFactoryFallbackModels
+                  : (FALLBACK_CATALOG_MODELS_BY_HARNESS.droid ?? []);
+            }
+          }
+          const defaultEntry = chModels.find((m) => m.isDefault) ?? chModels[0];
+          const defaultModel =
+            ch.slotMappingJson?.defaultModel?.trim() || defaultEntry?.id?.trim() || null;
+          const defaultEffort = defaultEntry?.defaultEffort?.trim() || 'high';
+          const chQuotas = quotas.filter((q) => q.modelKey === `channel:${ch.id}`);
+          const { quota, account } = summarizeQuotas(chQuotas);
+          const carrierInstalled = targetHost
+            ? isHarnessInstalledOnHost(targetHost.clisJson, effectiveHarness)
+            : true;
+          const isCurrentSubscription = Boolean(selfTask && selfTask.channelId === ch.id);
+          const available = carrierInstalled && quota?.status !== 'exhausted';
+
+          enrichedCustomChannels.push({
+            id: ch.id,
+            slug: ch.slug,
+            name: ch.name,
+            carrierHarness: effectiveHarness,
+            wireProtocol: ch.wireProtocol,
+            defaultModel,
+            defaultEffort,
+            models: chModels,
+            available,
+            isCurrentSubscription,
+            ...(account ? { account } : {}),
+            quota,
+          });
+
+          subscriptions.push({
+            subscriptionId: `channel:${ch.id}`,
+            kind: isFactorySub ? 'factory_subscription' : 'custom_channel',
+            title: ch.name,
+            slug: ch.slug,
+            harness: effectiveHarness,
+            channelId: ch.id,
+            wireProtocol: ch.wireProtocol,
+            installed: carrierInstalled,
+            authenticated: true,
+            available,
+            isCurrentSubscription,
+            defaultModel,
+            defaultEffort,
+            models: chModels,
+            ...(account ? { account } : {}),
+            quota,
+          });
+        }
+
         return {
-          harnesses: HARNESS_KINDS.filter((h) => h !== 'pty'),
-          customChannels: channels
-            .filter((ch) => ch.enabled)
-            .map((ch) => ({
-              id: ch.id,
-              name: ch.name,
-              carrierHarness: ch.carrierHarness,
-              wireProtocol: ch.wireProtocol,
-              models: Array.isArray(ch.modelsJson) ? ch.modelsJson : [],
-            })),
-          teamTemplate: tpl
-            ? { id: tpl.id, name: tpl.name, roles: tpl.rolesJson }
+          hostId: resolvedHostId ?? null,
+          currentSession: selfTask
+            ? {
+                taskId: selfTask.id,
+                projectId: selfTask.projectId,
+                hostId: selfTask.hostId,
+                harness: selfTask.harness,
+                channelId: selfTask.channelId ?? null,
+                model: selfTask.model,
+                effort: selfTask.effort,
+              }
             : null,
-          quotas: quotas.map((q) => ({
-            hostId: q.hostId,
-            harness: q.harness,
-            modelKey: q.modelKey,
-            usedPercent: q.usedPercent,
-            status: q.status,
-            resetAt: q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt,
-          })),
+          subscriptions,
+          nativeCatalogs,
+          harnesses: HARNESS_KINDS.filter((h) => h !== 'pty'),
+          customChannels: enrichedCustomChannels,
+          teamTemplate: tpl ? { id: tpl.id, name: tpl.name, roles: tpl.rolesJson } : null,
+          quotas: quotas.map((q) => {
+            const meta = extractSafeQuotaAccountMeta(q.detailJson);
+            return {
+              hostId: q.hostId,
+              harness: q.harness,
+              modelKey: q.modelKey,
+              usedPercent: q.usedPercent,
+              status: q.status,
+              resetAt: q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt,
+              ...(meta ? { account: meta } : {}),
+            };
+          }),
+          dispatchGuide:
+            '如需使用其他订阅或渠道下的模型新开会话下发任务：① 需要子任务完成后自动回调唤醒当前会话时，调用 dispatch(title, goal, harness, channelId?, model, effort?, role?)；② 需要完全独立并行的新会话时，调用 create_task(title, description, harness, channelId?, model, effort?, projectId?)。原生官方订阅传 channelId="native" 或省略，多账号/自定义渠道传对应 channelId（或 slug）。',
         };
       }
 
@@ -877,48 +1527,185 @@ export class McpOrchestrationService {
       }
 
       case 'create_task': {
-        const projectId = typeof args.projectId === 'string' ? args.projectId : '';
-        const title = typeof args.title === 'string' ? args.title : '';
-        if (!projectId || !title) throw new Error('create_task requires projectId and title');
-        let harnessArg = typeof args.harness === 'string' ? (args.harness as HarnessKind) : undefined;
-        let modelArg = typeof args.model === 'string' ? args.model : undefined;
-        let effortArg: string | undefined;
+        const [callerTask] = effectiveTaskId
+          ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
+          : [];
+        const projectId =
+          (typeof args.projectId === 'string' && args.projectId.trim()) ||
+          callerTask?.projectId ||
+          '';
+        if (!projectId) throw new Error('create_task requires projectId');
+
+        const description =
+          (typeof args.description === 'string' && args.description.trim()) ||
+          (typeof args.prompt === 'string' && args.prompt.trim()) ||
+          (typeof args.goal === 'string' && args.goal.trim()) ||
+          '';
+        const title =
+          (typeof args.title === 'string' && args.title.trim()) ||
+          description.slice(0, 48);
+        if (!title) throw new Error('create_task requires title');
+
+        const [targetProject] = await db
+          .select()
+          .from(projects)
+          .where(eq(projects.id, projectId))
+          .limit(1);
+        const targetHostId = targetProject?.hostId ?? callerTask?.hostId ?? ctx.hostId;
+
+        const rawMode = (
+          typeof args.worktreeMode === 'string'
+            ? args.worktreeMode
+            : typeof args.mode === 'string'
+              ? args.mode
+              : ''
+        ).trim();
+        const modeArg: WorktreeMode | undefined =
+          rawMode === 'main_dir' || rawMode === 'worktree' ? rawMode : undefined;
+
+        const teamTemplateIdArg =
+          typeof args.teamTemplateId === 'string' && args.teamTemplateId.trim()
+            ? args.teamTemplateId.trim()
+            : undefined;
+        const roleArg = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : undefined;
+
+        const channelRef = await this.resolveChannelReference(args.channelId);
+        const rawHarness =
+          typeof args.harness === 'string' && args.harness.trim()
+            ? (args.harness.trim() as HarnessKind)
+            : undefined;
+        const explicitHarness =
+          rawHarness ?? (channelRef.kind === 'native' ? channelRef.nativeHarness : undefined);
+        const explicitModel = typeof args.model === 'string' ? args.model.trim() : '';
+        const explicitEffort = typeof args.effort === 'string' ? args.effort.trim() : '';
+
+        let harnessArg: HarnessKind | undefined;
         let channelIdArg: string | null | undefined;
+        let modelArg: string | undefined;
+        let effortArg: string | undefined = explicitEffort || undefined;
         let permissionLevelArg: PermissionLevel | undefined;
-        if (effectiveTaskId) {
-          const [parent] = await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1);
-          if (parent) {
-            if (parent.permissionLevel === 'full_auto') {
-              permissionLevelArg = 'full_auto';
+
+        if (callerTask?.permissionLevel === 'full_auto' && roleArg !== 'supervisor') {
+          permissionLevelArg = 'full_auto';
+        }
+
+        if (channelRef.kind === 'channel') {
+          const isFactorySub = channelRef.row.wireProtocol === 'factory_subscription';
+          harnessArg = isFactorySub
+            ? 'droid'
+            : explicitHarness && SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(explicitHarness)
+              ? explicitHarness
+              : channelRef.carrierHarness;
+          channelIdArg = channelRef.row.id;
+          const sameChannel = callerTask?.channelId === channelRef.row.id;
+          modelArg =
+            explicitModel ||
+            (sameChannel ? callerTask?.model : '') ||
+            channelRef.defaultModel ||
+            'default';
+          effortArg =
+            explicitEffort ||
+            (sameChannel ? callerTask?.effort : '') ||
+            channelRef.defaultEffort ||
+            'high';
+        } else if (explicitHarness !== undefined || channelRef.kind === 'native') {
+          const targetHarness = (explicitHarness ?? callerTask?.harness ?? 'codex') as HarnessKind;
+          harnessArg = targetHarness;
+          if (callerTask && targetHarness === callerTask.harness && channelRef.kind !== 'native') {
+            const switchToNative = await this.shouldSwitchParentChannelToNative(
+              targetHostId,
+              targetHarness,
+              callerTask.channelId,
+              explicitModel,
+            );
+            channelIdArg = switchToNative ? null : (callerTask.channelId ?? null);
+            const reqModel = explicitModel || callerTask.model;
+            const reqEffort = explicitEffort || callerTask.effort || 'high';
+            if (!channelIdArg && targetHostId && targetHarness !== 'pty') {
+              const live = await resolveLiveHarnessModel(
+                db,
+                targetHostId,
+                targetHarness,
+                reqModel,
+                reqEffort,
+              ).catch(() => ({ model: reqModel, effort: reqEffort }));
+              modelArg = live.model || reqModel;
+              effortArg = live.effort || reqEffort;
+            } else {
+              modelArg = reqModel;
+              effortArg = reqEffort;
             }
-            const sw = await this.isParentCrossHarnessSwitched(parent);
-            if ((!harnessArg && sw.switched) || harnessArg === parent.harness) {
-              harnessArg = parent.harness as HarnessKind;
-              channelIdArg = parent.channelId ?? null;
-              if (!modelArg) modelArg = parent.model;
-              effortArg = parent.effort;
+          } else {
+            channelIdArg = null;
+            const reqEffort =
+              explicitEffort || FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.effort || 'high';
+            if (targetHostId && targetHarness !== 'pty') {
+              const live = await resolveLiveHarnessModel(
+                db,
+                targetHostId,
+                targetHarness,
+                explicitModel,
+                reqEffort,
+              ).catch(() => ({ model: explicitModel, effort: reqEffort }));
+              modelArg =
+                live.model || FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.model || 'default';
+              effortArg = live.effort || reqEffort;
+            } else {
+              modelArg =
+                explicitModel || FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.model || 'default';
+              effortArg = reqEffort;
             }
           }
+        } else if (explicitModel) {
+          const inferred = await this.inferSubscriptionFromModel(
+            targetHostId,
+            explicitModel,
+            callerTask ? (callerTask.harness as HarnessKind) : undefined,
+          );
+          if (inferred) {
+            harnessArg = inferred.harness;
+            channelIdArg = inferred.channelId;
+            modelArg = inferred.model;
+            effortArg = explicitEffort || inferred.effort;
+          } else if (callerTask) {
+            harnessArg = callerTask.harness as HarnessKind;
+            channelIdArg = callerTask.channelId ?? null;
+            modelArg = explicitModel;
+            effortArg = explicitEffort || callerTask.effort;
+          } else {
+            modelArg = explicitModel;
+          }
+        } else if (callerTask && !teamTemplateIdArg) {
+          harnessArg = callerTask.harness as HarnessKind;
+          channelIdArg = callerTask.channelId ?? null;
+          modelArg = callerTask.model;
+          effortArg = explicitEffort || callerTask.effort;
         }
+
         const created = await this.deps.taskService.createTask({
           projectId,
           title,
-          description: typeof args.description === 'string' ? args.description : '',
+          description,
+          mode: modeArg,
           harness: harnessArg,
           channelId: channelIdArg,
           model: modelArg,
           effort: effortArg,
           permissionLevel: permissionLevelArg,
-          role: typeof args.role === 'string' ? args.role : undefined,
-          teamTemplateId: typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined,
+          role: roleArg,
+          teamTemplateId: teamTemplateIdArg,
           actor,
         });
         return {
           taskId: created.id,
+          projectId: created.projectId,
           status: created.status,
           harness: created.harness,
+          channelId: created.channelId ?? null,
           model: created.model,
+          effort: created.effort,
           branchName: created.branchName,
+          worktreePath: created.worktreePath ?? null,
         };
       }
 
@@ -932,13 +1719,19 @@ export class McpOrchestrationService {
         const rawMode = typeof args.worktreeMode === 'string' ? args.worktreeMode.trim() : '';
         const worktreeMode: WorktreeMode | undefined =
           rawMode === 'main_dir' || rawMode === 'worktree' ? rawMode : undefined;
+        const channelIdArg =
+          args.channelId === null
+            ? null
+            : typeof args.channelId === 'string'
+              ? args.channelId
+              : undefined;
         return this.dispatchSubtask({
           parentTaskId,
           role,
           title,
           goal,
           harness: typeof args.harness === 'string' ? (args.harness as HarnessKind) : undefined,
-          channelId: typeof args.channelId === 'string' ? args.channelId : undefined,
+          channelId: channelIdArg,
           model: typeof args.model === 'string' ? args.model : undefined,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
           worktreeMode,
@@ -1059,30 +1852,52 @@ export class McpOrchestrationService {
           }
         }
 
+        const takeoverChRef = await this.resolveChannelReference(args.channelId);
+        const rawTakeoverHarness =
+          typeof args.harness === 'string' && args.harness.trim()
+            ? (args.harness.trim() as HarnessKind)
+            : undefined;
         const targetHarness = (
-          (typeof args.harness === 'string' && args.harness.trim()) ||
-          parentTask?.harness ||
-          'antigravity'
+          takeoverChRef.kind === 'channel'
+            ? takeoverChRef.row.wireProtocol === 'factory_subscription'
+              ? 'droid'
+              : rawTakeoverHarness && SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(rawTakeoverHarness)
+                ? rawTakeoverHarness
+                : takeoverChRef.carrierHarness
+            : rawTakeoverHarness ||
+              (takeoverChRef.kind === 'native' ? takeoverChRef.nativeHarness : undefined) ||
+              parentTask?.harness ||
+              'antigravity'
         ) as HarnessKind;
-        const sameAsParent = Boolean(parentTask && parentTask.harness === targetHarness);
+        const sameAsParent = Boolean(
+          parentTask &&
+            parentTask.harness === targetHarness &&
+            takeoverChRef.kind === 'omitted',
+        );
         const targetChannelId =
-          args.channelId !== undefined
-            ? String(args.channelId ?? '').trim() || null
-            : sameAsParent
-              ? (parentTask?.channelId ?? null)
-              : null;
+          takeoverChRef.kind === 'channel'
+            ? takeoverChRef.row.id
+            : takeoverChRef.kind === 'native'
+              ? null
+              : sameAsParent
+                ? (parentTask?.channelId ?? null)
+                : null;
         const targetModel =
           typeof args.model === 'string' && args.model.trim()
             ? args.model.trim()
-            : sameAsParent
-              ? parentTask?.model
-              : undefined;
+            : takeoverChRef.kind === 'channel'
+              ? takeoverChRef.defaultModel
+              : sameAsParent
+                ? parentTask?.model
+                : undefined;
         const targetEffort =
           typeof args.effort === 'string' && args.effort.trim()
             ? args.effort.trim()
-            : sameAsParent
-              ? parentTask?.effort
-              : undefined;
+            : takeoverChRef.kind === 'channel'
+              ? takeoverChRef.defaultEffort
+              : sameAsParent
+                ? parentTask?.effort
+                : undefined;
         const role = (
           typeof args.role === 'string' && STANDARD_ROLES.includes(args.role as StandardRole)
             ? args.role
@@ -1158,29 +1973,54 @@ export class McpOrchestrationService {
         const callerHostId = ctx.hostId || parentTask?.hostId;
         const sameHost = !callerHostId || targetTask.hostId === callerHostId;
 
+        const sendChRef = await this.resolveChannelReference(args.channelId);
         let desiredHarness = (
           typeof args.harness === 'string' && args.harness.trim() ? args.harness.trim() : ''
         ) as HarnessKind | '';
-        if (!desiredHarness && sameHost && args.autoAlignHarness !== false && parentTask) {
+        if (!desiredHarness && sendChRef.kind === 'channel') {
+          desiredHarness = sendChRef.carrierHarness;
+        } else if (!desiredHarness && sendChRef.kind === 'native' && sendChRef.nativeHarness) {
+          desiredHarness = sendChRef.nativeHarness;
+        }
+        if (
+          !desiredHarness &&
+          sendChRef.kind === 'omitted' &&
+          sameHost &&
+          args.autoAlignHarness !== false &&
+          parentTask
+        ) {
           const sw = await this.isParentCrossHarnessSwitched(parentTask);
           if (sw.switched && targetTask.harness !== parentTask.harness) {
             desiredHarness = parentTask.harness as HarnessKind;
           }
         }
-        const effectiveHarness = (desiredHarness || targetTask.harness) as HarnessKind;
-        const alignWithParent = Boolean(sameHost && parentTask && parentTask.harness === effectiveHarness);
+        const effectiveHarness = (
+          sendChRef.kind === 'channel' && sendChRef.row.wireProtocol === 'factory_subscription'
+            ? 'droid'
+            : desiredHarness || targetTask.harness
+        ) as HarnessKind;
+        const alignWithParent = Boolean(
+          sameHost &&
+            parentTask &&
+            parentTask.harness === effectiveHarness &&
+            sendChRef.kind === 'omitted',
+        );
         const desiredModel =
           typeof args.model === 'string' && args.model.trim()
             ? args.model.trim()
-            : alignWithParent
-              ? parentTask?.model
-              : undefined;
+            : sendChRef.kind === 'channel'
+              ? sendChRef.defaultModel
+              : alignWithParent
+                ? parentTask?.model
+                : undefined;
         const desiredEffort =
           typeof args.effort === 'string' && args.effort.trim()
             ? args.effort.trim()
-            : alignWithParent
-              ? parentTask?.effort
-              : undefined;
+            : sendChRef.kind === 'channel'
+              ? sendChRef.defaultEffort
+              : alignWithParent
+                ? parentTask?.effort
+                : undefined;
 
         let effectiveTarget = targetTask;
         if (parentTask?.permissionLevel === 'full_auto' && targetTask.permissionLevel !== 'full_auto') {
@@ -1194,12 +2034,12 @@ export class McpOrchestrationService {
           effectiveTarget = { ...effectiveTarget, permissionLevel: 'full_auto' };
         }
 
-        const explicitChannelId =
-          args.channelId !== undefined
-            ? typeof args.channelId === 'string' && args.channelId.trim()
-              ? args.channelId.trim()
-              : null
-            : undefined;
+        const explicitChannelId: string | null | undefined =
+          sendChRef.kind === 'channel'
+            ? sendChRef.row.id
+            : sendChRef.kind === 'native'
+              ? null
+              : undefined;
 
         if (effectiveHarness !== effectiveTarget.harness) {
           const switched = await this.deps.sessionService.switchExecutor(effectiveTarget, this.deps.taskService, {
@@ -1609,6 +2449,10 @@ export class McpOrchestrationService {
             (HARNESS_KINDS as readonly string[]).includes(args.reviewerHarness)
               ? (args.reviewerHarness as HarnessKind)
               : undefined,
+          reviewerChannelId:
+            typeof args.reviewerChannelId === 'string' && args.reviewerChannelId.trim()
+              ? args.reviewerChannelId.trim()
+              : undefined,
           reviewerModel:
             typeof args.reviewerModel === 'string' && args.reviewerModel.trim()
               ? args.reviewerModel.trim()
@@ -1725,6 +2569,253 @@ export class McpOrchestrationService {
         });
       }
 
+      case 'inspect_learning_signals': {
+        if (!this.learningService) {
+          throw new Error('LearningAndEvolutionService is not enabled on this server');
+        }
+        const [selfTask] = effectiveTaskId
+          ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
+          : [];
+        const explicitProjId =
+          typeof args.projectId === 'string' && args.projectId.trim() && !args.projectId.trim().startsWith('proj_chat_')
+            ? args.projectId.trim()
+            : null;
+        const selfProjId =
+          selfTask?.projectId &&
+          !selfTask.projectId.startsWith('proj_chat_') &&
+          selfTask.source !== 'self_evolution_foundation'
+            ? selfTask.projectId
+            : null;
+        const projectId = explicitProjId || selfProjId || null;
+        const sinceHours =
+          typeof args.sinceHours === 'number' && Number.isFinite(args.sinceHours)
+            ? args.sinceHours
+            : 72;
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 15;
+        const signals = await this.learningService.inspectLearningSignals({
+          projectId,
+          sinceHours,
+          limit,
+        });
+        return signals as unknown as Record<string, unknown>;
+      }
+
+      case 'list_learnings': {
+        if (!this.learningService) {
+          throw new Error('LearningAndEvolutionService is not enabled on this server');
+        }
+        const [selfTask] = effectiveTaskId
+          ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
+          : [];
+        const explicitProjId =
+          typeof args.projectId === 'string' && args.projectId.trim() && !args.projectId.trim().startsWith('proj_chat_')
+            ? args.projectId.trim()
+            : null;
+        const selfProjId =
+          selfTask?.projectId &&
+          !selfTask.projectId.startsWith('proj_chat_') &&
+          selfTask.source !== 'self_evolution_foundation'
+            ? selfTask.projectId
+            : null;
+        const projectId = explicitProjId || selfProjId || null;
+        const scopeRaw = typeof args.scope === 'string' ? args.scope.trim() : 'all';
+        const categoryRaw = typeof args.category === 'string' ? args.category.trim() : '';
+        const statusRaw = typeof args.status === 'string' ? args.status.trim() : '';
+        const kindRaw = typeof args.kind === 'string' ? args.kind.trim() : '';
+        const items = await this.learningService.listLearnings({
+          projectId,
+          scope:
+            scopeRaw === 'global' || scopeRaw === 'project' || scopeRaw === 'all' ? scopeRaw : 'all',
+          category:
+            categoryRaw === 'persona_style' ||
+            categoryRaw === 'expression_defect' ||
+            categoryRaw === 'defect_guardrail' ||
+            categoryRaw === 'portable_skill' ||
+            categoryRaw === 'project_rule' ||
+            categoryRaw === 'project_skill'
+              ? categoryRaw
+              : null,
+          status:
+            statusRaw === 'proposed' || statusRaw === 'applied' || statusRaw === 'archived'
+              ? statusRaw
+              : null,
+          kind: kindRaw === 'rule' || kindRaw === 'skill' ? kindRaw : null,
+          query: typeof args.query === 'string' ? args.query : null,
+        });
+        return { items };
+      }
+
+      case 'record_learning': {
+        if (!this.learningService) {
+          throw new Error('LearningAndEvolutionService is not enabled on this server');
+        }
+        const [selfTask] = effectiveTaskId
+          ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
+          : [];
+        const scopeRaw = typeof args.scope === 'string' ? args.scope.trim() : '';
+        const categoryRaw = typeof args.category === 'string' ? args.category.trim() : '';
+        const explicitProjId =
+          typeof args.projectId === 'string' && args.projectId.trim() && !args.projectId.trim().startsWith('proj_chat_')
+            ? args.projectId.trim()
+            : null;
+        const selfProjId =
+          selfTask?.projectId &&
+          !selfTask.projectId.startsWith('proj_chat_') &&
+          selfTask.source !== 'self_evolution_foundation'
+            ? selfTask.projectId
+            : null;
+        const projectId = explicitProjId || selfProjId || null;
+        const kind = args.kind === 'skill' ? 'skill' : 'rule';
+        const title = typeof args.title === 'string' ? args.title.trim() : '';
+        if (!title) throw new Error('record_learning requires title');
+        const writeModeRaw = typeof args.writeMode === 'string' ? args.writeMode.trim() : 'auto';
+        const writeMode =
+          writeModeRaw === 'verify_on_disk' || writeModeRaw === 'metadata_only'
+            ? writeModeRaw
+            : 'auto';
+        const res = await this.learningService.recordLearning({
+          scope: scopeRaw === 'global' || scopeRaw === 'project' ? scopeRaw : undefined,
+          category:
+            categoryRaw === 'persona_style' ||
+            categoryRaw === 'expression_defect' ||
+            categoryRaw === 'defect_guardrail' ||
+            categoryRaw === 'portable_skill' ||
+            categoryRaw === 'project_rule' ||
+            categoryRaw === 'project_skill'
+              ? categoryRaw
+              : undefined,
+          projectId,
+          sourceTaskId: effectiveTaskId ?? null,
+          sourceSessionId: ctx.sessionId ?? null,
+          kind,
+          slug: typeof args.slug === 'string' ? args.slug : undefined,
+          title,
+          targetPath: typeof args.targetPath === 'string' ? args.targetPath : undefined,
+          problemSummary: typeof args.problemSummary === 'string' ? args.problemSummary : undefined,
+          rootCause: typeof args.rootCause === 'string' ? args.rootCause : undefined,
+          fixSummary: typeof args.fixSummary === 'string' ? args.fixSummary : undefined,
+          contentMarkdown:
+            typeof args.contentMarkdown === 'string' ? args.contentMarkdown : undefined,
+          confidence:
+            typeof args.confidence === 'number' && Number.isFinite(args.confidence)
+              ? args.confidence
+              : undefined,
+          apply: Boolean(args.apply),
+          writeMode,
+          injectionTier:
+            args.injectionTier === 'turn1_core' ||
+            args.injectionTier === 'domain_triggered' ||
+            args.injectionTier === 'on_demand_skill'
+              ? args.injectionTier
+              : undefined,
+          triggerGlobs: Array.isArray(args.triggerGlobs)
+            ? args.triggerGlobs.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+            : undefined,
+          declarativeCheck:
+            args.declarativeCheck && typeof args.declarativeCheck === 'object'
+              ? (args.declarativeCheck as Record<string, unknown>)
+              : undefined,
+          actor,
+        });
+        return res as unknown as Record<string, unknown>;
+      }
+
+      case 'manage_learning': {
+        if (!this.learningService) {
+          throw new Error('LearningAndEvolutionService is not enabled on this server');
+        }
+        const actionRaw = typeof args.action === 'string' ? args.action.trim() : '';
+        if (actionRaw !== 'archive' && actionRaw !== 'apply' && actionRaw !== 'propose') {
+          throw new Error('manage_learning requires action ("archive" | "apply" | "propose")');
+        }
+        const idList: string[] = [];
+        if (typeof args.id === 'string' && args.id.trim()) {
+          idList.push(args.id.trim());
+        }
+        if (Array.isArray(args.ids)) {
+          for (const rawId of args.ids) {
+            if (typeof rawId === 'string' && rawId.trim() && !idList.includes(rawId.trim())) {
+              idList.push(rawId.trim());
+            }
+          }
+        }
+        if (idList.length === 0) {
+          throw new Error('manage_learning requires id or ids');
+        }
+        const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined;
+        const limitedIds = idList.slice(0, 25);
+        const items: unknown[] = [];
+        const errors: Array<{ id: string; error: string }> = [];
+        for (const itemId of limitedIds) {
+          try {
+            if (actionRaw === 'apply') {
+              const applied = await this.learningService.applyLearning(itemId, actor);
+              items.push(applied.item);
+            } else {
+              const updated = await this.learningService.updateLearningStatus(
+                itemId,
+                actionRaw === 'archive' ? 'archived' : 'proposed',
+                actor,
+                undefined,
+                undefined,
+                reason,
+              );
+              items.push(updated);
+            }
+          } catch (err) {
+            errors.push({ id: itemId, error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        return {
+          ok: errors.length === 0,
+          action: actionRaw,
+          updatedCount: items.length,
+          items,
+          ...(errors.length > 0 ? { errors } : {}),
+        };
+      }
+
+      case 'consume_learning_episodes': {
+        if (!this.learningService) {
+          throw new Error('LearningAndEvolutionService is not enabled on this server');
+        }
+        const action = args.action === 'mark' ? 'mark' : 'list';
+        const episodeIds = Array.isArray(args.episodeIds)
+          ? args.episodeIds.map((x) => String(x))
+          : undefined;
+        const learningItemIds = Array.isArray(args.learningItemIds)
+          ? args.learningItemIds.map((x) => String(x))
+          : undefined;
+        const status = args.status === 'skipped' ? 'skipped' : 'distilled';
+        const limit =
+          typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 30;
+        const res = await this.learningService.consumeLearningEpisodes({
+          action,
+          episodeIds,
+          status,
+          learningItemIds,
+          limit,
+          actor,
+        });
+        return res as unknown as Record<string, unknown>;
+      }
+
+      case 'report_issue_to_resident': {
+        if (!this.learningService) {
+          throw new Error('LearningAndEvolutionService is not enabled on this server');
+        }
+        const message = typeof args.message === 'string' ? args.message.trim() : '';
+        if (!message) throw new Error('report_issue_to_resident requires message');
+        const res = await this.learningService.reportIssueToResident({
+          message,
+          fromTaskId: effectiveTaskId ?? null,
+          projectId: typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : null,
+          actor,
+        });
+        return res as unknown as Record<string, unknown>;
+      }
+
       default:
         throw new Error(`Unknown MCP tool: ${toolName}`);
     }
@@ -1762,6 +2853,292 @@ export class McpOrchestrationService {
     return { switched: false, originHarness: null };
   }
 
+  private async resolveChannelReference(rawChannelArg: unknown): Promise<ResolvedChannelRef> {
+    if (rawChannelArg === undefined) {
+      return { kind: 'omitted' };
+    }
+    if (rawChannelArg === null) {
+      return { kind: 'native' };
+    }
+    const raw = typeof rawChannelArg === 'string' ? rawChannelArg.trim() : '';
+    const low = raw.toLowerCase();
+    if (!raw || low === 'null' || low === 'none' || low === 'native') {
+      return { kind: 'native' };
+    }
+    if (low.startsWith('native:')) {
+      const suffix = low.slice('native:'.length).trim();
+      if ((HARNESS_KINDS as readonly string[]).includes(suffix) && suffix !== 'pty') {
+        return { kind: 'native', nativeHarness: suffix as HarnessKind };
+      }
+      return { kind: 'native' };
+    }
+
+    const lookupKey = low.startsWith('channel:') ? raw.slice('channel:'.length).trim() : raw;
+    const lookupLow = lookupKey.toLowerCase();
+    const allChannels = await this.deps.db.select().from(modelChannels);
+    const found =
+      allChannels.find((ch) => ch.id === lookupKey) ??
+      allChannels.find((ch) => ch.slug.trim().toLowerCase() === lookupLow) ??
+      allChannels.find((ch) => ch.name.trim().toLowerCase() === lookupLow);
+
+    if (!found) {
+      throw new Error(
+        `未找到模型渠道 "${raw}"，请先调用 list_agents 查看可用的 channelId / subscriptions`,
+      );
+    }
+    if (!found.enabled) {
+      throw new Error(`自定义模型渠道「${found.name}」当前已禁用`);
+    }
+
+    const isFactorySub = found.wireProtocol === 'factory_subscription';
+    const carrierHarness = (isFactorySub ? 'droid' : found.carrierHarness) as HarnessKind;
+    let models: ChannelModelDef[] = Array.isArray(found.modelsJson) ? found.modelsJson : [];
+    if (isFactorySub && models.length === 0) {
+      const resolvedDroid = this.deps.channelService
+        ? await this.deps.channelService.resolveDroidCatalogModels().catch(() => [])
+        : [];
+      models =
+        resolvedDroid.length > 0 ? resolvedDroid : (FALLBACK_CATALOG_MODELS_BY_HARNESS.droid ?? []);
+    }
+    const defaultEntry = models.find((m) => m.isDefault) ?? models[0];
+    const defaultModel =
+      found.slotMappingJson?.defaultModel?.trim() ||
+      defaultEntry?.id?.trim() ||
+      (isFactorySub ? FALLBACK_DEFAULT_MODEL_BY_HARNESS.droid.model : 'default');
+    const defaultEffort = defaultEntry?.defaultEffort?.trim() || 'high';
+
+    return {
+      kind: 'channel',
+      row: found,
+      carrierHarness,
+      models,
+      defaultModel,
+      defaultEffort,
+    };
+  }
+
+  private async shouldSwitchParentChannelToNative(
+    hostId: string | undefined,
+    harness: HarnessKind,
+    parentChannelId: string | null | undefined,
+    explicitModel: string,
+  ): Promise<boolean> {
+    if (!parentChannelId || !explicitModel.trim()) return false;
+    const norm = explicitModel.trim().toLowerCase();
+    const [parentCh] = await this.deps.db
+      .select()
+      .from(modelChannels)
+      .where(eq(modelChannels.id, parentChannelId))
+      .limit(1);
+    if (parentCh) {
+      const chModels = Array.isArray(parentCh.modelsJson) ? parentCh.modelsJson : [];
+      const inParentChannel =
+        chModels.some(
+          (m) =>
+            m &&
+            typeof m.id === 'string' &&
+            (m.id.trim().toLowerCase() === norm ||
+              (typeof m.displayName === 'string' && m.displayName.trim().toLowerCase() === norm)),
+        ) || parentCh.slotMappingJson?.defaultModel?.trim().toLowerCase() === norm;
+      if (inParentChannel) return false;
+    }
+
+    if (harness === 'claude' && ['opus', 'sonnet', 'haiku'].includes(norm)) {
+      return true;
+    }
+    if (!hostId) return false;
+    const rows = await this.deps.db
+      .select()
+      .from(modelCatalogs)
+      .where(and(eq(modelCatalogs.hostId, hostId), eq(modelCatalogs.harness, harness)));
+    for (const row of rows) {
+      const cat = deserializeCatalog(
+        row.hostId,
+        row.harness,
+        Array.isArray(row.modelsJson) ? row.modelsJson : [],
+        row.updatedAt,
+      );
+      if (!cat.installed) continue;
+      if (
+        cat.models.some((m) => {
+          const idLow = m.id.trim().toLowerCase();
+          if (idLow === norm) return true;
+          if (harness === 'antigravity') {
+            const cReq = norm.replace(/-/g, '');
+            const cLive = idLow.replace(/-/g, '');
+            if (cLive === cReq || cLive.startsWith(cReq)) return true;
+          }
+          return false;
+        })
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async inferSubscriptionFromModel(
+    hostId: string | undefined,
+    requestedModel: string,
+    preferredHarness?: HarnessKind,
+  ): Promise<{ harness: HarnessKind; channelId: string | null; model: string; effort: string } | null> {
+    const req = requestedModel.trim();
+    if (!req) return null;
+    const norm = req.toLowerCase();
+
+    const [catalogRows, quotas, channels, hostRows] = await Promise.all([
+      hostId
+        ? this.deps.db.select().from(modelCatalogs).where(eq(modelCatalogs.hostId, hostId))
+        : this.deps.db.select().from(modelCatalogs),
+      hostId
+        ? this.deps.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId))
+        : this.deps.db.select().from(quotaStates),
+      this.deps.db
+        .select()
+        .from(modelChannels)
+        .where(eq(modelChannels.enabled, true))
+        .orderBy(asc(modelChannels.sortOrder), asc(modelChannels.createdAt)),
+      hostId
+        ? this.deps.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1)
+        : Promise.resolve([]),
+    ]);
+
+    const exhaustedHarnesses = new Set(
+      quotas
+        .filter((q) => !q.modelKey.startsWith('channel:') && q.status === 'exhausted')
+        .map((q) => q.harness.toLowerCase()),
+    );
+    const exhaustedChannels = new Set(
+      quotas
+        .filter((q) => q.modelKey.startsWith('channel:') && q.status === 'exhausted')
+        .map((q) => q.modelKey.slice('channel:'.length)),
+    );
+
+    const nativeMatches: Array<{ harness: HarnessKind; model: string; effort: string }> = [];
+    const seenNative = new Set<string>();
+    for (const row of catalogRows) {
+      const harness = row.harness as HarnessKind;
+      if (harness === 'pty' || seenNative.has(harness)) continue;
+      const cat = deserializeCatalog(
+        row.hostId,
+        row.harness,
+        Array.isArray(row.modelsJson) ? row.modelsJson : [],
+        row.updatedAt,
+      );
+      if (!cat.installed) continue;
+      const matched = cat.models.find((m) => {
+        const lid = m.id.trim().toLowerCase();
+        if (lid === norm) return true;
+        if (typeof m.displayName === 'string' && m.displayName.trim().toLowerCase() === norm) {
+          return true;
+        }
+        if (harness === 'antigravity') {
+          const cReq = norm.replace(/-/g, '');
+          const cLive = lid.replace(/-/g, '');
+          if (cLive === cReq || cLive.startsWith(cReq)) return true;
+        }
+        return false;
+      });
+      if (matched) {
+        seenNative.add(harness);
+        nativeMatches.push({
+          harness,
+          model: matched.id,
+          effort: matched.defaultEffort || cat.defaultEffort || 'high',
+        });
+      } else if (harness === 'claude' && ['opus', 'sonnet', 'haiku'].includes(norm)) {
+        seenNative.add('claude');
+        nativeMatches.push({ harness: 'claude', model: norm, effort: cat.defaultEffort || 'high' });
+      }
+    }
+
+    if (
+      !seenNative.has('claude') &&
+      ['opus', 'sonnet', 'haiku'].includes(norm) &&
+      hostRows[0] &&
+      isHarnessInstalledOnHost(hostRows[0].clisJson, 'claude')
+    ) {
+      nativeMatches.push({ harness: 'claude', model: norm, effort: 'high' });
+    }
+
+    if (nativeMatches.length > 0) {
+      const picked =
+        (preferredHarness
+          ? nativeMatches.find(
+              (m) => m.harness === preferredHarness && !exhaustedHarnesses.has(m.harness),
+            )
+          : undefined) ??
+        nativeMatches.find((m) => !exhaustedHarnesses.has(m.harness)) ??
+        nativeMatches[0]!;
+      if (hostId) {
+        const live = await resolveLiveHarnessModel(
+          this.deps.db,
+          hostId,
+          picked.harness,
+          picked.model,
+          picked.effort,
+        ).catch(() => ({ model: picked.model, effort: picked.effort }));
+        return {
+          harness: picked.harness,
+          channelId: null,
+          model: live.model || picked.model,
+          effort: live.effort || picked.effort,
+        };
+      }
+      return {
+        harness: picked.harness,
+        channelId: null,
+        model: picked.model,
+        effort: picked.effort,
+      };
+    }
+
+    const channelMatches: Array<{
+      harness: HarnessKind;
+      channelId: string;
+      model: string;
+      effort: string;
+    }> = [];
+    for (const ch of channels) {
+      const isFactorySub = ch.wireProtocol === 'factory_subscription';
+      const carrierHarness = (isFactorySub ? 'droid' : ch.carrierHarness) as HarnessKind;
+      let models: ChannelModelDef[] = Array.isArray(ch.modelsJson) ? ch.modelsJson : [];
+      if (isFactorySub && models.length === 0 && this.deps.channelService) {
+        models = await this.deps.channelService.resolveDroidCatalogModels().catch(() => []);
+      }
+      const matched = models.find(
+        (m) =>
+          m &&
+          typeof m.id === 'string' &&
+          (m.id.trim().toLowerCase() === norm ||
+            (typeof m.displayName === 'string' && m.displayName.trim().toLowerCase() === norm)),
+      );
+      if (matched) {
+        channelMatches.push({
+          harness: carrierHarness,
+          channelId: ch.id,
+          model: matched.id.trim(),
+          effort: matched.defaultEffort?.trim() || 'high',
+        });
+      } else if (ch.slotMappingJson?.defaultModel?.trim().toLowerCase() === norm) {
+        channelMatches.push({
+          harness: carrierHarness,
+          channelId: ch.id,
+          model: ch.slotMappingJson.defaultModel.trim(),
+          effort: 'high',
+        });
+      }
+    }
+
+    if (channelMatches.length > 0) {
+      return (
+        channelMatches.find((m) => !exhaustedChannels.has(m.channelId)) ?? channelMatches[0]!
+      );
+    }
+
+    return null;
+  }
+
   private async resolveChildExecutor(
     parent: TaskRow,
     role: StandardRole,
@@ -1786,12 +3163,137 @@ export class McpOrchestrationService {
     );
     const sw = await this.isParentCrossHarnessSwitched(parent);
     const inheritedFullAuto = parent.permissionLevel === 'full_auto' && role !== 'supervisor';
-    if ((!explicit.harness && sw.switched) || explicit.harness === parent.harness) {
+    const defaultPerm: PermissionLevel = inheritedFullAuto
+      ? 'full_auto'
+      : role === 'reviewer' || role === 'supervisor'
+        ? 'read_only'
+        : (roleResolved.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
+
+    const channelRef = await this.resolveChannelReference(explicit.channelId);
+    const explicitHarness =
+      explicit.harness ?? (channelRef.kind === 'native' ? channelRef.nativeHarness : undefined);
+    const explicitModel = explicit.model?.trim() || '';
+    const explicitEffort = explicit.effort?.trim() || '';
+
+    // Branch 1: Explicit target subscription/custom channel (never clobbered by parent.channelId!)
+    if (channelRef.kind === 'channel') {
+      const isFactorySub = channelRef.row.wireProtocol === 'factory_subscription';
+      const chosenHarness: HarnessKind = isFactorySub
+        ? 'droid'
+        : explicitHarness && SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(explicitHarness)
+          ? explicitHarness
+          : channelRef.carrierHarness;
+      const sameChannel = parent.channelId === channelRef.row.id;
+      const chosenModel =
+        explicitModel ||
+        (sameChannel ? parent.model : '') ||
+        channelRef.defaultModel ||
+        'default';
+      const chosenEffort =
+        explicitEffort ||
+        (sameChannel ? parent.effort : '') ||
+        channelRef.defaultEffort ||
+        roleResolved.effort ||
+        'high';
+      return {
+        harness: chosenHarness,
+        channelId: channelRef.row.id,
+        model: chosenModel,
+        effort: chosenEffort,
+        permissionLevel: defaultPerm,
+        originHarness: sw.originHarness,
+      };
+    }
+
+    // Branch 2: Explicit harness or explicit native channel
+    if (explicitHarness !== undefined || channelRef.kind === 'native') {
+      const targetHarness = (explicitHarness ?? parent.harness) as HarnessKind;
+      if (targetHarness === parent.harness && channelRef.kind !== 'native') {
+        const switchToNative = await this.shouldSwitchParentChannelToNative(
+          parent.hostId,
+          targetHarness,
+          parent.channelId,
+          explicitModel,
+        );
+        const inheritedChannelId = switchToNative ? null : (parent.channelId ?? null);
+        const reqModel = explicitModel || parent.model;
+        const reqEffort = explicitEffort || parent.effort || 'high';
+        const live =
+          inheritedChannelId || targetHarness === 'pty'
+            ? { model: reqModel, effort: reqEffort }
+            : await resolveLiveHarnessModel(
+                this.deps.db,
+                parent.hostId,
+                targetHarness,
+                reqModel,
+                reqEffort,
+              ).catch(() => ({ model: reqModel, effort: reqEffort }));
+        return {
+          harness: targetHarness,
+          channelId: inheritedChannelId,
+          model: live.model,
+          effort: live.effort,
+          permissionLevel: defaultPerm,
+          originHarness: sw.originHarness,
+        };
+      }
+
+      const reqEffort =
+        explicitEffort ||
+        (roleResolved.harness === targetHarness ? roleResolved.effort : '') ||
+        FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.effort ||
+        'high';
+      const live =
+        targetHarness === 'pty'
+          ? { model: explicitModel, effort: reqEffort }
+          : await resolveLiveHarnessModel(
+              this.deps.db,
+              parent.hostId,
+              targetHarness,
+              explicitModel,
+              reqEffort,
+            ).catch(() => ({ model: explicitModel, effort: reqEffort }));
+      const roleFallbackModel =
+        roleResolved.harness === targetHarness && !roleResolved.channelId ? roleResolved.model : '';
+      return {
+        harness: targetHarness,
+        channelId: null,
+        model:
+          live.model ||
+          roleFallbackModel ||
+          FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.model ||
+          'default',
+        effort: live.effort || reqEffort,
+        permissionLevel: defaultPerm,
+        originHarness: sw.originHarness,
+      };
+    }
+
+    // Branch 3: Model specified without harness/channelId -> infer target subscription from catalogs/channels
+    if (explicitModel) {
+      const inferred = await this.inferSubscriptionFromModel(
+        parent.hostId,
+        explicitModel,
+        sw.switched ? (parent.harness as HarnessKind) : undefined,
+      );
+      if (inferred) {
+        return {
+          harness: inferred.harness,
+          channelId: inferred.channelId,
+          model: inferred.model,
+          effort: explicitEffort || inferred.effort,
+          permissionLevel: defaultPerm,
+          originHarness: sw.originHarness,
+        };
+      }
+    }
+
+    // Branch 4: Pure role/switched-parent inheritance (preserves existing cross-harness boundaries)
+    if (sw.switched) {
       const inheritedHarness = parent.harness as HarnessKind;
-      const inheritedChannelId =
-        explicit.channelId !== undefined ? (explicit.channelId?.trim() || null) : (parent.channelId ?? null);
-      const reqModel = explicit.model?.trim() || parent.model;
-      const reqEffort = explicit.effort?.trim() || parent.effort || 'high';
+      const inheritedChannelId = parent.channelId ?? null;
+      const reqModel = explicitModel || parent.model;
+      const reqEffort = explicitEffort || parent.effort || 'high';
       const live =
         inheritedChannelId || inheritedHarness === 'pty'
           ? { model: reqModel, effort: reqEffort }
@@ -1802,27 +3304,21 @@ export class McpOrchestrationService {
               reqModel,
               reqEffort,
             ).catch(() => ({ model: reqModel, effort: reqEffort }));
-      const perm: PermissionLevel = inheritedFullAuto
-        ? 'full_auto'
-        : role === 'reviewer' || role === 'supervisor'
-          ? 'read_only'
-          : (roleResolved.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
       return {
         harness: inheritedHarness,
         channelId: inheritedChannelId,
         model: live.model,
         effort: live.effort,
-        permissionLevel: perm,
+        permissionLevel: defaultPerm,
         originHarness: sw.originHarness,
       };
     }
 
     return {
-      harness: explicit.harness ?? roleResolved.harness,
-      channelId:
-        explicit.channelId !== undefined ? (explicit.channelId?.trim() || null) : roleResolved.channelId,
-      model: explicit.model ?? roleResolved.model,
-      effort: explicit.effort ?? roleResolved.effort,
+      harness: roleResolved.harness,
+      channelId: roleResolved.channelId,
+      model: explicitModel || roleResolved.model,
+      effort: explicitEffort || roleResolved.effort,
       permissionLevel: inheritedFullAuto ? 'full_auto' : roleResolved.permissionLevel,
       originHarness: sw.originHarness,
     };
@@ -2169,6 +3665,18 @@ export class McpOrchestrationService {
       userAgent,
     });
 
+    void this.learningService
+      ?.ingestLiveOperationSignal({
+        projectId: task.projectId,
+        hostId: task.hostId,
+        taskId,
+        harness: task.harness,
+        model: task.model,
+        text: `计划驳回：${feedbackNote}`,
+        signalTypeOverride: 'review_rejection',
+      })
+      .catch(() => {});
+
     this.deps.hub.broadcastToClients(
       createWSFrame('task.updated', { taskId, status: 'running', planStatus: 'rejected' }),
     );
@@ -2376,7 +3884,7 @@ export class McpOrchestrationService {
       .from(sessions)
       .where(eq(sessions.taskId, parentTask.id))
       .orderBy(desc(sessions.startedAt));
-    const isPrimary = (s: { role: string | null }) => s.role !== 'supervisor' && s.role !== 'cross_reviewer';
+    const isPrimary = (s: { role: string | null }) => !isSideChannelSessionRole(s.role);
     const orchSession =
       parentSessions.find((s) => isPrimary(s) && s.harness === parentTask.harness) ??
       parentSessions.find((s) => s.role === 'orchestrator') ??
@@ -2406,10 +3914,35 @@ export class McpOrchestrationService {
         const existingSubtaskItem = existingQueued.find((it) =>
           it.prompt.startsWith('[SUBTASK_EVENT]'),
         );
+        const combinedEventMessage = existingSubtaskItem
+          ? `${existingSubtaskItem.prompt}\n\n---\n\n${eventMessage}`
+          : eventMessage;
+        const steeredLive = await this.deps.sessionService
+          .trySteerSystemEventInPlace(parentTask, orchSession.id, combinedEventMessage)
+          .catch(() => false);
+        if (steeredLive) {
+          if (existingSubtaskItem) {
+            await db
+              .update(threadQueueItems)
+              .set({ status: 'dispatched', updatedAt: new Date() })
+              .where(eq(threadQueueItems.id, existingSubtaskItem.id));
+          }
+          await recordAudit(db, {
+            actor,
+            action: 'orchestrator.wakeup_steered_live',
+            targetType: 'task',
+            targetId: parentTask.id,
+            detail: {
+              sessionId: orchSession.id,
+              coalesced: Boolean(existingSubtaskItem),
+              reason: eventMessage.slice(0, 160),
+            },
+          });
+          return { sessionId: orchSession.id };
+        }
         if (existingSubtaskItem) {
-          const mergedPrompt = `${existingSubtaskItem.prompt}\n\n---\n\n${eventMessage}`;
           await this.deps.sessionService.updateQueueItem(parentTask.id, existingSubtaskItem.id, {
-            prompt: mergedPrompt,
+            prompt: combinedEventMessage,
             status: 'queued',
           });
         } else {
@@ -2480,6 +4013,48 @@ export class McpOrchestrationService {
     return null;
   }
 
+  private async drainPendingSubtaskEventsForMcpCaller(
+    callerTaskId: string,
+    toolName: string,
+  ): Promise<string[]> {
+    const piggybackTools = new Set([
+      'list_tasks',
+      'wait_result',
+      'read_task_context',
+      'get_diff',
+      'get_artifact',
+      'dispatch',
+      'whoami_task',
+      'list_agents',
+    ]);
+    if (!piggybackTools.has(toolName)) return [];
+
+    const { db } = this.deps;
+    const rows = await db
+      .select({
+        id: threadQueueItems.id,
+        prompt: threadQueueItems.prompt,
+      })
+      .from(threadQueueItems)
+      .where(
+        and(
+          eq(threadQueueItems.taskId, callerTaskId),
+          inArray(threadQueueItems.status, ['queued', 'paused']),
+        ),
+      )
+      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+
+    const subtaskRows = rows.filter((r) => r.prompt.trimStart().startsWith('[SUBTASK_EVENT]'));
+    if (subtaskRows.length === 0) return [];
+
+    await db
+      .update(threadQueueItems)
+      .set({ status: 'dispatched', updatedAt: new Date() })
+      .where(inArray(threadQueueItems.id, subtaskRows.map((r) => r.id)));
+
+    return subtaskRows.map((r) => r.prompt);
+  }
+
   private async handleSubtaskTurnSettled(info: {
     hostId: string;
     taskId: string;
@@ -2487,7 +4062,7 @@ export class McpOrchestrationService {
     sessionRole?: string | null;
     status: 'idle' | 'failed';
   }): Promise<void> {
-    if (info.sessionRole === 'supervisor') return;
+    if (isSideChannelSessionRole(info.sessionRole)) return;
     const dedupKey = `${info.taskId}:${info.sessionId ?? 'none'}:${info.status}`;
     if (this.settledSubtaskKeys.has(dedupKey)) return;
     this.settledSubtaskKeys.add(dedupKey);
@@ -2715,6 +4290,7 @@ export class McpOrchestrationService {
       role: task.role,
       mode: task.mode,
       harness: task.harness,
+      channelId: task.channelId ?? null,
       model: task.model,
       effort: task.effort,
       worktreePath: task.worktreePath,
@@ -2791,6 +4367,7 @@ export class McpOrchestrationService {
         lifecycleState: t.lifecycleState,
         role: t.role ?? null,
         harness: t.harness,
+        channelId: t.channelId ?? null,
         model: t.model,
         effort: t.effort,
         projectId: t.projectId,
@@ -3030,6 +4607,7 @@ export class McpOrchestrationService {
     sourceTask: TaskRow,
     preferredHarness?: HarnessKind,
     preferredModel?: string,
+    preferredChannelId?: string,
   ): Promise<{
     harness: HarnessKind;
     channelId: string | null;
@@ -3045,6 +4623,27 @@ export class McpOrchestrationService {
       dsh: { model: 'deepseek-official/deepseek-v4-flash', effort: 'high' },
       pty: { model: '', effort: '' },
     };
+
+    if (preferredChannelId) {
+      const chRef = await this.resolveChannelReference(preferredChannelId);
+      if (chRef.kind === 'channel') {
+        const isFactorySub = chRef.row.wireProtocol === 'factory_subscription';
+        const chosenHarness: HarnessKind = isFactorySub
+          ? 'droid'
+          : preferredHarness && SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(preferredHarness)
+            ? preferredHarness
+            : chRef.carrierHarness;
+        return {
+          harness: chosenHarness,
+          channelId: chRef.row.id,
+          model: preferredModel?.trim() || chRef.defaultModel || 'default',
+          effort: chRef.defaultEffort || 'high',
+        };
+      }
+      if (chRef.kind === 'native' && chRef.nativeHarness && !preferredHarness) {
+        preferredHarness = chRef.nativeHarness;
+      }
+    }
 
     if (preferredHarness && preferredHarness !== 'pty') {
       const base = defaultByHarness[preferredHarness];
@@ -3145,6 +4744,7 @@ export class McpOrchestrationService {
     reviewerTaskIdArg: string | undefined,
     opts: {
       reviewerHarness?: HarnessKind;
+      reviewerChannelId?: string;
       reviewerModel?: string;
       actor: string;
     },
@@ -3163,6 +4763,7 @@ export class McpOrchestrationService {
       sourceTask,
       opts.reviewerHarness,
       opts.reviewerModel,
+      opts.reviewerChannelId,
     );
     const created = await this.deps.taskService.createTask({
       projectId: sourceTask.projectId,
@@ -3423,6 +5024,7 @@ export class McpOrchestrationService {
     sourceSessionId?: string | null;
     reviewerTaskId?: string;
     reviewerHarness?: HarnessKind;
+    reviewerChannelId?: string;
     reviewerModel?: string;
     summary?: string;
     criteria?: string;
@@ -3473,6 +5075,7 @@ export class McpOrchestrationService {
       } else {
         const resolved = await this.resolveOrCreateReviewerTask(sourceTask, opts.reviewerTaskId, {
           reviewerHarness: opts.reviewerHarness,
+          reviewerChannelId: opts.reviewerChannelId,
           reviewerModel: opts.reviewerModel,
           actor: opts.actor,
         });
@@ -3490,6 +5093,7 @@ export class McpOrchestrationService {
       }
       const resolved = await this.resolveOrCreateReviewerTask(sourceTask, opts.reviewerTaskId, {
         reviewerHarness: opts.reviewerHarness,
+        reviewerChannelId: opts.reviewerChannelId,
         reviewerModel: opts.reviewerModel,
         actor: opts.actor,
       });
@@ -3752,7 +5356,7 @@ export class McpOrchestrationService {
     sessionRole?: string | null;
     status: 'idle' | 'failed';
   }): Promise<void> {
-    if (info.sessionRole === 'supervisor' || info.sessionRole === 'cross_reviewer') return;
+    if (isSideChannelSessionRole(info.sessionRole)) return;
     if (info.status !== 'idle') return;
 
     const dedupKey = `hc:${info.taskId}:${info.sessionId ?? 'none'}:${Date.now() >> 9}`;
@@ -3779,8 +5383,10 @@ export class McpOrchestrationService {
     if (this.settledHandoffKeys.has(roundSessionKey)) return;
     this.settledHandoffKeys.add(roundSessionKey);
 
-    // Do not hand off while sourceTask still has pending queued user turns waiting to drain
-    const remainingQueue = await this.deps.sessionService.listQueue(info.taskId).catch(() => []);
+    // Do not hand off while sourceTask still has pending queued user/system turns waiting to drain
+    const remainingQueue = await this.deps.sessionService
+      .listQueue(info.taskId, { includeSystem: true })
+      .catch(() => []);
     if (remainingQueue.some((q) => q.status === 'queued')) {
       this.settledHandoffKeys.delete(roundSessionKey);
       return;

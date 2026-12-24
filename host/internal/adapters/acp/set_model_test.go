@@ -188,7 +188,7 @@ import readline from 'node:readline';
 
 const mode = process.env.MOCK_AGY_MODE || 'available_models';
 const logPath = process.env.MOCK_ACP_LOG;
-const accepted = new Set(['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh']);
+const accepted = new Set(['gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-5-nova-xhigh']);
 const rl = readline.createInterface({ input: process.stdin });
 
 rl.on('line', (line) => {
@@ -313,7 +313,8 @@ rl.on('line', (line) => {
 	}
 
 	// 3. Exact production failure (t-a853eec8): session/load returns {} with no configOptions or availableModels,
-	//    server rejects bare "gemini-4-neon" (-32602 Unknown model ID) and accepts "gemini-4-neon-high".
+	//    server rejects bare "gemini-4-neon" (-32602 Unknown model ID) and accepts "gemini-4-neon-high"
+	//    (and bare future model "gemini-5-nova" + xhigh -> "gemini-5-nova-xhigh").
 	log3 := filepath.Join(dir, "case3.log")
 	ses3, err := StartSession(ctx, Config{
 		Harness: protocol.HarnessKindAntigravity, Binary: nodeBin, Args: []string{scriptPath},
@@ -329,6 +330,23 @@ rl.on('line', (line) => {
 	raw3, _ := os.ReadFile(log3)
 	if !strings.Contains(string(raw3), `"modelId":"gemini-4-neon-high"`) {
 		t.Fatalf("expected retry with gemini-4-neon-high, got:\n%s", string(raw3))
+	}
+
+	log3b := filepath.Join(dir, "case3b.log")
+	ses3b, err := StartSession(ctx, Config{
+		Harness: protocol.HarnessKindAntigravity, Binary: nodeBin, Args: []string{scriptPath},
+		Model: "gemini-5-nova", UseConfigOptions: true, InitTimeout: 5 * time.Second,
+		Env: rpc.EnvOverrides{Set: map[string]string{"MOCK_AGY_MODE": "empty_load", "MOCK_ACP_LOG": log3b}},
+	}, adapters.StartParams{
+		SessionID: "ses_a3b", TaskID: "t_a3b", WorktreePath: dir, ResumeThreadID: "agy_1", Model: "gemini-5-nova", Effort: "xhigh",
+	}, adapters.SessionCallbacks{})
+	if err != nil {
+		t.Fatalf("case 3b StartSession failed on empty session/load future model fallback: %v", err)
+	}
+	_ = ses3b.Close()
+	raw3b, _ := os.ReadFile(log3b)
+	if !strings.Contains(string(raw3b), `"modelId":"gemini-5-nova-xhigh"`) {
+		t.Fatalf("expected retry with gemini-5-nova-xhigh, got:\n%s", string(raw3b))
 	}
 
 	// 4. Truly nonexistent model still fails loudly.

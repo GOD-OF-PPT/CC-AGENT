@@ -61,6 +61,17 @@ const STATUS_META: Record<
 
 const MAX_ITER_PRESETS = [10, 15, 25, 50];
 
+/**
+ * Criteria can be removed from the middle of the list, so `length + 1` would collide with a
+ * surviving id (e.g. `ac-1`, `ac-3` + new -> `ac-3`) and make toggle/remove hit two rows.
+ */
+export function allocateCriterionId(existing: ReadonlyArray<{ id: string }>): string {
+  const used = new Set(existing.map((c) => c.id));
+  let n = existing.length + 1;
+  while (used.has(`ac-${n}`)) n++;
+  return `ac-${n}`;
+}
+
 export function GoalHudPanel({
   composerMode,
   taskId,
@@ -163,7 +174,7 @@ export function GoalHudPanel({
   function handleAddCriterion() {
     const title = newAcText.trim();
     if (!title) return;
-    const nextId = `ac-${editCriteria.length + 1}`;
+    const nextId = allocateCriterionId(editCriteria);
     const nextList: GoalAcceptanceCriterion[] = [
       ...editCriteria,
       { id: nextId, title: title.slice(0, 280), passes: false, locked: false },
@@ -443,6 +454,7 @@ export function GoalHudPanel({
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     e.preventDefault();
                     handleAddCriterion();
                   }

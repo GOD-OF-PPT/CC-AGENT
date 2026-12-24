@@ -1,9 +1,13 @@
 package claude
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,10 +48,76 @@ func isValidBuiltinClaudeModel(id string) bool {
 		return false
 	}
 	low := strings.ToLower(s)
-	if strings.HasPrefix(low, "custom:") || strings.Contains(low, "://") || strings.Contains(low, " ") {
+	if strings.HasPrefix(low, "custom:") ||
+		strings.HasPrefix(low, "<") ||
+		strings.Contains(low, "synthetic") ||
+		strings.Contains(low, "://") ||
+		strings.Contains(low, " ") {
 		return false
 	}
 	return true
+}
+
+func scanRecentClaudeProjectModels(home string, addID func(string)) {
+	projectsRoot := filepath.Join(home, ".claude", "projects")
+	type fileEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var files []fileEntry
+	_ = filepath.WalkDir(projectsRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil {
+			return nil
+		}
+		if d.IsDir() {
+			if strings.EqualFold(d.Name(), "subagents") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil {
+			files = append(files, fileEntry{path: p, modTime: info.ModTime()})
+		}
+		return nil
+	})
+	if len(files) == 0 {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].modTime.After(files[j].modTime)
+	})
+	if len(files) > 20 {
+		files = files[:20]
+	}
+	buf := make([]byte, 64*1024)
+	for _, fEntry := range files {
+		f, err := os.Open(fEntry.path)
+		if err != nil {
+			continue
+		}
+		n, _ := f.Read(buf)
+		_ = f.Close()
+		if n <= 0 {
+			continue
+		}
+		for _, line := range strings.Split(string(buf[:n]), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if len(trimmed) < 10 || trimmed[0] != '{' || !strings.Contains(trimmed, `"model"`) {
+				continue
+			}
+			var row struct {
+				Message *struct {
+					Model string `json:"model"`
+				} `json:"message"`
+			}
+			if json.Unmarshal([]byte(trimmed), &row) == nil && row.Message != nil && row.Message.Model != "" {
+				addID(row.Message.Model)
+			}
+		}
+	}
 }
 
 func (a *Adapter) ListModels(_ context.Context, _ string) ([]adapters.ModelInfo, error) {
@@ -120,13 +190,22 @@ func (a *Adapter) ListModels(_ context.Context, _ string) ([]adapters.ModelInfo,
 				}
 			}
 		}
+
+		scanRecentClaudeProjectModels(home, addID)
 	}
 
-	// Always include canonical Claude Code CLI subscription aliases
+	// Always include canonical Claude Code CLI subscription aliases & known full model IDs
 	aliases := []adapters.ModelInfo{
 		{ID: "opus", DisplayName: "Claude Opus (Default Alias)", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
 		{ID: "sonnet", DisplayName: "Claude Sonnet (Alias)", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
 		{ID: "haiku", DisplayName: "Claude Haiku (Alias)", Provider: "anthropic", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium", SupportsImageInput: true},
+		{ID: "fable", DisplayName: "Claude Fable (Alias)", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "claude-fable-5", DisplayName: "Claude Fable 5", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "claude-opus-4-7", DisplayName: "Claude Opus 4.7", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "claude-opus-4-6", DisplayName: "Claude Opus 4.6", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "claude-sonnet-5", DisplayName: "Claude Sonnet 5", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6", Provider: "anthropic", Efforts: []string{"low", "medium", "high", "max"}, DefaultEffort: "high", SupportsImageInput: true},
+		{ID: "claude-haiku-4-5-20251001", DisplayName: "Claude Haiku 4.5", Provider: "anthropic", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium", SupportsImageInput: true},
 	}
 
 	out := make([]adapters.ModelInfo, 0, len(aliases)+len(discovered))
@@ -172,43 +251,645 @@ func (a *Adapter) ListModels(_ context.Context, _ string) ([]adapters.ModelInfo,
 	return out, nil
 }
 
-func (a *Adapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
-	// Claude Code relies primarily on passive rate-limit events + optional local stats-cache.json inspection (zero secrets)
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
+type claudeLocalTurnUsage struct {
+	Timestamp     time.Time
+	Model         string
+	Family        string
+	UncachedInput int64
+	CacheWrite    int64
+	CacheRead     int64
+	Output        int64
+	CostUSD       float64
+}
+
+type claudeOfficialRateLimits struct {
+	FiveHourUtil  *float64
+	FiveHourReset string
+	SevenDayUtil  *float64
+	SevenDayReset string
+	SampledAt     time.Time
+}
+
+type cachedClaudeUsageFile struct {
+	Size       int64
+	ModNano    int64
+	Turns      []claudeLocalTurnUsage
+	RateLimits *claudeOfficialRateLimits
+}
+
+var (
+	claudeUsageCacheMu   sync.Mutex
+	claudeUsageFileCache = make(map[string]cachedClaudeUsageFile)
+)
+
+const maxClaudeUsageCacheEntries = 2048
+
+func resolveClaudeScanHome() string {
+	if env := strings.TrimSpace(os.Getenv("CC_SCAN_HOME")); env != "" {
+		return env
+	}
+	home, _ := os.UserHomeDir()
+	return strings.TrimSpace(home)
+}
+
+func computeClaudeTurnCostUSD(model string, uncachedIn, cacheWrite, cacheRead, output int64) (float64, string) {
+	low := strings.ToLower(strings.TrimSpace(model))
+	var inP, cwP, crP, outP float64
+	family := "sonnet"
+	switch {
+	case strings.Contains(low, "claude-opus-4-0") ||
+		strings.Contains(low, "claude-opus-4.0") ||
+		strings.Contains(low, "claude-opus-4-1") ||
+		strings.Contains(low, "claude-opus-4.1") ||
+		strings.Contains(low, "claude-3-opus"):
+		inP, cwP, crP, outP = 15.0, 18.75, 1.5, 75.0
+		family = "opus"
+	case strings.Contains(low, "opus"):
+		inP, cwP, crP, outP = 5.0, 6.25, 0.5, 25.0
+		family = "opus"
+	case strings.Contains(low, "haiku"):
+		inP, cwP, crP, outP = 1.0, 1.25, 0.1, 5.0
+		family = "haiku"
+	default:
+		inP, cwP, crP, outP = 3.0, 3.75, 0.3, 15.0
+		family = "sonnet"
+	}
+	cost := (float64(maxInt64(0, uncachedIn))*inP +
+		float64(maxInt64(0, cacheWrite))*cwP +
+		float64(maxInt64(0, cacheRead))*crP +
+		float64(maxInt64(0, output))*outP) / 1_000_000.0
+	return cost, family
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func round4(v float64) float64 {
+	return math.Round(v*10000) / 10000
+}
+
+func parseClaudeTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func isClaudeSubagentPath(fullPath, baseName string) bool {
+	slashed := strings.ToLower(filepath.ToSlash(fullPath))
+	if strings.Contains(slashed, "/subagents/") {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(baseName), "agent-")
+}
+
+func parseClaudeUsageJSONLFile(path string) ([]claudeLocalTurnUsage, *claudeOfficialRateLimits) {
+	f, err := os.Open(path)
+	if err != nil {
 		return nil, nil
 	}
+	defer f.Close()
+
+	type rawUsage struct {
+		InputTokens              int64 `json:"input_tokens"`
+		CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+		OutputTokens             int64 `json:"output_tokens"`
+	}
+	type rawRLBucket struct {
+		Utilization *float64 `json:"utilization"`
+		ResetsAt    string   `json:"resets_at"`
+	}
+	type rawLine struct {
+		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
+		Message   *struct {
+			ID    string    `json:"id"`
+			Model string    `json:"model"`
+			Usage *rawUsage `json:"usage"`
+		} `json:"message"`
+		Usage      *rawUsage `json:"usage"`
+		RateLimits *struct {
+			FiveHour *rawRLBucket `json:"five_hour"`
+			SevenDay *rawRLBucket `json:"seven_day"`
+		} `json:"rate_limits"`
+	}
+
+	br := bufio.NewReaderSize(f, 256*1024)
+	byMsgID := make(map[string]claudeLocalTurnUsage)
+	var latestRL *claudeOfficialRateLimits
+	lineIdx := 0
+
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			lineIdx++
+			trimmed := strings.TrimSpace(string(line))
+			if len(trimmed) > 2 && trimmed[0] == '{' {
+				var row rawLine
+				if json.Unmarshal([]byte(trimmed), &row) == nil {
+					ts, hasTS := parseClaudeTimestamp(row.Timestamp)
+					if row.RateLimits != nil && (row.RateLimits.FiveHour != nil || row.RateLimits.SevenDay != nil) {
+						rl := &claudeOfficialRateLimits{SampledAt: ts}
+						if row.RateLimits.FiveHour != nil && row.RateLimits.FiveHour.Utilization != nil {
+							v := *row.RateLimits.FiveHour.Utilization
+							rl.FiveHourUtil = &v
+							if parsedR, ok := parseClaudeTimestamp(row.RateLimits.FiveHour.ResetsAt); ok {
+								rl.FiveHourReset = parsedR.Format(time.RFC3339)
+							}
+						}
+						if row.RateLimits.SevenDay != nil && row.RateLimits.SevenDay.Utilization != nil {
+							v := *row.RateLimits.SevenDay.Utilization
+							rl.SevenDayUtil = &v
+							if parsedR, ok := parseClaudeTimestamp(row.RateLimits.SevenDay.ResetsAt); ok {
+								rl.SevenDayReset = parsedR.Format(time.RFC3339)
+							}
+						}
+						if rl.FiveHourUtil != nil || rl.SevenDayUtil != nil {
+							if latestRL == nil || (!ts.IsZero() && !ts.Before(latestRL.SampledAt)) {
+								latestRL = rl
+							}
+						}
+					}
+
+					var u *rawUsage
+					model := ""
+					msgID := ""
+					if row.Message != nil && row.Message.Usage != nil {
+						u = row.Message.Usage
+						model = strings.TrimSpace(row.Message.Model)
+						msgID = strings.TrimSpace(row.Message.ID)
+					} else if row.Usage != nil && (row.Type == "assistant" || row.Type == "result") {
+						u = row.Usage
+					}
+
+					if u != nil && hasTS {
+						total := maxInt64(0, u.InputTokens) +
+							maxInt64(0, u.CacheCreationInputTokens) +
+							maxInt64(0, u.CacheReadInputTokens) +
+							maxInt64(0, u.OutputTokens)
+						if total > 0 {
+							cost, fam := computeClaudeTurnCostUSD(
+								model,
+								u.InputTokens,
+								u.CacheCreationInputTokens,
+								u.CacheReadInputTokens,
+								u.OutputTokens,
+							)
+							entry := claudeLocalTurnUsage{
+								Timestamp:     ts,
+								Model:         model,
+								Family:        fam,
+								UncachedInput: maxInt64(0, u.InputTokens),
+								CacheWrite:    maxInt64(0, u.CacheCreationInputTokens),
+								CacheRead:     maxInt64(0, u.CacheReadInputTokens),
+								Output:        maxInt64(0, u.OutputTokens),
+								CostUSD:       cost,
+							}
+							key := msgID
+							if key == "" {
+								key = fmt.Sprintf("line:%d", lineIdx)
+							}
+							prev, exists := byMsgID[key]
+							prevScore := prev.Output + prev.UncachedInput + prev.CacheWrite + prev.CacheRead
+							curScore := entry.Output + entry.UncachedInput + entry.CacheWrite + entry.CacheRead
+							if !exists || entry.Output > prev.Output || (entry.Output == prev.Output && curScore >= prevScore) {
+								byMsgID[key] = entry
+							}
+						}
+					}
+				}
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+
+	turns := make([]claudeLocalTurnUsage, 0, len(byMsgID))
+	for _, t := range byMsgID {
+		turns = append(turns, t)
+	}
+	return turns, latestRL
+}
+
+func inspectClaudeAuthAndProvider(home string) (providerMode string, customBaseURLHost string, claudeJSONExists bool, hasOauthAccount bool) {
+	if strings.TrimSpace(home) == "" {
+		return "", "", false, false
+	}
+
+	hasExplicitAPIKey := false
+	if raw, err := os.ReadFile(filepath.Join(home, ".claude", "settings.json")); err == nil && len(raw) > 0 {
+		var cfg struct {
+			Env map[string]string `json:"env"`
+		}
+		if json.Unmarshal(raw, &cfg) == nil && len(cfg.Env) > 0 {
+			if rawBase := strings.TrimSpace(cfg.Env["ANTHROPIC_BASE_URL"]); rawBase != "" {
+				parsedURL, perr := url.Parse(rawBase)
+				if perr == nil {
+					host := strings.ToLower(strings.TrimSpace(parsedURL.Hostname()))
+					if host != "" && host != "api.anthropic.com" && !strings.HasSuffix(host, ".anthropic.com") {
+						providerMode = "custom"
+						customBaseURLHost = host
+					}
+				}
+			}
+			if strings.TrimSpace(cfg.Env["ANTHROPIC_API_KEY"]) != "" || strings.TrimSpace(cfg.Env["ANTHROPIC_AUTH_TOKEN"]) != "" {
+				hasExplicitAPIKey = true
+			}
+		}
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(home, ".claude.json")); err == nil && len(raw) > 0 {
+		var top map[string]json.RawMessage
+		if json.Unmarshal(raw, &top) == nil && top != nil {
+			claudeJSONExists = true
+			if oaRaw, ok := top["oauthAccount"]; ok && len(oaRaw) > 0 {
+				var oa map[string]any
+				if json.Unmarshal(oaRaw, &oa) == nil && len(oa) > 0 {
+					hasOauthAccount = true
+				}
+			}
+		}
+	}
+
+	if providerMode == "" {
+		if hasExplicitAPIKey && !hasOauthAccount {
+			providerMode = "api_key"
+		} else if hasOauthAccount {
+			providerMode = "oauth"
+		}
+	}
+	return providerMode, customBaseURLHost, claudeJSONExists, hasOauthAccount
+}
+
+func pollClaudeLocalQuota(home string, now time.Time) ([]protocol.QuotaSnapshotItem, error) {
+	if strings.TrimSpace(home) == "" {
+		return nil, nil
+	}
+	nowUTC := now.UTC()
+	cutoffWalk := nowUTC.Add(-8 * 24 * time.Hour)
+	cutoff7d := nowUTC.Add(-7 * 24 * time.Hour)
+
+	providerMode, customBaseURLHost, claudeJSONExists, hasOauthAccount := inspectClaudeAuthAndProvider(home)
+
 	statsPath := filepath.Join(home, ".claude", "stats-cache.json")
-	info, err := os.Stat(statsPath)
-	if err != nil || info.IsDir() {
+	lastComputedDate := ""
+	if raw, err := os.ReadFile(statsPath); err == nil && len(raw) > 0 {
+		var parsed struct {
+			LastComputedDate string `json:"lastComputedDate"`
+		}
+		_ = json.Unmarshal(raw, &parsed)
+		lastComputedDate = strings.TrimSpace(parsed.LastComputedDate)
+	}
+
+	projectsDir := filepath.Join(home, ".claude", "projects")
+	var allTurns []claudeLocalTurnUsage
+	var latestOfficialRL *claudeOfficialRateLimits
+
+	if st, err := os.Stat(projectsDir); err == nil && st.IsDir() {
+		_ = filepath.WalkDir(projectsDir, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+				return nil
+			}
+			if isClaudeSubagentPath(p, d.Name()) {
+				return nil
+			}
+			info, ierr := d.Info()
+			if ierr != nil || info.ModTime().UTC().Before(cutoffWalk) {
+				return nil
+			}
+			sz := info.Size()
+			modNano := info.ModTime().UnixNano()
+
+			claudeUsageCacheMu.Lock()
+			cached, hit := claudeUsageFileCache[p]
+			claudeUsageCacheMu.Unlock()
+
+			if !hit || cached.Size != sz || cached.ModNano != modNano {
+				turns, rl := parseClaudeUsageJSONLFile(p)
+				cached = cachedClaudeUsageFile{
+					Size:       sz,
+					ModNano:    modNano,
+					Turns:      turns,
+					RateLimits: rl,
+				}
+				claudeUsageCacheMu.Lock()
+				if len(claudeUsageFileCache) > maxClaudeUsageCacheEntries {
+					clear(claudeUsageFileCache)
+				}
+				claudeUsageFileCache[p] = cached
+				claudeUsageCacheMu.Unlock()
+			}
+
+			if len(cached.Turns) > 0 {
+				allTurns = append(allTurns, cached.Turns...)
+			}
+			if cached.RateLimits != nil {
+				if latestOfficialRL == nil || cached.RateLimits.SampledAt.After(latestOfficialRL.SampledAt) {
+					latestOfficialRL = cached.RateLimits
+				}
+			}
+			return nil
+		})
+	}
+
+	// Never fabricate a passive_stats Claude subscription snapshot solely from an old stats-cache.json
+	if len(allTurns) == 0 && latestOfficialRL == nil {
 		return nil, nil
 	}
-	raw, err := os.ReadFile(statsPath)
-	if err != nil || len(raw) == 0 {
-		return nil, nil
+
+	// Reject third-party custom gateway / pay-as-you-go API key setups and non-OAuth Claude installs
+	// unless explicit official Anthropic rate_limits telemetry is present.
+	if latestOfficialRL == nil {
+		if providerMode == "custom" || providerMode == "api_key" {
+			return nil, nil
+		}
+		if claudeJSONExists && !hasOauthAccount && strings.TrimSpace(os.Getenv("CC_CLAUDE_PLAN")) == "" {
+			return nil, nil
+		}
 	}
-	var parsed struct {
-		LastComputedDate string `json:"lastComputedDate"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	now := time.Now().UTC()
-	next5h := now.Truncate(5 * time.Hour).Add(5 * time.Hour)
-	detailRaw, _ := json.Marshal(map[string]any{
-		"window5hResetAt":  next5h.Format(time.RFC3339),
-		"lastComputedDate": parsed.LastComputedDate,
-		"note":             "passive local stats-cache",
+
+	sort.Slice(allTurns, func(i, j int) bool {
+		return allTurns[i].Timestamp.Before(allTurns[j].Timestamp)
 	})
+
+	// 1. Active 5-hour rolling billing block (ccusage floor-hour algorithm)
+	var (
+		hasBlock      bool
+		blockStart    time.Time
+		blockEnd      time.Time
+		b5Turns       int
+		b5UncachedIn  int64
+		b5CacheWrite  int64
+		b5CacheRead   int64
+		b5Output      int64
+		b5CostUSD     float64
+	)
+	for _, t := range allTurns {
+		if !hasBlock || !t.Timestamp.Before(blockEnd) {
+			hasBlock = true
+			blockStart = t.Timestamp.UTC().Truncate(time.Hour)
+			blockEnd = blockStart.Add(5 * time.Hour)
+			b5Turns = 0
+			b5UncachedIn = 0
+			b5CacheWrite = 0
+			b5CacheRead = 0
+			b5Output = 0
+			b5CostUSD = 0
+		}
+		b5Turns++
+		b5UncachedIn += t.UncachedInput
+		b5CacheWrite += t.CacheWrite
+		b5CacheRead += t.CacheRead
+		b5Output += t.Output
+		b5CostUSD += t.CostUSD
+	}
+	block5hActive := hasBlock && blockEnd.After(nowUTC)
+	if !block5hActive {
+		b5Turns = 0
+		b5UncachedIn = 0
+		b5CacheWrite = 0
+		b5CacheRead = 0
+		b5Output = 0
+		b5CostUSD = 0
+	}
+	b5Total := b5UncachedIn + b5CacheWrite + b5CacheRead + b5Output
+
+	// 2. Rolling 7-day weekly window
+	var (
+		w7Turns       int
+		w7UncachedIn  int64
+		w7CacheWrite  int64
+		w7CacheRead   int64
+		w7Output      int64
+		w7CostUSD     float64
+		w7OpusCost    float64
+		w7SonnetCost  float64
+		w7HaikuCost   float64
+		oldest7dTurn  time.Time
+	)
+	for _, t := range allTurns {
+		if t.Timestamp.Before(cutoff7d) {
+			continue
+		}
+		if w7Turns == 0 || t.Timestamp.Before(oldest7dTurn) {
+			oldest7dTurn = t.Timestamp
+		}
+		w7Turns++
+		w7UncachedIn += t.UncachedInput
+		w7CacheWrite += t.CacheWrite
+		w7CacheRead += t.CacheRead
+		w7Output += t.Output
+		w7CostUSD += t.CostUSD
+		switch t.Family {
+		case "opus":
+			w7OpusCost += t.CostUSD
+		case "haiku":
+			w7HaikuCost += t.CostUSD
+		default:
+			w7SonnetCost += t.CostUSD
+		}
+	}
+	w7Total := w7UncachedIn + w7CacheWrite + w7CacheRead + w7Output
+
+	if w7Turns == 0 && !block5hActive && latestOfficialRL == nil {
+		return nil, nil
+	}
+
+	// 3. Determine reference tier for heuristic percentage (Cloud overrides with user-configured plan tier)
+	planEnv := strings.ToLower(strings.TrimSpace(os.Getenv("CC_CLAUDE_PLAN")))
+	inferredPlan := "claude_max5"
+	budget5h := 90.0
+	budget7d := 625.0
+	switch planEnv {
+	case "pro", "claude_pro":
+		inferredPlan = "claude_pro"
+		budget5h = 18.0
+		budget7d = 125.0
+	case "max20", "ultra", "claude_max20":
+		inferredPlan = "claude_max20"
+		budget5h = 360.0
+		budget7d = 2500.0
+	case "team", "claude_team":
+		inferredPlan = "claude_team"
+		budget5h = 110.0
+		budget7d = 750.0
+	default:
+		if b5CostUSD > 100.0 || w7CostUSD > 700.0 {
+			inferredPlan = "claude_max20"
+			budget5h = 360.0
+			budget7d = 2500.0
+		}
+	}
+
+	window5hResetAt := ""
+	if block5hActive {
+		window5hResetAt = blockEnd.Format(time.RFC3339)
+	}
+	weeklyResetAt := ""
+	if w7Turns > 0 && !oldest7dTurn.IsZero() {
+		weeklyResetAt = oldest7dTurn.UTC().Add(7 * 24 * time.Hour).Format(time.RFC3339)
+	}
+
+	// Heuristic percentages capped at 99% so estimates never trigger false-positive Shared Quota lockouts
+	est5hPct := math.Min(99.0, round1((b5CostUSD/budget5h)*100.0))
+	est7dPct := math.Min(99.0, round1((w7CostUSD/budget7d)*100.0))
+	usedPct := est5hPct
+	status := protocol.QuotaStatusNormal
+	source := "passive_stats"
+	if w7Turns > 0 || block5hActive {
+		source = "local_transcript_est"
+	}
+
+	// Prefer explicit official Claude rate_limits if present and non-expired
+	hasOfficial5h := false
+	hasOfficial7d := false
+	if latestOfficialRL != nil {
+		if latestOfficialRL.FiveHourUtil != nil {
+			resetValid := true
+			if latestOfficialRL.FiveHourReset != "" {
+				if rt, ok := parseClaudeTimestamp(latestOfficialRL.FiveHourReset); ok && !rt.After(nowUTC) {
+					resetValid = false
+				}
+			}
+			if resetValid {
+				hasOfficial5h = true
+				est5hPct = math.Min(100.0, math.Max(0.0, round1(*latestOfficialRL.FiveHourUtil)))
+				if latestOfficialRL.FiveHourReset != "" {
+					window5hResetAt = latestOfficialRL.FiveHourReset
+				}
+			}
+		}
+		if latestOfficialRL.SevenDayUtil != nil {
+			resetValid := true
+			if latestOfficialRL.SevenDayReset != "" {
+				if rt, ok := parseClaudeTimestamp(latestOfficialRL.SevenDayReset); ok && !rt.After(nowUTC) {
+					resetValid = false
+				}
+			}
+			if resetValid {
+				hasOfficial7d = true
+				est7dPct = math.Min(100.0, math.Max(0.0, round1(*latestOfficialRL.SevenDayUtil)))
+				if latestOfficialRL.SevenDayReset != "" {
+					weeklyResetAt = latestOfficialRL.SevenDayReset
+				}
+			}
+		}
+		if hasOfficial5h || hasOfficial7d {
+			source = "local_transcript"
+			maxOff := est5hPct
+			if est7dPct > maxOff {
+				maxOff = est7dPct
+			}
+			usedPct = maxOff
+			if maxOff >= 99.95 {
+				status = protocol.QuotaStatusExhausted
+			} else if maxOff >= 80.0 {
+				status = protocol.QuotaStatusWarning
+			}
+		}
+	}
+
+	localUsage5h := map[string]any{
+		"active":              block5hActive,
+		"turns":               b5Turns,
+		"uncachedInputTokens": b5UncachedIn,
+		"cacheWriteTokens":    b5CacheWrite,
+		"cacheReadTokens":     b5CacheRead,
+		"outputTokens":        b5Output,
+		"totalTokens":         b5Total,
+		"equivalentCostUsd":   round4(b5CostUSD),
+	}
+	if block5hActive {
+		localUsage5h["blockStartAt"] = blockStart.Format(time.RFC3339)
+		localUsage5h["resetAt"] = blockEnd.Format(time.RFC3339)
+	}
+
+	localUsage7d := map[string]any{
+		"turns":               w7Turns,
+		"uncachedInputTokens": w7UncachedIn,
+		"cacheWriteTokens":    w7CacheWrite,
+		"cacheReadTokens":     w7CacheRead,
+		"outputTokens":        w7Output,
+		"totalTokens":         w7Total,
+		"equivalentCostUsd":   round4(w7CostUSD),
+		"opusCostUsd":         round4(w7OpusCost),
+		"sonnetCostUsd":       round4(w7SonnetCost),
+		"haikuCostUsd":        round4(w7HaikuCost),
+	}
+	if weeklyResetAt != "" {
+		localUsage7d["resetAt"] = weeklyResetAt
+	}
+
+	effectiveProviderMode := providerMode
+	if effectiveProviderMode == "" && (hasOauthAccount || hasOfficial5h || hasOfficial7d) {
+		effectiveProviderMode = "oauth"
+	}
+
+	detail := map[string]any{
+		"windowDurationMins": 300,
+		"window5hPercent":    est5hPct,
+		"weeklyPercent":      est7dPct,
+		"inferredPlan":       inferredPlan,
+		"hasOfficialLimits":  hasOfficial5h || hasOfficial7d,
+		"hasOauthAccount":    hasOauthAccount,
+		"localUsage5h":       localUsage5h,
+		"localUsage7d":       localUsage7d,
+		"sampledAt":          nowUTC.Format(time.RFC3339),
+	}
+	if effectiveProviderMode != "" {
+		detail["providerMode"] = effectiveProviderMode
+	}
+	if customBaseURLHost != "" {
+		detail["customBaseUrlHost"] = customBaseURLHost
+	}
+	if window5hResetAt != "" {
+		detail["window5hResetAt"] = window5hResetAt
+		detail["primaryResetAt"] = window5hResetAt
+	}
+	if weeklyResetAt != "" {
+		detail["weeklyResetAt"] = weeklyResetAt
+	}
+	if lastComputedDate != "" {
+		detail["lastComputedDate"] = lastComputedDate
+	}
+	if hasOfficial5h {
+		detail["primaryUsedPercent"] = est5hPct
+	}
+
+	detailRaw, _ := json.Marshal(detail)
 	return []protocol.QuotaSnapshotItem{
 		{
 			Harness:     protocol.HarnessKindClaude,
 			ModelKey:    "opus",
-			UsedPercent: 0,
-			Status:      protocol.QuotaStatusNormal,
-			ResetAt:     next5h.Format(time.RFC3339),
-			Source:      "passive_stats",
+			UsedPercent: usedPct,
+			Status:      status,
+			ResetAt:     window5hResetAt,
+			Source:      source,
 			Detail:      detailRaw,
 		},
 	}, nil
+}
+
+func (a *Adapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
+	// Read-only local Claude JSONL transcript & stats-cache scanner (zero secrets, zero Keychain access).
+	return pollClaudeLocalQuota(resolveClaudeScanHome(), time.Now().UTC())
 }
 
 type claudeSession struct {

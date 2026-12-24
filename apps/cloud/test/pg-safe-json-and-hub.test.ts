@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { sha256Hex } from '../src/auth/session.js';
+import { patchPgQueryable, wrapPgPoolForSafeParams } from '../src/db/index.js';
 import { authSessions, hostEvents, hosts, projects, tasks, users } from '../src/db/schema.js';
 import {
   sanitizePgJsonEscapeString,
@@ -265,6 +266,61 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
     healthyClientWs.close();
   });
 
+  it('sanitizes Drizzle 2-arg query(configObject, params), config.values, Submittable instances, and pool.connect() clients', async () => {
+    const captured: Array<{ first: unknown; second?: unknown }> = [];
+    const makeFakeClient = () => ({
+      query(first: unknown, second?: unknown) {
+        captured.push({ first, second });
+        return Promise.resolve({ rows: [] });
+      },
+    });
+
+    const poisonJson = JSON.stringify({ msg: 'bad\u0000\uD800ok', literal: 'keep\\u0000' });
+
+    // 1. Drizzle node-postgres 2-arg form: client.query({ name, text, rowMode: 'array' }, params)
+    const fakePool = Object.assign(makeFakeClient(), {
+      async connect() {
+        return makeFakeClient();
+      },
+    });
+    const wrappedPool = wrapPgPoolForSafeParams(fakePool as unknown as import('pg').Pool);
+    await (wrappedPool as unknown as { query: (a: unknown, b?: unknown) => Promise<unknown> }).query(
+      { name: 'ins_1', text: 'INSERT INTO host_events VALUES ($1, $2)', rowMode: 'array' },
+      [poisonJson, 'raw\u0000text'],
+    );
+    expect(captured).toHaveLength(1);
+    const drizzleParams = captured[0]!.second as string[];
+    expect(JSON.parse(drizzleParams[0]!).msg).toBe('bad\uFFFDok');
+    expect(JSON.parse(drizzleParams[0]!).literal).toBe('keep\\u0000');
+    expect(drizzleParams[1]).toBe('rawtext');
+
+    // 2. pool.connect() client also sanitizes 2-arg Drizzle queries
+    const client = await wrappedPool.connect();
+    await (client as unknown as { query: (a: unknown, b?: unknown) => Promise<unknown> }).query(
+      { text: 'UPDATE tasks SET title = $1', rowMode: 'array' },
+      ['title\u0000end'],
+    );
+    expect((captured[1]!.second as string[])[0]).toBe('titleend');
+
+    // 3. Non-plain Query class instance preserves prototype while sanitizing .values
+    class FakeSubmittable {
+      values: unknown[];
+      constructor(values: unknown[]) {
+        this.values = values;
+      }
+      isSubmittable() {
+        return true;
+      }
+    }
+    const sub = new FakeSubmittable(['sub\u0000val']);
+    const standalone = patchPgQueryable(makeFakeClient());
+    await standalone.query(sub);
+    const receivedSub = captured[2]!.first as FakeSubmittable;
+    expect(receivedSub).toBeInstanceOf(FakeSubmittable);
+    expect(receivedSub.isSubmittable()).toBe(true);
+    expect(receivedSub.values[0]).toBe('subval');
+  });
+
   it('persists sanitized host.event containing UTF-16LE \\u0000 payloads, sends cloud.ack, and isolates throwing hostFrameHandlers without disconnecting', async () => {
     const server = await startCloudServer({
       port: 0,
@@ -395,9 +451,91 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
         .limit(1);
       expect(Number(updatedHost?.lastAckSeq)).toBe(1566921);
 
+      // Burst concurrent out-of-order host.event frames (higher seq first, lower seq second):
+      // lastAckSeq and emitted cloud.ack must remain strictly monotonic and never regress.
+      ws.send(
+        JSON.stringify({
+          type: 'host.event',
+          seq: 1566925,
+          ts: new Date().toISOString(),
+          payload: { seq: 1566925, hostId, eventType: 'status', payload: { status: 'running' } },
+        }),
+      );
+      ws.send(
+        JSON.stringify({
+          type: 'host.event',
+          seq: 1566923,
+          ts: new Date().toISOString(),
+          payload: { seq: 1566923, hostId, eventType: 'status', payload: { status: 'running' } },
+        }),
+      );
+      ws.send(
+        JSON.stringify({
+          type: 'host.event',
+          seq: 1566924,
+          ts: new Date().toISOString(),
+          payload: { seq: 1566924, hostId, eventType: 'status', payload: { status: 'running' } },
+        }),
+      );
+
+      const burstDeadline = Date.now() + 4000;
+      while (Date.now() < burstDeadline) {
+        const ackCount = received.filter(
+          (f) => f.type === 'cloud.ack' && Number(f.payload?.ackSeq) >= 1566923,
+        ).length;
+        if (ackCount >= 3) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+
+      const burstAcks = received
+        .filter((f) => f.type === 'cloud.ack')
+        .map((f) => Number(f.payload?.ackSeq));
+      for (let i = 1; i < burstAcks.length; i += 1) {
+        expect(burstAcks[i]).toBeGreaterThanOrEqual(burstAcks[i - 1]!);
+      }
+      const [hostAfterBurst] = await server.dbHandle.db
+        .select()
+        .from(hosts)
+        .where(eq(hosts.id, hostId))
+        .limit(1);
+      expect(Number(hostAfterBurst?.lastAckSeq)).toBe(1566925);
+
       ws.close();
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('tolerates unrelated malformed percent-encoded browser cookies during /ws/client upgrade', async () => {
+    const server = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+    });
+    runningServers.push(server);
+
+    const rawSessionToken = 'tok_client_cookie_resilience_test';
+    await server.dbHandle.db.insert(users).values({
+      id: 'usr_cookie_test',
+      username: 'owner',
+      displayName: 'Owner',
+    });
+    await server.dbHandle.db.insert(authSessions).values({
+      id: sha256Hex(rawSessionToken),
+      userId: 'usr_cookie_test',
+      csrfToken: 'csrf_test',
+      expiresAt: new Date(Date.now() + 3600_000),
+    });
+
+    const ws = new WebSocket(`${server.wsUrl}/ws/client`, {
+      headers: {
+        Cookie: `broken_third_party=100%E0%A4%A; cc_session=${rawSessionToken}`,
+      },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    ws.close();
   });
 });

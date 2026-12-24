@@ -870,7 +870,12 @@ export function ThreadSidebar({
                   : 'TPS …'}
               </span>
             )}
-            {item.role && (
+            {item.isResident && (
+              <span className="v3-origin-tag" title="CC-AGENT 常驻问题反馈与定时自进化会话">
+                常驻自进化
+              </span>
+            )}
+            {item.role && !(item.isResident && item.role === 'evolver') && (
               <span className="v3-origin-tag" title={item.role}>
                 {item.role === 'orchestrator'
                   ? '编排'
@@ -882,7 +887,9 @@ export function ThreadSidebar({
                         ? '规划'
                         : item.role === 'debugger'
                           ? '排障'
-                          : item.role}
+                          : item.role === 'evolver'
+                            ? '自进化'
+                            : item.role}
               </span>
             )}
             {isSnoozed && (

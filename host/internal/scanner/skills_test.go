@@ -122,3 +122,22 @@ func TestScanSkillsParsesHandoffFrontmatterMetaAndCcSwitchRoot(t *testing.T) {
 		t.Fatalf("expected handoff capability entry")
 	}
 }
+
+func TestScanSkillsIncludesBuiltinLearnCommand(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+
+	items := ScanSkillsWithHome(home, repo, "")
+	foundLearn := false
+	for _, it := range items {
+		if it.Trigger == "/learn" {
+			foundLearn = true
+			if it.Source != "builtin" || it.Name != "learn" || it.ArgumentHint == "" || it.DisableModelInvocation {
+				t.Fatalf("unexpected builtin /learn entry: %+v", it)
+			}
+		}
+	}
+	if !foundLearn {
+		t.Fatalf("expected builtin /learn entry in ScanSkillsWithHome")
+	}
+}

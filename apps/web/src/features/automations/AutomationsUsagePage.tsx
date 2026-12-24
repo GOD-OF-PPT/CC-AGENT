@@ -1,26 +1,56 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   automationsApi,
+  learningsApi,
+  modelChannelsApi,
+  modelsApi,
   usageApi,
   type AutomationItem,
+  type CcAgentSelfOptimizationStatus,
+  type DistillationExecutorSpec,
+  type ExecutorFallbackSlot,
+  type ExecutorRotationChainView,
+  type FoundationStatus,
   type HostItem,
+  type LearningEpisodeItem,
+  type LearningItem,
+  type LearningRevisionItem,
   type ModelChannelItem,
   type ProjectItem,
+  type ProjectOptimizationRunDiffResponse,
+  type ProjectOptimizationRunItem,
+  type QuotaStateItem,
+  type ResidentEvolutionStatus,
+  type StoredHarnessCatalogItem,
+  type SubscriptionQuotaCardItem,
   type TaskItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
+import type { ModelTpsSnapshot } from '../../lib/modelTps';
+import { SubscriptionQuotaDashboard } from '../quotas/SubscriptionQuotaDashboard';
 import { UsageAnalyticsPage } from '../usage/UsageAnalyticsPage';
 import { formatUiError } from '../../lib/uiError';
 import { Badge, Banner, Button, Card, FieldHint, HarnessBadge, StatePanel, StudioSelect } from '../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { resolveChannelModels } from '../../lib/modelCatalog';
+import {
+  EFFORT_LABELS,
+  formatModelOptionLabel,
+  resolveChannelModels,
+  resolveHarnessModels,
+} from '../../lib/modelCatalog';
 
 interface AutomationsUsagePageProps {
   projects: ProjectItem[];
   hosts?: HostItem[];
   tasks?: TaskItem[];
+  quotas?: QuotaStateItem[];
+  sessionTpsByTaskId?: Record<string, ModelTpsSnapshot>;
   modelChannels?: ModelChannelItem[];
+  modelCatalogs?: StoredHarnessCatalogItem[];
+  onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
+  onProbeChannelModels?: (channelId: string) => Promise<void>;
+  onRefreshChannels?: () => Promise<void>;
   onOpenTask: (taskId: string) => void;
 }
 
@@ -29,6 +59,36 @@ const DEFAULT_CRON_BY_MODE: Record<'task' | 'watchdog_task' | 'wake_task', strin
   watchdog_task: '*/3 * * * *',
   wake_task: '*/30 * * * *',
 };
+
+const TASK_DOMAIN_LABELS: Record<string, string> = {
+  ui_pwa: 'Web / 移动端 UI',
+  backend_db: '后端 / 数据库',
+  host_go: 'Go / 宿主机',
+  devops_deploy: '部署 / 运维',
+  arch_plan: '架构 / 规划',
+  general: '通用研发',
+};
+
+function formatOptRunStatus(status: string): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+  switch (status) {
+    case 'auto_merged':
+      return { label: '全绿已自动合入', tone: 'green' };
+    case 'merged_manual':
+      return { label: '已手动合入', tone: 'green' };
+    case 'review_ready':
+      return { label: '四重门禁待确认', tone: 'purple' };
+    case 'clean_noop':
+      return { label: '无缺陷跳过', tone: 'blue' };
+    case 'gate_failed':
+      return { label: '门禁拦截已回收', tone: 'red' };
+    case 'discarded':
+      return { label: '已丢弃沙箱', tone: 'default' };
+    case 'verifying':
+      return { label: '四重门禁验证中', tone: 'amber' };
+    default:
+      return { label: '沙箱巡检运行中', tone: 'purple' };
+  }
+}
 
 function formatDateTimeSafe(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -51,11 +111,336 @@ function isValidFiveFieldCron(expr: string): boolean {
   return parts.length === 5 && parts.every((p) => /^[\d*,/-]+$/.test(p));
 }
 
+const HARNESS_SUBSCRIPTION_ORDER: HarnessKind[] = ['claude', 'codex', 'antigravity', 'droid', 'dsh'];
+
+const HARNESS_SUBSCRIPTION_LABELS: Record<HarnessKind, string> = {
+  claude: 'Claude Code',
+  codex: 'OpenAI Codex',
+  antigravity: 'Google Antigravity',
+  droid: 'Factory Droid',
+  dsh: 'DeepSeek (dsh)',
+  pty: 'Terminal',
+};
+
+function formatHostOsShort(os?: string | null): string {
+  const low = (os ?? '').trim().toLowerCase();
+  if (low === 'windows' || low === 'win32') return 'Windows';
+  if (low === 'darwin' || low === 'macos') return 'macOS';
+  if (low === 'linux') return 'Linux';
+  return '';
+}
+
+function canonicalRepoSlugFrontend(project: {
+  name?: string | null;
+  repoPath?: string | null;
+}): string {
+  const normalize = (raw: string) =>
+    raw
+      .trim()
+      .replace(/\.git$/i, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  const byName = normalize(project.name ?? '');
+  if (byName) return byName;
+  const cleanPath = (project.repoPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return normalize(cleanPath.slice(cleanPath.lastIndexOf('/') + 1));
+}
+
+function parseExecutorSelectValue(
+  raw: string,
+  fallbackHostId: string | null,
+):
+  | { kind: 'channel'; channelId: string }
+  | { kind: 'native'; hostId: string | null; harness: HarnessKind } {
+  if (raw.startsWith('channel:')) {
+    return { kind: 'channel', channelId: raw.slice('channel:'.length) };
+  }
+  if (raw.startsWith('host:')) {
+    const marker = '::builtin:';
+    const idx = raw.indexOf(marker);
+    if (idx > 'host:'.length) {
+      const hostId = raw.slice('host:'.length, idx) || fallbackHostId;
+      const harness = (raw.slice(idx + marker.length) || 'codex') as HarnessKind;
+      return { kind: 'native', hostId, harness };
+    }
+  }
+  return {
+    kind: 'native',
+    hostId: fallbackHostId,
+    harness: (raw.replace(/^builtin:/, '') || 'codex') as HarnessKind,
+  };
+}
+
+function formatSubscriptionCardQuotaHint(card: SubscriptionQuotaCardItem): string {
+  const pools = Array.isArray(card.pools) ? card.pools : [];
+  if (pools.length > 1) {
+    const parts: string[] = [];
+    for (const p of pools) {
+      const pct =
+        p.window5h?.usedPercent ??
+        p.windowWeekly?.usedPercent ??
+        p.windowMonthly?.usedPercent ??
+        null;
+      const shortName =
+        p.key === 'gemini-models'
+          ? 'Gemini'
+          : p.key === 'claude-gpt-models'
+            ? 'C·G'
+            : p.key === 'standard'
+              ? '主池'
+              : p.key === 'core'
+                ? 'Core'
+                : p.label.replace(/模型池$/, '');
+      if (p.status === 'exhausted') {
+        parts.push(`${shortName} 满`);
+      } else if (typeof pct === 'number' && Number.isFinite(pct)) {
+        parts.push(`${shortName} ${Math.round(pct)}%`);
+      }
+    }
+    if (parts.length > 0) return parts.join(' / ');
+  }
+  const tightestPct =
+    card.window5h?.usedPercent ?? card.windowWeekly?.usedPercent ?? null;
+  if (card.window5h?.status === 'exhausted' || card.windowWeekly?.status === 'exhausted') {
+    return '已耗尽 100%';
+  }
+  if (typeof tightestPct === 'number' && Number.isFinite(tightestPct)) {
+    return `已用 ${Math.round(tightestPct)}%`;
+  }
+  return '';
+}
+
+function formatRawQuotaHint(
+  hostId: string | null,
+  harness: string,
+  quotas: ReadonlyArray<QuotaStateItem>,
+  channelId: string | null,
+): string {
+  if (channelId) {
+    const q = quotas.find((r) => r.modelKey === `channel:${channelId}`);
+    if (!q) return '';
+    if (q.status === 'exhausted') return '已耗尽 100%';
+    if (typeof q.usedPercent === 'number' && Number.isFinite(q.usedPercent)) {
+      return `已用 ${Math.round(q.usedPercent)}%`;
+    }
+    return '';
+  }
+  if (!hostId) return '';
+  if (harness === 'antigravity') {
+    const agRows = quotas.filter((r) => r.hostId === hostId && r.harness === 'antigravity');
+    const parts: string[] = [];
+    const gem = agRows.find((r) => r.modelKey === 'gemini-models');
+    const cg = agRows.find((r) => r.modelKey === 'claude-gpt-models');
+    if (gem && (gem.status === 'exhausted' || typeof gem.usedPercent === 'number')) {
+      parts.push(
+        gem.status === 'exhausted' ? 'Gemini 满' : `Gemini ${Math.round(gem.usedPercent ?? 0)}%`,
+      );
+    }
+    if (cg && (cg.status === 'exhausted' || typeof cg.usedPercent === 'number')) {
+      parts.push(
+        cg.status === 'exhausted' ? 'C·G 满' : `C·G ${Math.round(cg.usedPercent ?? 0)}%`,
+      );
+    }
+    if (parts.length > 0) return parts.join(' / ');
+  }
+  const rows = quotas.filter(
+    (r) => r.hostId === hostId && r.harness === harness && !r.modelKey.startsWith('channel:'),
+  );
+  if (rows.length === 0) return '';
+  const worst = rows.reduce((a, b) =>
+    (b.usedPercent ?? (b.status === 'exhausted' ? 100 : -1)) >
+    (a.usedPercent ?? (a.status === 'exhausted' ? 100 : -1))
+      ? b
+      : a,
+  );
+  if (worst.status === 'exhausted') return '已耗尽 100%';
+  if (typeof worst.usedPercent === 'number' && Number.isFinite(worst.usedPercent)) {
+    return `已用 ${Math.round(worst.usedPercent)}%`;
+  }
+  return '';
+}
+
+function buildSubscriptionSelectOptions(params: {
+  activeHosts: ReadonlyArray<HostItem>;
+  subscriptionCards: ReadonlyArray<SubscriptionQuotaCardItem>;
+  catalogs: ReadonlyArray<StoredHarnessCatalogItem>;
+  quotas: ReadonlyArray<QuotaStateItem>;
+  enabledChannels: ReadonlyArray<ModelChannelItem>;
+  currentHostId: string | null;
+  currentHarness: HarnessKind;
+  currentChannelId: string | null;
+  projectHostIdsForRepo?: ReadonlySet<string> | null;
+}): {
+  usePerHostNative: boolean;
+  options: Array<{ value: string; label: string; group: string }>;
+} {
+  const {
+    activeHosts,
+    subscriptionCards,
+    catalogs,
+    quotas,
+    enabledChannels,
+    currentHostId,
+    currentHarness,
+    currentChannelId,
+    projectHostIdsForRepo,
+  } = params;
+
+  if (activeHosts.length === 0 && subscriptionCards.length === 0) {
+    return {
+      usePerHostNative: false,
+      options: [
+        { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
+        { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
+        { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
+        { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
+        { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
+        ...enabledChannels.map((ch) => ({
+          value: `channel:${ch.id}`,
+          label: `${ch.name} (${ch.carrierHarness})`,
+          group: '自定义模型渠道',
+        })),
+      ],
+    };
+  }
+
+  const hostById = new Map(activeHosts.map((h) => [h.id, h]));
+  const nativeCardByKey = new Map<string, SubscriptionQuotaCardItem>();
+  const channelCardById = new Map<string, SubscriptionQuotaCardItem>();
+  const cardHostNameById = new Map<string, string>();
+  const hostIdSet = new Set<string>();
+
+  for (const h of activeHosts) hostIdSet.add(h.id);
+  for (const card of subscriptionCards) {
+    if (card.channelId) {
+      channelCardById.set(card.channelId, card);
+    } else if (card.hostId) {
+      hostIdSet.add(card.hostId);
+      nativeCardByKey.set(`${card.hostId}::${card.harness}`, card);
+      if (card.hostName) cardHostNameById.set(card.hostId, card.hostName);
+    }
+  }
+  if (currentHostId) hostIdSet.add(currentHostId);
+
+  const orderedHostIds = Array.from(hostIdSet).sort((a, b) => {
+    const aCur = a === currentHostId ? 1 : 0;
+    const bCur = b === currentHostId ? 1 : 0;
+    if (aCur !== bCur) return bCur - aCur;
+    const aOn = hostById.get(a)?.online ? 1 : 0;
+    const bOn = hostById.get(b)?.online ? 1 : 0;
+    if (aOn !== bOn) return bOn - aOn;
+    const aName = hostById.get(a)?.name || cardHostNameById.get(a) || a;
+    const bName = hostById.get(b)?.name || cardHostNameById.get(b) || b;
+    return aName.localeCompare(bName);
+  });
+
+  const hasFactorySubChannels = enabledChannels.some(
+    (c) => c.wireProtocol === 'factory_subscription',
+  );
+  const options: Array<{ value: string; label: string; group: string }> = [];
+
+  for (const hid of orderedHostIds) {
+    const hostObj = hostById.get(hid);
+    const hostName = hostObj?.name || cardHostNameById.get(hid) || hid;
+    const osShort = formatHostOsShort(hostObj?.os);
+    const groupLabel = `本机原生订阅 · ${hostName}${osShort ? ` (${osShort})` : ''}${hostObj && !hostObj.online ? ' · 离线' : ''}`;
+    const missingRepoHint =
+      projectHostIdsForRepo && projectHostIdsForRepo.size > 0 && !projectHostIdsForRepo.has(hid)
+        ? ' · 未登记本仓'
+        : '';
+
+    for (const h of HARNESS_SUBSCRIPTION_ORDER) {
+      const card = nativeCardByKey.get(`${hid}::${h}`);
+      const hasQuota = quotas.some(
+        (q) => q.hostId === hid && q.harness === h && !q.modelKey.startsWith('channel:'),
+      );
+      const cliEntry = hostObj?.clis?.find((c) => c.kind === h);
+      const catEntry = catalogs.find((c) => c.hostId === hid && c.harness === h);
+      const isCurrent = !currentChannelId && currentHostId === hid && currentHarness === h;
+      const isInstalled = cliEntry ? cliEntry.installed !== false : Boolean(catEntry?.installed);
+      const isGhostDroid = h === 'droid' && hasFactorySubChannels && !card && !isCurrent;
+
+      if (!card && !hasQuota && !isCurrent && (!isInstalled || isGhostDroid)) {
+        continue;
+      }
+
+      const quotaHint = card
+        ? formatSubscriptionCardQuotaHint(card)
+        : formatRawQuotaHint(hid, h, quotas, null);
+      const title = HARNESS_SUBSCRIPTION_LABELS[h] || h;
+      options.push({
+        value: `host:${hid}::builtin:${h}`,
+        label: `${title} · ${hostName}${quotaHint ? ` (${quotaHint})` : ''}${missingRepoHint}`,
+        group: groupLabel,
+      });
+    }
+  }
+
+  const factoryChannels = enabledChannels.filter(
+    (ch) => ch.wireProtocol === 'factory_subscription',
+  );
+  const otherChannels = enabledChannels.filter(
+    (ch) => ch.wireProtocol !== 'factory_subscription',
+  );
+
+  for (const ch of factoryChannels) {
+    const card = channelCardById.get(ch.id);
+    const quotaHint = card
+      ? formatSubscriptionCardQuotaHint(card)
+      : formatRawQuotaHint(null, ch.carrierHarness, quotas, ch.id);
+    options.push({
+      value: `channel:${ch.id}`,
+      label: `Factory Droid · ${ch.name}${quotaHint ? ` (${quotaHint})` : ''}`,
+      group: '跨主机共享订阅渠道',
+    });
+  }
+
+  for (const ch of otherChannels) {
+    const card = channelCardById.get(ch.id);
+    const quotaHint = card
+      ? formatSubscriptionCardQuotaHint(card)
+      : formatRawQuotaHint(null, ch.carrierHarness, quotas, ch.id);
+    options.push({
+      value: `channel:${ch.id}`,
+      label: `${ch.name} (${ch.carrierHarness})${quotaHint ? ` · ${quotaHint}` : ''}`,
+      group: '自定义模型渠道',
+    });
+  }
+
+  // Ensure the active selection always has a matching option so StudioSelect never blanks out
+  const currentVal = currentChannelId
+    ? `channel:${currentChannelId}`
+    : currentHostId
+      ? `host:${currentHostId}::builtin:${currentHarness}`
+      : `builtin:${currentHarness}`;
+  if (!options.some((o) => o.value === currentVal)) {
+    const fallbackHostName = currentHostId
+      ? hostById.get(currentHostId)?.name || cardHostNameById.get(currentHostId) || currentHostId
+      : null;
+    options.unshift({
+      value: currentVal,
+      label: currentChannelId
+        ? `渠道 ${currentChannelId}`
+        : `${HARNESS_SUBSCRIPTION_LABELS[currentHarness] || currentHarness}${fallbackHostName ? ` · ${fallbackHostName}` : ''}`,
+      group: currentChannelId ? '自定义模型渠道' : '当前已选订阅',
+    });
+  }
+
+  return { usePerHostNative: true, options };
+}
+
 export function AutomationsUsagePage({
   projects,
   hosts = [],
   tasks = [],
+  quotas = [],
+  sessionTpsByTaskId = {},
   modelChannels = [],
+  modelCatalogs = [],
+  onRefreshModels,
+  onProbeChannelModels,
+  onRefreshChannels,
   onOpenTask,
 }: AutomationsUsagePageProps) {
   const [autos, setAutos] = useState<AutomationItem[]>([]);
@@ -64,7 +449,55 @@ export function AutomationsUsagePage({
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [activeTab, setActiveTab] = useState<'schedules' | 'usage'>('schedules');
+  const [activeTab, setActiveTab] = useState<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'>('schedules');
+  const [learnings, setLearnings] = useState<LearningItem[]>([]);
+  const [episodes, setEpisodes] = useState<LearningEpisodeItem[]>([]);
+  const [episodeCounts, setEpisodeCounts] = useState<{
+    pending: number;
+    distilled: number;
+    skipped: number;
+    total: number;
+  }>({ pending: 0, distilled: 0, skipped: 0, total: 0 });
+  const [foundationStatus, setFoundationStatus] = useState<FoundationStatus | null>(null);
+  const [selfOptStatus, setSelfOptStatus] = useState<CcAgentSelfOptimizationStatus | null>(null);
+  const [residentStatus, setResidentStatus] = useState<ResidentEvolutionStatus | null>(null);
+  const [selectedOptProjectId, setSelectedOptProjectId] = useState<string>('');
+  const [expandedDiffRunId, setExpandedDiffRunId] = useState<string | null>(null);
+  const [runDiffsById, setRunDiffsById] = useState<Record<string, ProjectOptimizationRunDiffResponse>>({});
+  const [loadingDiffRunId, setLoadingDiffRunId] = useState<string | null>(null);
+  const [diffErrorByRunId, setDiffErrorByRunId] = useState<Record<string, string>>({});
+  const [rejectNoteByRunId, setRejectNoteByRunId] = useState<Record<string, string>>({});
+  const [showRejectNoteRunId, setShowRejectNoteRunId] = useState<string | null>(null);
+  const [revisionsByLearningId, setRevisionsByLearningId] = useState<Record<string, LearningRevisionItem[]>>({});
+  const [loadingRevisionsId, setLoadingRevisionsId] = useState<string | null>(null);
+  const [fetchedCatalogs, setFetchedCatalogs] = useState<StoredHarnessCatalogItem[]>([]);
+  const [fetchedChannels, setFetchedChannels] = useState<ModelChannelItem[]>([]);
+  const [subscriptionCards, setSubscriptionCards] = useState<SubscriptionQuotaCardItem[]>([]);
+  // System 1: Self-Evolution Foundation independent refinement model state
+  const [foundExecMode, setFoundExecMode] = useState<'bind' | 'override'>('bind');
+  const [foundHarness, setFoundHarness] = useState<HarnessKind>('codex');
+  const [foundChannelId, setFoundChannelId] = useState<string | null>(null);
+  const [foundModel, setFoundModel] = useState<string>('gpt-5.4');
+  const [foundEffort, setFoundEffort] = useState<string>('high');
+  // System 2: CC-AGENT Self-Optimization independent resident optimizer model state
+  const [optHostId, setOptHostId] = useState<string | null>(null);
+  const [optHarness, setOptHarness] = useState<HarnessKind>('codex');
+  const [optChannelId, setOptChannelId] = useState<string | null>(null);
+  const [optModel, setOptModel] = useState<string>('gpt-5.4');
+  const [optEffort, setOptEffort] = useState<string>('high');
+  const [quickFeedback, setQuickFeedback] = useState('');
+  const [foundationFilter, setFoundationFilter] = useState<
+    'all' | 'persona_style' | 'expression_defect' | 'defect_guardrail' | 'portable_skill'
+  >('all');
+  const [selfOptFilter, setSelfOptFilter] = useState<'all' | 'project_rule' | 'project_skill'>('all');
+  const [evolutionBusy, setEvolutionBusy] = useState<string | null>(null);
+  const optPrimarySavingRef = useRef(false);
+  const isInlineExecSaveBusy =
+    evolutionBusy === 'update-optimizer-primary' ||
+    evolutionBusy === 'update-optimizer-chain' ||
+    evolutionBusy === 'update-foundation-primary' ||
+    evolutionBusy === 'update-foundation-chain';
+  const isGlobalActionBusy = Boolean(evolutionBusy && !isInlineExecSaveBusy);
   const [createOpen, setCreateOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 640));
   const [showAllRuns, setShowAllRuns] = useState(false);
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
@@ -77,23 +510,67 @@ export function AutomationsUsagePage({
   const [prompt, setPrompt] = useState('');
   const [harness, setHarness] = useState<HarnessKind>('codex');
   const [channelId, setChannelId] = useState<string | null>(null);
+  const [autoModel, setAutoModel] = useState<string>('');
+  const [autoEffort, setAutoEffort] = useState<string>('high');
   const [offlinePolicy, setOfflinePolicy] = useState<'queue' | 'skip'>('queue');
-  const enabledChannels = modelChannels.filter((c) => c.enabled);
-  const channelById = new Map(modelChannels.map((c) => [c.id, c]));
+  const effectiveCatalogs = fetchedCatalogs.length > 0 ? fetchedCatalogs : modelCatalogs;
+  const effectiveChannels = fetchedChannels.length > 0 ? fetchedChannels : modelChannels;
+  const enabledChannels = effectiveChannels.filter((c) => c.enabled);
+  const channelById = new Map(effectiveChannels.map((c) => [c.id, c]));
+  const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
+  const hostById = useMemo(() => new Map(activeHosts.map((h) => [h.id, h])), [activeHosts]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const deleteConfirm = useKeyedConfirmArm(3500);
 
-  async function refresh(isManual = false) {
+  async function refresh(isManual = false, overrideOptProjectId?: string) {
     if (isManual) setRefreshing(true);
     setError(null);
+    const targetOptPid = (overrideOptProjectId ?? selectedOptProjectId).trim() || undefined;
     try {
-      const [aRes, uRes] = await Promise.all([automationsApi.list(), usageApi.summary(30)]);
+      const [aRes, uRes, lRes, epRes, mRes, chRes, soRes, subRes] = await Promise.all([
+        automationsApi.list(),
+        usageApi.summary(30),
+        learningsApi.list({ scope: 'all' }).catch(() => null),
+        learningsApi.episodes({ limit: 30 }).catch(() => null),
+        modelsApi.list().catch(() => null),
+        modelChannelsApi.list().catch(() => null),
+        learningsApi.getSelfOptimization(targetOptPid).catch(() => null),
+        typeof usageApi.subscriptions === 'function'
+          ? usageApi
+              .subscriptions({ tzOffsetMinutes: new Date().getTimezoneOffset() })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
       setAutos(aRes.items);
       setRuns(aRes.recentRuns ?? []);
       setUsage(uRes);
+      if (lRes) {
+        setLearnings(lRes.items ?? []);
+        if (lRes.foundation) setFoundationStatus(lRes.foundation);
+        setResidentStatus(lRes.resident ?? null);
+      }
+      if (soRes) {
+        setSelfOptStatus(soRes);
+        if (!selectedOptProjectId && soRes.project?.id) {
+          setSelectedOptProjectId(soRes.project.id);
+        }
+      }
+      if (epRes) {
+        setEpisodes(epRes.items ?? []);
+        setEpisodeCounts(epRes.counts ?? { pending: 0, distilled: 0, skipped: 0, total: 0 });
+      }
+      if (mRes?.items && mRes.items.length > 0) {
+        setFetchedCatalogs(mRes.items);
+      }
+      if (chRes?.items && chRes.items.length > 0) {
+        setFetchedChannels(chRes.items);
+      }
+      if (subRes?.items) {
+        setSubscriptionCards(subRes.items);
+      }
       setLoadFailed(false);
       if (aRes.items.length === 0) {
         setCreateOpen(true);
@@ -107,9 +584,347 @@ export function AutomationsUsagePage({
     }
   }
 
+  async function handleSyncLiveModels(opts?: {
+    hostId?: string | null;
+    channelId?: string | null;
+  }) {
+    setEvolutionBusy('sync-live-models');
+    setError(null);
+    setNotice(null);
+    try {
+      const probeIds = opts?.channelId
+        ? [opts.channelId]
+        : enabledChannels.map((c) => c.id);
+      const [refreshRes, probeResults] = await Promise.all([
+        modelsApi.refresh({}).catch(() => null),
+        Promise.allSettled(
+          probeIds.map((cid) =>
+            modelChannelsApi.probe({
+              channelId: cid,
+              preferredHostId: opts?.hostId ?? undefined,
+              verifyInference: false,
+            }),
+          ),
+        ),
+      ]);
+      const [freshModels, freshChannels, freshSubs] = await Promise.all([
+        modelsApi.list().catch(() => null),
+        modelChannelsApi.list().catch(() => null),
+        typeof usageApi.subscriptions === 'function'
+          ? usageApi
+              .subscriptions({ tzOffsetMinutes: new Date().getTimezoneOffset() })
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (freshModels?.items && freshModels.items.length > 0) {
+        setFetchedCatalogs(freshModels.items);
+      } else if (refreshRes?.items && refreshRes.items.length > 0) {
+        setFetchedCatalogs(refreshRes.items);
+      }
+      if (freshChannels?.items && freshChannels.items.length > 0) {
+        setFetchedChannels(freshChannels.items);
+      }
+      if (freshSubs?.items) {
+        setSubscriptionCards(freshSubs.items);
+      }
+      if (onRefreshChannels) {
+        void onRefreshChannels().catch(() => {});
+      } else if (onRefreshModels && !refreshRes) {
+        void onRefreshModels(opts?.hostId ?? undefined).catch(() => {});
+      }
+      if (onProbeChannelModels && opts?.channelId && probeResults.length === 0) {
+        void onProbeChannelModels(opts.channelId).catch(() => {});
+      }
+
+      const probedOkCount = probeResults.filter(
+        (r) => r.status === 'fulfilled' && r.value?.ok,
+      ).length;
+      const totalCatalogModels = (freshModels?.items ?? refreshRes?.items ?? []).reduce(
+        (acc, c) => acc + (Array.isArray(c.models) ? c.models.length : 0),
+        0,
+      );
+      setNotice(
+        `已实时同步宿主机与订阅模型目录（宿主机目录共 ${totalCatalogModels} 项${probeIds.length > 0 ? `，已探测 ${probedOkCount}/${probeIds.length} 个订阅渠道` : ''}）`,
+      );
+    } catch (err) {
+      setError(formatUiError(err, '同步实时模型目录失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
   useEffect(() => {
     void refresh(false);
   }, []);
+
+  const optimizationRuns = selfOptStatus?.optimizationRuns ?? [];
+  const pendingReviewRuns = useMemo(
+    () => optimizationRuns.filter((r) => r.status === 'review_ready'),
+    [optimizationRuns],
+  );
+  const hasActiveOptRun = useMemo(
+    () => optimizationRuns.some((r) => r.status === 'running' || r.status === 'verifying'),
+    [optimizationRuns],
+  );
+
+  // Bounded live progress polling while an isolated optimization sandbox is running or verifying
+  useEffect(() => {
+    if (activeTab !== 'self_optimize' || !hasActiveOptRun) return;
+    let cancelled = false;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      const targetOptPid = selectedOptProjectId.trim() || undefined;
+      void learningsApi
+        .getSelfOptimization(targetOptPid)
+        .then((soRes) => {
+          if (!cancelled && soRes) {
+            setSelfOptStatus(soRes);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeTab, hasActiveOptRun, selectedOptProjectId]);
+
+  async function toggleOptimizationRunDiff(runId: string, forceReload = false) {
+    if (!forceReload && expandedDiffRunId === runId) {
+      setExpandedDiffRunId(null);
+      return;
+    }
+    setExpandedDiffRunId(runId);
+    if (!forceReload && runDiffsById[runId]) return;
+    setLoadingDiffRunId(runId);
+    setDiffErrorByRunId((prev) => {
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
+    try {
+      const diff = await learningsApi.getOptimizationRunDiff(runId);
+      setRunDiffsById((prev) => ({ ...prev, [runId]: diff }));
+    } catch (err) {
+      setDiffErrorByRunId((prev) => ({
+        ...prev,
+        [runId]: formatUiError(err, '加载沙箱代码 Diff 失败'),
+      }));
+    } finally {
+      setLoadingDiffRunId((prev) => (prev === runId ? null : prev));
+    }
+  }
+
+  async function handleDisposeOptimizationRun(
+    run: ProjectOptimizationRunItem,
+    action: 'merge' | 'discard',
+    note?: string,
+  ) {
+    setEvolutionBusy(`${action}:${run.id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const trimmedNote = note?.trim() || undefined;
+      await learningsApi.disposeOptimizationRun(run.id, action, trimmedNote);
+      setNotice(
+        action === 'merge'
+          ? `已批准并合入优化分支 ${run.branchName || run.id} 至主分支，临时沙箱已自动回收`
+          : trimmedNote
+            ? '已驳回并清理隔离沙箱，驳回原因已写入防重复黑名单并反哺自进化记忆'
+            : '已驳回并清理隔离沙箱',
+      );
+      if (expandedDiffRunId === run.id) setExpandedDiffRunId(null);
+      if (showRejectNoteRunId === run.id) setShowRejectNoteRunId(null);
+      setRejectNoteByRunId((prev) => {
+        const next = { ...prev };
+        delete next[run.id];
+        return next;
+      });
+      await refresh(false, selectedOptProjectId || run.projectId);
+    } catch (err) {
+      setError(
+        formatUiError(
+          err,
+          action === 'merge' ? '合入隔离沙箱分支失败' : '丢弃隔离沙箱失败',
+        ),
+      );
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  // System 1: sync Self-Evolution Foundation refinement model from persisted self_evolution_config
+  const boundFoundHarness = (foundationStatus?.config?.harness || 'codex') as HarnessKind;
+  const boundFoundChannelId = foundationStatus?.config?.channelId ?? null;
+  const boundFoundModel = foundationStatus?.config?.model || '';
+  const boundFoundEffort = foundationStatus?.config?.effort || 'high';
+
+  useEffect(() => {
+    if (foundExecMode !== 'bind') return;
+    if (!foundationStatus?.config) return;
+    setFoundHarness(boundFoundHarness);
+    setFoundChannelId(boundFoundChannelId);
+    if (boundFoundModel) setFoundModel(boundFoundModel);
+    if (boundFoundEffort) setFoundEffort(boundFoundEffort);
+  }, [
+    foundExecMode,
+    boundFoundHarness,
+    boundFoundChannelId,
+    boundFoundModel,
+    boundFoundEffort,
+    foundationStatus?.config,
+  ]);
+
+  // System 2: bidirectionally sync CC-AGENT Self-Optimization optimizer model with resident task (`t-evo-*`)
+  const optTaskMeta = selfOptStatus?.task ?? residentStatus?.task ?? null;
+  const liveResidentTask = optTaskMeta?.id
+    ? tasks.find((t) => t.id === optTaskMeta.id)
+    : undefined;
+  const liveTaskMs = liveResidentTask?.updatedAt ? Date.parse(liveResidentTask.updatedAt) : 0;
+  const optMetaMs = optTaskMeta?.updatedAt ? Date.parse(optTaskMeta.updatedAt) : 0;
+  const preferOptMeta = Boolean(
+    optTaskMeta &&
+      (!liveResidentTask ||
+        (Number.isFinite(optMetaMs) && (!Number.isFinite(liveTaskMs) || optMetaMs >= liveTaskMs))),
+  );
+  const boundOptHarness = (
+    preferOptMeta
+      ? optTaskMeta?.effectiveHarness || optTaskMeta?.harness || 'codex'
+      : liveResidentTask?.stagedSwitch?.targetHarness ||
+        liveResidentTask?.harness ||
+        optTaskMeta?.effectiveHarness ||
+        optTaskMeta?.harness ||
+        'codex'
+  ) as HarnessKind;
+  const boundOptChannelId = preferOptMeta
+    ? (optTaskMeta?.effectiveChannelId ?? optTaskMeta?.channelId ?? null)
+    : liveResidentTask?.stagedSwitch !== undefined && liveResidentTask?.stagedSwitch !== null
+      ? (liveResidentTask.stagedSwitch.targetChannelId ?? null)
+      : liveResidentTask
+        ? (liveResidentTask.channelId ?? null)
+        : (optTaskMeta?.effectiveChannelId ?? optTaskMeta?.channelId ?? null);
+  const boundOptModel = preferOptMeta
+    ? optTaskMeta?.effectiveModel || optTaskMeta?.model || ''
+    : liveResidentTask?.stagedSwitch?.targetModel ||
+      liveResidentTask?.model ||
+      optTaskMeta?.effectiveModel ||
+      optTaskMeta?.model ||
+      '';
+  const boundOptEffort = preferOptMeta
+    ? optTaskMeta?.effectiveEffort || optTaskMeta?.effort || 'high'
+    : liveResidentTask?.stagedSwitch?.targetEffort ||
+      liveResidentTask?.effort ||
+      optTaskMeta?.effectiveEffort ||
+      optTaskMeta?.effort ||
+      'high';
+
+  function applyResidentUpdateToLocalState(updated: ResidentEvolutionStatus) {
+    setResidentStatus(updated);
+    setSelfOptStatus((prev) => {
+      if (!prev) return prev;
+      const sameProject =
+        Boolean(prev.projectConfig) &&
+        Boolean(updated.project?.id) &&
+        prev.project?.id === updated.project?.id;
+      return {
+        ...prev,
+        provisioned: updated.provisioned,
+        project: updated.project ?? prev.project,
+        task: updated.task,
+        automation: updated.automation ?? prev.automation,
+        rotationChain: updated.rotationChain,
+        nextAuditDimension: updated.nextAuditDimension,
+        projectConfig:
+          sameProject && prev.projectConfig
+            ? {
+                ...prev.projectConfig,
+                primaryExecutor: updated.task
+                  ? {
+                      harness: (updated.task.effectiveHarness || updated.task.harness || 'codex') as HarnessKind,
+                      channelId: updated.task.effectiveChannelId ?? updated.task.channelId ?? null,
+                      channelName: updated.task.channelName ?? null,
+                      model: updated.task.effectiveModel || updated.task.model || '',
+                      effort: updated.task.effectiveEffort || updated.task.effort || 'high',
+                    }
+                  : prev.projectConfig.primaryExecutor,
+                fallbackExecutors:
+                  updated.rotationChain?.fallbackExecutors ?? prev.projectConfig.fallbackExecutors,
+                autoPoolFallbackEnabled:
+                  updated.rotationChain?.autoPoolFallbackEnabled ??
+                  prev.projectConfig.autoPoolFallbackEnabled,
+              }
+            : prev.projectConfig,
+      };
+    });
+  }
+
+  const managedProjectOptions = useMemo(() => {
+    const selectedId = selectedOptProjectId || selfOptStatus?.project?.id || '';
+    const showHost = activeHosts.length > 1;
+    if (selfOptStatus?.managedProjects?.length) {
+      return selfOptStatus.managedProjects
+        .filter(
+          (mp) =>
+            mp.projectId === selectedId ||
+            mp.enabled ||
+            !/[\\/]\.cc-worktrees[\\/]/i.test(mp.repoPath || ''),
+        )
+        .map((mp) => {
+          const hName = mp.hostName || hostById.get(mp.hostId)?.name || null;
+          return {
+            value: mp.projectId,
+            label: `${mp.projectName}${showHost && hName ? ` (${hName})` : ''}${mp.enabled ? ' · 已启用' : ''}`,
+          };
+        });
+    }
+    return projects
+      .filter(
+        (p) =>
+          !p.id.startsWith('proj_chat_') &&
+          (p.id === selectedId || !/[\\/]\.cc-worktrees[\\/]/i.test(p.repoPath || '')),
+      )
+      .map((p) => {
+        const hName = hostById.get(p.hostId)?.name || null;
+        return {
+          value: p.id,
+          label: `${p.name}${showHost && hName ? ` (${hName})` : ''}`,
+        };
+      });
+  }, [selfOptStatus?.managedProjects, selfOptStatus?.project?.id, selectedOptProjectId, projects, activeHosts.length, hostById]);
+
+  const boundOptHostId =
+    optTaskMeta?.hostId ?? (selfOptStatus?.project ?? residentStatus?.project)?.hostId ?? null;
+
+  useEffect(() => {
+    if (optPrimarySavingRef.current) return;
+    if (!optTaskMeta && !liveResidentTask) return;
+    setOptHostId((prev) => (prev === boundOptHostId ? prev : boundOptHostId));
+    setOptHarness((prev) => (prev === boundOptHarness ? prev : boundOptHarness));
+    setOptChannelId((prev) => (prev === boundOptChannelId ? prev : boundOptChannelId));
+    if (boundOptModel) {
+      setOptModel((prev) => (prev === boundOptModel ? prev : boundOptModel));
+    }
+    if (boundOptEffort) {
+      setOptEffort((prev) => (prev === boundOptEffort ? prev : boundOptEffort));
+    }
+  }, [boundOptHostId, boundOptHarness, boundOptChannelId, boundOptModel, boundOptEffort, optTaskMeta, liveResidentTask]);
+
+  // Bounded status refresh ONLY while System 1 AI refinement is actively running
+  const aiRefiningActive = Boolean(
+    foundationStatus?.aiRefinement?.running || residentStatus?.aiDistillation?.running,
+  );
+  useEffect(() => {
+    if (!aiRefiningActive) return;
+    const timer = window.setInterval(() => {
+      void refresh(false);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [aiRefiningActive]);
 
   useEffect(() => {
     if (!projectId && projects[0]) setProjectId(projects[0].id);
@@ -152,7 +967,12 @@ export function AutomationsUsagePage({
     setBusyKey('create');
     try {
       const selectedCh = channelId ? channelById.get(channelId) : undefined;
-      const chCat = selectedCh ? resolveChannelModels(selectedCh) : null;
+      const targetProjHostId = projects.find((p) => p.id === pid)?.hostId ?? null;
+      const resolvedCreateCat = selectedCh
+        ? resolveChannelModels(selectedCh, autoModel || undefined, effectiveCatalogs, targetProjHostId)
+        : resolveHarnessModels(effectiveCatalogs, targetProjHostId, harness, autoModel || undefined);
+      const resolvedModel = autoModel.trim() || resolvedCreateCat.defaultModel;
+      const resolvedEffort = autoEffort.trim() || resolvedCreateCat.defaultEffort || 'high';
       const delaySec = Math.max(1, Math.round(parsedDelayMins * 60));
       await automationsApi.create({
         ...(isExistingTaskMode ? { targetTaskId: trimmedTarget } : { projectId: pid }),
@@ -171,7 +991,7 @@ export function AutomationsUsagePage({
         prompt: prompt.trim() || name.trim(),
         harness,
         ...(channelId ? { channelId } : {}),
-        ...(chCat?.defaultModel ? { model: chCat.defaultModel, effort: chCat.defaultEffort } : {}),
+        ...(resolvedModel ? { model: resolvedModel, effort: resolvedEffort } : {}),
         offlinePolicy,
       });
       setName('');
@@ -206,10 +1026,490 @@ export function AutomationsUsagePage({
     if (status === 'revived') return '已自动续跑';
     if (status === 'woken') return '已唤醒';
     if (status === 'healthy_running') return '健康运行中';
+    if (status === 'skipped_busy') return '运行中已跳过';
     if (status === 'queued_offline') return '离线排队';
     if (status === 'skipped_offline') return '离线跳过';
     if (status === 'failed' || status === 'error') return '执行失败';
     return `状态：${status}`;
+  }
+
+  function pickDefaultBackupSlot(
+    targetHostId: string | null,
+    primary: { hostId?: string | null; harness: HarnessKind; channelId: string | null; model: string },
+    existingFallbacks: ExecutorFallbackSlot[],
+    projectHostIdsForRepo?: ReadonlySet<string> | null,
+  ): ExecutorFallbackSlot {
+    const primHost = primary.channelId ? '' : (primary.hostId || targetHostId || '');
+    const usedKeys = new Set<string>([
+      `${primHost}::${primary.harness}::${primary.channelId ?? ''}::${primary.model}`,
+      ...existingFallbacks.map(
+        (f) => `${f.channelId ? '' : (f.hostId || targetHostId || '')}::${f.harness}::${f.channelId ?? ''}::${f.model}`,
+      ),
+    ]);
+    const usedChannelIds = new Set<string>([
+      ...(primary.channelId ? [primary.channelId] : []),
+      ...existingFallbacks.map((f) => f.channelId).filter((id): id is string => Boolean(id)),
+    ]);
+
+    for (const ch of enabledChannels) {
+      if (usedChannelIds.has(ch.id)) continue;
+      const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, targetHostId);
+      const model = cat.defaultModel || ch.models?.[0]?.id || 'gpt-5.4';
+      const key = `::${ch.carrierHarness}::${ch.id}::${model}`;
+      if (!usedKeys.has(key)) {
+        return {
+          harness: ch.carrierHarness,
+          channelId: ch.id,
+          channelName: ch.name,
+          model,
+          effort: cat.defaultEffort || 'high',
+        };
+      }
+    }
+
+    // Also consider healthy peer-host native subscriptions (e.g. Windows Antigravity when Mac Antigravity is primary)
+    for (const card of subscriptionCards) {
+      if (card.channelId || !card.hostId) continue;
+      if (projectHostIdsForRepo && projectHostIdsForRepo.size > 0 && !projectHostIdsForRepo.has(card.hostId)) {
+        continue;
+      }
+      const cardH = card.harness as HarnessKind;
+      if (!HARNESS_SUBSCRIPTION_ORDER.includes(cardH)) continue;
+      if (card.window5h?.status === 'exhausted' || card.windowWeekly?.status === 'exhausted') continue;
+      const cat = resolveHarnessModels(effectiveCatalogs, card.hostId, cardH);
+      const model = cat.defaultModel || 'gpt-5.4';
+      const key = `${card.hostId}::${cardH}::::${model}`;
+      if (!usedKeys.has(key)) {
+        return {
+          ...(card.hostId !== targetHostId
+            ? { hostId: card.hostId, hostName: card.hostName ?? hostById.get(card.hostId)?.name ?? null }
+            : {}),
+          harness: cardH,
+          channelId: null,
+          channelName: null,
+          model,
+          effort: cat.defaultEffort || 'high',
+        };
+      }
+    }
+
+    const builtinOrder: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity', 'dsh'];
+    for (const h of builtinOrder) {
+      if (h === primary.harness && !primary.channelId) continue;
+      const cat = resolveHarnessModels(effectiveCatalogs, targetHostId, h);
+      const model = cat.defaultModel || 'gpt-5.4';
+      const key = `${targetHostId ?? ''}::${h}::::${model}`;
+      if (!usedKeys.has(key)) {
+        return {
+          harness: h,
+          channelId: null,
+          channelName: null,
+          model,
+          effort: cat.defaultEffort || 'high',
+        };
+      }
+    }
+
+    const fallbackH: HarnessKind = primary.harness === 'codex' ? 'claude' : 'codex';
+    const cat = resolveHarnessModels(effectiveCatalogs, targetHostId, fallbackH);
+    return {
+      harness: fallbackH,
+      channelId: null,
+      channelName: null,
+      model: cat.defaultModel || 'opus',
+      effort: cat.defaultEffort || 'high',
+    };
+  }
+
+  function renderRotationChainSection(params: {
+    systemKey: 'foundation' | 'resident';
+    systemLabel: string;
+    hostId: string | null;
+    primary: { hostId?: string | null; harness: HarnessKind; channelId: string | null; model: string };
+    chain: ExecutorRotationChainView | undefined;
+    busy: boolean;
+    projectHostIdsForRepo?: ReadonlySet<string> | null;
+    onSaveChain: (next: {
+      fallbackExecutors: Array<{
+        hostId?: string | null;
+        harness: HarnessKind;
+        channelId?: string | null;
+        model: string;
+        effort?: string;
+      }>;
+      autoPoolFallbackEnabled: boolean;
+    }) => Promise<void>;
+  }) {
+    const {
+      systemKey,
+      systemLabel,
+      hostId: targetHostId,
+      primary,
+      chain,
+      busy,
+      projectHostIdsForRepo,
+      onSaveChain,
+    } = params;
+    const fallbacks = chain?.fallbackExecutors ?? [];
+    const autoPoolEnabled = chain?.autoPoolFallbackEnabled ?? true;
+    const primarySlot = chain?.slots?.[0];
+    const effectiveNext = chain?.effectiveNext ?? null;
+
+    const persistFallbacks = (nextList: ExecutorFallbackSlot[], nextAutoPool = autoPoolEnabled) => {
+      void onSaveChain({
+        fallbackExecutors: nextList.map((item) => ({
+          ...(!item.channelId && item.hostId && item.hostId !== targetHostId
+            ? { hostId: item.hostId }
+            : {}),
+          harness: item.harness,
+          channelId: item.channelId ?? null,
+          model: item.model,
+          effort: item.effort || 'high',
+        })),
+        autoPoolFallbackEnabled: nextAutoPool,
+      });
+    };
+
+    return (
+      <div
+        style={{
+          display: 'grid',
+          gap: 8,
+          paddingTop: 8,
+          borderTop: '1px dashed var(--hair)',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 6,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+              额度耗尽轮转备选链 ({fallbacks.length}/5)
+            </span>
+            {primarySlot && (
+              <Badge tone={primarySlot.healthy ? 'green' : 'amber'}>
+                {primarySlot.healthy
+                  ? primarySlot.usedPercent > 0
+                    ? `主模型健康 · 已用 ${Math.round(primarySlot.usedPercent)}%`
+                    : '主模型额度正常'
+                  : `主模型额度告急 (${Math.round(primarySlot.usedPercent)}%)`}
+              </Badge>
+            )}
+            {effectiveNext?.usedFallback && (
+              <Badge tone="purple">
+                下次自动轮转：
+                {effectiveNext.channelName
+                  ? `${effectiveNext.channelName} · `
+                  : effectiveNext.hostName && effectiveNext.hostId && effectiveNext.hostId !== targetHostId
+                    ? `[${effectiveNext.hostName}] `
+                    : ''}
+                {effectiveNext.harness}/{effectiveNext.model}
+              </Badge>
+            )}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => persistFallbacks(fallbacks, !autoPoolEnabled)}
+            >
+              自动富余池兜底：{autoPoolEnabled ? '已开启' : '已关闭'}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="default"
+              disabled={busy || fallbacks.length >= 5}
+              onClick={() => {
+                const candidate = pickDefaultBackupSlot(
+                  targetHostId,
+                  primary,
+                  fallbacks,
+                  projectHostIdsForRepo,
+                );
+                persistFallbacks([...fallbacks, candidate], autoPoolEnabled);
+              }}
+            >
+              + 添加轮转备选模型
+            </Button>
+          </div>
+        </div>
+
+        {fallbacks.length > 0 && (
+          <div style={{ display: 'grid', gap: 6 }}>
+            {fallbacks.map((slot, idx) => {
+              const slotHealth = chain?.slots?.[idx + 1];
+              const slotHostId = !slot.channelId && slot.hostId ? slot.hostId : targetHostId;
+              const slotHostName =
+                !slot.channelId
+                  ? slotHealth?.hostName ||
+                    slot.hostName ||
+                    (slotHostId ? hostById.get(slotHostId)?.name ?? null : null)
+                  : null;
+              const slotSelectMeta = buildSubscriptionSelectOptions({
+                activeHosts,
+                subscriptionCards,
+                catalogs: effectiveCatalogs,
+                quotas,
+                enabledChannels,
+                currentHostId: slotHostId,
+                currentHarness: slot.harness,
+                currentChannelId: slot.channelId ?? null,
+                projectHostIdsForRepo,
+              });
+              const slotSelectValue = slot.channelId
+                ? `channel:${slot.channelId}`
+                : slotSelectMeta.usePerHostNative && slotHostId
+                  ? `host:${slotHostId}::builtin:${slot.harness}`
+                  : `builtin:${slot.harness}`;
+              const slotCh = slot.channelId ? channelById.get(slot.channelId) : undefined;
+              const slotCat = slotCh
+                ? resolveChannelModels(slotCh, slot.model, effectiveCatalogs, targetHostId)
+                : resolveHarnessModels(effectiveCatalogs, slotHostId, slot.harness, slot.model);
+              const slotModelOptions = slotCat.models.map((m) => ({
+                value: m.id,
+                label: formatModelOptionLabel(m),
+              }));
+              if (slot.model && !slotModelOptions.some((o) => o.value === slot.model)) {
+                slotModelOptions.unshift({ value: slot.model, label: `◎ ${slot.model}` });
+              }
+              const slotEffortsRaw = slotCat.effortsForModel(slot.model || slotCat.defaultModel);
+              const slotEfforts = slotEffortsRaw.length > 0 ? slotEffortsRaw : ['low', 'medium', 'high'];
+              const singleFixed = slotEfforts.length === 1;
+              const slotEffortOptions = slotEfforts.map((e) => ({
+                value: e,
+                label: singleFixed ? `${EFFORT_LABELS[e] || e} (固定)` : EFFORT_LABELS[e] || e,
+              }));
+
+              const updateSlot = (patch: Partial<ExecutorFallbackSlot>) => {
+                const next = fallbacks.map((item, i) => (i === idx ? { ...item, ...patch } : item));
+                persistFallbacks(next, autoPoolEnabled);
+              };
+
+              const moveSlot = (delta: -1 | 1) => {
+                const targetIdx = idx + delta;
+                if (targetIdx < 0 || targetIdx >= fallbacks.length) return;
+                const next = [...fallbacks];
+                const [moved] = next.splice(idx, 1);
+                if (!moved) return;
+                next.splice(targetIdx, 0, moved);
+                persistFallbacks(next, autoPoolEnabled);
+              };
+
+              const pickSmartSlotModel = (
+                cat: ReturnType<typeof resolveHarnessModels>,
+                nextHarness: HarnessKind,
+                nextChannelId: string | null,
+                nextHostId: string | null,
+              ): { model: string; effort: string } => {
+                const primHostKey = primary.channelId ? '' : (primary.hostId || targetHostId || '');
+                const nextHostKey = nextChannelId ? '' : (nextHostId || targetHostId || '');
+                const taken = new Set<string>([
+                  `${primHostKey}::${primary.harness}::${primary.channelId ?? ''}::${primary.model.trim().toLowerCase()}`,
+                  ...fallbacks
+                    .filter((_, i) => i !== idx)
+                    .map(
+                      (f) =>
+                        `${f.channelId ? '' : (f.hostId || targetHostId || '')}::${f.harness}::${f.channelId ?? ''}::${f.model.trim().toLowerCase()}`,
+                    ),
+                ]);
+                const candidates = [
+                  ...(cat.defaultModel ? [cat.defaultModel] : []),
+                  ...cat.models.map((m) => m.id),
+                ].filter((id, i, arr) => Boolean(id) && arr.indexOf(id) === i);
+                const chosenModel =
+                  candidates.find(
+                    (id) =>
+                      !taken.has(
+                        `${nextHostKey}::${nextHarness}::${nextChannelId ?? ''}::${id.trim().toLowerCase()}`,
+                      ),
+                  ) ||
+                  cat.defaultModel ||
+                  slot.model;
+                const effs = cat.effortsForModel(chosenModel);
+                const chosenEffort =
+                  effs.includes(cat.defaultEffort)
+                    ? cat.defaultEffort
+                    : effs.includes('high')
+                      ? 'high'
+                      : effs[effs.length - 1] || cat.defaultEffort || 'high';
+                return { model: chosenModel, effort: chosenEffort };
+              };
+
+              return (
+                <div
+                  key={`${systemKey}_fb_${idx}`}
+                  style={{
+                    display: 'grid',
+                    gap: 6,
+                    padding: '7px 9px',
+                    borderRadius: 6,
+                    background: 'var(--panel)',
+                    border: slotHealth?.isActiveCandidate
+                      ? '1px solid var(--accent, var(--ink))'
+                      : '1px solid var(--hair)',
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <Badge tone="blue">顺位 #{idx + 2}</Badge>
+                      {slotHostName && (activeHosts.length > 1 || slot.hostId) && (
+                        <Badge tone="default">主机 {slotHostName}</Badge>
+                      )}
+                      {slotHealth && (
+                        <Badge tone={slotHealth.healthy ? 'green' : 'amber'}>
+                          {slotHealth.healthy
+                            ? slotHealth.usedPercent > 0
+                              ? `健康 · 已用 ${Math.round(slotHealth.usedPercent)}%`
+                              : '健康可用'
+                            : slotHealth.reason || `额度已满 (${Math.round(slotHealth.usedPercent)}%)`}
+                        </Badge>
+                      )}
+                      {slotHealth?.isActiveCandidate && <Badge tone="purple">当前接管顺位</Badge>}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`上移 ${systemLabel} 顺位 #${idx + 2}`}
+                        disabled={busy || idx === 0}
+                        onClick={() => moveSlot(-1)}
+                      >
+                        ↑
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`下移 ${systemLabel} 顺位 #${idx + 2}`}
+                        disabled={busy || idx === fallbacks.length - 1}
+                        onClick={() => moveSlot(1)}
+                      >
+                        ↓
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`移除 ${systemLabel} 顺位 #${idx + 2}`}
+                        disabled={busy}
+                        onClick={() => persistFallbacks(fallbacks.filter((_, i) => i !== idx), autoPoolEnabled)}
+                      >
+                        移除
+                      </Button>
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))',
+                      gap: 6,
+                    }}
+                  >
+                    <StudioSelect
+                      ariaLabel={`${systemLabel} 轮转备选 #${idx + 2} 执行器`}
+                      value={slotSelectValue}
+                      disabled={busy}
+                      searchable
+                      searchPlaceholder="搜索主机、Antigravity、Codex、Droid 订阅…"
+                      onChange={(raw) => {
+                        const parsed = parseExecutorSelectValue(raw, targetHostId);
+                        if (parsed.kind === 'channel') {
+                          const ch = channelById.get(parsed.channelId);
+                          if (ch) {
+                            const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, targetHostId);
+                            const picked = pickSmartSlotModel(cat, ch.carrierHarness, ch.id, null);
+                            updateSlot({
+                              hostId: null,
+                              hostName: null,
+                              harness: ch.carrierHarness,
+                              channelId: ch.id,
+                              channelName: ch.name,
+                              model: picked.model,
+                              effort: picked.effort,
+                            });
+                          }
+                        } else {
+                          const nextH = parsed.harness;
+                          const nextHostId = parsed.hostId ?? targetHostId;
+                          const cat = resolveHarnessModels(effectiveCatalogs, nextHostId, nextH);
+                          const picked = pickSmartSlotModel(cat, nextH, null, nextHostId);
+                          updateSlot({
+                            hostId: nextHostId && nextHostId !== targetHostId ? nextHostId : null,
+                            hostName:
+                              nextHostId && nextHostId !== targetHostId
+                                ? (hostById.get(nextHostId)?.name ?? null)
+                                : null,
+                            harness: nextH,
+                            channelId: null,
+                            channelName: null,
+                            model: picked.model,
+                            effort: picked.effort,
+                          });
+                        }
+                      }}
+                      options={slotSelectMeta.options}
+                    />
+                    <StudioSelect
+                      ariaLabel={`${systemLabel} 轮转备选 #${idx + 2} 模型`}
+                      value={slot.model || slotCat.defaultModel}
+                      disabled={busy || slotModelOptions.length === 0}
+                      searchable
+                      allowCustomValue
+                      searchPlaceholder="搜索模型 ID 或直接输入新模型…"
+                      onChange={(nextModel) => {
+                        const effList = slotCat.effortsForModel(nextModel);
+                        const nextEff = effList.includes(slot.effort)
+                          ? slot.effort
+                          : effList.includes('high')
+                            ? 'high'
+                            : effList[effList.length - 1] || 'high';
+                        updateSlot({ model: nextModel, effort: nextEff });
+                      }}
+                      options={slotModelOptions}
+                    />
+                    <StudioSelect
+                      ariaLabel={`${systemLabel} 轮转备选 #${idx + 2} 思考档位`}
+                      value={
+                        slotEffortOptions.some((o) => o.value === slot.effort)
+                          ? slot.effort
+                          : slotEffortOptions[0]?.value || 'high'
+                      }
+                      disabled={busy || singleFixed}
+                      onChange={(nextEffort) => updateSlot({ effort: nextEffort })}
+                      options={slotEffortOptions}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+          顺位策略：主模型 → 备选顺位 #2…#{Math.max(2, fallbacks.length + 1)} →{' '}
+          {autoPoolEnabled ? '同宿主机富余订阅自动兜底' : '已关闭富余池自动兜底'}；备选接管不改动主绑定，主模型额度恢复后下次自动回切。
+        </div>
+      </div>
+    );
   }
 
   const visibleRuns = showAllRuns ? runs : runs.slice(0, 12);
@@ -237,11 +1537,44 @@ export function AutomationsUsagePage({
             <button
               type="button"
               role="tab"
+              aria-selected={activeTab === 'subscriptions'}
+              className={activeTab === 'subscriptions' ? 'active' : ''}
+              onClick={() => setActiveTab('subscriptions')}
+            >
+              订阅额度
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={activeTab === 'usage'}
               className={activeTab === 'usage' ? 'active' : ''}
               onClick={() => setActiveTab('usage')}
             >
               用量统计
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'evolution'}
+              className={activeTab === 'evolution' ? 'active' : ''}
+              onClick={() => setActiveTab('evolution')}
+            >
+              自进化记忆 ({learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'self_optimize'}
+              className={activeTab === 'self_optimize' ? 'active' : ''}
+              onClick={() => setActiveTab('self_optimize')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+            >
+              <span>
+                CC-AGENT 自优化 ({learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})
+              </span>
+              {pendingReviewRuns.length > 0 && (
+                <Badge tone="purple">待确认 {pendingReviewRuns.length}</Badge>
+              )}
             </button>
           </div>
           <Button
@@ -276,14 +1609,3114 @@ export function AutomationsUsagePage({
         </Banner>
       )}
 
+      {activeTab === 'subscriptions' && (
+        <SubscriptionQuotaDashboard
+          embedded
+          hosts={hosts}
+          quotas={quotas}
+          modelChannels={effectiveChannels}
+          sessionTpsByTaskId={sessionTpsByTaskId}
+          onOpenUsageAnalytics={() => setActiveTab('usage')}
+        />
+      )}
+
       {activeTab === 'usage' && (
         <UsageAnalyticsPage
           embedded
           projects={projects}
           hosts={hosts}
-          modelChannels={modelChannels}
+          modelChannels={effectiveChannels}
+          onOpenSubscriptionBoard={() => setActiveTab('subscriptions')}
           onOpenTask={onOpenTask}
         />
+      )}
+
+      {activeTab === 'evolution' && (
+        <div style={{ display: 'grid', gap: 12 }}>
+          <Card title="个人自进化记忆底座（经验沉淀 · 人类表达缺陷洗炼 · 专属助手养成）">
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'grid', gap: 4, minWidth: 0, flex: '1 1 260px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ color: 'var(--ink)' }}>System 1 · 个人自进化记忆底座</strong>
+                    <Badge tone="purple">跨全项目个人助手底座</Badge>
+                    <Badge tone={foundationStatus?.config?.hostOnline !== false ? 'green' : 'amber'}>
+                      {foundationStatus?.config?.hostName
+                        ? `${foundationStatus.config.hostName} ${foundationStatus.config.hostOnline ? '在线' : '离线'}`
+                        : '底座就绪'}
+                    </Badge>
+                    {foundationStatus?.automation && (
+                      <Badge tone={foundationStatus.automation.enabled ? 'purple' : 'default'}>
+                        定时增量洗炼 {foundationStatus.automation.cronExpr}
+                      </Badge>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={Boolean(evolutionBusy)}
+                      onClick={async () => {
+                        const nextEnabled = !(foundationStatus?.config?.autoRefineEnabled ?? true);
+                        setEvolutionBusy('toggle-auto-refine');
+                        setError(null);
+                        setNotice(null);
+                        try {
+                          const updated = await learningsApi.updateFoundationExecutor({
+                            autoRefineEnabled: nextEnabled,
+                          });
+                          setFoundationStatus(updated);
+                          setNotice(
+                            nextEnabled
+                              ? '已开启底座定时增量 AI 洗炼（宿主机上线及每小时自动增量采集并洗炼高信号经验）'
+                              : '已暂停底座定时增量 AI 洗炼（仍可手动点击「AI 模型洗炼」）',
+                          );
+                        } catch (err) {
+                          setError(formatUiError(err, '切换自动后台洗炼状态失败'));
+                        } finally {
+                          setEvolutionBusy(null);
+                        }
+                      }}
+                    >
+                      {(foundationStatus?.config?.autoRefineEnabled ?? true)
+                        ? '自动后台洗炼：已开启'
+                        : '自动后台洗炼：已暂停'}
+                    </Button>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--dim)' }}>
+                    持续记录你在所有项目中的日常开发经验与「作为人类表达的简写/隐含意图缺陷」，经独立模型洗炼为你的专属助手画像，也是「CC-AGENT 自优化」系统的底层记忆底座。
+                  </div>
+                  {(foundationStatus?.aiRefinement || residentStatus?.aiDistillation) && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--dim)' }}>
+                      {aiRefiningActive ? (
+                        <Badge tone="purple">
+                          底座 AI 洗炼运行中 ·{' '}
+                          {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.harness}/
+                          {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.model}
+                        </Badge>
+                      ) : (foundationStatus?.aiRefinement?.lastStatus ?? residentStatus?.aiDistillation?.lastStatus) === 'completed' ? (
+                        <Badge tone="green">
+                          最近 AI 洗炼完成 ·{' '}
+                          {formatDateTimeSafe(
+                            foundationStatus?.aiRefinement?.lastRunAt ?? residentStatus?.aiDistillation?.lastRunAt,
+                          )}
+                        </Badge>
+                      ) : (foundationStatus?.aiRefinement?.lastStatus ?? residentStatus?.aiDistillation?.lastStatus) === 'failed' ? (
+                        <Badge tone="amber">最近 AI 洗炼异常（待洗炼物料已保留）</Badge>
+                      ) : null}
+                      {foundationStatus?.config?.lastRefineNote && (
+                        <span>{foundationStatus.config.lastRefineNote}</span>
+                      )}
+                      {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.usedFallback &&
+                        (foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.fallbackReason && (
+                          <span style={{ color: 'var(--amber, #d97706)' }}>
+                            {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.fallbackReason}
+                          </span>
+                        )}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    loading={evolutionBusy === 'refine-ai'}
+                    loadingLabel="派发 AI 洗炼…"
+                    disabled={Boolean(evolutionBusy) || aiRefiningActive}
+                    onClick={async () => {
+                      setEvolutionBusy('refine-ai');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        const overrideSpec: DistillationExecutorSpec | undefined =
+                          foundExecMode === 'override' && foundModel.trim()
+                            ? {
+                                harness: foundHarness,
+                                channelId: foundChannelId,
+                                model: foundModel.trim(),
+                                effort: foundEffort,
+                              }
+                            : undefined;
+                        const res = await learningsApi.refineFoundationWithAi({
+                          maxBatches: 2,
+                          ...(overrideSpec ? { executorOverride: overrideSpec } : {}),
+                        });
+                        if (res.foundation) setFoundationStatus(res.foundation);
+                        if (res.triggered) {
+                          setNotice(
+                            `已启动底座 AI 语义洗炼（${res.executor?.channelName ? `${res.executor.channelName} · ` : ''}${res.executor?.harness}/${res.executor?.model}，本批 ${res.candidateCount} 条经验与表达物料${res.executor?.usedFallback && res.executor.fallbackReason ? ` · ${res.executor.fallbackReason}` : ''}）`,
+                          );
+                        } else if (res.reason === 'no_pending_episodes') {
+                          setNotice('当前没有待 AI 洗炼的高信号物料（所有有效物料已转化完毕）');
+                        } else if (res.reason === 'already_running') {
+                          setNotice('底座 AI 洗炼会话正在后台运行，完成后自动刷新记忆库');
+                        } else if (res.reason === 'host_offline') {
+                          setError('当前无在线宿主机，无法启动底座 AI 洗炼');
+                        }
+                        await refresh(false);
+                      } catch (err) {
+                        setError(formatUiError(err, '触发底座 AI 语义洗炼失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    AI 模型洗炼
+                    {(foundationStatus?.aiRefinement?.pendingHighSignalCount ??
+                      residentStatus?.aiDistillation?.pendingHighSignalCount ??
+                      episodeCounts.pending) > 0
+                      ? ` (${
+                          foundationStatus?.aiRefinement?.pendingHighSignalCount ??
+                          residentStatus?.aiDistillation?.pendingHighSignalCount ??
+                          episodeCounts.pending
+                        })`
+                      : ''}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    loading={evolutionBusy === 'run-pipeline'}
+                    loadingLabel="清洗洗炼中…"
+                    disabled={Boolean(evolutionBusy)}
+                    onClick={async () => {
+                      setEvolutionBusy('run-pipeline');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        const overrideSpec: DistillationExecutorSpec | undefined =
+                          foundExecMode === 'override' && foundModel.trim()
+                            ? {
+                                harness: foundHarness,
+                                channelId: foundChannelId,
+                                model: foundModel.trim(),
+                                effort: foundEffort,
+                              }
+                            : undefined;
+                        const res = await learningsApi.runPipeline({
+                          includeExternalTranscripts: true,
+                          triggerAiDistill: true,
+                          ...(overrideSpec ? { executorOverride: overrideSpec } : {}),
+                        });
+                        const aiNote = res.aiDistillation?.triggered
+                          ? `；已启动底座 AI 语义洗炼（${res.aiDistillation.executor?.harness}/${res.aiDistillation.executor?.model}${res.aiDistillation.executor?.usedFallback ? ' · 备用订阅兜底' : ''}，批次 ${res.aiDistillation.candidateCount} 条）`
+                          : '';
+                        setNotice(
+                          `历史清洗关联完成：清洗 ${res.stats.cleanedTurnCount} 条对话（剔除噪声 ${res.stats.droppedNoiseCount}、脱敏 ${res.stats.secretsRedactedCount}），关联 ${res.stats.correlatedArcCount} 条因果弧，强化 ${res.updatedLearningCount} 条记忆${aiNote}`,
+                        );
+                        await refresh(false);
+                      } catch (err) {
+                        setError(formatUiError(err, '执行历史对话清洗洗炼失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    运行历史清洗洗炼
+                  </Button>
+                </div>
+              </div>
+
+              {(() => {
+                const foundationHostId =
+                  foundationStatus?.config?.hostId ??
+                  activeHosts.find((h) => h.online)?.id ??
+                  activeHosts[0]?.id ??
+                  null;
+                const foundSubSelect = buildSubscriptionSelectOptions({
+                  activeHosts,
+                  subscriptionCards,
+                  catalogs: effectiveCatalogs,
+                  quotas,
+                  enabledChannels,
+                  currentHostId: foundationHostId,
+                  currentHarness: foundHarness,
+                  currentChannelId: foundChannelId,
+                });
+                const foundExecSelectValue = foundChannelId
+                  ? `channel:${foundChannelId}`
+                  : foundSubSelect.usePerHostNative && foundationHostId
+                    ? `host:${foundationHostId}::builtin:${foundHarness}`
+                    : `builtin:${foundHarness}`;
+                const activeCh = foundChannelId ? channelById.get(foundChannelId) : undefined;
+                const resolvedCat = activeCh
+                  ? resolveChannelModels(activeCh, foundModel, effectiveCatalogs, foundationHostId)
+                  : resolveHarnessModels(effectiveCatalogs, foundationHostId, foundHarness, foundModel);
+                const exactHostCat =
+                  !activeCh && foundationHostId
+                    ? effectiveCatalogs.find(
+                        (c) => c.hostId === foundationHostId && c.harness === foundHarness,
+                      )
+                    : undefined;
+                const installedPeerHost =
+                  !activeCh && exactHostCat?.installed === false
+                    ? activeHosts.find(
+                        (h) =>
+                          h.id !== foundationHostId &&
+                          effectiveCatalogs.some(
+                            (c) => c.hostId === h.id && c.harness === foundHarness && c.installed,
+                          ),
+                      )
+                    : undefined;
+                const modelOptions = resolvedCat.models.map((m) => ({
+                  value: m.id,
+                  label: formatModelOptionLabel(m),
+                }));
+                if (foundModel && !modelOptions.some((o) => o.value === foundModel)) {
+                  modelOptions.unshift({ value: foundModel, label: `◎ ${foundModel}` });
+                }
+                const availableEfforts = resolvedCat.effortsForModel(foundModel || resolvedCat.defaultModel);
+                const resolvedEfforts = availableEfforts.length > 0 ? availableEfforts : ['low', 'medium', 'high'];
+                const singleFixedEffort = resolvedEfforts.length === 1;
+                const effortOptions = resolvedEfforts.map((e) => {
+                  const baseLabel = EFFORT_LABELS[e] || e;
+                  return {
+                    value: e,
+                    label: singleFixedEffort ? `${baseLabel} (固定)` : baseLabel,
+                  };
+                });
+
+                const matchingQuota = quotas.find((q) => {
+                  if (foundationHostId && q.hostId !== foundationHostId) return false;
+                  if (foundChannelId) return q.modelKey === `channel:${foundChannelId}`;
+                  if (foundHarness === 'antigravity') {
+                    const poolKey = /(?:claude|gpt)/i.test(foundModel) ? 'claude-gpt-models' : 'gemini-models';
+                    return q.harness === 'antigravity' && q.modelKey === poolKey;
+                  }
+                  return q.harness === foundHarness && !q.modelKey.startsWith('channel:');
+                });
+                const selectedQuotaExhausted =
+                  Boolean(matchingQuota) &&
+                  (matchingQuota?.status === 'exhausted' || (matchingQuota?.usedPercent ?? 0) >= 95);
+
+                const applyFoundationExecChange = async (
+                  nextHarness: HarnessKind,
+                  nextChannelId: string | null,
+                  nextModel: string,
+                  nextEffort: string,
+                  overrideHostId?: string | null,
+                ) => {
+                  const targetHost = overrideHostId !== undefined ? overrideHostId : foundationHostId;
+                  setFoundHarness(nextHarness);
+                  setFoundChannelId(nextChannelId);
+                  setFoundModel(nextModel);
+                  setFoundEffort(nextEffort);
+                  if (foundExecMode === 'override' && overrideHostId === undefined) return;
+                  setEvolutionBusy('update-foundation-primary');
+                  setError(null);
+                  setNotice(null);
+                  try {
+                    const updated = await learningsApi.updateFoundationExecutor({
+                      hostId: targetHost,
+                      harness: nextHarness,
+                      channelId: nextChannelId,
+                      model: nextModel,
+                      effort: nextEffort,
+                    });
+                    setFoundationStatus(updated);
+                    const chLabel = nextChannelId ? channelById.get(nextChannelId)?.name : null;
+                    const hostLabel = targetHost
+                      ? activeHosts.find((h) => h.id === targetHost)?.name
+                      : null;
+                    setNotice(
+                      `已保存自进化底座洗炼模型：${hostLabel ? `[${hostLabel}] ` : ''}${chLabel ? `${chLabel} · ` : ''}${nextHarness}/${nextModel} (${nextEffort})（独立于 CC-AGENT 自优化管家）`,
+                    );
+                  } catch (err) {
+                    setError(formatUiError(err, '保存自进化底座洗炼模型失败'));
+                  } finally {
+                    setEvolutionBusy(null);
+                  }
+                };
+
+                return (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gap: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--well)',
+                      border: '1px solid var(--hair)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                          自进化底座洗炼模型
+                        </span>
+                        <Badge tone="default">共 {modelOptions.length} 个可选模型</Badge>
+                        <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                          {foundExecMode === 'bind'
+                            ? '专门负责洗炼全项目开发经验与人类表达缺陷，独立于 CC-AGENT 自优化管家，配额耗尽自动兜底'
+                            : '仅对下次「AI 模型洗炼 / 运行历史清洗洗炼」临时生效，不改动底座绑定'}
+                        </span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          loading={evolutionBusy === 'sync-live-models'}
+                          loadingLabel="同步模型中…"
+                          disabled={Boolean(evolutionBusy)}
+                          onClick={() =>
+                            void handleSyncLiveModels({
+                              hostId: foundationHostId,
+                              channelId: foundChannelId,
+                            })
+                          }
+                        >
+                          刷新实时模型
+                        </Button>
+                        <div className="v3-segmented" role="group" aria-label="底座洗炼模型生效模式">
+                          <button
+                            type="button"
+                            className={foundExecMode === 'bind' ? 'active' : ''}
+                            onClick={() => setFoundExecMode('bind')}
+                          >
+                            持久化绑定底座
+                          </button>
+                          <button
+                            type="button"
+                            className={foundExecMode === 'override' ? 'active' : ''}
+                            onClick={() => setFoundExecMode('override')}
+                          >
+                            仅本次临时改选
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                        gap: 8,
+                      }}
+                    >
+                      {activeHosts.length > 1 && (
+                        <StudioSelect
+                          ariaLabel="选择自进化底座运行宿主机"
+                          value={foundationHostId ?? ''}
+                          disabled={evolutionBusy === 'update-foundation-primary'}
+                          onChange={(nextHostId) => {
+                            void applyFoundationExecChange(
+                              foundHarness,
+                              foundChannelId,
+                              foundModel || resolvedCat.defaultModel,
+                              foundEffort,
+                              nextHostId || null,
+                            );
+                          }}
+                          options={activeHosts.map((h) => ({
+                            value: h.id,
+                            label: `${h.name}${h.online ? ' · 在线' : ' · 离线'}`,
+                          }))}
+                        />
+                      )}
+                      <StudioSelect
+                        ariaLabel="选择自进化底座洗炼执行器"
+                        value={foundExecSelectValue}
+                        disabled={evolutionBusy === 'update-foundation-primary'}
+                        searchable
+                        searchPlaceholder="搜索主机、Antigravity、Codex、Droid 订阅…"
+                        onChange={(raw) => {
+                          const parsed = parseExecutorSelectValue(raw, foundationHostId);
+                          if (parsed.kind === 'channel') {
+                            const ch = channelById.get(parsed.channelId);
+                            if (ch) {
+                              const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, foundationHostId);
+                              void applyFoundationExecChange(
+                                ch.carrierHarness,
+                                ch.id,
+                                cat.defaultModel || foundModel,
+                                cat.defaultEffort || 'high',
+                              );
+                            }
+                          } else {
+                            const nextH = parsed.harness;
+                            const nextHostId = parsed.hostId ?? foundationHostId;
+                            const cat = resolveHarnessModels(effectiveCatalogs, nextHostId, nextH);
+                            void applyFoundationExecChange(
+                              nextH,
+                              null,
+                              cat.defaultModel || foundModel,
+                              cat.defaultEffort || 'high',
+                              nextHostId && nextHostId !== foundationHostId ? nextHostId : undefined,
+                            );
+                          }
+                        }}
+                        options={foundSubSelect.options}
+                      />
+                      <StudioSelect
+                        ariaLabel="选择自进化底座洗炼模型"
+                        value={foundModel || resolvedCat.defaultModel}
+                        disabled={evolutionBusy === 'update-foundation-primary' || modelOptions.length === 0}
+                        searchable
+                        allowCustomValue
+                        searchPlaceholder="搜索模型 ID 或名称（支持直接输入新模型 ID）…"
+                        onChange={(nextModel) => {
+                          const effList = resolvedCat.effortsForModel(nextModel);
+                          const nextEff = effList.includes(foundEffort)
+                            ? foundEffort
+                            : effList.includes('high')
+                              ? 'high'
+                              : effList[effList.length - 1] || 'high';
+                          void applyFoundationExecChange(foundHarness, foundChannelId, nextModel, nextEff);
+                        }}
+                        options={modelOptions}
+                      />
+                      <StudioSelect
+                        ariaLabel="选择自进化底座洗炼思考档位"
+                        value={effortOptions.some((o) => o.value === foundEffort) ? foundEffort : effortOptions[0]?.value || 'high'}
+                        disabled={evolutionBusy === 'update-foundation-primary' || singleFixedEffort}
+                        onChange={(nextEffort) => {
+                          void applyFoundationExecChange(
+                            foundHarness,
+                            foundChannelId,
+                            foundModel || resolvedCat.defaultModel,
+                            nextEffort,
+                          );
+                        }}
+                        options={effortOptions}
+                      />
+                    </div>
+
+                    {installedPeerHost && (
+                      <FieldHint tone="warn">
+                        <span>
+                          当前宿主机未安装 {foundHarness.toUpperCase()} CLI，但 {installedPeerHost.name}{' '}
+                          {installedPeerHost.online ? '在线且已安装' : '已安装'}。
+                        </span>{' '}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={Boolean(evolutionBusy)}
+                          onClick={() =>
+                            void applyFoundationExecChange(
+                              foundHarness,
+                              foundChannelId,
+                              foundModel || resolvedCat.defaultModel,
+                              foundEffort,
+                              installedPeerHost.id,
+                            )
+                          }
+                        >
+                          切换宿主机至 {installedPeerHost.name}
+                        </Button>
+                      </FieldHint>
+                    )}
+
+                    {selectedQuotaExhausted && (
+                      <FieldHint>
+                        当前所选订阅配额已满（{Math.round(matchingQuota?.usedPercent ?? 100)}%），触发 AI 洗炼时将按下方轮转备选链自动切换兜底，不改动主绑定配置。
+                      </FieldHint>
+                    )}
+
+                    {renderRotationChainSection({
+                      systemKey: 'foundation',
+                      systemLabel: '自进化底座',
+                      hostId: foundationHostId,
+                      primary: {
+                        hostId: foundationHostId,
+                        harness: foundHarness,
+                        channelId: foundChannelId,
+                        model: foundModel || resolvedCat.defaultModel,
+                      },
+                      chain: foundationStatus?.rotationChain,
+                      busy: evolutionBusy === 'update-foundation-chain',
+                      onSaveChain: async ({ fallbackExecutors, autoPoolFallbackEnabled }) => {
+                        const optimisticSlots: ExecutorFallbackSlot[] = fallbackExecutors.map((item) => ({
+                          ...(item.hostId
+                            ? { hostId: item.hostId, hostName: hostById.get(item.hostId)?.name ?? null }
+                            : {}),
+                          harness: item.harness,
+                          channelId: item.channelId ?? null,
+                          channelName: item.channelId ? (channelById.get(item.channelId)?.name ?? null) : null,
+                          model: item.model,
+                          effort: item.effort || 'high',
+                        }));
+                        setFoundationStatus((prev) =>
+                          prev && prev.rotationChain
+                            ? {
+                                ...prev,
+                                rotationChain: {
+                                  ...prev.rotationChain,
+                                  fallbackExecutors: optimisticSlots,
+                                  autoPoolFallbackEnabled,
+                                },
+                              }
+                            : prev,
+                        );
+                        setEvolutionBusy('update-foundation-chain');
+                        setError(null);
+                        setNotice(null);
+                        try {
+                          const updated = await learningsApi.updateFoundationExecutor({
+                            fallbackExecutors,
+                            autoPoolFallbackEnabled,
+                          });
+                          setFoundationStatus(updated);
+                          setNotice(
+                            `已更新自进化底座轮转备选链（${updated.rotationChain?.fallbackExecutors.length ?? fallbackExecutors.length} 个备选模型，富余池兜底：${autoPoolFallbackEnabled ? '开' : '关'}）`,
+                          );
+                        } catch (err) {
+                          setError(formatUiError(err, '保存自进化底座轮转备选链失败'));
+                        } finally {
+                          setEvolutionBusy(null);
+                        }
+                      },
+                    })}
+                  </div>
+                );
+              })()}
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+                  gap: 8,
+                  paddingTop: 4,
+                  borderTop: '1px solid var(--hair)',
+                }}
+              >
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>个人风格习惯</div>
+                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
+                    {foundationStatus?.globalCounts?.personaStyle ??
+                      learnings.filter((l) => l.status === 'applied' && l.category === 'persona_style').length}
+                  </strong>
+                </div>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>人类表达缺陷转译</div>
+                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
+                    {foundationStatus?.globalCounts?.expressionDefect ??
+                      learnings.filter((l) => l.status === 'applied' && l.category === 'expression_defect').length}
+                  </strong>
+                </div>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>工程盲区护栏</div>
+                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
+                    {foundationStatus?.globalCounts?.defectGuardrail ??
+                      learnings.filter((l) => l.status === 'applied' && l.category === 'defect_guardrail').length}
+                  </strong>
+                </div>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>跨项目全局技能</div>
+                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
+                    {foundationStatus?.globalCounts?.portableSkill ??
+                      learnings.filter((l) => l.status === 'applied' && l.category === 'portable_skill').length}
+                  </strong>
+                </div>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--dim)' }}>清洗关联物料</div>
+                  <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
+                    {episodeCounts.total || foundationStatus?.episodeCounts?.total || 0}
+                    <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--dim)', marginLeft: 4 }}>
+                      (待洗炼 {episodeCounts.pending || foundationStatus?.episodeCounts?.pending || 0})
+                    </span>
+                  </strong>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--panel)',
+                  border: '1px solid var(--hair)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
+                  <Badge tone="purple">
+                    首轮核心槽位 {foundationStatus?.slotBudget?.turn1CoreUsed ?? 0}/{foundationStatus?.slotBudget?.turn1CoreMax ?? 14}
+                  </Badge>
+                  <Badge tone="blue">
+                    领域动态挂载 {foundationStatus?.slotBudget?.domainTriggeredCount ?? 0}
+                  </Badge>
+                  <Badge tone="default">
+                    按需全局技能 {foundationStatus?.slotBudget?.onDemandSkillCount ?? 0}
+                  </Badge>
+                  <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                    防 SkillFlow 碎片化：超额规则自动按领域动态挂载，低效用条目自动降级
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    loading={evolutionBusy === 'promote-cross'}
+                    loadingLabel="扫描晋升中…"
+                    disabled={Boolean(evolutionBusy)}
+                    onClick={async () => {
+                      setEvolutionBusy('promote-cross');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        const res = await learningsApi.promoteCrossProject();
+                        setNotice(
+                          res.promotedCount > 0
+                            ? `已跨项目晋升 ${res.promotedCount} 条同构经验至全局自进化底座并同步至宿主机 ~/.agents/`
+                            : '当前暂无新增跨 ≥2 个项目验证同构的待晋升规则',
+                        );
+                        await refresh(false);
+                      } catch (err) {
+                        setError(formatUiError(err, '执行跨项目共性晋升失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    跨项目共性晋升
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    loading={evolutionBusy === 'recompute-routing'}
+                    loadingLabel="重算中…"
+                    disabled={Boolean(evolutionBusy)}
+                    onClick={async () => {
+                      setEvolutionBusy('recompute-routing');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        const res = await learningsApi.recomputeRoutingPriors(foundationStatus?.config?.hostId ?? undefined);
+                        setNotice(
+                          `已重算个人跨引擎胜率（采集跨引擎救场 ${res.harvested.rescueHarvested} 条、黄金一次过 ${res.harvested.goldenHarvested} 条，共 ${res.priors.length} 项路由先验）`,
+                        );
+                        await refresh(false);
+                      } catch (err) {
+                        setError(formatUiError(err, '重算跨引擎路由先验失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    刷新跨引擎胜率
+                  </Button>
+                </div>
+              </div>
+
+              {(foundationStatus?.routingPriors?.length ?? 0) > 0 && (
+                <details
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--well)',
+                    border: '1px solid var(--hair)',
+                    fontSize: 12,
+                  }}
+                >
+                  <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--ink)' }}>
+                    个人跨引擎胜率与路由先验 — MGM 图式对比 ({foundationStatus!.routingPriors!.length} 项)
+                  </summary>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                      gap: 6,
+                      marginTop: 8,
+                    }}
+                  >
+                    {foundationStatus!.routingPriors!.slice(0, 6).map((rp) => (
+                      <div
+                        key={rp.id}
+                        style={{
+                          padding: '7px 9px',
+                          borderRadius: 6,
+                          background: 'var(--panel)',
+                          border: '1px solid var(--hair)',
+                          display: 'grid',
+                          gap: 3,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                          <Badge tone="blue">{TASK_DOMAIN_LABELS[rp.taskDomain] || rp.taskDomain}</Badge>
+                          <Badge tone={rp.compositeScore >= 0.6 ? 'green' : 'default'}>
+                            综合 {Math.round(rp.compositeScore * 100)}%
+                          </Badge>
+                        </div>
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+                          {rp.channelName ? `${rp.channelName} · ` : ''}
+                          {rp.harness}/{rp.model}
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+                          样本 {rp.sampleCount} · 一次通过 {Math.round(rp.oneShotSuccessRate * 100)}% · 救场胜率 {Math.round(rp.switchInWinRate * 100)}%
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+
+              {(foundationStatus?.recentRuns?.length ?? 0) > 0 && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gap: 6,
+                    paddingTop: 6,
+                    borderTop: '1px solid var(--hair)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                    <span style={{ fontWeight: 600, color: 'var(--ink)' }}>近期底座定时洗炼记录</span>
+                    <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                      累计调度：{foundationStatus?.automation?.runCount ?? 0} 次
+                    </span>
+                  </div>
+                  <div style={{ display: 'grid', gap: 4 }}>
+                    {foundationStatus!.recentRuns!.slice(0, 4).map((run) => (
+                      <div
+                        key={run.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          background: 'var(--well)',
+                          border: '1px solid var(--hair)',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                          <Badge
+                            tone={
+                              run.status === 'woken' || run.status === 'dispatched' || run.status === 'healthy_running'
+                                ? 'green'
+                                : run.status === 'failed'
+                                  ? 'red'
+                                  : 'default'
+                            }
+                          >
+                            {formatRunStatus(run.status)}
+                          </Badge>
+                          <span style={{ color: 'var(--text)' }}>{run.note || run.id}</span>
+                        </div>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                          {formatDateTimeSafe(run.triggeredAt)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  paddingTop: 6,
+                  borderTop: '1px solid var(--hair)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Badge tone="green">全项目自动注入</Badge>
+                  <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                    已自动覆盖全部现有项目（
+                    {foundationStatus?.autoInjectedProjectCount ??
+                      projects.filter((p) => !p.id.startsWith('proj_chat_')).length}{' '}
+                    个）及后续新建/自动发现项目，无需手动选择：主会话首轮自动挂载个人风格、人类表达意图转译与盲区护栏，宿主机全局{' '}
+                    <code className="mono">~/.agents/</code> 实时同步，无{' '}
+                    <code className="mono">AGENTS.md</code> 的新项目自动初始化三端规范（绝不覆盖已有自定义规范）。
+                  </span>
+                </div>
+              </div>
+            </div>
+          </Card>
+
+          <Card
+            title={`个人自进化底座记忆库：个人风格 · 人类表达转译 · 盲区护栏 · 跨项目技能 (${learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})`}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                全局个人助手基座自动注入所有项目首轮会话；跨项目技能同步至宿主机 <code className="mono">~/.agents/skills/</code>
+              </span>
+              <div className="v3-segmented" role="group" aria-label="筛选底座记忆分类" style={{ flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={foundationFilter === 'all' ? 'active' : ''}
+                  onClick={() => setFoundationFilter('all')}
+                >
+                  全部底座
+                </button>
+                <button
+                  type="button"
+                  className={foundationFilter === 'persona_style' ? 'active' : ''}
+                  onClick={() => setFoundationFilter('persona_style')}
+                >
+                  个人风格
+                </button>
+                <button
+                  type="button"
+                  className={foundationFilter === 'expression_defect' ? 'active' : ''}
+                  onClick={() => setFoundationFilter('expression_defect')}
+                >
+                  表达缺陷转译
+                </button>
+                <button
+                  type="button"
+                  className={foundationFilter === 'defect_guardrail' ? 'active' : ''}
+                  onClick={() => setFoundationFilter('defect_guardrail')}
+                >
+                  工程盲区护栏
+                </button>
+                <button
+                  type="button"
+                  className={foundationFilter === 'portable_skill' ? 'active' : ''}
+                  onClick={() => setFoundationFilter('portable_skill')}
+                >
+                  跨项目技能
+                </button>
+              </div>
+            </div>
+            {(() => {
+              const visibleLearnings = learnings.filter((l) => {
+                if (l.status === 'archived' || l.scope !== 'global') return false;
+                if (foundationFilter === 'all') return true;
+                return l.category === foundationFilter;
+              });
+              if (visibleLearnings.length === 0) {
+                return (
+                  <StatePanel
+                    variant="empty"
+                    title="暂无匹配底座记忆"
+                    description="点击上方「运行历史清洗洗炼」或「AI 模型洗炼」，即可持续沉淀个人风格与人类表达转译规则。"
+                  />
+                );
+              }
+              const categoryLabel = (item: LearningItem): string => {
+                switch (item.category) {
+                  case 'persona_style':
+                    return '个人风格';
+                  case 'expression_defect':
+                    return '表达缺陷转译';
+                  case 'defect_guardrail':
+                    return '工程盲区护栏';
+                  case 'portable_skill':
+                    return '跨项目技能';
+                  default:
+                    return item.kind === 'skill' ? '全局技能' : '全局规则';
+                }
+              };
+              return (
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {visibleLearnings.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        display: 'grid',
+                        gap: 6,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                          <Badge tone="purple">自进化底座</Badge>
+                          <Badge
+                            tone={
+                              item.category === 'expression_defect'
+                                ? 'blue'
+                                : item.category === 'defect_guardrail'
+                                  ? 'amber'
+                                  : 'default'
+                            }
+                          >
+                            {categoryLabel(item)}
+                          </Badge>
+                          <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
+                            {item.status === 'applied' ? '已生效' : '待确认'}
+                          </Badge>
+                          <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
+                            {item.injectionTier === 'domain_triggered'
+                              ? '按需挂载'
+                              : item.injectionTier === 'on_demand_skill'
+                                ? '按需技能'
+                                : '首轮核心'}
+                          </Badge>
+                          <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
+                            效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
+                            {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
+                          </Badge>
+                          {typeof item.hitCount === 'number' && item.hitCount > 1 && (
+                            <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
+                          )}
+                          {typeof item.confidence === 'number' && (
+                            <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                              置信度 {item.confidence}%
+                            </span>
+                          )}
+                          <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{item.title}</strong>
+                          <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                            {item.targetPath}
+                          </code>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {item.status === 'proposed' && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="primary"
+                              loading={evolutionBusy === `apply:${item.id}`}
+                              loadingLabel="应用中…"
+                              disabled={Boolean(evolutionBusy)}
+                              onClick={async () => {
+                                setEvolutionBusy(`apply:${item.id}`);
+                                setError(null);
+                                setNotice(null);
+                                try {
+                                  await learningsApi.apply(item.id);
+                                  setNotice(`已全局生效「${item.title}」并同步至宿主机 ~/.agents/`);
+                                  await refresh(false);
+                                } catch (err) {
+                                  setError(formatUiError(err, `应用「${item.title}」失败`));
+                                } finally {
+                                  setEvolutionBusy(null);
+                                }
+                              }}
+                            >
+                              全局生效
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={Boolean(evolutionBusy)}
+                            onClick={async () => {
+                              setEvolutionBusy(`archive:${item.id}`);
+                              try {
+                                await learningsApi.archive(item.id);
+                                await refresh(false);
+                              } catch (err) {
+                                setError(formatUiError(err, '归档学习条目失败'));
+                              } finally {
+                                setEvolutionBusy(null);
+                              }
+                            }}
+                          >
+                            归档
+                          </Button>
+                        </div>
+                      </div>
+                      {(item.problemSummary || item.rootCause || item.fixSummary) && (
+                        <div style={{ display: 'grid', gap: 2, fontSize: 12, color: 'var(--text)' }}>
+                          {item.problemSummary && <div>现象/表达特征：{item.problemSummary}</div>}
+                          {item.rootCause && <div style={{ color: 'var(--dim)' }}>深层根因：{item.rootCause}</div>}
+                          {item.fixSummary && <div style={{ color: 'var(--dim)' }}>助手执行与转译约定：{item.fixSummary}</div>}
+                        </div>
+                      )}
+                      {Array.isArray(item.evidence) && item.evidence.length > 0 && (
+                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                          <summary style={{ cursor: 'pointer' }}>
+                            关联实证摘录 ({item.evidence.length} 条真实历史操作弧)
+                          </summary>
+                          <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+                            {item.evidence.map((ev, idx) => (
+                              <div
+                                key={`${ev.arcId}_${idx}`}
+                                style={{
+                                  padding: '6px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--panel)',
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                <span style={{ color: 'var(--quiet)', marginRight: 6 }}>
+                                  [{ev.projectName || ev.sourceKind}
+                                  {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
+                                </span>
+                                {ev.excerpt}
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                      {item.contentMarkdown && (
+                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                          <summary style={{ cursor: 'pointer' }}>查看沉淀正文</summary>
+                          <pre
+                            className="mono"
+                            style={{
+                              margin: '6px 0 0',
+                              padding: 8,
+                              borderRadius: 6,
+                              background: 'var(--panel)',
+                              overflowX: 'auto',
+                              whiteSpace: 'pre-wrap',
+                              fontSize: 11,
+                            }}
+                          >
+                            {item.contentMarkdown}
+                          </pre>
+                        </details>
+                      )}
+                      <details
+                        style={{ fontSize: 11.5, color: 'var(--dim)' }}
+                        onToggle={async (e) => {
+                          if (!e.currentTarget.open || revisionsByLearningId[item.id] || loadingRevisionsId === item.id) return;
+                          setLoadingRevisionsId(item.id);
+                          try {
+                            const res = await learningsApi.listRevisions(item.id);
+                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: res.items ?? [] }));
+                          } catch {
+                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: [] }));
+                          } finally {
+                            setLoadingRevisionsId(null);
+                          }
+                        }}
+                      >
+                        <summary style={{ cursor: 'pointer' }}>版本谱系与一键回滚</summary>
+                        <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+                          {loadingRevisionsId === item.id ? (
+                            <span>正在加载版本树…</span>
+                          ) : (revisionsByLearningId[item.id]?.length ?? 0) === 0 ? (
+                            <span>当前为初始版本（修订后自动保留完整快照树）。</span>
+                          ) : (
+                            revisionsByLearningId[item.id]!.slice(0, 6).map((rev) => (
+                              <div
+                                key={rev.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  flexWrap: 'wrap',
+                                  gap: 6,
+                                  padding: '5px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--panel)',
+                                  border: '1px solid var(--hair)',
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <Badge tone={rev.id === item.currentRevisionId ? 'green' : 'default'}>
+                                    v{rev.versionNo} · {rev.mutationKind}
+                                  </Badge>
+                                  <span style={{ color: 'var(--text)' }}>{rev.title}</span>
+                                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                                    {formatDateTimeSafe(rev.createdAt)}
+                                  </span>
+                                </div>
+                                {rev.id !== item.currentRevisionId && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    disabled={Boolean(evolutionBusy)}
+                                    onClick={async () => {
+                                      setEvolutionBusy(`rollback:${rev.id}`);
+                                      setError(null);
+                                      setNotice(null);
+                                      try {
+                                        await learningsApi.rollbackRevision(item.id, rev.id);
+                                        const refreshedRevs = await learningsApi.listRevisions(item.id);
+                                        setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: refreshedRevs.items ?? [] }));
+                                        setNotice(`已将「${item.title}」回滚至 v${rev.versionNo} 并同步宿主机`);
+                                        await refresh(false);
+                                      } catch (err) {
+                                        setError(formatUiError(err, '回滚记忆版本失败'));
+                                      } finally {
+                                        setEvolutionBusy(null);
+                                      }
+                                    }}
+                                  >
+                                    回滚至此版
+                                  </Button>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </details>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </Card>
+
+          <Card title={`全项目日常清洗关联物料流 (${episodeCounts.total})`}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                你在任意项目中的纠偏、插队（Steer）、回滚（Rewind）与驳回都会经脱敏清洗并关联为因果弧，喂养自进化底座模型洗炼
+              </span>
+              {episodeCounts.pending > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  loading={evolutionBusy === 'distill-now'}
+                  loadingLabel="归并中…"
+                  disabled={Boolean(evolutionBusy)}
+                  onClick={async () => {
+                    setEvolutionBusy('distill-now');
+                    setError(null);
+                    setNotice(null);
+                    try {
+                      const res = await learningsApi.distillNow({ notifyResident: false });
+                      setNotice(
+                        `已归并 ${res.processedCount} 条待处理操作物料，强化 ${res.updatedLearningCount} 条记忆`,
+                      );
+                      await refresh(false);
+                    } catch (err) {
+                      setError(formatUiError(err, '归并待处理物料失败'));
+                    } finally {
+                      setEvolutionBusy(null);
+                    }
+                  }}
+                >
+                  快速规则归并 ({episodeCounts.pending})
+                </Button>
+              )}
+            </div>
+            {episodes.length === 0 ? (
+              <StatePanel
+                variant="empty"
+                title="暂无已采集操作物料"
+                description="点击上方「运行历史清洗洗炼」导入历史对话，或继续日常开发即自动积累。"
+              />
+            ) : (
+              <details open={episodes.length <= 8}>
+                <summary style={{ cursor: 'pointer', fontSize: 12, color: 'var(--dim)', marginBottom: 6 }}>
+                  查看近期清洗关联因果弧（展示最新 {episodes.length} 条）
+                </summary>
+                <div style={{ display: 'grid', gap: 6 }}>
+                  {episodes.slice(0, 20).map((ep) => (
+                    <div
+                      key={ep.id}
+                      style={{
+                        display: 'grid',
+                        gap: 3,
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                        fontSize: 12,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <Badge tone={ep.scopeHint === 'global' ? 'purple' : 'blue'}>
+                          {ep.scopeHint === 'global' ? '全局信号' : '项目信号'}
+                        </Badge>
+                        <Badge tone={ep.status === 'distilled' ? 'green' : 'amber'}>
+                          {ep.status === 'distilled' ? '已转化为记忆' : ep.status === 'skipped' ? '已跳过' : '待洗炼'}
+                        </Badge>
+                        <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                          {ep.signalType} · 权重 {ep.signalWeight} · {ep.clusterKey}
+                        </code>
+                      </div>
+                      <div style={{ color: 'var(--text)' }}>{ep.userExcerpt}</div>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {activeTab === 'self_optimize' && (
+        <div style={{ display: 'grid', gap: 12 }}>
+          <Card title="CC-AGENT 自优化系统（构建于「自进化记忆底座」之上）">
+            <div style={{ display: 'grid', gap: 10 }}>
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'grid', gap: 4, minWidth: 0, flex: '1 1 260px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ color: 'var(--ink)' }}>
+                      {optTaskMeta?.title ?? 'CC-AGENT 问题反馈与自优化管家'}
+                    </strong>
+                    <Badge
+                      tone={
+                        !(selfOptStatus?.provisioned ?? residentStatus?.provisioned)
+                          ? 'amber'
+                          : optTaskMeta?.status === 'running'
+                            ? 'purple'
+                            : optTaskMeta?.status === 'failed'
+                              ? 'amber'
+                              : 'green'
+                      }
+                    >
+                      {!(selfOptStatus?.provisioned ?? residentStatus?.provisioned)
+                        ? '待初始化'
+                        : optTaskMeta?.status === 'running'
+                          ? '巡检修复运行中'
+                          : optTaskMeta?.status === 'failed'
+                            ? '上次唤醒异常（待自动恢复）'
+                            : '常驻在线待命'}
+                    </Badge>
+                    {(selfOptStatus?.automation ?? residentStatus?.automation) && (
+                      <Badge
+                        tone={
+                          (selfOptStatus?.automation ?? residentStatus?.automation)?.enabled
+                            ? 'purple'
+                            : 'default'
+                        }
+                      >
+                        全局 {selfOptStatus?.auditDimensions?.length ?? 5} 维巡检 {(selfOptStatus?.automation ?? residentStatus?.automation)?.cronExpr}
+                      </Badge>
+                    )}
+                    <Badge tone="blue">System 2 · 基于自进化底座</Badge>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--dim)' }}>
+                    {optTaskMeta ? (
+                      <>
+                        优化目标仓库：{(selfOptStatus?.project ?? residentStatus?.project)?.name ?? 'CC-AGENT'}
+                        {(() => {
+                          const activeProj = selfOptStatus?.project ?? residentStatus?.project;
+                          const hName =
+                            activeProj?.hostName ||
+                            optTaskMeta.hostName ||
+                            (activeProj?.hostId ? hostById.get(activeProj.hostId)?.name : null);
+                          return hName && activeHosts.length > 1 ? ` (主机 ${hName})` : '';
+                        })()}{' '}
+                        · 管家模型：
+                        <span className="mono">
+                          {optTaskMeta.channelName ? `${optTaskMeta.channelName} · ` : ''}
+                          {boundOptHarness}/{boundOptModel} ({boundOptEffort})
+                        </span>
+                        {(selfOptStatus?.automation ?? residentStatus?.automation)?.lastRunAt
+                          ? ` · 最近巡检：${formatDateTimeSafe((selfOptStatus?.automation ?? residentStatus?.automation)?.lastRunAt)}`
+                          : ' · 尚未执行首次定时巡检'}
+                      </>
+                    ) : (
+                      '基于 System 1 自进化底座，自动维护 CC-AGENT 平台的问题反馈响应、五维定时代码与细节边界审计及项目规范迭代'
+                    )}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    loading={evolutionBusy === 'open-resident'}
+                    loadingLabel="初始化中…"
+                    disabled={Boolean(evolutionBusy)}
+                    onClick={async () => {
+                      setEvolutionBusy('open-resident');
+                      setError(null);
+                      try {
+                        const ensured = optTaskMeta
+                          ? { task: optTaskMeta }
+                          : await learningsApi.ensureResident();
+                        if ('provisioned' in ensured) setResidentStatus(ensured as ResidentEvolutionStatus);
+                        if (ensured.task?.id) {
+                          onOpenTask(ensured.task.id);
+                        }
+                      } catch (err) {
+                        setError(formatUiError(err, '进入常驻自优化会话失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    {optTaskMeta ? '进入常驻反馈会话 →' : '立即初始化常驻会话'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    loading={evolutionBusy === 'trigger-scan'}
+                    loadingLabel="扫描中…"
+                    disabled={Boolean(evolutionBusy)}
+                    onClick={async () => {
+                      setEvolutionBusy('trigger-scan');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        const targetPid = selectedOptProjectId || selfOptStatus?.project?.id || null;
+                        const res = await learningsApi.triggerScan(targetPid);
+                        if (res.optimizationRunId || res.disposalPolicy === 'review_card') {
+                          setNotice(
+                            res.disposalPolicy === 'review_card'
+                              ? '已启动隔离 Worktree 自优化沙箱：完成修复并通过四重门禁后，将自动在下方及顶部全局审批中心生成「待人工确认合入提案」'
+                              : '已启动隔离 Worktree 自优化沙箱：四重门禁全绿后将自动合入主分支，本页将自动轮询更新进度',
+                          );
+                        } else {
+                          setNotice(`已触发 CC-AGENT 五维全局自优化扫描（状态：${formatRunStatus(res.status)}）`);
+                        }
+                        await refresh(false, targetPid ?? undefined);
+                      } catch (err) {
+                        setError(formatUiError(err, '触发全局自优化扫描失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    立即全局扫描优化
+                  </Button>
+                </div>
+              </div>
+
+              {pendingReviewRuns.length > 0 && (
+                <div
+                  data-testid="optimization-review-queue"
+                  style={{
+                    display: 'grid',
+                    gap: 10,
+                    padding: '12px',
+                    borderRadius: 10,
+                    background: 'var(--well)',
+                    border: '1.5px solid var(--accent)',
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
+                        待人工确认的自优化合入提案 ({pendingReviewRuns.length})
+                      </strong>
+                      <Badge tone="purple">门禁已通过 · 等待确认</Badge>
+                    </div>
+                    <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                      审查下方代码 Diff 与四重门禁后确认合入或驳回（与顶部全局审批中心实时双向同步）
+                    </span>
+                  </div>
+
+                  {pendingReviewRuns.map((run) => {
+                    const report = run.gateReport || {};
+                    const gate1 = (report.gate1Diff ?? null) as {
+                      passed?: boolean;
+                      touchedFiles?: string[];
+                    } | null;
+                    const gate2 = (report.gate2Invariants ?? null) as { passed?: boolean } | null;
+                    const gate3 = (report.gate3Budget ?? null) as { passed?: boolean } | null;
+                    const gate4 = (report.gate4Verifiers ?? null) as {
+                      passed?: boolean;
+                      reason?: string | null;
+                      results?: Array<{ command?: string; ok?: boolean; exitCode?: number }>;
+                    } | null;
+                    const aiSummary =
+                      typeof report.aiSummary === 'string' && report.aiSummary.trim()
+                        ? report.aiSummary.trim()
+                        : null;
+                    const lastMergeError = (report.lastMergeError ?? null) as {
+                      message?: string;
+                    } | null;
+                    const touchedFiles = Array.isArray(gate1?.touchedFiles)
+                      ? gate1!.touchedFiles.filter((f): f is string => typeof f === 'string')
+                      : [];
+                    const isDiffOpen = expandedDiffRunId === run.id;
+                    const diffData = runDiffsById[run.id];
+                    const diffErr = diffErrorByRunId[run.id];
+                    const isRejectNoteOpen = showRejectNoteRunId === run.id;
+                    const rejectNoteVal = rejectNoteByRunId[run.id] ?? '';
+
+                    return (
+                      <div
+                        key={run.id}
+                        style={{
+                          display: 'grid',
+                          gap: 8,
+                          padding: '10px 12px',
+                          borderRadius: 8,
+                          background: 'var(--panel)',
+                          border: '1px solid var(--hair)',
+                          minWidth: 0,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                            <Badge tone="purple">待确认合入</Badge>
+                            <code className="mono" style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 600 }}>
+                              {run.branchName || run.id}
+                            </code>
+                            <Badge tone="blue">{run.auditDimension}</Badge>
+                            <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                              {run.harness}/{run.model}
+                            </code>
+                          </div>
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                            {run.touchedFilesCount} 文件 ·{' '}
+                            <span style={{ color: 'var(--green)' }}>+{run.additions}</span> /{' '}
+                            <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
+                          </span>
+                        </div>
+
+                        <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.55, overflowWrap: 'anywhere' }}>
+                          {aiSummary || run.summary}
+                        </div>
+
+                        {lastMergeError?.message && (
+                          <Banner tone="amber">
+                            上次合入遇阻（沙箱已安全保留）：{lastMergeError.message}
+                          </Banner>
+                        )}
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <Badge tone={gate1?.passed === false ? 'red' : 'green'}>
+                            {gate1?.passed === false ? '✗' : '✓'} Gate 1 敏感文件
+                          </Badge>
+                          <Badge tone={gate2?.passed === false ? 'red' : 'green'}>
+                            {gate2?.passed === false ? '✗' : '✓'} Gate 2 不变量与密钥
+                          </Badge>
+                          <Badge tone={gate3?.passed === false ? 'amber' : 'green'}>
+                            {gate3?.passed === false ? '!' : '✓'} Gate 3 改动规模预算
+                          </Badge>
+                          <Badge
+                            tone={
+                              gate4?.passed
+                                ? 'green'
+                                : gate4?.reason === 'no_verify_commands_configured'
+                                  ? 'amber'
+                                  : 'red'
+                            }
+                          >
+                            {gate4?.passed
+                              ? '✓ Gate 4 可执行验证全绿'
+                              : gate4?.reason === 'no_verify_commands_configured'
+                                ? '! Gate 4 未配置验证命令'
+                                : '✗ Gate 4 验证未通过'}
+                          </Badge>
+                          {Array.isArray(gate4?.results) &&
+                            gate4!.results.map((vr, idx) => (
+                              <code
+                                key={`${run.id}-vr-${idx}`}
+                                className="mono"
+                                style={{
+                                  fontSize: 11,
+                                  padding: '1px 6px',
+                                  borderRadius: 4,
+                                  background: 'var(--well)',
+                                  color: vr.ok ? 'var(--green)' : 'var(--red)',
+                                }}
+                              >
+                                {vr.ok ? '✓' : '✗'} {vr.command}
+                              </code>
+                            ))}
+                        </div>
+
+                        {touchedFiles.length > 0 && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 11, color: 'var(--quiet)' }}>变更文件：</span>
+                            {touchedFiles.slice(0, 10).map((fp) => (
+                              <code
+                                key={fp}
+                                className="mono"
+                                style={{
+                                  fontSize: 11,
+                                  padding: '1px 6px',
+                                  borderRadius: 4,
+                                  background: 'var(--well)',
+                                  color: 'var(--text)',
+                                  maxWidth: '100%',
+                                  overflowWrap: 'anywhere',
+                                }}
+                              >
+                                {fp}
+                              </code>
+                            ))}
+                            {touchedFiles.length > 10 && (
+                              <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                                +{touchedFiles.length - 10} 个文件
+                              </span>
+                            )}
+                          </div>
+                        )}
+
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            paddingTop: 4,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              loading={loadingDiffRunId === run.id}
+                              loadingLabel="加载 Diff…"
+                              onClick={() => void toggleOptimizationRunDiff(run.id)}
+                            >
+                              {isDiffOpen ? '收起代码变更 Diff' : '查看代码变更 Diff'}
+                            </Button>
+                            {run.candidateTaskId && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => onOpenTask(run.candidateTaskId!)}
+                              >
+                                查看沙箱会话轨迹 →
+                              </Button>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={Boolean(evolutionBusy)}
+                              onClick={() =>
+                                setShowRejectNoteRunId((prev) => (prev === run.id ? null : run.id))
+                              }
+                            >
+                              {isRejectNoteOpen ? '收起驳回说明' : '附说明驳回'}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="danger"
+                              loading={evolutionBusy === `discard:${run.id}`}
+                              loadingLabel="丢弃中…"
+                              disabled={Boolean(evolutionBusy)}
+                              onClick={() =>
+                                void handleDisposeOptimizationRun(run, 'discard', rejectNoteVal)
+                              }
+                            >
+                              驳回并丢弃沙箱
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="primary"
+                              loading={evolutionBusy === `merge:${run.id}`}
+                              loadingLabel="合入中…"
+                              disabled={Boolean(evolutionBusy)}
+                              onClick={() => void handleDisposeOptimizationRun(run, 'merge')}
+                            >
+                              批准并合入主分支
+                            </Button>
+                          </div>
+                        </div>
+
+                        {isRejectNoteOpen && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              flexWrap: 'wrap',
+                              gap: 8,
+                              paddingTop: 4,
+                            }}
+                          >
+                            <input
+                              className="cc-input"
+                              aria-label="驳回优化提案原因"
+                              style={{ flex: '1 1 220px', minWidth: 0 }}
+                              value={rejectNoteVal}
+                              onChange={(e) =>
+                                setRejectNoteByRunId((prev) => ({
+                                  ...prev,
+                                  [run.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="填写驳回原因（将记录到防重复黑名单并反哺自进化记忆）…"
+                              onKeyDown={(e) => {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                if (e.key === 'Enter' && !e.shiftKey && rejectNoteVal.trim()) {
+                                  e.preventDefault();
+                                  void handleDisposeOptimizationRun(run, 'discard', rejectNoteVal);
+                                }
+                              }}
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="danger"
+                              loading={evolutionBusy === `discard:${run.id}`}
+                              loadingLabel="提交中…"
+                              disabled={Boolean(evolutionBusy) || !rejectNoteVal.trim()}
+                              onClick={() =>
+                                void handleDisposeOptimizationRun(run, 'discard', rejectNoteVal)
+                              }
+                            >
+                              提交驳回并丢弃
+                            </Button>
+                          </div>
+                        )}
+
+                        {isDiffOpen && (
+                          <div
+                            style={{
+                              display: 'grid',
+                              gap: 8,
+                              padding: '8px 10px',
+                              borderRadius: 6,
+                              background: 'var(--well)',
+                              border: '1px solid var(--hair)',
+                              minWidth: 0,
+                              overflow: 'hidden',
+                            }}
+                          >
+                            {loadingDiffRunId === run.id ? (
+                              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                                正在从宿主机读取隔离沙箱 Unified Diff…
+                              </span>
+                            ) : diffErr ? (
+                              <Banner
+                                tone="error"
+                                action={
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    onClick={() => void toggleOptimizationRunDiff(run.id, true)}
+                                  >
+                                    重试加载 Diff
+                                  </Button>
+                                }
+                              >
+                                {diffErr}
+                              </Banner>
+                            ) : !diffData || diffData.cleaned ? (
+                              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                                该沙箱工作区已回收清理，无法读取实时 Diff。
+                              </span>
+                            ) : diffData.files.length === 0 ? (
+                              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                                当前沙箱暂无未合入文件差异。
+                              </span>
+                            ) : (
+                              diffData.files.map((file) => (
+                                <div
+                                  key={file.path}
+                                  style={{
+                                    display: 'grid',
+                                    gap: 4,
+                                    borderRadius: 6,
+                                    border: '1px solid var(--hair)',
+                                    background: 'var(--panel)',
+                                    minWidth: 0,
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      gap: 8,
+                                      padding: '5px 8px',
+                                      borderBottom: '1px solid var(--hair)',
+                                      fontSize: 11.5,
+                                    }}
+                                  >
+                                    <code
+                                      className="mono"
+                                      style={{
+                                        color: 'var(--ink)',
+                                        fontWeight: 600,
+                                        overflowWrap: 'anywhere',
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      {file.path}
+                                    </code>
+                                    <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                                      <span style={{ color: 'var(--green)' }}>+{file.additions}</span>{' '}
+                                      <span style={{ color: 'var(--red)' }}>-{file.deletions}</span>
+                                    </span>
+                                  </div>
+                                  <pre
+                                    className="mono"
+                                    style={{
+                                      margin: 0,
+                                      padding: '6px 8px',
+                                      fontSize: 11,
+                                      lineHeight: 1.45,
+                                      overflowX: 'auto',
+                                      maxHeight: 280,
+                                      whiteSpace: 'pre',
+                                    }}
+                                  >
+                                    {(file.patch || '(无文本补丁内容)')
+                                      .split('\n')
+                                      .slice(0, 160)
+                                      .map((line, lineIdx) => {
+                                        const isAdd = line.startsWith('+') && !line.startsWith('+++');
+                                        const isDel = line.startsWith('-') && !line.startsWith('---');
+                                        const isHunk = line.startsWith('@@');
+                                        return (
+                                          <span
+                                            key={lineIdx}
+                                            style={{
+                                              display: 'block',
+                                              color: isAdd
+                                                ? 'var(--green)'
+                                                : isDel
+                                                  ? 'var(--red)'
+                                                  : isHunk
+                                                    ? 'var(--accent)'
+                                                    : 'var(--text)',
+                                            }}
+                                          >
+                                            {line || ' '}
+                                          </span>
+                                        );
+                                      })}
+                                  </pre>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {selfOptStatus?.latestResidentTurn && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gap: 6,
+                    padding: '8px 10px',
+                    borderRadius: 8,
+                    background: 'var(--panel)',
+                    border: '1px solid var(--hair)',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                        最近常驻管家巡检与修复回执
+                      </span>
+                      <Badge
+                        tone={
+                          optTaskMeta?.status === 'running' ||
+                          selfOptStatus.latestResidentTurn.status === 'running'
+                            ? 'purple'
+                            : selfOptStatus.latestResidentTurn.status === 'failed' ||
+                                selfOptStatus.latestResidentTurn.status === 'interrupted'
+                              ? 'amber'
+                              : 'green'
+                        }
+                      >
+                        {optTaskMeta?.status === 'running' ||
+                        selfOptStatus.latestResidentTurn.status === 'running'
+                          ? '巡检修复进行中'
+                          : selfOptStatus.latestResidentTurn.status === 'failed' ||
+                              selfOptStatus.latestResidentTurn.status === 'interrupted'
+                            ? '上次会话中断/失败'
+                            : '已完成巡检收口'}
+                      </Badge>
+                      <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                        {selfOptStatus.latestResidentTurn.harness}/{selfOptStatus.latestResidentTurn.model}
+                      </code>
+                      <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                        {formatDateTimeSafe(
+                          selfOptStatus.latestResidentTurn.endedAt ||
+                            selfOptStatus.latestResidentTurn.startedAt,
+                        )}
+                      </span>
+                    </div>
+                    {optTaskMeta?.id && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onOpenTask(optTaskMeta.id)}
+                      >
+                        查看完整修复记录 →
+                      </Button>
+                    )}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--text)',
+                      lineHeight: 1.5,
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    {selfOptStatus.latestResidentTurn.summaryExcerpt ||
+                      (optTaskMeta?.status === 'running'
+                        ? '正在执行五维源码、边界压测与回归验证，完成后将自动回填修复摘要…'
+                        : '暂无文本摘要，点击右侧进入常驻会话查看完整工具执行轨迹。')}
+                  </div>
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'grid',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--well)',
+                  border: '1px solid var(--hair)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                      通用多项目自优化控制台（隔离 Worktree 四重门禁）
+                    </span>
+                    <Badge tone={selfOptStatus?.projectConfig?.disposalPolicy === 'review_card' ? 'purple' : 'green'}>
+                      {selfOptStatus?.projectConfig?.disposalPolicy === 'review_card'
+                        ? '门禁通过后生成提案卡'
+                        : '全绿自动合入主分支'}
+                    </Badge>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      loading={evolutionBusy === 'synth-bench'}
+                      loadingLabel="合成基准中…"
+                      disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
+                      onClick={async () => {
+                        const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+                        if (!pid) return;
+                        setEvolutionBusy('synth-bench');
+                        setError(null);
+                        setNotice(null);
+                        try {
+                          const res = await learningsApi.synthesizeProjectBench(pid);
+                          setNotice(
+                            `已合成项目热力图与不变量基准（分析 ${res.config.hotspotSummary.commitsAnalyzed} 次提交，验证命令 ${res.config.verifyCommands.length} 条）`,
+                          );
+                          await refresh(false, pid);
+                        } catch (err) {
+                          setError(formatUiError(err, '合成项目历史基准失败'));
+                        } finally {
+                          setEvolutionBusy(null);
+                        }
+                      }}
+                    >
+                      合成热力图与不变量
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      loading={evolutionBusy === 'isolated-run'}
+                      loadingLabel="启动沙箱…"
+                      disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
+                      onClick={async () => {
+                        const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+                        if (!pid) return;
+                        setEvolutionBusy('isolated-run');
+                        setError(null);
+                        setNotice(null);
+                        try {
+                          const res = await learningsApi.triggerProjectOptimizationRun(pid);
+                          setNotice(
+                            `已启动隔离 Worktree 自优化沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}，完成后自动运行四重门禁）`,
+                          );
+                          await refresh(false, pid);
+                        } catch (err) {
+                          setError(formatUiError(err, '启动隔离 Worktree 巡检失败'));
+                        } finally {
+                          setEvolutionBusy(null);
+                        }
+                      }}
+                    >
+                      启动隔离 Worktree 巡检
+                    </Button>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+                    gap: 8,
+                  }}
+                >
+                  <StudioSelect
+                    ariaLabel="选择自优化目标项目"
+                    value={selectedOptProjectId || selfOptStatus?.project?.id || ''}
+                    disabled={isGlobalActionBusy}
+                    searchable
+                    searchPlaceholder="搜索项目名称…"
+                    onChange={(nextPid) => {
+                      setSelectedOptProjectId(nextPid);
+                      void refresh(false, nextPid);
+                    }}
+                    options={managedProjectOptions}
+                  />
+                  <StudioSelect
+                    ariaLabel="选择项目自优化合入策略"
+                    value={selfOptStatus?.projectConfig?.disposalPolicy ?? 'auto_merge_low_risk'}
+                    disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
+                    onChange={async (val) => {
+                      const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+                      if (!pid) return;
+                      setEvolutionBusy('update-proj-policy');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        await learningsApi.upsertProjectOptimizer(pid, {
+                          disposalPolicy: val as 'auto_merge_low_risk' | 'review_card',
+                          enabled: true,
+                        });
+                        setNotice(
+                          val === 'auto_merge_low_risk'
+                            ? '已设为「全绿自动合入」：四重门禁全绿即自动合入主分支'
+                            : '已设为「待确认提案卡」：四重门禁通过后等待你一键合入',
+                        );
+                        await refresh(false, pid);
+                      } catch (err) {
+                        setError(formatUiError(err, '更新项目自优化合入策略失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                    options={[
+                      { value: 'auto_merge_low_risk', label: '全绿自动合入 (auto_merge_low_risk)' },
+                      { value: 'review_card', label: '门禁通过待人工确认 (review_card)' },
+                    ]}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
+                    onClick={async () => {
+                      const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+                      if (!pid) return;
+                      const nextEnabled = !(selfOptStatus?.projectConfig?.enabled ?? true);
+                      setEvolutionBusy('toggle-proj-opt');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        await learningsApi.upsertProjectOptimizer(pid, { enabled: nextEnabled });
+                        setNotice(nextEnabled ? '已为当前项目启用定时自优化管家' : '已暂停当前项目的定时自优化');
+                        await refresh(false, pid);
+                      } catch (err) {
+                        setError(formatUiError(err, '切换项目自优化开关失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    {(selfOptStatus?.projectConfig?.enabled ?? true) ? '本项目自优化：已开启' : '本项目自优化：已暂停'}
+                  </Button>
+                </div>
+
+                {selfOptStatus?.projectConfig && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--dim)' }}>
+                    <span>门禁验证命令：</span>
+                    {selfOptStatus.projectConfig.verifyCommands.length > 0 ? (
+                      selfOptStatus.projectConfig.verifyCommands.map((cmd) => (
+                        <code key={cmd} className="mono" style={{ padding: '1px 5px', borderRadius: 4, background: 'var(--panel)' }}>
+                          {cmd}
+                        </code>
+                      ))
+                    ) : (
+                      <span>尚未配置（点「合成热力图与不变量」自动探测）</span>
+                    )}
+                    {selfOptStatus.projectConfig.hotspotSummary.topDirectories.slice(0, 3).map((h) => (
+                      <Badge key={h.path} tone="amber">
+                        热点 {h.path} ({h.fixCommits}修)
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+
+                {(selfOptStatus?.projectConfig?.disposalPolicy === 'review_card' ||
+                  hasActiveOptRun ||
+                  pendingReviewRuns.length > 0) && (() => {
+                  const latestOpt = optimizationRuns[0] ?? null;
+                  const stageIdx =
+                    pendingReviewRuns.length > 0
+                      ? 3
+                      : latestOpt?.status === 'verifying'
+                        ? 2
+                        : latestOpt?.status === 'running'
+                          ? 1
+                          : latestOpt?.status === 'merged_manual' || latestOpt?.status === 'auto_merged'
+                            ? 4
+                            : 0;
+                  const stages = [
+                    { idx: 1, label: '① 隔离沙箱巡检' },
+                    { idx: 2, label: '② 四重组合门禁' },
+                    { idx: 3, label: '③ 人工审查 Diff 确认' },
+                    { idx: 4, label: '④ 合入主分支并回收' },
+                  ];
+                  return (
+                    <div
+                      data-testid="optimization-confirm-pipeline"
+                      style={{
+                        display: 'grid',
+                        gap: 6,
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: 'var(--panel)',
+                        border: '1px solid var(--hair)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                          人工确认闭环流程：
+                        </span>
+                        {stages.map((st) => {
+                          const isCurrent = stageIdx === st.idx;
+                          const isDone = stageIdx > st.idx;
+                          return (
+                            <Badge
+                              key={st.idx}
+                              tone={isCurrent ? 'purple' : isDone ? 'green' : 'default'}
+                            >
+                              {isDone ? `✓ ${st.label}` : st.label}
+                            </Badge>
+                          );
+                        })}
+                        {hasActiveOptRun && <Badge tone="amber">实时轮询同步中…</Badge>}
+                      </div>
+                      <span style={{ fontSize: 11.5, color: 'var(--dim)', lineHeight: 1.45 }}>
+                        当前策略下，点击「立即全局扫描优化」或「启动隔离 Worktree 巡检」均会在独立沙箱分支执行；通过四重门禁后自动在此处与顶部全局审批中心生成确认提案，未经你点击「批准并合入主分支」绝不改动主目录。
+                      </span>
+                      {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'gate_failed' && (() => {
+                        const g4 = (latestOpt.gateReport?.gate4Verifiers ?? null) as {
+                          results?: Array<{ command?: string; ok?: boolean; excerpt?: string }>;
+                        } | null;
+                        const failedCmd = Array.isArray(g4?.results)
+                          ? g4!.results.find((r) => !r.ok)
+                          : null;
+                        return (
+                          <Banner tone="amber">
+                            <div style={{ display: 'grid', gap: 4 }}>
+                              <span>
+                                最近一次隔离巡检（{latestOpt.auditDimension}）未进入人工确认：{latestOpt.summary}
+                              </span>
+                              {failedCmd?.excerpt && (
+                                <code className="mono" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>
+                                  {failedCmd.command ? `[${failedCmd.command}] ` : ''}
+                                  {failedCmd.excerpt.slice(0, 260)}
+                                </code>
+                              )}
+                            </div>
+                          </Banner>
+                        );
+                      })()}
+                      {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'clean_noop' && (
+                        <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                          最近一次隔离巡检（{latestOpt.auditDimension}）未产生代码变更（仓库健康或无需修改），因此无需人工确认合入。
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {(selfOptStatus?.optimizationRuns?.length ?? 0) > 0 && (
+                  <div style={{ display: 'grid', gap: 5, paddingTop: 6, borderTop: '1px dashed var(--hair)' }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                      隔离沙箱演化与四重门禁记录 ({selfOptStatus!.optimizationRuns!.length})
+                    </span>
+                    {selfOptStatus!.optimizationRuns!.slice(0, 5).map((run) => {
+                      const badgeMeta = formatOptRunStatus(run.status);
+                      return (
+                        <div
+                          key={run.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            background: 'var(--panel)',
+                            border: '1px solid var(--hair)',
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                            <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
+                            <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                              {run.auditDimension} · {run.harness}/{run.model}
+                            </code>
+                            <span style={{ color: 'var(--text)', overflowWrap: 'anywhere' }}>{run.summary}</span>
+                            {run.mergedCommitSha && (
+                              <code className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                                #{run.mergedCommitSha.slice(0, 8)}
+                              </code>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            {run.candidateTaskId &&
+                              (run.status === 'running' ||
+                                run.status === 'verifying' ||
+                                run.status === 'review_ready') && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => onOpenTask(run.candidateTaskId!)}
+                                >
+                                  查看沙箱
+                                </Button>
+                              )}
+                            {run.status === 'review_ready' && (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="primary"
+                                  loading={evolutionBusy === `merge:${run.id}`}
+                                  loadingLabel="合入中…"
+                                  disabled={Boolean(evolutionBusy)}
+                                  onClick={() => void handleDisposeOptimizationRun(run, 'merge')}
+                                >
+                                  一键合入主分支
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  loading={evolutionBusy === `discard:${run.id}`}
+                                  loadingLabel="丢弃中…"
+                                  disabled={Boolean(evolutionBusy)}
+                                  onClick={() => void handleDisposeOptimizationRun(run, 'discard')}
+                                >
+                                  丢弃沙箱
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'var(--panel)',
+                  border: '1px solid var(--hair)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12, color: 'var(--dim)' }}>
+                  <Badge tone="purple">底座驱动已连接</Badge>
+                  <span>
+                    实时调用「自进化记忆底座」：个人风格{' '}
+                    <strong style={{ color: 'var(--ink)' }}>
+                      {selfOptStatus?.foundationDependency?.personaStyleCount ??
+                        foundationStatus?.globalCounts?.personaStyle ??
+                        0}
+                    </strong>{' '}
+                    · 人类表达转译{' '}
+                    <strong style={{ color: 'var(--ink)' }}>
+                      {selfOptStatus?.foundationDependency?.expressionDefectCount ??
+                        foundationStatus?.globalCounts?.expressionDefect ??
+                        0}
+                    </strong>{' '}
+                    · 工程盲区护栏{' '}
+                    <strong style={{ color: 'var(--ink)' }}>
+                      {selfOptStatus?.foundationDependency?.defectGuardrailCount ??
+                        foundationStatus?.globalCounts?.defectGuardrail ??
+                        0}
+                    </strong>{' '}
+                    · 待消化 CC-AGENT 痛点物料{' '}
+                    <strong style={{ color: 'var(--ink)' }}>
+                      {selfOptStatus?.foundationDependency?.pendingCcAgentFrictionCount ?? 0}
+                    </strong>
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setActiveTab('evolution')}
+                >
+                  查看底座记忆 →
+                </Button>
+              </div>
+
+              {(() => {
+                const residentHostId =
+                  optTaskMeta?.hostId ??
+                  (selfOptStatus?.project ?? residentStatus?.project)?.hostId ??
+                  null;
+                const effectiveOptHostId = optHostId ?? residentHostId;
+                const activeOptProject = selfOptStatus?.project ?? residentStatus?.project ?? null;
+                const currentRepoSlug = activeOptProject
+                  ? canonicalRepoSlugFrontend(activeOptProject)
+                  : '';
+                const projectHostIdsForRepo = (() => {
+                  if (!currentRepoSlug) return null;
+                  const ids = new Set<string>();
+                  if (activeOptProject?.hostId) ids.add(activeOptProject.hostId);
+                  for (const mp of selfOptStatus?.managedProjects ?? []) {
+                    if (/[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(mp.repoPath || '')) continue;
+                    if (
+                      canonicalRepoSlugFrontend({
+                        name: mp.projectName,
+                        repoPath: mp.repoPath,
+                      }) === currentRepoSlug
+                    ) {
+                      ids.add(mp.hostId);
+                    }
+                  }
+                  for (const p of projects) {
+                    if (p.id.startsWith('proj_chat_') || /[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(p.repoPath || '')) {
+                      continue;
+                    }
+                    if (canonicalRepoSlugFrontend(p) === currentRepoSlug) {
+                      ids.add(p.hostId);
+                    }
+                  }
+                  return ids;
+                })();
+                const optSubSelect = buildSubscriptionSelectOptions({
+                  activeHosts,
+                  subscriptionCards,
+                  catalogs: effectiveCatalogs,
+                  quotas,
+                  enabledChannels,
+                  currentHostId: effectiveOptHostId,
+                  currentHarness: optHarness,
+                  currentChannelId: optChannelId,
+                  projectHostIdsForRepo,
+                });
+                const optExecSelectValue = optChannelId
+                  ? `channel:${optChannelId}`
+                  : optSubSelect.usePerHostNative && effectiveOptHostId
+                    ? `host:${effectiveOptHostId}::builtin:${optHarness}`
+                    : `builtin:${optHarness}`;
+                const activeCh = optChannelId ? channelById.get(optChannelId) : undefined;
+                const resolvedCat = activeCh
+                  ? resolveChannelModels(activeCh, optModel, effectiveCatalogs, effectiveOptHostId)
+                  : resolveHarnessModels(effectiveCatalogs, effectiveOptHostId, optHarness, optModel);
+                const modelOptions = resolvedCat.models.map((m) => ({
+                  value: m.id,
+                  label: formatModelOptionLabel(m),
+                }));
+                if (optModel && !modelOptions.some((o) => o.value === optModel)) {
+                  modelOptions.unshift({ value: optModel, label: `◎ ${optModel}` });
+                }
+                const availableEfforts = resolvedCat.effortsForModel(optModel || resolvedCat.defaultModel);
+                const resolvedEfforts = availableEfforts.length > 0 ? availableEfforts : ['low', 'medium', 'high'];
+                const singleFixedEffort = resolvedEfforts.length === 1;
+                const effortOptions = resolvedEfforts.map((e) => {
+                  const baseLabel = EFFORT_LABELS[e] || e;
+                  return {
+                    value: e,
+                    label: singleFixedEffort ? `${baseLabel} (固定)` : baseLabel,
+                  };
+                });
+
+                const applyOptimizerExecChange = async (
+                  nextHarness: HarnessKind,
+                  nextChannelId: string | null,
+                  nextModel: string,
+                  nextEffort: string,
+                  nextHostId?: string | null,
+                ) => {
+                  const resolvedNextHostId = nextHostId !== undefined ? nextHostId : effectiveOptHostId;
+                  const crossHostSwitch = Boolean(
+                    !nextChannelId &&
+                      resolvedNextHostId &&
+                      residentHostId &&
+                      resolvedNextHostId !== residentHostId,
+                  );
+                  const currentProjId = selectedOptProjectId || selfOptStatus?.project?.id || null;
+                  optPrimarySavingRef.current = true;
+                  if (resolvedNextHostId) setOptHostId(resolvedNextHostId);
+                  setOptHarness(nextHarness);
+                  setOptChannelId(nextChannelId);
+                  setOptModel(nextModel);
+                  setOptEffort(nextEffort);
+                  setEvolutionBusy('update-optimizer-primary');
+                  setError(null);
+                  setNotice(null);
+                  try {
+                    const updated = await learningsApi.updateResidentExecutor({
+                      ...(crossHostSwitch
+                        ? {
+                            projectId: currentProjId,
+                            hostId: resolvedNextHostId,
+                          }
+                        : {}),
+                      harness: nextHarness,
+                      channelId: nextChannelId,
+                      model: nextModel,
+                      effort: nextEffort,
+                    });
+                    applyResidentUpdateToLocalState(updated);
+                    if (updated.task) {
+                      setOptHostId(updated.task.hostId ?? resolvedNextHostId ?? null);
+                      setOptHarness(
+                        (updated.task.effectiveHarness || updated.task.harness || nextHarness) as HarnessKind,
+                      );
+                      setOptChannelId(
+                        updated.task.effectiveChannelId !== undefined
+                          ? updated.task.effectiveChannelId
+                          : (updated.task.channelId ?? nextChannelId),
+                      );
+                      setOptModel(updated.task.effectiveModel || updated.task.model || nextModel);
+                      setOptEffort(updated.task.effectiveEffort || updated.task.effort || nextEffort);
+                    }
+                    if (updated.project?.id && updated.project.id !== currentProjId) {
+                      setSelectedOptProjectId(updated.project.id);
+                      const freshSo = await learningsApi
+                        .getSelfOptimization(updated.project.id)
+                        .catch(() => null);
+                      if (freshSo) setSelfOptStatus(freshSo);
+                    }
+                    const chLabel = nextChannelId ? channelById.get(nextChannelId)?.name : null;
+                    const hostLabel =
+                      !nextChannelId && (updated.task?.hostId || resolvedNextHostId)
+                        ? updated.task?.hostName ||
+                          hostById.get(updated.task?.hostId || resolvedNextHostId || '')?.name ||
+                          null
+                        : null;
+                    setNotice(
+                      `已同步 CC-AGENT 自优化管家模型：${hostLabel && activeHosts.length > 1 ? `[主机 ${hostLabel}] ` : ''}${chLabel ? `${chLabel} · ` : ''}${updated.task?.effectiveHarness ?? nextHarness}/${updated.task?.effectiveModel ?? nextModel} (${updated.task?.effectiveEffort ?? nextEffort})（与工作台常驻会话双向同步，独立于底座洗炼模型）`,
+                    );
+                  } catch (err) {
+                    setOptHostId(boundOptHostId);
+                    setOptHarness(boundOptHarness);
+                    setOptChannelId(boundOptChannelId);
+                    if (boundOptModel) setOptModel(boundOptModel);
+                    if (boundOptEffort) setOptEffort(boundOptEffort);
+                    setError(formatUiError(err, '更新 CC-AGENT 自优化管家模型失败'));
+                  } finally {
+                    optPrimarySavingRef.current = false;
+                    setEvolutionBusy(null);
+                  }
+                };
+
+                return (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gap: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--well)',
+                      border: '1px solid var(--hair)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                          CC-AGENT 自优化管家模型
+                        </span>
+                        <Badge tone="default">共 {modelOptions.length} 个可选模型</Badge>
+                        <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                          枚举全宿主机原生订阅与跨主机共享订阅渠道（对齐「订阅额度」），用于修复 CC-AGENT 问题与 6 小时五维巡检
+                        </span>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        loading={evolutionBusy === 'sync-live-models'}
+                        loadingLabel="同步模型中…"
+                        disabled={Boolean(evolutionBusy)}
+                        onClick={() =>
+                          void handleSyncLiveModels({
+                            hostId: effectiveOptHostId,
+                            channelId: optChannelId,
+                          })
+                        }
+                      >
+                        刷新实时模型
+                      </Button>
+                    </div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                        gap: 8,
+                      }}
+                    >
+                      <StudioSelect
+                        ariaLabel="选择 CC-AGENT 自优化管家执行器"
+                        value={optExecSelectValue}
+                        disabled={evolutionBusy === 'update-optimizer-primary'}
+                        searchable
+                        searchPlaceholder="搜索主机、Antigravity、Codex、Droid 订阅…"
+                        onChange={(raw) => {
+                          const parsed = parseExecutorSelectValue(raw, effectiveOptHostId);
+                          if (parsed.kind === 'channel') {
+                            const ch = channelById.get(parsed.channelId);
+                            if (ch) {
+                              const cat = resolveChannelModels(
+                                ch,
+                                undefined,
+                                effectiveCatalogs,
+                                effectiveOptHostId,
+                              );
+                              void applyOptimizerExecChange(
+                                ch.carrierHarness,
+                                ch.id,
+                                cat.defaultModel || optModel,
+                                cat.defaultEffort || 'high',
+                                effectiveOptHostId,
+                              );
+                            }
+                          } else {
+                            const nextH = parsed.harness;
+                            const nextHostId = parsed.hostId ?? effectiveOptHostId;
+                            const cat = resolveHarnessModels(effectiveCatalogs, nextHostId, nextH);
+                            void applyOptimizerExecChange(
+                              nextH,
+                              null,
+                              cat.defaultModel || optModel,
+                              cat.defaultEffort || 'high',
+                              nextHostId,
+                            );
+                          }
+                        }}
+                        options={optSubSelect.options}
+                      />
+                      <StudioSelect
+                        ariaLabel="选择 CC-AGENT 自优化管家模型"
+                        value={optModel || resolvedCat.defaultModel}
+                        disabled={evolutionBusy === 'update-optimizer-primary' || modelOptions.length === 0}
+                        searchable
+                        allowCustomValue
+                        searchPlaceholder="搜索模型 ID 或名称（支持直接输入新模型 ID）…"
+                        onChange={(nextModel) => {
+                          const effList = resolvedCat.effortsForModel(nextModel);
+                          const nextEff = effList.includes(optEffort)
+                            ? optEffort
+                            : effList.includes('high')
+                              ? 'high'
+                              : effList[effList.length - 1] || 'high';
+                          void applyOptimizerExecChange(optHarness, optChannelId, nextModel, nextEff);
+                        }}
+                        options={modelOptions}
+                      />
+                      <StudioSelect
+                        ariaLabel="选择 CC-AGENT 自优化管家思考档位"
+                        value={effortOptions.some((o) => o.value === optEffort) ? optEffort : effortOptions[0]?.value || 'high'}
+                        disabled={evolutionBusy === 'update-optimizer-primary' || singleFixedEffort}
+                        onChange={(nextEffort) => {
+                          void applyOptimizerExecChange(
+                            optHarness,
+                            optChannelId,
+                            optModel || resolvedCat.defaultModel,
+                            nextEffort,
+                          );
+                        }}
+                        options={effortOptions}
+                      />
+                    </div>
+
+                    {renderRotationChainSection({
+                      systemKey: 'resident',
+                      systemLabel: 'CC-AGENT 自优化管家',
+                      hostId: effectiveOptHostId,
+                      primary: {
+                        hostId: effectiveOptHostId,
+                        harness: optHarness,
+                        channelId: optChannelId,
+                        model: optModel || resolvedCat.defaultModel,
+                      },
+                      chain: selfOptStatus?.rotationChain ?? residentStatus?.rotationChain,
+                      busy: evolutionBusy === 'update-optimizer-chain',
+                      projectHostIdsForRepo,
+                      onSaveChain: async ({ fallbackExecutors, autoPoolFallbackEnabled }) => {
+                        const optimisticSlots: ExecutorFallbackSlot[] = fallbackExecutors.map((item) => ({
+                          ...(item.hostId
+                            ? { hostId: item.hostId, hostName: hostById.get(item.hostId)?.name ?? null }
+                            : {}),
+                          harness: item.harness,
+                          channelId: item.channelId ?? null,
+                          channelName: item.channelId ? (channelById.get(item.channelId)?.name ?? null) : null,
+                          model: item.model,
+                          effort: item.effort || 'high',
+                        }));
+                        setResidentStatus((prev) =>
+                          prev && prev.rotationChain
+                            ? {
+                                ...prev,
+                                rotationChain: {
+                                  ...prev.rotationChain,
+                                  fallbackExecutors: optimisticSlots,
+                                  autoPoolFallbackEnabled,
+                                },
+                              }
+                            : prev,
+                        );
+                        setSelfOptStatus((prev) =>
+                          prev && prev.rotationChain
+                            ? {
+                                ...prev,
+                                rotationChain: {
+                                  ...prev.rotationChain,
+                                  fallbackExecutors: optimisticSlots,
+                                  autoPoolFallbackEnabled,
+                                },
+                              }
+                            : prev,
+                        );
+                        setEvolutionBusy('update-optimizer-chain');
+                        setError(null);
+                        setNotice(null);
+                        try {
+                          const updated = await learningsApi.updateResidentExecutor({
+                            fallbackExecutors,
+                            autoPoolFallbackEnabled,
+                          });
+                          applyResidentUpdateToLocalState(updated);
+                          setNotice(
+                            `已更新 CC-AGENT 自优化管家轮转备选链（${updated.rotationChain?.fallbackExecutors.length ?? fallbackExecutors.length} 个备选模型，富余池兜底：${autoPoolFallbackEnabled ? '开' : '关'}）`,
+                          );
+                        } catch (err) {
+                          setError(formatUiError(err, '保存 CC-AGENT 自优化管家轮转备选链失败'));
+                        } finally {
+                          setEvolutionBusy(null);
+                        }
+                      },
+                    })}
+                  </div>
+                );
+              })()}
+
+              <form
+                noValidate
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const msg = quickFeedback.trim();
+                  if (!msg || evolutionBusy) return;
+                  setEvolutionBusy('send-feedback');
+                  setError(null);
+                  setNotice(null);
+                  try {
+                    const res = await learningsApi.sendFeedback({ message: msg });
+                    setQuickFeedback('');
+                    setNotice(
+                      res.delivery === 'queued'
+                        ? '已将问题反馈入队至 CC-AGENT 常驻自优化管家（当前会话空闲后自动结合底座意图转译修复）'
+                        : '已派发至 CC-AGENT 常驻自优化管家（自动结合底座意图转译定位根因）',
+                    );
+                    await refresh(false);
+                  } catch (err) {
+                    setError(formatUiError(err, '提交 CC-AGENT 使用反馈失败'));
+                  } finally {
+                    setEvolutionBusy(null);
+                  }
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  paddingTop: 4,
+                  borderTop: '1px solid var(--hair)',
+                }}
+              >
+                <input
+                  className="cc-input"
+                  style={{ flex: '1 1 240px' }}
+                  value={quickFeedback}
+                  onChange={(e) => setQuickFeedback(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  }}
+                  placeholder="快速反馈 CC-AGENT 使用问题（简短描述即可，自动按底座表达转译规则全站根因排查）…"
+                  aria-label="快速反馈 CC-AGENT 使用问题"
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  loading={evolutionBusy === 'send-feedback'}
+                  loadingLabel="提报中…"
+                  disabled={Boolean(evolutionBusy) || !quickFeedback.trim()}
+                >
+                  提报给管家修复
+                </Button>
+              </form>
+
+              {(selfOptStatus?.auditDimensions?.length ?? 0) > 0 && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                    gap: 8,
+                    paddingTop: 6,
+                    borderTop: '1px solid var(--hair)',
+                  }}
+                >
+                  {selfOptStatus!.auditDimensions.map((dim) => (
+                    <div
+                      key={dim.slug}
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        background: dim.isNext ? 'var(--well)' : 'var(--panel)',
+                        border: dim.isNext ? '1px solid var(--accent, var(--ink))' : '1px solid var(--hair)',
+                        display: 'grid',
+                        gap: 3,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                          维度 {dim.index + 1}/{selfOptStatus!.auditDimensions.length}
+                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          {dim.isNext && <Badge tone="purple">下一轮重点</Badge>}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            loading={evolutionBusy === `dim-scan:${dim.slug}`}
+                            loadingLabel="启动中…"
+                            disabled={
+                              Boolean(evolutionBusy) ||
+                              hasActiveOptRun ||
+                              !(selectedOptProjectId || selfOptStatus?.project?.id)
+                            }
+                            onClick={async () => {
+                              const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+                              if (!pid) return;
+                              setEvolutionBusy(`dim-scan:${dim.slug}`);
+                              setError(null);
+                              setNotice(null);
+                              try {
+                                const res = await learningsApi.triggerProjectOptimizationRun(pid, {
+                                  auditDimensionSlug: dim.slug,
+                                });
+                                setNotice(
+                                  `已定向启动「维度 ${dim.index + 1}/${selfOptStatus!.auditDimensions.length} · ${dim.title}」隔离沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}）`,
+                                );
+                                await refresh(false, pid);
+                              } catch (err) {
+                                setError(formatUiError(err, `定向启动维度「${dim.title}」巡检失败`));
+                              } finally {
+                                setEvolutionBusy(null);
+                              }
+                            }}
+                          >
+                            定向扫描
+                          </Button>
+                        </div>
+                      </div>
+                      <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{dim.title}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {selfOptStatus && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gap: 6,
+                    paddingTop: 6,
+                    borderTop: '1px solid var(--hair)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+                    <span style={{ fontWeight: 600, color: 'var(--ink)' }}>
+                      近期自优化巡检与修复记录（72h 信号：错误 {selfOptStatus.recentSignals?.errorCount ?? 0} · 失败任务{' '}
+                      {selfOptStatus.recentSignals?.failedTaskCount ?? 0} · 用户反馈/纠偏{' '}
+                      {selfOptStatus.recentSignals?.userCorrectionCount ?? 0} · 细节/边界遗漏{' '}
+                      {selfOptStatus.recentSignals?.boundaryOmissionCount ?? 0}）
+                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                      累计轮次：{selfOptStatus.automation?.runCount ?? 0}
+                    </span>
+                  </div>
+                  {(selfOptStatus.recentRuns?.length ?? 0) > 0 ? (
+                    <div style={{ display: 'grid', gap: 4 }}>
+                      {selfOptStatus.recentRuns.slice(0, 4).map((run) => (
+                        <div
+                          key={run.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            background: 'var(--well)',
+                            border: '1px solid var(--hair)',
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                            <Badge
+                              tone={
+                                run.status === 'woken' || run.status === 'dispatched'
+                                  ? 'green'
+                                  : run.status === 'failed'
+                                    ? 'red'
+                                    : 'default'
+                              }
+                            >
+                              {formatRunStatus(run.status)}
+                            </Badge>
+                            <span style={{ color: 'var(--text)' }}>{run.note || run.id}</span>
+                          </div>
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                            {formatDateTimeSafe(run.triggeredAt)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                      暂无定时巡检记录，可点击上方「立即全局扫描优化」启动本轮审计。
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </Card>
+
+          <Card
+            title={`CC-AGENT 平台自优化规范与专属诊断技能库 (${learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})`}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                沉淀于 CC-AGENT 仓库自身的工程规范（<code className="mono">AGENTS.md / .agents/rules/</code>，自动同步 CLAUDE/GEMINI）与专属诊断技能
+              </span>
+              <div className="v3-segmented" role="group" aria-label="筛选 CC-AGENT 项目沉淀" style={{ flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={selfOptFilter === 'all' ? 'active' : ''}
+                  onClick={() => setSelfOptFilter('all')}
+                >
+                  全部项目沉淀
+                </button>
+                <button
+                  type="button"
+                  className={selfOptFilter === 'project_rule' ? 'active' : ''}
+                  onClick={() => setSelfOptFilter('project_rule')}
+                >
+                  架构与交互规范
+                </button>
+                <button
+                  type="button"
+                  className={selfOptFilter === 'project_skill' ? 'active' : ''}
+                  onClick={() => setSelfOptFilter('project_skill')}
+                >
+                  专属诊断技能
+                </button>
+              </div>
+            </div>
+            {(() => {
+              const visibleProjectLearnings = learnings.filter((l) => {
+                if (l.status === 'archived' || l.scope === 'global') return false;
+                if (selfOptFilter === 'all') return true;
+                if (selfOptFilter === 'project_skill') {
+                  return l.category === 'project_skill' || l.kind === 'skill';
+                }
+                return l.category !== 'project_skill' && l.kind !== 'skill';
+              });
+              if (visibleProjectLearnings.length === 0) {
+                return (
+                  <StatePanel
+                    variant="empty"
+                    title="暂无 CC-AGENT 项目自优化规范"
+                    description="点击上方「立即全局扫描优化」或向管家提报问题，修复后将自动沉淀至本库。"
+                  />
+                );
+              }
+              return (
+                <div style={{ display: 'grid', gap: 8 }}>
+                  {visibleProjectLearnings.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        display: 'grid',
+                        gap: 6,
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                          <Badge tone="blue">CC-AGENT 自优化</Badge>
+                          <Badge tone="default">
+                            {item.category === 'project_skill' || item.kind === 'skill' ? '专属技能' : '项目规范'}
+                          </Badge>
+                          <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
+                            {item.status === 'applied' ? '已生效' : '待确认'}
+                          </Badge>
+                          <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
+                            {item.injectionTier === 'domain_triggered'
+                              ? '按需挂载'
+                              : item.injectionTier === 'on_demand_skill'
+                                ? '按需技能'
+                                : '首轮核心'}
+                          </Badge>
+                          <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
+                            效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
+                            {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
+                          </Badge>
+                          {typeof item.hitCount === 'number' && item.hitCount > 1 && (
+                            <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
+                          )}
+                          {typeof item.confidence === 'number' && (
+                            <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                              置信度 {item.confidence}%
+                            </span>
+                          )}
+                          <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{item.title}</strong>
+                          <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                            {item.targetPath}
+                          </code>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {item.status === 'proposed' && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="primary"
+                              loading={evolutionBusy === `apply:${item.id}`}
+                              loadingLabel="应用中…"
+                              disabled={Boolean(evolutionBusy)}
+                              onClick={async () => {
+                                setEvolutionBusy(`apply:${item.id}`);
+                                setError(null);
+                                setNotice(null);
+                                try {
+                                  await learningsApi.apply(item.id);
+                                  setNotice(`已应用项目规范「${item.title}」并同步 CLAUDE.md / GEMINI.md`);
+                                  await refresh(false);
+                                } catch (err) {
+                                  setError(formatUiError(err, `应用「${item.title}」失败`));
+                                } finally {
+                                  setEvolutionBusy(null);
+                                }
+                              }}
+                            >
+                              应用到仓库
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={Boolean(evolutionBusy)}
+                            onClick={async () => {
+                              setEvolutionBusy(`archive:${item.id}`);
+                              try {
+                                await learningsApi.archive(item.id);
+                                await refresh(false);
+                              } catch (err) {
+                                setError(formatUiError(err, '归档学习条目失败'));
+                              } finally {
+                                setEvolutionBusy(null);
+                              }
+                            }}
+                          >
+                            归档
+                          </Button>
+                        </div>
+                      </div>
+                      {(item.problemSummary || item.rootCause || item.fixSummary) && (
+                        <div style={{ display: 'grid', gap: 2, fontSize: 12, color: 'var(--text)' }}>
+                          {item.problemSummary && <div>问题：{item.problemSummary}</div>}
+                          {item.rootCause && <div style={{ color: 'var(--dim)' }}>根因：{item.rootCause}</div>}
+                          {item.fixSummary && <div style={{ color: 'var(--dim)' }}>防复发约定：{item.fixSummary}</div>}
+                        </div>
+                      )}
+                      {Array.isArray(item.evidence) && item.evidence.length > 0 && (
+                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                          <summary style={{ cursor: 'pointer' }}>
+                            关联实证摘录 ({item.evidence.length} 条真实历史操作弧)
+                          </summary>
+                          <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+                            {item.evidence.map((ev, idx) => (
+                              <div
+                                key={`${ev.arcId}_${idx}`}
+                                style={{
+                                  padding: '6px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--panel)',
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                <span style={{ color: 'var(--quiet)', marginRight: 6 }}>
+                                  [{ev.projectName || ev.sourceKind}
+                                  {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
+                                </span>
+                                {ev.excerpt}
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                      {item.contentMarkdown && (
+                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                          <summary style={{ cursor: 'pointer' }}>查看沉淀正文</summary>
+                          <pre
+                            className="mono"
+                            style={{
+                              margin: '6px 0 0',
+                              padding: 8,
+                              borderRadius: 6,
+                              background: 'var(--panel)',
+                              overflowX: 'auto',
+                              whiteSpace: 'pre-wrap',
+                              fontSize: 11,
+                            }}
+                          >
+                            {item.contentMarkdown}
+                          </pre>
+                        </details>
+                      )}
+                      <details
+                        style={{ fontSize: 11.5, color: 'var(--dim)' }}
+                        onToggle={async (e) => {
+                          if (!e.currentTarget.open || revisionsByLearningId[item.id] || loadingRevisionsId === item.id) return;
+                          setLoadingRevisionsId(item.id);
+                          try {
+                            const res = await learningsApi.listRevisions(item.id);
+                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: res.items ?? [] }));
+                          } catch {
+                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: [] }));
+                          } finally {
+                            setLoadingRevisionsId(null);
+                          }
+                        }}
+                      >
+                        <summary style={{ cursor: 'pointer' }}>版本谱系与一键回滚</summary>
+                        <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+                          {loadingRevisionsId === item.id ? (
+                            <span>正在加载版本树…</span>
+                          ) : (revisionsByLearningId[item.id]?.length ?? 0) === 0 ? (
+                            <span>当前为初始版本（修订后自动保留完整快照树）。</span>
+                          ) : (
+                            revisionsByLearningId[item.id]!.slice(0, 6).map((rev) => (
+                              <div
+                                key={rev.id}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  flexWrap: 'wrap',
+                                  gap: 6,
+                                  padding: '5px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--panel)',
+                                  border: '1px solid var(--hair)',
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <Badge tone={rev.id === item.currentRevisionId ? 'green' : 'default'}>
+                                    v{rev.versionNo} · {rev.mutationKind}
+                                  </Badge>
+                                  <span style={{ color: 'var(--text)' }}>{rev.title}</span>
+                                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                                    {formatDateTimeSafe(rev.createdAt)}
+                                  </span>
+                                </div>
+                                {rev.id !== item.currentRevisionId && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    disabled={Boolean(evolutionBusy)}
+                                    onClick={async () => {
+                                      setEvolutionBusy(`rollback:${rev.id}`);
+                                      setError(null);
+                                      setNotice(null);
+                                      try {
+                                        await learningsApi.rollbackRevision(item.id, rev.id);
+                                        const refreshedRevs = await learningsApi.listRevisions(item.id);
+                                        setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: refreshedRevs.items ?? [] }));
+                                        setNotice(`已将「${item.title}」回滚至 v${rev.versionNo} 并同步宿主机`);
+                                        await refresh(false);
+                                      } catch (err) {
+                                        setError(formatUiError(err, '回滚记忆版本失败'));
+                                      } finally {
+                                        setEvolutionBusy(null);
+                                      }
+                                    }}
+                                  >
+                                    回滚至此版
+                                  </Button>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      </details>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </Card>
+        </div>
       )}
 
       {activeTab === 'schedules' && (
@@ -454,38 +4887,104 @@ export function AutomationsUsagePage({
                     />
                   )}
                 </label>
-                <div className="cc-field">
-                  <span className="cc-label">执行器 / 模型渠道</span>
-                  <StudioSelect
-                    ariaLabel="选择执行器或自定义渠道"
-                    value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
-                    onChange={(raw) => {
-                      if (raw.startsWith('channel:')) {
-                        const cid = raw.slice('channel:'.length);
-                        const ch = channelById.get(cid);
-                        if (ch) {
-                          setChannelId(ch.id);
-                          setHarness(ch.carrierHarness);
-                        }
-                      } else {
-                        setChannelId(null);
-                        setHarness((raw.replace(/^builtin:/, '') || 'codex') as HarnessKind);
-                      }
-                    }}
-                    options={[
-                      { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
-                      { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
-                      { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
-                      { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
-                      { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
-                      ...enabledChannels.map((ch) => ({
-                        value: `channel:${ch.id}`,
-                        label: `${ch.name} (${ch.carrierHarness})`,
-                        group: '自定义模型渠道',
-                      })),
-                    ]}
-                  />
-                </div>
+                {(() => {
+                  const createHostId = projects.find((p) => p.id === (projectId || projects[0]?.id))?.hostId ?? null;
+                  const createCh = channelId ? channelById.get(channelId) : undefined;
+                  const createCat = createCh
+                    ? resolveChannelModels(createCh, autoModel || undefined, effectiveCatalogs, createHostId)
+                    : resolveHarnessModels(effectiveCatalogs, createHostId, harness, autoModel || undefined);
+                  const createModelOptions = createCat.models.map((m) => ({
+                    value: m.id,
+                    label: formatModelOptionLabel(m),
+                  }));
+                  const effectiveCreateModel = autoModel || createCat.defaultModel;
+                  if (effectiveCreateModel && !createModelOptions.some((o) => o.value === effectiveCreateModel)) {
+                    createModelOptions.unshift({ value: effectiveCreateModel, label: `◎ ${effectiveCreateModel}` });
+                  }
+                  const createEffortsRaw = createCat.effortsForModel(effectiveCreateModel);
+                  const createEfforts = createEffortsRaw.length > 0 ? createEffortsRaw : ['low', 'medium', 'high'];
+                  const createSingleEff = createEfforts.length === 1;
+                  const createEffortOptions = createEfforts.map((e) => ({
+                    value: e,
+                    label: createSingleEff ? `${EFFORT_LABELS[e] || e} (固定)` : EFFORT_LABELS[e] || e,
+                  }));
+                  const effectiveCreateEffort = createEffortOptions.some((o) => o.value === autoEffort)
+                    ? autoEffort
+                    : createEffortOptions[0]?.value || 'high';
+
+                  return (
+                    <>
+                      <div className="cc-field">
+                        <span className="cc-label">执行器 / 模型渠道</span>
+                        <StudioSelect
+                          ariaLabel="选择执行器或自定义渠道"
+                          value={channelId ? `channel:${channelId}` : `builtin:${harness}`}
+                          onChange={(raw) => {
+                            if (raw.startsWith('channel:')) {
+                              const cid = raw.slice('channel:'.length);
+                              const ch = channelById.get(cid);
+                              if (ch) {
+                                const cat = resolveChannelModels(ch, undefined, effectiveCatalogs, createHostId);
+                                setChannelId(ch.id);
+                                setHarness(ch.carrierHarness);
+                                setAutoModel(cat.defaultModel || '');
+                                setAutoEffort(cat.defaultEffort || 'high');
+                              }
+                            } else {
+                              const nextH = (raw.replace(/^builtin:/, '') || 'codex') as HarnessKind;
+                              const cat = resolveHarnessModels(effectiveCatalogs, createHostId, nextH);
+                              setChannelId(null);
+                              setHarness(nextH);
+                              setAutoModel(cat.defaultModel || '');
+                              setAutoEffort(cat.defaultEffort || 'high');
+                            }
+                          }}
+                          options={[
+                            { value: 'builtin:codex', label: 'Codex', group: '内置订阅 CLI' },
+                            { value: 'builtin:claude', label: 'Claude Code', group: '内置订阅 CLI' },
+                            { value: 'builtin:droid', label: 'Factory Droid', group: '内置订阅 CLI' },
+                            { value: 'builtin:antigravity', label: 'Antigravity', group: '内置订阅 CLI' },
+                            { value: 'builtin:dsh', label: 'DeepSeek (dsh)', group: '内置订阅 CLI' },
+                            ...enabledChannels.map((ch) => ({
+                              value: `channel:${ch.id}`,
+                              label: `${ch.name} (${ch.carrierHarness})`,
+                              group: '自定义模型渠道',
+                            })),
+                          ]}
+                        />
+                      </div>
+                      <div className="cc-field">
+                        <span className="cc-label">执行模型 ({createModelOptions.length})</span>
+                        <StudioSelect
+                          ariaLabel="选择定时任务执行模型"
+                          value={effectiveCreateModel}
+                          disabled={createModelOptions.length === 0}
+                          searchable
+                          allowCustomValue
+                          searchPlaceholder="搜索模型 ID 或名称…"
+                          onChange={(nextModel) => {
+                            setAutoModel(nextModel);
+                            const effs = createCat.effortsForModel(nextModel);
+                            if (effs.length > 0 && !effs.includes(autoEffort)) {
+                              setAutoEffort(effs.includes('high') ? 'high' : effs[effs.length - 1] || 'high');
+                            }
+                          }}
+                          options={createModelOptions}
+                        />
+                      </div>
+                      <div className="cc-field">
+                        <span className="cc-label">思考档位</span>
+                        <StudioSelect
+                          ariaLabel="选择定时任务思考档位"
+                          value={effectiveCreateEffort}
+                          disabled={createSingleEff}
+                          onChange={setAutoEffort}
+                          options={createEffortOptions}
+                        />
+                      </div>
+                    </>
+                  );
+                })()}
                 <div className="cc-field">
                   <span className="cc-label">宿主机离线策略</span>
                   <StudioSelect
@@ -593,14 +5092,18 @@ export function AutomationsUsagePage({
                         </div>
                         {a.targetTaskId && (
                           <div style={{ marginTop: 4 }}>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => onOpenTask(a.targetTaskId!)}
-                            >
-                              目标会话：{a.targetTaskId} →
-                            </Button>
+                            {a.targetTaskId.startsWith('t-foundation-') ? (
+                              <Badge tone="purple">内部只读洗炼载体</Badge>
+                            ) : (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => onOpenTask(a.targetTaskId!)}
+                              >
+                                目标会话：{a.targetTaskId} →
+                              </Button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -731,7 +5234,7 @@ export function AutomationsUsagePage({
                         {formatDateTimeSafe(r.triggeredAt)}
                       </span>
                     </div>
-                    {r.taskId && (
+                    {r.taskId && !r.taskId.startsWith('t-foundation-') && (
                       <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId!)}>
                         打开任务 →
                       </Button>

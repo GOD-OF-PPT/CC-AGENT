@@ -31,7 +31,7 @@ import {
   type WorktreeFileMatch,
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gt, inArray, isNull, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNull, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ModelChannelService } from '../channels/service.js';
 import {
@@ -64,6 +64,14 @@ import {
   extractHandoffSkillInvocation,
 } from '../skills/handoffSkill.js';
 import {
+  buildAuthoritativeLearnSkillPrompt,
+  extractLearnSkillInvocation,
+} from '../skills/learnSkill.js';
+import {
+  isResidentEvolutionTask,
+  type LearningAndEvolutionService,
+} from '../learning/service.js';
+import {
   buildTeamOrchestratorInitialPrompt,
   resolveLiveHarnessModel,
   type OrchestratorWorkflowBlueprint,
@@ -74,6 +82,8 @@ import { sliceUtf8Bytes } from './wireProjection.js';
 import {
   approvals,
   artifacts,
+  automationRuns,
+  automations,
   executorSwitches,
   externalSessions,
   hostEvents,
@@ -109,7 +119,12 @@ const SUPPORTED_CHANNEL_CARRIER_HARNESSES = new Set<HarnessKind>(['codex', 'clau
 const PLACEHOLDER_CHAT_TITLES = new Set(['自由对话', '新对话', '新会话']);
 
 export function isSideChannelSessionRole(role?: string | null): boolean {
-  return role === 'supervisor' || role === 'cross_reviewer';
+  return (
+    role === 'supervisor' ||
+    role === 'cross_reviewer' ||
+    role === 'learning_distiller' ||
+    role === 'project_optimizer'
+  );
 }
 
 export function buildHarnessAnchorKey(harness: string, channelId?: string | null): string {
@@ -275,15 +290,26 @@ export function pickFallbackDroidModelFromError(
     (m) => m.toLowerCase() !== 'auto' && m.toLowerCase() !== rejectedLow,
   );
   if (candidates.length > 0) {
-    let picked: string | undefined;
-    if (rejectedLow.includes('opus')) {
-      picked = candidates.find((m) => m.toLowerCase().startsWith('claude-opus-'));
-    } else if (rejectedLow.includes('sonnet')) {
-      picked = candidates.find((m) => m.toLowerCase().startsWith('claude-sonnet-'));
-    } else if (rejectedLow.includes('fable')) {
-      picked = candidates.find((m) => m.toLowerCase().startsWith('claude-fable-'));
-    } else if (rejectedLow.includes('gpt')) {
-      picked = candidates.find((m) => m.toLowerCase().startsWith('gpt-'));
+    const stripDateSuffix = (id: string) =>
+      id.trim().toLowerCase().replace(/-(?:20\d{6}|\d{4})$/, '');
+    const rejectedBase = stripDateSuffix(rejectedLow);
+    let picked: string | undefined = candidates.find(
+      (m) => stripDateSuffix(m) === rejectedBase,
+    );
+    if (!picked) {
+      if (rejectedLow.includes('deepseek')) {
+        picked = candidates.find((m) => m.toLowerCase().includes('deepseek'));
+      } else if (rejectedLow.includes('gemini')) {
+        picked = candidates.find((m) => m.toLowerCase().includes('gemini'));
+      } else if (rejectedLow.includes('opus')) {
+        picked = candidates.find((m) => m.toLowerCase().startsWith('claude-opus-'));
+      } else if (rejectedLow.includes('sonnet')) {
+        picked = candidates.find((m) => m.toLowerCase().startsWith('claude-sonnet-'));
+      } else if (rejectedLow.includes('fable')) {
+        picked = candidates.find((m) => m.toLowerCase().startsWith('claude-fable-'));
+      } else if (rejectedLow.includes('gpt')) {
+        picked = candidates.find((m) => m.toLowerCase().startsWith('gpt-'));
+      }
     }
     if (!picked) {
       picked = candidates[0];
@@ -374,6 +400,22 @@ export function formatPromptWithChips(
     return `${skillTokens.join(' ')}\n${cleanPrompt}`.trim();
   }
   return sections.join('\n\n').trim();
+}
+
+export function isSystemWakeupQueueRow(row: { prompt: string; metaJson?: unknown }): boolean {
+  const hasSystemMeta = Boolean(
+    row.metaJson &&
+      typeof row.metaJson === 'object' &&
+      ((row.metaJson as Record<string, unknown>).crossSession ||
+        (row.metaJson as Record<string, unknown>).systemEvent === true),
+  );
+  if (hasSystemMeta) return true;
+  const p = row.prompt.trimStart();
+  return (
+    p.startsWith('[SUBTASK_EVENT]') ||
+    p.startsWith('[CROSS_SESSION') ||
+    p.startsWith('[ACCEPTANCE_')
+  );
 }
 
 function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
@@ -481,6 +523,7 @@ export class SessionService {
   private channelService: ModelChannelService | null = null;
   private usageService: UsageService | null = null;
   private teamService: TeamService | null = null;
+  private learningService: LearningAndEvolutionService | null = null;
   private readonly turnSettledListeners: TaskTurnSettledListener[] = [];
   private beforeReattachReleasedTask: ((task: TaskRow) => Promise<void>) | null = null;
   private readonly softBudgetExceededListeners: Array<(info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void> = [];
@@ -1456,6 +1499,10 @@ export class SessionService {
     this.teamService = teamService;
   }
 
+  setLearningService(learningService: LearningAndEvolutionService): void {
+    this.learningService = learningService;
+  }
+
   onSoftBudgetExceeded(
     listener: (info: { hostId: string; taskId: string; sessionId: string; channelId: string }) => Promise<void> | void,
   ): void {
@@ -1556,8 +1603,12 @@ export class SessionService {
       opts.userVisiblePrompt !== null
         ? extractHandoffSkillInvocation(rawPrompt, opts.chips)
         : { invoked: false, focusArgs: '', displayPrompt: rawPrompt };
-    const goalSlash =
+    const learnInv =
       !handoffInv.invoked && opts.userVisiblePrompt !== null
+        ? extractLearnSkillInvocation(rawPrompt, opts.chips)
+        : { invoked: false, focusArgs: '', displayPrompt: rawPrompt };
+    const goalSlash =
+      !handoffInv.invoked && !learnInv.invoked && opts.userVisiblePrompt !== null
         ? extractGoalSlashCommand(rawPrompt)
         : { invoked: false, objective: '' };
     const baseWirePrompt = handoffInv.invoked
@@ -1566,12 +1617,20 @@ export class SessionService {
           taskId: task.id,
           ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
         })
-      : goalSlash.invoked && goalSlash.objective
-        ? goalSlash.objective
-        : rawPrompt;
+      : learnInv.invoked
+        ? buildAuthoritativeLearnSkillPrompt({
+            focusArgs: learnInv.focusArgs,
+            taskId: task.id,
+            projectId: task.projectId,
+            isResidentEvolution: isResidentEvolutionTask(task),
+          })
+        : goalSlash.invoked && goalSlash.objective
+          ? goalSlash.objective
+          : rawPrompt;
     const activeGoalContract = task.goalJson as TaskGoalContract | null | undefined;
     const prompt =
       !handoffInv.invoked &&
+      !learnInv.invoked &&
       !isSideChannelSessionRole(role) &&
       activeGoalContract?.status === 'active' &&
       baseWirePrompt &&
@@ -1608,7 +1667,9 @@ export class SessionService {
         ? opts.userVisiblePrompt
         : handoffInv.invoked
           ? handoffInv.displayPrompt
-          : prompt;
+          : learnInv.invoked
+            ? learnInv.displayPrompt
+            : prompt;
     if (
       !opts.skipInitialUserEvent &&
       opts.userVisiblePrompt !== null &&
@@ -1734,12 +1795,45 @@ export class SessionService {
       ).catch(() => {});
     }
 
+    const personalPreamble =
+      !opts.resumeThreadId &&
+      !handoffInv.invoked &&
+      !learnInv.invoked &&
+      !isSideChannelSessionRole(role) &&
+      !isResidentEvolutionTask(task) &&
+      prompt &&
+      !prompt.includes('[CC-AGENT PERSONAL ASSISTANT PROFILE') &&
+      !/^\s*\[(?:ROLE:|SUBTASK_|SUPERVISOR_|CROSS_SESSION|ACCEPTANCE_)/i.test(prompt)
+        ? await this.learningService
+            ?.prepareTurn1AssistantPreamble({
+              sessionId,
+              taskId: task.id,
+              projectId: task.projectId,
+              projectName: project.name,
+              hostId: task.hostId,
+              harness,
+              channelId: opts.channelId ?? task.channelId ?? null,
+              model,
+              effort,
+              prompt,
+            })
+            .catch(() => '')
+        : '';
+    const wireStartPrompt =
+      prompt && personalPreamble ? `${personalPreamble}\n\n${prompt}` : prompt;
+
+    if (!isSideChannelSessionRole(role) && !isResidentEvolutionTask(task)) {
+      void this.learningService
+        ?.autoBootstrapProjectIfNeeded(project, 'system:session-autoinject')
+        .catch(() => {});
+    }
+
     try {
       let effectiveModel = model;
       let effectiveResumeThreadId = opts.resumeThreadId;
       let resp: { sessionId: string; externalThreadId?: string };
       try {
-        resp = await requestSessionStart(effectiveModel, effectiveResumeThreadId, prompt || undefined);
+        resp = await requestSessionStart(effectiveModel, effectiveResumeThreadId, wireStartPrompt || undefined);
       } catch (firstErr) {
         const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr ?? '');
         const isForkTimeout = isCodexResumeOrForkTimeoutError(errMsg);
@@ -1796,6 +1890,27 @@ export class SessionService {
           effectiveModel = fallback.fallbackModel;
           resp = await requestSessionStart(effectiveModel, effectiveResumeThreadId, prompt || undefined);
         }
+      }
+
+      if (
+        !isSideChannelSessionRole(role) &&
+        !opts.skipInitialUserEvent &&
+        opts.userVisiblePrompt !== null &&
+        visiblePrompt?.trim()
+      ) {
+        void this.learningService
+          ?.ingestLiveOperationSignal({
+            projectId: task.projectId,
+            projectName: project.name,
+            hostId: task.hostId,
+            taskId: task.id,
+            sessionId,
+            harness,
+            model: effectiveModel,
+            text: visiblePrompt,
+            ...(opts.steer ? { signalTypeOverride: 'mid_turn_steer' as const } : {}),
+          })
+          .catch(() => {});
       }
 
       const resolvedExtThreadId = resp.externalThreadId || effectiveResumeThreadId || null;
@@ -1897,10 +2012,16 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
+    await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
+
     const handoffInv = extractHandoffSkillInvocation(prompt, chips);
-    const goalSlash = !handoffInv.invoked
-      ? extractGoalSlashCommand(prompt)
-      : { invoked: false, objective: '' };
+    const learnInv = !handoffInv.invoked
+      ? extractLearnSkillInvocation(prompt, chips)
+      : { invoked: false, focusArgs: '', displayPrompt: prompt };
+    const goalSlash =
+      !handoffInv.invoked && !learnInv.invoked
+        ? extractGoalSlashCommand(prompt)
+        : { invoked: false, objective: '' };
     const activeGoalContract = task.goalJson as TaskGoalContract | null | undefined;
     let wirePrompt: string;
     if (internalOpts?.wirePromptOverride) {
@@ -1911,6 +2032,13 @@ export class SessionService {
         taskId: task.id,
         ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
       });
+    } else if (learnInv.invoked) {
+      wirePrompt = buildAuthoritativeLearnSkillPrompt({
+        focusArgs: learnInv.focusArgs,
+        taskId: task.id,
+        projectId: task.projectId,
+        isResidentEvolution: isResidentEvolutionTask(task),
+      });
     } else {
       const stripped = goalSlash.invoked && goalSlash.objective ? goalSlash.objective : prompt;
       wirePrompt =
@@ -1920,7 +2048,11 @@ export class SessionService {
             })}`
           : stripped;
     }
-    const visiblePrompt = handoffInv.invoked ? handoffInv.displayPrompt : prompt;
+    const visiblePrompt = handoffInv.invoked
+      ? handoffInv.displayPrompt
+      : learnInv.invoked
+        ? learnInv.displayPrompt
+        : prompt;
 
     // Auto-title placeholder free-chat & blank-started orchestrator sessions from the user's first message
     const trimmedPrompt = visiblePrompt.trim();
@@ -2103,6 +2235,21 @@ export class SessionService {
       userAgent,
     });
 
+    if (visiblePrompt?.trim() && !internalOpts?.wirePromptOverride) {
+      void this.learningService
+        ?.ingestLiveOperationSignal({
+          projectId: task.projectId,
+          projectName: project.name,
+          hostId: task.hostId,
+          taskId: task.id,
+          sessionId: latest.id,
+          harness: task.harness,
+          model: task.model,
+          text: visiblePrompt,
+        })
+        .catch(() => {});
+    }
+
     return { sessionId: latest.id };
   }
 
@@ -2122,6 +2269,21 @@ export class SessionService {
         10_000,
       )
       .catch(() => {});
+
+    if (actor && !actor.startsWith('system')) {
+      void this.learningService
+        ?.ingestLiveOperationSignal({
+          projectId: task.projectId,
+          hostId: task.hostId,
+          taskId: task.id,
+          sessionId: latest.id,
+          harness: task.harness,
+          model: task.model,
+          text: '用户主动中断当前运行中的任务以调整方向',
+          signalTypeOverride: 'interrupt_redirect',
+        })
+        .catch(() => {});
+    }
 
     const hostOnline = this.hub.isHostOnline(task.hostId);
     const closedOnHost =
@@ -2707,7 +2869,10 @@ export class SessionService {
     return items;
   }
 
-  async listQueue(taskId: string): Promise<ThreadQueueItemPayload[]> {
+  async listQueue(
+    taskId: string,
+    opts?: { includeSystem?: boolean },
+  ): Promise<ThreadQueueItemPayload[]> {
     const rows = await this.db
       .select()
       .from(threadQueueItems)
@@ -2718,7 +2883,8 @@ export class SessionService {
         ),
       )
       .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
-    return rows.map(formatQueueRow);
+    const filtered = opts?.includeSystem ? rows : rows.filter((r) => !isSystemWakeupQueueRow(r));
+    return filtered.map(formatQueueRow);
   }
 
   async isTaskActivelyBusy(taskId: string): Promise<boolean> {
@@ -2760,9 +2926,10 @@ export class SessionService {
     chips?: ComposerChipPayload[],
     opts?: { forceQueued?: boolean; crossSession?: CrossSessionMessageMeta },
   ): Promise<{ queued: true; item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }> {
-    const existing = await this.listQueue(taskId);
-    const maxPos = existing.reduce((acc, it) => Math.max(acc, it.position), 0);
-    const isPaused = opts?.forceQueued ? false : existing.some((it) => it.status === 'paused');
+    const allExisting = await this.listQueue(taskId, { includeSystem: true });
+    const userExisting = await this.listQueue(taskId);
+    const maxPos = allExisting.reduce((acc, it) => Math.max(acc, it.position), 0);
+    const isPaused = opts?.forceQueued ? false : userExisting.some((it) => it.status === 'paused');
     const id = `tqi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date();
 
@@ -2830,21 +2997,7 @@ export class SessionService {
       })
       .from(threadQueueItems)
       .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'paused')));
-    const ids = paused
-      .filter((r) => {
-        const hasCrossMeta = Boolean(
-          r.metaJson &&
-            typeof r.metaJson === 'object' &&
-            (r.metaJson as Record<string, unknown>).crossSession,
-        );
-        return (
-          hasCrossMeta ||
-          r.prompt.startsWith('[SUBTASK_EVENT]') ||
-          r.prompt.startsWith('[CROSS_SESSION') ||
-          r.prompt.startsWith('[ACCEPTANCE_')
-        );
-      })
-      .map((r) => r.id);
+    const ids = paused.filter((r) => isSystemWakeupQueueRow(r)).map((r) => r.id);
     if (ids.length === 0) return 0;
     await this.db
       .update(threadQueueItems)
@@ -2863,17 +3016,100 @@ export class SessionService {
     return { items };
   }
 
-  async pauseQueuedItems(taskId: string): Promise<void> {
+  async reorderQueueItems(
+    taskId: string,
+    orderedIds: string[],
+  ): Promise<{ items: ThreadQueueItemPayload[] }> {
+    const activeRows = await this.db
+      .select()
+      .from(threadQueueItems)
+      .where(
+        and(
+          eq(threadQueueItems.taskId, taskId),
+          inArray(threadQueueItems.status, ['queued', 'paused']),
+        ),
+      )
+      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+
+    const userRows = activeRows.filter((r) => !isSystemWakeupQueueRow(r));
+    if (userRows.length === 0) {
+      return { items: await this.listQueue(taskId) };
+    }
+
+    const byId = new Map(userRows.map((r) => [r.id, r]));
+    const ordered: ThreadQueueItemRow[] = [];
+    const seen = new Set<string>();
+    for (const id of orderedIds) {
+      const hit = byId.get(id);
+      if (hit && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(hit);
+      }
+    }
+    for (const r of userRows) {
+      if (!seen.has(r.id)) {
+        ordered.push(r);
+      }
+    }
+
+    const now = new Date();
+    for (let i = 0; i < ordered.length; i++) {
+      const row = ordered[i]!;
+      const nextPos = i + 1;
+      if (row.position !== nextPos) {
+        await this.db
+          .update(threadQueueItems)
+          .set({ position: nextPos, updatedAt: now })
+          .where(and(eq(threadQueueItems.id, row.id), eq(threadQueueItems.taskId, taskId)));
+      }
+    }
+    const items = await this.broadcastQueueUpdate(taskId);
+    return { items };
+  }
+
+  async clearUserQueueItems(taskId: string): Promise<{ items: ThreadQueueItemPayload[] }> {
+    const activeRows = await this.db
+      .select({
+        id: threadQueueItems.id,
+        prompt: threadQueueItems.prompt,
+        metaJson: threadQueueItems.metaJson,
+      })
+      .from(threadQueueItems)
+      .where(
+        and(
+          eq(threadQueueItems.taskId, taskId),
+          inArray(threadQueueItems.status, ['queued', 'paused']),
+        ),
+      );
+    const userIds = activeRows.filter((r) => !isSystemWakeupQueueRow(r)).map((r) => r.id);
+    if (userIds.length > 0) {
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'cancelled', updatedAt: new Date() })
+        .where(inArray(threadQueueItems.id, userIds));
+    }
+    const items = await this.broadcastQueueUpdate(taskId);
+    return { items };
+  }
+
+  async pauseQueuedItems(taskId: string, opts?: { includeSystem?: boolean }): Promise<void> {
     const queued = await this.db
-      .select({ id: threadQueueItems.id })
+      .select({
+        id: threadQueueItems.id,
+        prompt: threadQueueItems.prompt,
+        metaJson: threadQueueItems.metaJson,
+      })
       .from(threadQueueItems)
       .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
-    if (queued.length === 0) return;
+    const ids = (opts?.includeSystem ? queued : queued.filter((r) => !isSystemWakeupQueueRow(r))).map(
+      (r) => r.id,
+    );
+    if (ids.length === 0) return;
 
     await this.db
       .update(threadQueueItems)
       .set({ status: 'paused', updatedAt: new Date() })
-      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
+      .where(inArray(threadQueueItems.id, ids));
     await this.broadcastQueueUpdate(taskId);
   }
 
@@ -2903,13 +3139,13 @@ export class SessionService {
     ip?: string,
     userAgent?: string,
   ): Promise<boolean> {
-    const nextRows = await this.db
+    const queuedRows = await this.db
       .select()
       .from(threadQueueItems)
       .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')))
-      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt))
-      .limit(1);
-    const nextItem = nextRows[0];
+      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+    // Prioritize completed system/subtask wakeup callbacks before user premoves so the agent sees latest child state first.
+    const nextItem = queuedRows.find((r) => isSystemWakeupQueueRow(r)) ?? queuedRows[0];
     if (!nextItem) return false;
 
     const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
@@ -2973,6 +3209,48 @@ export class SessionService {
     return harness === 'codex';
   }
 
+  async trySteerSystemEventInPlace(
+    task: TaskRow,
+    sessionId: string,
+    prompt: string,
+  ): Promise<boolean> {
+    if (!this.hub.isHostOnline(task.hostId)) return false;
+    if (!(await this.harnessSupportsActiveSteer(task.hostId, task.harness))) return false;
+    const [ses] = await this.db
+      .select({ id: sessions.id, status: sessions.status, endedAt: sessions.endedAt })
+      .from(sessions)
+      .where(eq(sessions.id, sessionId))
+      .limit(1);
+    if (!ses || ses.endedAt != null || (ses.status !== 'running' && ses.status !== 'starting')) {
+      return false;
+    }
+    try {
+      await this.hub.requestHost(
+        task.hostId,
+        createWSFrame<SessionSteerCommand>('session.steer', {
+          sessionId,
+          taskId: task.id,
+          prompt,
+        }),
+        3_500,
+      );
+      this.cancelIdleAcpReleaseTimer(sessionId);
+      this.cancelExtendedAcpTurnWatcher(sessionId);
+      const prevAct = this.lastSessionActivity.get(sessionId);
+      if (prevAct) {
+        prevAct.idleSinceAt = undefined;
+        prevAct.postIdleLiveEvents = 0;
+      }
+      await this.recordUserMessageEvent(task.hostId, task.id, sessionId, prompt, undefined, {
+        steer: true,
+        worktreePath: task.worktreePath,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async steerMessage(
     task: TaskRow,
     prompt: string,
@@ -2989,6 +3267,8 @@ export class SessionService {
       .where(eq(projects.id, task.projectId))
       .limit(1);
     if (!project) throw new Error('Project not found');
+
+    await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
     // If a cross-harness switch was staged in standby mode (待命模式), consume it via Steer too!
     const staged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
@@ -3025,12 +3305,16 @@ export class SessionService {
 
     const composedPrompt = formatPromptWithChips(prompt, chips, task.harness as HarnessKind);
     const steerHandoffInv = extractHandoffSkillInvocation(composedPrompt, chips);
+    const steerLearnInv = !steerHandoffInv.invoked
+      ? extractLearnSkillInvocation(composedPrompt, chips)
+      : { invoked: false, focusArgs: '', displayPrompt: composedPrompt };
     if (!steerHandoffInv.invoked) {
       await this.clearPreparedHandoffIfAny(task).catch(() => {});
     }
-    const steerGoalSlash = !steerHandoffInv.invoked
-      ? extractGoalSlashCommand(composedPrompt)
-      : { invoked: false, objective: '' };
+    const steerGoalSlash =
+      !steerHandoffInv.invoked && !steerLearnInv.invoked
+        ? extractGoalSlashCommand(composedPrompt)
+        : { invoked: false, objective: '' };
     const steerGoal = task.goalJson as TaskGoalContract | null | undefined;
     const baseSteerWire = steerHandoffInv.invoked
       ? buildAuthoritativeHandoffSkillPrompt({
@@ -3038,11 +3322,19 @@ export class SessionService {
           taskId: task.id,
           ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
         })
-      : steerGoalSlash.invoked && steerGoalSlash.objective
-        ? steerGoalSlash.objective
-        : composedPrompt;
+      : steerLearnInv.invoked
+        ? buildAuthoritativeLearnSkillPrompt({
+            focusArgs: steerLearnInv.focusArgs,
+            taskId: task.id,
+            projectId: task.projectId,
+            isResidentEvolution: isResidentEvolutionTask(task),
+          })
+        : steerGoalSlash.invoked && steerGoalSlash.objective
+          ? steerGoalSlash.objective
+          : composedPrompt;
     const wireSteerPrompt =
       !steerHandoffInv.invoked &&
+      !steerLearnInv.invoked &&
       steerGoal?.status === 'active' &&
       !baseSteerWire.includes('[GOAL_MODE_CONTRACT')
         ? `${baseSteerWire}${buildGoalContractWireAppendix(steerGoal, {
@@ -3051,7 +3343,9 @@ export class SessionService {
         : baseSteerWire;
     const visibleSteerPrompt = steerHandoffInv.invoked
       ? steerHandoffInv.displayPrompt
-      : composedPrompt;
+      : steerLearnInv.invoked
+        ? steerLearnInv.displayPrompt
+        : composedPrompt;
     const latest = await this.getLatestSession(task.id);
 
     if (
@@ -3108,6 +3402,21 @@ export class SessionService {
           ip,
           userAgent,
         });
+        if (visibleSteerPrompt?.trim()) {
+          void this.learningService
+            ?.ingestLiveOperationSignal({
+              projectId: task.projectId,
+              projectName: project.name,
+              hostId: task.hostId,
+              taskId: task.id,
+              sessionId: latest.id,
+              harness: task.harness,
+              model: task.model,
+              text: visibleSteerPrompt,
+              signalTypeOverride: 'mid_turn_steer',
+            })
+            .catch(() => {});
+        }
         return { sessionId: latest.id, steered: true, mode: 'native' };
       } catch {
         // Fall through to standard interrupt_and_resume chain
@@ -3164,7 +3473,12 @@ export class SessionService {
     actor: string,
     ip?: string,
     userAgent?: string,
-  ): Promise<{ sessionId: string; steered: true; mode: 'native' | 'interrupt_and_resume'; items: ThreadQueueItemPayload[] }> {
+  ): Promise<{
+    sessionId: string;
+    steered: boolean;
+    mode: 'native' | 'interrupt_and_resume' | 'send';
+    items: ThreadQueueItemPayload[];
+  }> {
     const [row] = await this.db
       .select()
       .from(threadQueueItems)
@@ -3172,18 +3486,58 @@ export class SessionService {
       .limit(1);
     if (!row) throw new Error('Queue item not found');
 
+    const priorStatus = row.status;
     await this.db
       .update(threadQueueItems)
       .set({ status: 'promoted', updatedAt: new Date() })
       .where(eq(threadQueueItems.id, row.id));
-    const items = await this.broadcastQueueUpdate(task.id);
+    await this.broadcastQueueUpdate(task.id);
 
     const chips = Array.isArray(row.chipsJson) ? (row.chipsJson as ComposerChipPayload[]) : undefined;
     const attachments = Array.isArray(row.attachmentsJson)
       ? (row.attachmentsJson as AttachmentPayload[])
       : undefined;
-    const steered = await this.steerMessage(task, row.prompt, attachments, chips, actor, ip, userAgent);
-    return { ...steered, items };
+
+    try {
+      const [freshTask] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+      const effectiveTask = freshTask ?? task;
+      const isActiveTurn =
+        effectiveTask.status === 'running' || effectiveTask.status === 'waiting_approval';
+
+      if (isActiveTurn) {
+        const steered = await this.steerMessage(
+          effectiveTask,
+          row.prompt,
+          attachments,
+          chips,
+          actor,
+          ip,
+          userAgent,
+        );
+        const items = await this.listQueue(task.id);
+        return { ...steered, items };
+      }
+
+      const sent = await this.sendMessage(
+        effectiveTask,
+        row.prompt,
+        attachments,
+        actor,
+        ip,
+        userAgent,
+        chips,
+      );
+      const items = await this.listQueue(task.id);
+      return { sessionId: sent.sessionId ?? '', steered: false, mode: 'send', items };
+    } catch (err) {
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: priorStatus, updatedAt: new Date() })
+        .where(eq(threadQueueItems.id, row.id))
+        .catch(() => {});
+      await this.broadcastQueueUpdate(task.id).catch(() => {});
+      throw err;
+    }
   }
 
   private formatCheckpointRow(row: ThreadCheckpointRow): ThreadCheckpointPayload {
@@ -3529,6 +3883,19 @@ export class SessionService {
         updatedAt: new Date(),
       })
       .where(eq(tasks.id, task.id));
+
+    void this.learningService
+      ?.ingestLiveOperationSignal({
+        projectId: task.projectId,
+        hostId: task.hostId,
+        taskId: task.id,
+        sessionId: cpSession?.id ?? null,
+        harness: alignedHarness,
+        model: cpSession?.model || task.model,
+        text: `用户回滚会话至检查点 Turn #${opts.turnSeq}（恢复文件=${opts.restoreFiles ? '是' : '否'}）`,
+        signalTypeOverride: 'checkpoint_rewind',
+      })
+      .catch(() => {});
 
     // Refresh task ledger (DB + disk) so `.agents/task/ledger.md` reflects the rewound timeline
     try {
@@ -3983,6 +4350,20 @@ export class SessionService {
     const fromHarnessLabel = prevStaged?.fromHarness || task.harness;
     const executionMode: 'stage' | 'resume_interrupted' | 'execute' =
       opts.executionMode ?? (opts.followUpPrompt?.trim() ? 'execute' : 'resume_interrupted');
+    if (opts.actor && !opts.actor.startsWith('system:') && executionMode !== 'stage') {
+      void this.learningService
+        ?.ingestLiveOperationSignal({
+          projectId: task.projectId,
+          projectName: project.name,
+          hostId: task.hostId,
+          taskId: task.id,
+          harness: opts.targetHarness,
+          model: opts.targetModel || task.model,
+          text: `手动切换执行器 ${fromHarnessLabel}/${task.model} -> ${opts.targetHarness}/${opts.targetModel || task.model}${opts.reason ? `（${opts.reason}）` : ''}`,
+          signalTypeOverride: 'executor_override',
+        })
+        .catch(() => {});
+    }
     const nextCollaborationMode: 'plan' | 'default' =
       opts.collaborationMode ??
       prevStaged?.collaborationMode ??
@@ -4425,6 +4806,19 @@ export class SessionService {
           updatedAt: new Date(),
         })
         .where(eq(tasks.id, task.id));
+
+      if (isResidentEvolutionTask(task)) {
+        void this.learningService
+          ?.syncResidentAutomationExecutor({
+            ...task,
+            harness: effectiveHarness,
+            channelId: nextChannelId,
+            model: effectiveModel,
+            effort: nextEffort,
+            stagedSwitchJson: stagedState,
+          })
+          .catch(() => {});
+      }
 
       if (isRevertingToSource) {
         const recentTail = await this.db
@@ -5010,6 +5404,19 @@ export class SessionService {
         bridgedSkills: bridgeSkillSlugs,
       },
     });
+
+    if (isResidentEvolutionTask(task)) {
+      void this.learningService
+        ?.syncResidentAutomationExecutor({
+          ...task,
+          harness: newSession.harness,
+          channelId: nextChannelId,
+          model: newSession.model,
+          effort: nextEffort,
+          stagedSwitchJson: null,
+        })
+        .catch(() => {});
+    }
 
     await recordAudit(this.db, {
       actor: opts.actor,
@@ -5922,7 +6329,7 @@ export class SessionService {
           }
 
           if (!(opts?.reason === 'rate_limit' && currentTask.autoSwitchEnabled)) {
-            await this.pauseQueuedItems(env.taskId).catch(() => {});
+            await this.pauseQueuedItems(env.taskId, { includeSystem: true }).catch(() => {});
           }
         }
       }
@@ -5938,6 +6345,94 @@ export class SessionService {
           status: 'failed',
         }),
       ).catch(() => {});
+    }
+  }
+
+  /**
+   * Self-heals a session that was prematurely marked `failed` during a transient WSS `socket_close`
+   * in `session.start`, when the host reconnects seconds later and streams live events (`ready`,
+   * `tool_call`, assistant `message`, or `turn: completed`) proving the subprocess actually ran.
+   */
+  private async revivePrematurelyFailedSession(
+    env: SequencedEventEnvelope,
+    sessionRow: {
+      role: string | null;
+      harness: string | null;
+      channelId: string | null;
+      status: string;
+      externalThreadId: string | null;
+    },
+  ): Promise<void> {
+    if (!env.sessionId || sessionRow.status !== 'failed') return;
+    const now = new Date();
+    await this.db
+      .update(sessions)
+      .set({ status: 'running', endedAt: null })
+      .where(and(eq(sessions.id, env.sessionId), eq(sessions.status, 'failed')));
+    sessionRow.status = 'running';
+
+    const payload = (env.payload ?? {}) as Record<string, unknown>;
+    const isSettlingIdle = env.eventType === 'status' && payload.status === 'idle';
+    if (env.taskId && !isSideChannelSessionRole(sessionRow.role) && !isSettlingIdle) {
+      const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
+      if (isLatest) {
+        const [curTask] = await this.db
+          .select({ status: tasks.status })
+          .from(tasks)
+          .where(eq(tasks.id, env.taskId))
+          .limit(1);
+        if (curTask && curTask.status === 'failed') {
+          await this.db
+            .update(tasks)
+            .set({ status: 'running', updatedAt: now })
+            .where(eq(tasks.id, env.taskId));
+          this.hub.broadcastToClients(
+            createWSFrame('task.updated', { taskId: env.taskId, status: 'running' }),
+          );
+        }
+      }
+    }
+
+    // Heal any just-failed wake_task automation run caused by the transient socket_close so
+    // rotating schedules (e.g. 4-dimension self-optimization audit) advance runCount accurately.
+    if (env.taskId) {
+      const recentCutoff = new Date(Date.now() - 5 * 60_000);
+      const recentFailedRuns = await this.db
+        .select()
+        .from(automationRuns)
+        .where(
+          and(
+            eq(automationRuns.taskId, env.taskId),
+            eq(automationRuns.status, 'failed'),
+            gte(automationRuns.triggeredAt, recentCutoff),
+          ),
+        )
+        .orderBy(desc(automationRuns.triggeredAt))
+        .limit(1);
+      const failedRun = recentFailedRuns[0];
+      if (
+        failedRun &&
+        /disconnected|socket_close|offline|not connected/i.test(failedRun.note ?? '')
+      ) {
+        await this.db
+          .update(automationRuns)
+          .set({
+            status: 'woken',
+            note: `Woke existing task ${env.taskId} (recovered after transient reconnect)`,
+          })
+          .where(and(eq(automationRuns.id, failedRun.id), eq(automationRuns.status, 'failed')));
+        const [autoRow] = await this.db
+          .select({ id: automations.id, runCount: automations.runCount })
+          .from(automations)
+          .where(eq(automations.id, failedRun.automationId))
+          .limit(1);
+        if (autoRow) {
+          await this.db
+            .update(automations)
+            .set({ runCount: (autoRow.runCount ?? 0) + 1 })
+            .where(eq(automations.id, autoRow.id));
+        }
+      }
     }
   }
 
@@ -5989,12 +6484,18 @@ export class SessionService {
       }
 
       // Detect autonomous post-idle background-job wakeups (e.g. Droid ACP streaming
-      // background task results after returning `status: idle` without a client `Send()`).
+      // background task results after returning `status: idle` without a client `Send()`),
+      // as well as live execution resuming after a premature `socket_close` failure during `session.start`.
+      const isProofOfAliveExecution =
+        env.eventType === 'tool_call' ||
+        env.eventType === 'reasoning' ||
+        (env.eventType === 'message' && payload.role === 'assistant');
       const shouldCheckAutonomousWakeup =
-        isWakeupEvent &&
-        (!hadActivityEntry ||
-          act.postIdleLiveEvents === 1 ||
-          (act.idleSinceAt !== undefined && !this.extendedAcpTurnWatchers.has(env.sessionId)));
+        (isWakeupEvent &&
+          (!hadActivityEntry ||
+            act.postIdleLiveEvents === 1 ||
+            (act.idleSinceAt !== undefined && !this.extendedAcpTurnWatchers.has(env.sessionId)))) ||
+        (isProofOfAliveExecution && !hadActivityEntry);
       if (shouldCheckAutonomousWakeup) {
         const [liveSes] = await this.db
           .select({
@@ -6002,11 +6503,15 @@ export class SessionService {
             endedAt: sessions.endedAt,
             role: sessions.role,
             harness: sessions.harness,
+            channelId: sessions.channelId,
+            externalThreadId: sessions.externalThreadId,
           })
           .from(sessions)
           .where(eq(sessions.id, env.sessionId))
           .limit(1);
-        if (liveSes && liveSes.status === 'idle' && liveSes.endedAt == null) {
+        if (liveSes && liveSes.status === 'failed' && isProofOfAliveExecution) {
+          await this.revivePrematurelyFailedSession(env, liveSes).catch(() => {});
+        } else if (liveSes && liveSes.status === 'idle' && liveSes.endedAt == null) {
           if (act.idleSinceAt === undefined) {
             act.idleSinceAt = Date.now();
           }
@@ -6101,6 +6606,36 @@ export class SessionService {
           reason: typeof payload.reason === 'string' ? payload.reason : undefined,
         });
         return;
+      }
+
+      // Revive a session that was prematurely marked `failed` by a transient `socket_close`
+      // during `session.start` once the host proves the subprocess actually started/completed.
+      if (sessionRow && sessionRow.status === 'failed' && env.sessionId) {
+        if (statusStr === 'ready' || statusStr === 'running') {
+          await this.revivePrematurelyFailedSession(env, sessionRow).catch(() => {});
+        } else if (statusStr === 'idle' && payload.turn === 'completed') {
+          const [workEv] = await this.db
+            .select({ id: hostEvents.id, eventType: hostEvents.eventType, payloadJson: hostEvents.payloadJson })
+            .from(hostEvents)
+            .where(
+              and(
+                eq(hostEvents.sessionId, env.sessionId),
+                inArray(hostEvents.eventType, ['tool_call', 'message']),
+              ),
+            )
+            .orderBy(desc(hostEvents.id))
+            .limit(8)
+            .then((rows) =>
+              rows.filter(
+                (r) =>
+                  r.eventType === 'tool_call' ||
+                  ((r.payloadJson as Record<string, unknown> | null)?.role === 'assistant'),
+              ),
+            );
+          if (workEv) {
+            await this.revivePrematurelyFailedSession(env, sessionRow).catch(() => {});
+          }
+        }
       }
 
       // If this session already ended in failed/interrupted/released, ignore a trailing legacy

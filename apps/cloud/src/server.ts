@@ -12,6 +12,7 @@ import { ExternalSessionService } from './external/routes.js';
 import { GithubService } from './github/routes.js';
 import { GoalEngine } from './goals/engine.js';
 import { HostHub, type HostHubOptions } from './hosts/hub.js';
+import { LearningAndEvolutionService } from './learning/service.js';
 import { McpOrchestrationService } from './mcp/server.js';
 import { ModelCatalogService } from './models/routes.js';
 import { PtyRelay } from './pty/relay.js';
@@ -44,6 +45,7 @@ export interface CloudServerOptions {
   offlineTaskGraceMs?: number;
   sessionServiceOptions?: SessionServiceOptions;
   goalEngineOptions?: { settleDelayMs?: number; sweepIntervalMs?: number };
+  enableAutoResidentBootstrap?: boolean;
 }
 
 export interface RunningCloudServer {
@@ -145,6 +147,19 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     workflowEngine,
     sessionService,
   );
+  const learningService = new LearningAndEvolutionService({
+    db: dbHandle.db,
+    hub,
+    taskService,
+    sessionService,
+    skillsService,
+    automationScheduler,
+    approvalService,
+    pushService,
+  });
+  sessionService.setLearningService(learningService);
+  approvalService.setLearningService(learningService);
+  automationScheduler.setLearningService(learningService);
   automationScheduler.start();
   const mcpService = new McpOrchestrationService({
     db: dbHandle.db,
@@ -159,7 +174,23 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     approvalService,
     externalService,
     automationScheduler,
+    modelService,
+    channelService,
+    learningService,
   });
+  const autoResidentBootstrap =
+    options.enableAutoResidentBootstrap ?? (dbHandle.driver !== 'pglite');
+  if (autoResidentBootstrap) {
+    learningService.startAutonomousFoundationLoop();
+    void learningService.ensureResidentFeedbackSession().catch((err) => {
+      console.error('[cc-cloud] ensureResidentFeedbackSession startup failed:', err);
+    });
+    hub.onHostOnline((hostId) => {
+      void learningService.ensureResidentFeedbackSession({ hostId }).catch(() => {});
+      void learningService.syncGlobalLearningsToHost(hostId).catch(() => {});
+      learningService.scheduleFoundationAutoCycleForHost(hostId, 20_000);
+    });
+  }
   const supervisorEngine = new SupervisorEngine({
     db: dbHandle.db,
     hub,
@@ -241,6 +272,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
     supervisorEngine,
     goalEngine,
     usageService,
+    learningService,
     bootstrapToken,
     sessionSecret,
     publicOrigin: options.publicOrigin ?? process.env.PUBLIC_ORIGIN?.trim(),
@@ -284,6 +316,7 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
       supervisorEngine.stop();
       goalEngine.stop();
       automationScheduler.stop();
+      learningService.stop();
       await hub.closeAll();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));

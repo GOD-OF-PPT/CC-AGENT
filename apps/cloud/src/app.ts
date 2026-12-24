@@ -23,6 +23,8 @@ import { createGithubRoutes, type GithubService } from './github/routes.js';
 import type { GoalEngine } from './goals/engine.js';
 import type { HostHub } from './hosts/hub.js';
 import { createHostRoutes, createPublicHostPairRoute } from './hosts/routes.js';
+import { createLearningRoutes } from './learning/routes.js';
+import type { LearningAndEvolutionService } from './learning/service.js';
 import { createHostMcpRoute, createMcpRoutes } from './mcp/routes.js';
 import type { McpOrchestrationService } from './mcp/server.js';
 import { createModelRoutes, type ModelCatalogService } from './models/routes.js';
@@ -62,6 +64,7 @@ export interface CloudAppOptions {
   supervisorEngine: SupervisorEngine;
   goalEngine?: GoalEngine;
   usageService?: UsageService;
+  learningService?: LearningAndEvolutionService;
   bootstrapToken: string;
   sessionSecret: string;
   publicOrigin?: string;
@@ -168,6 +171,10 @@ export function createApp(options: CloudAppOptions): Hono {
     '/hosts',
     createHostRoutes(options.dbHandle.db, options.hub, options.publicOrigin, options.sessionService),
   );
+  if (options.learningService) {
+    options.externalService.setLearningService(options.learningService);
+  }
+
   protectedApi.route(
     '/projects',
     createProjectRoutes(
@@ -175,6 +182,7 @@ export function createApp(options: CloudAppOptions): Hono {
       options.contextService,
       options.hub,
       options.externalService,
+      options.learningService,
     ),
   );
   const taskRoutes = createTaskRoutes(
@@ -189,6 +197,7 @@ export function createApp(options: CloudAppOptions): Hono {
     options.externalService,
     options.automationScheduler,
     options.goalEngine,
+    options.learningService,
   );
   protectedApi.route('/tasks', taskRoutes);
   protectedApi.route('/threads', taskRoutes);
@@ -207,6 +216,9 @@ export function createApp(options: CloudAppOptions): Hono {
   }
   if (options.skillsService) {
     protectedApi.route('/skills', createSkillsRoutes(options.dbHandle.db, options.hub, options.skillsService));
+  }
+  if (options.learningService) {
+    protectedApi.route('/learnings', createLearningRoutes(options.learningService));
   }
   protectedApi.route('/external-sessions', createExternalSessionRoutes(options.dbHandle.db, options.externalService));
   protectedApi.route('/dharma', createDharmaTtsRoutes(options.dharmaTts));

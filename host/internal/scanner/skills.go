@@ -48,6 +48,14 @@ var builtinHarnessCommands = []protocol.SkillCatalogEntry{
 		ArgumentHint:           "下一会话将聚焦什么目标？（选填）",
 		DisableModelInvocation: true,
 	},
+	{
+		Trigger:                "/learn",
+		Name:                   "learn",
+		Description:            "从近期交互纠偏、故障修复或成功方案中提炼可复用规范（Rule）或技能（Skill）并持久化",
+		Source:                 "builtin",
+		ArgumentHint:           "想沉淀哪条纠正经验、规范或排障流程？（选填，留空自动提炼本会话经验）",
+		DisableModelInvocation: false,
+	},
 }
 
 // SkillFrontmatterMeta holds parsed metadata from a SKILL.md YAML frontmatter block.

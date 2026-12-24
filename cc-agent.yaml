@@ -1,0 +1,6 @@
+# CC-AGENT repository worktree & acceptance disposal configuration
+sharedDirectories:
+  - node_modules
+
+deploy:
+  - ./scripts/deploy-prebuilt.sh

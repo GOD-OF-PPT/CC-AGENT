@@ -21,6 +21,7 @@ import type { AppDb } from '../db/index.js';
 import { hosts, projects, tasks } from '../db/schema.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { LearningAndEvolutionService } from '../learning/service.js';
 import {
   buildRawImageResponse,
   inferHostUserHomeDir,
@@ -57,6 +58,7 @@ export function createProjectRoutes(
   contextService?: ContextService,
   hub?: HostHub,
   externalService?: ExternalSessionService,
+  learningService?: LearningAndEvolutionService,
 ): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
 
@@ -124,6 +126,7 @@ export function createProjectRoutes(
       (p) => !p.id.startsWith('proj_chat_') && normRepoKey(p.repoPath) === targetPathKey,
     );
     if (dup) {
+      void learningService?.autoBootstrapProjectIfNeeded(dup, auth.user.username).catch(() => {});
       return c.json(
         {
           id: dup.id,
@@ -163,6 +166,8 @@ export function createProjectRoutes(
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
+
+    void learningService?.autoBootstrapProjectIfNeeded(id, auth.user.username).catch(() => {});
 
     return c.json(
       {

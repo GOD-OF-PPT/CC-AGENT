@@ -7,6 +7,7 @@ import {
   type UsageBillingKind,
   type UsageGranularity,
 } from './service.js';
+import { SubscriptionQuotaService } from './subscriptionQuota.js';
 
 const upsertPricingSchema = z.object({
   modelPattern: z.string().trim().min(1).max(120),
@@ -17,9 +18,22 @@ const upsertPricingSchema = z.object({
   outputPricePer1M: z.number().min(0).max(10_000),
 });
 
+const upsertSubscriptionPlanSchema = z.object({
+  scopeKey: z.string().trim().min(1).max(160),
+  hostId: z.string().trim().max(120).nullable().optional(),
+  harness: z.string().trim().min(1).max(40),
+  channelId: z.string().trim().max(120).nullable().optional(),
+  planId: z.string().trim().min(1).max(80),
+  custom5hCostUsd: z.number().min(0).max(100_000).nullable().optional(),
+  customWeeklyCostUsd: z.number().min(0).max(1_000_000).nullable().optional(),
+  custom5hTokens: z.number().min(0).max(100_000_000_000).nullable().optional(),
+  customWeeklyTokens: z.number().min(0).max(1_000_000_000_000).nullable().optional(),
+});
+
 export function createUsageRoutes(db: AppDb, providedUsageService?: UsageService): Hono<AuthEnv> {
   const router = new Hono<AuthEnv>();
   const usageService = providedUsageService ?? new UsageService(db);
+  const subscriptionService = new SubscriptionQuotaService(db, usageService);
 
   router.get('/summary', async (c) => {
     const projectId = c.req.query('projectId')?.trim() || undefined;
@@ -83,6 +97,25 @@ export function createUsageRoutes(db: AppDb, providedUsageService?: UsageService
     const id = c.req.param('id');
     await usageService.deletePricingOverride(id);
     return c.json({ ok: true });
+  });
+
+  router.get('/subscriptions', async (c) => {
+    const hostId = c.req.query('hostId')?.trim() || undefined;
+    const tzRaw = c.req.query('tzOffsetMinutes');
+    const res = await subscriptionService.getDashboard({
+      hostId,
+      tzOffsetMinutes: tzRaw !== undefined && tzRaw !== '' ? Number(tzRaw) : undefined,
+    });
+    return c.json(res);
+  });
+
+  router.put('/subscriptions/plan', async (c) => {
+    const parsed = upsertSubscriptionPlanSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid subscription plan payload', details: parsed.error.flatten() }, 400);
+    }
+    const saved = await subscriptionService.upsertPlanConfig(parsed.data);
+    return c.json({ ok: true, config: saved });
   });
 
   return router;

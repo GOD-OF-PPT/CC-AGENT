@@ -14,6 +14,7 @@ import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { approvals, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import type { LearningAndEvolutionService } from '../learning/service.js';
 import type { PushService } from '../push/service.js';
 
 const decideSchema = z.object({
@@ -184,12 +185,17 @@ export class ApprovalService {
   private readonly hub: HostHub;
   private readonly push: PushService;
   private readonly customHandlers: CustomApprovalDecisionHandler[] = [];
+  private learningService: LearningAndEvolutionService | null = null;
 
   constructor(db: AppDb, hub: HostHub, push: PushService) {
     this.db = db;
     this.hub = hub;
     this.push = push;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
+  }
+
+  setLearningService(service: LearningAndEvolutionService): void {
+    this.learningService = service;
   }
 
   onCustomApprovalDecided(handler: CustomApprovalDecisionHandler): void {
@@ -404,6 +410,19 @@ export class ApprovalService {
       ip,
       userAgent,
     });
+
+    if (decision !== 'allow_once' && storedNote?.trim()) {
+      void this.learningService
+        ?.ingestLiveOperationSignal({
+          hostId: row.hostId,
+          taskId: row.taskId,
+          sessionId: row.sessionId,
+          harness: row.harness,
+          text: `拒绝授权（${row.title}）：${storedNote}`,
+          signalTypeOverride: 'review_rejection',
+        })
+        .catch(() => {});
+    }
 
     this.hub.broadcastToClients(
       createWSFrame('approval.updated', {

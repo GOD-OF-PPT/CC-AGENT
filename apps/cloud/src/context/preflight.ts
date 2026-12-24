@@ -206,6 +206,8 @@ const BUILTIN_SLASH_COMMANDS = new Set([
   'swarm',
   'schedule',
   'browser',
+  'learn',
+  'feedback',
 ]);
 
 function isInternalCCAgentServer(name: string): boolean {

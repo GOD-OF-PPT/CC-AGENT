@@ -1,66 +1,111 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { flushSync } from 'react-dom';
-import { useConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
-import { AlertCircleIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, PlayIcon, ZapIcon } from '../../../components/ui/icons';
-import type { ThreadQueueItem } from '../../../lib/api';
+import type { HarnessKind } from '@cc-agent/protocol';
+import { useEffect, useRef, useState } from 'react';
 import {
-  attachTouchScrollGuard,
-  isFinePointerDevice,
-  useIsMobileTouch,
-} from '../../../lib/mobileTouch';
+  AlertCircleIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CloseIcon,
+  EditPenIcon,
+  PlayIcon,
+  StopSquareIcon,
+  ZapIcon,
+} from '../../../components/ui/icons';
+import type { HostItem, ThreadQueueItem } from '../../../lib/api';
+import { attachTouchScrollGuard, useIsMobileTouch } from '../../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
 
 const COLLAPSE_THRESHOLD = 3;
 
+export function isSystemQueueItem(item: Pick<ThreadQueueItem, 'prompt'>): boolean {
+  const p = item.prompt.trimStart();
+  return (
+    p.startsWith('[SUBTASK_EVENT]') ||
+    p.startsWith('[CROSS_SESSION') ||
+    p.startsWith('[ACCEPTANCE_')
+  );
+}
+
+/** Slash commands that must wait for the current turn to settle instead of steering mid-turn. */
+export function isNonSteerableSlashPrompt(prompt: string): boolean {
+  return /^[/／](?:compact|clear|fork|review|context|init)(?:\s|$)/i.test(prompt.trimStart());
+}
+
+/** True only when both host and active harness support non-interrupting mid-turn native steer. */
+export function checkSupportsNativeSteer(
+  host: HostItem | null | undefined,
+  harness: HarnessKind | undefined,
+): boolean {
+  if (!harness) return false;
+  if (
+    Array.isArray(host?.capabilities) &&
+    host.capabilities.length > 0 &&
+    !host.capabilities.includes('session.steer')
+  ) {
+    return false;
+  }
+  const hit = host?.clis?.find((c) => c.kind === harness);
+  if (hit?.capabilities && typeof hit.capabilities.activeSteer === 'boolean') {
+    return hit.capabilities.activeSteer;
+  }
+  return harness === 'codex';
+}
+
 export interface QueueTrayProps {
   items: ThreadQueueItem[];
   busy: boolean;
+  isRunning?: boolean;
+  isWaitingApproval?: boolean;
+  supportsNativeSteer?: boolean;
   editingItemId: string | null;
-  onStartEdit: (itemId: string | null) => void;
-  onSaveEdit: (itemId: string, nextPrompt: string) => Promise<void>;
-  onReorder: (index: number, direction: 'up' | 'down') => Promise<void>;
+  onEditInComposer: (item: ThreadQueueItem) => void;
+  onCancelEdit?: () => void;
+  onReorderIds: (orderedIds: string[]) => Promise<void> | void;
   onMergeAll: () => Promise<void>;
   onClearAll: () => Promise<void>;
   onPromote: (itemId: string) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
   onResume: () => Promise<void>;
+  undoCount?: number;
+  onUndoRemove?: () => Promise<void> | void;
 }
 
 export function QueueTray({
   items,
   busy,
+  isRunning = true,
+  isWaitingApproval = false,
+  supportsNativeSteer = true,
   editingItemId,
-  onStartEdit,
-  onSaveEdit,
-  onReorder,
+  onEditInComposer,
+  onReorderIds,
   onMergeAll,
   onClearAll,
   onPromote,
   onDelete,
   onResume,
+  undoCount = 0,
+  onUndoRemove,
 }: QueueTrayProps) {
   const [expanded, setExpanded] = useState(false);
   const isTouch = useIsMobileTouch(860);
   const [trayCollapsed, setTrayCollapsed] = useState(() => isTouch);
-  const [editDraft, setEditDraft] = useState('');
-  const [editError, setEditError] = useState<string | null>(null);
   const [trayError, setTrayError] = useState<string | null>(null);
-  const [trayNotice, setTrayNotice] = useState<string | null>(null);
-  const [savingId, setSavingId] = useState<string | null>(null);
   const [actionBusyKey, setActionBusyKey] = useState<string | null>(null);
   const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
-  const clearConfirm = useConfirmArm(3500);
-  const mergeConfirm = useConfirmArm(3500);
-  const deleteConfirm = useKeyedConfirmArm(3500);
-  const steerConfirm = useKeyedConfirmArm(3500);
-  const seededEditIdRef = useRef<string | null>(null);
-  const editDraftRef = useRef('');
-  editDraftRef.current = editDraft;
-  const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [dragItemId, setDragItemId] = useState<string | null>(null);
+  const [dragOverItemId, setDragOverItemId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const effectiveThreshold = isTouch ? 1 : COLLAPSE_THRESHOLD;
-  const anyBusy = busy || actionBusyKey !== null;
+  const userItems = items.filter((item) => !isSystemQueueItem(item));
+  const pausedSystemItems = items.filter(
+    (item) => isSystemQueueItem(item) && item.status === 'paused',
+  );
+  const localBusy = actionBusyKey !== null;
+  const dispatchBusy = busy || localBusy;
+  const hasPausedQueue =
+    userItems.some((item) => item.status === 'paused') || pausedSystemItems.length > 0;
+  const hasUndo = undoCount > 0 && Boolean(onUndoRemove);
 
   useEffect(() => {
     setTrayCollapsed(isTouch);
@@ -69,78 +114,30 @@ export function QueueTray({
   useEffect(() => {
     if (!listRef.current) return;
     return attachTouchScrollGuard(listRef.current, { allowSelfVerticalScroll: true });
-  }, [items.length]);
+  }, [userItems.length]);
 
-  const hasPausedQueue = items.some((item) => item.status === 'paused');
-
-  // Auto-open collapsed tray when user starts editing or queue pauses
+  // Auto-open collapsed tray and expand list when editing an item or when queue pauses
   useEffect(() => {
     if (editingItemId || hasPausedQueue) {
       setTrayCollapsed(false);
     }
-  }, [editingItemId, hasPausedQueue]);
-
-  // Seed editDraft ONLY when switching into a new editingItemId (never overwrite unsaved edits when
-  // another queue item finishes/enqueues while editing).
-  useEffect(() => {
-    if (!editingItemId) {
-      seededEditIdRef.current = null;
-      setEditDraft('');
-      setEditError(null);
-      return;
-    }
-    const idx = items.findIndex((x) => x.id === editingItemId);
-    if (idx === -1) {
-      const hadUnsaved = Boolean(seededEditIdRef.current && editDraftRef.current.trim());
-      seededEditIdRef.current = null;
-      setEditError(null);
-      if (hadUnsaved) {
-        setTrayNotice('正在编辑的排队指令已被自动下发或移除');
-      }
-      onStartEdit(null);
-      return;
-    }
-    if (idx >= effectiveThreshold) {
-      setExpanded(true);
-    }
-    if (seededEditIdRef.current !== editingItemId) {
-      seededEditIdRef.current = editingItemId;
-      setEditDraft(items[idx]!.prompt);
-      setEditError(null);
-      if (isFinePointerDevice()) {
-        window.setTimeout(() => {
-          const el = editTextareaRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(el.value.length, el.value.length);
-            el.scrollIntoView?.({ block: 'nearest' });
-          }
-        }, 0);
+    if (editingItemId) {
+      const idx = userItems.findIndex((x) => x.id === editingItemId);
+      if (idx >= effectiveThreshold) {
+        setExpanded(true);
       }
     }
-  }, [editingItemId, items, effectiveThreshold, onStartEdit]);
+  }, [editingItemId, hasPausedQueue, userItems, effectiveThreshold]);
 
-  // Auto-resize inline editor textarea and keep Save/Cancel visible in list
-  useLayoutEffect(() => {
-    const el = editTextareaRef.current;
-    if (!editingItemId || !el) return;
-    el.style.height = 'auto';
-    const nextH = Math.min(160, Math.max(44, el.scrollHeight));
-    el.style.height = `${nextH}px`;
-    el.closest('.v3-queue-row')?.scrollIntoView?.({ block: 'nearest' });
-  }, [editingItemId, editDraft]);
-
-  if (items.length === 0) return null;
-
-  const isCollapsedBar = trayCollapsed && !editingItemId && !hasPausedQueue && !trayError;
-  const hiddenCount = !expanded && items.length > effectiveThreshold ? items.length - effectiveThreshold : 0;
-  const visibleItems = hiddenCount > 0 ? items.slice(0, effectiveThreshold) : items;
-
-  async function runQueueAction(key: string, fn: () => Promise<void>, fallbackErr: string) {
-    if (anyBusy) return;
+  async function runQueueAction(
+    key: string,
+    fn: () => Promise<void> | void,
+    fallbackErr: string,
+    opts?: { requiresSessionIdle?: boolean },
+  ) {
+    if (localBusy || (opts?.requiresSessionIdle && busy)) return;
     setActionBusyKey(key);
     setTrayError(null);
-    setTrayNotice(null);
     try {
       await fn();
     } catch (err) {
@@ -150,27 +147,148 @@ export function QueueTray({
     }
   }
 
-  async function commitSave(itemId: string) {
-    const trimmed = editDraft.trim();
-    if (!trimmed) {
-      setEditError('指令内容不能为空');
+  function moveItem(fromIndex: number, toIndex: number) {
+    if (localBusy) return;
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= userItems.length ||
+      toIndex >= userItems.length
+    ) {
       return;
     }
-    setSavingId(itemId);
-    setEditError(null);
-    try {
-      await onSaveEdit(itemId, trimmed);
-      seededEditIdRef.current = null;
-      onStartEdit(null);
-    } catch (err) {
-      setEditError(formatUiError(err, '保存失败，请重试'));
-    } finally {
-      setSavingId(null);
-    }
+    const next = [...userItems];
+    const [moved] = next.splice(fromIndex, 1);
+    if (!moved) return;
+    next.splice(toIndex, 0, moved);
+    void runQueueAction(
+      `reorder:${moved.id}`,
+      () => onReorderIds(next.map((x) => x.id)),
+      '调整队列顺序失败',
+    );
   }
 
+  if (userItems.length === 0 && pausedSystemItems.length === 0) {
+    if (!hasUndo) return null;
+    return (
+      <div className="v3-queue-tray is-undo-only" aria-label="后续指令排队队列" role="status">
+        <div className="v3-queue-head">
+          <span className="v3-queue-title">
+            <span className="v3-queue-dot is-muted" aria-hidden="true" />
+            <span>已从待发队列移除 {undoCount} 条指令</span>
+          </span>
+          <div className="v3-queue-head-actions">
+            <button
+              type="button"
+              className="cc-mini-btn v3-queue-undo-btn"
+              disabled={localBusy}
+              onClick={() =>
+                void runQueueAction('undo', () => onUndoRemove?.(), '撤销移除失败')
+              }
+            >
+              {actionBusyKey === 'undo' ? '恢复中…' : `撤销 (${undoCount})`}
+            </button>
+          </div>
+        </div>
+        {trayError && (
+          <div
+            className="v3-queue-inline-error"
+            role="alert"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '4px 10px',
+            }}
+          >
+            <span>{trayError}</span>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              aria-label="关闭队列错误"
+              onClick={() => setTrayError(null)}
+            >
+              <CloseIcon size={10} />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (userItems.length === 0 && pausedSystemItems.length > 0) {
+    return (
+      <div className="v3-queue-tray is-paused" aria-label="后续指令排队队列">
+        <div className="v3-queue-head">
+          <span className="v3-queue-title">
+            <AlertCircleIcon size={12} /> 队列已暂停（{pausedSystemItems.length} 条子任务/系统回执待续接 · 前序回合出错/中断保护）
+          </span>
+          <div className="v3-queue-head-actions">
+            {hasUndo && (
+              <button
+                type="button"
+                className="cc-mini-btn v3-queue-undo-btn"
+                disabled={localBusy}
+                onClick={() =>
+                  void runQueueAction('undo', () => onUndoRemove?.(), '撤销移除失败')
+                }
+              >
+                {actionBusyKey === 'undo' ? '恢复中…' : `撤销 (${undoCount})`}
+              </button>
+            )}
+            <button
+              type="button"
+              className="cc-mini-btn v3-queue-resume-btn"
+              disabled={dispatchBusy}
+              onClick={() =>
+                void runQueueAction('resume', onResume, '恢复队列发送失败', {
+                  requiresSessionIdle: true,
+                })
+              }
+            >
+              <PlayIcon size={10} /> {actionBusyKey === 'resume' ? '恢复中…' : '继续发送'}
+            </button>
+          </div>
+        </div>
+        {trayError && (
+          <div
+            className="v3-queue-inline-error"
+            role="alert"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              padding: '4px 10px',
+            }}
+          >
+            <span>{trayError}</span>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              aria-label="关闭队列错误"
+              onClick={() => setTrayError(null)}
+            >
+              <CloseIcon size={10} />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const isCollapsedBar =
+    trayCollapsed && !editingItemId && !hasPausedQueue && !trayError && !hasUndo;
+  const hiddenCount =
+    !expanded && userItems.length > effectiveThreshold
+      ? userItems.length - effectiveThreshold
+      : 0;
+  const visibleItems = hiddenCount > 0 ? userItems.slice(0, effectiveThreshold) : userItems;
+
   if (isCollapsedBar) {
-    const firstPreview = items[0]?.prompt.trim() ?? '';
+    const firstPreview = userItems[0]?.prompt.trim() ?? '';
     return (
       <div className="v3-queue-tray is-collapsed-bar" aria-label="后续指令排队队列">
         <button
@@ -182,9 +300,9 @@ export function QueueTray({
             if (isTouch) setExpanded(true);
           }}
         >
-          <span className="v3-queue-collapse-badge mono">队列 {items.length}</span>
+          <span className="v3-queue-collapse-badge mono">队列 {userItems.length}</span>
           <span className="v3-queue-collapse-preview">
-            {firstPreview || `共 ${items.length} 条待发送指令`}
+            {firstPreview || `共 ${userItems.length} 条待发指令`}
           </span>
           <span className="v3-queue-collapse-cue">
             <span>管理</span>
@@ -196,79 +314,103 @@ export function QueueTray({
   }
 
   const editShortcut = formatShortcutForOs('⌥↑');
-  const saveShortcut = formatShortcutForOs('⌘⏎');
+  const headSteerShortcut = formatShortcutForOs('⌘⇧⏎');
+  const emptySteerShortcut = formatShortcutForOs('⌘⏎');
+  const showClearAllInHeader = userItems.length >= 2 || hasPausedQueue;
+  const canFoldHeader = !hasPausedQueue && !editingItemId;
 
   return (
-    <div className={`v3-queue-tray ${hasPausedQueue ? 'is-paused' : ''}`} aria-label="后续指令排队队列">
+    <div
+      className={`v3-queue-tray ${hasPausedQueue ? 'is-paused' : ''}`}
+      aria-label="后续指令排队队列"
+    >
       <div className="v3-queue-head">
-        <span className="v3-queue-title">
-          {hasPausedQueue ? (
-            <>
-              <AlertCircleIcon size={12} /> 队列已暂停（共 {items.length} 条 · 前序回合出错/中断保护）
-            </>
-          ) : (
-            isTouch
-              ? `待发送队列 · ${items.length} 条`
-              : `待发送队列 · ${items.length} 条（当前回合结束后按序下发 · ${editShortcut} 编辑末条）`
-          )}
-        </span>
+        {canFoldHeader ? (
+          <button
+            type="button"
+            className="v3-queue-head-toggle v3-queue-title"
+            aria-expanded={true}
+            aria-label="收起排队队列"
+            title="点击收起为单行队列条"
+            onClick={() => setTrayCollapsed(true)}
+          >
+            <span className="v3-queue-dot" aria-hidden="true" />
+            <span className="v3-queue-title-main">待发队列 · {userItems.length} 条</span>
+            {!isTouch && <span className="v3-queue-sub">回合结束后按序发送</span>}
+            <ChevronDownIcon size={11} className="v3-queue-head-chev" />
+          </button>
+        ) : (
+          <span className="v3-queue-title">
+            {hasPausedQueue ? (
+              <>
+                <AlertCircleIcon size={12} />
+                <span>
+                  队列已暂停 · {userItems.length} 条
+                  {pausedSystemItems.length > 0
+                    ? ` + ${pausedSystemItems.length} 条系统回执`
+                    : ''}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="v3-queue-dot" aria-hidden="true" />
+                <span className="v3-queue-title-main">待发队列 · {userItems.length} 条</span>
+              </>
+            )}
+          </span>
+        )}
         <div className="v3-queue-head-actions">
+          {hasUndo && (
+            <button
+              type="button"
+              className="cc-mini-btn v3-queue-undo-btn"
+              disabled={localBusy}
+              title="撤销刚移除的排队指令"
+              onClick={() =>
+                void runQueueAction('undo', () => onUndoRemove?.(), '撤销移除失败')
+              }
+            >
+              {actionBusyKey === 'undo' ? '恢复中…' : `撤销 (${undoCount})`}
+            </button>
+          )}
           {hasPausedQueue && (
             <button
               type="button"
               className="cc-mini-btn v3-queue-resume-btn"
-              disabled={anyBusy}
-              onClick={() => void runQueueAction('resume', onResume, '恢复队列发送失败')}
+              disabled={dispatchBusy}
+              onClick={() =>
+                void runQueueAction('resume', onResume, '恢复队列发送失败', {
+                  requiresSessionIdle: true,
+                })
+              }
             >
               <PlayIcon size={10} /> {actionBusyKey === 'resume' ? '恢复中…' : '继续发送'}
             </button>
           )}
-          {items.length >= 2 && (
+          {userItems.length >= 2 && (
             <button
               type="button"
-              className={`cc-mini-btn ${mergeConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-              disabled={anyBusy}
-              title={`将队列中全部 ${items.length} 条指令合并为 1 条（再次点击确认，Esc 取消）`}
+              className="cc-mini-btn"
+              disabled={localBusy}
+              title={`将全部 ${userItems.length} 条排队指令合并为 1 条`}
               onClick={() =>
-                mergeConfirm.trigger(() =>
-                  runQueueAction('merge', onMergeAll, '合并队列指令失败'),
-                )
+                void runQueueAction('merge', onMergeAll, '合并队列指令失败')
               }
             >
-              {actionBusyKey === 'merge'
-                ? '合并中…'
-                : mergeConfirm.armed
-                  ? `确认合并 (${items.length})？`
-                  : '合并全部'}
+              {actionBusyKey === 'merge' ? '合并中…' : '合并'}
             </button>
           )}
-          <button
-            type="button"
-            className={`cc-mini-btn ${clearConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-            disabled={anyBusy}
-            title="清空队列中全部待发指令（再次点击确认，Esc 取消）"
-            onClick={() =>
-              clearConfirm.trigger(() =>
-                runQueueAction('clear', onClearAll, '清空排队队列失败'),
-              )
-            }
-          >
-            {actionBusyKey === 'clear'
-              ? '清空中…'
-              : clearConfirm.armed
-                ? `确认清空 (${items.length})？`
-                : '清空队列'}
-          </button>
-          {!hasPausedQueue && !editingItemId && (
+          {showClearAllInHeader && (
             <button
               type="button"
-              className="cc-mini-btn v3-queue-fold-btn"
-              aria-expanded={true}
-              aria-label="收起排队队列"
-              title="收起为单行队列条"
-              onClick={() => setTrayCollapsed(true)}
+              className="cc-mini-btn"
+              disabled={localBusy}
+              title="清空队列中全部待发指令（可一键撤销）"
+              onClick={() =>
+                void runQueueAction('clear', onClearAll, '清空排队队列失败')
+              }
             >
-              <ChevronDownIcon size={12} />
+              {actionBusyKey === 'clear' ? '清空中…' : '清空队列'}
             </button>
           )}
         </div>
@@ -278,7 +420,13 @@ export function QueueTray({
         <div
           className="v3-queue-inline-error"
           role="alert"
-          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '4px 10px' }}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '4px 10px',
+          }}
         >
           <span>{trayError}</span>
           <button
@@ -292,230 +440,297 @@ export function QueueTray({
         </div>
       )}
 
-      {trayNotice && !trayError && (
-        <div
-          role="status"
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            padding: '4px 10px',
-            fontSize: 11.5,
-            color: 'var(--amber)',
-          }}
-        >
-          <span>{trayNotice}</span>
-          <button
-            type="button"
-            className="cc-mini-btn"
-            aria-label="关闭队列提示"
-            onClick={() => setTrayNotice(null)}
-          >
-            <CloseIcon size={10} />
-          </button>
-        </div>
-      )}
-
-      <div ref={listRef} className={`v3-queue-list ${editingItemId ? 'has-editing' : ''}`}>
+      <div ref={listRef} className="v3-queue-list">
         {visibleItems.map((item, idx) => {
           const isEditing = editingItemId === item.id;
           const isPreviewExpanded = expandedItemId === item.id;
-          const isDeleteArmed = deleteConfirm.armedKey === item.id;
-          const isSteerArmed = steerConfirm.armedKey === item.id;
+          const isExpandableText =
+            item.prompt.includes('\n') || item.prompt.length > 68 || isPreviewExpanded;
+          const canDrag = !isTouch && userItems.length > 1 && !localBusy && !editingItemId;
+          const nonSteerableSlash = isRunning && isNonSteerableSlashPrompt(item.prompt);
           const chipTooltip =
             Array.isArray(item.chips) && item.chips.length > 0
               ? item.chips.map((c) => c.label || c.value).join(' · ')
               : undefined;
+          const headShortcutHint =
+            idx === 0
+              ? `（快捷键 ${headSteerShortcut}，或空输入框按 ${emptySteerShortcut}）`
+              : '';
           return (
-            <div key={item.id} className={`v3-queue-row ${isEditing ? 'is-editing' : ''} ${isPreviewExpanded ? 'is-preview-expanded' : ''}`}>
-              <span className="v3-queue-idx mono">#{idx + 1}</span>
+            <div
+              key={item.id}
+              data-queue-id={item.id}
+              draggable={canDrag}
+              className={`v3-queue-row ${isEditing ? 'is-editing-slot' : ''} ${
+                isPreviewExpanded ? 'is-preview-expanded' : ''
+              } ${dragItemId === item.id ? 'is-dragging' : ''} ${
+                dragOverItemId === item.id ? 'is-drag-over' : ''
+              }`}
+              onDragStart={(e) => {
+                if (!canDrag) return;
+                setDragItemId(item.id);
+                if (e.dataTransfer) {
+                  e.dataTransfer.effectAllowed = 'move';
+                  try {
+                    e.dataTransfer.setData('text/plain', item.id);
+                  } catch {
+                    // ignore restricted drag dataTransfer environments
+                  }
+                }
+              }}
+              onDragOver={(e) => {
+                if (userItems.length <= 1 || localBusy || editingItemId) return;
+                if (dragItemId === item.id) return;
+                e.preventDefault();
+                if (e.dataTransfer) {
+                  e.dataTransfer.dropEffect = 'move';
+                }
+                if (dragOverItemId !== item.id) {
+                  setDragOverItemId(item.id);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                if (dragOverItemId === item.id) {
+                  setDragOverItemId(null);
+                }
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                let sourceId = dragItemId;
+                if (!sourceId) {
+                  try {
+                    sourceId = e.dataTransfer?.getData('text/plain') || null;
+                  } catch {
+                    sourceId = null;
+                  }
+                }
+                setDragItemId(null);
+                setDragOverItemId(null);
+                if (!sourceId || sourceId === item.id) return;
+                const fromIdx = userItems.findIndex((x) => x.id === sourceId);
+                const toIdx = userItems.findIndex((x) => x.id === item.id);
+                if (fromIdx !== -1 && toIdx !== -1) {
+                  moveItem(fromIdx, toIdx);
+                }
+              }}
+              onDragEnd={() => {
+                setDragItemId(null);
+                setDragOverItemId(null);
+              }}
+            >
+              <span className="v3-queue-lead mono">
+                <span className="v3-queue-idx">#{idx + 1}</span>
+                {canDrag && (
+                  <span className="v3-queue-grip" aria-hidden="true" title="拖动调整顺序">
+                    ⋮⋮
+                  </span>
+                )}
+              </span>
+
+              {isExpandableText ? (
+                <span
+                  className={`v3-queue-text is-expandable ${isPreviewExpanded ? 'is-expanded' : ''}`}
+                  title={isPreviewExpanded ? '点击收起全文' : `${item.prompt}\n（点击展开全文）`}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={isPreviewExpanded}
+                  onClick={() => {
+                    setExpandedItemId((cur) => (cur === item.id ? null : item.id));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setExpandedItemId((cur) => (cur === item.id ? null : item.id));
+                    }
+                  }}
+                >
+                  {item.prompt}
+                </span>
+              ) : (
+                <span className="v3-queue-text" title={item.prompt}>
+                  {item.prompt}
+                </span>
+              )}
+
+              {Array.isArray(item.chips) && item.chips.length > 0 && (
+                <span className="v3-queue-chips mono" title={chipTooltip}>
+                  +{item.chips.length} 引用
+                </span>
+              )}
+
               {isEditing ? (
-                <div className="v3-queue-inline-editor">
-                  <textarea
-                    ref={editTextareaRef}
-                    className="v3-queue-inline-textarea"
-                    aria-label={`编辑第 ${idx + 1} 条排队指令`}
-                    rows={2}
-                    value={editDraft}
-                    onChange={(e) => {
-                      setEditDraft(e.target.value);
-                      if (editError) setEditError(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        void commitSave(item.id);
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        seededEditIdRef.current = null;
-                        setEditError(null);
-                        onStartEdit(null);
-                      }
-                    }}
-                  />
-                  {editError && (
-                    <div className="v3-queue-inline-error" role="alert">
-                      {editError}
-                    </div>
+                <span className="v3-queue-editing-pill">编辑中</span>
+              ) : (
+                <div className="v3-queue-actions">
+                  {isTouch && userItems.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        className="cc-mini-btn v3-queue-icon-btn"
+                        disabled={localBusy || idx === 0}
+                        title={idx === 0 ? '已在队首' : '上移队列顺序'}
+                        aria-label={`上移第 ${idx + 1} 条`}
+                        onClick={() => moveItem(idx, idx - 1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="cc-mini-btn v3-queue-icon-btn"
+                        disabled={localBusy || idx === userItems.length - 1}
+                        title={idx === userItems.length - 1 ? '已在队尾' : '下移队列顺序'}
+                        aria-label={`下移第 ${idx + 1} 条`}
+                        onClick={() => moveItem(idx, idx + 1)}
+                      >
+                        ↓
+                      </button>
+                    </>
                   )}
-                  <div className="v3-queue-inline-editor-actions">
+                  <button
+                    type="button"
+                    className="cc-mini-btn v3-queue-edit-btn v3-queue-hover-tool"
+                    disabled={localBusy}
+                    aria-label={`编辑第 ${idx + 1} 条排队指令`}
+                    title={`编辑（输入框开头按 ${editShortcut} 编辑末条）`}
+                    onClick={() => onEditInComposer(item)}
+                  >
+                    <EditPenIcon size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="cc-mini-btn v3-queue-del-btn v3-queue-hover-tool"
+                    disabled={localBusy}
+                    title="移除该排队指令（可一键撤销）"
+                    aria-label={`移除第 ${idx + 1} 条`}
+                    onClick={() =>
+                      void runQueueAction(
+                        `del:${item.id}`,
+                        () => onDelete(item.id),
+                        '移除排队指令失败',
+                      )
+                    }
+                  >
+                    {actionBusyKey === `del:${item.id}` ? '…' : <CloseIcon size={11} />}
+                  </button>
+
+                  {nonSteerableSlash ? (
+                    idx > 0 ? (
+                      <button
+                        type="button"
+                        className="cc-mini-btn v3-queue-front-btn"
+                        disabled={localBusy}
+                        aria-label={`将第 ${idx + 1} 条移至队首`}
+                        title="斜杠命令需等待当前回合结束后执行，点击移至队首优先运行"
+                        onClick={() => moveItem(idx, 0)}
+                      >
+                        移至队首
+                      </button>
+                    ) : (
+                      <span
+                        className="v3-queue-wait-tag"
+                        title="斜杠命令将在当前回合结束后优先执行"
+                      >
+                        回合末执行
+                      </span>
+                    )
+                  ) : isWaitingApproval ? (
+                    <button
+                      type="button"
+                      className={`cc-mini-btn ${
+                        supportsNativeSteer ? 'v3-steer-mini-btn' : 'v3-interrupt-send-mini-btn'
+                      }`}
+                      disabled={true}
+                      aria-label={
+                        supportsNativeSteer
+                          ? `插队发送第 ${idx + 1} 条`
+                          : `中断当前回合并发送第 ${idx + 1} 条`
+                      }
+                      title="当前会话正在等待审批或提问回答，请先处理上方卡片"
+                    >
+                      {supportsNativeSteer ? <ZapIcon size={11} /> : <StopSquareIcon size={10} />}
+                      <span>{supportsNativeSteer ? '插队' : '中断发送'}</span>
+                    </button>
+                  ) : !isRunning ? (
                     <button
                       type="button"
                       className="cc-mini-btn v3-steer-mini-btn"
-                      aria-label="保存排队指令修改"
-                      disabled={savingId === item.id || !editDraft.trim()}
-                      onClick={() => void commitSave(item.id)}
-                    >
-                      {savingId === item.id ? '保存中…' : isTouch ? '保存' : `保存 (${saveShortcut})`}
-                    </button>
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      aria-label="取消编辑排队指令"
-                      disabled={savingId === item.id}
-                      onClick={() => {
-                        seededEditIdRef.current = null;
-                        setEditError(null);
-                        onStartEdit(null);
-                      }}
-                    >
-                      {isTouch ? '取消' : '取消 (Esc)'}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <>
-                  <span
-                    className={`v3-queue-text ${isPreviewExpanded ? 'is-expanded' : ''}`}
-                    title={item.prompt}
-                    role="button"
-                    tabIndex={0}
-                    aria-expanded={isPreviewExpanded}
-                    onClick={() => {
-                      setExpandedItemId((cur) => (cur === item.id ? null : item.id));
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setExpandedItemId((cur) => (cur === item.id ? null : item.id));
-                      }
-                    }}
-                  >
-                    {item.prompt}
-                  </span>
-                  {Array.isArray(item.chips) && item.chips.length > 0 && (
-                    <span className="v3-queue-chips mono" title={chipTooltip}>
-                      +{item.chips.length} 引用
-                    </span>
-                  )}
-                  <div className="v3-queue-actions">
-                    {items.length > 1 && (
-                      <>
-                        <button
-                          type="button"
-                          className="cc-mini-btn"
-                          disabled={anyBusy || idx === 0}
-                          title={idx === 0 ? '已在队首' : '上移队列顺序'}
-                          aria-label={`上移第 ${idx + 1} 条`}
-                          onClick={() =>
-                            void runQueueAction(`up:${item.id}`, () => onReorder(idx, 'up'), '调整队列顺序失败')
-                          }
-                        >
-                          ↑
-                        </button>
-                        <button
-                          type="button"
-                          className="cc-mini-btn"
-                          disabled={anyBusy || idx === items.length - 1}
-                          title={idx === items.length - 1 ? '已在队尾' : '下移队列顺序'}
-                          aria-label={`下移第 ${idx + 1} 条`}
-                          onClick={() =>
-                            void runQueueAction(`down:${item.id}`, () => onReorder(idx, 'down'), '调整队列顺序失败')
-                          }
-                        >
-                          ↓
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      disabled={anyBusy}
-                      title={`行内编辑（不覆盖主输入框草稿，快捷键 ${editShortcut}）`}
-                      onClick={() => {
-                        flushSync(() => {
-                          seededEditIdRef.current = item.id;
-                          setEditDraft(item.prompt);
-                          setEditError(null);
-                          onStartEdit(item.id);
-                        });
-                        const el = editTextareaRef.current;
-                        if (el) {
-                          el.focus();
-                          el.setSelectionRange(el.value.length, el.value.length);
-                          el.closest('.v3-queue-row')?.scrollIntoView?.({ block: 'nearest' });
-                        }
-                      }}
-                    >
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      className={`cc-mini-btn v3-steer-mini-btn ${isSteerArmed ? 'v3-inline-confirm-danger' : ''}`}
-                      disabled={anyBusy}
+                      disabled={dispatchBusy}
+                      aria-label={`立即发送第 ${idx + 1} 条`}
                       title={
-                        isSteerArmed
-                          ? '再次点击将立即中断当前回合并插队发送'
-                          : '立即插队作为 Steer 纠偏指令发送'
+                        busy && !localBusy
+                          ? '当前会话正在下发指令中，请稍候'
+                          : `立即作为新回合发送该条消息${headShortcutHint}`
                       }
-                      onClick={() => {
-                        const runSteer = () =>
-                          runQueueAction(`promote:${item.id}`, () => onPromote(item.id), '插队发送失败');
-                        if (isTouch) {
-                          steerConfirm.trigger(item.id, runSteer);
-                        } else {
-                          void runSteer();
-                        }
-                      }}
-                    >
-                      <ZapIcon size={11} />{' '}
-                      {actionBusyKey === `promote:${item.id}`
-                        ? '插队中…'
-                        : isSteerArmed
-                          ? '确认插队？'
-                          : '插队 Steer'}
-                    </button>
-                    <button
-                      type="button"
-                      className={`cc-mini-btn ${isDeleteArmed ? 'v3-inline-confirm-danger' : ''}`}
-                      disabled={anyBusy}
-                      title={isDeleteArmed ? '再次点击确认移除（Esc 取消）' : '移除该排队指令'}
-                      aria-label={isDeleteArmed ? `确认移除第 ${idx + 1} 条` : `移除第 ${idx + 1} 条`}
                       onClick={() =>
-                        deleteConfirm.trigger(item.id, () =>
-                          runQueueAction(`del:${item.id}`, () => onDelete(item.id), '移除排队指令失败'),
+                        void runQueueAction(
+                          `promote:${item.id}`,
+                          () => onPromote(item.id),
+                          '发送排队指令失败',
+                          { requiresSessionIdle: true },
                         )
                       }
                     >
-                      {actionBusyKey === `del:${item.id}`
-                        ? '…'
-                        : isDeleteArmed
-                          ? '确认删？'
-                          : <CloseIcon size={11} />}
+                      <PlayIcon size={10} />
+                      <span>{actionBusyKey === `promote:${item.id}` ? '发送中…' : '发送'}</span>
                     </button>
-                  </div>
-                </>
+                  ) : supportsNativeSteer ? (
+                    <button
+                      type="button"
+                      className="cc-mini-btn v3-steer-mini-btn"
+                      disabled={dispatchBusy}
+                      aria-label={`插队发送第 ${idx + 1} 条`}
+                      title={
+                        busy && !localBusy
+                          ? '当前会话正在下发指令中，请稍候再插队'
+                          : `不中断当前回合，在下一工具节点注入${headShortcutHint}`
+                      }
+                      onClick={() =>
+                        void runQueueAction(
+                          `promote:${item.id}`,
+                          () => onPromote(item.id),
+                          '插队发送失败',
+                          { requiresSessionIdle: true },
+                        )
+                      }
+                    >
+                      <ZapIcon size={11} />
+                      <span>{actionBusyKey === `promote:${item.id}` ? '插队中…' : '插队'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="cc-mini-btn v3-interrupt-send-mini-btn"
+                      disabled={dispatchBusy}
+                      aria-label={`中断当前回合并发送第 ${idx + 1} 条`}
+                      title={
+                        busy && !localBusy
+                          ? '当前会话正在下发指令中，请稍候'
+                          : `当前引擎不支持回合内无损插队，点击将中断当前回合并立即发送${headShortcutHint}`
+                      }
+                      onClick={() =>
+                        void runQueueAction(
+                          `promote:${item.id}`,
+                          () => onPromote(item.id),
+                          '中断并发送失败',
+                          { requiresSessionIdle: true },
+                        )
+                      }
+                    >
+                      <StopSquareIcon size={10} />
+                      <span>
+                        {actionBusyKey === `promote:${item.id}` ? '发送中…' : '中断发送'}
+                      </span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           );
         })}
       </div>
 
-      {items.length > effectiveThreshold && (
+      {userItems.length > effectiveThreshold && (
         <div className="v3-queue-more-bar">
           <button
             type="button"
