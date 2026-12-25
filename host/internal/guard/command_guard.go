@@ -34,6 +34,7 @@ func checkCommandDepth(cmd string, depth int) Decision {
 	if depth > 4 {
 		return Decision{Allowed: false, Rule: "max-nesting", Reason: "command wrapper nesting depth exceeded"}
 	}
+	cmd = foldPOSIXContinuations(cmd)
 	if strings.TrimSpace(cmd) == "" {
 		return Decision{Allowed: true}
 	}
@@ -47,12 +48,16 @@ func checkCommandDepth(cmd string, depth int) Decision {
 
 	// Split into individual pipeline / chained segments outside quotes.
 	for _, seg := range splitShellSegments(cmd) {
-		tokens := tokenizeShell(seg)
-		if len(tokens) == 0 {
-			continue
+		posixTokens, winTokens, hasWinDiff := tokenizeShellVariants(seg)
+		if len(posixTokens) > 0 {
+			if d := checkTokens(posixTokens, depth); !d.Allowed {
+				return d
+			}
 		}
-		if d := checkTokens(tokens, depth); !d.Allowed {
-			return d
+		if hasWinDiff && len(winTokens) > 0 {
+			if d := checkTokens(winTokens, depth); !d.Allowed {
+				return d
+			}
 		}
 	}
 	return Decision{Allowed: true}
@@ -134,6 +139,13 @@ func checkTokens(tokens []string, depth int) Decision {
 					}
 					continue
 				}
+				if strings.HasPrefix(t, "-S") && len(t) > 2 {
+					if d := checkCommandDepth(t[2:], depth+1); !d.Allowed {
+						return d
+					}
+					idx++
+					continue
+				}
 				if (t == "-u" || t == "-C" || t == "--unset" || t == "--chdir") && idx+1 < len(tokens) {
 					idx += 2
 					continue
@@ -195,6 +207,9 @@ func checkTokens(tokens []string, depth int) Decision {
 		for i := 0; i < len(args); i++ {
 			low := strings.ToLower(args[i])
 			if (low == "/c" || low == "/k") && i+1 < len(args) {
+				if d := checkTokens(args[i+1:], depth+1); !d.Allowed {
+					return d
+				}
 				rest := strings.Join(args[i+1:], " ")
 				if d := checkCommandDepth(rest, depth+1); !d.Allowed {
 					return d
@@ -217,6 +232,9 @@ func checkTokens(tokens []string, depth int) Decision {
 				}
 			}
 			if (low == "-c" || low == "-command") && i+1 < len(args) {
+				if d := checkTokens(args[i+1:], depth+1); !d.Allowed {
+					return d
+				}
 				rest := strings.Join(args[i+1:], " ")
 				if d := checkCommandDepth(rest, depth+1); !d.Allowed {
 					return d
@@ -265,7 +283,7 @@ func checkTokens(tokens []string, depth int) Decision {
 			}
 		}
 	case "osascript":
-		joined := strings.ToLower(strings.Join(args, " "))
+		joined := strings.Join(strings.Fields(strings.ToLower(strings.Join(args, " "))), " ")
 		for _, kw := range []string{"shut down", "restart", "sleep", "log out"} {
 			if strings.Contains(joined, kw) && (strings.Contains(joined, "system events") || strings.Contains(joined, "finder")) {
 				return Decision{
@@ -350,8 +368,235 @@ func decodeUTF16LEBase64(b64 string) (string, error) {
 	return string(utf16.Decode(u16)), nil
 }
 
+var winExecExts = []string{".exe", ".cmd", ".bat", ".com", ".ps1"}
+
+var winSystemDirSegments = []string{
+	`windows\`, `winnt\`, `system32\`, `syswow64\`, `sysnative\`,
+	`program files\`, `program files (x86)\`, `programdata\`,
+	`wbem\`, `windowspowershell\`, `powershell\`, `users\`,
+}
+
+func isGuardOrWrapperBinary(name string) bool {
+	switch name {
+	case "sudo", "doas", "nohup", "setsid", "time", "command", "builtin", "exec", "start", "call", "env",
+		"sh", "bash", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh",
+		"shutdown", "reboot", "poweroff", "halt", "logoff",
+		"restart-computer", "stop-computer", "suspend-computer",
+		"fastboot", "fasthalt", "init", "telinit", "systemctl",
+		"wsl", "osascript", "pmset", "rundll32":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasIntraWordGuardBackslash(seg string) bool {
+	if strings.IndexByte(seg, '\\') < 0 {
+		return false
+	}
+	collapsed := strings.ToLower(strings.ReplaceAll(seg, `\`, ""))
+	if strings.Contains(collapsed, "powrprof.dll") || strings.Contains(collapsed, "setsuspendstate") || strings.Contains(collapsed, "exitwindowsex") {
+		return true
+	}
+	for _, ext := range winExecExts {
+		if strings.HasSuffix(collapsed, ext) {
+			collapsed = strings.TrimSuffix(collapsed, ext)
+			break
+		}
+	}
+	return isGuardOrWrapperBinary(collapsed)
+}
+
+func hasTrailingIntraWordGuardBackslash(p string) bool {
+	if hasIntraWordGuardBackslash(p) {
+		return true
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\\' || p[i] == '/' {
+			if hasIntraWordGuardBackslash(p[i+1:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func containsWinSystemDir(low string) bool {
+	for _, seg := range winSystemDirSegments {
+		if strings.HasPrefix(low, seg) || strings.Contains(low, `\`+seg) || strings.Contains(low, `/`+seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWindowsRootPrefix(p string) bool {
+	if len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		return true
+	}
+	if strings.HasPrefix(p, `\\`) && len(p) > 2 && p[2] != '\\' {
+		return true
+	}
+	if strings.HasPrefix(p, `.\`) || strings.HasPrefix(p, `..\`) {
+		return true
+	}
+	if strings.HasPrefix(p, `\`) && len(p) > 1 && p[1] != '\\' {
+		return true
+	}
+	return false
+}
+
+func hasDisqualifyingWinPathChars(p string) bool {
+	allowSpaces := hasWindowsRootPrefix(p)
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c < 0x20 {
+			return true
+		}
+		switch c {
+		case ';', '|', '&', '<', '>', '"', '\'', '`', '*', '?', '#':
+			return true
+		case ' ':
+			if !allowSpaces || (i > 0 && p[i-1] == '\\') {
+				return true
+			}
+		case ':':
+			if i != 1 || len(p) < 3 || !((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) || (p[2] != '\\' && p[2] != '/') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isValidLongFlagAssign(s string) (string, bool) {
+	if !strings.HasPrefix(s, "--") {
+		return "", false
+	}
+	eq := strings.IndexByte(s, '=')
+	if eq <= 2 {
+		return "", false
+	}
+	for i := 2; i < eq; i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return "", false
+		}
+	}
+	return s[eq+1:], true
+}
+
+func stripMatchingOuterQuote(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func looksLikeWindowsPath(tok string) bool {
+	p := stripMatchingOuterQuote(strings.TrimSpace(tok))
+	if isEnvAssign(p) {
+		p = stripMatchingOuterQuote(p[strings.IndexByte(p, '=')+1:])
+	} else if rhs, ok := isValidLongFlagAssign(p); ok {
+		p = stripMatchingOuterQuote(rhs)
+	} else if strings.HasPrefix(p, "-") {
+		return false
+	}
+	if strings.IndexByte(p, '\\') < 0 || hasDisqualifyingWinPathChars(p) {
+		return false
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") {
+		return false
+	}
+	if hasTrailingIntraWordGuardBackslash(p) {
+		return false
+	}
+	if lastSlash := strings.LastIndexByte(p, '/'); lastSlash >= 0 {
+		afterSlash := p[lastSlash+1:]
+		if strings.IndexByte(afterSlash, '\\') < 0 {
+			return false
+		}
+		return containsWinSystemDir(strings.ToLower(afterSlash)) || isGuardOrWrapperBinary(normalizeBinary(afterSlash))
+	}
+	if len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && p[2] == '\\' {
+		return true
+	}
+	if strings.HasPrefix(p, `\\`) && len(p) > 2 && p[2] != '\\' {
+		return true
+	}
+	if strings.HasPrefix(p, `.\`) || strings.HasPrefix(p, `..\`) {
+		return true
+	}
+	low := strings.ToLower(p)
+	if containsWinSystemDir(low) {
+		return true
+	}
+	for _, ext := range winExecExts {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// foldPOSIXContinuations folds unescaped POSIX backslash line continuations
+// (\+\n, \+\r\n, \+\r) outside single quotes while preserving even-backslash
+// escapes (\\+\n) and literal single-quoted spans.
+func foldPOSIXContinuations(s string) string {
+	if strings.IndexByte(s, '\\') < 0 || (strings.IndexByte(s, '\n') < 0 && strings.IndexByte(s, '\r') < 0) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			b.WriteByte(c)
+			escaped = false
+			continue
+		}
+		if quote == '\'' {
+			b.WriteByte(c)
+			if c == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\\' {
+			if i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r') {
+				if s[i+1] == '\r' && i+2 < len(s) && s[i+2] == '\n' {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+			b.WriteByte(c)
+			escaped = true
+			continue
+		}
+		if quote == 0 && (c == '\'' || c == '"') {
+			quote = c
+			b.WriteByte(c)
+			continue
+		}
+		if quote == '"' && c == '"' {
+			quote = 0
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 func normalizeBinary(tok string) string {
 	t := strings.Trim(tok, `"'`)
+	if t == "" {
+		return ""
+	}
 	t = strings.ReplaceAll(t, `\`, `/`)
 	base := strings.ToLower(path.Base(t))
 	for _, ext := range []string{".exe", ".cmd", ".bat", ".com"} {
@@ -375,6 +620,70 @@ func isEnvAssign(tok string) bool {
 		}
 	}
 	return true
+}
+
+func scanSubshellEnd(s string, openParenIdx int) int {
+	depth := 1
+	j := openParenIdx + 1
+	var subQuote byte
+	subEsc := false
+	for j < len(s) && depth > 0 {
+		ch := s[j]
+		if subEsc {
+			subEsc = false
+			j++
+			continue
+		}
+		if ch == '\\' && subQuote != '\'' {
+			subEsc = true
+			j++
+			continue
+		}
+		if subQuote != 0 {
+			if ch == subQuote {
+				subQuote = 0
+			}
+			j++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			subQuote = ch
+			j++
+			continue
+		}
+		if ch == '(' {
+			depth++
+		} else if ch == ')' {
+			depth--
+		}
+		j++
+	}
+	if depth == 0 {
+		return j - 1
+	}
+	return -1
+}
+
+func scanBacktickEnd(s string, openTickIdx int) int {
+	j := openTickIdx + 1
+	btEsc := false
+	for j < len(s) {
+		if btEsc {
+			btEsc = false
+			j++
+			continue
+		}
+		if s[j] == '\\' {
+			btEsc = true
+			j++
+			continue
+		}
+		if s[j] == '`' {
+			return j
+		}
+		j++
+	}
+	return -1
 }
 
 func splitShellSegments(s string) []string {
@@ -412,6 +721,24 @@ func splitShellSegments(s string) []string {
 		if c == '\'' || c == '"' {
 			quote = c
 			cur.WriteByte(c)
+			continue
+		}
+		if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+			if end := scanSubshellEnd(s, i+1); end >= 0 {
+				cur.WriteString(s[i : end+1])
+				i = end
+				continue
+			}
+		}
+		if c == '`' {
+			if end := scanBacktickEnd(s, i); end >= 0 {
+				cur.WriteString(s[i : end+1])
+				i = end
+				continue
+			}
+		}
+		if c == '(' || c == ')' {
+			flush()
 			continue
 		}
 		if c == ';' || c == '\n' || c == '\r' || c == '|' {
@@ -468,107 +795,146 @@ func extractSubshells(s string) []string {
 			continue
 		}
 		if c == '$' && i+1 < len(s) && s[i+1] == '(' {
-			depth := 1
-			start := i + 2
-			j := start
-			var subQuote byte
-			subEsc := false
-			for j < len(s) && depth > 0 {
-				ch := s[j]
-				if subEsc {
-					subEsc = false
-					j++
-					continue
-				}
-				if ch == '\\' && subQuote != '\'' {
-					subEsc = true
-					j++
-					continue
-				}
-				if subQuote != 0 {
-					if ch == subQuote {
-						subQuote = 0
-					}
-					j++
-					continue
-				}
-				if ch == '\'' || ch == '"' {
-					subQuote = ch
-					j++
-					continue
-				}
-				if ch == '(' {
-					depth++
-				} else if ch == ')' {
-					depth--
-				}
-				j++
-			}
-			if depth == 0 {
-				subs = append(subs, s[start:j-1])
-				i = j - 1
+			if end := scanSubshellEnd(s, i+1); end >= 0 {
+				subs = append(subs, s[i+2:end])
+				i = end
 			}
 		} else if c == '`' {
-			start := i + 1
-			j := start
-			btEsc := false
-			for j < len(s) {
-				if btEsc {
-					btEsc = false
-					j++
-					continue
-				}
-				if s[j] == '\\' {
-					btEsc = true
-					j++
-					continue
-				}
-				if s[j] == '`' {
-					break
-				}
-				j++
-			}
-			if j < len(s) && s[j] == '`' {
-				subs = append(subs, s[start:j])
-				i = j
+			if end := scanBacktickEnd(s, i); end >= 0 {
+				subs = append(subs, unescapeBacktickPayload(s[i+1:end], quote == '"'))
+				i = end
 			}
 		}
 	}
 	return subs
 }
 
+func unescapeBacktickPayload(s string, inDoubleQuote bool) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '$' || next == '`' || next == '\\' || (inDoubleQuote && next == '"') {
+				b.WriteByte(next)
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isPOSIXOnlyEscapeByte(b byte) bool {
+	if b < 0x20 {
+		return true
+	}
+	switch b {
+	case ' ', '\t', '"', '\'', ';', '|', '&', '<', '>', '`', '(', ')', '#', '*', '?':
+		return true
+	default:
+		return false
+	}
+}
+
 func tokenizeShell(s string) []string {
-	var tokens []string
-	var cur strings.Builder
+	posixTokens, _, _ := tokenizeShellVariants(s)
+	return posixTokens
+}
+
+func tokenizeShellVariants(s string) ([]string, []string, bool) {
+	var posixTokens []string
+	var winTokens []string
+	var posixBuf strings.Builder
+	var winBuf strings.Builder
 	var quote byte
-	escaped := false
 	hasToken := false
+	hasUnquotedBackslash := false
+	hasPOSIXOnlyEscape := false
+	hasWinDiff := false
+
+	flush := func() {
+		if !hasToken {
+			return
+		}
+		pTok := posixBuf.String()
+		wTok := pTok
+		if hasUnquotedBackslash && !hasPOSIXOnlyEscape {
+			cand := winBuf.String()
+			if looksLikeWindowsPath(cand) {
+				wTok = cand
+				if wTok != pTok {
+					hasWinDiff = true
+				}
+			}
+		}
+		posixTokens = append(posixTokens, pTok)
+		winTokens = append(winTokens, wTok)
+		posixBuf.Reset()
+		winBuf.Reset()
+		hasToken = false
+		hasUnquotedBackslash = false
+		hasPOSIXOnlyEscape = false
+	}
 
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if escaped {
-			cur.WriteByte(c)
-			escaped = false
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			} else {
+				posixBuf.WriteByte(c)
+				winBuf.WriteByte(c)
+			}
 			hasToken = true
 			continue
 		}
-		if c == '\\' && quote != '\'' {
-			// Preserve Windows backslashes inside unquoted paths like C:\Windows\System32\shutdown.exe
-			if quote == 0 && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '"' && s[i+1] != '\'' {
-				cur.WriteByte(c)
+		if quote == '"' {
+			if c == '"' {
+				quote = 0
 				hasToken = true
 				continue
 			}
-			escaped = true
+			// POSIX double quotes only treat '\' as an escape before '"', '\', '$', or '`'.
+			if c == '\\' && i+1 < len(s) {
+				next := s[i+1]
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					posixBuf.WriteByte(next)
+					winBuf.WriteByte(next)
+					hasToken = true
+					i++
+					continue
+				}
+			}
+			posixBuf.WriteByte(c)
+			winBuf.WriteByte(c)
+			hasToken = true
 			continue
 		}
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			} else {
-				cur.WriteByte(c)
+		if c == '\\' {
+			if i+1 >= len(s) {
+				if hasToken {
+					winBuf.WriteByte('\\')
+					hasUnquotedBackslash = true
+				}
+				continue
 			}
+			next := s[i+1]
+			i++
 			hasToken = true
+			posixBuf.WriteByte(next)
+			if isPOSIXOnlyEscapeByte(next) {
+				winBuf.WriteByte(next)
+				hasPOSIXOnlyEscape = true
+			} else {
+				winBuf.WriteByte('\\')
+				winBuf.WriteByte(next)
+				hasUnquotedBackslash = true
+			}
 			continue
 		}
 		if c == '\'' || c == '"' {
@@ -577,18 +943,13 @@ func tokenizeShell(s string) []string {
 			continue
 		}
 		if c == ' ' || c == '\t' {
-			if hasToken {
-				tokens = append(tokens, cur.String())
-				cur.Reset()
-				hasToken = false
-			}
+			flush()
 			continue
 		}
-		cur.WriteByte(c)
+		posixBuf.WriteByte(c)
+		winBuf.WriteByte(c)
 		hasToken = true
 	}
-	if hasToken {
-		tokens = append(tokens, cur.String())
-	}
-	return tokens
+	flush()
+	return posixTokens, winTokens, hasWinDiff
 }
