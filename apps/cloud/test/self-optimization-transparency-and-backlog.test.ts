@@ -484,7 +484,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       });
       expect(discStart.status).toBe(201);
       expect(discStart.data.run.runKind).toBe('broad_discovery');
-      expect(capturedPrompts[capturedPrompts.length - 1]?.permissionLevel).toBe('read_only');
+      expect(capturedPrompts[capturedPrompts.length - 1]?.permissionLevel).toBe('auto_in_worktree');
 
       const discFindingsPayload = [
         {
@@ -817,7 +817,8 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
         'apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
       );
       expect(histDiffRes.data.files[0]?.patch).toContain('historical commit diff line');
-      expect(gitLogVerifyCalls.some((c) => c.includes('--numstat'))).toBe(true);
+      expect(gitLogVerifyCalls.some((c) => c.includes('-m --first-parent --numstat'))).toBe(true);
+      expect(gitLogVerifyCalls.some((c) => c.includes('-m --first-parent -p'))).toBe(true);
 
       // Disconnect host -> Tier-2 snapshot diff MUST still work offline!
       hostWs!.close();

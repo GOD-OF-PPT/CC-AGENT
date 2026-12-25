@@ -2292,6 +2292,47 @@ export class ProjectSelfOptimizationEngine {
       const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
       const candidateTaskId = `t-disc-${shortId}`;
       const baseBranch = execProject.defaultBranch || 'main';
+      let worktreePath = execProject.repoPath;
+      let branchName: string | null = `disc/${execProject.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 18)}-${shortId}`;
+      let worktreeMode: 'worktree' | 'main_dir' = 'worktree';
+
+      // Use a physically isolated discard-on-settle git worktree with `auto_in_worktree`
+      // permission so read-only search commands (`rg`, `Get-ChildItem`, `git log`) never get
+      // blocked/aborted by `read_only` policy (especially in Antigravity ACP) while guaranteeing
+      // zero mutation of the developer's `main_dir`.
+      if (this.hub.hasHostCapability(execProject.hostId, 'git.worktree.create')) {
+        const wtRes = await this.hub
+          .requestHost<{
+            worktreePath: string;
+            branchName: string;
+            baseBranch: string;
+            mode: string;
+          }>(
+            execProject.hostId,
+            createWSFrame<WorktreeCreateCommand>('git.worktree.create', {
+              taskId: candidateTaskId,
+              repoPath: execProject.repoPath,
+              baseBranch,
+              mode: 'worktree',
+              skipSetupScript: true,
+            }),
+            90_000,
+          )
+          .catch(() => null);
+        if (wtRes?.worktreePath) {
+          worktreePath = wtRes.worktreePath;
+          branchName = wtRes.branchName?.trim() || branchName;
+          if (wtRes.mode === 'main_dir') worktreeMode = 'main_dir';
+        } else {
+          worktreeMode = 'main_dir';
+          branchName = baseBranch;
+        }
+      } else {
+        worktreeMode = 'main_dir';
+        branchName = baseBranch;
+      }
+
+      const discoveryPermLevel = worktreeMode === 'worktree' ? 'auto_in_worktree' : 'read_only';
       const now = new Date();
       const hiddenArchiveTs = new Date(0);
 
@@ -2300,17 +2341,17 @@ export class ProjectSelfOptimizationEngine {
         projectId: execProject.id,
         hostId: execProject.hostId,
         title: `全仓深度扫描问题池 · ${execProject.name}`,
-        description: `Read-only multi-dimension broad discovery scan for ${execProject.name}`,
+        description: `Isolated multi-dimension broad discovery scan for ${execProject.name}`,
         status: 'running',
-        mode: 'main_dir',
-        branchName: baseBranch,
-        worktreePath: execProject.repoPath,
+        mode: worktreeMode,
+        branchName,
+        worktreePath,
         baseBranch,
         harness: resolvedExec.harness,
         channelId: resolvedExec.channelId,
         model: resolvedExec.model,
         effort: resolvedExec.effort,
-        permissionLevel: 'read_only',
+        permissionLevel: discoveryPermLevel,
         queueOrder: 0,
         queuedOffline: false,
         source: PROJECT_OPTIMIZER_SOURCE,
@@ -2373,7 +2414,7 @@ export class ProjectSelfOptimizationEngine {
         '4. **`boundary` / `tests`（2–3 条 · 六维极端边界缺失与高价值回归缺口）**：断连自愈、空数据/连点幂等、0 产出防误删、提示词/输入注入安全等。',
         '',
         '### 严格输出格式要求',
-        '1. 先阅读关键源码核实每条发现真实存在（必须包含真实存在的相对路径 `filePaths` 和具体函数/组件名 `evidence`，严禁编造不存在的文件或泛泛而谈）。',
+        '1. 先阅读关键源码核实每条发现真实存在（必须包含真实存在的相对路径 `filePaths` 和具体函数/组件名 `evidence`，严禁编造不存在的文件或泛泛而谈）；高效推进：控制在 3–6 批源码搜索与关键文件精读内完成核实，不要运行耗时测试/编译或派发子代理，核实后直接输出 `<OPTIMIZATION_FINDINGS_JSON>`。',
         '2. 输出简洁中文总结后，**必须在回复末尾附上严格可解析的 JSON 代码块**，包裹在 `<OPTIMIZATION_FINDINGS_JSON>` 与 `</OPTIMIZATION_FINDINGS_JSON>` 标签之间：',
         '<OPTIMIZATION_FINDINGS_JSON>',
         '[',
@@ -2399,7 +2440,7 @@ export class ProjectSelfOptimizationEngine {
         channelId: resolvedExec.channelId,
         model: resolvedExec.model,
         effort: resolvedExec.effort,
-        permissionLevel: 'read_only',
+        permissionLevel: discoveryPermLevel,
         initialPrompt: prompt,
         userVisiblePrompt: null,
         skipInitialUserEvent: true,
@@ -2414,8 +2455,8 @@ export class ProjectSelfOptimizationEngine {
         candidateTaskId,
         sessionId: started.id,
         auditDimension: BROAD_DISCOVERY_DIMENSION,
-        branchName: baseBranch,
-        worktreePath: execProject.repoPath,
+        branchName,
+        worktreePath,
         harness: resolvedExec.harness,
         channelId: resolvedExec.channelId,
         model: resolvedExec.model,
@@ -2429,7 +2470,7 @@ export class ProjectSelfOptimizationEngine {
           runKind: 'broad_discovery',
           discoveredFindingsCount: 0,
         }) as Record<string, unknown>,
-        summary: `全仓深度广度扫描已启动（只读模式 · ${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}）`,
+        summary: `全仓深度广度扫描已启动（隔离只读体检 · ${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}）`,
         createdAt: now,
       });
       createdRunRow = true;
@@ -2458,6 +2499,11 @@ export class ProjectSelfOptimizationEngine {
     } catch (launchErr) {
       if (!createdRunRow && createdTask) {
         await this.releaseCandidateSessions(createdTask, 'discovery_launch_failed');
+        if (this.taskService && createdTask.mode === 'worktree') {
+          await this.taskService
+            .finishTask(createdTask, 'discard', undefined, 'system:project-optimizer')
+            .catch(() => {});
+        }
         await this.db
           .update(tasks)
           .set({ status: 'cancelled', updatedAt: new Date() })
@@ -2502,6 +2548,11 @@ export class ProjectSelfOptimizationEngine {
         .limit(1);
       if (candTask) {
         await this.releaseCandidateSessions(candTask, 'discovery_turn_settled');
+        if (this.taskService && candTask.mode === 'worktree') {
+          await this.taskService
+            .finishTask(candTask, 'discard', undefined, 'system:project-optimizer')
+            .catch(() => {});
+        }
       }
 
       const [project] = await this.db
@@ -3941,7 +3992,7 @@ export class ProjectSelfOptimizationEngine {
           target.hostId,
           createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
             worktreePath: target.repoPath,
-            command: `git log -n 1 --numstat --format= ${sha}`,
+            command: `git log -n 1 -m --first-parent --numstat --format= ${sha}`,
             safeCommands: ['git log'],
             timeoutSeconds: 20,
           }),
@@ -3956,7 +4007,7 @@ export class ProjectSelfOptimizationEngine {
           target.hostId,
           createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
             worktreePath: target.repoPath,
-            command: `git log -n 1 -p --no-color --format= -U3 ${sha}`,
+            command: `git log -n 1 -m --first-parent -p --no-color --format= -U3 ${sha}`,
             safeCommands: ['git log'],
             timeoutSeconds: 25,
           }),
@@ -3997,7 +4048,7 @@ export class ProjectSelfOptimizationEngine {
                 target.hostId,
                 createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
                   worktreePath: target.repoPath,
-                  command: `git log -n 1 -p --no-color --format= -U3 ${sha} -- ${safePath}`,
+                  command: `git log -n 1 -m --first-parent -p --no-color --format= -U3 ${sha} -- ${safePath}`,
                   safeCommands: ['git log'],
                   timeoutSeconds: 20,
                 }),
