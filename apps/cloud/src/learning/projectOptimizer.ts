@@ -2300,33 +2300,30 @@ export class ProjectSelfOptimizationEngine {
       // permission so read-only search commands (`rg`, `Get-ChildItem`, `git log`) never get
       // blocked/aborted by `read_only` policy (especially in Antigravity ACP) while guaranteeing
       // zero mutation of the developer's `main_dir`.
-      if (this.hub.hasHostCapability(execProject.hostId, 'git.worktree.create')) {
-        const wtRes = await this.hub
-          .requestHost<{
-            worktreePath: string;
-            branchName: string;
-            baseBranch: string;
-            mode: string;
-          }>(
-            execProject.hostId,
-            createWSFrame<WorktreeCreateCommand>('git.worktree.create', {
-              taskId: candidateTaskId,
-              repoPath: execProject.repoPath,
-              baseBranch,
-              mode: 'worktree',
-              skipSetupScript: true,
-            }),
-            90_000,
-          )
-          .catch(() => null);
-        if (wtRes?.worktreePath) {
-          worktreePath = wtRes.worktreePath;
-          branchName = wtRes.branchName?.trim() || branchName;
-          if (wtRes.mode === 'main_dir') worktreeMode = 'main_dir';
-        } else {
-          worktreeMode = 'main_dir';
-          branchName = baseBranch;
-        }
+      // Note: `git.worktree.create` is a baseline built-in cc-host RPC (not listed in
+      // `HostCapabilities`), so call it directly just like `startIsolatedOptimizationRun`.
+      const wtRes = await this.hub
+        .requestHost<{
+          worktreePath: string;
+          branchName: string;
+          baseBranch: string;
+          mode: string;
+        }>(
+          execProject.hostId,
+          createWSFrame<WorktreeCreateCommand>('git.worktree.create', {
+            taskId: candidateTaskId,
+            repoPath: execProject.repoPath,
+            baseBranch,
+            mode: 'worktree',
+            skipSetupScript: true,
+          }),
+          90_000,
+        )
+        .catch(() => null);
+      if (wtRes?.worktreePath) {
+        worktreePath = wtRes.worktreePath;
+        branchName = wtRes.branchName?.trim() || branchName;
+        if (wtRes.mode === 'main_dir') worktreeMode = 'main_dir';
       } else {
         worktreeMode = 'main_dir';
         branchName = baseBranch;
