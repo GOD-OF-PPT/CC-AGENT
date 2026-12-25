@@ -30,15 +30,15 @@ export const OPTIMIZATION_ROLE_META: Record<
     index: 1,
     label: '① 扫描 (Scanner)',
     shortLabel: '① 扫描',
-    description: '只读穿透当前功能节点的端到端链路，健康即秒停免打扰',
-    permissionLevel: 'read_only',
+    description: '隔离沙箱只读穿透当前功能节点（云端强制零改文件校验），健康即秒停免打扰',
+    permissionLevel: 'auto_in_worktree',
   },
   architect: {
     index: 2,
     label: '② 方案 (Architect)',
     shortLabel: '② 方案',
-    description: '输出结构化改动契约、文件白名单与反微补丁检查，拒绝治标不治本',
-    permissionLevel: 'read_only',
+    description: '只读输出聚焦改动契约、1–5 文件白名单与反微补丁检查（云端强制零改文件校验）',
+    permissionLevel: 'auto_in_worktree',
   },
   implementer: {
     index: 3,
@@ -51,22 +51,22 @@ export const OPTIMIZATION_ROLE_META: Record<
     index: 4,
     label: '④ 审核 (Reviewer)',
     shortLabel: '④ 审核',
-    description: '独立上下文双轴盲审 Diff（契约范围 + 架构不变量），不通过打回修复',
-    permissionLevel: 'read_only',
+    description: '独立上下文只读双轴盲审 Diff（云端强制前后哈希零变更校验），不通过打回修复',
+    permissionLevel: 'auto_in_worktree',
   },
   tester: {
     index: 5,
     label: '⑤ 测试 (Tester)',
     shortLabel: '⑤ 测试',
-    description: '补齐并执行模块级定向单测与假时钟组件内环 + 四重硬门禁',
+    description: '仅补齐并执行模块级定向单测与假时钟组件内环 + 四重硬门禁（禁改生产代码）',
     permissionLevel: 'auto_in_worktree',
   },
   evolver: {
     index: 6,
     label: '⑥ 反馈 (Evolver)',
     shortLabel: '⑥ 反馈',
-    description: '更新功能节点健康度与冷却期、沉淀经验到记忆底座并按策略处置合入',
-    permissionLevel: 'read_only',
+    description: '单轮只读更新功能节点健康度与冷却期、沉淀经验到记忆底座并执行合入处置',
+    permissionLevel: 'auto_in_worktree',
   },
 };
 
@@ -221,8 +221,8 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     defaultTrack: 'ui_review_card',
     webPaths: [
       'apps/web/src/features/workbench/composer/',
-      'apps/web/src/features/workbench/Composer',
-      'apps/web/src/features/workbench/QueueTray',
+      'apps/web/src/features/workbench/Composer.tsx',
+      'apps/web/src/features/workbench/QueueTray.tsx',
     ],
     cloudPaths: ['apps/cloud/src/sessions/'],
     hostPaths: [],
@@ -246,6 +246,7 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     sourceKind: 'builtin',
     defaultTrack: 'ui_review_card',
     webPaths: [
+      'apps/web/src/features/workbench/ConversationTimeline.tsx',
       'apps/web/src/features/workbench/timeline/',
       'apps/web/src/features/approvals/',
       'apps/web/src/features/timeline/',
@@ -275,7 +276,7 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     webPaths: [
       'apps/web/src/features/review/',
       'apps/web/src/features/artifacts/',
-      'apps/web/src/features/workbench/RightInspectorDock',
+      'apps/web/src/features/workbench/RightInspectorDock.tsx',
     ],
     cloudPaths: ['apps/cloud/src/context/'],
     hostPaths: ['host/internal/gitops/diff.go'],
@@ -358,7 +359,7 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     defaultTrack: 'auto_fix',
     webPaths: [
       'apps/web/src/features/channels/',
-      'apps/web/src/features/workbench/composer/ModelPicker',
+      'apps/web/src/features/workbench/composer/ModelPicker.tsx',
     ],
     cloudPaths: ['apps/cloud/src/channels/', 'apps/cloud/src/models/'],
     hostPaths: ['host/internal/channels/'],
@@ -432,7 +433,7 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     webPaths: [
       'apps/web/src/features/workflows/',
       'apps/web/src/features/plans/',
-      'apps/web/src/features/workbench/composer/GoalHudPanel',
+      'apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
     ],
     cloudPaths: ['apps/cloud/src/goals/', 'apps/cloud/src/workflows/'],
     hostPaths: [],
@@ -483,7 +484,7 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     defaultTrack: 'auto_fix',
     webPaths: [
       'apps/web/src/features/settings/',
-      'apps/web/src/components/ui/HostOfflineNotifications',
+      'apps/web/src/components/ui/HostOfflineNotifications.tsx',
     ],
     cloudPaths: ['apps/cloud/src/hosts/'],
     hostPaths: ['host/internal/transport/', 'host/internal/service/'],
@@ -657,9 +658,13 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     description: '全栈功能树冷区调度与健康冷却、6 角色多 Agent 协作与返工上限、按角色模型覆盖及 Diff 预览确认闭环',
     sourceKind: 'builtin',
     defaultTrack: 'ui_review_card',
-    webPaths: ['apps/web/src/features/automations/AutomationsUsagePage.tsx'],
+    webPaths: [
+      'apps/web/src/features/automations/AutomationsUsagePage.tsx',
+      'apps/web/src/features/automations/FeatureTreePipelinePanels.tsx',
+    ],
     cloudPaths: [
       'apps/cloud/src/learning/featureTree.ts',
+      'apps/cloud/src/learning/multiAgentPipeline.ts',
       'apps/cloud/src/learning/projectOptimizer.ts',
       'apps/cloud/src/learning/selfOptimization.ts',
     ],

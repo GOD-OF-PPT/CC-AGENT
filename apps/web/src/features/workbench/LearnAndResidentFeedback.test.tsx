@@ -2869,5 +2869,55 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
         }),
       }),
     );
+
+    // 4. Settled gate_failed run with a stale 'running' stage normalizes visually to '✗' (failed) and 'pending' to '–' (skipped)
+    const { SixRolePipelinePanel } = await import('../automations/FeatureTreePipelinePanels');
+    await act(async () => {
+      root.render(
+        <SixRolePipelinePanel
+          run={{
+            id: 'por_stale_settled',
+            projectId: 'prj_cc_ft',
+            hostId: 'hst_mac_1',
+            candidateTaskId: 't-opt-stale',
+            sessionId: 'ses_stale',
+            auditDimension: 'web-visible-ui-ux',
+            featureNodeKey: 'workspace.streaming-timeline-cards',
+            featureNodeTitle: '流式对话时间线、有界分页、审批卡与问答交互卡',
+            pipelineStage: 'settled',
+            reworkRound: 1,
+            stages: [
+              { role: 'scanner', status: 'passed', round: 0, model: 'gemini-4-carbon', harness: 'antigravity', verdict: 'NEEDS_OPTIMIZATION' },
+              { role: 'architect', status: 'passed', round: 0, model: 'gemini-4-carbon', harness: 'antigravity', verdict: 'ui_ux' },
+              { role: 'implementer', status: 'running', round: 1, model: 'codex-gpt', harness: 'codex', verdict: 'TOUCHED_10_FILES' },
+              { role: 'reviewer', status: 'passed', round: 0, model: 'gemini-4-carbon', harness: 'antigravity', verdict: 'PASS' },
+              { role: 'tester', status: 'rework', round: 0, model: 'gemini-4-carbon', harness: 'antigravity', verdict: 'REWORK' },
+              { role: 'evolver', status: 'pending', round: 0 },
+            ],
+            branchName: 'agent/t-opt-stale',
+            worktreePath: '/tmp/wt',
+            harness: 'antigravity',
+            channelId: null,
+            model: 'gemini-4-carbon',
+            usedFallback: false,
+            status: 'gate_failed',
+            disposalPolicy: 'review_card',
+            touchedFilesCount: 10,
+            additions: 100,
+            deletions: 10,
+            summary: '超时回收',
+            gateReport: {},
+            mergedCommitSha: null,
+            createdAt: '2026-12-25T08:06:05.000Z',
+            completedAt: '2026-12-25T08:51:34.000Z',
+          }}
+        />,
+      );
+    });
+    const implStep = container.querySelector('[data-testid="six-role-step-implementer"]')!;
+    const evolverStep = container.querySelector('[data-testid="six-role-step-evolver"]')!;
+    expect(implStep.textContent).toContain('✗ ③ 修复');
+    expect(implStep.textContent).not.toContain('● ③ 修复');
+    expect(evolverStep.textContent).toContain('– ⑥ 反馈');
   });
 });

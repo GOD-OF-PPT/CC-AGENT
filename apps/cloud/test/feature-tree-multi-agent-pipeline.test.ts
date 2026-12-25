@@ -10,6 +10,8 @@ import {
   synthesizeThirdPartyFeatureNodes,
   type ProjectFeatureNodeView,
 } from '../src/learning/featureTree.js';
+import { findOutOfScopeTouchedFiles } from '../src/learning/multiAgentPipeline.js';
+import { canonicalProjectRepoKey } from '../src/learning/projectOptimizer.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -59,6 +61,33 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
     expect(
       matchPathsToFeatureNodeKey(views, ['host/internal/gitops/worktree.go']),
     ).toBe('orchestration.worktree-gitops-deploy');
+    expect(
+      matchPathsToFeatureNodeKey(views, ['apps/web/src/features/workbench/ConversationTimeline.tsx']),
+    ).toBe('workspace.streaming-timeline-cards');
+
+    // Every builtin webPaths entry must be either a directory prefix ('/') or explicit file with extension
+    for (const def of CC_AGENT_BUILTIN_FEATURE_TREE) {
+      for (const wp of def.webPaths) {
+        expect(
+          wp.endsWith('/') || /\.(?:tsx?|css)$/.test(wp),
+          `Invalid bare webPath without extension on ${def.nodeKey}: ${wp}`,
+        ).toBe(true);
+      }
+    }
+
+    // Frontend plans automatically allow shared theme CSS companions while blocking unrelated prod files
+    expect(
+      findOutOfScopeTouchedFiles(
+        [
+          'apps/web/src/features/approvals/ApprovalSheet.tsx',
+          'apps/web/src/styles/theme.css',
+          'apps/web/src/features/approvals/ApprovalSheet.test.tsx',
+          'apps/cloud/src/auth/routes.ts',
+        ],
+        ['apps/web/src/features/approvals/'],
+        (p) => p.endsWith('.test.tsx') || p.endsWith('.test.ts'),
+      ),
+    ).toEqual(['apps/cloud/src/auth/routes.ts']);
 
     // Third-party repo synthesis
     const thirdParty = synthesizeThirdPartyFeatureNodes('billing-platform', [
@@ -176,6 +205,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
         prompt: string;
       }> = [];
       const capturedCreateSyncRemote: boolean[] = [];
+      let verifyRpcCallCount = 0;
 
       await new Promise<void>((resolve, reject) => {
         const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
@@ -248,6 +278,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
             return;
           }
           if (frame.type === 'git.worktree.verify') {
+            verifyRpcCallCount++;
             ws.send(
               JSON.stringify(
                 createWSFrame(
@@ -634,6 +665,9 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       expect(fullRunDone.stages.find((s) => s.role === 'architect')?.model).toBe('claude-opus-4-6');
       expect(fullRunDone.stages.find((s) => s.role === 'reviewer')?.model).toBe('claude-opus-4-6');
       expect(fullRunDone.stages.find((s) => s.role === 'implementer')?.model).toBe('gpt-5.4');
+      // All isolated-worktree 6-role sessions must use auto_in_worktree so Antigravity ACP never aborts read-only searches
+      expect(startedRoleSessions.length).toBeGreaterThanOrEqual(8);
+      expect(startedRoleSessions.every((s) => s.permissionLevel === 'auto_in_worktree')).toBe(true);
 
       // Verify Evolver distilled proposed project learning rule
       const learningsRes = await apiJson<{ items: Array<{ title: string; status: string }> }>(
@@ -764,6 +798,191 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       expect(capDone.reworkRound).toBe(2);
       expect(capDone.stages.find((s) => s.role === 'reviewer')?.verdict).toBe('REWORK_LIMIT_REACHED');
       expect(capDone.summary).toContain('返工上限');
+
+      // ==================== Scenario 5a: 0-Byte Empty Scanner Output Retries & NEVER Falsely Marks HEALTHY_NOOP ====================
+      mockDiffFiles = [];
+      scriptQueue = [
+        // Both initial attempt and fallback retry emit 0-byte empty idle turns -> MUST abort gate_failed, NOT healthy_cooldown!
+        { status: 'idle', text: '' },
+        { status: 'idle', text: '' },
+      ];
+      const emptyScanStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        { method: 'POST', body: { nodeKey: 'harnesses.codex-claude-adapters' } },
+      );
+      expect(emptyScanStart.status).toBe(201);
+      const emptyScanDone = await waitForRunStatus(emptyScanStart.data.run.id, [
+        'gate_failed',
+        'clean_noop',
+      ]);
+      expect(emptyScanDone.status).toBe('gate_failed');
+      expect(emptyScanDone.stages.find((s) => s.role === 'scanner')?.verdict).toBe('EMPTY_SCAN_OUTPUT');
+      const treeAfterEmpty = await apiJson<{
+        featureTree: { domains: Array<{ nodes: Array<{ nodeKey: string; healthStatus: string }> }> };
+      }>(`/api/learnings/projects/${projectId}/feature-tree`);
+      const codexNode = treeAfterEmpty.data.featureTree.domains
+        .flatMap((d) => d.nodes)
+        .find((n) => n.nodeKey === 'harnesses.codex-claude-adapters');
+      expect(codexNode?.healthStatus).not.toBe('healthy_cooldown');
+
+      // ==================== Scenario 5b: Cloud Immutability Guard Catches ④ Reviewer File Mutation ====================
+      mockDiffFiles = [];
+      scriptQueue = [
+        {
+          text: '<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":72,"summary":"需修","findings":[{"title":"边界","severity":"medium","surface":"cloud","filePaths":["apps/cloud/src/models/service.ts"],"evidence":"service.ts","description":"边界"}]}</SCAN_REPORT_JSON>',
+        },
+        {
+          text: '<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"模型目录边界","rootCause":"空值","antiBandAidCheck":"单入口收敛","allowedFiles":["apps/cloud/src/models/service.ts"],"nonGoals":[],"sevenStateContract":"空态","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [{ path: 'apps/cloud/src/models/service.ts', status: 'modified', additions: 5, deletions: 0, patch: '+// impl edit' }],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"impl","touchedFiles":["apps/cloud/src/models/service.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // ④ Reviewer illegally mutates production file -> Cloud hash guard MUST abort with REVIEWER_MUTATED_WORKTREE!
+        {
+          setDiff: [{ path: 'apps/cloud/src/models/service.ts', status: 'modified', additions: 9, deletions: 0, patch: '+// impl edit\n+// illegal reviewer edit' }],
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"summary":"ok","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+      ];
+      const revMutStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        { method: 'POST', body: { nodeKey: 'harnesses.acp-droid-dsh' } },
+      );
+      expect(revMutStart.status).toBe(201);
+      const revMutDone = await waitForRunStatus(revMutStart.data.run.id, ['gate_failed', 'auto_merged', 'review_ready']);
+      expect(revMutDone.status).toBe('gate_failed');
+      expect(revMutDone.stages.find((s) => s.role === 'reviewer')?.verdict).toBe('REVIEWER_MUTATED_WORKTREE');
+
+      // ==================== Scenario 6: Node-Scoped Finding Claim (P1) + Production-Scoped Gate 3 & Tester Rework Fast-Path (P2) ====================
+      const canonicalRepo = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'CC-AGENT',
+        repoPath: '/tmp/repos/CC-AGENT',
+      });
+      await server.dbHandle.executeRaw(
+        `INSERT INTO project_optimization_findings (id, project_id, canonical_repo_key, fingerprint, audit_dimension, feature_node_key, surface, disposal_track, severity, title, description, evidence, file_paths_json, status, attempt_count, created_at, updated_at)
+         VALUES
+           ('pof_other_dom5', '${projectId}', '${canonicalRepo}', 'fp_dom5_auto', 'web-visible-ui-ux', NULL, 'ui_ux', 'ui_review_card', 'high', '定时任务列表缺内联编辑', '域5问题', 'AutomationsUsagePage', '["apps/web/src/features/automations/AutomationsUsagePage.tsx"]', 'open', 0, NOW() - INTERVAL '2 hours', NOW() - INTERVAL '2 hours'),
+           ('pof_target_dom1', '${projectId}', '${canonicalRepo}', 'fp_dom1_timeline', 'web-visible-ui-ux', NULL, 'ui_ux', 'ui_review_card', 'high', '审批卡远端冲突收敛缺陷', '域1问题', 'StructuredCards', '["apps/web/src/features/workbench/timeline/StructuredCards.tsx"]', 'open', 0, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour');`,
+      );
+      mockDiffFiles = [];
+      const verifyBeforeScenario6 = verifyRpcCallCount;
+      scriptQueue = [
+        {
+          text: '<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":74,"summary":"定位审批卡冲突收敛缺陷","findings":[{"title":"审批卡远端冲突收敛缺陷","severity":"high","surface":"ui_ux","filePaths":["apps/web/src/features/workbench/timeline/StructuredCards.tsx"],"evidence":"StructuredCards.tsx","description":"修复冲突回执"}]}</SCAN_REPORT_JSON>',
+        },
+        {
+          text: '<PLAN_SPEC_JSON>{"changeKind":"ui_ux","title":"修复审批卡远端冲突收敛","rootCause":"缺少冲突收敛状态","antiBandAidCheck":"单一状态源","allowedFiles":["apps/web/src/features/workbench/timeline/StructuredCards.tsx"],"nonGoals":[],"sevenStateContract":"错误态收敛","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [{ path: 'apps/web/src/features/workbench/timeline/StructuredCards.tsx', status: 'modified', additions: 300, deletions: 10, patch: '+// prod fix r0' }],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r0","touchedFiles":["apps/web/src/features/workbench/timeline/StructuredCards.tsx"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"summary":"r0 pass","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        // ⑤ Tester requests REWORK -> MUST fast-path without burning Gate 4 verify RPCs!
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"REWORK","summary":"复现 useEffect 闭包缺陷","executedCommands":["vitest"],"addedTests":[],"issues":["StructuredCards.tsx useEffect 漏依赖"]}</TEST_VERDICT_JSON>',
+        },
+        // Round 1 Implementer + Reviewer + Tester PASS with +300 prod lines and +750 test lines (total net 1040 > 800, prod net 290 <= 800 -> Gate 3 PASS!)
+        {
+          setDiff: [{ path: 'apps/web/src/features/workbench/timeline/StructuredCards.tsx', status: 'modified', additions: 300, deletions: 10, patch: '+// prod fix r1' }],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r1 fixed useEffect","touchedFiles":["apps/web/src/features/workbench/timeline/StructuredCards.tsx"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"summary":"r1 pass","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          setDiff: [
+            { path: 'apps/web/src/features/workbench/timeline/StructuredCards.tsx', status: 'modified', additions: 300, deletions: 10, patch: '+// prod fix r1' },
+            { path: 'apps/web/src/features/workbench/timeline/historyPagination.test.tsx', status: 'modified', additions: 750, deletions: 0, patch: '+// thorough regression tests' },
+          ],
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"全绿","executedCommands":["vitest"],"addedTests":["apps/web/src/features/workbench/timeline/historyPagination.test.tsx"],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":93,"summary":"已完成审批卡冲突收敛与回归测试","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const scopedStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        { method: 'POST', body: { nodeKey: 'workspace.streaming-timeline-cards' } },
+      );
+      expect(scopedStart.status).toBe(201);
+      const scopedDone = await waitForRunStatus(scopedStart.data.run.id, ['review_ready', 'auto_merged', 'gate_failed']);
+      expect(scopedDone.status).toBe('review_ready');
+      expect(scopedDone.reworkRound).toBe(1);
+      // Verify ONLY Domain-1 finding was claimed (Domain-5 AutomationsUsagePage remained open!) and Gate 3 passed prod budget
+      const optDetail = await apiJson<{
+        runs: Array<{ id: string; gateReport?: Record<string, unknown> }>;
+        findings: Array<{ id: string; status: string; claimedRunId: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(optDetail.data.findings.find((f) => f.id === 'pof_other_dom5')?.status).toBe('open');
+      expect(optDetail.data.findings.find((f) => f.id === 'pof_target_dom1')?.status).toBe('in_progress');
+      const scopedGate = optDetail.data.runs.find((r) => r.id === scopedStart.data.run.id)?.gateReport;
+      expect((scopedGate?.gate3Budget as { passed?: boolean; prodNetAdditions?: number } | undefined)?.passed).toBe(true);
+      expect((scopedGate?.gate3Budget as { prodNetAdditions?: number } | undefined)?.prodNetAdditions).toBe(290);
+      // Tester REWORK fast-path skipped Round-0 Gate 4 verify; Round-1 PASS ran Gate 4 once (<= 4 commands)
+      expect(verifyRpcCallCount - verifyBeforeScenario6).toBeGreaterThanOrEqual(2);
+      expect(verifyRpcCallCount - verifyBeforeScenario6).toBeLessThanOrEqual(4);
+
+      // Simulate an unrelated finding erroneously attached to this run, then dispose(merge):
+      // touched finding -> resolved; untouched finding -> released back to open (never falsely resolved!)
+      await server.dbHandle.executeRaw(
+        `UPDATE project_optimization_findings SET status = 'in_progress', claimed_run_id = '${scopedStart.data.run.id}', attempt_count = 1 WHERE id = 'pof_other_dom5';`,
+      );
+      const mergeScoped = await apiJson<{ run: { status: string } }>(
+        `/api/learnings/optimization-runs/${scopedStart.data.run.id}/dispose`,
+        { method: 'POST', body: { action: 'merge' } },
+      );
+      expect(mergeScoped.status).toBe(200);
+      expect(mergeScoped.data.run.status).toBe('merged_manual');
+      const afterDispose = await apiJson<{
+        findings: Array<{ id: string; status: string; claimedRunId: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(afterDispose.data.findings.find((f) => f.id === 'pof_target_dom1')?.status).toBe('resolved');
+      expect(afterDispose.data.findings.find((f) => f.id === 'pof_other_dom5')?.status).toBe('open');
+      expect(afterDispose.data.findings.find((f) => f.id === 'pof_other_dom5')?.claimedRunId).toBeNull();
+
+      // ==================== Scenario 7: Stage-Aware reconcileStaleRuns Timeout (P0-1) ====================
+      mockDiffFiles = [];
+      scriptQueue = []; // Leave Stage ① running without settling
+      const staleStart = await apiJson<{ run: { id: string; sessionId: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        { method: 'POST', body: { nodeKey: 'hosts.auth-webauthn-audit' } },
+      );
+      expect(staleStart.status).toBe(201);
+      // Total run age = 50m (> old 45m bug!), BUT active stage started only 2m ago -> MUST stay running!
+      await server.dbHandle.executeRaw(
+        `UPDATE project_optimization_runs SET created_at = NOW() - INTERVAL '50 minutes' WHERE id = '${staleStart.data.run.id}';`,
+      );
+      const midCheck = await apiJson<{ runs: Array<{ id: string; status: string }> }>(
+        `/api/learnings/projects/${projectId}/optimizer`,
+      );
+      expect(midCheck.data.runs.find((r) => r.id === staleStart.data.run.id)?.status).toBe('running');
+
+      // Now backdate active stage & session to 40m ago (> 35m per-stage limit) -> MUST settle gate_failed AND mark stage failed!
+      const staleIso = new Date(Date.now() - 40 * 60_000).toISOString();
+      await server.dbHandle.executeRaw(
+        `UPDATE sessions SET started_at = '${staleIso}' WHERE id = '${staleStart.data.run.sessionId}';
+         UPDATE project_optimization_runs
+         SET stages_json = jsonb_set(stages_json, '{0,startedAt}', to_jsonb('${staleIso}'::text))
+         WHERE id = '${staleStart.data.run.id}';`,
+      );
+      const timedOutCheck = await apiJson<{
+        runs: Array<{
+          id: string;
+          status: string;
+          pipelineStage: string;
+          stages: Array<{ role: string; status: string; verdict?: string }>;
+        }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      const timedOutRun = timedOutCheck.data.runs.find((r) => r.id === staleStart.data.run.id);
+      expect(timedOutRun?.status).toBe('gate_failed');
+      expect(timedOutRun?.pipelineStage).toBe('settled');
+      expect(timedOutRun?.stages.find((s) => s.role === 'scanner')?.status).toBe('failed');
+      expect(timedOutRun?.stages.find((s) => s.role === 'scanner')?.verdict).toBe('STAGE_TIMEOUT');
+      expect(timedOutRun?.stages.find((s) => s.role === 'architect')?.status).toBe('skipped');
     } finally {
       hostWs?.close();
       await server.close();

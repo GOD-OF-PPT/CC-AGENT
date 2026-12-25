@@ -157,12 +157,30 @@ function formatDurationShort(ms?: number | null): string {
   return `${Math.floor(sec / 60)}m${sec % 60}s`;
 }
 
+export function normalizeDisplayStageStatus(
+  status: OptimizationStageRecord['status'],
+  runStatus?: string | null,
+): OptimizationStageRecord['status'] {
+  if (!runStatus || runStatus === 'running' || runStatus === 'verifying') {
+    return status;
+  }
+  if (status === 'running') {
+    return runStatus === 'gate_failed' ? 'failed' : 'passed';
+  }
+  if (status === 'pending') {
+    return 'skipped';
+  }
+  return status;
+}
+
 export function SixRoleMiniBadges({
   stages,
   reworkRound,
+  runStatus,
 }: {
   stages?: OptimizationStageRecord[];
   reworkRound?: number;
+  runStatus?: string | null;
 }) {
   if (!stages || stages.length === 0) return null;
   const stageMap = new Map(stages.map((s) => [s.role, s]));
@@ -170,7 +188,7 @@ export function SixRoleMiniBadges({
     <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
       {SIX_ROLE_ORDER.map((role) => {
         const rec = stageMap.get(role);
-        const st = rec?.status ?? 'pending';
+        const st = normalizeDisplayStageStatus(rec?.status ?? 'pending', runStatus);
         return (
           <Badge key={role} tone={formatStageTone(st)}>
             {formatStageGlyph(st)} {SIX_ROLE_DISPLAY[role].shortLabel}
@@ -189,7 +207,10 @@ export function SixRolePipelinePanel({
   run: ProjectOptimizationRunItem;
   onOpenTask?: (taskId: string) => void;
 }) {
-  const stages = run.stages ?? [];
+  const stages = (run.stages ?? []).map((s) => ({
+    ...s,
+    status: normalizeDisplayStageStatus(s.status, run.status),
+  }));
   const stageMap = new Map(stages.map((s) => [s.role, s]));
   const defaultRole: OptimizationAgentRole =
     stages.find((s) => s.status === 'running')?.role ??

@@ -3621,7 +3621,7 @@ export function AutomationsUsagePage({
                           </span>
                         </div>
 
-                        <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} />
+                        <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
 
                         <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.55, overflowWrap: 'anywhere' }}>
                           {aiSummary || run.summary}
@@ -4584,7 +4584,7 @@ export function AutomationsUsagePage({
                               <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                                 {run.auditDimension} · {run.harness}/{run.model}
                               </code>
-                              <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} />
+                              <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
                               {modTags.map((tag) => {
                                 const tm = formatModuleTagMeta(tag);
                                 return (

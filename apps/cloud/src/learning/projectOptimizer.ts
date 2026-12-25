@@ -1469,161 +1469,257 @@ export class ProjectSelfOptimizationEngine {
 
     let reconciled = 0;
     const nowMs = Date.now();
-    for (const run of activeRuns) {
-      if (this.verifyingRunIds.has(run.id) || this.activeProjectLocks.has(run.projectId)) {
+    for (const candidateRun of activeRuns) {
+      if (this.verifyingRunIds.has(candidateRun.id) || this.activeProjectLocks.has(candidateRun.projectId)) {
         continue;
       }
-      const createdMs =
-        run.createdAt instanceof Date ? run.createdAt.getTime() : Date.parse(String(run.createdAt));
-      const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
-
-      if (run.status === 'verifying') {
-        if (ageMs < 5 * 60_000) continue;
-        // Wait for an offline host to reconnect within the 45m grace window before re-running
-        // Gate 1–4 verification so a transient disconnect does not force an infra error.
-        if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
-          continue;
-        }
-        if (run.candidateTaskId) {
-          await this.db
-            .update(projectOptimizationRuns)
-            .set({ status: 'running' })
-            .where(eq(projectOptimizationRuns.id, run.id));
-          void this.handleProjectOptimizerTurnSettled({
-            taskId: run.candidateTaskId,
-            sessionId: run.sessionId ?? undefined,
-            status: 'idle',
-          }).catch(() => {});
-          reconciled++;
-        } else {
-          await this.db
-            .update(projectOptimizationRuns)
-            .set({
-              status: 'gate_failed',
-              summary: '四重门禁验证因服务重启中断，已自动释放巡检锁',
-              completedAt: new Date(),
-            })
-            .where(eq(projectOptimizationRuns.id, run.id));
-          reconciled++;
-        }
-        continue;
-      }
-
-      // status === 'running'
-      const [ses] = run.sessionId
-        ? await this.db
-            .select({ id: sessions.id, status: sessions.status })
-            .from(sessions)
-            .where(eq(sessions.id, run.sessionId))
-            .limit(1)
-        : run.candidateTaskId
-          ? await this.db
-              .select({ id: sessions.id, status: sessions.status })
-              .from(sessions)
-              .where(eq(sessions.taskId, run.candidateTaskId))
-              .orderBy(desc(sessions.startedAt))
-              .limit(1)
-          : [];
-
-      const gateReportObj =
-        run.gateReportJson && typeof run.gateReportJson === 'object'
-          ? (run.gateReportJson as Record<string, unknown>)
-          : {};
-      const isDiscoveryRun =
-        gateReportObj.runKind === 'broad_discovery' ||
-        run.auditDimension === BROAD_DISCOVERY_DIMENSION;
-
-      const sessionSettledOk =
-        ses?.status === 'idle' || ses?.status === 'released' || ses?.status === 'completed';
-      if (sessionSettledOk && run.candidateTaskId) {
-        if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
-          continue;
-        }
-        if (isDiscoveryRun) {
-          void this.handleBroadDiscoveryTurnSettled({
-            taskId: run.candidateTaskId,
-            sessionId: ses.id,
-            status: 'idle',
-          }).catch(() => {});
-        } else {
-          void this.handleProjectOptimizerTurnSettled({
-            taskId: run.candidateTaskId,
-            sessionId: ses.id,
-            status: 'idle',
-          }).catch(() => {});
-        }
-        reconciled++;
-        continue;
-      }
-
-      const sessionDead =
-        !ses ||
-        ses.status === 'interrupted' ||
-        ses.status === 'failed' ||
-        ses.status === 'cancelled' ||
-        ses.status === 'stopped';
-      if (!sessionDead && ageMs < 45 * 60_000) {
-        continue;
-      }
-
-      if (run.candidateTaskId) {
-        const [candTask] = await this.db
+      this.verifyingRunIds.add(candidateRun.id);
+      let ownsLock = true;
+      try {
+        const [run] = await this.db
           .select()
-          .from(tasks)
-          .where(eq(tasks.id, run.candidateTaskId))
+          .from(projectOptimizationRuns)
+          .where(eq(projectOptimizationRuns.id, candidateRun.id))
           .limit(1);
-        if (candTask) {
-          await this.releaseCandidateSessions(candTask, 'optimizer_stale_reconcile');
-          if (
-            this.taskService &&
-            candTask.mode === 'worktree' &&
-            this.hub.isHostOnline(candTask.hostId)
-          ) {
-            await this.taskService
-              .finishTask(candTask, 'discard', undefined, 'system:project-optimizer')
+        if (!run || (run.status !== 'running' && run.status !== 'verifying')) {
+          continue;
+        }
+        const createdMs =
+          run.createdAt instanceof Date ? run.createdAt.getTime() : Date.parse(String(run.createdAt));
+        const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
+
+        if (run.status === 'verifying') {
+          if (ageMs < 5 * 60_000) continue;
+          // Wait for an offline host to reconnect within the 45m grace window before re-running
+          // Gate 1–4 verification so a transient disconnect does not force an infra error.
+          if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
+            continue;
+          }
+          if (run.candidateTaskId) {
+            await this.db
+              .update(projectOptimizationRuns)
+              .set({ status: 'running' })
+              .where(eq(projectOptimizationRuns.id, run.id));
+            this.verifyingRunIds.delete(candidateRun.id);
+            ownsLock = false;
+            void this.handleProjectOptimizerTurnSettled({
+              taskId: run.candidateTaskId,
+              sessionId: run.sessionId ?? undefined,
+              status: 'idle',
+            }).catch(() => {});
+            reconciled++;
+          } else {
+            await this.db
+              .update(projectOptimizationRuns)
+              .set({
+                status: 'gate_failed',
+                pipelineStage: 'settled',
+                summary: '四重门禁验证因服务重启中断，已自动释放巡检锁',
+                completedAt: new Date(),
+              })
+              .where(eq(projectOptimizationRuns.id, run.id));
+            reconciled++;
+          }
+          continue;
+        }
+
+        // status === 'running'
+        const [ses] = run.sessionId
+          ? await this.db
+              .select({ id: sessions.id, status: sessions.status, startedAt: sessions.startedAt })
+              .from(sessions)
+              .where(eq(sessions.id, run.sessionId))
+              .limit(1)
+          : run.candidateTaskId
+            ? await this.db
+                .select({ id: sessions.id, status: sessions.status, startedAt: sessions.startedAt })
+                .from(sessions)
+                .where(eq(sessions.taskId, run.candidateTaskId))
+                .orderBy(desc(sessions.startedAt))
+                .limit(1)
+            : [];
+
+        const gateReportObj =
+          run.gateReportJson && typeof run.gateReportJson === 'object'
+            ? (run.gateReportJson as Record<string, unknown>)
+            : {};
+        const isDiscoveryRun =
+          gateReportObj.runKind === 'broad_discovery' ||
+          run.auditDimension === BROAD_DISCOVERY_DIMENSION;
+        const isMultiAgent = gateReportObj.pipelineMode === 'multi_agent_6role';
+
+        // Stage-aware timeout calculation: for 6-role pipelines, measure active stage elapsed time
+        // (35m per stage, 120m overall safety cap) instead of killing fresh rework stages at 45m total.
+        const rawStages: OptimizationStageRecord[] = Array.isArray(run.stagesJson)
+          ? (run.stagesJson as OptimizationStageRecord[])
+          : [];
+        const activeStageEntry = rawStages.find((s) => s.status === 'running') ?? null;
+        const activeStageStartMs = activeStageEntry?.startedAt
+          ? Date.parse(activeStageEntry.startedAt)
+          : ses?.startedAt instanceof Date
+            ? ses.startedAt.getTime()
+            : ses?.startedAt
+              ? Date.parse(String(ses.startedAt))
+              : createdMs;
+        const stageAgeMs = Number.isFinite(activeStageStartMs)
+          ? Math.max(0, nowMs - activeStageStartMs)
+          : ageMs;
+        const timedOut = isMultiAgent
+          ? stageAgeMs >= 35 * 60_000 || ageMs >= 120 * 60_000
+          : ageMs >= 45 * 60_000;
+
+        const sessionSettledOk =
+          ses?.status === 'idle' || ses?.status === 'released' || ses?.status === 'completed';
+        if (sessionSettledOk && run.candidateTaskId) {
+          if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
+            continue;
+          }
+          this.verifyingRunIds.delete(candidateRun.id);
+          ownsLock = false;
+          if (isDiscoveryRun) {
+            void this.handleBroadDiscoveryTurnSettled({
+              taskId: run.candidateTaskId,
+              sessionId: ses.id,
+              status: 'idle',
+            }).catch(() => {});
+          } else {
+            void this.handleProjectOptimizerTurnSettled({
+              taskId: run.candidateTaskId,
+              sessionId: ses.id,
+              status: 'idle',
+            }).catch(() => {});
+          }
+          reconciled++;
+          continue;
+        }
+
+        // Route recent `failed` turns in online 6-role runs through the single stage state machine
+        // so 1-time per-stage fallback retry runs cleanly without reconcileStaleRuns discarding the worktree!
+        if (
+          ses?.status === 'failed' &&
+          !isDiscoveryRun &&
+          isMultiAgent &&
+          !timedOut &&
+          run.candidateTaskId &&
+          (!run.hostId || this.hub.isHostOnline(run.hostId))
+        ) {
+          this.verifyingRunIds.delete(candidateRun.id);
+          ownsLock = false;
+          void this.handleProjectOptimizerTurnSettled({
+            taskId: run.candidateTaskId,
+            sessionId: ses.id,
+            status: 'failed',
+          }).catch(() => {});
+          reconciled++;
+          continue;
+        }
+
+        const sessionDead =
+          !ses ||
+          ses.status === 'interrupted' ||
+          ses.status === 'failed' ||
+          ses.status === 'cancelled' ||
+          ses.status === 'stopped';
+        if (!sessionDead && !timedOut) {
+          continue;
+        }
+
+        if (run.candidateTaskId) {
+          const [candTask] = await this.db
+            .select()
+            .from(tasks)
+            .where(eq(tasks.id, run.candidateTaskId))
+            .limit(1);
+          if (candTask) {
+            await this.releaseCandidateSessions(candTask, 'optimizer_stale_reconcile');
+            if (
+              this.taskService &&
+              candTask.mode === 'worktree' &&
+              this.hub.isHostOnline(candTask.hostId)
+            ) {
+              await this.taskService
+                .finishTask(candTask, 'discard', undefined, 'system:project-optimizer')
+                .catch(() => {});
+            }
+            await this.db
+              .update(tasks)
+              .set({ status: 'cancelled', updatedAt: new Date() })
+              .where(eq(tasks.id, candTask.id))
               .catch(() => {});
           }
-          await this.db
-            .update(tasks)
-            .set({ status: 'cancelled', updatedAt: new Date() })
-            .where(eq(tasks.id, candTask.id))
-            .catch(() => {});
+        }
+
+        const abortReason = sessionDead
+          ? `隔离沙箱会话异常中断（${ses?.status ?? 'missing'}），问题已释放回待修池`
+          : isMultiAgent
+            ? `单阶段执行超过 35 分钟或流水线总耗时超限，已自动回收沙箱并释放问题`
+            : '隔离沙箱巡检超时未结束，问题已释放回待修池';
+        if (!isDiscoveryRun) {
+          await this.releaseClaimedFindings(run.id, abortReason).catch(() => {});
+        }
+
+        const nowDate = new Date();
+        const nowIso = nowDate.toISOString();
+        const settledStages: OptimizationStageRecord[] =
+          rawStages.length > 0
+            ? rawStages.map((s) => {
+                if (s.status === 'running') {
+                  const stStart = s.startedAt ? Date.parse(s.startedAt) : NaN;
+                  const dur = Number.isFinite(stStart) ? Math.max(0, nowDate.getTime() - stStart) : null;
+                  return {
+                    ...s,
+                    status: 'failed' as const,
+                    verdict: sessionDead ? 'INTERRUPTED' : 'STAGE_TIMEOUT',
+                    summary: abortReason,
+                    completedAt: nowIso,
+                    durationMs: dur,
+                  };
+                }
+                if (s.status === 'pending') {
+                  return {
+                    ...s,
+                    status: 'skipped' as const,
+                    summary: '前置阶段中断，已跳过',
+                  };
+                }
+                return { ...s };
+              })
+            : rawStages;
+
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'gate_failed',
+            pipelineStage: 'settled',
+            ...(settledStages.length > 0
+              ? { stagesJson: sanitizePgValue(settledStages) as OptimizationStageRecord[] }
+              : {}),
+            summary: isDiscoveryRun
+              ? sessionDead
+                ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
+                : '全仓深度扫描超时未结束，已保留既有问题池并释放锁'
+              : sessionDead
+                ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
+                : isMultiAgent
+                  ? '6 角色流水线单阶段超时未结束，已自动回收沙箱并释放巡检锁'
+                  : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁',
+            gateReportJson: sanitizePgValue({
+              ...gateReportObj,
+              interrupted: true,
+              sessionStatus: ses?.status ?? 'missing',
+            }) as Record<string, unknown>,
+            completedAt: nowDate,
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        if (run.featureNodeKey) {
+          await this.restoreFeatureNodeAfterAbort(run.projectId, run.featureNodeKey).catch(() => {});
+        }
+        reconciled++;
+      } finally {
+        if (ownsLock) {
+          this.verifyingRunIds.delete(candidateRun.id);
         }
       }
-
-      if (!isDiscoveryRun) {
-        await this.releaseClaimedFindings(
-          run.id,
-          sessionDead
-            ? `隔离沙箱会话异常中断（${ses?.status ?? 'missing'}），问题已释放回待修池`
-            : '隔离沙箱巡检超时未结束，问题已释放回待修池',
-        ).catch(() => {});
-      }
-
-      await this.db
-        .update(projectOptimizationRuns)
-        .set({
-          status: 'gate_failed',
-          pipelineStage: 'settled',
-          summary: isDiscoveryRun
-            ? sessionDead
-              ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
-              : '全仓深度扫描超时未结束，已保留既有问题池并释放锁'
-            : sessionDead
-              ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
-              : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁',
-          gateReportJson: sanitizePgValue({
-            ...gateReportObj,
-            interrupted: true,
-            sessionStatus: ses?.status ?? 'missing',
-          }) as Record<string, unknown>,
-          completedAt: new Date(),
-        })
-        .where(eq(projectOptimizationRuns.id, run.id));
-      if (run.featureNodeKey) {
-        await this.restoreFeatureNodeAfterAbort(run.projectId, run.featureNodeKey).catch(() => {});
-      }
-      reconciled++;
     }
     return reconciled;
   }
@@ -1727,30 +1823,34 @@ export class ProjectSelfOptimizationEngine {
           .values(missingRows)
           .onConflictDoNothing();
       }
-      if (opts?.forceResync) {
-        for (const def of CC_AGENT_BUILTIN_FEATURE_TREE) {
-          const cur = existingByKey.get(def.nodeKey);
-          if (!cur) continue;
-          await this.db
-            .update(projectFeatureNodes)
-            .set({
-              canonicalRepoKey: repoKey,
-              domainKey: def.domainKey,
-              domainTitle: def.domainTitle,
-              domainOrder: def.domainOrder,
-              nodeOrder: def.nodeOrder,
-              title: def.title,
-              description: def.description,
-              defaultTrack: def.defaultTrack,
-              webPathsJson: sanitizePgValue(def.webPaths) as string[],
-              cloudPathsJson: sanitizePgValue(def.cloudPaths) as string[],
-              hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
-              testSuitesJson: sanitizePgValue(def.testSuites) as string[],
-              userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
-              updatedAt: now,
-            })
-            .where(eq(projectFeatureNodes.id, cur.id));
-        }
+      for (const def of CC_AGENT_BUILTIN_FEATURE_TREE) {
+        const cur = existingByKey.get(def.nodeKey);
+        if (!cur) continue;
+        const pathsDrifted =
+          JSON.stringify(cur.webPathsJson ?? []) !== JSON.stringify(def.webPaths) ||
+          JSON.stringify(cur.cloudPathsJson ?? []) !== JSON.stringify(def.cloudPaths) ||
+          JSON.stringify(cur.hostPathsJson ?? []) !== JSON.stringify(def.hostPaths) ||
+          JSON.stringify(cur.testSuitesJson ?? []) !== JSON.stringify(def.testSuites);
+        if (!opts?.forceResync && !pathsDrifted) continue;
+        await this.db
+          .update(projectFeatureNodes)
+          .set({
+            canonicalRepoKey: repoKey,
+            domainKey: def.domainKey,
+            domainTitle: def.domainTitle,
+            domainOrder: def.domainOrder,
+            nodeOrder: def.nodeOrder,
+            title: def.title,
+            description: def.description,
+            defaultTrack: def.defaultTrack,
+            webPathsJson: sanitizePgValue(def.webPaths) as string[],
+            cloudPathsJson: sanitizePgValue(def.cloudPaths) as string[],
+            hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
+            testSuitesJson: sanitizePgValue(def.testSuites) as string[],
+            userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
+            updatedAt: now,
+          })
+          .where(eq(projectFeatureNodes.id, cur.id));
       }
     } else if (existingRows.length === 0 || opts?.forceResync) {
       let trackedFiles: string[] = [];
@@ -1885,6 +1985,13 @@ export class ProjectSelfOptimizationEngine {
       const key = f.featureNodeKey || matchPathsToFeatureNodeKey(views, files);
       if (key) {
         openCountByNode.set(key, (openCountByNode.get(key) ?? 0) + 1);
+        if (!f.featureNodeKey) {
+          await this.db
+            .update(projectOptimizationFindings)
+            .set({ featureNodeKey: key })
+            .where(eq(projectOptimizationFindings.id, f.id))
+            .catch(() => {});
+        }
       }
     }
 
@@ -2372,6 +2479,8 @@ export class ProjectSelfOptimizationEngine {
     runId: string;
     auditDimensionSlug: string;
     explicitFindingIds?: string[] | null;
+    featureNode?: ProjectFeatureNodeView | null;
+    allFeatureNodes?: ReadonlyArray<ProjectFeatureNodeView>;
   }): Promise<ProjectOptimizationFindingView[]> {
     const now = new Date();
     let candidates: ProjectOptimizationFindingRow[] = [];
@@ -2399,46 +2508,75 @@ export class ProjectSelfOptimizationEngine {
           ),
         )
         .orderBy(asc(projectOptimizationFindings.createdAt))
-        .limit(50);
+        .limit(80);
 
       // Anti-poison guard: skip findings that already failed >= 3 unattended gate attempts
       const eligible = openRows.filter((r) => (r.attemptCount ?? 0) < 3);
       const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
-      const preferredSurfaces = new Set<string>(
-        opts.auditDimensionSlug === 'web-visible-ui-ux'
-          ? ['ui_ux']
-          : opts.auditDimensionSlug === 'web-pwa-ux'
-            ? ['ui_ux', 'boundary']
-            : opts.auditDimensionSlug === 'cloud-reliability'
-              ? ['cloud', 'boundary']
-              : opts.auditDimensionSlug === 'host-adapters-safety'
-                ? ['host', 'boundary']
-                : opts.auditDimensionSlug === 'tests-and-memory-hygiene'
-                  ? ['tests', 'boundary']
-                  : ['boundary', 'ui_ux', 'cloud', 'host', 'tests'],
-      );
 
-      const dimMatched = eligible
-        .filter(
-          (r) =>
-            r.auditDimension === opts.auditDimensionSlug || preferredSurfaces.has(r.surface),
-        )
-        .sort((a, b) => {
-          const exactA = a.auditDimension === opts.auditDimensionSlug ? 0 : 1;
-          const exactB = b.auditDimension === opts.auditDimensionSlug ? 0 : 1;
-          if (exactA !== exactB) return exactA - exactB;
-          const sv = (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9);
-          if (sv !== 0) return sv;
-          return (a.attemptCount ?? 0) - (b.attemptCount ?? 0);
-        });
+      if (opts.featureNode) {
+        // Strictly scope claimed findings to the target Feature Tree node so Domain-1 runs never
+        // claim unrelated findings from other domains/pages.
+        const matchCorpus =
+          opts.allFeatureNodes && opts.allFeatureNodes.length > 0
+            ? opts.allFeatureNodes
+            : [opts.featureNode];
+        const nodeMatched = eligible
+          .filter((r) => {
+            if (r.featureNodeKey) return r.featureNodeKey === opts.featureNode!.nodeKey;
+            const rFiles = Array.isArray(r.filePathsJson)
+              ? (r.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+              : [];
+            return matchPathsToFeatureNodeKey(matchCorpus, rFiles) === opts.featureNode!.nodeKey;
+          })
+          .sort((a, b) => {
+            const sv = (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9);
+            if (sv !== 0) return sv;
+            return (a.attemptCount ?? 0) - (b.attemptCount ?? 0);
+          });
+        if (nodeMatched.length > 0) {
+          const lead = nodeMatched[0]!;
+          candidates = nodeMatched
+            .filter((r) => r.disposalTrack === lead.disposalTrack)
+            .slice(0, 2);
+        }
+      } else {
+        const preferredSurfaces = new Set<string>(
+          opts.auditDimensionSlug === 'web-visible-ui-ux'
+            ? ['ui_ux']
+            : opts.auditDimensionSlug === 'web-pwa-ux'
+              ? ['ui_ux', 'boundary']
+              : opts.auditDimensionSlug === 'cloud-reliability'
+                ? ['cloud', 'boundary']
+                : opts.auditDimensionSlug === 'host-adapters-safety'
+                  ? ['host', 'boundary']
+                  : opts.auditDimensionSlug === 'tests-and-memory-hygiene'
+                    ? ['tests', 'boundary']
+                    : ['boundary', 'ui_ux', 'cloud', 'host', 'tests'],
+        );
 
-      // Keep same disposal track within a single worktree batch so visible-UI review items
-      // don't accidentally get mixed with auto-merge backend fixes unless explicitly chosen.
-      if (dimMatched.length > 0) {
-        const lead = dimMatched[0]!;
-        candidates = dimMatched
-          .filter((r) => r.disposalTrack === lead.disposalTrack)
-          .slice(0, 2);
+        const dimMatched = eligible
+          .filter(
+            (r) =>
+              r.auditDimension === opts.auditDimensionSlug || preferredSurfaces.has(r.surface),
+          )
+          .sort((a, b) => {
+            const exactA = a.auditDimension === opts.auditDimensionSlug ? 0 : 1;
+            const exactB = b.auditDimension === opts.auditDimensionSlug ? 0 : 1;
+            if (exactA !== exactB) return exactA - exactB;
+            const sv = (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9);
+            if (sv !== 0) return sv;
+            return (a.attemptCount ?? 0) - (b.attemptCount ?? 0);
+          });
+
+        // Keep same disposal track within a single worktree batch so visible-UI review items
+        // don't accidentally get mixed with auto-merge backend fixes unless explicitly chosen.
+        if (dimMatched.length > 0) {
+          const lead = dimMatched[0]!;
+          candidates = dimMatched
+            .filter((r) => r.disposalTrack === lead.disposalTrack)
+            .slice(0, 2);
+        }
       }
     }
 
@@ -2450,6 +2588,7 @@ export class ProjectSelfOptimizationEngine {
         .set({
           status: 'in_progress',
           claimedRunId: opts.runId,
+          ...(opts.featureNode && !row.featureNodeKey ? { featureNodeKey: opts.featureNode.nodeKey } : {}),
           attemptCount: (row.attemptCount ?? 0) + 1,
           updatedAt: now,
         })
@@ -2459,6 +2598,7 @@ export class ProjectSelfOptimizationEngine {
           ...row,
           status: 'in_progress',
           claimedRunId: opts.runId,
+          ...(opts.featureNode && !row.featureNodeKey ? { featureNodeKey: opts.featureNode.nodeKey } : {}),
           attemptCount: (row.attemptCount ?? 0) + 1,
           updatedAt: now,
         }),
@@ -2470,9 +2610,14 @@ export class ProjectSelfOptimizationEngine {
   private async resolveClaimedFindings(
     runId: string,
     mergedCommitSha: string | null,
+    touchedPaths?: ReadonlyArray<string>,
   ): Promise<string[]> {
     const claimed = await this.db
-      .select({ id: projectOptimizationFindings.id })
+      .select({
+        id: projectOptimizationFindings.id,
+        filePathsJson: projectOptimizationFindings.filePathsJson,
+        attemptCount: projectOptimizationFindings.attemptCount,
+      })
       .from(projectOptimizationFindings)
       .where(
         and(
@@ -2481,18 +2626,75 @@ export class ProjectSelfOptimizationEngine {
         ),
       );
     if (claimed.length === 0) return [];
-    const ids = claimed.map((c) => c.id);
-    await this.db
-      .update(projectOptimizationFindings)
-      .set({
-        status: 'resolved',
-        resolvedRunId: runId,
-        resolvedCommitSha: mergedCommitSha,
-        lastError: null,
-        updatedAt: new Date(),
-      })
-      .where(inArray(projectOptimizationFindings.id, ids));
-    return ids;
+
+    const normTouched = (touchedPaths ?? [])
+      .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase())
+      .filter(Boolean);
+    const dirOf = (p: string) => {
+      const idx = p.lastIndexOf('/');
+      return idx > 0 ? p.slice(0, idx) : '';
+    };
+
+    const matchedIds: string[] = [];
+    const unmatchedRows: Array<{ id: string; attemptCount: number | null }> = [];
+    for (const row of claimed) {
+      if (normTouched.length === 0) {
+        matchedIds.push(row.id);
+        continue;
+      }
+      const findingFiles = Array.isArray(row.filePathsJson)
+        ? (row.filePathsJson as unknown[])
+            .filter((x): x is string => typeof x === 'string')
+            .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase())
+            .filter(Boolean)
+        : [];
+      if (findingFiles.length === 0) {
+        matchedIds.push(row.id);
+        continue;
+      }
+      const overlaps = findingFiles.some((fp) => {
+        const fpDir = dirOf(fp);
+        return normTouched.some(
+          (tp) =>
+            tp === fp ||
+            tp.startsWith(fp.endsWith('/') ? fp : `${fp}/`) ||
+            fp.startsWith(tp.endsWith('/') ? tp : `${tp}/`) ||
+            (fpDir !== '' && dirOf(tp) === fpDir),
+        );
+      });
+      if (overlaps) {
+        matchedIds.push(row.id);
+      } else {
+        unmatchedRows.push({ id: row.id, attemptCount: row.attemptCount });
+      }
+    }
+
+    const now = new Date();
+    if (matchedIds.length > 0) {
+      await this.db
+        .update(projectOptimizationFindings)
+        .set({
+          status: 'resolved',
+          resolvedRunId: runId,
+          resolvedCommitSha: mergedCommitSha,
+          lastError: null,
+          updatedAt: now,
+        })
+        .where(inArray(projectOptimizationFindings.id, matchedIds));
+    }
+    for (const u of unmatchedRows) {
+      await this.db
+        .update(projectOptimizationFindings)
+        .set({
+          status: 'open',
+          claimedRunId: null,
+          attemptCount: Math.max(0, (u.attemptCount ?? 1) - 1),
+          lastError: null,
+          updatedAt: now,
+        })
+        .where(eq(projectOptimizationFindings.id, u.id));
+    }
+    return matchedIds;
   }
 
   private async releaseClaimedFindings(
@@ -3433,19 +3635,21 @@ export class ProjectSelfOptimizationEngine {
         (explicitDimSlug ? dims.find((d) => d.slug === explicitDimSlug) : undefined) ??
         dims[cfg.rotationCursor % dims.length]!;
 
+      const activePipelineMode: ProjectPipelineMode =
+        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
+
       claimedFindings = await this.claimFindingsForRun({
         canonicalRepoKey: repoKey,
         runId,
         auditDimensionSlug: chosenDim.slug,
         explicitFindingIds: opts.findingIds,
+        featureNode: activePipelineMode === 'multi_agent_6role' ? chosenFeatureNode : null,
+        allFeatureNodes: allNodes,
       }).catch(() => []);
 
       const isVisibleUiTrack =
         chosenDim.slug === 'web-visible-ui-ux' ||
         claimedFindings.some((f) => f.disposalTrack === 'ui_review_card');
-
-      const activePipelineMode: ProjectPipelineMode =
-        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
 
       const resolvedExec = await this.resolveExecutorForRole({
         role: 'scanner',
@@ -3615,7 +3819,13 @@ export class ProjectSelfOptimizationEngine {
       let stage1Permission: 'read_only' | 'auto_in_worktree';
       if (activePipelineMode === 'multi_agent_6role' && chosenFeatureNode) {
         stage1RoleName = OPTIMIZATION_ROLE_SESSION_NAMES.scanner;
-        stage1Permission = 'read_only';
+        // Run read-only roles with `auto_in_worktree` inside physically isolated worktrees so
+        // Antigravity ACP never aborts read-only search commands (`Get-ChildItem`/`Select-String`/`rg`)
+        // mid-turn with 0-byte output; Cloud enforces deterministic zero-diff file immutability.
+        stage1Permission =
+          worktreeMode === 'worktree' && cfg.executionMode !== 'main_dir_readonly_report'
+            ? 'auto_in_worktree'
+            : 'read_only';
         prompt = buildScannerRolePrompt({
           projectName: project.name,
           branchName,
@@ -4037,6 +4247,15 @@ export class ProjectSelfOptimizationEngine {
       summary: string;
       excludedSlotKeys?: ReadonlySet<string>;
     }) => {
+      // Guard: never launch a next/retry role session into an already cancelled/discarded task.
+      const [latestTask] = await this.db
+        .select({ status: tasks.status })
+        .from(tasks)
+        .where(eq(tasks.id, candidateTask.id))
+        .limit(1);
+      if (!latestTask || latestTask.status === 'cancelled') {
+        throw new Error('Candidate worktree task was already cancelled');
+      }
       // Pin subsequent role sessions to the SAME host holding the physical git worktree!
       const resolved = await this.resolveExecutorForRole({
         role: params.nextRole,
@@ -4045,11 +4264,12 @@ export class ProjectSelfOptimizationEngine {
         explicitCrossHostIds: new Set<string>(),
         excludedSlotKeys: params.excludedSlotKeys,
       });
+      // Use `auto_in_worktree` across all 6 roles inside physically isolated worktrees so
+      // Antigravity ACP never aborts read-only search commands mid-turn; Cloud deterministically
+      // enforces file-hash immutability on `scanner`/`architect`/`reviewer`/`evolver`.
       const permLevel =
-        params.nextRole === 'implementer' || params.nextRole === 'tester'
-          ? cfg.executionMode === 'main_dir_readonly_report'
-            ? 'read_only'
-            : 'auto_in_worktree'
+        candidateTask.mode === 'worktree' && cfg.executionMode !== 'main_dir_readonly_report'
+          ? 'auto_in_worktree'
           : 'read_only';
       const started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
         role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
@@ -4089,6 +4309,7 @@ export class ProjectSelfOptimizationEngine {
             lastStagePrompt: params.prompt.slice(0, 6000),
           }) as Record<string, unknown>,
           status: 'running',
+          completedAt: null,
           summary: params.summary,
         })
         .where(eq(projectOptimizationRuns.id, run.id));
@@ -4317,7 +4538,7 @@ export class ProjectSelfOptimizationEngine {
             finishRes.result?.mergeCommit,
             finishRes.result?.sha,
           );
-          const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha).catch(() => []);
+          const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha, touchedPaths).catch(() => []);
           if (resolvedIds.length > 0) {
             gateReport.resolvedFindingIds = resolvedIds;
           }
@@ -4437,31 +4658,29 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(projectOptimizationRuns.id, run.id));
     };
 
-    // ==================== Handle Role Failure with 1-Time Fallback Retry ====================
-    if (info.status === 'failed') {
-      if (activeStage === 'feedback') {
-        await finalizeStage6Disposal(
-          null,
-          '反馈 Agent 会话异常，已由云端确定性完成节点健康度回写与提案收口（已验证改动未丢失）',
-        );
-        return true;
-      }
-      const failedRole = roleForStage(activeStage);
+    const tryRetryStageOnce = async (
+      failedRole: OptimizationAgentRole,
+      stageKey: OptimizationPipelineStage,
+      reasonLabel: string,
+      allowSameSlotFallback = false,
+    ): Promise<boolean> => {
       const stageRetries =
         prevGateReport.stageRetries && typeof prevGateReport.stageRetries === 'object'
           ? { ...(prevGateReport.stageRetries as Record<string, number>) }
           : {};
       const priorRetries = Number(stageRetries[failedRole] ?? 0);
       const prevStageEntry = currentStages.find((s) => s.role === failedRole);
-      const failedSlotKey = prevStageEntry?.harness && prevStageEntry?.model
-        ? `${execProject.hostId}::${prevStageEntry.harness.toLowerCase()}::${prevStageEntry.channelId || 'native'}::${prevStageEntry.model.toLowerCase()}`
-        : null;
+      const failedSlotKey =
+        prevStageEntry?.harness && prevStageEntry?.model
+          ? `${execProject.hostId}::${prevStageEntry.harness.toLowerCase()}::${prevStageEntry.channelId || 'native'}::${prevStageEntry.model.toLowerCase()}`
+          : null;
       const lastPrompt =
         typeof prevGateReport.lastStagePrompt === 'string' && prevGateReport.lastStagePrompt.trim()
           ? prevGateReport.lastStagePrompt
           : null;
+      if (priorRetries >= 1 || !lastPrompt) return false;
 
-      if (priorRetries < 1 && failedSlotKey && lastPrompt) {
+      if (failedSlotKey) {
         try {
           const excluded = new Set<string>([failedSlotKey]);
           const altExec = await this.resolveExecutorForRole({
@@ -4476,37 +4695,72 @@ export class ProjectSelfOptimizationEngine {
             stageRetries[failedRole] = priorRetries + 1;
             await launchNextRole({
               nextRole: failedRole,
-              nextStage: activeStage,
+              nextStage: stageKey,
               prompt: lastPrompt,
               stages: currentStages,
               gatePatch: { stageRetries },
               nextReworkRound: reworkRound,
-              summary: `阶段 ${failedRole} 遭遇执行异常，已自动切换备选模型 ${altExec.harness}/${altExec.model} 重试…`,
+              summary: `阶段 ${failedRole} ${reasonLabel}，已自动切换备选模型 ${altExec.harness}/${altExec.model} 重试…`,
               excludedSlotKeys: excluded,
             });
             return true;
           }
         } catch {
-          // Fall through to honest failure below
+          // Fall through to same-slot retry when explicitly permitted
         }
       }
 
-      const failedStages = updatePipelineStage(currentStages, failedRole, {
+      if (allowSameSlotFallback) {
+        try {
+          stageRetries[failedRole] = priorRetries + 1;
+          await launchNextRole({
+            nextRole: failedRole,
+            nextStage: stageKey,
+            prompt: lastPrompt,
+            stages: currentStages,
+            gatePatch: { stageRetries },
+            nextReworkRound: reworkRound,
+            summary: `阶段 ${failedRole} ${reasonLabel}，正在同槽位自动重试一次…`,
+          });
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const abortPipelineWithStageFailure = async (
+      failedRole: OptimizationAgentRole,
+      verdictCode: string,
+      reason: string,
+      extraGatePatch: Record<string, unknown> = {},
+    ) => {
+      let failedStages = updatePipelineStage(currentStages, failedRole, {
         status: 'failed',
         round: reworkRound,
-        verdict: 'SESSION_FAILED',
-        summary: '角色会话执行失败且无可用备选重试',
-        completedAt: now.toISOString(),
+        verdict: verdictCode,
+        summary: reason,
+        completedAt: new Date().toISOString(),
         durationMs: computeStageDuration(failedRole),
       });
+      for (const s of failedStages) {
+        if (s.status === 'pending') {
+          failedStages = updatePipelineStage(failedStages, s.role, {
+            status: 'skipped',
+            round: reworkRound,
+            summary: `前置阶段 ${failedRole} 中止，已跳过`,
+          });
+        }
+      }
       await cleanupDiscard();
-      await this.releaseClaimedFindings(run.id, `角色 ${failedRole} 执行会话异常失败`).catch(() => {});
+      await this.releaseClaimedFindings(run.id, reason).catch(() => {});
       await this.updateFeatureNodeOnOutcome({
         projectId: run.projectId,
         nodeKey: run.featureNodeKey,
         runId: run.id,
         outcome: 'failed',
-        summary: `阶段 ${failedRole} 执行异常失败`,
+        summary: reason,
       }).catch(() => {});
       await this.db
         .update(projectOptimizationRuns)
@@ -4514,15 +4768,36 @@ export class ProjectSelfOptimizationEngine {
           status: 'gate_failed',
           pipelineStage: 'settled',
           stagesJson: sanitizePgValue(failedStages) as OptimizationStageRecord[],
-          summary: `6 角色流水线在阶段 ${failedRole} 执行失败，已回收沙箱并释放认领问题`,
+          summary: reason,
           gateReportJson: sanitizePgValue({
             ...prevGateReport,
-            sessionFailed: true,
+            ...extraGatePatch,
             failedRole,
           }) as Record<string, unknown>,
-          completedAt: now,
+          completedAt: new Date(),
         })
         .where(eq(projectOptimizationRuns.id, run.id));
+    };
+
+    // ==================== Handle Role Failure with 1-Time Fallback Retry ====================
+    if (info.status === 'failed') {
+      if (activeStage === 'feedback') {
+        await finalizeStage6Disposal(
+          null,
+          '反馈 Agent 会话异常，已由云端确定性完成节点健康度回写与提案收口（已验证改动未丢失）',
+        );
+        return true;
+      }
+      const failedRole = roleForStage(activeStage);
+      if (await tryRetryStageOnce(failedRole, activeStage, '遭遇执行异常', false)) {
+        return true;
+      }
+      await abortPipelineWithStageFailure(
+        failedRole,
+        'SESSION_FAILED',
+        `6 角色流水线在阶段 ${failedRole} 执行失败，已回收沙箱并释放认领问题`,
+        { sessionFailed: true },
+      );
       return true;
     }
 
@@ -4535,11 +4810,39 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 1: ① Scanner ====================
     if (activeStage === 'scanning') {
       let scanReport = parseScanReportFromText(fullAssistantText);
+      const probe = await fetchNormalizedDiff();
+      if (scanReport && probe.touchedPaths.length > 0) {
+        await abortPipelineWithStageFailure(
+          'scanner',
+          'SCANNER_MUTATED_WORKTREE',
+          `① 扫描 Agent 越权修改了工作区文件（${probe.touchedPaths.slice(0, 4).join(', ')}），已拦截中止并回收沙箱`,
+          { readOnlyMutation: { role: 'scanner', files: probe.touchedPaths.slice(0, 12) } },
+        );
+        return true;
+      }
       if (!scanReport) {
-        const probe = await fetchNormalizedDiff();
         if (probe.diffError !== null || probe.touchedPaths.length > 0) {
           // Legacy single-turn mock harness or direct-edit turn -> delegate seamlessly to 4-Gate verifier
           return false;
+        }
+        if (fullAssistantText.trim().length === 0) {
+          if (
+            await tryRetryStageOnce(
+              'scanner',
+              'scanning',
+              '输出为空（疑似工具中止）',
+              true,
+            )
+          ) {
+            return true;
+          }
+          await abortPipelineWithStageFailure(
+            'scanner',
+            'EMPTY_SCAN_OUTPUT',
+            '① 扫描 Agent 未输出有效诊断结果（严禁对空输出误判健康冷却），已安全回收沙箱并释放认领问题',
+            { emptyStageOutput: 'scanner' },
+          );
+          return true;
         }
         if (claimedFindingIds.length > 0) {
           scanReport = {
@@ -4650,8 +4953,30 @@ export class ProjectSelfOptimizationEngine {
 
     // ==================== Stage 2: ② Architect ====================
     if (activeStage === 'planning') {
+      const archProbe = await fetchNormalizedDiff();
+      if (archProbe.touchedPaths.length > 0) {
+        await abortPipelineWithStageFailure(
+          'architect',
+          'ARCHITECT_MUTATED_WORKTREE',
+          `② 方案 Agent 越权修改了工作区文件（${archProbe.touchedPaths.slice(0, 4).join(', ')}），已拦截中止并回收沙箱`,
+          { readOnlyMutation: { role: 'architect', files: archProbe.touchedPaths.slice(0, 12) } },
+        );
+        return true;
+      }
       const scanReport = (prevGateReport.scanReport ?? null) as ScanReportArtifact | null;
       let planSpec = parsePlanSpecFromText(fullAssistantText, featureNode);
+      if (!planSpec && fullAssistantText.trim().length === 0) {
+        if (
+          await tryRetryStageOnce(
+            'architect',
+            'planning',
+            '输出为空（疑似工具中止）',
+            true,
+          )
+        ) {
+          return true;
+        }
+      }
       if (!planSpec) {
         const inferredFiles = Array.from(
           new Set(
@@ -4849,6 +5174,15 @@ export class ProjectSelfOptimizationEngine {
         outOfScopeFiles,
         reworkRound,
       });
+      const preReviewerFileHashes: Record<string, string> = {};
+      for (const df of diffFiles) {
+        if (!df.path) continue;
+        preReviewerFileHashes[df.path] = crypto
+          .createHash('sha256')
+          .update(df.patch)
+          .digest('hex')
+          .slice(0, 16);
+      }
       await launchNextRole({
         nextRole: 'reviewer',
         nextStage: 'reviewing',
@@ -4857,6 +5191,7 @@ export class ProjectSelfOptimizationEngine {
         gatePatch: {
           outOfScopeFiles,
           implementReport: implReport,
+          preReviewerFileHashes,
         },
         nextReworkRound: reworkRound,
         summary: `④ 独立双轴盲审中 [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}` : ''}）`,
@@ -4870,7 +5205,58 @@ export class ProjectSelfOptimizationEngine {
       const outOfScopeFiles = Array.isArray(prevGateReport.outOfScopeFiles)
         ? (prevGateReport.outOfScopeFiles as string[])
         : [];
+      const preReviewerHashes =
+        prevGateReport.preReviewerFileHashes &&
+        typeof prevGateReport.preReviewerFileHashes === 'object'
+          ? (prevGateReport.preReviewerFileHashes as Record<string, string>)
+          : null;
+      const postReviewDiff = await fetchNormalizedDiff();
+      if (preReviewerHashes && !postReviewDiff.diffError) {
+        const reviewerMutatedFiles: string[] = [];
+        const currentByPath = new Map<string, string>();
+        for (const df of postReviewDiff.diffFiles) {
+          if (!df.path) continue;
+          const h = crypto.createHash('sha256').update(df.patch).digest('hex').slice(0, 16);
+          currentByPath.set(df.path, h);
+          if (preReviewerHashes[df.path] !== h) {
+            reviewerMutatedFiles.push(df.path);
+          }
+        }
+        for (const prevPath of Object.keys(preReviewerHashes)) {
+          if (!currentByPath.has(prevPath)) {
+            reviewerMutatedFiles.push(prevPath);
+          }
+        }
+        if (reviewerMutatedFiles.length > 0) {
+          await abortPipelineWithStageFailure(
+            'reviewer',
+            'REVIEWER_MUTATED_WORKTREE',
+            `④ 审核 Agent 越权修改了工作区文件（${reviewerMutatedFiles.slice(0, 4).join(', ')}），已拦截中止并回收沙箱`,
+            { readOnlyMutation: { role: 'reviewer', files: reviewerMutatedFiles.slice(0, 12) } },
+          );
+          return true;
+        }
+      }
       const parsedReview = parseReviewVerdictFromText(fullAssistantText);
+      if (!parsedReview && fullAssistantText.trim().length === 0) {
+        if (
+          await tryRetryStageOnce(
+            'reviewer',
+            'reviewing',
+            '输出为空（疑似工具中止）',
+            true,
+          )
+        ) {
+          return true;
+        }
+        await abortPipelineWithStageFailure(
+          'reviewer',
+          'EMPTY_REVIEW_OUTPUT',
+          '④ 审核 Agent 未输出有效盲审裁决（严禁对空输出盲目放行 PASS），已安全回收沙箱并释放认领问题',
+          { emptyStageOutput: 'reviewer' },
+        );
+        return true;
+      }
       const reviewVerdict: ReviewVerdictArtifact = parsedReview ?? {
         verdict: outOfScopeFiles.length > 0 ? 'REWORK' : 'PASS',
         summary: aiExcerpt || '盲审完成',
@@ -5152,7 +5538,17 @@ export class ProjectSelfOptimizationEngine {
       const maxFiles = cfg.invariants.budget.maxTouchedFiles;
       const maxAdds = cfg.invariants.budget.maxNetAdditions;
       const netAdditions = Math.max(0, totalAdditions - totalDeletions);
-      const gate3Passed = touchedPaths.length <= maxFiles && netAdditions <= maxAdds;
+      const prodDiffFiles = diffFiles.filter((f) => Boolean(f.path) && !isTestFilePath(f.path));
+      const prodAdditions = prodDiffFiles.reduce((acc, f) => acc + f.additions, 0);
+      const prodDeletions = prodDiffFiles.reduce((acc, f) => acc + f.deletions, 0);
+      const prodNetAdditions = Math.max(0, prodAdditions - prodDeletions);
+      // Production-scoped Gate 3 budget: never penalize thorough unit tests written by ⑤ Tester,
+      // while keeping a generous total sanity ceiling (maxFiles + 8 files, maxAdds * 3 net lines).
+      const gate3Passed =
+        prodDiffFiles.length <= maxFiles &&
+        prodNetAdditions <= maxAdds &&
+        touchedPaths.length <= maxFiles + 8 &&
+        netAdditions <= maxAdds * 3;
 
       const targetedTestCommands = deriveDiffTargetedTestCommands(
         execProject,
@@ -5165,7 +5561,20 @@ export class ProjectSelfOptimizationEngine {
       let gate4Passed = false;
       let gate4Reason: string | null = null;
 
-      if (effectiveVerifyCommands.length === 0) {
+      // Fast-path when ⑤ Tester already ran tests, reproduced defects, and requested REWORK
+      // with remaining rework budget — avoid wasting 30–60s re-running failing Gate 4 commands.
+      const testerReworkFastPath =
+        gate1Passed &&
+        gate2Passed &&
+        testVerdict.verdict === 'REWORK' &&
+        testVerdict.issues.length > 0 &&
+        reworkRound < MAX_PIPELINE_REWORK_ROUNDS &&
+        Boolean(planSpec);
+
+      if (testerReworkFastPath) {
+        gate4Passed = false;
+        gate4Reason = 'tester_requested_rework';
+      } else if (effectiveVerifyCommands.length === 0) {
         gate4Passed = false;
         gate4Reason = 'no_verify_commands_configured';
       } else if (!this.taskService || !gate1Passed || !gate2Passed) {
@@ -5234,10 +5643,12 @@ export class ProjectSelfOptimizationEngine {
         gate3Budget: {
           passed: gate3Passed,
           touchedFilesCount: touchedPaths.length,
+          prodTouchedFilesCount: prodDiffFiles.length,
           maxTouchedFiles: maxFiles,
           additions: totalAdditions,
           deletions: totalDeletions,
           netAdditions,
+          prodNetAdditions,
           maxNetAdditions: maxAdds,
         },
         gate4Verifiers: {
@@ -5495,12 +5906,20 @@ export class ProjectSelfOptimizationEngine {
       status: 'idle' | 'failed';
     },
   ): Promise<void> {
-    const [candidateTask] = await this.db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, info.taskId))
-      .limit(1);
-    if (!candidateTask) return;
+    const [[freshRun], [candidateTask]] = await Promise.all([
+      this.db
+        .select()
+        .from(projectOptimizationRuns)
+        .where(eq(projectOptimizationRuns.id, run.id))
+        .limit(1),
+      this.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, info.taskId))
+        .limit(1),
+    ]);
+    if (!freshRun || freshRun.status !== 'running') return;
+    if (!candidateTask || candidateTask.status === 'cancelled') return;
 
     const now = new Date();
     // Always terminate the candidate's live CLI session BEFORE Gate 4 and worktree disposal.
@@ -5509,7 +5928,7 @@ export class ProjectSelfOptimizationEngine {
     await this.releaseCandidateSessions(candidateTask, 'optimizer_turn_settled');
 
     // Run the 6-Role Multi-Agent State Machine when active; falls through cleanly on legacy single-turn runs.
-    const handledByPipeline = await this.advanceMultiAgentPipelineStage(run, candidateTask, info);
+    const handledByPipeline = await this.advanceMultiAgentPipelineStage(freshRun, candidateTask, info);
     if (handledByPipeline) {
       return;
     }
@@ -5973,7 +6392,7 @@ export class ProjectSelfOptimizationEngine {
           finishRes.result?.mergeCommit,
           finishRes.result?.sha,
         );
-        const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha).catch(() => []);
+        const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha, touchedPaths).catch(() => []);
         if (resolvedIds.length > 0) {
           gateReport.resolvedFindingIds = resolvedIds;
         }
@@ -6812,11 +7231,28 @@ export class ProjectSelfOptimizationEngine {
           res.result?.mergeCommit,
           res.result?.sha,
         );
-        const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha).catch(() => []);
         const prevReport =
           run.gateReportJson && typeof run.gateReportJson === 'object'
             ? (run.gateReportJson as Record<string, unknown>)
             : {};
+        const verifiedMeta =
+          prevReport.verifiedDiffMeta && typeof prevReport.verifiedDiffMeta === 'object'
+            ? (prevReport.verifiedDiffMeta as { touchedPaths?: unknown })
+            : null;
+        const gate1Obj =
+          prevReport.gate1Diff && typeof prevReport.gate1Diff === 'object'
+            ? (prevReport.gate1Diff as { touchedFiles?: unknown })
+            : null;
+        const mergedTouched = Array.isArray(verifiedMeta?.touchedPaths)
+          ? (verifiedMeta!.touchedPaths as unknown[]).filter((x): x is string => typeof x === 'string')
+          : Array.isArray(gate1Obj?.touchedFiles)
+            ? (gate1Obj!.touchedFiles as unknown[]).filter((x): x is string => typeof x === 'string')
+            : undefined;
+        const resolvedIds = await this.resolveClaimedFindings(
+          run.id,
+          mergedSha,
+          mergedTouched,
+        ).catch(() => []);
         const cleanAi =
           typeof prevReport.aiSummary === 'string'
             ? stripStructuredFindingsTags(prevReport.aiSummary)
