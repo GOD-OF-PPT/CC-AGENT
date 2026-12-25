@@ -1047,5 +1047,133 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     expect(digest.digestMarkdown).toContain('／plan');
     const wakeOffline = await supEngine.wakeSupervisor(offlineTask.data.id, 'periodic', '检查 /handoff');
     expect(wakeOffline.skippedHostOffline).toBe(true);
+    sesSvc.stop();
+  });
+
+  it('pauses running workflows when cc-host OS process restarts (processRestarted=true) even before SessionService marks sessions interrupted, and supports 1-click resume', async () => {
+    const db = server.dbHandle.db;
+    sessionBehavior = 'hang_for_cancel';
+
+    const wfRes = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Host Process Restart Race Workflow',
+        description: 'Must pause when WorkflowEngine reconciles ahead of SessionService on processRestarted=true',
+        mode: 'main_dir',
+      },
+    });
+    expect(wfRes.status).toBe(201);
+
+    const activeStep = await waitFor(async () => {
+      const rows = await db.select().from(stepRuns).where(eq(stepRuns.workflowRunId, wfRes.data.runId));
+      return rows[0]?.sessionId ? rows[0] : null;
+    });
+    // Ensure session is still `running` in DB (simulating WorkflowEngine winning the onHostOnline race ahead of SessionService!)
+    await db.update(sessions).set({ status: 'running', endedAt: null }).where(eq(sessions.id, activeStep.sessionId!));
+
+    let capturedOnlineListener: ((hostId: string, meta?: { processRestarted?: boolean }) => void) | null = null;
+    const hubProxy = Object.create(server.hub) as typeof server.hub;
+    hubProxy.onHostEvent = () => {};
+    hubProxy.onHostOnline = (fn) => {
+      capturedOnlineListener = fn;
+    };
+    const taskSvc = new TaskService(db, hubProxy);
+    const sesSvc = new SessionService(db, hubProxy);
+    const ctxSvc = new ContextService(db, hubProxy, taskSvc, sesSvc);
+    const pushSvc = new PushService(db);
+    const isolatedWfEngine = new WorkflowEngine(db, hubProxy, taskSvc, sesSvc, ctxSvc, pushSvc);
+
+    // 1. Same cc-host process transient reconnect (`processRestarted: false`) keeps live running workflow active
+    expect(capturedOnlineListener).toBeTypeOf('function');
+    const sameProcRec = await isolatedWfEngine.reconcileRunningWorkflows(onlineHostId, {
+      hostProcessRestarted: false,
+    });
+    expect(sameProcRec.pausedInterrupted).toBe(0);
+    expect(sameProcRec.rehydrated).toBeGreaterThanOrEqual(1);
+    const [stillRunning] = await db.select().from(workflowRuns).where(eq(workflowRuns.id, wfRes.data.runId));
+    expect(stillRunning?.status).toBe('running');
+
+    // 2. Unrelated host process restart must NOT touch onlineHostId's running workflow
+    const otherHostRec = await isolatedWfEngine.reconcileRunningWorkflows(offlineHostId, {
+      hostProcessRestarted: true,
+    });
+    expect(otherHostRec.pausedInterrupted).toBe(0);
+    const [stillRunningAfterOtherHost] = await db.select().from(workflowRuns).where(eq(workflowRuns.id, wfRes.data.runId));
+    expect(stillRunningAfterOtherHost?.status).toBe('running');
+
+    // 3. Target host process restart (`processRestarted: true`) via onHostOnline listener while sessions.status is still 'running'
+    capturedOnlineListener!(onlineHostId, { processRestarted: true });
+    const pausedAfterRestart = await waitFor(async () => {
+      const [r] = await db.select().from(workflowRuns).where(eq(workflowRuns.id, wfRes.data.runId));
+      return r?.status === 'paused' ? r : null;
+    });
+    expect(pausedAfterRestart.status).toBe('paused');
+    const [pausedStep] = await db.select().from(stepRuns).where(eq(stepRuns.id, activeStep.id));
+    const [pausedTask] = await db.select().from(tasks).where(eq(tasks.id, wfRes.data.taskId));
+    expect(pausedStep?.status).toBe('paused');
+    expect(pausedStep?.verdict).toBe('INTERRUPTED');
+    expect(pausedTask?.status).toBe('review');
+
+    // 4. End-to-end WS host.hello with lastSeq=0 after positive host.lastAckSeq pauses live workflow & supports 1-click resume
+    sessionBehavior = 'normal';
+    const resumeRes = await apiJson<{ ok: boolean; status: string }>(
+      `/api/workflows/runs/${wfRes.data.runId}/resume`,
+      { method: 'POST', body: {} },
+    );
+    expect(resumeRes.status).toBe(200);
+    const completedAfterResume = await waitFor(async () => {
+      const r = await apiJson<{ run: { status: string } }>(`/api/workflows/runs/${wfRes.data.runId}`);
+      return r.data.run.status === 'completed' ? r.data.run : null;
+    });
+    expect(completedAfterResume.status).toBe('completed');
+
+    sessionBehavior = 'hang_for_cancel';
+    const liveWsWf = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: { projectId, title: 'Live WS host.hello Restart Workflow', description: 'Verify WS lastSeq=0', mode: 'main_dir' },
+    });
+    expect(liveWsWf.status).toBe(201);
+    await waitFor(async () => {
+      const rows = await db.select().from(stepRuns).where(eq(stepRuns.workflowRunId, liveWsWf.data.runId));
+      return rows[0]?.sessionId ? rows[0] : null;
+    });
+    hostWs!.send(
+      JSON.stringify(
+        createWSFrame('host.hello', {
+          hostId: onlineHostId,
+          name: 'ONLINE-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.21',
+          lastSeq: 0,
+          capabilities: ['models.catalog', 'mcp.inject', 'channels.custom', 'session.release_lock'],
+          clis: [
+            { kind: 'claude', installed: true, version: '2.0.0' },
+            { kind: 'codex', installed: true, version: '1.0.0' },
+          ],
+        }),
+      ),
+    );
+    const livePaused = await waitFor(async () => {
+      const r = await apiJson<{ run: { status: string }; steps: Array<{ status: string; verdict: string | null }> }>(
+        `/api/workflows/runs/${liveWsWf.data.runId}`,
+      );
+      return r.data.run.status === 'paused' ? r.data : null;
+    });
+    expect(livePaused.run.status).toBe('paused');
+    expect(livePaused.steps[0]?.status).toBe('paused');
+    expect(livePaused.steps[0]?.verdict).toBe('INTERRUPTED');
+    sessionBehavior = 'normal';
+    const liveResume = await apiJson<{ ok: boolean }>(`/api/workflows/runs/${liveWsWf.data.runId}/resume`, {
+      method: 'POST',
+      body: {},
+    });
+    expect(liveResume.status).toBe(200);
+    await waitFor(async () => {
+      const r = await apiJson<{ run: { status: string } }>(`/api/workflows/runs/${liveWsWf.data.runId}`);
+      return r.data.run.status === 'completed' ? r.data.run : null;
+    });
+    sesSvc.stop();
   });
 });
