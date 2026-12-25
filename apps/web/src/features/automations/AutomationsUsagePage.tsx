@@ -621,14 +621,18 @@ export function AutomationsUsagePage({
   const [diffErrorByRunId, setDiffErrorByRunId] = useState<Record<string, string>>({});
   const [rejectNoteByRunId, setRejectNoteByRunId] = useState<Record<string, string>>({});
   const [showRejectNoteRunId, setShowRejectNoteRunId] = useState<string | null>(null);
+  const [showHistoryRejectNoteRunId, setShowHistoryRejectNoteRunId] = useState<string | null>(null);
   const [findingStatusFilter, setFindingStatusFilter] = useState<
     'open' | 'in_progress' | 'resolved' | 'dismissed' | 'all'
   >('open');
   const [findingSurfaceFilter, setFindingSurfaceFilter] = useState<'all' | OptimizationFindingSurface>('all');
+  const [showAllFindings, setShowAllFindings] = useState(false);
   const [optRunFilter, setOptRunFilter] = useState<'all' | 'ui_ux' | 'broad_discovery' | 'gate_failed'>('all');
   const [showAllOptRuns, setShowAllOptRuns] = useState(false);
   const [revisionsByLearningId, setRevisionsByLearningId] = useState<Record<string, LearningRevisionItem[]>>({});
-  const [loadingRevisionsId, setLoadingRevisionsId] = useState<string | null>(null);
+  const [loadingRevisionsById, setLoadingRevisionsById] = useState<Record<string, boolean>>({});
+  const [revisionErrorByLearningId, setRevisionErrorByLearningId] = useState<Record<string, string>>({});
+  const loadingRevisionsRef = useRef<Set<string>>(new Set());
   const [fetchedCatalogs, setFetchedCatalogs] = useState<StoredHarnessCatalogItem[]>([]);
   const [fetchedChannels, setFetchedChannels] = useState<ModelChannelItem[]>([]);
   const [subscriptionCards, setSubscriptionCards] = useState<SubscriptionQuotaCardItem[]>([]);
@@ -683,6 +687,8 @@ export function AutomationsUsagePage({
   const [error, setError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const deleteConfirm = useKeyedConfirmArm(3500);
+  const archiveConfirm = useKeyedConfirmArm(3500);
+  const discardRunConfirm = useKeyedConfirmArm(3500);
 
   async function refresh(isManual = false, overrideOptProjectId?: string) {
     if (isManual) setRefreshing(true);
@@ -1158,6 +1164,7 @@ export function AutomationsUsagePage({
       );
       if (expandedDiffRunId === run.id) setExpandedDiffRunId(null);
       if (showRejectNoteRunId === run.id) setShowRejectNoteRunId(null);
+      if (showHistoryRejectNoteRunId === run.id) setShowHistoryRejectNoteRunId(null);
       setRejectNoteByRunId((prev) => {
         const next = { ...prev };
         delete next[run.id];
@@ -1174,6 +1181,173 @@ export function AutomationsUsagePage({
     } finally {
       setEvolutionBusy(null);
     }
+  }
+
+  async function loadLearningRevisions(learningId: string, force = false) {
+    if (loadingRevisionsRef.current.has(learningId)) {
+      return;
+    }
+    if (
+      !force &&
+      (revisionsByLearningId[learningId] !== undefined || loadingRevisionsById[learningId])
+    ) {
+      return;
+    }
+    loadingRevisionsRef.current.add(learningId);
+    setLoadingRevisionsById((prev) => ({ ...prev, [learningId]: true }));
+    setRevisionErrorByLearningId((prev) => {
+      if (!(learningId in prev)) return prev;
+      const next = { ...prev };
+      delete next[learningId];
+      return next;
+    });
+    try {
+      const res = await learningsApi.listRevisions(learningId);
+      setRevisionsByLearningId((prev) => ({ ...prev, [learningId]: res.items ?? [] }));
+    } catch (err) {
+      setRevisionErrorByLearningId((prev) => ({
+        ...prev,
+        [learningId]: formatUiError(err, '加载版本谱系失败'),
+      }));
+    } finally {
+      loadingRevisionsRef.current.delete(learningId);
+      setLoadingRevisionsById((prev) => {
+        const next = { ...prev };
+        delete next[learningId];
+        return next;
+      });
+    }
+  }
+
+  function renderLearningArchiveButton(item: LearningItem) {
+    const isArmed = archiveConfirm.armedKey === item.id;
+    return (
+      <Button
+        type="button"
+        size="sm"
+        variant={isArmed ? 'danger' : 'ghost'}
+        aria-label={isArmed ? `确认归档 ${item.title}` : `归档 ${item.title}`}
+        data-tip={isArmed ? '3.5 秒内再次点击确认归档，按 Esc 取消' : undefined}
+        loading={evolutionBusy === `archive:${item.id}`}
+        loadingLabel="归档中…"
+        disabled={Boolean(evolutionBusy)}
+        onClick={() =>
+          archiveConfirm.trigger(item.id, async () => {
+            setEvolutionBusy(`archive:${item.id}`);
+            setError(null);
+            setNotice(null);
+            try {
+              await learningsApi.archive(item.id);
+              setNotice(`已归档记忆条目「${item.title}」`);
+              await refresh(false);
+            } catch (err) {
+              setError(formatUiError(err, '归档学习条目失败'));
+            } finally {
+              setEvolutionBusy(null);
+            }
+          })
+        }
+      >
+        {isArmed ? '确认归档？' : '归档'}
+      </Button>
+    );
+  }
+
+  function renderLearningRevisionsSection(item: LearningItem) {
+    const isLoading = Boolean(loadingRevisionsById[item.id]);
+    const revError = revisionErrorByLearningId[item.id];
+    const revisions = revisionsByLearningId[item.id];
+    return (
+      <details
+        style={{ fontSize: 11.5, color: 'var(--dim)' }}
+        onToggle={(e) => {
+          if (!e.currentTarget.open) return;
+          void loadLearningRevisions(item.id, false);
+        }}
+      >
+        <summary style={{ cursor: 'pointer' }}>版本谱系与一键回滚</summary>
+        <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+          {isLoading ? (
+            <span>正在加载版本树…</span>
+          ) : revError ? (
+            <Banner
+              tone="error"
+              action={
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void loadLearningRevisions(item.id, true)}
+                >
+                  重试加载
+                </Button>
+              }
+            >
+              {revError}
+            </Banner>
+          ) : (revisions?.length ?? 0) === 0 ? (
+            <span>当前为初始版本（修订后自动保留完整快照树）。</span>
+          ) : (
+            revisions!.slice(0, 6).map((rev) => (
+              <div
+                key={rev.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  padding: '5px 8px',
+                  borderRadius: 6,
+                  background: 'var(--panel)',
+                  border: '1px solid var(--hair)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <Badge tone={rev.id === item.currentRevisionId ? 'green' : 'default'}>
+                    v{rev.versionNo} · {rev.mutationKind}
+                  </Badge>
+                  <span style={{ color: 'var(--text)' }}>{rev.title}</span>
+                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                    {formatDateTimeSafe(rev.createdAt)}
+                  </span>
+                </div>
+                {rev.id !== item.currentRevisionId && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    loading={evolutionBusy === `rollback:${rev.id}`}
+                    loadingLabel="回滚中…"
+                    disabled={Boolean(evolutionBusy)}
+                    onClick={async () => {
+                      setEvolutionBusy(`rollback:${rev.id}`);
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        await learningsApi.rollbackRevision(item.id, rev.id);
+                        const refreshedRevs = await learningsApi.listRevisions(item.id);
+                        setRevisionsByLearningId((prev) => ({
+                          ...prev,
+                          [item.id]: refreshedRevs.items ?? [],
+                        }));
+                        setNotice(`已将「${item.title}」回滚至 v${rev.versionNo} 并同步宿主机`);
+                        await refresh(false);
+                      } catch (err) {
+                        setError(formatUiError(err, '回滚记忆版本失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                  >
+                    回滚至此版
+                  </Button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </details>
+    );
   }
 
   // System 1: sync Self-Evolution Foundation refinement model from persisted self_evolution_config
@@ -3025,25 +3199,7 @@ export function AutomationsUsagePage({
                               全局生效
                             </Button>
                           )}
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            disabled={Boolean(evolutionBusy)}
-                            onClick={async () => {
-                              setEvolutionBusy(`archive:${item.id}`);
-                              try {
-                                await learningsApi.archive(item.id);
-                                await refresh(false);
-                              } catch (err) {
-                                setError(formatUiError(err, '归档学习条目失败'));
-                              } finally {
-                                setEvolutionBusy(null);
-                              }
-                            }}
-                          >
-                            归档
-                          </Button>
+                          {renderLearningArchiveButton(item)}
                         </div>
                       </div>
                       {(item.problemSummary || item.rootCause || item.fixSummary) && (
@@ -3098,83 +3254,7 @@ export function AutomationsUsagePage({
                           </pre>
                         </details>
                       )}
-                      <details
-                        style={{ fontSize: 11.5, color: 'var(--dim)' }}
-                        onToggle={async (e) => {
-                          if (!e.currentTarget.open || revisionsByLearningId[item.id] || loadingRevisionsId === item.id) return;
-                          setLoadingRevisionsId(item.id);
-                          try {
-                            const res = await learningsApi.listRevisions(item.id);
-                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: res.items ?? [] }));
-                          } catch {
-                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: [] }));
-                          } finally {
-                            setLoadingRevisionsId(null);
-                          }
-                        }}
-                      >
-                        <summary style={{ cursor: 'pointer' }}>版本谱系与一键回滚</summary>
-                        <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
-                          {loadingRevisionsId === item.id ? (
-                            <span>正在加载版本树…</span>
-                          ) : (revisionsByLearningId[item.id]?.length ?? 0) === 0 ? (
-                            <span>当前为初始版本（修订后自动保留完整快照树）。</span>
-                          ) : (
-                            revisionsByLearningId[item.id]!.slice(0, 6).map((rev) => (
-                              <div
-                                key={rev.id}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  flexWrap: 'wrap',
-                                  gap: 6,
-                                  padding: '5px 8px',
-                                  borderRadius: 6,
-                                  background: 'var(--panel)',
-                                  border: '1px solid var(--hair)',
-                                }}
-                              >
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                  <Badge tone={rev.id === item.currentRevisionId ? 'green' : 'default'}>
-                                    v{rev.versionNo} · {rev.mutationKind}
-                                  </Badge>
-                                  <span style={{ color: 'var(--text)' }}>{rev.title}</span>
-                                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                                    {formatDateTimeSafe(rev.createdAt)}
-                                  </span>
-                                </div>
-                                {rev.id !== item.currentRevisionId && (
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="ghost"
-                                    disabled={Boolean(evolutionBusy)}
-                                    onClick={async () => {
-                                      setEvolutionBusy(`rollback:${rev.id}`);
-                                      setError(null);
-                                      setNotice(null);
-                                      try {
-                                        await learningsApi.rollbackRevision(item.id, rev.id);
-                                        const refreshedRevs = await learningsApi.listRevisions(item.id);
-                                        setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: refreshedRevs.items ?? [] }));
-                                        setNotice(`已将「${item.title}」回滚至 v${rev.versionNo} 并同步宿主机`);
-                                        await refresh(false);
-                                      } catch (err) {
-                                        setError(formatUiError(err, '回滚记忆版本失败'));
-                                      } finally {
-                                        setEvolutionBusy(null);
-                                      }
-                                    }}
-                                  >
-                                    回滚至此版
-                                  </Button>
-                                )}
-                              </div>
-                            ))
-                          )}
-                        </div>
-                      </details>
+                      {renderLearningRevisionsSection(item)}
                     </div>
                   ))}
                 </div>
@@ -3645,14 +3725,23 @@ export function AutomationsUsagePage({
                               type="button"
                               size="sm"
                               variant="danger"
+                              data-tip={
+                                discardRunConfirm.armedKey === `queue:${run.id}`
+                                  ? '3.5 秒内再次点击确认丢弃，按 Esc 取消'
+                                  : undefined
+                              }
                               loading={evolutionBusy === `discard:${run.id}`}
                               loadingLabel="丢弃中…"
                               disabled={Boolean(evolutionBusy)}
                               onClick={() =>
-                                void handleDisposeOptimizationRun(run, 'discard', rejectNoteVal)
+                                discardRunConfirm.trigger(`queue:${run.id}`, () =>
+                                  handleDisposeOptimizationRun(run, 'discard', rejectNoteVal),
+                                )
                               }
                             >
-                              驳回并丢弃沙箱
+                              {discardRunConfirm.armedKey === `queue:${run.id}`
+                                ? '确认驳回丢弃？'
+                                : '驳回并丢弃沙箱'}
                             </Button>
                             <Button
                               type="button"
@@ -3692,6 +3781,12 @@ export function AutomationsUsagePage({
                               placeholder="填写驳回原因（将记录到防重复黑名单并反哺自进化记忆）…"
                               onKeyDown={(e) => {
                                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setShowRejectNoteRunId(null);
+                                  return;
+                                }
                                 if (e.key === 'Enter' && !e.shiftKey && rejectNoteVal.trim()) {
                                   e.preventDefault();
                                   void handleDisposeOptimizationRun(run, 'discard', rejectNoteVal);
@@ -3902,6 +3997,7 @@ export function AutomationsUsagePage({
                     searchPlaceholder="搜索项目名称…"
                     onChange={(nextPid) => {
                       setSelectedOptProjectId(nextPid);
+                      setShowAllFindings(false);
                       void refresh(false, nextPid);
                     }}
                     options={managedProjectOptions}
@@ -4236,7 +4332,7 @@ export function AutomationsUsagePage({
                     </div>
                   ) : (
                     <div style={{ display: 'grid', gap: 6 }}>
-                      {filteredFindings.slice(0, 12).map((finding) => {
+                      {(showAllFindings ? filteredFindings : filteredFindings.slice(0, 12)).map((finding) => {
                         const surfaceMeta = formatFindingSurfaceMeta(finding.surface);
                         const sevMeta = formatFindingSeverityMeta(finding.severity);
                         return (
@@ -4363,6 +4459,32 @@ export function AutomationsUsagePage({
                           </div>
                         );
                       })}
+                      {filteredFindings.length > 12 && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: 6,
+                            paddingTop: 2,
+                          }}
+                        >
+                          <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                            {showAllFindings
+                              ? `已显示全部 ${filteredFindings.length} 条问题`
+                              : `当前显示前 12 条（共 ${filteredFindings.length} 条匹配问题）`}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setShowAllFindings((prev) => !prev)}
+                          >
+                            {showAllFindings ? '收起问题列表' : `展开全部 (${filteredFindings.length})`}
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -4519,17 +4641,112 @@ export function AutomationsUsagePage({
                                     type="button"
                                     size="sm"
                                     variant="ghost"
+                                    disabled={Boolean(evolutionBusy)}
+                                    onClick={() =>
+                                      setShowHistoryRejectNoteRunId((prev) =>
+                                        prev === run.id ? null : run.id,
+                                      )
+                                    }
+                                  >
+                                    {showHistoryRejectNoteRunId === run.id
+                                      ? '收起驳回说明'
+                                      : '附说明驳回'}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant={
+                                      discardRunConfirm.armedKey === `hist:${run.id}`
+                                        ? 'danger'
+                                        : 'ghost'
+                                    }
+                                    data-tip={
+                                      discardRunConfirm.armedKey === `hist:${run.id}`
+                                        ? '3.5 秒内再次点击确认丢弃，按 Esc 取消'
+                                        : undefined
+                                    }
                                     loading={evolutionBusy === `discard:${run.id}`}
                                     loadingLabel="丢弃中…"
                                     disabled={Boolean(evolutionBusy)}
-                                    onClick={() => void handleDisposeOptimizationRun(run, 'discard')}
+                                    onClick={() =>
+                                      discardRunConfirm.trigger(`hist:${run.id}`, () =>
+                                        handleDisposeOptimizationRun(
+                                          run,
+                                          'discard',
+                                          rejectNoteByRunId[run.id],
+                                        ),
+                                      )
+                                    }
                                   >
-                                    丢弃沙箱
+                                    {discardRunConfirm.armedKey === `hist:${run.id}`
+                                      ? '确认丢弃？'
+                                      : '丢弃沙箱'}
                                   </Button>
                                 </>
                               )}
                             </div>
                           </div>
+
+                          {run.status === 'review_ready' &&
+                            showHistoryRejectNoteRunId === run.id && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  flexWrap: 'wrap',
+                                  gap: 8,
+                                  paddingTop: 2,
+                                }}
+                              >
+                                <input
+                                  className="cc-input"
+                                  aria-label="驳回沙箱运行原因"
+                                  style={{ flex: '1 1 200px', minWidth: 0 }}
+                                  value={rejectNoteByRunId[run.id] ?? ''}
+                                  onChange={(e) =>
+                                    setRejectNoteByRunId((prev) => ({
+                                      ...prev,
+                                      [run.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="填写驳回原因（记录至防重复黑名单并反哺记忆）…"
+                                  onKeyDown={(e) => {
+                                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                    if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                      setShowHistoryRejectNoteRunId(null);
+                                      return;
+                                    }
+                                    const noteText = (rejectNoteByRunId[run.id] ?? '').trim();
+                                    if (e.key === 'Enter' && !e.shiftKey && noteText) {
+                                      e.preventDefault();
+                                      void handleDisposeOptimizationRun(run, 'discard', noteText);
+                                    }
+                                  }}
+                                />
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="danger"
+                                  loading={evolutionBusy === `discard:${run.id}`}
+                                  loadingLabel="提交中…"
+                                  disabled={
+                                    Boolean(evolutionBusy) ||
+                                    !(rejectNoteByRunId[run.id] ?? '').trim()
+                                  }
+                                  onClick={() =>
+                                    void handleDisposeOptimizationRun(
+                                      run,
+                                      'discard',
+                                      rejectNoteByRunId[run.id],
+                                    )
+                                  }
+                                >
+                                  提交驳回并丢弃
+                                </Button>
+                              </div>
+                            )}
 
                           {pendingApproval && (
                             <div
@@ -5375,25 +5592,7 @@ export function AutomationsUsagePage({
                               应用到仓库
                             </Button>
                           )}
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            disabled={Boolean(evolutionBusy)}
-                            onClick={async () => {
-                              setEvolutionBusy(`archive:${item.id}`);
-                              try {
-                                await learningsApi.archive(item.id);
-                                await refresh(false);
-                              } catch (err) {
-                                setError(formatUiError(err, '归档学习条目失败'));
-                              } finally {
-                                setEvolutionBusy(null);
-                              }
-                            }}
-                          >
-                            归档
-                          </Button>
+                          {renderLearningArchiveButton(item)}
                         </div>
                       </div>
                       {(item.problemSummary || item.rootCause || item.fixSummary) && (
@@ -5448,83 +5647,7 @@ export function AutomationsUsagePage({
                           </pre>
                         </details>
                       )}
-                      <details
-                        style={{ fontSize: 11.5, color: 'var(--dim)' }}
-                        onToggle={async (e) => {
-                          if (!e.currentTarget.open || revisionsByLearningId[item.id] || loadingRevisionsId === item.id) return;
-                          setLoadingRevisionsId(item.id);
-                          try {
-                            const res = await learningsApi.listRevisions(item.id);
-                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: res.items ?? [] }));
-                          } catch {
-                            setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: [] }));
-                          } finally {
-                            setLoadingRevisionsId(null);
-                          }
-                        }}
-                      >
-                        <summary style={{ cursor: 'pointer' }}>版本谱系与一键回滚</summary>
-                        <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
-                          {loadingRevisionsId === item.id ? (
-                            <span>正在加载版本树…</span>
-                          ) : (revisionsByLearningId[item.id]?.length ?? 0) === 0 ? (
-                            <span>当前为初始版本（修订后自动保留完整快照树）。</span>
-                          ) : (
-                            revisionsByLearningId[item.id]!.slice(0, 6).map((rev) => (
-                              <div
-                                key={rev.id}
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  flexWrap: 'wrap',
-                                  gap: 6,
-                                  padding: '5px 8px',
-                                  borderRadius: 6,
-                                  background: 'var(--panel)',
-                                  border: '1px solid var(--hair)',
-                                }}
-                              >
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                  <Badge tone={rev.id === item.currentRevisionId ? 'green' : 'default'}>
-                                    v{rev.versionNo} · {rev.mutationKind}
-                                  </Badge>
-                                  <span style={{ color: 'var(--text)' }}>{rev.title}</span>
-                                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                                    {formatDateTimeSafe(rev.createdAt)}
-                                  </span>
-                                </div>
-                                {rev.id !== item.currentRevisionId && (
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="ghost"
-                                    disabled={Boolean(evolutionBusy)}
-                                    onClick={async () => {
-                                      setEvolutionBusy(`rollback:${rev.id}`);
-                                      setError(null);
-                                      setNotice(null);
-                                      try {
-                                        await learningsApi.rollbackRevision(item.id, rev.id);
-                                        const refreshedRevs = await learningsApi.listRevisions(item.id);
-                                        setRevisionsByLearningId((prev) => ({ ...prev, [item.id]: refreshedRevs.items ?? [] }));
-                                        setNotice(`已将「${item.title}」回滚至 v${rev.versionNo} 并同步宿主机`);
-                                        await refresh(false);
-                                      } catch (err) {
-                                        setError(formatUiError(err, '回滚记忆版本失败'));
-                                      } finally {
-                                        setEvolutionBusy(null);
-                                      }
-                                    }}
-                                  >
-                                    回滚至此版
-                                  </Button>
-                                )}
-                              </div>
-                            ))
-                          )}
-                        </div>
-                      </details>
+                      {renderLearningRevisionsSection(item)}
                     </div>
                   ))}
                 </div>

@@ -580,4 +580,194 @@ describe('UsageAnalyticsPage & ContextUsageRing In-Thread Token Inspector', () =
 
     act(() => root.unmount());
   });
+
+  it('prefills custom date range without silent 30d fallback, guards reversed/empty dates with 1-click fix, resets custom dates, and supports embedded JSON export + step=any micro-pricing', async () => {
+    const analyticsSpy = vi.spyOn(usageApi, 'analytics').mockResolvedValue(MOCK_ANALYTICS);
+    vi.spyOn(usageApi, 'pricing').mockResolvedValue({
+      overrides: [],
+      publicPresets: [],
+    });
+    const upsertPricingSpy = vi.spyOn(usageApi, 'upsertPricing').mockResolvedValue({
+      item: {
+        id: 'mp_1',
+        modelPattern: 'deepseek-v4-micro',
+        displayName: 'DeepSeek Micro',
+        inputPricePer1M: 0.075,
+        cacheWritePricePer1M: 0.095,
+        cacheReadPricePer1M: 0.014,
+        outputPricePer1M: 0.28,
+        updatedAt: '2026-12-25T00:00:00Z',
+      },
+    } as never);
+    const createObjUrlSpy = vi.fn(() => 'blob:mock-usage-json');
+    const revokeObjUrlSpy = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      writable: true,
+      value: createObjUrlSpy,
+    });
+    Object.defineProperty(URL, 'revokeObjectURL', {
+      configurable: true,
+      writable: true,
+      value: revokeObjUrlSpy,
+    });
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    const setInputValue = (el: HTMLInputElement, val: string) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(el, val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(<UsageAnalyticsPage embedded projects={[]} onOpenTask={vi.fn()} />);
+    });
+
+    // Initial load requests preset 30 days
+    expect(analyticsSpy).toHaveBeenCalledTimes(1);
+    expect(analyticsSpy.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ days: 30 }));
+
+    // 1. Embedded mode renders JSON export button alongside CSV & 单价
+    const jsonBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'JSON',
+    );
+    expect(jsonBtn).toBeTruthy();
+    expect(jsonBtn!.disabled).toBe(false);
+    act(() => {
+      jsonBtn!.click();
+    });
+    expect(createObjUrlSpy).toHaveBeenCalledTimes(1);
+    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Switching to 自定义 prefills valid YYYY-MM-DD dates and queries explicit { from, to } (never silent days: 30)
+    const customBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '自定义',
+    )!;
+    await act(async () => {
+      customBtn.click();
+    });
+    const startInput = container.querySelector<HTMLInputElement>('input[aria-label="开始日期"]')!;
+    const endInput = container.querySelector<HTMLInputElement>('input[aria-label="结束日期"]')!;
+    expect(startInput.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(endInput.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(startInput.value <= endInput.value).toBe(true);
+    expect(analyticsSpy).toHaveBeenCalledTimes(2);
+    expect(analyticsSpy.mock.calls[1]?.[0]).toEqual(
+      expect.objectContaining({
+        from: expect.any(String),
+        to: expect.any(String),
+      }),
+    );
+    expect(analyticsSpy.mock.calls[1]?.[0]).not.toHaveProperty('days');
+
+    // 3. Reversed dates (customFrom > customTo) surface inline alert + 1-click swap without firing reversed API call
+    await act(async () => {
+      setInputValue(startInput, '2026-12-25');
+      setInputValue(endInput, '2026-12-10');
+    });
+    expect(container.textContent).toContain('起止日期反序');
+    expect(startInput.getAttribute('aria-invalid')).toBe('true');
+    const callsBeforeSwap = analyticsSpy.mock.calls.length;
+    const swapBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('一键互换'),
+    )!;
+    expect(swapBtn).toBeTruthy();
+    await act(async () => {
+      swapBtn.click();
+    });
+    expect(startInput.value).toBe('2026-12-10');
+    expect(endInput.value).toBe('2026-12-25');
+    expect(container.textContent).not.toContain('起止日期反序');
+    expect(analyticsSpy.mock.calls.length).toBe(callsBeforeSwap + 1);
+
+    // 4. Clearing customFrom does NOT silently fall back to days: 30; surfaces inline status + 1-click prefill
+    const callsBeforeClear = analyticsSpy.mock.calls.length;
+    await act(async () => {
+      setInputValue(startInput, '');
+    });
+    expect(container.textContent).toContain('请选择开始日期');
+    expect(analyticsSpy.mock.calls.length).toBe(callsBeforeClear);
+
+    // 5. hasActiveFilters includes custom date range so 重置筛选 resets back to 30天 in one click
+    const resetBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重置筛选'),
+    )!;
+    expect(resetBtn).toBeTruthy();
+    await act(async () => {
+      resetBtn.click();
+    });
+    expect(container.querySelector('input[aria-label="开始日期"]')).toBeNull();
+    expect(analyticsSpy.mock.calls[analyticsSpy.mock.calls.length - 1]?.[0]).toEqual(
+      expect.objectContaining({ days: 30 }),
+    );
+
+    // 6. Micro-precision pricing inputs use step="any" + noValidate, guard empty fields & IME 229, and save 0.075 / 0.014
+    const pricingToggle = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '单价',
+    )!;
+    await act(async () => {
+      pricingToggle.click();
+    });
+    const pricingForm = container.querySelector<HTMLFormElement>('form.cc-usage-pricing-grid')!;
+    expect(pricingForm).toBeTruthy();
+    expect(pricingForm.noValidate).toBe(true);
+    const numInputs = Array.from(pricingForm.querySelectorAll<HTMLInputElement>('input[type="number"]'));
+    expect(numInputs).toHaveLength(4);
+    for (const inp of numInputs) {
+      expect(inp.getAttribute('step')).toBe('any');
+    }
+
+    const patternInput = pricingForm.querySelector<HTMLInputElement>('input[placeholder*="gpt-6.2-sol"]')!;
+    await act(async () => {
+      setInputValue(patternInput, 'deepseek-v4-micro');
+    });
+    // Blank required prices must be rejected with an alert banner instead of coerced to $0 via Number('')
+    const saveBtn = Array.from(pricingForm.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存单价'),
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(upsertPricingSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('有效的非负单价');
+
+    await act(async () => {
+      setInputValue(numInputs[0]!, '0.075');
+      setInputValue(numInputs[1]!, '0.095');
+      setInputValue(numInputs[2]!, '0.014');
+      setInputValue(numInputs[3]!, '0.28');
+    });
+    // IME composition Enter (keyCode 229) is guarded
+    const imeEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      patternInput.dispatchEvent(imeEnter);
+    });
+    expect(imeEnter.defaultPrevented).toBe(true);
+
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(upsertPricingSpy).toHaveBeenCalledWith({
+      modelPattern: 'deepseek-v4-micro',
+      displayName: 'deepseek-v4-micro',
+      inputPricePer1M: 0.075,
+      cacheWritePricePer1M: 0.095,
+      cacheReadPricePer1M: 0.014,
+      outputPricePer1M: 0.28,
+    });
+
+    act(() => root.unmount());
+  });
 });

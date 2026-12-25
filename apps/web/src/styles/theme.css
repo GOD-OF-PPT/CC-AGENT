@@ -23715,19 +23715,46 @@ html[data-kb-open='1'] .v3-channel-form-footer {
 
 .cc-usage-date-range {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   font-size: 11.5px;
   color: var(--dim);
+  max-width: 100%;
+  min-width: 0;
 }
 
 .cc-usage-date-input {
   width: auto !important;
-  min-width: 124px;
+  min-width: 120px;
+  max-width: 100%;
   height: 29px !important;
   padding: 0 7px !important;
   font-size: 11.5px !important;
   border-radius: 7px !important;
+}
+
+.cc-usage-date-alert {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--amber) 42%, var(--line));
+  background: color-mix(in srgb, var(--amber) 10%, var(--surface));
+  color: var(--amber);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.cc-usage-date-fix-btn {
+  height: 21px;
+  padding: 0 7px;
+  font-size: 11px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .cc-usage-kpi-grid {
@@ -24432,6 +24459,13 @@ html[data-kb-open='1'] .v3-channel-form-footer {
 }
 
 @media (max-width: 520px) {
+  .cc-usage-date-range {
+    width: 100%;
+  }
+  .cc-usage-date-input {
+    min-width: 0;
+    flex: 1 1 112px;
+  }
   .cc-usage-kpi-card,
   .cc-sub-kpi-card {
     padding: 10px 11px;
