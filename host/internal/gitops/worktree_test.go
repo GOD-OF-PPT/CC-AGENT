@@ -384,7 +384,7 @@ func TestCreateWorktreeSyncRemoteBaselineStates(t *testing.T) {
 	if wtFF.BaselineSyncStatus != "fast_forwarded" || wtFF.BaselineRemoteAhead != 1 {
 		t.Fatalf("expected fast_forwarded remoteAhead=1, got %+v", wtFF)
 	}
-	if body, _ := os.ReadFile(filepath.Join(wtFF.WorktreePath, "app.txt")); string(body) != "v2\n" {
+	if body, _ := os.ReadFile(filepath.Join(wtFF.WorktreePath, "app.txt")); strings.ReplaceAll(string(body), "\r\n", "\n") != "v2\n" {
 		t.Fatalf("expected v2 in fast-forwarded worktree, got %q", string(body))
 	}
 	_, _ = FinishWorktree(cloneB, wtFF.WorktreePath, wtFF.BranchName, "main", "discard", "")
@@ -419,10 +419,10 @@ func TestCreateWorktreeSyncRemoteBaselineStates(t *testing.T) {
 	if wtDirty.BaselineSyncStatus != "branched_from_origin" || wtDirty.BaselineRemoteAhead != 1 {
 		t.Fatalf("expected branched_from_origin remoteAhead=1, got %+v", wtDirty)
 	}
-	if body, _ := os.ReadFile(filepath.Join(wtDirty.WorktreePath, "app.txt")); string(body) != "v3\n" {
+	if body, _ := os.ReadFile(filepath.Join(wtDirty.WorktreePath, "app.txt")); strings.ReplaceAll(string(body), "\r\n", "\n") != "v3\n" {
 		t.Fatalf("expected worktree branched from origin/main (v3), got %q", string(body))
 	}
-	if mainBody, _ := os.ReadFile(filepath.Join(cloneB, "app.txt")); string(mainBody) != "local-dirty\n" {
+	if mainBody, _ := os.ReadFile(filepath.Join(cloneB, "app.txt")); strings.ReplaceAll(string(mainBody), "\r\n", "\n") != "local-dirty\n" {
 		t.Fatalf("dirty main working tree was clobbered: got %q", string(mainBody))
 	}
 	_, _ = FinishWorktree(cloneB, wtDirty.WorktreePath, wtDirty.BranchName, "main", "discard", "")
