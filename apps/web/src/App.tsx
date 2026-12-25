@@ -43,6 +43,14 @@ import {
   type WorkbenchSelection,
 } from './features/workbench/sessionGrouping';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
+import {
+  areQueueItemsEqual,
+  attachQueueRevision,
+  readQueueRevision,
+  reconcileQueueDetailSnapshot,
+  reconcileQueueMutationSnapshot,
+  type QueueSyncRecord,
+} from './features/workbench/composer/QueueTray';
 import { useWorkspaceFocusCycle } from './lib/useWorkspaceFocusCycle';
 import { WorkflowPage } from './features/workflows/WorkflowPage';
 import {
@@ -336,11 +344,12 @@ export function App() {
   const taskDetailCacheRef = useRef<Map<string, TaskDetailResponse>>(new Map());
   const pendingTaskLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
   const pendingExtLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
-  const queueEpochByTaskRef = useRef<Map<string, number>>(new Map());
+  const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
   const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
   const lastSeenPosSeqBySessionRef = useRef<Map<string, number>>(new Map());
   const inFlightDetailRef = useRef<{ id: string; promise: Promise<void>; pending: boolean } | null>(null);
   const trailingDetailTimerRef = useRef<number | null>(null);
+  const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number } | null>(null);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
   const externalRefreshTimerRef = useRef<number | null>(null);
 
@@ -353,6 +362,51 @@ export function App() {
       if (oldestKey) cache.delete(oldestKey);
     }
   }, []);
+
+  const setQueueSyncRecord = useCallback((taskId: string, record: QueueSyncRecord) => {
+    const map = queueSyncByTaskRef.current;
+    map.delete(taskId);
+    map.set(taskId, record);
+    if (map.size > 64) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey) map.delete(oldestKey);
+    }
+  }, []);
+
+  const applyAuthoritativeQueueForTask = useCallback(
+    (taskId: string, items: ThreadQueueItem[], incomingRevision: number | null): boolean => {
+      const { accepted, record } = reconcileQueueMutationSnapshot(
+        queueSyncByTaskRef.current.get(taskId),
+        items,
+        incomingRevision,
+      );
+      if (!accepted) return false;
+      setQueueSyncRecord(taskId, record);
+      const nextItems = record.items ?? items;
+      const nextRev = record.revision;
+      const cached = taskDetailCacheRef.current.get(taskId);
+      if (cached) {
+        const cachedItems = Array.isArray(cached.queueItems) ? cached.queueItems : [];
+        const cachedRev = readQueueRevision(cached);
+        if (!areQueueItemsEqual(cachedItems, nextItems) || cachedRev !== nextRev) {
+          cacheTaskDetail(attachQueueRevision({ ...cached, queueItems: nextItems }, nextRev));
+        }
+      }
+      setTaskDetail((prev) => {
+        if (!prev || prev.task.id !== taskId) return prev;
+        const prevItems = Array.isArray(prev.queueItems) ? prev.queueItems : [];
+        const prevRev = readQueueRevision(prev);
+        if (areQueueItemsEqual(prevItems, nextItems) && prevRev === nextRev) {
+          return prev;
+        }
+        const updated = attachQueueRevision({ ...prev, queueItems: nextItems }, nextRev);
+        cacheTaskDetail(updated);
+        return updated;
+      });
+      return true;
+    },
+    [cacheTaskDetail, setQueueSyncRecord],
+  );
 
   const updateSelection = useCallback((next: WorkbenchSelection) => {
     selectedTaskIdRef.current = next.kind === 'task' ? next.id : null;
@@ -830,6 +884,7 @@ export function App() {
     if (trailingDetailTimerRef.current !== null) {
       window.clearTimeout(trailingDetailTimerRef.current);
       trailingDetailTimerRef.current = null;
+      trailingDetailTargetRef.current = null;
     }
     if (!id) {
       inFlightDetailRef.current = null;
@@ -851,7 +906,7 @@ export function App() {
       pending: false,
       promise: Promise.resolve(),
     };
-    const reqQueueEpoch = queueEpochByTaskRef.current.get(id) ?? 0;
+    const reqQueueEpoch = queueSyncByTaskRef.current.get(id)?.epoch ?? 0;
     const reqCpEpoch = checkpointEpochByTaskRef.current.get(id) ?? 0;
     entry.promise = (async () => {
       try {
@@ -865,23 +920,27 @@ export function App() {
             ? taskDetailRef.current
             : (taskDetailCacheRef.current.get(id) ?? null);
         const merged = mergeRefreshedTaskDetail(existing, d);
-        const queueChangedDuringFetch =
-          (queueEpochByTaskRef.current.get(id) ?? 0) !== reqQueueEpoch;
+        const rawQueueItems = Array.isArray(d.queueItems) ? d.queueItems : [];
+        const rawQueueRev = readQueueRevision(d);
+        const queueRecon = reconcileQueueDetailSnapshot(
+          queueSyncByTaskRef.current.get(id),
+          reqQueueEpoch,
+          rawQueueItems,
+          rawQueueRev,
+        );
+        setQueueSyncRecord(id, queueRecon.record);
         const cpChangedDuringFetch =
           (checkpointEpochByTaskRef.current.get(id) ?? 0) !== reqCpEpoch;
-        const reconciled: TaskDetailResponse =
-          (queueChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.queueItems)) ||
-          (cpChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.checkpoints))
-            ? {
-                ...merged,
-                ...(queueChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.queueItems)
-                  ? { queueItems: existing.queueItems }
-                  : {}),
-                ...(cpChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.checkpoints)
-                  ? { checkpoints: existing.checkpoints }
-                  : {}),
-              }
-            : merged;
+        const reconciled: TaskDetailResponse = attachQueueRevision(
+          {
+            ...merged,
+            queueItems: queueRecon.items,
+            ...(cpChangedDuringFetch && existing?.task.id === id && Array.isArray(existing.checkpoints)
+              ? { checkpoints: existing.checkpoints }
+              : {}),
+          },
+          queueRecon.revision,
+        );
         for (const evItem of reconciled.events) {
           if (evItem.seq > 0) {
             const seqKey = `${id}::${evItem.sessionId ?? ''}`;
@@ -913,8 +972,11 @@ export function App() {
           inFlightDetailRef.current = null;
         }
         if (entry.pending && selectedTaskIdRef.current === id) {
+          const fireAt = Date.now() + 220;
+          trailingDetailTargetRef.current = { taskId: id, fireAt };
           trailingDetailTimerRef.current = window.setTimeout(() => {
             trailingDetailTimerRef.current = null;
+            trailingDetailTargetRef.current = null;
             if (selectedTaskIdRef.current === id) {
               void refreshTaskDetailRef.current(id);
             }
@@ -924,7 +986,7 @@ export function App() {
     })();
     inFlightDetailRef.current = entry;
     return entry.promise;
-  }, [cacheTaskDetail, showToast]);
+  }, [cacheTaskDetail, setQueueSyncRecord, showToast]);
 
   const handlePrependTaskHistory = useCallback(
     (taskId: string, page: TaskHistoryPageResponse) => {
@@ -964,9 +1026,20 @@ export function App() {
   );
 
   const scheduleDetailRefresh = useCallback((id: string, delayMs = 600) => {
-    if (trailingDetailTimerRef.current !== null) return;
+    const nextFireAt = Date.now() + delayMs;
+    const existing = trailingDetailTargetRef.current;
+    if (trailingDetailTimerRef.current !== null) {
+      if (existing && existing.taskId === id && existing.fireAt <= nextFireAt) {
+        return;
+      }
+      window.clearTimeout(trailingDetailTimerRef.current);
+      trailingDetailTimerRef.current = null;
+      trailingDetailTargetRef.current = null;
+    }
+    trailingDetailTargetRef.current = { taskId: id, fireAt: nextFireAt };
     trailingDetailTimerRef.current = window.setTimeout(() => {
       trailingDetailTimerRef.current = null;
+      trailingDetailTargetRef.current = null;
       if (selectedTaskIdRef.current === id) {
         void refreshTaskDetailRef.current(id);
       }
@@ -1012,7 +1085,7 @@ export function App() {
     let hasConnectedOnce = false;
     const unsubPhase = ws.onPhaseChange((snap) => {
       setWsSnapshot(snap);
-      if (snap.phase === 'reconnecting' || snap.phase === 'offline') {
+      if (!snap.connected) {
         if (hasConnectedOnce) {
           wasDisconnectedAfterConnect = true;
         }
@@ -1194,22 +1267,14 @@ export function App() {
         }
       }
       if (frame.type === 'thread.queue.updated') {
-        const p = (frame.payload ?? {}) as { taskId?: string; items?: ThreadQueueItem[] };
+        const p = (frame.payload ?? {}) as {
+          taskId?: string;
+          items?: ThreadQueueItem[];
+          revision?: number;
+          queueRevision?: number;
+        };
         if (p.taskId && Array.isArray(p.items)) {
-          queueEpochByTaskRef.current.set(
-            p.taskId,
-            (queueEpochByTaskRef.current.get(p.taskId) ?? 0) + 1,
-          );
-          const cached = taskDetailCacheRef.current.get(p.taskId);
-          if (cached) {
-            cacheTaskDetail({ ...cached, queueItems: p.items });
-          }
-          setTaskDetail((prev) => {
-            if (!prev || prev.task.id !== p.taskId) return prev;
-            const updated = { ...prev, queueItems: p.items! };
-            cacheTaskDetail(updated);
-            return updated;
-          });
+          applyAuthoritativeQueueForTask(p.taskId, p.items, readQueueRevision(p));
         }
       }
       if (frame.type === 'thread.checkpoint.created') {
@@ -1340,6 +1405,7 @@ export function App() {
       if (trailingDetailTimerRef.current !== null) {
         window.clearTimeout(trailingDetailTimerRef.current);
         trailingDetailTimerRef.current = null;
+        trailingDetailTargetRef.current = null;
       }
       if (workspaceRefreshTimerRef.current !== null) {
         window.clearTimeout(workspaceRefreshTimerRef.current);
@@ -1356,6 +1422,7 @@ export function App() {
     scheduleExternalSessionsRefresh,
     scheduleDetailRefresh,
     cacheTaskDetail,
+    applyAuthoritativeQueueForTask,
   ]);
 
   useEffect(() => {
@@ -2373,6 +2440,7 @@ export function App() {
           onSelectSession={handleSelectSession}
           onRefreshWorkspace={refreshWorkspace}
           onRefreshDetail={() => refreshTaskDetail(selectedTaskId)}
+          onSyncTaskQueue={applyAuthoritativeQueueForTask}
           onPrependTaskHistory={handlePrependTaskHistory}
           onDecideApproval={handleDecideApproval}
           onTakeoverExternal={(ext, opts) => handleTakeoverExternal(ext, false, opts)}

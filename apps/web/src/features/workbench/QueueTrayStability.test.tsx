@@ -27,7 +27,14 @@ import {
   type ThreadQueueItem,
 } from '../../lib/api';
 import { Composer } from './Composer';
-import { QueueTray } from './composer/QueueTray';
+import {
+  areQueueItemsEqual,
+  attachQueueRevision,
+  QueueTray,
+  readQueueRevision,
+  reconcileQueueDetailSnapshot,
+  reconcileQueueMutationSnapshot,
+} from './composer/QueueTray';
 
 const NOW_ISO = '2026-12-23T00:43:00.000Z';
 
@@ -122,7 +129,10 @@ const TASK_RUNNING: TaskItem = {
   updatedAt: NOW_ISO,
 };
 
-function makeDetail(queueItems: ThreadQueueItem[] = []): TaskDetailResponse {
+function makeDetail(
+  queueItems: ThreadQueueItem[] = [],
+  queueRevision?: number,
+): TaskDetailResponse {
   return {
     task: TASK_RUNNING,
     sessions: [
@@ -146,8 +156,9 @@ function makeDetail(queueItems: ThreadQueueItem[] = []): TaskDetailResponse {
     comments: [],
     switches: [],
     queueItems,
+    ...(queueRevision !== undefined ? { queueRevision } : {}),
     checkpoints: [],
-  };
+  } as TaskDetailResponse;
 }
 
 function makeUserQueueItem(overrides: Partial<ThreadQueueItem> = {}): ThreadQueueItem {
@@ -934,6 +945,716 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="立即发送第 1 条"]')?.textContent).toContain(
       '发送',
     );
+
+    act(() => root.unmount());
+  });
+
+  it('starts QueueTray as a 375px mobile collapsed bar, auto-expands for editing/paused state, supports touch reorder, and surfaces dismissible action errors', async () => {
+    mockViewport(375, true);
+    const q1 = makeUserQueueItem({ id: 'q_m1', position: 1, prompt: '移动端第一条' });
+    const q2 = makeUserQueueItem({ id: 'q_m2', position: 2, prompt: '移动端第二条' });
+    const onReorderIds = vi.fn(async () => {});
+    let failDeleteOnce = true;
+    const onDelete = vi.fn(async (_id: string): Promise<void> => {
+      if (failDeleteOnce) {
+        failDeleteOnce = false;
+        throw new Error('删除队列项失败');
+      }
+    });
+    const root = createRoot(container);
+
+    const renderTray = (items: ThreadQueueItem[], editingItemId: string | null = null) => {
+      act(() => {
+        root.render(
+          <QueueTray
+            items={items}
+            busy={false}
+            editingItemId={editingItemId}
+            onEditInComposer={vi.fn()}
+            onReorderIds={onReorderIds}
+            onMergeAll={vi.fn(async () => {})}
+            onClearAll={vi.fn(async () => {})}
+            onPromote={vi.fn(async () => {})}
+            onDelete={onDelete}
+            onResume={vi.fn(async () => {})}
+          />,
+        );
+      });
+    };
+
+    renderTray([q1, q2]);
+    // Mobile defaults to a single-line collapsed summary with first-item preview and zero rows
+    expect(container.querySelector('.v3-queue-tray.is-collapsed-bar')).not.toBeNull();
+    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('队列 2');
+    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('移动端第一条');
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(0);
+
+    // Tap summary expands all rows and exposes touch reorder controls
+    act(() => {
+      container.querySelector<HTMLButtonElement>('.v3-queue-collapse-summary')!.click();
+    });
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+    const moveDownBtn = container.querySelector<HTMLButtonElement>('button[aria-label="下移第 1 条"]');
+    expect(moveDownBtn).not.toBeNull();
+    await act(async () => {
+      moveDownBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onReorderIds).toHaveBeenCalledWith([q2.id, q1.id]);
+
+    // Action failure shows inline dismissible alert and keeps all rows intact
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="移除第 1 条"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onDelete).toHaveBeenCalledWith(q1.id);
+    expect(container.querySelector('.v3-queue-inline-error[role="alert"]')?.textContent).toContain(
+      '删除队列项失败',
+    );
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="关闭队列错误"]')!.click();
+    });
+    expect(container.querySelector('.v3-queue-inline-error')).toBeNull();
+
+    // Folding collapses the tray; external editing selection auto-expands it with the editing slot visible
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="收起排队队列"]')!.click();
+    });
+    expect(container.querySelector('.v3-queue-tray.is-collapsed-bar')).not.toBeNull();
+    renderTray([q1, q2], q2.id);
+    expect(container.querySelector('.v3-queue-tray.is-collapsed-bar')).toBeNull();
+    expect(container.querySelector('.v3-queue-row.is-editing-slot')?.textContent).toContain('编辑中');
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+
+    // Paused queue auto-expands with recovery CTA even when previously collapsed
+    renderTray([q1, { ...q2, status: 'paused' }], null);
+    expect(container.querySelector('.v3-queue-tray.is-paused')).not.toBeNull();
+    expect(container.querySelector('.v3-queue-resume-btn')?.textContent).toContain('继续发送');
+
+    act(() => root.unmount());
+  });
+
+  it('enforces monotonic revision rules on pure reconciliation helpers (stale drop, newer detail win, versioned empty convergence)', () => {
+    const q1 = makeUserQueueItem({ id: 'q_r1', position: 1, prompt: '第一条' });
+    const q2 = makeUserQueueItem({ id: 'q_r2', position: 2, prompt: '第二条' });
+
+    expect(readQueueRevision({ queueRevision: 12 })).toBe(12);
+    expect(readQueueRevision({ revision: 7 })).toBe(7);
+    expect(readQueueRevision({ revision: 7.9 })).toBe(7);
+    expect(readQueueRevision({ queueRevision: '9', revision: 4 })).toBe(4);
+    expect(readQueueRevision({ revision: -1 })).toBeNull();
+    expect(readQueueRevision({ revision: Number.NaN })).toBeNull();
+    expect(readQueueRevision({ revision: Number.POSITIVE_INFINITY })).toBeNull();
+    expect(readQueueRevision(null)).toBeNull();
+    expect(readQueueRevision(undefined)).toBeNull();
+
+    // attachQueueRevision never mutates its source and is idempotent for equal revisions
+    const bare = { items: [q1] };
+    const attached = attachQueueRevision(bare, 5);
+    expect(attached).toEqual({ items: [q1], queueRevision: 5 });
+    expect('queueRevision' in bare).toBe(false);
+    expect(attachQueueRevision(attached, 5)).toBe(attached);
+    expect('queueRevision' in attachQueueRevision(attached, null)).toBe(false);
+    expect(attachQueueRevision(bare, null)).toBe(bare);
+
+    // areQueueItemsEqual distinguishes every persisted queue field that QueueTray renders
+    expect(areQueueItemsEqual([q1], [q1])).toBe(true);
+    expect(areQueueItemsEqual([q1], [{ ...q1, prompt: '变了' }])).toBe(false);
+    expect(areQueueItemsEqual([q1], [{ ...q1, status: 'paused' }])).toBe(false);
+    expect(areQueueItemsEqual([q1], [{ ...q1, position: 2 }])).toBe(false);
+    expect(areQueueItemsEqual([q1], [{ ...q1, attachmentCount: 2 }])).toBe(false);
+    expect(
+      areQueueItemsEqual(
+        [{ ...q1, chips: [{ id: 'c1', kind: 'file', label: 'A', value: 'a.ts' }] }],
+        [{ ...q1, chips: [{ id: 'c1', kind: 'file', label: 'B', value: 'a.ts' }] }],
+      ),
+    ).toBe(false);
+
+    // Initial versioned detail -> revision 0 empty
+    const init = reconcileQueueDetailSnapshot(undefined, 0, [], 0);
+    expect(init.accepted).toBe(true);
+    expect(init.revision).toBe(0);
+    expect(init.items).toEqual([]);
+
+    // WS pushes rev 10 ([q1])
+    const m1 = reconcileQueueMutationSnapshot(init.record, [q1], 10);
+    expect(m1.accepted).toBe(true);
+    expect(m1.record.revision).toBe(10);
+
+    // Out-of-order stale WS rev 9 ([]) is dropped
+    const staleWs = reconcileQueueMutationSnapshot(m1.record, [], 9);
+    expect(staleWs.accepted).toBe(false);
+    expect(staleWs.record.revision).toBe(10);
+    expect(staleWs.record.items).toEqual([q1]);
+
+    // Same revision + identical items is an idempotent accept without epoch churn
+    const sameRev = reconcileQueueMutationSnapshot(m1.record, [q1], 10);
+    expect(sameRev.accepted).toBe(true);
+    expect(sameRev.record).toBe(m1.record);
+
+    // Same revision + changed items is accepted with an epoch bump for convergence
+    const sameRevChanged = reconcileQueueMutationSnapshot(m1.record, [q2], 10);
+    expect(sameRevChanged.accepted).toBe(true);
+    expect(sameRevChanged.record).toMatchObject({ revision: 10, epoch: m1.record.epoch + 1, items: [q2] });
+
+    // Versionless mutation preserves the highest known revision while bumping epoch
+    const versionlessMutation = reconcileQueueMutationSnapshot(m1.record, [q2], null);
+    expect(versionlessMutation.accepted).toBe(true);
+    expect(versionlessMutation.record).toMatchObject({ revision: 10, epoch: m1.record.epoch + 1, items: [q2] });
+
+    // Versionless local record accepts its first authoritative revision
+    const fromVersionless = reconcileQueueMutationSnapshot(
+      { revision: null, epoch: 2, items: [q1] },
+      [q1, q2],
+      8,
+    );
+    expect(fromVersionless.accepted).toBe(true);
+    expect(fromVersionless.record).toMatchObject({ revision: 8, epoch: 3, items: [q1, q2] });
+
+    // In-flight detail started BEFORE m1 (reqEpoch = init.record.epoch) but reading newer rev 11 ([q1, q2]) MUST be accepted
+    const newerDetail = reconcileQueueDetailSnapshot(m1.record, init.record.epoch, [q1, q2], 11);
+    expect(newerDetail.accepted).toBe(true);
+    expect(newerDetail.revision).toBe(11);
+    expect(newerDetail.items).toEqual([q1, q2]);
+
+    // Stale detail with rev 10 MUST be rejected even if reqEpoch matched
+    const staleDetail = reconcileQueueDetailSnapshot(newerDetail.record, newerDetail.record.epoch, [q1], 10);
+    expect(staleDetail.accepted).toBe(false);
+    expect(staleDetail.revision).toBe(11);
+    expect(staleDetail.items).toEqual([q1, q2]);
+
+    // Same revision with matching request epoch refreshes items without losing revision;
+    // a stale request epoch indicates a local mutation happened in flight and must be discarded.
+    const sameDetailChanged = reconcileQueueDetailSnapshot(newerDetail.record, newerDetail.record.epoch, [q1], 11);
+    expect(sameDetailChanged.accepted).toBe(true);
+    expect(sameDetailChanged.revision).toBe(11);
+    expect(sameDetailChanged.items).toEqual([q1]);
+    const sameDetailStaleEpoch = reconcileQueueDetailSnapshot(
+      newerDetail.record,
+      newerDetail.record.epoch - 1,
+      [q1],
+      11,
+    );
+    expect(sameDetailStaleEpoch.accepted).toBe(false);
+    expect(sameDetailStaleEpoch.items).toEqual([q1, q2]);
+
+    // Versionless local mutation protects against stale in-flight versioned & versionless details
+    const localVersionless = { revision: null, epoch: 2, items: [q1] };
+    const staleVersionedDetail = reconcileQueueDetailSnapshot(localVersionless, 1, [q1, q2], 9);
+    expect(staleVersionedDetail.accepted).toBe(false);
+    expect(staleVersionedDetail.revision).toBeNull();
+    expect(staleVersionedDetail.items).toEqual([q1]);
+    const staleVersionlessDetail = reconcileQueueDetailSnapshot(localVersionless, 1, [q2], null);
+    expect(staleVersionlessDetail.accepted).toBe(false);
+    expect(staleVersionlessDetail.items).toEqual([q1]);
+    const matchingEpochLegacyDetail = reconcileQueueDetailSnapshot(localVersionless, 2, [q2], null);
+    expect(matchingEpochLegacyDetail.accepted).toBe(true);
+    expect(matchingEpochLegacyDetail.revision).toBeNull();
+    expect(matchingEpochLegacyDetail.items).toEqual([q2]);
+
+    // Versioned empty snapshot after clear (rev 12, []) wins cleanly
+    const cleared = reconcileQueueDetailSnapshot(newerDetail.record, newerDetail.record.epoch, [], 12);
+    expect(cleared.accepted).toBe(true);
+    expect(cleared.revision).toBe(12);
+    expect(cleared.items).toEqual([]);
+  });
+
+  it('rejects out-of-order REST/WS queue snapshots and converges immediately on WSS reconnect & forceReconnect without 5s blind-drop or polling storms', async () => {
+    vi.useFakeTimers();
+    try {
+      mockViewport(1280, false);
+
+      const wsInstances: StubWebSocket[] = [];
+      class StubWebSocket {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        static CLOSED = 3;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onclose: ((e: { code?: number }) => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor() {
+          wsInstances.push(this);
+        }
+        send() {}
+        close() {
+          this.readyState = StubWebSocket.CLOSED;
+        }
+        triggerOpen() {
+          this.readyState = StubWebSocket.OPEN;
+          this.onopen?.();
+        }
+        triggerClose(code = 1006) {
+          this.readyState = StubWebSocket.CLOSED;
+          this.onclose?.({ code });
+        }
+        emitFrame(type: string, payload: unknown) {
+          this.onmessage?.({ data: JSON.stringify(createWSFrame(type as never, payload)) });
+        }
+      }
+      vi.stubGlobal('WebSocket', StubWebSocket);
+
+      vi.spyOn(authApi, 'status').mockResolvedValue({
+        bootstrapped: true,
+        authenticated: true,
+        cfAccessEnabled: false,
+        csrfToken: 'csrf-test',
+        user: USER,
+      });
+      vi.spyOn(hostsApi, 'list').mockResolvedValue({ items: [HOST] });
+      vi.spyOn(projectsApi, 'list').mockResolvedValue({ items: [PROJECT] });
+      vi.spyOn(approvalsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [] as ExternalSessionItem[] });
+      vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
+      vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [TASK_RUNNING] });
+
+      const q1 = makeUserQueueItem({ id: 'q_sync_1', position: 1, prompt: '版本守卫消息一' });
+      const q2 = makeUserQueueItem({ id: 'q_sync_2', position: 2, prompt: '版本守卫消息二' });
+      const q3 = makeUserQueueItem({ id: 'q_sync_3', position: 1, prompt: '重连同步消息三' });
+      const q4 = makeUserQueueItem({ id: 'q_sync_4', position: 2, prompt: '并发新增消息四' });
+
+      let nextDetailResp: TaskDetailResponse = makeDetail([], 0);
+      let deferredDetailResolve: ((d: TaskDetailResponse) => void) | null = null;
+      let holdNextDetail = false;
+      const detailSpy = vi.spyOn(tasksApi, 'detail').mockImplementation(() => {
+        if (holdNextDetail) {
+          holdNextDetail = false;
+          return new Promise<TaskDetailResponse>((resolve) => {
+            deferredDetailResolve = resolve;
+          });
+        }
+        return Promise.resolve(nextDetailResp);
+      });
+
+      let resolveSlowUpdate: ((v: { items: ThreadQueueItem[]; queueRevision: number }) => void) | null = null;
+      vi.spyOn(tasksApi, 'updateQueueItem').mockImplementation(
+        () =>
+          new Promise<{ items: ThreadQueueItem[]; queueRevision: number }>((resolve) => {
+            resolveSlowUpdate = resolve;
+          }) as unknown as Promise<{ items: ThreadQueueItem[] }>,
+      );
+
+      let rejectSlowDelete: ((err: Error) => void) | null = null;
+      vi.spyOn(tasksApi, 'deleteQueueItem').mockImplementation(
+        () =>
+          new Promise<{ items: ThreadQueueItem[] }>((_resolve, reject) => {
+            rejectSlowDelete = reject;
+          }),
+      );
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(<App />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(wsInstances.length).toBe(1);
+      await act(async () => {
+        wsInstances[0]!.triggerOpen();
+        await Promise.resolve();
+      });
+      expect(container.querySelector('.v3-queue-tray')).toBeNull();
+
+      // 1. WS pushes rev 10 ([q1]); immediately emit stale out-of-order WS rev 9 ([]) -> MUST be ignored!
+      await act(async () => {
+        wsInstances[0]!.emitFrame('thread.queue.updated', {
+          taskId: TASK_RUNNING.id,
+          revision: 10,
+          paused: false,
+          items: [q1],
+        });
+        wsInstances[0]!.emitFrame('thread.queue.updated', {
+          taskId: TASK_RUNNING.id,
+          revision: 9,
+          paused: false,
+          items: [],
+        });
+        await Promise.resolve();
+      });
+      expect(container.querySelector('.v3-queue-tray')?.textContent).toContain(q1.prompt);
+
+      // 2. Concurrent REST update (rev 11) resolves AFTER newer WS push (rev 12, [q1, q2]) -> stale rev 11 MUST NOT revert!
+      const editBtn = container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]');
+      expect(editBtn).not.toBeNull();
+      act(() => {
+        editBtn!.click();
+      });
+      const ta = container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      act(() => {
+        setter.call(ta, '旧版本修改内容');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      act(() => {
+        container.querySelector<HTMLButtonElement>('button[aria-label="保存排队指令修改"]')!.click();
+      });
+      expect(resolveSlowUpdate).not.toBeNull();
+
+      // Newer WS frame rev 12 arrives BEFORE slow update REST response (rev 11) finishes
+      await act(async () => {
+        wsInstances[0]!.emitFrame('thread.queue.updated', {
+          taskId: TASK_RUNNING.id,
+          revision: 12,
+          paused: false,
+          items: [q1, q2],
+        });
+        await Promise.resolve();
+      });
+      expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+
+      // Now slow REST update resolves with stale rev 11 -> MUST be dropped!
+      await act(async () => {
+        resolveSlowUpdate!({
+          items: [{ ...q1, prompt: '旧版本修改内容' }],
+          queueRevision: 11,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+      expect(container.querySelector('.v3-queue-tray')?.textContent).toContain(q2.prompt);
+      expect(container.querySelector('.v3-queue-tray')?.textContent).not.toContain('旧版本修改内容');
+
+      // 3. WSS disconnect & reconnect WITHIN 1.5s (< old 5s blind-drop window!):
+      // Server drained queue to empty at rev 13 while offline -> reconnect detail MUST converge immediately!
+      const detailCallsBeforeDisconnect = detailSpy.mock.calls.length;
+      nextDetailResp = makeDetail([], 13);
+      await act(async () => {
+        wsInstances[0]!.triggerClose(1006);
+        vi.advanceTimersByTime(1000);
+        await Promise.resolve();
+      });
+      expect(wsInstances.length).toBeGreaterThanOrEqual(2);
+      const reconnectedWs = wsInstances[wsInstances.length - 1]!;
+      await act(async () => {
+        reconnectedWs.triggerOpen();
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(detailCallsBeforeDisconnect + 1);
+      expect(container.querySelector('.v3-queue-tray')).toBeNull();
+
+      // No polling storm when idle after reconnect
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+        await Promise.resolve();
+      });
+      expect(detailSpy.mock.calls.length).toBe(detailCallsBeforeDisconnect + 1);
+
+      // 4. Slow reconnect detail (rev 14, [q3]) must NOT overwrite a newer live WS push (rev 15, [q3, q4])
+      holdNextDetail = true;
+      await act(async () => {
+        reconnectedWs.triggerClose(1006);
+        vi.advanceTimersByTime(1000);
+        await Promise.resolve();
+      });
+      const ws3 = wsInstances[wsInstances.length - 1]!;
+      await act(async () => {
+        ws3.triggerOpen();
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+      });
+      expect(deferredDetailResolve).not.toBeNull();
+
+      await act(async () => {
+        ws3.emitFrame('thread.queue.updated', {
+          taskId: TASK_RUNNING.id,
+          revision: 15,
+          paused: false,
+          items: [q3, q4],
+        });
+        await Promise.resolve();
+      });
+      expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+
+      // Slow reconnect detail resolves with stale rev 14 ([q3]) -> MUST NOT drop q4!
+      await act(async () => {
+        deferredDetailResolve!(makeDetail([q3], 14));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+      expect(container.querySelector('.v3-queue-tray')?.textContent).toContain(q4.prompt);
+
+      // 5. Failed optimistic delete does NOT roll back over a newer authoritative WS snapshot (rev 16)
+      const delBtn = container.querySelector<HTMLButtonElement>('button[aria-label="移除第 1 条"]');
+      expect(delBtn).not.toBeNull();
+      act(() => {
+        delBtn!.click();
+      });
+      expect(rejectSlowDelete).not.toBeNull();
+      // Newer authoritative WS rev 16 arrives showing only [q4] before delete fails
+      await act(async () => {
+        ws3.emitFrame('thread.queue.updated', {
+          taskId: TASK_RUNNING.id,
+          revision: 16,
+          paused: false,
+          items: [q4],
+        });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        rejectSlowDelete!(new Error('网络抖动'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // Must keep authoritative rev 16 ([q4]), NOT resurrect stale pre-delete [q3, q4]!
+      expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(1);
+      expect(container.querySelector('.v3-queue-tray')?.textContent).toContain(q4.prompt);
+      expect(container.querySelector('.v3-queue-tray')?.textContent).not.toContain(q3.prompt);
+
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rolls back failed pull-edit, reorder, and delete mutations to the last authoritative revision and succeeds on one-click retry', async () => {
+    mockViewport(1280, false);
+
+    const wsInstances: StubWebSocket[] = [];
+    class StubWebSocket {
+      static OPEN = 1;
+      static CONNECTING = 0;
+      static CLOSED = 3;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: ((e: { code?: number }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        wsInstances.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = StubWebSocket.CLOSED;
+      }
+      triggerOpen() {
+        this.readyState = StubWebSocket.OPEN;
+        this.onopen?.();
+      }
+      emitFrame(type: string, payload: unknown) {
+        this.onmessage?.({ data: JSON.stringify(createWSFrame(type as never, payload)) });
+      }
+    }
+    vi.stubGlobal('WebSocket', StubWebSocket);
+
+    vi.spyOn(authApi, 'status').mockResolvedValue({
+      bootstrapped: true,
+      authenticated: true,
+      cfAccessEnabled: false,
+      csrfToken: 'csrf-test',
+      user: USER,
+    });
+    vi.spyOn(hostsApi, 'list').mockResolvedValue({ items: [HOST] });
+    vi.spyOn(projectsApi, 'list').mockResolvedValue({ items: [PROJECT] });
+    vi.spyOn(approvalsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [] as ExternalSessionItem[] });
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
+    vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [TASK_RUNNING] });
+    vi.spyOn(tasksApi, 'detail').mockResolvedValue(makeDetail([], 0));
+
+    const q1 = makeUserQueueItem({ id: 'q_rb_1', position: 1, prompt: '原始排队项一' });
+    const q2 = makeUserQueueItem({ id: 'q_rb_2', position: 2, prompt: '原始排队项二' });
+    const q3 = makeUserQueueItem({ id: 'q_rb_3', position: 2, prompt: '重连恢复的新排队项' });
+    const q1Edited = { ...q1, prompt: '编辑后的排队项一' };
+    const q2First = { ...q2, position: 1 };
+    const q1EditedSecond = { ...q1Edited, position: 2 };
+
+    let failUpdate = true;
+    const updateSpy = vi.spyOn(tasksApi, 'updateQueueItem').mockImplementation(async () => {
+      if (failUpdate) throw new Error('更新排队项网络失败');
+      return { items: [q1Edited, q2], queueRevision: 11 } as never;
+    });
+    let failReorder = true;
+    const reorderSpy = vi.spyOn(tasksApi, 'reorderQueue').mockImplementation(async () => {
+      if (failReorder) throw new Error('重排队列网络失败');
+      return { items: [q2First, q1EditedSecond], queueRevision: 12 } as never;
+    });
+    let failDelete = true;
+    const deleteSpy = vi.spyOn(tasksApi, 'deleteQueueItem').mockImplementation(async () => {
+      if (failDelete) throw new Error('删除排队项网络失败');
+      return { items: [q2First], queueRevision: 13 } as never;
+    });
+
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<App />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(wsInstances.length).toBe(1);
+    await act(async () => {
+      wsInstances[0]!.triggerOpen();
+      await Promise.resolve();
+    });
+
+    // Authoritative WS snapshot rev 10 becomes the baseline queue
+    await act(async () => {
+      wsInstances[0]!.emitFrame('thread.queue.updated', {
+        taskId: TASK_RUNNING.id,
+        revision: 10,
+        paused: false,
+        items: [q1, q2],
+      });
+      await Promise.resolve();
+    });
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+
+    // Type an existing unsent draft so we can verify draft protection through failed edit/retry
+    const ta = container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    act(() => {
+      setter.call(ta, '原有未发送草稿');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // 1. Pull q1 into Composer, edit & save -> RPC fails -> optimistic edit rolls back to original queue item
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!.click();
+    });
+    expect(ta.value).toBe('原始排队项一');
+    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存保护');
+    act(() => {
+      setter.call(ta, '编辑后的排队项一');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="保存排队指令修改"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(updateSpy).toHaveBeenCalledWith(TASK_RUNNING.id, q1.id, {
+      prompt: '编辑后的排队项一',
+      chips: [],
+    });
+    expect(container.querySelector('.cc-composer-feedback-strip.is-error')?.textContent).toContain(
+      '更新排队项网络失败',
+    );
+    expect(container.querySelector('.v3-composer-queue-edit-bar')).not.toBeNull();
+    const retrySaveBtn = container.querySelector<HTMLButtonElement>('button[aria-label="保存排队指令修改"]')!;
+    expect(retrySaveBtn.disabled).toBe(false);
+    expect(retrySaveBtn.getAttribute('aria-busy')).toBeNull();
+    expect(container.querySelector('.v3-queue-tray')?.textContent).toContain('原始排队项一');
+    expect(container.querySelector('.v3-queue-tray')?.textContent).not.toContain('编辑后的排队项一');
+
+    // One-click retry saves edit at rev 11, exits edit mode and restores prior draft
+    failUpdate = false;
+    await act(async () => {
+      retrySaveBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('.v3-composer-queue-edit-bar')).toBeNull();
+    expect(container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')?.value).toBe(
+      '原有未发送草稿',
+    );
+    expect(container.querySelector('.cc-composer-feedback-strip.is-error')).toBeNull();
+    expect(container.querySelector('.v3-queue-tray')?.textContent).toContain('编辑后的排队项一');
+
+    // 2. Drag-reorder failure rolls back order to rev 11; retry commits [q2, q1Edited] at rev 12
+    const dragRow = async (fromIdx: number, toIdx: number) => {
+      const rows = container.querySelectorAll<HTMLDivElement>('.v3-queue-row');
+      const dataTransfer = {
+        effectAllowed: 'move',
+        dropEffect: 'move',
+        setData: vi.fn(),
+        getData: vi.fn(() => rows[fromIdx]!.getAttribute('data-queue-id')),
+      };
+      await act(async () => {
+        const startEvt = new Event('dragstart', { bubbles: true });
+        Object.defineProperty(startEvt, 'dataTransfer', { value: dataTransfer });
+        rows[fromIdx]!.dispatchEvent(startEvt);
+        const overEvt = new Event('dragover', { bubbles: true, cancelable: true });
+        Object.defineProperty(overEvt, 'dataTransfer', { value: dataTransfer });
+        rows[toIdx]!.dispatchEvent(overEvt);
+        const dropEvt = new Event('drop', { bubbles: true, cancelable: true });
+        Object.defineProperty(dropEvt, 'dataTransfer', { value: dataTransfer });
+        rows[toIdx]!.dispatchEvent(dropEvt);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+    await dragRow(0, 1);
+    expect(reorderSpy).toHaveBeenCalledWith(TASK_RUNNING.id, [q2.id, q1.id]);
+    expect(container.querySelector('.cc-composer-feedback-strip.is-error')?.textContent).toContain(
+      '重排队列网络失败',
+    );
+    const rowsAfterFailedReorder = container.querySelectorAll<HTMLDivElement>('.v3-queue-row');
+    expect(rowsAfterFailedReorder[0]?.getAttribute('data-queue-id')).toBe(q1.id);
+    expect(rowsAfterFailedReorder[1]?.getAttribute('data-queue-id')).toBe(q2.id);
+
+    failReorder = false;
+    await dragRow(0, 1);
+    expect(reorderSpy).toHaveBeenCalledTimes(2);
+    const rowsAfterReorder = container.querySelectorAll<HTMLDivElement>('.v3-queue-row');
+    expect(rowsAfterReorder[0]?.getAttribute('data-queue-id')).toBe(q2.id);
+    expect(rowsAfterReorder[1]?.getAttribute('data-queue-id')).toBe(q1.id);
+
+    // 3. Optimistic delete failure restores the removed row and clears undo strip; retry deletes at rev 13
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="移除第 2 条"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deleteSpy).toHaveBeenCalledWith(TASK_RUNNING.id, q1.id);
+    expect(container.querySelector('.cc-composer-feedback-strip.is-error')?.textContent).toContain(
+      '删除排队项网络失败',
+    );
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+    expect(container.querySelector('.v3-queue-undo-btn')).toBeNull();
+
+    failDelete = false;
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="移除第 2 条"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deleteSpy).toHaveBeenCalledTimes(2);
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(1);
+    expect(container.querySelector('.v3-queue-tray')?.textContent).toContain('原始排队项二');
+    expect(container.querySelector('.v3-queue-tray')?.textContent).not.toContain('编辑后的排队项一');
+
+    // 4. Retries preserved monotonic revision tracking: stale WS rev 12 ([q1]) is dropped, rev 14 converges
+    await act(async () => {
+      wsInstances[0]!.emitFrame('thread.queue.updated', {
+        taskId: TASK_RUNNING.id,
+        revision: 12,
+        paused: false,
+        items: [q1],
+      });
+      await Promise.resolve();
+    });
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(1);
+    expect(container.querySelector('.v3-queue-tray')?.textContent).toContain('原始排队项二');
+    await act(async () => {
+      wsInstances[0]!.emitFrame('thread.queue.updated', {
+        taskId: TASK_RUNNING.id,
+        revision: 14,
+        paused: false,
+        items: [q2First, q3],
+      });
+      await Promise.resolve();
+    });
+    expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+    expect(container.querySelector('.v3-queue-tray')?.textContent).toContain('重连恢复的新排队项');
 
     act(() => root.unmount());
   });

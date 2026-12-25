@@ -725,7 +725,7 @@ export function createTaskRoutes(
       comments,
       taskArtifacts,
       switches,
-      queueItems,
+      queueSnapshot,
       checkpoints,
       handoffOverview,
     ] = await Promise.all([
@@ -735,7 +735,9 @@ export function createTaskRoutes(
       db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
       db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
       db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
-      sessionService ? sessionService.listQueue(id) : Promise.resolve([]),
+      sessionService
+        ? sessionService.getQueueSnapshot(id)
+        : Promise.resolve({ items: [], paused: false, queueRevision: 0 }),
       sessionService ? sessionService.listCheckpoints(id) : Promise.resolve([]),
       mcpService ? mcpService.getTaskHandoffOverview(id) : Promise.resolve(null),
     ]);
@@ -762,7 +764,8 @@ export function createTaskRoutes(
       comments,
       artifacts: taskArtifacts,
       switches,
-      queueItems,
+      queueItems: queueSnapshot.items,
+      queueRevision: queueSnapshot.queueRevision,
       checkpoints,
       ...(handoffOverview ? { handoffOverview } : {}),
     });
@@ -1344,10 +1347,14 @@ export function createTaskRoutes(
 
   // Persistent follow-up queue management (M3 Section 3.3)
   router.get('/:id/queue', async (c) => {
-    if (!sessionService) return c.json({ items: [] });
+    if (!sessionService) return c.json({ items: [], paused: false, queueRevision: 0 });
     const id = c.req.param('id');
-    const items = await sessionService.listQueue(id);
-    return c.json({ items, paused: items.some((i) => i.status === 'paused') });
+    const snapshot = await sessionService.getQueueSnapshot(id);
+    return c.json({
+      items: snapshot.items,
+      paused: snapshot.paused,
+      queueRevision: snapshot.queueRevision,
+    });
   });
 
   router.post('/:id/queue/reorder', async (c) => {
