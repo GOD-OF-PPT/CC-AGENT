@@ -987,23 +987,6 @@ function defaultVerifyCommandsForProject(project: ProjectRow): string[] {
   return [];
 }
 
-const WEB_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{ prefix: string; suite: string }> = [
-  { prefix: 'apps/web/src/features/automations/', suite: 'src/features/workbench/LearnAndResidentFeedback.test.tsx' },
-  { prefix: 'apps/web/src/features/usage/', suite: 'src/features/usage/UsageAnalyticsPage.test.tsx' },
-  { prefix: 'apps/web/src/features/settings/', suite: 'src/features/settings/SettingsPage.test.tsx' },
-  { prefix: 'apps/web/src/features/quotas/', suite: 'src/features/quotas/SubscriptionQuotaDashboard.test.tsx' },
-  { prefix: 'apps/web/src/features/workflows/', suite: 'src/features/workflows/WorkflowPage.test.tsx' },
-  { prefix: 'apps/web/src/features/review/', suite: 'src/features/review/DiffReviewView.test.tsx' },
-  { prefix: 'apps/web/src/features/channels/', suite: 'src/features/channels/modelChannels.test.tsx' },
-  { prefix: 'apps/web/src/features/projects/', suite: 'src/features/projects/AddProjectAndMultiHost.test.tsx' },
-  { prefix: 'apps/web/src/components/layout/', suite: 'src/components/layout/iconFirstUnified.test.tsx' },
-  { prefix: 'apps/web/src/components/ui/', suite: 'src/components/ui/StudioSelect.test.tsx' },
-  { prefix: 'apps/web/src/features/workbench/composer/', suite: 'src/features/workbench/ComposerAndSettingsInteractions.test.tsx' },
-  { prefix: 'apps/web/src/features/workbench/timeline/', suite: 'src/features/workbench/timeline/historyPagination.test.tsx' },
-  { prefix: 'apps/web/src/features/workbench/', suite: 'src/features/workbench/InteractionBoundaries.test.tsx' },
-  { prefix: 'apps/web/src/styles/', suite: 'src/lib/theme.test.tsx' },
-];
-
 const CLOUD_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{ prefix: string; suite: string }> = [
   { prefix: 'apps/cloud/src/learning/', suite: 'test/learn-and-resident-evolution.test.ts' },
   { prefix: 'apps/cloud/src/hosts/', suite: 'test/pg-safe-json-and-hub.test.ts' },
@@ -1046,7 +1029,7 @@ const WEB_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{
   { prefix: 'apps/web/src/components/ui/IconFirst', suites: ['src/components/layout/iconFirstUnified.test.tsx'] },
   { prefix: 'apps/web/src/components/ui/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
   { prefix: 'apps/web/src/features/approvals/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
-  { prefix: 'apps/web/src/features/automations/', suites: ['src/features/workbench/WatchdogAndScheduleUI.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/automations/', suites: ['src/features/workbench/LearnAndResidentFeedback.test.tsx', 'src/features/workbench/WatchdogAndScheduleUI.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
   { prefix: 'apps/web/src/features/board/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
   { prefix: 'apps/web/src/features/channels/', suites: ['src/features/channels/modelChannels.test.tsx'] },
   { prefix: 'apps/web/src/features/modals/SettingsModal', suites: ['src/lib/theme.test.tsx', 'src/features/workbench/ComposerAndSettingsInteractions.test.tsx'] },
@@ -1586,7 +1569,14 @@ export class ProjectSelfOptimizationEngine {
           if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
             continue;
           }
-          if (run.candidateTaskId) {
+          const [candTask] = run.candidateTaskId
+            ? await this.db
+                .select({ id: tasks.id })
+                .from(tasks)
+                .where(eq(tasks.id, run.candidateTaskId))
+                .limit(1)
+            : [];
+          if (candTask && run.candidateTaskId) {
             await this.db
               .update(projectOptimizationRuns)
               .set({ status: 'running' })
@@ -1600,6 +1590,10 @@ export class ProjectSelfOptimizationEngine {
             }).catch(() => {});
             reconciled++;
           } else {
+            await this.releaseClaimedFindings(
+              run.id,
+              '四重门禁验证因服务重启中断，问题已释放回待修池',
+            ).catch(() => {});
             await this.db
               .update(projectOptimizationRuns)
               .set({
@@ -1705,7 +1699,7 @@ export class ProjectSelfOptimizationEngine {
         const sessionSettledOk =
           ses?.status === 'idle' || ses?.status === 'released' || ses?.status === 'completed';
         if (sessionSettledOk && run.candidateTaskId) {
-          if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
+          if (!isDiscoveryRun && run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
             continue;
           }
           this.verifyingRunIds.delete(candidateRun.id);

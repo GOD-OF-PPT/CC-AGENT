@@ -2702,7 +2702,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         title: '孤儿 verifying 锁释放回归',
         description: '重启对账应自动释放 in_progress 认领锁',
         evidence: 'projectOptimizer.ts:reconcileStaleRuns',
-        filePathsJson: ['apps/cloud/src/learning/projectOptimizer.ts'],
+        filePathsJson: ['src/billing/retry.ts'],
         status: 'in_progress',
         claimedRunId: orphanRunId,
         attemptCount: 1,

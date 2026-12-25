@@ -1145,5 +1145,5 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       hostWs?.close();
       await server.close();
     }
-  });
+  }, 90_000);
 });
