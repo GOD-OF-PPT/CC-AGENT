@@ -88,6 +88,146 @@ describe('Stage 5 composerTriggers: mid-sentence @/$/slash detection & range rep
     expect(startRemoved.caret).toBe(0);
   });
 
+  it('preserves trailing CJK punctuation, closing brackets, and prose when selecting mid-sentence triggers', () => {
+    // @ after CJK text followed by CJK comma and prose
+    const atCommaText = '请检查@src/App，然后跑测试';
+    const atCommaTrig = detectTriggerAtCaret(atCommaText, '请检查@src/App'.length)!;
+    expect(atCommaTrig).toEqual({
+      trigger: '@',
+      query: 'src/App',
+      start: 3,
+      end: '请检查@src/App'.length,
+    });
+    expect(replaceRange(atCommaText, atCommaTrig.start, atCommaTrig.end, '')).toEqual({
+      text: '请检查，然后跑测试',
+      caret: 3,
+    });
+
+    // Mid-token @ inside fullwidth parentheses extends through `.tsx` but stops before `）`
+    const atParenText = '请看（@src/App.tsx），然后修复';
+    const atParenTrig = detectTriggerAtCaret(atParenText, '请看（@src/Ap'.length)!;
+    expect(atParenTrig).toEqual({
+      trigger: '@',
+      query: 'src/Ap',
+      start: 3,
+      end: '请看（@src/App.tsx'.length,
+    });
+    expect(replaceRange(atParenText, atParenTrig.start, atParenTrig.end, '')).toEqual({
+      text: '请看（），然后修复',
+      caret: 3,
+    });
+
+    // @ directly before CJK prose (no whitespace or punctuation) must not swallow trailing prose
+    const atBareCjk = '请看@然后跑测试';
+    const atBareTrig = detectTriggerAtCaret(atBareCjk, 3)!;
+    expect(atBareTrig).toEqual({ trigger: '@', query: '', start: 2, end: 3 });
+    expect(replaceRange(atBareCjk, atBareTrig.start, atBareTrig.end, '')).toEqual({
+      text: '请看然后跑测试',
+      caret: 2,
+    });
+
+    // Mid-token $ inside CJK brackets stops before `」`
+    const dollarBracket = '请用「$tdd」补全单测';
+    const dollarTrig = detectTriggerAtCaret(dollarBracket, '请用「$td'.length)!;
+    expect(dollarTrig).toEqual({
+      trigger: '$',
+      query: 'td',
+      start: 3,
+      end: '请用「$tdd'.length,
+    });
+    expect(replaceRange(dollarBracket, dollarTrig.start, dollarTrig.end, '')).toEqual({
+      text: '请用「」补全单测',
+      caret: 3,
+    });
+
+    // Fullwidth triggers ＠ / ￥ / ／ followed by CJK punctuation preserve trailing text
+    const fwAt = '请看，＠src/App，再核对';
+    const fwAtTrig = detectTriggerAtCaret(fwAt, '请看，＠src/App'.length)!;
+    expect(replaceRange(fwAt, fwAtTrig.start, fwAtTrig.end, '')).toEqual({
+      text: '请看，，再核对',
+      caret: 3,
+    });
+
+    const fwDollar = '请用：￥tdd，继续';
+    const fwDollarTrig = detectTriggerAtCaret(fwDollar, '请用：￥tdd'.length)!;
+    expect(replaceRange(fwDollar, fwDollarTrig.start, fwDollarTrig.end, '')).toEqual({
+      text: '请用：，继续',
+      caret: 3,
+    });
+
+    const slashComma = '／diff，顺便看看';
+    const slashTrig = detectTriggerAtCaret(slashComma, '／diff'.length)!;
+    expect(slashTrig).toEqual({ trigger: '/', query: 'diff', start: 0, end: 5 });
+    expect(replaceRange(slashComma, slashTrig.start, slashTrig.end, '')).toEqual({
+      text: '，顺便看看',
+      caret: 0,
+    });
+
+    // Trailing English sentence period is preserved while `.tsx` extension stays consumed
+    const enPeriod = 'See @src/App. Next';
+    const enPeriodTrig = detectTriggerAtCaret(enPeriod, 'See @src/App'.length)!;
+    expect(replaceRange(enPeriod, enPeriodTrig.start, enPeriodTrig.end, '')).toEqual({
+      text: 'See . Next',
+      caret: 4,
+    });
+  });
+
+  it('closes trigger detection after punctuation boundaries and isolates chained triggers without spaces', () => {
+    // Caret after trailing CJK punctuation / prose must NOT keep an earlier trigger stuck open
+    expect(detectTriggerAtCaret('请看@src/App，然后跑测试', '请看@src/App，然后跑测试'.length)).toBeNull();
+    expect(detectTriggerAtCaret('（@src/App）', '（@src/App）'.length)).toBeNull();
+    expect(detectTriggerAtCaret('/diff，顺便看看', '/diff，顺便看看'.length)).toBeNull();
+    expect(detectTriggerAtCaret('请看@a，', '请看@a，'.length)).toBeNull();
+
+    // Multiple triggers separated only by CJK punctuation still detect the active second trigger
+    expect(detectTriggerAtCaret('@src/App，再看@docs/b', '@src/App，再看@docs/b'.length)).toEqual({
+      trigger: '@',
+      query: 'docs/b',
+      start: 11,
+      end: 18,
+    });
+    expect(detectTriggerAtCaret('/diff，再看@src', '/diff，再看@src'.length)).toEqual({
+      trigger: '@',
+      query: 'src',
+      start: 8,
+      end: 12,
+    });
+
+    // Mid-path Unix slash and mid-currency caret remain safely ignored
+    expect(detectTriggerAtCaret('/Users/gordon/repo', '/Users'.length)).toBeNull();
+    expect(detectTriggerAtCaret('价格是$100', '价格是$'.length)).toBeNull();
+  });
+
+  it('handles fullwidth ＄ triggers, mid-amount currency carets, caret clamping, and non-empty replacement', () => {
+    expect(detectTriggerAtCaret('请用＄tdd', '请用＄tdd'.length)).toEqual({
+      trigger: '$',
+      query: 'tdd',
+      start: 2,
+      end: 6,
+    });
+
+    // Mid-amount currency carets remain ignored across ASCII & fullwidth currency symbols
+    expect(detectTriggerAtCaret('价格是$100', '价格是$1'.length)).toBeNull();
+    expect(detectTriggerAtCaret('价格是￥50.5', '价格是￥50.'.length)).toBeNull();
+    expect(detectTriggerAtCaret('价格是＄50.5', '价格是＄50.'.length)).toBeNull();
+
+    // Caret clamping + closing punctuation after fullwidth token
+    expect(detectTriggerAtCaret('请看@src', -5)).toBeNull();
+    expect(detectTriggerAtCaret('请看@src', 999)).toEqual({
+      trigger: '@',
+      query: 'src',
+      start: 2,
+      end: 6,
+    });
+    expect(detectTriggerAtCaret('请看（＠src/App）后面', '请看（＠src/App）'.length)).toBeNull();
+
+    // Non-empty insertion keeps surrounding prose and advances caret past inserted text
+    expect(replaceRange('前缀 @x 后缀', 3, 5, '@src/App.tsx')).toEqual({
+      text: '前缀 @src/App.tsx 后缀',
+      caret: 3 + '@src/App.tsx'.length,
+    });
+  });
+
   it('extractFolderCandidates derives unique parent directories and explicit isDir matches', () => {
     const folders = extractFolderCandidates(
       ['apps/web/src/App.tsx', 'apps/web/src/styles/theme.css', 'apps/cloud/src/index.ts'],
