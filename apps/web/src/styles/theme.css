@@ -6317,6 +6317,15 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   overflow: hidden;
 }
 
+.v3-approval-receipt.remote {
+  border-color: var(--blueborder);
+}
+
+.v3-approval-receipt.expired {
+  border-style: dashed;
+  border-color: var(--line);
+}
+
 .v3-approval-receipt-head {
   width: 100%;
   display: flex;
@@ -6343,6 +6352,24 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
 
 .v3-approval-receipt-status.err {
   color: var(--red);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.v3-approval-receipt-status.warn {
+  color: var(--amber);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.v3-approval-receipt-status.info {
+  color: var(--blue);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.v3-approval-receipt-status.muted {
+  color: var(--dim);
   font-weight: 500;
   flex-shrink: 0;
 }
@@ -7364,6 +7391,13 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   border-radius: var(--radius-md);
   background: var(--surface);
   overflow: hidden;
+}
+.v3-question-receipt.status-remote {
+  border-color: var(--blueborder);
+}
+.v3-question-receipt.status-expired {
+  border-style: dashed;
+  border-color: var(--line);
 }
 .v3-question-receipt-body {
   padding: 8px 12px;
@@ -15455,6 +15489,17 @@ select.cc-input.v4-kanban-select {
   color: var(--red);
   font-size: 12px;
   line-height: 1.45;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+  word-break: break-word;
+}
+.v3-q-submit-error-text {
+  flex: 1 1 180px;
+  min-width: 0;
 }
 .cc-composer-feedback-body {
   display: inline-flex;

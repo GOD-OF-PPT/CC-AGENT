@@ -13,12 +13,225 @@ import {
 import { MarkdownContent } from '../../../components/ui/MarkdownContent';
 import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import { Button } from '../../../components/ui/primitives';
-import { tasksApi, type ThreadCheckpointItem } from '../../../lib/api';
+import { ApiError, tasksApi, type ThreadCheckpointItem } from '../../../lib/api';
 import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
 import { useCopyFeedback } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
 import type { InteractiveQuestionItem } from './structuredTools';
 import { classifyTimelineError } from './timelineFormat';
+
+export type ApprovalResolutionKind =
+  | 'pending'
+  | 'readonly_pending'
+  | 'allowed'
+  | 'denied'
+  | 'skipped'
+  | 'remote_resolved'
+  | 'expired_host_interrupted'
+  | 'expired';
+
+export type ApprovalReceiptTone = 'ok' | 'err' | 'warn' | 'info' | 'muted';
+export type ApprovalBadgeTone = 'default' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
+
+export interface ClassifyApprovalResolutionInput {
+  status?: 'pending' | 'allowed' | 'denied' | 'expired' | 'readonly_pending';
+  decisionNote?: string | null;
+  category?: string | null;
+  isQuestion?: boolean;
+  hasAnswers?: boolean;
+  localSkipped?: boolean;
+}
+
+export interface ApprovalResolutionClassification {
+  kind: ApprovalResolutionKind;
+  approvalLabel: string;
+  questionLabel: string;
+  receiptTone: ApprovalReceiptTone;
+  badgeTone: ApprovalBadgeTone;
+  surfaceStateClass: 'pending' | 'allowed' | 'denied' | 'remote' | 'skipped' | 'expired';
+  displayNote: string | null;
+  isSystemInvalidationOrRemote: boolean;
+}
+
+const REMOTE_RESOLVED_NOTE_RE =
+  /^(?:已在远端(?:\/桌面端)?处理|已在其他端处理|approval_resolved_remotely)$/i;
+const HOST_INTERRUPTED_EXPIRED_NOTE_RE =
+  /^(?:已失效[（(]宿主机(?:中断|离线|断连|重启)[^）)]*[）)]|host_(?:interrupted|offline|restarted))$/i;
+const GENERIC_EXPIRED_NOTE_RE =
+  /^(?:已失效(?:[（(][^）)]+[）)])?|已过期|superseded_by_[a-z0-9_]+|session\s+cancelled)$/i;
+const SKIPPED_QUESTION_NOTE_RE = /^(?:用户跳过提问|已跳过提问|skipped)$/i;
+
+function humanizeSystemDecisionNote(rawNote: string): string | null {
+  if (!rawNote) return null;
+  if (/^superseded_by_executor_switch$/i.test(rawNote)) {
+    return '切换执行器后原待审批项已自动失效';
+  }
+  if (/^approval_resolved_remotely$/i.test(rawNote)) {
+    return '已在远端/桌面端处理';
+  }
+  if (/^session\s+cancelled$/i.test(rawNote)) {
+    return '宿主机会话已取消，审批已失效';
+  }
+  return rawNote;
+}
+
+export function isApprovalConflictOrGoneError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    if (err.status === 404 || err.status === 409) return true;
+    return /already\s+resolved|already\s+decided|Approval not found|已失效|已在远端|已不存在|not\s+active|not\s+pending/i.test(
+      err.message || '',
+    );
+  }
+  if (err instanceof Error) {
+    return /already\s+resolved|already\s+decided|Approval not found|not\s+active|not\s+pending/i.test(
+      err.message || '',
+    );
+  }
+  return false;
+}
+
+export function classifyApprovalResolution(
+  input: ClassifyApprovalResolutionInput,
+): ApprovalResolutionClassification {
+  const rawNote = typeof input.decisionNote === 'string' ? input.decisionNote.trim() : '';
+  const displayNote = humanizeSystemDecisionNote(rawNote);
+  const isMergeReview =
+    input.category === 'optimization_review' || input.category === 'acceptance_disposal';
+
+  if (input.status === 'readonly_pending' && !input.hasAnswers && !input.localSkipped) {
+    return {
+      kind: 'readonly_pending',
+      approvalLabel: isMergeReview ? '待确认合入（只读）' : '待审批（只读）',
+      questionLabel: '待处理（只读）',
+      receiptTone: 'warn',
+      badgeTone: 'amber',
+      surfaceStateClass: 'pending',
+      displayNote,
+      isSystemInvalidationOrRemote: false,
+    };
+  }
+
+  if (input.status === 'pending' && !input.hasAnswers && !input.localSkipped) {
+    return {
+      kind: 'pending',
+      approvalLabel: isMergeReview ? '待确认合入' : '待审批',
+      questionLabel: '待你回答',
+      receiptTone: 'warn',
+      badgeTone: 'amber',
+      surfaceStateClass: 'pending',
+      displayNote,
+      isSystemInvalidationOrRemote: false,
+    };
+  }
+
+  if (
+    input.status === 'allowed' ||
+    (Boolean(input.isQuestion) &&
+      Boolean(input.hasAnswers) &&
+      !input.localSkipped &&
+      input.status !== 'denied')
+  ) {
+    return {
+      kind: 'allowed',
+      approvalLabel: isMergeReview ? '已批准合入' : '已允许',
+      questionLabel: '✓ 已回答',
+      receiptTone: 'ok',
+      badgeTone: 'green',
+      surfaceStateClass: 'allowed',
+      displayNote,
+      isSystemInvalidationOrRemote: false,
+    };
+  }
+
+  if (REMOTE_RESOLVED_NOTE_RE.test(rawNote)) {
+    return {
+      kind: 'remote_resolved',
+      approvalLabel: '已在远端处理',
+      questionLabel: '已在远端处理',
+      receiptTone: 'info',
+      badgeTone: 'blue',
+      surfaceStateClass: 'remote',
+      displayNote,
+      isSystemInvalidationOrRemote: true,
+    };
+  }
+
+  if (HOST_INTERRUPTED_EXPIRED_NOTE_RE.test(rawNote)) {
+    return {
+      kind: 'expired_host_interrupted',
+      approvalLabel: '已失效（宿主机中断）',
+      questionLabel: '已失效（宿主机中断）',
+      receiptTone: 'muted',
+      badgeTone: 'default',
+      surfaceStateClass: 'expired',
+      displayNote,
+      isSystemInvalidationOrRemote: true,
+    };
+  }
+
+  if (GENERIC_EXPIRED_NOTE_RE.test(rawNote)) {
+    return {
+      kind: 'expired',
+      approvalLabel: '已失效',
+      questionLabel: '已失效',
+      receiptTone: 'muted',
+      badgeTone: 'default',
+      surfaceStateClass: 'expired',
+      displayNote,
+      isSystemInvalidationOrRemote: true,
+    };
+  }
+
+  if (input.localSkipped || SKIPPED_QUESTION_NOTE_RE.test(rawNote)) {
+    return {
+      kind: 'skipped',
+      approvalLabel: '已跳过',
+      questionLabel: '已跳过',
+      receiptTone: 'warn',
+      badgeTone: 'amber',
+      surfaceStateClass: 'skipped',
+      displayNote,
+      isSystemInvalidationOrRemote: false,
+    };
+  }
+
+  if (input.status === 'expired' || input.status === undefined) {
+    return {
+      kind: 'expired',
+      approvalLabel: '已失效',
+      questionLabel: rawNote ? '已失效' : '未作答（已过期）',
+      receiptTone: 'muted',
+      badgeTone: 'default',
+      surfaceStateClass: 'expired',
+      displayNote,
+      isSystemInvalidationOrRemote: Boolean(rawNote),
+    };
+  }
+
+  if (input.isQuestion) {
+    return {
+      kind: 'skipped',
+      approvalLabel: '已跳过',
+      questionLabel: '已跳过',
+      receiptTone: 'warn',
+      badgeTone: 'amber',
+      surfaceStateClass: 'skipped',
+      displayNote,
+      isSystemInvalidationOrRemote: false,
+    };
+  }
+
+  return {
+    kind: 'denied',
+    approvalLabel: isMergeReview ? '已驳回丢弃' : '已拒绝',
+    questionLabel: '已跳过',
+    receiptTone: 'err',
+    badgeTone: 'red',
+    surfaceStateClass: 'denied',
+    displayNote,
+    isSystemInvalidationOrRemote: false,
+  };
+}
 
 export interface StructuredQuestionAnswerPayload {
   answers: Record<string, string>;
@@ -81,6 +294,7 @@ function parseResolvedNoteToAnswerMap(
   if (trimmed.startsWith('{')) {
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const rawSecrets = new Set<string>();
       if (Array.isArray(obj.answersByIndex)) {
         for (const entry of obj.answersByIndex) {
           if (!entry || typeof entry !== 'object') continue;
@@ -91,18 +305,43 @@ function parseResolvedNoteToAnswerMap(
             : [];
           if (idx >= 0 && ansList.length > 0) {
             const isSec = Boolean(e.isSecret || questions?.[idx]?.isSecret);
+            if (isSec) {
+              for (const rawAns of ansList) {
+                if (rawAns && rawAns !== '••••••') rawSecrets.add(rawAns);
+              }
+            }
             byIndex[idx] = isSec ? '••••••' : ansList.join('、');
           }
         }
       }
-      if (typeof obj.summary === 'string' && obj.summary.trim()) {
-        return { summary: obj.summary.trim(), byIndex };
+      const answerLines: string[] = [];
+      if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
+        for (const [k, v] of Object.entries(obj.answers as Record<string, unknown>)) {
+          const rawVal = String(v ?? '').trim();
+          const qIdx =
+            questions?.findIndex(
+              (q) => q.question === k || q.id === k || q.header === k,
+            ) ?? -1;
+          const isSec = qIdx >= 0 && Boolean(questions?.[qIdx]?.isSecret);
+          if (isSec && rawVal && rawVal !== '••••••') {
+            rawSecrets.add(rawVal);
+          }
+          const safeVal = isSec ? '••••••' : rawVal;
+          if (qIdx >= 0 && byIndex[qIdx] === undefined && safeVal) {
+            byIndex[qIdx] = safeVal;
+          }
+          answerLines.push(`- ${k}: ${safeVal}`);
+        }
       }
-      if (obj.answers && typeof obj.answers === 'object') {
-        const entries = Object.entries(obj.answers as Record<string, unknown>)
-          .map(([k, v]) => `- ${k}: ${String(v ?? '')}`)
-          .filter(Boolean);
-        if (entries.length > 0) return { summary: entries.join('\n'), byIndex };
+      if (typeof obj.summary === 'string' && obj.summary.trim()) {
+        let safeSummary = obj.summary.trim();
+        for (const secret of rawSecrets) {
+          safeSummary = safeSummary.split(secret).join('••••••');
+        }
+        return { summary: safeSummary, byIndex };
+      }
+      if (answerLines.length > 0) {
+        return { summary: answerLines.join('\n'), byIndex };
       }
     } catch {
       // fall through to plain text
@@ -325,6 +564,7 @@ export function QuestionCard({
   onSubmitStructured,
   onSkip,
   onRequestCollapse,
+  onDismiss,
   onBusyChange,
 }: {
   questions: InteractiveQuestionItem[];
@@ -349,6 +589,7 @@ export function QuestionCard({
   ) => Promise<void>;
   onSkip?: () => Promise<void>;
   onRequestCollapse?: () => void;
+  onDismiss?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
   const [internalDraft, setInternalDraft] = useState<QuestionDraftState>(createEmptyQuestionDraft);
@@ -371,12 +612,35 @@ export function QuestionCard({
   const [localSkipped, setLocalSkipped] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitConflictHint, setSubmitConflictHint] = useState(false);
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
   const skipConfirm = useConfirmArm(3500);
   const advanceTimerRef = useRef<number | null>(null);
   const freeInputRef = useRef<HTMLInputElement | null>(null);
   const stepperRef = useRef<HTMLDivElement | null>(null);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+
+  const questionSetSignature = useMemo(
+    () => questions.map((q, idx) => `${q.id ?? idx}:${q.question}`).join('\u0001'),
+    [questions],
+  );
+  const prevQuestionSetSignatureRef = useRef(questionSetSignature);
+  useEffect(() => {
+    if (prevQuestionSetSignatureRef.current === questionSetSignature) return;
+    prevQuestionSetSignatureRef.current = questionSetSignature;
+    setSubmitted(false);
+    setLocalSkipped(false);
+    setSubmitting(false);
+    setSubmitError(null);
+    setSubmitConflictHint(false);
+    setReceiptOpen(false);
+    setLocalResolvedByIdx({});
+    if (!controlledDraft) {
+      setInternalDraft(createEmptyQuestionDraft());
+    }
+  }, [questionSetSignature, controlledDraft]);
 
   useEffect(() => {
     onBusyChange?.(submitting);
@@ -384,6 +648,7 @@ export function QuestionCard({
 
   useEffect(() => {
     return () => {
+      onBusyChangeRef.current?.(false);
       if (advanceTimerRef.current !== null) {
         window.clearTimeout(advanceTimerRef.current);
       }
@@ -398,17 +663,21 @@ export function QuestionCard({
       ?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
   }, [isStepped, activeQ]);
 
+  const activeQuestionForFocus = questions[activeQ];
+  const activeFreeTextFocusKey =
+    activeQuestionForFocus && activeQuestionForFocus.options.length === 0
+      ? `${activeQ}:${activeQuestionForFocus.id ?? ''}:${activeQuestionForFocus.question}`
+      : null;
+
   // Auto-focus free-text-only input on fine-pointer desktops when docked
   useEffect(() => {
-    if (variant !== 'docked' || !interactive || submitted) return;
-    const cur = questions[activeQ];
-    if (!cur || cur.options.length > 0) return;
+    if (variant !== 'docked' || !interactive || submitted || !activeFreeTextFocusKey) return;
     if (!isFinePointerDevice()) return;
     const id = window.setTimeout(() => {
       freeInputRef.current?.focus();
     }, 30);
     return () => window.clearTimeout(id);
-  }, [variant, interactive, submitted, activeQ, questions]);
+  }, [variant, interactive, submitted, activeFreeTextFocusKey]);
 
   const recommendedByIdx = useMemo(() => {
     const map: Record<number, string> = {};
@@ -454,23 +723,22 @@ export function QuestionCard({
 
   const hasResolvedAnswers = Boolean(resolvedAnswers && resolvedAnswers.length > 0);
   const hasAnyResolvedAnswer = hasResolvedAnswers || Object.keys(answerByIndex).length > 0;
-  const isSkippedReceipt =
-    localSkipped ||
-    resolvedStatus === 'denied' ||
-    Boolean(resolvedNote && /跳过提问|用户跳过/.test(resolvedNote));
-  const isReadonlyPendingReceipt =
-    !interactive &&
-    !submitted &&
-    !isSkippedReceipt &&
-    !hasAnyResolvedAnswer &&
-    resolvedStatus === 'readonly_pending';
-  const isExpiredUnansweredReceipt =
-    !interactive &&
-    !submitted &&
-    !isSkippedReceipt &&
-    !isReadonlyPendingReceipt &&
-    !hasAnyResolvedAnswer &&
-    (resolvedStatus === 'expired' || resolvedStatus === undefined);
+  const effectiveStatus = submitted
+    ? localSkipped
+      ? 'denied'
+      : 'allowed'
+    : resolvedStatus;
+  const resolution = useMemo(
+    () =>
+      classifyApprovalResolution({
+        status: effectiveStatus,
+        decisionNote: resolvedNote,
+        isQuestion: true,
+        hasAnswers: hasAnyResolvedAnswer || (submitted && !localSkipped),
+        localSkipped,
+      }),
+    [effectiveStatus, resolvedNote, hasAnyResolvedAnswer, submitted, localSkipped],
+  );
   const isAnswered = !interactive || submitted || hasResolvedAnswers;
   const showReceiptBody = forceExpand || receiptOpen;
 
@@ -483,22 +751,8 @@ export function QuestionCard({
         ? `${answerByIndex[0].slice(0, 48)}…`
         : answerByIndex[0]
       : '';
-    const receiptStatusCls = isSkippedReceipt
-      ? 'warn'
-      : isReadonlyPendingReceipt
-        ? 'warn'
-        : isExpiredUnansweredReceipt
-          ? 'muted'
-          : 'ok';
-    const receiptStatusLabel = isSkippedReceipt
-      ? '已跳过'
-      : isReadonlyPendingReceipt
-        ? '待处理（只读）'
-        : isExpiredUnansweredReceipt
-          ? '未作答（已过期）'
-          : '✓ 已回答';
     return (
-      <div className="v3-question-receipt">
+      <div className={`v3-question-receipt status-${resolution.surfaceStateClass}`}>
         <button
           type="button"
           className="v3-approval-receipt-head"
@@ -506,8 +760,8 @@ export function QuestionCard({
           aria-expanded={showReceiptBody}
         >
           <ChevronRightIcon size={11} className={`v3-chev-svg ${showReceiptBody ? 'open' : ''}`} />
-          <span className={`v3-approval-receipt-status ${receiptStatusCls}`}>
-            {receiptStatusLabel}
+          <span className={`v3-approval-receipt-status ${resolution.receiptTone}`}>
+            {resolution.questionLabel}
           </span>
           <span className="v3-approval-receipt-title">
             {firstTitle}
@@ -547,14 +801,23 @@ export function QuestionCard({
                 </div>
               );
             })}
-            {resolvedSummary && Object.keys(answerByIndex).length === 0 && (
-              <pre
-                className="cc-code-block"
-                style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
-              >
-                {resolvedSummary}
-              </pre>
-            )}
+            {resolution.isSystemInvalidationOrRemote &&
+              resolution.displayNote &&
+              Object.keys(answerByIndex).length === 0 && (
+                <div className="v3-approval-receipt-note">备注：{resolution.displayNote}</div>
+              )}
+            {!resolution.isSystemInvalidationOrRemote &&
+              resolvedSummary &&
+              Object.keys(answerByIndex).length === 0 && (
+                <pre
+                  className="cc-code-block"
+                  style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
+                >
+                  {questions.some((q) => q.isSecret) && !resolvedSummary.includes('••••••')
+                    ? '••••••'
+                    : resolvedSummary}
+                </pre>
+              )}
           </div>
         )}
       </div>
@@ -614,6 +877,7 @@ export function QuestionCard({
 
   function applyRecommendedOptions() {
     setSubmitError(null);
+    setSubmitConflictHint(false);
     updateDraft((prev) => {
       const nextSel = { ...prev.selectedByIdx };
       const nextCustom = { ...prev.customByIdx };
@@ -684,6 +948,7 @@ export function QuestionCard({
     const payload = buildAnswerPayload();
     setSubmitting(true);
     setSubmitError(null);
+    setSubmitConflictHint(false);
     try {
       if (onSubmitStructured) {
         await onSubmitStructured(payload, payload.summary);
@@ -699,7 +964,16 @@ export function QuestionCard({
       setLocalResolvedByIdx(nextLocal);
       setSubmitted(true);
     } catch (err) {
-      setSubmitError(formatUiError(err, '提交回答失败，请重试'));
+      const isConflict = isApprovalConflictOrGoneError(err);
+      setSubmitConflictHint(isConflict);
+      setSubmitError(
+        formatUiError(
+          err,
+          isConflict
+            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
+            : '提交回答失败，请重试',
+        ),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -709,12 +983,22 @@ export function QuestionCard({
     if (!onSkip || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
+    setSubmitConflictHint(false);
     try {
       await onSkip();
       setLocalSkipped(true);
       setSubmitted(true);
     } catch (err) {
-      setSubmitError(formatUiError(err, '跳过提问失败，请重试'));
+      const isConflict = isApprovalConflictOrGoneError(err);
+      setSubmitConflictHint(isConflict);
+      setSubmitError(
+        formatUiError(
+          err,
+          isConflict
+            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
+            : '跳过提问失败，请重试',
+        ),
+      );
     } finally {
       setSubmitting(false);
     }
@@ -999,7 +1283,18 @@ export function QuestionCard({
 
       {submitError && (
         <div className="v3-q-submit-error" role="alert">
-          {submitError}
+          <span className="v3-q-submit-error-text">{submitError}</span>
+          {submitConflictHint && (onDismiss || onRequestCollapse) && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                (onDismiss ?? onRequestCollapse)?.();
+              }}
+            >
+              关闭并查看最新状态
+            </Button>
+          )}
         </div>
       )}
 

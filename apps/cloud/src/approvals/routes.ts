@@ -5,14 +5,14 @@ import {
   type ApprovalDecisionCommand,
   type SequencedEventEnvelope,
 } from '@cc-agent/protocol';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
-import { approvals, tasks } from '../db/schema.js';
+import { approvals, sessions, tasks } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import type { LearningAndEvolutionService } from '../learning/service.js';
 import type { PushService } from '../push/service.js';
@@ -169,6 +169,101 @@ export function redactSecretQuestionNote(
   } catch {
     return '••••••';
   }
+}
+
+export type ApprovalHttpErrorStatus = 400 | 404 | 409 | 502 | 503 | 504;
+
+export class ApprovalDecisionError extends Error {
+  readonly httpStatus: ApprovalHttpErrorStatus;
+  readonly code: string;
+
+  constructor(
+    httpStatus: ApprovalHttpErrorStatus,
+    message: string,
+    code = 'approval_decision_failed',
+  ) {
+    super(message);
+    this.name = 'ApprovalDecisionError';
+    this.httpStatus = httpStatus;
+    this.code = code;
+  }
+}
+
+type HostApproveRpcFailure =
+  | { kind: 'offline'; httpStatus: 503; code: 'host_offline'; message: string }
+  | { kind: 'timeout'; httpStatus: 504; code: 'host_rpc_timeout'; message: string }
+  | {
+      kind: 'remote_resolved';
+      httpStatus: 409;
+      code: 'approval_not_pending';
+      message: string;
+      persistedNote: string;
+    }
+  | {
+      kind: 'session_inactive';
+      httpStatus: 409;
+      code: 'session_inactive';
+      message: string;
+      persistedNote: string;
+    }
+  | { kind: 'rpc_failed'; httpStatus: 502; code: 'host_rpc_failed'; message: string };
+
+function classifyHostApproveRpcFailure(
+  err: unknown,
+  hostOnline: boolean,
+): HostApproveRpcFailure {
+  const raw = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  if (
+    /approval request .* not pending|already resolved|unknown approval|no pending approval/i.test(
+      raw,
+    )
+  ) {
+    return {
+      kind: 'remote_resolved',
+      httpStatus: 409,
+      code: 'approval_not_pending',
+      persistedNote: '已在远端/桌面端处理',
+      message: '该审批或提问已在远端处理或不再挂起，当前卡片已同步最新状态。',
+    };
+  }
+  if (
+    /session .* not active|session .* is not active|session not found|no such session|unknown session|process is not running|subprocess exited/i.test(
+      raw,
+    )
+  ) {
+    return {
+      kind: 'session_inactive',
+      httpStatus: 409,
+      code: 'session_inactive',
+      persistedNote: '已失效（宿主机会话已结束）',
+      message: '宿主机会话已结束或中断，该审批单已失效；请关闭弹层并在对话中发送消息继续恢复。',
+    };
+  }
+  if (/timed?\s*out|timeout|deadline exceeded/i.test(raw)) {
+    return {
+      kind: 'timeout',
+      httpStatus: 504,
+      code: 'host_rpc_timeout',
+      message: '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。',
+    };
+  }
+  if (
+    !hostOnline ||
+    /\b(?:offline|not connected)\b|disconnected|server shutting down|cannot reach host/i.test(raw)
+  ) {
+    return {
+      kind: 'offline',
+      httpStatus: 503,
+      code: 'host_offline',
+      message: '目标宿主机当前离线，审批尚未投递，请确认 cc-host 在线后原位重试。',
+    };
+  }
+  return {
+    kind: 'rpc_failed',
+    httpStatus: 502,
+    code: 'host_rpc_failed',
+    message: `宿主机审批投递失败（${raw || '未知错误'}），已回滚为待处理，请重试。`,
+  };
 }
 
 export type CustomApprovalDecisionHandler = (info: {
@@ -388,10 +483,167 @@ export class ApprovalService {
     }
 
     if (!handledByCustom) {
+      // Forward resolution (with unredacted note for secret questions) to suspended Host adapter channel
+      // BEFORE transitioning task status to `running` or broadcasting a success receipt.
+      if (!row.rpcRequestId.startsWith('mcp_')) {
+        const isHostCurrentlyOnline = () =>
+          typeof this.hub.isHostOnline === 'function' ? this.hub.isHostOnline(row.hostId) : true;
+        try {
+          if (!isHostCurrentlyOnline()) {
+            throw new Error(`Host ${row.hostId} is offline`);
+          }
+          await this.hub.requestHost(
+            row.hostId,
+            createWSFrame<ApprovalDecisionCommand>('session.approve', {
+              approvalId: row.id,
+              sessionId: row.sessionId,
+              rpcRequestId: row.rpcRequestId,
+              decision,
+              note,
+            }),
+            10_000,
+          );
+        } catch (rpcErr) {
+          const failure = classifyHostApproveRpcFailure(rpcErr, isHostCurrentlyOnline());
+          if (
+            failure.kind === 'offline' ||
+            failure.kind === 'timeout' ||
+            failure.kind === 'rpc_failed'
+          ) {
+            await this.db
+              .update(approvals)
+              .set({
+                status: 'pending',
+                decisionNote: null,
+                resolvedAt: null,
+              })
+              .where(eq(approvals.id, approvalId));
+            throw new ApprovalDecisionError(failure.httpStatus, failure.message, failure.code);
+          }
+
+          // 409 permanent convergence: host session already ended or request was already handled remotely
+          const settleAt = new Date();
+          await this.db
+            .update(approvals)
+            .set({
+              status: 'denied',
+              decisionNote: failure.persistedNote,
+              resolvedAt: settleAt,
+            })
+            .where(eq(approvals.id, approvalId));
+          this.hub.broadcastToClients(
+            createWSFrame('approval.updated', {
+              approvalId: row.id,
+              taskId: row.taskId,
+              sessionId: row.sessionId,
+              status: 'denied',
+              decision: 'deny',
+              note: failure.persistedNote,
+              decisionNote: failure.persistedNote,
+            }),
+          );
+
+          if (failure.kind === 'session_inactive') {
+            await this.db
+              .update(sessions)
+              .set({ status: 'interrupted', endedAt: settleAt })
+              .where(
+                and(
+                  eq(sessions.id, row.sessionId),
+                  inArray(sessions.status, ['starting', 'running', 'waiting_approval']),
+                ),
+              );
+            const siblingPending = await this.db
+              .select({
+                id: approvals.id,
+                taskId: approvals.taskId,
+                sessionId: approvals.sessionId,
+                rpcRequestId: approvals.rpcRequestId,
+              })
+              .from(approvals)
+              .where(
+                and(eq(approvals.sessionId, row.sessionId), eq(approvals.status, 'pending')),
+              );
+            for (const sib of siblingPending) {
+              if (sib.rpcRequestId.startsWith('mcp_')) continue;
+              const sibClaimed = await this.db
+                .update(approvals)
+                .set({
+                  status: 'denied',
+                  decisionNote: failure.persistedNote,
+                  resolvedAt: settleAt,
+                })
+                .where(and(eq(approvals.id, sib.id), eq(approvals.status, 'pending')))
+                .returning({ id: approvals.id });
+              if (sibClaimed.length > 0) {
+                this.hub.broadcastToClients(
+                  createWSFrame('approval.updated', {
+                    approvalId: sib.id,
+                    taskId: sib.taskId,
+                    sessionId: sib.sessionId,
+                    status: 'denied',
+                    decision: 'deny',
+                    note: failure.persistedNote,
+                    decisionNote: failure.persistedNote,
+                  }),
+                );
+              }
+            }
+          }
+
+          const remainingBlocking = await this.db
+            .select({ id: approvals.id })
+            .from(approvals)
+            .where(
+              and(
+                eq(approvals.taskId, row.taskId),
+                eq(approvals.status, 'pending'),
+                ne(approvals.category, 'optimization_review'),
+              ),
+            )
+            .limit(1);
+          if (remainingBlocking.length === 0) {
+            const [sesRow] = await this.db
+              .select({ status: sessions.status })
+              .from(sessions)
+              .where(eq(sessions.id, row.sessionId))
+              .limit(1);
+            const convergedTaskStatus =
+              failure.kind === 'remote_resolved' &&
+              (!sesRow || sesRow.status === 'running' || sesRow.status === 'starting')
+                ? 'running'
+                : sesRow?.status === 'failed'
+                  ? 'failed'
+                  : 'review';
+            const transitioned = await this.db
+              .update(tasks)
+              .set({ status: convergedTaskStatus, updatedAt: settleAt })
+              .where(and(eq(tasks.id, row.taskId), eq(tasks.status, 'waiting_approval')))
+              .returning({ id: tasks.id });
+            if (transitioned.length > 0) {
+              this.hub.broadcastToClients(
+                createWSFrame('task.updated', {
+                  taskId: row.taskId,
+                  status: convergedTaskStatus,
+                }),
+              );
+            }
+          }
+
+          throw new ApprovalDecisionError(failure.httpStatus, failure.message, failure.code);
+        }
+      }
+
       const remaining = await this.db
         .select({ id: approvals.id })
         .from(approvals)
-        .where(and(eq(approvals.taskId, row.taskId), eq(approvals.status, 'pending')))
+        .where(
+          and(
+            eq(approvals.taskId, row.taskId),
+            eq(approvals.status, 'pending'),
+            ne(approvals.category, 'optimization_review'),
+          ),
+        )
         .limit(1);
       if (remaining.length === 0) {
         const transitioned = await this.db
@@ -407,23 +659,6 @@ export class ApprovalService {
             }),
           );
         }
-      }
-
-      // Forward resolution (with unredacted note for secret questions) to suspended Host adapter channel
-      if (!row.rpcRequestId.startsWith('mcp_')) {
-        await this.hub
-          .requestHost(
-            row.hostId,
-            createWSFrame<ApprovalDecisionCommand>('session.approve', {
-              approvalId: row.id,
-              sessionId: row.sessionId,
-              rpcRequestId: row.rpcRequestId,
-              decision,
-              note,
-            }),
-            10_000,
-          )
-          .catch(() => {});
       }
     }
 
@@ -518,6 +753,9 @@ export function createApprovalRoutes(db: AppDb, approvalService: ApprovalService
       );
       return c.json(res);
     } catch (err) {
+      if (err instanceof ApprovalDecisionError) {
+        return c.json({ error: err.message, code: err.code }, err.httpStatus);
+      }
       return c.json({ error: (err as Error).message }, 400);
     }
   });
