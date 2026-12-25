@@ -25,9 +25,10 @@ import {
   TerminalIcon,
 } from '../../components/ui/icons';
 import { MarkdownContent } from '../../components/ui/MarkdownContent';
-import { Badge, Banner, Button, HarnessBadge, StatusDot, StudioSelect } from '../../components/ui/primitives';
+import { Badge, Banner, Button, HarnessBadge, StatePanel, StatusDot, StudioSelect } from '../../components/ui/primitives';
 import { EFFORT_LABELS } from '../../lib/modelCatalog';
-import { useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR } from '../../lib/useModalFocus';
 import { copyTextToClipboard, isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
 import { formatUiError } from '../../lib/uiError';
 import {
@@ -452,25 +453,51 @@ export function RightInspectorDock({
   const dirReqSeqRef = useRef(0);
   const fileReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
+  const diffActionSeqRef = useRef(0);
+  const inFlightDiffScopeRef = useRef<string | null>(null);
+  const diffLoadedScopeKeyRef = useRef<string | null>(null);
+  const diffFilesRef = useRef<GitDiffFile[]>([]);
+  const diffActionBusyRef = useRef(false);
+  const pendingCommentIdsRef = useRef<Record<string, boolean>>({});
   const onDiffStatsChangeRef = useRef(onDiffStatsChange);
   onDiffStatsChangeRef.current = onDiffStatsChange;
 
   // Persistent terminal mount flag (keeps live PTY across tab switches)
   const [terminalMounted, setTerminalMounted] = useState(() => activeTab === 'terminal');
 
+  const targetKey =
+    target.kind === 'task'
+      ? `task:${target.task.id}`
+      : target.kind === 'external'
+        ? `ext:${target.session.id}`
+        : `prj:${target.project?.id ?? 'none'}`;
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
+  const prevTargetKeyRef = useRef(targetKey);
+
   // Code Review inline diff, multi-line annotation, viewed/noise filtering, Commit/PR & Rewind state
-  const [diffScope, setDiffScope] = useState<'working' | 'turn'>('working');
-  const [selectedTurnSeq, setSelectedTurnSeq] = useState<number | null>(null);
+  const [diffScopeState, setDiffScopeState] = useState<{
+    targetKey: string;
+    scope: 'working' | 'turn';
+    turnSeq: number | null;
+  }>(() =>
+    requestedTurnSeq && requestedTurnSeq.seq > 0
+      ? { targetKey, scope: 'turn', turnSeq: requestedTurnSeq.turnSeq }
+      : { targetKey, scope: 'working', turnSeq: null },
+  );
   const [diffFiles, setDiffFiles] = useState<GitDiffFile[]>([]);
   const [diffStats, setDiffStats] = useState({ add: 0, del: 0 });
+  const [diffLoadedScopeKey, setDiffLoadedScopeKey] = useState<string | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
-  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffLoadError, setDiffLoadError] = useState<{ scopeKey: string; message: string } | null>(null);
+  const [diffActionError, setDiffActionError] = useState<string | null>(null);
   const [hideNoiseFiles, setHideNoiseFiles] = useState(false);
   const [diffFileQuery, setDiffFileQuery] = useState('');
   const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>({});
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [expandedDiffLines, setExpandedDiffLines] = useState<Record<string, boolean>>({});
   const mergeConfirm = useConfirmArm(3500);
+  const deleteNoteConfirm = useKeyedConfirmArm(3500);
   const diffCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [draftRange, setDraftRange] = useState<{
     filePath: string;
@@ -512,18 +539,30 @@ export function RightInspectorDock({
   const [ledgerGoalDraft, setLedgerGoalDraft] = useState('');
 
   const activeTask = target.kind === 'task' ? target.task : null;
+  const activeTaskId = activeTask?.id ?? null;
+  const activeTaskIdRef = useRef(activeTaskId);
+  activeTaskIdRef.current = activeTaskId;
   const activeDetail = target.kind === 'task' ? target.detail : null;
   const checkpoints = useMemo<ThreadCheckpointItem[]>(
     () => propCheckpoints ?? activeDetail?.checkpoints ?? [],
     [propCheckpoints, activeDetail?.checkpoints],
   );
-
-  const targetKey =
-    target.kind === 'task'
-      ? `task:${target.task.id}`
-      : target.kind === 'external'
-        ? `ext:${target.session.id}`
-        : `prj:${target.project?.id ?? 'none'}`;
+  const isDiffScopeForCurrentTarget = diffScopeState.targetKey === targetKey;
+  const diffScope: 'working' | 'turn' = isDiffScopeForCurrentTarget ? diffScopeState.scope : 'working';
+  const selectedTurnSeq: number | null = isDiffScopeForCurrentTarget ? diffScopeState.turnSeq : null;
+  const effectiveTurnSeq = diffScope === 'turn' ? selectedTurnSeq : null;
+  const currentDiffScopeKey = activeTaskId
+    ? effectiveTurnSeq !== null
+      ? `${activeTaskId}::turn::${effectiveTurnSeq}`
+      : `${activeTaskId}::working`
+    : null;
+  const hasLoadedCurrentScope = Boolean(currentDiffScopeKey && diffLoadedScopeKey === currentDiffScopeKey);
+  const activeDiffLoadError =
+    diffLoadError && diffLoadError.scopeKey === currentDiffScopeKey ? diffLoadError.message : null;
+  const hasPreservedDiffFiles = hasLoadedCurrentScope && diffFiles.length > 0;
+  const isBlockingLoadError = Boolean(activeDiffLoadError) && !hasPreservedDiffFiles;
+  const isBlockingLoading =
+    (diffLoading || (!hasLoadedCurrentScope && !activeDiffLoadError)) && !hasPreservedDiffFiles;
 
   const defaultRootLabel =
     target.kind === 'task'
@@ -568,6 +607,7 @@ export function RightInspectorDock({
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (hasActiveConfirmArm()) return;
         e.preventDefault();
         e.stopPropagation();
         restoreGitMenuFocusRef.current = true;
@@ -586,40 +626,58 @@ export function RightInspectorDock({
   }, [gitMenuOpen, mergeConfirm.disarm]);
 
   useEffect(() => {
-    if (!confirmRewindTarget) return;
+    if (hidden || activeTab !== 'diff' || !confirmRewindTarget || gitMenuOpen) return;
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (hasActiveConfirmArm()) return;
         e.preventDefault();
         e.stopPropagation();
-        if (!diffActionBusy) {
+        if (!diffActionBusy && !diffActionBusyRef.current) {
           setConfirmRewindTarget(null);
         }
       }
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [confirmRewindTarget, diffActionBusy]);
+  }, [hidden, activeTab, confirmRewindTarget, gitMenuOpen, diffActionBusy]);
 
-  // Switch to specific turn checkpoint diff when requested from TurnRollupCard
   useEffect(() => {
-    if (!requestedTurnSeq || requestedTurnSeq.seq <= 0) return;
-    setDiffScope('turn');
-    setSelectedTurnSeq(requestedTurnSeq.turnSeq);
-  }, [requestedTurnSeq?.seq, requestedTurnSeq?.turnSeq]);
-
-  // Keep selectedTurnSeq aligned to latest non-zero checkpoint
-  useEffect(() => {
-    if (checkpoints.length === 0) {
-      setSelectedTurnSeq(null);
-      if (diffScope === 'turn') setDiffScope('working');
+    if (
+      hidden ||
+      activeTab !== 'diff' ||
+      !draftRange ||
+      gitMenuOpen ||
+      confirmRewindTarget ||
+      deleteNoteConfirm.armedKey !== null
+    ) {
       return;
     }
-    setSelectedTurnSeq((cur) => {
-      if (cur !== null && checkpoints.some((c) => c.turnSeq === cur)) return cur;
-      return checkpoints[checkpoints.length - 1]?.turnSeq ?? null;
-    });
-  }, [checkpoints, diffScope]);
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        if (hasActiveConfirmArm() || document.querySelector(CHILD_DISMISSIBLE_POPOVER_SELECTOR)) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (!diffActionBusy && !diffActionBusyRef.current) {
+          setDraftRange(null);
+          setDraftCommentBody('');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [
+    hidden,
+    activeTab,
+    draftRange,
+    gitMenuOpen,
+    confirmRewindTarget,
+    deleteNoteConfirm.armedKey,
+    diffActionBusy,
+  ]);
 
   const loadDirectory = useCallback(
     async (nextSubPath: string) => {
@@ -749,42 +807,91 @@ export function RightInspectorDock({
     [target],
   );
 
-  const loadDiffNow = useCallback(async () => {
-    if (target.kind !== 'task') return;
-    const reqSeq = ++diffReqSeqRef.current;
-    setDiffLoading(true);
-    setDiffError(null);
-    try {
-      const res =
-        diffScope === 'turn' && selectedTurnSeq !== null
-          ? await tasksApi.checkpointDiff(target.task.id, selectedTurnSeq, 'turn')
-          : await tasksApi.diff(target.task.id);
-      if (diffReqSeqRef.current !== reqSeq) return;
-      setDiffFiles(res.files ?? []);
-      setDiffStats({ add: res.totalAdditions ?? 0, del: res.totalDeletions ?? 0 });
-      if (diffScope === 'working') {
-        onDiffStatsChangeRef.current?.({
-          files: Array.isArray(res.files) ? res.files.length : 0,
-          add: res.totalAdditions ?? 0,
-          del: res.totalDeletions ?? 0,
+  const loadDiffNow = useCallback(
+    async (options?: { force?: boolean }): Promise<boolean> => {
+      if (!activeTaskId || !currentDiffScopeKey) return false;
+      const force = Boolean(options?.force);
+      if (!force && inFlightDiffScopeRef.current === currentDiffScopeKey) {
+        return false;
+      }
+      const scopeKey = currentDiffScopeKey;
+      const isTurnScope = effectiveTurnSeq !== null;
+      const preserveExistingForScope =
+        diffLoadedScopeKeyRef.current === scopeKey && diffFilesRef.current.length > 0;
+
+      const reqSeq = ++diffReqSeqRef.current;
+      inFlightDiffScopeRef.current = scopeKey;
+      setDiffLoading(true);
+      setDiffLoadError(null);
+      if (!preserveExistingForScope) {
+        diffFilesRef.current = [];
+        diffLoadedScopeKeyRef.current = null;
+        setDiffFiles([]);
+        setDiffStats({ add: 0, del: 0 });
+        setDiffLoadedScopeKey(null);
+      }
+      try {
+        const res =
+          isTurnScope && effectiveTurnSeq !== null
+            ? await tasksApi.checkpointDiff(activeTaskId, effectiveTurnSeq, 'turn')
+            : await tasksApi.diff(activeTaskId);
+        if (diffReqSeqRef.current !== reqSeq) return false;
+        const nextFiles = Array.isArray(res.files) ? res.files : [];
+        const nextStats = { add: res.totalAdditions ?? 0, del: res.totalDeletions ?? 0 };
+        diffFilesRef.current = nextFiles;
+        diffLoadedScopeKeyRef.current = scopeKey;
+        setDiffFiles(nextFiles);
+        setDiffStats(nextStats);
+        setDiffLoadedScopeKey(scopeKey);
+        setDiffLoadError(null);
+        if (!isTurnScope) {
+          onDiffStatsChangeRef.current?.({
+            files: nextFiles.length,
+            add: nextStats.add,
+            del: nextStats.del,
+          });
+        }
+        return true;
+      } catch (err) {
+        if (diffReqSeqRef.current !== reqSeq) return false;
+        if (!preserveExistingForScope) {
+          diffFilesRef.current = [];
+          diffLoadedScopeKeyRef.current = null;
+          setDiffFiles([]);
+          setDiffStats({ add: 0, del: 0 });
+          setDiffLoadedScopeKey(null);
+          if (!isTurnScope) {
+            onDiffStatsChangeRef.current?.(null);
+          }
+        }
+        setDiffLoadError({
+          scopeKey,
+          message: formatUiError(err, isTurnScope ? '无法加载本轮回合 Diff' : '无法加载实时 Git Diff'),
         });
+        return false;
+      } finally {
+        if (diffReqSeqRef.current === reqSeq) {
+          inFlightDiffScopeRef.current = null;
+          setDiffLoading(false);
+        }
       }
-    } catch (err) {
-      if (diffReqSeqRef.current !== reqSeq) return;
-      setDiffFiles([]);
-      setDiffError(err instanceof Error ? err.message : '无法加载实时 Git Diff');
-    } finally {
-      if (diffReqSeqRef.current === reqSeq) {
-        setDiffLoading(false);
-      }
-    }
-  }, [target, diffScope, selectedTurnSeq]);
+    },
+    [activeTaskId, currentDiffScopeKey, effectiveTurnSeq],
+  );
 
   // Reset & reload directory when target changes
   useEffect(() => {
+    const targetChanged = prevTargetKeyRef.current !== targetKey;
+    prevTargetKeyRef.current = targetKey;
     dirReqSeqRef.current++;
     fileReqSeqRef.current++;
     diffReqSeqRef.current++;
+    diffActionSeqRef.current++;
+    inFlightDiffScopeRef.current = null;
+    diffLoadedScopeKeyRef.current = null;
+    diffFilesRef.current = [];
+    diffActionBusyRef.current = false;
+    pendingCommentIdsRef.current = {};
     setSubPath('');
     setEntries([]);
     setSelectedFile(null);
@@ -806,13 +913,24 @@ export function RightInspectorDock({
     setExpandedDiffLines({});
     setDiffFiles([]);
     setDiffStats({ add: 0, del: 0 });
-    setDiffScope('working');
-    setDiffError(null);
+    setDiffLoadedScopeKey(null);
+    if (targetChanged) {
+      setDiffScopeState({
+        targetKey,
+        scope: 'working',
+        turnSeq: checkpoints.length > 0 ? (checkpoints[checkpoints.length - 1]?.turnSeq ?? null) : null,
+      });
+    }
+    setDiffLoadError(null);
+    setDiffActionError(null);
     setDiffNotice(null);
     setPrCreatedInfo(null);
     setDiffLoading(false);
+    setDiffActionBusy(false);
+    setDraftingPr(false);
     setPendingCommentIds({});
     mergeConfirm.disarm();
+    deleteNoteConfirm.disarm();
     setCommitDrawerOpen(false);
     setCommitMessage('');
     setPrDrawerOpen(false);
@@ -833,6 +951,37 @@ export function RightInspectorDock({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetKey]);
+
+  // Switch to specific turn checkpoint diff when requested from TurnRollupCard
+  useEffect(() => {
+    if (!requestedTurnSeq || requestedTurnSeq.seq <= 0) return;
+    const curTargetKey = targetKeyRef.current;
+    const nextTurnSeq = requestedTurnSeq.turnSeq;
+    setDiffScopeState((cur) =>
+      cur.targetKey === curTargetKey && cur.scope === 'turn' && cur.turnSeq === nextTurnSeq
+        ? cur
+        : { targetKey: curTargetKey, scope: 'turn', turnSeq: nextTurnSeq },
+    );
+  }, [requestedTurnSeq?.seq, requestedTurnSeq?.turnSeq]);
+
+  // Keep selectedTurnSeq aligned to latest non-zero checkpoint
+  useEffect(() => {
+    setDiffScopeState((cur) => {
+      const curForTarget = cur.targetKey === targetKey;
+      const curScope = curForTarget ? cur.scope : 'working';
+      const curTurnSeq = curForTarget ? cur.turnSeq : null;
+      if (checkpoints.length === 0) {
+        if (curForTarget && curScope === 'working' && curTurnSeq === null) return cur;
+        return { targetKey, scope: 'working', turnSeq: null };
+      }
+      const nextTurnSeq =
+        curTurnSeq !== null && checkpoints.some((c) => c.turnSeq === curTurnSeq)
+          ? curTurnSeq
+          : (checkpoints[checkpoints.length - 1]?.turnSeq ?? null);
+      if (curForTarget && curScope === cur.scope && nextTurnSeq === curTurnSeq) return cur;
+      return { targetKey, scope: curScope, turnSeq: nextTurnSeq };
+    });
+  }, [checkpoints, targetKey]);
 
   // Notify parent workbench of loaded file paths for `@` file mention autocomplete
   useEffect(() => {
@@ -931,9 +1080,9 @@ export function RightInspectorDock({
 
   // Load inline git diff when Diff tab is active on a Task
   useEffect(() => {
-    if (activeTab !== 'diff' || target.kind !== 'task') return;
+    if (activeTab !== 'diff' || !activeTaskId) return;
     void loadDiffNow();
-  }, [activeTab, targetKey, loadDiffNow]);
+  }, [activeTab, activeTaskId, loadDiffNow]);
 
   const visibleEntries = useMemo(() => {
     const q = fileFilter.trim().toLowerCase();
@@ -1013,7 +1162,7 @@ export function RightInspectorDock({
     side: 'old' | 'new',
     shiftKey: boolean,
   ) {
-    if (lineNum <= 0) return;
+    if (lineNum <= 0 || diffActionBusyRef.current) return;
     const touchRangeExtend =
       !isFinePointerDevice() &&
       draftRange &&
@@ -1023,174 +1172,302 @@ export function RightInspectorDock({
     if ((shiftKey || touchRangeExtend) && draftRange && draftRange.filePath === filePath) {
       const norm = normalizeLineRange(draftRange.startLine, lineNum);
       setDraftRange({ filePath, startLine: norm.startLine, endLine: norm.endLine, side });
+    } else if (
+      draftRange &&
+      draftRange.filePath === filePath &&
+      draftRange.startLine === lineNum &&
+      !draftRange.endLine &&
+      draftRange.side === side
+    ) {
+      return;
     } else {
       setDraftRange({ filePath, startLine: lineNum, side });
       setDraftCommentBody('');
     }
   }
 
-  async function saveDraftComment() {
-    if (!activeTask || !draftRange || !draftCommentBody.trim()) return;
-    setDiffActionBusy(true);
-    setDiffError(null);
+  async function refreshAfterDiffWrite(
+    successMsg: string,
+    partialRefreshMsg: string,
+    reqTaskId: string,
+  ) {
+    let detailOk = true;
     try {
-      await tasksApi.addComment(activeTask.id, {
+      await onRefreshDetail();
+    } catch {
+      detailOk = false;
+    }
+    if (activeTaskIdRef.current !== reqTaskId) return;
+    const diffOk = await loadDiffNow({ force: true });
+    if (activeTaskIdRef.current !== reqTaskId) return;
+    setDiffNotice(!detailOk || !diffOk ? partialRefreshMsg : successMsg);
+  }
+
+  async function saveDraftComment() {
+    if (!activeTask || !draftRange || !draftCommentBody.trim() || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
+    setDiffActionBusy(true);
+    setDiffActionError(null);
+    setDiffNotice(null);
+    try {
+      await tasksApi.addComment(reqTaskId, {
         filePath: draftRange.filePath,
         lineNumber: draftRange.startLine,
         ...(draftRange.endLine ? { endLine: draftRange.endLine } : {}),
         side: draftRange.side,
         body: draftCommentBody.trim(),
       });
+      if (activeTaskIdRef.current !== reqTaskId) return;
       setDraftRange(null);
       setDraftCommentBody('');
       try {
         await onRefreshDetail();
       } catch {
-        setDiffNotice('批注已保存，但刷新详情失败，请稍后手动刷新');
+        if (activeTaskIdRef.current === reqTaskId) {
+          setDiffNotice('批注已保存，但刷新详情失败，请稍后手动刷新');
+        }
       }
     } catch (err) {
-      setDiffError(formatUiError(err, '保存批注失败'));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '保存批注失败'));
+      }
     } finally {
-      setDiffActionBusy(false);
+      if (diffActionSeqRef.current === actionSeq) {
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
+    }
+  }
+
+  async function handleSendCommentsInline() {
+    if (!activeTask || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const harness = activeTask.harness;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
+    setDiffActionBusy(true);
+    setDiffActionError(null);
+    setDiffNotice(null);
+    try {
+      const res = await tasksApi.sendComments(reqTaskId);
+      if (activeTaskIdRef.current !== reqTaskId) return;
+      setDiffNotice(`已打包 ${res.sentCount} 条行级/多行批注发回 ${harness} 修订`);
+      try {
+        await onRefreshDetail();
+      } catch {
+        if (activeTaskIdRef.current === reqTaskId) {
+          setDiffNotice(`已发送 ${res.sentCount} 条批注，但刷新详情失败，请稍后刷新`);
+        }
+      }
+    } catch (err) {
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '发送批注失败'));
+      }
+    } finally {
+      if (diffActionSeqRef.current === actionSeq) {
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
     }
   }
 
   async function handleCommitInline() {
-    if (!activeTask) return;
+    if (!activeTask || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
     setDiffActionBusy(true);
-    setDiffError(null);
+    setDiffActionError(null);
     setDiffNotice(null);
     setPrCreatedInfo(null);
     try {
-      await tasksApi.finish(activeTask.id, 'commit', commitMessage.trim() || undefined);
+      await tasksApi.finish(reqTaskId, 'commit', commitMessage.trim() || undefined);
+      if (activeTaskIdRef.current !== reqTaskId) return;
       setCommitDrawerOpen(false);
       setCommitMessage('');
       setDiffNotice('已提交当前工作区变更');
-      try {
-        await onRefreshDetail();
-        await loadDiffNow();
-      } catch {
-        setDiffNotice('已提交当前工作区变更，但刷新最新 Diff 失败，请稍后手动刷新');
-      }
+      await refreshAfterDiffWrite(
+        '已提交当前工作区变更',
+        '已提交当前工作区变更，但刷新最新 Diff 失败，请稍后手动刷新',
+        reqTaskId,
+      );
     } catch (err) {
-      setDiffError(formatUiError(err, '提交失败'));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '提交失败'));
+      }
     } finally {
-      setDiffActionBusy(false);
+      if (diffActionSeqRef.current === actionSeq) {
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
     }
   }
 
   async function handleMergeInline() {
-    if (!activeTask) return;
+    if (!activeTask || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const branchName = activeTask.branchName || '分支';
+    const baseBranch = activeTask.baseBranch;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
     setDiffActionBusy(true);
-    setDiffError(null);
+    setDiffActionError(null);
     setDiffNotice(null);
     setPrCreatedInfo(null);
     try {
-      await tasksApi.finish(activeTask.id, 'merge');
-      setDiffNotice(`已将 ${activeTask.branchName || '分支'} 合并回 ${activeTask.baseBranch}`);
-      try {
-        await onRefreshDetail();
-        await loadDiffNow();
-      } catch {
-        setDiffNotice(`已合并回 ${activeTask.baseBranch}，但刷新最新状态失败，请稍后手动刷新`);
-      }
+      await tasksApi.finish(reqTaskId, 'merge');
+      if (activeTaskIdRef.current !== reqTaskId) return;
+      const successMsg = `已将 ${branchName} 合并回 ${baseBranch}`;
+      setDiffNotice(successMsg);
+      await refreshAfterDiffWrite(
+        successMsg,
+        `已合并回 ${baseBranch}，但刷新最新状态失败，请稍后手动刷新`,
+        reqTaskId,
+      );
     } catch (err) {
-      setDiffError(formatUiError(err, '合并收尾失败'));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '合并收尾失败'));
+      }
     } finally {
-      setDiffActionBusy(false);
+      if (diffActionSeqRef.current === actionSeq) {
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
     }
   }
 
   async function handleOpenPrInline() {
-    if (!activeTask) return;
+    if (!activeTask || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
     setDiffActionBusy(true);
     setDraftingPr(true);
-    setDiffError(null);
+    setDiffActionError(null);
     try {
-      const draft = await tasksApi.draftPr(activeTask.id);
+      const draft = await tasksApi.draftPr(reqTaskId);
+      if (activeTaskIdRef.current !== reqTaskId) return;
       setPrTitle(draft.title);
       setPrBody(draft.body);
       setPrDrawerOpen(true);
     } catch (err) {
-      setDiffError(formatUiError(err, '自动草拟 PR 失败'));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '自动草拟 PR 失败'));
+      }
     } finally {
-      setDraftingPr(false);
-      setDiffActionBusy(false);
+      if (diffActionSeqRef.current === actionSeq) {
+        setDraftingPr(false);
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
     }
   }
 
   async function handleCreatePrInline() {
-    if (!activeTask || !prTitle.trim()) return;
+    if (!activeTask || !prTitle.trim() || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
     setDiffActionBusy(true);
-    setDiffError(null);
+    setDiffActionError(null);
     setDiffNotice(null);
     setPrCreatedInfo(null);
     try {
-      const res = await tasksApi.createPr(activeTask.id, {
+      const res = await tasksApi.createPr(reqTaskId, {
         title: prTitle.trim(),
         body: prBody,
       });
+      if (activeTaskIdRef.current !== reqTaskId) return;
       setPrDrawerOpen(false);
       setPrCreatedInfo({ number: res.number, url: res.url });
       setDiffNotice(`已推送分支并创建 PR #${res.number}`);
       try {
         await onRefreshDetail();
       } catch {
-        setDiffNotice(`已创建 PR #${res.number}，但刷新详情失败，请稍后手动刷新`);
+        if (activeTaskIdRef.current === reqTaskId) {
+          setDiffNotice(`已创建 PR #${res.number}，但刷新详情失败，请稍后手动刷新`);
+        }
       }
     } catch (err) {
-      setDiffError(formatUiError(err, '创建 PR 失败'));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '创建 PR 失败'));
+      }
     } finally {
-      setDiffActionBusy(false);
+      if (diffActionSeqRef.current === actionSeq) {
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
     }
   }
 
   async function handleCaptureManualCheckpoint() {
-    if (!activeTask) return;
+    if (!activeTask || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
     setDiffActionBusy(true);
-    setDiffError(null);
+    setDiffActionError(null);
     setDiffNotice(null);
     try {
-      const ck = await tasksApi.captureCheckpoint(activeTask.id, '手动快照');
+      const ck = await tasksApi.captureCheckpoint(reqTaskId, '手动快照');
+      if (activeTaskIdRef.current !== reqTaskId) return;
       setDiffNotice(`已写入隐藏 Ref 检查点 #${ck.turnSeq}（${ck.refName}）`);
       try {
         await onRefreshDetail();
       } catch {
-        setDiffNotice(`已写入检查点 #${ck.turnSeq}，但刷新列表失败，请稍后重试`);
+        if (activeTaskIdRef.current === reqTaskId) {
+          setDiffNotice(`已写入检查点 #${ck.turnSeq}，但刷新列表失败，请稍后重试`);
+        }
       }
     } catch (err) {
-      setDiffError(formatUiError(err, '捕获检查点失败'));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '捕获检查点失败'));
+      }
     } finally {
-      setDiffActionBusy(false);
+      if (diffActionSeqRef.current === actionSeq) {
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
     }
   }
 
   async function handleExecuteRewind() {
-    if (!activeTask || !confirmRewindTarget) return;
+    if (!activeTask || !confirmRewindTarget || diffActionBusyRef.current) return;
+    const reqTaskId = activeTask.id;
+    const targetTurnSeq = confirmRewindTarget.turnSeq;
+    const restoreFiles = rewindRestoreFiles;
+    const actionSeq = ++diffActionSeqRef.current;
+    diffActionBusyRef.current = true;
     setDiffActionBusy(true);
-    setDiffError(null);
+    setDiffActionError(null);
     setDiffNotice(null);
     try {
-      const res = await tasksApi.rewind(activeTask.id, {
-        turnSeq: confirmRewindTarget.turnSeq,
-        restoreFiles: rewindRestoreFiles,
+      const res = await tasksApi.rewind(reqTaskId, {
+        turnSeq: targetTurnSeq,
+        restoreFiles,
       });
+      if (activeTaskIdRef.current !== reqTaskId) return;
       setConfirmRewindTarget(null);
-      setDiffNotice(
-        res.restoreFiles
-          ? `已原子回退至检查点 #${res.turnSeq}（已恢复 ${res.restoredFiles} 个工作区文件）`
-          : `已回退对话上下文至检查点 #${res.turnSeq}（工作区文件保持不变）`,
+      const successMsg = res.restoreFiles
+        ? `已原子回退至检查点 #${res.turnSeq}（已恢复 ${res.restoredFiles} 个工作区文件）`
+        : `已回退对话上下文至检查点 #${res.turnSeq}（工作区文件保持不变）`;
+      setDiffNotice(successMsg);
+      await refreshAfterDiffWrite(
+        successMsg,
+        `已回退至检查点 #${res.turnSeq}，但刷新状态失败，请稍后手动刷新`,
+        reqTaskId,
       );
-      try {
-        await onRefreshDetail();
-        await loadDiffNow();
-      } catch {
-        setDiffNotice(`已回退至检查点 #${res.turnSeq}，但刷新状态失败，请稍后手动刷新`);
-      }
     } catch (err) {
-      setDiffError(formatUiError(err, '回退检查点失败'));
+      if (activeTaskIdRef.current === reqTaskId) {
+        setDiffActionError(formatUiError(err, '回退检查点失败'));
+      }
     } finally {
-      setDiffActionBusy(false);
+      if (diffActionSeqRef.current === actionSeq) {
+        diffActionBusyRef.current = false;
+        setDiffActionBusy(false);
+      }
     }
   }
 
@@ -1253,8 +1530,6 @@ export function RightInspectorDock({
     () => diffFiles.filter((f) => Boolean(viewedFiles[f.path])).length,
     [diffFiles, viewedFiles],
   );
-
-  const deleteNoteConfirm = useKeyedConfirmArm(3500);
 
   const handleCodeLineClick = (lineNum: number, shiftKey: boolean) => {
     if (!selectedFile || lineNum <= 0) return;
@@ -1521,6 +1796,15 @@ export function RightInspectorDock({
             <button
               type="button"
               className="cc-dock-close"
+              disabled={
+                activeTab === 'diff'
+                  ? diffLoading
+                  : activeTab === 'files'
+                    ? isMobileDrillDetail
+                      ? fileLoading
+                      : filesLoading
+                    : false
+              }
               onClick={() => {
                 if (activeTab === 'diff') {
                   void loadDiffNow();
@@ -2042,7 +2326,13 @@ export function RightInspectorDock({
                     <button
                       type="button"
                       className={diffScope === 'working' ? 'active' : ''}
-                      onClick={() => setDiffScope('working')}
+                      onClick={() =>
+                        setDiffScopeState((cur) => ({
+                          targetKey,
+                          scope: 'working',
+                          turnSeq: cur.targetKey === targetKey ? cur.turnSeq : null,
+                        }))
+                      }
                     >
                       未提交 / 分支
                     </button>
@@ -2051,7 +2341,14 @@ export function RightInspectorDock({
                       className={diffScope === 'turn' ? 'active' : ''}
                       disabled={checkpoints.length === 0}
                       title={checkpoints.length === 0 ? '暂无回合检查点（需 cc-host v0.3.0+）' : '按隐藏 Ref 仅查看单轮作者改动'}
-                      onClick={() => setDiffScope('turn')}
+                      onClick={() => {
+                        const nextTurnSeq =
+                          selectedTurnSeq !== null && checkpoints.some((c) => c.turnSeq === selectedTurnSeq)
+                            ? selectedTurnSeq
+                            : (checkpoints[checkpoints.length - 1]?.turnSeq ?? null);
+                        if (nextTurnSeq === null) return;
+                        setDiffScopeState({ targetKey, scope: 'turn', turnSeq: nextTurnSeq });
+                      }}
                     >
                       本轮 Turn
                     </button>
@@ -2061,7 +2358,15 @@ export function RightInspectorDock({
                     <StudioSelect
                       variant="inline"
                       value={String(selectedTurnSeq ?? '')}
-                      onChange={(val) => setSelectedTurnSeq(Number(val))}
+                      onChange={(val) => {
+                        const nextTurn = Number(val);
+                        if (!Number.isFinite(nextTurn)) return;
+                        setDiffScopeState((cur) => ({
+                          targetKey,
+                          scope: cur.targetKey === targetKey ? cur.scope : 'turn',
+                          turnSeq: nextTurn,
+                        }));
+                      }}
                       ariaLabel="选择回合检查点"
                       options={checkpoints.map((ck) => ({
                         value: String(ck.turnSeq),
@@ -2070,8 +2375,14 @@ export function RightInspectorDock({
                     />
                   )}
 
-                  <Badge tone="green">+{diffStats.add}</Badge>
-                  <Badge tone="red">-{diffStats.del}</Badge>
+                  {isBlockingLoadError ? (
+                    <Badge tone="red">加载失败</Badge>
+                  ) : hasLoadedCurrentScope ? (
+                    <>
+                      <Badge tone="green">+{diffStats.add}</Badge>
+                      <Badge tone="red">-{diffStats.del}</Badge>
+                    </>
+                  ) : null}
                 </div>
 
                 <div className="v3-diff-toolbar-right">
@@ -2193,27 +2504,12 @@ export function RightInspectorDock({
                     type="button"
                     size="sm"
                     variant="primary"
+                    loading={diffActionBusy}
+                    loadingLabel="发送中…"
                     disabled={diffActionBusy}
-                    onClick={async () => {
-                      setDiffActionBusy(true);
-                      setDiffError(null);
-                      setDiffNotice(null);
-                      try {
-                        const res = await tasksApi.sendComments(activeTask.id);
-                        setDiffNotice(`已打包 ${res.sentCount} 条行级/多行批注发回 ${activeTask.harness} 修订`);
-                        try {
-                          await onRefreshDetail();
-                        } catch {
-                          setDiffNotice(`已发送 ${res.sentCount} 条批注，但刷新详情失败，请稍后刷新`);
-                        }
-                      } catch (err) {
-                        setDiffError(formatUiError(err, '发送批注失败'));
-                      } finally {
-                        setDiffActionBusy(false);
-                      }
-                    }}
+                    onClick={() => void handleSendCommentsInline()}
                   >
-                    {diffActionBusy ? '发送中…' : `发回 ${unsentComments} 条批注`}
+                    {`发回 ${unsentComments} 条批注`}
                   </Button>
                   {onAttachReviewComments && activeDetail && (
                     <Button
@@ -2242,7 +2538,12 @@ export function RightInspectorDock({
                 <div className="v3-diff-subcard">
                   <div className="v3-diff-subcard-head">
                     <strong>提交当前工作区变更</strong>
-                    <button type="button" className="cc-mini-btn" onClick={() => setCommitDrawerOpen(false)}>
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      disabled={diffActionBusy}
+                      onClick={() => setCommitDrawerOpen(false)}
+                    >
                       取消
                     </button>
                   </div>
@@ -2258,10 +2559,12 @@ export function RightInspectorDock({
                       type="button"
                       size="sm"
                       variant="primary"
+                      loading={diffActionBusy}
+                      loadingLabel="提交中…"
                       disabled={diffActionBusy}
                       onClick={() => void handleCommitInline()}
                     >
-                      {diffActionBusy ? '提交中…' : '确认 Commit'}
+                      确认 Commit
                     </Button>
                   </div>
                 </div>
@@ -2279,7 +2582,12 @@ export function RightInspectorDock({
                 <div className="v3-diff-subcard">
                   <div className="v3-diff-subcard-head">
                     <strong>推送分支并创建 GitHub PR</strong>
-                    <button type="button" className="cc-mini-btn" onClick={() => setPrDrawerOpen(false)}>
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      disabled={diffActionBusy}
+                      onClick={() => setPrDrawerOpen(false)}
+                    >
                       取消
                     </button>
                   </div>
@@ -2303,10 +2611,12 @@ export function RightInspectorDock({
                       type="button"
                       size="sm"
                       variant="primary"
+                      loading={diffActionBusy}
+                      loadingLabel="创建中…"
                       disabled={diffActionBusy || !prTitle.trim()}
                       onClick={() => void handleCreatePrInline()}
                     >
-                      {diffActionBusy ? '创建中…' : '确认创建 PR'}
+                      确认创建 PR
                     </Button>
                   </div>
                 </div>
@@ -2326,7 +2636,12 @@ export function RightInspectorDock({
                       >
                         + 手动打点
                       </button>
-                      <button type="button" className="cc-mini-btn" onClick={() => setRewindOpen(false)}>
+                      <button
+                        type="button"
+                        className="cc-mini-btn"
+                        disabled={diffActionBusy}
+                        onClick={() => setRewindOpen(false)}
+                      >
                         收起
                       </button>
                     </div>
@@ -2365,8 +2680,11 @@ export function RightInspectorDock({
                                   type="button"
                                   className="cc-mini-btn"
                                   onClick={() => {
-                                    setSelectedTurnSeq(ck.turnSeq);
-                                    setDiffScope('turn');
+                                    setDiffScopeState({
+                                      targetKey,
+                                      scope: 'turn',
+                                      turnSeq: ck.turnSeq,
+                                    });
                                   }}
                                 >
                                   看本轮
@@ -2481,7 +2799,40 @@ export function RightInspectorDock({
                   {diffNotice}
                 </Banner>
               )}
-              {!diffLoading && !diffError && diffFiles.length > 0 && (
+              {diffActionError && (
+                <Banner tone="error" onDismiss={() => setDiffActionError(null)}>
+                  {diffActionError}
+                </Banner>
+              )}
+              {activeDiffLoadError && hasPreservedDiffFiles && (
+                <Banner
+                  tone="error"
+                  onDismiss={() => setDiffLoadError(null)}
+                  action={
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={diffLoading}
+                      onClick={() => void loadDiffNow()}
+                    >
+                      重试
+                    </Button>
+                  }
+                >
+                  {activeDiffLoadError}
+                </Banner>
+              )}
+              {diffLoading && hasPreservedDiffFiles && (
+                <div
+                  style={{ fontSize: 12, color: 'var(--dim)', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span className="cc-btn-spinner" aria-hidden="true" />
+                  <span>{diffScope === 'turn' ? '正在刷新本轮回合 Diff…' : '正在刷新实时 Git Diff…'}</span>
+                </div>
+              )}
+              {hasPreservedDiffFiles && (
                 <div className="v3-diff-filter-row" role="search" aria-label="筛选变更文件">
                   <div className="v3-diff-filter-input-wrap">
                     <SearchIcon size={12} style={{ color: 'var(--quiet)', flexShrink: 0 }} />
@@ -2527,23 +2878,20 @@ export function RightInspectorDock({
                   )}
                 </div>
               )}
-              {diffLoading ? (
+              {isBlockingLoading ? (
                 <div style={{ fontSize: 12, color: 'var(--dim)', display: 'inline-flex', alignItems: 'center', gap: 6 }} role="status">
                   <span className="cc-btn-spinner" aria-hidden="true" />
-                  <span>正在计算实时 Git Diff…</span>
+                  <span>{diffScope === 'turn' ? '正在计算本轮回合 Diff…' : '正在计算实时 Git Diff…'}</span>
                 </div>
-              ) : diffError ? (
-                <Banner
-                  tone="error"
-                  onDismiss={() => setDiffError(null)}
-                  action={
-                    <Button type="button" size="sm" onClick={() => void loadDiffNow()}>
-                      重试
-                    </Button>
-                  }
-                >
-                  {diffError}
-                </Banner>
+              ) : isBlockingLoadError ? (
+                <StatePanel
+                  variant="error"
+                  compact
+                  title={diffScope === 'turn' ? '无法加载本轮回合 Diff' : '无法加载实时 Git Diff'}
+                  description={activeDiffLoadError || '宿主机离线、请求超时或工作区暂不可访问，请稍后重试。'}
+                  actionLabel="重试加载"
+                  onAction={() => void loadDiffNow()}
+                />
               ) : visibleDiffFiles.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: 'var(--dim)', padding: '12px 4px' }}>
                   {diffFiles.length > 0 && diffFileQuery.trim()
@@ -2709,18 +3057,27 @@ export function RightInspectorDock({
                                               className="cc-mini-btn"
                                               disabled={Boolean(pendingCommentIds[note.id])}
                                               onClick={async () => {
+                                                if (pendingCommentIdsRef.current[note.id]) return;
+                                                const reqTaskId = activeTask.id;
+                                                pendingCommentIdsRef.current[note.id] = true;
                                                 setPendingCommentIds((prev) => ({ ...prev, [note.id]: true }));
-                                                setDiffError(null);
+                                                setDiffActionError(null);
                                                 try {
-                                                  await tasksApi.resolveComment(activeTask.id, note.id, !isResolved);
+                                                  await tasksApi.resolveComment(reqTaskId, note.id, !isResolved);
+                                                  if (activeTaskIdRef.current !== reqTaskId) return;
                                                   try {
                                                     await onRefreshDetail();
                                                   } catch {
-                                                    setDiffNotice('批注状态已更新，但刷新列表失败，请稍后手动刷新');
+                                                    if (activeTaskIdRef.current === reqTaskId) {
+                                                      setDiffNotice('批注状态已更新，但刷新列表失败，请稍后手动刷新');
+                                                    }
                                                   }
                                                 } catch (err) {
-                                                  setDiffError(formatUiError(err, isResolved ? '重开批注失败' : '标记已解决失败'));
+                                                  if (activeTaskIdRef.current === reqTaskId) {
+                                                    setDiffActionError(formatUiError(err, isResolved ? '重开批注失败' : '标记已解决失败'));
+                                                  }
                                                 } finally {
+                                                  delete pendingCommentIdsRef.current[note.id];
                                                   setPendingCommentIds((prev) => {
                                                     const next = { ...prev };
                                                     delete next[note.id];
@@ -2742,18 +3099,27 @@ export function RightInspectorDock({
                                               disabled={Boolean(pendingCommentIds[note.id])}
                                               onClick={() =>
                                                 deleteNoteConfirm.trigger(note.id, async () => {
+                                                  if (pendingCommentIdsRef.current[note.id]) return;
+                                                  const reqTaskId = activeTask.id;
+                                                  pendingCommentIdsRef.current[note.id] = true;
                                                   setPendingCommentIds((prev) => ({ ...prev, [note.id]: true }));
-                                                  setDiffError(null);
+                                                  setDiffActionError(null);
                                                   try {
-                                                    await tasksApi.deleteComment(activeTask.id, note.id);
+                                                    await tasksApi.deleteComment(reqTaskId, note.id);
+                                                    if (activeTaskIdRef.current !== reqTaskId) return;
                                                     try {
                                                       await onRefreshDetail();
                                                     } catch {
-                                                      setDiffNotice('批注已删除，但刷新列表失败，请稍后手动刷新');
+                                                      if (activeTaskIdRef.current === reqTaskId) {
+                                                        setDiffNotice('批注已删除，但刷新列表失败，请稍后手动刷新');
+                                                      }
                                                     }
                                                   } catch (err) {
-                                                    setDiffError(formatUiError(err, '删除批注失败'));
+                                                    if (activeTaskIdRef.current === reqTaskId) {
+                                                      setDiffActionError(formatUiError(err, '删除批注失败'));
+                                                    }
                                                   } finally {
+                                                    delete pendingCommentIdsRef.current[note.id];
                                                     setPendingCommentIds((prev) => {
                                                       const next = { ...prev };
                                                       delete next[note.id];
@@ -2790,16 +3156,21 @@ export function RightInspectorDock({
                                         onKeyDown={(e) => {
                                           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                           if (e.key === 'Escape') {
+                                            if (deleteNoteConfirm.armedKey !== null || hasActiveConfirmArm()) return;
                                             e.preventDefault();
                                             e.stopPropagation();
-                                            setDraftRange(null);
+                                            if (!diffActionBusyRef.current && !diffActionBusy) {
+                                              setDraftRange(null);
+                                              setDraftCommentBody('');
+                                            }
                                           } else if (
                                             e.key === 'Enter' &&
-                                            draftCommentBody.trim() &&
                                             (isFinePointerDevice() || e.metaKey || e.ctrlKey)
                                           ) {
                                             e.preventDefault();
-                                            void saveDraftComment();
+                                            if (!diffActionBusyRef.current && !diffActionBusy && draftCommentBody.trim()) {
+                                              void saveDraftComment();
+                                            }
                                           }
                                         }}
                                       />
@@ -2808,7 +3179,11 @@ export function RightInspectorDock({
                                           type="button"
                                           size="sm"
                                           variant="ghost"
-                                          onClick={() => setDraftRange(null)}
+                                          disabled={diffActionBusy}
+                                          onClick={() => {
+                                            setDraftRange(null);
+                                            setDraftCommentBody('');
+                                          }}
                                         >
                                           取消
                                         </Button>
@@ -2816,6 +3191,8 @@ export function RightInspectorDock({
                                           type="button"
                                           size="sm"
                                           variant="primary"
+                                          loading={diffActionBusy}
+                                          loadingLabel="保存中…"
                                           disabled={diffActionBusy || !draftCommentBody.trim()}
                                           onClick={() => void saveDraftComment()}
                                         >
