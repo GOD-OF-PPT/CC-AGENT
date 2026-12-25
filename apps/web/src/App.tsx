@@ -20,7 +20,7 @@ import {
   type ToastItem,
 } from './components/ui/ToastHost';
 import { CloseIcon } from './components/ui/icons';
-import { hasActiveConfirmArm } from './components/ui/ConfirmArm';
+import { ConfirmModal, hasActiveConfirmArm } from './components/ui/ConfirmArm';
 import { Banner, Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
@@ -284,6 +284,8 @@ export function App() {
     null,
   );
   const [secondaryView, setSecondaryView] = useState<SecondaryModalView>(null);
+  const [diffHasUnsavedDraft, setDiffHasUnsavedDraft] = useState(false);
+  const [confirmDiscardDiffCloseOpen, setConfirmDiscardDiffCloseOpen] = useState(false);
   const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
   const secondaryCardRef = useRef<HTMLDivElement | null>(null);
   const takeoverBackdropRef = useRef<HTMLDivElement | null>(null);
@@ -619,6 +621,21 @@ export function App() {
   const stepActiveThreadRef = useRef<(dir: -1 | 1) => void>(() => {});
   const startNewInContextRef = useRef<() => void>(() => {});
 
+  const requestCloseSecondaryView = useCallback(() => {
+    if (secondaryView === 'diff' && diffHasUnsavedDraft) {
+      setConfirmDiscardDiffCloseOpen(true);
+      return;
+    }
+    setSecondaryView(null);
+  }, [secondaryView, diffHasUnsavedDraft]);
+
+  useEffect(() => {
+    if (secondaryView !== 'diff') {
+      setDiffHasUnsavedDraft(false);
+      setConfirmDiscardDiffCloseOpen(false);
+    }
+  }, [secondaryView]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -703,13 +720,13 @@ export function App() {
         } else if (jumpOpen) {
           setJumpOpen(false);
         } else if (secondaryView) {
-          setSecondaryView(null);
+          requestCloseSecondaryView();
         }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen]);
+  }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen, requestCloseSecondaryView]);
 
   const workspaceHasLoadedRef = useRef(false);
 
@@ -1482,7 +1499,7 @@ export function App() {
     };
   }, [hasGlobalOverlay]);
 
-  useBackDismiss(Boolean(secondaryView), () => setSecondaryView(null), 'secondary-view');
+  useBackDismiss(Boolean(secondaryView), requestCloseSecondaryView, 'secondary-view');
   useBackDismiss(Boolean(takeoverConflict), () => {
     if (!takeoverBusy) setTakeoverConflict(null);
   }, 'takeover-conflict');
@@ -1512,7 +1529,7 @@ export function App() {
   useModalFocus({
     open: Boolean(secondaryView),
     containerRef: secondaryCardRef,
-    onClose: () => setSecondaryView(null),
+    onClose: requestCloseSecondaryView,
     handleEscape: false,
   });
 
@@ -2467,7 +2484,7 @@ export function App() {
           aria-label="二级视图"
           className="v3-modal-backdrop"
           onClick={(e) => {
-            if (e.target === e.currentTarget) setSecondaryView(null);
+            if (e.target === e.currentTarget) requestCloseSecondaryView();
           }}
         >
           <div ref={secondaryCardRef} className={`v3-modal-card xl${secondaryView === 'board' ? ' is-board-view' : ''}`}>
@@ -2540,7 +2557,7 @@ export function App() {
                 className="v3-modal-close-btn"
                 title="关闭 (Esc)"
                 aria-label="关闭"
-                onClick={() => setSecondaryView(null)}
+                onClick={requestCloseSecondaryView}
               >
                 <CloseIcon size={15} />
               </button>
@@ -2635,7 +2652,13 @@ export function App() {
                   task={taskDetail.task}
                   comments={taskDetail.comments}
                   onRefresh={() => refreshTaskDetail(selectedTaskId)}
+                  onBack={() => {
+                    setDiffHasUnsavedDraft(false);
+                    setSecondaryView(null);
+                  }}
+                  onUnsavedDraftChange={setDiffHasUnsavedDraft}
                   onAttachToComposer={() => {
+                    setDiffHasUnsavedDraft(false);
                     setSecondaryView(null);
                     setWorkspaceCommandReq({ kind: 'attach_review_comments', seq: Date.now() });
                   }}
@@ -2686,6 +2709,21 @@ export function App() {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={confirmDiscardDiffCloseOpen}
+        title="放弃未保存的行内批注草稿？"
+        description="您在 Diff 审查页输入的行内批注尚未保存，关闭视图将丢弃当前未保存的草稿内容。"
+        confirmLabel="放弃草稿并关闭"
+        cancelLabel="继续编辑"
+        danger
+        onCancel={() => setConfirmDiscardDiffCloseOpen(false)}
+        onConfirm={() => {
+          setConfirmDiscardDiffCloseOpen(false);
+          setDiffHasUnsavedDraft(false);
+          setSecondaryView(null);
+        }}
+      />
 
       <AddProjectModal
         open={addProjectOpen}
