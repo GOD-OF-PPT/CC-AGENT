@@ -980,6 +980,33 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     expect(pausedRun?.status).toBe('paused');
     expect(pausedStep?.status).toBe('paused');
     expect(pausedStep?.verdict).toBe('INTERRUPTED');
+
+    // ACP idle-released session (`status = 'released'`) MUST be settled & advanced, never misclassified as INTERRUPTED!
+    const acpWfRes = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: { projectId, title: 'ACP Released Reconcile Workflow', description: 'Simulate ACP 90s release', mode: 'main_dir' },
+    });
+    expect(acpWfRes.status).toBe(201);
+    const acpActiveStep = await waitFor(async () => {
+      const rows = await db.select().from(stepRuns).where(eq(stepRuns.workflowRunId, acpWfRes.data.runId));
+      return rows[0]?.sessionId ? rows[0] : null;
+    });
+    await db.insert(hostEvents).values({
+      id: 'ev_acp_released_step_done',
+      hostId: onlineHostId,
+      seq: 776,
+      taskId: acpWfRes.data.taskId,
+      sessionId: acpActiveStep.sessionId!,
+      eventType: 'message',
+      payloadJson: { role: 'assistant', text: '安全审计步骤已完成\n\nVERDICT: PASS' },
+    });
+    await db.update(sessions).set({ status: 'released', endedAt: new Date() }).where(eq(sessions.id, acpActiveStep.sessionId!));
+
+    const acpRec = await freshWfEngine.reconcileRunningWorkflows(onlineHostId);
+    expect(acpRec.advancedSettled).toBeGreaterThanOrEqual(1);
+    const [settledAcpStep] = await db.select().from(stepRuns).where(eq(stepRuns.id, acpActiveStep.id));
+    expect(settledAcpStep?.status).toBe('completed');
+    expect(settledAcpStep?.verdict).not.toBe('INTERRUPTED');
     sessionBehavior = 'normal';
 
     const supEngine = new SupervisorEngine({

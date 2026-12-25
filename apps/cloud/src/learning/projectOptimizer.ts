@@ -897,6 +897,76 @@ const CLOUD_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{ prefix: string; suite: s
 ];
 
 /**
+ * Ordered from specific file/submodule prefixes to broader directory prefixes (first match wins per
+ * touched file) so production component or CSS edits in `apps/web` run fast targeted Vitest suites
+ * instead of degrading to full-package `pnpm --filter @cc-agent/web run test` in Gate 4.
+ */
+const WEB_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{
+  prefix: string;
+  suites: ReadonlyArray<string>;
+}> = [
+  { prefix: 'apps/web/index.html', suites: ['src/lib/theme.test.tsx'] },
+  { prefix: 'apps/web/src/styles/dharma-light.css', suites: ['src/components/dharma/DharmaTheme.test.tsx', 'src/components/layout/mobileResponsive.test.tsx'] },
+  { prefix: 'apps/web/src/styles/timeline-typography.css', suites: ['src/components/ui/MarkdownContent.test.tsx'] },
+  { prefix: 'apps/web/src/styles/', suites: ['src/lib/theme.test.tsx', 'src/components/layout/mobileResponsive.test.tsx'] },
+  { prefix: 'apps/web/src/components/dharma/diamondSutraFullText', suites: ['src/components/dharma/diamondSutraFullText.test.ts'] },
+  { prefix: 'apps/web/src/components/dharma/', suites: ['src/components/dharma/DharmaTheme.test.tsx'] },
+  { prefix: 'apps/web/src/components/layout/', suites: ['src/components/layout/iconFirstUnified.test.tsx', 'src/components/layout/mobileResponsive.test.tsx'] },
+  { prefix: 'apps/web/src/components/ui/HostOfflineNotifications', suites: ['src/components/ui/HostOfflineNotifications.test.tsx'] },
+  { prefix: 'apps/web/src/components/ui/MarkdownContent', suites: ['src/components/ui/MarkdownContent.test.tsx'] },
+  { prefix: 'apps/web/src/components/ui/CodeHighlight', suites: ['src/components/ui/MarkdownContent.test.tsx'] },
+  { prefix: 'apps/web/src/components/ui/primitives', suites: ['src/components/ui/StudioSelect.test.tsx'] },
+  { prefix: 'apps/web/src/components/ui/IconFirst', suites: ['src/components/layout/iconFirstUnified.test.tsx'] },
+  { prefix: 'apps/web/src/components/ui/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/approvals/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/automations/', suites: ['src/features/workbench/WatchdogAndScheduleUI.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/board/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/channels/', suites: ['src/features/channels/modelChannels.test.tsx'] },
+  { prefix: 'apps/web/src/features/modals/SettingsModal', suites: ['src/lib/theme.test.tsx', 'src/features/workbench/ComposerAndSettingsInteractions.test.tsx'] },
+  { prefix: 'apps/web/src/features/modals/', suites: ['src/features/workbench/WebMobilePwaBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/plans/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/projects/', suites: ['src/features/projects/AddProjectAndMultiHost.test.tsx'] },
+  { prefix: 'apps/web/src/features/pwa/', suites: ['src/components/layout/mobileResponsive.test.tsx'] },
+  { prefix: 'apps/web/src/features/quotas/CodexQuotaInfoPopover', suites: ['src/features/quotas/CodexQuotaInfoPopover.test.tsx'] },
+  { prefix: 'apps/web/src/features/quotas/', suites: ['src/features/quotas/SubscriptionQuotaDashboard.test.tsx'] },
+  { prefix: 'apps/web/src/features/review/', suites: ['src/features/review/DiffReviewView.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/settings/', suites: ['src/features/settings/SettingsPage.test.tsx'] },
+  { prefix: 'apps/web/src/features/tasks/', suites: ['src/features/workbench/WatchdogAndScheduleUI.test.tsx'] },
+  { prefix: 'apps/web/src/features/timeline/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/usage/', suites: ['src/features/usage/UsageAnalyticsPage.test.tsx'] },
+  { prefix: 'apps/web/src/features/workflows/', suites: ['src/features/workflows/WorkflowPage.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/composer/composerTriggers', suites: ['src/features/workbench/composer/composerTriggers.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/composer/ContextUsageRing', suites: ['src/features/workbench/composer/contextUsage.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/composer/DockedQuestionTray', suites: ['src/features/workbench/composer/DockedQuestionTray.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/composer/GoalHudPanel', suites: ['src/features/workbench/composer/GoalHudPanel.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/composer/ModelPicker', suites: ['src/features/workbench/composer/ModelPicker.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/composer/ModelTpsBadge', suites: ['src/features/workbench/composer/ModelTpsBadge.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/composer/QueueTray', suites: ['src/features/workbench/QueueTrayStability.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/composer/stashStore', suites: ['src/features/workbench/composer/stashStore.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/composer/', suites: ['src/features/workbench/Composer.test.ts', 'src/features/workbench/ComposerAndSettingsInteractions.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/timeline/structuredTools', suites: ['src/features/workbench/timeline/structuredTools.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/timeline/timelineFormat', suites: ['src/features/workbench/timeline/timelineFormat.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/timeline/timelineModel', suites: ['src/features/workbench/timeline/timelineModel.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/timeline/', suites: ['src/features/workbench/timeline/historyPagination.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/Composer', suites: ['src/features/workbench/Composer.test.ts', 'src/features/workbench/ComposerAndSettingsInteractions.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/ConversationTimeline', suites: ['src/features/workbench/ConversationTimeline.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/RightInspectorDock', suites: ['src/features/workbench/RightInspectorDock.test.ts', 'src/features/workbench/RightInspectorDockPreview.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/SwitchPreflightUI', suites: ['src/features/workbench/SwitchPreflightUI.test.tsx'] },
+  { prefix: 'apps/web/src/features/workbench/sessionGrouping', suites: ['src/features/workbench/sessionGrouping.test.ts'] },
+  { prefix: 'apps/web/src/features/workbench/', suites: ['src/features/workbench/WebMobilePwaBoundaries.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/lib/mobileTouch', suites: ['src/lib/mobileAuditFixes.test.tsx'] },
+  { prefix: 'apps/web/src/lib/modelTps', suites: ['src/lib/modelTps.test.ts'] },
+  { prefix: 'apps/web/src/lib/useLiveModelTps', suites: ['src/lib/modelTps.test.ts'] },
+  { prefix: 'apps/web/src/lib/quotaDisplay', suites: ['src/lib/quotaDisplay.test.ts'] },
+  { prefix: 'apps/web/src/lib/theme', suites: ['src/lib/theme.test.tsx'] },
+  { prefix: 'apps/web/src/lib/useModalFocus', suites: ['src/features/workbench/WebMobilePwaBoundaries.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/lib/useWorkspaceFocusCycle', suites: ['src/lib/useWorkspaceFocusCycle.test.ts'] },
+  { prefix: 'apps/web/src/lib/ws', suites: ['src/lib/wsSupervisor.test.ts'] },
+  { prefix: 'apps/web/src/lib/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/App.tsx', suites: ['src/features/workbench/SendAndArchiveRegression.test.tsx'] },
+];
+
+/**
  * Derives diff-targeted, cross-platform automated test commands for Gate 4 on CC-AGENT
  * repositories so every isolated optimization candidate executes real unit/regression tests
  * on the selected host (including Windows `cmd /c` without `cd`/`&&` shell chaining).
@@ -931,17 +1001,43 @@ export function deriveDiffTargetedTestCommands(
 
   const webTouched = normalizedPaths.filter((p) => p.startsWith('apps/web/'));
   if (webTouched.length > 0) {
-    const webTests = Array.from(
+    const explicitWebTests = Array.from(
       new Set(
         webTouched
           .filter((p) => /\.test\.tsx?$/i.test(p))
           .map((p) => p.slice('apps/web/'.length)),
       ),
     );
-    if (webTests.length > 0 && webTests.length <= 6) {
-      pushUnique(`pnpm --filter @cc-agent/web exec vitest run ${webTests.join(' ')}`);
-    } else {
+    if (explicitWebTests.length > 6) {
       pushUnique('pnpm --filter @cc-agent/web run test');
+    } else {
+      let targetWebSuites = explicitWebTests;
+      if (targetWebSuites.length === 0) {
+        const mapped = new Set<string>();
+        let hasUnmappedRootConfig = false;
+        for (const p of webTouched) {
+          let matched = false;
+          for (const rule of WEB_MODULE_DEFAULT_TEST_SUITES) {
+            if (p.startsWith(rule.prefix)) {
+              for (const s of rule.suites) mapped.add(s);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched && !p.startsWith('apps/web/src/')) {
+            hasUnmappedRootConfig = true;
+          }
+        }
+        if (!hasUnmappedRootConfig && mapped.size === 0 && webTouched.some((p) => p.startsWith('apps/web/src/'))) {
+          mapped.add('src/features/workbench/InteractionBoundaries.test.tsx');
+        }
+        targetWebSuites = hasUnmappedRootConfig ? [] : Array.from(mapped);
+      }
+      if (targetWebSuites.length > 0 && targetWebSuites.length <= 6) {
+        pushUnique(`pnpm --filter @cc-agent/web exec vitest run ${targetWebSuites.join(' ')}`);
+      } else {
+        pushUnique('pnpm --filter @cc-agent/web run test');
+      }
     }
   }
 
@@ -1280,7 +1376,7 @@ export class ProjectSelfOptimizationEngine {
   /**
    * Reconciles orphaned `running`/`verifying` optimization runs whose session was
    * interrupted by a host or Cloud restart, preventing permanent single-flight deadlocks
-   * while rescuing completed (`idle`) turns into the 4-Gate verifier.
+   * while rescuing completed (`idle` / `released` / `completed`) turns into the 4-Gate verifier.
    */
   async reconcileStaleRuns(projectId?: string): Promise<number> {
     const whereClause = projectId
@@ -1314,7 +1410,14 @@ export class ProjectSelfOptimizationEngine {
         if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
           continue;
         }
-        if (run.candidateTaskId) {
+        const [candTask] = run.candidateTaskId
+          ? await this.db
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(eq(tasks.id, run.candidateTaskId))
+              .limit(1)
+          : [];
+        if (candTask && run.candidateTaskId) {
           await this.db
             .update(projectOptimizationRuns)
             .set({ status: 'running' })
@@ -1326,6 +1429,10 @@ export class ProjectSelfOptimizationEngine {
           }).catch(() => {});
           reconciled++;
         } else {
+          await this.releaseClaimedFindings(
+            run.id,
+            '四重门禁验证因服务重启中断，问题已释放回待修池',
+          ).catch(() => {});
           await this.db
             .update(projectOptimizationRuns)
             .set({
@@ -1340,18 +1447,21 @@ export class ProjectSelfOptimizationEngine {
       }
 
       // status === 'running'
-      const [ses] = run.sessionId
+      const [latestTaskSes] = run.candidateTaskId
         ? await this.db
             .select({ id: sessions.id, status: sessions.status })
             .from(sessions)
-            .where(eq(sessions.id, run.sessionId))
+            .where(eq(sessions.taskId, run.candidateTaskId))
+            .orderBy(desc(sessions.startedAt))
             .limit(1)
-        : run.candidateTaskId
+        : [];
+      const [ses] = latestTaskSes
+        ? [latestTaskSes]
+        : run.sessionId
           ? await this.db
               .select({ id: sessions.id, status: sessions.status })
               .from(sessions)
-              .where(eq(sessions.taskId, run.candidateTaskId))
-              .orderBy(desc(sessions.startedAt))
+              .where(eq(sessions.id, run.sessionId))
               .limit(1)
           : [];
 
@@ -1363,20 +1473,22 @@ export class ProjectSelfOptimizationEngine {
         gateReportObj.runKind === 'broad_discovery' ||
         run.auditDimension === BROAD_DISCOVERY_DIMENSION;
 
-      if (ses?.status === 'idle' && run.candidateTaskId) {
-        if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
+      const sessionSettled =
+        ses?.status === 'idle' || ses?.status === 'released' || ses?.status === 'completed';
+      if (sessionSettled && run.candidateTaskId) {
+        if (!isDiscoveryRun && run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
           continue;
         }
         if (isDiscoveryRun) {
           void this.handleBroadDiscoveryTurnSettled({
             taskId: run.candidateTaskId,
-            sessionId: ses.id,
+            sessionId: ses!.id,
             status: 'idle',
           }).catch(() => {});
         } else {
           void this.handleProjectOptimizerTurnSettled({
             taskId: run.candidateTaskId,
-            sessionId: ses.id,
+            sessionId: ses!.id,
             status: 'idle',
           }).catch(() => {});
         }
@@ -2578,7 +2690,7 @@ export class ProjectSelfOptimizationEngine {
 
       const fullText = await this.extractSessionFullAssistantText(
         info.taskId,
-        run.sessionId ?? info.sessionId ?? null,
+        info.sessionId ?? run.sessionId ?? null,
       ).catch(() => '');
       const aiSummary = this.compactAssistantExcerpt(fullText);
       const parsed = extractStructuredFindingsFromText(fullText, 'OPTIMIZATION_FINDINGS_JSON');
@@ -3104,7 +3216,21 @@ export class ProjectSelfOptimizationEngine {
       .from(tasks)
       .where(eq(tasks.id, info.taskId))
       .limit(1);
-    if (!candidateTask) return;
+    if (!candidateTask) {
+      await this.releaseClaimedFindings(
+        run.id,
+        '隔离沙箱关联任务已不存在，问题已释放回待修池',
+      ).catch(() => {});
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          status: 'gate_failed',
+          summary: '隔离沙箱关联任务不存在，已自动释放巡检锁与认领问题',
+          completedAt: new Date(),
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
+      return;
+    }
 
     const now = new Date();
     // Always terminate the candidate's live CLI session BEFORE Gate 4 and worktree disposal.
@@ -3163,7 +3289,7 @@ export class ProjectSelfOptimizationEngine {
 
     const fullAssistantText = await this.extractSessionFullAssistantText(
       candidateTask.id,
-      run.sessionId,
+      info.sessionId ?? run.sessionId,
     ).catch(() => '');
     const aiSummary = this.compactAssistantExcerpt(fullAssistantText);
 

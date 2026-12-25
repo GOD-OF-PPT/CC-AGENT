@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { MermaidBlock } from '../../components/ui/MermaidBlock';
 import { inferToastTone, ToastHost, type ToastItem } from '../../components/ui/ToastHost';
-import { ApiError, tasksApi, type QuotaStateItem, type TaskItem } from '../../lib/api';
+import { ApiError, tasksApi, type PlanStepItem, type QuotaStateItem, type TaskItem } from '../../lib/api';
 import { formatQuotaCountdown, resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
@@ -17,6 +17,7 @@ import {
 } from '../automations/AutomationsUsagePage';
 import { KanbanBoardPage } from '../board/KanbanBoardPage';
 import { PlanApprovalPage } from '../plans/PlanApprovalPage';
+import { DiffReviewView } from '../review/DiffReviewView';
 import { TaskTimelinePage } from '../timeline/TaskTimelinePage';
 import { RightInspectorDock } from './RightInspectorDock';
 import { parseLeadingShellCommand } from './composer/composerTriggers';
@@ -777,5 +778,315 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
       localStorage.clear();
       vi.useRealTimers();
     }
+  });
+
+  it('WS6: PlanApprovalPage diagnoses invalid dependency inputs, guards dirty back navigation, recovers from partial approve failure, and locks approved plans read-only', async () => {
+    let currentPlanStatus: 'pending_review' | 'rejected' | 'approved' = 'pending_review';
+    const initialSteps: PlanStepItem[] = [
+      { stepNo: 1, title: '后端接口', role: 'implementer', harness: 'codex', model: 'gpt-5.4', goal: '实现 API', dependsOn: [], subtaskId: 'sub_alpha_12345' },
+      { stepNo: 2, title: '前端联调', role: 'reviewer', harness: 'claude', model: 'sonnet', goal: '组件验收', dependsOn: [1] },
+    ];
+    let storedSteps = structuredClone(initialSteps);
+
+    vi.spyOn(tasksApi, 'getPlan').mockImplementation(async () => ({
+      plan: {
+        id: 'plan_ws6',
+        taskId: 'task_1',
+        status: currentPlanStatus,
+        feedbackNote: null,
+        steps: structuredClone(storedSteps),
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+      subtasks: [],
+    }));
+    const updateSpy = vi.spyOn(tasksApi, 'updatePlan').mockImplementation(async (_id, nextSteps) => {
+      storedSteps = structuredClone(nextSteps);
+      return { ok: true, planId: 'plan_ws6' } as unknown as Awaited<ReturnType<typeof tasksApi.updatePlan>>;
+    });
+    const rejectSpy = vi.spyOn(tasksApi, 'rejectPlan').mockImplementation(async () => {
+      currentPlanStatus = 'rejected';
+      return { ok: true, planId: 'plan_ws6', status: 'rejected' } as unknown as Awaited<ReturnType<typeof tasksApi.rejectPlan>>;
+    });
+    const approveSpy = vi
+      .spyOn(tasksApi, 'approvePlan')
+      .mockRejectedValueOnce(new ApiError(503, 'Host offline'))
+      .mockImplementationOnce(async () => {
+        currentPlanStatus = 'approved';
+        return {
+          ok: true,
+          planId: 'plan_ws6',
+          status: 'approved',
+          dispatchedSubtaskIds: ['sub_alpha_12345'],
+        };
+      });
+
+    const onBack = vi.fn();
+    const onOpenSubtask = vi.fn();
+    const onPlanChanged = vi.fn(async () => {});
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const findBtn = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes(label));
+
+    await act(async () => {
+      root.render(
+        <PlanApprovalPage
+          task={makeTask()}
+          onBack={onBack}
+          onOpenSubtask={onOpenSubtask}
+          onPlanChanged={onPlanChanged}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // 1. Diagnose non-numeric, self-reference, and out-of-range dependency tokens + normalize on blur
+    const depInputs = Array.from(container.querySelectorAll<HTMLInputElement>('input[placeholder="如 1, 2"]'));
+    expect(depInputs).toHaveLength(2);
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(depInputs[1], '1, abc, 2, 99');
+      depInputs[1]!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('忽略非数字项：abc');
+    expect(container.textContent).toContain('不能依赖当前步骤自身 (2)');
+    expect(container.textContent).toContain('步骤编号不存在：99');
+    act(() => {
+      depInputs[1]!.focus();
+      depInputs[1]!.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    expect(depInputs[1]!.value).toBe('1');
+
+    // 2. Dirty edit shows badge and arms two-step back confirmation (Escape disarms cleanly)
+    const titleInput = container.querySelector<HTMLInputElement>('input.cc-input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(titleInput, '后端接口与鉴权');
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('有未保存修改');
+    act(() => findBtn('返回工作台')!.click());
+    expect(onBack).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('确认放弃未保存修改并返回');
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.textContent).toContain('← 返回工作台');
+    expect(onBack).not.toHaveBeenCalled();
+
+    // 3. Reject button stays disabled on whitespace feedback and submits trimmed feedback
+    const rejectBtn = findBtn('退回修改')!;
+    expect(rejectBtn.disabled).toBe(true);
+    const textareas = Array.from(container.querySelectorAll<HTMLTextAreaElement>('textarea.cc-input'));
+    const feedbackArea = textareas[textareas.length - 1]!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(feedbackArea, '  请补充回滚验证步骤  ');
+      feedbackArea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(findBtn('退回修改')!.disabled).toBe(false);
+    await act(async () => {
+      findBtn('退回修改')!.click();
+      await Promise.resolve();
+    });
+    expect(rejectSpy).toHaveBeenCalledWith('task_1', '请补充回滚验证步骤');
+    expect(onPlanChanged).toHaveBeenCalledTimes(1);
+
+    // 4. Two-step approveConfirm + honest partial-failure message when updatePlan succeeds but approvePlan fails
+    act(() => findBtn('确认并派发')!.click());
+    expect(approveSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('再次点击确认派发 1 个就绪子任务');
+    await act(async () => {
+      findBtn('再次点击确认派发')!.click();
+      await Promise.resolve();
+    });
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(approveSpy).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('步骤修改已保存，但确认派发失败');
+
+    // Retry two-step approve -> succeeds and transitions plan into read-only approved state
+    act(() => findBtn('确认并派发')!.click());
+    await act(async () => {
+      findBtn('再次点击确认派发')!.click();
+      await Promise.resolve();
+    });
+    expect(approveSpy).toHaveBeenCalledTimes(2);
+    expect(onPlanChanged).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('步骤配置仅支持只读查看');
+    expect(findBtn('确认并派发')).toBeUndefined();
+    expect(container.querySelector<HTMLInputElement>('input.cc-input')?.disabled).toBe(true);
+
+    act(() => findBtn('查看子任务')!.click());
+    expect(onOpenSubtask).toHaveBeenCalledWith('sub_alpha_12345');
+
+    act(() => root.unmount());
+  });
+
+  it('WS6: DiffReviewView guards dirty PR modal close & busy Escape, surfaces orphaned comments, and requires confirmation before merge or worktree discard', async () => {
+    vi.spyOn(tasksApi, 'diff').mockResolvedValue({
+      files: [
+        {
+          path: 'src/service.ts',
+          status: 'modified',
+          additions: 1,
+          deletions: 1,
+          lines: [
+            { kind: 'del', oldLine: 1, newLine: 0, text: 'export const legacy = true;' },
+            { kind: 'add', oldLine: 0, newLine: 1, text: 'export const modern = true;' },
+          ],
+        },
+      ],
+      totalAdditions: 1,
+      totalDeletions: 1,
+    });
+    vi.spyOn(tasksApi, 'draftPr').mockResolvedValue({
+      title: 'feat:边界保护升级',
+      body: '自动生成的 PR 描述',
+    });
+    let rejectCreatePr!: (err: unknown) => void;
+    const createPrSpy = vi
+      .spyOn(tasksApi, 'createPr')
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectCreatePr = reject;
+          }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        number: 88,
+        url: 'https://github.com/org/repo/pull/88',
+        title: 'feat: 最终 PR 标题',
+        branchName: 'feat/ux',
+      });
+    const sendCommentsSpy = vi.spyOn(tasksApi, 'sendComments').mockResolvedValue({ sentCount: 2 } as never);
+    const finishSpy = vi.spyOn(tasksApi, 'finish').mockResolvedValue({ ok: true } as never);
+    const onRefresh = vi.fn(async () => {});
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const findBtn = (scope: ParentNode, label: string) =>
+      Array.from(scope.querySelectorAll('button')).find((b) => b.textContent?.includes(label));
+
+    await act(async () => {
+      root.render(
+        <DiffReviewView
+          task={makeTask({ status: 'review' })}
+          comments={[
+            {
+              id: 'cm_inline',
+              taskId: 'task_1',
+              filePath: 'src/service.ts',
+              lineNumber: 1,
+              side: 'new',
+              body: '请补充类型导出',
+              sentToAgent: false,
+              resolvedAt: null,
+              createdAt: NOW_ISO,
+            },
+            {
+              id: 'cm_orphan',
+              taskId: 'task_1',
+              filePath: 'src/removed.ts',
+              lineNumber: 42,
+              side: 'old',
+              body: '历史行批注不应静默丢失',
+              sentToAgent: false,
+              resolvedAt: null,
+              createdAt: NOW_ISO,
+            },
+          ]}
+          onRefresh={onRefresh}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // 1. Orphaned comments disclosure + split diff mode + sendComments packaging
+    expect(container.textContent).toContain('查看已变动或未在当前 Diff 块中的历史批注 (1)');
+    expect(container.textContent).toContain('历史行批注不应静默丢失');
+    const splitToggle = findBtn(container, '分栏');
+    if (splitToggle) {
+      act(() => splitToggle.click());
+      expect(container.querySelector('.cc-diff-split-pair')).toBeTruthy();
+    }
+    await act(async () => {
+      findBtn(container, '发回批注 (2)')!.click();
+      await Promise.resolve();
+    });
+    expect(sendCommentsSpy).toHaveBeenCalledWith('task_1');
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+
+    // 2. PR Draft Modal: dirty close two-step guard, empty title validation, busy Escape lock & error recovery
+    await act(async () => {
+      findBtn(container, '推送并建 PR')!.click();
+      await Promise.resolve();
+    });
+    const prDialog = () => container.querySelector('[aria-label="创建 GitHub Pull Request"]')!;
+    expect(prDialog()).toBeTruthy();
+    const prTitleInput = prDialog().querySelector<HTMLInputElement>('input.cc-input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(prTitleInput, '   ');
+      prTitleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(prDialog().textContent).toContain('请填写 PR 标题后再创建');
+    expect(findBtn(prDialog(), '确认创建 PR')!.disabled).toBe(true);
+
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(prTitleInput, 'feat: 自定义 PR 标题');
+      prTitleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // First close attempt on dirty PR draft arms confirmation instead of discarding edits
+    act(() => findBtn(prDialog(), '取消')!.click());
+    expect(prDialog()).toBeTruthy();
+    expect(prDialog().textContent).toContain('确认放弃修改？');
+    // Further typing disarms close confirmation
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(prTitleInput, 'feat: 最终 PR 标题');
+      prTitleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(prDialog().textContent).not.toContain('确认放弃修改？');
+
+    // Submit PR -> while busy, Escape must NOT close modal
+    act(() => findBtn(prDialog(), '确认创建 PR')!.click());
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(prDialog()).toBeTruthy();
+    await act(async () => {
+      rejectCreatePr(new ApiError(502, 'GitHub upstream error'));
+      await Promise.resolve();
+    });
+    expect(prDialog().textContent).toContain('502');
+    expect(prDialog().querySelector<HTMLInputElement>('input.cc-input')?.value).toBe('feat: 最终 PR 标题');
+
+    await act(async () => {
+      findBtn(prDialog(), '确认创建 PR')!.click();
+      await Promise.resolve();
+    });
+    expect(createPrSpy).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[aria-label="创建 GitHub Pull Request"]')).toBeNull();
+    expect(container.textContent).toContain('PR #88');
+
+    // 3. Two-step mergeConfirm + Discard ConfirmModal guard destructive worktree actions
+    act(() => findBtn(container, '合并到 main')!.click());
+    expect(finishSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('确认合并？');
+    await act(async () => {
+      findBtn(container, '确认合并？')!.click();
+      await Promise.resolve();
+    });
+    expect(finishSpy).toHaveBeenCalledWith('task_1', 'merge');
+
+    act(() => findBtn(container, '丢弃 worktree')!.click());
+    expect(document.body.textContent).toContain('确认丢弃并清理 worktree');
+    await act(async () => {
+      findBtn(document.body, '确认丢弃')!.click();
+      await Promise.resolve();
+    });
+    expect(finishSpy).toHaveBeenCalledWith('task_1', 'discard');
+
+    act(() => root.unmount());
   });
 });
