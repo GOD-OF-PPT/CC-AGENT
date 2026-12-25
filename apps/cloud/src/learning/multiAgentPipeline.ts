@@ -663,7 +663,7 @@ export function buildArchitectRolePrompt(opts: {
     ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
     '### 阶段 ② 方案 Agent 职责与反微补丁守则（隔离沙箱只读设计，严禁改文件）',
     '1. 你可以自由使用 `read_file` 或只读检索命令确认函数签名与调用点，但**严禁修改、新建或删除任何文件**（Cloud 将执行确定性零变更校验）。',
-    '2. **单一清晰的小步收敛切片**：基于阶段 ① 的真实诊断与本轮微规格卡，设计**1 个高内聚的根因改动切片**，将 `allowedFiles` 精确收敛到 **1–4 个具体源码文件**（目标生产代码净增 `<= 400` 行，使阶段 ③ 能在 5–12 分钟内高质量完成），并写明 `nonGoals`（不碰同模块邻卡及无关模块）。',
+    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，将 `allowedFiles` 精确收敛到 **1–4 个具体源码文件**（目标生产代码净增 `<= 250` 行，使阶段 ③ 能在 5–15 分钟内高质量交付）；若阶段 ① 报告了多个相互独立的子问题，其余次要项必须写入 `nonGoals` 留待后续轮次或阶段 ⑥ `deferredFindings` 承接，严禁同轮贪多叠加。',
     mustConsolidate
       ? '3. **强制架构收敛模式**：当前节点已触发架构收敛阈值，必须将 `changeKind` 设为 `"arch_consolidation"`，做状态单一真相源归并/减法，严禁再叠加散装锁或局部补丁。'
       : '3. 准确分类 `changeKind`：修改生产前端界面/交互升级用 `"ui_ux"`，跨多模块架构收敛用 `"arch_consolidation"`，确定性后端/适配/边界缺陷用 `"bug_boundary"`，纯补齐测试覆盖用 `"test_gap"`。',
@@ -722,7 +722,7 @@ export function buildImplementerRolePrompt(opts: {
     opts.planSpec.changeKind === 'ui_ux'
       ? '2. **显性 UI 轨道与 Zero-Stub 铁律**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`.css`），全部颜色使用语义 CSS 变量以兼容 6 套主题；严守七态矩阵、Zero-Stub（每个可见按钮真实接通命令与失败回滚，未闭环入口隐藏）、同模块邻卡护栏、Desktop + `320px/375px` 无溢出、`.v5-mobile-icon-dock` 5 子节点与 IME `isComposing || keyCode === 229` 红线；严查 React `useEffect` 依赖数组避免自取消/旧闭包泄漏。'
       : '2. 保持修改克制精准（生产代码净增严控在方案预算内），严格遵守本切片微规格卡的七态边界与同模块邻卡护栏，严守 `pgSafeJson`、跨平台（Windows/POSIX）兼容、禁止 Cloud 使用 `node:fs` 访问宿主机仓库等工程红线。',
-    '3. 新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；完成后运行相关 Tier-1 定向测试与 `pnpm typecheck` 自测确认（严禁跑全仓慢速浏览器 E2E）。',
+    '3. 新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；完成后运行相关 Tier-1 定向测试与静态检查（`pnpm typecheck` / `go vet` / `go test`，严禁跑全仓慢速浏览器 E2E）。**严禁在定向测试与静态检查通过后反复统计文件总行数（如 `wc -l` / `Get-Content .Count`）或为凑行数预算反复删空行、压缩注释！** Cloud Gate 3 预算仅考核 Git Diff 生产代码净变更且测试文件完全豁免，自测全绿后请立即输出 `<IMPLEMENT_REPORT_JSON>` 收口。',
     '4. 严禁写入密钥字面量，严禁触发 `／handoff` 或 `／learn`。完成后在末尾必须输出 `<IMPLEMENT_REPORT_JSON>`：',
     '<IMPLEMENT_REPORT_JSON>',
     '{"summary":"简明中文修复摘要","touchedFiles":["实际改动文件路径"],"selfTestNotes":"自测命令与结果"}',

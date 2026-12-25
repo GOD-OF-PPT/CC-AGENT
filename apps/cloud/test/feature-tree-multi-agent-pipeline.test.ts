@@ -1059,7 +1059,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       expect(afterDispose.data.findings.find((f) => f.id === 'pof_other_dom5')?.status).toBe('open');
       expect(afterDispose.data.findings.find((f) => f.id === 'pof_other_dom5')?.claimedRunId).toBeNull();
 
-      // ==================== Scenario 7: Stage-Aware reconcileStaleRuns Timeout (P0-1) ====================
+      // ==================== Scenario 7: Activity-Aware Stage Timeout in reconcileStaleRuns ====================
       mockDiffFiles = [];
       scriptQueue = []; // Leave Stage ① running without settling
       const staleStart = await apiJson<{ run: { id: string; sessionId: string } }>(
@@ -1067,7 +1067,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
         { method: 'POST', body: { nodeKey: 'hosts.auth-webauthn-audit' } },
       );
       expect(staleStart.status).toBe(201);
-      // Total run age = 50m (> old 45m bug!), BUT active stage started only 2m ago -> MUST stay running!
+      // 7a. Total run age = 50m (> old 45m bug!), BUT active stage started only 2m ago -> MUST stay running!
       await server.dbHandle.executeRaw(
         `UPDATE project_optimization_runs SET created_at = NOW() - INTERVAL '50 minutes' WHERE id = '${staleStart.data.run.id}';`,
       );
@@ -1076,13 +1076,26 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       );
       expect(midCheck.data.runs.find((r) => r.id === staleStart.data.run.id)?.status).toBe('running');
 
-      // Now backdate active stage & session to 40m ago (> 35m per-stage limit) -> MUST settle gate_failed AND mark stage failed!
+      // 7b. Backdate active stage & session to 40m ago (> 35m soft limit), WITH a fresh host_event 2m ago (< 8m heartbeat)
+      // -> actively streaming stage MUST stay running instead of being prematurely killed!
       const staleIso = new Date(Date.now() - 40 * 60_000).toISOString();
       await server.dbHandle.executeRaw(
         `UPDATE sessions SET started_at = '${staleIso}' WHERE id = '${staleStart.data.run.sessionId}';
          UPDATE project_optimization_runs
          SET stages_json = jsonb_set(stages_json, '{0,startedAt}', to_jsonb('${staleIso}'::text))
-         WHERE id = '${staleStart.data.run.id}';`,
+         WHERE id = '${staleStart.data.run.id}';
+         INSERT INTO host_events (id, host_id, seq, session_id, event_type, payload_json, created_at)
+         VALUES ('hev_heartbeat_active_1', '${hostId}', 990001, '${staleStart.data.run.sessionId}', 'tool_call', '{"toolName":"run_command"}'::jsonb, NOW() - INTERVAL '2 minutes');`,
+      );
+      const activeHeartbeatCheck = await apiJson<{ runs: Array<{ id: string; status: string }> }>(
+        `/api/learnings/projects/${projectId}/optimizer`,
+      );
+      expect(activeHeartbeatCheck.data.runs.find((r) => r.id === staleStart.data.run.id)?.status).toBe('running');
+
+      // 7c. Once that last host_event is 15m old (>= 8m idle while stageAge = 40m >= 35m)
+      // -> MUST settle gate_failed AND mark stage failed with STAGE_TIMEOUT!
+      await server.dbHandle.executeRaw(
+        `UPDATE host_events SET created_at = NOW() - INTERVAL '15 minutes' WHERE id = 'hev_heartbeat_active_1';`,
       );
       const timedOutCheck = await apiJson<{
         runs: Array<{
@@ -1098,6 +1111,36 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       expect(timedOutRun?.stages.find((s) => s.role === 'scanner')?.status).toBe('failed');
       expect(timedOutRun?.stages.find((s) => s.role === 'scanner')?.verdict).toBe('STAGE_TIMEOUT');
       expect(timedOutRun?.stages.find((s) => s.role === 'architect')?.status).toBe('skipped');
+
+      // 7d. Hard ceiling check: at stageAge = 65m (>= 60m hard cap), EVEN WITH a fresh 1m-old host_event
+      // -> MUST still abort as STAGE_TIMEOUT so an infinite tool-call loop can never hold the lock forever!
+      scriptQueue = [];
+      const hardCapStart = await apiJson<{ run: { id: string; sessionId: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        { method: 'POST', body: { nodeKey: 'hosts.auth-webauthn-audit' } },
+      );
+      expect(hardCapStart.status).toBe(201);
+      const hardCapIso = new Date(Date.now() - 65 * 60_000).toISOString();
+      await server.dbHandle.executeRaw(
+        `UPDATE sessions SET started_at = '${hardCapIso}' WHERE id = '${hardCapStart.data.run.sessionId}';
+         UPDATE project_optimization_runs
+         SET stages_json = jsonb_set(stages_json, '{0,startedAt}', to_jsonb('${hardCapIso}'::text))
+         WHERE id = '${hardCapStart.data.run.id}';
+         INSERT INTO host_events (id, host_id, seq, session_id, event_type, payload_json, created_at)
+         VALUES ('hev_heartbeat_hardcap_1', '${hostId}', 990002, '${hardCapStart.data.run.sessionId}', 'tool_call', '{"toolName":"run_command"}'::jsonb, NOW() - INTERVAL '1 minute');`,
+      );
+      const hardCapCheck = await apiJson<{
+        runs: Array<{
+          id: string;
+          status: string;
+          pipelineStage: string;
+          stages: Array<{ role: string; status: string; verdict?: string }>;
+        }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      const hardCapRun = hardCapCheck.data.runs.find((r) => r.id === hardCapStart.data.run.id);
+      expect(hardCapRun?.status).toBe('gate_failed');
+      expect(hardCapRun?.pipelineStage).toBe('settled');
+      expect(hardCapRun?.stages.find((s) => s.role === 'scanner')?.verdict).toBe('STAGE_TIMEOUT');
     } finally {
       hostWs?.close();
       await server.close();

@@ -1558,8 +1558,16 @@ export class ProjectSelfOptimizationEngine {
           run.auditDimension === BROAD_DISCOVERY_DIMENSION;
         const isMultiAgent = gateReportObj.pipelineMode === 'multi_agent_6role';
 
-        // Stage-aware timeout calculation: for 6-role pipelines, measure active stage elapsed time
-        // (35m per stage, 120m overall safety cap) instead of killing fresh rework stages at 45m total.
+        // Activity-aware stage timeout calculation: for 6-role pipelines, measure active stage elapsed
+        // time with a 35m idle/soft threshold (120m total soft) and grant grace up to a 60m hard per-stage
+        // ceiling (160m total hard) while the running session on an online host emitted a host_event
+        // within the last 8 minutes — preventing reconcileStaleRuns from killing active implementers mid-test.
+        const MULTI_AGENT_STAGE_SOFT_TIMEOUT_MS = 35 * 60_000;
+        const MULTI_AGENT_STAGE_HARD_TIMEOUT_MS = 60 * 60_000;
+        const MULTI_AGENT_STAGE_HEARTBEAT_WINDOW_MS = 8 * 60_000;
+        const MULTI_AGENT_TOTAL_SOFT_TIMEOUT_MS = 120 * 60_000;
+        const MULTI_AGENT_TOTAL_HARD_TIMEOUT_MS = 160 * 60_000;
+
         const rawStages: OptimizationStageRecord[] = Array.isArray(run.stagesJson)
           ? (run.stagesJson as OptimizationStageRecord[])
           : [];
@@ -1574,9 +1582,44 @@ export class ProjectSelfOptimizationEngine {
         const stageAgeMs = Number.isFinite(activeStageStartMs)
           ? Math.max(0, nowMs - activeStageStartMs)
           : ageMs;
-        const timedOut = isMultiAgent
-          ? stageAgeMs >= 35 * 60_000 || ageMs >= 120 * 60_000
-          : ageMs >= 45 * 60_000;
+
+        let timedOut = false;
+        if (!isMultiAgent) {
+          timedOut = ageMs >= 45 * 60_000;
+        } else if (
+          stageAgeMs >= MULTI_AGENT_STAGE_HARD_TIMEOUT_MS ||
+          ageMs >= MULTI_AGENT_TOTAL_HARD_TIMEOUT_MS
+        ) {
+          timedOut = true;
+        } else if (
+          stageAgeMs >= MULTI_AGENT_STAGE_SOFT_TIMEOUT_MS ||
+          ageMs >= MULTI_AGENT_TOTAL_SOFT_TIMEOUT_MS
+        ) {
+          const canCheckHeartbeat =
+            Boolean(ses?.id) &&
+            ses?.status === 'running' &&
+            (!run.hostId || this.hub.isHostOnline(run.hostId));
+          if (canCheckHeartbeat && ses?.id) {
+            const [latestEv] = await this.db
+              .select({ createdAt: hostEvents.createdAt })
+              .from(hostEvents)
+              .where(eq(hostEvents.sessionId, ses.id))
+              .orderBy(desc(hostEvents.createdAt))
+              .limit(1);
+            const lastEventMs =
+              latestEv?.createdAt instanceof Date
+                ? latestEv.createdAt.getTime()
+                : latestEv?.createdAt
+                  ? Date.parse(String(latestEv.createdAt))
+                  : NaN;
+            const hasRecentHeartbeat =
+              Number.isFinite(lastEventMs) &&
+              Math.max(0, nowMs - lastEventMs) < MULTI_AGENT_STAGE_HEARTBEAT_WINDOW_MS;
+            timedOut = !hasRecentHeartbeat;
+          } else {
+            timedOut = true;
+          }
+        }
 
         const sessionSettledOk =
           ses?.status === 'idle' || ses?.status === 'released' || ses?.status === 'completed';
@@ -1662,7 +1705,7 @@ export class ProjectSelfOptimizationEngine {
         const abortReason = sessionDead
           ? `隔离沙箱会话异常中断（${ses?.status ?? 'missing'}），问题已释放回待修池`
           : isMultiAgent
-            ? `单阶段执行超过 35 分钟或流水线总耗时超限，已自动回收沙箱并释放问题`
+            ? '单阶段执行超过 35 分钟且无近期活动（或达 60 分钟硬上限 / 流水线总耗时超限），已自动回收沙箱并释放问题'
             : '隔离沙箱巡检超时未结束，问题已释放回待修池';
         if (!isDiscoveryRun) {
           await this.releaseClaimedFindings(run.id, abortReason).catch(() => {});
