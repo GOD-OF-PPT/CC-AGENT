@@ -117,7 +117,13 @@ import {
   type DraftGoalState,
 } from './composer/GoalHudPanel';
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
-import { isSystemQueueItem } from './composer/QueueTray';
+import {
+  areQueueItemsEqual,
+  isSystemQueueItem,
+  readQueueRevision,
+  reconcileQueueMutationSnapshot,
+  type QueueSyncRecord,
+} from './composer/QueueTray';
 import { ModelTpsBadge } from './composer/ModelTpsBadge';
 import { PreparedHandoffBanner, StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 import { formatPromptWithChips } from './composer/composerFormat';
@@ -404,6 +410,11 @@ interface WorkbenchPageProps {
   onSelectSession: (next: WorkbenchSelection) => void;
   onRefreshWorkspace: () => Promise<void>;
   onRefreshDetail: () => Promise<void>;
+  onSyncTaskQueue?: (
+    taskId: string,
+    items: ThreadQueueItem[],
+    queueRevision: number | null,
+  ) => void;
   onPrependTaskHistory?: (taskId: string, page: TaskHistoryPageResponse) => void;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onTakeoverExternal: (ext: ExternalSessionItem, opts?: TakeoverSubmitOptions) => Promise<void>;
@@ -462,6 +473,7 @@ export function WorkbenchPage({
   onSelectSession,
   onRefreshWorkspace,
   onRefreshDetail,
+  onSyncTaskQueue,
   onPrependTaskHistory,
   onDecideApproval,
   onTakeoverExternal,
@@ -487,8 +499,9 @@ export function WorkbenchPage({
   const [queueItems, setQueueItems] = useState<ThreadQueueItem[]>([]);
   const queueItemsRef = useRef<ThreadQueueItem[]>(queueItems);
   queueItemsRef.current = queueItems;
-  const queueMutationInFlightRef = useRef(0);
-  const queueLocalStampRef = useRef<{ taskId: string; at: number }>({ taskId: '', at: 0 });
+  const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
+  const inFlightQueueMutationsByTaskRef = useRef<Map<string, number>>(new Map());
+  const activeTaskIdRef = useRef<string | null>(null);
   const prevQueueSyncTaskIdRef = useRef<string | null>(null);
   const [undoQueueBatch, setUndoQueueBatch] = useState<{
     taskId: string;
@@ -1296,6 +1309,7 @@ export function WorkbenchPage({
     selection.kind === 'task'
       ? matchedDetail?.task ?? tasks.find((t) => t.id === selection.id) ?? null
       : null;
+  activeTaskIdRef.current = activeTask?.id ?? null;
 
   useEffect(() => {
     setStagedResumeError(null);
@@ -1312,43 +1326,72 @@ export function WorkbenchPage({
         ? 'external'
         : 'new';
 
-  const applyQueueItems = useCallback(
-    (next: ThreadQueueItem[], localTaskId?: string) => {
-      if (localTaskId) {
-        queueLocalStampRef.current = { taskId: localTaskId, at: Date.now() };
-      }
-      setQueueItems((prev) => {
-        if (prev.length === next.length) {
-          let same = true;
-          for (let i = 0; i < prev.length; i++) {
-            const a = prev[i]!;
-            const b = next[i]!;
-            const aChips = Array.isArray(a.chips) ? a.chips : [];
-            const bChips = Array.isArray(b.chips) ? b.chips : [];
-            if (
-              a.id !== b.id ||
-              a.position !== b.position ||
-              a.status !== b.status ||
-              a.prompt !== b.prompt ||
-              (a.attachmentCount ?? 0) !== (b.attachmentCount ?? 0) ||
-              aChips.length !== bChips.length ||
-              aChips.some(
-                (ch, ci) =>
-                  ch.id !== bChips[ci]?.id ||
-                  ch.label !== bChips[ci]?.label ||
-                  ch.value !== bChips[ci]?.value,
-              )
-            ) {
-              same = false;
-              break;
-            }
-          }
-          if (same) return prev;
-        }
-        return next;
-      });
+  const setQueueItemsIfChanged = useCallback((next: ThreadQueueItem[]) => {
+    setQueueItems((prev) => (areQueueItemsEqual(prev, next) ? prev : next));
+  }, []);
+
+  const storeQueueSyncRecord = useCallback((taskId: string, record: QueueSyncRecord) => {
+    const map = queueSyncByTaskRef.current;
+    map.delete(taskId);
+    map.set(taskId, record);
+    if (map.size > 64) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey) map.delete(oldestKey);
+    }
+  }, []);
+
+  const adjustInFlightQueueMutations = useCallback((taskId: string, delta: 1 | -1) => {
+    const next = (inFlightQueueMutationsByTaskRef.current.get(taskId) ?? 0) + delta;
+    if (next <= 0) {
+      inFlightQueueMutationsByTaskRef.current.delete(taskId);
+    } else {
+      inFlightQueueMutationsByTaskRef.current.set(taskId, next);
+    }
+  }, []);
+
+  const applyOptimisticQueueItems = useCallback(
+    (taskId: string, next: ThreadQueueItem[]) => {
+      if (activeTaskIdRef.current !== taskId) return;
+      setQueueItemsIfChanged(next);
     },
-    [],
+    [setQueueItemsIfChanged],
+  );
+
+  const rollbackOptimisticQueueItems = useCallback(
+    (taskId: string, snapshot: ThreadQueueItem[], startRev: number | null) => {
+      const curRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
+      const supersededByServer = curRev !== null && (startRev === null || curRev > startRev);
+      if (supersededByServer) return;
+      if (activeTaskIdRef.current !== taskId) return;
+      setQueueItemsIfChanged(snapshot);
+    },
+    [setQueueItemsIfChanged],
+  );
+
+  const applyAuthoritativeQueueSnapshot = useCallback(
+    (
+      taskId: string,
+      next: ThreadQueueItem[],
+      incomingRevision: number | null,
+      opts?: { notifyParent?: boolean },
+    ): boolean => {
+      const { accepted, record } = reconcileQueueMutationSnapshot(
+        queueSyncByTaskRef.current.get(taskId),
+        next,
+        incomingRevision,
+      );
+      if (!accepted) return false;
+      storeQueueSyncRecord(taskId, record);
+      const authoritativeItems = record.items ?? next;
+      if (opts?.notifyParent !== false) {
+        onSyncTaskQueue?.(taskId, authoritativeItems, record.revision);
+      }
+      if (activeTaskIdRef.current === taskId) {
+        setQueueItemsIfChanged(authoritativeItems);
+      }
+      return true;
+    },
+    [onSyncTaskQueue, setQueueItemsIfChanged, storeQueueSyncRecord],
   );
 
   const clearUndoQueueBatch = useCallback(() => {
@@ -1390,43 +1433,106 @@ export function WorkbenchPage({
     };
   }, []);
 
-  // Sync queue tray & checkpoints from task snapshot and live WS frames
+  const hasMatchedDetail = matchedDetail !== null;
+  const matchedQueueItems = matchedDetail?.queueItems;
+  const matchedQueueRevision = readQueueRevision(matchedDetail);
+  const matchedCheckpoints = matchedDetail?.checkpoints;
+
+  // Sync queue tray & checkpoints from task snapshot using monotonic revision guard (never 5s blind drop)
   useEffect(() => {
     if (!activeTask) {
       prevQueueSyncTaskIdRef.current = null;
-      queueLocalStampRef.current = { taskId: '', at: 0 };
       setQueueItems([]);
       setCheckpoints([]);
       return;
     }
-    const taskChanged = prevQueueSyncTaskIdRef.current !== activeTask.id;
+    const taskId = activeTask.id;
+    const taskChanged = prevQueueSyncTaskIdRef.current !== taskId;
     if (taskChanged) {
-      prevQueueSyncTaskIdRef.current = activeTask.id;
-      queueLocalStampRef.current = { taskId: '', at: 0 };
+      prevQueueSyncTaskIdRef.current = taskId;
     }
-    if (!matchedDetail) return;
-    const withinLocalGuard =
-      !taskChanged &&
-      (queueMutationInFlightRef.current > 0 ||
-        (queueLocalStampRef.current.taskId === activeTask.id &&
-          Date.now() - queueLocalStampRef.current.at < 5000));
-    if (!withinLocalGuard) {
-      applyQueueItems(Array.isArray(matchedDetail.queueItems) ? matchedDetail.queueItems : []);
+    if (!hasMatchedDetail) {
+      if (taskChanged) {
+        const known = queueSyncByTaskRef.current.get(taskId);
+        setQueueItemsIfChanged(known?.items ?? []);
+        setCheckpoints([]);
+      }
+      return;
     }
-    setCheckpoints(Array.isArray(matchedDetail.checkpoints) ? matchedDetail.checkpoints : []);
-  }, [activeTask?.id, matchedDetail?.queueItems, matchedDetail?.checkpoints, applyQueueItems]);
+    const detailItems = Array.isArray(matchedQueueItems) ? matchedQueueItems : [];
+    const curRec = queueSyncByTaskRef.current.get(taskId);
+    const curRev = curRec?.revision ?? null;
+    const inFlight = inFlightQueueMutationsByTaskRef.current.get(taskId) ?? 0;
+
+    if (taskChanged) {
+      if (matchedQueueRevision !== null && curRev !== null && matchedQueueRevision < curRev) {
+        setQueueItemsIfChanged(curRec?.items ?? detailItems);
+      } else {
+        const nextRev =
+          matchedQueueRevision !== null && (curRev === null || matchedQueueRevision > curRev)
+            ? matchedQueueRevision
+            : curRev;
+        storeQueueSyncRecord(taskId, {
+          revision: nextRev,
+          epoch: (curRec?.epoch ?? 0) + (nextRev !== curRev ? 1 : 0),
+          items: detailItems,
+        });
+        setQueueItemsIfChanged(detailItems);
+      }
+    } else if (matchedQueueRevision !== null) {
+      if (curRev === null || matchedQueueRevision > curRev) {
+        storeQueueSyncRecord(taskId, {
+          revision: matchedQueueRevision,
+          epoch: (curRec?.epoch ?? 0) + 1,
+          items: detailItems,
+        });
+        setQueueItemsIfChanged(detailItems);
+      } else if (matchedQueueRevision === curRev && inFlight === 0) {
+        storeQueueSyncRecord(taskId, {
+          revision: curRev,
+          epoch: curRec?.epoch ?? 0,
+          items: detailItems,
+        });
+        setQueueItemsIfChanged(detailItems);
+      }
+    } else if (inFlight === 0 && curRev === null) {
+      storeQueueSyncRecord(taskId, {
+        revision: null,
+        epoch: curRec?.epoch ?? 0,
+        items: detailItems,
+      });
+      setQueueItemsIfChanged(detailItems);
+    }
+    setCheckpoints(Array.isArray(matchedCheckpoints) ? matchedCheckpoints : []);
+  }, [
+    activeTask?.id,
+    hasMatchedDetail,
+    matchedQueueItems,
+    matchedQueueRevision,
+    matchedCheckpoints,
+    setQueueItemsIfChanged,
+    storeQueueSyncRecord,
+  ]);
 
   useEffect(() => {
     if (!ws || !activeTask?.id) return;
+    const taskId = activeTask.id;
     return ws.onFrame((frame) => {
       if (frame.type === 'thread.queue.updated') {
-        const p = (frame.payload ?? {}) as { taskId?: string; items?: ThreadQueueItem[] };
-        if (p.taskId === activeTask.id && Array.isArray(p.items)) {
-          applyQueueItems(p.items, activeTask.id);
+        const p = (frame.payload ?? {}) as {
+          taskId?: string;
+          items?: ThreadQueueItem[];
+          revision?: number;
+          queueRevision?: number;
+        };
+        if (p.taskId === taskId && Array.isArray(p.items)) {
+          applyAuthoritativeQueueSnapshot(taskId, p.items, readQueueRevision(p), {
+            notifyParent: false,
+          });
         }
       } else if (frame.type === 'thread.checkpoint.created') {
         const p = (frame.payload ?? {}) as { taskId?: string; checkpoint?: ThreadCheckpointItem };
-        if (p.taskId === activeTask.id && p.checkpoint) {
+        if (p.taskId === taskId && p.checkpoint) {
           setCheckpoints((prev) => {
             const idx = prev.findIndex((c) => c.turnSeq === p.checkpoint!.turnSeq);
             if (idx >= 0) {
@@ -1439,7 +1545,7 @@ export function WorkbenchPage({
         }
       }
     });
-  }, [ws, activeTask?.id]);
+  }, [ws, activeTask?.id, applyAuthoritativeQueueSnapshot]);
 
   const activeTaskPriorHarnesses = useMemo<HarnessKind[]>(() => {
     if (!detail?.sessions) return [];
@@ -1897,6 +2003,7 @@ export function WorkbenchPage({
         opts.dispatchMode !== 'queue' &&
         (!opts.targetHarness || opts.targetHarness === activeTask.harness) &&
         sameTargetChannel;
+      const submitTaskId = activeTask.id;
       const optimisticId = `opt-${Date.now()}`;
       const optimisticQueueId = useOptimisticQueue
         ? `opt_q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
@@ -1906,7 +2013,7 @@ export function WorkbenchPage({
         const nextPos = prevSnapshot.reduce((m, it) => Math.max(m, it.position), 0) + 1;
         const optimisticQueueItem: ThreadQueueItem = {
           id: optimisticQueueId,
-          taskId: activeTask.id,
+          taskId: submitTaskId,
           position: nextPos,
           prompt: finalSendText,
           status: prevSnapshot.some((it) => !isSystemQueueItem(it) && it.status === 'paused')
@@ -1916,12 +2023,12 @@ export function WorkbenchPage({
           attachmentCount: apiAtts?.length ?? 0,
           createdAt: new Date().toISOString(),
         };
-        queueMutationInFlightRef.current += 1;
+        adjustInFlightQueueMutations(submitTaskId, 1);
         clearSubmittedDraft();
-        applyQueueItems([...prevSnapshot, optimisticQueueItem], activeTask.id);
+        applyOptimisticQueueItems(submitTaskId, [...prevSnapshot, optimisticQueueItem]);
       } else if (useOptimistic) {
         setOptimisticTurn({
-          taskId: activeTask.id,
+          taskId: submitTaskId,
           id: optimisticId,
           text: finalSendText,
           chips: savedChips.length > 0 ? savedChips : undefined,
@@ -1948,7 +2055,7 @@ export function WorkbenchPage({
           (draftGoalState.enabled ? buildGoalConfigFromDraft(draftGoalState, finalSendText) : undefined);
 
         const res = await tasksApi.sendMessage(
-          activeTask.id,
+          submitTaskId,
           finalSendText,
           apiAtts,
           {
@@ -1974,11 +2081,13 @@ export function WorkbenchPage({
           );
         }
         if (Array.isArray(res.items)) {
-          applyQueueItems(res.items, activeTask.id);
+          applyAuthoritativeQueueSnapshot(submitTaskId, res.items, readQueueRevision(res), {
+            notifyParent: true,
+          });
         } else if (useOptimisticQueue && optimisticQueueId) {
-          applyQueueItems(
+          applyOptimisticQueueItems(
+            submitTaskId,
             queueItemsRef.current.filter((it) => it.id !== optimisticQueueId),
-            activeTask.id,
           );
         }
         if (res.switched) {
@@ -2004,7 +2113,7 @@ export function WorkbenchPage({
           .filter(Boolean);
         if (sentReviewIds.length > 0) {
           const resolveResults = await Promise.allSettled(
-            sentReviewIds.map((cid) => tasksApi.resolveComment(activeTask.id, cid, true)),
+            sentReviewIds.map((cid) => tasksApi.resolveComment(submitTaskId, cid, true)),
           );
           const failedCount = resolveResults.filter((r) => r.status === 'rejected').length;
           if (failedCount > 0) {
@@ -2041,9 +2150,9 @@ export function WorkbenchPage({
         return true;
       } catch (err) {
         if (useOptimisticQueue && optimisticQueueId) {
-          applyQueueItems(
+          applyOptimisticQueueItems(
+            submitTaskId,
             queueItemsRef.current.filter((it) => it.id !== optimisticQueueId),
-            activeTask.id,
           );
           restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);
         } else if (useOptimistic) {
@@ -2054,7 +2163,7 @@ export function WorkbenchPage({
         return false;
       } finally {
         if (useOptimisticQueue) {
-          queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+          adjustInFlightQueueMutations(submitTaskId, -1);
         } else {
           setSubmitBusyLabel(null);
           setBusy(false);
@@ -2584,6 +2693,7 @@ export function WorkbenchPage({
   ) {
     if (!activeTask) return;
     const taskId = activeTask.id;
+    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
     const optimistic = snapshot.map((item) =>
       item.id === itemId
@@ -2594,27 +2704,30 @@ export function WorkbenchPage({
           }
         : item,
     );
-    queueMutationInFlightRef.current += 1;
+    adjustInFlightQueueMutations(taskId, 1);
     setError(null);
-    applyQueueItems(optimistic, taskId);
+    applyOptimisticQueueItems(taskId, optimistic);
     try {
       const res = await tasksApi.updateQueueItem(taskId, itemId, {
         prompt: nextPrompt,
         ...(nextChips !== undefined ? { chips: nextChips } : {}),
       });
-      applyQueueItems(res.items, taskId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+        notifyParent: true,
+      });
     } catch (err) {
-      applyQueueItems(snapshot, taskId);
+      rollbackOptimisticQueueItems(taskId, snapshot, startRev);
       setError(err instanceof Error ? err.message : '更新排队项失败');
       throw err;
     } finally {
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 
   async function handleReorderQueueIds(orderedIds: string[]) {
     if (!activeTask || orderedIds.length < 2) return;
     const taskId = activeTask.id;
+    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
     const byId = new Map(snapshot.map((it) => [it.id, it]));
     const reorderedUser: ThreadQueueItem[] = [];
@@ -2636,29 +2749,34 @@ export function WorkbenchPage({
       ...reorderedUser.map((it, idx) => ({ ...it, position: idx + 1 })),
       ...systemItems,
     ];
-    queueMutationInFlightRef.current += 1;
+    adjustInFlightQueueMutations(taskId, 1);
     setError(null);
-    applyQueueItems(optimistic, taskId);
+    applyOptimisticQueueItems(taskId, optimistic);
     try {
       const res = await tasksApi.reorderQueue(taskId, orderedIds);
-      applyQueueItems(res.items, taskId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+        notifyParent: true,
+      });
     } catch (err) {
-      applyQueueItems(snapshot, taskId);
+      rollbackOptimisticQueueItems(taskId, snapshot, startRev);
       setError(err instanceof Error ? err.message : '调整队列顺序失败');
       throw err;
     } finally {
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 
   async function handleMergeQueueItems() {
     if (!activeTask) return;
     const taskId = activeTask.id;
+    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
     const userQueue = snapshot.filter((q) => !isSystemQueueItem(q));
     if (userQueue.length < 2) return;
-    queueMutationInFlightRef.current += 1;
+    adjustInFlightQueueMutations(taskId, 1);
     setError(null);
+    let latestItems: ThreadQueueItem[] | null = null;
+    let latestRev: number | null = null;
     try {
       const [first, ...rest] = userQueue;
       const mergedPrompt = userQueue
@@ -2680,54 +2798,64 @@ export function WorkbenchPage({
         { ...first!, prompt: mergedPrompt, chips: mergedChips },
         ...snapshot.filter((q) => isSystemQueueItem(q)),
       ];
-      applyQueueItems(optimisticMerged, taskId);
-      await tasksApi.updateQueueItem(taskId, first!.id, {
+      applyOptimisticQueueItems(taskId, optimisticMerged);
+      const firstRes = await tasksApi.updateQueueItem(taskId, first!.id, {
         prompt: mergedPrompt,
         chips: mergedChips,
       });
-      let latestItems: ThreadQueueItem[] = [];
+      latestItems = firstRes.items;
+      latestRev = readQueueRevision(firstRes);
       for (const item of rest) {
         const res = await tasksApi.deleteQueueItem(taskId, item.id);
         latestItems = res.items;
+        latestRev = readQueueRevision(res);
       }
-      applyQueueItems(latestItems, taskId);
+      applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
       showTransientNotice(`已将 ${userQueue.length} 条排队指令合并为 1 条`);
     } catch (err) {
-      applyQueueItems(snapshot, taskId);
+      if (latestItems !== null) {
+        applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
+      } else {
+        rollbackOptimisticQueueItems(taskId, snapshot, startRev);
+      }
       setError(err instanceof Error ? err.message : '合并队列失败');
       throw err;
     } finally {
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 
   async function handleClearQueueItems() {
     if (!activeTask) return;
     const taskId = activeTask.id;
+    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
     const userQueue = snapshot.filter((q) => !isSystemQueueItem(q));
     if (userQueue.length === 0) return;
     const remaining = snapshot.filter((q) => isSystemQueueItem(q));
-    queueMutationInFlightRef.current += 1;
+    adjustInFlightQueueMutations(taskId, 1);
     setError(null);
-    applyQueueItems(remaining, taskId);
+    applyOptimisticQueueItems(taskId, remaining);
     armUndoQueueBatch(taskId, userQueue);
     try {
       const res = await tasksApi.clearQueue(taskId);
-      applyQueueItems(res.items, taskId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+        notifyParent: true,
+      });
     } catch (err) {
-      applyQueueItems(snapshot, taskId);
+      rollbackOptimisticQueueItems(taskId, snapshot, startRev);
       clearUndoQueueBatch();
       setError(err instanceof Error ? err.message : '清空队列失败');
       throw err;
     } finally {
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 
   async function handleUndoQueueRemove() {
     if (!activeTask || !undoQueueBatch || undoQueueBatch.taskId !== activeTask.id) return;
     const taskId = activeTask.id;
+    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const batch = undoQueueBatch.items;
     clearUndoQueueBatch();
     if (batch.length === 0) return;
@@ -2746,11 +2874,12 @@ export function WorkbenchPage({
       attachmentCount: 0,
       createdAt: nowIso,
     }));
-    queueMutationInFlightRef.current += 1;
+    adjustInFlightQueueMutations(taskId, 1);
     setError(null);
-    applyQueueItems([...snapshot, ...optimisticRestored], taskId);
+    applyOptimisticQueueItems(taskId, [...snapshot, ...optimisticRestored]);
+    let latestItems: ThreadQueueItem[] | null = null;
+    let latestRev: number | null = null;
     try {
-      let latestItems: ThreadQueueItem[] | null = null;
       for (const item of batch) {
         const res = await tasksApi.sendMessage(taskId, item.prompt, undefined, {
           dispatchMode: 'queue',
@@ -2758,20 +2887,27 @@ export function WorkbenchPage({
         });
         if (Array.isArray(res.items)) {
           latestItems = res.items;
+          latestRev = readQueueRevision(res);
         }
       }
       if (latestItems) {
-        applyQueueItems(latestItems, taskId);
+        applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
       } else {
         const qRes = await tasksApi.listQueue(taskId);
-        applyQueueItems(qRes.items, taskId);
+        applyAuthoritativeQueueSnapshot(taskId, qRes.items, readQueueRevision(qRes), {
+          notifyParent: true,
+        });
       }
     } catch (err) {
-      applyQueueItems(snapshot, taskId);
+      if (latestItems !== null) {
+        applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
+      } else {
+        rollbackOptimisticQueueItems(taskId, snapshot, startRev);
+      }
       setError(formatUiError(err, '撤销移除失败'));
       throw err;
     } finally {
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 
@@ -2899,37 +3035,43 @@ export function WorkbenchPage({
   async function handleDeleteQueueItem(itemId: string) {
     if (!activeTask) return;
     const taskId = activeTask.id;
+    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
     const removed = snapshot.find((it) => it.id === itemId);
     if (!removed) return;
     const optimistic = snapshot.filter((it) => it.id !== itemId);
-    queueMutationInFlightRef.current += 1;
+    adjustInFlightQueueMutations(taskId, 1);
     setError(null);
-    applyQueueItems(optimistic, taskId);
+    applyOptimisticQueueItems(taskId, optimistic);
     if (!isSystemQueueItem(removed)) {
       armUndoQueueBatch(taskId, [removed]);
     }
     try {
       const res = await tasksApi.deleteQueueItem(taskId, itemId);
-      applyQueueItems(res.items, taskId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+        notifyParent: true,
+      });
     } catch (err) {
-      applyQueueItems(snapshot, taskId);
+      rollbackOptimisticQueueItems(taskId, snapshot, startRev);
       clearUndoQueueBatch();
       setError(err instanceof Error ? err.message : '移除排队项失败');
       throw err;
     } finally {
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 
   async function handlePromoteQueueItem(itemId: string) {
     if (!activeTask) return;
-    queueMutationInFlightRef.current += 1;
+    const taskId = activeTask.id;
+    adjustInFlightQueueMutations(taskId, 1);
     setBusy(true);
     setError(null);
     try {
-      const res = await tasksApi.promoteQueueItem(activeTask.id, itemId);
-      applyQueueItems(res.items, activeTask.id);
+      const res = await tasksApi.promoteQueueItem(taskId, itemId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+        notifyParent: true,
+      });
       showTransientNotice(
         res.mode === 'native'
           ? '已无损插队注入当前回合'
@@ -2943,18 +3085,21 @@ export function WorkbenchPage({
       throw err;
     } finally {
       setBusy(false);
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 
   async function handleResumeQueue() {
     if (!activeTask) return;
-    queueMutationInFlightRef.current += 1;
+    const taskId = activeTask.id;
+    adjustInFlightQueueMutations(taskId, 1);
     setBusy(true);
     setError(null);
     try {
-      const res = await tasksApi.resumeQueue(activeTask.id);
-      applyQueueItems(res.items, activeTask.id);
+      const res = await tasksApi.resumeQueue(taskId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+        notifyParent: true,
+      });
       showTransientNotice(res.dispatched ? '已恢复队列并派发下一条指令' : '队列已解除暂停');
       void onRefreshDetail().catch(() => {
         showTransientNotice('队列已恢复，但刷新会话状态失败');
@@ -2964,7 +3109,7 @@ export function WorkbenchPage({
       throw err;
     } finally {
       setBusy(false);
-      queueMutationInFlightRef.current = Math.max(0, queueMutationInFlightRef.current - 1);
+      adjustInFlightQueueMutations(taskId, -1);
     }
   }
 

@@ -538,6 +538,8 @@ export class SessionService {
   private readonly offlineReconcileTimers = new Map<string, NodeJS.Timeout>();
   private readonly hostEventChains = new Map<string, Promise<void>>();
   private readonly anchorUpdateLocks = new Map<string, Promise<void>>();
+  private readonly queueOpLocks = new Map<string, Promise<void>>();
+  private readonly queueRevisionByTask = new Map<string, number>();
   private readonly lastSessionActivity = new Map<
     string,
     {
@@ -613,6 +615,7 @@ export class SessionService {
     this.idleAcpReleaseTimers.clear();
     this.lastSessionActivity.clear();
     this.midTurnIdleRecoveryHistory.clear();
+    this.queueRevisionByTask.clear();
   }
 
   private cancelIdleAcpReleaseTimer(sessionId: string): void {
@@ -3063,20 +3066,54 @@ export class SessionService {
     );
   }
 
-  private async broadcastQueueUpdate(taskId: string): Promise<ThreadQueueItemPayload[]> {
-    const items = await this.listQueue(taskId);
-    const paused = items.some((i) => i.status === 'paused');
-    this.hub.broadcastToClients(
-      createWSFrame<ThreadQueueUpdatedEvent>('thread.queue.updated', {
-        taskId,
-        paused,
-        items,
-      }),
-    );
-    return items;
+  private async withTaskQueueLock<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.queueOpLocks.get(taskId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => current);
+    this.queueOpLocks.set(taskId, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.queueOpLocks.get(taskId) === chained) {
+        this.queueOpLocks.delete(taskId);
+      }
+    }
   }
 
-  async listQueue(
+  private async ensureQueueRevisionLocked(taskId: string): Promise<number> {
+    const cached = this.queueRevisionByTask.get(taskId);
+    if (cached !== undefined) return cached;
+    const rows = await this.db
+      .select({ updatedAt: threadQueueItems.updatedAt })
+      .from(threadQueueItems)
+      .where(eq(threadQueueItems.taskId, taskId))
+      .orderBy(desc(threadQueueItems.updatedAt))
+      .limit(1);
+    const rawUpdatedAt = rows[0]?.updatedAt;
+    const latestMs =
+      rawUpdatedAt instanceof Date
+        ? rawUpdatedAt.getTime()
+        : rawUpdatedAt
+          ? Date.parse(String(rawUpdatedAt))
+          : 0;
+    const initial = Number.isFinite(latestMs) && latestMs > 0 ? Math.floor(latestMs) : 0;
+    this.queueRevisionByTask.set(taskId, initial);
+    return initial;
+  }
+
+  private async advanceQueueRevisionLocked(taskId: string): Promise<{ revision: number; now: Date }> {
+    const current = await this.ensureQueueRevisionLocked(taskId);
+    const next = Math.max(current + 1, Date.now());
+    this.queueRevisionByTask.set(taskId, next);
+    return { revision: next, now: new Date(next) };
+  }
+
+  private async listQueueLocked(
     taskId: string,
     opts?: { includeSystem?: boolean },
   ): Promise<ThreadQueueItemPayload[]> {
@@ -3092,6 +3129,52 @@ export class SessionService {
       .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
     const filtered = opts?.includeSystem ? rows : rows.filter((r) => !isSystemWakeupQueueRow(r));
     return filtered.map(formatQueueRow);
+  }
+
+  private async readQueueSnapshotLocked(
+    taskId: string,
+    opts?: { includeSystem?: boolean },
+  ): Promise<{ items: ThreadQueueItemPayload[]; paused: boolean; queueRevision: number }> {
+    const [items, queueRevision] = await Promise.all([
+      this.listQueueLocked(taskId, opts),
+      this.ensureQueueRevisionLocked(taskId),
+    ]);
+    return {
+      items,
+      paused: items.some((i) => i.status === 'paused'),
+      queueRevision,
+    };
+  }
+
+  private async broadcastQueueUpdateLocked(
+    taskId: string,
+    revision: number,
+  ): Promise<{ items: ThreadQueueItemPayload[]; paused: boolean; queueRevision: number }> {
+    const items = await this.listQueueLocked(taskId);
+    const paused = items.some((i) => i.status === 'paused');
+    this.hub.broadcastToClients(
+      createWSFrame<ThreadQueueUpdatedEvent & { revision: number }>('thread.queue.updated', {
+        taskId,
+        revision,
+        paused,
+        items,
+      }),
+    );
+    return { items, paused, queueRevision: revision };
+  }
+
+  async getQueueSnapshot(
+    taskId: string,
+    opts?: { includeSystem?: boolean },
+  ): Promise<{ items: ThreadQueueItemPayload[]; paused: boolean; queueRevision: number }> {
+    return this.withTaskQueueLock(taskId, () => this.readQueueSnapshotLocked(taskId, opts));
+  }
+
+  async listQueue(
+    taskId: string,
+    opts?: { includeSystem?: boolean },
+  ): Promise<ThreadQueueItemPayload[]> {
+    return this.withTaskQueueLock(taskId, () => this.listQueueLocked(taskId, opts));
   }
 
   async hasPendingBlockingApproval(taskId: string): Promise<boolean> {
@@ -3202,192 +3285,269 @@ export class SessionService {
     attachments?: AttachmentPayload[],
     chips?: ComposerChipPayload[],
     opts?: { forceQueued?: boolean; crossSession?: CrossSessionMessageMeta },
-  ): Promise<{ queued: true; item: ThreadQueueItemPayload; items: ThreadQueueItemPayload[] }> {
-    const allExisting = await this.listQueue(taskId, { includeSystem: true });
-    const userExisting = await this.listQueue(taskId);
-    const maxPos = allExisting.reduce((acc, it) => Math.max(acc, it.position), 0);
-    const isPaused = opts?.forceQueued ? false : userExisting.some((it) => it.status === 'paused');
-    const id = `tqi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const now = new Date();
+  ): Promise<{
+    queued: true;
+    item: ThreadQueueItemPayload;
+    items: ThreadQueueItemPayload[];
+    queueRevision: number;
+  }> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const existingRows = await this.db
+        .select({
+          position: threadQueueItems.position,
+          prompt: threadQueueItems.prompt,
+          metaJson: threadQueueItems.metaJson,
+          status: threadQueueItems.status,
+        })
+        .from(threadQueueItems)
+        .where(
+          and(
+            eq(threadQueueItems.taskId, taskId),
+            inArray(threadQueueItems.status, ['queued', 'paused']),
+          ),
+        );
+      const maxPos = existingRows.reduce((acc, it) => Math.max(acc, it.position), 0);
+      const isPaused = opts?.forceQueued
+        ? false
+        : existingRows.some((it) => !isSystemWakeupQueueRow(it) && it.status === 'paused');
+      const id = `tqi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
 
-    await this.db.insert(threadQueueItems).values({
-      id,
-      taskId,
-      position: maxPos + 1,
-      prompt: prompt.trim(),
-      attachmentsJson: attachments ?? [],
-      chipsJson: chips ?? [],
-      metaJson: opts?.crossSession ? { crossSession: opts.crossSession } : {},
-      status: isPaused ? 'paused' : 'queued',
-      createdAt: now,
-      updatedAt: now,
+      await this.db.insert(threadQueueItems).values({
+        id,
+        taskId,
+        position: maxPos + 1,
+        prompt: prompt.trim(),
+        attachmentsJson: attachments ?? [],
+        chipsJson: chips ?? [],
+        metaJson: opts?.crossSession ? { crossSession: opts.crossSession } : {},
+        status: isPaused ? 'paused' : 'queued',
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
+      const item = snapshot.items.find((x) => x.id === id) ?? {
+        id,
+        taskId,
+        position: maxPos + 1,
+        prompt: prompt.trim(),
+        status: isPaused ? 'paused' : 'queued',
+        chips,
+        attachmentCount: attachments?.length ?? 0,
+        createdAt: now.toISOString(),
+      };
+      return { queued: true, item, items: snapshot.items, queueRevision: snapshot.queueRevision };
     });
-
-    const items = await this.broadcastQueueUpdate(taskId);
-    const item = items.find((x) => x.id === id) ?? {
-      id,
-      taskId,
-      position: maxPos + 1,
-      prompt: prompt.trim(),
-      status: isPaused ? 'paused' : 'queued',
-      chips,
-      attachmentCount: attachments?.length ?? 0,
-      createdAt: now.toISOString(),
-    };
-    return { queued: true, item, items };
   }
 
   async updateQueueItem(
     taskId: string,
     itemId: string,
     patch: { prompt?: string; position?: number; chips?: ComposerChipPayload[]; status?: 'queued' | 'paused' },
-  ): Promise<{ item: ThreadQueueItemPayload | null; items: ThreadQueueItemPayload[] }> {
-    const updates: Partial<typeof threadQueueItems.$inferInsert> = { updatedAt: new Date() };
-    if (typeof patch.prompt === 'string' && patch.prompt.trim()) {
-      updates.prompt = patch.prompt.trim();
-    }
-    if (typeof patch.position === 'number' && Number.isFinite(patch.position)) {
-      updates.position = Math.max(1, Math.floor(patch.position));
-    }
-    if (Array.isArray(patch.chips)) {
-      updates.chipsJson = patch.chips;
-    }
-    if (patch.status === 'queued' || patch.status === 'paused') {
-      updates.status = patch.status;
-    }
+  ): Promise<{
+    item: ThreadQueueItemPayload | null;
+    items: ThreadQueueItemPayload[];
+    queueRevision: number;
+  }> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const [existing] = await this.db
+        .select({ id: threadQueueItems.id })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)))
+        .limit(1);
+      if (!existing) {
+        const snap = await this.readQueueSnapshotLocked(taskId);
+        return { item: null, items: snap.items, queueRevision: snap.queueRevision };
+      }
 
-    await this.db
-      .update(threadQueueItems)
-      .set(updates)
-      .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      const updates: Partial<typeof threadQueueItems.$inferInsert> = { updatedAt: now };
+      if (typeof patch.prompt === 'string' && patch.prompt.trim()) {
+        updates.prompt = patch.prompt.trim();
+      }
+      if (typeof patch.position === 'number' && Number.isFinite(patch.position)) {
+        updates.position = Math.max(1, Math.floor(patch.position));
+      }
+      if (Array.isArray(patch.chips)) {
+        updates.chipsJson = patch.chips;
+      }
+      if (patch.status === 'queued' || patch.status === 'paused') {
+        updates.status = patch.status;
+      }
 
-    const items = await this.broadcastQueueUpdate(taskId);
-    return { item: items.find((x) => x.id === itemId) ?? null, items };
+      await this.db
+        .update(threadQueueItems)
+        .set(updates)
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
+
+      const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
+      return {
+        item: snapshot.items.find((x) => x.id === itemId) ?? null,
+        items: snapshot.items,
+        queueRevision: snapshot.queueRevision,
+      };
+    });
   }
 
   async unpauseSubtaskEventQueueItems(taskId: string): Promise<number> {
-    const paused = await this.db
-      .select({
-        id: threadQueueItems.id,
-        prompt: threadQueueItems.prompt,
-        metaJson: threadQueueItems.metaJson,
-      })
-      .from(threadQueueItems)
-      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'paused')));
-    const ids = paused.filter((r) => isSystemWakeupQueueRow(r)).map((r) => r.id);
-    if (ids.length === 0) return 0;
-    await this.db
-      .update(threadQueueItems)
-      .set({ status: 'queued', updatedAt: new Date() })
-      .where(inArray(threadQueueItems.id, ids));
-    await this.broadcastQueueUpdate(taskId);
-    return ids.length;
+    return this.withTaskQueueLock(taskId, async () => {
+      const paused = await this.db
+        .select({
+          id: threadQueueItems.id,
+          prompt: threadQueueItems.prompt,
+          metaJson: threadQueueItems.metaJson,
+        })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'paused')));
+      const ids = paused.filter((r) => isSystemWakeupQueueRow(r)).map((r) => r.id);
+      if (ids.length === 0) return 0;
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'queued', updatedAt: now })
+        .where(inArray(threadQueueItems.id, ids));
+      await this.broadcastQueueUpdateLocked(taskId, revision);
+      return ids.length;
+    });
   }
 
-  async deleteQueueItem(taskId: string, itemId: string): Promise<{ items: ThreadQueueItemPayload[] }> {
-    await this.db
-      .update(threadQueueItems)
-      .set({ status: 'cancelled', updatedAt: new Date() })
-      .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
-    const items = await this.broadcastQueueUpdate(taskId);
-    return { items };
+  async deleteQueueItem(
+    taskId: string,
+    itemId: string,
+  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const [existing] = await this.db
+        .select({ id: threadQueueItems.id, status: threadQueueItems.status })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)))
+        .limit(1);
+      if (!existing || existing.status === 'cancelled') {
+        const snap = await this.readQueueSnapshotLocked(taskId);
+        return { items: snap.items, queueRevision: snap.queueRevision };
+      }
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'cancelled', updatedAt: now })
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
+      const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
+      return { items: snapshot.items, queueRevision: snapshot.queueRevision };
+    });
   }
 
   async reorderQueueItems(
     taskId: string,
     orderedIds: string[],
-  ): Promise<{ items: ThreadQueueItemPayload[] }> {
-    const activeRows = await this.db
-      .select()
-      .from(threadQueueItems)
-      .where(
-        and(
-          eq(threadQueueItems.taskId, taskId),
-          inArray(threadQueueItems.status, ['queued', 'paused']),
-        ),
-      )
-      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const activeRows = await this.db
+        .select()
+        .from(threadQueueItems)
+        .where(
+          and(
+            eq(threadQueueItems.taskId, taskId),
+            inArray(threadQueueItems.status, ['queued', 'paused']),
+          ),
+        )
+        .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
 
-    const userRows = activeRows.filter((r) => !isSystemWakeupQueueRow(r));
-    if (userRows.length === 0) {
-      return { items: await this.listQueue(taskId) };
-    }
-
-    const byId = new Map(userRows.map((r) => [r.id, r]));
-    const ordered: ThreadQueueItemRow[] = [];
-    const seen = new Set<string>();
-    for (const id of orderedIds) {
-      const hit = byId.get(id);
-      if (hit && !seen.has(id)) {
-        seen.add(id);
-        ordered.push(hit);
+      const userRows = activeRows.filter((r) => !isSystemWakeupQueueRow(r));
+      if (userRows.length === 0) {
+        const snap = await this.readQueueSnapshotLocked(taskId);
+        return { items: snap.items, queueRevision: snap.queueRevision };
       }
-    }
-    for (const r of userRows) {
-      if (!seen.has(r.id)) {
-        ordered.push(r);
-      }
-    }
 
-    const now = new Date();
-    for (let i = 0; i < ordered.length; i++) {
-      const row = ordered[i]!;
-      const nextPos = i + 1;
-      if (row.position !== nextPos) {
+      const byId = new Map(userRows.map((r) => [r.id, r]));
+      const ordered: ThreadQueueItemRow[] = [];
+      const seen = new Set<string>();
+      for (const id of orderedIds) {
+        const hit = byId.get(id);
+        if (hit && !seen.has(id)) {
+          seen.add(id);
+          ordered.push(hit);
+        }
+      }
+      for (const r of userRows) {
+        if (!seen.has(r.id)) {
+          ordered.push(r);
+        }
+      }
+
+      const changedRows = ordered
+        .map((row, idx) => ({ row, nextPos: idx + 1 }))
+        .filter(({ row, nextPos }) => row.position !== nextPos);
+      if (changedRows.length === 0) {
+        const snap = await this.readQueueSnapshotLocked(taskId);
+        return { items: snap.items, queueRevision: snap.queueRevision };
+      }
+
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      for (const { row, nextPos } of changedRows) {
         await this.db
           .update(threadQueueItems)
           .set({ position: nextPos, updatedAt: now })
           .where(and(eq(threadQueueItems.id, row.id), eq(threadQueueItems.taskId, taskId)));
       }
-    }
-    const items = await this.broadcastQueueUpdate(taskId);
-    return { items };
+      const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
+      return { items: snapshot.items, queueRevision: snapshot.queueRevision };
+    });
   }
 
-  async clearUserQueueItems(taskId: string): Promise<{ items: ThreadQueueItemPayload[] }> {
-    const activeRows = await this.db
-      .select({
-        id: threadQueueItems.id,
-        prompt: threadQueueItems.prompt,
-        metaJson: threadQueueItems.metaJson,
-      })
-      .from(threadQueueItems)
-      .where(
-        and(
-          eq(threadQueueItems.taskId, taskId),
-          inArray(threadQueueItems.status, ['queued', 'paused']),
-        ),
-      );
-    const userIds = activeRows.filter((r) => !isSystemWakeupQueueRow(r)).map((r) => r.id);
-    if (userIds.length > 0) {
+  async clearUserQueueItems(
+    taskId: string,
+  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const activeRows = await this.db
+        .select({
+          id: threadQueueItems.id,
+          prompt: threadQueueItems.prompt,
+          metaJson: threadQueueItems.metaJson,
+        })
+        .from(threadQueueItems)
+        .where(
+          and(
+            eq(threadQueueItems.taskId, taskId),
+            inArray(threadQueueItems.status, ['queued', 'paused']),
+          ),
+        );
+      const userIds = activeRows.filter((r) => !isSystemWakeupQueueRow(r)).map((r) => r.id);
+      if (userIds.length === 0) {
+        const snap = await this.readQueueSnapshotLocked(taskId);
+        return { items: snap.items, queueRevision: snap.queueRevision };
+      }
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
       await this.db
         .update(threadQueueItems)
-        .set({ status: 'cancelled', updatedAt: new Date() })
+        .set({ status: 'cancelled', updatedAt: now })
         .where(inArray(threadQueueItems.id, userIds));
-    }
-    const items = await this.broadcastQueueUpdate(taskId);
-    return { items };
+      const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
+      return { items: snapshot.items, queueRevision: snapshot.queueRevision };
+    });
   }
 
   async pauseQueuedItems(taskId: string, opts?: { includeSystem?: boolean }): Promise<void> {
-    const queued = await this.db
-      .select({
-        id: threadQueueItems.id,
-        prompt: threadQueueItems.prompt,
-        metaJson: threadQueueItems.metaJson,
-      })
-      .from(threadQueueItems)
-      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
-    const ids = (opts?.includeSystem ? queued : queued.filter((r) => !isSystemWakeupQueueRow(r))).map(
-      (r) => r.id,
-    );
-    if (ids.length === 0) return;
+    await this.withTaskQueueLock(taskId, async () => {
+      const queued = await this.db
+        .select({
+          id: threadQueueItems.id,
+          prompt: threadQueueItems.prompt,
+          metaJson: threadQueueItems.metaJson,
+        })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
+      const ids = (opts?.includeSystem ? queued : queued.filter((r) => !isSystemWakeupQueueRow(r))).map(
+        (r) => r.id,
+      );
+      if (ids.length === 0) return;
 
-    await this.db
-      .update(threadQueueItems)
-      .set({ status: 'paused', updatedAt: new Date() })
-      .where(inArray(threadQueueItems.id, ids));
-    await this.broadcastQueueUpdate(taskId);
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'paused', updatedAt: now })
+        .where(inArray(threadQueueItems.id, ids));
+      await this.broadcastQueueUpdateLocked(taskId, revision);
+    });
   }
 
   async resumePausedQueue(
@@ -3395,19 +3555,27 @@ export class SessionService {
     actor: string,
     ip?: string,
     userAgent?: string,
-  ): Promise<{ dispatched: boolean; items: ThreadQueueItemPayload[] }> {
-    await this.db
-      .update(threadQueueItems)
-      .set({ status: 'queued', updatedAt: new Date() })
-      .where(and(eq(threadQueueItems.taskId, task.id), eq(threadQueueItems.status, 'paused')));
-    await this.broadcastQueueUpdate(task.id);
+  ): Promise<{ dispatched: boolean; items: ThreadQueueItemPayload[]; queueRevision: number }> {
+    await this.withTaskQueueLock(task.id, async () => {
+      const pausedRows = await this.db
+        .select({ id: threadQueueItems.id })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.taskId, task.id), eq(threadQueueItems.status, 'paused')));
+      if (pausedRows.length === 0) return;
+      const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'queued', updatedAt: now })
+        .where(and(eq(threadQueueItems.taskId, task.id), eq(threadQueueItems.status, 'paused')));
+      await this.broadcastQueueUpdateLocked(task.id, revision);
+    });
 
     let dispatched = false;
     if (task.status !== 'running' && task.status !== 'waiting_approval') {
       dispatched = await this.drainNextQueuedItem(task.id, actor, ip, userAgent);
     }
-    const items = await this.listQueue(task.id);
-    return { dispatched, items };
+    const snap = await this.getQueueSnapshot(task.id);
+    return { dispatched, items: snap.items, queueRevision: snap.queueRevision };
   }
 
   async drainNextQueuedItem(
@@ -3419,23 +3587,29 @@ export class SessionService {
     if (await this.hasPendingBlockingApproval(taskId)) {
       return false;
     }
-    const queuedRows = await this.db
-      .select()
-      .from(threadQueueItems)
-      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')))
-      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
-    // Prioritize completed system/subtask wakeup callbacks before user premoves so the agent sees latest child state first.
-    const nextItem = queuedRows.find((r) => isSystemWakeupQueueRow(r)) ?? queuedRows[0];
-    if (!nextItem) return false;
+    const claimed = await this.withTaskQueueLock(taskId, async () => {
+      const queuedRows = await this.db
+        .select()
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')))
+        .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+      // Prioritize completed system/subtask wakeup callbacks before user premoves so the agent sees latest child state first.
+      const nextItem = queuedRows.find((r) => isSystemWakeupQueueRow(r)) ?? queuedRows[0];
+      if (!nextItem) return null;
 
-    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (!task) return false;
+      const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      if (!task) return null;
 
-    await this.db
-      .update(threadQueueItems)
-      .set({ status: 'dispatched', updatedAt: new Date() })
-      .where(eq(threadQueueItems.id, nextItem.id));
-    await this.broadcastQueueUpdate(taskId);
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'dispatched', updatedAt: now })
+        .where(eq(threadQueueItems.id, nextItem.id));
+      await this.broadcastQueueUpdateLocked(taskId, revision);
+      return { nextItem, task };
+    });
+    if (!claimed) return false;
+    const { nextItem, task } = claimed;
 
     const chips = Array.isArray(nextItem.chipsJson)
       ? (nextItem.chipsJson as ComposerChipPayload[])
@@ -3759,21 +3933,27 @@ export class SessionService {
     steered: boolean;
     mode: 'native' | 'interrupt_and_resume' | 'send';
     items: ThreadQueueItemPayload[];
+    queueRevision: number;
   }> {
-    const [row] = await this.db
-      .select()
-      .from(threadQueueItems)
-      .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, task.id)))
-      .limit(1);
-    if (!row) throw new Error('Queue item not found');
+    const promoted = await this.withTaskQueueLock(task.id, async () => {
+      const [row] = await this.db
+        .select()
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, task.id)))
+        .limit(1);
+      if (!row) throw new Error('Queue item not found');
 
-    const priorStatus = row.status;
-    await this.db
-      .update(threadQueueItems)
-      .set({ status: 'promoted', updatedAt: new Date() })
-      .where(eq(threadQueueItems.id, row.id));
-    await this.broadcastQueueUpdate(task.id);
+      const priorStatus = row.status;
+      const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'promoted', updatedAt: now })
+        .where(eq(threadQueueItems.id, row.id));
+      await this.broadcastQueueUpdateLocked(task.id, revision);
+      return { row, priorStatus };
+    });
 
+    const { row, priorStatus } = promoted;
     const chips = Array.isArray(row.chipsJson) ? (row.chipsJson as ComposerChipPayload[]) : undefined;
     const attachments = Array.isArray(row.attachmentsJson)
       ? (row.attachmentsJson as AttachmentPayload[])
@@ -3795,8 +3975,8 @@ export class SessionService {
           ip,
           userAgent,
         );
-        const items = await this.listQueue(task.id);
-        return { ...steered, items };
+        const snap = await this.getQueueSnapshot(task.id);
+        return { ...steered, items: snap.items, queueRevision: snap.queueRevision };
       }
 
       const sent = await this.sendMessage(
@@ -3808,15 +3988,23 @@ export class SessionService {
         userAgent,
         chips,
       );
-      const items = await this.listQueue(task.id);
-      return { sessionId: sent.sessionId ?? '', steered: false, mode: 'send', items };
+      const snap = await this.getQueueSnapshot(task.id);
+      return {
+        sessionId: sent.sessionId ?? '',
+        steered: false,
+        mode: 'send',
+        items: snap.items,
+        queueRevision: snap.queueRevision,
+      };
     } catch (err) {
-      await this.db
-        .update(threadQueueItems)
-        .set({ status: priorStatus, updatedAt: new Date() })
-        .where(eq(threadQueueItems.id, row.id))
-        .catch(() => {});
-      await this.broadcastQueueUpdate(task.id).catch(() => {});
+      await this.withTaskQueueLock(task.id, async () => {
+        const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
+        await this.db
+          .update(threadQueueItems)
+          .set({ status: priorStatus, updatedAt: now })
+          .where(eq(threadQueueItems.id, row.id));
+        await this.broadcastQueueUpdateLocked(task.id, revision);
+      }).catch(() => {});
       throw err;
     }
   }

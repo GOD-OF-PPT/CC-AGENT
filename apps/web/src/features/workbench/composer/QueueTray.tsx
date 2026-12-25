@@ -17,6 +17,177 @@ import { formatUiError } from '../../../lib/uiError';
 
 const COLLAPSE_THRESHOLD = 3;
 
+export interface QueueSyncRecord {
+  revision: number | null;
+  epoch: number;
+  items: ThreadQueueItem[] | null;
+}
+
+/** Extracts a non-negative integer queue revision from REST/WS payloads when present. */
+export function readQueueRevision(value: unknown): number | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as { queueRevision?: unknown; revision?: unknown };
+  const raw = typeof obj.queueRevision === 'number' ? obj.queueRevision : obj.revision;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return null;
+  return Math.floor(raw);
+}
+
+/** Returns a shallow clone carrying (or stripping) queueRevision without mutating the source object. */
+export function attachQueueRevision<T extends object>(obj: T, revision: number | null): T {
+  if (revision === null) {
+    if (!('queueRevision' in obj)) return obj;
+    const copy = { ...(obj as Record<string, unknown>) };
+    delete copy.queueRevision;
+    return copy as T;
+  }
+  if ((obj as { queueRevision?: unknown }).queueRevision === revision) {
+    return obj;
+  }
+  return { ...obj, queueRevision: revision } as T;
+}
+
+export function areQueueItemsEqual(
+  prev: readonly ThreadQueueItem[],
+  next: readonly ThreadQueueItem[],
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    const aChips = Array.isArray(a.chips) ? a.chips : [];
+    const bChips = Array.isArray(b.chips) ? b.chips : [];
+    if (
+      a.id !== b.id ||
+      a.position !== b.position ||
+      a.status !== b.status ||
+      a.prompt !== b.prompt ||
+      (a.attachmentCount ?? 0) !== (b.attachmentCount ?? 0) ||
+      aChips.length !== bChips.length ||
+      aChips.some(
+        (ch, ci) =>
+          ch.id !== bChips[ci]?.id ||
+          ch.label !== bChips[ci]?.label ||
+          ch.value !== bChips[ci]?.value,
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Reconciles an authoritative queue push (WS `thread.queue.updated`) or confirmed REST mutation response
+ * against the highest known per-task revision, dropping stale out-of-order snapshots.
+ */
+export function reconcileQueueMutationSnapshot(
+  current: QueueSyncRecord | undefined,
+  incomingItems: ThreadQueueItem[],
+  incomingRevision: number | null,
+): { accepted: boolean; record: QueueSyncRecord } {
+  const cur: QueueSyncRecord = current ?? { revision: null, epoch: 0, items: null };
+  if (incomingRevision !== null && cur.revision !== null) {
+    if (incomingRevision < cur.revision) {
+      return { accepted: false, record: cur };
+    }
+    if (incomingRevision === cur.revision && cur.items !== null && areQueueItemsEqual(cur.items, incomingItems)) {
+      return { accepted: true, record: cur };
+    }
+    return {
+      accepted: true,
+      record: {
+        revision: incomingRevision,
+        epoch: cur.epoch + 1,
+        items: incomingItems,
+      },
+    };
+  }
+  if (incomingRevision !== null) {
+    return {
+      accepted: true,
+      record: {
+        revision: incomingRevision,
+        epoch: cur.epoch + 1,
+        items: incomingItems,
+      },
+    };
+  }
+  return {
+    accepted: true,
+    record: {
+      revision: cur.revision,
+      epoch: cur.epoch + 1,
+      items: incomingItems,
+    },
+  };
+}
+
+/**
+ * Reconciles an asynchronous `tasksApi.detail()` snapshot started at `reqEpoch`:
+ * - When server revisions are present, strictly newer revisions always win (including WSS reconnect),
+ *   while strictly older revisions are rejected even if no local epoch bump occurred yet.
+ * - Falls back cleanly to request-epoch protection for versionless legacy payloads.
+ */
+export function reconcileQueueDetailSnapshot(
+  current: QueueSyncRecord | undefined,
+  reqEpoch: number,
+  incomingItems: ThreadQueueItem[],
+  incomingRevision: number | null,
+): {
+  accepted: boolean;
+  record: QueueSyncRecord;
+  items: ThreadQueueItem[];
+  revision: number | null;
+} {
+  const cur: QueueSyncRecord = current ?? { revision: null, epoch: 0, items: null };
+  if (incomingRevision !== null && cur.revision !== null) {
+    if (incomingRevision < cur.revision) {
+      const items = cur.items ?? incomingItems;
+      return { accepted: false, record: cur, items, revision: cur.revision };
+    }
+    if (incomingRevision > cur.revision) {
+      const record: QueueSyncRecord = {
+        revision: incomingRevision,
+        epoch: cur.epoch + 1,
+        items: incomingItems,
+      };
+      return { accepted: true, record, items: incomingItems, revision: incomingRevision };
+    }
+    // Same revision: preserve any versionless local mutation made while this detail was in flight
+    if (cur.epoch !== reqEpoch && cur.items !== null) {
+      return { accepted: false, record: cur, items: cur.items, revision: cur.revision };
+    }
+    const items =
+      cur.items !== null && areQueueItemsEqual(cur.items, incomingItems) ? cur.items : incomingItems;
+    const record: QueueSyncRecord =
+      cur.items === items ? cur : { revision: incomingRevision, epoch: cur.epoch, items };
+    return { accepted: true, record, items, revision: incomingRevision };
+  }
+  if (incomingRevision !== null) {
+    if (cur.epoch !== reqEpoch && cur.items !== null) {
+      return { accepted: false, record: cur, items: cur.items, revision: null };
+    }
+    const record: QueueSyncRecord = {
+      revision: incomingRevision,
+      epoch: cur.epoch + 1,
+      items: incomingItems,
+    };
+    return { accepted: true, record, items: incomingItems, revision: incomingRevision };
+  }
+  if (cur.epoch !== reqEpoch && cur.items !== null) {
+    return { accepted: false, record: cur, items: cur.items, revision: cur.revision };
+  }
+  const items =
+    cur.items !== null && areQueueItemsEqual(cur.items, incomingItems) ? cur.items : incomingItems;
+  const record: QueueSyncRecord = {
+    revision: cur.revision,
+    epoch: cur.epoch,
+    items,
+  };
+  return { accepted: true, record, items, revision: cur.revision };
+}
+
 export function isSystemQueueItem(item: Pick<ThreadQueueItem, 'prompt'>): boolean {
   const p = item.prompt.trimStart();
   return (
