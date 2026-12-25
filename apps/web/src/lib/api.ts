@@ -3305,6 +3305,7 @@ export interface ProjectOptimizationConfigItem {
   cronExpr: string;
   executionMode: 'isolated_worktree' | 'main_dir_readonly_report';
   disposalPolicy: 'auto_merge_low_risk' | 'review_card';
+  uiDisposalPolicy?: 'auto_merge_low_risk' | 'review_card';
   primaryExecutor: ExecutorFallbackSlot | null;
   fallbackExecutors: ExecutorFallbackSlot[];
   autoPoolFallbackEnabled: boolean;
@@ -3326,6 +3327,57 @@ export interface ProjectOptimizationConfigItem {
   updatedAt: string;
 }
 
+export type OptimizationModuleTag =
+  | 'ui-ux'
+  | 'cloud'
+  | 'host-go'
+  | 'protocol'
+  | 'tests'
+  | 'docs-rules';
+
+export type OptimizationFindingSurface = 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary';
+
+export interface PendingSandboxToolApprovalItem {
+  approvalId: string;
+  title: string;
+  commandText: string;
+  category: string;
+  taskId: string;
+  createdAt: string;
+}
+
+export interface ProjectOptimizationFindingItem {
+  id: string;
+  projectId: string;
+  canonicalRepoKey: string;
+  auditDimension: string;
+  surface: OptimizationFindingSurface;
+  disposalTrack: 'auto_fix' | 'ui_review_card';
+  severity: 'high' | 'medium' | 'low';
+  title: string;
+  description: string;
+  evidence: string;
+  filePaths: string[];
+  status: 'open' | 'in_progress' | 'resolved' | 'dismissed';
+  claimedRunId: string | null;
+  sourceRunId: string | null;
+  resolvedRunId: string | null;
+  resolvedCommitSha: string | null;
+  attemptCount: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectOptimizationFindingsSummaryItem {
+  total: number;
+  open: number;
+  inProgress: number;
+  resolved: number;
+  dismissed: number;
+  openBySurface: Record<OptimizationFindingSurface, number>;
+}
+
 export interface ProjectOptimizationRunItem {
   id: string;
   projectId: string;
@@ -3341,11 +3393,18 @@ export interface ProjectOptimizationRunItem {
   usedFallback: boolean;
   status: string;
   disposalPolicy: 'auto_merge_low_risk' | 'review_card';
+  runKind?: 'sandbox_repair' | 'broad_discovery';
   touchedFilesCount: number;
   additions: number;
   deletions: number;
   gateReport: Record<string, unknown>;
   summary: string;
+  aiSummary?: string | null;
+  touchedFiles?: string[];
+  moduleTags?: OptimizationModuleTag[];
+  resolvedFindingIds?: string[];
+  discoveredFindingsCount?: number;
+  pendingToolApproval?: PendingSandboxToolApprovalItem | null;
   mergedCommitSha: string | null;
   createdAt: string;
   completedAt: string | null;
@@ -3359,6 +3418,8 @@ export interface ProjectOptimizationRunDiffResponse {
   totalAdditions: number;
   totalDeletions: number;
   cleaned?: boolean;
+  offlineHost?: boolean;
+  source?: 'worktree' | 'snapshot' | 'commit';
   files: Array<{
     path: string;
     status?: string;
@@ -3587,6 +3648,8 @@ export interface CcAgentSelfOptimizationStatus {
   } | null;
   projectConfig?: ProjectOptimizationConfigItem | null;
   optimizationRuns?: ProjectOptimizationRunItem[];
+  optimizationFindings?: ProjectOptimizationFindingItem[];
+  findingsSummary?: ProjectOptimizationFindingsSummaryItem | null;
   managedProjects?: ManagedProjectOptimizerSummaryItem[];
 }
 
@@ -4007,6 +4070,8 @@ export const learningsApi = {
     return apiFetch<{
       config: ProjectOptimizationConfigItem;
       runs: ProjectOptimizationRunItem[];
+      findings?: ProjectOptimizationFindingItem[];
+      findingsSummary?: ProjectOptimizationFindingsSummaryItem;
     }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/optimizer`);
   },
   upsertProjectOptimizer(
@@ -4016,6 +4081,7 @@ export const learningsApi = {
       cronExpr?: string;
       executionMode?: 'isolated_worktree' | 'main_dir_readonly_report';
       disposalPolicy?: 'auto_merge_low_risk' | 'review_card';
+      uiDisposalPolicy?: 'auto_merge_low_risk' | 'review_card';
       primaryExecutor?: { hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string } | null;
       fallbackExecutors?: Array<{ hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string }>;
       autoPoolFallbackEnabled?: boolean;
@@ -4039,9 +4105,45 @@ export const learningsApi = {
       },
     );
   },
+  discoverProjectFindings(projectId: string, payload?: { customFocus?: string | null }) {
+    return apiFetch<{ run: ProjectOptimizationRunItem }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/discover-findings`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+      },
+    );
+  },
+  listProjectFindings(
+    projectId: string,
+    params?: {
+      status?: 'open' | 'in_progress' | 'resolved' | 'dismissed';
+      surface?: OptimizationFindingSurface;
+      limit?: number;
+    },
+  ) {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.surface) qs.set('surface', params.surface);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const q = qs.toString() ? `?${qs.toString()}` : '';
+    return apiFetch<{
+      items: ProjectOptimizationFindingItem[];
+      summary: ProjectOptimizationFindingsSummaryItem;
+    }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/findings${q}`);
+  },
+  updateOptimizationFinding(findingId: string, status: 'open' | 'dismissed') {
+    return apiFetch<{ finding: ProjectOptimizationFindingItem }>(
+      `/api/learnings/optimization-findings/${encodeURIComponent(findingId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      },
+    );
+  },
   triggerProjectOptimizationRun(
     projectId: string,
-    payload?: { auditDimensionSlug?: string | null; customFocus?: string | null },
+    payload?: { auditDimensionSlug?: string | null; customFocus?: string | null; findingIds?: string[] },
   ) {
     return apiFetch<{ run: ProjectOptimizationRunItem }>(
       `/api/learnings/projects/${encodeURIComponent(projectId)}/optimize-run`,

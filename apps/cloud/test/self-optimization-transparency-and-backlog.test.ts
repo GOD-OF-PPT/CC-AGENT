@@ -1,0 +1,873 @@
+import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { generateTotpCode } from '../src/auth/totp.js';
+import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+import {
+  classifyOptimizationModuleTags,
+  extractStructuredFindingsFromText,
+  parseGitNumstatOutput,
+  parseGitUnifiedDiffOutput,
+  stripStructuredFindingsTags,
+} from '../src/learning/projectOptimizer.js';
+
+function extractCookie(setCookieHeader: string | null, name: string): string | null {
+  if (!setCookieHeader) return null;
+  const parts = setCookieHeader.split(/,\s*(?=[^;]+=)/);
+  for (const part of parts) {
+    const first = part.split(';')[0]?.trim();
+    if (first?.startsWith(`${name}=`)) return first;
+  }
+  return null;
+}
+
+describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-Track', () => {
+  it('classifies module tags honestly and parses/sanitizes structured findings & git diffs', () => {
+    // Test-only frontend edits MUST NOT claim 'ui-ux'
+    expect(
+      classifyOptimizationModuleTags([
+        'apps/web/src/features/workbench/WebMobilePwaBoundaries.test.tsx',
+      ]),
+    ).toEqual(['tests']);
+
+    // Real production frontend + test + cloud + host
+    expect(
+      classifyOptimizationModuleTags([
+        'apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+        'apps/web/src/features/workbench/composer/GoalHudPanel.test.tsx',
+        'apps/cloud/src/learning/projectOptimizer.ts',
+        'host/internal/gitops/worktree.go',
+        'AGENTS.md',
+      ]),
+    ).toEqual(['ui-ux', 'cloud', 'host-go', 'tests', 'docs-rules']);
+
+    // Structured findings extraction: strips tags from summary, rejects traversal/secret paths,
+    // neutralizes embedded slash commands, and demotes fake ui_ux on test-only paths.
+    const rawAssistant = [
+      '完成全仓体检，建议重点改善自优化面板可读性。',
+      '<OPTIMIZATION_FINDINGS_JSON>',
+      '```json',
+      JSON.stringify([
+        {
+          title: '自优化记录卡片缺少可见改动摘要 /handoff 风险测试',
+          description: '自动合入后仅显示文件数，用户无法看清改动内容',
+          evidence: 'AutomationsUsagePage.tsx 渲染 run.summary',
+          filePaths: ['apps/web/src/features/automations/AutomationsUsagePage.tsx'],
+          surface: 'ui_ux',
+          severity: 'high',
+          auditDimension: 'web-visible-ui-ux',
+          disposalTrack: 'ui_review_card',
+        },
+        {
+          title: '越权路径与敏感文件应被拦截',
+          description: '测试路径过滤',
+          filePaths: ['../outside.ts', '.env.production'],
+          surface: 'cloud',
+          severity: 'high',
+        },
+        {
+          title: '纯测试文件不可冒充显性界面问题',
+          description: '补充单测覆盖',
+          filePaths: ['apps/web/src/features/workbench/Foo.test.tsx'],
+          surface: 'ui_ux',
+          severity: 'medium',
+        },
+      ]),
+      '```',
+      '</OPTIMIZATION_FINDINGS_JSON>',
+    ].join('\n');
+
+    expect(stripStructuredFindingsTags(rawAssistant)).toBe(
+      '完成全仓体检，建议重点改善自优化面板可读性。',
+    );
+    const parsed = extractStructuredFindingsFromText(rawAssistant, 'OPTIMIZATION_FINDINGS_JSON');
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]!.surface).toBe('ui_ux');
+    expect(parsed[0]!.disposalTrack).toBe('ui_review_card');
+    expect(parsed[0]!.title).not.toContain('/handoff');
+    expect(parsed[1]!.surface).toBe('tests');
+    expect(parsed[1]!.disposalTrack).toBe('auto_fix');
+
+    const numstat = parseGitNumstatOutput(
+      '12\t3\tapps/web/src/features/workbench/GoalHudPanel.tsx\n5\t0\tapps/cloud/src/learning/projectOptimizer.ts\n',
+    );
+    expect(numstat).toEqual([
+      { path: 'apps/web/src/features/workbench/GoalHudPanel.tsx', additions: 12, deletions: 3 },
+      { path: 'apps/cloud/src/learning/projectOptimizer.ts', additions: 5, deletions: 0 },
+    ]);
+
+    const parsedDiff = parseGitUnifiedDiffOutput(
+      [
+        'diff --git a/apps/web/src/App.tsx b/apps/web/src/App.tsx',
+        '--- a/apps/web/src/App.tsx',
+        '+++ b/apps/web/src/App.tsx',
+        '@@ -1,2 +1,3 @@',
+        ' const a = 1;',
+        '+const b = 2;',
+        '-const c = 3;',
+      ].join('\n'),
+    );
+    const appPatch = parsedDiff.get('apps/web/src/App.tsx');
+    expect(appPatch?.additions).toBe(1);
+    expect(appPatch?.deletions).toBe(1);
+    expect(appPatch?.patch).toContain('+const b = 2;');
+  });
+
+  it('runs broad discovery backlog, 3-tier offline/commit diff, inline approval surfacing, and visible UI dual-track policy end-to-end', async () => {
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-opt-transparency-secret-32-ch!!',
+      bootstrapToken: 'test-opt-bootstrap',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T>(
+      pathname: string,
+      opts: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie && !headers.authorization) headers.cookie = sessionCookie;
+      if (
+        csrfToken &&
+        opts.method &&
+        !['GET', 'HEAD'].includes(opts.method) &&
+        !headers.authorization
+      ) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    let hostWs: WebSocket | null = null;
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: {
+            bootstrapToken: 'test-opt-bootstrap',
+            username: 'admin',
+            displayName: 'Admin',
+          },
+        },
+      );
+      expect(startRes.status).toBe(200);
+
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-opt-bootstrap',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      expect(comp.status).toBe(200);
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'WIN-OPT-TEST' },
+      });
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'WIN-OPT-TEST',
+          os: 'windows',
+          arch: 'amd64',
+          version: '0.4.31',
+          defaultCloneRoot: 'E:\\githome',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+      const deviceToken = exchanged.data.deviceToken;
+
+      let mockDiffFiles: Array<{
+        path: string;
+        status: string;
+        additions: number;
+        deletions: number;
+        patch: string;
+      }> = [];
+      let mockMergedSha = 'a1b2c3d4e5f6';
+      let gitLogVerifyCalls: string[] = [];
+      const capturedPrompts: Array<{ permissionLevel?: string; prompt: string }> = [];
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'WIN-OPT-TEST',
+                os: 'windows',
+                arch: 'amd64',
+                version: '0.4.31',
+                capabilities: [
+                  'skills.catalog',
+                  'learning.write',
+                  'learning.write_global',
+                  'session.steer',
+                  'session.release_lock',
+                  'git.worktree.create',
+                  'git.worktree.diff',
+                  'git.worktree.finish',
+                  'git.worktree.verify',
+                  'git.worktree.read_file',
+                ],
+                clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
+              }),
+            ),
+          );
+        });
+        ws.on('error', reject);
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'session.start' || frame.type === 'session.send') {
+            const p = (frame.payload ?? {}) as {
+              sessionId?: string;
+              permissionLevel?: string;
+              initialPrompt?: string;
+              prompt?: string;
+            };
+            capturedPrompts.push({
+              permissionLevel: p.permissionLevel,
+              prompt: String(p.initialPrompt ?? p.prompt ?? ''),
+            });
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  {
+                    ok: true,
+                    data: {
+                      sessionId: p.sessionId ?? 'ses_mock',
+                      externalThreadId: 'ext_opt_1',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'session.close') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: true, data: { released: true, releasedCount: 1 } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.create') {
+            const p = (frame.payload ?? {}) as { taskId?: string; mode?: string };
+            const taskId = String(p.taskId ?? 't-opt');
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: `E:\\githome\\.cc-worktrees\\cc-agent-${taskId}`,
+                      branchName: `agent/${taskId}`,
+                      baseBranch: 'main',
+                      mode: p.mode === 'main_dir' ? 'main_dir' : 'worktree',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.diff') {
+            const totalAdditions = mockDiffFiles.reduce((s, f) => s + f.additions, 0);
+            const totalDeletions = mockDiffFiles.reduce((s, f) => s + f.deletions, 0);
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      files: mockDiffFiles,
+                      totalAdditions,
+                      totalDeletions,
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.verify') {
+            const p = (frame.payload ?? {}) as { command?: string };
+            const cmd = String(p.command ?? '');
+            if (cmd.startsWith('git log')) {
+              gitLogVerifyCalls.push(cmd);
+              if (cmd.includes('--numstat')) {
+                ws.send(
+                  JSON.stringify(
+                    createWSFrame(
+                      'git.response',
+                      {
+                        ok: true,
+                        data: {
+                          ok: true,
+                          exitCode: 0,
+                          output: '9\t1\tapps/web/src/features/workbench/composer/GoalHudPanel.tsx\n',
+                        },
+                      },
+                      { id: frame.id },
+                    ),
+                  ),
+                );
+                return;
+              }
+              ws.send(
+                JSON.stringify(
+                  createWSFrame(
+                    'git.response',
+                    {
+                      ok: true,
+                      data: {
+                        ok: true,
+                        exitCode: 0,
+                        output: [
+                          'diff --git a/apps/web/src/features/workbench/composer/GoalHudPanel.tsx b/apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+                          '--- a/apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+                          '+++ b/apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+                          '@@ -10,2 +10,3 @@',
+                          ' export function GoalHudPanel() {',
+                          '+  // historical commit diff line',
+                          '-  // old line',
+                        ].join('\n'),
+                      },
+                    },
+                    { id: frame.id },
+                  ),
+                ),
+              );
+              return;
+            }
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { ok: true, exitCode: 0, output: 'ok' } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.finish') {
+            const p = (frame.payload ?? {}) as { action?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data:
+                      p.action === 'merge'
+                        ? { action: 'merge', mergedHead: mockMergedSha, commitSha: mockMergedSha }
+                        : { action: 'discard', cleaned: true },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          }
+        });
+      });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'CC-AGENT',
+          repoPath: 'E:\\githome\\cc-agent',
+          defaultBranch: 'main',
+          safeCommands: ['pnpm protocol:check', 'pnpm typecheck'],
+        },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+
+      // Configure optimizer: general auto_merge_low_risk + explicit uiDisposalPolicy = review_card (default)
+      const cfgRes = await apiJson<{
+        config: { disposalPolicy: string; uiDisposalPolicy: string };
+      }>(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          verifyCommands: ['pnpm protocol:check'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+        },
+      });
+      expect(cfgRes.status).toBe(200);
+      expect(cfgRes.data.config.disposalPolicy).toBe('auto_merge_low_risk');
+      expect(cfgRes.data.config.uiDisposalPolicy).toBe('review_card');
+
+      const waitForRun = async (runId: string, expectedStatuses: string[]) => {
+        for (let i = 0; i < 60; i++) {
+          const res = await apiJson<{
+            runs: Array<{
+              id: string;
+              status: string;
+              runKind: string;
+              aiSummary: string | null;
+              moduleTags: string[];
+              touchedFiles: string[];
+              resolvedFindingIds: string[];
+              discoveredFindingsCount: number;
+              pendingToolApproval: { approvalId: string; title: string } | null;
+              mergedCommitSha: string | null;
+              summary: string;
+              candidateTaskId: string | null;
+              sessionId: string | null;
+              gateReport: Record<string, unknown>;
+            }>;
+          }>(`/api/learnings/projects/${projectId}/optimizer`);
+          const found = res.data.runs.find((r) => r.id === runId);
+          if (found && expectedStatuses.includes(found.status)) {
+            return found;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error(`Timed out waiting for run ${runId}`);
+      };
+
+      // 1. Broad Multi-Dimension Discovery Scan -> populates Findings Backlog
+      const discStart = await apiJson<{
+        run: { id: string; candidateTaskId: string; sessionId: string; runKind: string };
+      }>(`/api/learnings/projects/${projectId}/discover-findings`, {
+        method: 'POST',
+        body: {},
+      });
+      expect(discStart.status).toBe(201);
+      expect(discStart.data.run.runKind).toBe('broad_discovery');
+      expect(capturedPrompts[capturedPrompts.length - 1]?.permissionLevel).toBe('read_only');
+
+      const discFindingsPayload = [
+        {
+          title: '工作台 Goal 状态栏失败时缺少重试引导按钮',
+          description: '在 GoalHudPanel 暂停态补充显性重试按钮与原因摘要',
+          evidence: 'GoalHudPanel.tsx renderPausedBar',
+          filePaths: ['apps/web/src/features/workbench/composer/GoalHudPanel.tsx'],
+          surface: 'ui_ux',
+          severity: 'high',
+          auditDimension: 'web-visible-ui-ux',
+          disposalTrack: 'ui_review_card',
+        },
+        {
+          title: 'HostHub 断连重放队列缺少背压上限保护',
+          description: '限制单主机 pending replay 缓冲长度防止内存峰值',
+          evidence: 'apps/cloud/src/hosts/hub.ts replayQueue',
+          filePaths: ['apps/cloud/src/hosts/hub.ts'],
+          surface: 'cloud',
+          severity: 'high',
+          auditDimension: 'cloud-reliability',
+          disposalTrack: 'auto_fix',
+        },
+        // Duplicate of #1 to verify fingerprint/semantic deduplication
+        {
+          title: '工作台 Goal 状态栏失败时缺少重试引导按钮',
+          description: '重复项应被去重',
+          evidence: 'GoalHudPanel.tsx',
+          filePaths: ['apps/web/src/features/workbench/composer/GoalHudPanel.tsx'],
+          surface: 'ui_ux',
+          severity: 'high',
+        },
+      ];
+
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: discStart.data.run.candidateTaskId,
+            sessionId: discStart.data.run.sessionId,
+            seq: 101,
+            eventType: 'message',
+            payload: {
+              role: 'assistant',
+              text: `全仓扫描完成，发现 2 项核心可优化点。\n<OPTIMIZATION_FINDINGS_JSON>\n${JSON.stringify(discFindingsPayload)}\n</OPTIMIZATION_FINDINGS_JSON>`,
+            },
+          }),
+        ),
+      );
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: discStart.data.run.candidateTaskId,
+            sessionId: discStart.data.run.sessionId,
+            seq: 102,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+
+      const settledDisc = await waitForRun(discStart.data.run.id, ['clean_noop', 'gate_failed']);
+      expect(settledDisc.status).toBe('clean_noop');
+      expect(settledDisc.discoveredFindingsCount).toBe(2);
+      expect(settledDisc.aiSummary).toContain('全仓扫描完成');
+      expect(settledDisc.aiSummary).not.toContain('OPTIMIZATION_FINDINGS_JSON');
+
+      const findingsList1 = await apiJson<{
+        items: Array<{
+          id: string;
+          surface: string;
+          disposalTrack: string;
+          status: string;
+          title: string;
+        }>;
+        summary: { open: number; openBySurface: Record<string, number> };
+      }>(`/api/learnings/projects/${projectId}/findings`);
+      expect(findingsList1.status).toBe(200);
+      expect(findingsList1.data.summary.open).toBe(2);
+      expect(findingsList1.data.summary.openBySurface.ui_ux).toBe(1);
+      expect(findingsList1.data.summary.openBySurface.cloud).toBe(1);
+
+      const uiFinding = findingsList1.data.items.find((f) => f.surface === 'ui_ux')!;
+      const cloudFinding = findingsList1.data.items.find((f) => f.surface === 'cloud')!;
+
+      // 2. Visible UI Track (`web-visible-ui-ux`): test-only diff MUST be intercepted by Gate 2
+      //    AND release the claimed finding back to `open`!
+      mockDiffFiles = [
+        {
+          path: 'apps/web/src/features/workbench/composer/GoalHudPanel.test.tsx',
+          status: 'modified',
+          additions: 15,
+          deletions: 0,
+          patch: '@@ -1,1 +1,2 @@\n+// test only edit',
+        },
+      ];
+      const testOnlyUiRun = await apiJson<{
+        run: { id: string; candidateTaskId: string; sessionId: string; disposalPolicy: string };
+      }>(`/api/learnings/projects/${projectId}/optimize-run`, {
+        method: 'POST',
+        body: { findingIds: [uiFinding.id], auditDimensionSlug: 'web-visible-ui-ux' },
+      });
+      expect(testOnlyUiRun.status).toBe(201);
+      expect(testOnlyUiRun.data.run.disposalPolicy).toBe('review_card');
+
+      // Verify inline sandbox tool_permission approval surfacing while running!
+      await server.dbHandle.executeRaw(
+        `INSERT INTO approvals (id, task_id, session_id, host_id, harness, rpc_request_id, category, title, command_text, status)
+         VALUES ('apr_sandbox_tool_1', '${testOnlyUiRun.data.run.candidateTaskId}', '${testOnlyUiRun.data.run.sessionId}', '${hostId}', 'codex', 'rpc_tool_1', 'tool_permission', '运行前端回归测试', 'pnpm --filter @cc-agent/web exec vitest run', 'pending');`,
+      );
+      const liveOptStatus = await apiJson<{
+        optimizationRuns: Array<{
+          id: string;
+          pendingToolApproval: { approvalId: string; title: string; commandText: string } | null;
+        }>;
+      }>(`/api/learnings/self-optimization?projectId=${encodeURIComponent(projectId)}`);
+      const liveRun = liveOptStatus.data.optimizationRuns.find(
+        (r) => r.id === testOnlyUiRun.data.run.id,
+      );
+      expect(liveRun?.pendingToolApproval?.approvalId).toBe('apr_sandbox_tool_1');
+      expect(liveRun?.pendingToolApproval?.title).toBe('运行前端回归测试');
+
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: testOnlyUiRun.data.run.candidateTaskId,
+            sessionId: testOnlyUiRun.data.run.sessionId,
+            seq: 201,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+      const settledTestOnly = await waitForRun(testOnlyUiRun.data.run.id, [
+        'gate_failed',
+        'review_ready',
+        'auto_merged',
+      ]);
+      expect(settledTestOnly.status).toBe('gate_failed');
+      expect(settledTestOnly.summary).toContain('未修改任何前端生产组件/样式文件');
+
+      // Claimed UI finding MUST be released back to `open` with `attemptCount: 1`
+      const afterFailFindings = await apiJson<{
+        items: Array<{ id: string; status: string; attemptCount: number; lastError: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/findings`);
+      const releasedUi = afterFailFindings.data.items.find((f) => f.id === uiFinding.id)!;
+      expect(releasedUi.status).toBe('open');
+      expect(releasedUi.attemptCount).toBe(1);
+      expect(releasedUi.lastError).toContain('未修改任何前端生产组件/样式文件');
+
+      // 3. Visible UI Track with REAL production UI edit -> passes all 4 gates and holds in
+      //    `review_ready` (due to `uiDisposalPolicy: 'review_card'`), then manual merge resolves finding!
+      mockDiffFiles = [
+        {
+          path: 'apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+          status: 'modified',
+          additions: 18,
+          deletions: 2,
+          patch: '@@ -20,2 +20,4 @@\n+  <button>重试 Goal</button>',
+        },
+        {
+          path: 'apps/web/src/features/workbench/composer/GoalHudPanel.test.tsx',
+          status: 'modified',
+          additions: 12,
+          deletions: 0,
+          patch: '@@ -1,1 +1,3 @@\n+  expect(btn).toBeTruthy();',
+        },
+      ];
+      mockMergedSha = 'face1234abcd';
+      const realUiRun = await apiJson<{
+        run: { id: string; candidateTaskId: string; sessionId: string; disposalPolicy: string };
+      }>(`/api/learnings/projects/${projectId}/optimize-run`, {
+        method: 'POST',
+        body: { findingIds: [uiFinding.id], auditDimensionSlug: 'web-visible-ui-ux' },
+      });
+      expect(realUiRun.status).toBe(201);
+      expect(realUiRun.data.run.disposalPolicy).toBe('review_card');
+
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: realUiRun.data.run.candidateTaskId,
+            sessionId: realUiRun.data.run.sessionId,
+            seq: 301,
+            eventType: 'message',
+            payload: {
+              role: 'assistant',
+              text:
+                '为 GoalHudPanel 异常暂停态增加了显性「重试 Goal」按钮与组件单测。\n<DEFERRED_FINDINGS_JSON>' +
+                JSON.stringify([
+                  {
+                    title: 'WorkflowPage 失败步骤卡片缺少日志复制按钮',
+                    description: '顺带发现可增强交互体验',
+                    evidence: 'WorkflowPage.tsx stepCard',
+                    filePaths: ['apps/web/src/features/workflows/WorkflowPage.tsx'],
+                    surface: 'ui_ux',
+                    severity: 'medium',
+                    auditDimension: 'web-visible-ui-ux',
+                    disposalTrack: 'ui_review_card',
+                  },
+                ]) +
+                '</DEFERRED_FINDINGS_JSON>',
+            },
+          }),
+        ),
+      );
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: realUiRun.data.run.candidateTaskId,
+            sessionId: realUiRun.data.run.sessionId,
+            seq: 302,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+
+      const settledRealUi = await waitForRun(realUiRun.data.run.id, [
+        'review_ready',
+        'auto_merged',
+        'gate_failed',
+      ]);
+      expect(settledRealUi.status).toBe('review_ready');
+      expect(settledRealUi.moduleTags).toEqual(['ui-ux', 'tests']);
+      expect(settledRealUi.discoveredFindingsCount).toBe(1);
+      expect(settledRealUi.aiSummary).toContain('重试 Goal');
+      expect(settledRealUi.aiSummary).not.toContain('DEFERRED_FINDINGS_JSON');
+
+      // Manual merge -> resolves `uiFinding` with `resolvedCommitSha`
+      const mergeRes = await apiJson<{
+        run: { status: string; mergedCommitSha: string; resolvedFindingIds: string[] };
+      }>(`/api/learnings/optimization-runs/${realUiRun.data.run.id}/dispose`, {
+        method: 'POST',
+        body: { action: 'merge' },
+      });
+      expect(mergeRes.status).toBe(200);
+      expect(mergeRes.data.run.status).toBe('merged_manual');
+      expect(mergeRes.data.run.mergedCommitSha).toBe('face1234abcd');
+      expect(mergeRes.data.run.resolvedFindingIds).toContain(uiFinding.id);
+
+      const findingsAfterUiMerge = await apiJson<{
+        items: Array<{ id: string; status: string; resolvedCommitSha: string | null; title: string }>;
+      }>(`/api/learnings/projects/${projectId}/findings`);
+      expect(
+        findingsAfterUiMerge.data.items.find((f) => f.id === uiFinding.id)?.status,
+      ).toBe('resolved');
+      expect(
+        findingsAfterUiMerge.data.items.find((f) => f.id === uiFinding.id)?.resolvedCommitSha,
+      ).toBe('face1234abcd');
+      // Deferred finding emitted during sandbox repair MUST also be persisted in Backlog!
+      expect(
+        findingsAfterUiMerge.data.items.some((f) =>
+          f.title.includes('WorkflowPage 失败步骤卡片缺少日志复制按钮'),
+        ),
+      ).toBe(true);
+
+      // 4. Backend `cloud` finding auto-merges under `auto_merge_low_risk`, persists `diffSnapshot`,
+      //    and remains readable OFFLINE after host disconnects!
+      mockDiffFiles = [
+        {
+          path: 'apps/cloud/src/hosts/hub.ts',
+          status: 'modified',
+          additions: 14,
+          deletions: 2,
+          patch: '@@ -12,2 +12,5 @@\n+const MAX_REPLAY_QUEUE = 512;',
+        },
+      ];
+      mockMergedSha = 'deadbeef9999';
+      const cloudRun = await apiJson<{
+        run: { id: string; candidateTaskId: string; sessionId: string; disposalPolicy: string };
+      }>(`/api/learnings/projects/${projectId}/optimize-run`, {
+        method: 'POST',
+        body: { findingIds: [cloudFinding.id], auditDimensionSlug: 'cloud-reliability' },
+      });
+      expect(cloudRun.status).toBe(201);
+      expect(cloudRun.data.run.disposalPolicy).toBe('auto_merge_low_risk');
+
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: cloudRun.data.run.candidateTaskId,
+            sessionId: cloudRun.data.run.sessionId,
+            seq: 401,
+            eventType: 'message',
+            payload: { role: 'assistant', text: '为 HostHub 增加重放队列背压上限 MAX_REPLAY_QUEUE' },
+          }),
+        ),
+      );
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: cloudRun.data.run.candidateTaskId,
+            sessionId: cloudRun.data.run.sessionId,
+            seq: 402,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+      const settledCloud = await waitForRun(cloudRun.data.run.id, [
+        'auto_merged',
+        'review_ready',
+        'gate_failed',
+      ]);
+      expect(settledCloud.status).toBe('auto_merged');
+      expect(settledCloud.moduleTags).toEqual(['cloud']);
+      expect(settledCloud.summary).toContain('MAX_REPLAY_QUEUE');
+
+      // 5. Tier-3 Historical Merged Commit Diff Fallback (pre-snapshot run with mergedCommitSha)
+      await server.dbHandle.executeRaw(
+        `INSERT INTO project_optimization_runs (id, project_id, host_id, audit_dimension, harness, model, status, disposal_policy, touched_files_count, additions, deletions, gate_report_json, summary, merged_commit_sha)
+         VALUES ('por_hist_commit_1', '${projectId}', '${hostId}', 'web-pwa-ux', 'codex', 'gpt-5.4', 'auto_merged', 'auto_merge_low_risk', 1, 9, 1, '{"gate1Diff":{"passed":true,"touchedFiles":["apps/web/src/features/workbench/composer/GoalHudPanel.tsx"]}}'::jsonb, '历史自动合入记录', '6cd3c8e50a80');`,
+      );
+      gitLogVerifyCalls = [];
+      const histDiffRes = await apiJson<{
+        source?: string;
+        cleaned?: boolean;
+        files: Array<{ path: string; patch: string }>;
+      }>('/api/learnings/optimization-runs/por_hist_commit_1/diff');
+      expect(histDiffRes.status).toBe(200);
+      expect(histDiffRes.data.cleaned).toBe(false);
+      expect(histDiffRes.data.source).toBe('commit');
+      expect(histDiffRes.data.files[0]?.path).toBe(
+        'apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+      );
+      expect(histDiffRes.data.files[0]?.patch).toContain('historical commit diff line');
+      expect(gitLogVerifyCalls.some((c) => c.includes('--numstat'))).toBe(true);
+
+      // Disconnect host -> Tier-2 snapshot diff MUST still work offline!
+      hostWs!.close();
+      await new Promise((r) => setTimeout(r, 150));
+
+      const offlineSnapshotDiff = await apiJson<{
+        source?: string;
+        cleaned?: boolean;
+        files: Array<{ path: string; patch: string }>;
+      }>(`/api/learnings/optimization-runs/${cloudRun.data.run.id}/diff`);
+      expect(offlineSnapshotDiff.status).toBe(200);
+      expect(offlineSnapshotDiff.data.cleaned).toBe(false);
+      expect(offlineSnapshotDiff.data.source).toBe('snapshot');
+      expect(offlineSnapshotDiff.data.files[0]?.patch).toContain('MAX_REPLAY_QUEUE');
+
+      // Pre-snapshot uncached historical run while host is offline -> honest `offlineHost: true`
+      await server.dbHandle.executeRaw(
+        `INSERT INTO project_optimization_runs (id, project_id, host_id, audit_dimension, harness, model, status, disposal_policy, touched_files_count, additions, deletions, gate_report_json, summary, merged_commit_sha)
+         VALUES ('por_hist_offline_2', '${projectId}', '${hostId}', 'cloud-reliability', 'codex', 'gpt-5.4', 'auto_merged', 'auto_merge_low_risk', 1, 5, 0, '{}'::jsonb, '历史记录离线测试', '890709da1122');`,
+      );
+      const offlineMissDiff = await apiJson<{
+        cleaned?: boolean;
+        offlineHost?: boolean;
+        files: unknown[];
+      }>('/api/learnings/optimization-runs/por_hist_offline_2/diff');
+      expect(offlineMissDiff.status).toBe(200);
+      expect(offlineMissDiff.data.cleaned).toBe(true);
+      expect(offlineMissDiff.data.offlineHost).toBe(true);
+
+      // Dismiss & Reopen finding via PATCH route
+      const deferredFinding = findingsAfterUiMerge.data.items.find((f) =>
+        f.title.includes('WorkflowPage'),
+      )!;
+      const dismissRes = await apiJson<{ finding: { status: string } }>(
+        `/api/learnings/optimization-findings/${deferredFinding.id}`,
+        { method: 'PATCH', body: { status: 'dismissed' } },
+      );
+      expect(dismissRes.status).toBe(200);
+      expect(dismissRes.data.finding.status).toBe('dismissed');
+      const reopenRes = await apiJson<{ finding: { status: string } }>(
+        `/api/learnings/optimization-findings/${deferredFinding.id}`,
+        { method: 'PATCH', body: { status: 'open' } },
+      );
+      expect(reopenRes.status).toBe(200);
+      expect(reopenRes.data.finding.status).toBe('open');
+    } finally {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.close();
+      }
+      await server.close();
+    }
+  }, 30_000);
+});

@@ -73,14 +73,19 @@ import {
 } from './mgmRouting.js';
 import {
   canonicalProjectRepoKey,
+  PROJECT_DISCOVERY_ROLE,
   PROJECT_OPTIMIZER_ROLE,
   PROJECT_OPTIMIZER_SOURCE,
   ProjectSelfOptimizationEngine,
   type ManagedProjectOptimizerSummary,
+  type OptimizationFindingStatus,
+  type OptimizationFindingSurface,
   type ProjectDisposalPolicy,
   type ProjectExecutionMode,
   type ProjectInvariantsSpec,
   type ProjectOptimizationConfigView,
+  type ProjectOptimizationFindingsSummary,
+  type ProjectOptimizationFindingView,
   type ProjectOptimizationRunDiffView,
   type ProjectOptimizationRunView,
 } from './projectOptimizer.js';
@@ -153,10 +158,10 @@ export const SELF_EVOLUTION_AUDIT_DIMENSIONS = [
   },
   {
     index: 1,
-    slug: 'web-pwa-ux',
-    title: 'Web 与移动端 PWA 交互体验（320/375px 响应式、弹窗、Composer、Queue、Sidebar）',
+    slug: 'web-visible-ui-ux',
+    title: '显性界面呈现与交互体验升级（状态可观测性 · 信息层级 · 操作闭环 · 异常/阻塞态反馈 · 双视口视觉精细度）',
     focusHint:
-      '重点核查 apps/web 中桌面/移动端可达性、.v5-mobile-icon-dock 5 项不变量、弹窗滚动穿透与右侧留白、IME 输入法兼容及队列/模型选择器交互。',
+      '专项面向用户肉眼可感知的前端 UI 与交互体验升级：实查 apps/web/src/features/ 与 theme.css 中的黑盒状态、操作绕路、空/错/阻塞态缺少直达 CTA、拥挤信息层级与 6 主题对比度，必须产出生产组件/样式改进（禁止仅交测试充数）。',
   },
   {
     index: 2,
@@ -167,13 +172,20 @@ export const SELF_EVOLUTION_AUDIT_DIMENSIONS = [
   },
   {
     index: 3,
+    slug: 'web-pwa-ux',
+    title: 'Web 与移动端 PWA 触控/输入/窄屏边界防御（320/375px 响应式、弹窗焦点、Escape、IME 229）',
+    focusHint:
+      '重点核查 apps/web 中桌面/移动端可达性、.v5-mobile-icon-dock 5 项不变量、弹窗滚动穿透与右侧留白、IME 输入法兼容及队列/模型选择器交互边界。',
+  },
+  {
+    index: 4,
     slug: 'tests-and-memory-hygiene',
     title: '全仓测试健康度与 /learn 记忆去重精炼（Typecheck、Vitest、Go Test、AGENTS.md & Global Skills）',
     focusHint:
       '运行 pnpm typecheck 及核心单测，核对待确认（proposed）的 learning_items 与待提炼（pending）的 learning_episodes，合并精炼个人全局画像、盲区护栏、跨项目技能与项目规范。',
   },
   {
-    index: 4,
+    index: 5,
     slug: 'detail-and-boundary-completeness',
     title: '功能细节场景覆盖与六维极端边界完备性审计（轮转兜底 · 断连自愈 · 防误删 · 防劫持 · 窄屏 · 诚实回执）',
     focusHint:
@@ -1106,6 +1118,10 @@ export class LearningAndEvolutionService {
         void this.projectOptimizer.handleProjectOptimizerTurnSettled(info).catch(() => {});
         return;
       }
+      if (info.sessionRole === PROJECT_DISCOVERY_ROLE) {
+        void this.projectOptimizer.handleBroadDiscoveryTurnSettled(info).catch(() => {});
+        return;
+      }
       if (info.status === 'failed' && info.sessionId) {
         void this.maybeAutoRotateResidentOnRateLimit(info.taskId, info.sessionId).catch(() => {});
         return;
@@ -1827,6 +1843,8 @@ export class LearningAndEvolutionService {
       })),
       projectConfig: projData?.config ?? null,
       optimizationRuns: projData?.runs ?? [],
+      optimizationFindings: projData?.findings ?? [],
+      findingsSummary: projData?.findingsSummary ?? null,
       managedProjects,
     };
   }
@@ -7836,6 +7854,8 @@ export class LearningAndEvolutionService {
   async getProjectOptimizer(projectId: string): Promise<{
     config: ProjectOptimizationConfigView;
     runs: ProjectOptimizationRunView[];
+    findings: ProjectOptimizationFindingView[];
+    findingsSummary: ProjectOptimizationFindingsSummary;
   }> {
     return this.projectOptimizer.getConfigAndRuns(projectId);
   }
@@ -7847,6 +7867,7 @@ export class LearningAndEvolutionService {
       cronExpr?: string;
       executionMode?: ProjectExecutionMode;
       disposalPolicy?: ProjectDisposalPolicy;
+      uiDisposalPolicy?: ProjectDisposalPolicy;
       primaryExecutor?: ExecutorFallbackSlot | null;
       fallbackExecutors?: ExecutorFallbackSlot[];
       autoPoolFallbackEnabled?: boolean;
@@ -7862,10 +7883,39 @@ export class LearningAndEvolutionService {
     return this.projectOptimizer.synthesizeProjectBench(projectId, actor);
   }
 
+  async startBroadDiscoveryScan(opts: {
+    projectId: string;
+    customFocus?: string | null;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<ProjectOptimizationRunView> {
+    return this.projectOptimizer.startBroadDiscoveryScan(opts);
+  }
+
+  async listProjectFindings(
+    projectId: string,
+    opts?: { status?: OptimizationFindingStatus | null; surface?: OptimizationFindingSurface | null; limit?: number },
+  ): Promise<{
+    items: ProjectOptimizationFindingView[];
+    summary: ProjectOptimizationFindingsSummary;
+  }> {
+    return this.projectOptimizer.listFindings(projectId, opts);
+  }
+
+  async updateProjectFindingStatus(
+    findingId: string,
+    status: 'open' | 'dismissed',
+    actor: string,
+  ): Promise<ProjectOptimizationFindingView> {
+    return this.projectOptimizer.updateFindingStatus(findingId, status, actor);
+  }
+
   async startIsolatedOptimizationRun(opts: {
     projectId: string;
     auditDimensionSlug?: string | null;
     customFocus?: string | null;
+    findingIds?: string[] | null;
     actor: string;
     ip?: string;
     userAgent?: string;

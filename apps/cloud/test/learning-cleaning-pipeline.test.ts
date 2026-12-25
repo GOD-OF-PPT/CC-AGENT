@@ -755,7 +755,10 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(sys2Status.data.task.effectiveModel).toBe('opus');
       expect(sys2Status.data.foundationDependency.active).toBe(true);
       expect(sys2Status.data.foundationDependency.expressionDefectCount).toBeGreaterThanOrEqual(4);
-      expect(sys2Status.data.auditDimensions.length).toBe(5);
+      expect(sys2Status.data.auditDimensions.length).toBe(6);
+      expect(
+        sys2Status.data.auditDimensions.some((d) => d.slug === 'web-visible-ui-ux'),
+      ).toBe(true);
       expect(
         sys2Status.data.auditDimensions.some((d) => d.slug === 'detail-and-boundary-completeness'),
       ).toBe(true);

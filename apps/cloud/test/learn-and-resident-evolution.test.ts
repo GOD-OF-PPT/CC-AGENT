@@ -1804,7 +1804,10 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       // and records rejection reason into `failureBlacklistCount`
       const rejectRunStart = await apiJson<{
         run: { id: string; candidateTaskId: string; sessionId: string };
-      }>(`/api/learnings/projects/${projectId}/optimize-run`, { method: 'POST', body: {} });
+      }>(`/api/learnings/projects/${projectId}/optimize-run`, {
+        method: 'POST',
+        body: { auditDimensionSlug: 'cloud-reliability' },
+      });
       expect(rejectRunStart.status).toBe(201);
 
       hostWs!.send(

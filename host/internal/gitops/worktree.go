@@ -448,6 +448,7 @@ var defaultSafeVerifyPrefixes = []string{
 	"git status",
 	"git diff",
 	"git log",
+	"git show",
 }
 
 // detachWorktreeReparsePoints unlinks every symlink and Windows NTFS directory junction
@@ -761,7 +762,8 @@ func matchesVerifyPrefix(segment string, allowlist []string) bool {
 		return false
 	}
 	if strings.HasPrefix(low, "git diff ") || strings.HasPrefix(low, "git diff\t") ||
-		strings.HasPrefix(low, "git log ") || strings.HasPrefix(low, "git log\t") {
+		strings.HasPrefix(low, "git log ") || strings.HasPrefix(low, "git log\t") ||
+		strings.HasPrefix(low, "git show ") || strings.HasPrefix(low, "git show\t") {
 		for _, f := range strings.Fields(low) {
 			if f == "--output" || strings.HasPrefix(f, "--output=") {
 				return false

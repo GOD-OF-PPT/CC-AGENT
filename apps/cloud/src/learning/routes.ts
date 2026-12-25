@@ -93,6 +93,7 @@ const upsertProjectOptimizerSchema = z.object({
   cronExpr: z.string().min(5).max(80).optional(),
   executionMode: z.enum(['isolated_worktree', 'main_dir_readonly_report']).optional(),
   disposalPolicy: z.enum(['auto_merge_low_risk', 'review_card']).optional(),
+  uiDisposalPolicy: z.enum(['auto_merge_low_risk', 'review_card']).optional(),
   primaryExecutor: fallbackSlotSchema.nullable().optional(),
   fallbackExecutors: z.array(fallbackSlotSchema).max(5).optional(),
   autoPoolFallbackEnabled: z.boolean().optional(),
@@ -102,6 +103,15 @@ const upsertProjectOptimizerSchema = z.object({
 const startOptimizeRunSchema = z.object({
   auditDimensionSlug: z.string().max(80).nullable().optional(),
   customFocus: z.string().max(2000).nullable().optional(),
+  findingIds: z.array(z.string().min(1).max(80)).max(4).optional(),
+});
+
+const startBroadDiscoverySchema = z.object({
+  customFocus: z.string().max(2000).nullable().optional(),
+});
+
+const patchOptimizationFindingSchema = z.object({
+  status: z.enum(['open', 'dismissed']),
 });
 
 const disposeOptimizationRunSchema = z.object({
@@ -632,6 +642,76 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
     }
   });
 
+  router.post('/projects/:projectId/discover-findings', async (c) => {
+    const auth = c.get('auth');
+    const projectId = c.req.param('projectId');
+    const parsed = startBroadDiscoverySchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid discover-findings payload', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const run = await service.startBroadDiscoveryScan({
+        projectId,
+        customFocus: parsed.data.customFocus ?? null,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json({ run }, 201);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.get('/projects/:projectId/findings', async (c) => {
+    const projectId = c.req.param('projectId');
+    const statusRaw = c.req.query('status')?.trim();
+    const surfaceRaw = c.req.query('surface')?.trim();
+    const limitRaw = Number(c.req.query('limit') ?? 80);
+    const status =
+      statusRaw === 'open' ||
+      statusRaw === 'in_progress' ||
+      statusRaw === 'resolved' ||
+      statusRaw === 'dismissed'
+        ? statusRaw
+        : null;
+    const surface =
+      surfaceRaw === 'ui_ux' ||
+      surfaceRaw === 'cloud' ||
+      surfaceRaw === 'host' ||
+      surfaceRaw === 'tests' ||
+      surfaceRaw === 'boundary'
+        ? surfaceRaw
+        : null;
+    const res = await service.listProjectFindings(projectId, {
+      status,
+      surface,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 80,
+    });
+    return c.json(res);
+  });
+
+  router.patch('/optimization-findings/:findingId', async (c) => {
+    const auth = c.get('auth');
+    const findingId = c.req.param('findingId');
+    const parsed = patchOptimizationFindingSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid finding status payload' }, 400);
+    }
+    try {
+      const finding = await service.updateProjectFindingStatus(
+        findingId,
+        parsed.data.status,
+        auth.user.username,
+      );
+      return c.json({ finding });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
   router.post('/projects/:projectId/optimize-run', async (c) => {
     const auth = c.get('auth');
     const projectId = c.req.param('projectId');
@@ -644,6 +724,7 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
         projectId,
         auditDimensionSlug: parsed.data.auditDimensionSlug ?? null,
         customFocus: parsed.data.customFocus ?? null,
+        findingIds: parsed.data.findingIds ?? null,
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),

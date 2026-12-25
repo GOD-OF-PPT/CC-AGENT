@@ -804,6 +804,32 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     completed_at TIMESTAMPTZ
   );`,
   `CREATE INDEX IF NOT EXISTS idx_proj_opt_runs_project_created ON project_optimization_runs(project_id, created_at DESC);`,
+  `ALTER TABLE project_optimization_configs ADD COLUMN IF NOT EXISTS ui_disposal_policy TEXT NOT NULL DEFAULT 'review_card';`,
+  `CREATE TABLE IF NOT EXISTS project_optimization_findings (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    canonical_repo_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    audit_dimension TEXT NOT NULL,
+    surface TEXT NOT NULL DEFAULT 'boundary',
+    disposal_track TEXT NOT NULL DEFAULT 'auto_fix',
+    severity TEXT NOT NULL DEFAULT 'medium',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    file_paths_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status TEXT NOT NULL DEFAULT 'open',
+    claimed_run_id TEXT,
+    source_run_id TEXT,
+    resolved_run_id TEXT,
+    resolved_commit_sha TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );`,
+  `CREATE INDEX IF NOT EXISTS idx_proj_opt_findings_proj_status ON project_optimization_findings(project_id, status, created_at DESC);`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_proj_opt_findings_repo_fp ON project_optimization_findings(canonical_repo_key, fingerprint);`,
 ];
 
 const PG_SAFE_QUERY_PATCHED = Symbol.for('cc-agent.pgSafeQueryPatched');

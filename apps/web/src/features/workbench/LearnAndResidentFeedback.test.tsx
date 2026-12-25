@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { AutomationsUsagePage } from '../automations/AutomationsUsagePage';
 import {
+  approvalsApi,
   automationsApi,
   learningsApi,
   modelChannelsApi,
@@ -2218,5 +2219,311 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
         effort: 'high',
       }),
     );
+  });
+
+  it('renders transparent merged run summary + commit diff viewer, inline sandbox tool approval, and findings backlog actions', async () => {
+    vi.spyOn(automationsApi, 'list').mockResolvedValue({ items: [], recentRuns: [] });
+    vi.spyOn(usageApi, 'summary').mockResolvedValue({
+      days: 30,
+      totals: {
+        sessions: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        rateLimits: 0,
+        imageCalls: 0,
+      },
+      byHarness: [],
+      byModel: [],
+      byProject: [],
+      daily: [],
+    } as never);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      foundation: null as never,
+      resident: null as never,
+    });
+    vi.spyOn(learningsApi, 'episodes').mockResolvedValue({
+      items: [],
+      counts: { pending: 0, distilled: 0, skipped: 0, total: 0 },
+    });
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(usageApi, 'subscriptions').mockResolvedValue({ items: [] } as never);
+
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue({
+      provisioned: true,
+      project: {
+        id: 'prj_cc_win',
+        hostId: 'hst_win',
+        hostName: 'DESKTOP-Q6CO5U9',
+        hostOnline: true,
+        name: 'cc-agent',
+        repoPath: 'E:\\githome\\cc-agent',
+      },
+      task: {
+        id: 't-evo-win',
+        projectId: 'prj_cc_win',
+        hostId: 'hst_win',
+        hostName: 'DESKTOP-Q6CO5U9',
+        hostOnline: true,
+        title: 'CC-AGENT 问题反馈与自进化管家',
+        status: 'review',
+        harness: 'codex',
+        channelId: null,
+        model: 'gpt-5.4',
+        effort: 'high',
+        pinnedAt: null,
+        updatedAt: '2026-12-25T08:00:00Z',
+      },
+      automation: {
+        id: 'auto_opt',
+        name: 'CC-AGENT 定时全局扫描与自我优化',
+        cronExpr: '0 */6 * * *',
+        timezone: 'UTC',
+        enabled: true,
+        runCount: 10,
+        lastRunAt: '2026-12-25T07:00:00Z',
+        lastRunStatus: 'ok',
+        lastRunNote: null,
+      },
+      recentRuns: [],
+      nextAuditDimension: {
+        index: 1,
+        slug: 'web-visible-ui-ux',
+        title: '显性界面呈现与交互体验升级',
+        focusHint: '',
+      },
+      auditDimensions: [
+        { index: 0, slug: 'cloud-reliability', title: 'Cloud 稳定性', focusHint: '', isNext: false },
+        { index: 1, slug: 'web-visible-ui-ux', title: '显性界面呈现与交互体验升级', focusHint: '', isNext: true },
+      ],
+      projectLearningCounts: { applied: 2, proposed: 0, archived: 0, total: 2 },
+      foundationDependency: {
+        active: true,
+        personaStyleCount: 2,
+        expressionDefectCount: 2,
+        defectGuardrailCount: 2,
+        portableSkillCount: 1,
+        totalFoundationCount: 7,
+        pendingCcAgentFrictionCount: 0,
+      },
+      recentSignals: {
+        errorCount: 0,
+        failedTaskCount: 0,
+        userCorrectionCount: 0,
+        acceptanceRejectionCount: 0,
+      },
+      projectConfig: {
+        projectId: 'prj_cc_win',
+        projectName: 'cc-agent',
+        hostId: 'hst_win',
+        hostOnline: true,
+        enabled: true,
+        residentTaskId: 't-evo-win',
+        automationId: 'auto_opt',
+        cronExpr: '0 */6 * * *',
+        executionMode: 'isolated_worktree',
+        disposalPolicy: 'auto_merge_low_risk',
+        uiDisposalPolicy: 'review_card',
+        primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+        fallbackExecutors: [],
+        autoPoolFallbackEnabled: true,
+        verifyCommands: ['pnpm protocol:check', 'pnpm typecheck'],
+        invariants: { coChangePairs: [], forbiddenPatterns: [], budget: { maxTouchedFiles: 12, maxNetAdditions: 800 } },
+        hotspotSummary: { commitsAnalyzed: 60, topDirectories: [], topFiles: [], synthesizedAt: null },
+        failureBlacklistCount: 0,
+        rotationCursor: 1,
+        lastSynthesizedAt: null,
+        updatedAt: '2026-12-25T08:00:00Z',
+      },
+      optimizationFindings: [
+        {
+          id: 'pof_ui_1',
+          projectId: 'prj_cc_win',
+          canonicalRepoKey: 'repo:cc-agent',
+          auditDimension: 'web-visible-ui-ux',
+          surface: 'ui_ux',
+          disposalTrack: 'ui_review_card',
+          severity: 'high',
+          title: 'Goal 状态栏暂停态缺少重试按钮与原因提示',
+          description: '在 GoalHudPanel 增加显性一键恢复按钮',
+          evidence: 'GoalHudPanel.tsx',
+          filePaths: ['apps/web/src/features/workbench/composer/GoalHudPanel.tsx'],
+          status: 'open',
+          claimedRunId: null,
+          sourceRunId: 'por_disc_1',
+          resolvedRunId: null,
+          resolvedCommitSha: null,
+          attemptCount: 0,
+          lastError: null,
+          createdAt: '2026-12-25T08:10:00Z',
+          updatedAt: '2026-12-25T08:10:00Z',
+        },
+      ],
+      findingsSummary: {
+        total: 1,
+        open: 1,
+        inProgress: 0,
+        resolved: 0,
+        dismissed: 0,
+        openBySurface: { ui_ux: 1, cloud: 0, host: 0, tests: 0, boundary: 0 },
+      },
+      optimizationRuns: [
+        {
+          id: 'por_active_1',
+          projectId: 'prj_cc_win',
+          hostId: 'hst_win',
+          candidateTaskId: 't-opt-active1',
+          sessionId: 'ses_active_1',
+          auditDimension: 'web-visible-ui-ux',
+          branchName: 'agent/t-opt-active1',
+          worktreePath: 'E:\\githome\\.cc-worktrees\\cc-agent-t-opt-active1',
+          harness: 'codex',
+          channelId: null,
+          model: 'gpt-5.4',
+          usedFallback: false,
+          status: 'running',
+          disposalPolicy: 'review_card',
+          runKind: 'sandbox_repair',
+          touchedFilesCount: 0,
+          additions: 0,
+          deletions: 0,
+          gateReport: {},
+          summary: '隔离沙箱已启动',
+          aiSummary: null,
+          touchedFiles: [],
+          moduleTags: [],
+          resolvedFindingIds: [],
+          discoveredFindingsCount: 0,
+          pendingToolApproval: {
+            approvalId: 'apr_live_tool_9',
+            title: '允许沙箱执行 vitest',
+            commandText: 'pnpm --filter @cc-agent/web exec vitest run',
+            category: 'tool_permission',
+            taskId: 't-opt-active1',
+            createdAt: '2026-12-25T08:15:00Z',
+          },
+          mergedCommitSha: null,
+          createdAt: '2026-12-25T08:14:00Z',
+          completedAt: null,
+        },
+        {
+          id: 'por_merged_ui_1',
+          projectId: 'prj_cc_win',
+          hostId: 'hst_win',
+          candidateTaskId: 't-opt-m1',
+          sessionId: 'ses_m1',
+          auditDimension: 'detail-and-boundary-completeness',
+          branchName: 'agent/t-opt-m1',
+          worktreePath: null,
+          harness: 'antigravity',
+          channelId: null,
+          model: 'gemini-4-neon',
+          usedFallback: false,
+          status: 'auto_merged',
+          disposalPolicy: 'auto_merge_low_risk',
+          runKind: 'sandbox_repair',
+          touchedFilesCount: 2,
+          additions: 88,
+          deletions: 5,
+          gateReport: {},
+          summary: '四重组合门禁全绿，已自动合入主分支',
+          aiSummary: '为 GoalHudPanel 补充了异常暂停恢复操作条与边界样式',
+          touchedFiles: [
+            'apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+            'apps/web/src/features/workbench/composer/GoalHudPanel.test.tsx',
+          ],
+          moduleTags: ['ui-ux', 'tests'],
+          resolvedFindingIds: ['pof_old_1'],
+          discoveredFindingsCount: 0,
+          pendingToolApproval: null,
+          mergedCommitSha: '6cd3c8e50a80',
+          createdAt: '2026-12-25T05:20:00Z',
+          completedAt: '2026-12-25T05:29:00Z',
+        },
+      ],
+      managedProjects: [],
+    });
+
+    const diffSpy = vi.spyOn(learningsApi, 'getOptimizationRunDiff').mockResolvedValue({
+      runId: 'por_merged_ui_1',
+      projectId: 'prj_cc_win',
+      branchName: 'agent/t-opt-m1',
+      status: 'auto_merged',
+      totalAdditions: 88,
+      totalDeletions: 5,
+      cleaned: false,
+      source: 'commit',
+      files: [
+        {
+          path: 'apps/web/src/features/workbench/composer/GoalHudPanel.tsx',
+          status: 'modified',
+          additions: 88,
+          deletions: 5,
+          patch: '@@ -1,2 +1,4 @@\n+<button>恢复 Goal</button>',
+        },
+      ],
+    });
+    const approveSpy = vi
+      .spyOn(approvalsApi, 'decide')
+      .mockResolvedValue({ ok: true, status: 'allowed' });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          hosts={[]}
+          modelChannels={[]}
+          modelCatalogs={[]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const selfOptTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('CC-AGENT 自优化'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selfOptTab.click();
+    });
+
+    // 1. Backlog section shows UI finding & disposal policy badge
+    const backlogEl = container.querySelector('[data-testid="optimization-findings-backlog"]')!;
+    expect(backlogEl).toBeTruthy();
+    expect(backlogEl.textContent).toContain('Goal 状态栏暂停态缺少重试按钮与原因提示');
+    expect(backlogEl.textContent).toContain('预览确认合入');
+
+    // 2. Active run displays inline sandbox tool approval banner and approves via approvalsApi.decide
+    const approvalBanner = container.querySelector('[data-testid="sandbox-pending-approval-banner"]')!;
+    expect(approvalBanner).toBeTruthy();
+    expect(approvalBanner.textContent).toContain('允许沙箱执行 vitest');
+    const approveBtn = Array.from(approvalBanner.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('批准本次执行'),
+    ) as HTMLButtonElement;
+    expect(approveBtn).toBeTruthy();
+    await act(async () => {
+      approveBtn.click();
+    });
+    expect(approveSpy).toHaveBeenCalledWith('apr_live_tool_9', 'allow_once');
+
+    // 3. Auto-merged historical run displays UI module badge, aiSummary, touched file, and expands Commit Diff
+    const mergedRow = container.querySelector('[data-testid="opt-run-row-por_merged_ui_1"]')!;
+    expect(mergedRow).toBeTruthy();
+    expect(mergedRow.textContent).toContain('🎨 界面/交互');
+    expect(mergedRow.textContent).toContain('为 GoalHudPanel 补充了异常暂停恢复操作条与边界样式');
+    expect(mergedRow.textContent).toContain('消纳问题池 1 项');
+    const viewDiffBtn = Array.from(mergedRow.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('查看变更 Diff'),
+    ) as HTMLButtonElement;
+    expect(viewDiffBtn).toBeTruthy();
+    await act(async () => {
+      viewDiffBtn.click();
+    });
+    expect(diffSpy).toHaveBeenCalledWith('por_merged_ui_1');
+    const diffBox = container.querySelector('[data-testid="opt-run-diff-por_merged_ui_1"]')!;
+    expect(diffBox).toBeTruthy();
+    expect(diffBox.textContent).toContain('数据源：宿主机已合入 Commit');
+    expect(diffBox.textContent).toContain('<button>恢复 Goal</button>');
   });
 });

@@ -6,7 +6,7 @@ argument-hint: "反馈使用中的问题，或指定本轮自检重点模块（�
 
 # CC-AGENT Self-Optimization System (System 2 — Built on Top of Self-Evolution Foundation)
 
-Execute this runbook inside System 2's permanent Resident Optimizer Session (`CC-AGENT 问题反馈与自进化管家`) on reactive `/feedback` reports or scheduled 4-dimension global `CC-AGENT` audits. System 2 builds ON TOP OF System 1 (`自进化记忆底座`): always apply System 1's personal style, `expression_defect` intent translations, and blind-spot guardrails when diagnosing and fixing `CC-AGENT`.
+Execute this runbook inside System 2's permanent Resident Optimizer Session (`CC-AGENT 问题反馈与自进化管家`) on reactive `/feedback` reports or scheduled 6-dimension global `CC-AGENT` audits. System 2 builds ON TOP OF System 1 (`自进化记忆底座`): always apply System 1's personal style, `expression_defect` intent translations, and blind-spot guardrails when diagnosing and fixing `CC-AGENT`.
 
 ## 1. Workspace Safety & Mandatory Discovery-to-Repair Closure
 
@@ -23,15 +23,17 @@ Execute this runbook inside System 2's permanent Resident Optimizer Session (`CC
 3. Implement minimal root-cause fixes with targeted regression tests (`pnpm typecheck`, targeted Vitest, `go test`).
 4. Persist `CC-AGENT`-specific lessons via `record_learning(scope: "project", apply: true)` and elevate any cross-project personal style / expression defect / guardrail back to System 1 via `record_learning(scope: "global", apply: true)`.
 
-## 3. Mode B — Scheduled 5-Dimension CC-AGENT Global Audit
+## 3. Mode B — Scheduled 6-Dimension CC-AGENT Global Audit & Decoupled Findings Backlog
 
-1. Call `inspect_learning_signals` and inspect the assigned rotating audit dimension (`cloud-reliability` → `web-pwa-ux` → `host-adapters-safety` → `tests-and-memory-hygiene` → `detail-and-boundary-completeness`).
-2. Prioritize `boundaryOmissionSignals` and run the **6-Boundary Completeness Stress Audit** on the active dimension:
+1. Call `inspect_learning_signals` and inspect the assigned rotating audit dimension (`cloud-reliability` → `web-visible-ui-ux` → `host-adapters-safety` → `web-pwa-ux` → `tests-and-memory-hygiene` → `detail-and-boundary-completeness`).
+2. For `web-visible-ui-ux`, deliver **user-perceptible UI/interaction upgrades** in production `apps/web/src/**/*.tsx` or `theme.css` (state observability, workflow closure, empty/error/blocked feedback, information hierarchy across 6 themes & Desktop/Mobile `320px/375px`), paired with targeted component tests—never submit test-only padding.
+3. For decoupled broad discovery sweeps (`global-broad-discovery`) or overflow findings noticed during sandbox repairs, emit structured `<OPTIMIZATION_FINDINGS_JSON>` / `<DEFERRED_FINDINGS_JSON>` entries with real repository file paths and code evidence so they enter `project_optimization_findings` without polluting single-run patch budgets.
+4. Prioritize `boundaryOmissionSignals` and run the **6-Boundary Completeness Stress Audit** on the active dimension:
    - Quota exhaustion / upstream error ordered fallback rotation & auto-return to primary;
    - Transient WSS disconnect / offline host / server restart stale-state self-healing;
    - Empty data / concurrent trigger idempotency & zero-loss protection on no-op AI runs;
    - IME composition, JSONB NUL sanitization, and embedded slash-command anti-hijack safety;
    - Desktop `1280px` + Mobile `320px`/`375px` wrapping, focus restoration & Escape isolation;
-   - Honest UI receipts, run history visibility, and 1-click pause/revert controls.
-3. Audit `CC-AGENT` against System 1's quality standards and recent platform friction episodes, fix verifiable defects with edge-case regression tests, and merge/promote `proposed` project learnings.
-4. If no high-confidence defect exists, make zero noisy edits and emit a concise health report.
+   - Honest UI receipts, post-merge Commit Diff & inline sandbox approval visibility, and 1-click pause/revert controls.
+5. Audit `CC-AGENT` against System 1's quality standards and recent platform friction episodes, fix verifiable defects with edge-case regression tests, and merge/promote `proposed` project learnings.
+6. If no high-confidence defect exists, make zero noisy edits and emit a concise health report.

@@ -1,6 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  approvalsApi,
   automationsApi,
   learningsApi,
   modelChannelsApi,
@@ -17,7 +18,10 @@ import {
   type LearningItem,
   type LearningRevisionItem,
   type ModelChannelItem,
+  type OptimizationFindingSurface,
+  type OptimizationModuleTag,
   type ProjectItem,
+  type ProjectOptimizationFindingItem,
   type ProjectOptimizationRunDiffResponse,
   type ProjectOptimizationRunItem,
   type QuotaStateItem,
@@ -69,7 +73,15 @@ const TASK_DOMAIN_LABELS: Record<string, string> = {
   general: '通用研发',
 };
 
-function formatOptRunStatus(status: string): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+function formatOptRunStatus(
+  status: string,
+  runKind?: 'sandbox_repair' | 'broad_discovery',
+): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+  if (runKind === 'broad_discovery') {
+    if (status === 'clean_noop') return { label: '全仓扫描完成', tone: 'blue' };
+    if (status === 'gate_failed') return { label: '全仓扫描中断', tone: 'red' };
+    return { label: '全仓扫描运行中', tone: 'purple' };
+  }
   switch (status) {
     case 'auto_merged':
       return { label: '全绿已自动合入', tone: 'green' };
@@ -88,6 +100,95 @@ function formatOptRunStatus(status: string): { label: string; tone: 'green' | 'p
     default:
       return { label: '沙箱巡检运行中', tone: 'purple' };
   }
+}
+
+function formatModuleTagMeta(
+  tag: OptimizationModuleTag,
+): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+  switch (tag) {
+    case 'ui-ux':
+      return { label: '🎨 界面/交互', tone: 'purple' };
+    case 'cloud':
+      return { label: '☁️ Cloud', tone: 'blue' };
+    case 'host-go':
+      return { label: '⚙️ Go Host', tone: 'amber' };
+    case 'protocol':
+      return { label: '📦 Protocol', tone: 'default' };
+    case 'tests':
+      return { label: '🧪 测试', tone: 'green' };
+    case 'docs-rules':
+      return { label: '📜 规范/技能', tone: 'default' };
+  }
+}
+
+function formatFindingSurfaceMeta(
+  surface: OptimizationFindingSurface,
+): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+  switch (surface) {
+    case 'ui_ux':
+      return { label: '🎨 界面与交互', tone: 'purple' };
+    case 'cloud':
+      return { label: '☁️ Cloud', tone: 'blue' };
+    case 'host':
+      return { label: '⚙️ Go Host', tone: 'amber' };
+    case 'tests':
+      return { label: '🧪 测试缺口', tone: 'green' };
+    default:
+      return { label: '🛡️ 六维边界', tone: 'default' };
+  }
+}
+
+function formatFindingSeverityMeta(
+  severity: 'high' | 'medium' | 'low',
+): { label: string; tone: 'red' | 'amber' | 'default' } {
+  if (severity === 'high') return { label: '高优', tone: 'red' };
+  if (severity === 'medium') return { label: '中优', tone: 'amber' };
+  return { label: '低优', tone: 'default' };
+}
+
+function deriveRunModuleTagsFallback(run: ProjectOptimizationRunItem): OptimizationModuleTag[] {
+  if (Array.isArray(run.moduleTags) && run.moduleTags.length > 0) return run.moduleTags;
+  const files = deriveRunTouchedFilesFallback(run);
+  if (files.length === 0) return [];
+  const tags = new Set<OptimizationModuleTag>();
+  for (const raw of files) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    const isTest =
+      /(?:^|\/)(?:__tests__\/|test\/)/i.test(norm) ||
+      /\.(?:test|spec)\.[a-z0-9]+$/i.test(norm) ||
+      /_test\.go$/i.test(norm);
+    if (isTest) {
+      tags.add('tests');
+    } else if (norm.startsWith('apps/web/src/') || norm.startsWith('apps/web/public/')) {
+      tags.add('ui-ux');
+    } else if (norm.startsWith('apps/cloud/src/')) {
+      tags.add('cloud');
+    } else if (norm.startsWith('host/')) {
+      tags.add('host-go');
+    } else if (norm.startsWith('packages/protocol/')) {
+      tags.add('protocol');
+    } else if (/^(?:AGENTS|CLAUDE|GEMINI)\.md$/i.test(norm) || norm.startsWith('.agents/')) {
+      tags.add('docs-rules');
+    }
+  }
+  return (['ui-ux', 'cloud', 'host-go', 'protocol', 'tests', 'docs-rules'] as OptimizationModuleTag[]).filter(
+    (t) => tags.has(t),
+  );
+}
+
+function deriveRunTouchedFilesFallback(run: ProjectOptimizationRunItem): string[] {
+  if (Array.isArray(run.touchedFiles) && run.touchedFiles.length > 0) return run.touchedFiles;
+  const g1 = (run.gateReport?.gate1Diff ?? null) as { touchedFiles?: unknown } | null;
+  if (Array.isArray(g1?.touchedFiles)) {
+    return (g1!.touchedFiles as unknown[]).filter((f): f is string => typeof f === 'string' && f.trim().length > 0);
+  }
+  return [];
+}
+
+function deriveRunAiSummaryFallback(run: ProjectOptimizationRunItem): string | null {
+  if (typeof run.aiSummary === 'string' && run.aiSummary.trim()) return run.aiSummary.trim();
+  const raw = typeof run.gateReport?.aiSummary === 'string' ? run.gateReport.aiSummary.trim() : '';
+  return raw || null;
 }
 
 function formatDateTimeSafe(iso: string | null | undefined): string {
@@ -520,6 +621,12 @@ export function AutomationsUsagePage({
   const [diffErrorByRunId, setDiffErrorByRunId] = useState<Record<string, string>>({});
   const [rejectNoteByRunId, setRejectNoteByRunId] = useState<Record<string, string>>({});
   const [showRejectNoteRunId, setShowRejectNoteRunId] = useState<string | null>(null);
+  const [findingStatusFilter, setFindingStatusFilter] = useState<
+    'open' | 'in_progress' | 'resolved' | 'dismissed' | 'all'
+  >('open');
+  const [findingSurfaceFilter, setFindingSurfaceFilter] = useState<'all' | OptimizationFindingSurface>('all');
+  const [optRunFilter, setOptRunFilter] = useState<'all' | 'ui_ux' | 'broad_discovery' | 'gate_failed'>('all');
+  const [showAllOptRuns, setShowAllOptRuns] = useState(false);
   const [revisionsByLearningId, setRevisionsByLearningId] = useState<Record<string, LearningRevisionItem[]>>({});
   const [loadingRevisionsId, setLoadingRevisionsId] = useState<string | null>(null);
   const [fetchedCatalogs, setFetchedCatalogs] = useState<StoredHarnessCatalogItem[]>([]);
@@ -710,6 +817,8 @@ export function AutomationsUsagePage({
   }, []);
 
   const optimizationRuns = selfOptStatus?.optimizationRuns ?? [];
+  const optimizationFindings = selfOptStatus?.optimizationFindings ?? [];
+  const findingsSummary = selfOptStatus?.findingsSummary ?? null;
   const pendingReviewRuns = useMemo(
     () => optimizationRuns.filter((r) => r.status === 'review_ready'),
     [optimizationRuns],
@@ -718,6 +827,27 @@ export function AutomationsUsagePage({
     () => optimizationRuns.some((r) => r.status === 'running' || r.status === 'verifying'),
     [optimizationRuns],
   );
+  const filteredFindings = useMemo(() => {
+    return optimizationFindings.filter((f) => {
+      if (findingStatusFilter !== 'all' && f.status !== findingStatusFilter) return false;
+      if (findingSurfaceFilter !== 'all' && f.surface !== findingSurfaceFilter) return false;
+      return true;
+    });
+  }, [optimizationFindings, findingStatusFilter, findingSurfaceFilter]);
+  const filteredOptRuns = useMemo(() => {
+    return optimizationRuns.filter((r) => {
+      if (optRunFilter === 'ui_ux') {
+        return deriveRunModuleTagsFallback(r).includes('ui-ux');
+      }
+      if (optRunFilter === 'broad_discovery') {
+        return r.runKind === 'broad_discovery' || r.auditDimension === 'global-broad-discovery';
+      }
+      if (optRunFilter === 'gate_failed') {
+        return r.status === 'gate_failed';
+      }
+      return true;
+    });
+  }, [optimizationRuns, optRunFilter]);
 
   // Bounded live progress polling while an isolated optimization sandbox is running or verifying
   useEffect(() => {
@@ -770,6 +900,242 @@ export function AutomationsUsagePage({
     } finally {
       setLoadingDiffRunId((prev) => (prev === runId ? null : prev));
     }
+  }
+
+  async function handleSandboxToolApproval(
+    approvalId: string,
+    decision: 'allow_once' | 'deny',
+    runId: string,
+  ) {
+    setEvolutionBusy(`tool-approve:${runId}:${decision}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await approvalsApi.decide(approvalId, decision);
+      setNotice(
+        decision === 'allow_once'
+          ? '已批准隔离沙箱继续执行该工具命令，本页将自动同步最新进度'
+          : '已拒绝该工具权限请求，沙箱会话已收到反馈',
+      );
+      await refresh(false, selectedOptProjectId || selfOptStatus?.project?.id || undefined);
+    } catch (err) {
+      setError(formatUiError(err, '处理沙箱工具权限审批失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  async function handleTriggerBroadDiscovery() {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    setEvolutionBusy('broad-discovery');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.discoverProjectFindings(pid);
+      setNotice(
+        `已启动全仓深度广度扫描（只读模式 · ${res.run.harness}/${res.run.model}），完成后将把界面/交互、Cloud、Host 与边界发现批量写入下方「待优化问题池」`,
+      );
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '启动全仓深度扫描入池失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  async function handleRepairFindings(findingIds: string[], auditDimensionSlug?: string | null) {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid || findingIds.length === 0) return;
+    setEvolutionBusy(`repair-finding:${findingIds[0]}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.triggerProjectOptimizationRun(pid, {
+        findingIds,
+        ...(auditDimensionSlug ? { auditDimensionSlug } : {}),
+      });
+      setNotice(
+        res.run.disposalPolicy === 'review_card'
+          ? `已认领 ${findingIds.length} 项问题启动隔离沙箱（${res.run.branchName || res.run.id}），通过四重门禁后将生成可视化 Diff 预览确认卡`
+          : `已认领 ${findingIds.length} 项问题启动隔离沙箱（${res.run.branchName || res.run.id}），四重门禁全绿后自动合入`,
+      );
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '启动问题池定向沙箱修复失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  async function handleUpdateFindingStatus(
+    finding: ProjectOptimizationFindingItem,
+    nextStatus: 'open' | 'dismissed',
+  ) {
+    setEvolutionBusy(`finding-status:${finding.id}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await learningsApi.updateOptimizationFinding(finding.id, nextStatus);
+      setNotice(nextStatus === 'dismissed' ? `已忽略问题「${finding.title}」` : `已重新打开问题「${finding.title}」`);
+      await refresh(false, selectedOptProjectId || finding.projectId);
+    } catch (err) {
+      setError(formatUiError(err, '更新问题池条目状态失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  function renderOptimizationDiffBox(runId: string) {
+    const diffData = runDiffsById[runId];
+    const diffErr = diffErrorByRunId[runId];
+    const sourceLabel =
+      diffData?.source === 'worktree'
+        ? '实时沙箱 Worktree'
+        : diffData?.source === 'snapshot'
+          ? '持久化变更快照（离线可查）'
+          : diffData?.source === 'commit'
+            ? '宿主机已合入 Commit'
+            : null;
+    return (
+      <div
+        data-testid={`opt-run-diff-${runId}`}
+        style={{
+          display: 'grid',
+          gap: 8,
+          padding: '8px 10px',
+          borderRadius: 6,
+          background: 'var(--well)',
+          border: '1px solid var(--hair)',
+          minWidth: 0,
+          overflow: 'hidden',
+        }}
+      >
+        {loadingDiffRunId === runId ? (
+          <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+            正在加载变更 Unified Diff…
+          </span>
+        ) : diffErr ? (
+          <Banner
+            tone="error"
+            action={
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void toggleOptimizationRunDiff(runId, true)}
+              >
+                重试加载 Diff
+              </Button>
+            }
+          >
+            {diffErr}
+          </Banner>
+        ) : !diffData || diffData.cleaned ? (
+          <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+            {diffData?.offlineHost
+              ? '宿主机当前离线，暂无法拉取该历史 Commit 的实时 Diff，宿主机上线后点击重试即可加载并永久缓存。'
+              : '该沙箱工作区已回收清理且无可用变更快照。'}
+          </span>
+        ) : diffData.files.length === 0 ? (
+          <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+            当前记录暂无文件差异。
+          </span>
+        ) : (
+          <>
+            {sourceLabel && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, fontSize: 11, color: 'var(--quiet)' }}>
+                <span>数据源：{sourceLabel}</span>
+                <span>
+                  共 {diffData.files.length} 个文件 ·{' '}
+                  <span style={{ color: 'var(--green)' }}>+{diffData.totalAdditions}</span> /{' '}
+                  <span style={{ color: 'var(--red)' }}>-{diffData.totalDeletions}</span>
+                </span>
+              </div>
+            )}
+            {diffData.files.map((file) => (
+              <div
+                key={file.path}
+                style={{
+                  display: 'grid',
+                  gap: 4,
+                  borderRadius: 6,
+                  border: '1px solid var(--hair)',
+                  background: 'var(--panel)',
+                  minWidth: 0,
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    padding: '5px 8px',
+                    borderBottom: '1px solid var(--hair)',
+                    fontSize: 11.5,
+                  }}
+                >
+                  <code
+                    className="mono"
+                    style={{
+                      color: 'var(--ink)',
+                      fontWeight: 600,
+                      overflowWrap: 'anywhere',
+                      minWidth: 0,
+                    }}
+                  >
+                    {file.path}
+                  </code>
+                  <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                    <span style={{ color: 'var(--green)' }}>+{file.additions}</span>{' '}
+                    <span style={{ color: 'var(--red)' }}>-{file.deletions}</span>
+                  </span>
+                </div>
+                <pre
+                  className="mono"
+                  style={{
+                    margin: 0,
+                    padding: '6px 8px',
+                    fontSize: 11,
+                    lineHeight: 1.45,
+                    overflowX: 'auto',
+                    maxHeight: 280,
+                    whiteSpace: 'pre',
+                  }}
+                >
+                  {(file.patch || '(无文本补丁内容)')
+                    .split('\n')
+                    .slice(0, 160)
+                    .map((line, lineIdx) => {
+                      const isAdd = line.startsWith('+') && !line.startsWith('+++');
+                      const isDel = line.startsWith('-') && !line.startsWith('---');
+                      const isHunk = line.startsWith('@@');
+                      return (
+                        <span
+                          key={lineIdx}
+                          style={{
+                            display: 'block',
+                            color: isAdd
+                              ? 'var(--green)'
+                              : isDel
+                                ? 'var(--red)'
+                                : isHunk
+                                  ? 'var(--accent)'
+                                  : 'var(--text)',
+                          }}
+                        >
+                          {line || ' '}
+                        </span>
+                      );
+                    })}
+                </pre>
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    );
   }
 
   async function handleDisposeOptimizationRun(
@@ -2940,7 +3306,7 @@ export function AutomationsUsagePage({
                             : 'default'
                         }
                       >
-                        全局 {selfOptStatus?.auditDimensions?.length ?? 5} 维巡检 {(selfOptStatus?.automation ?? residentStatus?.automation)?.cronExpr}
+                        全局 {selfOptStatus?.auditDimensions?.length ?? 6} 维巡检 {(selfOptStatus?.automation ?? residentStatus?.automation)?.cronExpr}
                       </Badge>
                     )}
                     <Badge tone="blue">System 2 · 基于自进化底座</Badge>
@@ -2967,7 +3333,7 @@ export function AutomationsUsagePage({
                           : ' · 尚未执行首次定时巡检'}
                       </>
                     ) : (
-                      '基于 System 1 自进化底座，自动维护 CC-AGENT 平台的问题反馈响应、五维定时代码与细节边界审计及项目规范迭代'
+                      `基于 System 1 自进化底座，自动维护 CC-AGENT 平台的问题反馈响应、${selfOptStatus?.auditDimensions?.length ?? 6} 维定时代码与显性界面交互体验审计及项目规范迭代`
                     )}
                   </div>
                 </div>
@@ -3002,6 +3368,21 @@ export function AutomationsUsagePage({
                   <Button
                     type="button"
                     size="sm"
+                    variant="ghost"
+                    loading={evolutionBusy === 'broad-discovery'}
+                    loadingLabel="全仓扫描中…"
+                    disabled={
+                      Boolean(evolutionBusy) ||
+                      hasActiveOptRun ||
+                      !(selectedOptProjectId || selfOptStatus?.project?.id)
+                    }
+                    onClick={() => void handleTriggerBroadDiscovery()}
+                  >
+                    全仓深度扫描入池
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
                     loading={evolutionBusy === 'trigger-scan'}
                     loadingLabel="扫描中…"
                     disabled={Boolean(evolutionBusy)}
@@ -3019,7 +3400,9 @@ export function AutomationsUsagePage({
                               : '已启动隔离 Worktree 自优化沙箱：四重门禁全绿后将自动合入主分支，本页将自动轮询更新进度',
                           );
                         } else {
-                          setNotice(`已触发 CC-AGENT 五维全局自优化扫描（状态：${formatRunStatus(res.status)}）`);
+                          setNotice(
+                            `已触发 CC-AGENT ${selfOptStatus?.auditDimensions?.length ?? 6} 维全局自优化扫描（状态：${formatRunStatus(res.status)}）`,
+                          );
                         }
                         await refresh(false, targetPid ?? undefined);
                       } catch (err) {
@@ -3091,8 +3474,6 @@ export function AutomationsUsagePage({
                       ? gate1!.touchedFiles.filter((f): f is string => typeof f === 'string')
                       : [];
                     const isDiffOpen = expandedDiffRunId === run.id;
-                    const diffData = runDiffsById[run.id];
-                    const diffErr = diffErrorByRunId[run.id];
                     const isRejectNoteOpen = showRejectNoteRunId === run.id;
                     const rejectNoteVal = rejectNoteByRunId[run.id] ?? '';
 
@@ -3333,130 +3714,7 @@ export function AutomationsUsagePage({
                           </div>
                         )}
 
-                        {isDiffOpen && (
-                          <div
-                            style={{
-                              display: 'grid',
-                              gap: 8,
-                              padding: '8px 10px',
-                              borderRadius: 6,
-                              background: 'var(--well)',
-                              border: '1px solid var(--hair)',
-                              minWidth: 0,
-                              overflow: 'hidden',
-                            }}
-                          >
-                            {loadingDiffRunId === run.id ? (
-                              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                                正在从宿主机读取隔离沙箱 Unified Diff…
-                              </span>
-                            ) : diffErr ? (
-                              <Banner
-                                tone="error"
-                                action={
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    onClick={() => void toggleOptimizationRunDiff(run.id, true)}
-                                  >
-                                    重试加载 Diff
-                                  </Button>
-                                }
-                              >
-                                {diffErr}
-                              </Banner>
-                            ) : !diffData || diffData.cleaned ? (
-                              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                                该沙箱工作区已回收清理，无法读取实时 Diff。
-                              </span>
-                            ) : diffData.files.length === 0 ? (
-                              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                                当前沙箱暂无未合入文件差异。
-                              </span>
-                            ) : (
-                              diffData.files.map((file) => (
-                                <div
-                                  key={file.path}
-                                  style={{
-                                    display: 'grid',
-                                    gap: 4,
-                                    borderRadius: 6,
-                                    border: '1px solid var(--hair)',
-                                    background: 'var(--panel)',
-                                    minWidth: 0,
-                                    overflow: 'hidden',
-                                  }}
-                                >
-                                  <div
-                                    style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'space-between',
-                                      gap: 8,
-                                      padding: '5px 8px',
-                                      borderBottom: '1px solid var(--hair)',
-                                      fontSize: 11.5,
-                                    }}
-                                  >
-                                    <code
-                                      className="mono"
-                                      style={{
-                                        color: 'var(--ink)',
-                                        fontWeight: 600,
-                                        overflowWrap: 'anywhere',
-                                        minWidth: 0,
-                                      }}
-                                    >
-                                      {file.path}
-                                    </code>
-                                    <span className="mono" style={{ fontSize: 11, flexShrink: 0 }}>
-                                      <span style={{ color: 'var(--green)' }}>+{file.additions}</span>{' '}
-                                      <span style={{ color: 'var(--red)' }}>-{file.deletions}</span>
-                                    </span>
-                                  </div>
-                                  <pre
-                                    className="mono"
-                                    style={{
-                                      margin: 0,
-                                      padding: '6px 8px',
-                                      fontSize: 11,
-                                      lineHeight: 1.45,
-                                      overflowX: 'auto',
-                                      maxHeight: 280,
-                                      whiteSpace: 'pre',
-                                    }}
-                                  >
-                                    {(file.patch || '(无文本补丁内容)')
-                                      .split('\n')
-                                      .slice(0, 160)
-                                      .map((line, lineIdx) => {
-                                        const isAdd = line.startsWith('+') && !line.startsWith('+++');
-                                        const isDel = line.startsWith('-') && !line.startsWith('---');
-                                        const isHunk = line.startsWith('@@');
-                                        return (
-                                          <span
-                                            key={lineIdx}
-                                            style={{
-                                              display: 'block',
-                                              color: isAdd
-                                                ? 'var(--green)'
-                                                : isDel
-                                                  ? 'var(--red)'
-                                                  : isHunk
-                                                    ? 'var(--accent)'
-                                                    : 'var(--text)',
-                                            }}
-                                          >
-                                            {line || ' '}
-                                          </span>
-                                        );
-                                      })}
-                                  </pre>
-                                </div>
-                              ))
-                            )}
-                          </div>
-                        )}
+                        {isDiffOpen && renderOptimizationDiffBox(run.id)}
                       </div>
                     );
                   })}
@@ -3537,7 +3795,7 @@ export function AutomationsUsagePage({
                   >
                     {selfOptStatus.latestResidentTurn.summaryExcerpt ||
                       (optTaskMeta?.status === 'running'
-                        ? '正在执行五维源码、边界压测与回归验证，完成后将自动回填修复摘要…'
+                        ? `正在执行 ${selfOptStatus?.auditDimensions?.length ?? 6} 维源码、界面体验、边界压测与回归验证，完成后将自动回填修复摘要…`
                         : '暂无文本摘要，点击右侧进入常驻会话查看完整工具执行轨迹。')}
                   </div>
                 </div>
@@ -3562,6 +3820,11 @@ export function AutomationsUsagePage({
                       {selfOptStatus?.projectConfig?.disposalPolicy === 'review_card'
                         ? '门禁通过后生成提案卡'
                         : '全绿自动合入主分支'}
+                    </Badge>
+                    <Badge tone={(selfOptStatus?.projectConfig?.uiDisposalPolicy ?? 'review_card') === 'review_card' ? 'purple' : 'blue'}>
+                      {(selfOptStatus?.projectConfig?.uiDisposalPolicy ?? 'review_card') === 'review_card'
+                        ? '显性 UI：预览卡确认'
+                        : '显性 UI：全绿自动合入'}
                     </Badge>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -3673,6 +3936,38 @@ export function AutomationsUsagePage({
                     options={[
                       { value: 'auto_merge_low_risk', label: '全绿自动合入 (auto_merge_low_risk)' },
                       { value: 'review_card', label: '门禁通过待人工确认 (review_card)' },
+                    ]}
+                  />
+                  <StudioSelect
+                    ariaLabel="选择显性界面与交互变更合入策略"
+                    value={selfOptStatus?.projectConfig?.uiDisposalPolicy ?? 'review_card'}
+                    disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
+                    onChange={async (val) => {
+                      const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+                      if (!pid) return;
+                      setEvolutionBusy('update-ui-policy');
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        await learningsApi.upsertProjectOptimizer(pid, {
+                          uiDisposalPolicy: val as 'auto_merge_low_risk' | 'review_card',
+                          enabled: true,
+                        });
+                        setNotice(
+                          val === 'review_card'
+                            ? '已设为「显性 UI 变更生成预览确认卡」：前端界面/交互升级过门禁后等你一眼审查 Diff 再合入，后端/底层防御仍按主策略运行'
+                            : '已设为「显性 UI 变更全绿自动合入」：显性界面与交互升级通过四重门禁后将直接自动合入主分支',
+                        );
+                        await refresh(false, pid);
+                      } catch (err) {
+                        setError(formatUiError(err, '更新显性 UI 变更策略失败'));
+                      } finally {
+                        setEvolutionBusy(null);
+                      }
+                    }}
+                    options={[
+                      { value: 'review_card', label: '显性 UI：生成预览确认卡 (推荐)' },
+                      { value: 'auto_merge_low_risk', label: '显性 UI：全绿直接自动合入' },
                     ]}
                   />
                   <Button
@@ -3807,85 +4102,556 @@ export function AutomationsUsagePage({
                   );
                 })()}
 
+                <div
+                  data-testid="optimization-findings-backlog"
+                  style={{
+                    display: 'grid',
+                    gap: 8,
+                    padding: '9px 10px',
+                    borderRadius: 8,
+                    background: 'var(--panel)',
+                    border: '1px solid var(--hair)',
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                        待优化问题池（扫修分离 Backlog）
+                      </span>
+                      <Badge tone={(findingsSummary?.open ?? 0) > 0 ? 'purple' : 'default'}>
+                        待修 {findingsSummary?.open ?? 0}
+                      </Badge>
+                      {(findingsSummary?.openBySurface?.ui_ux ?? 0) > 0 && (
+                        <Badge tone="purple">🎨 界面/交互 {findingsSummary!.openBySurface.ui_ux}</Badge>
+                      )}
+                      {(findingsSummary?.inProgress ?? 0) > 0 && (
+                        <Badge tone="amber">修复中 {findingsSummary!.inProgress}</Badge>
+                      )}
+                      {(findingsSummary?.resolved ?? 0) > 0 && (
+                        <Badge tone="green">已解决 {findingsSummary!.resolved}</Badge>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        loading={evolutionBusy === 'broad-discovery'}
+                        loadingLabel="扫描入池中…"
+                        disabled={
+                          Boolean(evolutionBusy) ||
+                          hasActiveOptRun ||
+                          !(selectedOptProjectId || selfOptStatus?.project?.id)
+                        }
+                        onClick={() => void handleTriggerBroadDiscovery()}
+                      >
+                        全仓深度扫描入池
+                      </Button>
+                      {(findingsSummary?.open ?? 0) > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="primary"
+                          loading={Boolean(evolutionBusy && evolutionBusy.startsWith('repair-finding:'))}
+                          loadingLabel="沙箱启动中…"
+                          disabled={
+                            Boolean(evolutionBusy) ||
+                            hasActiveOptRun ||
+                            !(selectedOptProjectId || selfOptStatus?.project?.id)
+                          }
+                          onClick={() => {
+                            const openPool = optimizationFindings.filter((f) => f.status === 'open');
+                            const topLead = openPool[0];
+                            if (!topLead) return;
+                            const batchIds = openPool
+                              .filter((f) => f.disposalTrack === topLead.disposalTrack)
+                              .slice(0, 2)
+                              .map((f) => f.id);
+                            void handleRepairFindings(batchIds, topLead.auditDimension);
+                          }}
+                        >
+                          按优先级沙箱修复下一批
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    {(
+                      [
+                        { key: 'open', label: `待修复 (${findingsSummary?.open ?? 0})` },
+                        { key: 'in_progress', label: `修复中 (${findingsSummary?.inProgress ?? 0})` },
+                        { key: 'resolved', label: `已解决 (${findingsSummary?.resolved ?? 0})` },
+                        { key: 'dismissed', label: `已忽略 (${findingsSummary?.dismissed ?? 0})` },
+                        { key: 'all', label: `全部 (${findingsSummary?.total ?? optimizationFindings.length})` },
+                      ] as const
+                    ).map((st) => (
+                      <Button
+                        key={st.key}
+                        type="button"
+                        size="sm"
+                        variant={findingStatusFilter === st.key ? 'primary' : 'ghost'}
+                        onClick={() => setFindingStatusFilter(st.key)}
+                      >
+                        {st.label}
+                      </Button>
+                    ))}
+                    <span style={{ color: 'var(--hair)' }}>|</span>
+                    {(
+                      [
+                        { key: 'all', label: '全维度' },
+                        { key: 'ui_ux', label: '🎨 界面/交互' },
+                        { key: 'cloud', label: '☁️ Cloud' },
+                        { key: 'host', label: '⚙️ Go Host' },
+                        { key: 'boundary', label: '🛡️ 六维边界' },
+                        { key: 'tests', label: '🧪 测试缺口' },
+                      ] as const
+                    ).map((sf) => (
+                      <Button
+                        key={sf.key}
+                        type="button"
+                        size="sm"
+                        variant={findingSurfaceFilter === sf.key ? 'primary' : 'ghost'}
+                        onClick={() => setFindingSurfaceFilter(sf.key)}
+                      >
+                        {sf.label}
+                      </Button>
+                    ))}
+                  </div>
+
+                  {filteredFindings.length === 0 ? (
+                    <div style={{ fontSize: 11.5, color: 'var(--dim)', padding: '4px 2px', lineHeight: 1.5 }}>
+                      {optimizationFindings.length === 0
+                        ? '问题池暂无沉淀条目。点击「全仓深度扫描入池」即可一次性横跨界面交互、Cloud、Go Host 与六维边界扫描出 8–14 项带源码实证的待修问题，随后分批进隔离沙箱闭环修复。'
+                        : '当前筛选条件下暂无匹配问题条目。'}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gap: 6 }}>
+                      {filteredFindings.slice(0, 12).map((finding) => {
+                        const surfaceMeta = formatFindingSurfaceMeta(finding.surface);
+                        const sevMeta = formatFindingSeverityMeta(finding.severity);
+                        return (
+                          <div
+                            key={finding.id}
+                            data-testid={`opt-finding-${finding.id}`}
+                            style={{
+                              display: 'grid',
+                              gap: 5,
+                              padding: '8px 10px',
+                              borderRadius: 6,
+                              background: 'var(--well)',
+                              border: '1px solid var(--hair)',
+                              minWidth: 0,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: 6,
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
+                                <Badge tone={sevMeta.tone}>{sevMeta.label}</Badge>
+                                <Badge tone={surfaceMeta.tone}>{surfaceMeta.label}</Badge>
+                                <Badge tone={finding.disposalTrack === 'ui_review_card' ? 'purple' : 'green'}>
+                                  {finding.disposalTrack === 'ui_review_card' ? '预览确认合入' : '全绿自动合入'}
+                                </Badge>
+                                {finding.status === 'in_progress' && <Badge tone="amber">沙箱修复中</Badge>}
+                                {finding.status === 'resolved' && (
+                                  <Badge tone="green">
+                                    已解决{finding.resolvedCommitSha ? ` #${finding.resolvedCommitSha.slice(0, 8)}` : ''}
+                                  </Badge>
+                                )}
+                                {finding.status === 'dismissed' && <Badge tone="default">已忽略</Badge>}
+                                {finding.attemptCount >= 3 && finding.status === 'open' && (
+                                  <Badge tone="red">多次门禁未过 · 建议手动审查</Badge>
+                                )}
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                                {finding.status === 'open' && (
+                                  <>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="primary"
+                                      loading={evolutionBusy === `repair-finding:${finding.id}`}
+                                      loadingLabel="启动沙箱…"
+                                      disabled={Boolean(evolutionBusy) || hasActiveOptRun}
+                                      onClick={() =>
+                                        void handleRepairFindings([finding.id], finding.auditDimension)
+                                      }
+                                    >
+                                      立即沙箱修复
+                                    </Button>
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      loading={evolutionBusy === `finding-status:${finding.id}`}
+                                      disabled={Boolean(evolutionBusy)}
+                                      onClick={() => void handleUpdateFindingStatus(finding, 'dismissed')}
+                                    >
+                                      忽略
+                                    </Button>
+                                  </>
+                                )}
+                                {finding.status === 'dismissed' && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    loading={evolutionBusy === `finding-status:${finding.id}`}
+                                    disabled={Boolean(evolutionBusy)}
+                                    onClick={() => void handleUpdateFindingStatus(finding, 'open')}
+                                  >
+                                    重新打开
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)', overflowWrap: 'anywhere' }}>
+                              {finding.title}
+                            </div>
+                            {finding.description && finding.description !== finding.title && (
+                              <div style={{ fontSize: 11.5, color: 'var(--text)', lineHeight: 1.48, overflowWrap: 'anywhere' }}>
+                                {finding.description}
+                              </div>
+                            )}
+                            {finding.evidence && (
+                              <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+                                源码实证：{finding.evidence}
+                              </div>
+                            )}
+                            {finding.lastError && finding.status === 'open' && (
+                              <div style={{ fontSize: 11, color: 'var(--red)', overflowWrap: 'anywhere' }}>
+                                上次未合入原因：{finding.lastError}
+                              </div>
+                            )}
+                            {finding.filePaths.length > 0 && (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                                {finding.filePaths.slice(0, 6).map((fp) => (
+                                  <code
+                                    key={fp}
+                                    className="mono"
+                                    style={{
+                                      fontSize: 10.5,
+                                      padding: '1px 5px',
+                                      borderRadius: 4,
+                                      background: 'var(--panel)',
+                                      color: 'var(--dim)',
+                                      maxWidth: '100%',
+                                      overflowWrap: 'anywhere',
+                                    }}
+                                  >
+                                    {fp}
+                                  </code>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
                 {(selfOptStatus?.optimizationRuns?.length ?? 0) > 0 && (
-                  <div style={{ display: 'grid', gap: 5, paddingTop: 6, borderTop: '1px dashed var(--hair)' }}>
-                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
-                      隔离沙箱演化与四重门禁记录 ({selfOptStatus!.optimizationRuns!.length})
-                    </span>
-                    {selfOptStatus!.optimizationRuns!.slice(0, 5).map((run) => {
-                      const badgeMeta = formatOptRunStatus(run.status);
+                  <div
+                    data-testid="optimization-runs-history"
+                    style={{ display: 'grid', gap: 6, paddingTop: 6, borderTop: '1px dashed var(--hair)', minWidth: 0 }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                      }}
+                    >
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                        隔离沙箱演化与四重门禁记录 ({filteredOptRuns.length}/{selfOptStatus!.optimizationRuns!.length})
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                        {(
+                          [
+                            { key: 'all', label: '全部记录' },
+                            { key: 'ui_ux', label: '🎨 含界面/交互' },
+                            { key: 'broad_discovery', label: '全仓广度扫描' },
+                            { key: 'gate_failed', label: '门禁拦截' },
+                          ] as const
+                        ).map((rf) => (
+                          <Button
+                            key={rf.key}
+                            type="button"
+                            size="sm"
+                            variant={optRunFilter === rf.key ? 'primary' : 'ghost'}
+                            onClick={() => setOptRunFilter(rf.key)}
+                          >
+                            {rf.label}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                    {(showAllOptRuns ? filteredOptRuns : filteredOptRuns.slice(0, 6)).map((run) => {
+                      const badgeMeta = formatOptRunStatus(run.status, run.runKind);
+                      const modTags = deriveRunModuleTagsFallback(run);
+                      const touchedFiles = deriveRunTouchedFilesFallback(run);
+                      const aiSummaryText = deriveRunAiSummaryFallback(run);
+                      const canViewDiff =
+                        run.runKind !== 'broad_discovery' &&
+                        (run.touchedFilesCount > 0 ||
+                          touchedFiles.length > 0 ||
+                          Boolean(run.mergedCommitSha) ||
+                          run.status === 'review_ready');
+                      const isDiffOpen = expandedDiffRunId === run.id;
+                      const pendingApproval = run.pendingToolApproval ?? null;
                       return (
                         <div
                           key={run.id}
+                          data-testid={`opt-run-row-${run.id}`}
                           style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
+                            display: 'grid',
                             gap: 6,
-                            padding: '6px 8px',
+                            padding: '8px 10px',
                             borderRadius: 6,
                             background: 'var(--panel)',
-                            border: '1px solid var(--hair)',
+                            border: pendingApproval
+                              ? '1.5px solid var(--amber, var(--accent))'
+                              : '1px solid var(--hair)',
                             fontSize: 11.5,
+                            minWidth: 0,
                           }}
                         >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                            <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
-                            <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              {run.auditDimension} · {run.harness}/{run.model}
-                            </code>
-                            <span style={{ color: 'var(--text)', overflowWrap: 'anywhere' }}>{run.summary}</span>
-                            {run.mergedCommitSha && (
-                              <code className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                                #{run.mergedCommitSha.slice(0, 8)}
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              flexWrap: 'wrap',
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
+                              <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
+                              <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                                {run.auditDimension} · {run.harness}/{run.model}
                               </code>
-                            )}
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            {run.candidateTaskId &&
-                              (run.status === 'running' ||
-                                run.status === 'verifying' ||
-                                run.status === 'review_ready') && (
+                              {modTags.map((tag) => {
+                                const tm = formatModuleTagMeta(tag);
+                                return (
+                                  <Badge key={tag} tone={tm.tone}>
+                                    {tm.label}
+                                  </Badge>
+                                );
+                              })}
+                              {(run.resolvedFindingIds?.length ?? 0) > 0 && (
+                                <Badge tone="green">消纳问题池 {run.resolvedFindingIds!.length} 项</Badge>
+                              )}
+                              {(run.discoveredFindingsCount ?? 0) > 0 && (
+                                <Badge tone="blue">新入池 +{run.discoveredFindingsCount}</Badge>
+                              )}
+                              {run.touchedFilesCount > 0 && (
+                                <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                                  {run.touchedFilesCount} 文件 ·{' '}
+                                  <span style={{ color: 'var(--green)' }}>+{run.additions}</span>/
+                                  <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
+                                </span>
+                              )}
+                              {run.mergedCommitSha && (
+                                <code className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                                  #{run.mergedCommitSha.slice(0, 8)}
+                                </code>
+                              )}
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              {canViewDiff && (
                                 <Button
                                   type="button"
                                   size="sm"
                                   variant="ghost"
-                                  onClick={() => onOpenTask(run.candidateTaskId!)}
+                                  loading={loadingDiffRunId === run.id}
+                                  loadingLabel="加载 Diff…"
+                                  onClick={() => void toggleOptimizationRunDiff(run.id)}
                                 >
-                                  查看沙箱
+                                  {isDiffOpen ? '收起变更 Diff' : '查看变更 Diff'}
                                 </Button>
                               )}
-                            {run.status === 'review_ready' && (
-                              <>
+                              {run.candidateTaskId &&
+                                (run.status === 'running' ||
+                                  run.status === 'verifying' ||
+                                  run.status === 'review_ready') && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    onClick={() => onOpenTask(run.candidateTaskId!)}
+                                  >
+                                    查看沙箱
+                                  </Button>
+                                )}
+                              {run.status === 'review_ready' && (
+                                <>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="primary"
+                                    loading={evolutionBusy === `merge:${run.id}`}
+                                    loadingLabel="合入中…"
+                                    disabled={Boolean(evolutionBusy)}
+                                    onClick={() => void handleDisposeOptimizationRun(run, 'merge')}
+                                  >
+                                    一键合入主分支
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="ghost"
+                                    loading={evolutionBusy === `discard:${run.id}`}
+                                    loadingLabel="丢弃中…"
+                                    disabled={Boolean(evolutionBusy)}
+                                    onClick={() => void handleDisposeOptimizationRun(run, 'discard')}
+                                  >
+                                    丢弃沙箱
+                                  </Button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {pendingApproval && (
+                            <div
+                              data-testid="sandbox-pending-approval-banner"
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: 8,
+                                padding: '7px 9px',
+                                borderRadius: 6,
+                                background: 'var(--well)',
+                                border: '1px solid var(--amber, var(--accent))',
+                              }}
+                            >
+                              <div style={{ display: 'grid', gap: 2, minWidth: 0, flex: '1 1 220px' }}>
+                                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                                  沙箱等待工具权限审批：{pendingApproval.title}
+                                </span>
+                                {pendingApproval.commandText && (
+                                  <code
+                                    className="mono"
+                                    style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}
+                                  >
+                                    {pendingApproval.commandText.slice(0, 220)}
+                                  </code>
+                                )}
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                                 <Button
                                   type="button"
                                   size="sm"
                                   variant="primary"
-                                  loading={evolutionBusy === `merge:${run.id}`}
-                                  loadingLabel="合入中…"
+                                  loading={evolutionBusy === `tool-approve:${run.id}:allow_once`}
+                                  loadingLabel="批准中…"
                                   disabled={Boolean(evolutionBusy)}
-                                  onClick={() => void handleDisposeOptimizationRun(run, 'merge')}
+                                  onClick={() =>
+                                    void handleSandboxToolApproval(
+                                      pendingApproval.approvalId,
+                                      'allow_once',
+                                      run.id,
+                                    )
+                                  }
                                 >
-                                  一键合入主分支
+                                  批准本次执行
                                 </Button>
                                 <Button
                                   type="button"
                                   size="sm"
-                                  variant="ghost"
-                                  loading={evolutionBusy === `discard:${run.id}`}
-                                  loadingLabel="丢弃中…"
+                                  variant="danger"
+                                  loading={evolutionBusy === `tool-approve:${run.id}:deny`}
+                                  loadingLabel="拒绝中…"
                                   disabled={Boolean(evolutionBusy)}
-                                  onClick={() => void handleDisposeOptimizationRun(run, 'discard')}
+                                  onClick={() =>
+                                    void handleSandboxToolApproval(
+                                      pendingApproval.approvalId,
+                                      'deny',
+                                      run.id,
+                                    )
+                                  }
                                 >
-                                  丢弃沙箱
+                                  拒绝
                                 </Button>
-                              </>
-                            )}
+                              </div>
+                            </div>
+                          )}
+
+                          <div style={{ color: 'var(--text)', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
+                            {aiSummaryText || run.summary}
                           </div>
+                          {aiSummaryText && run.summary && !run.summary.includes(aiSummaryText.slice(0, 24)) && (
+                            <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+                              执行状态：{run.summary}
+                            </div>
+                          )}
+
+                          {touchedFiles.length > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                              {touchedFiles.slice(0, 8).map((fp) => (
+                                <code
+                                  key={fp}
+                                  className="mono"
+                                  style={{
+                                    fontSize: 10.5,
+                                    padding: '1px 5px',
+                                    borderRadius: 4,
+                                    background: 'var(--well)',
+                                    color: 'var(--dim)',
+                                    maxWidth: '100%',
+                                    overflowWrap: 'anywhere',
+                                  }}
+                                >
+                                  {fp}
+                                </code>
+                              ))}
+                              {touchedFiles.length > 8 && (
+                                <span style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                                  +{touchedFiles.length - 8} 个文件
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {isDiffOpen && renderOptimizationDiffBox(run.id)}
                         </div>
                       );
                     })}
+                    {filteredOptRuns.length > 6 && (
+                      <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 2 }}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setShowAllOptRuns((prev) => !prev)}
+                        >
+                          {showAllOptRuns
+                            ? '收起历史记录'
+                            : `展开更多记录（共 ${filteredOptRuns.length} 条）`}
+                        </Button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -4120,7 +4886,7 @@ export function AutomationsUsagePage({
                         </span>
                         <Badge tone="default">共 {modelOptions.length} 个可选模型</Badge>
                         <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          枚举全宿主机原生订阅与跨主机共享订阅渠道（对齐「订阅额度」），用于修复 CC-AGENT 问题与 6 小时五维巡检
+                          枚举全宿主机原生订阅与跨主机共享订阅渠道（对齐「订阅额度」），用于修复 CC-AGENT 问题与 6 小时 {selfOptStatus?.auditDimensions?.length ?? 6} 维巡检
                         </span>
                       </div>
                       <Button

@@ -5,6 +5,8 @@ import { neutralizeEmbeddedSlashCommands } from './persona.js';
 import type {
   ManagedProjectOptimizerSummary,
   ProjectOptimizationConfigView,
+  ProjectOptimizationFindingsSummary,
+  ProjectOptimizationFindingView,
   ProjectOptimizationRunView,
 } from './projectOptimizer.js';
 import type {
@@ -87,6 +89,8 @@ export interface CcAgentSelfOptimizationStatus {
   } | null;
   projectConfig?: ProjectOptimizationConfigView | null;
   optimizationRuns?: ProjectOptimizationRunView[];
+  optimizationFindings?: ProjectOptimizationFindingView[];
+  findingsSummary?: ProjectOptimizationFindingsSummary | null;
   managedProjects?: ManagedProjectOptimizerSummary[];
 }
 

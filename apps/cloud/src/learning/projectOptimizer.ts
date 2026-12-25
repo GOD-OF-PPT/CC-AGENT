@@ -7,7 +7,7 @@ import {
   type WorktreeReadFileCommand,
   type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, ne } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import {
@@ -18,12 +18,14 @@ import {
   learningItems,
   projects,
   projectOptimizationConfigs,
+  projectOptimizationFindings,
   projectOptimizationRuns,
   sessions,
   tasks,
   type ApprovalRow,
   type ExecutorFallbackSlot,
   type ProjectOptimizationConfigRow,
+  type ProjectOptimizationFindingRow,
   type ProjectOptimizationRunRow,
   type ProjectRow,
   type TaskRow,
@@ -43,9 +45,63 @@ import { computeJaccardSimilarity, extractSemanticTokens } from './rsiKernel.js'
 
 export const PROJECT_OPTIMIZER_SOURCE = 'project_self_optimizer';
 export const PROJECT_OPTIMIZER_ROLE = 'project_optimizer';
+export const PROJECT_DISCOVERY_ROLE = 'project_discovery_scanner';
+export const BROAD_DISCOVERY_DIMENSION = 'global-broad-discovery';
 
 export type ProjectExecutionMode = 'isolated_worktree' | 'main_dir_readonly_report';
 export type ProjectDisposalPolicy = 'auto_merge_low_risk' | 'review_card';
+export type OptimizationModuleTag =
+  | 'ui-ux'
+  | 'cloud'
+  | 'host-go'
+  | 'protocol'
+  | 'tests'
+  | 'docs-rules';
+export type OptimizationFindingSurface = 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary';
+export type OptimizationFindingTrack = 'auto_fix' | 'ui_review_card';
+export type OptimizationFindingSeverity = 'high' | 'medium' | 'low';
+export type OptimizationFindingStatus = 'open' | 'in_progress' | 'resolved' | 'dismissed';
+
+export interface PendingSandboxToolApproval {
+  approvalId: string;
+  title: string;
+  commandText: string;
+  category: string;
+  taskId: string;
+  createdAt: string;
+}
+
+export interface ProjectOptimizationFindingView {
+  id: string;
+  projectId: string;
+  canonicalRepoKey: string;
+  auditDimension: string;
+  surface: OptimizationFindingSurface;
+  disposalTrack: OptimizationFindingTrack;
+  severity: OptimizationFindingSeverity;
+  title: string;
+  description: string;
+  evidence: string;
+  filePaths: string[];
+  status: OptimizationFindingStatus;
+  claimedRunId: string | null;
+  sourceRunId: string | null;
+  resolvedRunId: string | null;
+  resolvedCommitSha: string | null;
+  attemptCount: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectOptimizationFindingsSummary {
+  total: number;
+  open: number;
+  inProgress: number;
+  resolved: number;
+  dismissed: number;
+  openBySurface: Record<OptimizationFindingSurface, number>;
+}
 
 export interface DeclarativeCoChangePair {
   trigger: string;
@@ -93,6 +149,7 @@ export interface ProjectOptimizationConfigView {
   cronExpr: string;
   executionMode: ProjectExecutionMode;
   disposalPolicy: ProjectDisposalPolicy;
+  uiDisposalPolicy: ProjectDisposalPolicy;
   primaryExecutor: ExecutorFallbackSlot | null;
   fallbackExecutors: ExecutorFallbackSlot[];
   autoPoolFallbackEnabled: boolean;
@@ -120,11 +177,18 @@ export interface ProjectOptimizationRunView {
   usedFallback: boolean;
   status: string;
   disposalPolicy: ProjectDisposalPolicy;
+  runKind: 'sandbox_repair' | 'broad_discovery';
   touchedFilesCount: number;
   additions: number;
   deletions: number;
   gateReport: Record<string, unknown>;
   summary: string;
+  aiSummary: string | null;
+  touchedFiles: string[];
+  moduleTags: OptimizationModuleTag[];
+  resolvedFindingIds: string[];
+  discoveredFindingsCount: number;
+  pendingToolApproval: PendingSandboxToolApproval | null;
   mergedCommitSha: string | null;
   createdAt: string;
   completedAt: string | null;
@@ -225,6 +289,8 @@ export interface ProjectOptimizationRunDiffView {
   totalAdditions: number;
   totalDeletions: number;
   cleaned?: boolean;
+  offlineHost?: boolean;
+  source?: 'worktree' | 'snapshot' | 'commit';
   files: Array<{
     path: string;
     status?: string;
@@ -284,9 +350,447 @@ function parseHotspots(raw: unknown): ProjectHotspotSummary {
   };
 }
 
+export function isTestFilePath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+  return (
+    /(?:^|\/)(?:__tests__\/|test\/)/i.test(norm) ||
+    /\.(?:test|spec)\.[a-z0-9]+$/i.test(norm) ||
+    /_test\.go$/i.test(norm)
+  );
+}
+
+export function isProductionFrontendUiPath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+  if (!norm || isTestFilePath(norm)) return false;
+  if (norm.startsWith('apps/web/src/') || norm.startsWith('apps/web/public/')) {
+    return true;
+  }
+  return /\.(?:tsx|jsx|vue|svelte|css|scss|less|html)$/i.test(norm);
+}
+
+export function classifyOptimizationModuleTags(
+  touchedFiles: ReadonlyArray<string>,
+): OptimizationModuleTag[] {
+  const tags = new Set<OptimizationModuleTag>();
+  for (const raw of touchedFiles) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (!norm) continue;
+    if (isTestFilePath(norm)) {
+      tags.add('tests');
+      continue;
+    }
+    if (isProductionFrontendUiPath(norm)) {
+      tags.add('ui-ux');
+    } else if (norm.startsWith('apps/cloud/src/')) {
+      tags.add('cloud');
+    } else if (norm.startsWith('host/')) {
+      tags.add('host-go');
+    } else if (norm.startsWith('packages/protocol/')) {
+      tags.add('protocol');
+    } else if (/^(?:AGENTS|CLAUDE|GEMINI)\.md$/i.test(norm) || norm.startsWith('.agents/')) {
+      tags.add('docs-rules');
+    }
+  }
+  const order: OptimizationModuleTag[] = [
+    'ui-ux',
+    'cloud',
+    'host-go',
+    'protocol',
+    'tests',
+    'docs-rules',
+  ];
+  return order.filter((t) => tags.has(t));
+}
+
+export function stripStructuredFindingsTags(raw: string): string {
+  return raw
+    .replace(/<OPTIMIZATION_FINDINGS_JSON>[\s\S]*?(?:<\/OPTIMIZATION_FINDINGS_JSON>|$)/gi, '')
+    .replace(/<DEFERRED_FINDINGS_JSON>[\s\S]*?(?:<\/DEFERRED_FINDINGS_JSON>|$)/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export interface ParsedOptimizationFindingInput {
+  auditDimension: string;
+  surface: OptimizationFindingSurface;
+  disposalTrack: OptimizationFindingTrack;
+  severity: OptimizationFindingSeverity;
+  title: string;
+  description: string;
+  evidence: string;
+  filePaths: string[];
+}
+
+const SAFE_REPO_REL_PATH_RE = /^[A-Za-z0-9._/@+\-]+$/;
+
+export function sanitizeRepoRelativePath(raw: string): string | null {
+  const clean = raw
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/:(\d+)(?::\d+)?$/, '')
+    .trim();
+  if (!clean || clean.length > 260) return null;
+  if (clean.startsWith('/') || clean.startsWith('-') || clean.includes('..')) return null;
+  if (!SAFE_REPO_REL_PATH_RE.test(clean)) return null;
+  if (isSensitiveFilePath(clean)) return null;
+  return clean;
+}
+
+export function computeFindingFingerprint(
+  canonicalRepoKey: string,
+  surface: string,
+  primaryFile: string,
+  title: string,
+): string {
+  const tokens = Array.from(extractSemanticTokens(title)).sort().slice(0, 6);
+  const basis = `${canonicalRepoKey.toLowerCase()}|${surface.toLowerCase()}|${primaryFile.toLowerCase()}|${tokens.join(',')}`;
+  return crypto.createHash('sha256').update(basis).digest('hex').slice(0, 20);
+}
+
+export function extractStructuredFindingsFromText(
+  rawText: string,
+  tagName: 'OPTIMIZATION_FINDINGS_JSON' | 'DEFERRED_FINDINGS_JSON',
+  defaultDimension = 'detail-and-boundary-completeness',
+): ParsedOptimizationFindingInput[] {
+  if (!rawText) return [];
+  const openTag = `<${tagName}>`;
+  const closeTag = `</${tagName}>`;
+  const openIdx = rawText.toUpperCase().indexOf(openTag.toUpperCase());
+  if (openIdx < 0) return [];
+  const bodyStart = openIdx + openTag.length;
+  const closeIdx = rawText.toUpperCase().indexOf(closeTag.toUpperCase(), bodyStart);
+  let jsonBody = (closeIdx >= 0 ? rawText.slice(bodyStart, closeIdx) : rawText.slice(bodyStart)).trim();
+  const fenceMatch = jsonBody.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch?.[1]) {
+    jsonBody = fenceMatch[1].trim();
+  }
+  const arrStart = jsonBody.indexOf('[');
+  const arrEnd = jsonBody.lastIndexOf(']');
+  if (arrStart < 0 || arrEnd <= arrStart) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonBody.slice(arrStart, arrEnd + 1));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+
+  const validSurfaces = new Set<OptimizationFindingSurface>([
+    'ui_ux',
+    'cloud',
+    'host',
+    'tests',
+    'boundary',
+  ]);
+  const validSeverities = new Set<OptimizationFindingSeverity>(['high', 'medium', 'low']);
+  const out: ParsedOptimizationFindingInput[] = [];
+
+  for (const item of parsed.slice(0, 20)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawTitle = typeof rec.title === 'string' ? rec.title.trim() : '';
+    const cleanTitle = neutralizeEmbeddedSlashCommands(redactLearningSecrets(rawTitle).text)
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 180);
+    if (cleanTitle.length < 4) continue;
+
+    const rawFiles = Array.isArray(rec.filePaths)
+      ? rec.filePaths
+      : Array.isArray(rec.files)
+        ? rec.files
+        : typeof rec.filePath === 'string'
+          ? [rec.filePath]
+          : [];
+    const filePaths = Array.from(
+      new Set(
+        rawFiles
+          .map((f) => (typeof f === 'string' ? sanitizeRepoRelativePath(f) : null))
+          .filter((f): f is string => Boolean(f)),
+      ),
+    ).slice(0, 8);
+    if (filePaths.length === 0) continue;
+
+    const rawDesc = typeof rec.description === 'string' ? rec.description.trim() : '';
+    const cleanDesc = neutralizeEmbeddedSlashCommands(redactLearningSecrets(rawDesc).text)
+      .trim()
+      .slice(0, 1200);
+    const rawEvidence = typeof rec.evidence === 'string' ? rec.evidence.trim() : '';
+    const cleanEvidence = neutralizeEmbeddedSlashCommands(redactLearningSecrets(rawEvidence).text)
+      .trim()
+      .slice(0, 600);
+
+    const hasProdUi = filePaths.some(isProductionFrontendUiPath);
+    const hasCloud = filePaths.some((p) => p.startsWith('apps/cloud/src/') && !isTestFilePath(p));
+    const hasHost = filePaths.some((p) => p.startsWith('host/') && !isTestFilePath(p));
+    const allTests = filePaths.every(isTestFilePath);
+
+    let surface: OptimizationFindingSurface;
+    if (typeof rec.surface === 'string' && validSurfaces.has(rec.surface as OptimizationFindingSurface)) {
+      surface = rec.surface as OptimizationFindingSurface;
+      if (surface === 'ui_ux' && !hasProdUi) {
+        surface = allTests ? 'tests' : 'boundary';
+      }
+    } else if (hasProdUi) {
+      surface = 'ui_ux';
+    } else if (hasCloud) {
+      surface = 'cloud';
+    } else if (hasHost) {
+      surface = 'host';
+    } else if (allTests) {
+      surface = 'tests';
+    } else {
+      surface = 'boundary';
+    }
+
+    const severity: OptimizationFindingSeverity =
+      typeof rec.severity === 'string' && validSeverities.has(rec.severity as OptimizationFindingSeverity)
+        ? (rec.severity as OptimizationFindingSeverity)
+        : 'medium';
+
+    const rawDim = typeof rec.auditDimension === 'string' ? rec.auditDimension.trim() : '';
+    const auditDimension =
+      rawDim ||
+      (surface === 'ui_ux'
+        ? 'web-visible-ui-ux'
+        : surface === 'cloud'
+          ? 'cloud-reliability'
+          : surface === 'host'
+            ? 'host-adapters-safety'
+            : surface === 'tests'
+              ? 'tests-and-memory-hygiene'
+              : defaultDimension);
+
+    const disposalTrack: OptimizationFindingTrack =
+      rec.disposalTrack === 'ui_review_card' ||
+      (surface === 'ui_ux' && hasProdUi && auditDimension !== 'web-pwa-ux')
+        ? 'ui_review_card'
+        : 'auto_fix';
+
+    out.push({
+      auditDimension,
+      surface,
+      disposalTrack,
+      severity,
+      title: cleanTitle,
+      description: cleanDesc || cleanTitle,
+      evidence: cleanEvidence,
+      filePaths,
+    });
+  }
+  return out;
+}
+
+export function parseGitNumstatOutput(
+  rawNumstat: string,
+): Array<{ path: string; additions: number; deletions: number }> {
+  const results: Array<{ path: string; additions: number; deletions: number }> = [];
+  for (const rawLine of rawNumstat.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split('\t');
+    if (parts.length < 3) continue;
+    const adds = parts[0] === '-' ? 0 : Number.parseInt(parts[0]!, 10);
+    const dels = parts[1] === '-' ? 0 : Number.parseInt(parts[1]!, 10);
+    let filePath = parts.slice(2).join('\t').trim();
+    // Handle git rename notation `dir/{old => new}` or `old => new`
+    if (filePath.includes(' => ')) {
+      filePath = filePath
+        .replace(/\{[^{}]*? => ([^{}]*?)\}/g, '$1')
+        .replace(/^.* => /, '')
+        .replace(/\/+/g, '/');
+    }
+    const clean = filePath.replace(/\\/g, '/').replace(/^"|"$/g, '').trim();
+    if (!clean) continue;
+    results.push({
+      path: clean,
+      additions: Number.isFinite(adds) ? Math.max(0, adds) : 0,
+      deletions: Number.isFinite(dels) ? Math.max(0, dels) : 0,
+    });
+  }
+  return results;
+}
+
+export function parseGitUnifiedDiffOutput(
+  rawPatch: string,
+): Map<string, { status?: string; additions: number; deletions: number; patch: string }> {
+  const byPath = new Map<
+    string,
+    { status?: string; additions: number; deletions: number; patch: string }
+  >();
+  if (!rawPatch.trim()) return byPath;
+
+  const lines = rawPatch.replace(/\r\n/g, '\n').split('\n');
+  let curPath: string | null = null;
+  let curStatus: string | undefined;
+  let curAdds = 0;
+  let curDels = 0;
+  let curLines: string[] = [];
+
+  const flush = () => {
+    if (!curPath) return;
+    byPath.set(curPath, {
+      status: curStatus,
+      additions: curAdds,
+      deletions: curDels,
+      patch: curLines.join('\n').trim(),
+    });
+    curPath = null;
+    curStatus = undefined;
+    curAdds = 0;
+    curDels = 0;
+    curLines = [];
+  };
+
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      flush();
+      const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+      curPath = (m?.[2] ?? m?.[1] ?? '').replace(/\\/g, '/').trim();
+      curStatus = 'modified';
+      curLines = [line];
+      continue;
+    }
+    if (!curPath) continue;
+    curLines.push(line);
+    if (line.startsWith('new file mode ')) {
+      curStatus = 'added';
+    } else if (line.startsWith('deleted file mode ')) {
+      curStatus = 'deleted';
+    } else if (line.startsWith('rename to ')) {
+      curStatus = 'renamed';
+      const renamed = line.slice('rename to '.length).trim().replace(/\\/g, '/');
+      if (renamed) curPath = renamed;
+    } else if (line.startsWith('+') && !line.startsWith('+++')) {
+      curAdds++;
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      curDels++;
+    }
+  }
+  flush();
+  return byPath;
+}
+
+export function serializeProjectOptimizationFinding(
+  row: ProjectOptimizationFindingRow,
+): ProjectOptimizationFindingView {
+  const validSurfaces = new Set<OptimizationFindingSurface>([
+    'ui_ux',
+    'cloud',
+    'host',
+    'tests',
+    'boundary',
+  ]);
+  const validSeverities = new Set<OptimizationFindingSeverity>(['high', 'medium', 'low']);
+  const validStatuses = new Set<OptimizationFindingStatus>([
+    'open',
+    'in_progress',
+    'resolved',
+    'dismissed',
+  ]);
+  return {
+    id: row.id,
+    projectId: row.projectId,
+    canonicalRepoKey: row.canonicalRepoKey,
+    auditDimension: row.auditDimension,
+    surface: validSurfaces.has(row.surface as OptimizationFindingSurface)
+      ? (row.surface as OptimizationFindingSurface)
+      : 'boundary',
+    disposalTrack: row.disposalTrack === 'ui_review_card' ? 'ui_review_card' : 'auto_fix',
+    severity: validSeverities.has(row.severity as OptimizationFindingSeverity)
+      ? (row.severity as OptimizationFindingSeverity)
+      : 'medium',
+    title: row.title,
+    description: row.description || '',
+    evidence: row.evidence || '',
+    filePaths: Array.isArray(row.filePathsJson)
+      ? (row.filePathsJson as unknown[]).filter((p): p is string => typeof p === 'string')
+      : [],
+    status: validStatuses.has(row.status as OptimizationFindingStatus)
+      ? (row.status as OptimizationFindingStatus)
+      : 'open',
+    claimedRunId: row.claimedRunId ?? null,
+    sourceRunId: row.sourceRunId ?? null,
+    resolvedRunId: row.resolvedRunId ?? null,
+    resolvedCommitSha: row.resolvedCommitSha ?? null,
+    attemptCount: row.attemptCount ?? 0,
+    lastError: row.lastError ?? null,
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+    updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+  };
+}
+
+export function summarizeOptimizationFindings(
+  items: ReadonlyArray<ProjectOptimizationFindingView>,
+): ProjectOptimizationFindingsSummary {
+  const openBySurface: Record<OptimizationFindingSurface, number> = {
+    ui_ux: 0,
+    cloud: 0,
+    host: 0,
+    tests: 0,
+    boundary: 0,
+  };
+  let open = 0;
+  let inProgress = 0;
+  let resolved = 0;
+  let dismissed = 0;
+  for (const f of items) {
+    if (f.status === 'open') {
+      open++;
+      openBySurface[f.surface] = (openBySurface[f.surface] ?? 0) + 1;
+    } else if (f.status === 'in_progress') {
+      inProgress++;
+    } else if (f.status === 'resolved') {
+      resolved++;
+    } else if (f.status === 'dismissed') {
+      dismissed++;
+    }
+  }
+  return {
+    total: items.length,
+    open,
+    inProgress,
+    resolved,
+    dismissed,
+    openBySurface,
+  };
+}
+
 export function serializeProjectOptimizationRun(
   row: ProjectOptimizationRunRow,
+  pendingToolApproval: PendingSandboxToolApproval | null = null,
 ): ProjectOptimizationRunView {
+  const gateReport =
+    row.gateReportJson && typeof row.gateReportJson === 'object'
+      ? (row.gateReportJson as Record<string, unknown>)
+      : {};
+  const gate1 =
+    gateReport.gate1Diff && typeof gateReport.gate1Diff === 'object'
+      ? (gateReport.gate1Diff as { touchedFiles?: unknown })
+      : null;
+  const snapshotFiles = Array.isArray(gateReport.diffSnapshot)
+    ? (gateReport.diffSnapshot as Array<{ path?: unknown }>)
+        .map((f) => (typeof f?.path === 'string' ? f.path.trim() : ''))
+        .filter(Boolean)
+    : [];
+  const rawTouched = Array.isArray(gate1?.touchedFiles)
+    ? (gate1!.touchedFiles as unknown[]).filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+    : snapshotFiles;
+  const touchedFiles = Array.from(new Set(rawTouched.map((p) => p.replace(/\\/g, '/').trim()))).slice(0, 20);
+  const rawAiSummary = typeof gateReport.aiSummary === 'string' ? gateReport.aiSummary : '';
+  const cleanedAiSummary = rawAiSummary ? stripStructuredFindingsTags(rawAiSummary) : '';
+  const resolvedFindingIds = Array.isArray(gateReport.resolvedFindingIds)
+    ? (gateReport.resolvedFindingIds as unknown[]).filter((x): x is string => typeof x === 'string')
+    : [];
+  const discoveredFindingsCount =
+    typeof gateReport.discoveredFindingsCount === 'number' && Number.isFinite(gateReport.discoveredFindingsCount)
+      ? gateReport.discoveredFindingsCount
+      : 0;
+  const runKind: 'sandbox_repair' | 'broad_discovery' =
+    gateReport.runKind === 'broad_discovery' || row.auditDimension === BROAD_DISCOVERY_DIMENSION
+      ? 'broad_discovery'
+      : 'sandbox_repair';
+
   return {
     id: row.id,
     projectId: row.projectId,
@@ -303,14 +807,18 @@ export function serializeProjectOptimizationRun(
     status: row.status,
     disposalPolicy:
       row.disposalPolicy === 'review_card' ? 'review_card' : 'auto_merge_low_risk',
-    touchedFilesCount: row.touchedFilesCount ?? 0,
+    runKind,
+    touchedFilesCount: row.touchedFilesCount ?? touchedFiles.length,
     additions: row.additions ?? 0,
     deletions: row.deletions ?? 0,
-    gateReport:
-      row.gateReportJson && typeof row.gateReportJson === 'object'
-        ? (row.gateReportJson as Record<string, unknown>)
-        : {},
+    gateReport,
     summary: row.summary || '',
+    aiSummary: cleanedAiSummary || null,
+    touchedFiles,
+    moduleTags: classifyOptimizationModuleTags(touchedFiles),
+    resolvedFindingIds,
+    discoveredFindingsCount,
+    pendingToolApproval,
     mergedCommitSha: row.mergedCommitSha ?? null,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
     completedAt:
@@ -551,6 +1059,8 @@ export class ProjectSelfOptimizationEngine {
           : 'isolated_worktree',
       disposalPolicy:
         row.disposalPolicy === 'review_card' ? 'review_card' : 'auto_merge_low_risk',
+      uiDisposalPolicy:
+        row.uiDisposalPolicy === 'auto_merge_low_risk' ? 'auto_merge_low_risk' : 'review_card',
       primaryExecutor:
         row.primaryExecutorJson && typeof row.primaryExecutorJson === 'object'
           ? (row.primaryExecutorJson as ExecutorFallbackSlot)
@@ -585,6 +1095,7 @@ export class ProjectSelfOptimizationEngine {
       cronExpr?: string;
       executionMode?: ProjectExecutionMode;
       disposalPolicy?: ProjectDisposalPolicy;
+      uiDisposalPolicy?: ProjectDisposalPolicy;
       primaryExecutor?: ExecutorFallbackSlot | null;
       fallbackExecutors?: ExecutorFallbackSlot[];
       autoPoolFallbackEnabled?: boolean;
@@ -690,6 +1201,7 @@ export class ProjectSelfOptimizationEngine {
           cronExpr: nextCron,
           executionMode: opts?.executionMode ?? 'isolated_worktree',
           disposalPolicy: opts?.disposalPolicy ?? 'auto_merge_low_risk',
+          uiDisposalPolicy: opts?.uiDisposalPolicy ?? 'review_card',
           primaryExecutorJson: primaryExecutor
             ? (sanitizePgValue(primaryExecutor) as ExecutorFallbackSlot)
             : null,
@@ -719,6 +1231,7 @@ export class ProjectSelfOptimizationEngine {
           cronExpr: nextCron,
           ...(opts?.executionMode ? { executionMode: opts.executionMode } : {}),
           ...(opts?.disposalPolicy ? { disposalPolicy: opts.disposalPolicy } : {}),
+          ...(opts?.uiDisposalPolicy ? { uiDisposalPolicy: opts.uiDisposalPolicy } : {}),
           ...(primaryExecutor !== undefined
             ? {
                 primaryExecutorJson: primaryExecutor
@@ -842,15 +1355,31 @@ export class ProjectSelfOptimizationEngine {
               .limit(1)
           : [];
 
+      const gateReportObj =
+        run.gateReportJson && typeof run.gateReportJson === 'object'
+          ? (run.gateReportJson as Record<string, unknown>)
+          : {};
+      const isDiscoveryRun =
+        gateReportObj.runKind === 'broad_discovery' ||
+        run.auditDimension === BROAD_DISCOVERY_DIMENSION;
+
       if (ses?.status === 'idle' && run.candidateTaskId) {
         if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
           continue;
         }
-        void this.handleProjectOptimizerTurnSettled({
-          taskId: run.candidateTaskId,
-          sessionId: ses.id,
-          status: 'idle',
-        }).catch(() => {});
+        if (isDiscoveryRun) {
+          void this.handleBroadDiscoveryTurnSettled({
+            taskId: run.candidateTaskId,
+            sessionId: ses.id,
+            status: 'idle',
+          }).catch(() => {});
+        } else {
+          void this.handleProjectOptimizerTurnSettled({
+            taskId: run.candidateTaskId,
+            sessionId: ses.id,
+            status: 'idle',
+          }).catch(() => {});
+        }
         reconciled++;
         continue;
       }
@@ -890,14 +1419,28 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
+      if (!isDiscoveryRun) {
+        await this.releaseClaimedFindings(
+          run.id,
+          sessionDead
+            ? `隔离沙箱会话异常中断（${ses?.status ?? 'missing'}），问题已释放回待修池`
+            : '隔离沙箱巡检超时未结束，问题已释放回待修池',
+        ).catch(() => {});
+      }
+
       await this.db
         .update(projectOptimizationRuns)
         .set({
           status: 'gate_failed',
-          summary: sessionDead
-            ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
-            : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁',
+          summary: isDiscoveryRun
+            ? sessionDead
+              ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
+              : '全仓深度扫描超时未结束，已保留既有问题池并释放锁'
+            : sessionDead
+              ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
+              : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁',
           gateReportJson: sanitizePgValue({
+            ...gateReportObj,
             interrupted: true,
             sessionStatus: ses?.status ?? 'missing',
           }) as Record<string, unknown>,
@@ -909,22 +1452,439 @@ export class ProjectSelfOptimizationEngine {
     return reconciled;
   }
 
+  private async loadPendingToolApprovalsForRuns(
+    runs: ReadonlyArray<ProjectOptimizationRunRow>,
+  ): Promise<Map<string, PendingSandboxToolApproval>> {
+    const activeTaskIds = Array.from(
+      new Set(
+        runs
+          .filter(
+            (r) =>
+              (r.status === 'running' || r.status === 'verifying') &&
+              typeof r.candidateTaskId === 'string' &&
+              r.candidateTaskId.trim().length > 0,
+          )
+          .map((r) => r.candidateTaskId!),
+      ),
+    );
+    const map = new Map<string, PendingSandboxToolApproval>();
+    if (activeTaskIds.length === 0) return map;
+
+    const pendingRows = await this.db
+      .select()
+      .from(approvals)
+      .where(
+        and(
+          inArray(approvals.taskId, activeTaskIds),
+          eq(approvals.status, 'pending'),
+          ne(approvals.category, 'optimization_review'),
+        ),
+      )
+      .orderBy(desc(approvals.requestedAt));
+
+    for (const row of pendingRows) {
+      if (map.has(row.taskId)) continue;
+      map.set(row.taskId, {
+        approvalId: row.id,
+        title: row.title || '沙箱工具权限审批',
+        commandText: row.commandText || row.filePath || '',
+        category: row.category || 'tool_permission',
+        taskId: row.taskId,
+        createdAt:
+          row.requestedAt instanceof Date ? row.requestedAt.toISOString() : String(row.requestedAt),
+      });
+    }
+    return map;
+  }
+
   async getConfigAndRuns(projectId: string): Promise<{
     config: ProjectOptimizationConfigView;
     runs: ProjectOptimizationRunView[];
+    findings: ProjectOptimizationFindingView[];
+    findingsSummary: ProjectOptimizationFindingsSummary;
   }> {
     await this.reconcileStaleRuns(projectId).catch(() => {});
-    const config = await this.ensureConfig(projectId, { provisionResident: false });
-    const runsRaw = await this.db
-      .select()
-      .from(projectOptimizationRuns)
-      .where(eq(projectOptimizationRuns.projectId, projectId))
-      .orderBy(desc(projectOptimizationRuns.createdAt))
-      .limit(12);
+    const [config, runsRaw, findingsRes] = await Promise.all([
+      this.ensureConfig(projectId, { provisionResident: false }),
+      this.db
+        .select()
+        .from(projectOptimizationRuns)
+        .where(eq(projectOptimizationRuns.projectId, projectId))
+        .orderBy(desc(projectOptimizationRuns.createdAt))
+        .limit(20),
+      this.listFindings(projectId).catch(() => ({
+        items: [] as ProjectOptimizationFindingView[],
+        summary: summarizeOptimizationFindings([]),
+      })),
+    ]);
+    const pendingToolMap = await this.loadPendingToolApprovalsForRuns(runsRaw).catch(
+      () => new Map<string, PendingSandboxToolApproval>(),
+    );
     return {
       config,
-      runs: runsRaw.map(serializeProjectOptimizationRun),
+      runs: runsRaw.map((r) =>
+        serializeProjectOptimizationRun(
+          r,
+          r.candidateTaskId ? (pendingToolMap.get(r.candidateTaskId) ?? null) : null,
+        ),
+      ),
+      findings: findingsRes.items,
+      findingsSummary: findingsRes.summary,
     };
+  }
+
+  async listFindings(
+    projectId: string,
+    opts?: { status?: OptimizationFindingStatus | null; surface?: OptimizationFindingSurface | null; limit?: number },
+  ): Promise<{
+    items: ProjectOptimizationFindingView[];
+    summary: ProjectOptimizationFindingsSummary;
+  }> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .limit(1);
+    if (!project) {
+      return { items: [], summary: summarizeOptimizationFindings([]) };
+    }
+    const repoKey = canonicalProjectRepoKey(project);
+    const allRows = await this.db
+      .select()
+      .from(projectOptimizationFindings)
+      .where(eq(projectOptimizationFindings.canonicalRepoKey, repoKey))
+      .orderBy(desc(projectOptimizationFindings.createdAt))
+      .limit(120);
+
+    const sevWeight: Record<string, number> = { high: 0, medium: 1, low: 2 };
+    const statusWeight: Record<string, number> = {
+      in_progress: 0,
+      open: 1,
+      resolved: 2,
+      dismissed: 3,
+    };
+    const serializedAll = allRows
+      .map(serializeProjectOptimizationFinding)
+      .sort((a, b) => {
+        const sw = (statusWeight[a.status] ?? 9) - (statusWeight[b.status] ?? 9);
+        if (sw !== 0) return sw;
+        const sv = (sevWeight[a.severity] ?? 9) - (sevWeight[b.severity] ?? 9);
+        if (sv !== 0) return sv;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+
+    const summary = summarizeOptimizationFindings(serializedAll);
+    const filtered = serializedAll.filter((f) => {
+      if (opts?.status && f.status !== opts.status) return false;
+      if (opts?.surface && f.surface !== opts.surface) return false;
+      return true;
+    });
+    const cap = Math.max(1, Math.min(opts?.limit ?? 80, 120));
+    return {
+      items: filtered.slice(0, cap),
+      summary,
+    };
+  }
+
+  async updateFindingStatus(
+    findingId: string,
+    nextStatus: 'open' | 'dismissed',
+    actor: string,
+  ): Promise<ProjectOptimizationFindingView> {
+    const [row] = await this.db
+      .select()
+      .from(projectOptimizationFindings)
+      .where(eq(projectOptimizationFindings.id, findingId))
+      .limit(1);
+    if (!row) throw new Error('Optimization finding not found');
+    if (row.status === 'in_progress') {
+      throw new Error('该问题正在隔离沙箱中修复，请等待沙箱结束后再变更状态');
+    }
+    const now = new Date();
+    await this.db
+      .update(projectOptimizationFindings)
+      .set({
+        status: nextStatus,
+        ...(nextStatus === 'open' ? { claimedRunId: null, lastError: null, attemptCount: 0 } : {}),
+        updatedAt: now,
+      })
+      .where(eq(projectOptimizationFindings.id, findingId));
+    await recordAudit(this.db, {
+      actor,
+      action: 'project_optimizer.finding_status_updated',
+      targetType: 'project_optimization_finding',
+      targetId: findingId,
+      detail: { from: row.status, to: nextStatus },
+    }).catch(() => {});
+    const [updated] = await this.db
+      .select()
+      .from(projectOptimizationFindings)
+      .where(eq(projectOptimizationFindings.id, findingId))
+      .limit(1);
+    return serializeProjectOptimizationFinding(updated!);
+  }
+
+  private async ingestParsedFindings(opts: {
+    projectId: string;
+    canonicalRepoKey: string;
+    sourceRunId: string;
+    parsed: ReadonlyArray<ParsedOptimizationFindingInput>;
+  }): Promise<{
+    insertedCount: number;
+    skippedDuplicates: number;
+    bySurface: Record<OptimizationFindingSurface, number>;
+    insertedIds: string[];
+  }> {
+    const bySurface: Record<OptimizationFindingSurface, number> = {
+      ui_ux: 0,
+      cloud: 0,
+      host: 0,
+      tests: 0,
+      boundary: 0,
+    };
+    if (opts.parsed.length === 0) {
+      return { insertedCount: 0, skippedDuplicates: 0, bySurface, insertedIds: [] };
+    }
+
+    const existingRows = await this.db
+      .select()
+      .from(projectOptimizationFindings)
+      .where(eq(projectOptimizationFindings.canonicalRepoKey, opts.canonicalRepoKey))
+      .orderBy(desc(projectOptimizationFindings.updatedAt))
+      .limit(200);
+
+    const existingFingerprints = new Set(existingRows.map((r) => r.fingerprint));
+    const thirtyDaysAgoMs = Date.now() - 30 * 24 * 3600_000;
+    const activeDedupCorpus = existingRows
+      .filter((r) => {
+        if (r.status === 'open' || r.status === 'in_progress' || r.status === 'dismissed') {
+          return true;
+        }
+        const updMs =
+          r.updatedAt instanceof Date ? r.updatedAt.getTime() : Date.parse(String(r.updatedAt));
+        return Number.isFinite(updMs) && updMs >= thirtyDaysAgoMs;
+      })
+      .map((r) => ({
+        primaryFile: (Array.isArray(r.filePathsJson) ? String(r.filePathsJson[0] ?? '') : '').toLowerCase(),
+        tokens: extractSemanticTokens(`${r.title} ${r.description}`),
+      }));
+
+    let insertedCount = 0;
+    let skippedDuplicates = 0;
+    const insertedIds: string[] = [];
+    const now = new Date();
+
+    for (const item of opts.parsed) {
+      const primaryFile = (item.filePaths[0] ?? '').toLowerCase();
+      const fp = computeFindingFingerprint(
+        opts.canonicalRepoKey,
+        item.surface,
+        primaryFile,
+        item.title,
+      );
+      if (existingFingerprints.has(fp)) {
+        skippedDuplicates++;
+        continue;
+      }
+      const itemTokens = extractSemanticTokens(`${item.title} ${item.description}`);
+      const isSemanticDup = activeDedupCorpus.some(
+        (ex) =>
+          ex.primaryFile === primaryFile &&
+          computeJaccardSimilarity(itemTokens, ex.tokens) >= 0.62,
+      );
+      if (isSemanticDup) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      const id = `pof_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      await this.db
+        .insert(projectOptimizationFindings)
+        .values({
+          id,
+          projectId: opts.projectId,
+          canonicalRepoKey: opts.canonicalRepoKey,
+          fingerprint: fp,
+          auditDimension: item.auditDimension,
+          surface: item.surface,
+          disposalTrack: item.disposalTrack,
+          severity: item.severity,
+          title: item.title,
+          description: item.description,
+          evidence: item.evidence,
+          filePathsJson: sanitizePgValue(item.filePaths) as string[],
+          status: 'open',
+          sourceRunId: opts.sourceRunId,
+          attemptCount: 0,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing();
+
+      existingFingerprints.add(fp);
+      activeDedupCorpus.push({ primaryFile, tokens: itemTokens });
+      insertedCount++;
+      insertedIds.push(id);
+      bySurface[item.surface] = (bySurface[item.surface] ?? 0) + 1;
+    }
+
+    return { insertedCount, skippedDuplicates, bySurface, insertedIds };
+  }
+
+  private async claimFindingsForRun(opts: {
+    canonicalRepoKey: string;
+    runId: string;
+    auditDimensionSlug: string;
+    explicitFindingIds?: string[] | null;
+  }): Promise<ProjectOptimizationFindingView[]> {
+    const now = new Date();
+    let candidates: ProjectOptimizationFindingRow[] = [];
+
+    if (opts.explicitFindingIds && opts.explicitFindingIds.length > 0) {
+      const rows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(
+          and(
+            eq(projectOptimizationFindings.canonicalRepoKey, opts.canonicalRepoKey),
+            inArray(projectOptimizationFindings.id, opts.explicitFindingIds.slice(0, 4)),
+            eq(projectOptimizationFindings.status, 'open'),
+          ),
+        );
+      candidates = rows.slice(0, 3);
+    } else {
+      const openRows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(
+          and(
+            eq(projectOptimizationFindings.canonicalRepoKey, opts.canonicalRepoKey),
+            eq(projectOptimizationFindings.status, 'open'),
+          ),
+        )
+        .orderBy(asc(projectOptimizationFindings.createdAt))
+        .limit(50);
+
+      // Anti-poison guard: skip findings that already failed >= 3 unattended gate attempts
+      const eligible = openRows.filter((r) => (r.attemptCount ?? 0) < 3);
+      const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
+      const preferredSurfaces = new Set<string>(
+        opts.auditDimensionSlug === 'web-visible-ui-ux'
+          ? ['ui_ux']
+          : opts.auditDimensionSlug === 'web-pwa-ux'
+            ? ['ui_ux', 'boundary']
+            : opts.auditDimensionSlug === 'cloud-reliability'
+              ? ['cloud', 'boundary']
+              : opts.auditDimensionSlug === 'host-adapters-safety'
+                ? ['host', 'boundary']
+                : opts.auditDimensionSlug === 'tests-and-memory-hygiene'
+                  ? ['tests', 'boundary']
+                  : ['boundary', 'ui_ux', 'cloud', 'host', 'tests'],
+      );
+
+      const dimMatched = eligible
+        .filter(
+          (r) =>
+            r.auditDimension === opts.auditDimensionSlug || preferredSurfaces.has(r.surface),
+        )
+        .sort((a, b) => {
+          const exactA = a.auditDimension === opts.auditDimensionSlug ? 0 : 1;
+          const exactB = b.auditDimension === opts.auditDimensionSlug ? 0 : 1;
+          if (exactA !== exactB) return exactA - exactB;
+          const sv = (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9);
+          if (sv !== 0) return sv;
+          return (a.attemptCount ?? 0) - (b.attemptCount ?? 0);
+        });
+
+      // Keep same disposal track within a single worktree batch so visible-UI review items
+      // don't accidentally get mixed with auto-merge backend fixes unless explicitly chosen.
+      if (dimMatched.length > 0) {
+        const lead = dimMatched[0]!;
+        candidates = dimMatched
+          .filter((r) => r.disposalTrack === lead.disposalTrack)
+          .slice(0, 2);
+      }
+    }
+
+    if (candidates.length === 0) return [];
+    const claimed: ProjectOptimizationFindingView[] = [];
+    for (const row of candidates) {
+      await this.db
+        .update(projectOptimizationFindings)
+        .set({
+          status: 'in_progress',
+          claimedRunId: opts.runId,
+          attemptCount: (row.attemptCount ?? 0) + 1,
+          updatedAt: now,
+        })
+        .where(eq(projectOptimizationFindings.id, row.id));
+      claimed.push(
+        serializeProjectOptimizationFinding({
+          ...row,
+          status: 'in_progress',
+          claimedRunId: opts.runId,
+          attemptCount: (row.attemptCount ?? 0) + 1,
+          updatedAt: now,
+        }),
+      );
+    }
+    return claimed;
+  }
+
+  private async resolveClaimedFindings(
+    runId: string,
+    mergedCommitSha: string | null,
+  ): Promise<string[]> {
+    const claimed = await this.db
+      .select({ id: projectOptimizationFindings.id })
+      .from(projectOptimizationFindings)
+      .where(
+        and(
+          eq(projectOptimizationFindings.claimedRunId, runId),
+          eq(projectOptimizationFindings.status, 'in_progress'),
+        ),
+      );
+    if (claimed.length === 0) return [];
+    const ids = claimed.map((c) => c.id);
+    await this.db
+      .update(projectOptimizationFindings)
+      .set({
+        status: 'resolved',
+        resolvedRunId: runId,
+        resolvedCommitSha: mergedCommitSha,
+        lastError: null,
+        updatedAt: new Date(),
+      })
+      .where(inArray(projectOptimizationFindings.id, ids));
+    return ids;
+  }
+
+  private async releaseClaimedFindings(
+    runId: string,
+    errorReason: string | null,
+    markDismissed = false,
+  ): Promise<string[]> {
+    const claimed = await this.db
+      .select({ id: projectOptimizationFindings.id })
+      .from(projectOptimizationFindings)
+      .where(
+        and(
+          eq(projectOptimizationFindings.claimedRunId, runId),
+          eq(projectOptimizationFindings.status, 'in_progress'),
+        ),
+      );
+    if (claimed.length === 0) return [];
+    const ids = claimed.map((c) => c.id);
+    await this.db
+      .update(projectOptimizationFindings)
+      .set({
+        status: markDismissed ? 'dismissed' : 'open',
+        claimedRunId: null,
+        lastError: errorReason ? errorReason.slice(0, 260) : null,
+        updatedAt: new Date(),
+      })
+      .where(inArray(projectOptimizationFindings.id, ids));
+    return ids;
   }
 
   async listManagedProjects(): Promise<ManagedProjectOptimizerSummary[]> {
@@ -1198,6 +2158,430 @@ export class ProjectSelfOptimizationEngine {
   }
 
   /**
+   * Decoupled Broad Multi-Dimension Discovery Scan (Read-Only):
+   * Audits ALL key surfaces (`ui_ux` visible interface/workflow, `web-pwa-ux`, `cloud`, `host`,
+   * `boundary`) in one fast read-only sweep on the pinned host without creating a throwaway
+   * worktree, persisting 8–14 code-verified findings into `project_optimization_findings`.
+   */
+  async startBroadDiscoveryScan(opts: {
+    projectId: string;
+    customFocus?: string | null;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<ProjectOptimizationRunView> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, opts.projectId))
+      .limit(1);
+    if (!project || project.id.startsWith('proj_chat_')) {
+      throw new Error('Target project not found');
+    }
+
+    const repoKey = canonicalProjectRepoKey(project);
+    const allProjects = await this.db.select().from(projects).orderBy(asc(projects.createdAt));
+    const siblingByHostId = new Map<string, ProjectRow>();
+    for (const cand of allProjects) {
+      if (cand.id.startsWith('proj_chat_') || /[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(cand.repoPath)) {
+        continue;
+      }
+      if (canonicalProjectRepoKey(cand) !== repoKey) continue;
+      if (!this.hub.isHostOnline(cand.hostId)) continue;
+      if (!siblingByHostId.has(cand.hostId) || cand.id === project.id) {
+        siblingByHostId.set(cand.hostId, cand);
+      }
+    }
+
+    await this.reconcileStaleRuns(project.id).catch(() => {});
+
+    // Single-flight guard shared with sandbox repair runs
+    if (this.activeProjectLocks.has(project.id)) {
+      const [active] = await this.db
+        .select()
+        .from(projectOptimizationRuns)
+        .where(
+          and(
+            eq(projectOptimizationRuns.projectId, project.id),
+            inArray(projectOptimizationRuns.status, ['running', 'verifying']),
+          ),
+        )
+        .orderBy(desc(projectOptimizationRuns.createdAt))
+        .limit(1);
+      if (active) return serializeProjectOptimizationRun(active);
+    }
+
+    const [existingActive] = await this.db
+      .select()
+      .from(projectOptimizationRuns)
+      .where(
+        and(
+          eq(projectOptimizationRuns.projectId, project.id),
+          inArray(projectOptimizationRuns.status, ['running', 'verifying']),
+        ),
+      )
+      .orderBy(desc(projectOptimizationRuns.createdAt))
+      .limit(1);
+    if (existingActive) {
+      return serializeProjectOptimizationRun(existingActive);
+    }
+
+    this.activeProjectLocks.add(project.id);
+    let createdTask: TaskRow | null = null;
+    let createdRunRow = false;
+    try {
+      const cfg = await this.ensureConfig(project.id, { provisionResident: false });
+      const explicitCrossHostIds = new Set<string>();
+      const primaryHostId =
+        !cfg.primaryExecutor?.channelId && cfg.primaryExecutor?.hostId?.trim()
+          ? cfg.primaryExecutor.hostId.trim()
+          : null;
+      if (primaryHostId && primaryHostId !== project.hostId && siblingByHostId.has(primaryHostId)) {
+        explicitCrossHostIds.add(primaryHostId);
+      }
+      for (const fb of cfg.fallbackExecutors) {
+        if (!fb.channelId && fb.hostId?.trim()) {
+          const fbHostId = fb.hostId.trim();
+          if (fbHostId !== project.hostId && siblingByHostId.has(fbHostId)) {
+            explicitCrossHostIds.add(fbHostId);
+          }
+        }
+      }
+      if (!this.hub.isHostOnline(project.hostId) && explicitCrossHostIds.size === 0) {
+        throw new Error('Target host is currently offline; cannot launch broad discovery scan');
+      }
+
+      const primarySpec = cfg.primaryExecutor
+        ? {
+            hostId:
+              !cfg.primaryExecutor.channelId && cfg.primaryExecutor.hostId?.trim()
+                ? cfg.primaryExecutor.hostId.trim()
+                : project.hostId,
+            harness: ((HARNESS_KINDS as readonly string[]).includes(cfg.primaryExecutor.harness)
+              ? cfg.primaryExecutor.harness
+              : 'codex') as HarnessKind,
+            channelId: cfg.primaryExecutor.channelId ?? null,
+            model: cfg.primaryExecutor.model || 'gpt-5.4',
+            effort: cfg.primaryExecutor.effort || 'high',
+          }
+        : {
+            hostId: project.hostId,
+            harness: 'codex' as HarnessKind,
+            channelId: null,
+            model: 'gpt-5.4',
+            effort: 'high',
+          };
+
+      const resolvedExec = await this.bridge.resolveExecutorForProject({
+        hostId: project.hostId,
+        primary: primarySpec,
+        fallbackChain: cfg.fallbackExecutors,
+        autoPoolFallbackEnabled: cfg.autoPoolFallbackEnabled,
+        allowedCrossHostIds: explicitCrossHostIds,
+      });
+
+      const resolvedHostId = resolvedExec.hostId?.trim() || project.hostId;
+      const execProject =
+        resolvedHostId !== project.hostId && explicitCrossHostIds.has(resolvedHostId)
+          ? (siblingByHostId.get(resolvedHostId) ?? project)
+          : project;
+      if (!this.hub.isHostOnline(execProject.hostId)) {
+        throw new Error('Target host is currently offline; cannot launch broad discovery scan');
+      }
+
+      const shortId = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
+      const candidateTaskId = `t-disc-${shortId}`;
+      const baseBranch = execProject.defaultBranch || 'main';
+      const now = new Date();
+      const hiddenArchiveTs = new Date(0);
+
+      await this.db.insert(tasks).values({
+        id: candidateTaskId,
+        projectId: execProject.id,
+        hostId: execProject.hostId,
+        title: `全仓深度扫描问题池 · ${execProject.name}`,
+        description: `Read-only multi-dimension broad discovery scan for ${execProject.name}`,
+        status: 'running',
+        mode: 'main_dir',
+        branchName: baseBranch,
+        worktreePath: execProject.repoPath,
+        baseBranch,
+        harness: resolvedExec.harness,
+        channelId: resolvedExec.channelId,
+        model: resolvedExec.model,
+        effort: resolvedExec.effort,
+        permissionLevel: 'read_only',
+        queueOrder: 0,
+        queuedOffline: false,
+        source: PROJECT_OPTIMIZER_SOURCE,
+        sourceRefJson: {
+          projectOptimizerRun: true,
+          runKind: 'broad_discovery',
+          auditDimension: BROAD_DISCOVERY_DIMENSION,
+        },
+        role: PROJECT_DISCOVERY_ROLE,
+        lifecycleState: 'settled',
+        originKind: 'managed',
+        archivedAt: hiddenArchiveTs,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const [candRow] = await this.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, candidateTaskId))
+        .limit(1);
+      createdTask = candRow ?? null;
+
+      const [foundationBrief, existingFindingsRes] = await Promise.all([
+        this.bridge.buildFoundationBriefMarkdown().catch(() => ''),
+        this.listFindings(project.id, { limit: 30 }).catch(() => ({
+          items: [] as ProjectOptimizationFindingView[],
+          summary: summarizeOptimizationFindings([]),
+        })),
+      ]);
+
+      const existingTitles = existingFindingsRes.items
+        .filter((f) => f.status === 'open' || f.status === 'in_progress' || f.status === 'resolved')
+        .slice(0, 15)
+        .map((f) => `  - [${f.status}/${f.surface}] ${neutralizeEmbeddedSlashCommands(f.title)} (${f.filePaths[0] ?? ''})`);
+
+      const safeProjectName = neutralizeEmbeddedSlashCommands(project.name);
+      const isCcAgent = isCcAgentRepo(execProject);
+      const prompt = [
+        `【全仓深度广度扫描 · 扫修分离问题池入池 · ${safeProjectName}】`,
+        '当前为**纯只读全局体检模式（严禁修改任何代码文件、严禁执行写操作）**，目标是一次性扫出 **8–14 条高价值、带源码实证的真实可优化项**，存入「待优化问题池」供后续分批沙箱修复。',
+        '',
+        ...(foundationBrief ? [foundationBrief, ''] : []),
+        ...(existingTitles.length > 0
+          ? ['### 问题池已有或近期已解决条目（请勿重复汇报相同问题）', ...existingTitles, '']
+          : []),
+        ...(opts.customFocus?.trim()
+          ? [`### 本次定向重点：${neutralizeEmbeddedSlashCommands(opts.customFocus.trim())}`, '']
+          : []),
+        '### 强制四象限均衡覆盖要求（严禁只扫后端忽略前端！）',
+        isCcAgent
+          ? '1. **`ui_ux`（至少 3–5 条 · 显性界面呈现与交互体验短板）**：重点实查 `apps/web/src/features/`（如 Workbench、AutomationsUsagePage、SettingsPage、WorkflowPage、UsageAnalyticsPage、Modals、Sidebar、Composer）与 `apps/web/src/styles/theme.css`——寻找**用户肉眼可感知**的状态黑盒、信息层级混乱、交互绕路、阻塞/错误/空态缺少一键恢复 CTA、6 套主题视觉违和或 `320px/375px` 拥挤体验问题（不要只写 `keyCode === 229` 或纯单测！`disposalTrack` 设为 `"ui_review_card"`）。'
+          : '1. **`ui_ux`（至少 3 条 · 显性界面与交互体验短板）**：寻找用户可直观感知的界面信息层级、操作闭环、空/错/加载态反馈与响应式布局体验痛点（`disposalTrack` 设为 `"ui_review_card"`）。',
+        isCcAgent
+          ? '2. **`cloud`（2–3 条 · 控制面与数据/并发/配额可靠性）**：实查 `apps/cloud/src/` 中的异常自愈、并发竞态、配额轮转、JSONB 清洗与 API 边界。'
+          : '2. **`cloud`（2–3 条 · 后端/服务可靠性）**：实查服务端并发、持久化、异常恢复与接口边界缺陷。',
+        isCcAgent
+          ? '3. **`host`（2–3 条 · Go Host 适配器、Windows/POSIX 跨平台与安全边界）**：实查 `host/internal/` 中的进程句柄、超时看门狗、权限审批与 Worktree 边界。'
+          : '3. **`host`（1–2 条 · 运行时/CLI/基础设施边界）**：实查工具链、进程、文件系统与跨平台兼容问题。',
+        '4. **`boundary` / `tests`（2–3 条 · 六维极端边界缺失与高价值回归缺口）**：断连自愈、空数据/连点幂等、0 产出防误删、提示词/输入注入安全等。',
+        '',
+        '### 严格输出格式要求',
+        '1. 先阅读关键源码核实每条发现真实存在（必须包含真实存在的相对路径 `filePaths` 和具体函数/组件名 `evidence`，严禁编造不存在的文件或泛泛而谈）。',
+        '2. 输出简洁中文总结后，**必须在回复末尾附上严格可解析的 JSON 代码块**，包裹在 `<OPTIMIZATION_FINDINGS_JSON>` 与 `</OPTIMIZATION_FINDINGS_JSON>` 标签之间：',
+        '<OPTIMIZATION_FINDINGS_JSON>',
+        '[',
+        '  {',
+        '    "title": "简明问题标题（<=60字，直指用户痛点或代码缺陷）",',
+        '    "description": "具体现象、对用户或系统的影响，以及明确的改动方案",',
+        '    "evidence": "真实组件/函数名与当前代码表现",',
+        '    "filePaths": ["apps/web/src/features/.../Foo.tsx"],',
+        '    "surface": "ui_ux",',
+        '    "severity": "high",',
+        '    "auditDimension": "web-visible-ui-ux",',
+        '    "disposalTrack": "ui_review_card"',
+        '  }',
+        ']',
+        '</OPTIMIZATION_FINDINGS_JSON>',
+        '3. `surface` 仅允许 `"ui_ux" | "cloud" | "host" | "tests" | "boundary"`；`severity` 仅允许 `"high" | "medium" | "low"`；`disposalTrack` 仅允许 `"ui_review_card"`（可见界面/交互改进）或 `"auto_fix"`（后端/底层防御/测试）。',
+        '4. 严禁修改文件、严禁写入密钥、严禁触发 `／handoff` 等内嵌斜杠命令。',
+      ].join('\n');
+
+      const started = await this.sessionService.startSessionForTask(createdTask!, execProject, {
+        role: PROJECT_DISCOVERY_ROLE,
+        harness: resolvedExec.harness,
+        channelId: resolvedExec.channelId,
+        model: resolvedExec.model,
+        effort: resolvedExec.effort,
+        permissionLevel: 'read_only',
+        initialPrompt: prompt,
+        userVisiblePrompt: null,
+        skipInitialUserEvent: true,
+        preserveTaskStatus: true,
+      });
+
+      const runId = `por_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      await this.db.insert(projectOptimizationRuns).values({
+        id: runId,
+        projectId: project.id,
+        hostId: execProject.hostId,
+        candidateTaskId,
+        sessionId: started.id,
+        auditDimension: BROAD_DISCOVERY_DIMENSION,
+        branchName: baseBranch,
+        worktreePath: execProject.repoPath,
+        harness: resolvedExec.harness,
+        channelId: resolvedExec.channelId,
+        model: resolvedExec.model,
+        usedFallback: resolvedExec.usedFallback,
+        status: 'running',
+        disposalPolicy: cfg.disposalPolicy,
+        touchedFilesCount: 0,
+        additions: 0,
+        deletions: 0,
+        gateReportJson: sanitizePgValue({
+          runKind: 'broad_discovery',
+          discoveredFindingsCount: 0,
+        }) as Record<string, unknown>,
+        summary: `全仓深度广度扫描已启动（只读模式 · ${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}）`,
+        createdAt: now,
+      });
+      createdRunRow = true;
+
+      await recordAudit(this.db, {
+        actor: opts.actor,
+        action: 'project_optimizer.broad_discovery_started',
+        targetType: 'project_optimization_run',
+        targetId: runId,
+        detail: {
+          projectId: project.id,
+          candidateTaskId,
+          sessionId: started.id,
+          executor: resolvedExec,
+        },
+        ip: opts.ip,
+        userAgent: opts.userAgent,
+      }).catch(() => {});
+
+      const [created] = await this.db
+        .select()
+        .from(projectOptimizationRuns)
+        .where(eq(projectOptimizationRuns.id, runId))
+        .limit(1);
+      return serializeProjectOptimizationRun(created!);
+    } catch (launchErr) {
+      if (!createdRunRow && createdTask) {
+        await this.releaseCandidateSessions(createdTask, 'discovery_launch_failed');
+        await this.db
+          .update(tasks)
+          .set({ status: 'cancelled', updatedAt: new Date() })
+          .where(eq(tasks.id, createdTask.id))
+          .catch(() => {});
+      }
+      throw launchErr;
+    } finally {
+      this.activeProjectLocks.delete(project.id);
+    }
+  }
+
+  /**
+   * Settles a completed read-only `broad_discovery` turn, parsing `<OPTIMIZATION_FINDINGS_JSON>`
+   * and persisting deduplicated findings into `project_optimization_findings` without ever
+   * wiping or harming existing backlog entries on failure or empty output.
+   */
+  async handleBroadDiscoveryTurnSettled(info: {
+    taskId: string;
+    sessionId?: string;
+    status: 'idle' | 'failed';
+  }): Promise<void> {
+    const [run] = await this.db
+      .select()
+      .from(projectOptimizationRuns)
+      .where(
+        and(
+          eq(projectOptimizationRuns.candidateTaskId, info.taskId),
+          eq(projectOptimizationRuns.status, 'running'),
+        ),
+      )
+      .orderBy(desc(projectOptimizationRuns.createdAt))
+      .limit(1);
+    if (!run) return;
+    if (this.verifyingRunIds.has(run.id)) return;
+    this.verifyingRunIds.add(run.id);
+    try {
+      const [candTask] = await this.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, info.taskId))
+        .limit(1);
+      if (candTask) {
+        await this.releaseCandidateSessions(candTask, 'discovery_turn_settled');
+      }
+
+      const [project] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, run.projectId))
+        .limit(1);
+      const now = new Date();
+
+      if (info.status === 'failed' || !project) {
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'gate_failed',
+            summary: '全仓深度扫描会话异常失败，既有问题池未受影响',
+            gateReportJson: sanitizePgValue({
+              runKind: 'broad_discovery',
+              sessionFailed: true,
+              discoveredFindingsCount: 0,
+            }) as Record<string, unknown>,
+            completedAt: now,
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return;
+      }
+
+      const fullText = await this.extractSessionFullAssistantText(
+        info.taskId,
+        run.sessionId ?? info.sessionId ?? null,
+      ).catch(() => '');
+      const aiSummary = this.compactAssistantExcerpt(fullText);
+      const parsed = extractStructuredFindingsFromText(fullText, 'OPTIMIZATION_FINDINGS_JSON');
+      const repoKey = canonicalProjectRepoKey(project);
+      const ingested = await this.ingestParsedFindings({
+        projectId: project.id,
+        canonicalRepoKey: repoKey,
+        sourceRunId: run.id,
+        parsed,
+      });
+
+      const surfaceDesc = [
+        ingested.bySurface.ui_ux > 0 ? `界面/交互 ${ingested.bySurface.ui_ux}` : null,
+        ingested.bySurface.cloud > 0 ? `Cloud ${ingested.bySurface.cloud}` : null,
+        ingested.bySurface.host > 0 ? `Go Host ${ingested.bySurface.host}` : null,
+        ingested.bySurface.boundary + ingested.bySurface.tests > 0
+          ? `边界/测试 ${ingested.bySurface.boundary + ingested.bySurface.tests}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const summary =
+        ingested.insertedCount > 0
+          ? `全仓深度扫描完成：新入池 ${ingested.insertedCount} 项待优化问题（${surfaceDesc || '多维度'}）${ingested.skippedDuplicates > 0 ? `，自动去重 ${ingested.skippedDuplicates} 项` : ''}`
+          : ingested.skippedDuplicates > 0
+            ? `全仓深度扫描完成：识别 ${ingested.skippedDuplicates} 项问题均已在问题池或近期已解决（零重复入池）`
+            : '全仓深度扫描完成：未解析出新的结构化问题条目（既有问题池保持完好）';
+
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          status: 'clean_noop',
+          gateReportJson: sanitizePgValue({
+            runKind: 'broad_discovery',
+            discoveredFindingsCount: ingested.insertedCount,
+            skippedDuplicates: ingested.skippedDuplicates,
+            bySurface: ingested.bySurface,
+            insertedFindingIds: ingested.insertedIds,
+            ...(aiSummary ? { aiSummary } : {}),
+          }) as Record<string, unknown>,
+          summary,
+          completedAt: now,
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
+    } finally {
+      this.verifyingRunIds.delete(run.id);
+    }
+  }
+
+  /**
    * Module A2-2: Starts an isolated `git worktree` autonomous optimization run for ANY project.
    * Never touches the user's `main_dir` dirty working tree!
    */
@@ -1205,6 +2589,7 @@ export class ProjectSelfOptimizationEngine {
     projectId: string;
     auditDimensionSlug?: string | null;
     customFocus?: string | null;
+    findingIds?: string[] | null;
     actor: string;
     ip?: string;
     userAgent?: string;
@@ -1268,6 +2653,8 @@ export class ProjectSelfOptimizationEngine {
     this.activeProjectLocks.add(project.id);
     let createdCandidateTask: TaskRow | null = null;
     let createdRunRow = false;
+    const runId = `por_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    let claimedFindings: ProjectOptimizationFindingView[] = [];
     try {
       const cfg = await this.ensureConfig(project.id, { provisionResident: false });
       const explicitCrossHostIds = new Set<string>();
@@ -1291,10 +2678,36 @@ export class ProjectSelfOptimizationEngine {
       }
 
       const dims = this.bridge.getAuditDimensions();
+      // If explicit findingIds were chosen by the user, align dimension with the lead finding when unset.
+      let explicitDimSlug = opts.auditDimensionSlug ?? null;
+      if (!explicitDimSlug && opts.findingIds && opts.findingIds.length > 0) {
+        const [leadFinding] = await this.db
+          .select({ auditDimension: projectOptimizationFindings.auditDimension })
+          .from(projectOptimizationFindings)
+          .where(inArray(projectOptimizationFindings.id, opts.findingIds.slice(0, 4)))
+          .limit(1);
+        if (leadFinding?.auditDimension) {
+          explicitDimSlug = leadFinding.auditDimension;
+        }
+      }
       const chosenDim =
-        (opts.auditDimensionSlug
-          ? dims.find((d) => d.slug === opts.auditDimensionSlug)
-          : undefined) ?? dims[cfg.rotationCursor % dims.length]!;
+        (explicitDimSlug ? dims.find((d) => d.slug === explicitDimSlug) : undefined) ??
+        dims[cfg.rotationCursor % dims.length]!;
+
+      claimedFindings = await this.claimFindingsForRun({
+        canonicalRepoKey: repoKey,
+        runId,
+        auditDimensionSlug: chosenDim.slug,
+        explicitFindingIds: opts.findingIds,
+      }).catch(() => []);
+
+      const isVisibleUiTrack =
+        chosenDim.slug === 'web-visible-ui-ux' ||
+        claimedFindings.some((f) => f.disposalTrack === 'ui_review_card');
+      const effectiveDisposalPolicy: ProjectDisposalPolicy =
+        isVisibleUiTrack && cfg.uiDisposalPolicy === 'review_card'
+          ? 'review_card'
+          : cfg.disposalPolicy;
 
       const primarySpec = cfg.primaryExecutor
         ? {
@@ -1393,7 +2806,9 @@ export class ProjectSelfOptimizationEngine {
         sourceRefJson: {
           projectOptimizerRun: true,
           auditDimension: chosenDim.slug,
-          disposalPolicy: cfg.disposalPolicy,
+          disposalPolicy: effectiveDisposalPolicy,
+          isVisibleUiTrack,
+          claimedFindingIds: claimedFindings.map((f) => f.id),
         },
         role: PROJECT_OPTIMIZER_ROLE,
         lifecycleState: 'settled',
@@ -1436,11 +2851,41 @@ export class ProjectSelfOptimizationEngine {
 
       const safeProjectName = neutralizeEmbeddedSlashCommands(project.name);
       const safeDimTitle = neutralizeEmbeddedSlashCommands(chosenDim.title);
+      const claimedLines = claimedFindings.map((f, idx) =>
+        [
+          `  ${idx + 1}. **[${f.severity.toUpperCase()} · ${f.surface}] ${neutralizeEmbeddedSlashCommands(f.title)}**`,
+          `     - 目标文件：${f.filePaths.map((p) => `\`${p}\``).join(', ')}`,
+          `     - 问题描述与改动目标：${neutralizeEmbeddedSlashCommands(f.description).slice(0, 320)}`,
+          ...(f.evidence ? [`     - 源码实证：${neutralizeEmbeddedSlashCommands(f.evidence).slice(0, 220)}`] : []),
+        ].join('\n'),
+      );
+
+      const rulesSection = isVisibleUiTrack
+        ? [
+            '### 显性界面呈现与交互体验升级守则（`web-visible-ui-ux` 专属轨道）',
+            '1. **必须产出用户肉眼可感知的前端 UI 或交互流程升级**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`theme.css`），严禁只提交 `*.test.*` 单测文件或仅加 1 行不可见键盘防御充数（Gate 2 将校验非测试前端生产文件改动）。',
+            '2. **聚焦高体感体验痛点**：优先解决状态黑盒与可观测性缺失、操作路径绕路/断裂、异常/阻塞/空态缺少直观反馈与一键恢复 CTA、信息层级拥挤，以及 Desktop `1280px` 与 Mobile `375px/320px` 舒适排版；颜色全部使用语义 CSS 变量以兼容 6 套主题，严守 `.v5-mobile-icon-dock` 严格 5 个直接子节点与输入框 `isComposing || keyCode === 229` 红线。',
+            '3. 改动文件总数严控在 <= 12 个、净增 <= 800 行，同时为新增/改进的可见界面元素补齐对应前端组件回归测试，并在当前 worktree 自测通过（新 worktree 跑 vitest 前可先执行 `pnpm --filter @cc-agent/protocol run build`）。',
+            '4. 若排查中顺带发现超出本轮预算的其他问题，请勿强塞进本次提交，改在回复末尾用 `<DEFERRED_FINDINGS_JSON>[...]</DEFERRED_FINDINGS_JSON>` 输出以便自动存入「待优化问题池」。',
+            '5. 严禁写入密钥字面量、严禁触发 `／handoff` 或其他内嵌斜杠技能。',
+          ]
+        : [
+            '### 严格执行守则（SkillSmith 代码护栏优先于文档说教）',
+            '1. 本轮聚焦 1–3 个高确定性的真实边界缺陷或问题池认领项，改动文件总数严控在 <= 12 个、净增 <= 800 行。',
+            '2. 优先优先级：① 修复已认领问题池条目或补齐覆盖失败/异常/边界路径的根因代码修复与自动化单测 > ② 声明式不变量 > ③ 精修项目规范/Skill（绝不制造重复碎片规则）。',
+            '3. 修改后在当前 worktree 内自测确认通过（新 worktree 跑 vitest 前可先执行一次 `pnpm --filter @cc-agent/protocol run build`，且保持 Windows / POSIX 跨平台路径与进程语义兼容）；若未发现确切缺陷则不做无意义改动，直接汇报排查结论即可。',
+            '4. 若排查中顺带发现超出本轮预算的其他真实隐患，请勿丢弃，在回复末尾用 `<DEFERRED_FINDINGS_JSON>[{"title":"...","description":"...","evidence":"...","filePaths":["..."],"surface":"ui_ux|cloud|host|tests|boundary","severity":"high|medium|low","disposalTrack":"auto_fix|ui_review_card"}]</DEFERRED_FINDINGS_JSON>` 记录以便自动存入「待优化问题池」。',
+            '5. 严禁写入密钥字面量、严禁触发 `／handoff` 或其他内嵌斜杠技能。',
+          ];
+
       const prompt = [
-        `【通用项目自优化隔离沙箱 · ${safeProjectName} · 维度 ${chosenDim.index + 1}/5：${safeDimTitle}】`,
+        `【通用项目自优化隔离沙箱 · ${safeProjectName} · 维度 ${chosenDim.index + 1}/${dims.length}：${safeDimTitle}】`,
         `当前处于物理隔离的 Git Worktree（分支 \`${branchName}\`），不会干扰主目录开发。`,
-        `目标处置策略：${cfg.disposalPolicy === 'auto_merge_low_risk' ? '全绿自动合入主分支（四重组合门禁全绿即自动合入）' : '四重门禁验证通过后生成待确认合入卡片'}。`,
+        `目标处置策略：${effectiveDisposalPolicy === 'auto_merge_low_risk' ? '全绿自动合入主分支（四重组合门禁全绿即自动合入）' : '四重门禁验证通过后生成待确认合入卡片（人工审查 Diff 后一键合入）'}。`,
         '',
+        ...(claimedLines.length > 0
+          ? ['### 本轮已从「待优化问题池」认领的优先修复目标（请优先完成并验证）', ...claimedLines, '']
+          : []),
         ...(foundationBrief ? [foundationBrief, ''] : []),
         ...(digestMd ? [digestMd, ''] : []),
         ...(hotspotLines.length > 0 ? ['### 历史高危返工热点模块（优先核查）', ...hotspotLines, ''] : []),
@@ -1461,11 +2906,7 @@ export class ProjectSelfOptimizationEngine {
         ...(opts.customFocus?.trim()
           ? [`### 本次定向焦点：${neutralizeEmbeddedSlashCommands(opts.customFocus.trim())}`, '']
           : []),
-        '### 严格执行守则（SkillSmith 代码护栏优先于文档说教）',
-        '1. 本轮聚焦 1–2 个高确定性的真实边界缺陷或缺失回归测试，改动文件总数严控在 <= 12 个、净增 <= 800 行。',
-        '2. 优先优先级：① 补齐覆盖失败/异常/边界路径的自动化单测与最小根因代码修复 > ② 声明式不变量 > ③ 精修项目规范/Skill（绝不制造重复碎片规则）。',
-        '3. 修改后在当前 worktree 内自测确认通过（新 worktree 跑 vitest 前可先执行一次 `pnpm --filter @cc-agent/protocol run build`，且保持 Windows / POSIX 跨平台路径与进程语义兼容）；若未发现确切缺陷则不做无意义改动，直接汇报排查结论即可。',
-        '4. 严禁写入密钥字面量、严禁触发 `／handoff` 或其他内嵌斜杠技能。',
+        ...rulesSection,
       ].join('\n');
 
       const started = await this.sessionService.startSessionForTask(candidateTask!, execProject, {
@@ -1482,7 +2923,6 @@ export class ProjectSelfOptimizationEngine {
         preserveTaskStatus: true,
       });
 
-      const runId = `por_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       await this.db.insert(projectOptimizationRuns).values({
         id: runId,
         projectId: project.id,
@@ -1497,18 +2937,23 @@ export class ProjectSelfOptimizationEngine {
         model: resolvedExec.model,
         usedFallback: resolvedExec.usedFallback,
         status: 'running',
-        disposalPolicy: cfg.disposalPolicy,
+        disposalPolicy: effectiveDisposalPolicy,
         touchedFilesCount: 0,
         additions: 0,
         deletions: 0,
-        gateReportJson: {},
-        summary: `隔离沙箱已启动（${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}）`,
+        gateReportJson: sanitizePgValue({
+          runKind: 'sandbox_repair',
+          isVisibleUiTrack,
+          claimedFindingIds: claimedFindings.map((f) => f.id),
+        }) as Record<string, unknown>,
+        summary: `隔离沙箱已启动（${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}${claimedFindings.length > 0 ? ` · 已认领问题池 ${claimedFindings.length} 项` : ''}${isVisibleUiTrack ? ' · 显性界面轨道' : ''}）`,
         createdAt: now,
       });
       createdRunRow = true;
 
       const shouldAdvanceCursor =
-        !opts.auditDimensionSlug || chosenDim.index === cfg.rotationCursor % dims.length;
+        (!explicitDimSlug || chosenDim.index === cfg.rotationCursor % dims.length) &&
+        !(opts.findingIds && opts.findingIds.length > 0);
       if (shouldAdvanceCursor) {
         await this.db
           .update(projectOptimizationConfigs)
@@ -1529,7 +2974,9 @@ export class ProjectSelfOptimizationEngine {
           candidateTaskId,
           sessionId: started.id,
           auditDimension: chosenDim.slug,
-          disposalPolicy: cfg.disposalPolicy,
+          disposalPolicy: effectiveDisposalPolicy,
+          isVisibleUiTrack,
+          claimedFindingIds: claimedFindings.map((f) => f.id),
           executor: resolvedExec,
         },
         ip: opts.ip,
@@ -1543,7 +2990,10 @@ export class ProjectSelfOptimizationEngine {
         .limit(1);
       return serializeProjectOptimizationRun(created!);
     } catch (launchErr) {
-      // Never leak an orphaned physical worktree or zombie `running` task when session launch fails.
+      // Never leak an orphaned physical worktree, claimed findings, or zombie `running` task when session launch fails.
+      if (!createdRunRow && claimedFindings.length > 0) {
+        await this.releaseClaimedFindings(runId, '隔离沙箱启动失败，已释放认领问题').catch(() => {});
+      }
       if (!createdRunRow && createdCandidateTask) {
         await this.releaseCandidateSessions(createdCandidateTask, 'optimizer_launch_failed');
         if (this.taskService && createdCandidateTask.mode === 'worktree') {
@@ -1623,14 +3073,28 @@ export class ProjectSelfOptimizationEngine {
       }
     };
 
+    const prevGateReport =
+      run.gateReportJson && typeof run.gateReportJson === 'object'
+        ? (run.gateReportJson as Record<string, unknown>)
+        : {};
+    const isVisibleUiTrack =
+      run.auditDimension === 'web-visible-ui-ux' || prevGateReport.isVisibleUiTrack === true;
+    const claimedFindingIds = Array.isArray(prevGateReport.claimedFindingIds)
+      ? (prevGateReport.claimedFindingIds as unknown[]).filter((x): x is string => typeof x === 'string')
+      : [];
+
     if (info.status === 'failed') {
       await cleanupDiscard();
+      await this.releaseClaimedFindings(run.id, '沙箱执行会话异常失败').catch(() => {});
       await this.db
         .update(projectOptimizationRuns)
         .set({
           status: 'gate_failed',
-          summary: '沙箱执行会话异常失败，已自动回收隔离 Worktree',
-          gateReportJson: { sessionFailed: true },
+          summary: '沙箱执行会话异常失败，已自动回收隔离 Worktree 并释放认领问题',
+          gateReportJson: sanitizePgValue({
+            ...prevGateReport,
+            sessionFailed: true,
+          }) as Record<string, unknown>,
           completedAt: now,
         })
         .where(eq(projectOptimizationRuns.id, run.id));
@@ -1641,6 +3105,35 @@ export class ProjectSelfOptimizationEngine {
       .update(projectOptimizationRuns)
       .set({ status: 'verifying' })
       .where(eq(projectOptimizationRuns.id, run.id));
+
+    const [runProjectMeta] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, run.projectId))
+      .limit(1);
+    const repoKey = runProjectMeta ? canonicalProjectRepoKey(runProjectMeta) : `proj:${run.projectId}`;
+
+    const fullAssistantText = await this.extractSessionFullAssistantText(
+      candidateTask.id,
+      run.sessionId,
+    ).catch(() => '');
+    const aiSummary = this.compactAssistantExcerpt(fullAssistantText);
+
+    const ingestDeferredFindings = async (): Promise<number> => {
+      const parsedDeferred = extractStructuredFindingsFromText(
+        fullAssistantText,
+        'DEFERRED_FINDINGS_JSON',
+        run.auditDimension,
+      );
+      if (parsedDeferred.length === 0) return 0;
+      const res = await this.ingestParsedFindings({
+        projectId: run.projectId,
+        canonicalRepoKey: repoKey,
+        sourceRunId: run.id,
+        parsed: parsedDeferred,
+      }).catch(() => ({ insertedCount: 0 }));
+      return res.insertedCount;
+    };
 
     const cfg = await this.ensureConfig(run.projectId, { provisionResident: false });
     let diff: { files: unknown[]; totalAdditions: number; totalDeletions: number };
@@ -1661,11 +3154,8 @@ export class ProjectSelfOptimizationEngine {
     if (diffError) {
       const missingWorktree =
         /no such file|does not exist|not a git repository|enoent|removed/i.test(diffError);
-      const aiSummary = await this.extractSessionAssistantExcerpt(
-        candidateTask.id,
-        run.sessionId,
-      ).catch(() => null);
       if (missingWorktree) {
+        await this.releaseClaimedFindings(run.id, `隔离沙箱目录不可用：${diffError.slice(0, 120)}`).catch(() => {});
         await this.db
           .update(projectOptimizationRuns)
           .set({
@@ -1674,6 +3164,7 @@ export class ProjectSelfOptimizationEngine {
             additions: 0,
             deletions: 0,
             gateReportJson: sanitizePgValue({
+              ...prevGateReport,
               gate1Diff: { passed: false, error: diffError, missingWorktree: true },
               ...(aiSummary ? { aiSummary } : {}),
             }) as Record<string, unknown>,
@@ -1689,6 +3180,7 @@ export class ProjectSelfOptimizationEngine {
       // in `review_ready` with an honest receipt so valid candidate edits are never destroyed.
       const holdReason = `获取沙箱 Diff 异常（${diffError.slice(0, 120)}），未完成四重门禁校验，已保留隔离沙箱待人工审查或重试`;
       const gateReport: Record<string, unknown> = {
+        ...prevGateReport,
         gate1Diff: { passed: false, infraError: true, error: diffError },
         ...(aiSummary ? { aiSummary } : {}),
       };
@@ -1726,6 +3218,7 @@ export class ProjectSelfOptimizationEngine {
         path: String(rec.path ?? rec.filePath ?? rec.newPath ?? '')
           .trim()
           .replace(/\\/g, '/'),
+        status: typeof rec.status === 'string' ? rec.status : undefined,
         patch: formatDiffFilePatch(rec),
         additions: Number(rec.additions ?? 0),
         deletions: Number(rec.deletions ?? 0),
@@ -1735,9 +3228,26 @@ export class ProjectSelfOptimizationEngine {
     const totalAdditions = Number(diff.totalAdditions ?? 0);
     const totalDeletions = Number(diff.totalDeletions ?? 0);
 
+    // Compact offline-readable diff snapshot persisted on gateReportJson (max 16 files / 3600 chars each)
+    const diffSnapshot = diffFiles
+      .filter((f) => Boolean(f.path))
+      .slice(0, 16)
+      .map((f) => ({
+        path: f.path,
+        ...(f.status ? { status: f.status } : {}),
+        additions: f.additions,
+        deletions: f.deletions,
+        patch:
+          f.patch.length > 3600
+            ? `${f.patch.slice(0, 3600)}\n… (已截断超出预览上限)`
+            : f.patch,
+      }));
+
     // Gate 1: Diff existence & sensitive file check
     if (touchedPaths.length === 0) {
+      const deferredCount = await ingestDeferredFindings();
       await cleanupDiscard();
+      await this.releaseClaimedFindings(run.id, '沙箱巡检未产生代码变更').catch(() => {});
       await this.db
         .update(projectOptimizationRuns)
         .set({
@@ -1745,10 +3255,16 @@ export class ProjectSelfOptimizationEngine {
           touchedFilesCount: 0,
           additions: 0,
           deletions: 0,
-          gateReportJson: {
+          gateReportJson: sanitizePgValue({
+            ...prevGateReport,
             gate1Diff: { passed: true, noop: true },
-          },
-          summary: '本轮隔离巡检未产生代码变更（仓库健康或无需修改），已自动清理沙箱',
+            discoveredFindingsCount: deferredCount,
+            ...(aiSummary ? { aiSummary } : {}),
+          }) as Record<string, unknown>,
+          summary:
+            deferredCount > 0
+              ? `本轮未修改代码，但顺带发现 ${deferredCount} 项待优化问题已入池`
+              : '本轮隔离巡检未产生代码变更（仓库健康或无需修改），已自动清理沙箱',
           completedAt: new Date(),
         })
         .where(eq(projectOptimizationRuns.id, run.id));
@@ -1758,7 +3274,7 @@ export class ProjectSelfOptimizationEngine {
     const sensitiveTouched = touchedPaths.filter(isSensitiveFilePath);
     const gate1Passed = sensitiveTouched.length === 0;
 
-    // Gate 2: Declarative Invariants & Secret Hygiene
+    // Gate 2: Declarative Invariants, Visible-UI Production Touch Guard & Secret Hygiene
     const invariantViolations: string[] = [];
     const touchedSet = new Set(touchedPaths);
     for (const pair of cfg.invariants.coChangePairs) {
@@ -1768,6 +3284,23 @@ export class ProjectSelfOptimizationEngine {
           invariantViolations.push(`未满足耦合不变量：${pair.reason} (修改了 ${pair.trigger} 但未同步 ${pair.requiredAny.join('/')})`);
         }
       }
+    }
+    const productionUiFiles = touchedPaths.filter(isProductionFrontendUiPath);
+    const uiVisibilityCheck = isVisibleUiTrack
+      ? {
+          required: true,
+          passed: productionUiFiles.length > 0,
+          productionUiFiles,
+        }
+      : {
+          required: false,
+          passed: true,
+          productionUiFiles,
+        };
+    if (isVisibleUiTrack && productionUiFiles.length === 0) {
+      invariantViolations.push(
+        '显性界面与交互维度未修改任何前端生产组件/样式文件，禁止仅提交测试充数',
+      );
     }
     for (const df of diffFiles) {
       const addedLines = df.patch
@@ -1857,6 +3390,13 @@ export class ProjectSelfOptimizationEngine {
     }
 
     const gateReport: Record<string, unknown> = {
+      ...prevGateReport,
+      runKind: 'sandbox_repair',
+      isVisibleUiTrack,
+      claimedFindingIds,
+      uiVisibilityCheck,
+      diffSnapshot,
+      ...(aiSummary ? { aiSummary } : {}),
       gate1Diff: {
         passed: gate1Passed,
         touchedFiles: touchedPaths.slice(0, 20),
@@ -1904,7 +3444,7 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(projectOptimizationConfigs.projectId, run.projectId));
     };
 
-    // Hard failures: Gate 1 sensitive file, Gate 2 invariant/secret violation, or Gate 4 actual
+    // Hard failures: Gate 1 sensitive file, Gate 2 invariant/secret/visible-UI violation, or Gate 4 actual
     // command test failure (`command_failed:*`). Infrastructure/RPC/allowlist errors
     // (`command_error:*`) must NOT destroy the worktree or falsely blacklist healthy files —
     // hold those safely in `review_ready` for human inspection!
@@ -1920,6 +3460,7 @@ export class ProjectSelfOptimizationEngine {
           ? invariantViolations[0] || '违反项目声明式不变量'
           : `验证命令未通过 (${gate4Reason})`;
       await appendBlacklist(failReason).catch(() => {});
+      await this.releaseClaimedFindings(run.id, failReason).catch(() => {});
       await cleanupDiscard();
       await this.db
         .update(projectOptimizationRuns)
@@ -1936,13 +3477,10 @@ export class ProjectSelfOptimizationEngine {
       return;
     }
 
-    // All verification gates passed! Extract AI repair summary before disposing or creating review card.
-    const aiSummary = await this.extractSessionAssistantExcerpt(
-      candidateTask.id,
-      run.sessionId,
-    ).catch(() => null);
-    if (aiSummary) {
-      gateReport.aiSummary = aiSummary;
+    // All verification gates passed! Capture any overflow findings reported by the agent.
+    const deferredCount = await ingestDeferredFindings();
+    if (deferredCount > 0) {
+      gateReport.discoveredFindingsCount = deferredCount;
     }
 
     // Decide auto-merge vs review_card
@@ -1977,6 +3515,13 @@ export class ProjectSelfOptimizationEngine {
           finishRes.result?.mergeCommit,
           finishRes.result?.sha,
         );
+        const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha).catch(() => []);
+        if (resolvedIds.length > 0) {
+          gateReport.resolvedFindingIds = resolvedIds;
+        }
+        const summaryText = aiSummary
+          ? `四重门禁全绿已自动合入（${touchedPaths.length} 个文件，+${totalAdditions}/-${totalDeletions}）：${aiSummary.slice(0, 150)}`
+          : `四重组合门禁全绿，已自动合入主分支（${touchedPaths.length} 个文件，+${totalAdditions}/-${totalDeletions}）`;
         await this.db
           .update(projectOptimizationRuns)
           .set({
@@ -1985,7 +3530,7 @@ export class ProjectSelfOptimizationEngine {
             additions: totalAdditions,
             deletions: totalDeletions,
             gateReportJson: sanitizePgValue(gateReport) as Record<string, unknown>,
-            summary: `四重组合门禁全绿，已自动合入主分支（${touchedPaths.length} 个文件，+${totalAdditions}/-${totalDeletions}）`,
+            summary: summaryText,
             mergedCommitSha: mergedSha,
             completedAt: new Date(),
           })
@@ -2062,10 +3607,25 @@ export class ProjectSelfOptimizationEngine {
       .where(eq(projectOptimizationRuns.id, run.id));
   }
 
-  private async extractSessionAssistantExcerpt(
+  private compactAssistantExcerpt(rawFull: string): string | null {
+    const cleaned = stripStructuredFindingsTags(rawFull);
+    if (!cleaned) return null;
+    const compact = cleaned
+      .replace(/^#{1,6}\s*/gm, '')
+      .replace(/\*\*/g, '')
+      .replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/g, '$1')
+      .replace(/\n{2,}/g, ' · ')
+      .replace(/\n/g, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    if (!compact) return null;
+    return compact.length > 360 ? `${compact.slice(0, 359)}…` : compact;
+  }
+
+  private async extractSessionFullAssistantText(
     taskId: string,
     sessionId?: string | null,
-  ): Promise<string | null> {
+  ): Promise<string> {
     const whereClause = sessionId
       ? and(
           eq(hostEvents.taskId, taskId),
@@ -2085,8 +3645,8 @@ export class ProjectSelfOptimizationEngine {
       .from(hostEvents)
       .where(whereClause)
       .orderBy(desc(hostEvents.seq))
-      .limit(360);
-    if (rows.length === 0) return null;
+      .limit(500);
+    if (rows.length === 0) return '';
     const ordered = [...rows].reverse();
     let lastUserIdx = -1;
     let lastToolIdx = -1;
@@ -2124,20 +3684,24 @@ export class ProjectSelfOptimizationEngine {
       return chunks.join('').trim();
     };
 
-    // Prefer the final summary emitted AFTER the last tool call (avoiding stale mid-turn
-    // progress blurbs), falling back to the full turn only if no post-tool text exists.
+    // Prefer the final summary emitted AFTER the last tool call, falling back to full turn
+    // if post-tool text is missing or lacks structured findings tags present earlier.
     const postToolRaw = lastToolIdx >= lastUserIdx ? collectFrom(lastToolIdx) : '';
-    const raw = postToolRaw || collectFrom(lastUserIdx);
-    if (!raw) return null;
-    const compact = raw
-      .replace(/^#{1,6}\s*/gm, '')
-      .replace(/\*\*/g, '')
-      .replace(/\[([^\]]+)\]\(file:\/\/[^)]+\)/g, '$1')
-      .replace(/\n{2,}/g, ' · ')
-      .replace(/\n/g, ' ')
-      .replace(/\s{2,}/g, ' ')
-      .trim();
-    return compact.length > 360 ? `${compact.slice(0, 359)}…` : compact;
+    const fullTurnRaw = collectFrom(lastUserIdx);
+    const chosen =
+      postToolRaw &&
+      (postToolRaw.includes('FINDINGS_JSON>') || !fullTurnRaw.includes('FINDINGS_JSON>'))
+        ? postToolRaw
+        : fullTurnRaw || postToolRaw;
+    return chosen.length > 64_000 ? chosen.slice(-64_000) : chosen;
+  }
+
+  private async extractSessionAssistantExcerpt(
+    taskId: string,
+    sessionId?: string | null,
+  ): Promise<string | null> {
+    const raw = await this.extractSessionFullAssistantText(taskId, sessionId);
+    return this.compactAssistantExcerpt(raw);
   }
 
   private async createOptimizationReviewApproval(opts: {
@@ -2290,6 +3854,221 @@ export class ProjectSelfOptimizationEngine {
     return true;
   }
 
+  private readDiffSnapshotFromGateReport(
+    gateReportJson: unknown,
+  ): Array<{ path: string; status?: string; additions: number; deletions: number; patch: string }> {
+    const report =
+      gateReportJson && typeof gateReportJson === 'object'
+        ? (gateReportJson as Record<string, unknown>)
+        : {};
+    if (!Array.isArray(report.diffSnapshot)) return [];
+    return (report.diffSnapshot as unknown[])
+      .map((entry) => {
+        const rec = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
+        const p = String(rec.path ?? '').trim().replace(/\\/g, '/');
+        if (!p) return null;
+        return {
+          path: p,
+          ...(typeof rec.status === 'string' ? { status: rec.status } : {}),
+          additions: Number(rec.additions ?? 0),
+          deletions: Number(rec.deletions ?? 0),
+          patch: typeof rec.patch === 'string' ? rec.patch : '',
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+  }
+
+  private async fetchMergedCommitDiffViaHost(
+    run: ProjectOptimizationRunRow,
+    sha: string,
+  ): Promise<ProjectOptimizationRunDiffView | null> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, run.projectId))
+      .limit(1);
+    if (!project) return null;
+
+    const repoKey = canonicalProjectRepoKey(project);
+    const allProjects = await this.db.select().from(projects).orderBy(asc(projects.createdAt));
+    const candidateRepos: Array<{ hostId: string; repoPath: string }> = [];
+    const seenHosts = new Set<string>();
+    const pushCandidate = (hostId: string | null | undefined, repoPath: string | null | undefined) => {
+      if (!hostId || !repoPath || seenHosts.has(hostId)) return;
+      if (!this.hub.isHostOnline(hostId)) return;
+      if (!this.hub.hasHostCapability(hostId, 'git.worktree.verify')) return;
+      seenHosts.add(hostId);
+      candidateRepos.push({ hostId, repoPath });
+    };
+
+    if (run.hostId) {
+      const runHostProj = allProjects.find(
+        (p) =>
+          p.hostId === run.hostId &&
+          !p.id.startsWith('proj_chat_') &&
+          !/[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(p.repoPath) &&
+          canonicalProjectRepoKey(p) === repoKey,
+      );
+      if (runHostProj) pushCandidate(runHostProj.hostId, runHostProj.repoPath);
+    }
+    pushCandidate(project.hostId, project.repoPath);
+    for (const p of allProjects) {
+      if (p.id.startsWith('proj_chat_') || /[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(p.repoPath)) {
+        continue;
+      }
+      if (canonicalProjectRepoKey(p) === repoKey) {
+        pushCandidate(p.hostId, p.repoPath);
+      }
+    }
+
+    if (candidateRepos.length === 0) {
+      return {
+        runId: run.id,
+        projectId: run.projectId,
+        branchName: run.branchName ?? null,
+        status: run.status,
+        totalAdditions: run.additions ?? 0,
+        totalDeletions: run.deletions ?? 0,
+        cleaned: true,
+        offlineHost: true,
+        files: [],
+      };
+    }
+
+    for (const target of candidateRepos) {
+      const numstatRes = await this.hub
+        .requestHost<{ ok?: boolean; output?: string }>(
+          target.hostId,
+          createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+            worktreePath: target.repoPath,
+            command: `git log -n 1 --numstat --format= ${sha}`,
+            safeCommands: ['git log'],
+            timeoutSeconds: 20,
+          }),
+          25_000,
+        )
+        .catch(() => null);
+      if (!numstatRes?.ok) continue;
+
+      const numstatFiles = parseGitNumstatOutput(String(numstatRes.output || ''));
+      const fullPatchRes = await this.hub
+        .requestHost<{ ok?: boolean; output?: string }>(
+          target.hostId,
+          createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+            worktreePath: target.repoPath,
+            command: `git log -n 1 -p --no-color --format= -U3 ${sha}`,
+            safeCommands: ['git log'],
+            timeoutSeconds: 25,
+          }),
+          30_000,
+        )
+        .catch(() => null);
+
+      const rawFullPatch = String(fullPatchRes?.output || '');
+      const wasHeadTruncated = rawFullPatch.startsWith('…(truncated head)');
+      const patchByPath = parseGitUnifiedDiffOutput(rawFullPatch);
+
+      const targetList =
+        numstatFiles.length > 0
+          ? numstatFiles
+          : Array.from(patchByPath.entries()).map(([p, v]) => ({
+              path: p,
+              additions: v.additions,
+              deletions: v.deletions,
+            }));
+
+      // If `cc-host` truncated head (>12KB), fetch per-file patches for missing files (capped at 12)
+      const missingPaths = targetList
+        .slice(0, 12)
+        .map((f) => f.path)
+        .filter((p) => {
+          const parsed = patchByPath.get(p);
+          return !parsed || !parsed.patch || (wasHeadTruncated && !parsed.patch.includes('diff --git '));
+        });
+
+      for (let i = 0; i < missingPaths.length; i += 3) {
+        const batch = missingPaths.slice(i, i + 3);
+        await Promise.all(
+          batch.map(async (relPath) => {
+            const safePath = sanitizeRepoRelativePath(relPath);
+            if (!safePath) return;
+            const fileRes = await this.hub
+              .requestHost<{ ok?: boolean; output?: string }>(
+                target.hostId,
+                createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+                  worktreePath: target.repoPath,
+                  command: `git log -n 1 -p --no-color --format= -U3 ${sha} -- ${safePath}`,
+                  safeCommands: ['git log'],
+                  timeoutSeconds: 20,
+                }),
+                25_000,
+              )
+              .catch(() => null);
+            if (fileRes?.ok && typeof fileRes.output === 'string' && fileRes.output.trim()) {
+              const singleMap = parseGitUnifiedDiffOutput(fileRes.output);
+              const hit = singleMap.get(relPath) ?? Array.from(singleMap.values())[0];
+              if (hit) {
+                patchByPath.set(relPath, hit);
+              }
+            }
+          }),
+        );
+      }
+
+      const files = targetList.slice(0, 20).map((entry) => {
+        const parsed = patchByPath.get(entry.path);
+        const rawPatch = parsed?.patch || '';
+        return {
+          path: entry.path,
+          ...(parsed?.status ? { status: parsed.status } : {}),
+          additions: entry.additions || parsed?.additions || 0,
+          deletions: entry.deletions || parsed?.deletions || 0,
+          patch:
+            rawPatch.length > 3600
+              ? `${rawPatch.slice(0, 3600)}\n… (已截断超出预览上限)`
+              : rawPatch,
+        };
+      });
+
+      if (files.length === 0) continue;
+
+      const totalAdditions =
+        run.additions || files.reduce((acc, f) => acc + f.additions, 0);
+      const totalDeletions =
+        run.deletions || files.reduce((acc, f) => acc + f.deletions, 0);
+
+      // Cache back into gateReportJson.diffSnapshot so subsequent opens are instant & offline-safe
+      const prevReport =
+        run.gateReportJson && typeof run.gateReportJson === 'object'
+          ? (run.gateReportJson as Record<string, unknown>)
+          : {};
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          gateReportJson: sanitizePgValue({
+            ...prevReport,
+            diffSnapshot: files.slice(0, 16),
+          }) as Record<string, unknown>,
+        })
+        .where(eq(projectOptimizationRuns.id, run.id))
+        .catch(() => {});
+
+      return {
+        runId: run.id,
+        projectId: run.projectId,
+        branchName: run.branchName ?? null,
+        status: run.status,
+        totalAdditions,
+        totalDeletions,
+        cleaned: false,
+        source: 'commit',
+        files,
+      };
+    }
+
+    return null;
+  }
+
   async getOptimizationRunDiff(runId: string): Promise<ProjectOptimizationRunDiffView> {
     const [run] = await this.db
       .select()
@@ -2305,77 +4084,83 @@ export class ProjectSelfOptimizationEngine {
       'clean_noop',
       'gate_failed',
     ]);
-    if (cleanedStatuses.has(run.status) || !run.candidateTaskId || !this.taskService) {
-      return {
-        runId: run.id,
-        projectId: run.projectId,
-        branchName: run.branchName ?? null,
-        status: run.status,
-        totalAdditions: run.additions ?? 0,
-        totalDeletions: run.deletions ?? 0,
-        cleaned: true,
-        files: [],
-      };
-    }
 
-    const [candidateTask] = await this.db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, run.candidateTaskId))
-      .limit(1);
-    if (!candidateTask) {
-      return {
-        runId: run.id,
-        projectId: run.projectId,
-        branchName: run.branchName ?? null,
-        status: run.status,
-        totalAdditions: run.additions ?? 0,
-        totalDeletions: run.deletions ?? 0,
-        cleaned: true,
-        files: [],
-      };
-    }
-
-    try {
-      const diff = await this.taskService.getDiff(candidateTask);
-      const files = (Array.isArray(diff.files) ? diff.files : [])
-        .map((f) => {
-          const rec = f && typeof f === 'object' ? (f as Record<string, unknown>) : {};
+    // Tier 1: Live worktree diff while active or review_ready
+    if (!cleanedStatuses.has(run.status) && run.candidateTaskId && this.taskService) {
+      const [candidateTask] = await this.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, run.candidateTaskId))
+        .limit(1);
+      if (candidateTask) {
+        try {
+          const diff = await this.taskService.getDiff(candidateTask);
+          const files = (Array.isArray(diff.files) ? diff.files : [])
+            .map((f) => {
+              const rec = f && typeof f === 'object' ? (f as Record<string, unknown>) : {};
+              return {
+                path: String(rec.path ?? rec.filePath ?? rec.newPath ?? '').trim(),
+                status: typeof rec.status === 'string' ? rec.status : undefined,
+                additions: Number(rec.additions ?? 0),
+                deletions: Number(rec.deletions ?? 0),
+                patch: formatDiffFilePatch(rec),
+              };
+            })
+            .filter((f) => Boolean(f.path));
           return {
-            path: String(rec.path ?? rec.filePath ?? rec.newPath ?? '').trim(),
-            status: typeof rec.status === 'string' ? rec.status : undefined,
-            additions: Number(rec.additions ?? 0),
-            deletions: Number(rec.deletions ?? 0),
-            patch: formatDiffFilePatch(rec),
+            runId: run.id,
+            projectId: run.projectId,
+            branchName: run.branchName ?? null,
+            status: run.status,
+            totalAdditions: Number(diff.totalAdditions ?? run.additions ?? 0),
+            totalDeletions: Number(diff.totalDeletions ?? run.deletions ?? 0),
+            cleaned: false,
+            source: 'worktree',
+            files,
           };
-        })
-        .filter((f) => Boolean(f.path));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/no such file|does not exist|not a git repository|enoent|removed/i.test(msg)) {
+            throw err;
+          }
+          // Worktree already cleaned -> fall through to Tier 2 / Tier 3!
+        }
+      }
+    }
+
+    // Tier 2: Persisted offline-capable `gateReportJson.diffSnapshot`
+    const snapshotFiles = this.readDiffSnapshotFromGateReport(run.gateReportJson);
+    if (snapshotFiles.length > 0) {
       return {
         runId: run.id,
         projectId: run.projectId,
         branchName: run.branchName ?? null,
         status: run.status,
-        totalAdditions: Number(diff.totalAdditions ?? run.additions ?? 0),
-        totalDeletions: Number(diff.totalDeletions ?? run.deletions ?? 0),
+        totalAdditions: run.additions ?? snapshotFiles.reduce((s, f) => s + f.additions, 0),
+        totalDeletions: run.deletions ?? snapshotFiles.reduce((s, f) => s + f.deletions, 0),
         cleaned: false,
-        files,
+        source: 'snapshot',
+        files: snapshotFiles,
       };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/no such file|does not exist|not a git repository|enoent|removed/i.test(msg)) {
-        return {
-          runId: run.id,
-          projectId: run.projectId,
-          branchName: run.branchName ?? null,
-          status: run.status,
-          totalAdditions: run.additions ?? 0,
-          totalDeletions: run.deletions ?? 0,
-          cleaned: true,
-          files: [],
-        };
-      }
-      throw err;
     }
+
+    // Tier 3: Live Host `git log -n 1` commit diff fallback for historical merged runs
+    const sha = (run.mergedCommitSha ?? '').trim();
+    if (/^[0-9a-f]{7,40}$/i.test(sha)) {
+      const commitDiff = await this.fetchMergedCommitDiffViaHost(run, sha).catch(() => null);
+      if (commitDiff) return commitDiff;
+    }
+
+    return {
+      runId: run.id,
+      projectId: run.projectId,
+      branchName: run.branchName ?? null,
+      status: run.status,
+      totalAdditions: run.additions ?? 0,
+      totalDeletions: run.deletions ?? 0,
+      cleaned: true,
+      files: [],
+    };
   }
 
   private async syncLinkedReviewApprovals(
@@ -2545,12 +4330,31 @@ export class ProjectSelfOptimizationEngine {
           res.result?.mergeCommit,
           res.result?.sha,
         );
+        const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha).catch(() => []);
+        const prevReport =
+          run.gateReportJson && typeof run.gateReportJson === 'object'
+            ? (run.gateReportJson as Record<string, unknown>)
+            : {};
+        const cleanAi =
+          typeof prevReport.aiSummary === 'string'
+            ? stripStructuredFindingsTags(prevReport.aiSummary)
+            : '';
         await this.db
           .update(projectOptimizationRuns)
           .set({
             status: 'merged_manual',
             mergedCommitSha: mergedSha,
-            summary: `已由 ${actor} 人工确认并合入主分支`,
+            ...(resolvedIds.length > 0
+              ? {
+                  gateReportJson: sanitizePgValue({
+                    ...prevReport,
+                    resolvedFindingIds: resolvedIds,
+                  }) as Record<string, unknown>,
+                }
+              : {}),
+            summary: cleanAi
+              ? `已由 ${actor} 人工确认合入主分支：${cleanAi.slice(0, 150)}`
+              : `已由 ${actor} 人工确认并合入主分支`,
             completedAt: new Date(),
           })
           .where(eq(projectOptimizationRuns.id, run.id));
@@ -2635,6 +4439,12 @@ export class ProjectSelfOptimizationEngine {
             .catch(() => {});
         }
       }
+
+      await this.releaseClaimedFindings(
+        run.id,
+        trimmedNote ? `人工驳回：${trimmedNote}` : '用户丢弃沙箱，问题已释放回待修池',
+        Boolean(trimmedNote),
+      ).catch(() => {});
 
       await this.db
         .update(projectOptimizationRuns)

@@ -202,6 +202,12 @@ func TestVerifyWorktreeCommandAllowsProtocolCheckAndSafeCommands(t *testing.T) {
 	if matchesVerifyPrefix("rm -rf /", []string{"custom-verify"}) {
 		t.Fatalf("unexpected match for unrelated dangerous command")
 	}
+	if !matchesVerifyPrefix("git show --stat HEAD", nil) {
+		t.Fatalf("expected git show --stat HEAD in defaultSafeVerifyPrefixes")
+	}
+	if matchesVerifyPrefix("git show HEAD --output=pwn.txt", nil) {
+		t.Fatalf("expected git show --output=... to be rejected")
+	}
 }
 
 func TestSharedDirectorySymlinkExcludedFromGitStatusDiffMergeAndListFiles(t *testing.T) {
