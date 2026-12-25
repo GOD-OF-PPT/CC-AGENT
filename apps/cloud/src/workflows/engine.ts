@@ -612,7 +612,7 @@ export class WorkflowEngine {
         continue;
       }
 
-      if (ses && (ses.status === 'idle' || ses.status === 'completed')) {
+      if (ses && (ses.status === 'idle' || ses.status === 'completed' || ses.status === 'released')) {
         if (!this.hub.isHostOnline(task.hostId)) continue;
         const existingTracker = this.activeStepsBySession.get(ses.id);
         this.activeStepsBySession.delete(ses.id);
