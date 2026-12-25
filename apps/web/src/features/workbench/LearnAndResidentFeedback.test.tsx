@@ -3114,4 +3114,270 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     });
     expect(onRunNodeSpy).toHaveBeenCalledWith(expect.objectContaining({ nodeKey: childSlice1.nodeKey }));
   });
+
+  it('expands findings backlog beyond 12 items, arms ConfirmArm + inline rejection on history review_ready runs and archive, and recovers revision tree from load errors', async () => {
+    vi.spyOn(automationsApi, 'list').mockResolvedValue({ items: [], recentRuns: [] });
+    vi.spyOn(usageApi, 'summary').mockResolvedValue({
+      days: 30,
+      totals: { sessions: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, rateLimits: 0, imageCalls: 0 },
+      byHarness: [],
+      byModel: [],
+      byProject: [],
+      daily: [],
+    } as never);
+    vi.spyOn(learningsApi, 'episodes').mockResolvedValue({
+      items: [],
+      counts: { pending: 0, distilled: 0, skipped: 0, total: 0 },
+    });
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(usageApi, 'subscriptions').mockResolvedValue({ items: [] } as never);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [
+        {
+          id: 'lrn_proj_rev_1',
+          scope: 'project',
+          category: 'project_rule',
+          projectId: 'prj_cc_win',
+          hostId: 'hst_win',
+          sourceTaskId: 't-evo-win',
+          sourceSessionId: null,
+          kind: 'rule',
+          status: 'applied',
+          slug: 'pwa-narrow-guard',
+          title: '窄屏日期选择器防溢出规范',
+          targetPath: '.agents/rules/mobile-safari-and-theme-craft.md',
+          problemSummary: '320px 下双日期框水平溢出',
+          rootCause: '固定 min-width 未随窄屏收缩',
+          fixSummary: '窄屏切换 flex 自适应并换行',
+          contentMarkdown: '- Guard 320px date inputs.',
+          currentRevisionId: 'rev_2',
+          appliedAt: '2026-12-25T08:00:00Z',
+          createdAt: '2026-12-25T08:00:00Z',
+          updatedAt: '2026-12-25T08:00:00Z',
+        },
+      ],
+      foundation: null as never,
+      resident: null as never,
+    });
+
+    const manyFindings = Array.from({ length: 15 }, (_, idx) => ({
+      id: `pof_batch_${idx + 1}`,
+      projectId: 'prj_cc_win',
+      canonicalRepoKey: 'repo:cc-agent',
+      auditDimension: 'web-visible-ui-ux',
+      surface: 'ui_ux' as const,
+      disposalTrack: 'ui_review_card' as const,
+      severity: 'medium' as const,
+      title: `待优化界面体验项 #${idx + 1}`,
+      description: `详细描述 #${idx + 1}`,
+      evidence: `Component${idx + 1}.tsx`,
+      filePaths: [`apps/web/src/Component${idx + 1}.tsx`],
+      status: 'open' as const,
+      claimedRunId: null,
+      sourceRunId: 'por_disc_batch',
+      resolvedRunId: null,
+      resolvedCommitSha: null,
+      attemptCount: 0,
+      lastError: null,
+      createdAt: '2026-12-25T08:10:00Z',
+      updatedAt: '2026-12-25T08:10:00Z',
+    }));
+
+    const baseRun = {
+      id: 'por_hist_rev_1',
+      projectId: 'prj_cc_win',
+      hostId: 'hst_win',
+      candidateTaskId: 't-opt-hist1',
+      sessionId: 'ses_hist_1',
+      auditDimension: 'web-visible-ui-ux',
+      branchName: 'agent/t-opt-hist1',
+      worktreePath: 'E:\\githome\\.cc-worktrees\\cc-agent-t-opt-hist1',
+      harness: 'codex' as const,
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: false,
+      status: 'review_ready' as const,
+      disposalPolicy: 'review_card' as const,
+      runKind: 'sandbox_repair' as const,
+      touchedFilesCount: 1,
+      additions: 18,
+      deletions: 4,
+      gateReport: {},
+      summary: '门禁通过待确认',
+      mergedCommitSha: null,
+      createdAt: '2026-12-25T08:20:00Z',
+      completedAt: '2026-12-25T08:25:00Z',
+    };
+
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue({
+      provisioned: true,
+      project: { id: 'prj_cc_win', hostId: 'hst_win', hostName: 'DESKTOP-Q6CO5U9', hostOnline: true, name: 'cc-agent', repoPath: 'E:\\githome\\cc-agent' },
+      task: null,
+      automation: null,
+      recentRuns: [],
+      nextAuditDimension: { index: 0, slug: 'web-visible-ui-ux', title: '显性界面升级', focusHint: '' },
+      auditDimensions: [],
+      projectLearningCounts: { applied: 1, proposed: 0, archived: 0, total: 1 },
+      foundationDependency: { active: true, personaStyleCount: 1, expressionDefectCount: 1, defectGuardrailCount: 1, portableSkillCount: 1, totalFoundationCount: 4, pendingCcAgentFrictionCount: 0 },
+      recentSignals: { errorCount: 0, failedTaskCount: 0, userCorrectionCount: 0, acceptanceRejectionCount: 0 },
+      optimizationFindings: manyFindings,
+      findingsSummary: { total: 15, open: 15, inProgress: 0, resolved: 0, dismissed: 0, openBySurface: { ui_ux: 15, cloud: 0, host: 0, tests: 0, boundary: 0 } },
+      optimizationRuns: [baseRun],
+      managedProjects: [],
+    });
+
+    const disposeSpy = vi.spyOn(learningsApi, 'disposeOptimizationRun').mockResolvedValue({
+      run: { ...baseRun, status: 'discarded', worktreePath: null, summary: '已驳回' },
+    });
+    const archiveSpy = vi.spyOn(learningsApi, 'archive').mockResolvedValue({ ok: true } as never);
+    const listRevSpy = vi
+      .spyOn(learningsApi, 'listRevisions')
+      .mockRejectedValueOnce(new Error('网络抖动拉取版本树超时'))
+      .mockResolvedValueOnce({
+        items: [
+          { id: 'rev_2', learningId: 'lrn_proj_rev_1', versionNo: 2, mutationKind: 'merge', title: '窄屏日期选择器防溢出规范 v2', contentMarkdown: '- v2', createdAt: '2026-12-25T08:05:00Z' },
+          { id: 'rev_1', learningId: 'lrn_proj_rev_1', versionNo: 1, mutationKind: 'create', title: '窄屏日期选择器防溢出规范 v1', contentMarkdown: '- v1', createdAt: '2026-12-25T08:00:00Z' },
+        ] as never,
+      });
+
+    await act(async () => {
+      root.render(<AutomationsUsagePage projects={[]} onOpenTask={vi.fn()} />);
+    });
+
+    const selfOptTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('CC-AGENT 自优化'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selfOptTab.click();
+    });
+
+    // 1. Findings backlog shows first 12 items + 展开全部 (15) toggle, expanding to all 15 and collapsing cleanly
+    const backlogEl = container.querySelector('[data-testid="optimization-findings-backlog"]')!;
+    expect(backlogEl.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(12);
+    expect(backlogEl.textContent).toContain('当前显示前 12 条（共 15 条匹配问题）');
+    expect(backlogEl.querySelector('[data-testid="opt-finding-pof_batch_15"]')).toBeNull();
+
+    const expandFindingsBtn = Array.from(backlogEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('展开全部 (15)'),
+    )!;
+    expect(expandFindingsBtn).toBeTruthy();
+    await act(async () => {
+      expandFindingsBtn.click();
+    });
+    expect(backlogEl.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(15);
+    expect(backlogEl.querySelector('[data-testid="opt-finding-pof_batch_15"]')).toBeTruthy();
+
+    const collapseFindingsBtn = Array.from(backlogEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('收起问题列表'),
+    )!;
+    await act(async () => {
+      collapseFindingsBtn.click();
+    });
+    expect(backlogEl.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(12);
+
+    // 2. History run row review_ready requires two-step ConfirmArm on 丢弃沙箱 (Escape disarms) AND supports inline 附说明驳回
+    const histRow = container.querySelector('[data-testid="opt-run-row-por_hist_rev_1"]')!;
+    expect(histRow).toBeTruthy();
+    const discardBtn = Array.from(histRow.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '丢弃沙箱',
+    )!;
+    await act(async () => {
+      discardBtn.click();
+    });
+    expect(disposeSpy).not.toHaveBeenCalled();
+    expect(discardBtn.textContent).toContain('确认丢弃？');
+
+    // Escape disarms ConfirmArm without firing discard
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(discardBtn.textContent).toBe('丢弃沙箱');
+
+    // Inline rejection note inside history row: guards IME 229 Enter, collapses on Escape, and submits note
+    const histRejectToggle = Array.from(histRow.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('附说明驳回'),
+    )!;
+    expect(histRejectToggle).toBeTruthy();
+    await act(async () => {
+      histRejectToggle.click();
+    });
+    let histRejectInput = histRow.querySelector<HTMLInputElement>('input[aria-label="驳回沙箱运行原因"]')!;
+    expect(histRejectInput).toBeTruthy();
+    await act(async () => {
+      setNativeValue(histRejectInput, '320px 间距仍需微调');
+    });
+    // IME 229 Enter must NOT submit
+    await act(async () => {
+      histRejectInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(disposeSpy).not.toHaveBeenCalled();
+    // Escape collapses the inline input while preserving draft text
+    await act(async () => {
+      histRejectInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(histRow.querySelector('input[aria-label="驳回沙箱运行原因"]')).toBeNull();
+
+    // Re-open and submit rejection note
+    await act(async () => {
+      histRejectToggle.click();
+    });
+    histRejectInput = histRow.querySelector<HTMLInputElement>('input[aria-label="驳回沙箱运行原因"]')!;
+    expect(histRejectInput.value).toBe('320px 间距仍需微调');
+    const histSubmitRejectBtn = Array.from(histRow.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('提交驳回并丢弃'),
+    )!;
+    await act(async () => {
+      histSubmitRejectBtn.click();
+    });
+    expect(disposeSpy).toHaveBeenCalledWith('por_hist_rev_1', 'discard', '320px 间距仍需微调');
+
+    // 3. Learning archive requires two-step ConfirmArm
+    const archiveBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '归档 窄屏日期选择器防溢出规范',
+    )!;
+    expect(archiveBtn).toBeTruthy();
+    await act(async () => {
+      archiveBtn.click();
+    });
+    expect(archiveSpy).not.toHaveBeenCalled();
+    expect(archiveBtn.textContent).toContain('确认归档？');
+
+    // 4. Revision lineage <details> surfaces real error + 重试加载 button on failure instead of faking initial version
+    const revSummary = Array.from(container.querySelectorAll('summary')).find((s) =>
+      s.textContent?.includes('版本谱系与一键回滚'),
+    )!;
+    const revDetails = revSummary.closest('details')!;
+    await act(async () => {
+      revDetails.open = true;
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(listRevSpy).toHaveBeenCalledTimes(1);
+    expect(revDetails.textContent).not.toContain('当前为初始版本');
+    expect(revDetails.textContent).toContain('网络抖动拉取版本树超时');
+
+    const retryRevBtn = Array.from(revDetails.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重试加载'),
+    )!;
+    expect(retryRevBtn).toBeTruthy();
+    await act(async () => {
+      retryRevBtn.click();
+    });
+    expect(listRevSpy).toHaveBeenCalledTimes(2);
+    expect(revDetails.textContent).toContain('v2 · merge');
+    expect(revDetails.textContent).toContain('回滚至此版');
+
+    // Complete second click of ConfirmArm archive
+    const armedArchiveBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '确认归档 窄屏日期选择器防溢出规范',
+    )!;
+    await act(async () => {
+      armedArchiveBtn.click();
+    });
+    expect(archiveSpy).toHaveBeenCalledWith('lrn_proj_rev_1');
+  });
 });

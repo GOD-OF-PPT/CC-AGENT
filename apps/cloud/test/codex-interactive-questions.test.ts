@@ -1,15 +1,22 @@
 import { createWSFrame, type SequencedEventEnvelope, type WSFrame } from '@cc-agent/protocol';
 import { eq } from 'drizzle-orm';
-import { describe, expect, it } from 'vitest';
-import { ApprovalService, redactSecretQuestionNote } from '../src/approvals/routes.js';
+import { describe, expect, it, vi } from 'vitest';
+import { Hono } from 'hono';
+import {
+  ApprovalDecisionError,
+  ApprovalService,
+  createApprovalRoutes,
+  redactSecretQuestionNote,
+} from '../src/approvals/routes.js';
 import { createDb } from '../src/db/index.js';
-import { approvals, hosts, projects, sessions, tasks } from '../src/db/schema.js';
+import { approvals, auditLogs, hostEvents, hosts, projects, sessions, tasks } from '../src/db/schema.js';
 import {
   parseCodexQuestionReplyTag,
   parseExternalTranscript,
 } from '../src/external/transcript.js';
 import type { HostHub } from '../src/hosts/hub.js';
 import type { PushService } from '../src/push/service.js';
+import { SessionService } from '../src/sessions/service.js';
 
 describe('Codex interactive question transcript parsing', () => {
   it('parses request_user_input_async, deduplicates AgentMessage(delivery=async), ignores accepted ack, and matches <send_user_message_question_reply>', () => {
@@ -454,6 +461,993 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       const [cancelledTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_cancelled_apr'));
       expect(cancelledTask?.status).toBe('cancelled');
     } finally {
+      await dbHandle.close();
+    }
+  });
+
+  it('rolls back pending & returns 503/504 on host offline or RPC timeout, and permanently converges 409 on inactive session or remotely resolved request', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    try {
+      await db.insert(hosts).values({
+        id: 'host_rpc_guard',
+        name: 'RPC Guard Host',
+        os: 'linux',
+        arch: 'x64',
+        version: '0.4.25',
+        tokenHash: 'hash_rpc_guard',
+        online: true,
+      });
+      await db.insert(projects).values({
+        id: 'proj_rpc_guard',
+        hostId: 'host_rpc_guard',
+        name: 'Proj RPC Guard',
+        repoPath: '/tmp/proj-rpc-guard',
+        defaultBranch: 'main',
+      });
+      await db.insert(tasks).values([
+        {
+          id: 'task_retry_apr',
+          projectId: 'proj_rpc_guard',
+          hostId: 'host_rpc_guard',
+          title: 'Transient Offline & Timeout Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_dead_ses_apr',
+          projectId: 'proj_rpc_guard',
+          hostId: 'host_rpc_guard',
+          title: 'Dead Session Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_remote_apr',
+          projectId: 'proj_rpc_guard',
+          hostId: 'host_rpc_guard',
+          title: 'Remote Resolved Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+      ]);
+      await db.insert(sessions).values([
+        {
+          id: 'ses_retry_1',
+          taskId: 'task_retry_apr',
+          hostId: 'host_rpc_guard',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+        {
+          id: 'ses_dead_1',
+          taskId: 'task_dead_ses_apr',
+          hostId: 'host_rpc_guard',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+        {
+          id: 'ses_remote_1',
+          taskId: 'task_remote_apr',
+          hostId: 'host_rpc_guard',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+      ]);
+
+      let online = false;
+      let nextRpcBehavior: 'ok' | 'timeout' | 'session_inactive' | 'not_pending' = 'ok';
+      const broadcasts: WSFrame[] = [];
+      const fakeHub = {
+        onHostEvent() {},
+        isHostOnline() {
+          return online;
+        },
+        broadcastToClients(frame: WSFrame) {
+          broadcasts.push(frame);
+        },
+        async requestHost() {
+          if (!online) throw new Error('Host host_rpc_guard is offline');
+          if (nextRpcBehavior === 'timeout') {
+            throw new Error('Host RPC session.approve timed out after 10000ms');
+          }
+          if (nextRpcBehavior === 'session_inactive') {
+            throw new Error('session ses_dead_1 not active');
+          }
+          if (nextRpcBehavior === 'not_pending') {
+            throw new Error('approval request rpc_remote_gone not pending');
+          }
+          return { resolved: true };
+        },
+      } as unknown as HostHub;
+
+      const svc = new ApprovalService(db, fakeHub, { async notifyOwner() {} } as unknown as PushService);
+      const app = new Hono();
+      app.use('*', async (c, next) => {
+        c.set('auth' as never, { user: { id: 'u1', username: 'owner' } } as never);
+        await next();
+      });
+      app.route('/api/approvals', createApprovalRoutes(db, svc));
+
+      await db.insert(approvals).values([
+        {
+          id: 'apr_retry_1',
+          taskId: 'task_retry_apr',
+          sessionId: 'ses_retry_1',
+          hostId: 'host_rpc_guard',
+          harness: 'codex',
+          rpcRequestId: 'rpc_retry_1',
+          category: 'tool_permission',
+          title: '执行迁移脚本',
+          status: 'pending',
+        },
+        {
+          id: 'apr_dead_1',
+          taskId: 'task_dead_ses_apr',
+          sessionId: 'ses_dead_1',
+          hostId: 'host_rpc_guard',
+          harness: 'codex',
+          rpcRequestId: 'rpc_dead_1',
+          category: 'tool_permission',
+          title: '死亡会话审批',
+          status: 'pending',
+        },
+        {
+          id: 'apr_mcp_protected',
+          taskId: 'task_dead_ses_apr',
+          sessionId: 'ses_dead_1',
+          hostId: 'host_rpc_guard',
+          harness: 'codex',
+          rpcRequestId: 'mcp_opt_keep_alive',
+          category: 'optimization_review',
+          title: '无状态云端审查卡',
+          status: 'pending',
+        },
+        {
+          id: 'apr_remote_gone',
+          taskId: 'task_remote_apr',
+          sessionId: 'ses_remote_1',
+          hostId: 'host_rpc_guard',
+          harness: 'codex',
+          rpcRequestId: 'rpc_remote_gone',
+          category: 'user_question',
+          title: '桌面端已答提问',
+          status: 'pending',
+        },
+      ]);
+
+      // 1. Offline -> 503, rolled back to pending, task stays waiting_approval, zero false broadcasts
+      const r503 = await app.request('/api/approvals/apr_retry_1/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'deny_with_note', note: '保留草稿一' }),
+      });
+      expect(r503.status).toBe(503);
+      let [retryAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_retry_1'));
+      let [retryTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_retry_apr'));
+      expect(retryAp?.status).toBe('pending');
+      expect(retryAp?.decisionNote).toBeNull();
+      expect(retryTask?.status).toBe('waiting_approval');
+      expect(broadcasts).toHaveLength(0);
+
+      // 2. Host online but RPC times out -> 504, rolled back to pending, task stays waiting_approval
+      online = true;
+      nextRpcBehavior = 'timeout';
+      const r504 = await app.request('/api/approvals/apr_retry_1/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'deny_with_note', note: '保留草稿二' }),
+      });
+      expect(r504.status).toBe(504);
+      [retryAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_retry_1'));
+      [retryTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_retry_apr'));
+      expect(retryAp?.status).toBe('pending');
+      expect(retryAp?.decisionNote).toBeNull();
+      expect(retryTask?.status).toBe('waiting_approval');
+      expect(broadcasts).toHaveLength(0);
+
+      // 3. In-place retry after host responds -> 200 OK, resolved & task moves to running!
+      nextRpcBehavior = 'ok';
+      const r200 = await app.request('/api/approvals/apr_retry_1/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'deny_with_note', note: '保留草稿二' }),
+      });
+      expect(r200.status).toBe(200);
+      [retryAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_retry_1'));
+      [retryTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_retry_apr'));
+      expect(retryAp?.status).toBe('denied');
+      expect(retryAp?.decisionNote).toBe('保留草稿二');
+      expect(retryTask?.status).toBe('running');
+
+      // 4. Dead CLI session -> 409, approval invalidated, session interrupted, task -> review, mcp_ sibling preserved!
+      nextRpcBehavior = 'session_inactive';
+      await expect(svc.decide('apr_dead_1', 'allow_once', undefined, 'owner')).rejects.toBeInstanceOf(
+        ApprovalDecisionError,
+      );
+      const [deadAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_dead_1'));
+      const [mcpSib] = await db.select().from(approvals).where(eq(approvals.id, 'apr_mcp_protected'));
+      const [deadSes] = await db.select().from(sessions).where(eq(sessions.id, 'ses_dead_1'));
+      const [deadTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_dead_ses_apr'));
+      expect(deadAp?.status).toBe('denied');
+      expect(deadAp?.decisionNote).toBe('已失效（宿主机会话已结束）');
+      expect(mcpSib?.status).toBe('pending');
+      expect(deadSes?.status).toBe('interrupted');
+      expect(deadTask?.status).toBe('review');
+
+      // 5. Approval not pending on active session -> 409, marked 已在远端/桌面端处理, task converges to running
+      nextRpcBehavior = 'not_pending';
+      const r409Remote = await app.request('/api/approvals/apr_remote_gone/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow_once' }),
+      });
+      expect(r409Remote.status).toBe(409);
+      const [remoteGoneAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_remote_gone'));
+      const [remoteTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_remote_apr'));
+      expect(remoteGoneAp?.status).toBe('denied');
+      expect(remoteGoneAp?.decisionNote).toBe('已在远端/桌面端处理');
+      expect(remoteTask?.status).toBe('running');
+    } finally {
+      await dbHandle.close();
+    }
+  });
+
+  it('holds task in waiting_approval while session.approve RPC is in-flight, rolls back 502 RPC errors, and cascades 409 session_inactive across sibling CLI approvals', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    try {
+      await db.insert(hosts).values({
+        id: 'host_inflight',
+        name: 'Inflight Guard Host',
+        os: 'linux',
+        arch: 'x64',
+        version: '0.4.25',
+        tokenHash: 'hash_inflight',
+        online: true,
+      });
+      await db.insert(projects).values({
+        id: 'proj_inflight',
+        hostId: 'host_inflight',
+        name: 'Proj Inflight',
+        repoPath: '/tmp/proj-inflight',
+        defaultBranch: 'main',
+      });
+      await db.insert(tasks).values([
+        {
+          id: 'task_inflight_stream',
+          projectId: 'proj_inflight',
+          hostId: 'host_inflight',
+          title: 'Streaming Gate Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_sib_cascade',
+          projectId: 'proj_inflight',
+          hostId: 'host_inflight',
+          title: 'Sibling Cascade Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+      ]);
+      await db.insert(sessions).values([
+        {
+          id: 'ses_inflight_1',
+          taskId: 'task_inflight_stream',
+          hostId: 'host_inflight',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+        {
+          id: 'ses_sib_dead',
+          taskId: 'task_sib_cascade',
+          hostId: 'host_inflight',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+      ]);
+      await db.insert(approvals).values([
+        {
+          id: 'apr_inflight_1',
+          taskId: 'task_inflight_stream',
+          sessionId: 'ses_inflight_1',
+          hostId: 'host_inflight',
+          harness: 'codex',
+          rpcRequestId: 'rpc_inflight_1',
+          category: 'tool_permission',
+          title: '构建生产产物',
+          status: 'pending',
+        },
+        {
+          id: 'apr_sib_cli_a',
+          taskId: 'task_sib_cascade',
+          sessionId: 'ses_sib_dead',
+          hostId: 'host_inflight',
+          harness: 'codex',
+          rpcRequestId: 'rpc_sib_cli_a',
+          category: 'tool_permission',
+          title: '死亡会话主审批',
+          status: 'pending',
+        },
+        {
+          id: 'apr_sib_cli_b',
+          taskId: 'task_sib_cascade',
+          sessionId: 'ses_sib_dead',
+          hostId: 'host_inflight',
+          harness: 'codex',
+          rpcRequestId: 'rpc_sib_cli_b',
+          category: 'user_question',
+          title: '同会话伴生提问',
+          status: 'pending',
+        },
+        {
+          id: 'apr_sib_mcp_keep',
+          taskId: 'task_sib_cascade',
+          sessionId: 'ses_sib_dead',
+          hostId: 'host_inflight',
+          harness: 'codex',
+          rpcRequestId: 'mcp_sib_keep',
+          category: 'optimization_review',
+          title: '云端无状态审查卡',
+          status: 'pending',
+        },
+      ]);
+
+      let mode: '502' | 'deferred_ok' | 'dead_session' = '502';
+      let resolveHostRpc!: () => void;
+      let notifyRpcEntered!: () => void;
+      const rpcEnteredPromise = new Promise<void>((resolve) => {
+        notifyRpcEntered = resolve;
+      });
+      const broadcasts: WSFrame[] = [];
+
+      const fakeHub = {
+        onHostEvent() {},
+        isHostOnline() {
+          return true;
+        },
+        broadcastToClients(frame: WSFrame) {
+          broadcasts.push(frame);
+        },
+        async requestHost() {
+          if (mode === '502') {
+            throw new Error('unexpected codec write error on host pipe');
+          }
+          if (mode === 'dead_session') {
+            throw new Error('subprocess exited with code 137');
+          }
+          notifyRpcEntered();
+          await new Promise<void>((resolve) => {
+            resolveHostRpc = resolve;
+          });
+          return { ok: true };
+        },
+      } as unknown as HostHub;
+
+      const svc = new ApprovalService(db, fakeHub, { async notifyOwner() {} } as unknown as PushService);
+      const app = new Hono();
+      app.use('*', async (c, next) => {
+        c.set('auth' as never, { user: { id: 'u1', username: 'owner' } } as never);
+        await next();
+      });
+      app.route('/api/approvals', createApprovalRoutes(db, svc));
+
+      // 1. Generic 502 RPC failure rolls back pending without broadcasting
+      const r502 = await app.request('/api/approvals/apr_inflight_1/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow_once' }),
+      });
+      expect(r502.status).toBe(502);
+      const body502 = (await r502.json()) as { code?: string };
+      expect(body502.code).toBe('host_rpc_failed');
+      const [after502Ap] = await db.select().from(approvals).where(eq(approvals.id, 'apr_inflight_1'));
+      expect(after502Ap?.status).toBe('pending');
+      expect(broadcasts).toHaveLength(0);
+
+      // 2. Streaming gate: while session.approve RPC is awaiting host ack, task MUST remain waiting_approval
+      mode = 'deferred_ok';
+      const decidePromise = svc.decide('apr_inflight_1', 'allow_once', undefined, 'owner');
+      await rpcEnteredPromise;
+
+      const [midTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_inflight_stream'));
+      expect(midTask?.status).toBe('waiting_approval');
+      expect(broadcasts.some((f) => f.type === 'task.updated')).toBe(false);
+      expect(broadcasts.some((f) => f.type === 'approval.updated')).toBe(false);
+
+      resolveHostRpc();
+      await decidePromise;
+
+      const [doneTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_inflight_stream'));
+      expect(doneTask?.status).toBe('running');
+      expect(
+        broadcasts.some(
+          (f) =>
+            f.type === 'task.updated' &&
+            (f.payload as { taskId?: string; status?: string })?.taskId === 'task_inflight_stream' &&
+            (f.payload as { status?: string })?.status === 'running',
+        ),
+      ).toBe(true);
+
+      // 3. 409 session_inactive cascades invalidation to sibling non-mcp_ CLI approvals on the dead session
+      broadcasts.length = 0;
+      mode = 'dead_session';
+      const r409Dead = await app.request('/api/approvals/apr_sib_cli_a/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow_once' }),
+      });
+      expect(r409Dead.status).toBe(409);
+
+      const [sibA] = await db.select().from(approvals).where(eq(approvals.id, 'apr_sib_cli_a'));
+      const [sibB] = await db.select().from(approvals).where(eq(approvals.id, 'apr_sib_cli_b'));
+      const [sibMcp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_sib_mcp_keep'));
+      const [sibTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_sib_cascade'));
+      expect(sibA).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机会话已结束）' });
+      expect(sibB).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机会话已结束）' });
+      expect(sibMcp?.status).toBe('pending');
+      expect(sibTask?.status).toBe('review');
+      expect(
+        broadcasts.filter((f) => f.type === 'approval.updated').map((f) => (f.payload as { approvalId?: string }).approvalId).sort(),
+      ).toEqual(['apr_sib_cli_a', 'apr_sib_cli_b']);
+    } finally {
+      await dbHandle.close();
+    }
+  });
+
+  it('deterministically governs 60s offline grace cancellation, expiry, startup orphan sweep, and immediate token_revoked invalidation under Fake Timers', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+
+    let svc: SessionService | null = null;
+    try {
+      await db.insert(hosts).values([
+        {
+          id: 'host_ft_grace',
+          name: 'FakeTimer Grace Host',
+          os: 'windows',
+          arch: 'amd64',
+          version: '0.4.25',
+          tokenHash: 'hash_ft_1',
+          online: true,
+        },
+        {
+          id: 'host_ft_startup_cli',
+          name: 'FakeTimer Startup CLI Host',
+          os: 'linux',
+          arch: 'x64',
+          version: '0.4.25',
+          tokenHash: 'hash_ft_2',
+          online: false,
+        },
+        {
+          id: 'host_ft_startup_mcp',
+          name: 'FakeTimer Startup MCP Host',
+          os: 'linux',
+          arch: 'x64',
+          version: '0.4.25',
+          tokenHash: 'hash_ft_3',
+          online: false,
+        },
+      ]);
+      await db.insert(projects).values([
+        { id: 'prj_ft_1', hostId: 'host_ft_grace', name: 'ft1', repoPath: '/repo/ft1', defaultBranch: 'main' },
+        { id: 'prj_ft_2', hostId: 'host_ft_startup_cli', name: 'ft2', repoPath: '/repo/ft2', defaultBranch: 'main' },
+        { id: 'prj_ft_3', hostId: 'host_ft_startup_mcp', name: 'ft3', repoPath: '/repo/ft3', defaultBranch: 'main' },
+      ]);
+      await db.insert(tasks).values([
+        {
+          id: 'task_ft_cli',
+          projectId: 'prj_ft_1',
+          hostId: 'host_ft_grace',
+          title: 'Grace CLI Approval Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_ft_mcp',
+          projectId: 'prj_ft_1',
+          hostId: 'host_ft_grace',
+          title: 'Grace MCP Gate Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_ft_startup_cli',
+          projectId: 'prj_ft_2',
+          hostId: 'host_ft_startup_cli',
+          title: 'Startup Orphan CLI Approval Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_ft_startup_mcp',
+          projectId: 'prj_ft_3',
+          hostId: 'host_ft_startup_mcp',
+          title: 'Startup MCP Only Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+      ]);
+      await db.insert(sessions).values({
+        id: 'ses_ft_cli',
+        taskId: 'task_ft_cli',
+        hostId: 'host_ft_grace',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        status: 'running',
+      });
+      await db.insert(approvals).values([
+        {
+          id: 'apr_ft_cli_1',
+          taskId: 'task_ft_cli',
+          sessionId: 'ses_ft_cli',
+          hostId: 'host_ft_grace',
+          harness: 'codex',
+          rpcRequestId: 'rpc_ft_cli_1',
+          category: 'tool_permission',
+          title: '假时钟断连审批',
+          status: 'pending',
+        },
+        {
+          id: 'apr_ft_mcp_1',
+          taskId: 'task_ft_mcp',
+          sessionId: 'mcp_task_ft_mcp',
+          hostId: 'host_ft_grace',
+          harness: 'codex',
+          rpcRequestId: 'mcp_ft_ask_1',
+          category: 'ask_human',
+          title: '假时钟人工门禁',
+          status: 'pending',
+        },
+        {
+          id: 'apr_ft_startup_cli',
+          taskId: 'task_ft_startup_cli',
+          sessionId: 'ses_missing_on_startup',
+          hostId: 'host_ft_startup_cli',
+          harness: 'codex',
+          rpcRequestId: 'rpc_ft_startup_cli',
+          category: 'user_question',
+          title: '冷启动离线遗留提问',
+          status: 'pending',
+        },
+        {
+          id: 'apr_ft_startup_mcp',
+          taskId: 'task_ft_startup_mcp',
+          sessionId: 'mcp_startup',
+          hostId: 'host_ft_startup_mcp',
+          harness: 'codex',
+          rpcRequestId: 'mcp_ft_startup_keep',
+          category: 'ask_human',
+          title: '冷启动保留人工门禁',
+          status: 'pending',
+        },
+      ]);
+
+      const onlineHosts = new Set<string>(['host_ft_grace']);
+      let onOnlineCb: ((hostId: string, meta?: { processRestarted?: boolean }) => void) | null = null;
+      let onOfflineCb: ((hostId: string, meta: { reason: string }) => void) | null = null;
+      const broadcasts: WSFrame[] = [];
+
+      const fakeHub = {
+        onHostEvent() {},
+        onHostOnline(fn: (hostId: string, meta?: { processRestarted?: boolean }) => void) {
+          onOnlineCb = fn;
+        },
+        onHostOffline(fn: (hostId: string, meta: { reason: string }) => void) {
+          onOfflineCb = fn;
+        },
+        isHostOnline(hid: string) {
+          return onlineHosts.has(hid);
+        },
+        hasHostCapability() {
+          return true;
+        },
+        broadcastToClients(frame: WSFrame) {
+          broadcasts.push(frame);
+        },
+        async requestHost() {
+          return { ok: true };
+        },
+      } as unknown as HostHub;
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      vi.setSystemTime(new Date('2026-12-25T10:00:00.000Z'));
+
+      svc = new SessionService(db, fakeHub, { offlineTaskGraceMs: 60_000 });
+
+      // 1. Disconnect host_ft_grace -> advance 59_999ms (1ms shy of 60s grace) -> reconnect without restart
+      onlineHosts.delete('host_ft_grace');
+      onOfflineCb!('host_ft_grace', { reason: 'ws_closed' });
+
+      await vi.advanceTimersByTimeAsync(59_999);
+      let [cliAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ft_cli_1'));
+      let [cliTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ft_cli'));
+      expect(cliAp?.status).toBe('pending');
+      expect(cliTask?.status).toBe('waiting_approval');
+
+      // Reconnect within grace window cancels timer; advancing another 60s must NOT expire approval
+      onlineHosts.add('host_ft_grace');
+      onOnlineCb!('host_ft_grace', { processRestarted: false });
+      await vi.advanceTimersByTimeAsync(60_000);
+      [cliAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ft_cli_1'));
+      [cliTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ft_cli'));
+      expect(cliAp?.status).toBe('pending');
+      expect(cliTask?.status).toBe('waiting_approval');
+
+      // 2. Also arm startup offline reconciliation + disconnect host_ft_grace past the full 60_000ms grace boundary
+      await svc.scheduleStartupOfflineReconcile();
+      onlineHosts.delete('host_ft_grace');
+      onOfflineCb!('host_ft_grace', { reason: 'ping_timeout' });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      // Allow async DB writes inside timer callback to flush
+      for (let i = 0; i < 10; i++) {
+        await Promise.resolve();
+      }
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Polling microtasks briefly (without real timer waits) until PGlite transaction resolves
+      for (let i = 0; i < 30; i++) {
+        [cliAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ft_cli_1'));
+        [cliTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ft_cli'));
+        if (cliAp?.status === 'denied' && cliTask?.status === 'review') break;
+      }
+      expect(cliAp).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机中断）' });
+      expect(cliTask?.status).toBe('review');
+
+      const [startupCliAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ft_startup_cli'));
+      const [startupCliTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ft_startup_cli'));
+      expect(startupCliAp).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机中断）' });
+      expect(startupCliTask?.status).toBe('review');
+
+      const milestoneRows = await db.select().from(hostEvents).where(eq(hostEvents.taskId, 'task_ft_cli'));
+      expect(
+        milestoneRows.some((r) => (r.payloadJson as { kind?: string } | null)?.kind === 'host_interrupted'),
+      ).toBe(true);
+
+      // Both stateless mcp_ human gates remain strictly pending + waiting_approval
+      const [mcpAp1] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ft_mcp_1'));
+      const [mcpTask1] = await db.select().from(tasks).where(eq(tasks.id, 'task_ft_mcp'));
+      const [mcpAp2] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ft_startup_mcp'));
+      const [mcpTask2] = await db.select().from(tasks).where(eq(tasks.id, 'task_ft_startup_mcp'));
+      expect(mcpAp1?.status).toBe('pending');
+      expect(mcpTask1?.status).toBe('waiting_approval');
+      expect(mcpAp2?.status).toBe('pending');
+      expect(mcpTask2?.status).toBe('waiting_approval');
+
+      // 3. token_revoked bypasses 60s grace and expires pending CLI approvals immediately at t+0ms
+      onlineHosts.add('host_ft_grace');
+      await db.insert(tasks).values({
+        id: 'task_ft_revoked',
+        projectId: 'prj_ft_1',
+        hostId: 'host_ft_grace',
+        title: 'Revoked Token Waiting Task',
+        status: 'waiting_approval',
+        harness: 'codex',
+        model: 'gpt-5.4',
+      });
+      await db.insert(approvals).values({
+        id: 'apr_ft_revoked_1',
+        taskId: 'task_ft_revoked',
+        sessionId: 'ses_ft_revoked_1',
+        hostId: 'host_ft_grace',
+        harness: 'codex',
+        rpcRequestId: 'rpc_ft_revoked_1',
+        category: 'tool_permission',
+        title: '吊销令牌前待审批命令',
+        status: 'pending',
+      });
+      onlineHosts.delete('host_ft_grace');
+      onOfflineCb!('host_ft_grace', { reason: 'token_revoked' });
+
+      let revokedAp: typeof approvals.$inferSelect | undefined;
+      let revokedTask: typeof tasks.$inferSelect | undefined;
+      for (let i = 0; i < 30; i++) {
+        [revokedAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ft_revoked_1'));
+        [revokedTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ft_revoked'));
+        if (revokedAp?.status === 'denied' && revokedTask?.status === 'review') break;
+      }
+      expect(revokedAp).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机中断）' });
+      expect(revokedTask?.status).toBe('review');
+    } finally {
+      svc?.stop();
+      vi.useRealTimers();
+      await dbHandle.close();
+    }
+  });
+
+  it('redacts isSecret answers end-to-end across audit_logs and GET /api/approvals, preserves pending approvals on non-terminal willRetry rate_limit, and expires non-mcp_ approvals on terminal error & quota exhaustion', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    let sessionSvc: SessionService | null = null;
+    try {
+      await db.insert(hosts).values({
+        id: 'host_e2e_sec_quota',
+        name: 'Secret & Quota Boundary Host',
+        os: 'linux',
+        arch: 'x64',
+        version: '0.4.25',
+        tokenHash: 'hash_sec_quota',
+        online: true,
+      });
+      await db.insert(projects).values({
+        id: 'prj_sec_quota',
+        hostId: 'host_e2e_sec_quota',
+        name: 'sec-quota',
+        repoPath: '/repo/sec-quota',
+        defaultBranch: 'main',
+      });
+      await db.insert(tasks).values([
+        {
+          id: 'task_sec_http',
+          projectId: 'prj_sec_quota',
+          hostId: 'host_e2e_sec_quota',
+          title: 'Secret Redaction HTTP & Audit Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_quota_term',
+          projectId: 'prj_sec_quota',
+          hostId: 'host_e2e_sec_quota',
+          title: 'Quota Exhausted Approval Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+        {
+          id: 'task_err_term',
+          projectId: 'prj_sec_quota',
+          hostId: 'host_e2e_sec_quota',
+          title: 'Terminal Error Approval Task',
+          status: 'waiting_approval',
+          harness: 'codex',
+          model: 'gpt-5.4',
+        },
+      ]);
+      await db.insert(sessions).values([
+        {
+          id: 'ses_sec_http',
+          taskId: 'task_sec_http',
+          hostId: 'host_e2e_sec_quota',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+        {
+          id: 'ses_quota_term',
+          taskId: 'task_quota_term',
+          hostId: 'host_e2e_sec_quota',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+        {
+          id: 'ses_err_term',
+          taskId: 'task_err_term',
+          hostId: 'host_e2e_sec_quota',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'running',
+        },
+      ]);
+
+      const hostEventListeners: Array<(hostId: string, env: SequencedEventEnvelope) => Promise<void> | void> = [];
+      const sentToHost: WSFrame[] = [];
+      const broadcasts: WSFrame[] = [];
+      const fakeHub = {
+        onHostEvent(fn: (hostId: string, env: SequencedEventEnvelope) => Promise<void> | void) {
+          hostEventListeners.push(fn);
+        },
+        onHostOnline() {},
+        onHostOffline() {},
+        isHostOnline() {
+          return true;
+        },
+        hasHostCapability() {
+          return false;
+        },
+        broadcastToClients(frame: WSFrame) {
+          broadcasts.push(frame);
+        },
+        async requestHost(_hostId: string, frame: WSFrame) {
+          sentToHost.push(frame);
+          return { ok: true };
+        },
+      } as unknown as HostHub;
+
+      const emitHostEvent = async (env: SequencedEventEnvelope) => {
+        for (const fn of hostEventListeners) {
+          await fn('host_e2e_sec_quota', env);
+        }
+      };
+
+      const approvalSvc = new ApprovalService(db, fakeHub, { async notifyOwner() {} } as unknown as PushService);
+      sessionSvc = new SessionService(db, fakeHub);
+
+      const app = new Hono();
+      app.use('*', async (c, next) => {
+        c.set('auth' as never, { user: { id: 'u1', username: 'owner' } } as never);
+        await next();
+      });
+      app.route('/api/approvals', createApprovalRoutes(db, approvalSvc));
+
+      await db.insert(approvals).values([
+        {
+          id: 'apr_sec_http_1',
+          taskId: 'task_sec_http',
+          sessionId: 'ses_sec_http',
+          hostId: 'host_e2e_sec_quota',
+          harness: 'codex',
+          rpcRequestId: 'rpc_sec_http_1',
+          category: 'user_question',
+          title: '输入生产签名私钥',
+          rawInputJson: {
+            questions: [
+              { id: 'q_priv', header: '私钥', question: '请输入私钥', isSecret: true, options: [] },
+            ],
+          },
+          status: 'pending',
+        },
+        {
+          id: 'apr_quota_cli_1',
+          taskId: 'task_quota_term',
+          sessionId: 'ses_quota_term',
+          hostId: 'host_e2e_sec_quota',
+          harness: 'codex',
+          rpcRequestId: 'rpc_quota_cli_1',
+          category: 'tool_permission',
+          title: '配额耗尽待审批命令',
+          status: 'pending',
+        },
+        {
+          id: 'apr_quota_mcp_keep',
+          taskId: 'task_quota_term',
+          sessionId: 'ses_quota_term',
+          hostId: 'host_e2e_sec_quota',
+          harness: 'codex',
+          rpcRequestId: 'mcp_quota_keep_1',
+          category: 'optimization_review',
+          title: '配额耗尽保护无状态门禁',
+          status: 'pending',
+        },
+        {
+          id: 'apr_err_cli_1',
+          taskId: 'task_err_term',
+          sessionId: 'ses_err_term',
+          hostId: 'host_e2e_sec_quota',
+          harness: 'codex',
+          rpcRequestId: 'rpc_err_cli_1',
+          category: 'user_question',
+          title: '崩溃前待回答提问',
+          status: 'pending',
+        },
+      ]);
+
+      // 1. End-to-end secret redaction across Host RPC (plaintext) vs DB, Audit Log, WS & GET /api/approvals (••••••)
+      const secretPlain = 'TOP-SECRET-PRIVATE-KEY-445566';
+      const structuredNote = JSON.stringify({
+        answers: { 请输入私钥: secretPlain },
+        answersById: { q_priv: [secretPlain] },
+        answersByIndex: [{ index: 0, id: 'q_priv', header: '私钥', question: '请输入私钥', answers: [secretPlain] }],
+        summary: `- 私钥: ${secretPlain}`,
+      });
+      const decideRes = await app.request('/api/approvals/apr_sec_http_1/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow_once', note: structuredNote }),
+      });
+      expect(decideRes.status).toBe(200);
+      expect((sentToHost[0]?.payload as { note?: string })?.note).toContain(secretPlain);
+
+      const [auditRow] = await db
+        .select()
+        .from(auditLogs)
+        .where(eq(auditLogs.targetId, 'apr_sec_http_1'));
+      expect(auditRow).toBeTruthy();
+      expect(JSON.stringify(auditRow?.detailJson)).not.toContain(secretPlain);
+      expect(JSON.stringify(auditRow?.detailJson)).toContain('••••••');
+
+      const listRes = await app.request('/api/approvals');
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        items: Array<{ id: string; decisionNote: string | null }>;
+      };
+      const listedSec = listJson.items.find((it) => it.id === 'apr_sec_http_1');
+      expect(listedSec?.decisionNote).toContain('••••••');
+      expect(listedSec?.decisionNote).not.toContain(secretPlain);
+
+      // 2. Non-terminal rate_limit (willRetry: true) MUST NOT prematurely invalidate pending CLI approval
+      await emitHostEvent({
+        hostId: 'host_e2e_sec_quota',
+        taskId: 'task_quota_term',
+        sessionId: 'ses_quota_term',
+        seq: 10,
+        eventType: 'rate_limit',
+        timestamp: new Date().toISOString(),
+        payload: {
+          willRetry: true,
+          message: '429 rate limit, retrying in 2s',
+        },
+      });
+      let [quotaCliAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_quota_cli_1'));
+      let [quotaTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_quota_term'));
+      expect(quotaCliAp?.status).toBe('pending');
+      expect(quotaTask?.status).toBe('waiting_approval');
+
+      // 3. Terminal rate_limit (turnFailed: true) synchronously expires non-mcp_ approval & preserves mcp_ sibling
+      await emitHostEvent({
+        hostId: 'host_e2e_sec_quota',
+        taskId: 'task_quota_term',
+        sessionId: 'ses_quota_term',
+        seq: 11,
+        eventType: 'rate_limit',
+        timestamp: new Date().toISOString(),
+        payload: {
+          turnFailed: true,
+          message: '429 quota exhausted for billing cycle',
+        },
+      });
+      [quotaCliAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_quota_cli_1'));
+      const [quotaMcpAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_quota_mcp_keep'));
+      [quotaTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_quota_term'));
+      expect(quotaCliAp).toMatchObject({
+        status: 'denied',
+        decisionNote: '已失效（会话配额耗尽已终止）',
+      });
+      expect(quotaMcpAp?.status).toBe('pending');
+      expect(quotaTask?.status).toBe('failed');
+      expect(
+        broadcasts.some(
+          (f) =>
+            f.type === 'approval.updated' &&
+            (f.payload as { approvalId?: string; note?: string })?.approvalId === 'apr_quota_cli_1' &&
+            (f.payload as { note?: string })?.note === '已失效（会话配额耗尽已终止）',
+        ),
+      ).toBe(true);
+
+      // 4. Terminal error event synchronously expires pending CLI question approval & transitions task to failed
+      await emitHostEvent({
+        hostId: 'host_e2e_sec_quota',
+        taskId: 'task_err_term',
+        sessionId: 'ses_err_term',
+        seq: 12,
+        eventType: 'error',
+        timestamp: new Date().toISOString(),
+        payload: {
+          message: 'fatal: CLI subprocess crashed unexpectedly',
+        },
+      });
+      const [errCliAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_err_cli_1'));
+      const [errTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_err_term'));
+      expect(errCliAp).toMatchObject({
+        status: 'denied',
+        decisionNote: '已失效（会话异常终止）',
+      });
+      expect(errTask?.status).toBe('failed');
+    } finally {
+      sessionSvc?.stop();
       await dbHandle.close();
     }
   });

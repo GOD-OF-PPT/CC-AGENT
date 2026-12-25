@@ -1110,19 +1110,33 @@ export class SessionService {
   }
 
   async scheduleStartupOfflineReconcile(): Promise<void> {
-    const [runningTaskRows, liveSessionRows] = await Promise.all([
+    const [activeTaskRows, liveSessionRows, pendingApprovalRows] = await Promise.all([
       this.db
         .select({ hostId: tasks.hostId })
         .from(tasks)
-        .where(and(eq(tasks.status, 'running'), isNull(tasks.archivedAt))),
+        .where(
+          and(
+            inArray(tasks.status, ['running', 'waiting_approval']),
+            isNull(tasks.archivedAt),
+          ),
+        ),
       this.db
         .select({ hostId: sessions.hostId })
         .from(sessions)
-        .where(inArray(sessions.status, ['starting', 'running'])),
+        .where(inArray(sessions.status, ['starting', 'running', 'waiting_approval'])),
+      this.db
+        .select({ hostId: approvals.hostId, rpcRequestId: approvals.rpcRequestId })
+        .from(approvals)
+        .where(eq(approvals.status, 'pending')),
     ]);
     const hostIds = new Set<string>();
-    for (const r of runningTaskRows) hostIds.add(r.hostId);
+    for (const r of activeTaskRows) hostIds.add(r.hostId);
     for (const r of liveSessionRows) hostIds.add(r.hostId);
+    for (const r of pendingApprovalRows) {
+      if (!r.rpcRequestId.startsWith('mcp_')) {
+        hostIds.add(r.hostId);
+      }
+    }
     for (const hostId of hostIds) {
       if (!this.hub.isHostOnline(hostId)) {
         this.scheduleOfflineHostReconcile(hostId, 'startup_host_offline');
@@ -1144,7 +1158,7 @@ export class SessionService {
       .where(
         and(
           eq(sessions.hostId, hostId),
-          inArray(sessions.status, ['starting', 'running']),
+          inArray(sessions.status, ['starting', 'running', 'waiting_approval']),
         ),
       );
     const interruptedSessionByTask = new Map<string, string>();
@@ -1166,17 +1180,27 @@ export class SessionService {
         );
     }
 
-    const runningTasks = await this.db
-      .select({ id: tasks.id })
+    const { affectedTaskIds: expiredApprovalTasks } = await this.expirePendingCliApprovals(
+      { hostId },
+      '已失效（宿主机中断）',
+      now,
+    );
+
+    const candidateTasks = await this.db
+      .select({ id: tasks.id, status: tasks.status })
       .from(tasks)
       .where(
         and(
           eq(tasks.hostId, hostId),
-          eq(tasks.status, 'running'),
+          inArray(tasks.status, ['running', 'waiting_approval']),
           isNull(tasks.archivedAt),
         ),
       );
-    for (const t of runningTasks) {
+    let reconciledTasks = 0;
+    for (const t of candidateTasks) {
+      if (t.status === 'waiting_approval' && (await this.hasPendingBlockingApproval(t.id))) {
+        continue;
+      }
       await this.db
         .update(tasks)
         .set({ status: 'review', updatedAt: now })
@@ -1184,7 +1208,9 @@ export class SessionService {
       await this.recordExecutorMilestoneEvent(hostId, t.id, interruptedSessionByTask.get(t.id) ?? null, {
         kind: 'host_interrupted',
         reason,
-        text: '宿主机离线断连，本轮执行已中断；待宿主机恢复在线后发送消息可继续恢复',
+        text: expiredApprovalTasks.has(t.id)
+          ? '宿主机离线断连，待处理的终端审批/提问已失效；待宿主机恢复在线后发送消息可继续恢复'
+          : '宿主机离线断连，本轮执行已中断；待宿主机恢复在线后发送消息可继续恢复',
       }).catch(() => {});
       this.hub.broadcastToClients(
         createWSFrame('task.updated', {
@@ -1194,11 +1220,12 @@ export class SessionService {
           reason,
         }),
       );
+      reconciledTasks += 1;
     }
 
     return {
       interruptedSessions: liveSessions.length,
-      reconciledTasks: runningTasks.length,
+      reconciledTasks,
     };
   }
 
@@ -1223,19 +1250,20 @@ export class SessionService {
     const LIVE_SESSION_STATUSES = new Set(['starting', 'running', 'waiting_approval']);
     let interruptedOrphans = 0;
     const restartedSessionByTask = new Map<string, string>();
+    const restartedApprovalTaskIds = new Set<string>();
 
     if (opts?.hostProcessRestarted && hostId) {
+      const now = new Date();
       const liveRows = await this.db
         .select({ id: sessions.id, taskId: sessions.taskId, role: sessions.role })
         .from(sessions)
         .where(
           and(
             eq(sessions.hostId, hostId),
-            inArray(sessions.status, ['starting', 'running']),
+            inArray(sessions.status, ['starting', 'running', 'waiting_approval']),
           ),
         );
       if (liveRows.length > 0) {
-        const now = new Date();
         for (const r of liveRows) {
           this.clearSessionTimers(r.id);
           if (!isSideChannelSessionRole(r.role) && !restartedSessionByTask.has(r.taskId)) {
@@ -1252,6 +1280,14 @@ export class SessionService {
             ),
           );
         interruptedOrphans = liveRows.length;
+      }
+      const { affectedTaskIds } = await this.expirePendingCliApprovals(
+        { hostId },
+        '已失效（宿主机中断）',
+        now,
+      );
+      for (const tid of affectedTaskIds) {
+        restartedApprovalTaskIds.add(tid);
       }
     }
 
@@ -1412,54 +1448,73 @@ export class SessionService {
       }
     }
 
-    // Reconcile surviving tasks stuck at 'running' whose sessions have all ended
-    // or whose latest live session ended with an unhandled terminal error event (e.g. legacy ACP 503).
+    // Reconcile surviving tasks stuck at 'running' or 'waiting_approval' whose sessions have all ended
+    // or whose latest live session ended with an unhandled terminal error event (e.g. legacy ACP 503),
+    // and expire any orphaned non-mcp_ pending CLI approvals whose sessions are no longer live.
     let reconciledStatuses = 0;
     for (const t of survivingTasks) {
       if (droppedTaskIds.has(t.id)) continue;
-      if (t.status !== 'running') continue;
       const taskSessions = sessionsByTask.get(t.id) ?? [];
-      if (taskSessions.length === 0) continue;
 
-      for (const s of taskSessions) {
-        if (s.role === 'supervisor' || !LIVE_SESSION_STATUSES.has(s.status)) continue;
-        const sesEvents = await this.db
-          .select({
-            seq: hostEvents.seq,
-            eventType: hostEvents.eventType,
-            payloadJson: hostEvents.payloadJson,
-            createdAt: hostEvents.createdAt,
-          })
-          .from(hostEvents)
-          .where(eq(hostEvents.sessionId, s.id));
-        if (sesEvents.length === 0) continue;
-        sesEvents.sort((a, b) => {
-          const aMs = a.createdAt instanceof Date ? a.createdAt.getTime() : Date.parse(String(a.createdAt)) || 0;
-          const bMs = b.createdAt instanceof Date ? b.createdAt.getTime() : Date.parse(String(b.createdAt)) || 0;
-          if (aMs !== bMs) return aMs - bMs;
-          // Synthetic user messages have negative seq; positive host events on the same ms come after
-          return a.seq - b.seq;
-        });
-        const lastEv = sesEvents[sesEvents.length - 1];
-        if (
-          lastEv &&
-          isTerminalHostErrorPayload(
-            lastEv.eventType,
-            (lastEv.payloadJson ?? {}) as Record<string, unknown>,
-          )
-        ) {
-          await this.db
-            .update(sessions)
-            .set({ status: 'failed' })
-            .where(eq(sessions.id, s.id));
-          s.status = 'failed';
+      if (t.status === 'running' || t.status === 'waiting_approval') {
+        for (const s of taskSessions) {
+          if (isSideChannelSessionRole(s.role) || !LIVE_SESSION_STATUSES.has(s.status)) continue;
+          const sesEvents = await this.db
+            .select({
+              seq: hostEvents.seq,
+              eventType: hostEvents.eventType,
+              payloadJson: hostEvents.payloadJson,
+              createdAt: hostEvents.createdAt,
+            })
+            .from(hostEvents)
+            .where(eq(hostEvents.sessionId, s.id));
+          if (sesEvents.length === 0) continue;
+          sesEvents.sort((a, b) => {
+            const aMs = a.createdAt instanceof Date ? a.createdAt.getTime() : Date.parse(String(a.createdAt)) || 0;
+            const bMs = b.createdAt instanceof Date ? b.createdAt.getTime() : Date.parse(String(b.createdAt)) || 0;
+            if (aMs !== bMs) return aMs - bMs;
+            // Synthetic user messages have negative seq; positive host events on the same ms come after
+            return a.seq - b.seq;
+          });
+          const lastEv = sesEvents[sesEvents.length - 1];
+          if (
+            lastEv &&
+            isTerminalHostErrorPayload(
+              lastEv.eventType,
+              (lastEv.payloadJson ?? {}) as Record<string, unknown>,
+            )
+          ) {
+            await this.db
+              .update(sessions)
+              .set({ status: 'failed' })
+              .where(eq(sessions.id, s.id));
+            s.status = 'failed';
+            await this.expirePendingCliApprovals(
+              { taskId: t.id, sessionId: s.id },
+              '已失效（会话异常终止）',
+            );
+          }
         }
       }
 
-      const primarySessions = taskSessions.filter((s) => s.role !== 'supervisor');
+      const primarySessions = taskSessions.filter((s) => !isSideChannelSessionRole(s.role));
       const inspectSessions = primarySessions.length > 0 ? primarySessions : taskSessions;
       const hasLiveSession = inspectSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
+      if (!hasLiveSession) {
+        const { expiredCount } = await this.expirePendingCliApprovals(
+          { taskId: t.id },
+          opts?.hostProcessRestarted ? '已失效（宿主机中断）' : '已失效（宿主机会话已结束）',
+        );
+        if (opts?.hostProcessRestarted && expiredCount > 0) {
+          restartedApprovalTaskIds.add(t.id);
+        }
+      }
+
+      if (t.status !== 'running' && t.status !== 'waiting_approval') continue;
       if (hasLiveSession) continue;
+      if (t.status === 'waiting_approval' && (await this.hasPendingBlockingApproval(t.id))) {
+        continue;
+      }
 
       const sortedSessions = [...inspectSessions].sort((a, b) => {
         const aMs = a.startedAt instanceof Date ? a.startedAt.getTime() : Date.parse(String(a.startedAt)) || 0;
@@ -1472,12 +1527,23 @@ export class SessionService {
         .update(tasks)
         .set({ status: nextStatus, updatedAt: new Date() })
         .where(eq(tasks.id, t.id));
-      if (opts?.hostProcessRestarted && hostId && restartedSessionByTask.has(t.id)) {
-        await this.recordExecutorMilestoneEvent(hostId, t.id, restartedSessionByTask.get(t.id) ?? null, {
-          kind: 'host_interrupted',
-          reason: 'host_process_restarted',
-          text: '宿主机 cc-host 已重启，本轮执行已中断；发送任意消息可继续恢复',
-        }).catch(() => {});
+      if (
+        opts?.hostProcessRestarted &&
+        hostId &&
+        (restartedSessionByTask.has(t.id) || restartedApprovalTaskIds.has(t.id))
+      ) {
+        await this.recordExecutorMilestoneEvent(
+          hostId,
+          t.id,
+          restartedSessionByTask.get(t.id) ?? latest?.id ?? null,
+          {
+            kind: 'host_interrupted',
+            reason: 'host_process_restarted',
+            text: restartedApprovalTaskIds.has(t.id)
+              ? '宿主机 cc-host 已重启，待处理的终端审批/提问已失效；发送任意消息可继续恢复'
+              : '宿主机 cc-host 已重启，本轮执行已中断；发送任意消息可继续恢复',
+          },
+        ).catch(() => {});
       }
       this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: t.id, status: nextStatus }));
       reconciledStatuses++;
@@ -2263,7 +2329,23 @@ export class SessionService {
 
   async interruptTask(task: TaskRow, actor: string): Promise<void> {
     const latest = await this.getLatestSession(task.id);
-    if (!latest) return;
+    if (!latest) {
+      const now = new Date();
+      await this.expirePendingCliApprovals({ taskId: task.id }, '已失效（任务已手动中断）', now);
+      if (
+        (task.status === 'running' || task.status === 'waiting_approval') &&
+        !(await this.hasPendingBlockingApproval(task.id))
+      ) {
+        await this.db
+          .update(tasks)
+          .set({ status: 'review', updatedAt: now })
+          .where(eq(tasks.id, task.id));
+        this.hub.broadcastToClients(
+          createWSFrame('task.updated', { taskId: task.id, status: 'review' }),
+        );
+      }
+      return;
+    }
 
     this.clearSessionTimers(latest.id);
 
@@ -2315,10 +2397,18 @@ export class SessionService {
       .update(sessions)
       .set(closedOnHost ? { status: 'interrupted', endedAt: now } : { status: 'interrupted' })
       .where(eq(sessions.id, latest.id));
-    await this.db
-      .update(tasks)
-      .set({ status: 'review', updatedAt: now })
-      .where(eq(tasks.id, task.id));
+    await this.expirePendingCliApprovals({ taskId: task.id }, '已失效（任务已手动中断）', now);
+    const keepWaitingMcpGate =
+      task.status === 'waiting_approval' && (await this.hasPendingBlockingApproval(task.id));
+    if (!keepWaitingMcpGate) {
+      await this.db
+        .update(tasks)
+        .set({ status: 'review', updatedAt: now })
+        .where(eq(tasks.id, task.id));
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', { taskId: task.id, status: 'review' }),
+      );
+    }
     await this.recordSessionWatermark(task.id, latest.id);
     await this.usageService?.recordEstimatedTurnIfMissing(task.hostId, task.id, latest.id).catch(() => {});
     await this.pauseQueuedItems(task.id);
@@ -2887,31 +2977,61 @@ export class SessionService {
     }
   }
 
-  private async supersedePendingApprovals(taskId: string): Promise<void> {
-    const pending = await this.db
-      .select({ id: approvals.id })
-      .from(approvals)
-      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')));
-    if (pending.length === 0) return;
-    const now = new Date();
-    await this.db
-      .update(approvals)
-      .set({
-        status: 'denied',
-        decisionNote: 'superseded_by_executor_switch',
-        resolvedAt: now,
+  private async expirePendingCliApprovals(
+    filter: { hostId?: string; taskId?: string; sessionId?: string },
+    decisionNote: string,
+    now = new Date(),
+  ): Promise<{ expiredCount: number; affectedTaskIds: Set<string> }> {
+    const clauses = [eq(approvals.status, 'pending')];
+    if (filter.hostId) clauses.push(eq(approvals.hostId, filter.hostId));
+    if (filter.taskId) clauses.push(eq(approvals.taskId, filter.taskId));
+    if (filter.sessionId) clauses.push(eq(approvals.sessionId, filter.sessionId));
+
+    const pendingRows = await this.db
+      .select({
+        id: approvals.id,
+        taskId: approvals.taskId,
+        sessionId: approvals.sessionId,
+        rpcRequestId: approvals.rpcRequestId,
       })
-      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')));
-    for (const row of pending) {
+      .from(approvals)
+      .where(and(...clauses));
+
+    const cliRows = pendingRows.filter((r) => !r.rpcRequestId.startsWith('mcp_'));
+    const affectedTaskIds = new Set<string>();
+    let expiredCount = 0;
+
+    for (const row of cliRows) {
+      const claimed = await this.db
+        .update(approvals)
+        .set({
+          status: 'denied',
+          decisionNote,
+          resolvedAt: now,
+        })
+        .where(and(eq(approvals.id, row.id), eq(approvals.status, 'pending')))
+        .returning({ id: approvals.id });
+      if (claimed.length === 0) continue;
+      expiredCount += 1;
+      affectedTaskIds.add(row.taskId);
       this.hub.broadcastToClients(
         createWSFrame('approval.updated', {
           approvalId: row.id,
-          taskId,
+          taskId: row.taskId,
+          sessionId: row.sessionId,
           status: 'denied',
-          decisionNote: 'superseded_by_executor_switch',
+          decision: 'deny',
+          note: decisionNote,
+          decisionNote,
         }),
       );
     }
+
+    return { expiredCount, affectedTaskIds };
+  }
+
+  private async supersedePendingApprovals(taskId: string): Promise<void> {
+    await this.expirePendingCliApprovals({ taskId }, 'superseded_by_executor_switch');
   }
 
   private async recordExecutorMilestoneEvent(
@@ -6454,12 +6574,21 @@ export class SessionService {
 
     if (!env.taskId) return;
 
+    const sessionRole = sessionRow?.role ?? null;
+    if (env.sessionId || !isSideChannelSessionRole(sessionRole)) {
+      await this.expirePendingCliApprovals(
+        env.sessionId ? { taskId: env.taskId, sessionId: env.sessionId } : { taskId: env.taskId },
+        opts?.reason === 'rate_limit'
+          ? '已失效（会话配额耗尽已终止）'
+          : '已失效（会话异常终止）',
+      ).catch(() => {});
+    }
+
     if (env.sessionId) {
       await this.recordSessionWatermark(env.taskId, env.sessionId).catch(() => {});
       await this.usageService?.recordEstimatedTurnIfMissing(hostId, env.taskId, env.sessionId).catch(() => {});
     }
 
-    const sessionRole = sessionRow?.role ?? null;
     if (!isSideChannelSessionRole(sessionRole)) {
       const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
       if (isLatest) {
@@ -6937,6 +7066,13 @@ export class SessionService {
           }
         }
 
+        if (env.taskId && env.sessionId) {
+          await this.expirePendingCliApprovals(
+            { taskId: env.taskId, sessionId: env.sessionId },
+            '已失效（宿主机会话已释放）',
+          ).catch(() => {});
+        }
+
         if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
@@ -6945,7 +7081,12 @@ export class SessionService {
               .from(tasks)
               .where(eq(tasks.id, env.taskId))
               .limit(1);
-            if (currentTask && currentTask.status === 'running') {
+            const shouldSettleToReview =
+              currentTask &&
+              (currentTask.status === 'running' ||
+                (currentTask.status === 'waiting_approval' &&
+                  !(await this.hasPendingBlockingApproval(env.taskId))));
+            if (shouldSettleToReview) {
               await this.db
                 .update(tasks)
                 .set({ status: 'review', updatedAt: new Date() })
@@ -6955,6 +7096,7 @@ export class SessionService {
               createWSFrame('task.updated', {
                 taskId: env.taskId,
                 sessionId: env.sessionId,
+                ...(shouldSettleToReview ? { status: 'review' } : {}),
                 sessionStatus: 'released',
                 releaseReason,
               }),
@@ -6965,6 +7107,10 @@ export class SessionService {
 
       if (env.taskId && statusStr === 'idle') {
         if (env.sessionId) {
+          await this.expirePendingCliApprovals(
+            { taskId: env.taskId, sessionId: env.sessionId },
+            '已失效（本轮对话已结束）',
+          ).catch(() => {});
           this.cancelExtendedAcpTurnWatcher(env.sessionId);
           const nowMs = Date.now();
           this.lastSessionActivity.set(env.sessionId, {

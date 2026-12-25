@@ -14,9 +14,11 @@ import (
 )
 
 type windowsSession struct {
+	mu       sync.Mutex
+	closed   bool
 	hpc      windows.Handle
-	inWrite  windows.Handle
-	outRead  windows.Handle
+	inFile   *os.File
+	outFile  *os.File
 	proc     windows.Handle
 	thread   windows.Handle
 	attrList *windows.ProcThreadAttributeListContainer
@@ -144,8 +146,8 @@ func startPlatformPTY(opts OpenOptions) (platformSession, error) {
 
 	return &windowsSession{
 		hpc:      hpc,
-		inWrite:  inWrite,
-		outRead:  outRead,
+		inFile:   os.NewFile(uintptr(inWrite), "conpty-in"),
+		outFile:  os.NewFile(uintptr(outRead), "conpty-out"),
 		proc:     pi.Process,
 		thread:   pi.Thread,
 		attrList: attrList,
@@ -156,32 +158,32 @@ func (s *windowsSession) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	var n uint32
-	err := windows.ReadFile(s.outRead, p, &n, nil)
+	n, err := s.outFile.Read(p)
 	if err != nil {
 		if n > 0 {
-			return int(n), nil
+			return n, nil
 		}
 		return 0, io.EOF
 	}
 	if n == 0 {
 		return 0, io.EOF
 	}
-	return int(n), nil
+	return n, nil
 }
 
 func (s *windowsSession) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	var n uint32
-	if err := windows.WriteFile(s.inWrite, p, &n, nil); err != nil {
-		return int(n), err
-	}
-	return int(n), nil
+	return s.inFile.Write(p)
 }
 
 func (s *windowsSession) Resize(cols, rows int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return io.ErrClosedPipe
+	}
 	return windows.ResizePseudoConsole(s.hpc, windows.Coord{X: int16(cols), Y: int16(rows)})
 }
 
@@ -198,10 +200,15 @@ func (s *windowsSession) WaitExitCode() int {
 
 func (s *windowsSession) Close() error {
 	s.once.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		hpc := s.hpc
+		s.mu.Unlock()
+
 		_ = windows.TerminateProcess(s.proc, 0)
-		windows.ClosePseudoConsole(s.hpc)
-		_ = windows.CloseHandle(s.inWrite)
-		_ = windows.CloseHandle(s.outRead)
+		windows.ClosePseudoConsole(hpc)
+		_ = s.inFile.Close()
+		_ = s.outFile.Close()
 		_ = s.WaitExitCode()
 		_ = windows.CloseHandle(s.thread)
 		_ = windows.CloseHandle(s.proc)

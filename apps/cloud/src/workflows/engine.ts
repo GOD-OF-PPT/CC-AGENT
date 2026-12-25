@@ -447,6 +447,7 @@ export class WorkflowEngine {
   private teamService: TeamService | null = null;
   private channelService: ModelChannelService | null = null;
   private readonly activeStepsBySession = new Map<string, ActiveStepTracker>();
+  private readonly reconcilingRunIds = new Set<string>();
   private readonly switchingTasks = new Set<string>();
   private readonly handledAutoSwitchSessions = new Set<string>();
 
@@ -465,8 +466,10 @@ export class WorkflowEngine {
     this.contextService = contextService;
     this.push = push;
     this.hub.onHostEvent((hostId, env) => this.handleHostEvent(hostId, env));
-    this.hub.onHostOnline?.((hostId) => {
-      void this.reconcileRunningWorkflows(hostId).catch(() => {});
+    this.hub.onHostOnline?.((hostId, meta) => {
+      void this.reconcileRunningWorkflows(hostId, {
+        hostProcessRestarted: Boolean(meta?.processRestarted),
+      }).catch(() => {});
     });
     this.sessionService.onSoftBudgetExceeded(({ taskId, sessionId }) => {
       void (async () => {
@@ -557,10 +560,12 @@ export class WorkflowEngine {
   /** Self-heals `running` workflow runs across Cloud restarts and Host disconnects. */
   async reconcileRunningWorkflows(
     hostId?: string,
+    opts?: { hostProcessRestarted?: boolean },
   ): Promise<{ rehydrated: number; pausedInterrupted: number; advancedSettled: number }> {
     const runningRuns = await this.db.select().from(workflowRuns).where(eq(workflowRuns.status, 'running'));
     if (runningRuns.length === 0) return { rehydrated: 0, pausedInterrupted: 0, advancedSettled: 0 };
 
+    const hostProcessRestarted = Boolean(opts?.hostProcessRestarted);
     let rehydrated = 0;
     let pausedInterrupted = 0;
     let advancedSettled = 0;
@@ -571,9 +576,17 @@ export class WorkflowEngine {
       }
       const now = new Date();
       if (stepRunId) {
-        await this.db.update(stepRuns).set({ status: 'paused', verdict: 'INTERRUPTED', endedAt: now }).where(eq(stepRuns.id, stepRunId));
+        await this.db
+          .update(stepRuns)
+          .set({ status: 'paused', verdict: 'INTERRUPTED', endedAt: now })
+          .where(and(eq(stepRuns.id, stepRunId), eq(stepRuns.status, 'running')));
       }
-      await this.db.update(workflowRuns).set({ status: 'paused', currentStepIndex: stepIndex }).where(eq(workflowRuns.id, runId));
+      const transitioned = await this.db
+        .update(workflowRuns)
+        .set({ status: 'paused', currentStepIndex: stepIndex })
+        .where(and(eq(workflowRuns.id, runId), eq(workflowRuns.status, 'running')))
+        .returning({ id: workflowRuns.id });
+      if (transitioned.length === 0) return;
       await this.db.update(tasks).set({ status: 'review', updatedAt: now }).where(eq(tasks.id, taskId));
       this.hub.broadcastToClients(
         createWSFrame('task.updated', {
@@ -581,62 +594,78 @@ export class WorkflowEngine {
           workflowRunId: runId,
           workflowStatus: 'paused',
           status: 'review',
-          pauseReason: '宿主机断连或服务重启导致当前步骤中断，工作流已安全暂停，可一键继续运行',
+          pauseReason: hostProcessRestarted
+            ? '宿主机进程重启导致当前步骤中断，工作流已安全暂停，可一键继续运行'
+            : '宿主机断连或服务重启导致当前步骤中断，工作流已安全暂停，可一键继续运行',
         }),
       );
       pausedInterrupted += 1;
     };
 
     for (const run of runningRuns) {
-      const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
-      if (!task) {
-        await this.db.update(workflowRuns).set({ status: 'cancelled', endedAt: new Date() }).where(eq(workflowRuns.id, run.id));
-        continue;
-      }
-      if (hostId && task.hostId !== hostId) continue;
-
-      const [activeStepRun] = await this.db
-        .select()
-        .from(stepRuns)
-        .where(and(eq(stepRuns.workflowRunId, run.id), eq(stepRuns.status, 'running')))
-        .orderBy(desc(stepRuns.startedAt))
-        .limit(1);
-      if (!activeStepRun || !activeStepRun.sessionId) {
-        await pauseInterruptedRun(run.id, task.id, run.currentStepIndex ?? 0, activeStepRun?.id);
-        continue;
-      }
-
-      const [ses] = await this.db.select().from(sessions).where(eq(sessions.id, activeStepRun.sessionId)).limit(1);
-      if (ses && (ses.status === 'starting' || ses.status === 'running')) {
-        if (!this.activeStepsBySession.has(ses.id) && (await this.rehydrateStepTrackerForSession(ses.id))) rehydrated += 1;
-        continue;
-      }
-
-      if (ses && (ses.status === 'idle' || ses.status === 'completed')) {
-        if (!this.hub.isHostOnline(task.hostId)) continue;
-        const existingTracker = this.activeStepsBySession.get(ses.id);
-        this.activeStepsBySession.delete(ses.id);
-        const steps = existingTracker?.steps ?? (await this.loadWorkflowStepsForTask(task, run.workflowId));
-        if (steps.length > 0) {
-          const collectedText =
-            existingTracker && existingTracker.collectedText.length > 0
-              ? existingTracker.collectedText
-              : await this.loadPersistedSessionAssistantText(ses.id);
-          await this.completeWorkflowStep({
-            workflowRunId: run.id,
-            stepRunId: activeStepRun.id,
-            taskId: task.id,
-            stepIndex: activeStepRun.stepIndex,
-            iteration: activeStepRun.iteration,
-            steps,
-            collectedText,
-          });
-          advancedSettled += 1;
+      if (this.reconcilingRunIds.has(run.id)) continue;
+      this.reconcilingRunIds.add(run.id);
+      try {
+        const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
+        if (!task) {
+          for (const [sid, tracker] of this.activeStepsBySession.entries()) {
+            if (tracker.workflowRunId === run.id) this.activeStepsBySession.delete(sid);
+          }
+          await this.db.update(workflowRuns).set({ status: 'cancelled', endedAt: new Date() }).where(eq(workflowRuns.id, run.id));
+          continue;
         }
-        continue;
-      }
+        if (hostId && task.hostId !== hostId) continue;
 
-      await pauseInterruptedRun(run.id, task.id, activeStepRun.stepIndex, activeStepRun.id);
+        const [activeStepRun] = await this.db
+          .select()
+          .from(stepRuns)
+          .where(and(eq(stepRuns.workflowRunId, run.id), eq(stepRuns.status, 'running')))
+          .orderBy(desc(stepRuns.startedAt))
+          .limit(1);
+        if (!activeStepRun || !activeStepRun.sessionId) {
+          await pauseInterruptedRun(run.id, task.id, run.currentStepIndex ?? 0, activeStepRun?.id);
+          continue;
+        }
+
+        const [ses] = await this.db.select().from(sessions).where(eq(sessions.id, activeStepRun.sessionId)).limit(1);
+        const isLiveSessionStatus =
+          Boolean(ses) &&
+          (ses!.status === 'starting' || ses!.status === 'running' || ses!.status === 'waiting_approval');
+        if (isLiveSessionStatus && !hostProcessRestarted) {
+          if (!this.activeStepsBySession.has(ses!.id) && (await this.rehydrateStepTrackerForSession(ses!.id))) {
+            rehydrated += 1;
+          }
+          continue;
+        }
+
+        if (ses && (ses.status === 'idle' || ses.status === 'completed' || ses.status === 'released')) {
+          if (!this.hub.isHostOnline(task.hostId)) continue;
+          const existingTracker = this.activeStepsBySession.get(ses.id);
+          this.activeStepsBySession.delete(ses.id);
+          const steps = existingTracker?.steps ?? (await this.loadWorkflowStepsForTask(task, run.workflowId));
+          if (steps.length > 0) {
+            const collectedText =
+              existingTracker && existingTracker.collectedText.length > 0
+                ? existingTracker.collectedText
+                : await this.loadPersistedSessionAssistantText(ses.id);
+            await this.completeWorkflowStep({
+              workflowRunId: run.id,
+              stepRunId: activeStepRun.id,
+              taskId: task.id,
+              stepIndex: activeStepRun.stepIndex,
+              iteration: activeStepRun.iteration,
+              steps,
+              collectedText,
+            });
+            advancedSettled += 1;
+          }
+          continue;
+        }
+
+        await pauseInterruptedRun(run.id, task.id, activeStepRun.stepIndex, activeStepRun.id);
+      } finally {
+        this.reconcilingRunIds.delete(run.id);
+      }
     }
 
     return { rehydrated, pausedInterrupted, advancedSettled };

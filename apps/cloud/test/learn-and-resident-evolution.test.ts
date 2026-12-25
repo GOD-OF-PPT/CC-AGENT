@@ -58,16 +58,31 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       'go -C host test ./...',
     ]);
 
-    // When only Cloud/Web src files changed without a touched test file, map to module's canonical targeted suite
+    // When only Cloud/Web src or CSS files changed without a touched test file, map to each module's canonical suite(s)
     const mappedOnly = deriveDiffTargetedTestCommands(
       ccWinProj,
       ['apps/cloud/src/hosts/hub.ts', 'apps/web/src/styles/theme.css'],
       ['pnpm protocol:check', 'pnpm typecheck'],
     );
     expect(mappedOnly).toEqual([
-      'pnpm --filter @cc-agent/web exec vitest run src/lib/theme.test.tsx',
+      'pnpm --filter @cc-agent/web exec vitest run src/lib/theme.test.tsx src/components/layout/mobileResponsive.test.tsx',
       'pnpm --filter @cc-agent/cloud exec vitest run test/pg-safe-json-and-hub.test.ts',
     ]);
+
+    expect(
+      deriveDiffTargetedTestCommands(
+        ccWinProj,
+        ['apps/web/src/features/plans/PlanApprovalPage.tsx', 'apps/web/src/features/review/DiffReviewView.tsx'],
+        ['pnpm protocol:check', 'pnpm typecheck'],
+      ),
+    ).toEqual([
+      'pnpm --filter @cc-agent/web exec vitest run src/features/workbench/InteractionBoundaries.test.tsx src/features/review/DiffReviewView.test.tsx',
+    ]);
+
+    // Root bundler/package config outside apps/web/src/ still runs full web test suite
+    expect(
+      deriveDiffTargetedTestCommands(ccWinProj, ['apps/web/vite.config.ts'], ['pnpm typecheck']),
+    ).toEqual(['pnpm --filter @cc-agent/web run test']);
 
     // Non-CC-AGENT projects must keep only their own configured verifyCommands
     expect(
@@ -2608,6 +2623,243 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? '')}`)).toEqual([
         'git.worktree.finish:merge',
       ]);
+    });
+
+    it('rescues ACP released broad-discovery & sandbox-repair runs in reconcileStaleRuns and releases claimed findings on orphaned verifying runs', async () => {
+      const { eq: eqOp } = await import('drizzle-orm');
+      const {
+        hostEvents: hostEventsTable,
+        projectOptimizationFindings: findingsTable,
+        projectOptimizationRuns: runsTable,
+        projects: projectsTable,
+        sessions: sessionsTable,
+        tasks: tasksTable,
+      } = await import('../src/db/schema.js');
+      const {
+        BROAD_DISCOVERY_DIMENSION,
+        canonicalProjectRepoKey,
+        PROJECT_DISCOVERY_ROLE,
+        PROJECT_OPTIMIZER_ROLE,
+        PROJECT_OPTIMIZER_SOURCE,
+      } = await import('../src/learning/projectOptimizer.js');
+
+      const db = server.dbHandle.db;
+      const recProjId = 'prj_acp_released_reconcile';
+      const staleTs = new Date(Date.now() - 10 * 60_000);
+      await db.insert(projectsTable).values({
+        id: recProjId,
+        hostId,
+        name: 'acp-reconcile-repo',
+        repoPath: '/tmp/acp-reconcile-repo',
+        defaultBranch: 'main',
+        safeCommandsJson: [],
+        createdAt: staleTs,
+        updatedAt: staleTs,
+      });
+      const ensureCfgRes = await apiJson(`/api/learnings/projects/${recProjId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: false,
+          disposalPolicy: 'auto_merge_low_risk',
+          executionMode: 'isolated_worktree',
+          verifyCommands: ['pnpm typecheck'],
+        },
+      });
+      expect(ensureCfgRes.status).toBe(200);
+      const repoKey = canonicalProjectRepoKey({
+        name: 'acp-reconcile-repo',
+        repoPath: '/tmp/acp-reconcile-repo',
+      });
+
+      // 1. Orphaned `verifying` run whose candidateTask was deleted (`ON DELETE SET NULL` -> candidateTaskId: null)
+      //    MUST release claimed `in_progress` findings instead of leaking them permanently!
+      const orphanRunId = 'por_orphan_verifying_lock';
+      const leakedFindingId = 'pof_orphan_verifying_lock';
+      await db.insert(runsTable).values({
+        id: orphanRunId,
+        projectId: recProjId,
+        hostId,
+        candidateTaskId: null,
+        sessionId: null,
+        auditDimension: 'cloud-reliability',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        status: 'verifying',
+        disposalPolicy: 'auto_merge_low_risk',
+        gateReportJson: { runKind: 'sandbox_repair', claimedFindingIds: [leakedFindingId] },
+        summary: '验证中',
+        createdAt: staleTs,
+      });
+      await db.insert(findingsTable).values({
+        id: leakedFindingId,
+        projectId: recProjId,
+        canonicalRepoKey: repoKey,
+        fingerprint: 'fp_orphan_verifying_lock',
+        auditDimension: 'cloud-reliability',
+        surface: 'boundary',
+        disposalTrack: 'auto_fix',
+        severity: 'high',
+        title: '孤儿 verifying 锁释放回归',
+        description: '重启对账应自动释放 in_progress 认领锁',
+        evidence: 'projectOptimizer.ts:reconcileStaleRuns',
+        filePathsJson: ['apps/cloud/src/learning/projectOptimizer.ts'],
+        status: 'in_progress',
+        claimedRunId: orphanRunId,
+        attemptCount: 1,
+        createdAt: staleTs,
+        updatedAt: staleTs,
+      });
+
+      const triggerReconcile1 = await apiJson(`/api/learnings/projects/${recProjId}/optimizer`);
+      expect(triggerReconcile1.status).toBe(200);
+      const [orphanAfter] = await db.select().from(runsTable).where(eqOp(runsTable.id, orphanRunId));
+      const [releasedFinding] = await db.select().from(findingsTable).where(eqOp(findingsTable.id, leakedFindingId));
+      expect(orphanAfter?.status).toBe('gate_failed');
+      expect(releasedFinding?.status).toBe('open');
+      expect(releasedFinding?.claimedRunId).toBeNull();
+
+      // 2. Broad-discovery ACP session converted to `status = 'released'` after 90s idle timeout
+      //    MUST still ingest `<OPTIMIZATION_FINDINGS_JSON>` instead of being discarded!
+      const discTaskId = 'tsk_disc_acp_released';
+      const discSesId = 'ses_disc_acp_released';
+      const discRunId = 'por_disc_acp_released';
+      await db.insert(tasksTable).values({
+        id: discTaskId,
+        projectId: recProjId,
+        hostId,
+        title: 'ACP released discovery',
+        description: '',
+        mode: 'main_dir',
+        baseBranch: 'main',
+        branchName: 'main',
+        worktreePath: '/tmp/acp-reconcile-repo',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        status: 'review',
+        source: PROJECT_OPTIMIZER_SOURCE,
+        role: PROJECT_DISCOVERY_ROLE,
+        createdAt: staleTs,
+        updatedAt: staleTs,
+      });
+      await db.insert(sessionsTable).values({
+        id: discSesId,
+        taskId: discTaskId,
+        hostId,
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        role: PROJECT_DISCOVERY_ROLE,
+        status: 'released',
+        startedAt: staleTs,
+        endedAt: new Date(),
+      });
+      await db.insert(hostEventsTable).values({
+        id: 'hev_disc_acp_released',
+        hostId,
+        seq: 88001,
+        taskId: discTaskId,
+        sessionId: discSesId,
+        eventType: 'message',
+        payloadJson: {
+          role: 'assistant',
+          text: '扫描完成。\n<OPTIMIZATION_FINDINGS_JSON>[{"title":"ACP released 扫描产物保留验证","description":"会话空闲90秒释放后仍须正常入池","evidence":"reconcileStaleRuns","filePaths":["src/index.ts"],"surface":"boundary","severity":"high","disposalTrack":"auto_fix"}]</OPTIMIZATION_FINDINGS_JSON>',
+        },
+      });
+      await db.insert(runsTable).values({
+        id: discRunId,
+        projectId: recProjId,
+        hostId,
+        candidateTaskId: discTaskId,
+        sessionId: discSesId,
+        auditDimension: BROAD_DISCOVERY_DIMENSION,
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        status: 'running',
+        disposalPolicy: 'auto_merge_low_risk',
+        gateReportJson: { runKind: 'broad_discovery' },
+        summary: '扫描中',
+        createdAt: staleTs,
+      });
+
+      const triggerReconcile2 = await apiJson(`/api/learnings/projects/${recProjId}/optimizer`);
+      expect(triggerReconcile2.status).toBe(200);
+      for (let i = 0; i < 40; i++) {
+        const [r] = await db.select().from(runsTable).where(eqOp(runsTable.id, discRunId));
+        if (r?.status === 'clean_noop') break;
+        await new Promise((res) => setTimeout(res, 25));
+      }
+      const [discAfter] = await db.select().from(runsTable).where(eqOp(runsTable.id, discRunId));
+      expect(discAfter?.status).toBe('clean_noop');
+      expect((discAfter?.gateReportJson as { discoveredFindingsCount?: number })?.discoveredFindingsCount).toBe(1);
+
+      // 3. Sandbox-repair ACP session converted to `status = 'released'` MUST enter Gate 1–4 & auto-merge!
+      const repTaskId = 'tsk_rep_acp_released';
+      const repSesId = 'ses_rep_acp_released';
+      const repRunId = 'por_rep_acp_released';
+      await db.insert(tasksTable).values({
+        id: repTaskId,
+        projectId: recProjId,
+        hostId,
+        title: 'ACP released repair',
+        description: '',
+        mode: 'worktree',
+        baseBranch: 'main',
+        branchName: 'agent/tsk_rep_acp_released',
+        worktreePath: '/tmp/wt/tsk_rep_acp_released',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        status: 'review',
+        source: PROJECT_OPTIMIZER_SOURCE,
+        role: PROJECT_OPTIMIZER_ROLE,
+        createdAt: staleTs,
+        updatedAt: staleTs,
+      });
+      await db.insert(sessionsTable).values({
+        id: repSesId,
+        taskId: repTaskId,
+        hostId,
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        role: PROJECT_OPTIMIZER_ROLE,
+        status: 'released',
+        startedAt: staleTs,
+        endedAt: new Date(),
+      });
+      await db
+        .update(findingsTable)
+        .set({ status: 'in_progress', claimedRunId: repRunId })
+        .where(eqOp(findingsTable.id, leakedFindingId));
+      await db.insert(runsTable).values({
+        id: repRunId,
+        projectId: recProjId,
+        hostId,
+        candidateTaskId: repTaskId,
+        sessionId: repSesId,
+        auditDimension: 'cloud-reliability',
+        branchName: 'agent/tsk_rep_acp_released',
+        worktreePath: '/tmp/wt/tsk_rep_acp_released',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        status: 'running',
+        disposalPolicy: 'auto_merge_low_risk',
+        gateReportJson: { runKind: 'sandbox_repair', claimedFindingIds: [leakedFindingId] },
+        summary: '修复中',
+        createdAt: staleTs,
+      });
+
+      mockVerifyShouldPass = true;
+      mockDiffError = null;
+      const triggerReconcile3 = await apiJson(`/api/learnings/projects/${recProjId}/optimizer`);
+      expect(triggerReconcile3.status).toBe(200);
+      for (let i = 0; i < 60; i++) {
+        const [r] = await db.select().from(runsTable).where(eqOp(runsTable.id, repRunId));
+        if (r?.status === 'auto_merged' || r?.status === 'review_ready' || r?.status === 'gate_failed') break;
+        await new Promise((res) => setTimeout(res, 30));
+      }
+      const [repAfter] = await db.select().from(runsTable).where(eqOp(runsTable.id, repRunId));
+      const [resolvedFinding] = await db.select().from(findingsTable).where(eqOp(findingsTable.id, leakedFindingId));
+      expect(repAfter?.status).toBe('auto_merged');
+      expect(resolvedFinding?.status).toBe('resolved');
+      expect(resolvedFinding?.resolvedRunId).toBe(repRunId);
     });
   });
 });

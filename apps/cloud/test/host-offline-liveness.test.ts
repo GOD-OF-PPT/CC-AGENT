@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { createDb } from '../src/db/index.js';
-import { externalSessions, hosts, projects, sessions, tasks } from '../src/db/schema.js';
+import { approvals, externalSessions, hostEvents, hosts, projects, sessions, tasks } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -428,5 +428,368 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
     } finally {
       await dbHandle.close();
     }
+  });
+
+  it('expires non-mcp_ approvals and converges waiting_approval tasks across offline grace, cc-host restart, manual interrupt & quota exhaustion while protecting mcp_ gates', async () => {
+    const { hostId, deviceToken } = await pairHost('Waiting-Approval-Reconcile-Host');
+
+    const connectHost = async (lastSeq: number) => {
+      const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+        headers: { Authorization: `Bearer ${deviceToken}` },
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      ws.on('message', (raw) => {
+        try {
+          const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (
+            frame.id &&
+            (frame.type === 'session.interrupt' || frame.type === 'session.close')
+          ) {
+            ws.send(
+              JSON.stringify({
+                ...createWSFrame('session.response', { ok: true }),
+                id: frame.id,
+              }),
+            );
+          }
+        } catch {
+          // ignore
+        }
+      });
+      ws.send(
+        JSON.stringify(
+          createWSFrame('host.hello', {
+            hostId,
+            name: 'Waiting-Approval-Reconcile-Host',
+            os: 'windows',
+            arch: 'amd64',
+            version: '0.4.25',
+            lastSeq,
+            capabilities: ['session.release_lock'],
+            clis: [],
+          }),
+        ),
+      );
+      await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null));
+      return ws;
+    };
+
+    let hostWs = await connectHost(0);
+
+    await server.dbHandle.db.insert(projects).values({
+      id: 'prj_wait_apr_1',
+      hostId,
+      name: 'wait-apr-demo',
+      repoPath: 'E:\\githome\\demo',
+      defaultBranch: 'main',
+      safeCommandsJson: [],
+    });
+
+    // 1. Seed CLI waiting_approval task + stateless mcp_ waiting_approval task
+    await server.dbHandle.db.insert(tasks).values([
+      {
+        id: 't_wait_cli_offline',
+        projectId: 'prj_wait_apr_1',
+        hostId,
+        title: 'CLI Waiting Approval Before Offline',
+        description: 'test',
+        status: 'waiting_approval',
+        harness: 'codex',
+        model: 'gpt-5.4',
+      },
+      {
+        id: 't_wait_mcp_offline',
+        projectId: 'prj_wait_apr_1',
+        hostId,
+        title: 'Stateless MCP Gate Before Offline',
+        description: 'test',
+        status: 'waiting_approval',
+        harness: 'codex',
+        model: 'gpt-5.4',
+      },
+    ]);
+    await server.dbHandle.db.insert(sessions).values({
+      id: 'ses_wait_cli_offline',
+      taskId: 't_wait_cli_offline',
+      hostId,
+      harness: 'codex',
+      model: 'gpt-5.4',
+      status: 'running',
+    });
+    await server.dbHandle.db.insert(approvals).values([
+      {
+        id: 'apr_cli_offline_1',
+        taskId: 't_wait_cli_offline',
+        sessionId: 'ses_wait_cli_offline',
+        hostId,
+        harness: 'codex',
+        rpcRequestId: 'rpc_cli_offline_1',
+        category: 'tool_permission',
+        title: '高危命令审批',
+        status: 'pending',
+      },
+      {
+        id: 'apr_mcp_offline_1',
+        taskId: 't_wait_mcp_offline',
+        sessionId: 'mcp_t_wait_mcp_offline',
+        hostId,
+        harness: 'codex',
+        rpcRequestId: 'mcp_apr_offline_1',
+        category: 'ask_human',
+        title: '人工门禁确认',
+        status: 'pending',
+      },
+    ]);
+
+    // Disconnect host; immediately inside grace window (250ms), deciding CLI approval returns 503 and rolls back pending
+    hostWs.close();
+    await waitFor(async () => (!server.hub.isHostOnline(hostId) ? true : null));
+
+    const duringGrace = await apiJson<{ error: string }>('/api/approvals/apr_cli_offline_1/decide', {
+      method: 'POST',
+      body: { decision: 'allow_once' },
+    });
+    expect(duringGrace.status).toBe(503);
+    const [pendingInGrace] = await server.dbHandle.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, 'apr_cli_offline_1'));
+    expect(pendingInGrace?.status).toBe('pending');
+
+    // Past offlineTaskGraceMs (250ms): CLI approval invalidated + task -> review + host_interrupted event, while mcp_ stays pending!
+    await waitFor(async () => {
+      const [cliAp] = await server.dbHandle.db
+        .select()
+        .from(approvals)
+        .where(eq(approvals.id, 'apr_cli_offline_1'));
+      const [cliTask] = await server.dbHandle.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, 't_wait_cli_offline'));
+      return cliAp?.status === 'denied' && cliTask?.status === 'review' ? true : null;
+    }, 5_000);
+
+    const [expiredCliAp] = await server.dbHandle.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, 'apr_cli_offline_1'));
+    expect(expiredCliAp?.decisionNote).toBe('已失效（宿主机中断）');
+
+    const interruptedEvents = await server.dbHandle.db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, 't_wait_cli_offline'));
+    expect(
+      interruptedEvents.some(
+        (ev) => (ev.payloadJson as { kind?: string } | null)?.kind === 'host_interrupted',
+      ),
+    ).toBe(true);
+
+    const [protectedMcpAp] = await server.dbHandle.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, 'apr_mcp_offline_1'));
+    const [protectedMcpTask] = await server.dbHandle.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, 't_wait_mcp_offline'));
+    expect(protectedMcpAp?.status).toBe('pending');
+    expect(protectedMcpTask?.status).toBe('waiting_approval');
+
+    // 2. Reconnect host, emit a positive seq event so lastAckSeq > 0, then simulate cc-host process restart (lastSeq=0)
+    hostWs = await connectHost(0);
+    await server.dbHandle.db.insert(tasks).values({
+      id: 't_wait_restart_1',
+      projectId: 'prj_wait_apr_1',
+      hostId,
+      title: 'CLI Waiting Approval Across Host Restart',
+      description: 'test',
+      status: 'waiting_approval',
+      harness: 'codex',
+      model: 'gpt-5.4',
+    });
+    await server.dbHandle.db.insert(sessions).values({
+      id: 'ses_wait_restart_1',
+      taskId: 't_wait_restart_1',
+      hostId,
+      harness: 'codex',
+      model: 'gpt-5.4',
+      status: 'running',
+    });
+    hostWs.send(
+      JSON.stringify(
+        createWSFrame('host.event', {
+          hostId,
+          taskId: 't_wait_restart_1',
+          sessionId: 'ses_wait_restart_1',
+          seq: 5,
+          eventType: 'approval_request',
+          timestamp: new Date().toISOString(),
+          payload: {
+            rpcRequestId: 'rpc_restart_cli_1',
+            harness: 'codex',
+            category: 'user_question',
+            title: '重启前交互提问',
+            rawInput: { questions: [{ id: 'q1', question: '确认吗？', options: [{ label: '是' }] }] },
+          },
+        }),
+      ),
+    );
+    await waitFor(async () => {
+      const [ap] = await server.dbHandle.db
+        .select()
+        .from(approvals)
+        .where(eq(approvals.rpcRequestId, 'rpc_restart_cli_1'));
+      return ap?.status === 'pending' ? ap : null;
+    });
+
+    // Reconnect immediately as a fresh cc-host OS process (lastSeq = 0 < lastAckSeq = 5) BEFORE grace timer fires
+    hostWs.close();
+    await waitFor(async () => (!server.hub.isHostOnline(hostId) ? true : null));
+    hostWs = await connectHost(0);
+
+    await waitFor(async () => {
+      const [ap] = await server.dbHandle.db
+        .select()
+        .from(approvals)
+        .where(eq(approvals.rpcRequestId, 'rpc_restart_cli_1'));
+      const [tRow] = await server.dbHandle.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, 't_wait_restart_1'));
+      return ap?.status === 'denied' && tRow?.status === 'review' ? true : null;
+    }, 5_000);
+    const [restartedAp] = await server.dbHandle.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.rpcRequestId, 'rpc_restart_cli_1'));
+    expect(restartedAp?.decisionNote).toBe('已失效（宿主机中断）');
+    // Stateless mcp_ gate on the same host STILL untouched!
+    const [stillPendingMcp] = await server.dbHandle.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, 'apr_mcp_offline_1'));
+    expect(stillPendingMcp?.status).toBe('pending');
+
+    // 3. Manual interrupt + Quota exhaustion invalidate lingering non-mcp_ approvals immediately
+    await server.dbHandle.db.insert(tasks).values([
+      {
+        id: 't_wait_interrupt_1',
+        projectId: 'prj_wait_apr_1',
+        hostId,
+        title: 'Interrupted Waiting Task',
+        description: 'test',
+        status: 'waiting_approval',
+        harness: 'codex',
+        model: 'gpt-5.4',
+      },
+      {
+        id: 't_wait_quota_1',
+        projectId: 'prj_wait_apr_1',
+        hostId,
+        title: 'Quota Exhausted Waiting Task',
+        description: 'test',
+        status: 'waiting_approval',
+        harness: 'codex',
+        model: 'gpt-5.4',
+      },
+    ]);
+    await server.dbHandle.db.insert(sessions).values([
+      {
+        id: 'ses_wait_interrupt_1',
+        taskId: 't_wait_interrupt_1',
+        hostId,
+        harness: 'codex',
+        model: 'gpt-5.4',
+        status: 'running',
+      },
+      {
+        id: 'ses_wait_quota_1',
+        taskId: 't_wait_quota_1',
+        hostId,
+        harness: 'codex',
+        model: 'gpt-5.4',
+        status: 'running',
+      },
+    ]);
+    await server.dbHandle.db.insert(approvals).values([
+      {
+        id: 'apr_cli_interrupt_1',
+        taskId: 't_wait_interrupt_1',
+        sessionId: 'ses_wait_interrupt_1',
+        hostId,
+        harness: 'codex',
+        rpcRequestId: 'rpc_cli_interrupt_1',
+        category: 'tool_permission',
+        title: '中断前待审批命令',
+        status: 'pending',
+      },
+      {
+        id: 'apr_cli_quota_1',
+        taskId: 't_wait_quota_1',
+        sessionId: 'ses_wait_quota_1',
+        hostId,
+        harness: 'codex',
+        rpcRequestId: 'rpc_cli_quota_1',
+        category: 'tool_permission',
+        title: '配额耗尽前待审批命令',
+        status: 'pending',
+      },
+    ]);
+
+    const intRes = await apiJson<{ ok: boolean }>('/api/tasks/t_wait_interrupt_1/interrupt', {
+      method: 'POST',
+    });
+    expect(intRes.status).toBe(200);
+    const [intAp] = await server.dbHandle.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, 'apr_cli_interrupt_1'));
+    const [intTask] = await server.dbHandle.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, 't_wait_interrupt_1'));
+    expect(intAp?.status).toBe('denied');
+    expect(intAp?.decisionNote).toBe('已失效（任务已手动中断）');
+    expect(intTask?.status).toBe('review');
+
+    // Emit terminal quota exhaustion event on ses_wait_quota_1
+    hostWs.send(
+      JSON.stringify(
+        createWSFrame('host.event', {
+          hostId,
+          taskId: 't_wait_quota_1',
+          sessionId: 'ses_wait_quota_1',
+          seq: 6,
+          eventType: 'rate_limit',
+          timestamp: new Date().toISOString(),
+          payload: {
+            turnFailed: true,
+            message: '429 usage limit exceeded',
+          },
+        }),
+      ),
+    );
+    await waitFor(async () => {
+      const [qAp] = await server.dbHandle.db
+        .select()
+        .from(approvals)
+        .where(eq(approvals.id, 'apr_cli_quota_1'));
+      const [qTask] = await server.dbHandle.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, 't_wait_quota_1'));
+      return qAp?.status === 'denied' && qTask?.status === 'failed' ? true : null;
+    }, 5_000);
+    const [quotaAp] = await server.dbHandle.db
+      .select()
+      .from(approvals)
+      .where(eq(approvals.id, 'apr_cli_quota_1'));
+    expect(quotaAp?.decisionNote).toBe('已失效（会话配额耗尽已终止）');
+
+    hostWs.close();
   });
 });

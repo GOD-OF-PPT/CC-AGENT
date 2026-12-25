@@ -6317,6 +6317,15 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   overflow: hidden;
 }
 
+.v3-approval-receipt.remote {
+  border-color: var(--blueborder);
+}
+
+.v3-approval-receipt.expired {
+  border-style: dashed;
+  border-color: var(--line);
+}
+
 .v3-approval-receipt-head {
   width: 100%;
   display: flex;
@@ -6343,6 +6352,24 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
 
 .v3-approval-receipt-status.err {
   color: var(--red);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.v3-approval-receipt-status.warn {
+  color: var(--amber);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.v3-approval-receipt-status.info {
+  color: var(--blue);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.v3-approval-receipt-status.muted {
+  color: var(--dim);
   font-weight: 500;
   flex-shrink: 0;
 }
@@ -7364,6 +7391,13 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   border-radius: var(--radius-md);
   background: var(--surface);
   overflow: hidden;
+}
+.v3-question-receipt.status-remote {
+  border-color: var(--blueborder);
+}
+.v3-question-receipt.status-expired {
+  border-style: dashed;
+  border-color: var(--line);
 }
 .v3-question-receipt-body {
   padding: 8px 12px;
@@ -15455,6 +15489,17 @@ select.cc-input.v4-kanban-select {
   color: var(--red);
   font-size: 12px;
   line-height: 1.45;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+  word-break: break-word;
+}
+.v3-q-submit-error-text {
+  flex: 1 1 180px;
+  min-width: 0;
 }
 .cc-composer-feedback-body {
   display: inline-flex;
@@ -23715,19 +23760,46 @@ html[data-kb-open='1'] .v3-channel-form-footer {
 
 .cc-usage-date-range {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
   font-size: 11.5px;
   color: var(--dim);
+  max-width: 100%;
+  min-width: 0;
 }
 
 .cc-usage-date-input {
   width: auto !important;
-  min-width: 124px;
+  min-width: 120px;
+  max-width: 100%;
   height: 29px !important;
   padding: 0 7px !important;
   font-size: 11.5px !important;
   border-radius: 7px !important;
+}
+
+.cc-usage-date-alert {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--amber) 42%, var(--line));
+  background: color-mix(in srgb, var(--amber) 10%, var(--surface));
+  color: var(--amber);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.cc-usage-date-fix-btn {
+  height: 21px;
+  padding: 0 7px;
+  font-size: 11px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .cc-usage-kpi-grid {
@@ -24432,6 +24504,13 @@ html[data-kb-open='1'] .v3-channel-form-footer {
 }
 
 @media (max-width: 520px) {
+  .cc-usage-date-range {
+    width: 100%;
+  }
+  .cc-usage-date-input {
+    min-width: 0;
+    flex: 1 1 112px;
+  }
   .cc-usage-kpi-card,
   .cc-sub-kpi-card {
     padding: 10px 11px;

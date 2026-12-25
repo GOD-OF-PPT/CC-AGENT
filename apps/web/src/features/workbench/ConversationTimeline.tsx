@@ -57,6 +57,7 @@ import { AssistantMessageActions, UserMessageActions } from './timeline/MessageA
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
 import { SelectionToolbar } from './timeline/SelectionToolbar';
 import {
+  classifyApprovalResolution,
   ErrorRecoveryCard,
   ProposedPlanCard,
   QuestionCard,
@@ -64,6 +65,8 @@ import {
   TurnRollupCard,
   type ErrorQuickFallbackOption,
 } from './timeline/StructuredCards';
+
+export { classifyApprovalResolution };
 import {
   extractAsyncCallIdFromQuestionItemId,
   extractMarkdownQuestions,
@@ -2082,9 +2085,7 @@ function isInternalScratchArtifactPath(filePath: string): boolean {
 }
 
 function isProcessBlockForWorkSpan(b: TimelineBlock): boolean {
-  if (b.type === 'tool_single' || b.type === 'tool_group' || b.type === 'todo') return true;
-  if (b.type === 'approval' && b.approval.status !== 'pending') return true;
-  return false;
+  return b.type === 'tool_single' || b.type === 'tool_group' || b.type === 'todo';
 }
 
 function getBlockEarliestTimestamp(b: TimelineBlock): string | undefined {
@@ -2123,11 +2124,11 @@ function pickBoundedDuration(startTs?: string, endTs?: string): string | null {
 }
 
 /**
- * Pure presentation-layer grouping that collapses contiguous `reasoning + tool + todo + resolved approval`
+ * Pure presentation-layer grouping that collapses contiguous `reasoning + tool + todo`
  * process stretches between dialogue messages into a single quiet Antigravity/Codex-style `WorkSpanGroup`
- * (`已工作 Xm ›  ◔ 2/3 步`), synthesizes a turn-end file-change summary bar for external sessions without
- * Git checkpoints, and defers the turn action footer to the true end of the turn when tools trail an
- * interim status message.
+ * (`已工作 Xm ›  ◔ 2/3 步`), preserves resolved approval & question receipts as visible 1-line rows,
+ * synthesizes a turn-end file-change summary bar for external sessions without Git checkpoints,
+ * and defers the turn action footer to the true end of the turn when tools trail an interim status message.
  */
 export function groupTimelineRenderUnits(
   visibleBlocks: ReadonlyArray<TimelineBlock>,
@@ -2187,7 +2188,14 @@ export function groupTimelineRenderUnits(
     const hasTrailingWorkOrRollup =
       lastAsstIdx >= 0 &&
       (hasSyntheticChanges ||
-        slice.slice(lastAsstIdx + 1).some((b) => isProcessBlockForWorkSpan(b) || b.type === 'turn_rollup'));
+        slice
+          .slice(lastAsstIdx + 1)
+          .some(
+            (b) =>
+              isProcessBlockForWorkSpan(b) ||
+              b.type === 'turn_rollup' ||
+              (b.type === 'approval' && b.approval.status !== 'pending'),
+          ));
 
     // Compute latest timestamp in the entire turn for deferred turn footer duration
     let latestTurnTs: string | undefined;
@@ -2478,6 +2486,7 @@ function WorkSpanGroup({
             <ResolvedApprovalReceipt
               key={apBlock.id}
               approval={apBlock.approval}
+              onOpenFilePath={onOpenFilePath}
               onToggleExpand={onToggleExpand}
               forceExpand={forceExpand}
             />
@@ -2565,23 +2574,52 @@ function SyntheticTurnChangesCard({
   );
 }
 
-function ResolvedApprovalReceipt({
+export function ResolvedApprovalReceipt({
   approval,
+  onOpenFilePath,
   onToggleExpand,
   forceExpand = false,
 }: {
   approval: TaskDetailResponse['approvals'][number];
+  onOpenFilePath?: (filePath: string, line?: number) => void;
   onToggleExpand?: () => void;
   forceExpand?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const isOpen = forceExpand || open;
-  const isAllowed = approval.status === 'allowed';
+  const apQuestions = useMemo(
+    () => extractQuestionsFromApproval(approval.rawInputJson),
+    [approval.rawInputJson],
+  );
+  const resolution = useMemo(
+    () =>
+      classifyApprovalResolution({
+        status: approval.status,
+        decisionNote: approval.decisionNote,
+        category: approval.category,
+      }),
+    [approval.status, approval.decisionNote, approval.category],
+  );
+
+  if (apQuestions && apQuestions.length > 0) {
+    return (
+      <QuestionCard
+        questions={apQuestions}
+        interactive={false}
+        resolvedStatus={approval.status}
+        stepped={apQuestions.length > 1}
+        resolvedNote={approval.decisionNote}
+        forceExpand={forceExpand}
+        onOpenFilePath={onOpenFilePath}
+      />
+    );
+  }
+
   const dayTime = formatDayAwareTime(approval.resolvedAt || approval.requestedAt);
-  const hasDetail = Boolean(approval.commandText || approval.filePath || approval.decisionNote);
+  const hasDetail = Boolean(approval.commandText || approval.filePath || resolution.displayNote);
 
   return (
-    <div className={`v3-approval-receipt ${isAllowed ? 'allowed' : 'denied'}`}>
+    <div className={`v3-approval-receipt ${resolution.surfaceStateClass}`}>
       <button
         type="button"
         className="v3-approval-receipt-head"
@@ -2598,8 +2636,8 @@ function ResolvedApprovalReceipt({
         ) : (
           <span className="v3-tool-chev">·</span>
         )}
-        <span className={`v3-approval-receipt-status ${isAllowed ? 'ok' : 'err'}`}>
-          {isAllowed ? '已允许' : '已拒绝'}
+        <span className={`v3-approval-receipt-status ${resolution.receiptTone}`}>
+          {resolution.approvalLabel}
         </span>
         <span className="v3-approval-receipt-title">{approval.title}</span>
         {dayTime && (
@@ -2613,8 +2651,8 @@ function ResolvedApprovalReceipt({
           {(approval.commandText || approval.filePath) && (
             <pre className="v3-tool-pre mono">{approval.commandText || approval.filePath}</pre>
           )}
-          {approval.decisionNote && (
-            <div className="v3-approval-receipt-note">备注：{approval.decisionNote}</div>
+          {resolution.displayNote && (
+            <div className="v3-approval-receipt-note">备注：{resolution.displayNote}</div>
           )}
         </div>
       )}
@@ -3669,6 +3707,7 @@ export function ConversationTimeline({
                   <div data-block-id={block.id}>
                     <ResolvedApprovalReceipt
                       approval={ap}
+                      onOpenFilePath={onOpenFilePath}
                       onToggleExpand={detachFollow}
                       forceExpand={findOpen}
                     />
