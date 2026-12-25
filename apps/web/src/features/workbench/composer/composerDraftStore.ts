@@ -13,10 +13,60 @@ export interface ThreadTextChipsDraft {
   chips: ComposerChipItem[];
 }
 
+interface FallbackTextDraftRecord {
+  draft: ThreadTextChipsDraft;
+  diskSnapshot: string | null;
+}
+
+const NO_STORAGE_KEY: object = {};
+const READ_ERR_SNAPSHOT = '__cc_draft_read_err__';
+const fallbackTextDraftsByStorage = new WeakMap<object, Map<string, FallbackTextDraftRecord>>();
+
 const memoryAttachments = new Map<string, ComposerAttachment[]>();
 const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const pendingWritePayloads = new Map<string, ComposerAttachment[]>();
 let flushListenersInstalled = false;
+
+function resolveLocalStorage(): { key: object; api: Storage | null } {
+  try {
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null;
+    if (storage && typeof storage === 'object') {
+      return { key: storage, api: storage };
+    }
+  } catch {
+    // SecurityError when accessing localStorage getter
+  }
+  return { key: NO_STORAGE_KEY, api: null };
+}
+
+function getDraftFallbackMap(storageKey: object): Map<string, FallbackTextDraftRecord> {
+  let map = fallbackTextDraftsByStorage.get(storageKey);
+  if (!map) {
+    map = new Map();
+    fallbackTextDraftsByStorage.set(storageKey, map);
+  }
+  return map;
+}
+
+function readDraftDiskSnapshot(api: Storage | null, storageKey: string): string | null {
+  if (!api) return READ_ERR_SNAPSHOT;
+  try {
+    return api.getItem(storageKey);
+  } catch {
+    return READ_ERR_SNAPSHOT;
+  }
+}
+
+function cloneChips(chips: ReadonlyArray<ComposerChipItem>): ComposerChipItem[] {
+  return chips.map((c) => ({ ...c }));
+}
+
+function cloneTextChipsDraft(draft: ThreadTextChipsDraft): ThreadTextChipsDraft {
+  return {
+    prompt: draft.prompt,
+    chips: cloneChips(draft.chips),
+  };
+}
 
 export function flushPendingAttachmentDrafts(): void {
   if (pendingWritePayloads.size === 0) return;
@@ -77,14 +127,26 @@ function totalBase64Length(attachments: ReadonlyArray<ComposerAttachment>): numb
 
 export function loadThreadTextAndChips(threadKey: string): ThreadTextChipsDraft {
   if (!threadKey) return { prompt: '', chips: [] };
+  const storageKey = `${DRAFT_V3_PREFIX}${threadKey}`;
+  const storage = resolveLocalStorage();
+  const fallbackMap = getDraftFallbackMap(storage.key);
+  const fallback = fallbackMap.get(threadKey);
+  if (fallback !== undefined) {
+    if (readDraftDiskSnapshot(storage.api, storageKey) === fallback.diskSnapshot) {
+      return cloneTextChipsDraft(fallback.draft);
+    }
+    fallbackMap.delete(threadKey);
+  }
   try {
-    const raw = localStorage.getItem(`${DRAFT_V3_PREFIX}${threadKey}`);
+    const raw = storage.api ? storage.api.getItem(storageKey) : null;
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ThreadTextChipsDraft>;
-      return {
-        prompt: typeof parsed.prompt === 'string' ? parsed.prompt : '',
-        chips: Array.isArray(parsed.chips) ? parsed.chips : [],
-      };
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return {
+          prompt: typeof parsed.prompt === 'string' ? parsed.prompt : '',
+          chips: Array.isArray(parsed.chips) ? cloneChips(parsed.chips) : [],
+        };
+      }
     }
   } catch {
     // fall through to legacy text draft
@@ -101,18 +163,51 @@ export function saveThreadTextAndChips(
   chips: ComposerChipItem[],
 ): boolean {
   if (!threadKey) return true;
-  try {
-    if (!prompt && chips.length === 0) {
-      localStorage.removeItem(`${DRAFT_V3_PREFIX}${threadKey}`);
-      clearLegacyTextDraft(threadKey);
-      return true;
+  const storageKey = `${DRAFT_V3_PREFIX}${threadKey}`;
+  const storage = resolveLocalStorage();
+  const fallbackMap = getDraftFallbackMap(storage.key);
+  const safeChips = Array.isArray(chips) ? cloneChips(chips) : [];
+
+  if (!prompt && safeChips.length === 0) {
+    if (!storage.api) {
+      fallbackMap.set(threadKey, {
+        draft: { prompt: '', chips: [] },
+        diskSnapshot: READ_ERR_SNAPSHOT,
+      });
+      return false;
     }
-    localStorage.setItem(
-      `${DRAFT_V3_PREFIX}${threadKey}`,
-      JSON.stringify({ prompt, chips }),
-    );
+    try {
+      storage.api.removeItem(storageKey);
+      clearLegacyTextDraft(threadKey);
+      fallbackMap.delete(threadKey);
+      return true;
+    } catch {
+      // Tombstone prevents stale localStorage drafts from resurrecting when removeItem throws
+      fallbackMap.set(threadKey, {
+        draft: { prompt: '', chips: [] },
+        diskSnapshot: readDraftDiskSnapshot(storage.api, storageKey),
+      });
+      return false;
+    }
+  }
+
+  const nextDraft: ThreadTextChipsDraft = { prompt, chips: safeChips };
+  if (!storage.api) {
+    fallbackMap.set(threadKey, {
+      draft: nextDraft,
+      diskSnapshot: READ_ERR_SNAPSHOT,
+    });
+    return false;
+  }
+  try {
+    storage.api.setItem(storageKey, JSON.stringify(nextDraft));
+    fallbackMap.delete(threadKey);
     return true;
   } catch {
+    fallbackMap.set(threadKey, {
+      draft: nextDraft,
+      diskSnapshot: readDraftDiskSnapshot(storage.api, storageKey),
+    });
     return false;
   }
 }
@@ -125,8 +220,20 @@ async function writeAttachmentsToIdb(
   threadKey: string,
   attachments: ComposerAttachment[],
 ): Promise<void> {
+  const pruneEmptyMemoryTombstone = () => {
+    if (
+      attachments.length === 0 &&
+      memoryAttachments.get(threadKey)?.length === 0 &&
+      !pendingWritePayloads.has(threadKey)
+    ) {
+      memoryAttachments.delete(threadKey);
+    }
+  };
   const db = await openDraftDb();
-  if (!db) return;
+  if (!db) {
+    pruneEmptyMemoryTombstone();
+    return;
+  }
   await new Promise<void>((resolve) => {
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite');
@@ -138,6 +245,7 @@ async function writeAttachmentsToIdb(
         store.put(attachments, threadKey);
       }
       tx.oncomplete = () => {
+        pruneEmptyMemoryTombstone();
         db.close();
         resolve();
       };
@@ -234,12 +342,7 @@ export function clearThreadFullDraft(threadKey: string): void {
     debounceTimers.delete(threadKey);
   }
   pendingWritePayloads.delete(threadKey);
-  memoryAttachments.delete(threadKey);
-  try {
-    localStorage.removeItem(`${DRAFT_V3_PREFIX}${threadKey}`);
-    clearLegacyTextDraft(threadKey);
-  } catch {
-    // ignore
-  }
+  memoryAttachments.set(threadKey, []);
+  saveThreadTextAndChips(threadKey, '', []);
   void writeAttachmentsToIdb(threadKey, []);
 }

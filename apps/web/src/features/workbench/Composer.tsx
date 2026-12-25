@@ -128,11 +128,13 @@ import {
 } from './composer/QueueTray';
 import {
   clearAllThreadStashes,
+  clearAllThreadStashesDetailed,
   deleteThreadStashById,
   listThreadStashes,
-  popLatestThreadStash,
+  popLatestThreadStashDetailed,
   pushThreadStash,
-  takeThreadStashById,
+  pushThreadStashDetailed,
+  swapThreadStashById,
   type ThreadStashEntry,
 } from './composer/stashStore';
 import { TextPreviewModal, type TextPreviewTarget } from './timeline/TextPreviewModal';
@@ -1375,6 +1377,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
     }
     if (!appliedViaNativeUndo || elNow?.value !== nextText) {
+      if (elNow && elNow.value !== nextText) {
+        elNow.value = nextText;
+      }
       onChangePrompt(nextText);
     } else {
       onChangePrompt(nextText);
@@ -2146,15 +2151,39 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setOverflowOpen(false);
   }
 
+  function readLiveComposerDraft(): { prompt: string; chips: ComposerChipItem[] } {
+    const domVal = textareaRef.current?.value;
+    const livePrompt = typeof domVal === 'string' ? domVal : promptRef.current;
+    if (livePrompt !== promptRef.current) {
+      promptRef.current = livePrompt;
+      onChangePrompt(livePrompt);
+    }
+    return {
+      prompt: livePrompt,
+      chips: [...chipsRef.current],
+    };
+  }
+
+  function handleClearAllStashes() {
+    const res = clearAllThreadStashesDetailed(threadKey);
+    setStashes(listThreadStashes(threadKey));
+    setStashMenuOpen(false);
+    if (res.degradedToMemory) {
+      onNotice('本地存储写入受限，已在当前会话内存中清空暂存草稿');
+    }
+  }
+
   function handleStashActionFromToolbar() {
     setOverflowOpen(false);
     if (editingQueueId) {
       onNotice('正在编辑排队消息，请先保存或按 Esc 取消后再使用草稿暂存');
       return;
     }
-    if (prompt.trim() || chips.length > 0) {
+    const liveDraft = readLiveComposerDraft();
+    if (liveDraft.prompt.trim() || liveDraft.chips.length > 0) {
       toggleDraftStash();
-    } else if (stashes.length > 0) {
+    } else if (stashes.length > 0 || listThreadStashes(threadKey).length > 0) {
+      setStashes(listThreadStashes(threadKey));
       setStashMenuOpen((v) => !v);
     } else {
       onNotice('输入框为空，暂无可暂存内容');
@@ -2271,23 +2300,62 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
-  function restoreStashEntry(entry: ThreadStashEntry, swappedPrev = false) {
+  function restoreStashEntry(
+    entry: ThreadStashEntry,
+    opts?: {
+      swappedPrev?: boolean;
+      items?: ThreadStashEntry[];
+      degradedToMemory?: boolean;
+      evicted?: boolean;
+    },
+  ) {
     onChangeChips(entry.chips);
-    setStashes(listThreadStashes(threadKey));
+    setStashes(opts?.items ?? listThreadStashes(threadKey));
     setStashMenuOpen(false);
     setHistoryIdx(null);
-    onNotice(swappedPrev ? '当前草稿已自动暂存，并恢复所选草稿' : '已恢复暂存草稿');
+    const evictNote = opts?.evicted ? '（超出 20 条上限，最早一条已淘汰）' : '';
+    if (opts?.swappedPrev) {
+      onNotice(
+        opts.degradedToMemory
+          ? `本地存储空间不足或受限，当前草稿已降级暂存至会话内存，并恢复所选草稿${evictNote}`
+          : `当前草稿已自动暂存，并恢复所选草稿${evictNote}`,
+      );
+    } else {
+      onNotice(
+        opts?.degradedToMemory
+          ? '已恢复暂存草稿（本地存储写入受限，当前会话内存已同步）'
+          : '已恢复暂存草稿',
+      );
+    }
     syncPromptAndCaret(entry.prompt, entry.prompt.length);
   }
 
   function pickStashEntryById(entryId: string) {
-    const hasUnsentCurrent = Boolean(prompt.trim() || chips.length > 0);
-    const taken = takeThreadStashById(threadKey, entryId);
-    if (!taken) return;
-    if (hasUnsentCurrent) {
-      pushThreadStash(threadKey, { prompt, chips });
+    if (editingQueueId) {
+      onNotice('正在编辑排队消息，请先保存或按 Esc 取消后再使用草稿暂存');
+      return;
     }
-    restoreStashEntry(taken, hasUnsentCurrent);
+    const liveDraft = readLiveComposerDraft();
+    const hasUnsentCurrent = Boolean(liveDraft.prompt.trim() || liveDraft.chips.length > 0);
+    const swapped = swapThreadStashById(
+      threadKey,
+      entryId,
+      hasUnsentCurrent ? liveDraft : null,
+    );
+    if (!swapped.restored) {
+      setStashes(swapped.items);
+      return;
+    }
+    if (hasUnsentCurrent && !swapped.stashedCurrent) {
+      onError('暂存当前未发草稿失败，已取消恢复以保护当前输入内容');
+      return;
+    }
+    restoreStashEntry(swapped.restored, {
+      swappedPrev: Boolean(swapped.stashedCurrent),
+      items: swapped.items,
+      degradedToMemory: swapped.degradedToMemory,
+      evicted: swapped.evicted,
+    });
   }
 
   function toggleDraftStash() {
@@ -2295,20 +2363,38 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       onNotice('正在编辑排队消息，请先保存或按 Esc 取消后再使用草稿暂存');
       return;
     }
-    const hasCurrent = Boolean(prompt.trim() || chips.length > 0);
+    const liveDraft = readLiveComposerDraft();
+    const hasCurrent = Boolean(liveDraft.prompt.trim() || liveDraft.chips.length > 0);
     if (hasCurrent) {
-      const next = pushThreadStash(threadKey, { prompt, chips });
-      setStashes(next);
+      const pushed = pushThreadStashDetailed(threadKey, liveDraft);
+      if (!pushed.entry || !pushed.saved) {
+        onError('草稿暂存失败，当前输入内容已完整保留在输入框中');
+        return;
+      }
+      setStashes(pushed.items);
       syncPromptAndCaret('', 0);
       onChangeChips([]);
       setCompactLongText(false);
       setHistoryIdx(null);
-      const attNote = attachments.length > 0 ? `（当前 ${attachments.length} 个附件已保留）` : '';
-      onNotice(`当前草稿已压入暂存栈（共 ${next.length} 条${attNote} · 按 ⌘S 恢复）`);
-    } else if (stashes.length > 0) {
-      const popped = popLatestThreadStash(threadKey);
-      if (popped) {
-        restoreStashEntry(popped);
+      const attCount = attachmentsRef.current.length;
+      const attNote = attCount > 0 ? `（当前 ${attCount} 个附件已保留）` : '';
+      const evictNote = pushed.evicted ? '，最早一条已淘汰' : '';
+      if (pushed.degradedToMemory) {
+        onNotice(
+          `本地存储空间不足或受限，当前草稿已降级暂存至会话内存（共 ${pushed.items.length} 条${attNote}${evictNote} · 按 ⌘S 恢复）`,
+        );
+      } else {
+        onNotice(`当前草稿已压入暂存栈（共 ${pushed.items.length} 条${attNote}${evictNote} · 按 ⌘S 恢复）`);
+      }
+    } else if (stashes.length > 0 || listThreadStashes(threadKey).length > 0) {
+      const popped = popLatestThreadStashDetailed(threadKey);
+      if (popped.entry) {
+        restoreStashEntry(popped.entry, {
+          items: popped.items,
+          degradedToMemory: popped.degradedToMemory,
+        });
+      } else {
+        setStashes(popped.items);
       }
     }
   }
@@ -2939,13 +3025,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <button
             type="button"
             className={`cc-mini-btn ${clearStashConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-            onClick={() =>
-              clearStashConfirm.trigger(() => {
-                clearAllThreadStashes(threadKey);
-                setStashes([]);
-                setStashMenuOpen(false);
-              })
-            }
+            onClick={() => clearStashConfirm.trigger(handleClearAllStashes)}
           >
             {clearStashConfirm.armed ? '确认清空？' : '清空全部'}
           </button>
@@ -3769,6 +3849,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               className="cc-mini-btn"
               onClick={() => {
+                readLiveComposerDraft();
                 if (stashUseSheet) setOverflowOpen(false);
                 setStashMenuOpen((v) => !v);
               }}
@@ -3778,13 +3859,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <button
               type="button"
               className={`cc-mini-btn ${clearStashConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-              onClick={() =>
-                clearStashConfirm.trigger(() => {
-                  clearAllThreadStashes(threadKey);
-                  setStashes([]);
-                  setStashMenuOpen(false);
-                })
-              }
+              onClick={() => clearStashConfirm.trigger(handleClearAllStashes)}
             >
               {clearStashConfirm.armed ? '确认清空？' : '清空'}
             </button>
@@ -4366,7 +4441,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   aria-label={`查看暂存草稿栈 (${stashes.length})`}
                   data-tip={`已暂存 ${stashes.length} 条草稿`}
                   data-kbd="⌘S"
-                  onClick={() => setStashMenuOpen((v) => !v)}
+                  onClick={() => {
+                    readLiveComposerDraft();
+                    setStashMenuOpen((v) => !v);
+                  }}
                 >
                   <ArchiveIcon size={13} />
                   <span className="v5-stash-count mono">{stashes.length}</span>
@@ -4385,6 +4463,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 aria-label="更多发送选项"
                 data-tip="插入工具与运行选项"
                 onClick={() => {
+                  readLiveComposerDraft();
                   setQuickPickerMode(null);
                   setOverflowOpen((v) => !v);
                 }}
@@ -4518,7 +4597,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <span className="cc-tools-menu-item-left">
                         <ArchiveIcon size={14} />
                         <span>
-                          {prompt.trim() || chips.length > 0
+                          {(textareaRef.current?.value ?? prompt).trim() || chips.length > 0
                             ? '暂存当前草稿'
                             : stashes.length > 0
                               ? `查看暂存草稿栈 (${stashes.length})`
@@ -5055,10 +5134,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   type="button"
                   className={`v5-cc-tile compact ${stashes.length > 0 ? 'accent' : ''}`}
                   onClick={() => {
-                    if (prompt.trim() || chips.length > 0) {
+                    if (editingQueueId) {
+                      setOverflowOpen(false);
+                      onNotice('正在编辑排队消息，请先保存或按 Esc 取消后再使用草稿暂存');
+                      return;
+                    }
+                    const liveDraft = readLiveComposerDraft();
+                    if (liveDraft.prompt.trim() || liveDraft.chips.length > 0) {
                       toggleDraftStash();
                       setOverflowOpen(false);
-                    } else if (stashes.length > 0) {
+                    } else if (stashes.length > 0 || listThreadStashes(threadKey).length > 0) {
+                      setStashes(listThreadStashes(threadKey));
                       setOverflowOpen(false);
                       setStashMenuOpen(true);
                     } else {
@@ -5271,11 +5357,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       onChange={onChangeDraftBaseBranch}
                     />
                   )}
-                  {stashes.length > 0 && Boolean(prompt.trim() || chips.length > 0) && (
+                  {stashes.length > 0 && Boolean((textareaRef.current?.value ?? prompt).trim() || chips.length > 0) && (
                     <button
                       type="button"
                       className="cc-mini-btn"
                       onClick={() => {
+                        readLiveComposerDraft();
                         setOverflowOpen(false);
                         setStashMenuOpen(true);
                       }}
@@ -5356,13 +5443,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <button
                       type="button"
                       className={`cc-mini-btn ${clearStashConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-                      onClick={() =>
-                        clearStashConfirm.trigger(() => {
-                          clearAllThreadStashes(threadKey);
-                          setStashes([]);
-                          setStashMenuOpen(false);
-                        })
-                      }
+                      onClick={() => clearStashConfirm.trigger(handleClearAllStashes)}
                     >
                       {clearStashConfirm.armed ? '确认清空？' : '清空全部'}
                     </button>
