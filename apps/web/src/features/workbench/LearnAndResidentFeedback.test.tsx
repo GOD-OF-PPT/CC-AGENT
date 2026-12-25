@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApprovalCard } from '../approvals/ApprovalSheet';
 import { AutomationsUsagePage } from '../automations/AutomationsUsagePage';
+import { RoleExecutorsOverridePanel } from '../automations/FeatureTreePipelinePanels';
 import {
   approvalsApi,
   automationsApi,
@@ -3379,5 +3380,294 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
       armedArchiveBtn.click();
     });
     expect(archiveSpy).toHaveBeenCalledWith('lrn_proj_rev_1');
+  });
+
+  it('RoleExecutorsOverridePanel resolves host:<id>::builtin:<harness> and channel:<id> subscription models without falling back to gpt-6.2-sol (待拉取)', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const onSyncModels = vi.fn();
+
+    const subOptions = [
+      {
+        value: 'host:hst_win::builtin:codex',
+        label: 'OpenAI Codex · DESKTOP-Q6CO5U9 (已用 69%)',
+        group: '本机原生订阅 · DESKTOP-Q6CO5U9 (Win)',
+      },
+      {
+        value: 'host:hst_win::builtin:antigravity',
+        label: 'Google Antigravity · DESKTOP-Q6CO5U9 (Gemini 19% / C·G 0%)',
+        group: '本机原生订阅 · DESKTOP-Q6CO5U9 (Win)',
+      },
+      {
+        value: 'channel:mch_droid',
+        label: 'Factory Droid · Droid 订阅账号 qq (已用 12%)',
+        group: '跨主机共享订阅渠道',
+      },
+    ];
+
+    const effectiveCatalogs: StoredHarnessCatalogItem[] = [
+      {
+        hostId: 'hst_win',
+        harness: 'codex',
+        installed: true,
+        source: 'live_rpc',
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'xhigh',
+        models: [
+          {
+            id: 'gpt-5.4',
+            displayName: 'GPT-5.4',
+            efforts: ['low', 'medium', 'high', 'xhigh'],
+            defaultEffort: 'xhigh',
+            isDefault: true,
+          },
+          {
+            id: 'gpt-5.3-codex',
+            displayName: 'GPT-5.3 Codex',
+            efforts: ['medium', 'high', 'xhigh'],
+            defaultEffort: 'high',
+          },
+        ],
+        probedAt: '2026-12-25T16:00:00Z',
+        updatedAt: '2026-12-25T16:00:00Z',
+      },
+      {
+        hostId: 'hst_win',
+        harness: 'antigravity',
+        installed: true,
+        source: 'live_rpc',
+        defaultModel: 'gemini-4-carbon',
+        defaultEffort: 'high',
+        models: [
+          {
+            id: 'gemini-4-carbon',
+            displayName: 'Gemini 4 Carbon',
+            efforts: ['low', 'medium', 'high', 'xhigh'],
+            defaultEffort: 'high',
+            isDefault: true,
+          },
+          {
+            id: 'claude-opus-4-6-thinking',
+            displayName: 'Claude Opus 4.6 (Thinking)',
+            efforts: ['medium', 'high', 'max'],
+            defaultEffort: 'high',
+          },
+        ],
+        probedAt: '2026-12-25T16:00:00Z',
+        updatedAt: '2026-12-25T16:00:00Z',
+      },
+    ];
+
+    const droidChannel: ModelChannelItem = {
+      id: 'mch_droid',
+      slug: 'droid-qq',
+      name: 'Droid 订阅账号 qq',
+      carrierHarness: 'droid',
+      wireProtocol: 'factory_subscription',
+      enabled: true,
+      baseUrl: 'https://api.factory.ai',
+      authMode: 'bearer',
+      hasApiKey: true,
+      apiKeyMasked: 'fk-***',
+      customHeaderKeys: [],
+      models: [
+        {
+          id: 'deepseek-v4.1-flash-1017',
+          displayName: 'DeepSeek V4.1 Flash 1017',
+          efforts: ['low', 'medium', 'high'],
+          defaultEffort: 'high',
+          isDefault: true,
+        },
+        {
+          id: 'deepseek-v4.1-flash-1214',
+          displayName: 'DeepSeek V4.1 Flash 1214',
+          efforts: ['low', 'medium', 'high'],
+          defaultEffort: 'high',
+        },
+      ],
+      slotMapping: {},
+      budget: {},
+      maxOutputTokens: null,
+      sortOrder: 0,
+      lastProbedAt: '2026-12-25T16:00:00Z',
+      lastProbeOk: true,
+      lastProbeError: null,
+      createdAt: '2026-12-25T16:00:00Z',
+      updatedAt: '2026-12-25T16:00:00Z',
+      usageSummary: {
+        period: 'monthly',
+        sessions: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        budgetUsedPercent: 12,
+        status: 'normal',
+      },
+    };
+    const channelById = new Map<string, ModelChannelItem>([[droidChannel.id, droidChannel]]);
+
+    await act(async () => {
+      root.render(
+        <RoleExecutorsOverridePanel
+          roleExecutors={{
+            // Simulate legacy corrupted slot saved by old parseExecKey — must self-heal immediately!
+            reviewer: {
+              hostId: 'hst_win',
+              harness: ':builtin:antigravity' as unknown as 'antigravity',
+              channelId: null,
+              model: 'gpt-6.2-sol',
+              effort: 'xhigh',
+            },
+          }}
+          subOptions={subOptions}
+          effectiveCatalogs={effectiveCatalogs}
+          channelById={channelById}
+          defaultHostId="hst_win"
+          busy={false}
+          onSyncModels={onSyncModels}
+          onSave={onSave}
+        />,
+      );
+    });
+
+    const expandBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('展开按角色配置'),
+    ) as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    // Verify sync models action button is exposed when expanded
+    const syncBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('同步订阅模型'),
+    ) as HTMLButtonElement;
+    expect(syncBtn).toBeTruthy();
+    await act(async () => {
+      syncBtn.click();
+    });
+    expect(onSyncModels).toHaveBeenCalledTimes(1);
+
+    // Self-healed reviewer slot must display real Antigravity model (never gpt-6.2-sol 待拉取)
+    const reviewerModelTrigger = container.querySelector(
+      'button[aria-label="选择 ④ 审核 模型"]',
+    ) as HTMLButtonElement;
+    expect(reviewerModelTrigger).toBeTruthy();
+    expect(reviewerModelTrigger.textContent).toContain('Gemini 4 Carbon');
+    expect(reviewerModelTrigger.textContent).not.toContain('待拉取');
+    expect(reviewerModelTrigger.textContent).not.toContain('gpt-6.2-sol');
+
+    // Select Google Antigravity · DESKTOP-Q6CO5U9 on ② 方案 (architect)
+    const architectExecTrigger = container.querySelector(
+      'button[aria-label="选择 ② 方案 执行器"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      architectExecTrigger.click();
+    });
+    const agOpt = Array.from(document.body.querySelectorAll('.cc-studio-select-opt')).find((el) =>
+      el.textContent?.includes('Google Antigravity · DESKTOP-Q6CO5U9'),
+    ) as HTMLButtonElement;
+    expect(agOpt).toBeTruthy();
+    await act(async () => {
+      agOpt.click();
+    });
+
+    const architectModelTrigger = container.querySelector(
+      'button[aria-label="选择 ② 方案 模型"]',
+    ) as HTMLButtonElement;
+    expect(architectModelTrigger).toBeTruthy();
+    expect(architectModelTrigger.textContent).toContain('Gemini 4 Carbon');
+    expect(architectModelTrigger.textContent).not.toContain('待拉取');
+    await act(async () => {
+      architectModelTrigger.click();
+    });
+    const agModelLabels = Array.from(document.body.querySelectorAll('.cc-studio-select-opt')).map(
+      (el) => el.textContent || '',
+    );
+    expect(agModelLabels.some((t) => t.includes('Gemini 4 Carbon'))).toBe(true);
+    expect(agModelLabels.some((t) => t.includes('Claude Opus 4.6'))).toBe(true);
+    expect(agModelLabels.some((t) => t.includes('待拉取'))).toBe(false);
+    // Pick Claude Opus 4.6 on architect
+    const opusOpt = Array.from(document.body.querySelectorAll('.cc-studio-select-opt')).find((el) =>
+      el.textContent?.includes('Claude Opus 4.6'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      opusOpt.click();
+    });
+
+    // Select OpenAI Codex · DESKTOP-Q6CO5U9 on ① 扫描 (scanner)
+    const scannerExecTrigger = container.querySelector(
+      'button[aria-label="选择 ① 扫描 执行器"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      scannerExecTrigger.click();
+    });
+    const codexOpt = Array.from(document.body.querySelectorAll('.cc-studio-select-opt')).find((el) =>
+      el.textContent?.includes('OpenAI Codex · DESKTOP-Q6CO5U9'),
+    ) as HTMLButtonElement;
+    expect(codexOpt).toBeTruthy();
+    await act(async () => {
+      codexOpt.click();
+    });
+    const scannerModelTrigger = container.querySelector(
+      'button[aria-label="选择 ① 扫描 模型"]',
+    ) as HTMLButtonElement;
+    expect(scannerModelTrigger.textContent).toContain('GPT-5.4');
+    expect(scannerModelTrigger.textContent).not.toContain('待拉取');
+
+    // Select channel:mch_droid on ③ 修复 (implementer)
+    const implExecTrigger = container.querySelector(
+      'button[aria-label="选择 ③ 修复 执行器"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      implExecTrigger.click();
+    });
+    const droidOpt = Array.from(document.body.querySelectorAll('.cc-studio-select-opt')).find((el) =>
+      el.textContent?.includes('Factory Droid · Droid 订阅账号 qq'),
+    ) as HTMLButtonElement;
+    expect(droidOpt).toBeTruthy();
+    await act(async () => {
+      droidOpt.click();
+    });
+    const implModelTrigger = container.querySelector(
+      'button[aria-label="选择 ③ 修复 模型"]',
+    ) as HTMLButtonElement;
+    expect(implModelTrigger.textContent).toContain('DeepSeek V4.1 Flash 1017');
+    expect(implModelTrigger.textContent).not.toContain('待拉取');
+
+    // Save and verify clean canonical payloads
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存 6 角色模型分配'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const saved = onSave.mock.calls[0]![0];
+    expect(saved.scanner).toMatchObject({
+      hostId: 'hst_win',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+    });
+    expect(saved.architect).toMatchObject({
+      hostId: 'hst_win',
+      harness: 'antigravity',
+      channelId: null,
+      model: 'claude-opus-4-6-thinking',
+    });
+    expect(saved.implementer).toMatchObject({
+      hostId: null,
+      harness: 'droid',
+      channelId: 'mch_droid',
+      model: 'deepseek-v4.1-flash-1017',
+    });
+    expect(saved.reviewer).toMatchObject({
+      hostId: 'hst_win',
+      harness: 'antigravity',
+      channelId: null,
+      model: 'gemini-4-carbon',
+    });
   });
 });

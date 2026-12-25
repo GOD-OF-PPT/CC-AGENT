@@ -1208,6 +1208,55 @@ export function deriveDiffTargetedTestCommands(
  * - Supports `auto_merge_low_risk` (全绿自动合入) with dirty-main-tree conflict fallback to `review_card`.
  * - Executes cross-project promotion (`Specialized -> General`) into System 1 Personal Meta-Harness.
  */
+export function sanitizeRoleExecutorsMap(raw: unknown): RoleExecutorOverrides {
+  const rawRoles = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const roleExecutors: RoleExecutorOverrides = {};
+  const validHarnesses = new Set<string>(HARNESS_KINDS);
+  for (const role of OPTIMIZATION_AGENT_ROLES) {
+    const entry = rawRoles[role];
+    if (!entry || typeof entry !== 'object') continue;
+    const slot = entry as Partial<ExecutorFallbackSlot> & { harness?: unknown };
+    const model = typeof slot.model === 'string' ? slot.model.trim() : '';
+    if (!model) continue;
+    const rawHarness = typeof slot.harness === 'string' ? slot.harness.trim() : '';
+    let recoveredChannelId: string | null = null;
+    let strippedHarness = rawHarness;
+    if (rawHarness.startsWith('channel:')) {
+      recoveredChannelId = rawHarness.slice('channel:'.length).trim() || null;
+      strippedHarness = '';
+    } else if (rawHarness.startsWith('ch:')) {
+      recoveredChannelId = rawHarness.slice('ch:'.length).trim() || null;
+      strippedHarness = '';
+    } else {
+      strippedHarness = rawHarness.replace(/^(?::?builtin:|native:)+/, '');
+    }
+    const hadCorruptedPrefix = strippedHarness !== rawHarness;
+    const cleanHarness: HarnessKind = validHarnesses.has(strippedHarness)
+      ? (strippedHarness as HarnessKind)
+      : 'codex';
+    const channelId =
+      (typeof slot.channelId === 'string' && slot.channelId.trim()
+        ? slot.channelId.trim()
+        : null) ?? recoveredChannelId;
+    if (hadCorruptedPrefix && !channelId && cleanHarness !== 'codex' && model === 'gpt-6.2-sol') {
+      continue;
+    }
+    roleExecutors[role] = {
+      ...slot,
+      hostId: channelId
+        ? null
+        : typeof slot.hostId === 'string' && slot.hostId.trim()
+          ? slot.hostId.trim()
+          : null,
+      harness: cleanHarness,
+      channelId,
+      model,
+      effort: typeof slot.effort === 'string' && slot.effort.trim() ? slot.effort.trim() : 'high',
+    };
+  }
+  return roleExecutors;
+}
+
 export class ProjectSelfOptimizationEngine {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -1258,17 +1307,7 @@ export class ProjectSelfOptimizationEngine {
     row: ProjectOptimizationConfigRow,
     project: ProjectRow,
   ): ProjectOptimizationConfigView {
-    const rawRoles =
-      row.roleExecutorsJson && typeof row.roleExecutorsJson === 'object'
-        ? (row.roleExecutorsJson as Record<string, unknown>)
-        : {};
-    const roleExecutors: RoleExecutorOverrides = {};
-    for (const role of OPTIMIZATION_AGENT_ROLES) {
-      const slot = rawRoles[role];
-      if (slot && typeof slot === 'object' && typeof (slot as { model?: unknown }).model === 'string') {
-        roleExecutors[role] = slot as ExecutorFallbackSlot;
-      }
-    }
+    const roleExecutors = sanitizeRoleExecutorsMap(row.roleExecutorsJson);
     return {
       projectId: row.projectId,
       projectName: project.name,
@@ -1440,7 +1479,9 @@ export class ProjectSelfOptimizationEngine {
             ? (sanitizePgValue(primaryExecutor) as ExecutorFallbackSlot)
             : null,
           fallbackExecutorsJson: sanitizePgValue(opts?.fallbackExecutors ?? []) as ExecutorFallbackSlot[],
-          roleExecutorsJson: sanitizePgValue(opts?.roleExecutors ?? {}) as RoleExecutorOverrides,
+          roleExecutorsJson: sanitizePgValue(
+            sanitizeRoleExecutorsMap(opts?.roleExecutors),
+          ) as RoleExecutorOverrides,
           autoPoolFallbackEnabled: opts?.autoPoolFallbackEnabled ?? true,
           verifyCommandsJson: initialVerify,
           invariantsJson: sanitizePgValue(
@@ -1485,7 +1526,9 @@ export class ProjectSelfOptimizationEngine {
             : {}),
           ...(opts?.roleExecutors !== undefined
             ? {
-                roleExecutorsJson: sanitizePgValue(opts.roleExecutors) as RoleExecutorOverrides,
+                roleExecutorsJson: sanitizePgValue(
+                  sanitizeRoleExecutorsMap(opts.roleExecutors),
+                ) as RoleExecutorOverrides,
               }
             : {}),
           ...(typeof opts?.autoPoolFallbackEnabled === 'boolean'

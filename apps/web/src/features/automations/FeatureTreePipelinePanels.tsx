@@ -1183,6 +1183,175 @@ export function FeatureTreePanel({
   );
 }
 
+const VALID_ROLE_HARNESSES: readonly HarnessKind[] = [
+  'codex',
+  'claude',
+  'droid',
+  'antigravity',
+  'dsh',
+];
+
+function sanitizeRoleHarness(raw: unknown): {
+  harness: HarnessKind;
+  corrupted: boolean;
+  recoveredChannelId: string | null;
+} {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  if (str.startsWith('channel:')) {
+    return {
+      harness: 'codex',
+      corrupted: true,
+      recoveredChannelId: str.slice('channel:'.length).trim() || null,
+    };
+  }
+  if (str.startsWith('ch:')) {
+    return {
+      harness: 'codex',
+      corrupted: true,
+      recoveredChannelId: str.slice('ch:'.length).trim() || null,
+    };
+  }
+  const stripped = str.replace(/^(?::?builtin:|native:)+/, '');
+  const valid = (VALID_ROLE_HARNESSES as readonly string[]).includes(stripped)
+    ? (stripped as HarnessKind)
+    : 'codex';
+  return {
+    harness: valid,
+    corrupted: stripped !== str || valid !== str,
+    recoveredChannelId: null,
+  };
+}
+
+export function parseRoleExecutorSelectValue(
+  raw: string,
+  fallbackHostId: string,
+):
+  | { kind: 'channel'; channelId: string }
+  | { kind: 'native'; hostId: string; harness: HarnessKind } {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('channel:')) {
+    return { kind: 'channel', channelId: trimmed.slice('channel:'.length) };
+  }
+  if (trimmed.startsWith('ch:')) {
+    return { kind: 'channel', channelId: trimmed.slice('ch:'.length) };
+  }
+  if (trimmed.startsWith('host:')) {
+    const marker = '::builtin:';
+    const markerIdx = trimmed.indexOf(marker);
+    if (markerIdx > 'host:'.length) {
+      const hostId = trimmed.slice('host:'.length, markerIdx) || fallbackHostId;
+      const harness = sanitizeRoleHarness(trimmed.slice(markerIdx + marker.length)).harness;
+      return { kind: 'native', hostId, harness };
+    }
+    const rest = trimmed.slice('host:'.length);
+    const sep = rest.indexOf(':');
+    if (sep > 0) {
+      const hostId = rest.slice(0, sep) || fallbackHostId;
+      const harness = sanitizeRoleHarness(rest.slice(sep + 1)).harness;
+      return { kind: 'native', hostId, harness };
+    }
+  }
+  return {
+    kind: 'native',
+    hostId: fallbackHostId,
+    harness: sanitizeRoleHarness(trimmed).harness,
+  };
+}
+
+export function formatRoleExecutorSelectValue(
+  slot: ExecutorFallbackSlot,
+  subOptions: ReadonlyArray<{ value: string }>,
+  defaultHostId: string,
+): string {
+  const { harness: cleanHarness, recoveredChannelId } = sanitizeRoleHarness(slot.harness);
+  const channelId = slot.channelId?.trim() || recoveredChannelId;
+  if (channelId) {
+    const modernChannel = `channel:${channelId}`;
+    if (subOptions.some((o) => o.value === modernChannel)) return modernChannel;
+    const legacyChannel = `ch:${channelId}`;
+    if (subOptions.some((o) => o.value === legacyChannel)) return legacyChannel;
+    return modernChannel;
+  }
+  const hostKey = slot.hostId?.trim() || defaultHostId;
+  const candidates = [
+    ...(hostKey ? [`host:${hostKey}::builtin:${cleanHarness}`, `host:${hostKey}:${cleanHarness}`] : []),
+    `builtin:${cleanHarness}`,
+    `native:${cleanHarness}`,
+  ];
+  for (const candidate of candidates) {
+    if (subOptions.some((o) => o.value === candidate)) return candidate;
+  }
+  return hostKey ? `host:${hostKey}::builtin:${cleanHarness}` : `builtin:${cleanHarness}`;
+}
+
+export function normalizeRoleExecutorSlot(
+  slot: ExecutorFallbackSlot | null | undefined,
+  fallbackHostId: string,
+  effectiveCatalogs: StoredHarnessCatalogItem[] = [],
+  channelById?: Map<string, ModelChannelItem>,
+): ExecutorFallbackSlot | null {
+  if (!slot || typeof slot.model !== 'string' || !slot.model.trim()) return null;
+  const { harness: parsedHarness, corrupted, recoveredChannelId } = sanitizeRoleHarness(slot.harness);
+  const channelId = slot.channelId?.trim() || recoveredChannelId || null;
+  const ch = channelId ? channelById?.get(channelId) : undefined;
+  const harness: HarnessKind = ch ? ch.carrierHarness : parsedHarness;
+  const hostId = channelId ? null : (slot.hostId?.trim() || fallbackHostId || null);
+  let model = slot.model.trim();
+  let effort = typeof slot.effort === 'string' && slot.effort.trim() ? slot.effort.trim() : 'high';
+
+  const isStaleCorruptedStub =
+    (corrupted || Boolean(recoveredChannelId)) && model === 'gpt-6.2-sol';
+  const isCrossHarnessStub = !channelId && harness !== 'codex' && model === 'gpt-6.2-sol';
+  if (isStaleCorruptedStub || isCrossHarnessStub) {
+    const resolved = ch
+      ? resolveChannelModels(ch, undefined, effectiveCatalogs, fallbackHostId)
+      : resolveHarnessModels(effectiveCatalogs, hostId || fallbackHostId, harness);
+    if (resolved.defaultModel && (resolved.defaultModel !== 'gpt-6.2-sol' || harness === 'codex')) {
+      model = resolved.defaultModel;
+      const effs = resolved.effortsForModel(model);
+      if (effs.length > 0 && !effs.includes(effort)) {
+        effort = effs.includes(resolved.defaultEffort)
+          ? resolved.defaultEffort
+          : effs.includes('high')
+            ? 'high'
+            : effs[effs.length - 1] || 'high';
+      }
+    }
+  }
+
+  return {
+    ...slot,
+    hostId,
+    harness,
+    channelId,
+    channelName: channelId ? (slot.channelName ?? ch?.name ?? null) : null,
+    model,
+    effort,
+  };
+}
+
+export function normalizeRoleExecutorsMap(
+  raw: RoleExecutorOverrides | undefined,
+  fallbackHostId: string,
+  effectiveCatalogs: StoredHarnessCatalogItem[] = [],
+  channelById?: Map<string, ModelChannelItem>,
+): RoleExecutorOverrides {
+  const out: RoleExecutorOverrides = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const role of SIX_ROLE_ORDER) {
+    const normalized = normalizeRoleExecutorSlot(
+      raw[role],
+      fallbackHostId,
+      effectiveCatalogs,
+      channelById,
+    );
+    if (normalized) {
+      out[role] = normalized;
+    }
+  }
+  return out;
+}
+
 export function RoleExecutorsOverridePanel({
   roleExecutors,
   subOptions,
@@ -1190,50 +1359,32 @@ export function RoleExecutorsOverridePanel({
   channelById,
   defaultHostId,
   busy,
+  syncingModels = false,
+  onSyncModels,
   onSave,
 }: {
   roleExecutors?: RoleExecutorOverrides;
-  subOptions: Array<{ value: string; label: string }>;
+  subOptions: Array<{ value: string; label: string; group?: string }>;
   effectiveCatalogs: StoredHarnessCatalogItem[];
   channelById: Map<string, ModelChannelItem>;
   defaultHostId: string;
   busy: boolean;
+  syncingModels?: boolean;
+  onSyncModels?: () => void;
   onSave: (next: RoleExecutorOverrides) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState<RoleExecutorOverrides>(roleExecutors ?? {});
+  const [draft, setDraft] = useState<RoleExecutorOverrides>(() =>
+    normalizeRoleExecutorsMap(roleExecutors, defaultHostId, effectiveCatalogs, channelById),
+  );
 
   useEffect(() => {
-    setDraft(roleExecutors ?? {});
+    setDraft(
+      normalizeRoleExecutorsMap(roleExecutors, defaultHostId, effectiveCatalogs, channelById),
+    );
   }, [JSON.stringify(roleExecutors ?? {})]);
 
   const customCount = SIX_ROLE_ORDER.filter((r) => Boolean(draft[r]?.model)).length;
-
-  const parseExecKey = (raw: string): { kind: 'channel'; channelId: string } | { kind: 'native'; hostId: string; harness: HarnessKind } => {
-    if (raw.startsWith('ch:')) {
-      return { kind: 'channel', channelId: raw.slice(3) };
-    }
-    if (raw.startsWith('host:')) {
-      const rest = raw.slice(5);
-      const sep = rest.indexOf(':');
-      if (sep > 0) {
-        return {
-          kind: 'native',
-          hostId: rest.slice(0, sep),
-          harness: rest.slice(sep + 1) as HarnessKind,
-        };
-      }
-    }
-    return { kind: 'native', hostId: defaultHostId, harness: (raw.replace(/^native:/, '') || 'codex') as HarnessKind };
-  };
-
-  const formatExecKey = (slot: ExecutorFallbackSlot): string => {
-    if (slot.channelId) return `ch:${slot.channelId}`;
-    const hostKey = slot.hostId || defaultHostId;
-    const perHostCandidate = `host:${hostKey}:${slot.harness}`;
-    if (subOptions.some((o) => o.value === perHostCandidate)) return perHostCandidate;
-    return `native:${slot.harness}`;
-  };
 
   return (
     <div
@@ -1266,27 +1417,47 @@ export function RoleExecutorsOverridePanel({
             如方案/审核可指定高推理旗舰，修复/测试用高吞吐模型；任一角色遇 429 自动走备选池兜底
           </span>
         </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          onClick={() => setOpen((v) => !v)}
-        >
-          {open ? '收起角色模型配置' : '展开按角色配置'}
-        </Button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {open && onSyncModels && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              loading={syncingModels}
+              loadingLabel="同步中…"
+              disabled={busy || syncingModels}
+              onClick={onSyncModels}
+            >
+              同步订阅模型
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => setOpen((v) => !v)}
+          >
+            {open ? '收起角色模型配置' : '展开按角色配置'}
+          </Button>
+        </div>
       </div>
 
       {open && (
         <div style={{ display: 'grid', gap: 8 }}>
           {SIX_ROLE_ORDER.map((role) => {
-            const slot = draft[role] ?? null;
+            const rawSlot = draft[role] ?? null;
+            const slot = rawSlot
+              ? normalizeRoleExecutorSlot(rawSlot, defaultHostId, effectiveCatalogs, channelById)
+              : null;
             const isCustom = Boolean(slot?.model);
-            const execVal = slot ? formatExecKey(slot) : '__inherit__';
+            const execVal = slot
+              ? formatRoleExecutorSelectValue(slot, subOptions, defaultHostId)
+              : '__inherit__';
             const cat = slot
               ? slot.channelId && channelById.get(slot.channelId)
                 ? resolveChannelModels(
                     channelById.get(slot.channelId)!,
-                    undefined,
+                    slot.model,
                     effectiveCatalogs,
                     slot.hostId || defaultHostId,
                   )
@@ -1294,6 +1465,9 @@ export function RoleExecutorsOverridePanel({
                     effectiveCatalogs,
                     slot.hostId || defaultHostId,
                     slot.harness,
+                    slot.model === 'gpt-6.2-sol' && slot.harness !== 'codex'
+                      ? undefined
+                      : slot.model,
                   )
               : null;
             const modelOpts = cat
@@ -1303,9 +1477,9 @@ export function RoleExecutorsOverridePanel({
                 }))
               : [];
             if (slot?.model && !modelOpts.some((o) => o.value === slot.model)) {
-              modelOpts.unshift({ value: slot.model, label: slot.model });
+              modelOpts.unshift({ value: slot.model, label: `◎ ${slot.model}` });
             }
-            const effList = cat && slot ? cat.effortsForModel(slot.model) : ['high'];
+            const effList = cat && slot ? cat.effortsForModel(slot.model || cat.defaultModel) : ['high'];
             const effOpts = (effList.length > 0 ? effList : ['high']).map((e) => ({
               value: e,
               label: EFFORT_LABELS[e] ?? e,
@@ -1368,7 +1542,7 @@ export function RoleExecutorsOverridePanel({
                         setDraft((prev) => ({ ...prev, [role]: null }));
                         return;
                       }
-                      const parsed = parseExecKey(raw);
+                      const parsed = parseRoleExecutorSelectValue(raw, defaultHostId);
                       if (parsed.kind === 'channel') {
                         const ch = channelById.get(parsed.channelId);
                         if (!ch) return;
@@ -1381,7 +1555,7 @@ export function RoleExecutorsOverridePanel({
                         setDraft((prev) => ({
                           ...prev,
                           [role]: {
-                            hostId: defaultHostId,
+                            hostId: null,
                             harness: ch.carrierHarness,
                             channelId: ch.id,
                             channelName: ch.name,
@@ -1398,9 +1572,10 @@ export function RoleExecutorsOverridePanel({
                         setDraft((prev) => ({
                           ...prev,
                           [role]: {
-                            hostId: parsed.hostId,
+                            hostId: parsed.hostId || null,
                             harness: parsed.harness,
                             channelId: null,
+                            channelName: null,
                             model: resolved.defaultModel || 'gpt-5.4',
                             effort: resolved.defaultEffort || 'high',
                           },
@@ -1482,7 +1657,11 @@ export function RoleExecutorsOverridePanel({
               loading={busy}
               loadingLabel="保存中…"
               disabled={busy}
-              onClick={() => void onSave(draft)}
+              onClick={() =>
+                void onSave(
+                  normalizeRoleExecutorsMap(draft, defaultHostId, effectiveCatalogs, channelById),
+                )
+              }
             >
               保存 6 角色模型分配
             </Button>

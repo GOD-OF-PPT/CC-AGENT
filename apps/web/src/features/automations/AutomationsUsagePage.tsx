@@ -5415,6 +5415,10 @@ export function AutomationsUsagePage({
                       channelById={channelById}
                       defaultHostId={effectiveOptHostId ?? ''}
                       busy={evolutionBusy === 'update-role-executors'}
+                      syncingModels={evolutionBusy === 'sync-live-models'}
+                      onSyncModels={() =>
+                        void handleSyncLiveModels({ hostId: effectiveOptHostId })
+                      }
                       onSave={handleSaveRoleExecutors}
                     />
                   </div>

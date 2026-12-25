@@ -17,7 +17,10 @@ import {
   findOutOfScopeTouchedFiles,
   parseMicroSpecBatchFromText,
 } from '../src/learning/multiAgentPipeline.js';
-import { canonicalProjectRepoKey } from '../src/learning/projectOptimizer.js';
+import {
+  canonicalProjectRepoKey,
+  sanitizeRoleExecutorsMap,
+} from '../src/learning/projectOptimizer.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -1146,4 +1149,55 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       await server.close();
     }
   }, 90_000);
+
+  it('sanitizeRoleExecutorsMap strips accidental :builtin:/native:/channel: prefixes and drops corrupted non-codex gpt-6.2-sol stubs', () => {
+    const cleaned = sanitizeRoleExecutorsMap({
+      scanner: {
+        hostId: 'hst_win',
+        harness: ':builtin:codex',
+        channelId: null,
+        model: 'gpt-5.4',
+        effort: 'xhigh',
+      },
+      architect: {
+        hostId: 'hst_win',
+        harness: ':builtin:antigravity',
+        channelId: null,
+        model: 'gemini-4-carbon',
+        effort: 'high',
+      },
+      reviewer: {
+        hostId: 'hst_win',
+        harness: ':builtin:antigravity',
+        channelId: null,
+        model: 'gpt-6.2-sol',
+        effort: 'xhigh',
+      },
+      implementer: {
+        hostId: 'hst_win',
+        harness: 'channel:mch_droid',
+        channelId: null,
+        model: 'deepseek-v4.1-flash-1017',
+        effort: 'high',
+      },
+    });
+    expect(cleaned.scanner).toMatchObject({
+      hostId: 'hst_win',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+    });
+    expect(cleaned.architect).toMatchObject({
+      hostId: 'hst_win',
+      harness: 'antigravity',
+      channelId: null,
+      model: 'gemini-4-carbon',
+    });
+    expect(cleaned.reviewer).toBeUndefined();
+    expect(cleaned.implementer).toMatchObject({
+      hostId: null,
+      channelId: 'mch_droid',
+      model: 'deepseek-v4.1-flash-1017',
+    });
+  });
 });
