@@ -16,6 +16,7 @@ import {
   runDialogueCleaningAndDistillation,
 } from '../src/learning/pipeline.js';
 import { canonicalProjectRepoKey } from '../src/learning/projectOptimizer.js';
+import { compileStageAwareAssistantPreamble } from '../src/learning/rsiKernel.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -224,6 +225,85 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
     expect(red.text).not.toContain('eyJhbGci');
     expect(red.text).not.toContain('AB12-CD34');
     expect(red.text).not.toContain('abcdef1234567890');
+  });
+
+  it('captures frequent-E2E latency critiques and compiles 7-state micro-spec + tiered verification into Turn-1 preamble', () => {
+    const e2eTurns = [
+      {
+        role: 'user' as const,
+        text: '分析为什么这个会话里需求的迭代能覆盖较多的边界情况，并且能做出详尽的功能拆分',
+        taskId: 't_rs_review',
+        projectName: 'cc-agent-rs',
+        timestamp: '2026-12-25T03:05:00Z',
+      },
+      {
+        role: 'assistant' as const,
+        text: '该会话通过 UC/B 场景红线、FD 数值细则与七态 Zero-Stub 微规格卡和双轴审查锁死了边界。',
+        taskId: 't_rs_review',
+        projectName: 'cc-agent-rs',
+        timestamp: '2026-12-25T03:08:00Z',
+      },
+      {
+        role: 'user' as const,
+        text: '我认可会话的产出效果，但我不认可这个会话频繁的e2e测试导致的耗时增加',
+        taskId: 't_rs_review',
+        projectName: 'cc-agent-rs',
+        timestamp: '2026-12-25T03:15:00Z',
+      },
+    ];
+
+    const cleaned = cleanDialogueTurns(e2eTurns);
+    const critiqueTurn = cleaned.turns.find((t) => t.humanIntentText.includes('频繁的e2e测试'));
+    expect(critiqueTurn?.isCorrection).toBe(true);
+
+    const distilled = runDialogueCleaningAndDistillation(e2eTurns, {
+      sourceKind: 'live_session',
+    });
+    expect(distilled.arcs.length).toBeGreaterThanOrEqual(1);
+    expect(
+      distilled.clusterUpdates.some(
+        (u) => u.scope === 'global' && u.slug === 'guardrail-tiered-verification-no-per-slice-e2e',
+      ),
+    ).toBe(true);
+    expect(
+      distilled.clusterUpdates.some(
+        (u) => u.scope === 'global' && u.slug === 'micro-spec-and-tiered-verification',
+      ),
+    ).toBe(true);
+
+    // Every global portable_skill seed must have valid single-line YAML frontmatter (<= 170 chars with "Use when")
+    for (const sk of GLOBAL_FOUNDATIONAL_LEARNINGS.filter((g) => g.kind === 'skill')) {
+      const m = sk.contentMarkdown.match(/^---\nname: ([a-z0-9-]+)\ndescription: ([^\n]+)\n/);
+      expect(m, `invalid frontmatter on ${sk.slug}`).toBeTruthy();
+      expect(m![1]).toBe(sk.slug);
+      expect(m![2]!.length).toBeLessThanOrEqual(170);
+      expect(m![2]).toContain('Use when');
+    }
+
+    // Verify Turn-1 Stage-Aware preamble stays <= 3200 chars, includes micro-spec skill,
+    // and dynamically mounts guardrail-tiered-verification-no-per-slice-e2e when domain_triggered
+    const compiled = compileStageAwareAssistantPreamble(
+      GLOBAL_FOUNDATIONAL_LEARNINGS.map((g, idx) => ({
+        id: `lrn_seed_${idx}`,
+        ...g,
+        status: 'applied',
+        hitCount: 5,
+        injectionTier:
+          g.slug === 'guardrail-tiered-verification-no-per-slice-e2e'
+            ? 'domain_triggered'
+            : g.injectionTier ?? (g.kind === 'skill' ? 'on_demand_skill' : 'turn1_core'),
+      })),
+      {
+        projectName: 'NewClientApp',
+        prompt: '帮我拆分前端页面微切片并规划 Playwright E2E 验证方案',
+      },
+    );
+    expect(compiled.preamble.length).toBeLessThanOrEqual(3200);
+    expect(compiled.preamble).toContain('micro-spec-and-tiered-verification');
+    expect(compiled.preamble).toContain('七态零假控件微规格卡');
+    expect(compiled.preamble).toContain('Stage/Domain-Triggered Rules');
+    expect(compiled.preamble).toContain('分层验证门禁');
+    expect(compiled.preamble).not.toMatch(/(?:^|[\s(`])\/(?:handoff|learn|plan|clear|compact)\b/i);
   });
 
   describe('Live Cloud Integration: Corpus Ingestion, Global Skill Sync, New-Project Preamble Injection & Bottom-Layer Live Hooks', () => {
@@ -552,6 +632,22 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
           (w) => w.scope === 'global' && w.relPath === '.agents/skills/dual-viewport-ui-craft/SKILL.md',
         ),
       ).toBe(true);
+      expect(
+        writtenFiles.some(
+          (w) =>
+            w.scope === 'global' &&
+            w.relPath === '.agents/rules/guardrail-tiered-verification-no-per-slice-e2e.md',
+        ),
+      ).toBe(true);
+      const microSpecSkillWrite = writtenFiles.find(
+        (w) =>
+          w.scope === 'global' &&
+          w.relPath === '.agents/skills/micro-spec-and-tiered-verification/SKILL.md',
+      );
+      expect(microSpecSkillWrite).toBeTruthy();
+      expect(microSpecSkillWrite!.content).toMatch(
+        /^---\nname: micro-spec-and-tiered-verification\ndescription: [^\n]+Use when[^\n]*\n/,
+      );
 
       // Verify idempotency: re-ingesting identical corpus adds 0 duplicate episodes
       const reIngest = await apiJson<{ persistedEpisodes: number }>(

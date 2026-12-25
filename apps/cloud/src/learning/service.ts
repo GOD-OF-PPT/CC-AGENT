@@ -411,7 +411,7 @@ const FOUNDATIONAL_CC_AGENT_LEARNINGS: ReadonlyArray<SeedLearningDef> = [
 ];
 
 const CORRECTION_SIGNAL_RE =
-  /(?:不对|错了|不要|别再|还是有问题|没修好|报错|崩溃|卡住|穿透|遮挡|失效|失败|回退|回归|bug|broken|failed|regression|instead\b|wrong\b)/i;
+  /(?:不对|错了|不要|别再|不认可|不接受|还是有问题|没修好|报错|崩溃|卡住|穿透|遮挡|失效|失败|回退|回归|太慢|拖慢|耗时增加|耗时太长|太耗时|频繁.*(?:测试|e2e|构建|截图)|bug|broken|failed|regression|instead\b|wrong\b)/i;
 
 const LEARNING_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/;
 const ALLOWED_RULE_REL_RE = /^\.agents\/rules\/[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.md$/;
@@ -2858,10 +2858,25 @@ export class LearningAndEvolutionService {
 
     const now = new Date();
     let inserted = 0;
+    let updated = 0;
     for (const def of GLOBAL_FOUNDATIONAL_LEARNINGS) {
       const found = existingByKey.get(`${def.kind}:${def.slug}`);
+      const nextTriggerGlobs =
+        def.triggerGlobs !== undefined
+          ? def.triggerGlobs
+          : Array.isArray(found?.triggerGlobsJson)
+            ? (found.triggerGlobsJson as string[])
+            : [];
       if (found) {
-        if (found.sourceSessionId === null && found.status !== 'archived' && found.contentMarkdown !== def.contentMarkdown) {
+        const existingGlobs = Array.isArray(found.triggerGlobsJson)
+          ? (found.triggerGlobsJson as string[])
+          : [];
+        const hasDiff =
+          found.contentMarkdown !== def.contentMarkdown ||
+          found.fixSummary !== def.fixSummary ||
+          found.title !== def.title ||
+          JSON.stringify(existingGlobs) !== JSON.stringify(nextTriggerGlobs);
+        if (found.sourceSessionId === null && found.status !== 'archived' && hasDiff) {
           await this.db
             .update(learningItems)
             .set({
@@ -2872,14 +2887,31 @@ export class LearningAndEvolutionService {
               rootCause: def.rootCause,
               fixSummary: def.fixSummary,
               contentMarkdown: def.contentMarkdown,
+              triggerGlobsJson: nextTriggerGlobs,
               confidence: Math.max(found.confidence ?? 85, def.baseConfidence),
               updatedAt: now,
             })
             .where(eq(learningItems.id, found.id));
+          const [refreshed] = await this.db
+            .select()
+            .from(learningItems)
+            .where(eq(learningItems.id, found.id))
+            .limit(1);
+          if (refreshed) {
+            await appendLearningRevision(this.db, {
+              item: refreshed,
+              mutationKind: 'seed',
+              gateReport: { seedRefresh: true },
+              actor: 'system:foundation-seed',
+            }).catch(() => {});
+          }
+          updated++;
         }
         continue;
       }
       const id = `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const defaultTier =
+        def.injectionTier ?? (def.kind === 'skill' ? 'on_demand_skill' : 'turn1_core');
       await this.db
         .insert(learningItems)
         .values({
@@ -2903,12 +2935,31 @@ export class LearningAndEvolutionService {
           confidence: def.baseConfidence,
           hitCount: 1,
           evidenceJson: [],
+          injectionTier: defaultTier,
+          triggerGlobsJson: nextTriggerGlobs,
           appliedAt: now,
           createdAt: now,
           updatedAt: now,
         })
         .onConflictDoNothing();
+      const [created] = await this.db
+        .select()
+        .from(learningItems)
+        .where(eq(learningItems.id, id))
+        .limit(1);
+      if (created) {
+        await appendLearningRevision(this.db, {
+          item: created,
+          mutationKind: 'seed',
+          actor: 'system:foundation-seed',
+        }).catch(() => {});
+      }
       inserted++;
+    }
+    if (inserted > 0 || updated > 0) {
+      this.hostGlobalSyncDigest.clear();
+      this.autoBootstrappedProjectIds.clear();
+      await enforceGlobalTurn1SlotCompaction(this.db).catch(() => {});
     }
     return inserted;
   }

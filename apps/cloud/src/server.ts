@@ -187,8 +187,11 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
       console.error('[cc-cloud] ensureResidentFeedbackSession startup failed:', err);
     });
     hub.onHostOnline((hostId) => {
-      void learningService.ensureResidentFeedbackSession({ hostId }).catch(() => {});
-      void learningService.syncGlobalLearningsToHost(hostId).catch(() => {});
+      void learningService
+        .ensureResidentFeedbackSession({ hostId })
+        .catch(() => {})
+        .then(() => learningService.syncGlobalLearningsToHost(hostId))
+        .catch(() => {});
       learningService.scheduleFoundationAutoCycleForHost(hostId, 20_000);
     });
   }

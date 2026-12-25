@@ -912,7 +912,9 @@ export function extractSolverCandidateLesson(params: {
   });
 
   let boundaryDimension = 'general-engineering-quality';
-  if (/配额|额度|轮转|兜底|429|timeout|超时|断连|离线|fallback/i.test(allText)) {
+  if (/频繁.*e2e|e2e.*耗时|playwright.*慢|分层验证|内环测试|微规格|零假控件|七态/i.test(allText)) {
+    boundaryDimension = 'verification-efficiency-and-micro-spec';
+  } else if (/配额|额度|轮转|兜底|429|timeout|超时|断连|离线|fallback/i.test(allText)) {
     boundaryDimension = 'quota-and-failure-fallback';
   } else if (/320px|375px|safari|mobile|溢出|裁切|弹窗|遮挡|esc|ime|焦点/i.test(allText)) {
     boundaryDimension = 'dual-viewport-and-interaction-isolation';

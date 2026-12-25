@@ -5,7 +5,7 @@ import {
   type WSFrame,
 } from '@cc-agent/protocol';
 import { and, eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { threadQueueItems } from '../src/db/schema.js';
@@ -324,7 +324,15 @@ describe('Subtask Live Mid-Turn Delivery & User Queue Isolation', () => {
     const interruptsBefore = receivedInterrupts.length;
 
     sendHostEvent(childId, childSesId, 'status', { status: 'idle', turn: 'completed' });
-    await new Promise((r) => setTimeout(r, 150));
+    await vi.waitFor(
+      () => {
+        const readySteers = receivedSteers
+          .slice(steersBefore)
+          .filter((s) => s.sessionId === parentSesId);
+        expect(readySteers).toHaveLength(1);
+      },
+      { timeout: 3_000, interval: 25 },
+    );
 
     // Must deliver live via session.steer on the running parent without interrupting or spawning a new session
     const newSteers = receivedSteers.slice(steersBefore).filter((s) => s.sessionId === parentSesId);

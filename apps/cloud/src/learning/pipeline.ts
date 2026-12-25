@@ -147,13 +147,13 @@ const PURE_ACK_OR_DEPLOY_RE =
   /^(?:好|好的|可以|行|是的|是|确认|认可|同意|确定|继续|需要|要|收到|明白|ok|yes|y|sure|continue|pls continue|1|2|a|b|签收|牵手|部署|提交|提交推送|提交推送部署|提交、推送并更新部署|提交并更新部署|提交推送并更新部署|全量提交推送部署|已经升级完成了|已经升级完成|更新完毕|已升级|已升级，请复测|升级完毕|配置完成|已经登录|1\.[是aA]|2\.[是aA])[。！!.,，\s]*$/i;
 
 const CORRECTION_RE =
-  /(?:不对|错了|不要|别再|还是不行|还是有问题|没修好|报错|崩溃|卡住|穿透|遮挡|失效|失败|回退|回归|溢出|闪烁|白屏|抖动|不见了|看不到|找不到|没有弹出|没弹出|没有拿到|莫名其妙|奇怪|搞错|为什么|为啥|怎么又|怎么没|怎么还是|问题|缺陷|bug|broken|failed|regression|instead\b|wrong\b)/i;
+  /(?:不对|错了|不要|别再|不认可|不接受|还是不行|还是有问题|没修好|报错|崩溃|卡住|穿透|遮挡|失效|失败|回退|回归|溢出|闪烁|白屏|抖动|不见了|看不到|找不到|没有弹出|没弹出|没有拿到|莫名其妙|奇怪|搞错|为什么|为啥|怎么又|怎么没|怎么还是|太慢|拖慢|耗时增加|耗时太长|太耗时|频繁.*(?:测试|e2e|构建|截图)|问题|缺陷|bug|broken|failed|regression|instead\b|wrong\b)/i;
 
 const AESTHETIC_CRITIQUE_RE =
   /(?:塑料感|粗制滥造|好看点|设计感|审美|排版|样式|字体|视觉|图标|icon-first|留白|层次不清晰|信息分层|信息罗列|太挤|折行|错位|不可见|对比度|主题|宋韵|敦煌|单色|木鱼|设计稿|原型|移动端|iphone|safari)/i;
 
 const WORKFLOW_DIRECTIVE_RE =
-  /(?:\/plan|\/goal|\/grill-me|\/browser|\/learn|\/review|竞品|t3code|orca|codex desktop|使用场景|拆分步骤|边界|设计方案|提示词|一键|静默升级|多订阅|切换到|总控|子会话|上下文窗口|预构建|docker|vps|内存|磁盘)/i;
+  /(?:\/plan|\/goal|\/grill-me|\/browser|\/learn|\/review|竞品|t3code|orca|codex desktop|使用场景|拆分步骤|边界|设计方案|提示词|一键|静默升级|多订阅|切换到|总控|子会话|上下文窗口|预构建|docker|vps|内存|磁盘|微规格|微切片|零假控件|七态|分层验证|内环|e2e|playwright|vitest|双轴审查|里程碑)/i;
 
 const FRUSTRATION_ABORT_RE =
   /(?:算了你别弄了|总是搞错|简直粗制滥造|你真的认真做了|简直|非常难用|完全不方便|完全不对|排版全乱了|乱七八糟|缝合怪|停止向总控发任务)/i;
@@ -370,13 +370,22 @@ interface ClusterRuleDef {
 }
 
 const CLUSTER_RULES: ReadonlyArray<ClusterRuleDef> = [
+  // Global Tiered Verification / Anti-Per-Slice E2E Guardrail (high priority before generic scenario rules)
+  {
+    scope: 'global',
+    category: 'defect_guardrail',
+    slug: 'guardrail-tiered-verification-no-per-slice-e2e',
+    patterns: [
+      /(?:频繁.*(?:e2e|playwright|浏览器测试|截图)|e2e.*(?:耗时|太慢|拖慢|过长)|playwright.*(?:耗时|太慢|拖慢)|不要每次.*跑.*e2e|逐切片.*e2e|reuseExistingServer|workers:\s*1|内环.*测试|里程碑.*e2e|分层验证)/i,
+    ],
+  },
   // Global Persona Style
   {
     scope: 'global',
     category: 'persona_style',
     slug: 'gordon-scenario-and-benchmark-first',
     patterns: [
-      /(?:使用场景|场景.*拆分|边界.*明确|竞品|t3code|orca|codex desktop|\/grill-me|\/plan|枚举.*场景|达成共识|先通俗)/i,
+      /(?:使用场景|场景.*拆分|边界.*明确|竞品|t3code|orca|codex desktop|\/grill-me|\/plan|枚举.*场景|达成共识|先通俗|微规格|微切片|七态|零假控件|功能拆分)/i,
     ],
   },
   {
@@ -454,6 +463,14 @@ const CLUSTER_RULES: ReadonlyArray<ClusterRuleDef> = [
     ],
   },
   // Global Portable Skills
+  {
+    scope: 'global',
+    category: 'portable_skill',
+    slug: 'micro-spec-and-tiered-verification',
+    patterns: [
+      /(?:微规格|微切片|zero-stub|零假控件|七态|7-state|分层验证|双轴.*(?:review|审查)|功能拆分.*边界|覆盖较多.*边界|频繁.*e2e)/i,
+    ],
+  },
   {
     scope: 'global',
     category: 'portable_skill',
@@ -653,6 +670,7 @@ function tokenizeForCommitMatch(text: string): Set<string> {
     [/学习|自进化|记忆/, ['learn', 'learning', 'resident', 'evolution']],
     [/图片.*预览/, ['image', 'preview', 'lightbox']],
     [/断线|离线|重连/, ['offline', 'reconnect', 'disconnect', 'host']],
+    [/分层验证|内环|频繁.*e2e|微规格|零假控件/, ['e2e', 'playwright', 'vitest', 'spec', 'tier', 'review']],
   ];
   for (const [re, engTokens] of bilingualMap) {
     if (re.test(text)) {
