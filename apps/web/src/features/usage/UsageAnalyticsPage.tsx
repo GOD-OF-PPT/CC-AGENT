@@ -129,6 +129,28 @@ function resolveChannelTypeBadge(row: UsageAnalyticsResponse['byChannel'][number
   return { label: '官方 CLI', tone: 'default' };
 }
 
+function formatLocalDateInput(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function buildDefaultCustomDateRange(
+  basePreset: PeriodPreset,
+  now = new Date(),
+): { from: string; to: string } {
+  const spanDays =
+    basePreset === '1' ? 1 : basePreset === '7' ? 7 : basePreset === '90' ? 90 : 30;
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const start = new Date(end);
+  start.setDate(start.getDate() - (spanDays - 1));
+  return {
+    from: formatLocalDateInput(start),
+    to: formatLocalDateInput(end),
+  };
+}
+
 export function UsageAnalyticsPage({
   projects,
   hosts = [],
@@ -160,7 +182,7 @@ export function UsageAnalyticsPage({
   const [pricingOpen, setPricingOpen] = useState(false);
   const [pricingCatalog, setPricingCatalog] = useState<ModelPricingCatalogResponse | null>(null);
   const [pricingBusy, setPricingBusy] = useState(false);
-  const [pricingNotice, setPricingNotice] = useState<string | null>(null);
+  const [pricingNotice, setPricingNotice] = useState<{ tone: 'green' | 'error'; text: string } | null>(null);
   const [pricingPattern, setPricingPattern] = useState('');
   const [pricingDisplayName, setPricingDisplayName] = useState('');
   const [pricingInput, setPricingInput] = useState('');
@@ -168,13 +190,23 @@ export function UsageAnalyticsPage({
   const [pricingCacheRead, setPricingCacheRead] = useState('');
   const [pricingOutput, setPricingOutput] = useState('');
 
+  const isCustomMissingStart = period === 'custom' && !customFrom;
+  const isCustomReversed = Boolean(
+    period === 'custom' && customFrom && customTo && customFrom > customTo,
+  );
+
   const fetchAnalytics = useCallback(
     async (isManual = false) => {
+      if (period === 'custom' && (!customFrom || (customTo && customFrom > customTo))) {
+        setInitialLoading(false);
+        if (isManual) setRefreshing(false);
+        return;
+      }
       if (isManual) setRefreshing(true);
       setError(null);
       try {
         const tzOffsetMinutes = new Date().getTimezoneOffset();
-        const isCustom = period === 'custom' && customFrom;
+        const isCustom = period === 'custom' && Boolean(customFrom);
         const res = await usageApi.analytics({
           ...(isCustom
             ? {
@@ -183,7 +215,7 @@ export function UsageAnalyticsPage({
                   ? new Date(`${customTo}T23:59:59.999`).toISOString()
                   : new Date().toISOString(),
               }
-            : { days: Number(period === 'custom' ? 30 : period) }),
+            : { days: Number(period) }),
           ...(granularity !== 'auto' ? { granularity } : {}),
           tzOffsetMinutes,
           ...(projectId ? { projectId } : {}),
@@ -233,10 +265,29 @@ export function UsageAnalyticsPage({
 
   async function handleSavePricingOverride() {
     const pat = pricingPattern.trim();
-    const inP = Number(pricingInput);
-    const outP = Number(pricingOutput);
-    if (!pat || !Number.isFinite(inP) || inP < 0 || !Number.isFinite(outP) || outP < 0) {
-      setPricingNotice('请填写模型匹配名以及有效的输入/输出单价（$/1M tokens）');
+    const inRaw = pricingInput.trim();
+    const outRaw = pricingOutput.trim();
+    const cwRaw = pricingCacheWrite.trim();
+    const crRaw = pricingCacheRead.trim();
+    const inP = Number(inRaw);
+    const outP = Number(outRaw);
+    const cwP = cwRaw !== '' ? Number(cwRaw) : undefined;
+    const crP = crRaw !== '' ? Number(crRaw) : undefined;
+    if (
+      !pat ||
+      inRaw === '' ||
+      outRaw === '' ||
+      !Number.isFinite(inP) ||
+      inP < 0 ||
+      !Number.isFinite(outP) ||
+      outP < 0 ||
+      (cwP !== undefined && (!Number.isFinite(cwP) || cwP < 0)) ||
+      (crP !== undefined && (!Number.isFinite(crP) || crP < 0))
+    ) {
+      setPricingNotice({
+        tone: 'error',
+        text: '请填写模型匹配名以及有效的非负单价（$/1M tokens，支持微精度小数）',
+      });
       return;
     }
     setPricingBusy(true);
@@ -246,8 +297,8 @@ export function UsageAnalyticsPage({
         modelPattern: pat,
         displayName: pricingDisplayName.trim() || pat,
         inputPricePer1M: inP,
-        ...(pricingCacheWrite.trim() !== '' ? { cacheWritePricePer1M: Number(pricingCacheWrite) } : {}),
-        ...(pricingCacheRead.trim() !== '' ? { cacheReadPricePer1M: Number(pricingCacheRead) } : {}),
+        ...(cwP !== undefined ? { cacheWritePricePer1M: cwP } : {}),
+        ...(crP !== undefined ? { cacheReadPricePer1M: crP } : {}),
         outputPricePer1M: outP,
       });
       setPricingPattern('');
@@ -256,10 +307,10 @@ export function UsageAnalyticsPage({
       setPricingCacheWrite('');
       setPricingCacheRead('');
       setPricingOutput('');
-      setPricingNotice(`已保存「${pat}」自定义单价并刷新统计`);
+      setPricingNotice({ tone: 'green', text: `已保存「${pat}」自定义单价并刷新统计` });
       await Promise.all([loadPricing(), fetchAnalytics(false)]);
     } catch (err) {
-      setPricingNotice(formatUiError(err, '保存自定义单价失败'));
+      setPricingNotice({ tone: 'error', text: formatUiError(err, '保存自定义单价失败') });
     } finally {
       setPricingBusy(false);
     }
@@ -269,10 +320,10 @@ export function UsageAnalyticsPage({
     setPricingBusy(true);
     try {
       await usageApi.deletePricing(id);
-      setPricingNotice('已删除自定义单价覆盖');
+      setPricingNotice({ tone: 'green', text: '已删除自定义单价覆盖' });
       await Promise.all([loadPricing(), fetchAnalytics(false)]);
     } catch (err) {
-      setPricingNotice(formatUiError(err, '删除失败'));
+      setPricingNotice({ tone: 'error', text: formatUiError(err, '删除失败') });
     } finally {
       setPricingBusy(false);
     }
@@ -409,7 +460,10 @@ export function UsageAnalyticsPage({
     [stackMode],
   );
 
-  const hasActiveFilters = Boolean(projectId || hostId || harness || billingFilter || orchestrationSource);
+  const hasCustomDateFilter = period === 'custom';
+  const hasActiveFilters = Boolean(
+    projectId || hostId || harness || billingFilter || orchestrationSource || hasCustomDateFilter,
+  );
   const activeChannelCount = data?.byChannel.length ?? 0;
 
   return (
@@ -478,7 +532,21 @@ export function UsageAnalyticsPage({
                 type="button"
                 aria-pressed={period === val}
                 className={period === val ? 'active' : ''}
-                onClick={() => setPeriod(val)}
+                onClick={() => {
+                  if (val === 'custom') {
+                    if (!customFrom && !customTo) {
+                      const def = buildDefaultCustomDateRange(period);
+                      setCustomFrom(def.from);
+                      setCustomTo(def.to);
+                    } else if (!customFrom && customTo) {
+                      setCustomFrom(customTo);
+                    } else if (customFrom && !customTo) {
+                      const today = formatLocalDateInput(new Date());
+                      setCustomTo(customFrom > today ? customFrom : today);
+                    }
+                  }
+                  setPeriod(val);
+                }}
               >
                 {lbl}
               </button>
@@ -490,6 +558,8 @@ export function UsageAnalyticsPage({
               <input
                 type="date"
                 aria-label="开始日期"
+                aria-invalid={isCustomMissingStart || isCustomReversed || undefined}
+                max={customTo || undefined}
                 className="cc-input cc-usage-date-input"
                 value={customFrom}
                 onChange={(e) => setCustomFrom(e.target.value)}
@@ -498,10 +568,45 @@ export function UsageAnalyticsPage({
               <input
                 type="date"
                 aria-label="结束日期"
+                aria-invalid={isCustomReversed || undefined}
+                min={customFrom || undefined}
                 className="cc-input cc-usage-date-input"
                 value={customTo}
                 onChange={(e) => setCustomTo(e.target.value)}
               />
+              {isCustomReversed && (
+                <span className="cc-usage-date-alert" role="alert">
+                  <span>起止日期反序</span>
+                  <button
+                    type="button"
+                    className="cc-mini-btn cc-usage-date-fix-btn"
+                    onClick={() => {
+                      setCustomFrom(customTo);
+                      setCustomTo(customFrom);
+                    }}
+                  >
+                    一键互换
+                  </button>
+                </span>
+              )}
+              {isCustomMissingStart && (
+                <span className="cc-usage-date-alert" role="status">
+                  <span>请选择开始日期</span>
+                  <button
+                    type="button"
+                    className="cc-mini-btn cc-usage-date-fix-btn"
+                    onClick={() => {
+                      const def = buildDefaultCustomDateRange('30');
+                      setCustomFrom(def.from);
+                      if (!customTo || def.from > customTo) {
+                        setCustomTo(def.to);
+                      }
+                    }}
+                  >
+                    填入近 30 天
+                  </button>
+                </span>
+              )}
             </div>
           )}
 
@@ -594,6 +699,11 @@ export function UsageAnalyticsPage({
                 setHarness('');
                 setBillingFilter('');
                 setOrchestrationSource('');
+                if (period === 'custom') {
+                  setPeriod('30');
+                }
+                setCustomFrom('');
+                setCustomTo('');
               }}
             >
               重置筛选
@@ -602,12 +712,20 @@ export function UsageAnalyticsPage({
 
           {embedded && (
             <div className="cc-usage-actions" style={{ marginLeft: 'auto' }}>
-              <Button type="button" size="sm" onClick={() => setPricingOpen((v) => !v)}>
+              <Button
+                type="button"
+                size="sm"
+                aria-expanded={pricingOpen}
+                onClick={() => setPricingOpen((v) => !v)}
+              >
                 <SlidersIcon size={12} />
                 <span>单价</span>
               </Button>
               <Button type="button" size="sm" disabled={!data} onClick={handleExportCsv}>
                 <span>CSV</span>
+              </Button>
+              <Button type="button" size="sm" disabled={!data} onClick={handleExportJson}>
+                <span>JSON</span>
               </Button>
               <Button
                 type="button"
@@ -654,11 +772,23 @@ export function UsageAnalyticsPage({
           }
         >
           {pricingNotice && (
-            <Banner tone="green" onDismiss={() => setPricingNotice(null)}>
-              {pricingNotice}
+            <Banner tone={pricingNotice.tone} onDismiss={() => setPricingNotice(null)}>
+              {pricingNotice.text}
             </Banner>
           )}
-          <div className="cc-usage-pricing-grid">
+          <form
+            className="cc-usage-pricing-grid"
+            noValidate
+            onKeyDown={(e) => {
+              if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                e.preventDefault();
+              }
+            }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSavePricingOverride();
+            }}
+          >
             <label className="cc-usage-pricing-field">
               模型 ID / 前缀 *
               <input
@@ -682,7 +812,8 @@ export function UsageAnalyticsPage({
               <input
                 className="cc-input mono"
                 type="number"
-                step="0.01"
+                min="0"
+                step="any"
                 placeholder="2.5"
                 value={pricingInput}
                 onChange={(e) => setPricingInput(e.target.value)}
@@ -693,7 +824,8 @@ export function UsageAnalyticsPage({
               <input
                 className="cc-input mono"
                 type="number"
-                step="0.01"
+                min="0"
+                step="any"
                 placeholder="默认 1.25x"
                 value={pricingCacheWrite}
                 onChange={(e) => setPricingCacheWrite(e.target.value)}
@@ -704,7 +836,8 @@ export function UsageAnalyticsPage({
               <input
                 className="cc-input mono"
                 type="number"
-                step="0.01"
+                min="0"
+                step="any"
                 placeholder="默认 0.1x"
                 value={pricingCacheRead}
                 onChange={(e) => setPricingCacheRead(e.target.value)}
@@ -715,22 +848,22 @@ export function UsageAnalyticsPage({
               <input
                 className="cc-input mono"
                 type="number"
-                step="0.01"
+                min="0"
+                step="any"
                 placeholder="10.0"
                 value={pricingOutput}
                 onChange={(e) => setPricingOutput(e.target.value)}
               />
             </label>
             <Button
-              type="button"
+              type="submit"
               size="sm"
               variant="primary"
               loading={pricingBusy}
-              onClick={() => void handleSavePricingOverride()}
             >
               保存单价
             </Button>
-          </div>
+          </form>
 
           {pricingCatalog && pricingCatalog.overrides.length > 0 && (
             <div style={{ display: 'grid', gap: 6, marginTop: 10 }}>
