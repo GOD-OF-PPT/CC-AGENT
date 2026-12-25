@@ -5,12 +5,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { MermaidBlock } from '../../components/ui/MermaidBlock';
 import { inferToastTone, ToastHost, type ToastItem } from '../../components/ui/ToastHost';
-import { ApiError, tasksApi, type PlanStepItem, type QuotaStateItem, type TaskItem } from '../../lib/api';
+import { ApiError, skillsApi, tasksApi, type PlanStepItem, type QuotaStateItem, type TaskItem } from '../../lib/api';
 import { formatQuotaCountdown, resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 import { useModalFocus } from '../../lib/useModalFocus';
-import { ApprovalCard, ApprovalSheet, type ApprovalItem } from '../approvals/ApprovalSheet';
+import {
+  ApprovalCard,
+  ApprovalSheet,
+  classifyApprovalResolution,
+  type ApprovalItem,
+} from '../approvals/ApprovalSheet';
 import {
   formatAutomationRunStatus,
   isValidFiveFieldCron,
@@ -19,9 +24,12 @@ import { KanbanBoardPage } from '../board/KanbanBoardPage';
 import { PlanApprovalPage } from '../plans/PlanApprovalPage';
 import { DiffReviewView } from '../review/DiffReviewView';
 import { TaskTimelinePage } from '../timeline/TaskTimelinePage';
+import { Composer } from './Composer';
+import { buildTimelineBlocks, ConversationTimeline } from './ConversationTimeline';
 import { RightInspectorDock } from './RightInspectorDock';
 import { parseLeadingShellCommand } from './composer/composerTriggers';
 import { extractContextUsage } from './composer/ContextUsageRing';
+import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
 import { QuestionCard } from './timeline/StructuredCards';
 
 const NOW_ISO = '2026-12-20T12:00:00.000Z';
@@ -1086,6 +1094,894 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
       await Promise.resolve();
     });
     expect(finishSpy).toHaveBeenCalledWith('task_1', 'discard');
+
+    act(() => root.unmount());
+  });
+
+  it('WS7: classifyApprovalResolution unifies 4-tier honest receipts without misclassifying user rejection prose, and ApprovalSheet/QuestionCard preserve drafts on 503/504 while offering 409 convergence', async () => {
+    // 1. Unit verify shared classifier across all 4 honest tiers + user prose collision safety
+    expect(classifyApprovalResolution({ status: 'allowed' })).toMatchObject({
+      kind: 'allowed',
+      approvalLabel: '已允许',
+      questionLabel: '✓ 已回答',
+      receiptTone: 'ok',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '已在远端/桌面端处理',
+        isQuestion: true,
+      }),
+    ).toMatchObject({
+      kind: 'remote_resolved',
+      approvalLabel: '已在远端处理',
+      questionLabel: '已在远端处理',
+      receiptTone: 'info',
+      badgeTone: 'blue',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '用户跳过提问',
+        isQuestion: true,
+      }),
+    ).toMatchObject({
+      kind: 'skipped',
+      approvalLabel: '已跳过',
+      questionLabel: '已跳过',
+      receiptTone: 'warn',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '已失效（宿主机中断）',
+        isQuestion: true,
+      }),
+    ).toMatchObject({
+      kind: 'expired_host_interrupted',
+      approvalLabel: '已失效（宿主机中断）',
+      questionLabel: '已失效（宿主机中断）',
+      receiptTone: 'muted',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: 'superseded_by_executor_switch',
+      }),
+    ).toMatchObject({
+      kind: 'expired',
+      approvalLabel: '已失效',
+      displayNote: '切换执行器后原待审批项已自动失效',
+    });
+    // User rejection note mentioning "宿主机中断" MUST remain genuine `denied`
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '先别执行，如果宿主机中断会导致构建半途而废',
+      }),
+    ).toMatchObject({
+      kind: 'denied',
+      approvalLabel: '已拒绝',
+      receiptTone: 'err',
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    // 2. ApprovalSheet (command approval): 504 timeout preserves user rejection note draft; 409 surfaces convergence button
+    let nextErr: Error | null = new ApiError(
+      504,
+      '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。',
+    );
+    const onClose = vi.fn();
+    const onDecide = vi.fn(async () => {
+      if (nextErr) throw nextErr;
+    });
+
+    act(() => {
+      root.render(
+        <ApprovalSheet
+          approval={makeApproval({ id: 'apr_504_test', title: '高危数据库迁移' })}
+          onDecide={onDecide}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    const openNoteBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('附说明拒绝'),
+    )!;
+    act(() => openNoteBtn.click());
+    const noteInput = container.querySelector<HTMLInputElement>('input.cc-input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        noteInput,
+        '请先备份生产表再执行迁移',
+      );
+      noteInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const sendDenyBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('发送拒绝'),
+    )!;
+    await act(async () => {
+      sendDenyBtn.click();
+      await Promise.resolve();
+    });
+
+    // Sheet stays open, draft preserved, 504 error visible, no premature 409 close CTA
+    expect(onClose).not.toHaveBeenCalled();
+    expect(container.querySelector<HTMLInputElement>('input.cc-input')?.value).toBe(
+      '请先备份生产表再执行迁移',
+    );
+    expect(container.textContent).toContain('超时');
+    expect(container.textContent).not.toContain('关闭并查看最新状态');
+
+    // Now simulate 409 dead session -> surfaces "关闭并查看最新状态" button
+    nextErr = new ApiError(
+      409,
+      '宿主机会话已结束或中断，该审批单已失效；请关闭弹层并在对话中发送消息继续恢复。',
+    );
+    await act(async () => {
+      sendDenyBtn.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('该审批单已失效');
+    const closeAndRefreshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('关闭并查看最新状态'),
+    );
+    expect(closeAndRefreshBtn).toBeTruthy();
+    act(() => closeAndRefreshBtn!.click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 3. QuestionCard inside ApprovalSheet: 503 preserves draft & masks secret; 409 offers convergence CTA; remote & interrupted render honest receipts
+    const onCloseQ = vi.fn();
+    let qAttempt = 0;
+    const onDecideQ = vi.fn(async () => {
+      qAttempt += 1;
+      if (qAttempt === 1) {
+        throw new ApiError(503, '目标宿主机当前离线，审批尚未投递，请确认 cc-host 在线后原位重试。');
+      }
+      if (qAttempt === 2) {
+        throw new ApiError(409, '该审批或提问已在远端处理或不再挂起，当前卡片已同步最新状态。');
+      }
+    });
+
+    const questionRaw = {
+      questions: [
+        {
+          id: 'q_sec',
+          header: '部署密钥',
+          question: '请输入发布密钥',
+          options: [],
+          isSecret: true,
+        },
+      ],
+    };
+
+    act(() => {
+      root.render(
+        <ApprovalSheet
+          approval={makeApproval({
+            id: 'apr_q_flow',
+            category: 'user_question',
+            title: '回答提问',
+            rawInputJson: questionRaw,
+          })}
+          onDecide={onDecideQ}
+          onClose={onCloseQ}
+        />,
+      );
+    });
+
+    const secretInput = container.querySelector<HTMLInputElement>('.v3-question-other-input')!;
+    expect(secretInput.type).toBe('password');
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        secretInput,
+        'my-prod-secret-token',
+      );
+      secretInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const submitQBtn = () =>
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('提交回答'),
+      )!;
+
+    // Attempt 1 (503 offline): keeps draft & sheet open
+    await act(async () => {
+      submitQBtn().click();
+      await Promise.resolve();
+    });
+    expect(onCloseQ).not.toHaveBeenCalled();
+    expect(container.querySelector<HTMLInputElement>('.v3-question-other-input')?.value).toBe(
+      'my-prod-secret-token',
+    );
+    expect(container.textContent).toContain('离线');
+
+    // Attempt 2 (409 remote resolved): shows "关闭并查看最新状态" button inside QuestionCard error alert
+    await act(async () => {
+      submitQBtn().click();
+      await Promise.resolve();
+    });
+    const qCloseCta = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('关闭并查看最新状态'),
+    );
+    expect(qCloseCta).toBeTruthy();
+    act(() => qCloseCta!.click());
+    expect(onCloseQ).toHaveBeenCalledTimes(1);
+
+    // Verify QuestionCard honest receipts for remote_resolved and host_interrupted
+    act(() => {
+      root.render(
+        <QuestionCard
+          questions={[{ id: 'q_r', question: '是否在远端处理？', options: [] }]}
+          interactive={false}
+          resolvedStatus="denied"
+          resolvedNote="已在远端/桌面端处理"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('已在远端处理');
+    expect(container.textContent).not.toContain('已跳过');
+    expect(container.textContent).not.toContain('✓ 已回答');
+
+    act(() => {
+      root.render(
+        <QuestionCard
+          questions={[{ id: 'q_i', question: '是否因断连失效？', options: [] }]}
+          interactive={false}
+          resolvedStatus="denied"
+          resolvedNote="已失效（宿主机中断）"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('已失效（宿主机中断）');
+    expect(container.textContent).not.toContain('已跳过');
+    expect(container.textContent).not.toContain('✓ 已回答');
+
+    act(() => root.unmount());
+  });
+
+  it('WS7-FT: verifies QuestionCard 300ms auto-advance, 3500ms skipConfirm auto-disarm, busy Esc/backdrop lock & 504->200 retry, plus ApprovalCard stale-age badge under Fake Timers', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-25T12:00:00.000Z'));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      // 1. ApprovalCard stale age badge transitions deterministically across <60s vs >=10m
+      act(() => {
+        root.render(
+          <ApprovalCard
+            approval={makeApproval({
+              id: 'apr_age_fresh',
+              requestedAt: '2026-12-25T11:59:30.000Z',
+            })}
+            onDecide={vi.fn(async () => {})}
+          />,
+        );
+      });
+      expect(container.textContent).toContain('刚刚发起');
+      expect(container.textContent).not.toContain('可能已过时');
+
+      act(() => {
+        root.render(
+          <ApprovalCard
+            approval={makeApproval({
+              id: 'apr_age_stale',
+              requestedAt: '2026-12-25T11:45:00.000Z',
+            })}
+            onDecide={vi.fn(async () => {})}
+          />,
+        );
+      });
+      expect(container.textContent).toContain('15 分钟前发起');
+      expect(container.textContent).toContain('可能已过时');
+
+      // 2. Stepped QuestionCard inside ApprovalSheet: 300ms option auto-advance, 3500ms skipConfirm disarm, busy locks & 504->200 in-place retry
+      const onClose = vi.fn();
+      let decideAttempt = 0;
+      let rejectFirstSubmit!: (err: unknown) => void;
+      let resolveSecondSubmit!: () => void;
+      const onDecide = vi.fn((_id: string, _decision: string, _note?: string) => {
+        decideAttempt += 1;
+        if (decideAttempt === 1) {
+          return new Promise<void>((_res, rej) => {
+            rejectFirstSubmit = rej;
+          });
+        }
+        return new Promise<void>((res) => {
+          resolveSecondSubmit = res;
+        });
+      });
+
+      const steppedQuestionApproval = makeApproval({
+        id: 'apr_stepped_ft',
+        category: 'user_question',
+        title: '多步发布确认',
+        rawInputJson: {
+          questions: [
+            {
+              id: 'q_env',
+              header: '目标环境',
+              question: '请选择发布环境',
+              options: [{ label: 'Staging' }, { label: 'Production' }],
+            },
+            {
+              id: 'q_key',
+              header: '签名密钥',
+              question: '请输入发布签名密钥',
+              options: [],
+              isSecret: true,
+            },
+          ],
+        },
+      });
+
+      act(() => {
+        root.render(
+          <ApprovalSheet
+            approval={steppedQuestionApproval}
+            onDecide={onDecide}
+            onClose={onClose}
+          />,
+        );
+      });
+      expect(container.textContent).toContain('待你回答 · 1 / 2');
+
+      // Select "Staging" on step 1 -> advances to step 2 after 300ms fake timer
+      const firstRadio = container.querySelector<HTMLInputElement>('input[type="radio"]')!;
+      act(() => {
+        firstRadio.click();
+      });
+      expect(container.textContent).toContain('待你回答 · 1 / 2');
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toContain('待你回答 · 2 / 2');
+
+      // Click "跳过提问" with 1 answered item -> arms 3500ms confirmation, auto-disarms after 3500ms
+      const findBtn = (txt: string) =>
+        Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+          b.textContent?.includes(txt),
+        );
+      act(() => {
+        findBtn('跳过提问')!.click();
+      });
+      expect(container.textContent).toContain('确认放弃已答 1 题并跳过？');
+      expect(onDecide).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(3500);
+      });
+      expect(container.textContent).not.toContain('确认放弃已答 1 题并跳过？');
+      expect(findBtn('跳过提问')).toBeTruthy();
+
+      // Enter secret answer on step 2 and submit -> enters busy loading state
+      const secretInput = container.querySelector<HTMLInputElement>('.v3-question-other-input')!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+          secretInput,
+          'sig-secret-value-777',
+        );
+        secretInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+
+      act(() => {
+        findBtn('提交回答')!.click();
+      });
+
+      // Loading state invariants: button shows 发送中…, close button disabled, Escape & backdrop click blocked
+      expect(findBtn('发送中…')?.disabled).toBe(true);
+      expect(findBtn('跳过提问')?.disabled).toBe(true);
+      const sheetCloseBtn = container.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!;
+      expect(sheetCloseBtn.disabled).toBe(true);
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        const backdrop = container.querySelector<HTMLElement>('.v3-approval-sheet-backdrop')!;
+        backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Reject attempt 1 with 504 timeout -> unlocks loading, preserves both step 1 & step 2 secret draft, allows in-place retry
+      await act(async () => {
+        rejectFirstSubmit(
+          new ApiError(504, '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。'),
+        );
+        await Promise.resolve();
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(sheetCloseBtn.disabled).toBe(false);
+      expect(container.textContent).toContain('已答 2/2');
+      expect(container.querySelector<HTMLInputElement>('.v3-question-other-input')?.value).toBe(
+        'sig-secret-value-777',
+      );
+      expect(container.textContent).toContain('超时');
+
+      // Retry in-place -> resolves 200 OK, sends structured payload, and closes sheet
+      act(() => {
+        findBtn('提交回答')!.click();
+      });
+      await act(async () => {
+        resolveSecondSubmit();
+        await Promise.resolve();
+      });
+      expect(onDecide).toHaveBeenCalledTimes(2);
+      const submittedJson = JSON.parse(String(onDecide.mock.calls[1]?.[2] ?? '{}')) as {
+        answersById?: Record<string, string[]>;
+        summary?: string;
+      };
+      expect(submittedJson.answersById).toEqual({
+        q_env: ['Staging'],
+        q_key: ['sig-secret-value-777'],
+      });
+      // Local summary inside payload already masks secret answer
+      expect(submittedJson.summary).toContain('••••••');
+      expect(submittedJson.summary).not.toContain('sig-secret-value-777');
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it('WS7-Timeline: renders zero approval residue when empty, and renders all 4 honest receipt tiers + defense-in-depth secret masking inside ConversationTimeline DOM', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    // 1. Empty timeline: zero pending approval/question card residue
+    act(() => {
+      root.render(
+        <ConversationTimeline
+          blocks={[]}
+          viewMode="showAll"
+          harness="codex"
+          emptyText="暂无消息"
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('暂无消息');
+    expect(container.querySelector('.v3-approval-card')).toBeNull();
+    expect(container.querySelector('.v3-question-card')).toBeNull();
+    expect(container.querySelector('[data-security-surface="true"]')).toBeNull();
+
+    // 2. Populate timeline with all 4 honest receipt tiers (allowed + secret answered, remote_resolved, skipped, host_interrupted + quota_exhausted)
+    const blocks = buildTimelineBlocks({
+      harness: 'codex',
+      approvals: [
+        makeApproval({
+          id: 'tl_ap_allowed',
+          title: '允许执行迁移',
+          commandText: 'pnpm db:migrate',
+          status: 'allowed',
+          decisionNote: null,
+          requestedAt: '2026-12-25T10:00:00Z',
+          resolvedAt: '2026-12-25T10:00:05Z',
+        }),
+        makeApproval({
+          id: 'tl_q_secret_answered',
+          category: 'user_question',
+          title: '提供生产密钥',
+          commandText: null,
+          status: 'allowed',
+          rawInputJson: {
+            questions: [
+              {
+                id: 'q_token',
+                header: 'API 密钥',
+                question: '请输入生产 Token',
+                options: [],
+                isSecret: true,
+              },
+            ],
+          },
+          decisionNote: JSON.stringify({
+            answers: { '请输入生产 Token': 'LEAKED-PLAINTEXT-SHOULD-MASK' },
+            answersByIndex: [
+              {
+                index: 0,
+                id: 'q_token',
+                header: 'API 密钥',
+                question: '请输入生产 Token',
+                answers: ['LEAKED-PLAINTEXT-SHOULD-MASK'],
+                isSecret: true,
+              },
+            ],
+            summary: '- API 密钥: ••••••',
+          }),
+          requestedAt: '2026-12-25T10:01:00Z',
+          resolvedAt: '2026-12-25T10:01:05Z',
+        }),
+        makeApproval({
+          id: 'tl_ap_remote',
+          title: '桌面端已批准命令',
+          commandText: 'git status',
+          status: 'denied',
+          decisionNote: '已在远端/桌面端处理',
+          requestedAt: '2026-12-25T10:02:00Z',
+          resolvedAt: '2026-12-25T10:02:05Z',
+        }),
+        makeApproval({
+          id: 'tl_q_skipped',
+          category: 'user_question',
+          title: '可选偏好提问',
+          commandText: null,
+          status: 'denied',
+          rawInputJson: {
+            questions: [{ id: 'q_opt', question: '是否开启实验特性？', options: [{ label: '开启' }] }],
+          },
+          decisionNote: '用户跳过提问',
+          requestedAt: '2026-12-25T10:03:00Z',
+          resolvedAt: '2026-12-25T10:03:05Z',
+        }),
+        makeApproval({
+          id: 'tl_ap_interrupted',
+          title: '断连失效部署',
+          commandText: 'pnpm deploy',
+          status: 'denied',
+          decisionNote: '已失效（宿主机中断）',
+          requestedAt: '2026-12-25T10:04:00Z',
+          resolvedAt: '2026-12-25T10:04:30Z',
+        }),
+        makeApproval({
+          id: 'tl_ap_quota',
+          title: '配额耗尽失效审批',
+          commandText: 'pnpm test',
+          status: 'denied',
+          decisionNote: '已失效（会话配额耗尽已终止）',
+          requestedAt: '2026-12-25T10:05:00Z',
+          resolvedAt: '2026-12-25T10:05:10Z',
+        }),
+      ],
+    });
+
+    // 1. Default timeline view (findOpen=false): honest receipts must be visible directly (not hidden behind a fake "已思考" WorkSpan) and question approvals must render QuestionCard receipts
+    act(() => {
+      root.render(
+        <ConversationTimeline
+          blocks={blocks}
+          viewMode="showAll"
+          findOpen={false}
+          onFindOpenChange={vi.fn()}
+          harness="codex"
+          emptyText="暂无消息"
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
+        />,
+      );
+    });
+
+    // Zero active security surface residue since all approvals/questions are resolved
+    expect(container.querySelector('[data-security-surface="true"]')).toBeNull();
+    expect(container.querySelector('.v3-approval-receipt.allowed .v3-approval-receipt-status.ok')?.textContent).toBe(
+      '已允许',
+    );
+    expect(container.querySelector('.v3-question-receipt.status-allowed')).not.toBeNull();
+    expect(container.querySelector('.v3-question-receipt.status-allowed')?.textContent).toContain('✓ 已回答');
+    expect(container.querySelector('.v3-approval-receipt.remote .v3-approval-receipt-status.info')?.textContent).toBe(
+      '已在远端处理',
+    );
+    expect(container.querySelector('.v3-question-receipt.status-skipped')).not.toBeNull();
+    expect(container.querySelector('.v3-question-receipt.status-skipped')?.textContent).toContain('已跳过');
+    expect(container.textContent).not.toContain('LEAKED-PLAINTEXT-SHOULD-MASK');
+
+    // 2. Expanded view (findOpen=true): verify all 4 honest receipt tiers, secret masking (no raw JSON or plaintext leak), and quota note
+    act(() => {
+      root.render(
+        <ConversationTimeline
+          blocks={blocks}
+          viewMode="showAll"
+          findOpen={true}
+          onFindOpenChange={vi.fn()}
+          harness="codex"
+          emptyText="暂无消息"
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.querySelector('.v3-question-receipt.status-allowed')?.textContent).toContain('••••••');
+    expect(container.textContent).not.toContain('LEAKED-PLAINTEXT-SHOULD-MASK');
+    expect(container.textContent).not.toContain('"answersByIndex"');
+
+    const expiredReceipts = Array.from(container.querySelectorAll('.v3-approval-receipt.expired'));
+    expect(expiredReceipts).toHaveLength(2);
+    expect(expiredReceipts[0]?.textContent).toContain('已失效（宿主机中断）');
+    expect(expiredReceipts[1]?.textContent).toContain('已失效');
+    expect(expiredReceipts[1]?.textContent).toContain('备注：已失效（会话配额耗尽已终止）');
+
+    act(() => root.unmount());
+  });
+
+  it('WS7-Composer-Dock: enforces Empty zero-residue on Pending Approval Strip & DockedQuestionTray, locks loading state, preserves secret draft on 503/504, collapses on 409, and transitions docked timeline anchors cleanly alongside bounded pagination', async () => {
+    vi.spyOn(skillsApi, 'list').mockResolvedValue({ items: [] } as never);
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const onError = vi.fn();
+    let resolveQuickApprove!: () => void;
+    let rejectQuickApprove!: (err: unknown) => void;
+    const onDecideApproval = vi.fn(
+      () =>
+        new Promise<void>((res, rej) => {
+          resolveQuickApprove = res;
+          rejectQuickApprove = rej;
+        }),
+    );
+
+    let submitDockedAttempt = 0;
+    const onSubmitDockedQuestion = vi.fn(async () => {
+      submitDockedAttempt += 1;
+      if (submitDockedAttempt === 1) {
+        throw new ApiError(504, '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。');
+      }
+      if (submitDockedAttempt === 2) {
+        throw new ApiError(409, '宿主机会话已结束或中断，该审批单已失效；请关闭弹层并在对话中发送消息继续恢复。');
+      }
+    });
+
+    const renderComposer = (opts: {
+      pendingApprovals?: ApprovalItem[];
+      dockedQuestion?: DockedQuestionDescriptor | null;
+    }) => {
+      root.render(
+        <Composer
+          composerMode="task"
+          threadKey="task:task_1"
+          activeTask={makeTask({ status: 'waiting_approval' })}
+          activeTaskPriorHarnesses={[]}
+          activeHost={{
+            id: 'h1',
+            name: 'DevHost',
+            os: 'linux',
+            arch: 'x64',
+            version: '0.4.25',
+            online: true,
+            lastSeenAt: NOW_ISO,
+            lastAckSeq: 0,
+            metrics: {},
+            clis: [],
+            cloneRoot: null,
+            revokedAt: null,
+            createdAt: NOW_ISO,
+          }}
+          activeProjectId="p1"
+          modelCatalogs={[]}
+          currentHarness="codex"
+          currentModel="gpt-5.4"
+          currentEffort="high"
+          currentPerm="auto_in_worktree"
+          draftMode="worktree"
+          onChangeDraftHarness={vi.fn()}
+          onChangeModel={vi.fn()}
+          onChangeEffort={vi.fn()}
+          onChangePerm={vi.fn()}
+          onChangeDraftMode={vi.fn()}
+          prompt=""
+          onChangePrompt={vi.fn()}
+          chips={[]}
+          onChangeChips={vi.fn()}
+          attachments={[]}
+          onChangeAttachments={vi.fn()}
+          queueItems={[]}
+          onDeleteQueueItem={vi.fn(async () => {})}
+          onPromoteQueueItem={vi.fn(async () => {})}
+          onResumeQueue={vi.fn(async () => {})}
+          pendingApprovals={opts.pendingApprovals ?? []}
+          dockedQuestion={opts.dockedQuestion ?? null}
+          onSubmitDockedQuestion={onSubmitDockedQuestion}
+          onSkipDockedQuestion={vi.fn(async () => {})}
+          onDecideApproval={onDecideApproval}
+          workspaceFiles={[]}
+          recentTasks={[]}
+          busy={false}
+          canCreateNew={true}
+          onSubmit={vi.fn(async () => {})}
+          onImmediateSwitchHarness={vi.fn(async () => {})}
+          onInterrupt={vi.fn(async () => {})}
+          onOpenDiff={vi.fn()}
+          onOpenSwitchStrip={vi.fn()}
+          onZoomImage={vi.fn()}
+          onError={onError}
+          onNotice={vi.fn()}
+        />,
+      );
+    };
+
+    // 1. Empty state: zero pending approval bar, zero docked question tray, zero security surface residue
+    await act(async () => {
+      renderComposer({ pendingApprovals: [], dockedQuestion: null });
+      await Promise.resolve();
+    });
+    expect(container.querySelector('.v3-pending-approval-bar')).toBeNull();
+    expect(container.querySelector('.v3-docked-question-tray')).toBeNull();
+    expect(container.querySelector('.v3-q-collapsed-pill')).toBeNull();
+    expect(container.querySelector('[data-security-surface="true"]')).toBeNull();
+
+    // User-question approvals alone must NEVER render duplicate generic Allow/Deny quick-approval strip
+    const pendingQuestionAp = makeApproval({
+      id: 'apr_dock_q1',
+      category: 'user_question',
+      title: '需要部署密钥',
+      commandText: null,
+      rawInputJson: {
+        questions: [{ id: 'q_sec_dock', header: '密钥', question: '输入发布密钥', options: [], isSecret: true }],
+      },
+    });
+    act(() => {
+      renderComposer({ pendingApprovals: [pendingQuestionAp], dockedQuestion: null });
+    });
+    expect(container.querySelector('.v3-pending-approval-bar')).toBeNull();
+
+    // 2. Active command approval quick strip: loading locks buttons, 503 offline reports error & retains strip for retry
+    const pendingCmdAp = makeApproval({
+      id: 'apr_quick_cmd1',
+      category: 'tool_permission',
+      title: '执行高危清理命令',
+      commandText: 'git clean -fdx',
+    });
+    act(() => {
+      renderComposer({ pendingApprovals: [pendingCmdAp], dockedQuestion: null });
+    });
+    const quickBar = container.querySelector('.v3-pending-approval-bar');
+    expect(quickBar).not.toBeNull();
+
+    const quickAllowBtn = Array.from(quickBar!.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('允许本次'),
+    )!;
+    const quickDenyBtn = Array.from(quickBar!.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('拒绝'),
+    )!;
+    act(() => {
+      quickAllowBtn.click();
+    });
+    expect(quickBar!.textContent).toContain('允许中…');
+    expect(quickAllowBtn.disabled).toBe(true);
+    expect(quickDenyBtn.disabled).toBe(true);
+
+    await act(async () => {
+      rejectQuickApprove(new ApiError(503, '目标宿主机当前离线，审批尚未投递，请确认 cc-host 在线后原位重试。'));
+      await Promise.resolve();
+    });
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('离线'));
+    expect(container.querySelector('.v3-pending-approval-bar')).not.toBeNull();
+    void resolveQuickApprove;
+
+    // 3. Active DockedQuestionTray: 504 timeout preserves secret draft; 409 offers "关闭并查看最新状态" collapse; empty transition leaves zero residue
+    const dockedDesc: DockedQuestionDescriptor = {
+      key: 'ap:apr_dock_q1_unique',
+      blockId: 'ap-apr_dock_q1',
+      source: 'approval',
+      approvalId: 'apr_dock_q1',
+      harness: 'codex',
+      title: '需要部署密钥',
+      questions: [{ id: 'q_sec_dock', header: '密钥', question: '输入发布密钥', options: [], isSecret: true }],
+    };
+    act(() => {
+      renderComposer({ pendingApprovals: [pendingQuestionAp], dockedQuestion: dockedDesc });
+    });
+    expect(container.querySelector('.v3-docked-question-tray')).not.toBeNull();
+
+    const dockInput = container.querySelector<HTMLInputElement>('.v3-docked-question-tray .v3-question-other-input')!;
+    expect(dockInput.type).toBe('password');
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(
+        dockInput,
+        'dock-secret-token-888',
+      );
+      dockInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const dockSubmitBtn = () =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-docked-question-tray button')).find((b) =>
+        b.textContent?.includes('提交回答'),
+      )!;
+
+    // 504 timeout -> preserves secret draft & stays expanded
+    await act(async () => {
+      dockSubmitBtn().click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('.v3-docked-question-tray')).not.toBeNull();
+    expect(
+      container.querySelector<HTMLInputElement>('.v3-docked-question-tray .v3-question-other-input')?.value,
+    ).toBe('dock-secret-token-888');
+    expect(container.querySelector('.v3-q-submit-error')?.textContent).toContain('超时');
+    expect(container.querySelector('.v3-q-submit-error')?.textContent).not.toContain('关闭并查看最新状态');
+
+    // 409 session_inactive -> offers "关闭并查看最新状态" which collapses tray into pill until parent sync clears pending
+    await act(async () => {
+      dockSubmitBtn().click();
+      await Promise.resolve();
+    });
+    const dock409CloseBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.v3-q-submit-error button'),
+    ).find((b) => b.textContent?.includes('关闭并查看最新状态'));
+    expect(dock409CloseBtn).toBeTruthy();
+    act(() => {
+      dock409CloseBtn!.click();
+    });
+    expect(container.querySelector('.v3-q-collapsed-pill')).not.toBeNull();
+
+    // Parent state syncs empty pendingApprovals & null dockedQuestion -> ZERO residue remains in DOM
+    act(() => {
+      renderComposer({ pendingApprovals: [], dockedQuestion: null });
+    });
+    expect(container.querySelector('.v3-pending-approval-bar')).toBeNull();
+    expect(container.querySelector('.v3-docked-question-tray')).toBeNull();
+    expect(container.querySelector('.v3-q-collapsed-pill')).toBeNull();
+    expect(container.querySelector('[data-security-surface="true"]')).toBeNull();
+
+    // 4. ConversationTimeline with bounded pagination + docked question anchor transitions cleanly to honest expired receipt
+    const onLoadMore = vi.fn();
+    const pendingBlocks = buildTimelineBlocks({
+      harness: 'codex',
+      approvals: [pendingQuestionAp],
+    });
+    act(() => {
+      root.render(
+        <ConversationTimeline
+          blocks={pendingBlocks}
+          viewMode="showAll"
+          harness="codex"
+          emptyText="暂无消息"
+          hasMoreHistory={true}
+          onLoadMoreHistory={onLoadMore}
+          activeDockedQuestionBlockId="ap-apr_dock_q1"
+          onDecideApproval={vi.fn(async () => {})}
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
+        />,
+      );
+    });
+    expect(container.querySelector('.v3-question-docked-anchor')).not.toBeNull();
+    expect(container.textContent).toContain('加载更早');
+
+    const expiredBlocks = buildTimelineBlocks({
+      harness: 'codex',
+      approvals: [
+        {
+          ...pendingQuestionAp,
+          status: 'denied',
+          decisionNote: '已失效（宿主机中断）',
+          resolvedAt: NOW_ISO,
+        },
+      ],
+    });
+    act(() => {
+      root.render(
+        <ConversationTimeline
+          blocks={expiredBlocks}
+          viewMode="showAll"
+          harness="codex"
+          emptyText="暂无消息"
+          hasMoreHistory={true}
+          onLoadMoreHistory={onLoadMore}
+          activeDockedQuestionBlockId={null}
+          onDecideApproval={vi.fn(async () => {})}
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
+        />,
+      );
+    });
+    expect(container.querySelector('.v3-question-docked-anchor')).toBeNull();
+    expect(container.querySelector('[data-security-surface="true"]')).toBeNull();
+    expect(container.querySelector('.v3-question-receipt.status-expired')?.textContent).toContain(
+      '已失效（宿主机中断）',
+    );
+    expect(container.textContent).toContain('加载更早');
 
     act(() => root.unmount());
   });

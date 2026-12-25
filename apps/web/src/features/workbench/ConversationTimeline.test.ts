@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { ExternalPreviewMessage } from '../../lib/api';
 import {
   buildTimelineBlocks,
+  classifyApprovalResolution,
   filterTimelineBlocks,
+  groupTimelineRenderUnits,
 } from './ConversationTimeline';
 
 describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', () => {
@@ -576,5 +578,109 @@ describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', (
         "$p='C:/Users/KSG/.codex/recall-materials/47-clubs'",
       ]);
     }
+  });
+
+  it('classifies timeline approval receipts across all 4 honest tiers while never hiding pending approvals in Zen mode', () => {
+    expect(
+      classifyApprovalResolution({ status: 'allowed', category: 'tool_permission' }),
+    ).toMatchObject({
+      kind: 'allowed',
+      approvalLabel: '已允许',
+      receiptTone: 'ok',
+      surfaceStateClass: 'allowed',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '已在远端/桌面端处理',
+        category: 'tool_permission',
+      }),
+    ).toMatchObject({
+      kind: 'remote_resolved',
+      approvalLabel: '已在远端处理',
+      receiptTone: 'info',
+      surfaceStateClass: 'remote',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '用户跳过提问',
+        category: 'user_question',
+      }),
+    ).toMatchObject({
+      kind: 'skipped',
+      approvalLabel: '已跳过',
+      receiptTone: 'warn',
+      surfaceStateClass: 'skipped',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '已失效（宿主机中断）',
+        category: 'tool_permission',
+      }),
+    ).toMatchObject({
+      kind: 'expired_host_interrupted',
+      approvalLabel: '已失效（宿主机中断）',
+      receiptTone: 'muted',
+      surfaceStateClass: 'expired',
+    });
+    expect(
+      classifyApprovalResolution({
+        status: 'denied',
+        decisionNote: '已失效（会话配额耗尽已终止）',
+        category: 'tool_permission',
+      }),
+    ).toMatchObject({
+      kind: 'expired',
+      approvalLabel: '已失效',
+      receiptTone: 'muted',
+      surfaceStateClass: 'expired',
+    });
+
+    const blocks = buildTimelineBlocks({
+      harness: 'codex',
+      approvals: [
+        {
+          id: 'ap_exp',
+          taskId: 't1',
+          sessionId: 's1',
+          hostId: 'h1',
+          harness: 'codex',
+          category: 'command',
+          title: '断连失效命令',
+          commandText: 'pnpm deploy',
+          filePath: null,
+          status: 'denied',
+          decisionNote: '已失效（宿主机中断）',
+          requestedAt: '2026-12-25T09:00:00Z',
+          resolvedAt: '2026-12-25T09:01:00Z',
+        },
+        {
+          id: 'ap_live',
+          taskId: 't1',
+          sessionId: 's2',
+          hostId: 'h1',
+          harness: 'codex',
+          category: 'command',
+          title: '待确认命令',
+          commandText: 'pnpm build',
+          filePath: null,
+          status: 'pending',
+          decisionNote: null,
+          requestedAt: '2026-12-25T09:02:00Z',
+          resolvedAt: null,
+        },
+      ],
+    });
+
+    expect(filterTimelineBlocks(blocks, 'hideAll').filter((b) => b.type === 'approval')).toHaveLength(2);
+    const zenApprovals = filterTimelineBlocks(blocks, 'zen').filter((b) => b.type === 'approval');
+    expect(zenApprovals).toHaveLength(1);
+    expect(zenApprovals[0]?.type === 'approval' ? zenApprovals[0].approval.id : null).toBe('ap_live');
+
+    // Resolved approvals and question receipts stay directly visible as block units (never buried inside a collapsed WorkSpan)
+    const renderUnits = groupTimelineRenderUnits(blocks);
+    expect(renderUnits.map((u) => u.kind)).toEqual(['block', 'block']);
   });
 });

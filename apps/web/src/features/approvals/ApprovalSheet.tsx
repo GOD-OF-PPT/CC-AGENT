@@ -3,7 +3,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { CheckIcon, ChevronRightIcon, CloseIcon, CopyIcon, FileTextIcon, ShieldIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, FieldHint, HarnessBadge } from '../../components/ui/primitives';
-import { ApiError } from '../../lib/api';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -13,8 +12,14 @@ import {
 import { formatShortcutForOs, useCopyFeedback } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { useModalFocus } from '../../lib/useModalFocus';
-import { QuestionCard } from '../workbench/timeline/StructuredCards';
+import {
+  classifyApprovalResolution,
+  isApprovalConflictOrGoneError,
+  QuestionCard,
+} from '../workbench/timeline/StructuredCards';
 import { extractQuestionsFromApproval } from '../workbench/timeline/structuredTools';
+
+export { classifyApprovalResolution };
 
 export interface ApprovalItem {
   id: string;
@@ -76,6 +81,8 @@ export function ApprovalCard({
   const cmdCopy = useCopyFeedback(1600);
   const rawCopy = useCopyFeedback(1600);
   const busy = activeDecision !== null;
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
 
   // Reset local state if card instance is ever reused for a different approval ID without keying
   useEffect(() => {
@@ -94,6 +101,7 @@ export function ApprovalCard({
 
   useEffect(
     () => () => {
+      onBusyChangeRef.current?.(false);
       if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
     },
     [],
@@ -129,13 +137,15 @@ export function ApprovalCard({
       setShowNote(false);
       setNote('');
     } catch (err) {
-      const isConflictOrGone =
-        err instanceof ApiError && (err.status === 404 || err.status === 409);
+      const isConflictOrGone = isApprovalConflictOrGoneError(err);
       setAlreadyResolvedHint(isConflictOrGone);
       setError(
-        isConflictOrGone
-          ? '该审批可能已在其他端处理或已过期，请关闭后查看最新状态。'
-          : formatUiError(err, '审批操作提交失败，请检查网络连接'),
+        formatUiError(
+          err,
+          isConflictOrGone
+            ? '该审批可能已在其他端处理或已失效，请关闭后查看最新状态。'
+            : '审批操作提交失败，请检查网络连接',
+        ),
       );
     } finally {
       setActiveDecision(null);
@@ -221,6 +231,7 @@ export function ApprovalCard({
         stepped={questions.length > 1}
         resolvedNote={approval.decisionNote}
         onOpenFilePath={onOpenFilePath}
+        onDismiss={onDismiss}
         onBusyChange={onBusyChange}
         onSubmitStructured={async (payload) => {
           await onDecide(approval.id, 'allow_once', JSON.stringify(payload));
@@ -236,12 +247,17 @@ export function ApprovalCard({
   const cmdOrFile = approval.commandText || approval.filePath;
   const isOptimizationMergeReview =
     approval.category === 'optimization_review' || approval.category === 'acceptance_disposal';
+  const resolution = classifyApprovalResolution({
+    status: approval.status,
+    decisionNote: approval.decisionNote,
+    category: approval.category,
+  });
 
   return (
     <article
       ref={cardRef}
-      className={`v3-approval-card v3-security-surface status-${approval.status}`}
-      data-security-surface="true"
+      className={`v3-approval-card ${approval.status === 'pending' ? 'v3-security-surface ' : ''}status-${resolution.surfaceStateClass}`}
+      data-security-surface={approval.status === 'pending' ? 'true' : undefined}
     >
       <div className="v3-approval-head">
         <div className="v3-approval-title-group">
@@ -264,18 +280,8 @@ export function ApprovalCard({
             </span>
           )}
         </div>
-        <Badge tone={approval.status === 'pending' ? 'amber' : approval.status === 'allowed' ? 'green' : 'red'}>
-          {approval.status === 'pending'
-            ? isOptimizationMergeReview
-              ? '待确认合入'
-              : '待审批'
-            : approval.status === 'allowed'
-              ? isOptimizationMergeReview
-                ? '已批准合入'
-                : '已允许'
-              : isOptimizationMergeReview
-                ? '已驳回丢弃'
-                : '已拒绝'}
+        <Badge tone={resolution.badgeTone}>
+          {resolution.approvalLabel}
         </Badge>
       </div>
 
@@ -464,8 +470,8 @@ export function ApprovalCard({
           )}
         </div>
       ) : (
-        approval.decisionNote && (
-          <div className="v3-approval-note-display">备注：{approval.decisionNote}</div>
+        resolution.displayNote && (
+          <div className="v3-approval-note-display">备注：{resolution.displayNote}</div>
         )
       )}
     </article>
@@ -504,8 +510,10 @@ export function ApprovalSheet({
     handleEscape: true,
   });
 
+  const isOpen = Boolean(approval);
+
   useEffect(() => {
-    if (!approval) return;
+    if (!isOpen) return;
     const cleanups: Array<() => void> = [];
     if (backdropRef.current) {
       cleanups.push(attachBackdropTouchLock(backdropRef.current));
@@ -521,7 +529,7 @@ export function ApprovalSheet({
     return () => {
       for (const fn of cleanups) fn();
     };
-  }, [approval]);
+  }, [isOpen]);
 
   if (!approval) return null;
   return (
