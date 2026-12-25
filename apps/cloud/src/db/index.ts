@@ -845,6 +845,8 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     canonical_repo_key TEXT NOT NULL,
     node_key TEXT NOT NULL,
+    parent_node_key TEXT,
+    depth INTEGER NOT NULL DEFAULT 2,
     domain_key TEXT NOT NULL,
     domain_title TEXT NOT NULL,
     domain_order INTEGER NOT NULL DEFAULT 0,
@@ -858,6 +860,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     host_paths_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     test_suites_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     user_scenarios_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    micro_spec_json JSONB NOT NULL DEFAULT '{}'::jsonb,
     health_status TEXT NOT NULL DEFAULT 'unscanned',
     health_score INTEGER NOT NULL DEFAULT 100,
     scan_count INTEGER NOT NULL DEFAULT 0,
@@ -872,8 +875,12 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
+  `ALTER TABLE project_feature_nodes ADD COLUMN IF NOT EXISTS parent_node_key TEXT;`,
+  `ALTER TABLE project_feature_nodes ADD COLUMN IF NOT EXISTS depth INTEGER NOT NULL DEFAULT 2;`,
+  `ALTER TABLE project_feature_nodes ADD COLUMN IF NOT EXISTS micro_spec_json JSONB NOT NULL DEFAULT '{}'::jsonb;`,
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_proj_feature_nodes_proj_key ON project_feature_nodes(project_id, node_key);`,
   `CREATE INDEX IF NOT EXISTS idx_proj_feature_nodes_repo ON project_feature_nodes(canonical_repo_key, domain_order, node_order);`,
+  `CREATE INDEX IF NOT EXISTS idx_proj_feature_nodes_parent ON project_feature_nodes(project_id, parent_node_key, node_order);`,
 ];
 
 const PG_SAFE_QUERY_PATCHED = Symbol.for('cc-agent.pgSafeQueryPatched');

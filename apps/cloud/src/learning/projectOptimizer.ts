@@ -44,19 +44,25 @@ import type { PushService } from '../push/service.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import {
-  CC_AGENT_BUILTIN_FEATURE_TREE,
+  CC_AGENT_BUILTIN_ALL_FEATURE_NODES,
   OPTIMIZATION_AGENT_ROLES,
   OPTIMIZATION_ROLE_SESSION_NAMES,
   agentRoleFromSessionRole,
   buildFeatureTreeView,
+  buildSiblingMicroSpecSummaries,
   computeFeatureNodeRowId,
+  flattenFeatureTreeNodes,
+  isForbiddenPerSliceSlowE2eCommand,
   mapFeatureNodeToAuditDimensionSlug,
   matchPathsToFeatureNodeKey,
+  parseFeatureMicroSpecCard,
   selectNextFeatureNodeForScan,
   serializeFeatureNodeRow,
   synthesizeThirdPartyFeatureNodes,
+  type FeatureMicroSpecCard,
   type ProjectFeatureNodeView,
   type ProjectFeatureTreeView,
+  type SiblingMicroSpecSummary,
 } from './featureTree.js';
 import {
   MAX_PIPELINE_REWORK_ROUNDS,
@@ -70,6 +76,7 @@ import {
   findOutOfScopeTouchedFiles,
   parseEvolverFeedbackFromText,
   parseImplementReportFromText,
+  parseMicroSpecBatchFromText,
   parsePlanSpecFromText,
   parseReviewVerdictFromText,
   parseScanReportFromText,
@@ -230,6 +237,7 @@ export interface ProjectOptimizationRunView {
   stages: OptimizationStageRecord[];
   baselineSync: OptimizationBaselineSyncInfo | null;
   changeKind: OptimizationChangeKind | null;
+  microSpecCard: FeatureMicroSpecCard | null;
   branchName: string | null;
   worktreePath: string | null;
   harness: string;
@@ -870,6 +878,7 @@ export function serializeProjectOptimizationRun(
     ['ui_ux', 'arch_consolidation', 'bug_boundary', 'test_gap'].includes(planSpecObj.changeKind)
       ? (planSpecObj.changeKind as OptimizationChangeKind)
       : null;
+  const microSpecCard = parseFeatureMicroSpecCard(gateReport.activeMicroSpecCard);
 
   return {
     id: row.id,
@@ -898,6 +907,7 @@ export function serializeProjectOptimizationRun(
     stages: rawStages,
     baselineSync: rawBaseline,
     changeKind: rawChangeKind,
+    microSpecCard,
     branchName: row.branchName ?? null,
     worktreePath: row.worktreePath ?? null,
     harness: row.harness,
@@ -1790,15 +1800,34 @@ export class ProjectSelfOptimizationEngine {
       .orderBy(asc(projectFeatureNodes.domainOrder), asc(projectFeatureNodes.nodeOrder));
 
     const now = new Date();
+    const mergeVerifiedSpecMeta = (
+      existingRaw: unknown,
+      freshSpec: FeatureMicroSpecCard | null | undefined,
+    ): Record<string, unknown> => {
+      if (!freshSpec) {
+        return existingRaw && typeof existingRaw === 'object'
+          ? (existingRaw as Record<string, unknown>)
+          : {};
+      }
+      const prev = parseFeatureMicroSpecCard(existingRaw);
+      return sanitizePgValue({
+        ...freshSpec,
+        ...(prev?.verifiedAt ? { verifiedAt: prev.verifiedAt } : {}),
+        ...(prev?.lastVerifiedRunId ? { lastVerifiedRunId: prev.lastVerifiedRunId } : {}),
+      }) as unknown as Record<string, unknown>;
+    };
+
     if (isCcAgentRepo(project)) {
       const existingByKey = new Map(existingRows.map((r) => [r.nodeKey, r]));
-      const missingRows = CC_AGENT_BUILTIN_FEATURE_TREE.filter(
+      const missingRows = CC_AGENT_BUILTIN_ALL_FEATURE_NODES.filter(
         (def) => !existingByKey.has(def.nodeKey),
       ).map((def) => ({
         id: computeFeatureNodeRowId(project.id, def.nodeKey),
         projectId: project.id,
         canonicalRepoKey: repoKey,
         nodeKey: def.nodeKey,
+        parentNodeKey: def.parentNodeKey ?? null,
+        depth: def.depth ?? 2,
         domainKey: def.domainKey,
         domainTitle: def.domainTitle,
         domainOrder: def.domainOrder,
@@ -1812,6 +1841,9 @@ export class ProjectSelfOptimizationEngine {
         hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
         testSuitesJson: sanitizePgValue(def.testSuites) as string[],
         userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
+        microSpecJson: def.microSpec
+          ? (sanitizePgValue(def.microSpec) as unknown as Record<string, unknown>)
+          : {},
         healthStatus: 'unscanned' as const,
         healthScore: 100,
         createdAt: now,
@@ -1823,19 +1855,26 @@ export class ProjectSelfOptimizationEngine {
           .values(missingRows)
           .onConflictDoNothing();
       }
-      for (const def of CC_AGENT_BUILTIN_FEATURE_TREE) {
+      for (const def of CC_AGENT_BUILTIN_ALL_FEATURE_NODES) {
         const cur = existingByKey.get(def.nodeKey);
         if (!cur) continue;
+        const mergedSpec = mergeVerifiedSpecMeta(cur.microSpecJson, def.microSpec);
         const pathsDrifted =
+          (cur.parentNodeKey ?? null) !== (def.parentNodeKey ?? null) ||
+          (cur.depth ?? 2) !== (def.depth ?? 2) ||
           JSON.stringify(cur.webPathsJson ?? []) !== JSON.stringify(def.webPaths) ||
           JSON.stringify(cur.cloudPathsJson ?? []) !== JSON.stringify(def.cloudPaths) ||
           JSON.stringify(cur.hostPathsJson ?? []) !== JSON.stringify(def.hostPaths) ||
-          JSON.stringify(cur.testSuitesJson ?? []) !== JSON.stringify(def.testSuites);
+          JSON.stringify(cur.testSuitesJson ?? []) !== JSON.stringify(def.testSuites) ||
+          (Boolean(def.microSpec) &&
+            JSON.stringify(cur.microSpecJson ?? {}) !== JSON.stringify(mergedSpec));
         if (!opts?.forceResync && !pathsDrifted) continue;
         await this.db
           .update(projectFeatureNodes)
           .set({
             canonicalRepoKey: repoKey,
+            parentNodeKey: def.parentNodeKey ?? null,
+            depth: def.depth ?? 2,
             domainKey: def.domainKey,
             domainTitle: def.domainTitle,
             domainOrder: def.domainOrder,
@@ -1848,6 +1887,7 @@ export class ProjectSelfOptimizationEngine {
             hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
             testSuitesJson: sanitizePgValue(def.testSuites) as string[],
             userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
+            microSpecJson: mergedSpec,
             updatedAt: now,
           })
           .where(eq(projectFeatureNodes.id, cur.id));
@@ -1891,6 +1931,8 @@ export class ProjectSelfOptimizationEngine {
           projectId: project.id,
           canonicalRepoKey: repoKey,
           nodeKey: def.nodeKey,
+          parentNodeKey: def.parentNodeKey ?? null,
+          depth: def.depth ?? 2,
           domainKey: def.domainKey,
           domainTitle: def.domainTitle,
           domainOrder: def.domainOrder,
@@ -1904,6 +1946,9 @@ export class ProjectSelfOptimizationEngine {
           hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
           testSuitesJson: sanitizePgValue(def.testSuites) as string[],
           userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
+          microSpecJson: def.microSpec
+            ? (sanitizePgValue(def.microSpec) as unknown as Record<string, unknown>)
+            : {},
           healthStatus: 'unscanned' as const,
           healthScore: 100,
           createdAt: now,
@@ -2114,6 +2159,16 @@ export class ProjectSelfOptimizationEngine {
       .limit(1);
     if (!row) return;
     const now = new Date();
+    const existingSpec = parseFeatureMicroSpecCard(row.microSpecJson);
+    const verifiedSpecPatch = existingSpec
+      ? {
+          microSpecJson: sanitizePgValue({
+            ...existingSpec,
+            verifiedAt: now.toISOString(),
+            lastVerifiedRunId: opts.runId,
+          }) as unknown as Record<string, unknown>,
+        }
+      : {};
     if (opts.outcome === 'healthy_noop') {
       await this.db
         .update(projectFeatureNodes)
@@ -2126,6 +2181,7 @@ export class ProjectSelfOptimizationEngine {
           lastScannedAt: now,
           lastRunId: opts.runId,
           lastSummary: (opts.summary || '功能节点主链路健康，进入 24 小时冷却期').slice(0, 320),
+          ...verifiedSpecPatch,
           updatedAt: now,
         })
         .where(eq(projectFeatureNodes.id, row.id));
@@ -2148,6 +2204,7 @@ export class ProjectSelfOptimizationEngine {
           lastScannedAt: now,
           lastRunId: opts.runId,
           lastSummary: (opts.summary || '已完成闭环优化并合入主分支').slice(0, 320),
+          ...verifiedSpecPatch,
           updatedAt: now,
         })
         .where(eq(projectFeatureNodes.id, row.id));
@@ -2523,7 +2580,17 @@ export class ProjectSelfOptimizationEngine {
             : [opts.featureNode];
         const nodeMatched = eligible
           .filter((r) => {
-            if (r.featureNodeKey) return r.featureNodeKey === opts.featureNode!.nodeKey;
+            if (r.featureNodeKey === opts.featureNode!.nodeKey) return true;
+            if (
+              r.featureNodeKey &&
+              opts.featureNode!.parentNodeKey &&
+              r.featureNodeKey !== opts.featureNode!.parentNodeKey
+            ) {
+              return false;
+            }
+            if (r.featureNodeKey && !opts.featureNode!.parentNodeKey) {
+              return false;
+            }
             const rFiles = Array.isArray(r.filePathsJson)
               ? (r.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
               : [];
@@ -3564,21 +3631,34 @@ export class ProjectSelfOptimizationEngine {
         throw new Error('Target host is currently offline; cannot launch isolated optimization worktree');
       }
 
-      // Ensure Feature Tree and pick target Feature Node (explicit nodeKey > domainKey > finding > cold-zone weighted auto pick)
+      // Ensure Feature Tree and pick target executable leaf (explicit L3 slice > L2 module auto-routes to best L3 slice > L1 domain > finding > cold-zone weighted auto pick)
       const featureTree = await this.ensureFeatureTree(project.id, { refreshSignals: true }).catch(
         () => null,
       );
-      const allNodes = featureTree ? featureTree.domains.flatMap((d) => d.nodes) : [];
+      const allNodes = featureTree ? flattenFeatureTreeNodes(featureTree) : [];
       let chosenFeatureNode: ProjectFeatureNodeView | null = null;
       let nodeSelectionReason: string | null = null;
 
       if (opts.featureNodeKey?.trim()) {
-        chosenFeatureNode =
+        const directMatch =
           allNodes.find((n) => n.nodeKey === opts.featureNodeKey!.trim()) ?? null;
-        if (!chosenFeatureNode) {
+        if (!directMatch) {
           throw new Error(`Feature tree node not found: ${opts.featureNodeKey}`);
         }
-        nodeSelectionReason = '人工定向点选功能节点';
+        if (directMatch.children && directMatch.children.length > 0) {
+          const pickedChild = selectNextFeatureNodeForScan(allNodes, {
+            parentNodeKey: directMatch.nodeKey,
+            allowCooldownFallback: true,
+          });
+          chosenFeatureNode = pickedChild?.node ?? directMatch.children[0] ?? directMatch;
+          nodeSelectionReason = pickedChild
+            ? `模块定向巡检 → 路由至优先 L3 切片（${pickedChild.reason}）`
+            : '模块定向巡检 → 路由至 L3 切片';
+        } else {
+          chosenFeatureNode = directMatch;
+          nodeSelectionReason =
+            directMatch.depth === 3 ? '人工定向点选 L3 原子切片与微规格卡' : '人工定向点选功能节点';
+        }
       } else if (opts.domainKey?.trim()) {
         const picked = selectNextFeatureNodeForScan(allNodes, {
           domainKey: opts.domainKey.trim(),
@@ -3601,12 +3681,19 @@ export class ProjectSelfOptimizationEngine {
         const leadFiles = Array.isArray(leadFinding?.filePathsJson)
           ? (leadFinding!.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
           : [];
-        const matchedKey =
-          leadFinding?.featureNodeKey || matchPathsToFeatureNodeKey(allNodes, leadFiles);
+        const fileMatchedKey = matchPathsToFeatureNodeKey(allNodes, leadFiles);
+        const rawKey =
+          fileMatchedKey || leadFinding?.featureNodeKey || null;
+        const matched = rawKey ? (allNodes.find((n) => n.nodeKey === rawKey) ?? null) : null;
         chosenFeatureNode =
-          (matchedKey ? allNodes.find((n) => n.nodeKey === matchedKey) : null) ??
-          selectNextFeatureNodeForScan(allNodes, { allowCooldownFallback: true })?.node ??
-          null;
+          matched && matched.children && matched.children.length > 0
+            ? (selectNextFeatureNodeForScan(allNodes, {
+                parentNodeKey: matched.nodeKey,
+                allowCooldownFallback: true,
+              })?.node ?? matched.children[0] ?? matched)
+            : (matched ??
+              selectNextFeatureNodeForScan(allNodes, { allowCooldownFallback: true })?.node ??
+              null);
         nodeSelectionReason = '围绕待修问题池关联功能节点';
       } else if (allNodes.length > 0) {
         const picked = selectNextFeatureNodeForScan(allNodes, { allowCooldownFallback: true });
@@ -3615,6 +3702,10 @@ export class ProjectSelfOptimizationEngine {
           nodeSelectionReason = picked.reason;
         }
       }
+      const activeMicroSpecCard: FeatureMicroSpecCard | null = chosenFeatureNode?.microSpec ?? null;
+      const siblingMicroSpecs: SiblingMicroSpecSummary[] = chosenFeatureNode
+        ? buildSiblingMicroSpecSummaries(allNodes, chosenFeatureNode)
+        : [];
 
       const dims = this.bridge.getAuditDimensions();
       let explicitDimSlug = opts.auditDimensionSlug ?? null;
@@ -3830,6 +3921,8 @@ export class ProjectSelfOptimizationEngine {
           projectName: project.name,
           branchName,
           featureNode: chosenFeatureNode,
+          activeMicroSpecCard,
+          siblingMicroSpecs,
           auditDimensionTitle: chosenDim.title,
           auditDimensionIndex: chosenDim.index,
           totalDimensions: dims.length,
@@ -3952,6 +4045,8 @@ export class ProjectSelfOptimizationEngine {
           claimedFindingIds: claimedFindings.map((f) => f.id),
           lastStagePrompt: prompt.slice(0, 6000),
           ...(chosenFeatureNode ? { featureNodeKey: chosenFeatureNode.nodeKey, nodeSelectionReason } : {}),
+          ...(activeMicroSpecCard ? { activeMicroSpecCard } : {}),
+          ...(siblingMicroSpecs.length > 0 ? { siblingMicroSpecs } : {}),
           ...(baselineSync ? { baselineSync } : {}),
         }) as Record<string, unknown>,
         summary:
@@ -4176,6 +4271,30 @@ export class ProjectSelfOptimizationEngine {
       prevGateReport.baselineSync && typeof prevGateReport.baselineSync === 'object'
         ? (prevGateReport.baselineSync as OptimizationBaselineSyncInfo)
         : null;
+
+    let activeMicroSpecCard: FeatureMicroSpecCard | null =
+      parseFeatureMicroSpecCard(prevGateReport.activeMicroSpecCard) ??
+      featureNode.microSpec ??
+      null;
+    let siblingMicroSpecs: SiblingMicroSpecSummary[] = Array.isArray(prevGateReport.siblingMicroSpecs)
+      ? (prevGateReport.siblingMicroSpecs as SiblingMicroSpecSummary[])
+      : [];
+    if (siblingMicroSpecs.length === 0 && featureNode.parentNodeKey) {
+      const siblingRows = await this.db
+        .select()
+        .from(projectFeatureNodes)
+        .where(
+          and(
+            eq(projectFeatureNodes.projectId, run.projectId),
+            eq(projectFeatureNodes.parentNodeKey, featureNode.parentNodeKey),
+          ),
+        )
+        .catch(() => [] as ProjectFeatureNodeRow[]);
+      siblingMicroSpecs = buildSiblingMicroSpecSummaries(
+        siblingRows.map((r) => serializeFeatureNodeRow(r)),
+        featureNode,
+      );
+    }
 
     const cleanupDiscard = async () => {
       await this.releaseCandidateSessions(candidateTask, 'optimizer_discard');
@@ -4935,6 +5054,8 @@ export class ProjectSelfOptimizationEngine {
       const archPrompt = buildArchitectRolePrompt({
         projectName: runProject.name,
         featureNode,
+        activeMicroSpecCard,
+        siblingMicroSpecs,
         scanReport,
         claimedLines,
         foundationBrief,
@@ -5012,11 +5133,46 @@ export class ProjectSelfOptimizationEngine {
         planSpec.changeKind = 'arch_consolidation';
       }
 
+      // Persist any AI-refined `<MICRO_SPEC_BATCH_JSON>` cards back onto `project_feature_nodes`
+      // so sibling slices and subsequent runs reuse concrete FD thresholds & Tier-1 tests.
+      const batchParentKey = featureNode.parentNodeKey || featureNode.nodeKey;
+      const refinedBatchCards = parseMicroSpecBatchFromText(
+        fullAssistantText,
+        batchParentKey,
+        activeMicroSpecCard?.surfaceKind ??
+          (featureNode.defaultTrack === 'ui_review_card'
+            ? 'fullstack_ui'
+            : featureNode.hostPaths.length > 0
+              ? 'host_runtime'
+              : 'backend_state'),
+      );
+      if (refinedBatchCards.length > 0) {
+        for (const card of refinedBatchCards) {
+          const targetKey = card.sliceNodeKey || featureNode.nodeKey;
+          await this.db
+            .update(projectFeatureNodes)
+            .set({
+              microSpecJson: sanitizePgValue(card) as unknown as Record<string, unknown>,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(projectFeatureNodes.projectId, run.projectId),
+                eq(projectFeatureNodes.nodeKey, targetKey),
+              ),
+            )
+            .catch(() => {});
+          if (targetKey === featureNode.nodeKey) {
+            activeMicroSpecCard = card;
+          }
+        }
+      }
+
       const stagesAfterArch = updatePipelineStage(currentStages, 'architect', {
         status: 'passed',
         round: 0,
         verdict: planSpec.changeKind,
-        summary: `${planSpec.title}（白名单 ${planSpec.allowedFiles.length} 个路径）`,
+        summary: `${planSpec.title}（白名单 ${planSpec.allowedFiles.length} 个路径${activeMicroSpecCard ? ` · 规格卡 ${activeMicroSpecCard.cardId}` : ''}）`,
         artifactJson: sanitizePgValue(planSpec) as unknown as Record<string, unknown>,
         completedAt: now.toISOString(),
         durationMs: computeStageDuration('architect'),
@@ -5025,6 +5181,8 @@ export class ProjectSelfOptimizationEngine {
         projectName: runProject.name,
         branchName: run.branchName ?? null,
         featureNode,
+        activeMicroSpecCard,
+        siblingMicroSpecs,
         planSpec,
         reworkRound: 0,
       });
@@ -5033,7 +5191,11 @@ export class ProjectSelfOptimizationEngine {
         nextStage: 'implementing',
         prompt: implPrompt,
         stages: stagesAfterArch,
-        gatePatch: { planSpec },
+        gatePatch: {
+          planSpec,
+          ...(activeMicroSpecCard ? { activeMicroSpecCard } : {}),
+          ...(refinedBatchCards.length > 0 ? { refinedMicroSpecCount: refinedBatchCards.length } : {}),
+        },
         nextReworkRound: 0,
         summary: `③ 代码修复实施中 [${featureNode.title}]（${planSpec.changeKind} · ${planSpec.title.slice(0, 60)}）`,
       });
@@ -5158,6 +5320,8 @@ export class ProjectSelfOptimizationEngine {
       const reviewerPrompt = buildReviewerRolePrompt({
         projectName: runProject.name,
         featureNode,
+        activeMicroSpecCard,
+        siblingMicroSpecs,
         planSpec:
           planSpec ?? {
             changeKind: 'bug_boundary',
@@ -5289,6 +5453,8 @@ export class ProjectSelfOptimizationEngine {
             projectName: runProject.name,
             branchName: run.branchName ?? null,
             featureNode,
+            activeMicroSpecCard,
+            siblingMicroSpecs,
             planSpec,
             reworkRound: nextRound,
             reworkSource: 'reviewer',
@@ -5370,15 +5536,25 @@ export class ProjectSelfOptimizationEngine {
           .slice(0, 16);
       }
 
+      const microSpecTier1Cmds = (activeMicroSpecCard?.tier1VerifyCommands ?? []).filter(
+        (c) => !isForbiddenPerSliceSlowE2eCommand(c),
+      );
       const targetedCmds = deriveDiffTargetedTestCommands(
         runProject,
         touchedPaths,
         cfg.verifyCommands,
-        featureNode.testSuites,
+        [...featureNode.testSuites, ...microSpecTier1Cmds],
       );
       const recommendedTestCommands = Array.from(
-        new Set([...cfg.verifyCommands, ...targetedCmds, ...(planSpec?.targetedTests ?? [])]),
-      ).slice(0, 6);
+        new Set([
+          ...cfg.verifyCommands,
+          ...targetedCmds,
+          ...microSpecTier1Cmds,
+          ...(planSpec?.targetedTests ?? []),
+        ]),
+      )
+        .filter((c) => !isForbiddenPerSliceSlowE2eCommand(c))
+        .slice(0, 6);
 
       const stagesAfterReview = updatePipelineStage(currentStages, 'reviewer', {
         status: 'passed',
@@ -5392,6 +5568,8 @@ export class ProjectSelfOptimizationEngine {
       const testerPrompt = buildTesterRolePrompt({
         projectName: runProject.name,
         featureNode,
+        activeMicroSpecCard,
+        siblingMicroSpecs,
         planSpec:
           planSpec ?? {
             changeKind: 'bug_boundary',
@@ -5550,11 +5728,14 @@ export class ProjectSelfOptimizationEngine {
         touchedPaths.length <= maxFiles + 8 &&
         netAdditions <= maxAdds * 3;
 
+      const microSpecTier1ForGate = (activeMicroSpecCard?.tier1VerifyCommands ?? []).filter(
+        (c) => !isForbiddenPerSliceSlowE2eCommand(c),
+      );
       const targetedTestCommands = deriveDiffTargetedTestCommands(
         execProject,
         touchedPaths,
         cfg.verifyCommands,
-        featureNode.testSuites,
+        [...featureNode.testSuites, ...microSpecTier1ForGate],
       );
       const effectiveVerifyCommands = [...cfg.verifyCommands, ...targetedTestCommands];
       const verifyResults: Array<{ command: string; ok: boolean; exitCode: number; excerpt: string }> = [];
@@ -5730,6 +5911,8 @@ export class ProjectSelfOptimizationEngine {
             projectName: runProject.name,
             branchName: run.branchName ?? null,
             featureNode,
+            activeMicroSpecCard,
+            siblingMicroSpecs,
             planSpec,
             reworkRound: nextRound,
             reworkSource: testVerdict.verdict === 'REWORK' ? 'tester' : 'gate',

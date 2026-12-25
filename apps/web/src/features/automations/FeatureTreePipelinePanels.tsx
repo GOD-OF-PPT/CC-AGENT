@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { Badge, Banner, Button, StudioSelect } from '../../components/ui/primitives';
 import type {
   ExecutorFallbackSlot,
+  FeatureMicroSpecCardItem,
   ModelChannelItem,
   OptimizationAgentRole,
   OptimizationBaselineSyncInfo,
@@ -173,6 +174,173 @@ export function normalizeDisplayStageStatus(
   return status;
 }
 
+const SEVEN_STATE_LABELS: ReadonlyArray<{
+  key: keyof FeatureMicroSpecCardItem['sevenStateMatrix'];
+  label: string;
+}> = [
+  { key: 'empty', label: 'Empty 空态' },
+  { key: 'loading', label: 'Loading 加载' },
+  { key: 'ready', label: 'Ready 稳态' },
+  { key: 'streaming', label: 'Streaming 并发' },
+  { key: 'offlineQueued', label: 'Offline 离线' },
+  { key: 'errorRecoverable', label: 'Error 可恢复' },
+  { key: 'guardedDisabled', label: 'Guarded 护栏' },
+];
+
+function MicroSpecCardBody({
+  card,
+  sliceNode,
+  busyKey,
+  hasActiveRun,
+  onRunSlice,
+}: {
+  card: FeatureMicroSpecCardItem;
+  sliceNode?: ProjectFeatureNodeItem | null;
+  busyKey?: string | null;
+  hasActiveRun?: boolean;
+  onRunSlice?: (node: ProjectFeatureNodeItem) => Promise<void>;
+}) {
+  const isVerified =
+    Boolean(card.verifiedAt || card.lastVerifiedRunId) ||
+    sliceNode?.healthStatus === 'healthy_cooldown' ||
+    ((sliceNode?.repairCount ?? 0) > 0 && (sliceNode?.healthScore ?? 0) >= 85);
+  const surfaceLabel =
+    card.surfaceKind === 'fullstack_ui'
+      ? '全栈 UI 七态'
+      : card.surfaceKind === 'host_runtime'
+        ? 'Host 运行时'
+        : '后端状态机';
+
+  return (
+    <div
+      data-testid={`micro-spec-card-${card.cardId}`}
+      style={{
+        display: 'grid',
+        gap: 6,
+        padding: '8px 10px',
+        borderRadius: 7,
+        background: 'var(--panel)',
+        border: '1px solid var(--hair)',
+        fontSize: 11,
+        minWidth: 0,
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 5,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
+          <Badge tone="purple">{card.cardId}</Badge>
+          <strong style={{ fontSize: 11.5, color: 'var(--ink)', overflowWrap: 'anywhere' }}>
+            {card.title}
+          </strong>
+          <Badge tone="default">{surfaceLabel}</Badge>
+          <Badge tone={isVerified ? 'green' : sliceNode?.healthStatus === 'running' ? 'blue' : 'default'}>
+            {isVerified ? '已验 ✓' : sliceNode?.healthStatus === 'running' ? '执行中 ●' : '待验'}
+          </Badge>
+        </div>
+        {sliceNode && onRunSlice && (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid={`run-micro-spec-${sliceNode.nodeKey}`}
+            loading={busyKey === `feature-node:${sliceNode.nodeKey}`}
+            loadingLabel="启动中…"
+            disabled={Boolean(busyKey) || Boolean(hasActiveRun)}
+            onClick={() => void onRunSlice(sliceNode)}
+          >
+            执行此规格卡
+          </Button>
+        )}
+      </div>
+
+      {card.scenarios.length > 0 && (
+        <div style={{ color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+          <strong style={{ color: 'var(--ink)' }}>场景 (UC)：</strong>
+          {card.scenarios.join('；')}
+        </div>
+      )}
+
+      {card.nonGoals.length > 0 && (
+        <div style={{ color: 'var(--dim)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+          <strong style={{ color: 'var(--ink)' }}>不做红线 (B)：</strong>
+          {card.nonGoals.join('；')}
+        </div>
+      )}
+
+      {card.thresholdsAndErrors.length > 0 && (
+        <div style={{ color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+          <strong style={{ color: 'var(--ink)' }}>阈值与错误恢复 (FD)：</strong>
+          {card.thresholdsAndErrors.join('；')}
+        </div>
+      )}
+
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))',
+          gap: 4,
+          padding: '6px 8px',
+          borderRadius: 6,
+          background: 'var(--well)',
+          border: '1px solid var(--hair)',
+          minWidth: 0,
+        }}
+      >
+        {SEVEN_STATE_LABELS.map(({ key, label }) => (
+          <div key={key} style={{ fontSize: 10.5, lineHeight: 1.4, overflowWrap: 'anywhere', minWidth: 0 }}>
+            <span style={{ fontWeight: 600, color: 'var(--ink)' }}>{label}：</span>
+            <span style={{ color: 'var(--dim)' }}>{card.sevenStateMatrix[key]}</span>
+          </div>
+        ))}
+      </div>
+
+      {card.zeroStubControls.length > 0 && (
+        <div style={{ color: 'var(--dim)', lineHeight: 1.4, overflowWrap: 'anywhere' }}>
+          <strong style={{ color: 'var(--ink)' }}>Zero-Stub 控件契约：</strong>
+          {card.zeroStubControls.join('；')}
+        </div>
+      )}
+
+      {card.siblingInvariants.length > 0 && (
+        <div style={{ color: 'var(--dim)', lineHeight: 1.4, overflowWrap: 'anywhere' }}>
+          <strong style={{ color: 'var(--ink)' }}>同批邻卡护栏：</strong>
+          {card.siblingInvariants.slice(0, 2).join(' ｜ ')}
+        </div>
+      )}
+
+      {card.tier1VerifyCommands.length > 0 && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
+          <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink)' }}>Tier-1 快测 (&lt;10s)：</span>
+          {card.tier1VerifyCommands.map((cmd, idx) => (
+            <code
+              key={idx}
+              className="mono"
+              style={{
+                fontSize: 10,
+                padding: '1px 5px',
+                borderRadius: 4,
+                background: 'var(--well)',
+                border: '1px solid var(--hair)',
+                color: 'var(--quiet)',
+                overflowWrap: 'anywhere',
+              }}
+            >
+              {cmd}
+            </code>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function SixRoleMiniBadges({
   stages,
   reworkRound,
@@ -259,6 +427,9 @@ export function SixRolePipelinePanel({
           </span>
           {run.featureNodeTitle && (
             <Badge tone="blue">{run.featureNodeTitle}</Badge>
+          )}
+          {run.microSpecCard && (
+            <Badge tone="purple">微规格卡 {run.microSpecCard.cardId}</Badge>
           )}
           {run.changeKind && (
             <Badge tone={run.changeKind === 'ui_ux' || run.changeKind === 'arch_consolidation' ? 'purple' : 'default'}>
@@ -360,6 +531,26 @@ export function SixRolePipelinePanel({
         })}
       </div>
 
+      {run.microSpecCard && (
+        <details
+          data-testid="pipeline-active-micro-spec"
+          style={{
+            padding: '6px 8px',
+            borderRadius: 6,
+            background: 'var(--well)',
+            border: '1px solid var(--hair)',
+            fontSize: 11.5,
+          }}
+        >
+          <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--ink)' }}>
+            查看本轮锚定微规格卡（{run.microSpecCard.cardId} · {run.microSpecCard.title}）
+          </summary>
+          <div style={{ marginTop: 6 }}>
+            <MicroSpecCardBody card={run.microSpecCard} />
+          </div>
+        </details>
+      )}
+
       {activeRec && (
         <div
           data-testid="six-role-stage-detail"
@@ -448,8 +639,15 @@ export function FeatureTreePanel({
   onSyncTree: () => Promise<void>;
 }) {
   const [expandedDomains, setExpandedDomains] = useState<Record<string, boolean>>({});
+  const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
+  const [expandedSpecBatches, setExpandedSpecBatches] = useState<Record<string, boolean>>({});
+  const [expandedSliceSpecs, setExpandedSliceSpecs] = useState<Record<string, boolean>>({});
   const summary = featureTree.summary;
   const baselineBadge = formatBaselineBadge(latestRun?.baselineSync);
+  const hasThreeLevels =
+    typeof summary.totalModules === 'number' && summary.totalNodes > summary.totalModules;
+  const totalMicroSpecs = summary.totalMicroSpecs ?? 0;
+  const verifiedMicroSpecs = summary.verifiedMicroSpecs ?? 0;
 
   useEffect(() => {
     setExpandedDomains((prev) => {
@@ -468,6 +666,27 @@ export function FeatureTreePanel({
       return initial;
     });
   }, [featureTree.projectId, featureTree.domains.length]);
+
+  useEffect(() => {
+    setExpandedModules((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const dom of featureTree.domains) {
+        for (const mod of dom.nodes) {
+          const children = mod.children ?? [];
+          if (
+            children.length > 0 &&
+            children.some((c) => c.healthStatus === 'running' || c.healthStatus === 'consolidate_arch') &&
+            !next[mod.nodeKey]
+          ) {
+            next[mod.nodeKey] = true;
+            changed = true;
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [featureTree]);
 
   const allExpanded =
     featureTree.domains.length > 0 &&
@@ -505,13 +724,22 @@ export function FeatureTreePanel({
         <div style={{ display: 'grid', gap: 4, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
-              {summary.sourceKind === 'builtin'
-                ? `全栈功能树扫描入口（${summary.totalDomains} 大域 · ${summary.totalNodes} 垂直功能节点）`
-                : `自动推导项目功能树（${summary.totalDomains} 大域 · ${summary.totalNodes} 模块节点）`}
+              {hasThreeLevels
+                ? summary.sourceKind === 'builtin'
+                  ? `全栈三级功能树与整批微规格卡入口（${summary.totalDomains} 大域 · ${summary.totalModules} 模块 · ${summary.totalNodes} 原子切片）`
+                  : `自动推导三级功能树与微规格卡（${summary.totalDomains} 大域 · ${summary.totalModules} 模块 · ${summary.totalNodes} 原子切片）`
+                : summary.sourceKind === 'builtin'
+                  ? `全栈功能树扫描入口（${summary.totalDomains} 大域 · ${summary.totalNodes} 垂直功能节点）`
+                  : `自动推导项目功能树（${summary.totalDomains} 大域 · ${summary.totalNodes} 模块节点）`}
             </strong>
             <Badge tone="blue">
               覆盖率 {summary.coveredNodes}/{summary.totalNodes} ({summary.coveragePercent}%)
             </Badge>
+            {totalMicroSpecs > 0 && (
+              <Badge tone="purple">
+                七态微规格卡 {verifiedMicroSpecs}/{totalMicroSpecs} 已验
+              </Badge>
+            )}
             <Badge tone="default">未扫冷区 {summary.unscannedNodes}</Badge>
             {summary.healthyCooldownNodes > 0 && (
               <Badge tone="green">健康冷却 {summary.healthyCooldownNodes}</Badge>
@@ -640,6 +868,11 @@ export function FeatureTreePanel({
                   <Badge tone="default">
                     已覆盖 {dom.coveredNodes}/{dom.totalNodes}
                   </Badge>
+                  {(dom.totalMicroSpecs ?? 0) > 0 && (
+                    <Badge tone="purple">
+                      规格卡 {dom.verifiedMicroSpecs ?? 0}/{dom.totalMicroSpecs}
+                    </Badge>
+                  )}
                   {dom.runningNodes > 0 && <Badge tone="blue">运行中 {dom.runningNodes}</Badge>}
                   {dom.recentErrorSignals > 0 && (
                     <Badge tone="amber">报错信号 {dom.recentErrorSignals}</Badge>
@@ -665,13 +898,20 @@ export function FeatureTreePanel({
                 <div style={{ display: 'grid', gap: 6, paddingTop: 2 }}>
                   {dom.nodes.map((node) => {
                     const healthMeta = formatNodeHealthMeta(node);
+                    const children = node.children ?? [];
+                    const specBatch = node.microSpecBatch ?? (node.microSpec ? [node.microSpec] : []);
+                    const hasChildren = children.length > 0;
+                    const slicesOpen = Boolean(expandedModules[node.nodeKey]);
+                    const batchOpen = Boolean(expandedSpecBatches[node.nodeKey]);
+                    const childByKey = new Map(children.map((c) => [c.nodeKey, c]));
+
                     return (
                       <div
                         key={node.nodeKey}
                         data-testid={`feature-node-${node.nodeKey}`}
                         style={{
                           display: 'grid',
-                          gap: 4,
+                          gap: 6,
                           padding: '8px 10px',
                           borderRadius: 6,
                           background: 'var(--panel)',
@@ -697,6 +937,11 @@ export function FeatureTreePanel({
                             <Badge tone={node.defaultTrack === 'ui_review_card' ? 'purple' : 'default'}>
                               {node.defaultTrack === 'ui_review_card' ? 'UI 预览卡' : '底层自动合入'}
                             </Badge>
+                            {hasChildren && (
+                              <Badge tone="blue">
+                                子切片 {node.coveredLeaves ?? 0}/{node.totalLeaves ?? children.length}
+                              </Badge>
+                            )}
                             {node.recentErrorSignals > 0 && (
                               <Badge tone="amber">⚡ 报错信号 {node.recentErrorSignals}</Badge>
                             )}
@@ -704,17 +949,51 @@ export function FeatureTreePanel({
                               <Badge tone="purple">📌 待修 {node.openFindingsCount}</Badge>
                             )}
                           </div>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            loading={busyKey === `feature-node:${node.nodeKey}`}
-                            loadingLabel="启动中…"
-                            disabled={Boolean(busyKey) || hasActiveRun}
-                            onClick={() => void onRunNode(node)}
-                          >
-                            扫描优化此功能
-                          </Button>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                            {specBatch.length > 0 && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                data-testid={`toggle-micro-spec-batch-${node.nodeKey}`}
+                                onClick={() =>
+                                  setExpandedSpecBatches((prev) => ({
+                                    ...prev,
+                                    [node.nodeKey]: !prev[node.nodeKey],
+                                  }))
+                                }
+                              >
+                                {batchOpen ? '收起微规格卡' : `整批微规格卡 (${specBatch.length} 张)`}
+                              </Button>
+                            )}
+                            {hasChildren && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                data-testid={`toggle-sub-slices-${node.nodeKey}`}
+                                onClick={() =>
+                                  setExpandedModules((prev) => ({
+                                    ...prev,
+                                    [node.nodeKey]: !prev[node.nodeKey],
+                                  }))
+                                }
+                              >
+                                {slicesOpen ? '收起 L3 切片' : `展开 L3 切片 (${children.length})`}
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              loading={busyKey === `feature-node:${node.nodeKey}`}
+                              loadingLabel="启动中…"
+                              disabled={Boolean(busyKey) || hasActiveRun}
+                              onClick={() => void onRunNode(node)}
+                            >
+                              {hasChildren ? '巡检此模块' : '扫描优化此功能'}
+                            </Button>
+                          </div>
                         </div>
 
                         {node.description && (
@@ -736,6 +1015,159 @@ export function FeatureTreePanel({
                         {node.lastSummary && (
                           <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
                             最近结论：{node.lastSummary}
+                          </div>
+                        )}
+
+                        {batchOpen && specBatch.length > 0 && (
+                          <div
+                            data-testid={`micro-spec-batch-${node.nodeKey}`}
+                            style={{
+                              display: 'grid',
+                              gap: 8,
+                              padding: '8px 10px',
+                              borderRadius: 7,
+                              background: 'var(--well)',
+                              border: '1px solid var(--hair)',
+                              minWidth: 0,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                flexWrap: 'wrap',
+                                gap: 6,
+                              }}
+                            >
+                              <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                                整批七态 Zero-Stub 微规格卡（{specBatch.length} 张 · 先对齐跨卡边界再逐切片快测推进 · 禁逐卡慢速浏览器 E2E）
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
+                                gap: 8,
+                                minWidth: 0,
+                              }}
+                            >
+                              {specBatch.map((card) => (
+                                <MicroSpecCardBody
+                                  key={card.cardId}
+                                  card={card}
+                                  sliceNode={childByKey.get(card.sliceNodeKey) ?? (hasChildren ? null : node)}
+                                  busyKey={busyKey}
+                                  hasActiveRun={hasActiveRun}
+                                  onRunSlice={onRunNode}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {hasChildren && slicesOpen && (
+                          <div
+                            data-testid={`feature-sub-slices-${node.nodeKey}`}
+                            style={{
+                              display: 'grid',
+                              gap: 6,
+                              paddingLeft: 10,
+                              borderLeft: '2px solid var(--hair)',
+                              marginTop: 2,
+                              minWidth: 0,
+                            }}
+                          >
+                            {children.map((child) => {
+                              const childHealth = formatNodeHealthMeta(child);
+                              const sliceSpecOpen = Boolean(expandedSliceSpecs[child.nodeKey]);
+                              return (
+                                <div
+                                  key={child.nodeKey}
+                                  data-testid={`feature-slice-${child.nodeKey}`}
+                                  style={{
+                                    display: 'grid',
+                                    gap: 5,
+                                    padding: '7px 9px',
+                                    borderRadius: 6,
+                                    background: 'var(--well)',
+                                    border:
+                                      child.healthStatus === 'running'
+                                        ? '1.5px solid var(--accent)'
+                                        : '1px solid var(--hair)',
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      flexWrap: 'wrap',
+                                      gap: 5,
+                                    }}
+                                  >
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
+                                      {child.microSpec && (
+                                        <Badge tone="purple">{child.microSpec.cardId}</Badge>
+                                      )}
+                                      <strong style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+                                        {child.title}
+                                      </strong>
+                                      <Badge tone={childHealth.tone}>{childHealth.label}</Badge>
+                                      {child.openFindingsCount > 0 && (
+                                        <Badge tone="purple">📌 待修 {child.openFindingsCount}</Badge>
+                                      )}
+                                    </div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                                      {child.microSpec && (
+                                        <Button
+                                          type="button"
+                                          size="sm"
+                                          variant="ghost"
+                                          data-testid={`toggle-slice-spec-${child.nodeKey}`}
+                                          onClick={() =>
+                                            setExpandedSliceSpecs((prev) => ({
+                                              ...prev,
+                                              [child.nodeKey]: !prev[child.nodeKey],
+                                            }))
+                                          }
+                                        >
+                                          {sliceSpecOpen ? '收起规格卡' : '查看规格卡'}
+                                        </Button>
+                                      )}
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="ghost"
+                                        data-testid={`run-feature-slice-${child.nodeKey}`}
+                                        loading={busyKey === `feature-node:${child.nodeKey}`}
+                                        loadingLabel="启动中…"
+                                        disabled={Boolean(busyKey) || hasActiveRun}
+                                        onClick={() => void onRunNode(child)}
+                                      >
+                                        扫描优化此切片
+                                      </Button>
+                                    </div>
+                                  </div>
+                                  <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+                                    <code className="mono">{child.nodeKey}</code>
+                                    {' · '}
+                                    Web {child.webPaths.length} · Cloud {child.cloudPaths.length} · Host {child.hostPaths.length} · 单测 {child.testSuites.length}
+                                    {' · '}扫描 {child.scanCount} · 修复 {child.repairCount}
+                                  </div>
+                                  {sliceSpecOpen && child.microSpec && (
+                                    <MicroSpecCardBody
+                                      card={child.microSpec}
+                                      sliceNode={child}
+                                      busyKey={busyKey}
+                                      hasActiveRun={hasActiveRun}
+                                      onRunSlice={onRunNode}
+                                    />
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

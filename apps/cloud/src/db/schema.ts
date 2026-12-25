@@ -1258,6 +1258,8 @@ export const projectFeatureNodes = pgTable(
       .references(() => projects.id, { onDelete: 'cascade' }),
     canonicalRepoKey: text('canonical_repo_key').notNull(),
     nodeKey: text('node_key').notNull(),
+    parentNodeKey: text('parent_node_key'),
+    depth: integer('depth').notNull().default(2),
     domainKey: text('domain_key').notNull(),
     domainTitle: text('domain_title').notNull(),
     domainOrder: integer('domain_order').notNull().default(0),
@@ -1271,6 +1273,7 @@ export const projectFeatureNodes = pgTable(
     hostPathsJson: jsonb('host_paths_json').$type<string[]>().notNull().default([]),
     testSuitesJson: jsonb('test_suites_json').$type<string[]>().notNull().default([]),
     userScenariosJson: jsonb('user_scenarios_json').$type<string[]>().notNull().default([]),
+    microSpecJson: jsonb('micro_spec_json').$type<Record<string, unknown>>().notNull().default({}),
     healthStatus: text('health_status').notNull().default('unscanned'), // 'unscanned' | 'healthy_cooldown' | 'needs_attention' | 'consolidate_arch' | 'running'
     healthScore: integer('health_score').notNull().default(100),
     scanCount: integer('scan_count').notNull().default(0),
@@ -1288,6 +1291,7 @@ export const projectFeatureNodes = pgTable(
   (table) => [
     uniqueIndex('uq_proj_feature_nodes_proj_key').on(table.projectId, table.nodeKey),
     index('idx_proj_feature_nodes_repo').on(table.canonicalRepoKey, table.domainOrder, table.nodeOrder),
+    index('idx_proj_feature_nodes_parent').on(table.projectId, table.parentNodeKey, table.nodeOrder),
   ],
 );
 

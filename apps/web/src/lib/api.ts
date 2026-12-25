@@ -3361,10 +3361,43 @@ export type FeatureNodeHealthStatus =
   | 'consolidate_arch'
   | 'running';
 
+export type MicroSpecSurfaceKind = 'fullstack_ui' | 'backend_state' | 'host_runtime';
+
+export interface MicroSpecSevenStateMatrix {
+  empty: string;
+  loading: string;
+  ready: string;
+  streaming: string;
+  offlineQueued: string;
+  errorRecoverable: string;
+  guardedDisabled: string;
+}
+
+export interface FeatureMicroSpecCardItem {
+  cardId: string;
+  batchId: string;
+  sliceNodeKey: string;
+  title: string;
+  surfaceKind: MicroSpecSurfaceKind;
+  scenarios: string[];
+  nonGoals: string[];
+  thresholdsAndErrors: string[];
+  sevenStateMatrix: MicroSpecSevenStateMatrix;
+  zeroStubControls: string[];
+  siblingInvariants: string[];
+  tier1VerifyCommands: string[];
+  source: 'builtin' | 'ai_synthesized';
+  verifiedAt?: string | null;
+  lastVerifiedRunId?: string | null;
+  updatedAt?: string | null;
+}
+
 export interface ProjectFeatureNodeItem {
   id: string;
   projectId: string;
   nodeKey: string;
+  parentNodeKey?: string | null;
+  depth?: 2 | 3;
   domainKey: string;
   domainTitle: string;
   domainOrder: number;
@@ -3378,6 +3411,12 @@ export interface ProjectFeatureNodeItem {
   hostPaths: string[];
   testSuites: string[];
   userScenarios: string[];
+  microSpec?: FeatureMicroSpecCardItem | null;
+  children?: ProjectFeatureNodeItem[];
+  microSpecBatch?: FeatureMicroSpecCardItem[];
+  totalLeaves?: number;
+  coveredLeaves?: number;
+  verifiedSpecCount?: number;
   healthStatus: FeatureNodeHealthStatus;
   healthScore: number;
   scanCount: number;
@@ -3397,6 +3436,7 @@ export interface ProjectFeatureDomainItem {
   domainKey: string;
   domainTitle: string;
   domainOrder: number;
+  totalModules?: number;
   totalNodes: number;
   coveredNodes: number;
   healthyCooldownNodes: number;
@@ -3405,6 +3445,8 @@ export interface ProjectFeatureDomainItem {
   runningNodes: number;
   openFindingsCount: number;
   recentErrorSignals: number;
+  totalMicroSpecs?: number;
+  verifiedMicroSpecs?: number;
   nodes: ProjectFeatureNodeItem[];
 }
 
@@ -3413,6 +3455,7 @@ export interface ProjectFeatureTreeView {
   summary: {
     sourceKind: 'builtin' | 'synthesized';
     totalDomains: number;
+    totalModules?: number;
     totalNodes: number;
     coveredNodes: number;
     unscannedNodes: number;
@@ -3420,6 +3463,8 @@ export interface ProjectFeatureTreeView {
     needsAttentionNodes: number;
     consolidateArchNodes: number;
     runningNodes: number;
+    totalMicroSpecs?: number;
+    verifiedMicroSpecs?: number;
     coveragePercent: number;
     recommendedNextNodeKey: string | null;
     recommendedNextNodeTitle: string | null;
@@ -3530,6 +3575,7 @@ export interface ProjectOptimizationRunItem {
   stages?: OptimizationStageRecord[];
   baselineSync?: OptimizationBaselineSyncInfo | null;
   changeKind?: 'ui_ux' | 'arch_consolidation' | 'bug_boundary' | 'test_gap' | null;
+  microSpecCard?: FeatureMicroSpecCardItem | null;
   branchName: string | null;
   worktreePath: string | null;
   harness: string;

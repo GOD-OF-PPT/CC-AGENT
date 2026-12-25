@@ -5,7 +5,11 @@ import type {
 } from '../db/schema.js';
 import {
   OPTIMIZATION_AGENT_ROLES,
+  isForbiddenPerSliceSlowE2eCommand,
+  sanitizeFeatureMicroSpecCard,
+  type FeatureMicroSpecCard,
   type ProjectFeatureNodeView,
+  type SiblingMicroSpecSummary,
 } from './featureTree.js';
 import { neutralizeEmbeddedSlashCommands } from './persona.js';
 
@@ -55,6 +59,9 @@ export interface PlanSpecArtifact {
   nonGoals: string[];
   sevenStateContract: string;
   targetedTests: string[];
+  microSpecCardId?: string | null;
+  zeroStubAudit?: string;
+  siblingGuardCheck?: string;
 }
 
 export interface ImplementReportArtifact {
@@ -100,6 +107,7 @@ export interface EvolverFeedbackArtifact {
 const MULTI_AGENT_TAG_NAMES = [
   'SCAN_REPORT_JSON',
   'PLAN_SPEC_JSON',
+  'MICRO_SPEC_BATCH_JSON',
   'IMPLEMENT_REPORT_JSON',
   'REVIEW_VERDICT_JSON',
   'TEST_VERDICT_JSON',
@@ -248,7 +256,21 @@ export function parsePlanSpecFromText(
   const sevenStateContract = neutralizeEmbeddedSlashCommands(
     String(obj.sevenStateContract ?? '').trim(),
   ).slice(0, 480);
-  const targetedTests = cleanStringList(obj.targetedTests, 8, 240);
+  const targetedTests = cleanStringList(obj.targetedTests, 8, 240).filter(
+    (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
+  );
+  const microSpecCardId =
+    typeof obj.microSpecCardId === 'string' && obj.microSpecCardId.trim()
+      ? neutralizeEmbeddedSlashCommands(obj.microSpecCardId.trim()).slice(0, 32)
+      : null;
+  const zeroStubAudit =
+    typeof obj.zeroStubAudit === 'string' && obj.zeroStubAudit.trim()
+      ? neutralizeEmbeddedSlashCommands(obj.zeroStubAudit.trim()).slice(0, 360)
+      : undefined;
+  const siblingGuardCheck =
+    typeof obj.siblingGuardCheck === 'string' && obj.siblingGuardCheck.trim()
+      ? neutralizeEmbeddedSlashCommands(obj.siblingGuardCheck.trim()).slice(0, 360)
+      : undefined;
 
   return {
     changeKind,
@@ -259,7 +281,105 @@ export function parsePlanSpecFromText(
     nonGoals,
     sevenStateContract,
     targetedTests,
+    ...(microSpecCardId ? { microSpecCardId } : {}),
+    ...(zeroStubAudit ? { zeroStubAudit } : {}),
+    ...(siblingGuardCheck ? { siblingGuardCheck } : {}),
   };
+}
+
+export function parseMicroSpecBatchFromText(
+  raw: string,
+  parentBatchId: string,
+  fallbackSurface: FeatureMicroSpecCard['surfaceKind'] = 'backend_state',
+): FeatureMicroSpecCard[] {
+  const obj = extractTaggedJsonObject(raw, 'MICRO_SPEC_BATCH_JSON');
+  if (!obj) return [];
+  const rawCards = Array.isArray(obj.cards) ? obj.cards : [];
+  const cards: FeatureMicroSpecCard[] = [];
+  const nowIso = new Date().toISOString();
+  for (let i = 0; i < rawCards.length && cards.length < 6; i++) {
+    const item = rawCards[i];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const sliceKey = typeof rec.sliceNodeKey === 'string' ? rec.sliceNodeKey.trim() : '';
+    const cardId =
+      typeof rec.cardId === 'string' && rec.cardId.trim() ? rec.cardId.trim() : `S-${i + 1}`;
+    if (!sliceKey && !cardId) continue;
+    cards.push(
+      sanitizeFeatureMicroSpecCard(
+        {
+          ...rec,
+          source: 'ai_synthesized',
+          updatedAt: nowIso,
+        },
+        {
+          cardId,
+          batchId: parentBatchId,
+          sliceNodeKey: sliceKey || parentBatchId,
+          title: typeof rec.title === 'string' ? rec.title : cardId,
+          surfaceKind: fallbackSurface,
+          source: 'ai_synthesized',
+        },
+      ),
+    );
+  }
+  return cards;
+}
+
+export function formatMicroSpecContextMarkdown(
+  activeCard?: FeatureMicroSpecCard | null,
+  siblingSummaries?: ReadonlyArray<SiblingMicroSpecSummary>,
+): string {
+  const lines: string[] = [];
+  if (activeCard) {
+    lines.push(
+      `### 本轮锚定微规格卡（\`${activeCard.cardId}\` · ${neutralizeEmbeddedSlashCommands(activeCard.title)} · \`${activeCard.surfaceKind}\`）`,
+    );
+    if (activeCard.scenarios.length > 0) {
+      lines.push(`- **场景 (UC)**：${activeCard.scenarios.join('；')}`);
+    }
+    if (activeCard.nonGoals.length > 0) {
+      lines.push(`- **明确不做边界 (B)**：${activeCard.nonGoals.join('；')}`);
+    }
+    if (activeCard.thresholdsAndErrors.length > 0) {
+      lines.push(`- **数值阈值与错误恢复 (FD)**：${activeCard.thresholdsAndErrors.join('；')}`);
+    }
+    const m = activeCard.sevenStateMatrix;
+    lines.push('- **七态契约矩阵 (7-State)**：');
+    lines.push(`  - Empty: ${m.empty}`);
+    lines.push(`  - Loading: ${m.loading}`);
+    lines.push(`  - Ready: ${m.ready}`);
+    lines.push(`  - Streaming/Burst: ${m.streaming}`);
+    lines.push(`  - Offline/Queued: ${m.offlineQueued}`);
+    lines.push(`  - Error-Recoverable: ${m.errorRecoverable}`);
+    lines.push(`  - Guarded/Disabled: ${m.guardedDisabled}`);
+    if (activeCard.zeroStubControls.length > 0) {
+      lines.push(`- **Zero-Stub 控件契约**：${activeCard.zeroStubControls.join('；')}`);
+    }
+    if (activeCard.tier1VerifyCommands.length > 0) {
+      lines.push(
+        `- **Tier-1 快测内环 (<10s · 禁逐卡重型浏览器 E2E)**：${activeCard.tier1VerifyCommands.map((c) => `\`${c}\``).join(' ; ')}`,
+      );
+    }
+  }
+  const siblingLines: string[] = [];
+  if (siblingSummaries && siblingSummaries.length > 0) {
+    for (const s of siblingSummaries.slice(0, 4)) {
+      siblingLines.push(
+        `  - **${s.cardId} (${neutralizeEmbeddedSlashCommands(s.title)})**：${neutralizeEmbeddedSlashCommands(s.keyInvariant)}${s.nonGoals.length > 0 ? `｜不碰：${s.nonGoals[0]}` : ''}`,
+      );
+    }
+  } else if (activeCard && activeCard.siblingInvariants.length > 0) {
+    for (const inv of activeCard.siblingInvariants.slice(0, 4)) {
+      siblingLines.push(`  - ${neutralizeEmbeddedSlashCommands(inv)}`);
+    }
+  }
+  if (siblingLines.length > 0) {
+    lines.push('');
+    lines.push('### 同模块整批微规格卡邻卡护栏（严禁修本切片时破坏以下邻卡不变量）');
+    lines.push(...siblingLines);
+  }
+  return lines.join('\n');
 }
 
 export function parseImplementReportFromText(raw: string): ImplementReportArtifact | null {
@@ -440,6 +560,8 @@ export function buildScannerRolePrompt(opts: {
   projectName: string;
   branchName: string | null;
   featureNode: ProjectFeatureNodeView;
+  activeMicroSpecCard?: FeatureMicroSpecCard | null;
+  siblingMicroSpecs?: ReadonlyArray<SiblingMicroSpecSummary>;
   auditDimensionTitle: string;
   auditDimensionIndex: number;
   totalDimensions: number;
@@ -459,11 +581,15 @@ export function buildScannerRolePrompt(opts: {
     ...opts.featureNode.cloudPaths.map((p) => `Cloud: \`${p}\``),
     ...opts.featureNode.hostPaths.map((p) => `Host: \`${p}\``),
   ];
+  const microSpecBlock = formatMicroSpecContextMarkdown(
+    opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
+    opts.siblingMicroSpecs,
+  );
 
   return [
     `【6 角色多 Agent 自优化 · 阶段 ① 扫描 Agent (Scanner · 只读穿透) · ${safeProject}】`,
     `目标功能域：${neutralizeEmbeddedSlashCommands(opts.featureNode.domainTitle)}`,
-    `目标功能节点：\`${opts.featureNode.nodeKey}\` — **${safeNodeTitle}**`,
+    `目标功能节点：\`${opts.featureNode.nodeKey}\`（层级 L${opts.featureNode.depth ?? 2}）— **${safeNodeTitle}**`,
     `节点说明：${neutralizeEmbeddedSlashCommands(opts.featureNode.description)}`,
     `隔离分支：\`${opts.branchName || 'worktree'}\` · 对应审计维度 ${opts.auditDimensionIndex + 1}/${opts.totalDimensions}：${safeDim}`,
     `当前节点状态：healthStatus=${opts.featureNode.healthStatus} · 历史扫描=${opts.featureNode.scanCount} · 历史修复=${opts.featureNode.repairCount} · 连续修补次数=${opts.featureNode.consecPatchCount} · 近期报错信号=${opts.featureNode.recentErrorSignals} · 待修问题=${opts.featureNode.openFindingsCount}`,
@@ -471,6 +597,7 @@ export function buildScannerRolePrompt(opts: {
     '### 本功能节点端到端代码范围（请围绕此垂直功能切片穿透检查，严禁在无关热点文件里打转）',
     ...(allPaths.length > 0 ? allPaths.map((l) => `  - ${l}`) : ['  - （全仓核心目录）']),
     '',
+    ...(microSpecBlock ? [microSpecBlock, ''] : []),
     '### 核心用户旅程与体验验收视角',
     ...opts.featureNode.userScenarios.map(
       (s, i) => `  ${i + 1}. ${neutralizeEmbeddedSlashCommands(s)}`,
@@ -494,11 +621,11 @@ export function buildScannerRolePrompt(opts: {
       : []),
     '### 阶段 ① 扫描 Agent 铁律（隔离沙箱只读核查，严禁改文件）',
     '1. 当前处于物理隔离的 Git Worktree，你可以自由使用 `read_file` 或只读检索命令（如 `rg` / `Select-String` / `Get-ChildItem` / `git log`）核查本功能节点的端到端代码，但**严禁修改、新建或删除任何文件**（Cloud 将在阶段结束时执行确定性零变更校验，任何越权写文件都会直接拦截中止）。',
-    '2. **快进聚焦（严禁漫无目的通读全仓）**：控制在 **3–6 批**文件搜索与关键文件精读内完成诊断，仅围绕上方节点路径聚焦筛选 **1–2 个最高价值、有确凿源码实证的真实缺陷或明显体验短板**，不要运行耗时测试/编译。',
-    '3. **健康即秒停（防刷微补丁红线）**：若该功能节点端到端主链路健康、无真实故障信号、无显著交互阻塞或架构短板，必须输出 `"verdict": "HEALTHY_NOOP"` 直接结项，**严禁为了凑产出而捏造极低概率的微秒级竞态或防御性空判断**！',
+    '2. **快进聚焦（严禁漫无目的通读全仓）**：控制在 **3–6 批**文件搜索与关键文件精读内完成诊断，重点对照上方微规格卡的 **七态矩阵 / FD 错误恢复阈值 / Zero-Stub 控件 / 邻卡边界** 筛选 **1–2 个最高价值、有确凿源码实证的真实缺陷或明显体验短板**，不要运行耗时测试/编译。',
+    '3. **健康即秒停（防刷微补丁红线）**：若该功能节点端到端主链路健康、微规格卡关键边界均已闭环、无真实故障信号或显著交互阻塞，必须输出 `"verdict": "HEALTHY_NOOP"` 直接结项，**严禁为了凑产出而捏造极低概率的微秒级竞态或防御性空判断**！',
     opts.featureNode.consecPatchCount >= 2
       ? `4. **架构收敛警告**：该节点近期已连续打过 ${opts.featureNode.consecPatchCount} 次局部补丁！禁止再提琐碎布尔锁或局部防御小补丁；若问题仍根源于多源状态竞争，必须输出 \`"verdict": "NEEDS_ARCH_CONSOLIDATION"\` 请求阶段 ② 做状态减法重构，否则直接输出 \`"HEALTHY_NOOP"\`。`
-      : '4. 若前端属于本节点职责（`webPaths` 非空），请优先审视肉眼可感知的交互闭环、状态可观测性、空态/错误态恢复与 320px/375px 移动端及 6 主题一致性。',
+      : '4. 若前端属于本节点职责（`webPaths` 非空），请优先审视肉眼可感知的交互闭环、状态可观测性、空态/错误态恢复、Zero-Stub 真闭环与 320px/375px 移动端及 6 主题一致性。',
     '5. 严禁修改任何文件；请在回复末尾必须输出严格合法的 `<SCAN_REPORT_JSON>` 代码块：',
     '<SCAN_REPORT_JSON>',
     '{"verdict":"HEALTHY_NOOP | NEEDS_OPTIMIZATION | NEEDS_ARCH_CONSOLIDATION","healthScore":0-100,"summary":"简明中文结论","findings":[{"title":"问题标题","severity":"high|medium|low","surface":"ui_ux|cloud|host|tests|boundary","filePaths":["相对路径"],"evidence":"具体文件名/函数/行号实证","description":"根因与对用户的实际影响"}]}',
@@ -509,6 +636,8 @@ export function buildScannerRolePrompt(opts: {
 export function buildArchitectRolePrompt(opts: {
   projectName: string;
   featureNode: ProjectFeatureNodeView;
+  activeMicroSpecCard?: FeatureMicroSpecCard | null;
+  siblingMicroSpecs?: ReadonlyArray<SiblingMicroSpecSummary>;
   scanReport: ScanReportArtifact;
   claimedLines: string[];
   foundationBrief: string;
@@ -516,11 +645,15 @@ export function buildArchitectRolePrompt(opts: {
   const mustConsolidate =
     opts.scanReport.verdict === 'NEEDS_ARCH_CONSOLIDATION' ||
     opts.featureNode.consecPatchCount >= 3;
+  const activeCard = opts.activeMicroSpecCard ?? opts.featureNode.microSpec ?? null;
+  const microSpecBlock = formatMicroSpecContextMarkdown(activeCard, opts.siblingMicroSpecs);
+  const shouldRefineSynthesizedSpec = activeCard?.source === 'ai_synthesized';
   return [
     `【6 角色多 Agent 自优化 · 阶段 ② 方案 Agent (Architect · 只读设计) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
-    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
+    `功能节点：\`${opts.featureNode.nodeKey}\`（层级 L${opts.featureNode.depth ?? 2}）— ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
     `节点历史：连续修补次数=${opts.featureNode.consecPatchCount} · 默认轨道=${opts.featureNode.defaultTrack}`,
     '',
+    ...(microSpecBlock ? [microSpecBlock, ''] : []),
     '### 阶段 ① 扫描 Agent 的结构化诊断结论',
     '```json',
     neutralizeEmbeddedSlashCommands(JSON.stringify(opts.scanReport, null, 2)),
@@ -530,15 +663,20 @@ export function buildArchitectRolePrompt(opts: {
     ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
     '### 阶段 ② 方案 Agent 职责与反微补丁守则（隔离沙箱只读设计，严禁改文件）',
     '1. 你可以自由使用 `read_file` 或只读检索命令确认函数签名与调用点，但**严禁修改、新建或删除任何文件**（Cloud 将执行确定性零变更校验）。',
-    '2. **单一清晰的小步收敛切片**：基于阶段 ① 的真实诊断，设计**1 个高内聚的根因改动切片**，将 `allowedFiles` 精确收敛到 **1–5 个具体源码文件**（尽量列出精确文件路径而非宽泛大目录，目标生产代码净增 `<= 400` 行，使阶段 ③ 能在 4–8 分钟内高质量完成），并写明 `nonGoals`（不碰无关模块）。',
+    '2. **单一清晰的小步收敛切片**：基于阶段 ① 的真实诊断与本轮微规格卡，设计**1 个高内聚的根因改动切片**，将 `allowedFiles` 精确收敛到 **1–4 个具体源码文件**（目标生产代码净增 `<= 400` 行，使阶段 ③ 能在 5–12 分钟内高质量完成），并写明 `nonGoals`（不碰同模块邻卡及无关模块）。',
     mustConsolidate
       ? '3. **强制架构收敛模式**：当前节点已触发架构收敛阈值，必须将 `changeKind` 设为 `"arch_consolidation"`，做状态单一真相源归并/减法，严禁再叠加散装锁或局部补丁。'
       : '3. 准确分类 `changeKind`：修改生产前端界面/交互升级用 `"ui_ux"`，跨多模块架构收敛用 `"arch_consolidation"`，确定性后端/适配/边界缺陷用 `"bug_boundary"`，纯补齐测试覆盖用 `"test_gap"`。',
-    '4. 在 `antiBandAidCheck` 中写明为何本方案是根因修复而非治标微补丁；在 `sevenStateContract` 中标明涉及的 7 态边界（Empty/Loading/Streaming/Success/Error/Offline/QuotaExhausted）。',
-    '5. 在 `targetedTests` 中给出最精准的**模块级定向单测/假时钟组件测试命令**（严禁要求运行全仓慢速浏览器 E2E）；注：测试文件与 `apps/web/src/styles/theme.css`（前端方案）会被 Cloud 自动放行，无需写入 `nonGoals` 阻断。',
-    '6. 请在回复末尾必须输出严格合法的 `<PLAN_SPEC_JSON>`：',
+    '4. 在 `antiBandAidCheck` 中写明为何本方案是根因修复；在 `sevenStateContract` 中锁定本次覆盖的七态边界；在 `zeroStubAudit` 中确认无假按钮/死入口；在 `siblingGuardCheck` 中明确如何避免破坏同模块邻卡不变量。',
+    '5. 在 `targetedTests` 中仅给出 **Tier-1 `<10s` 模块级定向单测 / Fake-Timer 组件测试命令**（严禁要求运行全仓慢速 Playwright/浏览器 E2E）；注：测试文件与 `apps/web/src/styles/theme.css`（前端方案）会被 Cloud 自动放行。',
+    ...(shouldRefineSynthesizedSpec
+      ? [
+          '6. **第三方/待精炼微规格卡落库**：当前节点微规格卡为自动推导初版，请在 `<PLAN_SPEC_JSON>` 之后顺带输出 `<MICRO_SPEC_BATCH_JSON>{"cards":[...]}</MICRO_SPEC_BATCH_JSON>`，结合真实源码把 `thresholdsAndErrors`、`sevenStateMatrix`、`zeroStubControls`、`tier1VerifyCommands` 细化为精确契约（Cloud 将持久化供后续邻卡复用）。',
+        ]
+      : []),
+    '7. 请在回复末尾必须输出严格合法的 `<PLAN_SPEC_JSON>`：',
     '<PLAN_SPEC_JSON>',
-    '{"changeKind":"ui_ux | arch_consolidation | bug_boundary | test_gap","title":"方案标题","rootCause":"根因分析","antiBandAidCheck":"反微补丁论证","allowedFiles":["apps/..."],"nonGoals":["本轮明确不改动项"],"sevenStateContract":"涉及状态边界说明","targetedTests":["pnpm --filter ..."]}',
+    `{"changeKind":"ui_ux | arch_consolidation | bug_boundary | test_gap","microSpecCardId":"${activeCard?.cardId || ''}","title":"方案标题","rootCause":"根因分析","antiBandAidCheck":"反微补丁论证","allowedFiles":["apps/..."],"nonGoals":["本轮明确不改动项"],"sevenStateContract":"涉及七态边界说明","zeroStubAudit":"控件端到端闭环核验（纯后端写 N/A）","siblingGuardCheck":"同模块邻卡护栏兼容说明","targetedTests":["pnpm --filter ..."]}`,
     '</PLAN_SPEC_JSON>',
   ].join('\n');
 }
@@ -547,12 +685,18 @@ export function buildImplementerRolePrompt(opts: {
   projectName: string;
   branchName: string | null;
   featureNode: ProjectFeatureNodeView;
+  activeMicroSpecCard?: FeatureMicroSpecCard | null;
+  siblingMicroSpecs?: ReadonlyArray<SiblingMicroSpecSummary>;
   planSpec: PlanSpecArtifact;
   reworkRound: number;
   reworkSource?: 'reviewer' | 'tester' | 'gate' | null;
   reworkIssues?: string[];
 }): string {
   const isRework = opts.reworkRound > 0;
+  const microSpecBlock = formatMicroSpecContextMarkdown(
+    opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
+    opts.siblingMicroSpecs,
+  );
   return [
     `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer${isRework ? ` · 第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮返工` : ''}) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `隔离分支：\`${opts.branchName || 'worktree'}\` · 功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
@@ -562,6 +706,7 @@ export function buildImplementerRolePrompt(opts: {
     neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
     '```',
     '',
+    ...(microSpecBlock ? [microSpecBlock, ''] : []),
     ...(isRework && opts.reworkIssues && opts.reworkIssues.length > 0
       ? [
           `### 返工清单（来自 ${opts.reworkSource === 'reviewer' ? '阶段 ④ 审核 Agent' : opts.reworkSource === 'tester' ? '阶段 ⑤ 测试 Agent' : '硬门禁验证器'}，请逐项彻底解决）`,
@@ -575,9 +720,9 @@ export function buildImplementerRolePrompt(opts: {
     '   - 若 `allowedFiles` 包含 `apps/web/` 组件，自动放行 `apps/web/src/styles/theme.css` 等样式文件；',
     '   - 耦合规范配套文件（如改 `AGENTS.md` 时同步 `CLAUDE.md`/`GEMINI.md`，改 `host/cmd/cc-host/main.go` 时同步 `SettingsPage.tsx`）。',
     opts.planSpec.changeKind === 'ui_ux'
-      ? '2. **显性 UI 轨道要求**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`.css`），全部颜色使用语义 CSS 变量以兼容 6 套主题，严守 Desktop + `320px/375px` 无溢出、`.v5-mobile-icon-dock` 5 子节点与 IME `isComposing || keyCode === 229` 红线；严查 React `useEffect` 依赖数组避免自取消/旧闭包泄漏。'
-      : '2. 保持修改克制精准（生产代码净增严控在方案预算内），严守 `pgSafeJson`、跨平台（Windows/POSIX）兼容、禁止 Cloud 使用 `node:fs` 访问宿主机仓库等工程红线。',
-    '3. 新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；完成后运行相关定向测试与 `pnpm typecheck` 自测确认。',
+      ? '2. **显性 UI 轨道与 Zero-Stub 铁律**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`.css`），全部颜色使用语义 CSS 变量以兼容 6 套主题；严守七态矩阵、Zero-Stub（每个可见按钮真实接通命令与失败回滚，未闭环入口隐藏）、同模块邻卡护栏、Desktop + `320px/375px` 无溢出、`.v5-mobile-icon-dock` 5 子节点与 IME `isComposing || keyCode === 229` 红线；严查 React `useEffect` 依赖数组避免自取消/旧闭包泄漏。'
+      : '2. 保持修改克制精准（生产代码净增严控在方案预算内），严格遵守本切片微规格卡的七态边界与同模块邻卡护栏，严守 `pgSafeJson`、跨平台（Windows/POSIX）兼容、禁止 Cloud 使用 `node:fs` 访问宿主机仓库等工程红线。',
+    '3. 新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；完成后运行相关 Tier-1 定向测试与 `pnpm typecheck` 自测确认（严禁跑全仓慢速浏览器 E2E）。',
     '4. 严禁写入密钥字面量，严禁触发 `／handoff` 或 `／learn`。完成后在末尾必须输出 `<IMPLEMENT_REPORT_JSON>`：',
     '<IMPLEMENT_REPORT_JSON>',
     '{"summary":"简明中文修复摘要","touchedFiles":["实际改动文件路径"],"selfTestNotes":"自测命令与结果"}',
@@ -588,22 +733,29 @@ export function buildImplementerRolePrompt(opts: {
 export function buildReviewerRolePrompt(opts: {
   projectName: string;
   featureNode: ProjectFeatureNodeView;
+  activeMicroSpecCard?: FeatureMicroSpecCard | null;
+  siblingMicroSpecs?: ReadonlyArray<SiblingMicroSpecSummary>;
   planSpec: PlanSpecArtifact;
   diffStatLines: string[];
   diffExcerpt: string;
   outOfScopeFiles: string[];
   reworkRound: number;
 }): string {
+  const microSpecBlock = formatMicroSpecContextMarkdown(
+    opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
+    opts.siblingMicroSpecs,
+  );
   return [
     `【6 角色多 Agent 自优化 · 阶段 ④ 审核 Agent (Reviewer · 独立盲审只读) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 当前返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
-    '你与阶段 ③ 修复 Agent 上下文完全隔离，仅依据下方「方案契约 + 真实 Git Diff」做独立双轴盲审。',
+    '你与阶段 ③ 修复 Agent 上下文完全隔离，仅依据下方「方案契约 + 微规格卡与邻卡护栏 + 真实 Git Diff」做独立双轴盲审。',
     '',
     '### 批准的方案契约 (`<PLAN_SPEC_JSON>`)',
     '```json',
     neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
     '```',
     '',
+    ...(microSpecBlock ? [microSpecBlock, ''] : []),
     ...(opts.outOfScopeFiles.length > 0
       ? [
           `### ⚠ Cloud 确定性范围告警：发现超出 allowedFiles 白名单的生产文件：${opts.outOfScopeFiles.map((f) => `\`${f}\``).join(', ')}`,
@@ -618,12 +770,13 @@ export function buildReviewerRolePrompt(opts: {
     neutralizeEmbeddedSlashCommands(opts.diffExcerpt),
     '```',
     '',
-    '### 阶段 ④ 审核 Agent 三轴红线检查（隔离沙箱只读盲审，严禁修改任何文件）',
+    '### 阶段 ④ 审核 Agent 四轴红线检查（隔离沙箱只读盲审，严禁修改任何文件）',
     '0. 你可以按需使用 `read_file` 或只读检索命令（`git diff` / `rg` / `Select-String`）核实上下文，但**严禁修改、新建或删除任何文件**（Cloud 将在阶段结束时对比全文件补丁 SHA-256 哈希，任何改动都会导致本轮直接中止）。注意：测试文件与前端方案配套的 `apps/web/src/styles/theme.css` 属于白名单合法配套，不判越界。',
     '1. **契约与范围轴**：改动是否严格解决 `planSpec.rootCause`、遵守 `allowedFiles` 与 `nonGoals`？如为 `ui_ux` 方案，是否包含真实可见的前端生产组件改进（而非仅交测试文件）？',
-    '2. **反微补丁与生命周期缺陷轴**：是否真正完成根因收敛而非叠加散装锁？重点审查 React `useEffect` 依赖数组（避免把 loading 状态放进依赖并同步 `setLoading(true)` 导致 cleanup 自取消、避免遗漏派生状态导致监听旧闭包泄漏）、异步竞态与内存/事件监听清理。',
-    '3. **安全与边界轴**：是否违反 `AGENTS.md` 红线（Cloud 禁 `node:fs`、JSONB 需 `pgSafeJson`、IME 229、6 主题语义变量、320px/375px 移动端可达性、跨平台路径）？',
-    '4. 如存在确定性阻断问题且未超返工上限，请给出具体文件名/行号与可执行返工点并判 `"REWORK"`；若整体扎实符合方案契约则判 `"PASS"`（切勿吹毛求疵无谓打回）。在回复末尾必须输出：',
+    '2. **微规格卡七态 / Zero-Stub / 邻卡护栏轴**：是否遗漏微规格卡涉及的七态边界（Empty/Loading/Error-Recoverable/Offline/Guarded）？是否存在未接线的假按钮/Stub？是否意外破坏同模块邻卡的不变量（如默认时间线视图回执外露、队列单调修订等）？',
+    '3. **反微补丁与生命周期缺陷轴**：是否真正完成根因收敛而非叠加散装锁？重点审查 React `useEffect` 依赖数组（避免把 loading 状态放进依赖并同步 `setLoading(true)` 导致 cleanup 自取消、避免遗漏派生状态导致监听旧闭包泄漏）、异步竞态与内存/事件监听清理。',
+    '4. **安全与边界轴**：是否违反 `AGENTS.md` 红线（Cloud 禁 `node:fs`、JSONB 需 `pgSafeJson`、IME 229、6 主题语义变量、320px/375px 移动端可达性、跨平台路径）？',
+    '5. 如存在确定性阻断问题且未超返工上限，请给出具体文件名/行号与可执行返工点并判 `"REWORK"`；若整体扎实符合方案契约与微规格卡则判 `"PASS"`（切勿吹毛求疵无谓打回）。在回复末尾必须输出：',
     '<REVIEW_VERDICT_JSON>',
     '{"verdict":"PASS | REWORK","scopeOk":true,"antiBandAidOk":true,"summary":"审核结论摘要","issues":["仅当 REWORK 时填写具体问题与修改要求"]}',
     '</REVIEW_VERDICT_JSON>',
@@ -633,13 +786,25 @@ export function buildReviewerRolePrompt(opts: {
 export function buildTesterRolePrompt(opts: {
   projectName: string;
   featureNode: ProjectFeatureNodeView;
+  activeMicroSpecCard?: FeatureMicroSpecCard | null;
+  siblingMicroSpecs?: ReadonlyArray<SiblingMicroSpecSummary>;
   planSpec: PlanSpecArtifact;
   touchedFiles: string[];
   recommendedTestCommands: string[];
   reworkRound: number;
 }): string {
+  const activeCard = opts.activeMicroSpecCard ?? opts.featureNode.microSpec ?? null;
+  const safeCommands = Array.from(
+    new Set([
+      ...opts.recommendedTestCommands,
+      ...(activeCard?.tier1VerifyCommands ?? []),
+    ]),
+  )
+    .filter((c) => c.trim() && !isForbiddenPerSliceSlowE2eCommand(c))
+    .slice(0, 6);
+  const microSpecBlock = formatMicroSpecContextMarkdown(activeCard, opts.siblingMicroSpecs);
   return [
-    `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+    `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · Tier-1 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
     '',
     '### 方案契约与本次触及文件',
@@ -647,15 +812,16 @@ export function buildTesterRolePrompt(opts: {
     `- 七态边界：${neutralizeEmbeddedSlashCommands(opts.planSpec.sevenStateContract || '覆盖正常、空态、错误与边界路径')}`,
     `- 已改动文件：${opts.touchedFiles.map((f) => `\`${f}\``).join(', ')}`,
     '',
-    '### 推荐执行的模块级定向验证命令（严禁运行全仓慢速 Playwright/浏览器 E2E）',
-    ...(opts.recommendedTestCommands.length > 0
-      ? opts.recommendedTestCommands.map((c) => `  - \`${c}\``)
+    ...(microSpecBlock ? [microSpecBlock, ''] : []),
+    '### 推荐执行的 Tier-1 模块级定向验证命令（严禁运行全仓慢速 Playwright/浏览器 E2E）',
+    ...(safeCommands.length > 0
+      ? safeCommands.map((c) => `  - \`${c}\``)
       : ['  - `pnpm protocol:check`', '  - `pnpm typecheck`']),
     '',
     '### 阶段 ⑤ 测试 Agent 职责边界',
     '1. **仅允许补充或完善测试文件（`*.test.ts` / `*.test.tsx` / `*_test.go`），严禁修改任何生产源码文件！**（Cloud 门禁将在你结束后校验生产文件哈希未变更。）',
-    '2. 检查本次改动是否已有覆盖成功态、异常/边界态、假时钟（Fake Timers）的定向回归单测；如缺失则补齐精炼测试。',
-    '3. 运行上述模块级定向单测与 `pnpm typecheck`。若测试暴露出生产代码真实缺陷或编译失败，严禁自己改生产代码，改输出 `"verdict": "REWORK"` 并在 `issues` 中附上确切报错以打回阶段 ③ 修复 Agent！',
+    '2. 对照上方微规格卡的 **七态矩阵、FD 错误/超时恢复、Zero-Stub 回滚与邻卡护栏**，检查本次改动是否已有覆盖成功态、异常/边界态、假时钟（Fake Timers）的定向回归单测；如缺失则补齐精炼测试。',
+    '3. 运行上述 Tier-1 定向单测与 `pnpm typecheck`。若测试暴露出生产代码真实缺陷或编译失败，严禁自己改生产代码，改输出 `"verdict": "REWORK"` 并在 `issues` 中附上确切报错以打回阶段 ③ 修复 Agent！',
     '4. 完成后在回复末尾输出 `<TEST_VERDICT_JSON>`：',
     '<TEST_VERDICT_JSON>',
     '{"verdict":"PASS | REWORK","summary":"测试覆盖与运行结论","executedCommands":["实际执行的命令"],"addedTests":["新增或更新的测试文件"],"issues":["仅当 REWORK 时填写具体失败信息"]}',

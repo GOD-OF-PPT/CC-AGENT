@@ -2919,5 +2919,199 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     expect(implStep.textContent).toContain('✗ ③ 修复');
     expect(implStep.textContent).not.toContain('● ③ 修复');
     expect(evolverStep.textContent).toContain('– ⑥ 反馈');
+
+    // 5. 3-Level Feature Tree (L1 -> L2 -> L3 Atomic Slices) + Batched 7-State Zero-Stub Micro-Spec Deck + Active Run Card
+    const { FeatureTreePanel } = await import('../automations/FeatureTreePipelinePanels');
+    const onRunNodeSpy = vi.fn().mockResolvedValue(undefined);
+    const sampleSpec1 = {
+      cardId: 'S-1.3.1',
+      batchId: 'workspace.streaming-timeline-cards',
+      sliceNodeKey: 'workspace.streaming-timeline-cards.seq-pagination-workspan',
+      title: '流式 seq 排序、有界尾部分页零跳动与 WorkSpan 折叠边界',
+      surfaceKind: 'fullstack_ui' as const,
+      scenarios: ['长会话尾部加载零跳动'],
+      nonGoals: ['不改动云端 ApprovalService RPC 回滚逻辑（S-1.3.2）'],
+      thresholdsAndErrors: ['seq 乱序幂等去重'],
+      sevenStateMatrix: {
+        empty: '空对话态',
+        loading: '分页加载态',
+        ready: '稳态阅读',
+        streaming: '流式保序',
+        offlineQueued: '离线保留历史',
+        errorRecoverable: '加载失败重试',
+        guardedDisabled: '默认折叠视图不吞已决卡',
+      },
+      zeroStubControls: ['加载更早消息接通真实分页 API'],
+      siblingInvariants: ['S-1.3.2: RPC 确认后落库'],
+      tier1VerifyCommands: ['pnpm --filter @cc-agent/web exec vitest run src/features/workbench/ConversationTimeline.test.ts'],
+      source: 'builtin' as const,
+      verifiedAt: '2026-12-25T10:00:00.000Z',
+    };
+    const sampleSpec2 = {
+      ...sampleSpec1,
+      cardId: 'S-1.3.2',
+      sliceNodeKey: 'workspace.streaming-timeline-cards.approval-rpc-receipts',
+      title: 'ApprovalCard 宿主机 RPC 确认落库、断连回滚与四层诚实回执',
+      verifiedAt: null,
+    };
+    const childSlice1 = {
+      id: 'pfn_l3_1',
+      projectId: 'prj_cc_ft',
+      nodeKey: sampleSpec1.sliceNodeKey,
+      parentNodeKey: 'workspace.streaming-timeline-cards',
+      depth: 3 as const,
+      domainKey: 'workspace-interaction',
+      domainTitle: '1. 工作台与高频对话交互',
+      domainOrder: 1,
+      nodeOrder: 1,
+      title: sampleSpec1.title,
+      description: 'L3 切片 1',
+      sourceKind: 'builtin' as const,
+      defaultTrack: 'ui_review_card' as const,
+      webPaths: ['apps/web/src/features/workbench/ConversationTimeline.tsx'],
+      cloudPaths: [],
+      hostPaths: [],
+      testSuites: sampleSpec1.tier1VerifyCommands,
+      userScenarios: sampleSpec1.scenarios,
+      microSpec: sampleSpec1,
+      healthStatus: 'healthy_cooldown' as const,
+      healthScore: 95,
+      scanCount: 1,
+      repairCount: 0,
+      consecPatchCount: 0,
+      openFindingsCount: 0,
+      recentErrorSignals: 0,
+      cooldownUntil: '2026-12-26T10:00:00.000Z',
+      inCooldown: true,
+      lastScannedAt: '2026-12-25T10:00:00.000Z',
+      lastRunId: 'por_1',
+      lastSummary: '健康冷却',
+      updatedAt: '2026-12-25T10:00:00.000Z',
+    };
+    const childSlice2 = {
+      ...childSlice1,
+      id: 'pfn_l3_2',
+      nodeKey: sampleSpec2.sliceNodeKey,
+      nodeOrder: 2,
+      title: sampleSpec2.title,
+      microSpec: sampleSpec2,
+      healthStatus: 'unscanned' as const,
+      scanCount: 0,
+      inCooldown: false,
+      cooldownUntil: null,
+      lastSummary: '',
+    };
+    await act(async () => {
+      root.render(
+        <FeatureTreePanel
+          featureTree={{
+            projectId: 'prj_cc_ft',
+            summary: {
+              sourceKind: 'builtin',
+              totalDomains: 1,
+              totalModules: 1,
+              totalNodes: 2,
+              coveredNodes: 1,
+              unscannedNodes: 1,
+              healthyCooldownNodes: 1,
+              needsAttentionNodes: 0,
+              consolidateArchNodes: 0,
+              runningNodes: 0,
+              totalMicroSpecs: 2,
+              verifiedMicroSpecs: 1,
+              coveragePercent: 50,
+              recommendedNextNodeKey: childSlice2.nodeKey,
+              recommendedNextNodeTitle: childSlice2.title,
+              recommendedReason: '未覆盖冷区优先',
+            },
+            domains: [
+              {
+                domainKey: 'workspace-interaction',
+                domainTitle: '1. 工作台与高频对话交互',
+                domainOrder: 1,
+                totalModules: 1,
+                totalNodes: 2,
+                coveredNodes: 1,
+                healthyCooldownNodes: 1,
+                needsAttentionNodes: 0,
+                consolidateArchNodes: 0,
+                runningNodes: 0,
+                openFindingsCount: 0,
+                recentErrorSignals: 0,
+                totalMicroSpecs: 2,
+                verifiedMicroSpecs: 1,
+                nodes: [
+                  {
+                    ...childSlice1,
+                    id: 'pfn_l2_1',
+                    nodeKey: 'workspace.streaming-timeline-cards',
+                    parentNodeKey: null,
+                    depth: 2,
+                    title: '流式对话时间线、有界分页、审批卡与问答交互卡',
+                    microSpec: null,
+                    children: [childSlice1, childSlice2],
+                    microSpecBatch: [sampleSpec1, sampleSpec2],
+                    totalLeaves: 2,
+                    coveredLeaves: 1,
+                    verifiedSpecCount: 1,
+                    healthStatus: 'needs_attention',
+                    inCooldown: false,
+                  },
+                ],
+              },
+            ],
+          }}
+          busyKey={null}
+          hasActiveRun={false}
+          onRunNextAuto={vi.fn().mockResolvedValue(undefined)}
+          onRunDomain={vi.fn().mockResolvedValue(undefined)}
+          onRunNode={onRunNodeSpy}
+          onSyncTree={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('全栈三级功能树与整批微规格卡入口（1 大域 · 1 模块 · 2 原子切片）');
+    expect(container.textContent).toContain('七态微规格卡 1/2 已验');
+
+    // Expand Batch Micro-Spec Deck on L2 Module and click "执行此规格卡" for S-1.3.2
+    const toggleBatchBtn = container.querySelector(
+      '[data-testid="toggle-micro-spec-batch-workspace.streaming-timeline-cards"]',
+    ) as HTMLButtonElement;
+    expect(toggleBatchBtn).toBeTruthy();
+    await act(async () => {
+      toggleBatchBtn.click();
+    });
+    const batchDeck = container.querySelector(
+      '[data-testid="micro-spec-batch-workspace.streaming-timeline-cards"]',
+    )!;
+    expect(batchDeck.textContent).toContain('S-1.3.1');
+    expect(batchDeck.textContent).toContain('S-1.3.2');
+    expect(batchDeck.textContent).toContain('Empty 空态');
+    expect(batchDeck.textContent).toContain('Zero-Stub 控件契约');
+
+    const runSpecBtn = container.querySelector(
+      `[data-testid="run-micro-spec-${childSlice2.nodeKey}"]`,
+    ) as HTMLButtonElement;
+    expect(runSpecBtn).toBeTruthy();
+    await act(async () => {
+      runSpecBtn.click();
+    });
+    expect(onRunNodeSpy).toHaveBeenCalledWith(expect.objectContaining({ nodeKey: childSlice2.nodeKey }));
+
+    // Expand L3 Sub-Slices rail and click "扫描优化此切片"
+    const toggleSlicesBtn = container.querySelector(
+      '[data-testid="toggle-sub-slices-workspace.streaming-timeline-cards"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      toggleSlicesBtn.click();
+    });
+    const runSliceBtn = container.querySelector(
+      `[data-testid="run-feature-slice-${childSlice1.nodeKey}"]`,
+    ) as HTMLButtonElement;
+    expect(runSliceBtn).toBeTruthy();
+    await act(async () => {
+      runSliceBtn.click();
+    });
+    expect(onRunNodeSpy).toHaveBeenCalledWith(expect.objectContaining({ nodeKey: childSlice1.nodeKey }));
   });
 });

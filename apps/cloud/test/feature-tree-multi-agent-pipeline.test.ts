@@ -4,13 +4,19 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import {
+  CC_AGENT_BUILTIN_ALL_FEATURE_NODES,
   CC_AGENT_BUILTIN_FEATURE_TREE,
+  CC_AGENT_BUILTIN_L3_ATOMIC_SLICES,
+  isForbiddenPerSliceSlowE2eCommand,
   matchPathsToFeatureNodeKey,
   selectNextFeatureNodeForScan,
   synthesizeThirdPartyFeatureNodes,
   type ProjectFeatureNodeView,
 } from '../src/learning/featureTree.js';
-import { findOutOfScopeTouchedFiles } from '../src/learning/multiAgentPipeline.js';
+import {
+  findOutOfScopeTouchedFiles,
+  parseMicroSpecBatchFromText,
+} from '../src/learning/multiAgentPipeline.js';
 import { canonicalProjectRepoKey } from '../src/learning/projectOptimizer.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -65,15 +71,71 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       matchPathsToFeatureNodeKey(views, ['apps/web/src/features/workbench/ConversationTimeline.tsx']),
     ).toBe('workspace.streaming-timeline-cards');
 
-    // Every builtin webPaths entry must be either a directory prefix ('/') or explicit file with extension
-    for (const def of CC_AGENT_BUILTIN_FEATURE_TREE) {
+    // Every builtin webPaths entry (both 19 L2 modules and 48 L3 slices = 67 nodes) must be valid
+    expect(CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.length).toBe(48);
+    expect(CC_AGENT_BUILTIN_ALL_FEATURE_NODES.length).toBe(67);
+    const l2KeySet = new Set(CC_AGENT_BUILTIN_FEATURE_TREE.map((n) => n.nodeKey));
+    for (const def of CC_AGENT_BUILTIN_ALL_FEATURE_NODES) {
       for (const wp of def.webPaths) {
         expect(
-          wp.endsWith('/') || /\.(?:tsx?|css)$/.test(wp),
+          wp.endsWith('/') || /\.(?:tsx?|css|js)$/.test(wp),
           `Invalid bare webPath without extension on ${def.nodeKey}: ${wp}`,
         ).toBe(true);
       }
+      if (def.depth === 3) {
+        expect(l2KeySet.has(def.parentNodeKey ?? '')).toBe(true);
+        expect(def.microSpec).toBeTruthy();
+        expect(def.microSpec!.cardId).toMatch(/^S-\d+\.\d+\.\d+$/);
+        expect(def.microSpec!.sevenStateMatrix.empty.length).toBeGreaterThan(4);
+        expect(def.microSpec!.sevenStateMatrix.errorRecoverable.length).toBeGreaterThan(4);
+        expect(def.microSpec!.zeroStubControls.length).toBeGreaterThan(0);
+        for (const cmd of def.microSpec!.tier1VerifyCommands) {
+          expect(isForbiddenPerSliceSlowE2eCommand(cmd), `Forbidden E2E cmd in ${def.nodeKey}: ${cmd}`).toBe(false);
+        }
+      }
     }
+
+    // L3 specificity routing prefers L3 atomic slices over L2 parents when both exist
+    const allViews: ProjectFeatureNodeView[] = CC_AGENT_BUILTIN_ALL_FEATURE_NODES.map((def, i) => ({
+      id: `pfn_all_${i}`,
+      projectId: 'prj_cc',
+      ...def,
+      healthStatus: 'unscanned',
+      healthScore: 100,
+      scanCount: 0,
+      repairCount: 0,
+      consecPatchCount: 0,
+      openFindingsCount: 0,
+      recentErrorSignals: 0,
+      cooldownUntil: null,
+      inCooldown: false,
+      lastScannedAt: null,
+      lastRunId: null,
+      lastSummary: '',
+      updatedAt: new Date().toISOString(),
+    }));
+    expect(
+      matchPathsToFeatureNodeKey(allViews, ['apps/web/src/features/approvals/ApprovalSheet.tsx']),
+    ).toBe('workspace.streaming-timeline-cards.approval-rpc-receipts');
+    expect(
+      matchPathsToFeatureNodeKey(allViews, ['host/internal/guard/command_guard.go']),
+    ).toBe('hosts.pty-explorer-guard.power-ansi-guard');
+
+    // Module-level L3 selection picks only L3 leaves under that parentNodeKey
+    const modPick = selectNextFeatureNodeForScan(allViews, {
+      parentNodeKey: 'workspace.streaming-timeline-cards',
+    });
+    expect(modPick?.node.depth).toBe(3);
+    expect(modPick?.node.parentNodeKey).toBe('workspace.streaming-timeline-cards');
+
+    // parseMicroSpecBatchFromText strips forbidden slow Playwright/browser E2E commands deterministically
+    const parsedBatch = parseMicroSpecBatchFromText(
+      `<MICRO_SPEC_BATCH_JSON>{"cards":[{"cardId":"S-1.1.1","sliceNodeKey":"foo.bar.slice1","title":"Checkout","surfaceKind":"fullstack_ui","scenarios":["Pay"],"nonGoals":["No admin"],"thresholdsAndErrors":["503 retry"],"tier1VerifyCommands":["pnpm vitest run checkout.test.ts","pnpm playwright test e2e/full.spec.ts","npx cypress run"]}]}</MICRO_SPEC_BATCH_JSON>`,
+      'foo.bar',
+      'fullstack_ui',
+    );
+    expect(parsedBatch.length).toBe(1);
+    expect(parsedBatch[0]!.tier1VerifyCommands).toEqual(['pnpm vitest run checkout.test.ts']);
 
     // Frontend plans automatically allow shared theme CSS companions while blocking unrelated prod files
     expect(
@@ -89,17 +151,24 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       ),
     ).toEqual(['apps/cloud/src/auth/routes.ts']);
 
-    // Third-party repo synthesis
+    // Third-party repo 3-level synthesis + baseline 7-State Micro-Spec Cards
     const thirdParty = synthesizeThirdPartyFeatureNodes('billing-platform', [
       'apps/web/src/features/checkout/Cart.tsx',
       'apps/web/src/features/checkout/Summary.tsx',
+      'apps/web/src/features/checkout/PaymentForm.tsx',
+      'apps/web/src/features/checkout/CouponModal.tsx',
       'internal/ledger/balance.go',
       'internal/ledger/audit.go',
+      'internal/ledger/reconcile.go',
+      'internal/ledger/lock.go',
       'src/features/invoices/pdf.ts',
     ]);
-    expect(thirdParty.length).toBeGreaterThanOrEqual(3);
+    expect(thirdParty.length).toBeGreaterThanOrEqual(5);
     expect(thirdParty.some((n) => n.defaultTrack === 'ui_review_card')).toBe(true);
     expect(thirdParty.some((n) => n.hostPaths.some((p) => p.startsWith('internal/ledger/')))).toBe(
+      true,
+    );
+    expect(thirdParty.some((n) => n.depth === 3 && Boolean(n.parentNodeKey) && Boolean(n.microSpec))).toBe(
       true,
     );
   });
@@ -412,17 +481,40 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       expect(cfgRes.data.config.roleExecutors.architect?.model).toBe('claude-opus-4-6');
       expect(cfgRes.data.config.roleExecutors.reviewer?.model).toBe('claude-opus-4-6');
 
-      // Verify 6 domains x 19 nodes seeded
+      // Verify 6 domains x 19 L2 modules x 48 L3 atomic slices (+ 48 Micro-Spec Cards) seeded
       const treeRes = await apiJson<{
         featureTree: {
-          summary: { totalDomains: number; totalNodes: number; unscannedNodes: number };
-          domains: Array<{ domainKey: string; nodes: Array<{ nodeKey: string; healthStatus: string; inCooldown: boolean }> }>;
+          summary: {
+            totalDomains: number;
+            totalModules: number;
+            totalNodes: number;
+            unscannedNodes: number;
+            totalMicroSpecs: number;
+            verifiedMicroSpecs: number;
+          };
+          domains: Array<{
+            domainKey: string;
+            nodes: Array<{
+              nodeKey: string;
+              healthStatus: string;
+              inCooldown: boolean;
+              children?: Array<{ nodeKey: string; healthStatus: string; inCooldown: boolean }>;
+              microSpecBatch?: Array<{ cardId: string; sliceNodeKey: string }>;
+            }>;
+          }>;
         };
       }>(`/api/learnings/projects/${projectId}/feature-tree`);
       expect(treeRes.status).toBe(200);
       expect(treeRes.data.featureTree.summary.totalDomains).toBe(6);
-      expect(treeRes.data.featureTree.summary.totalNodes).toBe(19);
-      expect(treeRes.data.featureTree.summary.unscannedNodes).toBe(19);
+      expect(treeRes.data.featureTree.summary.totalModules).toBe(19);
+      expect(treeRes.data.featureTree.summary.totalNodes).toBe(48);
+      expect(treeRes.data.featureTree.summary.unscannedNodes).toBe(48);
+      expect(treeRes.data.featureTree.summary.totalMicroSpecs).toBe(48);
+      const timelineMod = treeRes.data.featureTree.domains
+        .flatMap((d) => d.nodes)
+        .find((n) => n.nodeKey === 'workspace.streaming-timeline-cards');
+      expect(timelineMod?.children?.length).toBe(3);
+      expect(timelineMod?.microSpecBatch?.map((c) => c.cardId)).toEqual(['S-1.3.1', 'S-1.3.2', 'S-1.3.3']);
 
       const waitForRunStatus = async (runId: string, terminal: string[]) => {
         for (let i = 0; i < 80; i++) {
@@ -476,19 +568,40 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       expect(healthyDone.stages.find((s) => s.role === 'architect')?.status).toBe('skipped');
       expect(healthyDone.stages.find((s) => s.role === 'evolver')?.verdict).toBe('COOLDOWN_24H');
 
-      // Node must now be in 24h healthy_cooldown!
+      // Selecting L2 module `workspace.sidebar-navigation` auto-routes to its highest-priority L3 slice (`v6-hierarchy-tasks`)
+      // and injects both active Micro-Spec Card (S-1.1.1) and sibling batch guardrails (S-1.1.2 / S-1.1.3)!
+      expect(healthyStart.data.run.featureNodeKey).toBe('workspace.sidebar-navigation.v6-hierarchy-tasks');
+      expect(startedRoleSessions.at(-1)?.prompt).toContain('S-1.1.1');
+      expect(startedRoleSessions.at(-1)?.prompt).toContain('S-1.1.3');
+
+      // L3 slice must now be in 24h healthy_cooldown & counted as verified micro-spec, rolled up to L2!
       const treeAfterHealthy = await apiJson<{
         featureTree: {
-          summary: { healthyCooldownNodes: number; coveredNodes: number };
-          domains: Array<{ nodes: Array<{ nodeKey: string; healthStatus: string; inCooldown: boolean }> }>;
+          summary: { healthyCooldownNodes: number; coveredNodes: number; verifiedMicroSpecs: number };
+          domains: Array<{
+            nodes: Array<{
+              nodeKey: string;
+              healthStatus: string;
+              inCooldown: boolean;
+              coveredLeaves?: number;
+              totalLeaves?: number;
+              children?: Array<{ nodeKey: string; healthStatus: string; inCooldown: boolean }>;
+            }>;
+          }>;
         };
       }>(`/api/learnings/projects/${projectId}/feature-tree`);
       expect(treeAfterHealthy.data.featureTree.summary.healthyCooldownNodes).toBe(1);
+      expect(treeAfterHealthy.data.featureTree.summary.verifiedMicroSpecs).toBe(1);
       const sidebarNode = treeAfterHealthy.data.featureTree.domains
         .flatMap((d) => d.nodes)
         .find((n) => n.nodeKey === 'workspace.sidebar-navigation');
-      expect(sidebarNode?.healthStatus).toBe('healthy_cooldown');
-      expect(sidebarNode?.inCooldown).toBe(true);
+      expect(sidebarNode?.coveredLeaves).toBe(1);
+      expect(sidebarNode?.totalLeaves).toBe(3);
+      const sidebarLeaf1 = sidebarNode?.children?.find(
+        (c) => c.nodeKey === 'workspace.sidebar-navigation.v6-hierarchy-tasks',
+      );
+      expect(sidebarLeaf1?.healthStatus).toBe('healthy_cooldown');
+      expect(sidebarLeaf1?.inCooldown).toBe(true);
 
       // ==================== Scenario 2: Full 6-Role Flow with Role Overrides, 429 Retry, Reviewer Rework (1/2) & Auto-Merge ====================
       startedRoleSessions.length = 0;
@@ -904,11 +1017,13 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
           text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":93,"summary":"已完成审批卡冲突收敛与回归测试","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
         },
       ];
-      const scopedStart = await apiJson<{ run: { id: string } }>(
+      const scopedStart = await apiJson<{ run: { id: string; featureNodeKey: string; microSpecCard?: { cardId: string } | null } }>(
         `/api/learnings/projects/${projectId}/feature-tree/run`,
         { method: 'POST', body: { nodeKey: 'workspace.streaming-timeline-cards' } },
       );
       expect(scopedStart.status).toBe(201);
+      expect(scopedStart.data.run.featureNodeKey).toBe('workspace.streaming-timeline-cards.approval-rpc-receipts');
+      expect(scopedStart.data.run.microSpecCard?.cardId).toBe('S-1.3.2');
       const scopedDone = await waitForRunStatus(scopedStart.data.run.id, ['review_ready', 'auto_merged', 'gate_failed']);
       expect(scopedDone.status).toBe('review_ready');
       expect(scopedDone.reworkRound).toBe(1);
