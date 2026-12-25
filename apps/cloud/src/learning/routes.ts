@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
+import type { RoleExecutorOverrides } from '../db/schema.js';
 import type { LearningCategory, LearningScope } from './persona.js';
 import { TASK_DOMAINS, type TaskDomain } from './rsiKernel.js';
 import type { LearningAndEvolutionService } from './service.js';
@@ -88,20 +89,44 @@ const rollbackRevisionSchema = z.object({
   revisionId: z.string().min(1).max(80).optional(),
 });
 
+const roleExecutorsSchema = z
+  .object({
+    scanner: fallbackSlotSchema.nullable().optional(),
+    architect: fallbackSlotSchema.nullable().optional(),
+    implementer: fallbackSlotSchema.nullable().optional(),
+    reviewer: fallbackSlotSchema.nullable().optional(),
+    tester: fallbackSlotSchema.nullable().optional(),
+    evolver: fallbackSlotSchema.nullable().optional(),
+  })
+  .optional();
+
 const upsertProjectOptimizerSchema = z.object({
   enabled: z.boolean().optional(),
   cronExpr: z.string().min(5).max(80).optional(),
   executionMode: z.enum(['isolated_worktree', 'main_dir_readonly_report']).optional(),
   disposalPolicy: z.enum(['auto_merge_low_risk', 'review_card']).optional(),
   uiDisposalPolicy: z.enum(['auto_merge_low_risk', 'review_card']).optional(),
+  pipelineMode: z.enum(['multi_agent_6role', 'legacy_single_agent']).optional(),
+  syncRemoteBeforeRun: z.boolean().optional(),
   primaryExecutor: fallbackSlotSchema.nullable().optional(),
   fallbackExecutors: z.array(fallbackSlotSchema).max(5).optional(),
+  roleExecutors: roleExecutorsSchema,
   autoPoolFallbackEnabled: z.boolean().optional(),
   verifyCommands: z.array(z.string().min(1).max(200)).max(8).optional(),
 });
 
 const startOptimizeRunSchema = z.object({
   auditDimensionSlug: z.string().max(80).nullable().optional(),
+  featureNodeKey: z.string().max(120).nullable().optional(),
+  domainKey: z.string().max(80).nullable().optional(),
+  pipelineMode: z.enum(['multi_agent_6role', 'legacy_single_agent']).nullable().optional(),
+  customFocus: z.string().max(2000).nullable().optional(),
+  findingIds: z.array(z.string().min(1).max(80)).max(4).optional(),
+});
+
+const startFeatureTreeRunSchema = z.object({
+  nodeKey: z.string().max(120).nullable().optional(),
+  domainKey: z.string().max(80).nullable().optional(),
   customFocus: z.string().max(2000).nullable().optional(),
   findingIds: z.array(z.string().min(1).max(80)).max(4).optional(),
 });
@@ -603,27 +628,92 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
       return c.json({ error: 'Invalid project optimizer config', details: parsed.error.flatten() }, 400);
     }
     try {
+      const { roleExecutors: rawRoleExecutors, ...restOptData } = parsed.data;
+      const normalizedRoleExecutors: RoleExecutorOverrides | undefined = rawRoleExecutors
+        ? (Object.fromEntries(
+            Object.entries(rawRoleExecutors).map(([role, slot]) => [
+              role,
+              slot
+                ? {
+                    hostId: slot.hostId ?? null,
+                    harness: slot.harness,
+                    channelId: slot.channelId ?? null,
+                    model: slot.model,
+                    effort: slot.effort || 'high',
+                  }
+                : null,
+            ]),
+          ) as RoleExecutorOverrides)
+        : undefined;
       const config = await service.upsertProjectOptimizer(projectId, {
-        ...parsed.data,
-        primaryExecutor: parsed.data.primaryExecutor
+        ...restOptData,
+        primaryExecutor: restOptData.primaryExecutor
           ? {
-              hostId: parsed.data.primaryExecutor.hostId ?? null,
-              harness: parsed.data.primaryExecutor.harness,
-              channelId: parsed.data.primaryExecutor.channelId ?? null,
-              model: parsed.data.primaryExecutor.model,
-              effort: parsed.data.primaryExecutor.effort || 'high',
+              hostId: restOptData.primaryExecutor.hostId ?? null,
+              harness: restOptData.primaryExecutor.harness,
+              channelId: restOptData.primaryExecutor.channelId ?? null,
+              model: restOptData.primaryExecutor.model,
+              effort: restOptData.primaryExecutor.effort || 'high',
             }
-          : parsed.data.primaryExecutor,
-        fallbackExecutors: parsed.data.fallbackExecutors?.map((fb) => ({
+          : restOptData.primaryExecutor,
+        fallbackExecutors: restOptData.fallbackExecutors?.map((fb) => ({
           hostId: fb.hostId ?? null,
           harness: fb.harness,
           channelId: fb.channelId ?? null,
           model: fb.model,
           effort: fb.effort || 'high',
         })),
+        ...(normalizedRoleExecutors !== undefined ? { roleExecutors: normalizedRoleExecutors } : {}),
         actor: auth.user.username,
       });
       return c.json({ config });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.get('/projects/:projectId/feature-tree', async (c) => {
+    const projectId = c.req.param('projectId');
+    try {
+      const featureTree = await service.getProjectFeatureTree(projectId);
+      return c.json({ featureTree });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.post('/projects/:projectId/feature-tree/sync', async (c) => {
+    const projectId = c.req.param('projectId');
+    try {
+      const featureTree = await service.syncProjectFeatureTree(projectId);
+      return c.json({ featureTree });
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.post('/projects/:projectId/feature-tree/run', async (c) => {
+    const auth = c.get('auth');
+    const projectId = c.req.param('projectId');
+    const parsed = startFeatureTreeRunSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid feature-tree run payload', details: parsed.error.flatten() }, 400);
+    }
+    try {
+      const run = await service.startFeatureTreeOptimizationRun({
+        projectId,
+        nodeKey: parsed.data.nodeKey ?? null,
+        domainKey: parsed.data.domainKey ?? null,
+        customFocus: parsed.data.customFocus ?? null,
+        findingIds: parsed.data.findingIds ?? null,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json({ run }, 201);
     } catch (err) {
       const msg = (err as Error).message;
       return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
@@ -723,6 +813,9 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
       const run = await service.startIsolatedOptimizationRun({
         projectId,
         auditDimensionSlug: parsed.data.auditDimensionSlug ?? null,
+        featureNodeKey: parsed.data.featureNodeKey ?? null,
+        domainKey: parsed.data.domainKey ?? null,
+        pipelineMode: parsed.data.pipelineMode ?? null,
         customFocus: parsed.data.customFocus ?? null,
         findingIds: parsed.data.findingIds ?? null,
         actor: auth.user.username,

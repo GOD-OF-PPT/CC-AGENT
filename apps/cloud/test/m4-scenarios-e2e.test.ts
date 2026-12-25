@@ -136,6 +136,7 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
       CC_BIN_CLAUDE: writeWrapper(binDir, 'claude', mockCliScript, 'claude'),
       CC_BIN_DROID: writeWrapper(binDir, 'droid', mockCliScript, 'droid'),
       CC_BIN_AGY: writeWrapper(binDir, 'agy', mockCliScript, 'agy'),
+      CC_BIN_DSH: path.join(binDir, 'nonexistent-dsh'),
       CC_BIN_GH: writeWrapper(binDir, 'gh', mockGhScript),
       MOCK_GH_CLONE_SRC: bareRemoteDir,
     };

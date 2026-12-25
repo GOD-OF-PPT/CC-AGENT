@@ -23,17 +23,23 @@ Execute this runbook inside System 2's permanent Resident Optimizer Session (`CC
 3. Implement minimal root-cause fixes with targeted regression tests (`pnpm typecheck`, targeted Vitest, `go test`).
 4. Persist `CC-AGENT`-specific lessons via `record_learning(scope: "project", apply: true)` and elevate any cross-project personal style / expression defect / guardrail back to System 1 via `record_learning(scope: "global", apply: true)`.
 
-## 3. Mode B — Scheduled 6-Dimension CC-AGENT Global Audit & Decoupled Findings Backlog
+## 3. Mode B — Full-Stack Feature Tree & 6-Role Separation-of-Concerns Pipeline
 
-1. Call `inspect_learning_signals` and inspect the assigned rotating audit dimension (`cloud-reliability` → `web-visible-ui-ux` → `host-adapters-safety` → `web-pwa-ux` → `tests-and-memory-hygiene` → `detail-and-boundary-completeness`).
-2. For `web-visible-ui-ux`, deliver **user-perceptible UI/interaction upgrades** in production `apps/web/src/**/*.tsx` or `theme.css` (state observability, workflow closure, empty/error/blocked feedback, information hierarchy across 6 themes & Desktop/Mobile `320px/375px`), paired with targeted component tests—never submit test-only padding.
-3. For decoupled broad discovery sweeps (`global-broad-discovery`) or overflow findings noticed during sandbox repairs, emit structured `<OPTIMIZATION_FINDINGS_JSON>` / `<DEFERRED_FINDINGS_JSON>` entries with real repository file paths and code evidence so they enter `project_optimization_findings` without polluting single-run patch budgets.
-4. Prioritize `boundaryOmissionSignals` and run the **6-Boundary Completeness Stress Audit** on the active dimension:
+1. Use the **Full-Stack Feature Tree** (`project_feature_nodes`: 6 domains × 19 end-to-end vertical nodes for `CC-AGENT`, auto-synthesized for third-party projects) as the primary scan entrypoint—prioritizing unscanned cold zones and live error/correction signals while keeping healthy nodes in 24h cooldown and escalating `consec_patch_count >= 3` hotspots into architectural consolidation (`consolidate_arch`).
+2. Respect the **6-Role Separation-of-Concerns Contract** on one shared isolated `git worktree` (pre-synced safely via `WorktreeCreateCommand.syncRemote` without touching dirty main trees):
+   - **`① Scanner` (`read_only`)**: Audit the vertical feature slice (`Web → Cloud → Host`). If healthy, emit `<SCAN_REPORT_JSON>` with `"verdict": "HEALTHY_NOOP"` for instant cooldown exit—never invent synthetic micro-race patches.
+   - **`② Architect` (`read_only`)**: Emit `<PLAN_SPEC_JSON>` with `changeKind` (`ui_ux | arch_consolidation | bug_boundary | test_gap`), `allowedFiles` whitelist, `nonGoals`, `antiBandAidCheck`, and `sevenStateContract`.
+   - **`③ Implementer` (`auto_in_worktree`)**: Implement strictly within `allowedFiles` (+ companion tests / co-change pairs) and handle `④`/`⑤` rework loops (max `2` rounds).
+   - **`④ Reviewer` (`read_only`, blind context)**: Audit `<PLAN_SPEC_JSON>` + live `git diff` + `AGENTS.md` invariants; emit `<REVIEW_VERDICT_JSON>` (`PASS` or `REWORK`).
+   - **`⑤ Tester` (`auto_in_worktree`, tests only)**: Run/strengthen fast module-targeted unit & Fake-Timer component tests (never slow full-repo browser E2E) + Cloud 4-Gate verifier; emit `<TEST_VERDICT_JSON>`.
+   - **`⑥ Evolver` (`read_only`)**: Emit `<EVOLVER_FEEDBACK_JSON>` to update node health/cooldown, distill rework guardrails into `learning_items`, damp same-file deferred findings, and route `ui_ux`/`arch_consolidation`/diverged runs to `review_card` while auto-merging verified low-risk fixes.
+3. For `ui_ux` / `web-visible-ui-ux`, deliver **user-perceptible UI/interaction upgrades** in production `apps/web/src/**/*.tsx` or `theme.css` (state observability, workflow closure, empty/error/blocked feedback, information hierarchy across 6 themes & Desktop/Mobile `320px/375px`), paired with targeted component tests—never submit test-only padding.
+4. For decoupled broad discovery sweeps (`global-broad-discovery`) or overflow findings noticed during sandbox repairs, emit structured `<OPTIMIZATION_FINDINGS_JSON>` / `<DEFERRED_FINDINGS_JSON>` entries with real repository file paths and code evidence so they enter `project_optimization_findings` without polluting single-run patch budgets.
+5. Prioritize `boundaryOmissionSignals` and run the **6-Boundary Completeness Stress Audit** on the active feature node:
    - Quota exhaustion / upstream error ordered fallback rotation & auto-return to primary;
    - Transient WSS disconnect / offline host / server restart stale-state self-healing;
    - Empty data / concurrent trigger idempotency & zero-loss protection on no-op AI runs;
    - IME composition, JSONB NUL sanitization, and embedded slash-command anti-hijack safety;
    - Desktop `1280px` + Mobile `320px`/`375px` wrapping, focus restoration & Escape isolation;
-   - Honest UI receipts, post-merge Commit Diff & inline sandbox approval visibility, and 1-click pause/revert controls.
-5. Audit `CC-AGENT` against System 1's quality standards and recent platform friction episodes, fix verifiable defects with edge-case regression tests, and merge/promote `proposed` project learnings.
-6. If no high-confidence defect exists, make zero noisy edits and emit a concise health report.
+   - Honest UI receipts, 6-role verdict summaries, post-merge Commit Diff & inline sandbox approval visibility, and 1-click pause/revert controls.
+6. If no high-confidence defect exists, make zero noisy edits and emit `HEALTHY_NOOP`.

@@ -1,0 +1,685 @@
+import type {
+  OptimizationAgentRole,
+  OptimizationStageRecord,
+  OptimizationStageStatus,
+} from '../db/schema.js';
+import {
+  OPTIMIZATION_AGENT_ROLES,
+  type ProjectFeatureNodeView,
+} from './featureTree.js';
+import { neutralizeEmbeddedSlashCommands } from './persona.js';
+
+export const MAX_PIPELINE_REWORK_ROUNDS = 2;
+
+export type OptimizationChangeKind =
+  | 'ui_ux'
+  | 'arch_consolidation'
+  | 'bug_boundary'
+  | 'test_gap';
+
+export interface OptimizationBaselineSyncInfo {
+  status:
+    | 'synced'
+    | 'fast_forwarded'
+    | 'branched_from_origin'
+    | 'local_ahead'
+    | 'diverged'
+    | 'fetch_skipped';
+  localAhead: number;
+  remoteAhead: number;
+  headSha?: string | null;
+}
+
+export interface ScanReportFinding {
+  title: string;
+  severity: 'high' | 'medium' | 'low';
+  surface: 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary';
+  filePaths: string[];
+  evidence: string;
+  description: string;
+}
+
+export interface ScanReportArtifact {
+  verdict: 'HEALTHY_NOOP' | 'NEEDS_OPTIMIZATION' | 'NEEDS_ARCH_CONSOLIDATION';
+  healthScore: number;
+  summary: string;
+  findings: ScanReportFinding[];
+}
+
+export interface PlanSpecArtifact {
+  changeKind: OptimizationChangeKind;
+  title: string;
+  rootCause: string;
+  antiBandAidCheck: string;
+  allowedFiles: string[];
+  nonGoals: string[];
+  sevenStateContract: string;
+  targetedTests: string[];
+}
+
+export interface ImplementReportArtifact {
+  summary: string;
+  touchedFiles: string[];
+  selfTestNotes: string;
+}
+
+export interface ReviewVerdictArtifact {
+  verdict: 'PASS' | 'REWORK';
+  summary: string;
+  scopeOk: boolean;
+  antiBandAidOk: boolean;
+  issues: string[];
+}
+
+export interface TestVerdictArtifact {
+  verdict: 'PASS' | 'REWORK';
+  summary: string;
+  executedCommands: string[];
+  addedTests: string[];
+  issues: string[];
+}
+
+export interface EvolverFeedbackArtifact {
+  nodeHealthScore: number;
+  summary: string;
+  lessonTitle?: string | null;
+  lessonRootCause?: string | null;
+  lessonFixSummary?: string | null;
+  lessonRuleMarkdown?: string | null;
+  deferredFindings?: Array<{
+    title: string;
+    description: string;
+    evidence?: string;
+    filePaths: string[];
+    surface?: 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary';
+    severity?: 'high' | 'medium' | 'low';
+    disposalTrack?: 'auto_fix' | 'ui_review_card';
+  }>;
+}
+
+const MULTI_AGENT_TAG_NAMES = [
+  'SCAN_REPORT_JSON',
+  'PLAN_SPEC_JSON',
+  'IMPLEMENT_REPORT_JSON',
+  'REVIEW_VERDICT_JSON',
+  'TEST_VERDICT_JSON',
+  'EVOLVER_FEEDBACK_JSON',
+] as const;
+
+export function stripMultiAgentTags(raw: string): string {
+  let out = raw;
+  for (const tag of MULTI_AGENT_TAG_NAMES) {
+    out = out.replace(new RegExp(`<${tag}>[\\s\\S]*?<\\/${tag}>`, 'gi'), '');
+  }
+  return out.trim();
+}
+
+function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  const re = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const match = raw.match(re);
+  if (!match) return null;
+  let body = match[1]!.trim();
+  body = body.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(candidate);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(body);
+  if (direct) return direct;
+  const firstBrace = body.indexOf('{');
+  const lastBrace = body.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return tryParse(body.slice(firstBrace, lastBrace + 1));
+  }
+  return null;
+}
+
+function cleanRelFileList(raw: unknown, maxCount = 24): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const p = item.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim();
+    if (!p || p.includes('..') || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function cleanStringList(raw: unknown, maxCount = 12, maxLen = 280): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const s = neutralizeEmbeddedSlashCommands(item.trim()).slice(0, maxLen);
+    if (s) out.push(s);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+export function parseScanReportFromText(raw: string): ScanReportArtifact | null {
+  const obj = extractTaggedJsonObject(raw, 'SCAN_REPORT_JSON');
+  if (!obj) return null;
+  const rawVerdict = String(obj.verdict ?? '').trim().toUpperCase();
+  const verdict: ScanReportArtifact['verdict'] =
+    rawVerdict === 'HEALTHY_NOOP'
+      ? 'HEALTHY_NOOP'
+      : rawVerdict === 'NEEDS_ARCH_CONSOLIDATION'
+        ? 'NEEDS_ARCH_CONSOLIDATION'
+        : 'NEEDS_OPTIMIZATION';
+  const rawScore = Number(obj.healthScore);
+  const healthScore = Number.isFinite(rawScore)
+    ? Math.max(0, Math.min(100, Math.round(rawScore)))
+    : verdict === 'HEALTHY_NOOP'
+      ? 95
+      : 72;
+  const summary = neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 600);
+  const findings: ScanReportFinding[] = [];
+  if (Array.isArray(obj.findings)) {
+    for (const f of obj.findings.slice(0, 6)) {
+      if (!f || typeof f !== 'object') continue;
+      const rec = f as Record<string, unknown>;
+      const title = neutralizeEmbeddedSlashCommands(String(rec.title ?? '').trim()).slice(0, 180);
+      if (!title) continue;
+      const sevRaw = String(rec.severity ?? 'medium').toLowerCase();
+      const surfRaw = String(rec.surface ?? 'boundary').toLowerCase();
+      findings.push({
+        title,
+        severity: sevRaw === 'high' || sevRaw === 'low' ? sevRaw : 'medium',
+        surface: (['ui_ux', 'cloud', 'host', 'tests', 'boundary'].includes(surfRaw)
+          ? surfRaw
+          : 'boundary') as ScanReportFinding['surface'],
+        filePaths: cleanRelFileList(rec.filePaths, 8),
+        evidence: neutralizeEmbeddedSlashCommands(String(rec.evidence ?? '').trim()).slice(0, 320),
+        description: neutralizeEmbeddedSlashCommands(String(rec.description ?? '').trim()).slice(
+          0,
+          480,
+        ),
+      });
+    }
+  }
+  return {
+    verdict,
+    healthScore,
+    summary: summary || (verdict === 'HEALTHY_NOOP' ? '该功能节点端到端主链路健康，无需修改' : '发现可优化项'),
+    findings,
+  };
+}
+
+export function parsePlanSpecFromText(
+  raw: string,
+  fallbackNode?: Pick<ProjectFeatureNodeView, 'title' | 'defaultTrack' | 'webPaths' | 'cloudPaths' | 'hostPaths' | 'testSuites'> | null,
+): PlanSpecArtifact | null {
+  const obj = extractTaggedJsonObject(raw, 'PLAN_SPEC_JSON');
+  if (!obj) return null;
+  const ckRaw = String(obj.changeKind ?? '').trim().toLowerCase();
+  const changeKind: OptimizationChangeKind =
+    ckRaw === 'ui_ux' ||
+    ckRaw === 'arch_consolidation' ||
+    ckRaw === 'bug_boundary' ||
+    ckRaw === 'test_gap'
+      ? ckRaw
+      : fallbackNode?.defaultTrack === 'ui_review_card'
+        ? 'ui_ux'
+        : 'bug_boundary';
+  const title = neutralizeEmbeddedSlashCommands(
+    String(obj.title ?? fallbackNode?.title ?? '功能节点根因优化方案').trim(),
+  ).slice(0, 200);
+  const rootCause = neutralizeEmbeddedSlashCommands(String(obj.rootCause ?? '').trim()).slice(
+    0,
+    600,
+  );
+  const antiBandAidCheck = neutralizeEmbeddedSlashCommands(
+    String(obj.antiBandAidCheck ?? '').trim(),
+  ).slice(0, 400);
+  const allowedFiles = cleanRelFileList(obj.allowedFiles, 20);
+  const nonGoals = cleanStringList(obj.nonGoals, 8, 220);
+  const sevenStateContract = neutralizeEmbeddedSlashCommands(
+    String(obj.sevenStateContract ?? '').trim(),
+  ).slice(0, 480);
+  const targetedTests = cleanStringList(obj.targetedTests, 8, 240);
+
+  return {
+    changeKind,
+    title,
+    rootCause: rootCause || '围绕功能节点发现的根因进行收敛修复',
+    antiBandAidCheck: antiBandAidCheck || '以状态归并/根因收敛为主，不叠加散装微补丁',
+    allowedFiles,
+    nonGoals,
+    sevenStateContract,
+    targetedTests,
+  };
+}
+
+export function parseImplementReportFromText(raw: string): ImplementReportArtifact | null {
+  const obj = extractTaggedJsonObject(raw, 'IMPLEMENT_REPORT_JSON');
+  if (!obj) return null;
+  return {
+    summary: neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 600),
+    touchedFiles: cleanRelFileList(obj.touchedFiles, 24),
+    selfTestNotes: neutralizeEmbeddedSlashCommands(String(obj.selfTestNotes ?? '').trim()).slice(
+      0,
+      400,
+    ),
+  };
+}
+
+export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact | null {
+  const obj = extractTaggedJsonObject(raw, 'REVIEW_VERDICT_JSON');
+  if (!obj) return null;
+  const rawVerdict = String(obj.verdict ?? '').trim().toUpperCase();
+  const issues = cleanStringList(obj.issues, 10, 320);
+  const verdict: 'PASS' | 'REWORK' =
+    rawVerdict === 'REWORK' || (rawVerdict !== 'PASS' && issues.length > 0) ? 'REWORK' : 'PASS';
+  return {
+    verdict,
+    summary: neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 500),
+    scopeOk: obj.scopeOk !== false,
+    antiBandAidOk: obj.antiBandAidOk !== false,
+    issues,
+  };
+}
+
+export function parseTestVerdictFromText(raw: string): TestVerdictArtifact | null {
+  const obj = extractTaggedJsonObject(raw, 'TEST_VERDICT_JSON');
+  if (!obj) return null;
+  const rawVerdict = String(obj.verdict ?? '').trim().toUpperCase();
+  const issues = cleanStringList(obj.issues, 10, 320);
+  const verdict: 'PASS' | 'REWORK' =
+    rawVerdict === 'REWORK' || (rawVerdict !== 'PASS' && issues.length > 0) ? 'REWORK' : 'PASS';
+  return {
+    verdict,
+    summary: neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 500),
+    executedCommands: cleanStringList(obj.executedCommands, 8, 220),
+    addedTests: cleanRelFileList(obj.addedTests, 12),
+    issues,
+  };
+}
+
+export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifact | null {
+  const obj = extractTaggedJsonObject(raw, 'EVOLVER_FEEDBACK_JSON');
+  if (!obj) return null;
+  const rawScore = Number(obj.nodeHealthScore);
+  const nodeHealthScore = Number.isFinite(rawScore)
+    ? Math.max(0, Math.min(100, Math.round(rawScore)))
+    : 90;
+  const summary = neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 500);
+  const lessonTitle =
+    typeof obj.lessonTitle === 'string' && obj.lessonTitle.trim()
+      ? neutralizeEmbeddedSlashCommands(obj.lessonTitle.trim()).slice(0, 160)
+      : null;
+  const lessonRootCause =
+    typeof obj.lessonRootCause === 'string' && obj.lessonRootCause.trim()
+      ? neutralizeEmbeddedSlashCommands(obj.lessonRootCause.trim()).slice(0, 400)
+      : null;
+  const lessonFixSummary =
+    typeof obj.lessonFixSummary === 'string' && obj.lessonFixSummary.trim()
+      ? neutralizeEmbeddedSlashCommands(obj.lessonFixSummary.trim()).slice(0, 400)
+      : null;
+  const lessonRuleMarkdown =
+    typeof obj.lessonRuleMarkdown === 'string' && obj.lessonRuleMarkdown.trim()
+      ? neutralizeEmbeddedSlashCommands(obj.lessonRuleMarkdown.trim()).slice(0, 2000)
+      : null;
+  const deferredFindings: NonNullable<EvolverFeedbackArtifact['deferredFindings']> = [];
+  if (Array.isArray(obj.deferredFindings)) {
+    for (const item of obj.deferredFindings.slice(0, 4)) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const title = neutralizeEmbeddedSlashCommands(String(rec.title ?? '').trim()).slice(0, 180);
+      const filePaths = cleanRelFileList(rec.filePaths, 6);
+      if (!title || filePaths.length === 0) continue;
+      const surfRaw = String(rec.surface ?? 'boundary').toLowerCase();
+      const sevRaw = String(rec.severity ?? 'medium').toLowerCase();
+      deferredFindings.push({
+        title,
+        description: neutralizeEmbeddedSlashCommands(String(rec.description ?? title).trim()).slice(
+          0,
+          420,
+        ),
+        evidence: neutralizeEmbeddedSlashCommands(String(rec.evidence ?? '').trim()).slice(0, 260),
+        filePaths,
+        surface: (['ui_ux', 'cloud', 'host', 'tests', 'boundary'].includes(surfRaw)
+          ? surfRaw
+          : 'boundary') as 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary',
+        severity: sevRaw === 'high' || sevRaw === 'low' ? sevRaw : 'medium',
+        disposalTrack: rec.disposalTrack === 'ui_review_card' ? 'ui_review_card' : 'auto_fix',
+      });
+    }
+  }
+  return {
+    nodeHealthScore,
+    summary,
+    lessonTitle,
+    lessonRootCause,
+    lessonFixSummary,
+    lessonRuleMarkdown,
+    deferredFindings,
+  };
+}
+
+export function createInitialPipelineStages(): OptimizationStageRecord[] {
+  return OPTIMIZATION_AGENT_ROLES.map((role) => ({
+    role,
+    status: 'pending',
+    round: 0,
+  }));
+}
+
+export function updatePipelineStage(
+  stages: ReadonlyArray<OptimizationStageRecord>,
+  role: OptimizationAgentRole,
+  patch: Partial<OptimizationStageRecord> & { status: OptimizationStageStatus },
+): OptimizationStageRecord[] {
+  const base =
+    stages.length > 0
+      ? stages.map((s) => ({ ...s }))
+      : createInitialPipelineStages();
+  const idx = base.findIndex((s) => s.role === role);
+  if (idx >= 0) {
+    base[idx] = { ...base[idx]!, ...patch, role };
+  } else {
+    base.push({ role, round: 0, ...patch });
+  }
+  return base;
+}
+
+/**
+ * Verifies that `③ Implementer` stayed within `planSpec.allowedFiles` (allowing test files,
+ * directory prefixes declared in `allowedFiles`, and required co-change companions like
+ * CLAUDE.md/GEMINI.md or SettingsPage.tsx).
+ */
+export function findOutOfScopeTouchedFiles(
+  touchedPaths: ReadonlyArray<string>,
+  allowedFiles: ReadonlyArray<string>,
+  isTestFn: (p: string) => boolean,
+  coChangeCompanions: ReadonlyArray<string> = ['CLAUDE.md', 'GEMINI.md'],
+): string[] {
+  if (allowedFiles.length === 0) return [];
+  const normAllowed = allowedFiles
+    .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim())
+    .filter(Boolean);
+  const companionSet = new Set(coChangeCompanions.map((c) => c.toLowerCase()));
+
+  const outOfScope: string[] = [];
+  for (const raw of touchedPaths) {
+    const clean = raw.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (!clean) continue;
+    if (isTestFn(clean)) continue;
+    if (companionSet.has(clean.toLowerCase())) continue;
+    const matched = normAllowed.some((allowed) => {
+      if (allowed.endsWith('/')) return clean.startsWith(allowed);
+      return clean === allowed || clean.startsWith(`${allowed}/`);
+    });
+    if (!matched) {
+      outOfScope.push(clean);
+    }
+  }
+  return outOfScope;
+}
+
+export function buildScannerRolePrompt(opts: {
+  projectName: string;
+  branchName: string | null;
+  featureNode: ProjectFeatureNodeView;
+  auditDimensionTitle: string;
+  auditDimensionIndex: number;
+  totalDimensions: number;
+  disposalPolicy: 'auto_merge_low_risk' | 'review_card';
+  claimedLines: string[];
+  foundationBrief: string;
+  digestMd: string;
+  hotspotLines: string[];
+  blacklistEntries: unknown[];
+  customFocus?: string | null;
+}): string {
+  const safeProject = neutralizeEmbeddedSlashCommands(opts.projectName);
+  const safeNodeTitle = neutralizeEmbeddedSlashCommands(opts.featureNode.title);
+  const safeDim = neutralizeEmbeddedSlashCommands(opts.auditDimensionTitle);
+  const allPaths = [
+    ...opts.featureNode.webPaths.map((p) => `Web: \`${p}\``),
+    ...opts.featureNode.cloudPaths.map((p) => `Cloud: \`${p}\``),
+    ...opts.featureNode.hostPaths.map((p) => `Host: \`${p}\``),
+  ];
+
+  return [
+    `【6 角色多 Agent 自优化 · 阶段 ① 扫描 Agent (Scanner · 只读穿透) · ${safeProject}】`,
+    `目标功能域：${neutralizeEmbeddedSlashCommands(opts.featureNode.domainTitle)}`,
+    `目标功能节点：\`${opts.featureNode.nodeKey}\` — **${safeNodeTitle}**`,
+    `节点说明：${neutralizeEmbeddedSlashCommands(opts.featureNode.description)}`,
+    `隔离分支：\`${opts.branchName || 'worktree'}\` · 对应审计维度 ${opts.auditDimensionIndex + 1}/${opts.totalDimensions}：${safeDim}`,
+    `当前节点状态：healthStatus=${opts.featureNode.healthStatus} · 历史扫描=${opts.featureNode.scanCount} · 历史修复=${opts.featureNode.repairCount} · 连续修补次数=${opts.featureNode.consecPatchCount} · 近期报错信号=${opts.featureNode.recentErrorSignals} · 待修问题=${opts.featureNode.openFindingsCount}`,
+    '',
+    '### 本功能节点端到端代码范围（请围绕此垂直功能切片穿透检查，严禁在无关热点文件里打转）',
+    ...(allPaths.length > 0 ? allPaths.map((l) => `  - ${l}`) : ['  - （全仓核心目录）']),
+    '',
+    '### 核心用户旅程与体验验收视角',
+    ...opts.featureNode.userScenarios.map(
+      (s, i) => `  ${i + 1}. ${neutralizeEmbeddedSlashCommands(s)}`,
+    ),
+    '',
+    ...(opts.claimedLines.length > 0
+      ? ['### 本轮已从「待优化问题池」认领的优先核查条目', ...opts.claimedLines, '']
+      : []),
+    ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
+    ...(opts.digestMd ? [opts.digestMd, ''] : []),
+    ...(opts.hotspotLines.length > 0 ? ['### 仓库历史高危目录参考', ...opts.hotspotLines, ''] : []),
+    ...(opts.blacklistEntries.length > 0
+      ? [
+          '### 历史失败/驳回黑名单（严禁重复）',
+          ...opts.blacklistEntries.map((b) => `  - ${neutralizeEmbeddedSlashCommands(JSON.stringify(b)).slice(0, 180)}`),
+          '',
+        ]
+      : []),
+    ...(opts.customFocus?.trim()
+      ? [`### 本次定向焦点：${neutralizeEmbeddedSlashCommands(opts.customFocus.trim())}`, '']
+      : []),
+    '### 阶段 ① 扫描 Agent 铁律（只读，绝不改文件）',
+    '1. 你处于 **read_only** 模式，职责是真实阅读本功能节点的端到端代码（UI → API/Cloud → Host/测试），判断是否存在**高确定性真实缺陷、明显用户体验短板或需要状态归并的架构债务**。',
+    '2. **健康即秒停（防刷微补丁红线）**：若该功能节点端到端主链路健康、无真实故障信号、无显著交互阻塞或架构短板，必须输出 `"verdict": "HEALTHY_NOOP"` 直接结项，**严禁为了凑产出而捏造极低概率的微秒级竞态或防御性空判断**！',
+    opts.featureNode.consecPatchCount >= 2
+      ? `3. **架构收敛警告**：该节点近期已连续打过 ${opts.featureNode.consecPatchCount} 次局部补丁！禁止再提琐碎布尔锁或局部防御小补丁；若问题仍根源于多源状态竞争，必须输出 \`"verdict": "NEEDS_ARCH_CONSOLIDATION"\` 请求阶段 ② 做状态减法重构，否则直接输出 \`"HEALTHY_NOOP"\`。`
+      : '3. 若前端属于本节点职责（`webPaths` 非空），请优先审视肉眼可感知的交互闭环、状态可观测性、空态/错误态恢复与 320px/375px 移动端及 6 主题一致性。',
+    '4. 严禁修改任何文件；请在回复末尾输出严格合法的 `<SCAN_REPORT_JSON>` 代码块：',
+    '<SCAN_REPORT_JSON>',
+    '{"verdict":"HEALTHY_NOOP | NEEDS_OPTIMIZATION | NEEDS_ARCH_CONSOLIDATION","healthScore":0-100,"summary":"简明中文结论","findings":[{"title":"问题标题","severity":"high|medium|low","surface":"ui_ux|cloud|host|tests|boundary","filePaths":["相对路径"],"evidence":"具体文件名/函数/行号实证","description":"根因与对用户的实际影响"}]}',
+    '</SCAN_REPORT_JSON>',
+  ].join('\n');
+}
+
+export function buildArchitectRolePrompt(opts: {
+  projectName: string;
+  featureNode: ProjectFeatureNodeView;
+  scanReport: ScanReportArtifact;
+  claimedLines: string[];
+  foundationBrief: string;
+}): string {
+  const mustConsolidate =
+    opts.scanReport.verdict === 'NEEDS_ARCH_CONSOLIDATION' ||
+    opts.featureNode.consecPatchCount >= 3;
+  return [
+    `【6 角色多 Agent 自优化 · 阶段 ② 方案 Agent (Architect · 只读设计) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
+    `节点历史：连续修补次数=${opts.featureNode.consecPatchCount} · 默认轨道=${opts.featureNode.defaultTrack}`,
+    '',
+    '### 阶段 ① 扫描 Agent 的结构化诊断结论',
+    '```json',
+    neutralizeEmbeddedSlashCommands(JSON.stringify(opts.scanReport, null, 2)),
+    '```',
+    '',
+    ...(opts.claimedLines.length > 0 ? ['### 关联认领的问题池条目', ...opts.claimedLines, ''] : []),
+    ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
+    '### 阶段 ② 方案 Agent 职责与反微补丁守则（只读，绝不改文件）',
+    '1. 基于阶段 ① 的真实诊断，设计**单一清晰的根因改动方案**，确定严格的 `allowedFiles` 文件白名单（控制在 1–8 个文件，净增 <= 800 行）与明确的 `nonGoals`（不碰无关模块）。',
+    mustConsolidate
+      ? '2. **强制架构收敛模式**：当前节点已触发架构收敛阈值，必须将 `changeKind` 设为 `"arch_consolidation"`，做状态单一真相源归并/减法，严禁再叠加散装锁或局部补丁。'
+      : '2. 准确分类 `changeKind`：修改生产前端界面/交互升级用 `"ui_ux"`，跨多模块架构收敛用 `"arch_consolidation"`，确定性后端/适配/边界缺陷用 `"bug_boundary"`，纯补齐测试覆盖用 `"test_gap"`。',
+    '3. 在 `antiBandAidCheck` 中写明为何本方案是根因修复而非治标微补丁；在 `sevenStateContract` 中标明涉及的 7 态边界（Empty/Loading/Streaming/Success/Error/Offline/QuotaExhausted）。',
+    '4. 在 `targetedTests` 中给出最精准的**模块级定向单测/假时钟组件测试命令**（严禁要求运行全仓慢速浏览器 E2E）。',
+    '5. 请在回复末尾输出严格合法的 `<PLAN_SPEC_JSON>`：',
+    '<PLAN_SPEC_JSON>',
+    '{"changeKind":"ui_ux | arch_consolidation | bug_boundary | test_gap","title":"方案标题","rootCause":"根因分析","antiBandAidCheck":"反微补丁论证","allowedFiles":["apps/..."],"nonGoals":["本轮明确不改动项"],"sevenStateContract":"涉及状态边界说明","targetedTests":["pnpm --filter ..."]}',
+    '</PLAN_SPEC_JSON>',
+  ].join('\n');
+}
+
+export function buildImplementerRolePrompt(opts: {
+  projectName: string;
+  branchName: string | null;
+  featureNode: ProjectFeatureNodeView;
+  planSpec: PlanSpecArtifact;
+  reworkRound: number;
+  reworkSource?: 'reviewer' | 'tester' | 'gate' | null;
+  reworkIssues?: string[];
+}): string {
+  const isRework = opts.reworkRound > 0;
+  return [
+    `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer${isRework ? ` · 第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮返工` : ''}) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+    `隔离分支：\`${opts.branchName || 'worktree'}\` · 功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
+    '',
+    '### 阶段 ② 方案 Agent 批准的改动契约（严格遵守 `allowedFiles` 与 `nonGoals`）',
+    '```json',
+    neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
+    '```',
+    '',
+    ...(isRework && opts.reworkIssues && opts.reworkIssues.length > 0
+      ? [
+          `### 返工清单（来自 ${opts.reworkSource === 'reviewer' ? '阶段 ④ 审核 Agent' : opts.reworkSource === 'tester' ? '阶段 ⑤ 测试 Agent' : '硬门禁验证器'}，请逐项彻底解决）`,
+          ...opts.reworkIssues.map((iss, i) => `  ${i + 1}. ${neutralizeEmbeddedSlashCommands(iss)}`),
+          '',
+        ]
+      : []),
+    '### 阶段 ③ 修复 Agent 执行纪律',
+    '1. **严守文件白名单**：生产代码改动仅允许落在 `planSpec.allowedFiles` 及其直接对应的单元测试文件 / 耦合规范文件（如 `AGENTS.md` ↔ `CLAUDE.md`/`GEMINI.md`）内；阶段 ④ 审核 Agent 与 Cloud 门禁将严格检查越界改动。',
+    opts.planSpec.changeKind === 'ui_ux'
+      ? '2. **显性 UI 轨道要求**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`.css`），全部颜色使用语义 CSS 变量以兼容 6 套主题，严守 Desktop + `320px/375px` 无溢出、`.v5-mobile-icon-dock` 5 子节点与 IME `isComposing || keyCode === 229` 红线。'
+      : '2. 保持修改克制精准，严守 `pgSafeJson`、跨平台（Windows/POSIX）兼容、禁止 Cloud 使用 `node:fs` 访问宿主机仓库等工程红线。',
+    '3. 新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；完成后运行相关定向测试与 `pnpm typecheck` 自测确认。',
+    '4. 严禁写入密钥字面量，严禁触发 `／handoff` 或 `／learn`。完成后在末尾输出 `<IMPLEMENT_REPORT_JSON>`：',
+    '<IMPLEMENT_REPORT_JSON>',
+    '{"summary":"简明中文修复摘要","touchedFiles":["实际改动文件路径"],"selfTestNotes":"自测命令与结果"}',
+    '</IMPLEMENT_REPORT_JSON>',
+  ].join('\n');
+}
+
+export function buildReviewerRolePrompt(opts: {
+  projectName: string;
+  featureNode: ProjectFeatureNodeView;
+  planSpec: PlanSpecArtifact;
+  diffStatLines: string[];
+  diffExcerpt: string;
+  outOfScopeFiles: string[];
+  reworkRound: number;
+}): string {
+  return [
+    `【6 角色多 Agent 自优化 · 阶段 ④ 审核 Agent (Reviewer · 独立盲审只读) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 当前返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
+    '你与阶段 ③ 修复 Agent 上下文完全隔离，仅依据下方「方案契约 + 真实 Git Diff」做独立双轴盲审。',
+    '',
+    '### 批准的方案契约 (`<PLAN_SPEC_JSON>`)',
+    '```json',
+    neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
+    '```',
+    '',
+    ...(opts.outOfScopeFiles.length > 0
+      ? [
+          `### ⚠ Cloud 确定性范围告警：发现超出 allowedFiles 白名单的生产文件：${opts.outOfScopeFiles.map((f) => `\`${f}\``).join(', ')}`,
+          '',
+        ]
+      : []),
+    '### 真实工作区变更文件统计',
+    ...opts.diffStatLines.map((l) => `  - ${l}`),
+    '',
+    '### 真实 Unified Diff（节选）',
+    '```diff',
+    neutralizeEmbeddedSlashCommands(opts.diffExcerpt),
+    '```',
+    '',
+    '### 阶段 ④ 审核 Agent 三轴红线检查（只读，绝不改文件）',
+    '1. **契约与范围轴**：改动是否严格解决 `planSpec.rootCause`、遵守 `allowedFiles` 与 `nonGoals`？如为 `ui_ux` 方案，是否包含真实可见的前端生产组件改进（而非仅交测试文件）？',
+    '2. **反微补丁轴**：是否真正完成根因收敛，而非再叠一层散装布尔锁、`setTimeout` 凑数或破坏原有状态不变量？',
+    '3. **安全与边界轴**：是否违反 `AGENTS.md` 红线（Cloud 禁 `node:fs`、JSONB 需 `pgSafeJson`、IME 229、6 主题语义变量、320px/375px 移动端可达性、跨平台路径）？',
+    '4. 如存在确定性阻断问题且未超返工上限，请给出具体可执行返工点并判 `"REWORK"`；若整体扎实符合方案契约则判 `"PASS"`（切勿吹毛求疵无谓打回）。在回复末尾输出：',
+    '<REVIEW_VERDICT_JSON>',
+    '{"verdict":"PASS | REWORK","scopeOk":true,"antiBandAidOk":true,"summary":"审核结论摘要","issues":["仅当 REWORK 时填写具体问题与修改要求"]}',
+    '</REVIEW_VERDICT_JSON>',
+  ].join('\n');
+}
+
+export function buildTesterRolePrompt(opts: {
+  projectName: string;
+  featureNode: ProjectFeatureNodeView;
+  planSpec: PlanSpecArtifact;
+  touchedFiles: string[];
+  recommendedTestCommands: string[];
+  reworkRound: number;
+}): string {
+  return [
+    `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
+    '',
+    '### 方案契约与本次触及文件',
+    `- 改动类型：\`${opts.planSpec.changeKind}\` — ${neutralizeEmbeddedSlashCommands(opts.planSpec.title)}`,
+    `- 七态边界：${neutralizeEmbeddedSlashCommands(opts.planSpec.sevenStateContract || '覆盖正常、空态、错误与边界路径')}`,
+    `- 已改动文件：${opts.touchedFiles.map((f) => `\`${f}\``).join(', ')}`,
+    '',
+    '### 推荐执行的模块级定向验证命令（严禁运行全仓慢速 Playwright/浏览器 E2E）',
+    ...(opts.recommendedTestCommands.length > 0
+      ? opts.recommendedTestCommands.map((c) => `  - \`${c}\``)
+      : ['  - `pnpm protocol:check`', '  - `pnpm typecheck`']),
+    '',
+    '### 阶段 ⑤ 测试 Agent 职责边界',
+    '1. **仅允许补充或完善测试文件（`*.test.ts` / `*.test.tsx` / `*_test.go`），严禁修改任何生产源码文件！**（Cloud 门禁将在你结束后校验生产文件哈希未变更。）',
+    '2. 检查本次改动是否已有覆盖成功态、异常/边界态、假时钟（Fake Timers）的定向回归单测；如缺失则补齐精炼测试。',
+    '3. 运行上述模块级定向单测与 `pnpm typecheck`。若测试暴露出生产代码真实缺陷或编译失败，严禁自己改生产代码，改输出 `"verdict": "REWORK"` 并在 `issues` 中附上确切报错以打回阶段 ③ 修复 Agent！',
+    '4. 完成后在回复末尾输出 `<TEST_VERDICT_JSON>`：',
+    '<TEST_VERDICT_JSON>',
+    '{"verdict":"PASS | REWORK","summary":"测试覆盖与运行结论","executedCommands":["实际执行的命令"],"addedTests":["新增或更新的测试文件"],"issues":["仅当 REWORK 时填写具体失败信息"]}',
+    '</TEST_VERDICT_JSON>',
+  ].join('\n');
+}
+
+export function buildEvolverRolePrompt(opts: {
+  projectName: string;
+  featureNode: ProjectFeatureNodeView;
+  scanReport: ScanReportArtifact | null;
+  planSpec: PlanSpecArtifact | null;
+  reviewVerdict: ReviewVerdictArtifact | null;
+  testVerdict: TestVerdictArtifact | null;
+  reworkRound: number;
+  touchedFiles: string[];
+  totalAdditions: number;
+  totalDeletions: number;
+}): string {
+  return [
+    `【6 角色多 Agent 自优化 · 阶段 ⑥ 反馈 Agent (Evolver · 轻量单轮总结沉淀) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
+    `变更规模：${opts.touchedFiles.length} 个文件 (+${opts.totalAdditions}/-${opts.totalDeletions}) · 审核/测试返工轮次：${opts.reworkRound}`,
+    '',
+    '### 上游 5 角色结构化产物（无需再调用工具扫描全仓，直接基于下方材料一轮作答）',
+    `- ① 扫描结论：${neutralizeEmbeddedSlashCommands(opts.scanReport?.summary || '已完成诊断')}`,
+    `- ② 方案目标：${neutralizeEmbeddedSlashCommands(opts.planSpec?.title || '')}（类型：${opts.planSpec?.changeKind || 'bug_boundary'}，根因：${neutralizeEmbeddedSlashCommands(opts.planSpec?.rootCause || '')}）`,
+    `- ④ 审核结论：${opts.reviewVerdict?.verdict || 'PASS'} — ${neutralizeEmbeddedSlashCommands(opts.reviewVerdict?.summary || '通过')}`,
+    `- ⑤ 测试结论：${opts.testVerdict?.verdict || 'PASS'} — ${neutralizeEmbeddedSlashCommands(opts.testVerdict?.summary || '定向测试与四重门禁全绿')}`,
+    `- 触及文件：${opts.touchedFiles.slice(0, 12).join(', ')}`,
+    '',
+    '### 阶段 ⑥ 反馈 Agent 要求（只读、单轮直接输出 JSON）',
+    '1. 评估本次修复后该功能节点的健康评分（`nodeHealthScore: 0-100`）与简明中文收口摘要（`summary`）。',
+    '2. 仅当本次经历了审核/测试返工（`reworkRound > 0`）或提炼出跨会话可复用的工程护栏时，填写 `lessonTitle` / `lessonRootCause` / `lessonFixSummary` / `lessonRuleMarkdown` 反哺记忆库；日常普通修复置为 `null`（绝不制造碎片规则）。',
+    '3. 仅当上游扫描顺带发现**位于其他功能节点/文件**的高价值待修项时才填入 `deferredFindings`；严禁对本次已修改的同一批文件再生成细碎尾随问题！',
+    '4. 直接输出 `<EVOLVER_FEEDBACK_JSON>`：',
+    '<EVOLVER_FEEDBACK_JSON>',
+    '{"nodeHealthScore":92,"summary":"面向用户的简明优化成果总结","lessonTitle":null,"lessonRootCause":null,"lessonFixSummary":null,"lessonRuleMarkdown":null,"deferredFindings":[]}',
+    '</EVOLVER_FEEDBACK_JSON>',
+  ].join('\n');
+}

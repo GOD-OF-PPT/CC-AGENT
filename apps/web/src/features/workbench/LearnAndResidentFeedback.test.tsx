@@ -2526,4 +2526,348 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     expect(diffBox.textContent).toContain('数据源：宿主机已合入 Commit');
     expect(diffBox.textContent).toContain('<button>恢复 Goal</button>');
   });
+
+  it('renders Full-Stack Feature Tree entrypoint, 6-Role Collaboration Stepper, and Per-Role Model Override drawer', async () => {
+    const mockFeatureTree = {
+      projectId: 'prj_cc_ft',
+      summary: {
+        sourceKind: 'builtin' as const,
+        totalDomains: 2,
+        totalNodes: 2,
+        coveredNodes: 1,
+        unscannedNodes: 1,
+        healthyCooldownNodes: 1,
+        needsAttentionNodes: 0,
+        consolidateArchNodes: 0,
+        runningNodes: 0,
+        coveragePercent: 50,
+        recommendedNextNodeKey: 'hosts.pairing-wss-replay',
+        recommendedNextNodeTitle: '宿主机配对、WSS 重连与回放',
+        recommendedReason: '未覆盖冷区优先',
+      },
+      domains: [
+        {
+          domainKey: 'workspace-interaction',
+          domainTitle: '1. 工作台与高频对话交互',
+          domainOrder: 1,
+          totalNodes: 1,
+          coveredNodes: 1,
+          healthyCooldownNodes: 1,
+          needsAttentionNodes: 0,
+          consolidateArchNodes: 0,
+          runningNodes: 0,
+          openFindingsCount: 0,
+          recentErrorSignals: 0,
+          nodes: [
+            {
+              id: 'pfn_1',
+              projectId: 'prj_cc_ft',
+              nodeKey: 'workspace.sidebar-navigation',
+              domainKey: 'workspace-interaction',
+              domainTitle: '1. 工作台与高频对话交互',
+              domainOrder: 1,
+              nodeOrder: 1,
+              title: 'V6 三层侧栏、项目树与移动端 5 槽导航',
+              description: '桌面三层侧栏与移动端 5 槽底栏可达性',
+              sourceKind: 'builtin' as const,
+              defaultTrack: 'ui_review_card' as const,
+              webPaths: ['apps/web/src/components/layout/'],
+              cloudPaths: ['apps/cloud/src/projects/'],
+              hostPaths: [],
+              testSuites: ['pnpm --filter @cc-agent/web exec vitest run src/components/layout/iconFirstUnified.test.tsx'],
+              userScenarios: ['320px/375px 不溢出'],
+              healthStatus: 'healthy_cooldown' as const,
+              healthScore: 98,
+              scanCount: 1,
+              repairCount: 0,
+              consecPatchCount: 0,
+              openFindingsCount: 0,
+              recentErrorSignals: 0,
+              cooldownUntil: new Date(Date.now() + 12 * 3_600_000).toISOString(),
+              inCooldown: true,
+              lastScannedAt: new Date().toISOString(),
+              lastRunId: 'por_6role_1',
+              lastSummary: '主链路健康',
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+        },
+        {
+          domainKey: 'hosts-pty-security',
+          domainTitle: '4. 宿主机连接、终端文件与安全边界',
+          domainOrder: 4,
+          totalNodes: 1,
+          coveredNodes: 0,
+          healthyCooldownNodes: 0,
+          needsAttentionNodes: 0,
+          consolidateArchNodes: 0,
+          runningNodes: 0,
+          openFindingsCount: 0,
+          recentErrorSignals: 1,
+          nodes: [
+            {
+              id: 'pfn_2',
+              projectId: 'prj_cc_ft',
+              nodeKey: 'hosts.pairing-wss-replay',
+              domainKey: 'hosts-pty-security',
+              domainTitle: '4. 宿主机连接、终端文件与安全边界',
+              domainOrder: 4,
+              nodeOrder: 1,
+              title: '宿主机配对、WSS 重连与回放',
+              description: 'WSS 断线重连与 lastAckSeq 单调递增',
+              sourceKind: 'builtin' as const,
+              defaultTrack: 'auto_fix' as const,
+              webPaths: ['apps/web/src/features/settings/'],
+              cloudPaths: ['apps/cloud/src/hosts/'],
+              hostPaths: ['host/internal/transport/'],
+              testSuites: [],
+              userScenarios: ['断线重连不丢帧'],
+              healthStatus: 'unscanned' as const,
+              healthScore: 100,
+              scanCount: 0,
+              repairCount: 0,
+              consecPatchCount: 0,
+              openFindingsCount: 0,
+              recentErrorSignals: 1,
+              cooldownUntil: null,
+              inCooldown: false,
+              lastScannedAt: null,
+              lastRunId: null,
+              lastSummary: '',
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+        },
+      ],
+    };
+
+    const sixRoleRun = {
+      id: 'por_6role_live_1',
+      projectId: 'prj_cc_ft',
+      hostId: 'hst_mac_1',
+      candidateTaskId: 't-opt-6r',
+      sessionId: 'ses_6r_4',
+      auditDimension: 'cloud-reliability',
+      featureNodeKey: 'hosts.pairing-wss-replay',
+      featureNodeTitle: '宿主机配对、WSS 重连与回放',
+      pipelineStage: 'reviewing' as const,
+      reworkRound: 1,
+      baselineSync: { status: 'fast_forwarded' as const, localAhead: 0, remoteAhead: 2, headSha: 'abc1234' },
+      changeKind: 'bug_boundary' as const,
+      stages: [
+        { role: 'scanner' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4', verdict: 'NEEDS_OPTIMIZATION', summary: '发现重放队列无上限' },
+        { role: 'architect' as const, status: 'passed' as const, round: 0, harness: 'claude', model: 'claude-opus-4-6', verdict: 'bug_boundary', summary: '在单一入口增加 512 上限' },
+        { role: 'implementer' as const, status: 'passed' as const, round: 1, harness: 'codex', model: 'gpt-5.4', verdict: 'TOUCHED_1_FILES', summary: '已按审核意见补齐边界日志' },
+        { role: 'reviewer' as const, status: 'running' as const, round: 1, harness: 'claude', model: 'claude-opus-4-6', summary: '盲审第 1 轮返工提交中' },
+        { role: 'tester' as const, status: 'pending' as const, round: 0 },
+        { role: 'evolver' as const, status: 'pending' as const, round: 0 },
+      ],
+      branchName: 'agent/t-opt-6r',
+      worktreePath: '/tmp/wt/t-opt-6r',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: false,
+      status: 'running',
+      disposalPolicy: 'auto_merge_low_risk' as const,
+      runKind: 'sandbox_repair' as const,
+      touchedFilesCount: 1,
+      additions: 14,
+      deletions: 2,
+      gateReport: {},
+      summary: '④ 独立双轴盲审中',
+      mergedCommitSha: null,
+      createdAt: '2026-12-25T07:00:00.000Z',
+      completedAt: null,
+    };
+
+    vi.spyOn(automationsApi, 'list').mockResolvedValue({ items: [], recentRuns: [] });
+    vi.spyOn(usageApi, 'summary').mockResolvedValue({
+      disclaimer: '',
+      days: 30,
+      totals: {
+        sessions: 1,
+        inputTokens: 100,
+        outputTokens: 50,
+        totalTokens: 150,
+        rateLimits: 0,
+        imageCalls: 0,
+      },
+      byHarness: [],
+    });
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({
+      items: [
+        {
+          hostId: 'hst_mac_1',
+          harness: 'codex',
+          installed: true,
+          source: 'live_rpc',
+          probedAt: '2026-12-25T07:00:00.000Z',
+          defaultModel: 'gpt-5.4',
+          defaultEffort: 'high',
+          models: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', efforts: ['high'] }],
+          updatedAt: '2026-12-25T07:00:00.000Z',
+        },
+        {
+          hostId: 'hst_mac_1',
+          harness: 'claude',
+          installed: true,
+          source: 'live_rpc',
+          probedAt: '2026-12-25T07:00:00.000Z',
+          defaultModel: 'claude-opus-4-6',
+          defaultEffort: 'high',
+          models: [{ id: 'claude-opus-4-6', displayName: 'Claude Opus 4.6', efforts: ['high'] }],
+          updatedAt: '2026-12-25T07:00:00.000Z',
+        },
+      ],
+    });
+    vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({ items: [], resident: { provisioned: false, project: null, task: null, automation: null, nextAuditDimension: { index: 0, slug: 'cloud-reliability', title: 'Cloud', focusHint: '' }, learningCounts: { applied: 0, proposed: 0, archived: 0, total: 0 } } });
+    vi.spyOn(learningsApi, 'episodes').mockResolvedValue({ items: [], counts: { pending: 0, distilled: 0, skipped: 0, total: 0 } });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue({
+      provisioned: true,
+      project: { id: 'prj_cc_ft', hostId: 'hst_mac_1', hostName: 'MAC-DEV', hostOnline: true, name: 'CC-AGENT', repoPath: '/repos/CC-AGENT' },
+      task: { id: 't-evo-ft', projectId: 'prj_cc_ft', hostId: 'hst_mac_1', hostName: 'MAC-DEV', hostOnline: true, title: 'CC-AGENT 管家', status: 'idle', harness: 'codex', model: 'gpt-5.4', effort: 'high', pinnedAt: null, updatedAt: '2026-12-25T07:00:00.000Z' },
+      automation: { id: 'auto_ft', name: 'CC-AGENT 巡检', cronExpr: '0 */6 * * *', timezone: 'Asia/Shanghai', enabled: true, runCount: 1, lastRunAt: null, lastRunStatus: null, lastRunNote: null },
+      recentRuns: [],
+      nextAuditDimension: { index: 0, slug: 'cloud-reliability', title: 'Cloud', focusHint: '' },
+      auditDimensions: [{ index: 0, slug: 'cloud-reliability', title: 'Cloud', focusHint: '', isNext: true }],
+      projectLearningCounts: { applied: 0, proposed: 0, archived: 0, total: 0 },
+      foundationDependency: { active: true, personaStyleCount: 1, expressionDefectCount: 1, defectGuardrailCount: 1, portableSkillCount: 1, totalFoundationCount: 4, pendingCcAgentFrictionCount: 0 },
+      recentSignals: { errorCount: 0, failedTaskCount: 0, userCorrectionCount: 0, acceptanceRejectionCount: 0 },
+      projectConfig: {
+        projectId: 'prj_cc_ft',
+        projectName: 'CC-AGENT',
+        hostId: 'hst_mac_1',
+        hostOnline: true,
+        enabled: true,
+        residentTaskId: 't-evo-ft',
+        automationId: 'auto_ft',
+        cronExpr: '0 */6 * * *',
+        executionMode: 'isolated_worktree',
+        disposalPolicy: 'auto_merge_low_risk',
+        uiDisposalPolicy: 'review_card',
+        pipelineMode: 'multi_agent_6role',
+        syncRemoteBeforeRun: true,
+        primaryExecutor: { hostId: 'hst_mac_1', harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+        fallbackExecutors: [],
+        roleExecutors: {
+          architect: { hostId: 'hst_mac_1', harness: 'claude', channelId: null, model: 'claude-opus-4-6', effort: 'high' },
+        },
+        autoPoolFallbackEnabled: true,
+        verifyCommands: ['pnpm protocol:check'],
+        invariants: { coChangePairs: [], forbiddenPatterns: [], budget: { maxTouchedFiles: 12, maxNetAdditions: 800 } },
+        hotspotSummary: { commitsAnalyzed: 0, topDirectories: [], topFiles: [], synthesizedAt: null },
+        failureBlacklistCount: 0,
+        rotationCursor: 0,
+        lastSynthesizedAt: null,
+        updatedAt: '2026-12-25T07:00:00.000Z',
+      },
+      featureTree: mockFeatureTree,
+      optimizationRuns: [sixRoleRun],
+      optimizationFindings: [],
+      findingsSummary: { total: 0, open: 0, inProgress: 0, resolved: 0, dismissed: 0, openBySurface: { ui_ux: 0, cloud: 0, host: 0, tests: 0, boundary: 0 } },
+      managedProjects: [],
+    });
+
+    const syncTreeSpy = vi.spyOn(learningsApi, 'syncProjectFeatureTree').mockResolvedValue({ featureTree: mockFeatureTree });
+    const upsertSpy = vi.spyOn(learningsApi, 'upsertProjectOptimizer').mockResolvedValue({
+      config: {
+        projectId: 'prj_cc_ft',
+        projectName: 'CC-AGENT',
+        hostId: 'hst_mac_1',
+        hostOnline: true,
+        enabled: true,
+        residentTaskId: 't-evo-ft',
+        automationId: 'auto_ft',
+        cronExpr: '0 */6 * * *',
+        executionMode: 'isolated_worktree',
+        disposalPolicy: 'auto_merge_low_risk',
+        uiDisposalPolicy: 'review_card',
+        pipelineMode: 'multi_agent_6role',
+        syncRemoteBeforeRun: true,
+        primaryExecutor: null,
+        fallbackExecutors: [],
+        roleExecutors: {},
+        autoPoolFallbackEnabled: true,
+        verifyCommands: [],
+        invariants: { coChangePairs: [], forbiddenPatterns: [], budget: { maxTouchedFiles: 12, maxNetAdditions: 800 } },
+        hotspotSummary: { commitsAnalyzed: 0, topDirectories: [], topFiles: [], synthesizedAt: null },
+        failureBlacklistCount: 0,
+        rotationCursor: 0,
+        lastSynthesizedAt: null,
+        updatedAt: '2026-12-25T07:00:00.000Z',
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[{ id: 'prj_cc_ft', hostId: 'hst_mac_1', name: 'CC-AGENT', repoPath: '/repos/CC-AGENT', defaultBranch: 'main', safeCommands: [], createdAt: '2026-12-25T00:00:00.000Z' }]}
+          hosts={[{ id: 'hst_mac_1', name: 'MAC-DEV', os: 'darwin', arch: 'arm64', version: '0.4.32', capabilities: [], clis: [{ kind: 'codex', installed: true, credentialPresent: true }, { kind: 'claude', installed: true, credentialPresent: true }], cloneRoot: '/repos', online: true, lastSeenAt: '2026-12-25T07:00:00.000Z', lastAckSeq: 1, metrics: {}, revokedAt: null, createdAt: '2026-12-25T00:00:00.000Z' }]}
+          modelChannels={[]}
+          modelCatalogs={[]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const selfOptTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('CC-AGENT 自优化'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selfOptTab.click();
+    });
+
+    // 1. 6-Role Collaboration Stepper renders active stage, rework 1/2, baseline badge & clickable role detail
+    const sixRoleEl = container.querySelector('[data-testid="optimization-six-role-pipeline"]')!;
+    expect(sixRoleEl).toBeTruthy();
+    expect(sixRoleEl.textContent).toContain('审测返工 1/2');
+    expect(sixRoleEl.textContent).toContain('开跑前已自动快进对齐 origin');
+    const archStepBtn = container.querySelector('[data-testid="six-role-step-architect"]') as HTMLButtonElement;
+    await act(async () => {
+      archStepBtn.click();
+    });
+    expect(container.querySelector('[data-testid="six-role-stage-detail"]')?.textContent).toContain(
+      '在单一入口增加 512 上限',
+    );
+
+    // 2. Feature Tree renders domains, coverage %, nodes & triggers syncProjectFeatureTree
+    const treeEl = container.querySelector('[data-testid="optimization-feature-tree"]')!;
+    expect(treeEl).toBeTruthy();
+    expect(treeEl.textContent).toContain('覆盖率 1/2 (50%)');
+    expect(treeEl.textContent).toContain('V6 三层侧栏、项目树与移动端 5 槽导航');
+    const syncBtn = Array.from(treeEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('同步功能树'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      syncBtn.click();
+    });
+    expect(syncTreeSpy).toHaveBeenCalledWith('prj_cc_ft');
+
+    // 3. Per-Role Model Override drawer shows 1/6 customized and saves roleExecutors via upsertProjectOptimizer
+    const rolePanel = container.querySelector('[data-testid="optimization-role-executors"]')!;
+    expect(rolePanel).toBeTruthy();
+    expect(rolePanel.textContent).toContain('已自定义 1/6 角色');
+    const expandBtn = Array.from(rolePanel.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('展开按角色配置'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      expandBtn.click();
+    });
+    const saveRoleBtn = Array.from(rolePanel.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存 6 角色模型分配'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveRoleBtn.click();
+    });
+    expect(upsertSpy).toHaveBeenCalledWith(
+      'prj_cc_ft',
+      expect.objectContaining({
+        roleExecutors: expect.objectContaining({
+          architect: expect.objectContaining({ harness: 'claude', model: 'claude-opus-4-6' }),
+        }),
+      }),
+    );
+  });
 });

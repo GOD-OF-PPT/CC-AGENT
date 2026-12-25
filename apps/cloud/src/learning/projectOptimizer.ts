@@ -15,8 +15,10 @@ import {
   automations,
   hostEvents,
   hosts,
+  learningEpisodes,
   learningItems,
   projects,
+  projectFeatureNodes,
   projectOptimizationConfigs,
   projectOptimizationFindings,
   projectOptimizationRuns,
@@ -24,10 +26,15 @@ import {
   tasks,
   type ApprovalRow,
   type ExecutorFallbackSlot,
+  type OptimizationAgentRole,
+  type OptimizationPipelineStage,
+  type OptimizationStageRecord,
+  type ProjectFeatureNodeRow,
   type ProjectOptimizationConfigRow,
   type ProjectOptimizationFindingRow,
   type ProjectOptimizationRunRow,
   type ProjectRow,
+  type RoleExecutorOverrides,
   type TaskRow,
 } from '../db/schema.js';
 import type { ApprovalService } from '../approvals/routes.js';
@@ -37,11 +44,54 @@ import type { PushService } from '../push/service.js';
 import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import {
+  CC_AGENT_BUILTIN_FEATURE_TREE,
+  OPTIMIZATION_AGENT_ROLES,
+  OPTIMIZATION_ROLE_SESSION_NAMES,
+  agentRoleFromSessionRole,
+  buildFeatureTreeView,
+  computeFeatureNodeRowId,
+  mapFeatureNodeToAuditDimensionSlug,
+  matchPathsToFeatureNodeKey,
+  selectNextFeatureNodeForScan,
+  serializeFeatureNodeRow,
+  synthesizeThirdPartyFeatureNodes,
+  type ProjectFeatureNodeView,
+  type ProjectFeatureTreeView,
+} from './featureTree.js';
+import {
+  MAX_PIPELINE_REWORK_ROUNDS,
+  buildArchitectRolePrompt,
+  buildEvolverRolePrompt,
+  buildImplementerRolePrompt,
+  buildReviewerRolePrompt,
+  buildScannerRolePrompt,
+  buildTesterRolePrompt,
+  createInitialPipelineStages,
+  findOutOfScopeTouchedFiles,
+  parseEvolverFeedbackFromText,
+  parseImplementReportFromText,
+  parsePlanSpecFromText,
+  parseReviewVerdictFromText,
+  parseScanReportFromText,
+  parseTestVerdictFromText,
+  stripMultiAgentTags,
+  updatePipelineStage,
+  type EvolverFeedbackArtifact,
+  type OptimizationBaselineSyncInfo,
+  type OptimizationChangeKind,
+  type PlanSpecArtifact,
+  type ReviewVerdictArtifact,
+  type ScanReportArtifact,
+  type TestVerdictArtifact,
+} from './multiAgentPipeline.js';
+import {
   GLOBAL_SCOPE_KEY,
   neutralizeEmbeddedSlashCommands,
   redactLearningSecrets,
 } from './persona.js';
 import { computeJaccardSimilarity, extractSemanticTokens } from './rsiKernel.js';
+
+export type ProjectPipelineMode = 'multi_agent_6role' | 'legacy_single_agent';
 
 export const PROJECT_OPTIMIZER_SOURCE = 'project_self_optimizer';
 export const PROJECT_OPTIMIZER_ROLE = 'project_optimizer';
@@ -76,6 +126,7 @@ export interface ProjectOptimizationFindingView {
   projectId: string;
   canonicalRepoKey: string;
   auditDimension: string;
+  featureNodeKey: string | null;
   surface: OptimizationFindingSurface;
   disposalTrack: OptimizationFindingTrack;
   severity: OptimizationFindingSeverity;
@@ -150,8 +201,11 @@ export interface ProjectOptimizationConfigView {
   executionMode: ProjectExecutionMode;
   disposalPolicy: ProjectDisposalPolicy;
   uiDisposalPolicy: ProjectDisposalPolicy;
+  pipelineMode: ProjectPipelineMode;
+  syncRemoteBeforeRun: boolean;
   primaryExecutor: ExecutorFallbackSlot | null;
   fallbackExecutors: ExecutorFallbackSlot[];
+  roleExecutors: RoleExecutorOverrides;
   autoPoolFallbackEnabled: boolean;
   verifyCommands: string[];
   invariants: ProjectInvariantsSpec;
@@ -169,6 +223,13 @@ export interface ProjectOptimizationRunView {
   candidateTaskId: string | null;
   sessionId: string | null;
   auditDimension: string;
+  featureNodeKey: string | null;
+  featureNodeTitle: string | null;
+  pipelineStage: OptimizationPipelineStage;
+  reworkRound: number;
+  stages: OptimizationStageRecord[];
+  baselineSync: OptimizationBaselineSyncInfo | null;
+  changeKind: OptimizationChangeKind | null;
   branchName: string | null;
   worktreePath: string | null;
   harness: string;
@@ -403,9 +464,11 @@ export function classifyOptimizationModuleTags(
 }
 
 export function stripStructuredFindingsTags(raw: string): string {
-  return raw
-    .replace(/<OPTIMIZATION_FINDINGS_JSON>[\s\S]*?(?:<\/OPTIMIZATION_FINDINGS_JSON>|$)/gi, '')
-    .replace(/<DEFERRED_FINDINGS_JSON>[\s\S]*?(?:<\/DEFERRED_FINDINGS_JSON>|$)/gi, '')
+  return stripMultiAgentTags(
+    raw
+      .replace(/<OPTIMIZATION_FINDINGS_JSON>[\s\S]*?(?:<\/OPTIMIZATION_FINDINGS_JSON>|$)/gi, '')
+      .replace(/<DEFERRED_FINDINGS_JSON>[\s\S]*?(?:<\/DEFERRED_FINDINGS_JSON>|$)/gi, ''),
+  )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
@@ -693,6 +756,7 @@ export function serializeProjectOptimizationFinding(
     projectId: row.projectId,
     canonicalRepoKey: row.canonicalRepoKey,
     auditDimension: row.auditDimension,
+    featureNodeKey: row.featureNodeKey ?? null,
     surface: validSurfaces.has(row.surface as OptimizationFindingSurface)
       ? (row.surface as OptimizationFindingSurface)
       : 'boundary',
@@ -790,6 +854,22 @@ export function serializeProjectOptimizationRun(
     gateReport.runKind === 'broad_discovery' || row.auditDimension === BROAD_DISCOVERY_DIMENSION
       ? 'broad_discovery'
       : 'sandbox_repair';
+  const rawStages = Array.isArray(row.stagesJson)
+    ? (row.stagesJson as OptimizationStageRecord[])
+    : [];
+  const rawBaseline =
+    gateReport.baselineSync && typeof gateReport.baselineSync === 'object'
+      ? (gateReport.baselineSync as OptimizationBaselineSyncInfo)
+      : null;
+  const planSpecObj =
+    gateReport.planSpec && typeof gateReport.planSpec === 'object'
+      ? (gateReport.planSpec as { changeKind?: unknown })
+      : null;
+  const rawChangeKind =
+    typeof planSpecObj?.changeKind === 'string' &&
+    ['ui_ux', 'arch_consolidation', 'bug_boundary', 'test_gap'].includes(planSpecObj.changeKind)
+      ? (planSpecObj.changeKind as OptimizationChangeKind)
+      : null;
 
   return {
     id: row.id,
@@ -798,6 +878,26 @@ export function serializeProjectOptimizationRun(
     candidateTaskId: row.candidateTaskId ?? null,
     sessionId: row.sessionId ?? null,
     auditDimension: row.auditDimension,
+    featureNodeKey: row.featureNodeKey ?? null,
+    featureNodeTitle: row.featureNodeTitle ?? null,
+    pipelineStage: (
+      [
+        'scanning',
+        'planning',
+        'implementing',
+        'reviewing',
+        'testing',
+        'verifying',
+        'feedback',
+        'settled',
+      ].includes(row.pipelineStage)
+        ? row.pipelineStage
+        : 'scanning'
+    ) as OptimizationPipelineStage,
+    reworkRound: row.reworkRound ?? 0,
+    stages: rawStages,
+    baselineSync: rawBaseline,
+    changeKind: rawChangeKind,
     branchName: row.branchName ?? null,
     worktreePath: row.worktreePath ?? null,
     harness: row.harness,
@@ -877,19 +977,36 @@ function defaultVerifyCommandsForProject(project: ProjectRow): string[] {
   return [];
 }
 
+const WEB_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{ prefix: string; suite: string }> = [
+  { prefix: 'apps/web/src/features/automations/', suite: 'src/features/workbench/LearnAndResidentFeedback.test.tsx' },
+  { prefix: 'apps/web/src/features/usage/', suite: 'src/features/usage/UsageAnalyticsPage.test.tsx' },
+  { prefix: 'apps/web/src/features/settings/', suite: 'src/features/settings/SettingsPage.test.tsx' },
+  { prefix: 'apps/web/src/features/quotas/', suite: 'src/features/quotas/SubscriptionQuotaDashboard.test.tsx' },
+  { prefix: 'apps/web/src/features/workflows/', suite: 'src/features/workflows/WorkflowPage.test.tsx' },
+  { prefix: 'apps/web/src/features/review/', suite: 'src/features/review/DiffReviewView.test.tsx' },
+  { prefix: 'apps/web/src/features/channels/', suite: 'src/features/channels/modelChannels.test.tsx' },
+  { prefix: 'apps/web/src/features/projects/', suite: 'src/features/projects/AddProjectAndMultiHost.test.tsx' },
+  { prefix: 'apps/web/src/components/layout/', suite: 'src/components/layout/iconFirstUnified.test.tsx' },
+  { prefix: 'apps/web/src/components/ui/', suite: 'src/components/ui/StudioSelect.test.tsx' },
+  { prefix: 'apps/web/src/features/workbench/composer/', suite: 'src/features/workbench/ComposerAndSettingsInteractions.test.tsx' },
+  { prefix: 'apps/web/src/features/workbench/timeline/', suite: 'src/features/workbench/timeline/historyPagination.test.tsx' },
+  { prefix: 'apps/web/src/features/workbench/', suite: 'src/features/workbench/InteractionBoundaries.test.tsx' },
+  { prefix: 'apps/web/src/styles/', suite: 'src/lib/theme.test.tsx' },
+];
+
 const CLOUD_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{ prefix: string; suite: string }> = [
   { prefix: 'apps/cloud/src/learning/', suite: 'test/learn-and-resident-evolution.test.ts' },
   { prefix: 'apps/cloud/src/hosts/', suite: 'test/pg-safe-json-and-hub.test.ts' },
   { prefix: 'apps/cloud/src/lib/', suite: 'test/pg-safe-json-and-hub.test.ts' },
   { prefix: 'apps/cloud/src/channels/', suite: 'test/model-channels.test.ts' },
-  { prefix: 'apps/cloud/src/workflows/', suite: 'test/cross-harness-boundaries.test.ts' },
+  { prefix: 'apps/cloud/src/workflows/', suite: 'test/workflow-studio-boundaries.test.ts' },
   { prefix: 'apps/cloud/src/quotas/', suite: 'test/cross-harness-boundaries.test.ts' },
   { prefix: 'apps/cloud/src/approvals/', suite: 'test/codex-interactive-questions.test.ts' },
   { prefix: 'apps/cloud/src/automations/', suite: 'test/automation-watchdog.test.ts' },
   { prefix: 'apps/cloud/src/context/', suite: 'test/goal-and-authoritative-handoff.test.ts' },
-  { prefix: 'apps/cloud/src/goals/', suite: 'test/goal-and-authoritative-handoff.test.ts' },
+  { prefix: 'apps/cloud/src/goals/', suite: 'test/goal-mode-v2.test.ts' },
   { prefix: 'apps/cloud/src/mcp/', suite: 'test/cross-session-acceptance.test.ts' },
-  { prefix: 'apps/cloud/src/usage/', suite: 'test/subscription-quota-dashboard.test.ts' },
+  { prefix: 'apps/cloud/src/usage/', suite: 'test/token-usage-analytics.test.ts' },
   { prefix: 'apps/cloud/src/sessions/', suite: 'test/codex-session-lock-release.test.ts' },
   { prefix: 'apps/cloud/src/tasks/', suite: 'test/codex-session-lock-release.test.ts' },
   { prefix: 'apps/cloud/src/projects/', suite: 'test/host-explorer.test.ts' },
@@ -905,6 +1022,7 @@ export function deriveDiffTargetedTestCommands(
   project: Pick<ProjectRow, 'name' | 'repoPath'> | null | undefined,
   touchedPaths: ReadonlyArray<string>,
   baseVerifyCommands: ReadonlyArray<string> = [],
+  extraNodeTestSuites: ReadonlyArray<string> = [],
 ): string[] {
   if (!project || !isCcAgentRepo(project) || touchedPaths.length === 0) {
     return [];
@@ -938,10 +1056,25 @@ export function deriveDiffTargetedTestCommands(
           .map((p) => p.slice('apps/web/'.length)),
       ),
     );
-    if (webTests.length > 0 && webTests.length <= 6) {
-      pushUnique(`pnpm --filter @cc-agent/web exec vitest run ${webTests.join(' ')}`);
-    } else {
-      pushUnique('pnpm --filter @cc-agent/web run test');
+    let targetWebSuites = webTests;
+    if (targetWebSuites.length === 0) {
+      const mapped = new Set<string>();
+      for (const p of webTouched) {
+        for (const rule of WEB_MODULE_DEFAULT_TEST_SUITES) {
+          if (p.startsWith(rule.prefix)) {
+            mapped.add(rule.suite);
+          }
+        }
+      }
+      if (mapped.size === 0 && webTouched.some((p) => p.startsWith('apps/web/src/'))) {
+        mapped.add('src/features/workbench/InteractionBoundaries.test.tsx');
+      }
+      targetWebSuites = Array.from(mapped);
+    }
+    if (targetWebSuites.length > 0 && targetWebSuites.length <= 6) {
+      pushUnique(`pnpm --filter @cc-agent/web exec vitest run ${targetWebSuites.join(' ')}`);
+    } else if (targetWebSuites.length > 6) {
+      pushUnique(`pnpm --filter @cc-agent/web exec vitest run ${targetWebSuites.slice(0, 6).join(' ')}`);
     }
   }
 
@@ -980,6 +1113,13 @@ export function deriveDiffTargetedTestCommands(
     // Single-segment `go -C host test ./...` avoids `cd`/`&&` so cc-host VerifyWorktreeCommand
     // allowlists and executes it cleanly under both Windows `cmd /c` and POSIX `sh -c`.
     pushUnique('go -C host test ./...');
+  }
+
+  // Append node-scoped fast targeted test suites when not already covered
+  if (derived.length === 0 && extraNodeTestSuites.length > 0) {
+    for (const suiteCmd of extraNodeTestSuites.slice(0, 3)) {
+      pushUnique(suiteCmd);
+    }
   }
 
   return derived;
@@ -1044,6 +1184,17 @@ export class ProjectSelfOptimizationEngine {
     row: ProjectOptimizationConfigRow,
     project: ProjectRow,
   ): ProjectOptimizationConfigView {
+    const rawRoles =
+      row.roleExecutorsJson && typeof row.roleExecutorsJson === 'object'
+        ? (row.roleExecutorsJson as Record<string, unknown>)
+        : {};
+    const roleExecutors: RoleExecutorOverrides = {};
+    for (const role of OPTIMIZATION_AGENT_ROLES) {
+      const slot = rawRoles[role];
+      if (slot && typeof slot === 'object' && typeof (slot as { model?: unknown }).model === 'string') {
+        roleExecutors[role] = slot as ExecutorFallbackSlot;
+      }
+    }
     return {
       projectId: row.projectId,
       projectName: project.name,
@@ -1061,6 +1212,9 @@ export class ProjectSelfOptimizationEngine {
         row.disposalPolicy === 'review_card' ? 'review_card' : 'auto_merge_low_risk',
       uiDisposalPolicy:
         row.uiDisposalPolicy === 'auto_merge_low_risk' ? 'auto_merge_low_risk' : 'review_card',
+      pipelineMode:
+        row.pipelineMode === 'legacy_single_agent' ? 'legacy_single_agent' : 'multi_agent_6role',
+      syncRemoteBeforeRun: row.syncRemoteBeforeRun ?? true,
       primaryExecutor:
         row.primaryExecutorJson && typeof row.primaryExecutorJson === 'object'
           ? (row.primaryExecutorJson as ExecutorFallbackSlot)
@@ -1068,6 +1222,7 @@ export class ProjectSelfOptimizationEngine {
       fallbackExecutors: Array.isArray(row.fallbackExecutorsJson)
         ? (row.fallbackExecutorsJson as ExecutorFallbackSlot[])
         : [],
+      roleExecutors,
       autoPoolFallbackEnabled: row.autoPoolFallbackEnabled ?? true,
       verifyCommands: Array.isArray(row.verifyCommandsJson)
         ? (row.verifyCommandsJson as string[])
@@ -1096,8 +1251,11 @@ export class ProjectSelfOptimizationEngine {
       executionMode?: ProjectExecutionMode;
       disposalPolicy?: ProjectDisposalPolicy;
       uiDisposalPolicy?: ProjectDisposalPolicy;
+      pipelineMode?: ProjectPipelineMode;
+      syncRemoteBeforeRun?: boolean;
       primaryExecutor?: ExecutorFallbackSlot | null;
       fallbackExecutors?: ExecutorFallbackSlot[];
+      roleExecutors?: RoleExecutorOverrides;
       autoPoolFallbackEnabled?: boolean;
       verifyCommands?: string[];
       invariants?: Partial<ProjectInvariantsSpec>;
@@ -1202,10 +1360,13 @@ export class ProjectSelfOptimizationEngine {
           executionMode: opts?.executionMode ?? 'isolated_worktree',
           disposalPolicy: opts?.disposalPolicy ?? 'auto_merge_low_risk',
           uiDisposalPolicy: opts?.uiDisposalPolicy ?? 'review_card',
+          pipelineMode: opts?.pipelineMode ?? 'multi_agent_6role',
+          syncRemoteBeforeRun: opts?.syncRemoteBeforeRun ?? true,
           primaryExecutorJson: primaryExecutor
             ? (sanitizePgValue(primaryExecutor) as ExecutorFallbackSlot)
             : null,
           fallbackExecutorsJson: sanitizePgValue(opts?.fallbackExecutors ?? []) as ExecutorFallbackSlot[],
+          roleExecutorsJson: sanitizePgValue(opts?.roleExecutors ?? {}) as RoleExecutorOverrides,
           autoPoolFallbackEnabled: opts?.autoPoolFallbackEnabled ?? true,
           verifyCommandsJson: initialVerify,
           invariantsJson: sanitizePgValue(
@@ -1232,6 +1393,10 @@ export class ProjectSelfOptimizationEngine {
           ...(opts?.executionMode ? { executionMode: opts.executionMode } : {}),
           ...(opts?.disposalPolicy ? { disposalPolicy: opts.disposalPolicy } : {}),
           ...(opts?.uiDisposalPolicy ? { uiDisposalPolicy: opts.uiDisposalPolicy } : {}),
+          ...(opts?.pipelineMode ? { pipelineMode: opts.pipelineMode } : {}),
+          ...(typeof opts?.syncRemoteBeforeRun === 'boolean'
+            ? { syncRemoteBeforeRun: opts.syncRemoteBeforeRun }
+            : {}),
           ...(primaryExecutor !== undefined
             ? {
                 primaryExecutorJson: primaryExecutor
@@ -1242,6 +1407,11 @@ export class ProjectSelfOptimizationEngine {
           ...(opts?.fallbackExecutors !== undefined
             ? {
                 fallbackExecutorsJson: sanitizePgValue(opts.fallbackExecutors) as ExecutorFallbackSlot[],
+              }
+            : {}),
+          ...(opts?.roleExecutors !== undefined
+            ? {
+                roleExecutorsJson: sanitizePgValue(opts.roleExecutors) as RoleExecutorOverrides,
               }
             : {}),
           ...(typeof opts?.autoPoolFallbackEnabled === 'boolean'
@@ -1363,7 +1533,9 @@ export class ProjectSelfOptimizationEngine {
         gateReportObj.runKind === 'broad_discovery' ||
         run.auditDimension === BROAD_DISCOVERY_DIMENSION;
 
-      if (ses?.status === 'idle' && run.candidateTaskId) {
+      const sessionSettledOk =
+        ses?.status === 'idle' || ses?.status === 'released' || ses?.status === 'completed';
+      if (sessionSettledOk && run.candidateTaskId) {
         if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
           continue;
         }
@@ -1432,6 +1604,7 @@ export class ProjectSelfOptimizationEngine {
         .update(projectOptimizationRuns)
         .set({
           status: 'gate_failed',
+          pipelineStage: 'settled',
           summary: isDiscoveryRun
             ? sessionDead
               ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
@@ -1447,6 +1620,9 @@ export class ProjectSelfOptimizationEngine {
           completedAt: new Date(),
         })
         .where(eq(projectOptimizationRuns.id, run.id));
+      if (run.featureNodeKey) {
+        await this.restoreFeatureNodeAfterAbort(run.projectId, run.featureNodeKey).catch(() => {});
+      }
       reconciled++;
     }
     return reconciled;
@@ -1497,15 +1673,466 @@ export class ProjectSelfOptimizationEngine {
     return map;
   }
 
+  async ensureFeatureTree(
+    projectId: string,
+    opts?: { forceResync?: boolean; refreshSignals?: boolean },
+  ): Promise<ProjectFeatureTreeView> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .limit(1);
+    if (!project || project.id.startsWith('proj_chat_')) {
+      throw new Error('Target project not found');
+    }
+
+    const repoKey = canonicalProjectRepoKey(project);
+    const existingRows = await this.db
+      .select()
+      .from(projectFeatureNodes)
+      .where(eq(projectFeatureNodes.projectId, project.id))
+      .orderBy(asc(projectFeatureNodes.domainOrder), asc(projectFeatureNodes.nodeOrder));
+
+    const now = new Date();
+    if (isCcAgentRepo(project)) {
+      const existingByKey = new Map(existingRows.map((r) => [r.nodeKey, r]));
+      const missingRows = CC_AGENT_BUILTIN_FEATURE_TREE.filter(
+        (def) => !existingByKey.has(def.nodeKey),
+      ).map((def) => ({
+        id: computeFeatureNodeRowId(project.id, def.nodeKey),
+        projectId: project.id,
+        canonicalRepoKey: repoKey,
+        nodeKey: def.nodeKey,
+        domainKey: def.domainKey,
+        domainTitle: def.domainTitle,
+        domainOrder: def.domainOrder,
+        nodeOrder: def.nodeOrder,
+        title: def.title,
+        description: def.description,
+        sourceKind: 'builtin' as const,
+        defaultTrack: def.defaultTrack,
+        webPathsJson: sanitizePgValue(def.webPaths) as string[],
+        cloudPathsJson: sanitizePgValue(def.cloudPaths) as string[],
+        hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
+        testSuitesJson: sanitizePgValue(def.testSuites) as string[],
+        userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
+        healthStatus: 'unscanned' as const,
+        healthScore: 100,
+        createdAt: now,
+        updatedAt: now,
+      }));
+      if (missingRows.length > 0) {
+        await this.db
+          .insert(projectFeatureNodes)
+          .values(missingRows)
+          .onConflictDoNothing();
+      }
+      if (opts?.forceResync) {
+        for (const def of CC_AGENT_BUILTIN_FEATURE_TREE) {
+          const cur = existingByKey.get(def.nodeKey);
+          if (!cur) continue;
+          await this.db
+            .update(projectFeatureNodes)
+            .set({
+              canonicalRepoKey: repoKey,
+              domainKey: def.domainKey,
+              domainTitle: def.domainTitle,
+              domainOrder: def.domainOrder,
+              nodeOrder: def.nodeOrder,
+              title: def.title,
+              description: def.description,
+              defaultTrack: def.defaultTrack,
+              webPathsJson: sanitizePgValue(def.webPaths) as string[],
+              cloudPathsJson: sanitizePgValue(def.cloudPaths) as string[],
+              hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
+              testSuitesJson: sanitizePgValue(def.testSuites) as string[],
+              userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
+              updatedAt: now,
+            })
+            .where(eq(projectFeatureNodes.id, cur.id));
+        }
+      }
+    } else if (existingRows.length === 0 || opts?.forceResync) {
+      let trackedFiles: string[] = [];
+      if (opts?.forceResync && this.hub.isHostOnline(project.hostId)) {
+        const listRes = await this.hub
+          .requestHost<{ files?: Array<{ path?: string; name?: string; isDir?: boolean }> }>(
+            project.hostId,
+            createWSFrame('git.worktree.files', {
+              worktreePath: project.repoPath,
+            }),
+            3_000,
+          )
+          .catch(() => null);
+        if (listRes && Array.isArray(listRes.files)) {
+          trackedFiles = listRes.files
+            .map((f) => String(f?.path ?? f?.name ?? '').trim())
+            .filter(Boolean);
+        }
+      }
+      if (trackedFiles.length === 0) {
+        const [cfgRow] = await this.db
+          .select({ hotspotSummaryJson: projectOptimizationConfigs.hotspotSummaryJson })
+          .from(projectOptimizationConfigs)
+          .where(eq(projectOptimizationConfigs.projectId, project.id))
+          .limit(1);
+        const hs = parseHotspots(cfgRow?.hotspotSummaryJson);
+        trackedFiles = [
+          ...hs.topFiles.map((f) => f.path),
+          ...hs.topDirectories.map((d) => `${d.path.replace(/\/+$/, '')}/index.ts`),
+        ];
+      }
+      const defs = synthesizeThirdPartyFeatureNodes(project.name, trackedFiles);
+      const existingByKey = new Map(existingRows.map((r) => [r.nodeKey, r]));
+      const missingThirdParty = defs
+        .filter((def) => !existingByKey.has(def.nodeKey))
+        .map((def) => ({
+          id: computeFeatureNodeRowId(project.id, def.nodeKey),
+          projectId: project.id,
+          canonicalRepoKey: repoKey,
+          nodeKey: def.nodeKey,
+          domainKey: def.domainKey,
+          domainTitle: def.domainTitle,
+          domainOrder: def.domainOrder,
+          nodeOrder: def.nodeOrder,
+          title: def.title,
+          description: def.description,
+          sourceKind: 'synthesized' as const,
+          defaultTrack: def.defaultTrack,
+          webPathsJson: sanitizePgValue(def.webPaths) as string[],
+          cloudPathsJson: sanitizePgValue(def.cloudPaths) as string[],
+          hostPathsJson: sanitizePgValue(def.hostPaths) as string[],
+          testSuitesJson: sanitizePgValue(def.testSuites) as string[],
+          userScenariosJson: sanitizePgValue(def.userScenarios) as string[],
+          healthStatus: 'unscanned' as const,
+          healthScore: 100,
+          createdAt: now,
+          updatedAt: now,
+        }));
+      if (missingThirdParty.length > 0) {
+        await this.db
+          .insert(projectFeatureNodes)
+          .values(missingThirdParty)
+          .onConflictDoNothing();
+      }
+    }
+
+    if (opts?.refreshSignals !== false) {
+      await this.refreshFeatureNodeSignals(project.id, repoKey).catch(() => {});
+    }
+
+    const freshRows = await this.db
+      .select()
+      .from(projectFeatureNodes)
+      .where(eq(projectFeatureNodes.projectId, project.id))
+      .orderBy(asc(projectFeatureNodes.domainOrder), asc(projectFeatureNodes.nodeOrder));
+    return buildFeatureTreeView(project.id, freshRows);
+  }
+
+  private async refreshFeatureNodeSignals(projectId: string, repoKey: string): Promise<void> {
+    const rows = await this.db
+      .select()
+      .from(projectFeatureNodes)
+      .where(eq(projectFeatureNodes.projectId, projectId));
+    if (rows.length === 0) return;
+
+    const views = rows.map((r) => serializeFeatureNodeRow(r));
+    const [openFindings, activeRuns, recentEpisodes] = await Promise.all([
+      this.db
+        .select({
+          id: projectOptimizationFindings.id,
+          featureNodeKey: projectOptimizationFindings.featureNodeKey,
+          filePathsJson: projectOptimizationFindings.filePathsJson,
+        })
+        .from(projectOptimizationFindings)
+        .where(
+          and(
+            eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+            inArray(projectOptimizationFindings.status, ['open', 'in_progress']),
+          ),
+        )
+        .limit(300),
+      this.db
+        .select({
+          id: projectOptimizationRuns.id,
+          featureNodeKey: projectOptimizationRuns.featureNodeKey,
+        })
+        .from(projectOptimizationRuns)
+        .where(
+          and(
+            eq(projectOptimizationRuns.projectId, projectId),
+            inArray(projectOptimizationRuns.status, ['running', 'verifying']),
+          ),
+        )
+        .limit(10),
+      this.db
+        .select({
+          signalType: learningEpisodes.signalType,
+          arcJson: learningEpisodes.arcJson,
+          createdAt: learningEpisodes.createdAt,
+        })
+        .from(learningEpisodes)
+        .where(eq(learningEpisodes.projectId, projectId))
+        .orderBy(desc(learningEpisodes.createdAt))
+        .limit(120),
+    ]);
+
+    const openCountByNode = new Map<string, number>();
+    for (const f of openFindings) {
+      const files = Array.isArray(f.filePathsJson)
+        ? (f.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+        : [];
+      const key = f.featureNodeKey || matchPathsToFeatureNodeKey(views, files);
+      if (key) {
+        openCountByNode.set(key, (openCountByNode.get(key) ?? 0) + 1);
+      }
+    }
+
+    const cutoffMs = Date.now() - 72 * 3_600_000;
+    const errorCountByNode = new Map<string, number>();
+    const signalTypes = new Set([
+      'user_correction',
+      'tool_error',
+      'boundary_omission',
+      'review_rejection',
+      'interrupt_redirect',
+      'checkpoint_rewind',
+    ]);
+    for (const ep of recentEpisodes) {
+      if (!signalTypes.has(ep.signalType)) continue;
+      const ts = ep.createdAt instanceof Date ? ep.createdAt.getTime() : Date.parse(String(ep.createdAt));
+      if (Number.isFinite(ts) && ts < cutoffMs) continue;
+      const arc = ep.arcJson && typeof ep.arcJson === 'object' ? (ep.arcJson as Record<string, unknown>) : {};
+      const rawFiles = Array.isArray(arc.touchedFiles)
+        ? arc.touchedFiles
+        : Array.isArray(arc.files)
+          ? arc.files
+          : [];
+      const files = rawFiles.filter((x): x is string => typeof x === 'string');
+      const key = matchPathsToFeatureNodeKey(views, files);
+      if (key) {
+        errorCountByNode.set(key, (errorCountByNode.get(key) ?? 0) + 1);
+      }
+    }
+
+    const activeRunKeys = new Set(
+      activeRuns.map((r) => r.featureNodeKey).filter((k): k is string => Boolean(k)),
+    );
+    const now = new Date();
+    for (const row of rows) {
+      const nextOpen = openCountByNode.get(row.nodeKey) ?? 0;
+      const nextErr = errorCountByNode.get(row.nodeKey) ?? 0;
+      let nextHealth = row.healthStatus;
+      if (row.healthStatus === 'running' && !activeRunKeys.has(row.nodeKey)) {
+        nextHealth =
+          row.consecPatchCount >= 3
+            ? 'consolidate_arch'
+            : nextOpen > 0 || nextErr > 0
+              ? 'needs_attention'
+              : row.scanCount > 0
+                ? 'healthy_cooldown'
+                : 'unscanned';
+      } else if (
+        row.healthStatus === 'healthy_cooldown' &&
+        (nextOpen > 0 || nextErr > 0)
+      ) {
+        nextHealth = 'needs_attention';
+      }
+      if (
+        nextOpen !== (row.openFindingsCount ?? 0) ||
+        nextErr !== (row.recentErrorSignals ?? 0) ||
+        nextHealth !== row.healthStatus
+      ) {
+        await this.db
+          .update(projectFeatureNodes)
+          .set({
+            openFindingsCount: nextOpen,
+            recentErrorSignals: nextErr,
+            healthStatus: nextHealth,
+            updatedAt: now,
+          })
+          .where(eq(projectFeatureNodes.id, row.id));
+      }
+    }
+  }
+
+  private async restoreFeatureNodeAfterAbort(
+    projectId: string,
+    nodeKey: string,
+    summaryNote?: string,
+  ): Promise<void> {
+    const [row] = await this.db
+      .select()
+      .from(projectFeatureNodes)
+      .where(and(eq(projectFeatureNodes.projectId, projectId), eq(projectFeatureNodes.nodeKey, nodeKey)))
+      .limit(1);
+    if (!row) return;
+    const nextHealth =
+      row.consecPatchCount >= 3
+        ? 'consolidate_arch'
+        : (row.openFindingsCount ?? 0) > 0 || (row.recentErrorSignals ?? 0) > 0
+          ? 'needs_attention'
+          : row.scanCount > 0
+            ? 'needs_attention'
+            : 'unscanned';
+    await this.db
+      .update(projectFeatureNodes)
+      .set({
+        healthStatus: nextHealth,
+        ...(summaryNote ? { lastSummary: summaryNote.slice(0, 320) } : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(projectFeatureNodes.id, row.id));
+  }
+
+  private async updateFeatureNodeOnOutcome(opts: {
+    projectId: string;
+    nodeKey: string | null | undefined;
+    runId: string;
+    outcome: 'healthy_noop' | 'merged' | 'review_ready' | 'failed';
+    changeKind?: OptimizationChangeKind | null;
+    healthScore?: number;
+    summary?: string;
+  }): Promise<void> {
+    if (!opts.nodeKey) return;
+    const [row] = await this.db
+      .select()
+      .from(projectFeatureNodes)
+      .where(
+        and(
+          eq(projectFeatureNodes.projectId, opts.projectId),
+          eq(projectFeatureNodes.nodeKey, opts.nodeKey),
+        ),
+      )
+      .limit(1);
+    if (!row) return;
+    const now = new Date();
+    if (opts.outcome === 'healthy_noop') {
+      await this.db
+        .update(projectFeatureNodes)
+        .set({
+          healthStatus: 'healthy_cooldown',
+          healthScore: opts.healthScore ?? 95,
+          scanCount: (row.scanCount ?? 0) + 1,
+          consecPatchCount: 0,
+          cooldownUntil: new Date(now.getTime() + 24 * 3_600_000),
+          lastScannedAt: now,
+          lastRunId: opts.runId,
+          lastSummary: (opts.summary || '功能节点主链路健康，进入 24 小时冷却期').slice(0, 320),
+          updatedAt: now,
+        })
+        .where(eq(projectFeatureNodes.id, row.id));
+      return;
+    }
+    if (opts.outcome === 'merged') {
+      const nextConsec =
+        opts.changeKind === 'arch_consolidation' ? 1 : (row.consecPatchCount ?? 0) + 1;
+      const nextHealth = nextConsec >= 3 ? 'consolidate_arch' : 'healthy_cooldown';
+      await this.db
+        .update(projectFeatureNodes)
+        .set({
+          healthStatus: nextHealth,
+          healthScore: opts.healthScore ?? (nextConsec >= 3 ? 72 : 92),
+          scanCount: (row.scanCount ?? 0) + 1,
+          repairCount: (row.repairCount ?? 0) + 1,
+          consecPatchCount: nextConsec,
+          cooldownUntil:
+            nextHealth === 'healthy_cooldown' ? new Date(now.getTime() + 12 * 3_600_000) : null,
+          lastScannedAt: now,
+          lastRunId: opts.runId,
+          lastSummary: (opts.summary || '已完成闭环优化并合入主分支').slice(0, 320),
+          updatedAt: now,
+        })
+        .where(eq(projectFeatureNodes.id, row.id));
+      return;
+    }
+    if (opts.outcome === 'review_ready') {
+      await this.db
+        .update(projectFeatureNodes)
+        .set({
+          healthStatus: 'needs_attention',
+          healthScore: opts.healthScore ?? 85,
+          scanCount: (row.scanCount ?? 0) + 1,
+          lastScannedAt: now,
+          lastRunId: opts.runId,
+          lastSummary: (opts.summary || '已生成待人工确认的 6 角色优化提案').slice(0, 320),
+          updatedAt: now,
+        })
+        .where(eq(projectFeatureNodes.id, row.id));
+      return;
+    }
+    await this.restoreFeatureNodeAfterAbort(opts.projectId, opts.nodeKey, opts.summary);
+  }
+
+  private async resolveExecutorForRole(opts: {
+    role: OptimizationAgentRole;
+    cfg: ProjectOptimizationConfigView;
+    project: ProjectRow;
+    explicitCrossHostIds: ReadonlySet<string>;
+    excludedSlotKeys?: ReadonlySet<string>;
+  }) {
+    const slotKeyOf = (s: { hostId?: string | null; harness: string; channelId?: string | null; model: string }) =>
+      `${(s.hostId || opts.project.hostId).trim()}::${s.harness.toLowerCase()}::${s.channelId || 'native'}::${s.model.toLowerCase()}`;
+
+    const roleOverride = opts.cfg.roleExecutors?.[opts.role] ?? null;
+    const rawOrdered: ExecutorFallbackSlot[] = [];
+    if (roleOverride?.model) rawOrdered.push(roleOverride);
+    if (opts.cfg.primaryExecutor?.model) rawOrdered.push(opts.cfg.primaryExecutor);
+    for (const fb of opts.cfg.fallbackExecutors) {
+      if (fb?.model) rawOrdered.push(fb);
+    }
+
+    const deduped: ExecutorFallbackSlot[] = [];
+    const seen = new Set<string>();
+    for (const s of rawOrdered) {
+      const k = slotKeyOf(s);
+      if (seen.has(k)) continue;
+      if (opts.excludedSlotKeys?.has(k)) continue;
+      seen.add(k);
+      deduped.push(s);
+    }
+
+    const lead = deduped[0] ?? opts.cfg.primaryExecutor;
+    const primarySpec = lead
+      ? {
+          hostId:
+            !lead.channelId && lead.hostId?.trim() ? lead.hostId.trim() : opts.project.hostId,
+          harness: ((HARNESS_KINDS as readonly string[]).includes(lead.harness)
+            ? lead.harness
+            : 'codex') as HarnessKind,
+          channelId: lead.channelId ?? null,
+          model: lead.model || 'gpt-5.4',
+          effort: lead.effort || 'high',
+        }
+      : {
+          hostId: opts.project.hostId,
+          harness: 'codex' as HarnessKind,
+          channelId: null,
+          model: 'gpt-5.4',
+          effort: 'high',
+        };
+    const fallbackChain = deduped.slice(1);
+
+    return this.bridge.resolveExecutorForProject({
+      hostId: opts.project.hostId,
+      primary: primarySpec,
+      fallbackChain,
+      autoPoolFallbackEnabled: opts.cfg.autoPoolFallbackEnabled,
+      allowedCrossHostIds: opts.explicitCrossHostIds,
+    });
+  }
+
   async getConfigAndRuns(projectId: string): Promise<{
     config: ProjectOptimizationConfigView;
+    featureTree: ProjectFeatureTreeView;
     runs: ProjectOptimizationRunView[];
     findings: ProjectOptimizationFindingView[];
     findingsSummary: ProjectOptimizationFindingsSummary;
   }> {
     await this.reconcileStaleRuns(projectId).catch(() => {});
-    const [config, runsRaw, findingsRes] = await Promise.all([
+    const [config, featureTree, runsRaw, findingsRes] = await Promise.all([
       this.ensureConfig(projectId, { provisionResident: false }),
+      this.ensureFeatureTree(projectId, { refreshSignals: true }),
       this.db
         .select()
         .from(projectOptimizationRuns)
@@ -1522,6 +2149,7 @@ export class ProjectSelfOptimizationEngine {
     );
     return {
       config,
+      featureTree,
       runs: runsRaw.map((r) =>
         serializeProjectOptimizationRun(
           r,
@@ -1673,6 +2301,12 @@ export class ProjectSelfOptimizationEngine {
     let skippedDuplicates = 0;
     const insertedIds: string[] = [];
     const now = new Date();
+    const featureNodeRows = await this.db
+      .select()
+      .from(projectFeatureNodes)
+      .where(eq(projectFeatureNodes.projectId, opts.projectId))
+      .catch(() => [] as ProjectFeatureNodeRow[]);
+    const featureNodeViews = featureNodeRows.map((r) => serializeFeatureNodeRow(r));
 
     for (const item of opts.parsed) {
       const primaryFile = (item.filePaths[0] ?? '').toLowerCase();
@@ -1698,6 +2332,7 @@ export class ProjectSelfOptimizationEngine {
       }
 
       const id = `pof_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const matchedNodeKey = matchPathsToFeatureNodeKey(featureNodeViews, item.filePaths);
       await this.db
         .insert(projectOptimizationFindings)
         .values({
@@ -1706,6 +2341,7 @@ export class ProjectSelfOptimizationEngine {
           canonicalRepoKey: opts.canonicalRepoKey,
           fingerprint: fp,
           auditDimension: item.auditDimension,
+          featureNodeKey: matchedNodeKey,
           surface: item.surface,
           disposalTrack: item.disposalTrack,
           severity: item.severity,
@@ -2636,6 +3272,9 @@ export class ProjectSelfOptimizationEngine {
   async startIsolatedOptimizationRun(opts: {
     projectId: string;
     auditDimensionSlug?: string | null;
+    featureNodeKey?: string | null;
+    domainKey?: string | null;
+    pipelineMode?: ProjectPipelineMode | null;
     customFocus?: string | null;
     findingIds?: string[] | null;
     actor: string;
@@ -2703,30 +3342,79 @@ export class ProjectSelfOptimizationEngine {
     let createdRunRow = false;
     const runId = `por_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     let claimedFindings: ProjectOptimizationFindingView[] = [];
+    let markedFeatureNodeKey: string | null = null;
     try {
       const cfg = await this.ensureConfig(project.id, { provisionResident: false });
       const explicitCrossHostIds = new Set<string>();
-      const primaryHostId =
-        !cfg.primaryExecutor?.channelId && cfg.primaryExecutor?.hostId?.trim()
-          ? cfg.primaryExecutor.hostId.trim()
-          : null;
-      if (primaryHostId && primaryHostId !== project.hostId && siblingByHostId.has(primaryHostId)) {
-        explicitCrossHostIds.add(primaryHostId);
-      }
-      for (const fb of cfg.fallbackExecutors) {
-        if (!fb.channelId && fb.hostId?.trim()) {
-          const fbHostId = fb.hostId.trim();
-          if (fbHostId !== project.hostId && siblingByHostId.has(fbHostId)) {
-            explicitCrossHostIds.add(fbHostId);
-          }
+      const addCrossHostIfPresent = (slot?: ExecutorFallbackSlot | null) => {
+        if (!slot || slot.channelId || !slot.hostId?.trim()) return;
+        const hId = slot.hostId.trim();
+        if (hId !== project.hostId && siblingByHostId.has(hId)) {
+          explicitCrossHostIds.add(hId);
         }
+      };
+      addCrossHostIfPresent(cfg.primaryExecutor);
+      for (const fb of cfg.fallbackExecutors) addCrossHostIfPresent(fb);
+      for (const role of OPTIMIZATION_AGENT_ROLES) {
+        addCrossHostIfPresent(cfg.roleExecutors?.[role] ?? null);
       }
       if (!this.hub.isHostOnline(project.hostId) && explicitCrossHostIds.size === 0) {
         throw new Error('Target host is currently offline; cannot launch isolated optimization worktree');
       }
 
+      // Ensure Feature Tree and pick target Feature Node (explicit nodeKey > domainKey > finding > cold-zone weighted auto pick)
+      const featureTree = await this.ensureFeatureTree(project.id, { refreshSignals: true }).catch(
+        () => null,
+      );
+      const allNodes = featureTree ? featureTree.domains.flatMap((d) => d.nodes) : [];
+      let chosenFeatureNode: ProjectFeatureNodeView | null = null;
+      let nodeSelectionReason: string | null = null;
+
+      if (opts.featureNodeKey?.trim()) {
+        chosenFeatureNode =
+          allNodes.find((n) => n.nodeKey === opts.featureNodeKey!.trim()) ?? null;
+        if (!chosenFeatureNode) {
+          throw new Error(`Feature tree node not found: ${opts.featureNodeKey}`);
+        }
+        nodeSelectionReason = '人工定向点选功能节点';
+      } else if (opts.domainKey?.trim()) {
+        const picked = selectNextFeatureNodeForScan(allNodes, {
+          domainKey: opts.domainKey.trim(),
+          allowCooldownFallback: true,
+        });
+        if (!picked) {
+          throw new Error(`No available feature node found in domain: ${opts.domainKey}`);
+        }
+        chosenFeatureNode = picked.node;
+        nodeSelectionReason = `功能域定向巡检（${picked.reason}）`;
+      } else if (opts.findingIds && opts.findingIds.length > 0) {
+        const [leadFinding] = await this.db
+          .select({
+            featureNodeKey: projectOptimizationFindings.featureNodeKey,
+            filePathsJson: projectOptimizationFindings.filePathsJson,
+          })
+          .from(projectOptimizationFindings)
+          .where(inArray(projectOptimizationFindings.id, opts.findingIds.slice(0, 4)))
+          .limit(1);
+        const leadFiles = Array.isArray(leadFinding?.filePathsJson)
+          ? (leadFinding!.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+          : [];
+        const matchedKey =
+          leadFinding?.featureNodeKey || matchPathsToFeatureNodeKey(allNodes, leadFiles);
+        chosenFeatureNode =
+          (matchedKey ? allNodes.find((n) => n.nodeKey === matchedKey) : null) ??
+          selectNextFeatureNodeForScan(allNodes, { allowCooldownFallback: true })?.node ??
+          null;
+        nodeSelectionReason = '围绕待修问题池关联功能节点';
+      } else if (allNodes.length > 0) {
+        const picked = selectNextFeatureNodeForScan(allNodes, { allowCooldownFallback: true });
+        if (picked) {
+          chosenFeatureNode = picked.node;
+          nodeSelectionReason = picked.reason;
+        }
+      }
+
       const dims = this.bridge.getAuditDimensions();
-      // If explicit findingIds were chosen by the user, align dimension with the lead finding when unset.
       let explicitDimSlug = opts.auditDimensionSlug ?? null;
       if (!explicitDimSlug && opts.findingIds && opts.findingIds.length > 0) {
         const [leadFinding] = await this.db
@@ -2737,6 +3425,9 @@ export class ProjectSelfOptimizationEngine {
         if (leadFinding?.auditDimension) {
           explicitDimSlug = leadFinding.auditDimension;
         }
+      }
+      if (!explicitDimSlug && chosenFeatureNode && (opts.featureNodeKey || opts.domainKey)) {
+        explicitDimSlug = mapFeatureNodeToAuditDimensionSlug(chosenFeatureNode);
       }
       const chosenDim =
         (explicitDimSlug ? dims.find((d) => d.slug === explicitDimSlug) : undefined) ??
@@ -2752,40 +3443,15 @@ export class ProjectSelfOptimizationEngine {
       const isVisibleUiTrack =
         chosenDim.slug === 'web-visible-ui-ux' ||
         claimedFindings.some((f) => f.disposalTrack === 'ui_review_card');
-      const effectiveDisposalPolicy: ProjectDisposalPolicy =
-        isVisibleUiTrack && cfg.uiDisposalPolicy === 'review_card'
-          ? 'review_card'
-          : cfg.disposalPolicy;
 
-      const primarySpec = cfg.primaryExecutor
-        ? {
-            hostId:
-              !cfg.primaryExecutor.channelId && cfg.primaryExecutor.hostId?.trim()
-                ? cfg.primaryExecutor.hostId.trim()
-                : project.hostId,
-            harness: ((HARNESS_KINDS as readonly string[]).includes(cfg.primaryExecutor.harness)
-              ? cfg.primaryExecutor.harness
-              : 'codex') as HarnessKind,
-            channelId: cfg.primaryExecutor.channelId ?? null,
-            model: cfg.primaryExecutor.model || 'gpt-5.4',
-            effort: cfg.primaryExecutor.effort || 'high',
-          }
-        : {
-            hostId: project.hostId,
-            harness: 'codex' as HarnessKind,
-            channelId: null,
-            model: 'gpt-5.4',
-            effort: 'high',
-          };
+      const activePipelineMode: ProjectPipelineMode =
+        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
 
-      // Strictly pin execution to the selected project's host unless the user explicitly
-      // configured a cross-host slot in `primaryExecutor` or `fallbackExecutors`.
-      const resolvedExec = await this.bridge.resolveExecutorForProject({
-        hostId: project.hostId,
-        primary: primarySpec,
-        fallbackChain: cfg.fallbackExecutors,
-        autoPoolFallbackEnabled: cfg.autoPoolFallbackEnabled,
-        allowedCrossHostIds: explicitCrossHostIds,
+      const resolvedExec = await this.resolveExecutorForRole({
+        role: 'scanner',
+        cfg,
+        project,
+        explicitCrossHostIds,
       });
 
       const resolvedHostId = resolvedExec.hostId?.trim() || project.hostId;
@@ -2803,6 +3469,7 @@ export class ProjectSelfOptimizationEngine {
       let worktreePath = execProject.repoPath;
       let branchName: string | null = `evo/${execProject.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 18)}-${shortId}`;
       let worktreeMode: 'worktree' | 'main_dir' = 'worktree';
+      let baselineSync: OptimizationBaselineSyncInfo | null = null;
 
       if (cfg.executionMode === 'isolated_worktree') {
         const wtRes = await this.hub.requestHost<{
@@ -2810,6 +3477,10 @@ export class ProjectSelfOptimizationEngine {
           branchName: string;
           baseBranch: string;
           mode: string;
+          baselineSyncStatus?: string;
+          baselineLocalAhead?: number;
+          baselineRemoteAhead?: number;
+          baselineHeadSha?: string;
         }>(
           execProject.hostId,
           createWSFrame<WorktreeCreateCommand>('git.worktree.create', {
@@ -2818,16 +3489,42 @@ export class ProjectSelfOptimizationEngine {
             baseBranch,
             mode: 'worktree',
             skipSetupScript: true,
+            syncRemote: cfg.syncRemoteBeforeRun !== false,
           }),
           90_000,
         );
         worktreePath = wtRes.worktreePath || execProject.repoPath;
         branchName = wtRes.branchName?.trim() || branchName;
         if (wtRes.mode === 'main_dir') worktreeMode = 'main_dir';
+        if (wtRes.baselineSyncStatus) {
+          const validStatuses = new Set([
+            'synced',
+            'fast_forwarded',
+            'branched_from_origin',
+            'local_ahead',
+            'diverged',
+            'fetch_skipped',
+          ]);
+          baselineSync = {
+            status: (validStatuses.has(wtRes.baselineSyncStatus)
+              ? wtRes.baselineSyncStatus
+              : 'fetch_skipped') as OptimizationBaselineSyncInfo['status'],
+            localAhead: Number(wtRes.baselineLocalAhead ?? 0),
+            remoteAhead: Number(wtRes.baselineRemoteAhead ?? 0),
+            headSha: wtRes.baselineHeadSha ?? null,
+          };
+        }
       } else {
         worktreeMode = 'main_dir';
         branchName = baseBranch;
       }
+
+      const effectiveDisposalPolicy: ProjectDisposalPolicy =
+        baselineSync?.status === 'diverged'
+          ? 'review_card'
+          : isVisibleUiTrack && cfg.uiDisposalPolicy === 'review_card'
+            ? 'review_card'
+            : cfg.disposalPolicy;
 
       const now = new Date();
       const hiddenArchiveTs = new Date(0);
@@ -2835,8 +3532,8 @@ export class ProjectSelfOptimizationEngine {
         id: candidateTaskId,
         projectId: execProject.id,
         hostId: execProject.hostId,
-        title: `自优化沙箱 · ${execProject.name} (${chosenDim.slug})`,
-        description: `Isolated self-optimization sandbox for ${execProject.name} [${chosenDim.title}]`,
+        title: `自优化沙箱 · ${execProject.name} (${chosenFeatureNode?.nodeKey || chosenDim.slug})`,
+        description: `Isolated self-optimization sandbox for ${execProject.name} [${chosenFeatureNode?.title || chosenDim.title}]`,
         status: 'running',
         mode: worktreeMode,
         branchName,
@@ -2853,12 +3550,17 @@ export class ProjectSelfOptimizationEngine {
         source: PROJECT_OPTIMIZER_SOURCE,
         sourceRefJson: {
           projectOptimizerRun: true,
+          pipelineMode: activePipelineMode,
           auditDimension: chosenDim.slug,
+          featureNodeKey: chosenFeatureNode?.nodeKey ?? null,
           disposalPolicy: effectiveDisposalPolicy,
           isVisibleUiTrack,
           claimedFindingIds: claimedFindings.map((f) => f.id),
         },
-        role: PROJECT_OPTIMIZER_ROLE,
+        role:
+          activePipelineMode === 'multi_agent_6role'
+            ? OPTIMIZATION_ROLE_SESSION_NAMES.scanner
+            : PROJECT_OPTIMIZER_ROLE,
         lifecycleState: 'settled',
         originKind: 'managed',
         archivedAt: hiddenArchiveTs,
@@ -2908,68 +3610,106 @@ export class ProjectSelfOptimizationEngine {
         ].join('\n'),
       );
 
-      const rulesSection = isVisibleUiTrack
-        ? [
-            '### 显性界面呈现与交互体验升级守则（`web-visible-ui-ux` 专属轨道）',
-            '1. **必须产出用户肉眼可感知的前端 UI 或交互流程升级**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`theme.css`），严禁只提交 `*.test.*` 单测文件或仅加 1 行不可见键盘防御充数（Gate 2 将校验非测试前端生产文件改动）。',
-            '2. **聚焦高体感体验痛点**：优先解决状态黑盒与可观测性缺失、操作路径绕路/断裂、异常/阻塞/空态缺少直观反馈与一键恢复 CTA、信息层级拥挤，以及 Desktop `1280px` 与 Mobile `375px/320px` 舒适排版；颜色全部使用语义 CSS 变量以兼容 6 套主题，严守 `.v5-mobile-icon-dock` 严格 5 个直接子节点与输入框 `isComposing || keyCode === 229` 红线。',
-            '3. 改动文件总数严控在 <= 12 个、净增 <= 800 行，同时为新增/改进的可见界面元素补齐对应前端组件回归测试，并在当前 worktree 自测通过（新 worktree 跑 vitest 前可先执行 `pnpm --filter @cc-agent/protocol run build`）。',
-            '4. 若排查中顺带发现超出本轮预算的其他问题，请勿强塞进本次提交，改在回复末尾用 `<DEFERRED_FINDINGS_JSON>[...]</DEFERRED_FINDINGS_JSON>` 输出以便自动存入「待优化问题池」。',
-            '5. 严禁写入密钥字面量、严禁触发 `／handoff` 或其他内嵌斜杠技能。',
-          ]
-        : [
-            '### 严格执行守则（SkillSmith 代码护栏优先于文档说教）',
-            '1. 本轮聚焦 1–3 个高确定性的真实边界缺陷或问题池认领项，改动文件总数严控在 <= 12 个、净增 <= 800 行。',
-            '2. 优先优先级：① 修复已认领问题池条目或补齐覆盖失败/异常/边界路径的根因代码修复与自动化单测 > ② 声明式不变量 > ③ 精修项目规范/Skill（绝不制造重复碎片规则）。',
-            '3. 修改后在当前 worktree 内自测确认通过（新 worktree 跑 vitest 前可先执行一次 `pnpm --filter @cc-agent/protocol run build`，且保持 Windows / POSIX 跨平台路径与进程语义兼容）；若未发现确切缺陷则不做无意义改动，直接汇报排查结论即可。',
-            '4. 若排查中顺带发现超出本轮预算的其他真实隐患，请勿丢弃，在回复末尾用 `<DEFERRED_FINDINGS_JSON>[{"title":"...","description":"...","evidence":"...","filePaths":["..."],"surface":"ui_ux|cloud|host|tests|boundary","severity":"high|medium|low","disposalTrack":"auto_fix|ui_review_card"}]</DEFERRED_FINDINGS_JSON>` 记录以便自动存入「待优化问题池」。',
-            '5. 严禁写入密钥字面量、严禁触发 `／handoff` 或其他内嵌斜杠技能。',
-          ];
-
-      const prompt = [
-        `【通用项目自优化隔离沙箱 · ${safeProjectName} · 维度 ${chosenDim.index + 1}/${dims.length}：${safeDimTitle}】`,
-        `当前处于物理隔离的 Git Worktree（分支 \`${branchName}\`），不会干扰主目录开发。`,
-        `目标处置策略：${effectiveDisposalPolicy === 'auto_merge_low_risk' ? '全绿自动合入主分支（四重组合门禁全绿即自动合入）' : '四重门禁验证通过后生成待确认合入卡片（人工审查 Diff 后一键合入）'}。`,
-        '',
-        ...(claimedLines.length > 0
-          ? ['### 本轮已从「待优化问题池」认领的优先修复目标（请优先完成并验证）', ...claimedLines, '']
-          : []),
-        ...(foundationBrief ? [foundationBrief, ''] : []),
-        ...(digestMd ? [digestMd, ''] : []),
-        ...(hotspotLines.length > 0 ? ['### 历史高危返工热点模块（优先核查）', ...hotspotLines, ''] : []),
-        ...(verifyLines.length > 0
+      let prompt: string;
+      let stage1RoleName: string;
+      let stage1Permission: 'read_only' | 'auto_in_worktree';
+      if (activePipelineMode === 'multi_agent_6role' && chosenFeatureNode) {
+        stage1RoleName = OPTIMIZATION_ROLE_SESSION_NAMES.scanner;
+        stage1Permission = 'read_only';
+        prompt = buildScannerRolePrompt({
+          projectName: project.name,
+          branchName,
+          featureNode: chosenFeatureNode,
+          auditDimensionTitle: chosenDim.title,
+          auditDimensionIndex: chosenDim.index,
+          totalDimensions: dims.length,
+          disposalPolicy: effectiveDisposalPolicy,
+          claimedLines,
+          foundationBrief,
+          digestMd,
+          hotspotLines,
+          blacklistEntries,
+          customFocus: opts.customFocus,
+        });
+      } else {
+        stage1RoleName = PROJECT_OPTIMIZER_ROLE;
+        stage1Permission =
+          cfg.executionMode === 'main_dir_readonly_report' ? 'read_only' : 'auto_in_worktree';
+        const rulesSection = isVisibleUiTrack
           ? [
-              '### 必过可执行验证器（合入门禁，Gate 4 会按改动模块在当前宿主机自动加跑对应 vitest / `go -C host test ./...` 回归测试）',
-              ...verifyLines,
-              '',
+              '### 显性界面呈现与交互体验升级守则（`web-visible-ui-ux` 专属轨道）',
+              '1. **必须产出用户肉眼可感知的前端 UI 或交互流程升级**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`theme.css`），严禁只提交 `*.test.*` 单测文件或仅加 1 行不可见键盘防御充数（Gate 2 将校验非测试前端生产文件改动）。',
+              '2. **聚焦高体感体验痛点**：优先解决状态黑盒与可观测性缺失、操作路径绕路/断裂、异常/阻塞/空态缺少直观反馈与一键恢复 CTA、信息层级拥挤，以及 Desktop `1280px` 与 Mobile `375px/320px` 舒适排版；颜色全部使用语义 CSS 变量以兼容 6 套主题，严守 `.v5-mobile-icon-dock` 严格 5 个直接子节点与输入框 `isComposing || keyCode === 229` 红线。',
+              '3. 改动文件总数严控在 <= 12 个、净增 <= 800 行，同时为新增/改进的可见界面元素补齐对应前端组件回归测试，并在当前 worktree 自测通过（新 worktree 跑 vitest 前可先执行 `pnpm --filter @cc-agent/protocol run build`）。',
+              '4. 若排查中顺带发现超出本轮预算的其他问题，请勿强塞进本次提交，改在回复末尾用 `<DEFERRED_FINDINGS_JSON>[...]</DEFERRED_FINDINGS_JSON>` 输出以便自动存入「待优化问题池」。',
+              '5. 严禁写入密钥字面量、严禁触发 `／handoff` 或其他内嵌斜杠技能。',
             ]
-          : []),
-        ...(blacklistEntries.length > 0
-          ? [
-              '### 历史失败修改黑名单（严禁重复相同错误）',
-              ...blacklistEntries.map((b) => `  - ${neutralizeEmbeddedSlashCommands(JSON.stringify(b)).slice(0, 180)}`),
-              '',
-            ]
-          : []),
-        ...(opts.customFocus?.trim()
-          ? [`### 本次定向焦点：${neutralizeEmbeddedSlashCommands(opts.customFocus.trim())}`, '']
-          : []),
-        ...rulesSection,
-      ].join('\n');
+          : [
+              '### 严格执行守则（SkillSmith 代码护栏优先于文档说教）',
+              '1. 本轮聚焦 1–3 个高确定性的真实边界缺陷或问题池认领项，改动文件总数严控在 <= 12 个、净增 <= 800 行。',
+              '2. 优先优先级：① 修复已认领问题池条目或补齐覆盖失败/异常/边界路径的根因代码修复与自动化单测 > ② 声明式不变量 > ③ 精修项目规范/Skill（绝不制造重复碎片规则）。',
+              '3. 修改后在当前 worktree 内自测确认通过（新 worktree 跑 vitest 前可先执行一次 `pnpm --filter @cc-agent/protocol run build`，且保持 Windows / POSIX 跨平台路径与进程语义兼容）；若未发现确切缺陷则不做无意义改动，直接汇报排查结论即可。',
+              '4. 若排查中顺带发现超出本轮预算的其他真实隐患，请勿丢弃，在回复末尾用 `<DEFERRED_FINDINGS_JSON>[{"title":"...","description":"...","evidence":"...","filePaths":["..."],"surface":"ui_ux|cloud|host|tests|boundary","severity":"high|medium|low","disposalTrack":"auto_fix|ui_review_card"}]</DEFERRED_FINDINGS_JSON>` 记录以便自动存入「待优化问题池」。',
+              '5. 严禁写入密钥字面量、严禁触发 `／handoff` 或其他内嵌斜杠技能。',
+            ];
+        prompt = [
+          `【通用项目自优化隔离沙箱 · ${safeProjectName} · 维度 ${chosenDim.index + 1}/${dims.length}：${safeDimTitle}】`,
+          `当前处于物理隔离的 Git Worktree（分支 \`${branchName}\`），不会干扰主目录开发。`,
+          `目标处置策略：${effectiveDisposalPolicy === 'auto_merge_low_risk' ? '全绿自动合入主分支（四重组合门禁全绿即自动合入）' : '四重门禁验证通过后生成待确认合入卡片（人工审查 Diff 后一键合入）'}。`,
+          '',
+          ...(claimedLines.length > 0
+            ? ['### 本轮已从「待优化问题池」认领的优先修复目标（请优先完成并验证）', ...claimedLines, '']
+            : []),
+          ...(foundationBrief ? [foundationBrief, ''] : []),
+          ...(digestMd ? [digestMd, ''] : []),
+          ...(hotspotLines.length > 0 ? ['### 历史高危返工热点模块（优先核查）', ...hotspotLines, ''] : []),
+          ...(verifyLines.length > 0
+            ? [
+                '### 必过可执行验证器（合入门禁，Gate 4 会按改动模块在当前宿主机自动加跑对应 vitest / `go -C host test ./...` 回归测试）',
+                ...verifyLines,
+                '',
+              ]
+            : []),
+          ...(blacklistEntries.length > 0
+            ? [
+                '### 历史失败修改黑名单（严禁重复相同错误）',
+                ...blacklistEntries.map((b) => `  - ${neutralizeEmbeddedSlashCommands(JSON.stringify(b)).slice(0, 180)}`),
+                '',
+              ]
+            : []),
+          ...(opts.customFocus?.trim()
+            ? [`### 本次定向焦点：${neutralizeEmbeddedSlashCommands(opts.customFocus.trim())}`, '']
+            : []),
+          ...rulesSection,
+        ].join('\n');
+      }
 
       const started = await this.sessionService.startSessionForTask(candidateTask!, execProject, {
-        role: PROJECT_OPTIMIZER_ROLE,
+        role: stage1RoleName,
         harness: resolvedExec.harness,
         channelId: resolvedExec.channelId,
         model: resolvedExec.model,
         effort: resolvedExec.effort,
-        permissionLevel:
-          cfg.executionMode === 'main_dir_readonly_report' ? 'read_only' : 'auto_in_worktree',
+        permissionLevel: stage1Permission,
         initialPrompt: prompt,
         userVisiblePrompt: null,
         skipInitialUserEvent: true,
         preserveTaskStatus: true,
       });
+
+      const initialStages =
+        activePipelineMode === 'multi_agent_6role'
+          ? updatePipelineStage(createInitialPipelineStages(), 'scanner', {
+              status: 'running',
+              round: 0,
+              sessionId: started.id,
+              harness: resolvedExec.harness,
+              channelId: resolvedExec.channelId,
+              model: resolvedExec.model,
+              usedFallback: resolvedExec.usedFallback,
+              startedAt: now.toISOString(),
+            })
+          : [];
 
       await this.db.insert(projectOptimizationRuns).values({
         id: runId,
@@ -2978,6 +3718,11 @@ export class ProjectSelfOptimizationEngine {
         candidateTaskId,
         sessionId: started.id,
         auditDimension: chosenDim.slug,
+        featureNodeKey: chosenFeatureNode?.nodeKey ?? null,
+        featureNodeTitle: chosenFeatureNode?.title ?? null,
+        pipelineStage: activePipelineMode === 'multi_agent_6role' ? 'scanning' : 'implementing',
+        reworkRound: 0,
+        stagesJson: sanitizePgValue(initialStages) as OptimizationStageRecord[],
         branchName,
         worktreePath,
         harness: resolvedExec.harness,
@@ -2991,13 +3736,39 @@ export class ProjectSelfOptimizationEngine {
         deletions: 0,
         gateReportJson: sanitizePgValue({
           runKind: 'sandbox_repair',
+          pipelineMode: activePipelineMode,
           isVisibleUiTrack,
+          explicitFindingRun: Boolean(opts.findingIds && opts.findingIds.length > 0),
           claimedFindingIds: claimedFindings.map((f) => f.id),
+          lastStagePrompt: prompt.slice(0, 6000),
+          ...(chosenFeatureNode ? { featureNodeKey: chosenFeatureNode.nodeKey, nodeSelectionReason } : {}),
+          ...(baselineSync ? { baselineSync } : {}),
         }) as Record<string, unknown>,
-        summary: `隔离沙箱已启动（${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}${claimedFindings.length > 0 ? ` · 已认领问题池 ${claimedFindings.length} 项` : ''}${isVisibleUiTrack ? ' · 显性界面轨道' : ''}）`,
+        summary:
+          activePipelineMode === 'multi_agent_6role' && chosenFeatureNode
+            ? `6 角色流水线已启动 · ① 扫描 [${chosenFeatureNode.title}]（${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}${nodeSelectionReason ? ` · ${nodeSelectionReason}` : ''}）`
+            : `隔离沙箱已启动（${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}${claimedFindings.length > 0 ? ` · 已认领问题池 ${claimedFindings.length} 项` : ''}${isVisibleUiTrack ? ' · 显性界面轨道' : ''}）`,
         createdAt: now,
       });
       createdRunRow = true;
+
+      if (chosenFeatureNode) {
+        markedFeatureNodeKey = chosenFeatureNode.nodeKey;
+        await this.db
+          .update(projectFeatureNodes)
+          .set({
+            healthStatus: 'running',
+            lastRunId: runId,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(projectFeatureNodes.projectId, project.id),
+              eq(projectFeatureNodes.nodeKey, chosenFeatureNode.nodeKey),
+            ),
+          )
+          .catch(() => {});
+      }
 
       const shouldAdvanceCursor =
         (!explicitDimSlug || chosenDim.index === cfg.rotationCursor % dims.length) &&
@@ -3021,9 +3792,12 @@ export class ProjectSelfOptimizationEngine {
           projectId: project.id,
           candidateTaskId,
           sessionId: started.id,
+          pipelineMode: activePipelineMode,
+          featureNodeKey: chosenFeatureNode?.nodeKey ?? null,
           auditDimension: chosenDim.slug,
           disposalPolicy: effectiveDisposalPolicy,
           isVisibleUiTrack,
+          baselineSync,
           claimedFindingIds: claimedFindings.map((f) => f.id),
           executor: resolvedExec,
         },
@@ -3038,6 +3812,9 @@ export class ProjectSelfOptimizationEngine {
         .limit(1);
       return serializeProjectOptimizationRun(created!);
     } catch (launchErr) {
+      if (!createdRunRow && markedFeatureNodeKey) {
+        await this.restoreFeatureNodeAfterAbort(project.id, markedFeatureNodeKey).catch(() => {});
+      }
       // Never leak an orphaned physical worktree, claimed findings, or zombie `running` task when session launch fails.
       if (!createdRunRow && claimedFindings.length > 0) {
         await this.releaseClaimedFindings(runId, '隔离沙箱启动失败，已释放认领问题').catch(() => {});
@@ -3082,6 +3859,9 @@ export class ProjectSelfOptimizationEngine {
       .orderBy(desc(projectOptimizationRuns.createdAt))
       .limit(1);
     if (!run) return;
+    if (info.sessionId && run.sessionId && info.sessionId !== run.sessionId) {
+      return;
+    }
     if (this.verifyingRunIds.has(run.id)) return;
     this.verifyingRunIds.add(run.id);
     try {
@@ -3089,6 +3869,1622 @@ export class ProjectSelfOptimizationEngine {
     } finally {
       this.verifyingRunIds.delete(run.id);
     }
+  }
+
+  private async advanceMultiAgentPipelineStage(
+    run: ProjectOptimizationRunRow,
+    candidateTask: TaskRow,
+    info: { taskId: string; sessionId?: string; status: 'idle' | 'failed' },
+  ): Promise<boolean> {
+    const prevGateReport =
+      run.gateReportJson && typeof run.gateReportJson === 'object'
+        ? (run.gateReportJson as Record<string, unknown>)
+        : {};
+    if (prevGateReport.pipelineMode !== 'multi_agent_6role') {
+      return false;
+    }
+
+    const [runProject] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, run.projectId))
+      .limit(1);
+    if (!runProject) return false;
+
+    const [execProjectRow] =
+      candidateTask.projectId === runProject.id
+        ? [runProject]
+        : await this.db
+            .select()
+            .from(projects)
+            .where(eq(projects.id, candidateTask.projectId))
+            .limit(1);
+    const execProject = execProjectRow ?? runProject;
+
+    const cfg = await this.ensureConfig(run.projectId, { provisionResident: false });
+    const repoKey = canonicalProjectRepoKey(runProject);
+    const featureNodeRow = run.featureNodeKey
+      ? (
+          await this.db
+            .select()
+            .from(projectFeatureNodes)
+            .where(
+              and(
+                eq(projectFeatureNodes.projectId, run.projectId),
+                eq(projectFeatureNodes.nodeKey, run.featureNodeKey),
+              ),
+            )
+            .limit(1)
+        )[0] ?? null
+      : null;
+    const featureNode: ProjectFeatureNodeView = featureNodeRow
+      ? serializeFeatureNodeRow(featureNodeRow)
+      : {
+          id: 'pfn_fallback',
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey || run.auditDimension,
+          domainKey: 'core',
+          domainTitle: '核心模块',
+          domainOrder: 1,
+          nodeOrder: 1,
+          title: run.featureNodeTitle || run.auditDimension,
+          description: '',
+          sourceKind: 'synthesized',
+          defaultTrack: prevGateReport.isVisibleUiTrack === true ? 'ui_review_card' : 'auto_fix',
+          webPaths: [],
+          cloudPaths: [],
+          hostPaths: [],
+          testSuites: [],
+          userScenarios: [],
+          healthStatus: 'running',
+          healthScore: 85,
+          scanCount: 0,
+          repairCount: 0,
+          consecPatchCount: 0,
+          openFindingsCount: 0,
+          recentErrorSignals: 0,
+          cooldownUntil: null,
+          inCooldown: false,
+          lastScannedAt: null,
+          lastRunId: run.id,
+          lastSummary: '',
+          updatedAt: new Date().toISOString(),
+        };
+
+    const now = new Date();
+    const activeStage = (run.pipelineStage || 'scanning') as OptimizationPipelineStage;
+    const currentStages: OptimizationStageRecord[] = Array.isArray(run.stagesJson)
+      ? (run.stagesJson as OptimizationStageRecord[]).map((s) => ({ ...s }))
+      : createInitialPipelineStages();
+    const reworkRound = run.reworkRound ?? 0;
+    const claimedFindingIds = Array.isArray(prevGateReport.claimedFindingIds)
+      ? (prevGateReport.claimedFindingIds as unknown[]).filter((x): x is string => typeof x === 'string')
+      : [];
+    const isVisibleUiTrack =
+      run.auditDimension === 'web-visible-ui-ux' || prevGateReport.isVisibleUiTrack === true;
+    const baselineSync =
+      prevGateReport.baselineSync && typeof prevGateReport.baselineSync === 'object'
+        ? (prevGateReport.baselineSync as OptimizationBaselineSyncInfo)
+        : null;
+
+    const cleanupDiscard = async () => {
+      await this.releaseCandidateSessions(candidateTask, 'optimizer_discard');
+      if (this.taskService && candidateTask.mode === 'worktree') {
+        await this.taskService
+          .finishTask(candidateTask, 'discard', undefined, 'system:project-optimizer')
+          .catch(() => {});
+      }
+    };
+
+    const appendBlacklist = async (files: string[], reason: string) => {
+      const [row] = await this.db
+        .select({ failureBlacklistJson: projectOptimizationConfigs.failureBlacklistJson })
+        .from(projectOptimizationConfigs)
+        .where(eq(projectOptimizationConfigs.projectId, run.projectId))
+        .limit(1);
+      const prev = Array.isArray(row?.failureBlacklistJson) ? row!.failureBlacklistJson : [];
+      const next = [
+        ...prev.slice(-14),
+        {
+          at: new Date().toISOString(),
+          dimension: run.auditDimension,
+          featureNodeKey: run.featureNodeKey ?? null,
+          files: files.slice(0, 5),
+          reason: reason.slice(0, 220),
+        },
+      ];
+      await this.db
+        .update(projectOptimizationConfigs)
+        .set({ failureBlacklistJson: sanitizePgValue(next) as unknown[], updatedAt: new Date() })
+        .where(eq(projectOptimizationConfigs.projectId, run.projectId))
+        .catch(() => {});
+    };
+
+    const explicitCrossHostIds = new Set<string>();
+    const addCrossHostIfSameHost = (slot?: ExecutorFallbackSlot | null) => {
+      if (!slot || slot.channelId || !slot.hostId?.trim()) return;
+      if (slot.hostId.trim() === execProject.hostId) {
+        explicitCrossHostIds.add(execProject.hostId);
+      }
+    };
+    addCrossHostIfSameHost(cfg.primaryExecutor);
+    for (const fb of cfg.fallbackExecutors) addCrossHostIfSameHost(fb);
+    for (const r of OPTIMIZATION_AGENT_ROLES) addCrossHostIfSameHost(cfg.roleExecutors?.[r] ?? null);
+
+    const roleForStage = (st: OptimizationPipelineStage): OptimizationAgentRole => {
+      if (st === 'scanning') return 'scanner';
+      if (st === 'planning') return 'architect';
+      if (st === 'implementing') return 'implementer';
+      if (st === 'reviewing') return 'reviewer';
+      if (st === 'testing') return 'tester';
+      return 'evolver';
+    };
+
+    const computeStageDuration = (role: OptimizationAgentRole): number | null => {
+      const prev = currentStages.find((s) => s.role === role);
+      if (!prev?.startedAt) return null;
+      const ms = Date.now() - Date.parse(prev.startedAt);
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    };
+
+    const launchNextRole = async (params: {
+      nextRole: OptimizationAgentRole;
+      nextStage: OptimizationPipelineStage;
+      prompt: string;
+      stages: OptimizationStageRecord[];
+      gatePatch: Record<string, unknown>;
+      nextReworkRound: number;
+      summary: string;
+      excludedSlotKeys?: ReadonlySet<string>;
+    }) => {
+      // Pin subsequent role sessions to the SAME host holding the physical git worktree!
+      const resolved = await this.resolveExecutorForRole({
+        role: params.nextRole,
+        cfg,
+        project: execProject,
+        explicitCrossHostIds: new Set<string>(),
+        excludedSlotKeys: params.excludedSlotKeys,
+      });
+      const permLevel =
+        params.nextRole === 'implementer' || params.nextRole === 'tester'
+          ? cfg.executionMode === 'main_dir_readonly_report'
+            ? 'read_only'
+            : 'auto_in_worktree'
+          : 'read_only';
+      const started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
+        role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
+        harness: resolved.harness,
+        channelId: resolved.channelId,
+        model: resolved.model,
+        effort: resolved.effort,
+        permissionLevel: permLevel,
+        initialPrompt: params.prompt,
+        userVisiblePrompt: null,
+        skipInitialUserEvent: true,
+        preserveTaskStatus: true,
+      });
+      const startIso = new Date().toISOString();
+      const updatedStages = updatePipelineStage(params.stages, params.nextRole, {
+        status: 'running',
+        round: params.nextReworkRound,
+        sessionId: started.id,
+        harness: resolved.harness,
+        channelId: resolved.channelId,
+        model: resolved.model,
+        usedFallback: resolved.usedFallback,
+        startedAt: startIso,
+        completedAt: null,
+        durationMs: null,
+      });
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          sessionId: started.id,
+          pipelineStage: params.nextStage,
+          reworkRound: params.nextReworkRound,
+          stagesJson: sanitizePgValue(updatedStages) as OptimizationStageRecord[],
+          gateReportJson: sanitizePgValue({
+            ...prevGateReport,
+            ...params.gatePatch,
+            lastStagePrompt: params.prompt.slice(0, 6000),
+          }) as Record<string, unknown>,
+          status: 'running',
+          summary: params.summary,
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
+    };
+
+    const loadClaimedLines = async (): Promise<string[]> => {
+      if (claimedFindingIds.length === 0) return [];
+      const rows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(inArray(projectOptimizationFindings.id, claimedFindingIds))
+        .catch(() => [] as ProjectOptimizationFindingRow[]);
+      return rows.map((f, idx) => {
+        const files = Array.isArray(f.filePathsJson)
+          ? (f.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+          : [];
+        return [
+          `  ${idx + 1}. **[${f.severity.toUpperCase()} · ${f.surface}] ${neutralizeEmbeddedSlashCommands(f.title)}**`,
+          `     - 目标文件：${files.map((p) => `\`${p}\``).join(', ')}`,
+          `     - 问题描述：${neutralizeEmbeddedSlashCommands(f.description || '').slice(0, 320)}`,
+          ...(f.evidence ? [`     - 源码实证：${neutralizeEmbeddedSlashCommands(f.evidence).slice(0, 220)}`] : []),
+        ].join('\n');
+      });
+    };
+
+    const fetchNormalizedDiff = async () => {
+      if (!this.taskService) {
+        return {
+          diffFiles: [] as Array<{ path: string; status?: string; patch: string; additions: number; deletions: number }>,
+          touchedPaths: [] as string[],
+          totalAdditions: 0,
+          totalDeletions: 0,
+          diffError: 'task_service_unavailable' as string | null,
+        };
+      }
+      try {
+        const diff = await this.taskService.getDiff(candidateTask);
+        const diffFiles = (Array.isArray(diff.files) ? diff.files : []).map((f) => {
+          const rec = f && typeof f === 'object' ? (f as Record<string, unknown>) : {};
+          return {
+            path: String(rec.path ?? rec.filePath ?? rec.newPath ?? '')
+              .trim()
+              .replace(/\\/g, '/'),
+            status: typeof rec.status === 'string' ? rec.status : undefined,
+            patch: formatDiffFilePatch(rec),
+            additions: Number(rec.additions ?? 0),
+            deletions: Number(rec.deletions ?? 0),
+          };
+        });
+        const touchedPaths = diffFiles.map((f) => f.path).filter(Boolean);
+        return {
+          diffFiles,
+          touchedPaths,
+          totalAdditions: Number(diff.totalAdditions ?? 0),
+          totalDeletions: Number(diff.totalDeletions ?? 0),
+          diffError: null as string | null,
+        };
+      } catch (err) {
+        return {
+          diffFiles: [] as Array<{ path: string; status?: string; patch: string; additions: number; deletions: number }>,
+          touchedPaths: [] as string[],
+          totalAdditions: 0,
+          totalDeletions: 0,
+          diffError:
+            (err instanceof Error ? err.message : String(err)).slice(0, 300) || 'get_diff_failed',
+        };
+      }
+    };
+
+    const finalizeStage6Disposal = async (
+      evolverFeedback: EvolverFeedbackArtifact | null,
+      evolverStageNote: string,
+    ) => {
+      const stagesDone = updatePipelineStage(currentStages, 'evolver', {
+        status: 'passed',
+        round: reworkRound,
+        verdict: evolverFeedback ? 'DISTILLED' : 'DETERMINISTIC',
+        summary: evolverFeedback?.summary || evolverStageNote,
+        artifactJson: evolverFeedback
+          ? (sanitizePgValue(evolverFeedback) as unknown as Record<string, unknown>)
+          : null,
+        completedAt: new Date().toISOString(),
+        durationMs: computeStageDuration('evolver'),
+      });
+
+      const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const verifiedDiff = (prevGateReport.verifiedDiffMeta ?? null) as {
+        touchedPaths?: string[];
+        totalAdditions?: number;
+        totalDeletions?: number;
+        gate3Passed?: boolean;
+        gate4Passed?: boolean;
+      } | null;
+      const touchedPaths = Array.isArray(verifiedDiff?.touchedPaths)
+        ? verifiedDiff!.touchedPaths
+        : Array.isArray((prevGateReport.gate1Diff as { touchedFiles?: unknown } | undefined)?.touchedFiles)
+          ? ((prevGateReport.gate1Diff as { touchedFiles: string[] }).touchedFiles ?? [])
+          : [];
+      const totalAdditions = verifiedDiff?.totalAdditions ?? run.additions ?? 0;
+      const totalDeletions = verifiedDiff?.totalDeletions ?? run.deletions ?? 0;
+      const gate3Passed = verifiedDiff?.gate3Passed !== false;
+      const gate4Passed = verifiedDiff?.gate4Passed !== false;
+
+      // Record distilled engineering lesson into `learning_items` (`proposed` project rule) when Evolver surfaced one
+      if (evolverFeedback?.lessonTitle && evolverFeedback?.lessonRuleMarkdown) {
+        const slugBase = evolverFeedback.lessonTitle
+          .toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 48);
+        const slug = `opt-6role-${slugBase || crypto.randomUUID().slice(0, 8)}`;
+        await this.db
+          .insert(learningItems)
+          .values({
+            id: `lrn_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            scope: 'project',
+            scopeKey: run.projectId,
+            category: 'project_rule',
+            projectId: run.projectId,
+            hostId: run.hostId ?? candidateTask.hostId,
+            sourceTaskId: candidateTask.id,
+            sourceSessionId: run.sessionId ?? null,
+            kind: 'rule',
+            slug,
+            title: evolverFeedback.lessonTitle,
+            targetPath: `.agents/rules/${slug}.md`,
+            problemSummary: evolverFeedback.lessonRootCause || '',
+            rootCause: evolverFeedback.lessonRootCause || '',
+            fixSummary: evolverFeedback.lessonFixSummary || '',
+            contentMarkdown: evolverFeedback.lessonRuleMarkdown,
+            confidence: reworkRound > 0 ? 82 : 74,
+            evidenceJson: sanitizePgValue([
+              {
+                source: 'evolver_6role',
+                runId: run.id,
+                featureNodeKey: run.featureNodeKey ?? null,
+                reworkRound,
+              },
+            ]) as unknown[],
+            status: 'proposed',
+            injectionTier: 'domain_triggered',
+            triggerGlobsJson: sanitizePgValue(touchedPaths.slice(0, 6)) as string[],
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .onConflictDoNothing()
+          .catch(() => {});
+      }
+
+      // Same-file proliferation damping: drop deferred findings targeting files already patched in this run
+      const touchedLowerSet = new Set(touchedPaths.map((p) => p.toLowerCase()));
+      let discoveredCount = 0;
+      if (evolverFeedback?.deferredFindings && evolverFeedback.deferredFindings.length > 0) {
+        const damped = evolverFeedback.deferredFindings
+          .filter((df) => {
+            const first = (df.filePaths[0] ?? '').toLowerCase();
+            return first && !touchedLowerSet.has(first);
+          })
+          .map((df) => ({
+            auditDimension: run.auditDimension,
+            surface: df.surface ?? 'boundary',
+            disposalTrack: df.disposalTrack ?? 'auto_fix',
+            severity: df.severity ?? 'medium',
+            title: df.title,
+            description: df.description,
+            evidence: df.evidence ?? '',
+            filePaths: df.filePaths,
+          }));
+        if (damped.length > 0) {
+          const ing = await this.ingestParsedFindings({
+            projectId: run.projectId,
+            canonicalRepoKey: repoKey,
+            sourceRunId: run.id,
+            parsed: damped,
+          }).catch(() => ({ insertedCount: 0 }));
+          discoveredCount = ing.insertedCount;
+        }
+      }
+
+      const finalSummaryText =
+        evolverFeedback?.summary ||
+        planSpec?.title ||
+        `${featureNode.title} 6 角色流水线优化完成`;
+
+      const gateReport: Record<string, unknown> = {
+        ...prevGateReport,
+        ...(evolverFeedback ? { evolverFeedback } : {}),
+        ...(discoveredCount > 0 ? { discoveredFindingsCount: discoveredCount } : {}),
+        aiSummary: finalSummaryText,
+      };
+
+      const mustReviewCard =
+        planSpec?.changeKind === 'ui_ux' ||
+        planSpec?.changeKind === 'arch_consolidation' ||
+        (isVisibleUiTrack && cfg.uiDisposalPolicy === 'review_card') ||
+        cfg.disposalPolicy === 'review_card' ||
+        run.disposalPolicy === 'review_card' ||
+        !gate3Passed ||
+        !gate4Passed ||
+        baselineSync?.status === 'diverged';
+
+      const canAutoMerge =
+        !mustReviewCard &&
+        candidateTask.mode === 'worktree' &&
+        Boolean(this.taskService);
+
+      if (canAutoMerge) {
+        try {
+          await this.releaseCandidateSessions(candidateTask, 'optimizer_auto_merge');
+          const commitMsg = `chore(self-optimize): verified 6-agent optimization [${featureNode.nodeKey}]`;
+          const finishRes = await this.taskService!.finishTask(
+            candidateTask,
+            'merge',
+            commitMsg,
+            'system:project-optimizer',
+          );
+          const pickSha = (...vals: unknown[]): string | null => {
+            for (const v of vals) {
+              if (typeof v === 'string' && v.trim()) return v.trim();
+            }
+            return null;
+          };
+          const mergedSha = pickSha(
+            finishRes.result?.mergedHead,
+            finishRes.result?.commitSha,
+            finishRes.result?.mergeCommit,
+            finishRes.result?.sha,
+          );
+          const resolvedIds = await this.resolveClaimedFindings(run.id, mergedSha).catch(() => []);
+          if (resolvedIds.length > 0) {
+            gateReport.resolvedFindingIds = resolvedIds;
+          }
+          await this.updateFeatureNodeOnOutcome({
+            projectId: run.projectId,
+            nodeKey: run.featureNodeKey,
+            runId: run.id,
+            outcome: 'merged',
+            changeKind: planSpec?.changeKind ?? null,
+            healthScore: evolverFeedback?.nodeHealthScore ?? 92,
+            summary: finalSummaryText,
+          }).catch(() => {});
+          await this.db
+            .update(projectOptimizationRuns)
+            .set({
+              status: 'auto_merged',
+              pipelineStage: 'settled',
+              stagesJson: sanitizePgValue(stagesDone) as OptimizationStageRecord[],
+              touchedFilesCount: touchedPaths.length,
+              additions: totalAdditions,
+              deletions: totalDeletions,
+              gateReportJson: sanitizePgValue(gateReport) as Record<string, unknown>,
+              summary: `6 角色全绿自动合入（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}）：${finalSummaryText.slice(0, 150)}`,
+              mergedCommitSha: mergedSha,
+              completedAt: new Date(),
+            })
+            .where(eq(projectOptimizationRuns.id, run.id));
+          return;
+        } catch (mergeErr) {
+          const errMsg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
+          const fallbackReason = `6 角色审核与门禁全绿，但自动合入遇阻（${errMsg.slice(0, 120)}），已保留沙箱转为待人工确认卡片`;
+          const pendingApprovalId = await this.createOptimizationReviewApproval({
+            run: { ...run, stagesJson: stagesDone },
+            candidateTask,
+            touchedPaths,
+            totalAdditions,
+            totalDeletions,
+            gateReport,
+            aiSummary: finalSummaryText,
+            holdReason: fallbackReason,
+          }).catch(() => null);
+          await this.updateFeatureNodeOnOutcome({
+            projectId: run.projectId,
+            nodeKey: run.featureNodeKey,
+            runId: run.id,
+            outcome: 'review_ready',
+            healthScore: evolverFeedback?.nodeHealthScore ?? 88,
+            summary: fallbackReason,
+          }).catch(() => {});
+          await this.db
+            .update(projectOptimizationRuns)
+            .set({
+              status: 'review_ready',
+              pipelineStage: 'settled',
+              stagesJson: sanitizePgValue(stagesDone) as OptimizationStageRecord[],
+              touchedFilesCount: touchedPaths.length,
+              additions: totalAdditions,
+              deletions: totalDeletions,
+              gateReportJson: sanitizePgValue({
+                ...gateReport,
+                ...(pendingApprovalId ? { pendingApprovalId } : {}),
+                autoMergeFallback: { conflictOrError: errMsg.slice(0, 300) },
+              }) as Record<string, unknown>,
+              summary: fallbackReason,
+              completedAt: new Date(),
+            })
+            .where(eq(projectOptimizationRuns.id, run.id));
+          return;
+        }
+      }
+
+      const holdReason =
+        baselineSync?.status === 'diverged'
+          ? `本地分支与 origin/${candidateTask.baseBranch || 'main'} 存在分叉（领先 ${baselineSync.localAhead} / 落后 ${baselineSync.remoteAhead}），6 角色验证已全绿，安全转为人工确认卡片`
+          : planSpec?.changeKind === 'arch_consolidation'
+            ? '跨模块架构收敛提案已通过 6 角色审核与定向测试，待人工审查 Diff 后确认合入'
+            : planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack
+              ? '显性 UI/交互升级已通过 6 角色审核与定向测试，待人工审查 Diff 后确认合入'
+              : !gate3Passed
+                ? `改动规模超出自动合入预算（${touchedPaths.length} 文件/+${totalAdditions} 行），安全转为人工确认卡片`
+                : '已完成 6 角色协作与四重门禁校验，待人工审查回执与 Diff 后确认合入';
+      const pendingApprovalId = await this.createOptimizationReviewApproval({
+        run: { ...run, stagesJson: stagesDone },
+        candidateTask,
+        touchedPaths,
+        totalAdditions,
+        totalDeletions,
+        gateReport,
+        aiSummary: finalSummaryText,
+        holdReason,
+      }).catch(() => null);
+      await this.updateFeatureNodeOnOutcome({
+        projectId: run.projectId,
+        nodeKey: run.featureNodeKey,
+        runId: run.id,
+        outcome: 'review_ready',
+        healthScore: evolverFeedback?.nodeHealthScore ?? 88,
+        summary: finalSummaryText,
+      }).catch(() => {});
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          status: 'review_ready',
+          pipelineStage: 'settled',
+          disposalPolicy: 'review_card',
+          stagesJson: sanitizePgValue(stagesDone) as OptimizationStageRecord[],
+          touchedFilesCount: touchedPaths.length,
+          additions: totalAdditions,
+          deletions: totalDeletions,
+          gateReportJson: sanitizePgValue({
+            ...gateReport,
+            ...(pendingApprovalId ? { pendingApprovalId } : {}),
+          }) as Record<string, unknown>,
+          summary: `${holdReason}：${finalSummaryText.slice(0, 120)}`,
+          completedAt: new Date(),
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
+    };
+
+    // ==================== Handle Role Failure with 1-Time Fallback Retry ====================
+    if (info.status === 'failed') {
+      if (activeStage === 'feedback') {
+        await finalizeStage6Disposal(
+          null,
+          '反馈 Agent 会话异常，已由云端确定性完成节点健康度回写与提案收口（已验证改动未丢失）',
+        );
+        return true;
+      }
+      const failedRole = roleForStage(activeStage);
+      const stageRetries =
+        prevGateReport.stageRetries && typeof prevGateReport.stageRetries === 'object'
+          ? { ...(prevGateReport.stageRetries as Record<string, number>) }
+          : {};
+      const priorRetries = Number(stageRetries[failedRole] ?? 0);
+      const prevStageEntry = currentStages.find((s) => s.role === failedRole);
+      const failedSlotKey = prevStageEntry?.harness && prevStageEntry?.model
+        ? `${execProject.hostId}::${prevStageEntry.harness.toLowerCase()}::${prevStageEntry.channelId || 'native'}::${prevStageEntry.model.toLowerCase()}`
+        : null;
+      const lastPrompt =
+        typeof prevGateReport.lastStagePrompt === 'string' && prevGateReport.lastStagePrompt.trim()
+          ? prevGateReport.lastStagePrompt
+          : null;
+
+      if (priorRetries < 1 && failedSlotKey && lastPrompt) {
+        try {
+          const excluded = new Set<string>([failedSlotKey]);
+          const altExec = await this.resolveExecutorForRole({
+            role: failedRole,
+            cfg,
+            project: execProject,
+            explicitCrossHostIds: new Set<string>(),
+            excludedSlotKeys: excluded,
+          });
+          const altKey = `${execProject.hostId}::${altExec.harness.toLowerCase()}::${altExec.channelId || 'native'}::${altExec.model.toLowerCase()}`;
+          if (altKey !== failedSlotKey) {
+            stageRetries[failedRole] = priorRetries + 1;
+            await launchNextRole({
+              nextRole: failedRole,
+              nextStage: activeStage,
+              prompt: lastPrompt,
+              stages: currentStages,
+              gatePatch: { stageRetries },
+              nextReworkRound: reworkRound,
+              summary: `阶段 ${failedRole} 遭遇执行异常，已自动切换备选模型 ${altExec.harness}/${altExec.model} 重试…`,
+              excludedSlotKeys: excluded,
+            });
+            return true;
+          }
+        } catch {
+          // Fall through to honest failure below
+        }
+      }
+
+      const failedStages = updatePipelineStage(currentStages, failedRole, {
+        status: 'failed',
+        round: reworkRound,
+        verdict: 'SESSION_FAILED',
+        summary: '角色会话执行失败且无可用备选重试',
+        completedAt: now.toISOString(),
+        durationMs: computeStageDuration(failedRole),
+      });
+      await cleanupDiscard();
+      await this.releaseClaimedFindings(run.id, `角色 ${failedRole} 执行会话异常失败`).catch(() => {});
+      await this.updateFeatureNodeOnOutcome({
+        projectId: run.projectId,
+        nodeKey: run.featureNodeKey,
+        runId: run.id,
+        outcome: 'failed',
+        summary: `阶段 ${failedRole} 执行异常失败`,
+      }).catch(() => {});
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          status: 'gate_failed',
+          pipelineStage: 'settled',
+          stagesJson: sanitizePgValue(failedStages) as OptimizationStageRecord[],
+          summary: `6 角色流水线在阶段 ${failedRole} 执行失败，已回收沙箱并释放认领问题`,
+          gateReportJson: sanitizePgValue({
+            ...prevGateReport,
+            sessionFailed: true,
+            failedRole,
+          }) as Record<string, unknown>,
+          completedAt: now,
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
+      return true;
+    }
+
+    const fullAssistantText = await this.extractSessionFullAssistantText(
+      candidateTask.id,
+      run.sessionId,
+    ).catch(() => '');
+    const aiExcerpt = this.compactAssistantExcerpt(fullAssistantText);
+
+    // ==================== Stage 1: ① Scanner ====================
+    if (activeStage === 'scanning') {
+      let scanReport = parseScanReportFromText(fullAssistantText);
+      if (!scanReport) {
+        const probe = await fetchNormalizedDiff();
+        if (probe.diffError !== null || probe.touchedPaths.length > 0) {
+          // Legacy single-turn mock harness or direct-edit turn -> delegate seamlessly to 4-Gate verifier
+          return false;
+        }
+        if (claimedFindingIds.length > 0) {
+          scanReport = {
+            verdict: 'NEEDS_OPTIMIZATION',
+            healthScore: 70,
+            summary: aiExcerpt || '围绕已认领问题池条目进入方案设计与修复',
+            findings: [],
+          };
+        } else {
+          scanReport = {
+            verdict: 'HEALTHY_NOOP',
+            healthScore: 95,
+            summary: aiExcerpt || '功能节点主链路健康，无需修改',
+            findings: [],
+          };
+        }
+      }
+
+      if (
+        scanReport.verdict === 'HEALTHY_NOOP' &&
+        prevGateReport.explicitFindingRun !== true
+      ) {
+        let stagesDone = updatePipelineStage(currentStages, 'scanner', {
+          status: 'passed',
+          round: 0,
+          verdict: 'HEALTHY_NOOP',
+          summary: scanReport.summary,
+          artifactJson: sanitizePgValue(scanReport) as unknown as Record<string, unknown>,
+          completedAt: now.toISOString(),
+          durationMs: computeStageDuration('scanner'),
+        });
+        for (const skipRole of ['architect', 'implementer', 'reviewer', 'tester'] as const) {
+          stagesDone = updatePipelineStage(stagesDone, skipRole, {
+            status: 'skipped',
+            round: 0,
+            verdict: 'SKIPPED_HEALTHY',
+            summary: '① 扫描判定功能节点健康，免打扰跳过',
+          });
+        }
+        stagesDone = updatePipelineStage(stagesDone, 'evolver', {
+          status: 'passed',
+          round: 0,
+          verdict: 'COOLDOWN_24H',
+          summary: `节点已置入 24 小时健康冷却期（健康分 ${scanReport.healthScore}）`,
+          completedAt: now.toISOString(),
+          durationMs: 0,
+        });
+        await cleanupDiscard();
+        await this.releaseClaimedFindings(run.id, '① 扫描判定功能节点健康无需修改').catch(() => {});
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'healthy_noop',
+          healthScore: scanReport.healthScore,
+          summary: scanReport.summary,
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'clean_noop',
+            pipelineStage: 'settled',
+            stagesJson: sanitizePgValue(stagesDone) as OptimizationStageRecord[],
+            gateReportJson: sanitizePgValue({
+              ...prevGateReport,
+              scanReport,
+              aiSummary: scanReport.summary,
+              gate1Diff: { passed: true, noop: true, healthyEarlyStop: true },
+            }) as Record<string, unknown>,
+            summary: `① 扫描判定 [${featureNode.title}] 健康（${scanReport.healthScore}分），已秒停免打扰并置入 24h 冷却期：${scanReport.summary.slice(0, 120)}`,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      const stagesAfterScan = updatePipelineStage(currentStages, 'scanner', {
+        status: 'passed',
+        round: 0,
+        verdict: scanReport.verdict,
+        summary: scanReport.summary,
+        artifactJson: sanitizePgValue(scanReport) as unknown as Record<string, unknown>,
+        completedAt: now.toISOString(),
+        durationMs: computeStageDuration('scanner'),
+      });
+      const [claimedLines, foundationBrief] = await Promise.all([
+        loadClaimedLines(),
+        this.bridge.buildFoundationBriefMarkdown().catch(() => ''),
+      ]);
+      const archPrompt = buildArchitectRolePrompt({
+        projectName: runProject.name,
+        featureNode,
+        scanReport,
+        claimedLines,
+        foundationBrief,
+      });
+      await launchNextRole({
+        nextRole: 'architect',
+        nextStage: 'planning',
+        prompt: archPrompt,
+        stages: stagesAfterScan,
+        gatePatch: { scanReport },
+        nextReworkRound: 0,
+        summary: `② 方案设计中 [${featureNode.title}]（① 扫描发现 ${scanReport.findings.length || claimedFindingIds.length} 项高价值改进点）`,
+      });
+      return true;
+    }
+
+    // ==================== Stage 2: ② Architect ====================
+    if (activeStage === 'planning') {
+      const scanReport = (prevGateReport.scanReport ?? null) as ScanReportArtifact | null;
+      let planSpec = parsePlanSpecFromText(fullAssistantText, featureNode);
+      if (!planSpec) {
+        const inferredFiles = Array.from(
+          new Set(
+            (scanReport?.findings ?? []).flatMap((f) => f.filePaths).filter(Boolean),
+          ),
+        );
+        planSpec = {
+          changeKind:
+            scanReport?.verdict === 'NEEDS_ARCH_CONSOLIDATION' || featureNode.consecPatchCount >= 3
+              ? 'arch_consolidation'
+              : featureNode.defaultTrack === 'ui_review_card' || isVisibleUiTrack
+                ? 'ui_ux'
+                : 'bug_boundary',
+          title: scanReport?.findings[0]?.title || `${featureNode.title} 根因优化`,
+          rootCause: aiExcerpt || scanReport?.summary || '修复扫描发现的根因缺陷',
+          antiBandAidCheck: '围绕功能节点根因做单一清晰收敛，不叠加微补丁',
+          allowedFiles:
+            inferredFiles.length > 0
+              ? inferredFiles
+              : [...featureNode.webPaths, ...featureNode.cloudPaths, ...featureNode.hostPaths].slice(
+                  0,
+                  8,
+                ),
+          nonGoals: ['不改动无关模块'],
+          sevenStateContract: '覆盖正常、空态、错误与边界恢复路径',
+          targetedTests: featureNode.testSuites.slice(0, 3),
+        };
+      }
+      if (
+        (scanReport?.verdict === 'NEEDS_ARCH_CONSOLIDATION' || featureNode.consecPatchCount >= 3) &&
+        planSpec.changeKind !== 'ui_ux'
+      ) {
+        planSpec.changeKind = 'arch_consolidation';
+      }
+
+      const stagesAfterArch = updatePipelineStage(currentStages, 'architect', {
+        status: 'passed',
+        round: 0,
+        verdict: planSpec.changeKind,
+        summary: `${planSpec.title}（白名单 ${planSpec.allowedFiles.length} 个路径）`,
+        artifactJson: sanitizePgValue(planSpec) as unknown as Record<string, unknown>,
+        completedAt: now.toISOString(),
+        durationMs: computeStageDuration('architect'),
+      });
+      const implPrompt = buildImplementerRolePrompt({
+        projectName: runProject.name,
+        branchName: run.branchName ?? null,
+        featureNode,
+        planSpec,
+        reworkRound: 0,
+      });
+      await launchNextRole({
+        nextRole: 'implementer',
+        nextStage: 'implementing',
+        prompt: implPrompt,
+        stages: stagesAfterArch,
+        gatePatch: { planSpec },
+        nextReworkRound: 0,
+        summary: `③ 代码修复实施中 [${featureNode.title}]（${planSpec.changeKind} · ${planSpec.title.slice(0, 60)}）`,
+      });
+      return true;
+    }
+
+    // ==================== Stage 3: ③ Implementer ====================
+    if (activeStage === 'implementing') {
+      const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const implReport = parseImplementReportFromText(fullAssistantText);
+      const { diffFiles, touchedPaths, totalAdditions, totalDeletions, diffError } =
+        await fetchNormalizedDiff();
+
+      if (diffError) {
+        const missingWorktree =
+          /no such file|does not exist|not a git repository|enoent|removed/i.test(diffError);
+        if (missingWorktree) {
+          await this.releaseClaimedFindings(run.id, `沙箱目录不可用：${diffError.slice(0, 120)}`).catch(() => {});
+          await this.updateFeatureNodeOnOutcome({
+            projectId: run.projectId,
+            nodeKey: run.featureNodeKey,
+            runId: run.id,
+            outcome: 'failed',
+            summary: diffError,
+          }).catch(() => {});
+          await this.db
+            .update(projectOptimizationRuns)
+            .set({
+              status: 'gate_failed',
+              pipelineStage: 'settled',
+              summary: `隔离沙箱目录不可用（${diffError.slice(0, 120)}）`,
+              completedAt: new Date(),
+            })
+            .where(eq(projectOptimizationRuns.id, run.id));
+          return true;
+        }
+        const holdReason = `阶段 ③ 获取沙箱 Diff 异常（${diffError.slice(0, 120)}），已保留沙箱待人工检查`;
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'review_ready',
+            pipelineStage: 'settled',
+            summary: holdReason,
+            gateReportJson: sanitizePgValue({
+              ...prevGateReport,
+              gate1Diff: { passed: false, infraError: true, error: diffError },
+            }) as Record<string, unknown>,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      if (touchedPaths.length === 0 && reworkRound === 0) {
+        const stagesNoop = updatePipelineStage(currentStages, 'implementer', {
+          status: 'passed',
+          round: 0,
+          verdict: 'NO_CHANGES',
+          summary: implReport?.summary || aiExcerpt || '实施阶段确认无需修改代码',
+          completedAt: now.toISOString(),
+          durationMs: computeStageDuration('implementer'),
+        });
+        await cleanupDiscard();
+        await this.releaseClaimedFindings(run.id, '③ 修复阶段未产生代码变更').catch(() => {});
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'healthy_noop',
+          healthScore: 92,
+          summary: implReport?.summary || '实施阶段复核确认无需代码修改',
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'clean_noop',
+            pipelineStage: 'settled',
+            stagesJson: sanitizePgValue(stagesNoop) as OptimizationStageRecord[],
+            summary: `③ 修复阶段复核确认 [${featureNode.title}] 无需代码修改，已清理沙箱`,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      const coChangeCompanions = cfg.invariants.coChangePairs.flatMap((p) => p.requiredAny);
+      const outOfScopeFiles = planSpec
+        ? findOutOfScopeTouchedFiles(
+            touchedPaths,
+            planSpec.allowedFiles,
+            isTestFilePath,
+            ['CLAUDE.md', 'GEMINI.md', ...coChangeCompanions],
+          )
+        : [];
+      const diffStatLines = diffFiles.map(
+        (f) => `\`${f.path}\` (+${f.additions}/-${f.deletions})`,
+      );
+      let diffExcerpt = '';
+      for (const df of diffFiles) {
+        const chunk = `--- ${df.path} (+${df.additions}/-${df.deletions})\n${df.patch.slice(0, 2600)}\n`;
+        if (diffExcerpt.length + chunk.length > 13_500) break;
+        diffExcerpt += chunk;
+      }
+
+      const stagesAfterImpl = updatePipelineStage(currentStages, 'implementer', {
+        status: 'passed',
+        round: reworkRound,
+        verdict: `TOUCHED_${touchedPaths.length}_FILES`,
+        summary:
+          implReport?.summary ||
+          aiExcerpt ||
+          `改动 ${touchedPaths.length} 个文件 (+${totalAdditions}/-${totalDeletions})`,
+        artifactJson: sanitizePgValue({
+          summary: implReport?.summary || aiExcerpt || '',
+          touchedFiles: touchedPaths.slice(0, 20),
+          selfTestNotes: implReport?.selfTestNotes || '',
+        }) as Record<string, unknown>,
+        completedAt: now.toISOString(),
+        durationMs: computeStageDuration('implementer'),
+      });
+
+      const reviewerPrompt = buildReviewerRolePrompt({
+        projectName: runProject.name,
+        featureNode,
+        planSpec:
+          planSpec ?? {
+            changeKind: 'bug_boundary',
+            title: featureNode.title,
+            rootCause: '',
+            antiBandAidCheck: '',
+            allowedFiles: [],
+            nonGoals: [],
+            sevenStateContract: '',
+            targetedTests: [],
+          },
+        diffStatLines,
+        diffExcerpt,
+        outOfScopeFiles,
+        reworkRound,
+      });
+      await launchNextRole({
+        nextRole: 'reviewer',
+        nextStage: 'reviewing',
+        prompt: reviewerPrompt,
+        stages: stagesAfterImpl,
+        gatePatch: {
+          outOfScopeFiles,
+          implementReport: implReport,
+        },
+        nextReworkRound: reworkRound,
+        summary: `④ 独立双轴盲审中 [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}` : ''}）`,
+      });
+      return true;
+    }
+
+    // ==================== Stage 4: ④ Reviewer ====================
+    if (activeStage === 'reviewing') {
+      const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const outOfScopeFiles = Array.isArray(prevGateReport.outOfScopeFiles)
+        ? (prevGateReport.outOfScopeFiles as string[])
+        : [];
+      const parsedReview = parseReviewVerdictFromText(fullAssistantText);
+      const reviewVerdict: ReviewVerdictArtifact = parsedReview ?? {
+        verdict: outOfScopeFiles.length > 0 ? 'REWORK' : 'PASS',
+        summary: aiExcerpt || '盲审完成',
+        scopeOk: outOfScopeFiles.length === 0,
+        antiBandAidOk: true,
+        issues: [],
+      };
+      if (outOfScopeFiles.length > 0) {
+        reviewVerdict.verdict = 'REWORK';
+        reviewVerdict.scopeOk = false;
+        reviewVerdict.issues = [
+          `存在超出方案白名单 allowedFiles 的生产文件改动：${outOfScopeFiles.join(', ')}（请还原越界文件或严格收敛在白名单内）`,
+          ...reviewVerdict.issues,
+        ];
+      }
+
+      if (reviewVerdict.verdict === 'REWORK') {
+        if (reworkRound < MAX_PIPELINE_REWORK_ROUNDS && planSpec) {
+          const nextRound = reworkRound + 1;
+          const stagesRework = updatePipelineStage(currentStages, 'reviewer', {
+            status: 'rework',
+            round: reworkRound,
+            verdict: 'REWORK',
+            summary: reviewVerdict.summary || reviewVerdict.issues[0] || '审核打回返工',
+            artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
+            completedAt: now.toISOString(),
+            durationMs: computeStageDuration('reviewer'),
+          });
+          const reworkPrompt = buildImplementerRolePrompt({
+            projectName: runProject.name,
+            branchName: run.branchName ?? null,
+            featureNode,
+            planSpec,
+            reworkRound: nextRound,
+            reworkSource: 'reviewer',
+            reworkIssues:
+              reviewVerdict.issues.length > 0
+                ? reviewVerdict.issues
+                : [reviewVerdict.summary || '请依据审核意见修正问题'],
+          });
+          await launchNextRole({
+            nextRole: 'implementer',
+            nextStage: 'implementing',
+            prompt: reworkPrompt,
+            stages: stagesRework,
+            gatePatch: { lastReviewVerdict: reviewVerdict },
+            nextReworkRound: nextRound,
+            summary: `③ 审核打回返工（第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 100)}`,
+          });
+          return true;
+        }
+
+        // Rework cap reached -> honest abort
+        let stagesAborted = updatePipelineStage(currentStages, 'reviewer', {
+          status: 'failed',
+          round: reworkRound,
+          verdict: 'REWORK_LIMIT_REACHED',
+          summary: `返工已达上限 ${MAX_PIPELINE_REWORK_ROUNDS} 轮仍未通过盲审：${reviewVerdict.issues[0] || reviewVerdict.summary}`,
+          artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
+          completedAt: now.toISOString(),
+          durationMs: computeStageDuration('reviewer'),
+        });
+        stagesAborted = updatePipelineStage(stagesAborted, 'tester', {
+          status: 'skipped',
+          round: reworkRound,
+          summary: '审核超返工上限，中止流水线',
+        });
+        stagesAborted = updatePipelineStage(stagesAborted, 'evolver', {
+          status: 'skipped',
+          round: reworkRound,
+          summary: '审核超返工上限，中止流水线',
+        });
+        const failMsg = `④ 审核 Agent 连续打回已达返工上限 (${MAX_PIPELINE_REWORK_ROUNDS} 轮)，已诚实中止并回收沙箱：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 140)}`;
+        await appendBlacklist(planSpec?.allowedFiles ?? [], failMsg);
+        await this.releaseClaimedFindings(run.id, failMsg).catch(() => {});
+        await cleanupDiscard();
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'failed',
+          summary: failMsg,
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'gate_failed',
+            pipelineStage: 'settled',
+            stagesJson: sanitizePgValue(stagesAborted) as OptimizationStageRecord[],
+            gateReportJson: sanitizePgValue({
+              ...prevGateReport,
+              reviewVerdict,
+              reworkLimitExceeded: true,
+            }) as Record<string, unknown>,
+            summary: failMsg,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      // Reviewer PASS -> Snapshot production file hashes before launching ⑤ Tester
+      const { diffFiles, touchedPaths } = await fetchNormalizedDiff();
+      const preTesterProdHashes: Record<string, string> = {};
+      for (const df of diffFiles) {
+        if (!df.path || isTestFilePath(df.path)) continue;
+        preTesterProdHashes[df.path] = crypto
+          .createHash('sha256')
+          .update(df.patch)
+          .digest('hex')
+          .slice(0, 16);
+      }
+
+      const targetedCmds = deriveDiffTargetedTestCommands(
+        runProject,
+        touchedPaths,
+        cfg.verifyCommands,
+        featureNode.testSuites,
+      );
+      const recommendedTestCommands = Array.from(
+        new Set([...cfg.verifyCommands, ...targetedCmds, ...(planSpec?.targetedTests ?? [])]),
+      ).slice(0, 6);
+
+      const stagesAfterReview = updatePipelineStage(currentStages, 'reviewer', {
+        status: 'passed',
+        round: reworkRound,
+        verdict: 'PASS',
+        summary: reviewVerdict.summary || '双轴盲审通过',
+        artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
+        completedAt: now.toISOString(),
+        durationMs: computeStageDuration('reviewer'),
+      });
+      const testerPrompt = buildTesterRolePrompt({
+        projectName: runProject.name,
+        featureNode,
+        planSpec:
+          planSpec ?? {
+            changeKind: 'bug_boundary',
+            title: featureNode.title,
+            rootCause: '',
+            antiBandAidCheck: '',
+            allowedFiles: [],
+            nonGoals: [],
+            sevenStateContract: '',
+            targetedTests: [],
+          },
+        touchedFiles: touchedPaths,
+        recommendedTestCommands,
+        reworkRound,
+      });
+      await launchNextRole({
+        nextRole: 'tester',
+        nextStage: 'testing',
+        prompt: testerPrompt,
+        stages: stagesAfterReview,
+        gatePatch: {
+          reviewVerdict,
+          preTesterProdHashes,
+        },
+        nextReworkRound: reworkRound,
+        summary: `⑤ 定向测试与门禁验证中 [${featureNode.title}]（④ 审核通过，执行模块快测内环）`,
+      });
+      return true;
+    }
+
+    // ==================== Stage 5: ⑤ Tester + Cloud Deterministic 4-Gate ====================
+    if (activeStage === 'testing') {
+      const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const testVerdict = parseTestVerdictFromText(fullAssistantText) ?? {
+        verdict: 'PASS' as const,
+        summary: aiExcerpt || '定向测试执行完毕',
+        executedCommands: [],
+        addedTests: [],
+        issues: [],
+      };
+
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({ status: 'verifying' })
+        .where(eq(projectOptimizationRuns.id, run.id));
+
+      const { diffFiles, touchedPaths, totalAdditions, totalDeletions, diffError } =
+        await fetchNormalizedDiff();
+      if (diffError) {
+        const holdReason = `⑤ 测试后获取 Diff 异常（${diffError.slice(0, 120)}），已保留隔离沙箱待人工检查`;
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'review_ready',
+            pipelineStage: 'settled',
+            summary: holdReason,
+            gateReportJson: sanitizePgValue({
+              ...prevGateReport,
+              testVerdict,
+              gate1Diff: { passed: false, infraError: true, error: diffError },
+            }) as Record<string, unknown>,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      // Guard: ⑤ Tester must NOT modify production files beyond what ④ Reviewer approved
+      const preTesterProdHashes =
+        prevGateReport.preTesterProdHashes && typeof prevGateReport.preTesterProdHashes === 'object'
+          ? (prevGateReport.preTesterProdHashes as Record<string, string>)
+          : {};
+      const testerMutatedProdFiles: string[] = [];
+      for (const df of diffFiles) {
+        if (!df.path || isTestFilePath(df.path)) continue;
+        const hash = crypto.createHash('sha256').update(df.patch).digest('hex').slice(0, 16);
+        if (preTesterProdHashes[df.path] !== hash) {
+          testerMutatedProdFiles.push(df.path);
+        }
+      }
+
+      const diffSnapshot = diffFiles
+        .filter((f) => Boolean(f.path))
+        .slice(0, 16)
+        .map((f) => ({
+          path: f.path,
+          ...(f.status ? { status: f.status } : {}),
+          additions: f.additions,
+          deletions: f.deletions,
+          patch:
+            f.patch.length > 3600
+              ? `${f.patch.slice(0, 3600)}\n… (已截断超出预览上限)`
+              : f.patch,
+        }));
+
+      const sensitiveTouched = touchedPaths.filter(isSensitiveFilePath);
+      const gate1Passed = sensitiveTouched.length === 0;
+
+      const invariantViolations: string[] = [];
+      const touchedSet = new Set(touchedPaths);
+      for (const pair of cfg.invariants.coChangePairs) {
+        if (touchedSet.has(pair.trigger)) {
+          const hasCompanion = pair.requiredAny.some((req) => touchedSet.has(req));
+          if (!hasCompanion) {
+            invariantViolations.push(
+              `未满足耦合不变量：${pair.reason} (修改了 ${pair.trigger} 但未同步 ${pair.requiredAny.join('/')})`,
+            );
+          }
+        }
+      }
+      const needsVisibleUiGuard = planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack;
+      const productionUiFiles = touchedPaths.filter(isProductionFrontendUiPath);
+      if (needsVisibleUiGuard && productionUiFiles.length === 0) {
+        invariantViolations.push(
+          '显性界面与交互轨道未修改任何前端生产组件/样式文件，禁止仅提交测试充数',
+        );
+      }
+      if (testerMutatedProdFiles.length > 0) {
+        invariantViolations.push(
+          `⑤ 测试 Agent 越权修改了生产源码文件：${testerMutatedProdFiles.join(', ')}（生产修复必须交回 ③ 修复 Agent）`,
+        );
+      }
+      for (const df of diffFiles) {
+        const addedLines = df.patch
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+          .join('\n');
+        if (addedLines && redactLearningSecrets(addedLines).hadSecret) {
+          invariantViolations.push(`疑似密钥泄露：${df.path} 新增行命中敏感凭证模式`);
+        }
+        for (const fp of cfg.invariants.forbiddenPatterns) {
+          if (!df.path.startsWith(fp.pathPrefix)) continue;
+          try {
+            if (new RegExp(fp.regex, 'i').test(addedLines)) {
+              invariantViolations.push(`违反禁止模式 (${df.path})：${fp.reason}`);
+            }
+          } catch {
+            // ignore invalid custom regex
+          }
+        }
+      }
+      const gate2Passed = invariantViolations.length === 0;
+
+      const maxFiles = cfg.invariants.budget.maxTouchedFiles;
+      const maxAdds = cfg.invariants.budget.maxNetAdditions;
+      const netAdditions = Math.max(0, totalAdditions - totalDeletions);
+      const gate3Passed = touchedPaths.length <= maxFiles && netAdditions <= maxAdds;
+
+      const targetedTestCommands = deriveDiffTargetedTestCommands(
+        execProject,
+        touchedPaths,
+        cfg.verifyCommands,
+        featureNode.testSuites,
+      );
+      const effectiveVerifyCommands = [...cfg.verifyCommands, ...targetedTestCommands];
+      const verifyResults: Array<{ command: string; ok: boolean; exitCode: number; excerpt: string }> = [];
+      let gate4Passed = false;
+      let gate4Reason: string | null = null;
+
+      if (effectiveVerifyCommands.length === 0) {
+        gate4Passed = false;
+        gate4Reason = 'no_verify_commands_configured';
+      } else if (!this.taskService || !gate1Passed || !gate2Passed) {
+        gate4Passed = false;
+        gate4Reason = !gate1Passed || !gate2Passed ? 'skipped_prior_gate_failed' : 'task_service_unavailable';
+      } else {
+        gate4Passed = true;
+        for (const cmd of effectiveVerifyCommands) {
+          try {
+            const res = await this.taskService.verifyWorktreeCommand(
+              candidateTask,
+              cmd,
+              240,
+              effectiveVerifyCommands,
+            );
+            const ok = Boolean(res.ok && res.exitCode === 0);
+            verifyResults.push({
+              command: cmd,
+              ok,
+              exitCode: res.exitCode ?? (ok ? 0 : 1),
+              excerpt: String(res.output || '').slice(-400),
+            });
+            if (!ok) {
+              gate4Passed = false;
+              gate4Reason = `command_failed:${cmd}`;
+              break;
+            }
+          } catch (err) {
+            gate4Passed = false;
+            gate4Reason = `command_error:${cmd}`;
+            verifyResults.push({
+              command: cmd,
+              ok: false,
+              exitCode: -1,
+              excerpt: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+            });
+            break;
+          }
+        }
+      }
+
+      const gateReportPatch: Record<string, unknown> = {
+        testVerdict,
+        diffSnapshot,
+        verifiedDiffMeta: {
+          touchedPaths,
+          totalAdditions,
+          totalDeletions,
+          gate3Passed,
+          gate4Passed,
+        },
+        uiVisibilityCheck: {
+          required: needsVisibleUiGuard,
+          passed: !needsVisibleUiGuard || productionUiFiles.length > 0,
+          productionUiFiles,
+        },
+        gate1Diff: {
+          passed: gate1Passed,
+          touchedFiles: touchedPaths.slice(0, 20),
+          sensitiveTouched,
+        },
+        gate2Invariants: {
+          passed: gate2Passed,
+          violations: invariantViolations,
+        },
+        gate3Budget: {
+          passed: gate3Passed,
+          touchedFilesCount: touchedPaths.length,
+          maxTouchedFiles: maxFiles,
+          additions: totalAdditions,
+          deletions: totalDeletions,
+          netAdditions,
+          maxNetAdditions: maxAdds,
+        },
+        gate4Verifiers: {
+          passed: gate4Passed,
+          reason: gate4Reason,
+          results: verifyResults,
+        },
+      };
+
+      const isGate4InfraError = Boolean(gate4Reason && gate4Reason.startsWith('command_error:'));
+      const needsCodeRework =
+        gate1Passed &&
+        (testVerdict.verdict === 'REWORK' ||
+          !gate2Passed ||
+          (!gate4Passed &&
+            gate4Reason !== 'no_verify_commands_configured' &&
+            !isGate4InfraError));
+
+      if (!gate1Passed) {
+        const failReason = `触及敏感文件：${sensitiveTouched.join(', ')}`;
+        const stagesFailed = updatePipelineStage(currentStages, 'tester', {
+          status: 'failed',
+          round: reworkRound,
+          verdict: 'SENSITIVE_FILE_BLOCKED',
+          summary: failReason,
+          completedAt: new Date().toISOString(),
+          durationMs: computeStageDuration('tester'),
+        });
+        await appendBlacklist(touchedPaths, failReason);
+        await this.releaseClaimedFindings(run.id, failReason).catch(() => {});
+        await cleanupDiscard();
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'failed',
+          summary: failReason,
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'gate_failed',
+            pipelineStage: 'settled',
+            stagesJson: sanitizePgValue(stagesFailed) as OptimizationStageRecord[],
+            touchedFilesCount: touchedPaths.length,
+            additions: totalAdditions,
+            deletions: totalDeletions,
+            gateReportJson: sanitizePgValue({
+              ...prevGateReport,
+              ...gateReportPatch,
+            }) as Record<string, unknown>,
+            summary: `门禁拦截并已回收沙箱：${failReason}`,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      if (needsCodeRework) {
+        const failureIssues: string[] = [
+          ...testVerdict.issues,
+          ...invariantViolations,
+          ...verifyResults
+            .filter((r) => !r.ok)
+            .map((r) => `命令失败 \`${r.command}\` (exit=${r.exitCode}): ${r.excerpt.slice(-260)}`),
+        ];
+        if (reworkRound < MAX_PIPELINE_REWORK_ROUNDS && planSpec) {
+          const nextRound = reworkRound + 1;
+          const stagesRework = updatePipelineStage(currentStages, 'tester', {
+            status: 'rework',
+            round: reworkRound,
+            verdict: 'REWORK',
+            summary: failureIssues[0] || testVerdict.summary || '测试或门禁未通过，打回修复',
+            artifactJson: sanitizePgValue(testVerdict) as unknown as Record<string, unknown>,
+            completedAt: new Date().toISOString(),
+            durationMs: computeStageDuration('tester'),
+          });
+          const reworkPrompt = buildImplementerRolePrompt({
+            projectName: runProject.name,
+            branchName: run.branchName ?? null,
+            featureNode,
+            planSpec,
+            reworkRound: nextRound,
+            reworkSource: testVerdict.verdict === 'REWORK' ? 'tester' : 'gate',
+            reworkIssues:
+              failureIssues.length > 0 ? failureIssues : ['定向测试或门禁验证未通过，请排查修复'],
+          });
+          await launchNextRole({
+            nextRole: 'implementer',
+            nextStage: 'implementing',
+            prompt: reworkPrompt,
+            stages: stagesRework,
+            gatePatch: gateReportPatch,
+            nextReworkRound: nextRound,
+            summary: `③ 测试/门禁打回返工（第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）：${(failureIssues[0] || '定向测试失败').slice(0, 100)}`,
+          });
+          return true;
+        }
+
+        const failReason = failureIssues[0] || `验证未通过 (${gate4Reason || 'tester_rework'})`;
+        let stagesFailed = updatePipelineStage(currentStages, 'tester', {
+          status: 'failed',
+          round: reworkRound,
+          verdict: 'REWORK_LIMIT_REACHED',
+          summary: failReason,
+          artifactJson: sanitizePgValue(testVerdict) as unknown as Record<string, unknown>,
+          completedAt: new Date().toISOString(),
+          durationMs: computeStageDuration('tester'),
+        });
+        stagesFailed = updatePipelineStage(stagesFailed, 'evolver', {
+          status: 'skipped',
+          round: reworkRound,
+          summary: '测试/门禁未通过且已达返工上限',
+        });
+        await appendBlacklist(touchedPaths, failReason);
+        await this.releaseClaimedFindings(run.id, failReason).catch(() => {});
+        await cleanupDiscard();
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'failed',
+          summary: failReason,
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'gate_failed',
+            pipelineStage: 'settled',
+            stagesJson: sanitizePgValue(stagesFailed) as OptimizationStageRecord[],
+            touchedFilesCount: touchedPaths.length,
+            additions: totalAdditions,
+            deletions: totalDeletions,
+            gateReportJson: sanitizePgValue({
+              ...prevGateReport,
+              ...gateReportPatch,
+            }) as Record<string, unknown>,
+            summary: `⑤ 测试与门禁拦截（返工已达上限）并已回收沙箱：${failReason.slice(0, 150)}`,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      if (isGate4InfraError) {
+        const stagesInfra = updatePipelineStage(currentStages, 'tester', {
+          status: 'passed',
+          round: reworkRound,
+          verdict: 'INFRA_HOLD',
+          summary: `验证器执行环境异常 (${gate4Reason})，保留沙箱待人工审查`,
+          completedAt: new Date().toISOString(),
+          durationMs: computeStageDuration('tester'),
+        });
+        const holdReason = `验证器执行异常 (${gate4Reason})，已保留隔离沙箱转为人工审查确认`;
+        const pendingApprovalId = await this.createOptimizationReviewApproval({
+          run: { ...run, stagesJson: stagesInfra },
+          candidateTask,
+          touchedPaths,
+          totalAdditions,
+          totalDeletions,
+          gateReport: { ...prevGateReport, ...gateReportPatch },
+          aiSummary: planSpec?.title ?? aiExcerpt,
+          holdReason,
+        }).catch(() => null);
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'review_ready',
+          summary: holdReason,
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'review_ready',
+            pipelineStage: 'settled',
+            stagesJson: sanitizePgValue(stagesInfra) as OptimizationStageRecord[],
+            touchedFilesCount: touchedPaths.length,
+            additions: totalAdditions,
+            deletions: totalDeletions,
+            gateReportJson: sanitizePgValue({
+              ...prevGateReport,
+              ...gateReportPatch,
+              ...(pendingApprovalId ? { pendingApprovalId } : {}),
+            }) as Record<string, unknown>,
+            summary: holdReason,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return true;
+      }
+
+      // Stage 5 PASS + Gate 1–4 PASS -> Launch Stage 6: ⑥ Evolver
+      const stagesAfterTest = updatePipelineStage(currentStages, 'tester', {
+        status: 'passed',
+        round: reworkRound,
+        verdict: 'PASS',
+        summary: `${testVerdict.summary}（Gate 4 验证 ${verifyResults.length} 项全绿）`,
+        artifactJson: sanitizePgValue(testVerdict) as unknown as Record<string, unknown>,
+        completedAt: new Date().toISOString(),
+        durationMs: computeStageDuration('tester'),
+      });
+      const evolverPrompt = buildEvolverRolePrompt({
+        projectName: runProject.name,
+        featureNode,
+        scanReport: (prevGateReport.scanReport ?? null) as ScanReportArtifact | null,
+        planSpec,
+        reviewVerdict: (prevGateReport.reviewVerdict ?? null) as ReviewVerdictArtifact | null,
+        testVerdict,
+        reworkRound,
+        touchedFiles: touchedPaths,
+        totalAdditions,
+        totalDeletions,
+      });
+      try {
+        await launchNextRole({
+          nextRole: 'evolver',
+          nextStage: 'feedback',
+          prompt: evolverPrompt,
+          stages: stagesAfterTest,
+          gatePatch: gateReportPatch,
+          nextReworkRound: reworkRound,
+          summary: `⑥ 反馈总结与健康度沉淀中 [${featureNode.title}]（审核 + 定向测试 + 四重门禁全绿）`,
+        });
+      } catch {
+        // If Evolver fails to launch (e.g. host hiccup), NEVER lose verified edits!
+        Object.assign(prevGateReport, gateReportPatch);
+        currentStages.splice(0, currentStages.length, ...stagesAfterTest);
+        await finalizeStage6Disposal(
+          null,
+          '反馈 Agent 启动受阻，已由云端确定性完成回写与提案收口（已验证改动未丢失）',
+        );
+      }
+      return true;
+    }
+
+    // ==================== Stage 6: ⑥ Evolver ====================
+    if (activeStage === 'feedback') {
+      const evolverFeedback = parseEvolverFeedbackFromText(fullAssistantText);
+      await finalizeStage6Disposal(
+        evolverFeedback,
+        aiExcerpt || '已完成 6 角色闭环验证与功能节点健康度回写',
+      );
+      return true;
+    }
+
+    return false;
   }
 
   private async runProjectOptimizerTurnSettledInner(
@@ -3111,6 +5507,12 @@ export class ProjectSelfOptimizationEngine {
     // All events are already persisted in `host_events`, and on Windows NTFS releasing the
     // subprocess's `cwd` handle prevents `git worktree remove --force` lock failures.
     await this.releaseCandidateSessions(candidateTask, 'optimizer_turn_settled');
+
+    // Run the 6-Role Multi-Agent State Machine when active; falls through cleanly on legacy single-turn runs.
+    const handledByPipeline = await this.advanceMultiAgentPipelineStage(run, candidateTask, info);
+    if (handledByPipeline) {
+      return;
+    }
 
     const cleanupDiscard = async () => {
       await this.releaseCandidateSessions(candidateTask, 'optimizer_discard');
@@ -3514,6 +5916,7 @@ export class ProjectSelfOptimizationEngine {
         .update(projectOptimizationRuns)
         .set({
           status: 'gate_failed',
+          pipelineStage: 'settled',
           touchedFilesCount: touchedPaths.length,
           additions: totalAdditions,
           deletions: totalDeletions,
@@ -3522,6 +5925,13 @@ export class ProjectSelfOptimizationEngine {
           completedAt: new Date(),
         })
         .where(eq(projectOptimizationRuns.id, run.id));
+      await this.updateFeatureNodeOnOutcome({
+        projectId: run.projectId,
+        nodeKey: run.featureNodeKey,
+        runId: run.id,
+        outcome: 'failed',
+        summary: failReason,
+      }).catch(() => {});
       return;
     }
 
@@ -3574,6 +5984,7 @@ export class ProjectSelfOptimizationEngine {
           .update(projectOptimizationRuns)
           .set({
             status: 'auto_merged',
+            pipelineStage: 'settled',
             touchedFilesCount: touchedPaths.length,
             additions: totalAdditions,
             deletions: totalDeletions,
@@ -3583,6 +5994,13 @@ export class ProjectSelfOptimizationEngine {
             completedAt: new Date(),
           })
           .where(eq(projectOptimizationRuns.id, run.id));
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'merged',
+          summary: summaryText,
+        }).catch(() => {});
         return;
       } catch (mergeErr) {
         const errMsg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
@@ -3640,6 +6058,7 @@ export class ProjectSelfOptimizationEngine {
       .update(projectOptimizationRuns)
       .set({
         status: 'review_ready',
+        pipelineStage: 'settled',
         touchedFilesCount: touchedPaths.length,
         additions: totalAdditions,
         deletions: totalDeletions,
@@ -3653,6 +6072,13 @@ export class ProjectSelfOptimizationEngine {
         completedAt: new Date(),
       })
       .where(eq(projectOptimizationRuns.id, run.id));
+    await this.updateFeatureNodeOnOutcome({
+      projectId: run.projectId,
+      nodeKey: run.featureNodeKey,
+      runId: run.id,
+      outcome: 'review_ready',
+      summary: aiSummary || holdReason,
+    }).catch(() => {});
   }
 
   private compactAssistantExcerpt(rawFull: string): string | null {
@@ -3789,8 +6215,16 @@ export class ProjectSelfOptimizationEngine {
     const verifiedCmds = Array.isArray(verifierObj?.results)
       ? verifierObj!.results.map((r) => `${r.ok ? '✓' : '✗'} ${r.command || ''}`.trim()).join(' | ')
       : '';
+    const stagesSummary =
+      Array.isArray(run.stagesJson) && run.stagesJson.length > 0
+        ? (run.stagesJson as OptimizationStageRecord[])
+            .map((s) => `${s.role}:${s.verdict || s.status}`)
+            .join(' → ')
+        : '';
     const commandLines = [
       `沙箱分支：${run.branchName || '(isolated worktree)'} · 改动 ${touchedPaths.length} 个文件 (+${totalAdditions}/-${totalDeletions})`,
+      ...(run.featureNodeTitle ? [`功能节点：${run.featureNodeTitle} (${run.featureNodeKey || ''})`] : []),
+      ...(stagesSummary ? [`6 角色回执：${stagesSummary}`] : []),
       touchedPaths.length > 0
         ? `触及文件：${touchedPaths.slice(0, 8).join(', ')}${touchedPaths.length > 8 ? ` 等 ${touchedPaths.length} 个` : ''}`
         : '触及文件：待宿主机恢复后在 Diff 面板查看',
@@ -4406,6 +6840,18 @@ export class ProjectSelfOptimizationEngine {
             completedAt: new Date(),
           })
           .where(eq(projectOptimizationRuns.id, run.id));
+        const planSpecObj =
+          prevReport.planSpec && typeof prevReport.planSpec === 'object'
+            ? (prevReport.planSpec as { changeKind?: OptimizationChangeKind })
+            : null;
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'merged',
+          changeKind: planSpecObj?.changeKind ?? null,
+          summary: cleanAi || `已由 ${actor} 人工确认合入主分支`,
+        }).catch(() => {});
       } catch (mergeErr) {
         const rawErr = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
         const isDirtyOrConflict =
@@ -4498,12 +6944,20 @@ export class ProjectSelfOptimizationEngine {
         .update(projectOptimizationRuns)
         .set({
           status: 'discarded',
+          pipelineStage: 'settled',
           summary: trimmedNote
             ? `已由 ${actor} 驳回并清理隔离沙箱：${trimmedNote.slice(0, 140)}`
             : `已由 ${actor} 丢弃并清理隔离沙箱`,
           completedAt: new Date(),
         })
         .where(eq(projectOptimizationRuns.id, run.id));
+      await this.updateFeatureNodeOnOutcome({
+        projectId: run.projectId,
+        nodeKey: run.featureNodeKey,
+        runId: run.id,
+        outcome: 'failed',
+        summary: trimmedNote ? `人工驳回：${trimmedNote}` : '用户丢弃沙箱',
+      }).catch(() => {});
     }
 
     if (!opts?.fromApprovalId) {

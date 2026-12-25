@@ -86,6 +86,13 @@ export function resolveOrBuildHostBinary(repoRoot: string): string {
       cwd: hostDir,
       stdio: 'pipe',
     });
+    if (process.platform === 'darwin') {
+      try {
+        execFileSync('codesign', ['-s', '-', '-f', tmpBin], { stdio: 'pipe' });
+      } catch {
+        // ignore if codesign is unavailable
+      }
+    }
     try {
       fs.renameSync(tmpBin, localBin);
     } catch {

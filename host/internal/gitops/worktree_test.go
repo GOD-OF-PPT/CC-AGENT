@@ -308,3 +308,169 @@ func TestFinishWorktreeDiscardRefusesDirtyMainDir(t *testing.T) {
 		t.Fatalf("untracked change was removed after refused discard: err=%v content=%q", err, string(untrackedBytes))
 	}
 }
+
+func TestCreateWorktreeSyncRemoteBaselineStates(t *testing.T) {
+	base := t.TempDir()
+	bareOrigin := filepath.Join(base, "origin.git")
+	if _, err := runGit(base, "init", "--bare", bareOrigin); err != nil {
+		t.Fatal(err)
+	}
+
+	cloneA := filepath.Join(base, "clone-a")
+	if _, err := runGit(base, "clone", bareOrigin, cloneA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "checkout", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cloneA, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "push", "-u", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	cloneB := filepath.Join(base, "clone-b")
+	if _, err := runGit(base, "clone", "-b", "main", bareOrigin, cloneB); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. synced
+	wtSynced, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:   cloneB,
+		TaskID:     "sync-1",
+		BaseBranch: "main",
+		Mode:       "worktree",
+		SyncRemote: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("synced CreateWorktree failed: %v", err)
+	}
+	if wtSynced.BaselineSyncStatus != "synced" || wtSynced.BaselineHeadSha == "" {
+		t.Fatalf("expected synced status with head sha, got %+v", wtSynced)
+	}
+	_, _ = FinishWorktree(cloneB, wtSynced.WorktreePath, wtSynced.BranchName, "main", "discard", "")
+
+	// Push v2 from cloneA -> cloneB is clean & strictly behind -> fast_forwarded
+	if err := os.WriteFile(filepath.Join(cloneA, "app.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "push", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+
+	wtFF, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:   cloneB,
+		TaskID:     "sync-ff",
+		BaseBranch: "main",
+		Mode:       "worktree",
+		SyncRemote: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("fast_forwarded CreateWorktree failed: %v", err)
+	}
+	if wtFF.BaselineSyncStatus != "fast_forwarded" || wtFF.BaselineRemoteAhead != 1 {
+		t.Fatalf("expected fast_forwarded remoteAhead=1, got %+v", wtFF)
+	}
+	if body, _ := os.ReadFile(filepath.Join(wtFF.WorktreePath, "app.txt")); string(body) != "v2\n" {
+		t.Fatalf("expected v2 in fast-forwarded worktree, got %q", string(body))
+	}
+	_, _ = FinishWorktree(cloneB, wtFF.WorktreePath, wtFF.BranchName, "main", "discard", "")
+
+	// Push v3 from cloneA while cloneB has uncommitted dirty edits -> branched_from_origin (main untouched!)
+	if err := os.WriteFile(filepath.Join(cloneA, "app.txt"), []byte("v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "v3"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "push", "origin", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cloneB, "app.txt"), []byte("local-dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wtDirty, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:   cloneB,
+		TaskID:     "sync-dirty",
+		BaseBranch: "main",
+		Mode:       "worktree",
+		SyncRemote: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("dirty branched_from_origin CreateWorktree failed: %v", err)
+	}
+	if wtDirty.BaselineSyncStatus != "branched_from_origin" || wtDirty.BaselineRemoteAhead != 1 {
+		t.Fatalf("expected branched_from_origin remoteAhead=1, got %+v", wtDirty)
+	}
+	if body, _ := os.ReadFile(filepath.Join(wtDirty.WorktreePath, "app.txt")); string(body) != "v3\n" {
+		t.Fatalf("expected worktree branched from origin/main (v3), got %q", string(body))
+	}
+	if mainBody, _ := os.ReadFile(filepath.Join(cloneB, "app.txt")); string(mainBody) != "local-dirty\n" {
+		t.Fatalf("dirty main working tree was clobbered: got %q", string(mainBody))
+	}
+	_, _ = FinishWorktree(cloneB, wtDirty.WorktreePath, wtDirty.BranchName, "main", "discard", "")
+
+	// Commit local change on cloneB -> diverged (cloneB has local commit, origin has v3)
+	if _, err := runGit(cloneB, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneB, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "local-diverge"); err != nil {
+		t.Fatal(err)
+	}
+	wtDiverged, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:   cloneB,
+		TaskID:     "sync-diverged",
+		BaseBranch: "main",
+		Mode:       "worktree",
+		SyncRemote: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("diverged CreateWorktree failed: %v", err)
+	}
+	if wtDiverged.BaselineSyncStatus != "diverged" || wtDiverged.BaselineLocalAhead != 1 || wtDiverged.BaselineRemoteAhead != 1 {
+		t.Fatalf("expected diverged (1 local / 1 remote), got %+v", wtDiverged)
+	}
+	_, _ = FinishWorktree(cloneB, wtDiverged.WorktreePath, wtDiverged.BranchName, "main", "discard", "")
+
+	// Local ahead on cloneA (unpushed local commit) -> local_ahead
+	if err := os.WriteFile(filepath.Join(cloneA, "local-only.txt"), []byte("ahead\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(cloneA, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "local-ahead"); err != nil {
+		t.Fatal(err)
+	}
+	wtAhead, err := CreateWorktreeWithOptions(CreateWorktreeOptions{
+		RepoPath:   cloneA,
+		TaskID:     "sync-ahead",
+		BaseBranch: "main",
+		Mode:       "worktree",
+		SyncRemote: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("local_ahead CreateWorktree failed: %v", err)
+	}
+	if wtAhead.BaselineSyncStatus != "local_ahead" || wtAhead.BaselineLocalAhead != 1 || wtAhead.BaselineRemoteAhead != 0 {
+		t.Fatalf("expected local_ahead (1/0), got %+v", wtAhead)
+	}
+	_, _ = FinishWorktree(cloneA, wtAhead.WorktreePath, wtAhead.BranchName, "main", "discard", "")
+}

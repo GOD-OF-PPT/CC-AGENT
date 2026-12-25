@@ -188,6 +188,7 @@ export interface WorktreeCreateCommand {
   mode: WorktreeMode;
   approveSetupHash?: string;
   skipSetupScript?: boolean;
+  syncRemote?: boolean;
 }
 
 /** Compute structured diff inside a task worktree against baseBranch. */

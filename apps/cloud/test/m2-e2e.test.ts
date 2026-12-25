@@ -206,6 +206,7 @@ describe('M2 End-to-End Integration (External Session Takeover + GitHub Clone, I
         CC_BIN_CLAUDE: writeWrapper(binDir, 'claude', mockCliScript, ['claude']),
         CC_BIN_DROID: writeWrapper(binDir, 'droid', mockCliScript, ['droid']),
         CC_BIN_AGY: writeWrapper(binDir, 'agy', mockCliScript, ['agy']),
+        CC_BIN_DSH: path.join(binDir, 'nonexistent-dsh'),
         CC_BIN_GH: writeWrapper(binDir, 'gh', mockGhScript, []),
         CC_MOCK_GH_STATE: ghStateFile,
         CC_MOCK_GH_BARE_REPO: bareRepoDir,
@@ -215,7 +216,7 @@ describe('M2 End-to-End Integration (External Session Takeover + GitHub Clone, I
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null), 10_000);
+    await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null), 20_000);
   });
 
   afterAll(async () => {

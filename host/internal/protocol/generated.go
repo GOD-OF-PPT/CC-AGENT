@@ -505,6 +505,7 @@ type WorktreeCreateCommand struct {
 	Mode WorktreeMode `json:"mode"`
 	ApproveSetupHash string `json:"approveSetupHash,omitempty"`
 	SkipSetupScript bool `json:"skipSetupScript,omitempty"`
+	SyncRemote bool `json:"syncRemote,omitempty"`
 }
 
 // WorktreeDiffCommand: Compute structured diff inside a task worktree against baseBranch.

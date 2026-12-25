@@ -58,14 +58,14 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       'go -C host test ./...',
     ]);
 
-    // When only Cloud src files changed without a touched test file, map to module's canonical suite
+    // When only Cloud/Web src files changed without a touched test file, map to module's canonical targeted suite
     const mappedOnly = deriveDiffTargetedTestCommands(
       ccWinProj,
       ['apps/cloud/src/hosts/hub.ts', 'apps/web/src/styles/theme.css'],
       ['pnpm protocol:check', 'pnpm typecheck'],
     );
     expect(mappedOnly).toEqual([
-      'pnpm --filter @cc-agent/web run test',
+      'pnpm --filter @cc-agent/web exec vitest run src/lib/theme.test.tsx',
       'pnpm --filter @cc-agent/cloud exec vitest run test/pg-safe-json-and-hub.test.ts',
     ]);
 

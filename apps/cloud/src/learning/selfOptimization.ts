@@ -2,6 +2,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import type { AppDb } from '../db/index.js';
 import { automationRuns, hostEvents, learningEpisodes, learningItems, sessions } from '../db/schema.js';
 import { neutralizeEmbeddedSlashCommands } from './persona.js';
+import type { ProjectFeatureTreeView } from './featureTree.js';
 import type {
   ManagedProjectOptimizerSummary,
   ProjectOptimizationConfigView,
@@ -88,6 +89,7 @@ export interface CcAgentSelfOptimizationStatus {
     summaryExcerpt: string | null;
   } | null;
   projectConfig?: ProjectOptimizationConfigView | null;
+  featureTree?: ProjectFeatureTreeView | null;
   optimizationRuns?: ProjectOptimizationRunView[];
   optimizationFindings?: ProjectOptimizationFindingView[];
   findingsSummary?: ProjectOptimizationFindingsSummary | null;

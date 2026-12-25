@@ -124,7 +124,9 @@ export function isSideChannelSessionRole(role?: string | null): boolean {
     role === 'supervisor' ||
     role === 'cross_reviewer' ||
     role === 'learning_distiller' ||
-    role === 'project_optimizer'
+    role === 'project_optimizer' ||
+    role === 'project_discovery_scanner' ||
+    (typeof role === 'string' && role.startsWith('project_opt_'))
   );
 }
 

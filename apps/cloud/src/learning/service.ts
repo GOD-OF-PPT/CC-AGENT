@@ -71,6 +71,11 @@ import {
   type HarnessRoutingPriorView,
   type RoutingRecommendationView,
 } from './mgmRouting.js';
+import type { RoleExecutorOverrides } from '../db/schema.js';
+import {
+  isOptimizationPipelineSessionRole,
+  type ProjectFeatureTreeView,
+} from './featureTree.js';
 import {
   canonicalProjectRepoKey,
   PROJECT_DISCOVERY_ROLE,
@@ -88,6 +93,7 @@ import {
   type ProjectOptimizationFindingView,
   type ProjectOptimizationRunDiffView,
   type ProjectOptimizationRunView,
+  type ProjectPipelineMode,
 } from './projectOptimizer.js';
 import {
   appendLearningRevision,
@@ -1114,7 +1120,10 @@ export class LearningAndEvolutionService {
         void this.handleAiDistillTurnSettled(info).catch(() => {});
         return;
       }
-      if (info.sessionRole === PROJECT_OPTIMIZER_ROLE) {
+      if (
+        info.sessionRole === PROJECT_OPTIMIZER_ROLE ||
+        isOptimizationPipelineSessionRole(info.sessionRole)
+      ) {
         void this.projectOptimizer.handleProjectOptimizerTurnSettled(info).catch(() => {});
         return;
       }
@@ -1842,6 +1851,7 @@ export class LearningAndEvolutionService {
         isNext: d.index === alignedIdx,
       })),
       projectConfig: projData?.config ?? null,
+      featureTree: projData?.featureTree ?? null,
       optimizationRuns: projData?.runs ?? [],
       optimizationFindings: projData?.findings ?? [],
       findingsSummary: projData?.findingsSummary ?? null,
@@ -7904,11 +7914,46 @@ export class LearningAndEvolutionService {
 
   async getProjectOptimizer(projectId: string): Promise<{
     config: ProjectOptimizationConfigView;
+    featureTree: ProjectFeatureTreeView;
     runs: ProjectOptimizationRunView[];
     findings: ProjectOptimizationFindingView[];
     findingsSummary: ProjectOptimizationFindingsSummary;
   }> {
     return this.projectOptimizer.getConfigAndRuns(projectId);
+  }
+
+  async getProjectFeatureTree(projectId: string): Promise<ProjectFeatureTreeView> {
+    return this.projectOptimizer.ensureFeatureTree(projectId, { refreshSignals: true });
+  }
+
+  async syncProjectFeatureTree(projectId: string): Promise<ProjectFeatureTreeView> {
+    return this.projectOptimizer.ensureFeatureTree(projectId, {
+      forceResync: true,
+      refreshSignals: true,
+    });
+  }
+
+  async startFeatureTreeOptimizationRun(opts: {
+    projectId: string;
+    nodeKey?: string | null;
+    domainKey?: string | null;
+    customFocus?: string | null;
+    findingIds?: string[] | null;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<ProjectOptimizationRunView> {
+    return this.projectOptimizer.startIsolatedOptimizationRun({
+      projectId: opts.projectId,
+      featureNodeKey: opts.nodeKey ?? null,
+      domainKey: opts.domainKey ?? null,
+      pipelineMode: 'multi_agent_6role',
+      customFocus: opts.customFocus ?? null,
+      findingIds: opts.findingIds ?? null,
+      actor: opts.actor,
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
   }
 
   async upsertProjectOptimizer(
@@ -7919,8 +7964,11 @@ export class LearningAndEvolutionService {
       executionMode?: ProjectExecutionMode;
       disposalPolicy?: ProjectDisposalPolicy;
       uiDisposalPolicy?: ProjectDisposalPolicy;
+      pipelineMode?: ProjectPipelineMode;
+      syncRemoteBeforeRun?: boolean;
       primaryExecutor?: ExecutorFallbackSlot | null;
       fallbackExecutors?: ExecutorFallbackSlot[];
+      roleExecutors?: RoleExecutorOverrides;
       autoPoolFallbackEnabled?: boolean;
       verifyCommands?: string[];
       invariants?: Partial<ProjectInvariantsSpec>;
@@ -7965,6 +8013,9 @@ export class LearningAndEvolutionService {
   async startIsolatedOptimizationRun(opts: {
     projectId: string;
     auditDimensionSlug?: string | null;
+    featureNodeKey?: string | null;
+    domainKey?: string | null;
+    pipelineMode?: ProjectPipelineMode | null;
     customFocus?: string | null;
     findingIds?: string[] | null;
     actor: string;

@@ -1099,6 +1099,53 @@ export const harnessRoutingPriors = pgTable(
   ],
 );
 
+export type OptimizationAgentRole =
+  | 'scanner'
+  | 'architect'
+  | 'implementer'
+  | 'reviewer'
+  | 'tester'
+  | 'evolver';
+
+export type OptimizationPipelineStage =
+  | 'scanning'
+  | 'planning'
+  | 'implementing'
+  | 'reviewing'
+  | 'testing'
+  | 'verifying'
+  | 'feedback'
+  | 'settled';
+
+export type OptimizationStageStatus =
+  | 'pending'
+  | 'running'
+  | 'passed'
+  | 'rework'
+  | 'skipped'
+  | 'failed';
+
+export interface OptimizationStageRecord {
+  role: OptimizationAgentRole;
+  status: OptimizationStageStatus;
+  round: number;
+  sessionId?: string | null;
+  harness?: string | null;
+  channelId?: string | null;
+  model?: string | null;
+  usedFallback?: boolean;
+  verdict?: string | null;
+  summary?: string | null;
+  artifactJson?: Record<string, unknown> | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  durationMs?: number | null;
+}
+
+export type RoleExecutorOverrides = Partial<
+  Record<OptimizationAgentRole, ExecutorFallbackSlot | null>
+>;
+
 export const projectOptimizationConfigs = pgTable('project_optimization_configs', {
   projectId: text('project_id')
     .primaryKey()
@@ -1111,11 +1158,17 @@ export const projectOptimizationConfigs = pgTable('project_optimization_configs'
   executionMode: text('execution_mode').notNull().default('isolated_worktree'), // 'isolated_worktree' | 'main_dir_readonly_report'
   disposalPolicy: text('disposal_policy').notNull().default('auto_merge_low_risk'), // 'auto_merge_low_risk' | 'review_card'
   uiDisposalPolicy: text('ui_disposal_policy').notNull().default('review_card'), // 'review_card' | 'auto_merge_low_risk'
+  pipelineMode: text('pipeline_mode').notNull().default('multi_agent_6role'), // 'multi_agent_6role' | 'legacy_single_agent'
+  syncRemoteBeforeRun: boolean('sync_remote_before_run').notNull().default(true),
   primaryExecutorJson: jsonb('primary_executor_json').$type<ExecutorFallbackSlot | null>(),
   fallbackExecutorsJson: jsonb('fallback_executors_json')
     .$type<ExecutorFallbackSlot[]>()
     .notNull()
     .default([]),
+  roleExecutorsJson: jsonb('role_executors_json')
+    .$type<RoleExecutorOverrides>()
+    .notNull()
+    .default({}),
   autoPoolFallbackEnabled: boolean('auto_pool_fallback_enabled').notNull().default(true),
   verifyCommandsJson: jsonb('verify_commands_json').$type<string[]>().notNull().default([]),
   invariantsJson: jsonb('invariants_json').$type<Record<string, unknown>>().notNull().default({}),
@@ -1137,6 +1190,11 @@ export const projectOptimizationRuns = pgTable(
     candidateTaskId: text('candidate_task_id').references(() => tasks.id, { onDelete: 'set null' }),
     sessionId: text('session_id'),
     auditDimension: text('audit_dimension').notNull(),
+    featureNodeKey: text('feature_node_key'),
+    featureNodeTitle: text('feature_node_title'),
+    pipelineStage: text('pipeline_stage').notNull().default('scanning'),
+    reworkRound: integer('rework_round').notNull().default(0),
+    stagesJson: jsonb('stages_json').$type<OptimizationStageRecord[]>().notNull().default([]),
     branchName: text('branch_name'),
     worktreePath: text('worktree_path'),
     harness: text('harness').notNull().default(''),
@@ -1167,6 +1225,7 @@ export const projectOptimizationFindings = pgTable(
     canonicalRepoKey: text('canonical_repo_key').notNull(),
     fingerprint: text('fingerprint').notNull(),
     auditDimension: text('audit_dimension').notNull(),
+    featureNodeKey: text('feature_node_key'),
     surface: text('surface').notNull().default('boundary'), // 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary'
     disposalTrack: text('disposal_track').notNull().default('auto_fix'), // 'auto_fix' | 'ui_review_card'
     severity: text('severity').notNull().default('medium'), // 'high' | 'medium' | 'low'
@@ -1187,6 +1246,48 @@ export const projectOptimizationFindings = pgTable(
   (table) => [
     index('idx_proj_opt_findings_proj_status').on(table.projectId, table.status, table.createdAt),
     uniqueIndex('uq_proj_opt_findings_repo_fp').on(table.canonicalRepoKey, table.fingerprint),
+  ],
+);
+
+export const projectFeatureNodes = pgTable(
+  'project_feature_nodes',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id')
+      .notNull()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+    canonicalRepoKey: text('canonical_repo_key').notNull(),
+    nodeKey: text('node_key').notNull(),
+    domainKey: text('domain_key').notNull(),
+    domainTitle: text('domain_title').notNull(),
+    domainOrder: integer('domain_order').notNull().default(0),
+    nodeOrder: integer('node_order').notNull().default(0),
+    title: text('title').notNull(),
+    description: text('description').notNull().default(''),
+    sourceKind: text('source_kind').notNull().default('builtin'), // 'builtin' | 'synthesized'
+    defaultTrack: text('default_track').notNull().default('auto_fix'), // 'auto_fix' | 'ui_review_card'
+    webPathsJson: jsonb('web_paths_json').$type<string[]>().notNull().default([]),
+    cloudPathsJson: jsonb('cloud_paths_json').$type<string[]>().notNull().default([]),
+    hostPathsJson: jsonb('host_paths_json').$type<string[]>().notNull().default([]),
+    testSuitesJson: jsonb('test_suites_json').$type<string[]>().notNull().default([]),
+    userScenariosJson: jsonb('user_scenarios_json').$type<string[]>().notNull().default([]),
+    healthStatus: text('health_status').notNull().default('unscanned'), // 'unscanned' | 'healthy_cooldown' | 'needs_attention' | 'consolidate_arch' | 'running'
+    healthScore: integer('health_score').notNull().default(100),
+    scanCount: integer('scan_count').notNull().default(0),
+    repairCount: integer('repair_count').notNull().default(0),
+    consecPatchCount: integer('consec_patch_count').notNull().default(0),
+    openFindingsCount: integer('open_findings_count').notNull().default(0),
+    recentErrorSignals: integer('recent_error_signals').notNull().default(0),
+    cooldownUntil: timestamp('cooldown_until', { withTimezone: true }),
+    lastScannedAt: timestamp('last_scanned_at', { withTimezone: true }),
+    lastRunId: text('last_run_id'),
+    lastSummary: text('last_summary').notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('uq_proj_feature_nodes_proj_key').on(table.projectId, table.nodeKey),
+    index('idx_proj_feature_nodes_repo').on(table.canonicalRepoKey, table.domainOrder, table.nodeOrder),
   ],
 );
 
@@ -1237,6 +1338,7 @@ export const schema = {
   projectOptimizationConfigs,
   projectOptimizationRuns,
   projectOptimizationFindings,
+  projectFeatureNodes,
 };
 
 export type Schema = typeof schema;
@@ -1269,4 +1371,5 @@ export type HarnessRoutingPriorRow = typeof harnessRoutingPriors.$inferSelect;
 export type ProjectOptimizationConfigRow = typeof projectOptimizationConfigs.$inferSelect;
 export type ProjectOptimizationRunRow = typeof projectOptimizationRuns.$inferSelect;
 export type ProjectOptimizationFindingRow = typeof projectOptimizationFindings.$inferSelect;
+export type ProjectFeatureNodeRow = typeof projectFeatureNodes.$inferSelect;
 export { integer };

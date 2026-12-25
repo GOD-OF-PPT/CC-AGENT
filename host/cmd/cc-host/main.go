@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.31"
+const HostVersion = "0.4.32"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -718,6 +718,7 @@ func handleGitCommand(client *transport.Client, hostID string, frame protocol.WS
 			Mode:             string(cmd.Mode),
 			ApproveSetupHash: cmd.ApproveSetupHash,
 			SkipSetupScript:  cmd.SkipSetupScript,
+			SyncRemote:       cmd.SyncRemote,
 		}, func(ev protocol.WorktreeSetupProgressEvent) {
 			ev.HostID = hostID
 			rawEv, merr := json.Marshal(ev)

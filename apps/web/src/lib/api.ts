@@ -3294,6 +3294,140 @@ export interface RoutingRecommendationItem {
   reason: string;
 }
 
+export type OptimizationAgentRole =
+  | 'scanner'
+  | 'architect'
+  | 'implementer'
+  | 'reviewer'
+  | 'tester'
+  | 'evolver';
+
+export type OptimizationPipelineStage =
+  | 'scanning'
+  | 'planning'
+  | 'implementing'
+  | 'reviewing'
+  | 'testing'
+  | 'verifying'
+  | 'feedback'
+  | 'settled';
+
+export type OptimizationStageStatus =
+  | 'pending'
+  | 'running'
+  | 'passed'
+  | 'rework'
+  | 'skipped'
+  | 'failed';
+
+export interface OptimizationStageRecord {
+  role: OptimizationAgentRole;
+  status: OptimizationStageStatus;
+  round: number;
+  sessionId?: string | null;
+  harness?: string | null;
+  channelId?: string | null;
+  model?: string | null;
+  usedFallback?: boolean;
+  verdict?: string | null;
+  summary?: string | null;
+  artifactJson?: Record<string, unknown> | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  durationMs?: number | null;
+}
+
+export interface OptimizationBaselineSyncInfo {
+  status:
+    | 'synced'
+    | 'fast_forwarded'
+    | 'branched_from_origin'
+    | 'local_ahead'
+    | 'diverged'
+    | 'fetch_skipped';
+  localAhead: number;
+  remoteAhead: number;
+  headSha?: string | null;
+}
+
+export type RoleExecutorOverrides = Partial<
+  Record<OptimizationAgentRole, ExecutorFallbackSlot | null>
+>;
+
+export type FeatureNodeHealthStatus =
+  | 'unscanned'
+  | 'healthy_cooldown'
+  | 'needs_attention'
+  | 'consolidate_arch'
+  | 'running';
+
+export interface ProjectFeatureNodeItem {
+  id: string;
+  projectId: string;
+  nodeKey: string;
+  domainKey: string;
+  domainTitle: string;
+  domainOrder: number;
+  nodeOrder: number;
+  title: string;
+  description: string;
+  sourceKind: 'builtin' | 'synthesized';
+  defaultTrack: 'auto_fix' | 'ui_review_card';
+  webPaths: string[];
+  cloudPaths: string[];
+  hostPaths: string[];
+  testSuites: string[];
+  userScenarios: string[];
+  healthStatus: FeatureNodeHealthStatus;
+  healthScore: number;
+  scanCount: number;
+  repairCount: number;
+  consecPatchCount: number;
+  openFindingsCount: number;
+  recentErrorSignals: number;
+  cooldownUntil: string | null;
+  inCooldown: boolean;
+  lastScannedAt: string | null;
+  lastRunId: string | null;
+  lastSummary: string;
+  updatedAt: string;
+}
+
+export interface ProjectFeatureDomainItem {
+  domainKey: string;
+  domainTitle: string;
+  domainOrder: number;
+  totalNodes: number;
+  coveredNodes: number;
+  healthyCooldownNodes: number;
+  needsAttentionNodes: number;
+  consolidateArchNodes: number;
+  runningNodes: number;
+  openFindingsCount: number;
+  recentErrorSignals: number;
+  nodes: ProjectFeatureNodeItem[];
+}
+
+export interface ProjectFeatureTreeView {
+  projectId: string;
+  summary: {
+    sourceKind: 'builtin' | 'synthesized';
+    totalDomains: number;
+    totalNodes: number;
+    coveredNodes: number;
+    unscannedNodes: number;
+    healthyCooldownNodes: number;
+    needsAttentionNodes: number;
+    consolidateArchNodes: number;
+    runningNodes: number;
+    coveragePercent: number;
+    recommendedNextNodeKey: string | null;
+    recommendedNextNodeTitle: string | null;
+    recommendedReason: string | null;
+  };
+  domains: ProjectFeatureDomainItem[];
+}
+
 export interface ProjectOptimizationConfigItem {
   projectId: string;
   projectName: string;
@@ -3306,8 +3440,11 @@ export interface ProjectOptimizationConfigItem {
   executionMode: 'isolated_worktree' | 'main_dir_readonly_report';
   disposalPolicy: 'auto_merge_low_risk' | 'review_card';
   uiDisposalPolicy?: 'auto_merge_low_risk' | 'review_card';
+  pipelineMode?: 'multi_agent_6role' | 'legacy_single_agent';
+  syncRemoteBeforeRun?: boolean;
   primaryExecutor: ExecutorFallbackSlot | null;
   fallbackExecutors: ExecutorFallbackSlot[];
+  roleExecutors?: RoleExecutorOverrides;
   autoPoolFallbackEnabled: boolean;
   verifyCommands: string[];
   invariants: {
@@ -3351,6 +3488,7 @@ export interface ProjectOptimizationFindingItem {
   projectId: string;
   canonicalRepoKey: string;
   auditDimension: string;
+  featureNodeKey?: string | null;
   surface: OptimizationFindingSurface;
   disposalTrack: 'auto_fix' | 'ui_review_card';
   severity: 'high' | 'medium' | 'low';
@@ -3385,6 +3523,13 @@ export interface ProjectOptimizationRunItem {
   candidateTaskId: string | null;
   sessionId: string | null;
   auditDimension: string;
+  featureNodeKey?: string | null;
+  featureNodeTitle?: string | null;
+  pipelineStage?: OptimizationPipelineStage;
+  reworkRound?: number;
+  stages?: OptimizationStageRecord[];
+  baselineSync?: OptimizationBaselineSyncInfo | null;
+  changeKind?: 'ui_ux' | 'arch_consolidation' | 'bug_boundary' | 'test_gap' | null;
   branchName: string | null;
   worktreePath: string | null;
   harness: string;
@@ -3647,6 +3792,7 @@ export interface CcAgentSelfOptimizationStatus {
     summaryExcerpt: string | null;
   } | null;
   projectConfig?: ProjectOptimizationConfigItem | null;
+  featureTree?: ProjectFeatureTreeView | null;
   optimizationRuns?: ProjectOptimizationRunItem[];
   optimizationFindings?: ProjectOptimizationFindingItem[];
   findingsSummary?: ProjectOptimizationFindingsSummaryItem | null;
@@ -4069,10 +4215,36 @@ export const learningsApi = {
   getProjectOptimizer(projectId: string) {
     return apiFetch<{
       config: ProjectOptimizationConfigItem;
+      featureTree?: ProjectFeatureTreeView;
       runs: ProjectOptimizationRunItem[];
       findings?: ProjectOptimizationFindingItem[];
       findingsSummary?: ProjectOptimizationFindingsSummaryItem;
     }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/optimizer`);
+  },
+  getProjectFeatureTree(projectId: string) {
+    return apiFetch<{ featureTree: ProjectFeatureTreeView }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/feature-tree`,
+    );
+  },
+  syncProjectFeatureTree(projectId: string) {
+    return apiFetch<{ featureTree: ProjectFeatureTreeView }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/feature-tree/sync`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+  },
+  runFeatureTreeOptimization(
+    projectId: string,
+    payload?: {
+      nodeKey?: string | null;
+      domainKey?: string | null;
+      customFocus?: string | null;
+      findingIds?: string[];
+    },
+  ) {
+    return apiFetch<{ run: ProjectOptimizationRunItem }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/feature-tree/run`,
+      { method: 'POST', body: JSON.stringify(payload ?? {}) },
+    );
   },
   upsertProjectOptimizer(
     projectId: string,
@@ -4082,8 +4254,16 @@ export const learningsApi = {
       executionMode?: 'isolated_worktree' | 'main_dir_readonly_report';
       disposalPolicy?: 'auto_merge_low_risk' | 'review_card';
       uiDisposalPolicy?: 'auto_merge_low_risk' | 'review_card';
+      pipelineMode?: 'multi_agent_6role' | 'legacy_single_agent';
+      syncRemoteBeforeRun?: boolean;
       primaryExecutor?: { hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string } | null;
       fallbackExecutors?: Array<{ hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string }>;
+      roleExecutors?: Partial<
+        Record<
+          OptimizationAgentRole,
+          { hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string } | null
+        >
+      >;
       autoPoolFallbackEnabled?: boolean;
       verifyCommands?: string[];
     },
@@ -4143,7 +4323,14 @@ export const learningsApi = {
   },
   triggerProjectOptimizationRun(
     projectId: string,
-    payload?: { auditDimensionSlug?: string | null; customFocus?: string | null; findingIds?: string[] },
+    payload?: {
+      auditDimensionSlug?: string | null;
+      featureNodeKey?: string | null;
+      domainKey?: string | null;
+      pipelineMode?: 'multi_agent_6role' | 'legacy_single_agent' | null;
+      customFocus?: string | null;
+      findingIds?: string[];
+    },
   ) {
     return apiFetch<{ run: ProjectOptimizationRunItem }>(
       `/api/learnings/projects/${encodeURIComponent(projectId)}/optimize-run`,

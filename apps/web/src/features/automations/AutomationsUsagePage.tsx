@@ -20,17 +20,26 @@ import {
   type ModelChannelItem,
   type OptimizationFindingSurface,
   type OptimizationModuleTag,
+  type ProjectFeatureDomainItem,
+  type ProjectFeatureNodeItem,
   type ProjectItem,
   type ProjectOptimizationFindingItem,
   type ProjectOptimizationRunDiffResponse,
   type ProjectOptimizationRunItem,
   type QuotaStateItem,
   type ResidentEvolutionStatus,
+  type RoleExecutorOverrides,
   type StoredHarnessCatalogItem,
   type SubscriptionQuotaCardItem,
   type TaskItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
+import {
+  FeatureTreePanel,
+  RoleExecutorsOverridePanel,
+  SixRoleMiniBadges,
+  SixRolePipelinePanel,
+} from './FeatureTreePipelinePanels';
 import type { ModelTpsSnapshot } from '../../lib/modelTps';
 import { SubscriptionQuotaDashboard } from '../quotas/SubscriptionQuotaDashboard';
 import { UsageAnalyticsPage } from '../usage/UsageAnalyticsPage';
@@ -920,6 +929,101 @@ export function AutomationsUsagePage({
       await refresh(false, selectedOptProjectId || selfOptStatus?.project?.id || undefined);
     } catch (err) {
       setError(formatUiError(err, '处理沙箱工具权限审批失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  async function handleRunFeatureTree(opts?: {
+    node?: ProjectFeatureNodeItem;
+    domain?: ProjectFeatureDomainItem;
+  }) {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    const busyId = opts?.node
+      ? `feature-node:${opts.node.nodeKey}`
+      : opts?.domain
+        ? `feature-domain:${opts.domain.domainKey}`
+        : 'feature-tree-auto';
+    setEvolutionBusy(busyId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.runFeatureTreeOptimization(pid, {
+        ...(opts?.node ? { nodeKey: opts.node.nodeKey } : {}),
+        ...(opts?.domain ? { domainKey: opts.domain.domainKey } : {}),
+      });
+      const targetLabel =
+        res.run.featureNodeTitle ||
+        opts?.node?.title ||
+        opts?.domain?.domainTitle ||
+        '功能树冷区推荐节点';
+      setNotice(
+        `已启动 6 角色多 Agent 流水线 · 目标「${targetLabel}」（分支 ${res.run.branchName || res.run.id} · ① 扫描中，健康将秒停并置入冷却期）`,
+      );
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '启动功能树 6 角色自优化流水线失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  async function handleSyncFeatureTree() {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    setEvolutionBusy('sync-feature-tree');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.syncProjectFeatureTree(pid);
+      setNotice(
+        `已同步项目功能树（${res.featureTree.summary.totalDomains} 大域 · ${res.featureTree.summary.totalNodes} 节点 · 覆盖率 ${res.featureTree.summary.coveragePercent}%）`,
+      );
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '同步项目功能树失败'));
+    } finally {
+      setEvolutionBusy(null);
+    }
+  }
+
+  async function handleSaveRoleExecutors(next: RoleExecutorOverrides) {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    setEvolutionBusy('update-role-executors');
+    setError(null);
+    setNotice(null);
+    try {
+      const normalized = Object.fromEntries(
+        Object.entries(next).map(([role, slot]) => [
+          role,
+          slot
+            ? {
+                hostId: slot.hostId ?? null,
+                harness: slot.harness,
+                channelId: slot.channelId ?? null,
+                model: slot.model,
+                effort: slot.effort || 'high',
+              }
+            : null,
+        ]),
+      ) as Partial<
+        Record<
+          keyof RoleExecutorOverrides,
+          { hostId?: string | null; harness: HarnessKind; channelId?: string | null; model: string; effort?: string } | null
+        >
+      >;
+      await learningsApi.upsertProjectOptimizer(pid, { roleExecutors: normalized });
+      const customCount = Object.values(normalized).filter((v) => Boolean(v?.model)).length;
+      setNotice(
+        customCount > 0
+          ? `已保存 6 角色独立模型分配（已自定义 ${customCount}/6 角色，未指定角色继续继承主/备轮转链并在 429 时自动兜底）`
+          : '已恢复全部 6 个角色继承自优化主模型与轮转备选链',
+      );
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '保存 6 角色模型配置失败'));
     } finally {
       setEvolutionBusy(null);
     }
@@ -3504,6 +3608,7 @@ export function AutomationsUsagePage({
                             <code className="mono" style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 600 }}>
                               {run.branchName || run.id}
                             </code>
+                            {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
                             <Badge tone="blue">{run.auditDimension}</Badge>
                             <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                               {run.harness}/{run.model}
@@ -3515,6 +3620,8 @@ export function AutomationsUsagePage({
                             <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
                           </span>
                         </div>
+
+                        <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} />
 
                         <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.55, overflowWrap: 'anywhere' }}>
                           {aiSummary || run.summary}
@@ -4102,6 +4209,33 @@ export function AutomationsUsagePage({
                   );
                 })()}
 
+                {(() => {
+                  const sixRoleRun =
+                    optimizationRuns.find(
+                      (r) =>
+                        (r.status === 'running' || r.status === 'verifying') &&
+                        (r.stages?.length ?? 0) > 0,
+                    ) ??
+                    optimizationRuns.find((r) => (r.stages?.length ?? 0) > 0) ??
+                    null;
+                  return sixRoleRun ? (
+                    <SixRolePipelinePanel run={sixRoleRun} onOpenTask={onOpenTask} />
+                  ) : null;
+                })()}
+
+                {selfOptStatus?.featureTree && selfOptStatus.featureTree.domains.length > 0 && (
+                  <FeatureTreePanel
+                    featureTree={selfOptStatus.featureTree}
+                    latestRun={optimizationRuns[0] ?? null}
+                    busyKey={evolutionBusy}
+                    hasActiveRun={hasActiveOptRun}
+                    onRunNextAuto={() => handleRunFeatureTree()}
+                    onRunDomain={(dom) => handleRunFeatureTree({ domain: dom })}
+                    onRunNode={(node) => handleRunFeatureTree({ node })}
+                    onSyncTree={() => handleSyncFeatureTree()}
+                  />
+                )}
+
                 <div
                   data-testid="optimization-findings-backlog"
                   style={{
@@ -4446,9 +4580,11 @@ export function AutomationsUsagePage({
                           >
                             <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
                               <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
+                              {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
                               <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                                 {run.auditDimension} · {run.harness}/{run.model}
                               </code>
+                              <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} />
                               {modTags.map((tag) => {
                                 const tm = formatModuleTagMeta(tag);
                                 return (
@@ -5054,6 +5190,16 @@ export function AutomationsUsagePage({
                         }
                       },
                     })}
+
+                    <RoleExecutorsOverridePanel
+                      roleExecutors={selfOptStatus?.projectConfig?.roleExecutors}
+                      subOptions={optSubSelect.options}
+                      effectiveCatalogs={effectiveCatalogs}
+                      channelById={channelById}
+                      defaultHostId={effectiveOptHostId ?? ''}
+                      busy={evolutionBusy === 'update-role-executors'}
+                      onSave={handleSaveRoleExecutors}
+                    />
                   </div>
                 );
               })()}

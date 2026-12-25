@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,10 @@ type WorktreeResult struct {
 	ConfigSource         string `json:"configSource,omitempty"`
 	SetupPendingApproval bool   `json:"setupPendingApproval,omitempty"`
 	SetupHash            string `json:"setupHash,omitempty"`
+	BaselineSyncStatus   string `json:"baselineSyncStatus,omitempty"`
+	BaselineLocalAhead   int    `json:"baselineLocalAhead,omitempty"`
+	BaselineRemoteAhead  int    `json:"baselineRemoteAhead,omitempty"`
+	BaselineHeadSha      string `json:"baselineHeadSha,omitempty"`
 }
 
 type CreateWorktreeOptions struct {
@@ -38,6 +43,7 @@ type CreateWorktreeOptions struct {
 	Mode              string
 	ApproveSetupHash  string
 	SkipSetupScript   bool
+	SyncRemote        bool
 	ApprovalStorePath string
 }
 
@@ -69,6 +75,79 @@ func runGit(dir string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
 	}
 	return strings.TrimSpace(stdout.String()), nil
+}
+
+func runGitWithTimeout(dir string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+// syncRemoteBaseline safely fetches origin/<baseBranch> and computes divergence
+// without ever running git reset --hard or discarding uncommitted working-tree changes.
+func syncRemoteBaseline(absRepo, baseBranch string) (startRef, status string, localAhead, remoteAhead int) {
+	startRef = baseBranch
+	if strings.TrimSpace(baseBranch) == "" {
+		return startRef, "fetch_skipped", 0, 0
+	}
+	if _, err := runGit(absRepo, "remote", "get-url", "origin"); err != nil {
+		return startRef, "fetch_skipped", 0, 0
+	}
+	if _, err := runGitWithTimeout(absRepo, 20*time.Second, "fetch", "--quiet", "origin", baseBranch); err != nil {
+		return startRef, "fetch_skipped", 0, 0
+	}
+	remoteRef := "origin/" + baseBranch
+	if _, err := runGit(absRepo, "rev-parse", "--verify", remoteRef); err != nil {
+		return startRef, "fetch_skipped", 0, 0
+	}
+	// If local baseBranch ref does not exist yet, branch directly from origin/<baseBranch>.
+	if _, err := runGit(absRepo, "rev-parse", "--verify", baseBranch); err != nil {
+		return remoteRef, "branched_from_origin", 0, 0
+	}
+	counts, err := runGit(absRepo, "rev-list", "--left-right", "--count", baseBranch+"..."+remoteRef)
+	if err != nil {
+		return startRef, "fetch_skipped", 0, 0
+	}
+	fields := strings.Fields(counts)
+	if len(fields) != 2 {
+		return startRef, "fetch_skipped", 0, 0
+	}
+	localAhead, _ = strconv.Atoi(fields[0])
+	remoteAhead, _ = strconv.Atoi(fields[1])
+
+	if localAhead == 0 && remoteAhead == 0 {
+		return baseBranch, "synced", 0, 0
+	}
+	if localAhead == 0 && remoteAhead > 0 {
+		dirty, statusErr := runGit(absRepo, "status", "--porcelain")
+		curBranch, branchErr := runGit(absRepo, "rev-parse", "--abbrev-ref", "HEAD")
+		if statusErr == nil && strings.TrimSpace(dirty) == "" && branchErr == nil && strings.TrimSpace(curBranch) == baseBranch {
+			if _, ffErr := runGit(absRepo, "merge", "--ff-only", remoteRef); ffErr == nil {
+				return baseBranch, "fast_forwarded", 0, remoteAhead
+			}
+		}
+		// Never mutate dirty working tree or unrelated checked-out branch; branch worktree directly from origin/<baseBranch>.
+		return remoteRef, "branched_from_origin", 0, remoteAhead
+	}
+	if localAhead > 0 && remoteAhead == 0 {
+		return baseBranch, "local_ahead", localAhead, 0
+	}
+	return baseBranch, "diverged", localAhead, remoteAhead
 }
 
 // DetectDefaultBranch returns the current checked-out branch of repoPath.
@@ -264,8 +343,17 @@ func CreateWorktreeWithOptions(
 		}, nil
 	}
 
-	// Create worktree + branch from baseBranch (or origin/baseBranch for remote PR branches)
-	if _, err := runGit(absRepo, "worktree", "add", "-b", branchName, wtPath, baseBranch); err != nil {
+	startRef := baseBranch
+	baselineSyncStatus := ""
+	baselineLocalAhead := 0
+	baselineRemoteAhead := 0
+	if opts.SyncRemote {
+		emit("syncing_baseline", "正在安全检查并对齐远端 Git 基线…", 15, "", false)
+		startRef, baselineSyncStatus, baselineLocalAhead, baselineRemoteAhead = syncRemoteBaseline(absRepo, baseBranch)
+	}
+
+	// Create worktree + branch from startRef (baseBranch or origin/baseBranch for remote PR branches)
+	if _, err := runGit(absRepo, "worktree", "add", "-b", branchName, wtPath, startRef); err != nil {
 		// Try fetching remote PR branch if local ref is missing
 		_, _ = runGit(absRepo, "fetch", "origin", baseBranch)
 		if _, errRemote := runGit(absRepo, "worktree", "add", "-b", branchName, wtPath, "origin/"+baseBranch); errRemote != nil {
@@ -275,11 +363,16 @@ func CreateWorktreeWithOptions(
 		}
 	}
 
+	headSha, _ := runGit(wtPath, "rev-parse", "--short", "HEAD")
 	res := &WorktreeResult{
-		WorktreePath: wtPath,
-		BranchName:   branchName,
-		BaseBranch:   baseBranch,
-		Mode:         "worktree",
+		WorktreePath:        wtPath,
+		BranchName:          branchName,
+		BaseBranch:          baseBranch,
+		Mode:                "worktree",
+		BaselineSyncStatus:  baselineSyncStatus,
+		BaselineLocalAhead:  baselineLocalAhead,
+		BaselineRemoteAhead: baselineRemoteAhead,
+		BaselineHeadSha:     headSha,
 	}
 
 	// Materialize cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude compatibility config
