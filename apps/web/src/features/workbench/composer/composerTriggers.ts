@@ -11,99 +11,111 @@ export interface ActiveComposerTrigger {
   end: number;
 }
 
+const TRIGGER_BOUNDARY_RE =
+  /[\s`,;:!?()[\]{}<>"'|·–—‘’‚‛“”„‟…\u3000-\u303F\uFF01-\uFF03\uFF05-\uFF0E\uFF1A-\uFF1F\uFF3B-\uFF40\uFF5B-\uFF65]/;
+const IDENTIFIER_BEFORE_TRIGGER_RE = /[A-Za-z0-9._+-]/;
+const AT_TRAILING_TOKEN_RE = /[A-Za-z0-9._/\\+-]/;
+const COMMAND_TRAILING_TOKEN_RE = /[A-Za-z0-9._-]/;
+
 /**
  * Inspect `text` around `caret` to detect an active inline trigger token:
- * - `@` (or `＠`) and `$` (or `￥`) may appear at index 0, after whitespace, or after CJK /
- *   punctuation boundaries (anything other than `[A-Za-z0-9._+-]`, so emails like
- *   `dev@example.com` stay excluded while `请看@src` works).
+ * - `@` (or `＠`) and `$` (or `￥` / `＄`) may appear at index 0, after whitespace, or after
+ *   CJK / punctuation boundaries (anything other than `[A-Za-z0-9._+-]`, so emails like
+ *   `dev@example.com` stay excluded while `请看@src` and `请看（@src）` work).
  * - `$` / `￥` followed purely by numbers (e.g. `$100`, `￥50.00`) is ignored as currency.
  * - `/` (or `／`) must appear at the start of a line (index 0 or immediately after `\n`)
  *   and must not contain another `/` (so Unix paths like `/Users/foo/bar` are ignored).
- * - `end` extends through any trailing non-whitespace characters of the same token so
- *   selecting an item with the cursor mid-token replaces the whole token cleanly.
+ * - `end` extends only across remaining ASCII path/slug characters of the same token so
+ *   selecting an item mid-sentence never swallows trailing CJK punctuation or prose.
  */
 export function detectTriggerAtCaret(text: string, caret: number): ActiveComposerTrigger | null {
   const clampedCaret = Math.max(0, Math.min(caret, text.length));
   const prefix = text.slice(0, clampedCaret);
 
-  // Scan back to the nearest whitespace/newline boundary
-  let wsStart = clampedCaret;
-  while (wsStart > 0 && !/\s/.test(prefix[wsStart - 1]!)) {
-    wsStart -= 1;
+  // Scan back to the nearest whitespace/newline or punctuation delimiter boundary
+  let segmentStart = clampedCaret;
+  while (segmentStart > 0 && !TRIGGER_BOUNDARY_RE.test(prefix[segmentStart - 1]!)) {
+    segmentStart -= 1;
   }
 
-  if (wsStart >= clampedCaret) {
+  if (segmentStart >= clampedCaret) {
     return null;
   }
 
   const normalizeTrigger = (raw: string | undefined): ComposerTriggerKind | null => {
     if (raw === '@' || raw === '＠') return '@';
-    if (raw === '$' || raw === '￥') return '$';
+    if (raw === '$' || raw === '￥' || raw === '＄') return '$';
     if (raw === '/' || raw === '／') return '/';
     return null;
   };
 
-  // First check start of whitespace-delimited token (handles `/`, `@`, `$` at BOL or after space)
-  let tokenStart = wsStart;
-  let ch = normalizeTrigger(prefix[tokenStart]);
+  let tokenStart = -1;
+  let ch: ComposerTriggerKind | null = null;
 
-  // If the token starts with CJK / punctuation before `@` or `$` (e.g. `请看@src`, `（@foo`, `用$tdd`),
-  // find the last `@`/`$` inside [wsStart, clampedCaret) preceded by a non-identifier char.
-  if (ch !== '@' && ch !== '$' && ch !== '/') {
-    let foundIdx = -1;
-    let foundTrigger: ComposerTriggerKind | null = null;
-    for (let i = clampedCaret - 1; i > wsStart; i--) {
-      const candidate = normalizeTrigger(prefix[i]);
-      if (candidate === '@' || candidate === '$') {
-        const prev = prefix[i - 1]!;
-        if (!/[A-Za-z0-9._+-]/.test(prev)) {
-          foundIdx = i;
-          foundTrigger = candidate;
-          break;
-        }
+  // Scan backward inside [segmentStart, clampedCaret) for the trigger closest to caret:
+  // - `@`/`$` are valid at start of text, after whitespace/punctuation, or after CJK (`请看@src`, `用$tdd`)
+  // - `/` is valid only at start of line (index 0 or immediately after `\n`)
+  for (let i = clampedCaret - 1; i >= segmentStart; i--) {
+    const candidate = normalizeTrigger(prefix[i]);
+    if (!candidate) continue;
+    if (candidate === '@' || candidate === '$') {
+      if (i === 0 || !IDENTIFIER_BEFORE_TRIGGER_RE.test(prefix[i - 1]!)) {
+        tokenStart = i;
+        ch = candidate;
+        break;
+      }
+    } else if (candidate === '/') {
+      if (i === 0 || prefix[i - 1] === '\n') {
+        tokenStart = i;
+        ch = '/';
+        break;
       }
     }
-    if (foundIdx < 0 || !foundTrigger) {
-      return null;
-    }
-    tokenStart = foundIdx;
-    ch = foundTrigger;
+  }
+
+  if (tokenStart < 0 || !ch) {
+    return null;
   }
 
   const query = prefix.slice(tokenStart + 1, clampedCaret);
 
-  // Extend end across any remaining non-whitespace characters of the same token (mid-token edit)
-  let tokenEnd = clampedCaret;
-  while (tokenEnd < text.length && !/[\s`]/.test(text[tokenEnd]!)) {
-    tokenEnd += 1;
-  }
-
   if (ch === '@' || ch === '$') {
     // Disallow backticks inside trigger token (e.g. inline code)
     if (query.includes('`')) return null;
-    // Ignore currency amounts like `$100` or `￥50.5`
-    if (ch === '$' && /^\d+(?:\.\d+)?$/.test(query)) return null;
-    return {
-      trigger: ch,
-      query,
-      start: tokenStart,
-      end: tokenEnd,
-    };
+  } else if (ch === '/') {
+    // `/` is only valid at start of line and must not contain another `/` (Unix paths like `/Users/foo`)
+    if (query.includes('/') || query.includes('／')) return null;
   }
 
-  if (ch === '/') {
-    // `/` is only valid at start of text or immediately after a newline, and not Unix paths (`/usr/bin`)
-    if ((tokenStart === 0 || prefix[tokenStart - 1] === '\n') && !query.includes('/')) {
-      return {
-        trigger: '/',
-        query,
-        start: tokenStart,
-        end: tokenEnd,
-      };
+  // Extend end only across the remaining ASCII identifier/path tail of the same token
+  // so mid-sentence selection never swallows trailing punctuation or CJK prose.
+  const trailingRe = ch === '@' ? AT_TRAILING_TOKEN_RE : COMMAND_TRAILING_TOKEN_RE;
+  let tokenEnd = clampedCaret;
+  while (tokenEnd < text.length && trailingRe.test(text[tokenEnd]!)) {
+    tokenEnd += 1;
+  }
+  while (tokenEnd > clampedCaret && text[tokenEnd - 1] === '.') {
+    tokenEnd -= 1;
+  }
+
+  if (ch === '$') {
+    // Ignore currency amounts like `$100` or `￥50.5` (including mid-amount caret `$|100`)
+    const fullToken = text.slice(tokenStart + 1, tokenEnd);
+    if (/^\d+(?:\.\d+)?$/.test(query) || /^\d+(?:\.\d+)?$/.test(fullToken)) {
+      return null;
+    }
+  } else if (ch === '/') {
+    if (text[tokenEnd] === '/' || text[tokenEnd] === '／') {
+      return null;
     }
   }
 
-  return null;
+  return {
+    trigger: ch,
+    query,
+    start: tokenStart,
+    end: tokenEnd,
+  };
 }
 
 /**

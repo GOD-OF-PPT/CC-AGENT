@@ -774,7 +774,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [approvalExpanded, setApprovalExpanded] = useState(false);
   const [shellModeBypassed, setShellModeBypassed] = useState(false);
   const lastEmptyEscAtRef = useRef<number>(0);
-  const pendingCaretRef = useRef<{ text: string; caret: number } | null>(null);
+  const pendingCaretRef = useRef<{ text: string; caret: number; skipFocus?: boolean } | null>(null);
   const quickPickerSheetRef = useRef<HTMLDivElement | null>(null);
   const quickPickerBackdropRef = useRef<HTMLDivElement | null>(null);
   const mobilePermTileRef = useRef<HTMLDivElement | null>(null);
@@ -908,7 +908,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, [threadKey, activeTask?.id, activeTask?.harness, activeTask?.channelId, currentHarness]);
 
   useEffect(() => {
-    if (!prompt.startsWith('!')) {
+    if (!prompt.startsWith('!') && !prompt.startsWith('！')) {
       setShellModeBypassed(false);
     }
   }, [prompt]);
@@ -1244,12 +1244,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
   }, [quickPickerMode]);
 
-  // Keep caretPos within bounds if prompt changes externally (e.g. thread switch / rewind / clear)
-  useEffect(() => {
+  // Keep caretPos and DOM selection aligned after controlled prompt updates (including mid-sentence trigger replacements)
+  useLayoutEffect(() => {
     const pending = pendingCaretRef.current;
     if (pending && pending.text === prompt) {
       pendingCaretRef.current = null;
-      setCaretPos(Math.min(pending.caret, prompt.length));
+      const safe = Math.max(0, Math.min(pending.caret, prompt.length));
+      setCaretPos(safe);
+      const el = textareaRef.current;
+      if (el && el.value === prompt && (!pending.skipFocus || document.activeElement === el)) {
+        el.setSelectionRange(safe, safe);
+      }
       return;
     }
     setCaretPos((prev) => Math.min(prev, prompt.length));
@@ -1338,8 +1343,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     nextCaret: number,
     options?: { skipFocus?: boolean; preserveUndo?: boolean },
   ) {
-    pendingCaretRef.current = { text: nextText, caret: nextCaret };
-    setCaretPos(nextCaret);
+    const safeCaret = Math.max(0, Math.min(nextCaret, nextText.length));
+    const pendingEntry = {
+      text: nextText,
+      caret: safeCaret,
+      skipFocus: Boolean(options?.skipFocus),
+    };
+    pendingCaretRef.current = nextText === promptRef.current ? null : pendingEntry;
+    setCaretPos(safeCaret);
     setDismissedTriggerKey(null);
     const elNow = textareaRef.current;
     let appliedViaNativeUndo = false;
@@ -1384,21 +1395,28 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     } else {
       onChangePrompt(nextText);
     }
-    if (elNow && !options?.skipFocus) {
-      elNow.focus();
-    }
-    window.requestAnimationFrame(() => {
-      const pending = pendingCaretRef.current;
-      const el = textareaRef.current;
-      if (el && pending && el.value === pending.text) {
-        const safe = Math.max(0, Math.min(pending.caret, el.value.length));
-        if (!options?.skipFocus || document.activeElement === el) {
-          el.setSelectionRange(safe, safe);
-        }
-        setCaretPos(safe);
+    if (elNow) {
+      if (!options?.skipFocus) {
+        elNow.focus();
       }
-      pendingCaretRef.current = null;
-    });
+      if (elNow.value === nextText && (!options?.skipFocus || document.activeElement === elNow)) {
+        elNow.setSelectionRange(safeCaret, safeCaret);
+      }
+    }
+    if (pendingCaretRef.current === pendingEntry) {
+      window.requestAnimationFrame(() => {
+        if (pendingCaretRef.current !== pendingEntry) return;
+        const el = textareaRef.current;
+        if (el && el.value === pendingEntry.text) {
+          const safe = Math.max(0, Math.min(pendingEntry.caret, el.value.length));
+          if (!pendingEntry.skipFocus || document.activeElement === el) {
+            el.setSelectionRange(safe, safe);
+          }
+          setCaretPos(safe);
+        }
+        pendingCaretRef.current = null;
+      });
+    }
   }
 
   // Caret-aware trigger detection (`@`, `/`, `$`) — suppressed during active IME composition
@@ -1638,25 +1656,65 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   );
   const hasCompletionPopover = showSlashPopover || showDollarPopover || showAtPopover;
 
-  // Isolate touch scrolling inside `/`, `$`, `@` completion popovers & dismiss on outside click/tap
+  // Isolate touch scrolling inside `/`, `$`, `@` completion popovers, dismiss on outside click/tap,
+  // and capture Escape so only the active popover closes and focus returns to the textarea.
   useEffect(() => {
     if (!hasCompletionPopover) return;
+    const isAtTrigger = activeTrigger?.trigger === '@';
     const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
+      const target = e.target as Element | null;
       if (!target) return;
-      if (completionPopoverRef.current?.contains(target) || textareaRef.current?.contains(target)) {
+      if (
+        completionPopoverRef.current?.contains(target) ||
+        textareaRef.current?.contains(target) ||
+        target.closest?.('.v3-ctx-chip-remove')
+      ) {
         return;
       }
       if (triggerKey) setDismissedTriggerKey(triggerKey);
     };
+    const onKeyCapture = (e: globalThis.KeyboardEvent) => {
+      const recentlyEndedIme =
+        e.key === 'Escape' &&
+        lastCompositionEndAtRef.current > 0 &&
+        performance.now() - lastCompositionEndAtRef.current < 50;
+      if (e.isComposing || e.keyCode === 229 || isComposingRef.current || recentlyEndedIme) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (
+          e.defaultPrevented ||
+          hasActiveConfirmArm() ||
+          document.querySelector(`${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v5-mobile-control-sheet`)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (triggerKey) setDismissedTriggerKey(triggerKey);
+        if (isAtTrigger) setRemoteFileHits(null);
+        if (textareaRef.current && document.activeElement !== textareaRef.current) {
+          textareaRef.current.focus();
+        }
+      }
+    };
     document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyCapture, true);
     const el = completionPopoverRef.current;
     const detachTouch = el ? attachTouchScrollGuard(el, { allowSelfVerticalScroll: true }) : undefined;
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyCapture, true);
       detachTouch?.();
     };
-  }, [hasCompletionPopover, triggerKey, slashMatches.length, dollarSkillMatches.length, atItems.length]);
+  }, [
+    hasCompletionPopover,
+    triggerKey,
+    activeTrigger?.trigger,
+    slashMatches.length,
+    dollarSkillMatches.length,
+    atItems.length,
+  ]);
 
   useEffect(() => {
     setPopoverIdx(0);
@@ -1723,7 +1781,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }
 
-  function applySkillChip(entry: SkillCatalogItem) {
+  function applySkillChip(entry: SkillCatalogItem, fromQuickPicker = false) {
     const rawName = (entry.name || entry.trigger.replace(/^[/\$]+/, '')).trim();
     if (!rawName) return;
     const status = addChipUnique({
@@ -1733,7 +1791,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       value: rawName,
     });
     if (status === 'limit') return;
-    if (activeTrigger) {
+    if (!fromQuickPicker && activeTrigger && (activeTrigger.trigger === '$' || activeTrigger.trigger === '/')) {
       const next = replaceRange(prompt, activeTrigger.start, activeTrigger.end, '');
       syncPromptAndCaret(next.text, next.caret);
     } else {
@@ -1744,10 +1802,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   function applySlashEntry(entry: CombinedSlashEntry, fromQuickPicker = false) {
     if (entry.source === 'workbench') {
       const stripTrigger = (keepKeyboardClosed = false) => {
-        if (activeTrigger) {
+        if (!fromQuickPicker && activeTrigger && activeTrigger.trigger === '/') {
           const next = replaceRange(prompt, activeTrigger.start, activeTrigger.end, '');
           syncPromptAndCaret(next.text, next.caret, { skipFocus: keepKeyboardClosed });
-        } else if (!fromQuickPicker && prompt.trimStart().startsWith('/')) {
+        } else if (!fromQuickPicker && (prompt.trimStart().startsWith('/') || prompt.trimStart().startsWith('／'))) {
           syncPromptAndCaret('', 0, { skipFocus: keepKeyboardClosed });
         }
       };
@@ -1817,7 +1875,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
 
     // Skill selected via `/` -> add `kind: 'skill'` chip and strip trigger token
-    applySkillChip(entry);
+    applySkillChip(entry, fromQuickPicker);
   }
 
   function applyAtMention(item: AtMentionItem) {
@@ -2141,7 +2199,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   function toggleShellCommandPrefix() {
     setShellModeBypassed(false);
-    if (prompt.startsWith('!')) {
+    if (prompt.startsWith('!') || prompt.startsWith('！')) {
       const stripped = prompt.slice(1);
       syncPromptAndCaret(stripped, stripped.length);
     } else {
@@ -2761,7 +2819,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         clearContextConfirm();
         return;
       }
-      if (shellMode && prompt.trim() === '!') {
+      if (shellMode && (prompt.trim() === '!' || prompt.trim() === '！')) {
         e.preventDefault();
         syncPromptAndCaret('', 0);
         return;
@@ -3099,6 +3157,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         <div
           ref={completionPopoverRef}
           className="cc-composer-popover"
+          data-escape-trap="true"
           role="listbox"
           aria-label="斜杠命令与本地 Skills"
         >
@@ -3191,6 +3250,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         <div
           ref={completionPopoverRef}
           className="cc-composer-popover"
+          data-escape-trap="true"
           role="listbox"
           aria-label="插入 Skill Chip"
         >
@@ -3285,6 +3345,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         <div
           ref={completionPopoverRef}
           className="cc-composer-popover"
+          data-escape-trap="true"
           role="listbox"
           aria-label="检索工作区目录、文件与会话"
         >
@@ -4059,6 +4120,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   aria-label={`移除引用 ${chip.label}`}
                   onClick={() => {
                     onChangeChips((prev) => prev.filter((c) => c.id !== chip.id));
+                    if (feedbackError && /最多可附加 12 个上下文引用/.test(feedbackError)) {
+                      onError(null);
+                    }
                     textareaRef.current?.focus();
                   }}
                 >
@@ -5710,7 +5774,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           className="cc-quick-picker-row"
                           onClick={() => {
                             setQuickPickerMode(null);
-                            applySkillChip(item);
+                            applySkillChip(item, true);
                           }}
                         >
                           <span className="cc-quick-picker-row-top">
