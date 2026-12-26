@@ -52,6 +52,7 @@ import { redactSecrets } from '../external/transcript.js';
 import type { GithubService } from '../github/routes.js';
 import type { GoalEngine } from '../goals/engine.js';
 import type { HostHub } from '../hosts/hub.js';
+import { isAutonomousL5SessionContext } from '../learning/rsiKernel.js';
 import type { LearningAndEvolutionService } from '../learning/service.js';
 import { deserializeCatalog, type ModelCatalogService } from '../models/routes.js';
 import type { PushService } from '../push/service.js';
@@ -2680,6 +2681,13 @@ export class McpOrchestrationService {
         const [selfTask] = effectiveTaskId
           ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
           : [];
+        const [selfSession] = ctx.sessionId
+          ? await db
+              .select({ role: sessions.role })
+              .from(sessions)
+              .where(eq(sessions.id, ctx.sessionId))
+              .limit(1)
+          : [];
         const scopeRaw = typeof args.scope === 'string' ? args.scope.trim() : '';
         const categoryRaw = typeof args.category === 'string' ? args.category.trim() : '';
         const explicitProjId =
@@ -2701,6 +2709,14 @@ export class McpOrchestrationService {
           writeModeRaw === 'verify_on_disk' || writeModeRaw === 'metadata_only'
             ? writeModeRaw
             : 'auto';
+        const requestedApply = Boolean(args.apply);
+        const autonomousL5 = isAutonomousL5SessionContext({
+          sessionRole: selfSession?.role ?? null,
+          taskSource: selfTask?.source ?? null,
+          actor,
+        });
+        const effectiveApply = autonomousL5 ? false : requestedApply;
+        const downgradedToProposed = autonomousL5 && requestedApply;
         const res = await this.learningService.recordLearning({
           scope: scopeRaw === 'global' || scopeRaw === 'project' ? scopeRaw : undefined,
           category:
@@ -2728,7 +2744,7 @@ export class McpOrchestrationService {
             typeof args.confidence === 'number' && Number.isFinite(args.confidence)
               ? args.confidence
               : undefined,
-          apply: Boolean(args.apply),
+          apply: effectiveApply,
           writeMode,
           injectionTier:
             args.injectionTier === 'turn1_core' ||
@@ -2745,7 +2761,31 @@ export class McpOrchestrationService {
               : undefined,
           actor,
         });
-        return res as unknown as Record<string, unknown>;
+        if (downgradedToProposed) {
+          await recordAudit(db, {
+            actor,
+            action: 'learning.l5_apply_downgraded_to_proposed',
+            targetType: 'learning_item',
+            targetId: res.item.id,
+            detail: {
+              sessionId: ctx.sessionId ?? null,
+              sessionRole: selfSession?.role ?? null,
+              taskId: effectiveTaskId ?? null,
+              taskSource: selfTask?.source ?? null,
+              slug: res.item.slug,
+              reason: 'l5_propose_only_guard',
+            },
+          });
+        }
+        return {
+          ...(res as unknown as Record<string, unknown>),
+          ...(downgradedToProposed
+            ? {
+                downgradedToProposed: true,
+                downgradeReason: 'l5_propose_only_guard',
+              }
+            : {}),
+        };
       }
 
       case 'manage_learning': {
@@ -2755,6 +2795,50 @@ export class McpOrchestrationService {
         const actionRaw = typeof args.action === 'string' ? args.action.trim() : '';
         if (actionRaw !== 'archive' && actionRaw !== 'apply' && actionRaw !== 'propose') {
           throw new Error('manage_learning requires action ("archive" | "apply" | "propose")');
+        }
+        const [selfTaskForManage] = effectiveTaskId
+          ? await db
+              .select({ source: tasks.source })
+              .from(tasks)
+              .where(eq(tasks.id, effectiveTaskId))
+              .limit(1)
+          : [];
+        const [selfSessionForManage] = ctx.sessionId
+          ? await db
+              .select({ role: sessions.role })
+              .from(sessions)
+              .where(eq(sessions.id, ctx.sessionId))
+              .limit(1)
+          : [];
+        if (
+          actionRaw === 'apply' &&
+          isAutonomousL5SessionContext({
+            sessionRole: selfSessionForManage?.role ?? null,
+            taskSource: selfTaskForManage?.source ?? null,
+            actor,
+          })
+        ) {
+          await recordAudit(db, {
+            actor,
+            action: 'learning.l5_manage_apply_blocked',
+            targetType: 'mcp_session',
+            targetId: ctx.sessionId ?? effectiveTaskId ?? 'unknown',
+            detail: {
+              sessionRole: selfSessionForManage?.role ?? null,
+              taskSource: selfTaskForManage?.source ?? null,
+              reason: 'l5_propose_only_guard',
+            },
+          });
+          return {
+            ok: false,
+            action: actionRaw,
+            blocked: true,
+            code: 'L5_PROPOSE_ONLY_BLOCKED',
+            error:
+              'Autonomous background L5 sessions cannot self-apply learnings; keep items in proposed status for human approval.',
+            updatedCount: 0,
+            items: [],
+          };
         }
         const idList: string[] = [];
         if (typeof args.id === 'string' && args.id.trim()) {

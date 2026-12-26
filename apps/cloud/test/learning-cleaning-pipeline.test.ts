@@ -16,7 +16,10 @@ import {
   runDialogueCleaningAndDistillation,
 } from '../src/learning/pipeline.js';
 import { canonicalProjectRepoKey } from '../src/learning/projectOptimizer.js';
-import { compileStageAwareAssistantPreamble } from '../src/learning/rsiKernel.js';
+import {
+  compileStageAwareAssistantPreamble,
+  isAutonomousL5SessionContext,
+} from '../src/learning/rsiKernel.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -1025,8 +1028,10 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(foundationWithRuns.data.recentRuns.length).toBeGreaterThanOrEqual(1);
 
       // 6b. Calling MCP record_learning from invisible `t-foundation-*` carrier with category='expression_defect',
-      //     OMITTING scope and contentMarkdown, MUST infer scope='global', synthesize markdown to ~/.agents/rules/,
-      //     and consume_learning_episodes(learningItemIds: [slug]) MUST resolve slug -> lrn_* and merge evidence!
+      //     OMITTING scope and contentMarkdown, MUST infer scope='global', synthesize markdown,
+      //     AND enforce S-1 L5 propose-only guard (downgrading apply:true -> proposed without touching host disk
+      //     until a human approves via POST /api/learnings/:id/apply); then consume_learning_episodes(learningItemIds: [slug])
+      //     MUST resolve slug -> lrn_* and merge evidence!
       const foundationMcpHeaders = {
         authorization: `Bearer ${deviceToken}`,
         'x-cc-task-id': foundationTaskId,
@@ -1034,8 +1039,10 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       const exprRec = await apiJson<{
         result: {
           structuredContent: {
-            item: { id: string; scope: string; category: string; slug: string; contentMarkdown: string };
-            sync: { writtenToHost: boolean };
+            item: { id: string; scope: string; category: string; status: string; slug: string; contentMarkdown: string };
+            downgradedToProposed?: boolean;
+            downgradeReason?: string;
+            sync?: { writtenToHost: boolean };
           };
         };
       }>('/api/mcp/host', {
@@ -1063,10 +1070,29 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(exprRec.status).toBe(200);
       expect(exprRec.data.result.structuredContent.item.scope).toBe('global');
       expect(exprRec.data.result.structuredContent.item.category).toBe('expression_defect');
+      expect(exprRec.data.result.structuredContent.item.status).toBe('proposed');
+      expect(exprRec.data.result.structuredContent.downgradedToProposed).toBe(true);
+      expect(exprRec.data.result.structuredContent.downgradeReason).toBe('l5_propose_only_guard');
       expect(exprRec.data.result.structuredContent.item.contentMarkdown).toContain(
         '财务导出默认千分位与时间戳隐含要求',
       );
-      expect(exprRec.data.result.structuredContent.sync.writtenToHost).toBe(true);
+      expect(
+        writtenFiles.some(
+          (w) => w.scope === 'global' && w.relPath === '.agents/rules/expr-finance-export-defaults.md',
+        ),
+      ).toBe(false);
+
+      // Human approves the proposed L5 rule -> now written to host ~/.agents/rules/
+      const approveExpr = await apiJson<{
+        item: { id: string; status: string };
+        sync: { writtenToHost: boolean };
+      }>(`/api/learnings/${exprRec.data.result.structuredContent.item.id}/apply`, {
+        method: 'POST',
+        body: {},
+      });
+      expect(approveExpr.status).toBe(200);
+      expect(approveExpr.data.item.status).toBe('applied');
+      expect(approveExpr.data.sync.writtenToHost).toBe(true);
       expect(
         writtenFiles.some(
           (w) => w.scope === 'global' && w.relPath === '.agents/rules/expr-finance-export-defaults.md',
@@ -1397,7 +1423,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       ).toBe(true);
 
       const globalListAfterPromo = await apiJson<{
-        items: Array<{ slug: string; kind: string; contentMarkdown: string }>;
+        items: Array<{ slug: string; kind: string; status: string; contentMarkdown: string }>;
       }>('/api/learnings?scope=global');
       expect(globalListAfterPromo.status).toBe(200);
       expect(
@@ -1407,7 +1433,15 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         (it) => it.slug === 'promoted-release-smoke-checklist',
       );
       expect(promotedSkill).toBeTruthy();
+      expect(promotedSkill!.status).toBe('proposed');
       expect(promotedSkill!.contentMarkdown).toMatch(/^---\nname: promoted-release-smoke-checklist\ndescription: [^\n]+Use when[^\n]*\n---\n/);
+
+      // S-1: Verify autonomous L5 session classification boundary
+      expect(isAutonomousL5SessionContext({ sessionRole: 'learning_distiller' })).toBe(true);
+      expect(isAutonomousL5SessionContext({ sessionRole: 'project_optimizer_evolver' })).toBe(true);
+      expect(isAutonomousL5SessionContext({ taskSource: 'self_evolution_foundation' })).toBe(true);
+      expect(isAutonomousL5SessionContext({ actor: 'system:cross-project-promotion' })).toBe(true);
+      expect(isAutonomousL5SessionContext({ sessionRole: 'primary', taskSource: 'web_ui', actor: 'gordon' })).toBe(false);
 
       // Verify foundation status exposes slotBudget & routingPriors
       const finalFound = await apiJson<{

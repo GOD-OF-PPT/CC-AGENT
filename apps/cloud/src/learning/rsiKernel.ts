@@ -939,3 +939,38 @@ export function extractSolverCandidateLesson(params: {
     generatedAt: new Date().toISOString(),
   };
 }
+
+/**
+ * Identifies unattended background L5 self-evolution callers (System 1 distiller, 6-role project
+ * optimizer, broad discovery scanner, or cross-project auto-promotion) that must strictly operate
+ * in propose-only mode (`status: 'proposed'`) and never self-apply rules into active harnesses.
+ * Interactive user `/learn` sessions and explicit Web UI clicks return `false`.
+ */
+export function isAutonomousL5SessionContext(ctx: {
+  sessionRole?: string | null;
+  taskSource?: string | null;
+  actor?: string | null;
+}): boolean {
+  const role = (ctx.sessionRole ?? '').trim().toLowerCase();
+  if (
+    role === 'learning_distiller' ||
+    role === 'project_optimizer' ||
+    role === 'project_discovery_scanner' ||
+    role.startsWith('project_optimizer_')
+  ) {
+    return true;
+  }
+  const src = (ctx.taskSource ?? '').trim().toLowerCase();
+  if (src === 'self_evolution_foundation' || src === 'project_optimizer') {
+    return true;
+  }
+  const actor = (ctx.actor ?? '').trim().toLowerCase();
+  if (
+    actor === 'system:cross-project-promotion' ||
+    actor === 'system:foundation-distill' ||
+    actor.startsWith('system:project-optimizer')
+  ) {
+    return true;
+  }
+  return false;
+}

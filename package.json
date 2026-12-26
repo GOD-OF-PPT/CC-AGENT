@@ -9,6 +9,8 @@
   "scripts": {
     "protocol:gen": "pnpm --filter @cc-agent/protocol run gen",
     "protocol:check": "pnpm --filter @cc-agent/protocol run check",
+    "lint:invariants": "node scripts/check-invariants.mjs",
+    "eval:harness:check": "node scripts/harness-eval/run-eval.mjs --dry-run",
     "typecheck": "pnpm --filter @cc-agent/protocol run build && pnpm -r --workspace-concurrency=1 run typecheck",
     "build": "pnpm --filter @cc-agent/protocol run build && pnpm --filter @cc-agent/cloud run build && pnpm --filter @cc-agent/web run build",
     "test": "pnpm --filter @cc-agent/protocol run test && pnpm --filter @cc-agent/cloud run test && pnpm --filter @cc-agent/web run test",

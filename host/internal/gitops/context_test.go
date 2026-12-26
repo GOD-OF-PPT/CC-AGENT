@@ -69,7 +69,7 @@ func TestTaskArtifactsAndAgentsMdSync(t *testing.T) {
 func TestWriteLearningFileAndMultiTargetSync(t *testing.T) {
 	tmp := t.TempDir()
 
-	// 1. Write AGENTS.md -> auto-syncs both CLAUDE.md and GEMINI.md
+	// 1. Write AGENTS.md -> auto-syncs full CLAUDE.md and compact pointer GEMINI.md (prevents Antigravity double-loading)
 	res, err := WriteLearningFile(tmp, "AGENTS.md", "# CC-AGENT Rules\n- Sanitize Postgres JSONB.\n", nil)
 	if err != nil {
 		t.Fatalf("WriteLearningFile AGENTS.md: %v", err)
@@ -77,11 +77,13 @@ func TestWriteLearningFileAndMultiTargetSync(t *testing.T) {
 	if res.RelPath != "AGENTS.md" || len(res.SyncedFiles) != 2 {
 		t.Fatalf("unexpected WriteLearningFile result: %+v", res)
 	}
-	for _, target := range []string{"CLAUDE.md", "GEMINI.md"} {
-		raw, rerr := os.ReadFile(filepath.Join(tmp, target))
-		if rerr != nil || !strings.Contains(string(raw), "Sanitize Postgres JSONB.") {
-			t.Fatalf("expected synced %s, got %q err=%v", target, string(raw), rerr)
-		}
+	rawClaude, rerr := os.ReadFile(filepath.Join(tmp, "CLAUDE.md"))
+	if rerr != nil || !strings.Contains(string(rawClaude), "Sanitize Postgres JSONB.") {
+		t.Fatalf("expected full synced CLAUDE.md, got %q err=%v", string(rawClaude), rerr)
+	}
+	rawGemini, gerr := os.ReadFile(filepath.Join(tmp, "GEMINI.md"))
+	if gerr != nil || !strings.Contains(string(rawGemini), "AGENTS.md") || strings.Contains(string(rawGemini), "Sanitize Postgres JSONB.") || len(rawGemini) > 300 {
+		t.Fatalf("expected compact GEMINI.md pointer referencing AGENTS.md without duplicating body, got %q err=%v", string(rawGemini), gerr)
 	}
 
 	// 2. Write scoped skill and scoped rule

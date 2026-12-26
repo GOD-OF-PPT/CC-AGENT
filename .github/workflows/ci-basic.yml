@@ -56,6 +56,9 @@ jobs:
       - name: Verify cross-language protocol codegen
         run: pnpm protocol:check
 
+      - name: Verify repository static invariants and offline eval schema
+        run: pnpm lint:invariants && pnpm eval:harness:check
+
       - name: Typecheck TS workspaces
         run: pnpm typecheck
 

@@ -2861,6 +2861,107 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       expect(repAfter?.status).toBe('auto_merged');
       expect(resolvedFinding?.status).toBe('resolved');
       expect(resolvedFinding?.resolvedRunId).toBe(repRunId);
+
+      // S-1: Autonomous background L5 sessions (learning_distiller / self_evolution_foundation)
+      // calling MCP record_learning(apply: true) or manage_learning(action: 'apply') MUST be
+      // hard-downgraded / blocked in code, never auto-applying rules to host disk.
+      const l5TaskId = 'tsk_l5_distill_guard';
+      const l5SesId = 'ses_l5_distill_guard';
+      await db.insert(tasksTable).values({
+        id: l5TaskId,
+        projectId: recProjId,
+        hostId,
+        title: 'System 1 AI 洗炼测试',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        status: 'running',
+        source: 'self_evolution_foundation',
+        role: 'learning_distiller',
+      });
+      await db.insert(sessionsTable).values({
+        id: l5SesId,
+        taskId: l5TaskId,
+        hostId,
+        harness: 'codex',
+        model: 'gpt-5.4',
+        role: 'learning_distiller',
+        status: 'running',
+      });
+      const writesBeforeL5 = writtenLearningFiles.length;
+      const l5RecRes = await apiJson<{
+        result: {
+          structuredContent: {
+            item: { id: string; status: string };
+            downgradedToProposed?: boolean;
+            downgradeReason?: string;
+            sync?: { writtenToHost?: boolean };
+          };
+        };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${deviceToken}`,
+          'x-cc-task-id': l5TaskId,
+          'x-cc-session-id': l5SesId,
+        },
+        body: {
+          jsonrpc: '2.0',
+          id: 901,
+          method: 'tools/call',
+          params: {
+            name: 'record_learning',
+            arguments: {
+              scope: 'global',
+              category: 'defect_guardrail',
+              kind: 'rule',
+              slug: 'l5-autonomous-must-propose',
+              title: 'L5 自动洗炼必须先进待审批',
+              contentMarkdown: '# Propose Only\n- Never auto-apply from L5 distiller.',
+              apply: true,
+            },
+          },
+        },
+      });
+      expect(l5RecRes.status).toBe(200);
+      expect(l5RecRes.data.result.structuredContent.item.status).toBe('proposed');
+      expect(l5RecRes.data.result.structuredContent.downgradedToProposed).toBe(true);
+      expect(l5RecRes.data.result.structuredContent.downgradeReason).toBe('l5_propose_only_guard');
+      expect(writtenLearningFiles.length).toBe(writesBeforeL5);
+
+      const l5ProposedId = l5RecRes.data.result.structuredContent.item.id;
+      const l5ManageApply = await apiJson<{
+        result: {
+          structuredContent: { ok: boolean; blocked?: boolean; code?: string };
+        };
+      }>('/api/mcp/host', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${deviceToken}`,
+          'x-cc-task-id': l5TaskId,
+          'x-cc-session-id': l5SesId,
+        },
+        body: {
+          jsonrpc: '2.0',
+          id: 902,
+          method: 'tools/call',
+          params: {
+            name: 'manage_learning',
+            arguments: { action: 'apply', id: l5ProposedId },
+          },
+        },
+      });
+      expect(l5ManageApply.status).toBe(200);
+      expect(l5ManageApply.data.result.structuredContent.ok).toBe(false);
+      expect(l5ManageApply.data.result.structuredContent.blocked).toBe(true);
+      expect(l5ManageApply.data.result.structuredContent.code).toBe('L5_PROPOSE_ONLY_BLOCKED');
+
+      // Human approval via Web UI REST endpoint succeeds and promotes to applied
+      const humanApplyRes = await apiJson<{ item: { id: string; status: string } }>(
+        `/api/learnings/${l5ProposedId}/apply`,
+        { method: 'POST', body: {} },
+      );
+      expect(humanApplyRes.status).toBe(200);
+      expect(humanApplyRes.data.item.status).toBe('applied');
     });
   });
 });

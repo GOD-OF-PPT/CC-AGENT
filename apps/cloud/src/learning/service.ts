@@ -1098,7 +1098,7 @@ export class LearningAndEvolutionService {
             triggerGlobs: o.triggerGlobs,
             mutationKind: 'promotion',
             skipSemanticMerge: true,
-            apply: true,
+            apply: false,
             actor: o.actor,
           });
           return { id: res.item.id, slug: res.item.slug, title: res.item.title };
@@ -4822,7 +4822,7 @@ export class LearningAndEvolutionService {
       '   - `scope: "global", category: "portable_skill", kind: "skill"`：跨项目可复用操作流（`contentMarkdown` 须包含单行 YAML frontmatter：`name: <slug>` 与 <=170 字节含 `"Use when..."` 的英文 `description`）。',
       `   - \`scope: "project"\`（配合对应 \`projectId\`，仅当该经验严格属于某单个仓库的专属架构/接口规范时使用；如属 CC-AGENT 仓库可用 \`projectId: "${opts.project.id}"\`）。`,
       '5. **必须调用 `cc_agent` MCP 落库（严禁直接修改业务源码文件，严禁生成 handoff 文件）**：',
-      '   - 对提炼出的高质量规则/技能调用 `record_learning(apply: true, ...)`（如客户端启用了延迟工具加载，先用 ToolSearch 查找 `record_learning` / `consume_learning_episodes`）。',
+      '   - 对提炼出的高质量规则/技能调用 `record_learning(apply: false, ...)`（L5 自进化仅提议不直接落盘，入库后进入「待审批」队列由人工一键确认生效；如客户端启用了延迟工具加载，先用 ToolSearch 查找 `record_learning` / `consume_learning_episodes`）。',
       '   - **最后务必对本批全部 Episode ID 调用 `consume_learning_episodes(action: "mark", ...)`**：已吸收到新/旧记忆的标记 `status: "distilled"` 并传入 `learningItemIds`（支持 `lrn_*` ID 或 `slug`）；属于一次性具体业务指令、不具跨回合复用价值的标记 `status: "skipped"`。',
       '',
       '## 已有记忆清单（用于去重与合并演进）',
@@ -7429,12 +7429,15 @@ export class LearningAndEvolutionService {
       } else if (unescapedExisting !== existing.contentMarkdown) {
         nextContentMarkdown = unescapedExisting;
       }
-      if (nextContentMarkdown !== undefined) {
-        await this.db
-          .update(learningItems)
-          .set({ contentMarkdown: nextContentMarkdown, updatedAt: now })
-          .where(eq(learningItems.id, id));
-      }
+      await this.db
+        .update(learningItems)
+        .set({
+          ...(nextContentMarkdown !== undefined ? { contentMarkdown: nextContentMarkdown } : {}),
+          status: 'applied',
+          appliedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(learningItems.id, id));
       this.hostGlobalSyncDigest.clear();
       const res = await this.syncGlobalLearningsToAllOnlineHosts({ force: true });
       syncOutcome = {
@@ -7462,17 +7465,16 @@ export class LearningAndEvolutionService {
           redactLearningSecrets(res.diskContentSnapshot).text.trim(),
         );
       }
+      await this.db
+        .update(learningItems)
+        .set({
+          ...(nextContentMarkdown !== undefined ? { contentMarkdown: nextContentMarkdown } : {}),
+          status: 'applied',
+          appliedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(learningItems.id, id));
     }
-
-    await this.db
-      .update(learningItems)
-      .set({
-        ...(nextContentMarkdown !== undefined ? { contentMarkdown: nextContentMarkdown } : {}),
-        status: 'applied',
-        appliedAt: now,
-        updatedAt: now,
-      })
-      .where(eq(learningItems.id, id));
 
     const [updated] = await this.db
       .select()

@@ -659,9 +659,9 @@ export function AutomationsUsagePage({
   const [optEffort, setOptEffort] = useState<string>('high');
   const [quickFeedback, setQuickFeedback] = useState('');
   const [foundationFilter, setFoundationFilter] = useState<
-    'all' | 'persona_style' | 'expression_defect' | 'defect_guardrail' | 'portable_skill'
+    'all' | 'proposed' | 'persona_style' | 'expression_defect' | 'defect_guardrail' | 'portable_skill'
   >('all');
-  const [selfOptFilter, setSelfOptFilter] = useState<'all' | 'project_rule' | 'project_skill'>('all');
+  const [selfOptFilter, setSelfOptFilter] = useState<'all' | 'proposed' | 'project_rule' | 'project_skill'>('all');
   const [evolutionBusy, setEvolutionBusy] = useState<string | null>(null);
   const optPrimarySavingRef = useRef(false);
   const isInlineExecSaveBusy =
@@ -3150,63 +3150,24 @@ export function AutomationsUsagePage({
           <Card
             title={`个人自进化底座记忆库：个人风格 · 人类表达转译 · 盲区护栏 · 跨项目技能 (${learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})`}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                全局个人助手基座自动注入所有项目首轮会话；跨项目技能同步至宿主机 <code className="mono">~/.agents/skills/</code>
-              </span>
-              <div className="v3-segmented" role="group" aria-label="筛选底座记忆分类" style={{ flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className={foundationFilter === 'all' ? 'active' : ''}
-                  onClick={() => setFoundationFilter('all')}
-                >
-                  全部底座
-                </button>
-                <button
-                  type="button"
-                  className={foundationFilter === 'persona_style' ? 'active' : ''}
-                  onClick={() => setFoundationFilter('persona_style')}
-                >
-                  个人风格
-                </button>
-                <button
-                  type="button"
-                  className={foundationFilter === 'expression_defect' ? 'active' : ''}
-                  onClick={() => setFoundationFilter('expression_defect')}
-                >
-                  表达缺陷转译
-                </button>
-                <button
-                  type="button"
-                  className={foundationFilter === 'defect_guardrail' ? 'active' : ''}
-                  onClick={() => setFoundationFilter('defect_guardrail')}
-                >
-                  工程盲区护栏
-                </button>
-                <button
-                  type="button"
-                  className={foundationFilter === 'portable_skill' ? 'active' : ''}
-                  onClick={() => setFoundationFilter('portable_skill')}
-                >
-                  跨项目技能
-                </button>
-              </div>
-            </div>
             {(() => {
-              const visibleLearnings = learnings.filter((l) => {
-                if (l.status === 'archived' || l.scope !== 'global') return false;
-                if (foundationFilter === 'all') return true;
-                return l.category === foundationFilter;
-              });
-              if (visibleLearnings.length === 0) {
-                return (
-                  <StatePanel
-                    variant="empty"
-                    title="暂无匹配底座记忆"
-                    description="点击上方「运行历史清洗洗炼」或「AI 模型洗炼」，即可持续沉淀个人风格与人类表达转译规则。"
-                  />
-                );
-              }
+              const globalActiveLearnings = learnings.filter(
+                (l) => l.status !== 'archived' && l.scope === 'global',
+              );
+              const globalProposedCount = globalActiveLearnings.filter(
+                (l) => l.status === 'proposed',
+              ).length;
+              const visibleLearnings = globalActiveLearnings
+                .filter((l) => {
+                  if (foundationFilter === 'all') return true;
+                  if (foundationFilter === 'proposed') return l.status === 'proposed';
+                  return l.category === foundationFilter;
+                })
+                .sort((a, b) => {
+                  if (a.status === 'proposed' && b.status !== 'proposed') return -1;
+                  if (a.status !== 'proposed' && b.status === 'proposed') return 1;
+                  return 0;
+                });
               const categoryLabel = (item: LearningItem): string => {
                 switch (item.category) {
                   case 'persona_style':
@@ -3222,90 +3183,188 @@ export function AutomationsUsagePage({
                 }
               };
               return (
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {visibleLearnings.map((item) => (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                      全局个人助手基座自动注入所有项目首轮会话；L5 后台洗炼与跨项目晋升默认进入待审批，人工确认后生效并同步至宿主机 <code className="mono">~/.agents/</code>
+                    </span>
+                    <div className="v3-segmented" role="group" aria-label="筛选底座记忆分类" style={{ flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className={foundationFilter === 'all' ? 'active' : ''}
+                        onClick={() => setFoundationFilter('all')}
+                      >
+                        全部底座
+                      </button>
+                      <button
+                        type="button"
+                        className={foundationFilter === 'proposed' ? 'active' : ''}
+                        onClick={() => setFoundationFilter('proposed')}
+                      >
+                        待审批 ({globalProposedCount})
+                      </button>
+                      <button
+                        type="button"
+                        className={foundationFilter === 'persona_style' ? 'active' : ''}
+                        onClick={() => setFoundationFilter('persona_style')}
+                      >
+                        个人风格
+                      </button>
+                      <button
+                        type="button"
+                        className={foundationFilter === 'expression_defect' ? 'active' : ''}
+                        onClick={() => setFoundationFilter('expression_defect')}
+                      >
+                        表达缺陷转译
+                      </button>
+                      <button
+                        type="button"
+                        className={foundationFilter === 'defect_guardrail' ? 'active' : ''}
+                        onClick={() => setFoundationFilter('defect_guardrail')}
+                      >
+                        工程盲区护栏
+                      </button>
+                      <button
+                        type="button"
+                        className={foundationFilter === 'portable_skill' ? 'active' : ''}
+                        onClick={() => setFoundationFilter('portable_skill')}
+                      >
+                        跨项目技能
+                      </button>
+                    </div>
+                  </div>
+                  {globalProposedCount > 0 && foundationFilter !== 'proposed' && (
                     <div
-                      key={item.id}
                       style={{
-                        display: 'grid',
-                        gap: 6,
-                        padding: '10px 12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        padding: '8px 10px',
+                        marginBottom: 10,
                         borderRadius: 8,
                         background: 'var(--well)',
-                        border: '1px solid var(--hair)',
+                        border: '1px solid var(--amber)',
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                          <Badge tone="purple">自进化底座</Badge>
-                          <Badge
-                            tone={
-                              item.category === 'expression_defect'
-                                ? 'blue'
-                                : item.category === 'defect_guardrail'
-                                  ? 'amber'
-                                  : 'default'
-                            }
-                          >
-                            {categoryLabel(item)}
-                          </Badge>
-                          <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
-                            {item.status === 'applied' ? '已生效' : '待确认'}
-                          </Badge>
-                          <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
-                            {item.injectionTier === 'domain_triggered'
-                              ? '按需挂载'
-                              : item.injectionTier === 'on_demand_skill'
-                                ? '按需技能'
-                                : '首轮核心'}
-                          </Badge>
-                          <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
-                            效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
-                            {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
-                          </Badge>
-                          {typeof item.hitCount === 'number' && item.hitCount > 1 && (
-                            <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
-                          )}
-                          {typeof item.confidence === 'number' && (
-                            <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              置信度 {item.confidence}%
-                            </span>
-                          )}
-                          <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{item.title}</strong>
-                          <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                            {item.targetPath}
-                          </code>
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {item.status === 'proposed' && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="primary"
-                              loading={evolutionBusy === `apply:${item.id}`}
-                              loadingLabel="应用中…"
-                              disabled={Boolean(evolutionBusy)}
-                              onClick={async () => {
-                                setEvolutionBusy(`apply:${item.id}`);
-                                setError(null);
-                                setNotice(null);
-                                try {
-                                  await learningsApi.apply(item.id);
-                                  setNotice(`已全局生效「${item.title}」并同步至宿主机 ~/.agents/`);
-                                  await refresh(false);
-                                } catch (err) {
-                                  setError(formatUiError(err, `应用「${item.title}」失败`));
-                                } finally {
-                                  setEvolutionBusy(null);
+                      <span style={{ fontSize: 12, color: 'var(--ink)' }}>
+                        有 <strong>{globalProposedCount}</strong> 条 L5 自进化提案等待人工审批（未审批前不会自动注入或改写宿主机规则）。
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setFoundationFilter('proposed')}
+                      >
+                        仅看待审批 ({globalProposedCount})
+                      </Button>
+                    </div>
+                  )}
+                  {visibleLearnings.length === 0 ? (
+                    <StatePanel
+                      variant="empty"
+                      title={foundationFilter === 'proposed' ? '当前没有待审批的底座提案' : '暂无匹配底座记忆'}
+                      description={
+                        foundationFilter === 'proposed'
+                          ? '所有 L5 底座自进化提案均已审批或归档。'
+                          : '点击上方「运行历史清洗洗炼」或「AI 模型洗炼」，即可持续沉淀个人风格与人类表达转译规则。'
+                      }
+                    />
+                  ) : (
+                    <div style={{ display: 'grid', gap: 8 }}>
+                      {visibleLearnings.map((item) => (
+                        <div
+                          key={item.id}
+                          style={{
+                            display: 'grid',
+                            gap: 6,
+                            padding: '10px 12px',
+                            borderRadius: 8,
+                            background: 'var(--well)',
+                            border: '1px solid var(--hair)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                              <Badge tone="purple">自进化底座</Badge>
+                              <Badge
+                                tone={
+                                  item.category === 'expression_defect'
+                                    ? 'blue'
+                                    : item.category === 'defect_guardrail'
+                                      ? 'amber'
+                                      : 'default'
                                 }
-                              }}
-                            >
-                              全局生效
-                            </Button>
-                          )}
-                          {renderLearningArchiveButton(item)}
-                        </div>
-                      </div>
+                              >
+                                {categoryLabel(item)}
+                              </Badge>
+                              <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
+                                {item.status === 'applied' ? '已生效' : '待确认'}
+                              </Badge>
+                              {item.declarativeCheck && Object.keys(item.declarativeCheck).length > 0 && (
+                                <Badge tone="green">可执行门禁</Badge>
+                              )}
+                              <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
+                                {item.injectionTier === 'domain_triggered'
+                                  ? '按需挂载'
+                                  : item.injectionTier === 'on_demand_skill'
+                                    ? '按需技能'
+                                    : '首轮核心'}
+                              </Badge>
+                              <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
+                                效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
+                                {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
+                              </Badge>
+                              {typeof item.hitCount === 'number' && item.hitCount > 1 && (
+                                <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
+                              )}
+                              {typeof item.confidence === 'number' && (
+                                <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                                  置信度 {item.confidence}%
+                                </span>
+                              )}
+                              <strong style={{ fontSize: 13, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{item.title}</strong>
+                              <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)', overflowWrap: 'anywhere' }}>
+                                {item.targetPath}
+                              </code>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              {item.status === 'proposed' && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="primary"
+                                  loading={evolutionBusy === `apply:${item.id}`}
+                                  loadingLabel="应用中…"
+                                  disabled={Boolean(evolutionBusy)}
+                                  onClick={async () => {
+                                    setEvolutionBusy(`apply:${item.id}`);
+                                    setError(null);
+                                    setNotice(null);
+                                    try {
+                                      const applied = await learningsApi.apply(item.id);
+                                      if (applied.sync && applied.sync.writtenToHost === false) {
+                                        setNotice(
+                                          `已批准云端生效「${item.title}」，当前宿主机离线（重连后自动同步至 ~/.agents/）`,
+                                        );
+                                      } else {
+                                        setNotice(`已全局生效「${item.title}」并同步至宿主机 ~/.agents/`);
+                                      }
+                                      await refresh(false);
+                                    } catch (err) {
+                                      setError(formatUiError(err, `应用「${item.title}」失败`));
+                                    } finally {
+                                      setEvolutionBusy(null);
+                                    }
+                                  }}
+                                >
+                                  全局生效
+                                </Button>
+                              )}
+                              {renderLearningArchiveButton(item)}
+                            </div>
+                          </div>
                       {(item.problemSummary || item.rootCause || item.fixSummary) && (
                         <div style={{ display: 'grid', gap: 2, fontSize: 12, color: 'var(--text)' }}>
                           {item.problemSummary && <div>现象/表达特征：{item.problemSummary}</div>}
@@ -3361,7 +3420,9 @@ export function AutomationsUsagePage({
                       {renderLearningRevisionsSection(item)}
                     </div>
                   ))}
-                </div>
+                    </div>
+                  )}
+                </>
               );
             })()}
           </Card>
@@ -3640,7 +3701,12 @@ export function AutomationsUsagePage({
                       passed?: boolean;
                       touchedFiles?: string[];
                     } | null;
-                    const gate2 = (report.gate2Invariants ?? null) as { passed?: boolean } | null;
+                    const gate2 = (report.gate2Invariants ?? null) as {
+                      passed?: boolean;
+                      violations?: string[];
+                      declarativeChecksRun?: number;
+                      testTamperViolations?: Array<{ path?: string; evidence?: string }>;
+                    } | null;
                     const gate3 = (report.gate3Budget ?? null) as { passed?: boolean } | null;
                     const gate4 = (report.gate4Verifiers ?? null) as {
                       passed?: boolean;
@@ -3718,7 +3784,10 @@ export function AutomationsUsagePage({
                             {gate1?.passed === false ? '✗' : '✓'} Gate 1 敏感文件
                           </Badge>
                           <Badge tone={gate2?.passed === false ? 'red' : 'green'}>
-                            {gate2?.passed === false ? '✗' : '✓'} Gate 2 不变量与密钥
+                            {gate2?.passed === false ? '✗' : '✓'} Gate 2 不变量与测试保护
+                            {typeof gate2?.declarativeChecksRun === 'number' && gate2.declarativeChecksRun > 0
+                              ? ` (${gate2.declarativeChecksRun} 条学习门禁)`
+                              : ''}
                           </Badge>
                           <Badge tone={gate3?.passed === false ? 'amber' : 'green'}>
                             {gate3?.passed === false ? '!' : '✓'} Gate 3 改动规模预算
@@ -3755,6 +3824,30 @@ export function AutomationsUsagePage({
                               </code>
                             ))}
                         </div>
+
+                        {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
+                          <details style={{ fontSize: 11.5, color: 'var(--red)' }}>
+                            <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
+                              查看 Gate 2 违规明细 ({gate2!.violations.length})
+                            </summary>
+                            <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+                              {gate2!.violations.map((v, idx) => (
+                                <div
+                                  key={`${run.id}-g2v-${idx}`}
+                                  style={{
+                                    padding: '5px 8px',
+                                    borderRadius: 6,
+                                    background: 'var(--well)',
+                                    color: 'var(--text)',
+                                    overflowWrap: 'anywhere',
+                                  }}
+                                >
+                                  {v}
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
 
                         {touchedFiles.length > 0 && (
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
@@ -4960,6 +5053,38 @@ export function AutomationsUsagePage({
                             </div>
                           )}
 
+                          {(() => {
+                            const histGate2 = (run.gateReport?.gate2Invariants ?? null) as {
+                              violations?: string[];
+                            } | null;
+                            if (!Array.isArray(histGate2?.violations) || histGate2.violations.length === 0) {
+                              return null;
+                            }
+                            return (
+                              <details style={{ fontSize: 11.5, color: 'var(--red)' }}>
+                                <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
+                                  查看 Gate 2 违规明细 ({histGate2.violations.length})
+                                </summary>
+                                <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
+                                  {histGate2.violations.map((v, idx) => (
+                                    <div
+                                      key={`${run.id}-hg2v-${idx}`}
+                                      style={{
+                                        padding: '5px 8px',
+                                        borderRadius: 6,
+                                        background: 'var(--well)',
+                                        color: 'var(--text)',
+                                        overflowWrap: 'anywhere',
+                                      }}
+                                    >
+                                      {v}
+                                    </div>
+                                  ))}
+                                </div>
+                              </details>
+                            );
+                          })()}
+
                           {touchedFiles.length > 0 && (
                             <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                               {touchedFiles.slice(0, 8).map((fp) => (
@@ -5622,129 +5747,188 @@ export function AutomationsUsagePage({
           <Card
             title={`CC-AGENT 平台自优化规范与专属诊断技能库 (${learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})`}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                沉淀于 CC-AGENT 仓库自身的工程规范（<code className="mono">AGENTS.md / .agents/rules/</code>，自动同步 CLAUDE/GEMINI）与专属诊断技能
-              </span>
-              <div className="v3-segmented" role="group" aria-label="筛选 CC-AGENT 项目沉淀" style={{ flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className={selfOptFilter === 'all' ? 'active' : ''}
-                  onClick={() => setSelfOptFilter('all')}
-                >
-                  全部项目沉淀
-                </button>
-                <button
-                  type="button"
-                  className={selfOptFilter === 'project_rule' ? 'active' : ''}
-                  onClick={() => setSelfOptFilter('project_rule')}
-                >
-                  架构与交互规范
-                </button>
-                <button
-                  type="button"
-                  className={selfOptFilter === 'project_skill' ? 'active' : ''}
-                  onClick={() => setSelfOptFilter('project_skill')}
-                >
-                  专属诊断技能
-                </button>
-              </div>
-            </div>
             {(() => {
-              const visibleProjectLearnings = learnings.filter((l) => {
-                if (l.status === 'archived' || l.scope === 'global') return false;
-                if (selfOptFilter === 'all') return true;
-                if (selfOptFilter === 'project_skill') {
-                  return l.category === 'project_skill' || l.kind === 'skill';
-                }
-                return l.category !== 'project_skill' && l.kind !== 'skill';
-              });
-              if (visibleProjectLearnings.length === 0) {
-                return (
-                  <StatePanel
-                    variant="empty"
-                    title="暂无 CC-AGENT 项目自优化规范"
-                    description="点击上方「立即全局扫描优化」或向管家提报问题，修复后将自动沉淀至本库。"
-                  />
-                );
-              }
+              const projectActiveLearnings = learnings.filter(
+                (l) => l.status !== 'archived' && l.scope !== 'global',
+              );
+              const projectProposedCount = projectActiveLearnings.filter(
+                (l) => l.status === 'proposed',
+              ).length;
+              const visibleProjectLearnings = projectActiveLearnings
+                .filter((l) => {
+                  if (selfOptFilter === 'all') return true;
+                  if (selfOptFilter === 'proposed') return l.status === 'proposed';
+                  if (selfOptFilter === 'project_skill') {
+                    return l.category === 'project_skill' || l.kind === 'skill';
+                  }
+                  return l.category !== 'project_skill' && l.kind !== 'skill';
+                })
+                .sort((a, b) => {
+                  if (a.status === 'proposed' && b.status !== 'proposed') return -1;
+                  if (a.status !== 'proposed' && b.status === 'proposed') return 1;
+                  return 0;
+                });
               return (
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {visibleProjectLearnings.map((item) => (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
+                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                      沉淀于 CC-AGENT 仓库自身的工程规范（<code className="mono">AGENTS.md / .agents/rules/</code>，同步 CLAUDE/GEMINI）与专属诊断技能
+                    </span>
+                    <div className="v3-segmented" role="group" aria-label="筛选 CC-AGENT 项目沉淀" style={{ flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className={selfOptFilter === 'all' ? 'active' : ''}
+                        onClick={() => setSelfOptFilter('all')}
+                      >
+                        全部项目沉淀
+                      </button>
+                      <button
+                        type="button"
+                        className={selfOptFilter === 'proposed' ? 'active' : ''}
+                        onClick={() => setSelfOptFilter('proposed')}
+                      >
+                        待审批 ({projectProposedCount})
+                      </button>
+                      <button
+                        type="button"
+                        className={selfOptFilter === 'project_rule' ? 'active' : ''}
+                        onClick={() => setSelfOptFilter('project_rule')}
+                      >
+                        架构与交互规范
+                      </button>
+                      <button
+                        type="button"
+                        className={selfOptFilter === 'project_skill' ? 'active' : ''}
+                        onClick={() => setSelfOptFilter('project_skill')}
+                      >
+                        专属诊断技能
+                      </button>
+                    </div>
+                  </div>
+                  {projectProposedCount > 0 && selfOptFilter !== 'proposed' && (
                     <div
-                      key={item.id}
                       style={{
-                        display: 'grid',
-                        gap: 6,
-                        padding: '10px 12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        padding: '8px 10px',
+                        marginBottom: 10,
                         borderRadius: 8,
                         background: 'var(--well)',
-                        border: '1px solid var(--hair)',
+                        border: '1px solid var(--amber)',
                       }}
                     >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                          <Badge tone="blue">CC-AGENT 自优化</Badge>
-                          <Badge tone="default">
-                            {item.category === 'project_skill' || item.kind === 'skill' ? '专属技能' : '项目规范'}
-                          </Badge>
-                          <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
-                            {item.status === 'applied' ? '已生效' : '待确认'}
-                          </Badge>
-                          <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
-                            {item.injectionTier === 'domain_triggered'
-                              ? '按需挂载'
-                              : item.injectionTier === 'on_demand_skill'
-                                ? '按需技能'
-                                : '首轮核心'}
-                          </Badge>
-                          <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
-                            效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
-                            {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
-                          </Badge>
-                          {typeof item.hitCount === 'number' && item.hitCount > 1 && (
-                            <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
-                          )}
-                          {typeof item.confidence === 'number' && (
-                            <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              置信度 {item.confidence}%
-                            </span>
-                          )}
-                          <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{item.title}</strong>
-                          <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                            {item.targetPath}
-                          </code>
-                        </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {item.status === 'proposed' && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="primary"
-                              loading={evolutionBusy === `apply:${item.id}`}
-                              loadingLabel="应用中…"
-                              disabled={Boolean(evolutionBusy)}
-                              onClick={async () => {
-                                setEvolutionBusy(`apply:${item.id}`);
-                                setError(null);
-                                setNotice(null);
-                                try {
-                                  await learningsApi.apply(item.id);
-                                  setNotice(`已应用项目规范「${item.title}」并同步 CLAUDE.md / GEMINI.md`);
-                                  await refresh(false);
-                                } catch (err) {
-                                  setError(formatUiError(err, `应用「${item.title}」失败`));
-                                } finally {
-                                  setEvolutionBusy(null);
-                                }
-                              }}
-                            >
-                              应用到仓库
-                            </Button>
-                          )}
-                          {renderLearningArchiveButton(item)}
-                        </div>
-                      </div>
+                      <span style={{ fontSize: 12, color: 'var(--ink)' }}>
+                        有 <strong>{projectProposedCount}</strong> 条项目规范提案等待审批。
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setSelfOptFilter('proposed')}
+                      >
+                        仅看待审批 ({projectProposedCount})
+                      </Button>
+                    </div>
+                  )}
+                  {visibleProjectLearnings.length === 0 ? (
+                    <StatePanel
+                      variant="empty"
+                      title={selfOptFilter === 'proposed' ? '当前没有待审批的项目规范提案' : '暂无 CC-AGENT 项目自优化规范'}
+                      description={
+                        selfOptFilter === 'proposed'
+                          ? '所有项目规范提案均已审批或归档。'
+                          : '点击上方「立即全局扫描优化」或向管家提报问题，修复后将自动沉淀至本库。'
+                      }
+                    />
+                  ) : (
+                    <div style={{ display: 'grid', gap: 8 }}>
+                      {visibleProjectLearnings.map((item) => (
+                        <div
+                          key={item.id}
+                          style={{
+                            display: 'grid',
+                            gap: 6,
+                            padding: '10px 12px',
+                            borderRadius: 8,
+                            background: 'var(--well)',
+                            border: '1px solid var(--hair)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+                              <Badge tone="blue">CC-AGENT 自优化</Badge>
+                              <Badge tone="default">
+                                {item.category === 'project_skill' || item.kind === 'skill' ? '专属技能' : '项目规范'}
+                              </Badge>
+                              <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
+                                {item.status === 'applied' ? '已生效' : '待确认'}
+                              </Badge>
+                              {item.declarativeCheck && Object.keys(item.declarativeCheck).length > 0 && (
+                                <Badge tone="green">可执行门禁</Badge>
+                              )}
+                              <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
+                                {item.injectionTier === 'domain_triggered'
+                                  ? '按需挂载'
+                                  : item.injectionTier === 'on_demand_skill'
+                                    ? '按需技能'
+                                    : '首轮核心'}
+                              </Badge>
+                              <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
+                                效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
+                                {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
+                              </Badge>
+                              {typeof item.hitCount === 'number' && item.hitCount > 1 && (
+                                <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
+                              )}
+                              {typeof item.confidence === 'number' && (
+                                <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                                  置信度 {item.confidence}%
+                                </span>
+                              )}
+                              <strong style={{ fontSize: 13, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{item.title}</strong>
+                              <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)', overflowWrap: 'anywhere' }}>
+                                {item.targetPath}
+                              </code>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              {item.status === 'proposed' && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="primary"
+                                  loading={evolutionBusy === `apply:${item.id}`}
+                                  loadingLabel="应用中…"
+                                  disabled={Boolean(evolutionBusy)}
+                                  onClick={async () => {
+                                    setEvolutionBusy(`apply:${item.id}`);
+                                    setError(null);
+                                    setNotice(null);
+                                    try {
+                                      const applied = await learningsApi.apply(item.id);
+                                      if (applied.sync && applied.sync.writtenToHost === false) {
+                                        setNotice(
+                                          `已批准云端生效「${item.title}」，当前宿主机离线（重连后可重新应用同步至仓库）`,
+                                        );
+                                      } else {
+                                        setNotice(`已应用项目规范「${item.title}」并同步 CLAUDE.md / GEMINI.md`);
+                                      }
+                                      await refresh(false);
+                                    } catch (err) {
+                                      setError(formatUiError(err, `应用「${item.title}」失败`));
+                                    } finally {
+                                      setEvolutionBusy(null);
+                                    }
+                                  }}
+                                >
+                                  应用到仓库
+                                </Button>
+                              )}
+                              {renderLearningArchiveButton(item)}
+                            </div>
+                          </div>
                       {(item.problemSummary || item.rootCause || item.fixSummary) && (
                         <div style={{ display: 'grid', gap: 2, fontSize: 12, color: 'var(--text)' }}>
                           {item.problemSummary && <div>问题：{item.problemSummary}</div>}
@@ -5800,7 +5984,9 @@ export function AutomationsUsagePage({
                       {renderLearningRevisionsSection(item)}
                     </div>
                   ))}
-                </div>
+                    </div>
+                  )}
+                </>
               );
             })()}
           </Card>

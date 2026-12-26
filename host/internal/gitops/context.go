@@ -183,16 +183,21 @@ func SyncAgentsMd(repoPath string, targetFiles []string, apply bool) (*AgentsMdS
 	}
 
 	header := "<!-- Auto-synced from AGENTS.md by CC-AGENT (Single Source of Truth, FR-CTX-03). Edit AGENTS.md instead. -->\n\n"
-	generated := header + strings.TrimLeft(string(srcBytes), "\r\n")
-	if !strings.HasSuffix(generated, "\n") {
-		generated += "\n"
+	fullGenerated := header + strings.TrimLeft(string(srcBytes), "\r\n")
+	if !strings.HasSuffix(fullGenerated, "\n") {
+		fullGenerated += "\n"
 	}
+	geminiPointer := "<!-- Auto-synced pointer from AGENTS.md by CC-AGENT (Single Source of Truth, FR-CTX-03). Edit AGENTS.md instead. -->\n\nRead `AGENTS.md` in the repository root for all engineering rules and invariants.\n"
 
 	diffs := make([]SyncFileDiff, 0, len(targetFiles))
 	for _, tf := range targetFiles {
 		cleanName := filepath.Base(strings.TrimSpace(tf))
 		if cleanName == "" || cleanName == "." || cleanName == ".." || cleanName == "AGENTS.md" {
 			continue
+		}
+		generated := fullGenerated
+		if strings.EqualFold(cleanName, "GEMINI.md") {
+			generated = geminiPointer
 		}
 		targetPath := filepath.Join(absRepo, cleanName)
 		beforeBytes, _ := os.ReadFile(targetPath)

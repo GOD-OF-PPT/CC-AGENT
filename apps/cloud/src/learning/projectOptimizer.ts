@@ -7,7 +7,7 @@ import {
   type WorktreeReadFileCommand,
   type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, inArray, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, ne, or } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import {
@@ -65,6 +65,11 @@ import {
   type ProjectFeatureTreeView,
   type SiblingMicroSpecSummary,
 } from './featureTree.js';
+import {
+  CC_AGENT_DEFAULT_FORBIDDEN_PATTERNS,
+  evaluateGate2Invariants,
+  type DeclarativeLearningCheckItem,
+} from './gateInvariants.js';
 import {
   MAX_PIPELINE_REWORK_ROUNDS,
   buildArchitectRolePrompt,
@@ -1532,15 +1537,7 @@ export class ProjectSelfOptimizationEngine {
             ]
           : []),
       ],
-      forbiddenPatterns: isCcAgent
-        ? [
-            {
-              pathPrefix: 'apps/cloud/src/',
-              regex: 'from\\s+[\'"]node:fs[\'"]',
-              reason: 'FR-SEC-06: Cloud 控制面严禁直接用 node:fs 访问宿主机项目目录',
-            },
-          ]
-        : [],
+      forbiddenPatterns: isCcAgent ? [...CC_AGENT_DEFAULT_FORBIDDEN_PATTERNS] : [],
       budget: { maxTouchedFiles: 12, maxNetAdditions: 800 },
     };
 
@@ -2411,6 +2408,34 @@ export class ProjectSelfOptimizationEngine {
           .where(eq(projectFeatureNodes.id, row.id));
       }
     }
+  }
+
+  private async loadAppliedDeclarativeLearnings(
+    projectId: string,
+  ): Promise<DeclarativeLearningCheckItem[]> {
+    const rows = await this.db
+      .select({
+        id: learningItems.id,
+        slug: learningItems.slug,
+        title: learningItems.title,
+        status: learningItems.status,
+        declarativeCheckJson: learningItems.declarativeCheckJson,
+      })
+      .from(learningItems)
+      .where(
+        and(
+          eq(learningItems.status, 'applied'),
+          or(eq(learningItems.scope, 'global'), eq(learningItems.projectId, projectId)),
+        ),
+      )
+      .limit(120)
+      .catch(() => [] as DeclarativeLearningCheckItem[]);
+    return rows.filter(
+      (r) =>
+        r.declarativeCheckJson &&
+        typeof r.declarativeCheckJson === 'object' &&
+        Object.keys(r.declarativeCheckJson).length > 0,
+    );
   }
 
   private async restoreFeatureNodeAfterAbort(
@@ -5799,6 +5824,20 @@ export class ProjectSelfOptimizationEngine {
           targetedTests: featureNode.testSuites.slice(0, 3),
         };
       }
+      if (planSpec.allowedFiles.length === 0) {
+        const inferredFallback = Array.from(
+          new Set(
+            (scanReport?.findings ?? []).flatMap((f) => f.filePaths).filter(Boolean),
+          ),
+        ).slice(0, 5);
+        planSpec.allowedFiles =
+          inferredFallback.length > 0
+            ? inferredFallback
+            : [...featureNode.webPaths, ...featureNode.cloudPaths, ...featureNode.hostPaths].slice(
+                0,
+                5,
+              );
+      }
       if (
         (scanReport?.verdict === 'NEEDS_ARCH_CONSOLIDATION' || featureNode.consecPatchCount >= 3) &&
         planSpec.changeKind !== 'ui_ux'
@@ -6117,21 +6156,31 @@ export class ProjectSelfOptimizationEngine {
       }
 
       const deltaSet = new Set(priorApprovalContext?.deltaChangedFiles ?? []);
-      const orderedDiffFiles =
-        deltaSet.size > 0
-          ? [
-              ...diffFiles.filter((df) => deltaSet.has(df.path)),
-              ...diffFiles.filter((df) => !deltaSet.has(df.path)),
-            ]
-          : diffFiles;
-      const diffStatLines = orderedDiffFiles.map(
-        (f) => `\`${f.path}\` (+${f.additions}/-${f.deletions})${deltaSet.has(f.path) ? ' [本轮返工增量变更]' : ''}`,
-      );
+      const isIncrementalTrim = Boolean(priorApprovalContext && deltaSet.size > 0);
+      const orderedDiffFiles = isIncrementalTrim
+        ? [
+            ...diffFiles.filter((df) => deltaSet.has(df.path)),
+            ...diffFiles.filter((df) => !deltaSet.has(df.path)),
+          ]
+        : diffFiles;
+      const diffStatLines = orderedDiffFiles.map((f) => {
+        if (!isIncrementalTrim) return `\`${f.path}\` (+${f.additions}/-${f.deletions})`;
+        return deltaSet.has(f.path)
+          ? `\`${f.path}\` (+${f.additions}/-${f.deletions}) [本轮返工增量变更]`
+          : `\`${f.path}\` (+${f.additions}/-${f.deletions}) [未变更·已于第 ${priorApprovalContext!.approvedRound} 轮通过]`;
+      });
+      const filesForDiffExcerpt = isIncrementalTrim
+        ? diffFiles.filter((df) => deltaSet.has(df.path))
+        : orderedDiffFiles;
+      const perFileSliceChars = isIncrementalTrim ? 3600 : 2600;
       let diffExcerpt = '';
-      for (const df of orderedDiffFiles) {
-        const chunk = `--- ${df.path} (+${df.additions}/-${df.deletions})\n${df.patch.slice(0, 2600)}\n`;
+      for (const df of filesForDiffExcerpt) {
+        const chunk = `--- ${df.path} (+${df.additions}/-${df.deletions})\n${df.patch.slice(0, perFileSliceChars)}\n`;
         if (diffExcerpt.length + chunk.length > 13_500) break;
         diffExcerpt += chunk;
+      }
+      if (isIncrementalTrim && !diffExcerpt) {
+        diffExcerpt = '（本轮返工增量文件无新增差异片段）\n';
       }
 
       const stagesAfterImpl = updatePipelineStage(currentStages, 'implementer', {
@@ -6228,12 +6277,13 @@ export class ProjectSelfOptimizationEngine {
         }
       }
       const parsedReview = parseReviewVerdictFromText(fullAssistantText);
-      if (!parsedReview && fullAssistantText.trim().length === 0) {
+      if (!parsedReview) {
+        const isEmpty = fullAssistantText.trim().length === 0;
         if (
           await tryRetryStageOnce(
             'reviewer',
             'reviewing',
-            '输出为空（疑似工具中止）',
+            isEmpty ? '输出为空（疑似工具中止）' : '未输出合法 <REVIEW_VERDICT_JSON> 裁决块',
             true,
           )
         ) {
@@ -6241,19 +6291,15 @@ export class ProjectSelfOptimizationEngine {
         }
         await abortPipelineWithStageFailure(
           'reviewer',
-          'EMPTY_REVIEW_OUTPUT',
-          '④ 审核 Agent 未输出有效盲审裁决（严禁对空输出盲目放行 PASS），已安全回收沙箱并释放认领问题',
-          { emptyStageOutput: 'reviewer' },
+          isEmpty ? 'EMPTY_REVIEW_OUTPUT' : 'MALFORMED_REVIEW_VERDICT',
+          isEmpty
+            ? '④ 审核 Agent 未输出有效盲审裁决（严禁对空输出盲目放行 PASS），已安全回收沙箱并释放认领问题'
+            : '④ 审核 Agent 未输出结构化 <REVIEW_VERDICT_JSON> 裁决（严禁对无契约散文盲目放行 PASS），已安全回收沙箱并释放认领问题',
+          { [isEmpty ? 'emptyStageOutput' : 'malformedStageVerdict']: 'reviewer' },
         );
         return true;
       }
-      const reviewVerdict: ReviewVerdictArtifact = parsedReview ?? {
-        verdict: outOfScopeFiles.length > 0 ? 'REWORK' : 'PASS',
-        summary: aiExcerpt || '盲审完成',
-        scopeOk: outOfScopeFiles.length === 0,
-        antiBandAidOk: true,
-        issues: [],
-      };
+      const reviewVerdict: ReviewVerdictArtifact = parsedReview;
       if (outOfScopeFiles.length > 0) {
         reviewVerdict.verdict = 'REWORK';
         reviewVerdict.scopeOk = false;
@@ -6442,13 +6488,30 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 5: ⑤ Tester + Cloud Deterministic 4-Gate ====================
     if (activeStage === 'testing') {
       const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
-      const testVerdict = parseTestVerdictFromText(fullAssistantText) ?? {
-        verdict: 'PASS' as const,
-        summary: aiExcerpt || '定向测试执行完毕',
-        executedCommands: [],
-        addedTests: [],
-        issues: [],
-      };
+      const parsedTest = parseTestVerdictFromText(fullAssistantText);
+      if (!parsedTest) {
+        const isEmpty = fullAssistantText.trim().length === 0;
+        if (
+          await tryRetryStageOnce(
+            'tester',
+            'testing',
+            isEmpty ? '输出为空（疑似工具中止）' : '未输出合法 <TEST_VERDICT_JSON> 裁决块',
+            true,
+          )
+        ) {
+          return true;
+        }
+        await abortPipelineWithStageFailure(
+          'tester',
+          isEmpty ? 'EMPTY_TEST_OUTPUT' : 'MALFORMED_TEST_VERDICT',
+          isEmpty
+            ? '⑤ 测试 Agent 未输出有效测试裁决（严禁对空输出盲目放行 PASS），已安全回收沙箱并释放认领问题'
+            : '⑤ 测试 Agent 未输出结构化 <TEST_VERDICT_JSON> 裁决（严禁对无契约散文盲目放行 PASS），已安全回收沙箱并释放认领问题',
+          { [isEmpty ? 'emptyStageOutput' : 'malformedStageVerdict']: 'tester' },
+        );
+        return true;
+      }
+      const testVerdict = parsedTest;
 
       await this.db
         .update(projectOptimizationRuns)
@@ -6507,52 +6570,25 @@ export class ProjectSelfOptimizationEngine {
       const sensitiveTouched = touchedPaths.filter(isSensitiveFilePath);
       const gate1Passed = sensitiveTouched.length === 0;
 
-      const invariantViolations: string[] = [];
-      const touchedSet = new Set(touchedPaths);
-      for (const pair of cfg.invariants.coChangePairs) {
-        if (touchedSet.has(pair.trigger)) {
-          const hasCompanion = pair.requiredAny.some((req) => touchedSet.has(req));
-          if (!hasCompanion) {
-            invariantViolations.push(
-              `未满足耦合不变量：${pair.reason} (修改了 ${pair.trigger} 但未同步 ${pair.requiredAny.join('/')})`,
-            );
-          }
-        }
-      }
       const needsVisibleUiGuard =
         (!nonFrontendSlice && (planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack)) ||
         (planSpec?.changeKind === 'ui_ux' && planSpec.allowedFiles.some(isProductionFrontendUiPath));
       const productionUiFiles = touchedPaths.filter(isProductionFrontendUiPath);
-      if (needsVisibleUiGuard && productionUiFiles.length === 0) {
-        invariantViolations.push(
-          '显性界面与交互轨道未修改任何前端生产组件/样式文件，禁止仅提交测试充数',
-        );
-      }
-      if (testerMutatedProdFiles.length > 0) {
-        invariantViolations.push(
-          `⑤ 测试 Agent 越权修改了生产源码文件：${testerMutatedProdFiles.join(', ')}（生产修复必须交回 ③ 修复 Agent）`,
-        );
-      }
-      for (const df of diffFiles) {
-        const addedLines = df.patch
-          .split(/\r?\n/)
-          .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
-          .join('\n');
-        if (addedLines && redactLearningSecrets(addedLines).hadSecret) {
-          invariantViolations.push(`疑似密钥泄露：${df.path} 新增行命中敏感凭证模式`);
-        }
-        for (const fp of cfg.invariants.forbiddenPatterns) {
-          if (!df.path.startsWith(fp.pathPrefix)) continue;
-          try {
-            if (new RegExp(fp.regex, 'i').test(addedLines)) {
-              invariantViolations.push(`违反禁止模式 (${df.path})：${fp.reason}`);
-            }
-          } catch {
-            // ignore invalid custom regex
-          }
-        }
-      }
-      const gate2Passed = invariantViolations.length === 0;
+      const appliedDeclarativeLearnings = await this.loadAppliedDeclarativeLearnings(run.projectId);
+      const gate2Res = evaluateGate2Invariants({
+        diffFiles,
+        touchedPaths,
+        coChangePairs: cfg.invariants.coChangePairs,
+        forbiddenPatterns: cfg.invariants.forbiddenPatterns,
+        needsVisibleUiGuard,
+        productionUiFiles,
+        testerMutatedProdFiles,
+        isTestFn: isTestFilePath,
+        appliedLearnings: appliedDeclarativeLearnings,
+        enableProtectTests: true,
+      });
+      const invariantViolations = gate2Res.violations;
+      const gate2Passed = gate2Res.passed;
 
       const maxFiles = cfg.invariants.budget.maxTouchedFiles;
       const maxAdds = cfg.invariants.budget.maxNetAdditions;
@@ -6663,6 +6699,10 @@ export class ProjectSelfOptimizationEngine {
         gate2Invariants: {
           passed: gate2Passed,
           violations: invariantViolations,
+          testTamperViolations: gate2Res.testTamperViolations,
+          declarativeChecksRun: gate2Res.declarativeChecksRun,
+          declarativeViolations: gate2Res.declarativeViolations,
+          skippedInvalidChecks: gate2Res.skippedInvalidChecks,
         },
         gate3Budget: {
           passed: gate3Passed,
@@ -7191,17 +7231,7 @@ export class ProjectSelfOptimizationEngine {
     const sensitiveTouched = touchedPaths.filter(isSensitiveFilePath);
     const gate1Passed = sensitiveTouched.length === 0;
 
-    // Gate 2: Declarative Invariants, Visible-UI Production Touch Guard & Secret Hygiene
-    const invariantViolations: string[] = [];
-    const touchedSet = new Set(touchedPaths);
-    for (const pair of cfg.invariants.coChangePairs) {
-      if (touchedSet.has(pair.trigger)) {
-        const hasCompanion = pair.requiredAny.some((req) => touchedSet.has(req));
-        if (!hasCompanion) {
-          invariantViolations.push(`未满足耦合不变量：${pair.reason} (修改了 ${pair.trigger} 但未同步 ${pair.requiredAny.join('/')})`);
-        }
-      }
-    }
+    // Gate 2: Declarative Invariants, Visible-UI Production Touch Guard, protect-tests & Secret Hygiene
     const productionUiFiles = touchedPaths.filter(isProductionFrontendUiPath);
     const uiVisibilityCheck = isVisibleUiTrack
       ? {
@@ -7214,31 +7244,20 @@ export class ProjectSelfOptimizationEngine {
           passed: true,
           productionUiFiles,
         };
-    if (isVisibleUiTrack && productionUiFiles.length === 0) {
-      invariantViolations.push(
-        '显性界面与交互维度未修改任何前端生产组件/样式文件，禁止仅提交测试充数',
-      );
-    }
-    for (const df of diffFiles) {
-      const addedLines = df.patch
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
-        .join('\n');
-      if (addedLines && redactLearningSecrets(addedLines).hadSecret) {
-        invariantViolations.push(`疑似密钥泄露：${df.path} 新增行命中敏感凭证模式`);
-      }
-      for (const fp of cfg.invariants.forbiddenPatterns) {
-        if (!df.path.startsWith(fp.pathPrefix)) continue;
-        try {
-          if (new RegExp(fp.regex, 'i').test(addedLines)) {
-            invariantViolations.push(`违反禁止模式 (${df.path})：${fp.reason}`);
-          }
-        } catch {
-          // ignore invalid custom regex
-        }
-      }
-    }
-    const gate2Passed = invariantViolations.length === 0;
+    const legacyAppliedDeclarative = await this.loadAppliedDeclarativeLearnings(run.projectId);
+    const legacyGate2Res = evaluateGate2Invariants({
+      diffFiles,
+      touchedPaths,
+      coChangePairs: cfg.invariants.coChangePairs,
+      forbiddenPatterns: cfg.invariants.forbiddenPatterns,
+      needsVisibleUiGuard: isVisibleUiTrack,
+      productionUiFiles,
+      isTestFn: isTestFilePath,
+      appliedLearnings: legacyAppliedDeclarative,
+      enableProtectTests: true,
+    });
+    const invariantViolations = legacyGate2Res.violations;
+    const gate2Passed = legacyGate2Res.passed;
 
     // Gate 3: Patch complexity & budget gate (compare net additions against maxNetAdditions)
     const maxFiles = cfg.invariants.budget.maxTouchedFiles;

@@ -3670,4 +3670,199 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
       model: 'gemini-4-carbon',
     });
   });
+
+  it('S-1: surfaces proposed L5 proposals filter, declarativeCheck badge, and honest offline apply receipt', async () => {
+    vi.spyOn(automationsApi, 'list').mockResolvedValue({ items: [], recentRuns: [] });
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(usageApi, 'summary').mockResolvedValue({
+      summary: {
+        range: '7d',
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        totalCachedInputTokens: 0,
+        totalReasoningTokens: 0,
+        totalTokens: 0,
+        totalCostUsd: 0,
+        sessionCount: 0,
+      },
+      byHarness: [],
+      byModel: [],
+      byProject: [],
+      byHost: [],
+      daily: [],
+    } as never);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [
+        {
+          id: 'lrn_prop_1',
+          scope: 'global',
+          category: 'defect_guardrail',
+          projectId: null,
+          hostId: null,
+          sourceTaskId: null,
+          sourceSessionId: null,
+          kind: 'rule',
+          status: 'proposed',
+          slug: 'l5-proposed-guard',
+          title: 'L5 待审护栏提案',
+          targetPath: '.agents/rules/l5-proposed-guard.md',
+          problemSummary: '自动洗炼产出待确认',
+          rootCause: '需人工审查后再写入宿主机',
+          fixSummary: '人工点击全局生效后再落盘',
+          contentMarkdown: '# Guard\n- Test',
+          confidence: 88,
+          hitCount: 1,
+          evidence: [],
+          declarativeCheck: { kind: 'forbidden_regex', pathPrefix: 'apps/cloud/src/', regex: 'node:fs', reason: '禁直读' },
+          appliedAt: null,
+          createdAt: '2026-12-26T02:00:00Z',
+          updatedAt: '2026-12-26T02:00:00Z',
+        },
+        {
+          id: 'lrn_app_1',
+          scope: 'global',
+          category: 'persona_style',
+          projectId: null,
+          hostId: null,
+          sourceTaskId: null,
+          sourceSessionId: null,
+          kind: 'rule',
+          status: 'applied',
+          slug: 'existing-style',
+          title: '已生效个人风格',
+          targetPath: '.agents/rules/existing-style.md',
+          problemSummary: '',
+          rootCause: '',
+          fixSummary: '保持简洁',
+          contentMarkdown: '# Style',
+          confidence: 95,
+          hitCount: 3,
+          evidence: [],
+          declarativeCheck: null,
+          appliedAt: '2026-12-25T00:00:00Z',
+          createdAt: '2026-12-25T00:00:00Z',
+          updatedAt: '2026-12-25T00:00:00Z',
+        },
+      ],
+      foundation: {
+        config: {
+          hostId: 'hst_mac',
+          hostName: 'MAC-DEV',
+          hostOnline: false,
+          harness: 'codex',
+          channelId: null,
+          channelName: null,
+          model: 'gpt-5.4',
+          effort: 'high',
+          autoRefineEnabled: true,
+          autoInjectProjects: true,
+          lastRefinedAt: null,
+          lastRefineStatus: null,
+          lastRefineNote: null,
+          updatedAt: '2026-12-26T02:00:00Z',
+        },
+        globalCounts: { personaStyle: 1, expressionDefect: 0, defectGuardrail: 1, portableSkill: 0, total: 2 },
+        episodeCounts: { pending: 0, distilled: 0, skipped: 0, total: 0 },
+        aiRefinement: { running: false, sessionId: null, pendingHighSignalCount: 0, lastRunAt: null, lastStatus: null, lastExecutor: null },
+        autoInjectedProjectCount: 1,
+      },
+      resident: {
+        provisioned: false,
+        project: null,
+        task: null,
+        automation: null,
+        nextAuditDimension: { index: 0, slug: 'cloud-reliability', title: 'Cloud', focusHint: '' },
+        learningCounts: { applied: 0, proposed: 0, archived: 0, total: 0 },
+        globalCounts: { personaStyle: 1, defectGuardrail: 1, portableSkill: 0, total: 2 },
+        episodeCounts: { pending: 0, distilled: 0, skipped: 0, total: 0 },
+      },
+    } as never);
+    vi.spyOn(learningsApi, 'episodes').mockResolvedValue({
+      items: [],
+      counts: { pending: 0, distilled: 0, skipped: 0, total: 0 },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue({
+      provisioned: false,
+      project: null,
+      task: null,
+      automation: null,
+      recentRuns: [],
+      signals: null,
+      latestResidentTurn: null,
+      allProjectsSummary: [],
+    } as never);
+    const applySpy = vi.spyOn(learningsApi, 'apply').mockResolvedValue({
+      item: {
+        id: 'lrn_prop_1',
+        scope: 'global',
+        category: 'defect_guardrail',
+        projectId: null,
+        hostId: null,
+        sourceTaskId: null,
+        sourceSessionId: null,
+        kind: 'rule',
+        status: 'applied',
+        slug: 'l5-proposed-guard',
+        title: 'L5 待审护栏提案',
+        targetPath: '.agents/rules/l5-proposed-guard.md',
+        problemSummary: '',
+        rootCause: '',
+        fixSummary: '',
+        contentMarkdown: '# Guard',
+        confidence: 88,
+        hitCount: 1,
+        evidence: [],
+        appliedAt: '2026-12-26T02:05:00Z',
+        createdAt: '2026-12-26T02:00:00Z',
+        updatedAt: '2026-12-26T02:05:00Z',
+      },
+      sync: { writtenToHost: false, syncedFiles: [], skillsRefreshed: false, note: 'Host offline' },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const evoTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('自进化记忆'),
+    ) as HTMLButtonElement;
+    expect(evoTab).toBeTruthy();
+    await act(async () => {
+      evoTab.click();
+      await Promise.resolve();
+    });
+
+    // Pending approval banner + executable gate badge visible
+    expect(container.textContent).toContain('待审批 (1)');
+    expect(container.textContent).toContain('有 1 条 L5 自进化提案等待人工审批');
+    expect(container.textContent).toContain('可执行门禁');
+
+    // Filter strictly to proposed items
+    const pendingBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('待审批 (1)'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      pendingBtn.click();
+    });
+    expect(container.textContent).toContain('L5 待审护栏提案');
+    expect(container.textContent).not.toContain('已生效个人风格');
+
+    // Click 全局生效 with offline host -> honest degraded receipt
+    const applyBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.trim() === '全局生效',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      applyBtn.click();
+      await Promise.resolve();
+    });
+    expect(applySpy).toHaveBeenCalledWith('lrn_prop_1');
+    expect(container.textContent).toContain('当前宿主机离线');
+  });
 });

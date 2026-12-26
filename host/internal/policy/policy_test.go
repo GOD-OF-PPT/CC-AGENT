@@ -211,4 +211,74 @@ func TestPolicySecurityBoundaryHardening(t *testing.T) {
 			t.Fatalf("expected symlink escape write to ask/out_of_worktree, got %+v", res)
 		}
 	}
+
+	// 4. S-3: Sensitive file read protection (read_only -> deny, auto_in_worktree/approve_writes -> ask)
+	sensitiveFiles := []string{
+		filepath.Join(wt, ".env"),
+		filepath.Join(wt, ".env.production"),
+		filepath.Join(wt, "remote-connection.txt"),
+		filepath.Join(wt, "certs", "server.key"),
+		filepath.Join(wt, "certs", "prod.pem"),
+		filepath.Join(base, ".ssh", "id_rsa"),
+		filepath.Join(base, ".aws", "credentials"),
+		filepath.Join(base, ".codex", "auth.json"),
+	}
+	for _, sp := range sensitiveFiles {
+		roRes := Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Read", "", sp)
+		if roRes.Action != "deny" {
+			t.Fatalf("read_only must deny sensitive file read %q, got %+v", sp, roRes)
+		}
+		wtRes := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Read", "", sp)
+		if wtRes.Action != "ask" || wtRes.Category != "sensitive_read" {
+			t.Fatalf("auto_in_worktree must ask/sensitive_read for %q, got %+v", sp, wtRes)
+		}
+	}
+	// Exempt template/example env files and normal source files
+	for _, safeFile := range []string{
+		filepath.Join(wt, ".env.example"),
+		filepath.Join(wt, ".env.template"),
+		filepath.Join(wt, ".env.sample"),
+		filepath.Join(wt, "src", "auth.ts"),
+		filepath.Join(wt, "src", "key_helper.go"),
+	} {
+		roRes := Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Read", "", safeFile)
+		if roRes.Action != "allow" {
+			t.Fatalf("read_only should allow non-secret file %q, got %+v", safeFile, roRes)
+		}
+		wtRes := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Read", "", safeFile)
+		if wtRes.Action != "allow" {
+			t.Fatalf("auto_in_worktree should allow non-secret file %q, got %+v", safeFile, wtRes)
+		}
+	}
+	// Shell commands attempting to read sensitive files or dump env
+	for _, badReadCmd := range []string{
+		"cat .env",
+		"head -n 20 remote-connection.txt",
+		"grep SECRET .env.local",
+		"Get-Content .\\remote-connection.txt",
+		"cat ~/.ssh/id_ed25519",
+		"printenv",
+		"env | grep TOKEN",
+	} {
+		wtRes := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Bash", badReadCmd, "")
+		if wtRes.Action != "ask" || wtRes.Category != "sensitive_read" {
+			t.Fatalf("auto_in_worktree must ask/sensitive_read for cmd %q, got %+v", badReadCmd, wtRes)
+		}
+		roRes := Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Bash", badReadCmd, "")
+		if roRes.Action != "deny" {
+			t.Fatalf("read_only must deny cmd %q, got %+v", badReadCmd, roRes)
+		}
+	}
+	// Symlink inside worktree pointing to .env -> caught as sensitive_read
+	if runtime.GOOS != "windows" {
+		envTarget := filepath.Join(outsideDir, ".env")
+		_ = os.WriteFile(envTarget, []byte("SECRET=1\n"), 0o600)
+		envLink := filepath.Join(wt, "innocent.txt")
+		if err := os.Symlink(envTarget, envLink); err == nil {
+			res := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Read", "", envLink)
+			if res.Action != "ask" || res.Category != "sensitive_read" {
+				t.Fatalf("symlink to .env must ask/sensitive_read, got %+v", res)
+			}
+		}
+	}
 }
