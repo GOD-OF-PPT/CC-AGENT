@@ -66,7 +66,7 @@
   --ink: #f6f5f2;
   --text: #dcdad5;
   --dim: #a8a49c;
-  --quiet: #8d8981;
+  --quiet: #96928a;
 
   --scroll-thumb-rest: rgba(246, 245, 242, 0.10);
   --scroll-thumb-hover: rgba(246, 245, 242, 0.24);
@@ -10861,7 +10861,8 @@ body,
   transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
 }
 
-.v4-harness-chip.is-zero {
+.v4-harness-chip.is-zero svg,
+.v4-harness-chip.is-zero .v4-harness-dot {
   opacity: 0.72;
 }
 
@@ -10906,10 +10907,10 @@ body,
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   line-height: 1.25;
-  color: var(--quiet);
+  color: inherit;
   padding: 0.5px 4px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  background: transparent;
 }
 
 .v4-harness-chip.active .v4-harness-count {
@@ -12326,7 +12327,6 @@ select.cc-input.v4-kanban-select {
   justify-content: center;
   font-size: 11.5px;
   color: var(--quiet);
-  opacity: 0.72;
   padding: 16px 4px;
   text-align: center;
 }
@@ -12818,10 +12818,6 @@ select.cc-input.v4-kanban-select {
   font-weight: 400;
 }
 
-.v3-thread-row.is-idle .v3-thread-sub {
-  opacity: 0.78;
-}
-
 .v3-thread-row.is-running {
   background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
@@ -12861,10 +12857,6 @@ select.cc-input.v4-kanban-select {
 .v3-thread-row.selected .v3-thread-title {
   color: var(--ink);
   font-weight: 600;
-}
-
-.v3-thread-row.selected .v3-thread-sub {
-  opacity: 0.95;
 }
 
 /* ---------- C. 3-Pane Depth, Frosted Headers & Timeline Gestalt Rhythm ---------- */
@@ -14062,7 +14054,7 @@ select.cc-input.v4-kanban-select {
   --ink: #0a0a0a;
   --text: #262626;
   --dim: #52525b;
-  --quiet: #71717a;
+  --quiet: #65656e;
 
   --scroll-thumb-rest: rgba(0, 0, 0, 0.12);
   --scroll-thumb-hover: rgba(0, 0, 0, 0.25);
@@ -14342,6 +14334,7 @@ select.cc-input.v4-kanban-select {
 }
 
 [data-theme-preset='monochrome'] .v3-thread-row.selected {
+  --quiet: var(--dim);
   background: var(--active);
   border-color: transparent;
   box-shadow: none;
@@ -14399,11 +14392,6 @@ select.cc-input.v4-kanban-select {
   border-color: var(--primary);
   color: var(--on-primary);
   box-shadow: none;
-}
-
-[data-theme-preset='monochrome'] .v4-harness-chip.active .v4-harness-count {
-  color: var(--on-primary);
-  background: color-mix(in srgb, var(--on-primary) 18%, transparent);
 }
 
 [data-theme-preset='monochrome'] .v4-harness-chip.active svg {
@@ -15135,6 +15123,10 @@ select.cc-input.v4-kanban-select {
 :root:not([data-theme='light']) .v5-h-icon-chip .v4-harness-count {
   color: var(--dim);
   opacity: 0.92;
+}
+[data-theme-preset='monochrome'] .v4-harness-chip.active .v4-harness-count {
+  color: var(--on-primary);
+  background: color-mix(in srgb, var(--on-primary) 18%, transparent);
 }
 @media (max-width: 330px) {
   .v5-harness-icon-grid {
@@ -19410,6 +19402,12 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   .v4-kanban-filter-chip:active,
   .v3-settings-nav button:active {
     background: var(--hover) !important;
+  }
+
+  .v4-harness-chip.active:active,
+  .v4-harness-chip.active:active svg,
+  .v4-harness-chip.active:active .v4-harness-count {
+    color: var(--ink) !important;
   }
 
   .v3-question-opt {
