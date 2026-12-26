@@ -88,6 +88,23 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
     expect(parsed[1]!.surface).toBe('tests');
     expect(parsed[1]!.disposalTrack).toBe('auto_fix');
 
+    // Quote-resilient multi-item `<OPTIMIZATION_FINDINGS_JSON>` parsing repairs unescaped ASCII quotes inside Chinese prose
+    const brokenQuotesDiscovery = [
+      '全仓扫描完成：',
+      '<OPTIMIZATION_FINDINGS_JSON>',
+      '[{"title":"修复 "待拉取" 模型下拉空选项","description":"当字段为 "auto", 页面未刷新列表","evidence":"FeatureTreePipelinePanels.tsx","filePaths":["apps/web/src/features/automations/FeatureTreePipelinePanels.tsx"],"surface":"ui_ux","severity":"high","disposalTrack":"ui_review_card"},',
+      '{"title":"HostHub 队列 "背压" 缺上限","description":"突发重放无界增长","evidence":"hub.ts","filePaths":["apps/cloud/src/hosts/hub.ts"],"surface":"cloud","severity":"medium",}]',
+      '</OPTIMIZATION_FINDINGS_JSON>',
+    ].join('\n');
+    const repairedDiscovery = extractStructuredFindingsFromText(
+      brokenQuotesDiscovery,
+      'OPTIMIZATION_FINDINGS_JSON',
+    );
+    expect(repairedDiscovery).toHaveLength(2);
+    expect(repairedDiscovery[0]!.title).toContain('待拉取');
+    expect(repairedDiscovery[0]!.disposalTrack).toBe('ui_review_card');
+    expect(repairedDiscovery[1]!.surface).toBe('cloud');
+
     const numstat = parseGitNumstatOutput(
       '12\t3\tapps/web/src/features/workbench/GoalHudPanel.tsx\n5\t0\tapps/cloud/src/learning/projectOptimizer.ts\n',
     );
@@ -867,4 +884,323 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       await server.close();
     }
   }, 30_000);
+
+  it('honors roleExecutors.scanner + 1-time fallback retry in broad discovery and triggers system:cron low-watermark auto refill with 18h anti-loop cooldown', async () => {
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-cron-refill-secret-32-chars!!',
+      bootstrapToken: 'test-cron-refill-boot',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T>(
+      pathname: string,
+      opts: { method?: string; body?: unknown; headers?: Record<string, string> } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie && !headers.authorization) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    let hostWs: WebSocket | null = null;
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'test-cron-refill-boot', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-cron-refill-boot',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'CRON-REFILL-HOST' },
+      });
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'CRON-REFILL-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.34',
+          defaultCloneRoot: '/tmp/repos',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+      const deviceToken = exchanged.data.deviceToken;
+
+      let seq = 1;
+      const startedSessions: Array<{ harness: string; model: string; taskId: string; sessionId: string }> = [];
+      const syncRemoteFlags: boolean[] = [];
+      let scriptQueue: Array<{ status?: 'idle' | 'failed'; text: string }> = [
+        // 1st broad_discovery attempt (on roleExecutors.scanner = claude/claude-opus-4-6) fails -> triggers 1-time fallback retry!
+        { status: 'failed', text: '' },
+        // Retry attempt (on fallback codex/gpt-5.4) completes cleanly with 0 findings (clean repo)
+        { status: 'idle', text: '全仓检查完毕，暂无新问题。<OPTIMIZATION_FINDINGS_JSON>[]</OPTIMIZATION_FINDINGS_JSON>' },
+      ];
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'CRON-REFILL-HOST',
+                os: 'darwin',
+                arch: 'arm64',
+                version: '0.4.34',
+                capabilities: ['git.worktree.verify', 'session.release_lock'],
+                clis: [
+                  { kind: 'codex', installed: true, credentialPresent: true },
+                  { kind: 'claude', installed: true, credentialPresent: true },
+                ],
+              }),
+            ),
+          );
+        });
+        ws.on('error', reject);
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.create') {
+            const p = (frame.payload ?? {}) as { taskId?: string; syncRemote?: boolean };
+            syncRemoteFlags.push(Boolean(p.syncRemote));
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: `/tmp/.cc-worktrees/${p.taskId}`,
+                      branchName: `disc/${p.taskId}`,
+                      baseBranch: 'main',
+                      mode: 'worktree',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.finish') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { action: 'discard' } }, { id: frame.id }),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'session.close') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('session.response', { ok: true, data: { released: true } }, { id: frame.id }),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'session.start') {
+            const p = (frame.payload ?? {}) as {
+              taskId?: string;
+              sessionId?: string;
+              harness?: string;
+              model?: string;
+            };
+            const sid = p.sessionId ?? `ses_${seq}`;
+            startedSessions.push({
+              harness: String(p.harness ?? ''),
+              model: String(p.model ?? ''),
+              taskId: String(p.taskId ?? ''),
+              sessionId: sid,
+            });
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: true, data: { sessionId: sid, externalThreadId: `ext_${sid}` } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            const nextStep = scriptQueue.shift();
+            if (nextStep) {
+              setTimeout(() => {
+                if (nextStep.text) {
+                  ws.send(
+                    JSON.stringify(
+                      createWSFrame('host.event', {
+                        hostId,
+                        taskId: p.taskId,
+                        sessionId: sid,
+                        seq: seq++,
+                        eventType: 'message',
+                        payload: { role: 'assistant', text: nextStep.text },
+                      }),
+                    ),
+                  );
+                }
+                ws.send(
+                  JSON.stringify(
+                    createWSFrame('host.event', {
+                      hostId,
+                      taskId: p.taskId,
+                      sessionId: sid,
+                      seq: seq++,
+                      eventType: 'status',
+                      payload: { status: nextStep.status ?? 'idle', turn: 'completed' },
+                    }),
+                  ),
+                );
+              }, 35);
+            }
+          }
+        });
+      });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'CC-AGENT', repoPath: '/tmp/repos/CC-AGENT', defaultBranch: 'main' },
+      });
+      const projectId = projRes.data.id;
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          pipelineMode: 'multi_agent_6role',
+          syncRemoteBeforeRun: true,
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          fallbackExecutors: [
+            { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          ],
+          roleExecutors: {
+            scanner: { harness: 'claude', channelId: null, model: 'claude-opus-4-6', effort: 'high' },
+          },
+          verifyCommands: ['pnpm protocol:check'],
+        },
+      });
+
+      // Provision resident feedback session & scheduled automation via API
+      const selfOptInit = await apiJson<{
+        task: { id: string } | null;
+        automation: { id: string } | null;
+      }>(`/api/learnings/self-optimization?projectId=${encodeURIComponent(projectId)}`);
+      expect(selfOptInit.status).toBe(200);
+      const residentAutoId = selfOptInit.data.automation?.id;
+      expect(residentAutoId).toBeTruthy();
+
+      // 1st real `AutomationScheduler` `system:cron` wakeup with 0 open findings (< 4) ->
+      // MUST auto-trigger `broad_discovery` on `roleExecutors.scanner` (claude/claude-opus-4-6),
+      // fail once, automatically retry on fallback (codex/gpt-5.4), and settle `clean_noop`!
+      await server.dbHandle.executeRaw(
+        `UPDATE automations SET enabled = TRUE, run_at = NOW() - INTERVAL '1 second' WHERE id = '${residentAutoId}';`,
+      );
+
+      let settledRun: {
+        id: string;
+        auditDimension: string;
+        runKind?: string;
+        status: string;
+        model: string;
+        gateReport?: Record<string, unknown>;
+      } | undefined;
+      for (let i = 0; i < 160; i++) {
+        const r = await apiJson<{ runs: Array<NonNullable<typeof settledRun>> }>(
+          `/api/learnings/projects/${projectId}/optimizer`,
+        );
+        const hit = r.data.runs.find(
+          (x) =>
+            x.auditDimension === 'global-broad-discovery' &&
+            ['clean_noop', 'gate_failed'].includes(x.status),
+        );
+        if (hit) {
+          settledRun = hit;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 100));
+      }
+      expect(settledRun).toBeTruthy();
+      expect(syncRemoteFlags[0]).toBe(true);
+      expect(startedSessions[0]).toMatchObject({ harness: 'claude', model: 'claude-opus-4-6' });
+      expect(settledRun?.auditDimension).toBe('global-broad-discovery');
+      expect(settledRun?.runKind).toBe('broad_discovery');
+      expect(settledRun?.status).toBe('clean_noop');
+      expect(settledRun?.model).toBe('gpt-5.4');
+      expect(settledRun?.gateReport?.discoveryRetryCount).toBe(1);
+      expect(startedSessions.length).toBe(2);
+
+      // 2nd immediate real `system:cron` wakeup (open findings STILL 0 < 4!):
+      // MUST honor 18h BROAD_DISCOVERY_COOLDOWN_MS and run normal 6-role Feature Tree scan instead of looping!
+      scriptQueue = [];
+      await server.dbHandle.executeRaw(
+        `UPDATE automations SET enabled = TRUE, run_at = NOW() - INTERVAL '1 second' WHERE id = '${residentAutoId}';`,
+      );
+
+      let run2:
+        | { id: string; auditDimension: string; runKind?: string; featureNodeKey: string | null }
+        | undefined;
+      for (let i = 0; i < 160; i++) {
+        const afterCron2 = await apiJson<{
+          runs: Array<{ id: string; auditDimension: string; runKind?: string; featureNodeKey: string | null }>;
+        }>(`/api/learnings/projects/${projectId}/optimizer`);
+        const hit = afterCron2.data.runs.find((r) => r.id !== settledRun!.id);
+        if (hit) {
+          run2 = hit;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 100));
+      }
+      expect(run2).toBeTruthy();
+      expect(run2?.auditDimension).not.toBe('global-broad-discovery');
+      expect(run2?.runKind).toBe('sandbox_repair');
+      expect(run2?.featureNodeKey).toBeTruthy();
+    } finally {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.close();
+      }
+      await server.close();
+    }
+  }, 45_000);
 });

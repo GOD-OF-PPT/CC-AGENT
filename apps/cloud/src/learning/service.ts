@@ -7619,12 +7619,22 @@ export class LearningAndEvolutionService {
         optCfg.enabled &&
         (optCfg.executionMode === 'isolated_worktree' || optCfg.disposalPolicy === 'review_card')
       ) {
-        const run = await this.projectOptimizer.startIsolatedOptimizationRun({
-          projectId: residentTask.projectId,
-          actor,
-          ip,
-          userAgent,
-        });
+        const isScheduledSystemWake = actor.startsWith('system:');
+        const run =
+          isScheduledSystemWake &&
+          (await this.projectOptimizer.shouldAutoRunBroadDiscovery(residentTask.projectId).catch(() => false))
+            ? await this.projectOptimizer.startBroadDiscoveryScan({
+                projectId: residentTask.projectId,
+                actor,
+                ip,
+                userAgent,
+              })
+            : await this.projectOptimizer.startIsolatedOptimizationRun({
+                projectId: residentTask.projectId,
+                actor,
+                ip,
+                userAgent,
+              });
         return {
           sessionId: run.sessionId ?? '',
           optimizationRunId: run.id,

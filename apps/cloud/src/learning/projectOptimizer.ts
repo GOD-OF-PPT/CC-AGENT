@@ -83,6 +83,7 @@ import {
   parseReviewVerdictFromText,
   parseScanReportFromText,
   parseTestVerdictFromText,
+  repairUnescapedJsonQuotes,
   stripMultiAgentTags,
   updatePipelineStage,
   type EvolverFeedbackArtifact,
@@ -91,6 +92,7 @@ import {
   type PlanSpecArtifact,
   type ReviewVerdictArtifact,
   type ScanReportArtifact,
+  type ScanReportFinding,
   type TestVerdictArtifact,
 } from './multiAgentPipeline.js';
 import {
@@ -106,6 +108,9 @@ export const PROJECT_OPTIMIZER_SOURCE = 'project_self_optimizer';
 export const PROJECT_OPTIMIZER_ROLE = 'project_optimizer';
 export const PROJECT_DISCOVERY_ROLE = 'project_discovery_scanner';
 export const BROAD_DISCOVERY_DIMENSION = 'global-broad-discovery';
+export const BACKLOG_LOW_WATERMARK = 4;
+export const BROAD_DISCOVERY_COOLDOWN_MS = 18 * 3_600_000;
+export const MAX_PER_RUN_SPILLOVER_FINDINGS = 6;
 
 export type ProjectExecutionMode = 'isolated_worktree' | 'main_dir_readonly_report';
 export type ProjectDisposalPolicy = 'auto_merge_low_risk' | 'review_card';
@@ -540,11 +545,16 @@ export function extractStructuredFindingsFromText(
   const arrStart = jsonBody.indexOf('[');
   const arrEnd = jsonBody.lastIndexOf(']');
   if (arrStart < 0 || arrEnd <= arrStart) return [];
+  const arrSlice = jsonBody.slice(arrStart, arrEnd + 1);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(jsonBody.slice(arrStart, arrEnd + 1));
+    parsed = JSON.parse(arrSlice);
   } catch {
-    return [];
+    try {
+      parsed = JSON.parse(repairUnescapedJsonQuotes(arrSlice));
+    } catch {
+      return [];
+    }
   }
   if (!Array.isArray(parsed)) return [];
 
@@ -652,6 +662,70 @@ export function extractStructuredFindingsFromText(
     });
   }
   return out;
+}
+
+function convertScanFindingToParsedInput(
+  f: ScanReportFinding,
+  defaultDimension = 'detail-and-boundary-completeness',
+): ParsedOptimizationFindingInput | null {
+  const cleanTitle = neutralizeEmbeddedSlashCommands(redactLearningSecrets(f.title).text)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  if (cleanTitle.length < 4) return null;
+
+  const filePaths = Array.from(
+    new Set(
+      (f.filePaths ?? [])
+        .map((p) => sanitizeRepoRelativePath(p))
+        .filter((p): p is string => Boolean(p)),
+    ),
+  ).slice(0, 8);
+  if (filePaths.length === 0) return null;
+
+  const cleanDesc = neutralizeEmbeddedSlashCommands(redactLearningSecrets(f.description || '').text)
+    .trim()
+    .slice(0, 1200);
+  const cleanEvidence = neutralizeEmbeddedSlashCommands(redactLearningSecrets(f.evidence || '').text)
+    .trim()
+    .slice(0, 600);
+
+  const hasProdUi = filePaths.some(isProductionFrontendUiPath);
+  const hasCloud = filePaths.some((p) => p.startsWith('apps/cloud/src/') && !isTestFilePath(p));
+  const hasHost = filePaths.some((p) => p.startsWith('host/') && !isTestFilePath(p));
+  const allTests = filePaths.every(isTestFilePath);
+
+  let surface: OptimizationFindingSurface = f.surface;
+  if (surface === 'ui_ux' && !hasProdUi) {
+    surface = allTests ? 'tests' : hasCloud ? 'cloud' : hasHost ? 'host' : 'boundary';
+  } else if (hasProdUi && surface === 'boundary') {
+    surface = 'ui_ux';
+  }
+
+  const auditDimension =
+    surface === 'ui_ux'
+      ? 'web-visible-ui-ux'
+      : surface === 'cloud'
+        ? 'cloud-reliability'
+        : surface === 'host'
+          ? 'host-adapters-safety'
+          : surface === 'tests'
+            ? 'tests-and-memory-hygiene'
+            : defaultDimension;
+
+  const disposalTrack: OptimizationFindingTrack =
+    surface === 'ui_ux' && hasProdUi ? 'ui_review_card' : 'auto_fix';
+
+  return {
+    auditDimension,
+    surface,
+    disposalTrack,
+    severity: f.severity,
+    title: cleanTitle,
+    description: cleanDesc || cleanTitle,
+    evidence: cleanEvidence,
+    filePaths,
+  };
 }
 
 export function parseGitNumstatOutput(
@@ -2742,6 +2816,10 @@ export class ProjectSelfOptimizationEngine {
       bySurface[item.surface] = (bySurface[item.surface] ?? 0) + 1;
     }
 
+    if (insertedCount > 0) {
+      await this.refreshFeatureNodeSignals(opts.projectId, opts.canonicalRepoKey).catch(() => {});
+    }
+
     return { insertedCount, skippedDuplicates, bySurface, insertedIds };
   }
 
@@ -2817,9 +2895,9 @@ export class ProjectSelfOptimizationEngine {
           });
         if (nodeMatched.length > 0) {
           const lead = nodeMatched[0]!;
-          candidates = nodeMatched
-            .filter((r) => r.disposalTrack === lead.disposalTrack)
-            .slice(0, 2);
+          // Single-root-cause 6-role alignment: claim 1 highest-priority finding on this slice
+          // so a 2nd finding never sits in_progress untouched while Architect focuses on #1.
+          candidates = [lead];
         }
       } else {
         const preferredSurfaces = new Set<string>(
@@ -2911,10 +2989,6 @@ export class ProjectSelfOptimizationEngine {
     const normTouched = (touchedPaths ?? [])
       .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase())
       .filter(Boolean);
-    const dirOf = (p: string) => {
-      const idx = p.lastIndexOf('/');
-      return idx > 0 ? p.slice(0, idx) : '';
-    };
 
     const matchedIds: string[] = [];
     const unmatchedRows: Array<{ id: string; attemptCount: number | null }> = [];
@@ -2933,16 +3007,16 @@ export class ProjectSelfOptimizationEngine {
         matchedIds.push(row.id);
         continue;
       }
-      const overlaps = findingFiles.some((fp) => {
-        const fpDir = dirOf(fp);
-        return normTouched.some(
+      // Require exact file match or explicit directory-prefix match so editing `foo.ts` never
+      // falsely marks an untouched sibling file `bar.ts` in the same directory as resolved.
+      const overlaps = findingFiles.some((fp) =>
+        normTouched.some(
           (tp) =>
             tp === fp ||
-            tp.startsWith(fp.endsWith('/') ? fp : `${fp}/`) ||
-            fp.startsWith(tp.endsWith('/') ? tp : `${tp}/`) ||
-            (fpDir !== '' && dirOf(tp) === fpDir),
-        );
-      });
+            (fp.endsWith('/') && tp.startsWith(fp)) ||
+            (tp.endsWith('/') && fp.startsWith(tp)),
+        ),
+      );
       if (overlaps) {
         matchedIds.push(row.id);
       } else {
@@ -3351,52 +3425,27 @@ export class ProjectSelfOptimizationEngine {
     try {
       const cfg = await this.ensureConfig(project.id, { provisionResident: false });
       const explicitCrossHostIds = new Set<string>();
-      const primaryHostId =
-        !cfg.primaryExecutor?.channelId && cfg.primaryExecutor?.hostId?.trim()
-          ? cfg.primaryExecutor.hostId.trim()
-          : null;
-      if (primaryHostId && primaryHostId !== project.hostId && siblingByHostId.has(primaryHostId)) {
-        explicitCrossHostIds.add(primaryHostId);
-      }
-      for (const fb of cfg.fallbackExecutors) {
-        if (!fb.channelId && fb.hostId?.trim()) {
-          const fbHostId = fb.hostId.trim();
-          if (fbHostId !== project.hostId && siblingByHostId.has(fbHostId)) {
-            explicitCrossHostIds.add(fbHostId);
-          }
+      const addCrossHostIfPresent = (slot?: ExecutorFallbackSlot | null) => {
+        if (!slot || slot.channelId || !slot.hostId?.trim()) return;
+        const hId = slot.hostId.trim();
+        if (hId !== project.hostId && siblingByHostId.has(hId)) {
+          explicitCrossHostIds.add(hId);
         }
+      };
+      addCrossHostIfPresent(cfg.primaryExecutor);
+      for (const fb of cfg.fallbackExecutors) addCrossHostIfPresent(fb);
+      for (const role of OPTIMIZATION_AGENT_ROLES) {
+        addCrossHostIfPresent(cfg.roleExecutors?.[role] ?? null);
       }
       if (!this.hub.isHostOnline(project.hostId) && explicitCrossHostIds.size === 0) {
         throw new Error('Target host is currently offline; cannot launch broad discovery scan');
       }
 
-      const primarySpec = cfg.primaryExecutor
-        ? {
-            hostId:
-              !cfg.primaryExecutor.channelId && cfg.primaryExecutor.hostId?.trim()
-                ? cfg.primaryExecutor.hostId.trim()
-                : project.hostId,
-            harness: ((HARNESS_KINDS as readonly string[]).includes(cfg.primaryExecutor.harness)
-              ? cfg.primaryExecutor.harness
-              : 'codex') as HarnessKind,
-            channelId: cfg.primaryExecutor.channelId ?? null,
-            model: cfg.primaryExecutor.model || 'gpt-5.4',
-            effort: cfg.primaryExecutor.effort || 'high',
-          }
-        : {
-            hostId: project.hostId,
-            harness: 'codex' as HarnessKind,
-            channelId: null,
-            model: 'gpt-5.4',
-            effort: 'high',
-          };
-
-      const resolvedExec = await this.bridge.resolveExecutorForProject({
-        hostId: project.hostId,
-        primary: primarySpec,
-        fallbackChain: cfg.fallbackExecutors,
-        autoPoolFallbackEnabled: cfg.autoPoolFallbackEnabled,
-        allowedCrossHostIds: explicitCrossHostIds,
+      const resolvedExec = await this.resolveExecutorForRole({
+        role: 'scanner',
+        cfg,
+        project,
+        explicitCrossHostIds,
       });
 
       const resolvedHostId = resolvedExec.hostId?.trim() || project.hostId;
@@ -3435,6 +3484,7 @@ export class ProjectSelfOptimizationEngine {
             baseBranch,
             mode: 'worktree',
             skipSetupScript: true,
+            syncRemote: cfg.syncRemoteBeforeRun !== false,
           }),
           90_000,
         )
@@ -3585,6 +3635,8 @@ export class ProjectSelfOptimizationEngine {
         gateReportJson: sanitizePgValue({
           runKind: 'broad_discovery',
           discoveredFindingsCount: 0,
+          discoveryRetryCount: 0,
+          discoveryPrompt: prompt.slice(0, 8000),
         }) as Record<string, unknown>,
         summary: `全仓深度广度扫描已启动（隔离只读体检 · ${resolvedExec.hostName && execProject.hostId !== project.hostId ? `[${resolvedExec.hostName}] ` : ''}${resolvedExec.harness}/${resolvedExec.model}${resolvedExec.usedFallback ? ' · 轮转备选' : ''}）`,
         createdAt: now,
@@ -3654,6 +3706,9 @@ export class ProjectSelfOptimizationEngine {
       .orderBy(desc(projectOptimizationRuns.createdAt))
       .limit(1);
     if (!run) return;
+    if (info.sessionId && run.sessionId && info.sessionId !== run.sessionId) {
+      return;
+    }
     if (this.verifyingRunIds.has(run.id)) return;
     this.verifyingRunIds.add(run.id);
     try {
@@ -3662,6 +3717,112 @@ export class ProjectSelfOptimizationEngine {
         .from(tasks)
         .where(eq(tasks.id, info.taskId))
         .limit(1);
+      const [project] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, run.projectId))
+        .limit(1);
+      const [execProjectRow] =
+        candTask && project && candTask.projectId !== project.id
+          ? await this.db
+              .select()
+              .from(projects)
+              .where(eq(projects.id, candTask.projectId))
+              .limit(1)
+          : [project];
+      const execProject = execProjectRow ?? project ?? null;
+
+      const prevReport =
+        run.gateReportJson && typeof run.gateReportJson === 'object'
+          ? (run.gateReportJson as Record<string, unknown>)
+          : {};
+      const retryCount = Number(prevReport.discoveryRetryCount ?? 0);
+      const savedPrompt =
+        typeof prevReport.discoveryPrompt === 'string' && prevReport.discoveryPrompt.trim()
+          ? prevReport.discoveryPrompt
+          : null;
+
+      const fullText =
+        info.status === 'failed'
+          ? ''
+          : await this.extractSessionFullAssistantText(
+              info.taskId,
+              info.sessionId ?? run.sessionId ?? null,
+            ).catch(() => '');
+
+      // 1-time fallback retry when broad discovery fails or emits 0-byte empty output
+      const shouldRetryDiscovery =
+        Boolean(project && execProject && candTask && savedPrompt) &&
+        retryCount < 1 &&
+        (info.status === 'failed' || fullText.trim().length === 0) &&
+        this.hub.isHostOnline(candTask!.hostId);
+
+      if (shouldRetryDiscovery && project && execProject && candTask && savedPrompt) {
+        const cfg = await this.ensureConfig(project.id, { provisionResident: false }).catch(
+          () => null,
+        );
+        if (cfg) {
+          const failedSlotKey = `${execProject.hostId}::${String(run.harness || '').toLowerCase()}::${run.channelId || 'native'}::${String(run.model || '').toLowerCase()}`;
+          const excluded = new Set<string>([failedSlotKey]);
+          let nextExec = await this.resolveExecutorForRole({
+            role: 'scanner',
+            cfg,
+            project: execProject,
+            explicitCrossHostIds: new Set<string>(),
+            excludedSlotKeys: excluded,
+          }).catch(() => null);
+          const nextSlotKey = nextExec
+            ? `${execProject.hostId}::${nextExec.harness.toLowerCase()}::${nextExec.channelId || 'native'}::${nextExec.model.toLowerCase()}`
+            : null;
+          const allowSameSlotOnEmpty = info.status !== 'failed' && fullText.trim().length === 0;
+          if ((!nextExec || nextSlotKey === failedSlotKey) && allowSameSlotOnEmpty) {
+            nextExec = await this.resolveExecutorForRole({
+              role: 'scanner',
+              cfg,
+              project: execProject,
+              explicitCrossHostIds: new Set<string>(),
+            }).catch(() => null);
+          }
+          if (nextExec && (allowSameSlotOnEmpty || nextSlotKey !== failedSlotKey)) {
+            await this.releaseCandidateSessions(candTask, 'discovery_retry');
+            const retryStarted = await this.sessionService.startSessionForTask(
+              candTask,
+              execProject,
+              {
+                role: PROJECT_DISCOVERY_ROLE,
+                harness: nextExec.harness,
+                channelId: nextExec.channelId,
+                model: nextExec.model,
+                effort: nextExec.effort,
+                permissionLevel:
+                  candTask.mode === 'worktree' ? 'auto_in_worktree' : 'read_only',
+                initialPrompt: savedPrompt,
+                userVisiblePrompt: null,
+                skipInitialUserEvent: true,
+                preserveTaskStatus: true,
+              },
+            );
+            await this.db
+              .update(projectOptimizationRuns)
+              .set({
+                sessionId: retryStarted.id,
+                harness: nextExec.harness,
+                channelId: nextExec.channelId,
+                model: nextExec.model,
+                usedFallback: nextExec.usedFallback || nextSlotKey !== failedSlotKey,
+                gateReportJson: sanitizePgValue({
+                  ...prevReport,
+                  runKind: 'broad_discovery',
+                  discoveryRetryCount: retryCount + 1,
+                }) as Record<string, unknown>,
+                summary: `全仓深度扫描遭遇${info.status === 'failed' ? '执行异常' : '空输出'}，已自动切换 ${nextExec.harness}/${nextExec.model} 重试…`,
+              })
+              .where(eq(projectOptimizationRuns.id, run.id));
+            return;
+          }
+        }
+      }
+
       if (candTask) {
         await this.releaseCandidateSessions(candTask, 'discovery_turn_settled');
         if (this.taskService && candTask.mode === 'worktree') {
@@ -3671,11 +3832,6 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
-      const [project] = await this.db
-        .select()
-        .from(projects)
-        .where(eq(projects.id, run.projectId))
-        .limit(1);
       const now = new Date();
 
       if (info.status === 'failed' || !project) {
@@ -3688,6 +3844,7 @@ export class ProjectSelfOptimizationEngine {
               runKind: 'broad_discovery',
               sessionFailed: true,
               discoveredFindingsCount: 0,
+              discoveryRetryCount: retryCount,
             }) as Record<string, unknown>,
             completedAt: now,
           })
@@ -3695,10 +3852,6 @@ export class ProjectSelfOptimizationEngine {
         return;
       }
 
-      const fullText = await this.extractSessionFullAssistantText(
-        info.taskId,
-        info.sessionId ?? run.sessionId ?? null,
-      ).catch(() => '');
       const aiSummary = this.compactAssistantExcerpt(fullText);
       const parsed = extractStructuredFindingsFromText(fullText, 'OPTIMIZATION_FINDINGS_JSON');
       const repoKey = canonicalProjectRepoKey(project);
@@ -3737,6 +3890,7 @@ export class ProjectSelfOptimizationEngine {
             skippedDuplicates: ingested.skippedDuplicates,
             bySurface: ingested.bySurface,
             insertedFindingIds: ingested.insertedIds,
+            discoveryRetryCount: retryCount,
             ...(aiSummary ? { aiSummary } : {}),
           }) as Record<string, unknown>,
           summary,
@@ -3746,6 +3900,81 @@ export class ProjectSelfOptimizationEngine {
     } finally {
       this.verifyingRunIds.delete(run.id);
     }
+  }
+
+  /**
+   * Low-watermark scheduled backlog refill predicate (`system:cron` only):
+   * triggers a read-only 4-quadrant `broad_discovery` run (8-14 findings) when actionable
+   * `open` findings drop below `BACKLOG_LOW_WATERMARK` (4) AND no `broad_discovery` run
+   * has been attempted within `BROAD_DISCOVERY_COOLDOWN_MS` (18h, preventing infinite loops
+   * on clean repositories).
+   */
+  async shouldAutoRunBroadDiscovery(projectId: string, nowMs = Date.now()): Promise<boolean> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .limit(1);
+    if (!project || project.id.startsWith('proj_chat_')) return false;
+
+    const cfg = await this.ensureConfig(project.id, { provisionResident: false }).catch(() => null);
+    if (
+      !cfg ||
+      !cfg.enabled ||
+      cfg.pipelineMode !== 'multi_agent_6role' ||
+      cfg.executionMode !== 'isolated_worktree'
+    ) {
+      return false;
+    }
+
+    const [activeRun] = await this.db
+      .select({ id: projectOptimizationRuns.id })
+      .from(projectOptimizationRuns)
+      .where(
+        and(
+          eq(projectOptimizationRuns.projectId, project.id),
+          inArray(projectOptimizationRuns.status, ['running', 'verifying']),
+        ),
+      )
+      .limit(1);
+    if (activeRun) return false;
+
+    const repoKey = canonicalProjectRepoKey(project);
+    const openRows = await this.db
+      .select({ attemptCount: projectOptimizationFindings.attemptCount })
+      .from(projectOptimizationFindings)
+      .where(
+        and(
+          eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+          eq(projectOptimizationFindings.status, 'open'),
+        ),
+      )
+      .limit(20);
+    const actionableOpen = openRows.filter((r) => (r.attemptCount ?? 0) < 3).length;
+    if (actionableOpen >= BACKLOG_LOW_WATERMARK) return false;
+
+    const [latestDiscovery] = await this.db
+      .select({ createdAt: projectOptimizationRuns.createdAt })
+      .from(projectOptimizationRuns)
+      .where(
+        and(
+          eq(projectOptimizationRuns.projectId, project.id),
+          eq(projectOptimizationRuns.auditDimension, BROAD_DISCOVERY_DIMENSION),
+        ),
+      )
+      .orderBy(desc(projectOptimizationRuns.createdAt))
+      .limit(1);
+    if (latestDiscovery?.createdAt) {
+      const ts =
+        latestDiscovery.createdAt instanceof Date
+          ? latestDiscovery.createdAt.getTime()
+          : Date.parse(String(latestDiscovery.createdAt));
+      if (Number.isFinite(ts) && nowMs - ts < BROAD_DISCOVERY_COOLDOWN_MS) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   /**
@@ -4162,6 +4391,51 @@ export class ProjectSelfOptimizationEngine {
           worktreeMode === 'worktree' && cfg.executionMode !== 'main_dir_readonly_report'
             ? 'auto_in_worktree'
             : 'read_only';
+        // Surface existing open/in-progress module findings so Stage ① L2 co-scan never re-reports duplicates
+        const moduleExistingRows = await this.db
+          .select({
+            id: projectOptimizationFindings.id,
+            status: projectOptimizationFindings.status,
+            surface: projectOptimizationFindings.surface,
+            title: projectOptimizationFindings.title,
+            featureNodeKey: projectOptimizationFindings.featureNodeKey,
+            filePathsJson: projectOptimizationFindings.filePathsJson,
+          })
+          .from(projectOptimizationFindings)
+          .where(
+            and(
+              eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+              inArray(projectOptimizationFindings.status, ['open', 'in_progress']),
+            ),
+          )
+          .orderBy(desc(projectOptimizationFindings.createdAt))
+          .limit(60)
+          .catch(() => []);
+        const claimedIdSet = new Set(claimedFindings.map((c) => c.id));
+        const modParentPrefix = chosenFeatureNode.parentNodeKey
+          ? `${chosenFeatureNode.parentNodeKey}.`
+          : null;
+        const existingModuleFindingLines = moduleExistingRows
+          .filter((r) => {
+            if (claimedIdSet.has(r.id)) return false;
+            if (r.featureNodeKey === chosenFeatureNode.nodeKey) return true;
+            if (modParentPrefix && r.featureNodeKey?.startsWith(modParentPrefix)) return true;
+            if (
+              chosenFeatureNode.parentNodeKey &&
+              r.featureNodeKey === chosenFeatureNode.parentNodeKey
+            ) {
+              return true;
+            }
+            return false;
+          })
+          .slice(0, 10)
+          .map((r) => {
+            const firstFile =
+              Array.isArray(r.filePathsJson) && typeof r.filePathsJson[0] === 'string'
+                ? r.filePathsJson[0]
+                : '';
+            return `  - [${r.status}/${r.surface}] ${neutralizeEmbeddedSlashCommands(r.title)}${firstFile ? ` (\`${firstFile}\`)` : ''}`;
+          });
         prompt = buildScannerRolePrompt({
           projectName: project.name,
           branchName,
@@ -4173,6 +4447,7 @@ export class ProjectSelfOptimizationEngine {
           totalDimensions: dims.length,
           disposalPolicy: effectiveDisposalPolicy,
           claimedLines,
+          existingModuleFindingLines,
           foundationBrief,
           digestMd,
           hotspotLines,
@@ -4855,6 +5130,13 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
+      const priorDiscoveredStage6 =
+        typeof prevGateReport.discoveredFindingsCount === 'number' &&
+        Number.isFinite(prevGateReport.discoveredFindingsCount)
+          ? prevGateReport.discoveredFindingsCount
+          : 0;
+      const totalDiscoveredStage6 = priorDiscoveredStage6 + discoveredCount;
+
       const finalSummaryText =
         evolverFeedback?.summary ||
         planSpec?.title ||
@@ -4863,7 +5145,7 @@ export class ProjectSelfOptimizationEngine {
       const gateReport: Record<string, unknown> = {
         ...prevGateReport,
         ...(evolverFeedback ? { evolverFeedback } : {}),
-        ...(discoveredCount > 0 ? { discoveredFindingsCount: discoveredCount } : {}),
+        ...(totalDiscoveredStage6 > 0 ? { discoveredFindingsCount: totalDiscoveredStage6 } : {}),
         aiSummary: finalSummaryText,
       };
 
@@ -5227,15 +5509,79 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
+      // Stage ① Cross-Slice Split & Zero-Loss Backlog Spill-Over:
+      // Partition L2 co-scan findings into target-slice vs cross-slice findings (except when
+      // NEEDS_ARCH_CONSOLIDATION explicitly spans the L2 module). Cross-slice findings are
+      // immediately persisted onto their owning L3 slices so sibling discoveries never evaporate
+      // and never contaminate this slice's disposal track.
+      let inSliceFindings: ScanReportFinding[] = scanReport.findings;
+      let stage1CrossSliceInserted = 0;
+      const priorDiscoveredStage1 =
+        typeof prevGateReport.discoveredFindingsCount === 'number' &&
+        Number.isFinite(prevGateReport.discoveredFindingsCount)
+          ? prevGateReport.discoveredFindingsCount
+          : 0;
+
       if (
-        scanReport.verdict === 'HEALTHY_NOOP' &&
+        scanReport.findings.length > 0 &&
+        scanReport.verdict !== 'NEEDS_ARCH_CONSOLIDATION' &&
+        run.featureNodeKey
+      ) {
+        const allNodeRows = await this.db
+          .select()
+          .from(projectFeatureNodes)
+          .where(eq(projectFeatureNodes.projectId, run.projectId))
+          .catch(() => [] as ProjectFeatureNodeRow[]);
+        const allNodeViews = allNodeRows.map((r) => serializeFeatureNodeRow(r));
+        const keptInSlice: ScanReportFinding[] = [];
+        const crossSlice: ScanReportFinding[] = [];
+        for (const f of scanReport.findings) {
+          const matchedKey =
+            allNodeViews.length > 0 ? matchPathsToFeatureNodeKey(allNodeViews, f.filePaths) : null;
+          if (matchedKey && matchedKey !== featureNode.nodeKey) {
+            crossSlice.push(f);
+          } else {
+            keptInSlice.push(f);
+          }
+        }
+        inSliceFindings = keptInSlice;
+        if (crossSlice.length > 0) {
+          const parsedCross = crossSlice
+            .slice(0, MAX_PER_RUN_SPILLOVER_FINDINGS)
+            .map((f) => convertScanFindingToParsedInput(f, run.auditDimension))
+            .filter((x): x is ParsedOptimizationFindingInput => Boolean(x));
+          if (parsedCross.length > 0) {
+            const ing = await this.ingestParsedFindings({
+              projectId: run.projectId,
+              canonicalRepoKey: repoKey,
+              sourceRunId: run.id,
+              parsed: parsedCross,
+            }).catch(() => ({ insertedCount: 0 }));
+            stage1CrossSliceInserted = ing.insertedCount;
+          }
+        }
+      }
+
+      const totalDiscoveredAfterStage1 = priorDiscoveredStage1 + stage1CrossSliceInserted;
+      const onlyCrossSliceDiscovered =
+        scanReport.verdict !== 'NEEDS_ARCH_CONSOLIDATION' &&
+        scanReport.findings.length > 0 &&
+        inSliceFindings.length === 0 &&
+        claimedFindingIds.length === 0;
+
+      if (
+        (scanReport.verdict === 'HEALTHY_NOOP' || onlyCrossSliceDiscovered) &&
         prevGateReport.explicitFindingRun !== true
       ) {
+        const healthySummary =
+          stage1CrossSliceInserted > 0
+            ? `${scanReport.summary}（本切片健康，顺带将同模块邻卡 ${stage1CrossSliceInserted} 项问题分流入池）`
+            : scanReport.summary;
         let stagesDone = updatePipelineStage(currentStages, 'scanner', {
           status: 'passed',
           round: 0,
           verdict: 'HEALTHY_NOOP',
-          summary: scanReport.summary,
+          summary: healthySummary,
           artifactJson: sanitizePgValue(scanReport) as unknown as Record<string, unknown>,
           completedAt: now.toISOString(),
           durationMs: computeStageDuration('scanner'),
@@ -5252,7 +5598,7 @@ export class ProjectSelfOptimizationEngine {
           status: 'passed',
           round: 0,
           verdict: 'COOLDOWN_24H',
-          summary: `节点已置入 24 小时健康冷却期（健康分 ${scanReport.healthScore}）`,
+          summary: `节点已置入 24 小时健康冷却期（健康分 ${scanReport.healthScore}）${stage1CrossSliceInserted > 0 ? ` · 新入池 +${stage1CrossSliceInserted}` : ''}`,
           completedAt: now.toISOString(),
           durationMs: 0,
         });
@@ -5264,7 +5610,7 @@ export class ProjectSelfOptimizationEngine {
           runId: run.id,
           outcome: 'healthy_noop',
           healthScore: scanReport.healthScore,
-          summary: scanReport.summary,
+          summary: healthySummary,
         }).catch(() => {});
         await this.db
           .update(projectOptimizationRuns)
@@ -5275,21 +5621,34 @@ export class ProjectSelfOptimizationEngine {
             gateReportJson: sanitizePgValue({
               ...prevGateReport,
               scanReport,
-              aiSummary: scanReport.summary,
+              aiSummary: healthySummary,
+              ...(totalDiscoveredAfterStage1 > 0
+                ? {
+                    discoveredFindingsCount: totalDiscoveredAfterStage1,
+                    stage1CrossSliceInserted,
+                  }
+                : {}),
               gate1Diff: { passed: true, noop: true, healthyEarlyStop: true },
             }) as Record<string, unknown>,
-            summary: `① 扫描判定 [${featureNode.title}] 健康（${scanReport.healthScore}分），已秒停免打扰并置入 24h 冷却期：${scanReport.summary.slice(0, 120)}`,
+            summary: `① 扫描判定 [${featureNode.title}] 健康（${scanReport.healthScore}分），已秒停免打扰并置入 24h 冷却期${stage1CrossSliceInserted > 0 ? `（邻卡新入池 +${stage1CrossSliceInserted}）` : ''}：${scanReport.summary.slice(0, 120)}`,
             completedAt: new Date(),
           })
           .where(eq(projectOptimizationRuns.id, run.id));
         return true;
       }
 
+      const scopedScanReport: ScanReportArtifact = {
+        ...scanReport,
+        findings: inSliceFindings,
+      };
       const stagesAfterScan = updatePipelineStage(currentStages, 'scanner', {
         status: 'passed',
         round: 0,
         verdict: scanReport.verdict,
-        summary: scanReport.summary,
+        summary:
+          stage1CrossSliceInserted > 0
+            ? `${scanReport.summary}（本切片 ${inSliceFindings.length} 项进入方案 · 邻卡 ${stage1CrossSliceInserted} 项已自动入池）`
+            : scanReport.summary,
         artifactJson: sanitizePgValue(scanReport) as unknown as Record<string, unknown>,
         completedAt: now.toISOString(),
         durationMs: computeStageDuration('scanner'),
@@ -5303,7 +5662,7 @@ export class ProjectSelfOptimizationEngine {
         featureNode,
         activeMicroSpecCard,
         siblingMicroSpecs,
-        scanReport,
+        scanReport: scopedScanReport,
         claimedLines,
         foundationBrief,
       });
@@ -5312,9 +5671,17 @@ export class ProjectSelfOptimizationEngine {
         nextStage: 'planning',
         prompt: archPrompt,
         stages: stagesAfterScan,
-        gatePatch: { scanReport },
+        gatePatch: {
+          scanReport: scopedScanReport,
+          ...(totalDiscoveredAfterStage1 > 0
+            ? {
+                discoveredFindingsCount: totalDiscoveredAfterStage1,
+                stage1CrossSliceInserted,
+              }
+            : {}),
+        },
         nextReworkRound: 0,
-        summary: `② 方案设计中 [${featureNode.title}]（① 扫描发现 ${scanReport.findings.length || claimedFindingIds.length} 项高价值改进点）`,
+        summary: `② 方案设计中 [${featureNode.title}]（本切片 ${inSliceFindings.length || claimedFindingIds.length} 项待定方案${stage1CrossSliceInserted > 0 ? ` · 邻卡新入池 +${stage1CrossSliceInserted}` : ''}）`,
       });
       return true;
     }
@@ -5422,11 +5789,98 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
+      // Stage ② Same-Slice Spill-Over: deterministically bank unselected in-slice findings
+      // into `project_optimization_findings` BEFORE Stage ③ runs so nothing is lost even if
+      // Stage ③/④/⑤ hits rework cap or failure.
+      let stage2SpilloverInserted = 0;
+      const priorDiscoveredStage2 =
+        typeof prevGateReport.discoveredFindingsCount === 'number' &&
+        Number.isFinite(prevGateReport.discoveredFindingsCount)
+          ? prevGateReport.discoveredFindingsCount
+          : 0;
+      const inSliceCandidates = scanReport?.findings ?? [];
+      if (inSliceCandidates.length > 1) {
+        const normAllowed = planSpec.allowedFiles
+          .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase())
+          .filter(Boolean);
+        const overlapsAllowed = (f: ScanReportFinding): boolean => {
+          if (normAllowed.length === 0 || f.filePaths.length === 0) return false;
+          return f.filePaths.some((fp) => {
+            const normFp = fp.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
+            return normAllowed.some((ap) =>
+              ap.endsWith('/')
+                ? normFp.startsWith(ap)
+                : normFp === ap || normFp.startsWith(`${ap}/`),
+            );
+          });
+        };
+
+        const coveredIndices = new Set<number>();
+        const explicitSel = planSpec.selectedFindingIndices ?? [];
+        if (explicitSel.length > 0) {
+          for (const idx of explicitSel) {
+            if (idx < 0 || idx >= inSliceCandidates.length) continue;
+            if (
+              explicitSel.length === 1 ||
+              normAllowed.length === 0 ||
+              overlapsAllowed(inSliceCandidates[idx]!)
+            ) {
+              coveredIndices.add(idx);
+            }
+          }
+        }
+        if (coveredIndices.size === 0) {
+          const planTokens = extractSemanticTokens(`${planSpec.title} ${planSpec.rootCause}`);
+          let bestIdx = 0;
+          let bestScore = -1;
+          const scored = inSliceCandidates.map((f, idx) => {
+            const ov = overlapsAllowed(f);
+            const jac = computeJaccardSimilarity(
+              extractSemanticTokens(`${f.title} ${f.description}`),
+              planTokens,
+            );
+            const score = (ov ? 2 : 0) + jac;
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = idx;
+            }
+            return { idx, ov, jac };
+          });
+          coveredIndices.add(bestIdx);
+          for (const s of scored) {
+            if (s.ov && s.jac >= 0.45) {
+              coveredIndices.add(s.idx);
+            }
+          }
+        }
+
+        const remainingSpillBudget = Math.max(
+          0,
+          MAX_PER_RUN_SPILLOVER_FINDINGS - priorDiscoveredStage2,
+        );
+        const unselectedInSlice = inSliceCandidates
+          .filter((_, idx) => !coveredIndices.has(idx))
+          .slice(0, remainingSpillBudget)
+          .map((f) => convertScanFindingToParsedInput(f, run.auditDimension))
+          .filter((x): x is ParsedOptimizationFindingInput => Boolean(x));
+
+        if (unselectedInSlice.length > 0) {
+          const ing = await this.ingestParsedFindings({
+            projectId: run.projectId,
+            canonicalRepoKey: repoKey,
+            sourceRunId: run.id,
+            parsed: unselectedInSlice,
+          }).catch(() => ({ insertedCount: 0 }));
+          stage2SpilloverInserted = ing.insertedCount;
+        }
+      }
+      const totalDiscoveredAfterStage2 = priorDiscoveredStage2 + stage2SpilloverInserted;
+
       const stagesAfterArch = updatePipelineStage(currentStages, 'architect', {
         status: 'passed',
         round: 0,
         verdict: planSpec.changeKind,
-        summary: `${planSpec.title}（白名单 ${planSpec.allowedFiles.length} 个路径${activeMicroSpecCard ? ` · 规格卡 ${activeMicroSpecCard.cardId}` : ''}）`,
+        summary: `${planSpec.title}（白名单 ${planSpec.allowedFiles.length} 个路径${activeMicroSpecCard ? ` · 规格卡 ${activeMicroSpecCard.cardId}` : ''}${stage2SpilloverInserted > 0 ? ` · 其余 ${stage2SpilloverInserted} 项已转入待修池` : ''}）`,
         artifactJson: sanitizePgValue(planSpec) as unknown as Record<string, unknown>,
         completedAt: now.toISOString(),
         durationMs: computeStageDuration('architect'),
@@ -5449,9 +5903,15 @@ export class ProjectSelfOptimizationEngine {
           planSpec,
           ...(activeMicroSpecCard ? { activeMicroSpecCard } : {}),
           ...(refinedBatchCards.length > 0 ? { refinedMicroSpecCount: refinedBatchCards.length } : {}),
+          ...(totalDiscoveredAfterStage2 > 0
+            ? {
+                discoveredFindingsCount: totalDiscoveredAfterStage2,
+                stage2SpilloverInserted,
+              }
+            : {}),
         },
         nextReworkRound: 0,
-        summary: `③ 代码修复实施中 [${featureNode.title}]（${planSpec.changeKind} · ${planSpec.title.slice(0, 60)}）`,
+        summary: `③ 代码修复实施中 [${featureNode.title}]（${planSpec.changeKind} · ${planSpec.title.slice(0, 60)}${stage2SpilloverInserted > 0 ? ` · 其余 ${stage2SpilloverInserted} 项入池` : ''}）`,
       });
       return true;
     }

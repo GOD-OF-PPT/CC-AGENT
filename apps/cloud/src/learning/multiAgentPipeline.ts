@@ -61,6 +61,7 @@ export interface PlanSpecArtifact {
   nonGoals: string[];
   sevenStateContract: string;
   targetedTests: string[];
+  selectedFindingIndices?: number[];
   microSpecCardId?: string | null;
   zeroStubAudit?: string;
   siblingGuardCheck?: string;
@@ -402,7 +403,7 @@ export function parseScanReportFromText(raw: string): ScanReportArtifact | null 
   const summary = neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 600);
   const findings: ScanReportFinding[] = [];
   if (Array.isArray(obj.findings)) {
-    for (const f of obj.findings.slice(0, 6)) {
+    for (const f of obj.findings.slice(0, 10)) {
       if (!f || typeof f !== 'object') continue;
       const rec = f as Record<string, unknown>;
       const title = neutralizeEmbeddedSlashCommands(String(rec.title ?? '').trim()).slice(0, 180);
@@ -503,6 +504,17 @@ export function parsePlanSpecFromText(
   const targetedTests = cleanStringList(obj.targetedTests, 8, 240).filter(
     (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
   );
+  const selectedFindingIndices: number[] = [];
+  if (Array.isArray(obj.selectedFindingIndices)) {
+    const seenIdx = new Set<number>();
+    for (const item of obj.selectedFindingIndices) {
+      const idx = typeof item === 'number' ? item : Number(item);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= 16 || seenIdx.has(idx)) continue;
+      seenIdx.add(idx);
+      selectedFindingIndices.push(idx);
+      if (selectedFindingIndices.length >= 8) break;
+    }
+  }
   const microSpecCardId =
     typeof obj.microSpecCardId === 'string' && obj.microSpecCardId.trim()
       ? neutralizeEmbeddedSlashCommands(obj.microSpecCardId.trim()).slice(0, 32)
@@ -525,6 +537,7 @@ export function parsePlanSpecFromText(
     nonGoals,
     sevenStateContract,
     targetedTests,
+    ...(selectedFindingIndices.length > 0 ? { selectedFindingIndices } : {}),
     ...(microSpecCardId ? { microSpecCardId } : {}),
     ...(zeroStubAudit ? { zeroStubAudit } : {}),
     ...(siblingGuardCheck ? { siblingGuardCheck } : {}),
@@ -811,6 +824,7 @@ export function buildScannerRolePrompt(opts: {
   totalDimensions: number;
   disposalPolicy: 'auto_merge_low_risk' | 'review_card';
   claimedLines: string[];
+  existingModuleFindingLines?: string[];
   foundationBrief: string;
   digestMd: string;
   hotspotLines: string[];
@@ -825,22 +839,56 @@ export function buildScannerRolePrompt(opts: {
     ...opts.featureNode.cloudPaths.map((p) => `Cloud: \`${p}\``),
     ...opts.featureNode.hostPaths.map((p) => `Host: \`${p}\``),
   ];
+  const ownPathSet = new Set(
+    [
+      ...opts.featureNode.webPaths,
+      ...opts.featureNode.cloudPaths,
+      ...opts.featureNode.hostPaths,
+    ].map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase()),
+  );
+  const siblingCoScanLines: string[] = [];
+  for (const sib of (opts.siblingMicroSpecs ?? []).slice(0, 4)) {
+    const rawPaths = [
+      ...(sib.webPaths ?? []).map((p) => ({ kind: 'Web', path: p })),
+      ...(sib.cloudPaths ?? []).map((p) => ({ kind: 'Cloud', path: p })),
+      ...(sib.hostPaths ?? []).map((p) => ({ kind: 'Host', path: p })),
+    ];
+    const uniqueSibPaths: string[] = [];
+    for (const item of rawPaths) {
+      const norm = item.path.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+      if (!norm || ownPathSet.has(norm.toLowerCase())) continue;
+      ownPathSet.add(norm.toLowerCase());
+      uniqueSibPaths.push(`${item.kind}: \`${norm}\``);
+    }
+    if (uniqueSibPaths.length > 0) {
+      siblingCoScanLines.push(
+        `  - **${sib.cardId} (${neutralizeEmbeddedSlashCommands(sib.title)} · \`${sib.sliceNodeKey}\`)**：${uniqueSibPaths.join(' / ')}`,
+      );
+    }
+  }
   const microSpecBlock = formatMicroSpecContextMarkdown(
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
   );
 
   return [
-    `【6 角色多 Agent 自优化 · 阶段 ① 扫描 Agent (Scanner · 只读穿透) · ${safeProject}】`,
+    `【6 角色多 Agent 自优化 · 阶段 ① 扫描 Agent (Scanner · L2 整批只读联扫) · ${safeProject}】`,
     `目标功能域：${neutralizeEmbeddedSlashCommands(opts.featureNode.domainTitle)}`,
-    `目标功能节点：\`${opts.featureNode.nodeKey}\`（层级 L${opts.featureNode.depth ?? 2}）— **${safeNodeTitle}**`,
+    `目标主锚节点：\`${opts.featureNode.nodeKey}\`（层级 L${opts.featureNode.depth ?? 2}）— **${safeNodeTitle}**`,
     `节点说明：${neutralizeEmbeddedSlashCommands(opts.featureNode.description)}`,
     `隔离分支：\`${opts.branchName || 'worktree'}\` · 对应审计维度 ${opts.auditDimensionIndex + 1}/${opts.totalDimensions}：${safeDim}`,
     `当前节点状态：healthStatus=${opts.featureNode.healthStatus} · 历史扫描=${opts.featureNode.scanCount} · 历史修复=${opts.featureNode.repairCount} · 连续修补次数=${opts.featureNode.consecPatchCount} · 近期报错信号=${opts.featureNode.recentErrorSignals} · 待修问题=${opts.featureNode.openFindingsCount}`,
     '',
-    '### 本功能节点端到端代码范围（请围绕此垂直功能切片穿透检查，严禁在无关热点文件里打转）',
+    '### 主锚功能切片端到端代码范围（优先深度穿透）',
     ...(allPaths.length > 0 ? allPaths.map((l) => `  - ${l}`) : ['  - （全仓核心目录）']),
     '',
+    ...(siblingCoScanLines.length > 0
+      ? [
+          '### 同模块整批联扫范围（Co-Scan Scope · 顺带检出的邻卡真实问题将由云端自动分流入池）',
+          ...siblingCoScanLines,
+          '',
+        ]
+      : []),
     ...(microSpecBlock ? [microSpecBlock, ''] : []),
     '### 核心用户旅程与体验验收视角',
     ...opts.featureNode.userScenarios.map(
@@ -849,6 +897,13 @@ export function buildScannerRolePrompt(opts: {
     '',
     ...(opts.claimedLines.length > 0
       ? ['### 本轮已从「待优化问题池」认领的优先核查条目', ...opts.claimedLines, '']
+      : []),
+    ...(opts.existingModuleFindingLines && opts.existingModuleFindingLines.length > 0
+      ? [
+          '### 本模块问题池已登记条目（请勿重复汇报相同问题）',
+          ...opts.existingModuleFindingLines,
+          '',
+        ]
       : []),
     ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
     ...(opts.digestMd ? [opts.digestMd, ''] : []),
@@ -863,13 +918,13 @@ export function buildScannerRolePrompt(opts: {
     ...(opts.customFocus?.trim()
       ? [`### 本次定向焦点：${neutralizeEmbeddedSlashCommands(opts.customFocus.trim())}`, '']
       : []),
-    '### 阶段 ① 扫描 Agent 铁律（隔离沙箱只读核查，严禁改文件）',
+    '### 阶段 ① 扫描 Agent 铁律（隔离沙箱只读联扫，严禁改文件）',
     '1. 当前处于物理隔离的 Git Worktree，你可以自由使用 `read_file` 或只读检索命令（如 `rg` / `Select-String` / `Get-ChildItem` / `git log`）核查本功能节点的端到端代码，但**严禁修改、新建或删除任何文件**（Cloud 将在阶段结束时执行确定性零变更校验，任何越权写文件都会直接拦截中止）。',
-    '2. **快进聚焦（严禁漫无目的通读全仓）**：控制在 **3–6 批**文件搜索与关键文件精读内完成诊断，重点对照上方微规格卡的 **七态矩阵 / FD 错误恢复阈值 / Zero-Stub 控件 / 邻卡边界** 筛选 **1–2 个最高价值、有确凿源码实证的真实缺陷或明显体验短板**，不要运行耗时测试/编译。',
-    '3. **健康即秒停（防刷微补丁红线）**：若该功能节点端到端主链路健康、微规格卡关键边界均已闭环、无真实故障信号或显著交互阻塞，必须输出 `"verdict": "HEALTHY_NOOP"` 直接结项，**严禁为了凑产出而捏造极低概率的微秒级竞态或防御性空判断**！',
+    '2. **宽扫多产 + 扫修解耦（控制在 4–8 批高效检索内，严禁全仓漫游或跑耗时测试/编译）**：优先深度穿透主锚 L3 切片，同时顺带巡检上方「同模块整批联扫范围」中的邻卡文件；对照微规格卡的 **七态矩阵 / FD 错误恢复阈值 / Zero-Stub 控件 / 邻卡边界**，**将发现的所有高价值、带确凿文件与函数实证的真实缺陷或明显体验短板全部列入 `findings`（1–8 条，最多 8 条，无需人为删减到 1–2 条）**。阶段 ② 方案 Agent 只会从中挑 1 个最高优根因在本轮修复，**其余跨切片与未选中发现均由 Cloud 确定性自动去重入池并挂载对应 L3 节点**！',
+    '3. **健康即秒停（防刷微补丁红线）**：若主锚切片与同模块邻卡端到端主链路均健康、微规格卡关键边界均已闭环、无真实故障信号或显著交互阻塞，必须输出 `"verdict": "HEALTHY_NOOP"` 且 `"findings": []` 直接结项，**严禁为了凑数量而捏造极低概率的微秒级竞态或防御性空判断**！若仅在同模块邻卡发现真实问题而主锚切片健康，仍请如实把邻卡问题写入 `findings`（填准确 `filePaths`），Cloud 会自动将邻卡问题分流入池并对主锚切片秒停。',
     opts.featureNode.consecPatchCount >= 2
       ? `4. **架构收敛警告**：该节点近期已连续打过 ${opts.featureNode.consecPatchCount} 次局部补丁！禁止再提琐碎布尔锁或局部防御小补丁；若问题仍根源于多源状态竞争，必须输出 \`"verdict": "NEEDS_ARCH_CONSOLIDATION"\` 请求阶段 ② 做状态减法重构，否则直接输出 \`"HEALTHY_NOOP"\`。`
-      : '4. 若前端属于本节点职责（`webPaths` 非空），请优先审视肉眼可感知的交互闭环、状态可观测性、空态/错误态恢复、Zero-Stub 真闭环与 320px/375px 移动端及 6 主题一致性。',
+      : '4. 若前端属于本节点或同模块邻卡职责（`webPaths` 非空），请优先审视肉眼可感知的交互闭环、状态可观测性、空态/错误态恢复、Zero-Stub 真闭环与 320px/375px 移动端及 6 主题一致性。',
     '5. 严禁修改任何文件；请在回复末尾必须输出严格合法的 `<SCAN_REPORT_JSON>` 代码块：',
     '<SCAN_REPORT_JSON>',
     '{"verdict":"HEALTHY_NOOP | NEEDS_OPTIMIZATION | NEEDS_ARCH_CONSOLIDATION","healthScore":0-100,"summary":"简明中文结论","findings":[{"title":"问题标题","severity":"high|medium|low","surface":"ui_ux|cloud|host|tests|boundary","filePaths":["相对路径"],"evidence":"具体文件名/函数/行号实证","description":"根因与对用户的实际影响"}]}',
@@ -907,7 +962,7 @@ export function buildArchitectRolePrompt(opts: {
     ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
     '### 阶段 ② 方案 Agent 职责与反微补丁守则（隔离沙箱只读设计，严禁改文件）',
     '1. 你可以自由使用 `read_file` 或只读检索命令确认函数签名与调用点，但**严禁修改、新建或删除任何文件**（Cloud 将执行确定性零变更校验）。',
-    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，将 `allowedFiles` 生产代码文件严格收敛到 **1–4 个具体源码文件**（硬上限 **<= 5 个生产文件**，超出部分会被 Cloud 解析器自动截断；目标生产代码净增 `<= 250` 行，使阶段 ③ 能在 5–15 分钟内高质量交付）；若阶段 ① 报告了多个相互独立的子问题，其余次要项必须写入 `nonGoals` 留待后续轮次或阶段 ⑥ `deferredFindings` 承接，严禁同轮贪多叠加。',
+    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断（上方 `scanReport.findings` 按 `0 .. N-1` 索引编号）与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，在 `<PLAN_SPEC_JSON>` 中用 `"selectedFindingIndices": [0]` 明确标注本轮覆盖的 `findings` 下标，并将 `allowedFiles` 生产代码文件严格收敛到 **1–4 个具体源码文件**（硬上限 **<= 5 个生产文件**，超出部分会被 Cloud 解析器自动截断；目标生产代码净增 `<= 250` 行，使阶段 ③ 能在 5–15 分钟内高质量交付）；**未被 `selectedFindingIndices` 选中的其余同切片问题将由 Cloud 在本阶段结束后立即自动去重入池，放心保持克制绝不丢单！**',
     mustConsolidate
       ? '3. **强制架构收敛模式**：当前节点已触发架构收敛阈值，必须将 `changeKind` 设为 `"arch_consolidation"`，做状态单一真相源归并/减法，严禁再叠加散装锁或局部补丁。'
       : '3. 准确分类 `changeKind`：修改生产前端界面/交互升级用 `"ui_ux"`，跨多模块架构收敛用 `"arch_consolidation"`，确定性后端/适配/边界缺陷用 `"bug_boundary"`，纯补齐测试覆盖用 `"test_gap"`。',
@@ -920,7 +975,7 @@ export function buildArchitectRolePrompt(opts: {
       : []),
     '7. 请在回复末尾必须输出严格合法的 `<PLAN_SPEC_JSON>`：',
     '<PLAN_SPEC_JSON>',
-    `{"changeKind":"ui_ux | arch_consolidation | bug_boundary | test_gap","microSpecCardId":"${activeCard?.cardId || ''}","title":"方案标题","rootCause":"根因分析","antiBandAidCheck":"反微补丁论证","allowedFiles":["apps/..."],"nonGoals":["本轮明确不改动项"],"sevenStateContract":"涉及七态边界说明","zeroStubAudit":"控件端到端闭环核验（纯后端写 N/A）","siblingGuardCheck":"同模块邻卡护栏兼容说明","targetedTests":["pnpm --filter ..."]}`,
+    `{"changeKind":"ui_ux | arch_consolidation | bug_boundary | test_gap","selectedFindingIndices":[0],"microSpecCardId":"${activeCard?.cardId || ''}","title":"方案标题","rootCause":"根因分析","antiBandAidCheck":"反微补丁论证","allowedFiles":["apps/..."],"nonGoals":["本轮明确不改动项"],"sevenStateContract":"涉及七态边界说明","zeroStubAudit":"控件端到端闭环核验（纯后端写 N/A）","siblingGuardCheck":"同模块邻卡护栏兼容说明","targetedTests":["pnpm --filter ..."]}`,
     '</PLAN_SPEC_JSON>',
   ].join('\n');
 }

@@ -42,6 +42,9 @@ export interface SiblingMicroSpecSummary {
   title: string;
   nonGoals: string[];
   keyInvariant: string;
+  webPaths?: string[];
+  cloudPaths?: string[];
+  hostPaths?: string[];
 }
 
 const FORBIDDEN_PER_SLICE_E2E_RE =
@@ -2167,30 +2170,37 @@ export const CC_AGENT_BUILTIN_L3_ATOMIC_SLICES: readonly FeatureNodeDefinition[]
     slug: 'tree-microspec-scheduler',
     cardId: 'S-6.2.1',
     title: '三级功能树冷区/信号调度、整批七态微规格卡演进与冷却状态聚合',
-    description: '6 域 × 19 模块 × 48 原子切片三级功能树调度、整批微规格卡落库复用、第三方仓库自动推导与健康冷却聚合',
+    description: '6 域 × 19 模块 × 48 原子切片三级功能树调度、失败退避与待确认错峰、非前端轨道收敛、整批微规格卡落库复用与第三方仓库自动推导',
     surfaceKind: 'backend_state',
     cloudPaths: ['apps/cloud/src/learning/featureTree.ts'],
     testSuites: [
       'pnpm --filter @cc-agent/cloud exec vitest run test/feature-tree-multi-agent-pipeline.test.ts',
     ],
     scenarios: [
-      '自动轮巡与模块巡检精准路由至优先 L3 原子切片，L2/L1 实时聚合叶子覆盖率与规格卡已验数',
-      '第三方项目自动推导三级结构与基线微规格卡，Tier-1 校验命令自动剥离慢速逐卡浏览器 E2E',
+      '自动轮巡与模块巡检精准路由至优先 L3 原子切片，非前端切片（backend_state/host_runtime）强制 defaultTrack=auto_fix 且永不映射 web-visible-ui-ux',
+      '存在待合并 review_ready 提案时自动跳过该切片并对同模块 -65 / 同功能域 -20 降权错峰，第三方仓库自动推导三级结构与基线微规格卡',
     ],
     nonGoals: ['不改动 6 角色状态机超时与门禁（S-6.2.2）', '不改动前端确认卡与 Diff 面板（S-6.2.3）'],
     thresholdsAndErrors: [
-      '连续修补 >=3 次自动升级 consolidate_arch，健康节点进入 24h 冷却期（新报错/问题即破冷却）',
-      '同步内置功能树绝不清空既有 scanCount/repairCount/cooldownUntil 历史',
+      '连续失败实行 2 级退避冷却（首败 30m、连败 >=2 次 18h）且在 isEligible 中严禁被 needs_attention/openFindings 绕过；连续修补 >=3 次升级 consolidate_arch',
+      '健康节点进入 24h 冷却期（新报错/问题即破冷却）；同步内置功能树绝不清空既有 scanCount/repairCount/consecFailCount/cooldownUntil 历史',
     ],
-    keyInvariant: '功能树严格封顶 3 级（域→模块→原子切片），微规格卡严禁注入逐切片慢速浏览器 E2E',
+    sevenStateOverrides: {
+      empty: '未扫描冷区默认 +100 优先覆盖，无邻卡节点自动省略邻卡联扫范围',
+      ready: 'L2/L1 实时聚合叶子覆盖率、规格卡已验数与跨域错峰推荐下一节点',
+      offlineQueued: '存在 review_ready 待人工确认提案时自动隔离同切片并跨域错峰推进，避免合入冲突',
+      errorRecoverable: '失败退避（30m/18h）与连续失败扣分防止单个卡死节点反复空耗定时周期',
+      guardedDisabled: '功能树严格封顶 3 级（域→模块→原子切片），Tier-1 命令自动剥离慢速逐切片浏览器 E2E',
+    },
+    keyInvariant: '功能树严格封顶 3 级，非前端切片永不误入 UI 轨道，失败 30m/18h 退避与待合并 -65/-20 错峰不可弱化',
   },
   {
     parentNodeKey: 'evolution.system2-feature-pipeline',
     nodeOrder: 2,
     slug: 'six-role-gates-worktree',
     cardId: 'S-6.2.2',
-    title: '6 角色状态机、只读哈希守卫、阶段超时与四重组合门禁',
-    description: '6 角色隔离上下文流转、云端只读 SHA-256 防改文件、35m/阶段 120m 总超时、快速返工与生产净增预算门禁',
+    title: '6 角色状态机、L2 整批联扫分流、只读哈希守卫与四重组合门禁',
+    description: '6 角色隔离上下文流转、阶段 ① L2 整批联扫（<=8 条）与双阶段自动分流入池、阶段 ② <=5 生产文件上限、阶段 ④ 纯静态增量复审与 Gate 4 根因摘录',
     surfaceKind: 'backend_state',
     cloudPaths: [
       'apps/cloud/src/learning/multiAgentPipeline.ts',
@@ -2200,46 +2210,63 @@ export const CC_AGENT_BUILTIN_L3_ATOMIC_SLICES: readonly FeatureNodeDefinition[]
       'pnpm --filter @cc-agent/cloud exec vitest run test/feature-tree-multi-agent-pipeline.test.ts',
     ],
     scenarios: [
-      '6 角色全部在隔离 Worktree 以 auto_in_worktree 零中断执行，云端 SHA-256 强制校验只读角色零写盘',
-      '所有角色注入当前 L3 微规格卡与同模块邻卡护栏，返工硬上限 2 轮且测试 REWORK 秒通返工',
+      '① 扫描在隔离 Worktree 内联扫主锚 L3 与同 L2 邻卡（最多 8 条），Cloud 确定性拆分跨切片发现立即入池（若本切片 0 问题则秒停 HEALTHY_NOOP）',
+      '② 方案锁定 1 个根因主题（<=5 生产文件硬上限）并将同切片其余未选中发现立即入池；④ 审核纯静态盲审并在测试/门禁返工后启用增量复审防移动球门',
     ],
     nonGoals: ['不改动功能树静态定义（S-6.2.1）', '不改动前端面板组件（S-6.2.3）'],
     thresholdsAndErrors: [
-      '0 字节空输出先单次重试后诚实拦截，严禁误判 HEALTHY_NOOP 或 PASS',
-      'Gate 3 优先按生产净增行数核算，绝不误杀扎实单测',
+      '0 字节空输出先单次重试后诚实拦截（严禁误判 HEALTHY_NOOP/PASS）；带标签 JSON 经 repairUnescapedJsonQuotes 容错中英文未转义引号',
+      'Gate 3 优先按生产净增行数核算（不误杀扎实单测）；Gate 4 用 extractDiagnosticFailureExcerpt 保留根因失败段落而非截断尾部 ok 日志',
     ],
-    keyInvariant: '只读角色零写盘哈希护栏、35m/阶段超时与 0 字节防橡皮图章守卫不可弱化',
+    sevenStateOverrides: {
+      empty: '本切片健康且无跨切片问题时 ① 扫描即秒停 HEALTHY_NOOP；仅检出邻卡问题时本切片秒停且邻卡问题无损入池',
+      ready: '6 角色全绿自动收口或生成提案卡，单轮分流入池上限 6 条并准确汇总 discoveredFindingsCount',
+      streaming: '活跃 host_event 心跳 <8m 时续命 35m 软超时（硬上限 60m/阶段、160m 总上限）',
+      errorRecoverable: '后续阶段返工超限（上限 2 轮）或会话失败时，前序已分流入池的问题零丢失且认领项安全释放',
+      guardedDisabled: '只读角色 SHA-256 零写盘校验、阶段 ④ 禁跑测试（skipSetupScript）与阶段 ⑤ 禁改生产源码强制拦截',
+    },
+    keyInvariant: '宽扫多入池与单轮 <=5 生产文件窄修解耦、只读零写盘哈希守卫与增量复审防移动球门不可弱化',
   },
   {
     parentNodeKey: 'evolution.system2-feature-pipeline',
     nodeOrder: 3,
     slug: 'backlog-diff-review-ui',
     cardId: 'S-6.2.3',
-    title: '问题池精确作用域闭环、三级离线/Commit Diff 回看与人工确认提案面板',
-    description: '节点级 Findings 认领与路径交集结项、三级 Diff（Worktree/离线快照/Commit）、三级功能树与整批微规格卡前端交互',
+    title: '问题池精准认领结项、低水位自动广度补池、三级 Diff 与确认面板',
+    description: '6 角色单条精确认领与精确文件匹配结项、入池实时刷新节点信号、system:cron 低水位广度自动补池、三级 Diff 与前端交互闭环',
     surfaceKind: 'fullstack_ui',
     webPaths: [
       'apps/web/src/features/automations/AutomationsUsagePage.tsx',
       'apps/web/src/features/automations/FeatureTreePipelinePanels.tsx',
     ],
-    cloudPaths: ['apps/cloud/src/learning/projectOptimizer.ts'],
+    cloudPaths: [
+      'apps/cloud/src/learning/projectOptimizer.ts',
+      'apps/cloud/src/learning/service.ts',
+    ],
     testSuites: [
       'pnpm --filter @cc-agent/web exec vitest run src/features/workbench/LearnAndResidentFeedback.test.tsx',
       'pnpm --filter @cc-agent/cloud exec vitest run test/self-optimization-transparency-and-backlog.test.ts',
     ],
     scenarios: [
-      '三级功能树面板清晰展示 6 域/19 模块/48 原子切片，L2 模块支持展开「整批微规格卡」并一键执行单卡',
-      '终态运行记录 6 角色徽标自动收敛（无残留蓝点 ●），待确认提案卡支持预览 Diff 与一键合入/驳回',
+      '6 角色单轮自动认领 1 条最高优同切片问题，resolveClaimedFindings 按精确路径匹配结项（绝不误结项同目录未修改兄弟文件），新入池立即刷新功能树节点角标',
+      'system:cron 定时巡检在可执行 open <4 且距上次广度扫描 >=18h 时自动跑一轮只读全仓四象限补池（8–14 条，遵循 roleExecutors.scanner 且 1 次重试）',
     ],
     nonGoals: ['不改动 6 角色后台超时状态机（S-6.2.2）', '不改动 System 1 清洗管道（S-6.1.1）'],
     thresholdsAndErrors: [
-      '320px/375px 移动端下整批微规格卡网格（minmax(min(100%, 260px), 1fr)）零横向溢出',
-      '已合入历史记录宿主机离线时无缝降级展示离线 diffSnapshot',
+      '320px/375px 移动端下整批微规格卡网格与运行卡片（消纳问题池 / 新入池 +N 徽标）零横向溢出；历史离线降级展示 diffSnapshot',
+      '18h 补池冷却按最近一次 broad_discovery 创建时间计算，干净仓库 0 产出绝不死循环；绝不劫持人工点选节点/模块/问题修复',
     ],
+    sevenStateOverrides: {
+      empty: '问题池为空或 0 产出时展示引导态并激活 18h 广度冷却，不渲染幽灵操作按钮',
+      ready: '问题池精确映射 L3 切片并实时联动待修角标、新入池 +N、消纳问题池 N 项与三级 Diff 预览',
+      offlineQueued: '宿主机离线时广度补池在建单前拒绝而不消耗 18h 冷却；离线历史记录降级展示 diffSnapshot',
+      errorRecoverable: '广度扫描失败或 0 字节空输出自动切备选槽位重试 1 次，长 JSON 数组自动修复未转义引号，既有问题池零损毁',
+      guardedDisabled: '同目录未改动文件禁止连带结项，已忽略（dismissed）问题受双重去重保护绝不复活',
+    },
     zeroStubControls: [
-      '同步功能树/按冷区巡检/巡检域/巡检模块/展开整批微规格卡/执行规格卡/查看 Diff/批准合入全部真实闭环',
+      '同步功能树/按冷区巡检/全仓深度扫描入池/巡检域/巡检模块/展开整批微规格卡/执行规格卡/查看 Diff/批准合入/忽略问题全部真实闭环',
     ],
-    keyInvariant: '终态运行严禁残留运行中蓝点 ●，整批微规格卡在 320px/375px 下零横向溢出',
+    keyInvariant: '同目录未修改文件严禁误结项，低水位广度补池必须受 18h 冷却保护且终态运行严禁残留蓝点 ●',
   },
 ]);
 
@@ -2314,6 +2341,9 @@ export function buildSiblingMicroSpecSummaries(
         spec.thresholdsAndErrors[0] ||
         spec.scenarios[0] ||
         spec.sevenStateMatrix.ready,
+      webPaths: s.webPaths,
+      cloudPaths: s.cloudPaths,
+      hostPaths: s.hostPaths,
     };
   });
 }

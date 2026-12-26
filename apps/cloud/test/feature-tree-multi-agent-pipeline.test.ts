@@ -7,6 +7,7 @@ import {
   CC_AGENT_BUILTIN_ALL_FEATURE_NODES,
   CC_AGENT_BUILTIN_FEATURE_TREE,
   CC_AGENT_BUILTIN_L3_ATOMIC_SLICES,
+  buildSiblingMicroSpecSummaries,
   isForbiddenPerSliceSlowE2eCommand,
   isNonFrontendFeatureSlice,
   mapFeatureNodeToAuditDimensionSlug,
@@ -19,6 +20,7 @@ import {
   MAX_PLAN_ALLOWED_PROD_FILES,
   buildImplementerRolePrompt,
   buildReviewerRolePrompt,
+  buildScannerRolePrompt,
   extractDiagnosticFailureExcerpt,
   findOutOfScopeTouchedFiles,
   parseEvolverFeedbackFromText,
@@ -1225,6 +1227,253 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       ]);
       expect(backendSliceDone.status).toBe('auto_merged');
       expect(backendSliceDone.stages.every((s) => s.status === 'passed')).toBe(true);
+
+      // ==================== Scenario 9: L2 Co-Scan + Dual-Stage Spill-Over + Exact Sibling Directory Resolution ====================
+      mockDiffFiles = [];
+      scriptQueue = [
+        // Stage ① reports 4 findings across target S-1.2.1 (2) + siblings S-1.2.2 (1) & S-1.2.3 (1)
+        {
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 70,
+              summary: '在 Composer 模块整批联扫中发现 4 处独立改进点',
+              findings: [
+                {
+                  title: 'Composer 草稿恢复缺少过期时间戳清理',
+                  severity: 'high',
+                  surface: 'ui_ux',
+                  filePaths: [
+                    'apps/web/src/features/workbench/Composer.tsx',
+                    'apps/web/src/features/workbench/composer/composerDraftStore.ts',
+                  ],
+                  evidence: 'composerDraftStore.ts loadDraft',
+                  description: '陈旧草稿无限堆积导致 localStorage 配额告警',
+                },
+                {
+                  title: 'Stash 暂存条缺少一键清空确认提示',
+                  severity: 'medium',
+                  surface: 'ui_ux',
+                  filePaths: ['apps/web/src/features/workbench/composer/stashStore.ts'],
+                  evidence: 'stashStore.ts clearStash',
+                  description: '误点清空会丢失暂存内容',
+                },
+                {
+                  title: 'QueueTray 折叠条窄屏下缺少数量角标',
+                  severity: 'medium',
+                  surface: 'ui_ux',
+                  filePaths: ['apps/web/src/features/workbench/composer/QueueTray.tsx'],
+                  evidence: 'QueueTray.tsx mobile bar',
+                  description: '320px 下看不到待发队列条数',
+                },
+                {
+                  title: '中文全角感叹号触发器未过滤行中 URL 片段',
+                  severity: 'low',
+                  surface: 'ui_ux',
+                  filePaths: ['apps/web/src/features/workbench/composer/composerTriggers.ts'],
+                  evidence: 'composerTriggers.ts matchTrigger',
+                  description: '粘贴含！链接时误弹命令菜单',
+                },
+              ],
+            }) +
+            '</SCAN_REPORT_JSON>',
+        },
+        // Stage ② selects only [0] (Composer + composerDraftStore) -> [1] (stashStore) MUST spill over to backlog immediately!
+        {
+          text:
+            '<PLAN_SPEC_JSON>' +
+            JSON.stringify({
+              changeKind: 'ui_ux',
+              selectedFindingIndices: [0],
+              title: '收敛 Composer 草稿过期清理机制',
+              rootCause: '草稿存储缺少 TTL 淘汰',
+              antiBandAidCheck: '在 composerDraftStore 单一入口做 LRU 淘汰',
+              allowedFiles: [
+                'apps/web/src/features/workbench/Composer.tsx',
+                'apps/web/src/features/workbench/composer/composerDraftStore.ts',
+              ],
+              nonGoals: ['Stash 清空提示留待后续轮次'],
+              sevenStateContract: '配额满降级态',
+              targetedTests: [],
+            }) +
+            '</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [
+            {
+              path: 'apps/web/src/features/workbench/Composer.tsx',
+              status: 'modified',
+              additions: 6,
+              deletions: 1,
+              patch: '@@ -1,2 +1,7 @@\n+// trigger draft ttl prune',
+            },
+            {
+              path: 'apps/web/src/features/workbench/composer/composerDraftStore.ts',
+              status: 'modified',
+              additions: 12,
+              deletions: 2,
+              patch: '@@ -1,2 +1,12 @@\n+// prune expired drafts',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"完成草稿 TTL 淘汰","touchedFiles":["apps/web/src/features/workbench/Composer.tsx","apps/web/src/features/workbench/composer/composerDraftStore.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"summary":"范围精准","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"定向测试通过","executedCommands":[],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":93,"summary":"完成草稿过期清理，其余联扫项已分流入池","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const coScanStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        { method: 'POST', body: { nodeKey: 'workspace.composer-queue-drafts.ime-draft-stash' } },
+      );
+      expect(coScanStart.status).toBe(201);
+      const coScanDone = await waitForRunStatus(coScanStart.data.run.id, [
+        'review_ready',
+        'auto_merged',
+        'gate_failed',
+      ]);
+      expect(coScanDone.status).toBe('review_ready');
+
+      const afterCoScanOpt = await apiJson<{
+        runs: Array<{ id: string; discoveredFindingsCount?: number }>;
+        findings: Array<{ id: string; title: string; status: string; featureNodeKey: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      const coScanRunView = afterCoScanOpt.data.runs.find((r) => r.id === coScanStart.data.run.id);
+      expect(coScanRunView?.discoveredFindingsCount).toBe(3);
+
+      const stashSpill = afterCoScanOpt.data.findings.find((f) =>
+        f.title.includes('Stash 暂存条缺少一键清空确认提示'),
+      );
+      const queueSpill = afterCoScanOpt.data.findings.find((f) =>
+        f.title.includes('QueueTray 折叠条窄屏下缺少数量角标'),
+      );
+      const triggerSpill = afterCoScanOpt.data.findings.find((f) =>
+        f.title.includes('中文全角感叹号触发器未过滤行中 URL 片段'),
+      );
+      expect(stashSpill).toMatchObject({
+        status: 'open',
+        featureNodeKey: 'workspace.composer-queue-drafts.ime-draft-stash',
+      });
+      expect(queueSpill).toMatchObject({
+        status: 'open',
+        featureNodeKey: 'workspace.composer-queue-drafts.queue-tray-sync',
+      });
+      expect(triggerSpill).toMatchObject({
+        status: 'open',
+        featureNodeKey: 'workspace.composer-queue-drafts.triggers-popovers',
+      });
+
+      // Verify Feature Tree openFindingsCount updated immediately via refreshFeatureNodeSignals!
+      const treeAfterSpill = await apiJson<{
+        featureTree: {
+          domains: Array<{
+            nodes: Array<{
+              nodeKey: string;
+              children?: Array<{ nodeKey: string; openFindingsCount: number }>;
+            }>;
+          }>;
+        };
+      }>(`/api/learnings/projects/${projectId}/feature-tree`);
+      const composerMod = treeAfterSpill.data.featureTree.domains
+        .flatMap((d) => d.nodes)
+        .find((n) => n.nodeKey === 'workspace.composer-queue-drafts');
+      expect(
+        composerMod?.children?.find(
+          (c) => c.nodeKey === 'workspace.composer-queue-drafts.queue-tray-sync',
+        )?.openFindingsCount,
+      ).toBeGreaterThanOrEqual(1);
+
+      // Scenario 9b: Exact Sibling Directory Isolation in `resolveClaimedFindings`:
+      // Both `composerDraftStore.ts` (touched) and `stashStore.ts` (UNTOUCHED sibling in same folder!)
+      // are claimed on `coScanStart`; merging MUST resolve ONLY `composerDraftStore.ts` and return `stashStore.ts` to `open`!
+      await server.dbHandle.executeRaw(
+        `INSERT INTO project_optimization_findings (id, project_id, canonical_repo_key, fingerprint, audit_dimension, feature_node_key, surface, disposal_track, severity, title, description, evidence, file_paths_json, status, claimed_run_id, attempt_count, created_at, updated_at)
+         VALUES ('pof_same_dir_touched', '${projectId}', '${canonicalRepo}', 'fp_same_dir_touched_1', 'web-visible-ui-ux', 'workspace.composer-queue-drafts.ime-draft-stash', 'ui_ux', 'ui_review_card', 'high', '同目录已改文件问题', 'desc', 'ev', '["apps/web/src/features/workbench/composer/composerDraftStore.ts"]', 'in_progress', '${coScanStart.data.run.id}', 1, NOW(), NOW());
+         UPDATE project_optimization_findings SET status = 'in_progress', claimed_run_id = '${coScanStart.data.run.id}', attempt_count = 1 WHERE id = '${stashSpill!.id}';`,
+      );
+      const mergeCoScan = await apiJson<{ run: { status: string } }>(
+        `/api/learnings/optimization-runs/${coScanStart.data.run.id}/dispose`,
+        { method: 'POST', body: { action: 'merge' } },
+      );
+      expect(mergeCoScan.status).toBe(200);
+      expect(mergeCoScan.data.run.status).toBe('merged_manual');
+      const afterSameDirMerge = await apiJson<{
+        findings: Array<{ id: string; status: string; claimedRunId: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(
+        afterSameDirMerge.data.findings.find((f) => f.id === 'pof_same_dir_touched')?.status,
+      ).toBe('resolved');
+      expect(
+        afterSameDirMerge.data.findings.find((f) => f.id === stashSpill!.id)?.status,
+      ).toBe('open');
+      expect(
+        afterSameDirMerge.data.findings.find((f) => f.id === stashSpill!.id)?.claimedRunId,
+      ).toBeNull();
+
+      // ==================== Scenario 10: Healthy Target Slice + Cross-Slice Sibling Finding -> Early HEALTHY_NOOP + Banked Finding ====================
+      mockDiffFiles = [];
+      scriptQueue = [
+        {
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 90,
+              summary: '当前 Handoff 切片健康，但顺带发现同模块 DiffReviewView 存在批注草稿提醒缺失',
+              findings: [
+                {
+                  title: 'DiffReviewView 切换文件时未提示未保存批注草稿',
+                  severity: 'high',
+                  surface: 'ui_ux',
+                  filePaths: ['apps/web/src/features/review/DiffReviewView.tsx'],
+                  evidence: 'DiffReviewView.tsx handleSelectFile',
+                  description: '直接切换文件会静默丢失未保存批注',
+                },
+              ],
+            }) +
+            '</SCAN_REPORT_JSON>',
+        },
+      ];
+      const crossOnlyStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'workspace.diff-artifacts-handoff.portable-handoff-context' },
+        },
+      );
+      expect(crossOnlyStart.status).toBe(201);
+      const crossOnlyDone = await waitForRunStatus(crossOnlyStart.data.run.id, [
+        'clean_noop',
+        'auto_merged',
+        'review_ready',
+        'gate_failed',
+      ]);
+      expect(crossOnlyDone.status).toBe('clean_noop');
+      expect(crossOnlyDone.stages.find((s) => s.role === 'scanner')?.verdict).toBe('HEALTHY_NOOP');
+      expect(crossOnlyDone.stages.find((s) => s.role === 'architect')?.status).toBe('skipped');
+
+      const afterCrossOnlyOpt = await apiJson<{
+        runs: Array<{ id: string; discoveredFindingsCount?: number }>;
+        findings: Array<{ title: string; status: string; featureNodeKey: string | null; disposalTrack: string }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(
+        afterCrossOnlyOpt.data.runs.find((r) => r.id === crossOnlyStart.data.run.id)
+          ?.discoveredFindingsCount,
+      ).toBe(1);
+      const diffReviewSpill = afterCrossOnlyOpt.data.findings.find((f) =>
+        f.title.includes('DiffReviewView 切换文件时未提示未保存批注草稿'),
+      );
+      expect(diffReviewSpill).toMatchObject({
+        status: 'open',
+        featureNodeKey: 'workspace.diff-artifacts-handoff.diff-review-inspector',
+        disposalTrack: 'ui_review_card',
+      });
     } finally {
       hostWs?.close();
       await server.close();
@@ -1412,6 +1661,44 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
     expect(reviewerPrompt).toContain('严禁执行 `vitest` / `tsc` / `pnpm test`');
     expect(reviewerPrompt).toContain('增量复审契约（防移动球门铁律）');
     expect(reviewerPrompt).toContain('Escape key test failed');
+
+    // 6. S-B1/S-B2/S-6.2.x: Built-in 7-state micro-specs synced, L2 co-scan prompt & selectedFindingIndices parsing
+    const s621 = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find((n) => n.microSpec?.cardId === 'S-6.2.1');
+    const s622 = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find((n) => n.microSpec?.cardId === 'S-6.2.2');
+    const s623 = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find((n) => n.microSpec?.cardId === 'S-6.2.3');
+    expect(s621?.microSpec?.thresholdsAndErrors.join(' ')).toContain('30m');
+    expect(s622?.microSpec?.scenarios.join(' ')).toContain('<=5');
+    expect(s623?.microSpec?.thresholdsAndErrors.join(' ')).toContain('18h');
+    expect(s623?.microSpec?.sevenStateMatrix.guardedDisabled).toContain('同目录未改动文件');
+
+    const composerViews = [makeView(sliceA), makeView(sliceASibling)];
+    const sibSummaries = buildSiblingMicroSpecSummaries(composerViews, composerViews[0]!);
+    expect(sibSummaries[0]?.webPaths).toContain('apps/web/src/features/workbench/composer/QueueTray.tsx');
+    const scannerPrompt = buildScannerRolePrompt({
+      projectName: 'CC-AGENT',
+      branchName: 'evo/test',
+      featureNode: composerViews[0]!,
+      siblingMicroSpecs: sibSummaries,
+      auditDimensionTitle: '显性界面呈现',
+      auditDimensionIndex: 0,
+      totalDimensions: 6,
+      disposalPolicy: 'review_card',
+      claimedLines: [],
+      existingModuleFindingLines: ['  - [open/ui_ux] 已有问题示例 (`Composer.tsx`)'],
+      foundationBrief: '',
+      digestMd: '',
+      hotspotLines: [],
+      blacklistEntries: [],
+    });
+    expect(scannerPrompt).toContain('同模块整批联扫范围');
+    expect(scannerPrompt).toContain('QueueTray.tsx');
+    expect(scannerPrompt).toContain('1–8 条，最多 8 条');
+    expect(scannerPrompt).toContain('已有问题示例');
+
+    const parsedSelected = parsePlanSpecFromText(
+      `<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","selectedFindingIndices":[0,2,2,-1],"title":"定选测试","rootCause":"rc","antiBandAidCheck":"ok","allowedFiles":["apps/cloud/src/hosts/hub.ts"],"nonGoals":[],"sevenStateContract":"ready","targetedTests":[]}</PLAN_SPEC_JSON>`,
+    );
+    expect(parsedSelected?.selectedFindingIndices).toEqual([0, 2]);
   });
 
   it('sanitizeRoleExecutorsMap strips accidental :builtin:/native:/channel: prefixes and drops corrupted non-codex gpt-6.2-sol stubs', () => {
