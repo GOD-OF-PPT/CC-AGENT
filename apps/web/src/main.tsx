@@ -4,6 +4,14 @@ import './styles/theme.css';
 import './styles/dharma-light.css';
 import { App } from './App';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
+import { initPwaInstallPrompt } from './features/pwa/installPrompt';
+
+const disposePwaInstallPrompt = initPwaInstallPrompt();
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    disposePwaInstallPrompt();
+  });
+}
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {

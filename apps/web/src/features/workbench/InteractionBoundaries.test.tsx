@@ -564,6 +564,93 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     act(() => root.unmount());
   });
 
+  it('WS0: useModalFocus auto-focuses the first interactive element or preferred selector on open and ignores IME-composing Escape', () => {
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+      cb(16);
+      return 1;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    const onClose = vi.fn();
+    function FocusHarness({ preferred = false }: { preferred?: boolean }) {
+      const cardRef = useRef<HTMLDivElement | null>(null);
+      useModalFocus({
+        open: true,
+        containerRef: cardRef,
+        onClose,
+        initialFocusSelector: preferred ? '[data-testid="preferred-btn"]' : undefined,
+      });
+      return (
+        <div className="v3-modal-backdrop">
+          <div ref={cardRef} className="v3-modal-card" tabIndex={-1}>
+            <button type="button" disabled data-testid="disabled-btn">
+              禁用按钮
+            </button>
+            <button type="button" data-testid="first-btn">
+              首交互按钮
+            </button>
+            <button type="button" data-testid="preferred-btn">
+              首选按钮
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      act(() => {
+        root.render(<FocusHarness />);
+      });
+      const firstBtn = container.querySelector<HTMLButtonElement>('[data-testid="first-btn"]')!;
+      expect(document.activeElement).toBe(firstBtn);
+
+      const imeComposing = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(imeComposing, 'isComposing', { value: true });
+      const imeKeyCode = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(imeKeyCode, 'keyCode', { value: 229 });
+      act(() => {
+        window.dispatchEvent(imeComposing);
+        window.dispatchEvent(imeKeyCode);
+      });
+      expect(onClose).not.toHaveBeenCalled();
+
+      act(() => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        );
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.unmount());
+    }
+
+    const preferredContainer = document.createElement('div');
+    document.body.appendChild(preferredContainer);
+    const preferredRoot = createRoot(preferredContainer);
+    try {
+      act(() => {
+        preferredRoot.render(<FocusHarness preferred />);
+      });
+      const preferredBtn =
+        preferredContainer.querySelector<HTMLButtonElement>('[data-testid="preferred-btn"]')!;
+      expect(document.activeElement).toBe(preferredBtn);
+    } finally {
+      act(() => preferredRoot.unmount());
+      preferredContainer.remove();
+    }
+  });
+
   it('WS5: AutomationsUsagePage validates 5-field cron ranges/steps identically to Cloud and localizes all automation run statuses', () => {
     expect(isValidFiveFieldCron('0 9 * * *')).toBe(true);
     expect(isValidFiveFieldCron('*/15 9-18 1,15 1-12 0-7')).toBe(true);

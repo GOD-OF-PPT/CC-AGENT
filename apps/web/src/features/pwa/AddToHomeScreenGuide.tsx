@@ -1,21 +1,23 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { CheckIcon, CopyIcon } from '../../components/ui/icons';
 import { Banner, Button, Card, FieldHint } from '../../components/ui/primitives';
 import { useCopyFeedback } from '../../lib/shortcuts';
-import { formatUiError } from '../../lib/uiError';
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt: () => Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
-}
+import {
+  dismissPwaInstallError,
+  dismissPwaInstallNotice,
+  getPwaInstallPromptServerSnapshot,
+  getPwaInstallPromptSnapshot,
+  subscribePwaInstallPrompt,
+  triggerPwaInstall,
+} from './installPrompt';
 
 export function AddToHomeScreenGuide() {
   const copyUrl = useCopyFeedback(2000);
-  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [installing, setInstalling] = useState(false);
-  const [installedNow, setInstalledNow] = useState(false);
-  const [installNotice, setInstallNotice] = useState<string | null>(null);
-  const [installError, setInstallError] = useState<string | null>(null);
+  const installState = useSyncExternalStore(
+    subscribePwaInstallPrompt,
+    getPwaInstallPromptSnapshot,
+    getPwaInstallPromptServerSnapshot,
+  );
 
   const env = useMemo(() => {
     if (typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -50,49 +52,7 @@ export function AddToHomeScreenGuide() {
     return { isStandalone: standalone, isIOS, isIOSSafari, isAndroid, inAppName, isInsecureContext };
   }, []);
 
-  useEffect(() => {
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setInstallPrompt(e as BeforeInstallPromptEvent);
-    };
-    const onAppInstalled = () => {
-      setInstalledNow(true);
-      setInstallPrompt(null);
-      setInstallError(null);
-      setInstallNotice('已成功安装到主屏幕 / 桌面，可从应用图标独立打开。');
-    };
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
-    window.addEventListener('appinstalled', onAppInstalled);
-    return () => {
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      window.removeEventListener('appinstalled', onAppInstalled);
-    };
-  }, []);
-
   const currentUrl = typeof window !== 'undefined' ? window.location.origin : '';
-
-  const handleNativeInstall = async () => {
-    if (!installPrompt || installing) return;
-    setInstalling(true);
-    setInstallError(null);
-    setInstallNotice(null);
-    try {
-      await installPrompt.prompt();
-      const choice = await installPrompt.userChoice;
-      setInstallPrompt(null);
-      if (choice.outcome === 'accepted') {
-        setInstalledNow(true);
-        setInstallNotice('已确认安装，正在将 CC-AGENT 添加到桌面 / 主屏幕。');
-      } else {
-        setInstallNotice('已取消浏览器安装弹窗，后续仍可通过浏览器菜单随时安装。');
-      }
-    } catch (err) {
-      setInstallPrompt(null);
-      setInstallError(formatUiError(err, '唤起浏览器安装弹窗失败，请改用浏览器菜单手动安装'));
-    } finally {
-      setInstalling(false);
-    }
-  };
 
   const titleText = env.isIOS
     ? '添加到 iOS / iPadOS 主屏幕 (PWA)'
@@ -123,24 +83,22 @@ export function AddToHomeScreenGuide() {
         </Banner>
       )}
 
-      {installError && (
-        <Banner tone="error" onDismiss={() => setInstallError(null)}>
-          {installError}
+      {installState.error && (
+        <Banner tone="error" onDismiss={dismissPwaInstallError}>
+          {installState.error}
         </Banner>
       )}
-      {installNotice && (
-        <Banner tone="info" onDismiss={() => setInstallNotice(null)}>
-          {installNotice}
+      {installState.notice && (
+        <Banner tone="info" onDismiss={dismissPwaInstallNotice}>
+          {installState.notice}
         </Banner>
       )}
 
-      {env.isStandalone || installedNow ? (
+      {env.isStandalone ? (
         <Banner tone="green">
-          {env.isStandalone
-            ? '当前已运行在独立 PWA（Standalone）模式下，可直接使用全屏体验与系统推送。'
-            : '已完成应用安装！可从桌面或主屏幕图标独立启动 CC-AGENT。'}
+          当前已运行在独立 PWA（Standalone）模式下，可直接使用全屏体验与系统推送。
         </Banner>
-      ) : installPrompt ? (
+      ) : installState.canInstall || installState.installing ? (
         <Banner tone="green">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <span>当前浏览器支持一键安装为独立应用窗口。</span>
@@ -148,14 +106,18 @@ export function AddToHomeScreenGuide() {
               type="button"
               size="sm"
               variant="primary"
-              loading={installing}
+              loading={installState.showInstalling}
               loadingLabel="安装中…"
-              disabled={installing}
-              onClick={() => void handleNativeInstall()}
+              disabled={installState.installing}
+              onClick={() => void triggerPwaInstall()}
             >
               立即安装应用
             </Button>
           </div>
+        </Banner>
+      ) : installState.installed ? (
+        <Banner tone="green">
+          已完成应用安装！可从桌面或主屏幕图标独立启动 CC-AGENT。
         </Banner>
       ) : (
         <Banner tone={env.isIOS ? 'amber' : 'info'}>
