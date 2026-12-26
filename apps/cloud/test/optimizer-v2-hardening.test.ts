@@ -408,6 +408,8 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
 
       interface ScriptStep {
         status?: 'idle' | 'failed';
+        /** When set, mock host rejects `session.start` synchronously with `{ ok: false, error }` */
+        failSessionStart?: string;
         text: string;
         /** When > 0, emit text split into >= N single-token delta host_events (reproducing Codex streaming) */
         deltaChunkSize?: number;
@@ -552,6 +554,22 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
               resumeThreadId: p.resumeThreadId,
               prompt: String(p.initialPrompt ?? ''),
             });
+            if (nextStep?.failSessionStart) {
+              nextStep.onStart?.(p);
+              ws.send(
+                JSON.stringify(
+                  createWSFrame(
+                    'session.response',
+                    {
+                      ok: false,
+                      error: { code: 'ACP_START_FAILED', message: nextStep.failSessionStart },
+                    },
+                    { id: frame.id },
+                  ),
+                ),
+              );
+              return;
+            }
             ws.send(
               JSON.stringify(
                 createWSFrame(
@@ -1066,6 +1084,59 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
       expect(runCDone.additions).toBe(42);
       expect(runCDone.deletions).toBe(6);
       expect(runCDone.gateReport?.lastStagePromptFull).toBeUndefined();
+
+      // ==================== Scenario D: Synchronous `session.start` Failure in `launchNextRole` Fails Over to Fallback Slot Without Stranding Run ====================
+      mockDiffFiles = [];
+      let archFailedSlotModel = '';
+      let archFallbackSlotModel = '';
+      scriptQueue = [
+        {
+          text: '<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":72,"summary":"发现启动降级测试目标","findings":[{"title":"HostHub ackSeq 持久化边界补齐","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/hosts/hub.ts"],"evidence":"hub.ts:120","description":"desc"}]}</SCAN_REPORT_JSON>',
+        },
+        // Stage ② Architect primary slot (codex/gpt-5.4) fails synchronously at `session.start`!
+        {
+          failSessionStart: 'ACP handshake timeout',
+          onStart: (p) => {
+            archFailedSlotModel = `${p.harness}/${p.model}`;
+          },
+          text: '',
+        },
+        // `launchNextRole` MUST synchronously fail over to fallback (claude/claude-sonnet-4-6)!
+        {
+          onStart: (p) => {
+            archFallbackSlotModel = `${p.harness}/${p.model}`;
+          },
+          text: '<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","selectedFindingIndices":[0],"title":"补齐 HostHub ackSeq 持久化边界","rootCause":"rc","antiBandAidCheck":"ok","allowedFiles":["apps/cloud/src/hosts/hub.ts"],"nonGoals":[],"sevenStateContract":"ready","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [
+            { path: 'apps/cloud/src/hosts/hub.ts', status: 'modified', additions: 12, deletions: 2, patch: '@@ -120,2 +120,12 @@\n+// failover fix' },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"done","touchedFiles":["apps/cloud/src/hosts/hub.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":false,"summary":"ok","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"ok","executedCommands":["pnpm typecheck"],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":94,"summary":"同步启动失败自动降级成功收口","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const runDStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'hosts.pairing-wss-replay.hub-ackseq-isolation' },
+        },
+      );
+      expect(runDStart.status).toBe(201);
+      const runDDone = await waitForRun(runDStart.data.run.id);
+      expect(runDDone.status).toBe('review_ready');
+      expect(archFailedSlotModel).toBe('codex/gpt-5.4');
+      expect(archFallbackSlotModel).toBe('claude/claude-sonnet-4-6');
+      expect(runDDone.stages.find((s) => s.role === 'architect')?.status).toBe('passed');
     } finally {
       hostWs?.close();
       await server.close();

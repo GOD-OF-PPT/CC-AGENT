@@ -5026,14 +5026,6 @@ export class ProjectSelfOptimizationEngine {
       if (!latestTask || latestTask.status === 'cancelled') {
         throw new Error('Candidate worktree task was already cancelled');
       }
-      // Pin subsequent role sessions to the SAME host holding the physical git worktree!
-      const resolved = await this.resolveExecutorForRole({
-        role: params.nextRole,
-        cfg,
-        project: execProject,
-        explicitCrossHostIds: new Set<string>(),
-        excludedSlotKeys: params.excludedSlotKeys,
-      });
       // Use `auto_in_worktree` across all 6 roles inside physically isolated worktrees so
       // Antigravity ACP never aborts read-only search commands mid-turn; Cloud deterministically
       // enforces file-hash immutability on `scanner`/`architect`/`reviewer`/`evolver`.
@@ -5041,70 +5033,131 @@ export class ProjectSelfOptimizationEngine {
         candidateTask.mode === 'worktree' && cfg.executionMode !== 'main_dir_readonly_report'
           ? 'auto_in_worktree'
           : 'read_only';
-      const resolvedSlotKey = `${execProject.hostId}::${resolved.harness.toLowerCase()}::${resolved.channelId || 'native'}::${resolved.model.toLowerCase()}`;
-      // Hard isolation invariant (O-5): ONLY `implementer` rework rounds may hot-resume the same
-      // thread when the resolved (host, harness, channel, model) slot matches identically.
-      // Reviewer / Tester / Scanner / Architect / Evolver NEVER receive `resumeThreadId`.
-      const canHotResume =
-        params.nextRole === 'implementer' &&
-        !params.isRetry &&
-        Boolean(params.resumeAnchor?.externalThreadId?.trim()) &&
-        params.resumeAnchor?.slotKey === resolvedSlotKey;
+      const attemptedSlotKeys = new Set<string>(params.excludedSlotKeys ?? []);
+      const MAX_LAUNCH_SLOT_ATTEMPTS = 4;
+      let resolved: Awaited<ReturnType<typeof this.resolveExecutorForRole>> | null = null;
+      let started: { id: string } | null = null;
       let usedResume = false;
       let clearedBrokenAnchor = false;
-      let started: { id: string };
-      if (canHotResume && params.resumeAnchor) {
+      let usedLaunchFailover = false;
+      let lastLaunchErr: unknown = null;
+
+      for (let attempt = 0; attempt < MAX_LAUNCH_SLOT_ATTEMPTS; attempt++) {
+        let candidateExec: Awaited<ReturnType<typeof this.resolveExecutorForRole>>;
         try {
-          started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
-            role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
-            harness: resolved.harness,
-            channelId: resolved.channelId,
-            model: resolved.model,
-            effort: resolved.effort,
-            permissionLevel: permLevel,
-            resumeThreadId: params.resumeAnchor.externalThreadId,
-            disableInternalResumeFallback: true,
-            initialPrompt: params.resumedPrompt?.trim() ? params.resumedPrompt : params.prompt,
-            userVisiblePrompt: null,
-            skipInitialUserEvent: true,
-            preserveTaskStatus: true,
+          // Pin subsequent role sessions to the SAME host holding the physical git worktree!
+          candidateExec = await this.resolveExecutorForRole({
+            role: params.nextRole,
+            cfg,
+            project: execProject,
+            explicitCrossHostIds: new Set<string>(),
+            excludedSlotKeys: attemptedSlotKeys,
           });
-          usedResume = true;
-        } catch {
-          // Release any partially-spawned hot-resume CLI before cold-starting on the same worktree
+        } catch (resolveErr) {
+          lastLaunchErr = resolveErr;
+          break;
+        }
+        const candidateSlotKey = `${execProject.hostId}::${candidateExec.harness.toLowerCase()}::${candidateExec.channelId || 'native'}::${candidateExec.model.toLowerCase()}`;
+        if (attemptedSlotKeys.has(candidateSlotKey)) {
+          break;
+        }
+        attemptedSlotKeys.add(candidateSlotKey);
+
+        // Hard isolation invariant (O-5): ONLY `implementer` rework rounds may hot-resume the same
+        // thread when the resolved (host, harness, channel, model) slot matches identically.
+        // Reviewer / Tester / Scanner / Architect / Evolver NEVER receive `resumeThreadId`.
+        const canHotResume =
+          params.nextRole === 'implementer' &&
+          !params.isRetry &&
+          Boolean(params.resumeAnchor?.externalThreadId?.trim()) &&
+          params.resumeAnchor?.slotKey === candidateSlotKey;
+        try {
+          if (canHotResume && params.resumeAnchor) {
+            try {
+              started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
+                role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
+                harness: candidateExec.harness,
+                channelId: candidateExec.channelId,
+                model: candidateExec.model,
+                effort: candidateExec.effort,
+                permissionLevel: permLevel,
+                resumeThreadId: params.resumeAnchor.externalThreadId,
+                disableInternalResumeFallback: true,
+                initialPrompt: params.resumedPrompt?.trim() ? params.resumedPrompt : params.prompt,
+                userVisiblePrompt: null,
+                skipInitialUserEvent: true,
+                preserveTaskStatus: true,
+              });
+              usedResume = true;
+            } catch {
+              // Release any partially-spawned hot-resume CLI before cold-starting on the same worktree
+              await this.releaseCandidateSessions(
+                candidateTask,
+                'optimizer_hot_resume_fallback',
+              ).catch(() => {});
+              // Seamless cold-start fallback with full self-contained `params.prompt`
+              clearedBrokenAnchor = true;
+              started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
+                role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
+                harness: candidateExec.harness,
+                channelId: candidateExec.channelId,
+                model: candidateExec.model,
+                effort: candidateExec.effort,
+                permissionLevel: permLevel,
+                initialPrompt: params.prompt,
+                userVisiblePrompt: null,
+                skipInitialUserEvent: true,
+                preserveTaskStatus: true,
+              });
+            }
+          } else {
+            started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
+              role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
+              harness: candidateExec.harness,
+              channelId: candidateExec.channelId,
+              model: candidateExec.model,
+              effort: candidateExec.effort,
+              permissionLevel: permLevel,
+              initialPrompt: params.prompt,
+              userVisiblePrompt: null,
+              skipInitialUserEvent: true,
+              preserveTaskStatus: true,
+            });
+          }
+          resolved = candidateExec;
+          break;
+        } catch (launchErr) {
+          lastLaunchErr = launchErr;
+          usedLaunchFailover = true;
+          usedResume = false;
           await this.releaseCandidateSessions(
             candidateTask,
-            'optimizer_hot_resume_fallback',
+            'optimizer_role_launch_failover',
           ).catch(() => {});
-          // Seamless cold-start fallback with full self-contained `params.prompt`
-          clearedBrokenAnchor = true;
-          started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
-            role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
-            harness: resolved.harness,
-            channelId: resolved.channelId,
-            model: resolved.model,
-            effort: resolved.effort,
-            permissionLevel: permLevel,
-            initialPrompt: params.prompt,
-            userVisiblePrompt: null,
-            skipInitialUserEvent: true,
-            preserveTaskStatus: true,
-          });
         }
-      } else {
-        started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
-          role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
-          harness: resolved.harness,
-          channelId: resolved.channelId,
-          model: resolved.model,
-          effort: resolved.effort,
-          permissionLevel: permLevel,
-          initialPrompt: params.prompt,
-          userVisiblePrompt: null,
-          skipInitialUserEvent: true,
-          preserveTaskStatus: true,
-        });
       }
+
+      if (!started || !resolved) {
+        if (params.nextRole === 'evolver' || params.isRetry) {
+          throw lastLaunchErr instanceof Error
+            ? lastLaunchErr
+            : new Error(String(lastLaunchErr || `Failed to launch role ${params.nextRole}`));
+        }
+        const errMsg =
+          lastLaunchErr instanceof Error
+            ? lastLaunchErr.message
+            : String(lastLaunchErr || 'unknown session.start error');
+        Object.assign(prevGateReport, params.gatePatch);
+        currentStages.splice(0, currentStages.length, ...params.stages);
+        await abortPipelineWithStageFailure(
+          params.nextRole,
+          'ROLE_LAUNCH_FAILED',
+          `阶段 ${params.nextRole} 启动会话失败（主选与备选池均不可用）：${errMsg.slice(0, 140)}`,
+          { roleLaunchFailed: errMsg.slice(0, 240) },
+        );
+        return;
+      }
+
       const startIso = new Date().toISOString();
       const updatedStages = updatePipelineStage(params.stages, params.nextRole, {
         status: 'running',
@@ -5113,7 +5166,7 @@ export class ProjectSelfOptimizationEngine {
         harness: resolved.harness,
         channelId: resolved.channelId,
         model: resolved.model,
-        usedFallback: resolved.usedFallback,
+        usedFallback: resolved.usedFallback || usedLaunchFailover,
         startedAt: startIso,
         completedAt: null,
         durationMs: null,
@@ -5135,7 +5188,9 @@ export class ProjectSelfOptimizationEngine {
           }) as Record<string, unknown>,
           status: 'running',
           completedAt: null,
-          summary: params.summary,
+          summary: usedLaunchFailover
+            ? `${params.summary}（主槽位启动异常，已自动切至 ${resolved.harness}/${resolved.model}）`
+            : params.summary,
         })
         .where(eq(projectOptimizationRuns.id, run.id));
     };
