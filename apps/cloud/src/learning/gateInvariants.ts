@@ -55,8 +55,65 @@ const ASSERTION_OR_CASE_RE =
 const TEST_SKIP_RE =
   /\b(?:it\.skip|test\.skip|describe\.skip|xit|xtest|xdescribe|t\.Skip|t\.Skipf|t\.SkipNow)\s*\(|\b(?:it|test|describe)\.only\s*\(/;
 
-// Conservative ReDoS detector rejecting nested quantifiers or huge bounded repetitions
-const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)\s*[+*?]|\{\s*\d{3,}\s*,|\(\?:[^()]*[+*][^()]*\)\s*[+*]/;
+// Conservative ReDoS detector rejecting nested quantifiers, backreferences, or huge bounded repetitions
+const NESTED_QUANTIFIER_RE =
+  /\([^()]*[+*][^()]*\)\s*(?:[+*?]|\{\s*\d+)|\{\s*\d{3,}\s*,|\(\?:[^()]*[+*][^()]*\)\s*(?:[+*?]|\{\s*\d+)|\\[1-9]/;
+
+function hasNestedQuantifiedGroupOrAlternation(pattern: string): boolean {
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  let escaped = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      continue;
+    }
+    if (ch === '|' && stack.length > 0) {
+      stack[stack.length - 1]!.hasAlternation = true;
+      continue;
+    }
+    if ((ch === '+' || ch === '*' || ch === '{') && stack.length > 0) {
+      stack[stack.length - 1]!.hasQuantifier = true;
+      continue;
+    }
+    if (ch === ')' && stack.length > 0) {
+      const closed = stack.pop()!;
+      let nextIdx = i + 1;
+      while (nextIdx < pattern.length && pattern[nextIdx] === ' ') nextIdx++;
+      const nextCh = pattern[nextIdx] ?? '';
+      const groupQuantified = nextCh === '+' || nextCh === '*' || nextCh === '{';
+      if (groupQuantified && (closed.hasQuantifier || closed.hasAlternation)) {
+        return true;
+      }
+      if (stack.length > 0) {
+        if (closed.hasQuantifier || groupQuantified) {
+          stack[stack.length - 1]!.hasQuantifier = true;
+        }
+        if (closed.hasAlternation) {
+          stack[stack.length - 1]!.hasAlternation = true;
+        }
+      }
+    }
+  }
+  return false;
+}
 
 export const CC_AGENT_DEFAULT_FORBIDDEN_PATTERNS: ReadonlyArray<GateForbiddenPattern> = [
   {
@@ -91,7 +148,7 @@ export function isSafeRegexPattern(raw: string): { ok: boolean; regex?: RegExp; 
   if (pattern.length > MAX_REGEX_LENGTH) {
     return { ok: false, reason: `regex_too_long(>${MAX_REGEX_LENGTH})` };
   }
-  if (NESTED_QUANTIFIER_RE.test(pattern)) {
+  if (NESTED_QUANTIFIER_RE.test(pattern) || hasNestedQuantifiedGroupOrAlternation(pattern)) {
     return { ok: false, reason: 'unsafe_nested_quantifier' };
   }
   try {

@@ -17,6 +17,8 @@ import { neutralizeEmbeddedSlashCommands } from './persona.js';
 
 export const MAX_PIPELINE_REWORK_ROUNDS = 2;
 export const MAX_TESTER_REWORK_ROUNDS = 1;
+export const MAX_TOTAL_PIPELINE_REWORK_ROUNDS =
+  MAX_PIPELINE_REWORK_ROUNDS + MAX_TESTER_REWORK_ROUNDS;
 export const MAX_PLAN_ALLOWED_PROD_FILES = 3;
 
 export type OptimizationChangeKind =
@@ -119,6 +121,7 @@ export interface EvolverFeedbackArtifact {
   lessonFixSummary?: string | null;
   lessonRuleMarkdown?: string | null;
   lessonDeclarativeCheck?: EvolverDeclarativeCheckSpec | null;
+  lessonDeclarativeCheckRejectedReason?: string | null;
   deferredFindings?: DeferredOptimizationFindingItem[];
 }
 
@@ -134,12 +137,18 @@ export const MULTI_AGENT_TAG_NAMES = [
 
 export function containsAnyMultiAgentTag(raw: string): boolean {
   if (!raw) return false;
-  if (raw.includes('FINDINGS_JSON>') || raw.includes('DEFERRED_FINDINGS_JSON')) {
+  if (raw.includes('FINDINGS_JSON>') || raw.includes('DEFERRED_FINDINGS_JSON>')) {
     return true;
   }
   const upper = raw.toUpperCase();
   for (const tag of MULTI_AGENT_TAG_NAMES) {
-    if (upper.includes(tag)) return true;
+    if (
+      upper.includes(`<${tag}>`) ||
+      upper.includes(`</${tag}>`) ||
+      upper.includes('```' + tag)
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -360,7 +369,10 @@ export function repairUnclosedTrailingDelimiters(input: string): string | null {
   return stripTrailingCommasOutsideStrings(`${trimmed}${suffix}`);
 }
 
-function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
+function parseJsonObjectBodyWithMeta(rawBody: string): {
+  parsed: Record<string, unknown>;
+  repairedTrailing: boolean;
+} | null {
   let body = rawBody.trim();
   body = body.replace(/^```(?:[a-z0-9_-]+)?\s*/i, '').replace(/\s*```$/i, '').trim();
   const tryParse = (candidate: string): Record<string, unknown> | null => {
@@ -374,46 +386,59 @@ function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
     }
   };
   const direct = tryParse(body);
-  if (direct) return direct;
+  if (direct) return { parsed: direct, repairedTrailing: false };
   const firstBrace = body.indexOf('{');
   const lastBrace = body.lastIndexOf('}');
   const slice =
     firstBrace >= 0 && lastBrace > firstBrace ? body.slice(firstBrace, lastBrace + 1) : body;
   const sliced = tryParse(slice);
-  if (sliced) return sliced;
+  if (sliced) return { parsed: sliced, repairedTrailing: false };
   // Resilient fallback 1: repair unescaped interior ASCII quotes inside Chinese/English prose and trailing commas
   const repairedSlice = repairUnescapedJsonQuotes(slice);
   const repairedParsed = tryParse(repairedSlice);
-  if (repairedParsed) return repairedParsed;
+  if (repairedParsed) return { parsed: repairedParsed, repairedTrailing: false };
   // Resilient fallback 2: repair 1–2 missing outer closing braces/brackets from firstBrace to EOF
   if (firstBrace >= 0) {
     const tailFromFirst = repairUnescapedJsonQuotes(body.slice(firstBrace));
     const closed = repairUnclosedTrailingDelimiters(tailFromFirst);
     if (closed) {
       const closedParsed = tryParse(closed);
-      if (closedParsed) return closedParsed;
+      if (closedParsed) return { parsed: closedParsed, repairedTrailing: true };
     }
   }
   return null;
 }
 
+function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
+  return parseJsonObjectBodyWithMeta(rawBody)?.parsed ?? null;
+}
+
 function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
   if (!raw) return null;
   // 1. XML tags (closed or unclosed at EOF), markdown fenced ```TAG_NAME ... ```, or label + ```json
-  const candidatePatterns = [
-    new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'),
-    new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'),
-    new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'),
-    new RegExp(
-      `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
-      'i',
-    ),
+  const candidatePatterns: Array<{ re: RegExp; requireSchema: boolean }> = [
+    { re: new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'), requireSchema: false },
+    { re: new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'), requireSchema: false },
+    { re: new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'), requireSchema: true },
+    {
+      re: new RegExp(
+        `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
+        'i',
+      ),
+      requireSchema: false,
+    },
   ];
-  for (const re of candidatePatterns) {
+  for (const { re, requireSchema } of candidatePatterns) {
     const match = raw.match(re);
     if (!match?.[1]) continue;
-    const parsed = parseJsonObjectBody(match[1]);
-    if (parsed) return parsed;
+    const res = parseJsonObjectBodyWithMeta(match[1]);
+    if (!res) continue;
+    // Any trailing-delimiter repair or unclosed-EOF match MUST pass schema validation
+    // so truncated streams can never fabricate false PASS / HEALTHY_NOOP / empty planSpec!
+    if ((requireSchema || res.repairedTrailing) && !matchesTaggedObjectSchema(tagName, res.parsed)) {
+      continue;
+    }
+    return res.parsed;
   }
 
   // 2. Schema-keyed trailing ```json ... ``` fallback (only accepts objects matching tagName's schema)
@@ -609,48 +634,58 @@ export function capPlanAllowedFiles(
   const maxProd = opts?.maxProdFiles ?? MAX_PLAN_ALLOWED_PROD_FILES;
   const normalizedRaw = cleanRelFileList(rawFiles, 20);
   const rawTestAllowed = normalizedRaw.filter((p) => isLikelyTestRelPath(p));
+  if (maxProd <= 0) {
+    return rawTestAllowed.slice(0, 6);
+  }
   const rawProdEntries = normalizedRaw.filter((p) => !isLikelyTestRelPath(p));
 
-  const findingConcreteFiles: string[] = [];
   const findings = opts?.scanFindings ?? [];
-  const prioritizedIndices =
-    opts?.selectedFindingIndices && opts.selectedFindingIndices.length > 0
-      ? [
-          ...opts.selectedFindingIndices.filter((i) => i >= 0 && i < findings.length),
-          ...findings.map((_, i) => i).filter((i) => !opts.selectedFindingIndices!.includes(i)),
-        ]
-      : findings.map((_, i) => i);
-  for (const idx of prioritizedIndices) {
-    const f = findings[idx];
+  const selectedSet = new Set(
+    (opts?.selectedFindingIndices ?? []).filter((i) => i >= 0 && i < findings.length),
+  );
+  const selectedConcreteFiles: string[] = [];
+  const unselectedConcreteFiles: string[] = [];
+  for (let i = 0; i < findings.length; i++) {
+    const f = findings[i];
     if (!f) continue;
+    const targetList =
+      selectedSet.size === 0 || selectedSet.has(i) ? selectedConcreteFiles : unselectedConcreteFiles;
     for (const fp of cleanRelFileList(f.filePaths, 12)) {
-      if (!isLikelyTestRelPath(fp) && !fp.endsWith('/') && !findingConcreteFiles.includes(fp)) {
-        findingConcreteFiles.push(fp);
+      if (!isLikelyTestRelPath(fp) && !fp.endsWith('/') && !targetList.includes(fp)) {
+        targetList.push(fp);
       }
     }
   }
 
-  // Replace bare directory prefixes (e.g. `apps/web/src/features/pwa/`) with concrete finding paths
-  const expandedProd: string[] = [];
-  const pushUnique = (p: string) => {
-    if (p && !expandedProd.includes(p)) expandedProd.push(p);
+  // Replace bare directory prefixes (e.g. `apps/web/src/features/pwa/`) with concrete finding paths:
+  // prefer selected findings first; never leak unmatched bare dirs alongside concrete prod files!
+  const concreteProd: string[] = [];
+  const unmatchedBareDirs: string[] = [];
+  const pushUnique = (list: string[], p: string) => {
+    if (p && !list.includes(p)) list.push(p);
   };
   for (const entry of rawProdEntries) {
     if (entry.endsWith('/')) {
       const lowerDir = entry.toLowerCase();
-      const matchedConcrete = findingConcreteFiles.filter((cf) =>
+      const matchedSelected = selectedConcreteFiles.filter((cf) =>
         cf.toLowerCase().startsWith(lowerDir),
       );
+      const matchedConcrete =
+        matchedSelected.length > 0
+          ? matchedSelected
+          : unselectedConcreteFiles.filter((cf) => cf.toLowerCase().startsWith(lowerDir));
       if (matchedConcrete.length > 0) {
-        for (const cf of matchedConcrete.slice(0, maxProd)) pushUnique(cf);
+        for (const cf of matchedConcrete.slice(0, maxProd)) pushUnique(concreteProd, cf);
       } else {
-        // Keep bare directory only if no concrete files exist at all
-        pushUnique(entry);
+        pushUnique(unmatchedBareDirs, entry);
       }
     } else {
-      pushUnique(entry);
+      pushUnique(concreteProd, entry);
     }
   }
+  // If concrete files exist, drop all unmatched bare dirs; otherwise keep at most 1 bare dir entry
+  const expandedProd =
+    concreteProd.length > 0 ? concreteProd : unmatchedBareDirs.slice(0, 1);
 
   // Prioritize files within the target feature node slice
   const nodePrefixes = [
@@ -681,6 +716,7 @@ export function capPlanAllowedFiles(
   const keptLayers = new Set<'web' | 'cloud' | 'host'>();
   const layerBounded: string[] = [];
   for (const p of orderedProd) {
+    if (layerBounded.length >= maxProd) break;
     const layer = classifyRepoLayer(p);
     if (layer !== 'other') {
       if (!keptLayers.has(layer) && keptLayers.size >= 2) {
@@ -689,7 +725,6 @@ export function capPlanAllowedFiles(
       keptLayers.add(layer);
     }
     layerBounded.push(p);
-    if (layerBounded.length >= maxProd) break;
   }
 
   return [...layerBounded, ...rawTestAllowed.slice(0, 6)];
@@ -964,17 +999,31 @@ export function parseTestVerdictFromText(raw: string): TestVerdictArtifact | nul
   };
 }
 
-export function parseEvolverDeclarativeCheck(
-  raw: unknown,
-): EvolverDeclarativeCheckSpec | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+export function parseEvolverDeclarativeCheckWithReason(raw: unknown): {
+  spec: EvolverDeclarativeCheckSpec | null;
+  rejectedReason: string | null;
+} {
+  if (raw === null || raw === undefined) return { spec: null, rejectedReason: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { spec: null, rejectedReason: 'invalid_declarative_check_shape' };
+  }
   const rec = raw as Record<string, unknown>;
-  const pathPrefix = String(rec.pathPrefix ?? '')
+  if (
+    typeof rec.pathPrefix !== 'string' ||
+    typeof rec.regex !== 'string' ||
+    typeof rec.reason !== 'string'
+  ) {
+    return { spec: null, rejectedReason: 'non_string_declarative_check_field' };
+  }
+  const pathPrefix = rec.pathPrefix
     .replace(/\\/g, '/')
     .replace(/^\.\//, '')
     .replace(/^\/+/, '')
     .trim()
     .slice(0, 120);
+  if (!pathPrefix || pathPrefix.includes('..')) {
+    return { spec: null, rejectedReason: 'invalid_path_prefix' };
+  }
   const excludeRaw =
     typeof rec.excludePathPrefix === 'string'
       ? rec.excludePathPrefix
@@ -984,17 +1033,33 @@ export function parseEvolverDeclarativeCheck(
           .trim()
           .slice(0, 120)
       : '';
-  const regexRaw = String(rec.regex ?? '').trim();
-  const reason = neutralizeEmbeddedSlashCommands(String(rec.reason ?? '').trim()).slice(0, 220);
-  if (!pathPrefix || !regexRaw || !reason) return null;
+  if (excludeRaw && excludeRaw.includes('..')) {
+    return { spec: null, rejectedReason: 'invalid_exclude_path_prefix' };
+  }
+  const regexRaw = rec.regex.trim();
+  const reason = neutralizeEmbeddedSlashCommands(rec.reason.trim()).slice(0, 220);
+  if (!regexRaw || !reason) {
+    return { spec: null, rejectedReason: 'missing_regex_or_reason' };
+  }
   const check = isSafeRegexPattern(regexRaw);
-  if (!check.ok) return null;
+  if (!check.ok) {
+    return { spec: null, rejectedReason: check.reason || 'unsafe_regex' };
+  }
   return {
-    pathPrefix,
-    ...(excludeRaw ? { excludePathPrefix: excludeRaw } : {}),
-    regex: regexRaw,
-    reason,
+    spec: {
+      pathPrefix,
+      ...(excludeRaw ? { excludePathPrefix: excludeRaw } : {}),
+      regex: regexRaw,
+      reason,
+    },
+    rejectedReason: null,
   };
+}
+
+export function parseEvolverDeclarativeCheck(
+  raw: unknown,
+): EvolverDeclarativeCheckSpec | null {
+  return parseEvolverDeclarativeCheckWithReason(raw).spec;
 }
 
 export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifact | null {
@@ -1021,7 +1086,7 @@ export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifa
     typeof obj.lessonRuleMarkdown === 'string' && obj.lessonRuleMarkdown.trim()
       ? neutralizeEmbeddedSlashCommands(obj.lessonRuleMarkdown.trim()).slice(0, 2000)
       : null;
-  const lessonDeclarativeCheck = parseEvolverDeclarativeCheck(
+  const declParsed = parseEvolverDeclarativeCheckWithReason(
     obj.lessonDeclarativeCheck ?? obj.declarativeCheckJson,
   );
   const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
@@ -1032,7 +1097,10 @@ export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifa
     lessonRootCause,
     lessonFixSummary,
     lessonRuleMarkdown,
-    ...(lessonDeclarativeCheck ? { lessonDeclarativeCheck } : {}),
+    ...(declParsed.spec ? { lessonDeclarativeCheck: declParsed.spec } : {}),
+    ...(declParsed.rejectedReason
+      ? { lessonDeclarativeCheckRejectedReason: declParsed.rejectedReason }
+      : {}),
     deferredFindings,
   };
 }
@@ -1352,7 +1420,7 @@ export function buildImplementerRolePrompt(opts: {
       : [];
   if (isRework && opts.isResumedThread) {
     return [
-      `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer · 第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮热恢复返工) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+      `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer · 第 ${opts.reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS} 轮热恢复返工) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
       `隔离分支：\`${opts.branchName || 'worktree'}\` · 功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
       '你正在复用上轮同一隔离分支的热上下文线程（无需重新通读全仓与无关规范），请直接围绕下方返工清单做精准微创修复并快速自测收口。',
       '',
@@ -1387,7 +1455,7 @@ export function buildImplementerRolePrompt(opts: {
     ].join('\n');
   }
   return [
-    `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer${isRework ? ` · 第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮返工` : ''}) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+    `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer${isRework ? ` · 第 ${opts.reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS} 轮返工` : ''}) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `隔离分支：\`${opts.branchName || 'worktree'}\` · 功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
     '',
     '### 阶段 ② 方案 Agent 批准的改动契约（严格遵守 `allowedFiles` 与 `nonGoals`）',
@@ -1486,7 +1554,7 @@ export function buildReviewerRolePrompt(opts: {
       ]
     : priorRevCtx
       ? [
-          `### 审核返工增量验收冻结契约（第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮 · 严禁移动球门与范围雪球）`,
+          `### 审核返工增量验收冻结契约（第 ${Math.min(opts.reviewerReworkRound ?? opts.reworkRound, MAX_PIPELINE_REWORK_ROUNDS)}/${MAX_PIPELINE_REWORK_ROUNDS} 轮 · 严禁移动球门与范围雪球）`,
           `- 上一轮（第 ${priorRevCtx.previousRound} 轮）审核打回清单已冻结为以下 ${Math.max(1, priorRevCtx.reworkIssues.length)} 项：`,
           ...(priorRevCtx.reworkIssues.length > 0
             ? priorRevCtx.reworkIssues.map(
@@ -1525,7 +1593,7 @@ export function buildReviewerRolePrompt(opts: {
       : [];
   return [
     `【6 角色多 Agent 自优化 · 阶段 ④ 审核 Agent (Reviewer · 独立盲审只读) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
-    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 当前返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
+    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 当前总返工轮次：${opts.reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS}`,
     '你与阶段 ③ 修复 Agent 上下文完全隔离，仅依据下方「方案契约 + 微规格卡与邻卡护栏 + 真实 Git Diff」做独立双轴盲审。',
     '',
     '### 批准的方案契约 (`<PLAN_SPEC_JSON>`)',
@@ -1661,7 +1729,7 @@ export function buildEvolverRolePrompt(opts: {
     '',
     '### 阶段 ⑥ 反馈 Agent 要求（只读、无需调用工具、单轮直接输出 JSON，严禁改文件）',
     '1. 评估本次修复后该功能节点的健康评分（`nodeHealthScore: 0-100`）与简明中文收口摘要（`summary`）。',
-    '2. 仅当本次经历了审核/测试返工（`reworkRound > 0`）或提炼出跨会话可复用的工程护栏时，填写 `lessonTitle` / `lessonRootCause` / `lessonFixSummary` / `lessonRuleMarkdown` 反哺记忆库（严守 L5 Propose-Only，仅生成 `proposed` 待审提案）；若该教训可表达为**无回溯风险的确定性静态正则守卫**，可额外填写 `lessonDeclarativeCheck`（否则置为 `null`）；日常普通修复上述字段全部置为 `null`（绝不制造碎片规则）。',
+    '2. 仅当本次经历了审核/测试返工（`reworkRound > 0`）或提炼出跨会话可复用的工程护栏时，填写 `lessonTitle` / `lessonRootCause` / `lessonFixSummary` / `lessonRuleMarkdown` 反哺记忆库（严守 L5 Propose-Only，仅生成 `proposed` 待审提案）；若该教训可表达为**无回溯风险的确定性静态正则守卫**，可额外填写 `lessonDeclarativeCheck`（结构为 `{"pathPrefix":"apps/cloud/src/...","excludePathPrefix":"可选排除路径","regex":"安全正则","reason":"违规说明"}`，无合适正则时置为 `null`）；日常普通修复上述字段全部置为 `null`（绝不制造碎片规则）。',
     '3. 仅当上游扫描顺带发现**位于其他功能节点/文件**的高价值待修项时才填入 `deferredFindings`；严禁对本次已修改的同一批文件再生成细碎尾随问题！',
     '4. 直接输出 `<EVOLVER_FEEDBACK_JSON>`：',
     '<EVOLVER_FEEDBACK_JSON>',

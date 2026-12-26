@@ -75,6 +75,7 @@ import {
   MAX_PIPELINE_REWORK_ROUNDS,
   MAX_PLAN_ALLOWED_PROD_FILES,
   MAX_TESTER_REWORK_ROUNDS,
+  MAX_TOTAL_PIPELINE_REWORK_ROUNDS,
   buildArchitectRolePrompt,
   buildEvolverRolePrompt,
   buildImplementerRolePrompt,
@@ -978,7 +979,7 @@ export function serializeProjectOptimizationRun(
 ): ProjectOptimizationRunView {
   const gateReport =
     row.gateReportJson && typeof row.gateReportJson === 'object'
-      ? (row.gateReportJson as Record<string, unknown>)
+      ? stripEphemeralGateFields(row.gateReportJson as Record<string, unknown>)
       : {};
   const gate1 =
     gateReport.gate1Diff && typeof gateReport.gate1Diff === 'object'
@@ -1773,11 +1774,18 @@ export class ProjectSelfOptimizationEngine {
               run.id,
               '四重门禁验证因服务重启中断，问题已释放回待修池',
             ).catch(() => {});
+            const verifyingGateReport =
+              run.gateReportJson && typeof run.gateReportJson === 'object'
+                ? (run.gateReportJson as Record<string, unknown>)
+                : {};
             await this.db
               .update(projectOptimizationRuns)
               .set({
                 status: 'gate_failed',
                 pipelineStage: 'settled',
+                gateReportJson: sanitizePgValue(
+                  stripEphemeralGateFields(verifyingGateReport),
+                ) as Record<string, unknown>,
                 summary: '四重门禁验证因服务重启中断，已自动释放巡检锁',
                 completedAt: new Date(),
               })
@@ -1967,37 +1975,62 @@ export class ProjectSelfOptimizationEngine {
 
         const nowDate = new Date();
         const nowIso = nowDate.toISOString();
-        const settledStages: OptimizationStageRecord[] =
-          rawStages.length > 0
-            ? rawStages.map((s) => {
-                if (s.status === 'running') {
-                  const stStart = s.startedAt ? Date.parse(s.startedAt) : NaN;
-                  const dur = Number.isFinite(stStart) ? Math.max(0, nowDate.getTime() - stStart) : null;
-                  return {
-                    ...s,
-                    status: 'failed' as const,
-                    verdict: sessionDead ? 'INTERRUPTED' : 'STAGE_TIMEOUT',
-                    summary: abortReason,
-                    completedAt: nowIso,
-                    durationMs: dur,
-                  };
+        let settledStages: OptimizationStageRecord[] = rawStages.map((s) => ({ ...s }));
+        if (settledStages.length > 0) {
+          for (const stage of rawStages) {
+            if (stage.status === 'running') {
+              const stStart = stage.startedAt ? Date.parse(stage.startedAt) : NaN;
+              const dur = Number.isFinite(stStart) ? Math.max(0, nowDate.getTime() - stStart) : null;
+              settledStages = updatePipelineStage(settledStages, stage.role, {
+                status: 'failed',
+                verdict: sessionDead ? 'INTERRUPTED' : 'STAGE_TIMEOUT',
+                summary: abortReason,
+                completedAt: nowIso,
+                durationMs: dur,
+              });
+            }
+          }
+          settledStages = settledStages.map((s) =>
+            s.status === 'pending'
+              ? {
+                  ...s,
+                  status: 'skipped' as const,
+                  summary: '前置阶段中断，已跳过',
                 }
-                if (s.status === 'pending') {
-                  return {
-                    ...s,
-                    status: 'skipped' as const,
-                    summary: '前置阶段中断，已跳过',
-                  };
-                }
-                return { ...s };
+              : s,
+          );
+        }
+
+        const staleObservedDiff =
+          gateReportObj.lastObservedDiffCounts &&
+          typeof gateReportObj.lastObservedDiffCounts === 'object'
+            ? (gateReportObj.lastObservedDiffCounts as {
+                touchedFilesCount?: number;
+                additions?: number;
+                deletions?: number;
               })
-            : rawStages;
+            : null;
+        const staleTouchedFiles = Math.max(
+          run.touchedFilesCount ?? 0,
+          Number(staleObservedDiff?.touchedFilesCount ?? 0) || 0,
+        );
+        const staleAdditions = Math.max(
+          run.additions ?? 0,
+          Number(staleObservedDiff?.additions ?? 0) || 0,
+        );
+        const staleDeletions = Math.max(
+          run.deletions ?? 0,
+          Number(staleObservedDiff?.deletions ?? 0) || 0,
+        );
 
         await this.db
           .update(projectOptimizationRuns)
           .set({
             status: 'gate_failed',
             pipelineStage: 'settled',
+            touchedFilesCount: staleTouchedFiles,
+            additions: staleAdditions,
+            deletions: staleDeletions,
             ...(settledStages.length > 0
               ? { stagesJson: sanitizePgValue(settledStages) as OptimizationStageRecord[] }
               : {}),
@@ -2010,11 +2043,13 @@ export class ProjectSelfOptimizationEngine {
                 : isMultiAgent
                   ? '6 角色流水线单阶段超时未结束，已自动回收沙箱并释放巡检锁'
                   : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁',
-            gateReportJson: sanitizePgValue({
-              ...gateReportObj,
-              interrupted: true,
-              sessionStatus: ses?.status ?? 'missing',
-            }) as Record<string, unknown>,
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...gateReportObj,
+                interrupted: true,
+                sessionStatus: ses?.status ?? 'missing',
+              }),
+            ) as Record<string, unknown>,
             completedAt: nowDate,
           })
           .where(eq(projectOptimizationRuns.id, run.id));
@@ -4652,7 +4687,9 @@ export class ProjectSelfOptimizationEngine {
           explicitFindingRun: Boolean(opts.findingIds && opts.findingIds.length > 0),
           claimedFindingIds: claimedFindings.map((f) => f.id),
           lastStagePrompt: prompt.slice(0, MAX_STAGE_PROMPT_PREVIEW_CHARS),
-          lastStagePromptFull: prompt.slice(0, MAX_STAGE_PROMPT_FULL_CHARS),
+          ...(activePipelineMode === 'multi_agent_6role'
+            ? { lastStagePromptFull: prompt.slice(0, MAX_STAGE_PROMPT_FULL_CHARS) }
+            : {}),
           ...(chosenFeatureNode ? { featureNodeKey: chosenFeatureNode.nodeKey, nodeSelectionReason } : {}),
           ...(activeMicroSpecCard ? { activeMicroSpecCard } : {}),
           ...(siblingMicroSpecs.length > 0 ? { siblingMicroSpecs } : {}),
@@ -5026,6 +5063,7 @@ export class ProjectSelfOptimizationEngine {
             effort: resolved.effort,
             permissionLevel: permLevel,
             resumeThreadId: params.resumeAnchor.externalThreadId,
+            disableInternalResumeFallback: true,
             initialPrompt: params.resumedPrompt?.trim() ? params.resumedPrompt : params.prompt,
             userVisiblePrompt: null,
             skipInitialUserEvent: true,
@@ -5033,6 +5071,11 @@ export class ProjectSelfOptimizationEngine {
           });
           usedResume = true;
         } catch {
+          // Release any partially-spawned hot-resume CLI before cold-starting on the same worktree
+          await this.releaseCandidateSessions(
+            candidateTask,
+            'optimizer_hot_resume_fallback',
+          ).catch(() => {});
           // Seamless cold-start fallback with full self-contained `params.prompt`
           clearedBrokenAnchor = true;
           started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
@@ -5235,6 +5278,12 @@ export class ProjectSelfOptimizationEngine {
                 runId: run.id,
                 featureNodeKey: run.featureNodeKey ?? null,
                 reworkRound,
+                ...(evolverFeedback.lessonDeclarativeCheckRejectedReason
+                  ? {
+                      declarativeCheckRejectedReason:
+                        evolverFeedback.lessonDeclarativeCheckRejectedReason,
+                    }
+                  : {}),
               },
             ]) as unknown[],
             status: 'proposed',
@@ -5464,7 +5513,14 @@ export class ProjectSelfOptimizationEngine {
         prevGateReport.stageRetries && typeof prevGateReport.stageRetries === 'object'
           ? { ...(prevGateReport.stageRetries as Record<string, number>) }
           : {};
-      const priorRetries = Number(stageRetries[failedRole] ?? 0);
+      const resumeColdFallbackRounds =
+        prevGateReport.resumeColdFallbackRounds &&
+        typeof prevGateReport.resumeColdFallbackRounds === 'object'
+          ? { ...(prevGateReport.resumeColdFallbackRounds as Record<string, number>) }
+          : {};
+      const roundRetryKey = `${failedRole}:r${reworkRound}`;
+      const priorRetries = Number(stageRetries[roundRetryKey] ?? 0);
+      const priorResumeColdFallbacks = Number(resumeColdFallbackRounds[roundRetryKey] ?? 0);
       const prevStageEntry = currentStages.find((s) => s.role === failedRole);
       const failedSlotKey =
         prevStageEntry?.harness && prevStageEntry?.model
@@ -5478,30 +5534,53 @@ export class ProjectSelfOptimizationEngine {
               prevGateReport.lastStagePrompt.trim()
             ? prevGateReport.lastStagePrompt
             : null;
-      if (priorRetries >= 1 || !lastPrompt) return false;
+      if (!lastPrompt) return false;
 
+      // Accumulate elapsed duration from the failed/malformed attempt before relaunching
+      const failedDurMs = computeStageDuration(failedRole);
+      const stagesWithAttemptDuration =
+        failedDurMs !== null
+          ? updatePipelineStage(currentStages, failedRole, {
+              status: 'rework',
+              round: reworkRound,
+              durationMs: failedDurMs,
+              completedAt: new Date().toISOString(),
+            })
+          : currentStages;
+
+      let triedSameSlotColdFallback = false;
       if (preferSameSlotColdFallback && allowSameSlotFallback) {
-        try {
-          stageRetries[failedRole] = priorRetries + 1;
-          await launchNextRole({
-            nextRole: failedRole,
-            nextStage: stageKey,
-            prompt: lastPrompt,
-            stages: currentStages,
-            gatePatch: {
-              stageRetries,
-              lastImplementerAnchor: null,
-              lastLaunchUsedResume: false,
-            },
-            nextReworkRound: reworkRound,
-            summary: `阶段 ${failedRole} ${reasonLabel}，正在同槽位冷启重试一次（携带完整上下文）…`,
-            isRetry: true,
-          });
-          return true;
-        } catch {
-          // Fall through to cross-slot fallback below
+        if (priorResumeColdFallbacks < 1) {
+          triedSameSlotColdFallback = true;
+          try {
+            resumeColdFallbackRounds[roundRetryKey] = priorResumeColdFallbacks + 1;
+            await this.releaseCandidateSessions(
+              candidateTask,
+              'optimizer_hot_resume_fallback',
+            ).catch(() => {});
+            await launchNextRole({
+              nextRole: failedRole,
+              nextStage: stageKey,
+              prompt: lastPrompt,
+              stages: stagesWithAttemptDuration,
+              gatePatch: {
+                stageRetries,
+                resumeColdFallbackRounds,
+                lastImplementerAnchor: null,
+                lastLaunchUsedResume: false,
+              },
+              nextReworkRound: reworkRound,
+              summary: `阶段 ${failedRole} ${reasonLabel}，正在同槽位冷启重试一次（携带完整上下文）…`,
+              isRetry: true,
+            });
+            return true;
+          } catch {
+            // Fall through to cross-slot fallback below without duplicating same-slot retry
+          }
         }
       }
+
+      if (priorRetries >= 1) return false;
 
       if (failedSlotKey) {
         try {
@@ -5515,14 +5594,15 @@ export class ProjectSelfOptimizationEngine {
           });
           const altKey = `${execProject.hostId}::${altExec.harness.toLowerCase()}::${altExec.channelId || 'native'}::${altExec.model.toLowerCase()}`;
           if (altKey !== failedSlotKey) {
-            stageRetries[failedRole] = priorRetries + 1;
+            stageRetries[roundRetryKey] = priorRetries + 1;
             await launchNextRole({
               nextRole: failedRole,
               nextStage: stageKey,
               prompt: lastPrompt,
-              stages: currentStages,
+              stages: stagesWithAttemptDuration,
               gatePatch: {
                 stageRetries,
+                resumeColdFallbackRounds,
                 ...(failedRole === 'implementer'
                   ? { lastImplementerAnchor: null, lastLaunchUsedResume: false }
                   : {}),
@@ -5539,16 +5619,17 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
-      if (allowSameSlotFallback) {
+      if (allowSameSlotFallback && !triedSameSlotColdFallback) {
         try {
-          stageRetries[failedRole] = priorRetries + 1;
+          stageRetries[roundRetryKey] = priorRetries + 1;
           await launchNextRole({
             nextRole: failedRole,
             nextStage: stageKey,
             prompt: lastPrompt,
-            stages: currentStages,
+            stages: stagesWithAttemptDuration,
             gatePatch: {
               stageRetries,
+              resumeColdFallbackRounds,
               ...(failedRole === 'implementer'
                 ? { lastImplementerAnchor: null, lastLaunchUsedResume: false }
                 : {}),
@@ -6211,6 +6292,10 @@ export class ProjectSelfOptimizationEngine {
             .set({
               status: 'gate_failed',
               pipelineStage: 'settled',
+              gateReportJson: sanitizePgValue(stripEphemeralGateFields(prevGateReport)) as Record<
+                string,
+                unknown
+              >,
               summary: `隔离沙箱目录不可用（${diffError.slice(0, 120)}）`,
               completedAt: new Date(),
             })
@@ -6224,10 +6309,12 @@ export class ProjectSelfOptimizationEngine {
             status: 'review_ready',
             pipelineStage: 'settled',
             summary: holdReason,
-            gateReportJson: sanitizePgValue({
-              ...prevGateReport,
-              gate1Diff: { passed: false, infraError: true, error: diffError },
-            }) as Record<string, unknown>,
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...prevGateReport,
+                gate1Diff: { passed: false, infraError: true, error: diffError },
+              }),
+            ) as Record<string, unknown>,
             completedAt: new Date(),
           })
           .where(eq(projectOptimizationRuns.id, run.id));
@@ -6259,6 +6346,10 @@ export class ProjectSelfOptimizationEngine {
             status: 'clean_noop',
             pipelineStage: 'settled',
             stagesJson: sanitizePgValue(stagesNoop) as OptimizationStageRecord[],
+            gateReportJson: sanitizePgValue(stripEphemeralGateFields(prevGateReport)) as Record<
+              string,
+              unknown
+            >,
             summary: `③ 修复阶段复核确认 [${featureNode.title}] 无需代码修改，已清理沙箱`,
             completedAt: new Date(),
           })
@@ -6424,7 +6515,7 @@ export class ProjectSelfOptimizationEngine {
               preReviewBudgetBounced: true,
             },
             nextReworkRound: nextRound,
-            summary: `③ Gate 3 预算前置打回精简（生产净增 +${currentDiffBudget.prodNetAdditions}/${maxProdNetBudget} · 第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）`,
+            summary: `③ Gate 3 预算前置打回精简（生产净增 +${currentDiffBudget.prodNetAdditions}/${maxProdNetBudget} · 第 ${nextRevRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）`,
           });
           return true;
         }
@@ -6620,7 +6711,7 @@ export class ProjectSelfOptimizationEngine {
           ...(capturedImplementerAnchor ? { lastImplementerAnchor: capturedImplementerAnchor } : {}),
         },
         nextReworkRound: reworkRound,
-        summary: `④ ${priorApprovalContext || priorReviewerReworkContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}` : ''}）`,
+        summary: `④ ${priorApprovalContext || priorReviewerReworkContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS}` : ''}）`,
       });
       return true;
     }
@@ -7118,11 +7209,13 @@ export class ProjectSelfOptimizationEngine {
             status: 'review_ready',
             pipelineStage: 'settled',
             summary: holdReason,
-            gateReportJson: sanitizePgValue({
-              ...prevGateReport,
-              testVerdict,
-              gate1Diff: { passed: false, infraError: true, error: diffError },
-            }) as Record<string, unknown>,
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...prevGateReport,
+                testVerdict,
+                gate1Diff: { passed: false, infraError: true, error: diffError },
+              }),
+            ) as Record<string, unknown>,
             completedAt: new Date(),
           })
           .where(eq(projectOptimizationRuns.id, run.id));
@@ -8322,10 +8415,10 @@ export class ProjectSelfOptimizationEngine {
       .limit(1);
     const lastToolSeq = lastToolRow?.seq ?? null;
 
-    // Step 2: Fast-path post-tool messages in ascending seq order (handles up to 8,000 single-token deltas!).
+    // Step 2: Fast-path post-tool messages in tail-preserving descending order (handles up to 8,000 single-token deltas!).
     let postToolRaw = '';
     if (lastToolSeq !== null) {
-      const postToolRows = await this.db
+      const postToolRowsDesc = await this.db
         .select({ payloadJson: hostEvents.payloadJson })
         .from(hostEvents)
         .where(
@@ -8335,9 +8428,9 @@ export class ProjectSelfOptimizationEngine {
             gt(hostEvents.seq, lastToolSeq),
           ),
         )
-        .orderBy(asc(hostEvents.seq))
+        .orderBy(desc(hostEvents.seq))
         .limit(MAX_MESSAGE_ROWS);
-      postToolRaw = assembleAfterLastUser(postToolRows);
+      postToolRaw = assembleAfterLastUser([...postToolRowsDesc].reverse());
       if (postToolRaw && containsAnyMultiAgentTag(postToolRaw)) {
         return postToolRaw.length > MAX_OUTPUT_CHARS
           ? postToolRaw.slice(-MAX_OUTPUT_CHARS)
@@ -9153,15 +9246,25 @@ export class ProjectSelfOptimizationEngine {
         Boolean(trimmedNote),
       ).catch(() => {});
 
+      const prevDiscardReport =
+        run.gateReportJson && typeof run.gateReportJson === 'object'
+          ? (run.gateReportJson as Record<string, unknown>)
+          : {};
       await this.db
         .update(projectOptimizationRuns)
         .set({
           status: 'discarded',
           pipelineStage: 'settled',
+          gateReportJson: sanitizePgValue(
+            stripEphemeralGateFields({
+              ...prevDiscardReport,
+              manualDiscardedAt: new Date().toISOString(),
+            }),
+          ) as Record<string, unknown>,
           summary: trimmedNote
             ? `已由 ${actor} 驳回并清理隔离沙箱：${trimmedNote.slice(0, 140)}`
             : `已由 ${actor} 丢弃并清理隔离沙箱`,
-          completedAt: new Date(),
+          ...(run.completedAt ? {} : { completedAt: new Date() }),
         })
         .where(eq(projectOptimizationRuns.id, run.id));
       await this.updateFeatureNodeOnOutcome({

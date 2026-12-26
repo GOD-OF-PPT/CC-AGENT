@@ -115,6 +115,7 @@ export const hostEvents = pgTable(
   (table) => [
     uniqueIndex('uq_host_events_host_seq').on(table.hostId, table.seq),
     index('idx_host_events_session_id').on(table.sessionId),
+    index('idx_host_events_session_type_seq').on(table.sessionId, table.eventType, table.seq),
     index('idx_host_events_task_id').on(table.taskId),
     index('idx_host_events_task_created_seq').on(table.taskId, table.createdAt, table.seq),
   ],

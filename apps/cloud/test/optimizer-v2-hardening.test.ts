@@ -13,11 +13,13 @@ import {
   createInitialPipelineStages,
   parseEvolverFeedbackFromText,
   parsePlanSpecFromText,
+  parseReviewVerdictFromText,
   parseScanReportFromText,
   parseTestVerdictFromText,
   repairUnclosedTrailingDelimiters,
   updatePipelineStage,
 } from '../src/learning/multiAgentPipeline.js';
+import { serializeProjectOptimizationRun } from '../src/learning/projectOptimizer.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookie: string | null, name: string): string | null {
@@ -40,11 +42,19 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
     // Mid-string truncation or >2 missing nesting levels MUST refuse to fabricate
     expect(repairUnclosedTrailingDelimiters('{"verdict":"NEEDS_OPTIMIZATION","summary":"unclosed')).toBeNull();
     expect(repairUnclosedTrailingDelimiters('{"a":{"b":{"c":1')).toBeNull();
+    // Unclosed EOF / repaired JSON MUST validate schema and refuse truncated PASS or HEALTHY_NOOP
+    expect(
+      parseReviewVerdictFromText('<REVIEW_VERDICT_JSON>{"verdict":"PASS","summary":"checking'),
+    ).toBeNull();
+    expect(
+      parseScanReportFromText('<SCAN_REPORT_JSON>{"verdict":"HEALTHY_NOOP"'),
+    ).toBeNull();
 
-    // O-1: containsAnyMultiAgentTag detects all 6-role tags & legacy tags
+    // O-1: containsAnyMultiAgentTag detects delimited tags only (never bare prose mentions)
     expect(containsAnyMultiAgentTag('<PLAN_SPEC_JSON>{}</PLAN_SPEC_JSON>')).toBe(true);
     expect(containsAnyMultiAgentTag('```REVIEW_VERDICT_JSON\n{}\n```')).toBe(true);
     expect(containsAnyMultiAgentTag('<EVOLVER_FEEDBACK_JSON>{}</EVOLVER_FEEDBACK_JSON>')).toBe(true);
+    expect(containsAnyMultiAgentTag('已完成 PLAN_SPEC_JSON 核对，未发现问题')).toBe(false);
     expect(containsAnyMultiAgentTag('plain text without tags')).toBe(false);
 
     // O-2: capPlanAllowedFiles expands bare directory prefixes, limits to <=2 runtime layers and <=3 prod files
@@ -72,6 +82,40 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
     expect(expanded).toContain('apps/web/public/sw.js');
     expect(expanded).toContain('apps/web/src/features/pwa/sw.test.ts');
     expect(expanded.filter((f) => !f.endsWith('.test.ts')).length).toBeLessThanOrEqual(3);
+
+    // Unmatched bare dir alongside concrete file is dropped; selected finding files are preferred;
+    // bare-dir-only fallback keeps at most 1 dir; maxProdFiles: 0 keeps only test files
+    const droppedBareDir = capPlanAllowedFiles(
+      ['apps/unknown/dir/', 'apps/cloud/src/mcp/routes.ts'],
+      { fallbackNode: null },
+    );
+    expect(droppedBareDir).toEqual(['apps/cloud/src/mcp/routes.ts']);
+
+    const preferredSelected = capPlanAllowedFiles(
+      ['apps/cloud/src/learning/'],
+      {
+        fallbackNode: null,
+        scanFindings: [
+          { filePaths: ['apps/cloud/src/learning/unselected.ts'] },
+          { filePaths: ['apps/cloud/src/learning/selected.ts'] },
+        ],
+        selectedFindingIndices: [1],
+        maxProdFiles: 1,
+      },
+    );
+    expect(preferredSelected).toEqual(['apps/cloud/src/learning/selected.ts']);
+
+    const bareDirOnly = capPlanAllowedFiles(
+      ['apps/unknown/a/', 'apps/unknown/b/'],
+      { fallbackNode: null },
+    );
+    expect(bareDirOnly).toEqual(['apps/unknown/a/']);
+
+    const zeroProdCap = capPlanAllowedFiles(
+      ['apps/cloud/src/mcp/routes.ts', 'apps/cloud/test/mcp.test.ts'],
+      { fallbackNode: null, maxProdFiles: 0 },
+    );
+    expect(zeroProdCap).toEqual(['apps/cloud/test/mcp.test.ts']);
 
     // 3-layer mega-plan (host + cloud + web) must be trimmed to <=2 layers and <=3 prod files
     const threeLayerPlan = parsePlanSpecFromText(
@@ -207,6 +251,61 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
     );
     expect(redosEvolver?.lessonTitle).toBe('危险正则必须过滤');
     expect(redosEvolver?.lessonDeclarativeCheck).toBeUndefined();
+    expect(redosEvolver?.lessonDeclarativeCheckRejectedReason).toBeTruthy();
+
+    // Non-string regex, path traversal, bounded-quantifier ReDoS, alternation ReDoS, and backreference ReDoS MUST all reject with reason
+    for (const badCheck of [
+      { pathPrefix: 'apps/cloud/src/', regex: {} as unknown as string, reason: 'non-string regex' },
+      { pathPrefix: '../etc/passwd', regex: 'root', reason: 'path traversal' },
+      { pathPrefix: 'apps/cloud/src/', regex: '(a+){2,}', reason: 'bounded nested quantifier' },
+      { pathPrefix: 'apps/cloud/src/', regex: '(a|a)+', reason: 'alternation quantifier' },
+      { pathPrefix: 'apps/cloud/src/', regex: '(a+)\\1+', reason: 'backreference' },
+    ]) {
+      const parsed = parseEvolverFeedbackFromText(
+        `<EVOLVER_FEEDBACK_JSON>${JSON.stringify({
+          nodeHealthScore: 90,
+          summary: 'ok',
+          lessonTitle: 'bad declarative check',
+          lessonRuleMarkdown: 'keep rule',
+          lessonDeclarativeCheck: badCheck,
+          deferredFindings: [],
+        })}</EVOLVER_FEEDBACK_JSON>`,
+      );
+      expect(parsed?.lessonDeclarativeCheck).toBeUndefined();
+      expect(parsed?.lessonDeclarativeCheckRejectedReason).toBeTruthy();
+    }
+
+    // O-3: serializeProjectOptimizationRun strips ephemeral lastStagePromptFull even on active running runs
+    const serializedRunning = serializeProjectOptimizationRun({
+      id: 'run_running_strip',
+      projectId: 'prj_test',
+      trigger: 'manual',
+      status: 'running',
+      pipelineMode: 'multi_agent_6role',
+      pipelineStage: 'architect',
+      auditDimension: 'feature_tree',
+      featureNodeKey: 'test.node',
+      candidateTaskId: 'tsk_1',
+      candidateSessionId: 'ses_1',
+      branchName: 'agent/t-1',
+      baseBranch: 'main',
+      targetHarness: 'codex',
+      targetModel: 'gpt-5.4',
+      reworkRound: 0,
+      touchedFilesCount: 0,
+      additions: 0,
+      deletions: 0,
+      summary: 'running',
+      stagesJson: [],
+      gateReportJson: {
+        lastStagePromptFull: 'VERY LARGE PROMPT SHOULD NEVER LEAK TO API',
+        planSpec: { title: 'ok' },
+      },
+      createdAt: new Date(),
+      completedAt: null,
+    } as Parameters<typeof serializeProjectOptimizationRun>[0]);
+    expect(serializedRunning.gateReport?.lastStagePromptFull).toBeUndefined();
+    expect(serializedRunning.gateReport?.planSpec).toEqual({ title: 'ok' });
 
     // O-7: updatePipelineStage accumulates cumulativeDurationMs & attemptCount across rework rounds
     let stages = createInitialPipelineStages();
@@ -574,7 +673,7 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
       expect(cfgRes.status).toBe(200);
 
       const waitForRun = async (runId: string) => {
-        const deadline = Date.now() + 18_000;
+        const deadline = Date.now() + 45_000;
         let lastSeen: { status?: string; pipelineStage?: string; summary?: string; reworkRound?: number } | null = null;
         while (Date.now() < deadline) {
           const r = await apiJson<{

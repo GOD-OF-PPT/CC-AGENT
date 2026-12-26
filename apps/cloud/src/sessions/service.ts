@@ -1611,6 +1611,8 @@ export class SessionService {
       fallbackHistoryMessages?: Array<{ role: 'user' | 'assistant'; text: string }>;
       /** Internal marker when an explicit `/handoff [focus]` turn is being launched on this session. */
       explicitHandoffFocusArgs?: string | null;
+      /** When true, failed resumeThreadId throws directly to caller instead of running cross-session hydration fallback. */
+      disableInternalResumeFallback?: boolean;
     } = {},
   ): Promise<SessionRow> {
     if (!task.worktreePath) {
@@ -1909,7 +1911,14 @@ export class SessionService {
       } catch (firstErr) {
         const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr ?? '');
         const isForkTimeout = isCodexResumeOrForkTimeoutError(errMsg);
-        if (harness === 'codex' && effectiveResumeThreadId && (isCodexActiveWriterError(errMsg) || isForkTimeout)) {
+        const allowInternalResumeFallback =
+          !opts.disableInternalResumeFallback && !isSideChannelSessionRole(role);
+        if (
+          allowInternalResumeFallback &&
+          harness === 'codex' &&
+          effectiveResumeThreadId &&
+          (isCodexActiveWriterError(errMsg) || isForkTimeout)
+        ) {
           // Legacy cc-host (<= 0.4.15) or locked/oversized desktop Codex thread whose thread/fork
           // timed out on Windows NTFS: mark any freshly created orphan fork rollout as taken over
           // and seamlessly start a fresh unlocked Codex thread hydrated with prior conversation context.
@@ -1929,7 +1938,11 @@ export class SessionService {
           );
           effectiveResumeThreadId = undefined;
           resp = await requestSessionStart(effectiveModel, undefined, fallbackWirePrompt);
-        } else if (effectiveResumeThreadId && isMissingResumeSessionError(errMsg)) {
+        } else if (
+          allowInternalResumeFallback &&
+          effectiveResumeThreadId &&
+          isMissingResumeSessionError(errMsg)
+        ) {
           // Session ID may live in an isolated local store (e.g. Antigravity Desktop/IDE
           // `~/.gemini/antigravity/` vs headless `agy` CLI `~/.gemini/antigravity-cli/`) or
           // have never been persisted after a Turn-1 upstream 503. Start a fresh session and

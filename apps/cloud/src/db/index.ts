@@ -608,6 +608,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
   `CREATE INDEX IF NOT EXISTS idx_host_events_task_created_seq ON host_events(task_id, created_at, seq);`,
+  `CREATE INDEX IF NOT EXISTS idx_host_events_session_type_seq ON host_events(session_id, event_type, seq DESC);`,
   // Institutional Learning & Self-Evolution Ledger (Two-Tier Global + Project Memory)
   `CREATE TABLE IF NOT EXISTS learning_items (
     id TEXT PRIMARY KEY,
