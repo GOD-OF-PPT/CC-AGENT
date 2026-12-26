@@ -46,7 +46,47 @@ var (
 	codexUUIDRe       = regexp.MustCompile(`([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$`)
 )
 
-const maxCodexLocalCacheEntries = 1024
+const (
+	maxCodexLocalCacheEntries    = 1024
+	codexCustomChannelProviderID = "cc_ch"
+)
+
+func isCodexCustomChannelProvider(provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(provider), codexCustomChannelProviderID)
+}
+
+type rawCodexProviderFields struct {
+	ModelProvider        string          `json:"model_provider"`
+	ModelProviderCamel   string          `json:"modelProvider"`
+	ModelProviderID      string          `json:"model_provider_id"`
+	ModelProviderIDCamel string          `json:"modelProviderId"`
+	Meta                 json.RawMessage `json:"meta"`
+}
+
+func (p rawCodexProviderFields) isCustomChannel() bool {
+	if isCodexCustomChannelProvider(p.ModelProvider) ||
+		isCodexCustomChannelProvider(p.ModelProviderCamel) ||
+		isCodexCustomChannelProvider(p.ModelProviderID) ||
+		isCodexCustomChannelProvider(p.ModelProviderIDCamel) {
+		return true
+	}
+	metaTrimmed := bytes.TrimSpace(p.Meta)
+	if len(metaTrimmed) > 2 && metaTrimmed[0] == '{' {
+		var nested struct {
+			ModelProvider        string `json:"model_provider"`
+			ModelProviderCamel   string `json:"modelProvider"`
+			ModelProviderID      string `json:"model_provider_id"`
+			ModelProviderIDCamel string `json:"modelProviderId"`
+		}
+		if json.Unmarshal(metaTrimmed, &nested) == nil {
+			return isCodexCustomChannelProvider(nested.ModelProvider) ||
+				isCodexCustomChannelProvider(nested.ModelProviderCamel) ||
+				isCodexCustomChannelProvider(nested.ModelProviderID) ||
+				isCodexCustomChannelProvider(nested.ModelProviderIDCamel)
+		}
+	}
+	return false
+}
 
 func round4Codex(v float64) float64 {
 	return math.Round(v*10000) / 10000
@@ -127,9 +167,11 @@ func parseCodexSessionUsageFile(path string) ([]codexLocalStepUsage, *codexLocal
 		SessionID     string `json:"session_id"`
 		ForkedFromID  string `json:"forked_from_id"`
 		ForkedFromID2 string `json:"forkedFromId"`
+		rawCodexProviderFields
 	}
 	type rawTurnContext struct {
 		Model string `json:"model"`
+		rawCodexProviderFields
 	}
 	type rawEventPayload struct {
 		Type       string          `json:"type"`
@@ -166,6 +208,9 @@ func parseCodexSessionUsageFile(path string) ([]codexLocalStepUsage, *codexLocal
 						case "session_meta":
 							var meta rawSessionMeta
 							if json.Unmarshal(env.Payload, &meta) == nil {
+								if meta.isCustomChannel() {
+									return nil, nil
+								}
 								if sid := strings.TrimSpace(meta.ID); sid != "" {
 									sessionID = strings.ToLower(sid)
 								} else if sid := strings.TrimSpace(meta.SessionID); sid != "" {
@@ -174,12 +219,25 @@ func parseCodexSessionUsageFile(path string) ([]codexLocalStepUsage, *codexLocal
 								if strings.TrimSpace(meta.ForkedFromID) != "" || strings.TrimSpace(meta.ForkedFromID2) != "" {
 									isForkedChild = true
 								}
+							} else {
+								var prov rawCodexProviderFields
+								if json.Unmarshal(env.Payload, &prov) == nil && prov.isCustomChannel() {
+									return nil, nil
+								}
 							}
 						case "turn_context":
 							var tc rawTurnContext
 							if json.Unmarshal(env.Payload, &tc) == nil {
+								if tc.isCustomChannel() {
+									return nil, nil
+								}
 								if m := strings.TrimSpace(tc.Model); m != "" {
 									currentModel = m
+								}
+							} else {
+								var prov rawCodexProviderFields
+								if json.Unmarshal(env.Payload, &prov) == nil && prov.isCustomChannel() {
+									return nil, nil
 								}
 							}
 						case "event_msg":
