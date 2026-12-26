@@ -12,10 +12,12 @@ import {
   type ProjectFeatureNodeView,
   type SiblingMicroSpecSummary,
 } from './featureTree.js';
+import { isSafeRegexPattern } from './gateInvariants.js';
 import { neutralizeEmbeddedSlashCommands } from './persona.js';
 
 export const MAX_PIPELINE_REWORK_ROUNDS = 2;
-export const MAX_PLAN_ALLOWED_PROD_FILES = 5;
+export const MAX_TESTER_REWORK_ROUNDS = 1;
+export const MAX_PLAN_ALLOWED_PROD_FILES = 3;
 
 export type OptimizationChangeKind =
   | 'ui_ux'
@@ -73,12 +75,24 @@ export interface ImplementReportArtifact {
   selfTestNotes: string;
 }
 
+export interface DeferredOptimizationFindingItem {
+  title: string;
+  description: string;
+  evidence?: string;
+  filePaths: string[];
+  surface?: 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary';
+  severity?: 'high' | 'medium' | 'low';
+  disposalTrack?: 'auto_fix' | 'ui_review_card';
+}
+
 export interface ReviewVerdictArtifact {
   verdict: 'PASS' | 'REWORK';
   summary: string;
   scopeOk: boolean;
   antiBandAidOk: boolean;
+  hasDeterministicBlocker?: boolean;
   issues: string[];
+  deferredFindings?: DeferredOptimizationFindingItem[];
 }
 
 export interface TestVerdictArtifact {
@@ -87,6 +101,14 @@ export interface TestVerdictArtifact {
   executedCommands: string[];
   addedTests: string[];
   issues: string[];
+  deferredFindings?: DeferredOptimizationFindingItem[];
+}
+
+export interface EvolverDeclarativeCheckSpec {
+  pathPrefix: string;
+  excludePathPrefix?: string;
+  regex: string;
+  reason: string;
 }
 
 export interface EvolverFeedbackArtifact {
@@ -96,18 +118,11 @@ export interface EvolverFeedbackArtifact {
   lessonRootCause?: string | null;
   lessonFixSummary?: string | null;
   lessonRuleMarkdown?: string | null;
-  deferredFindings?: Array<{
-    title: string;
-    description: string;
-    evidence?: string;
-    filePaths: string[];
-    surface?: 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary';
-    severity?: 'high' | 'medium' | 'low';
-    disposalTrack?: 'auto_fix' | 'ui_review_card';
-  }>;
+  lessonDeclarativeCheck?: EvolverDeclarativeCheckSpec | null;
+  deferredFindings?: DeferredOptimizationFindingItem[];
 }
 
-const MULTI_AGENT_TAG_NAMES = [
+export const MULTI_AGENT_TAG_NAMES = [
   'SCAN_REPORT_JSON',
   'PLAN_SPEC_JSON',
   'MICRO_SPEC_BATCH_JSON',
@@ -116,6 +131,18 @@ const MULTI_AGENT_TAG_NAMES = [
   'TEST_VERDICT_JSON',
   'EVOLVER_FEEDBACK_JSON',
 ] as const;
+
+export function containsAnyMultiAgentTag(raw: string): boolean {
+  if (!raw) return false;
+  if (raw.includes('FINDINGS_JSON>') || raw.includes('DEFERRED_FINDINGS_JSON')) {
+    return true;
+  }
+  const upper = raw.toUpperCase();
+  for (const tag of MULTI_AGENT_TAG_NAMES) {
+    if (upper.includes(tag)) return true;
+  }
+  return false;
+}
 
 export function stripMultiAgentTags(raw: string): string {
   let out = raw;
@@ -285,6 +312,54 @@ function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>
   }
 }
 
+/**
+ * Conservative bracket-balance repair for LLM JSON blocks that omit 1–2 trailing closing
+ * delimiters right before the closing XML tag (e.g. Droid emitting `...}]</SCAN_REPORT_JSON>`
+ * without the outer `}`). Refuses to fabricate if truncated mid-string or missing > 2 levels.
+ */
+export function repairUnclosedTrailingDelimiters(input: string): string | null {
+  let inString = false;
+  let escaped = false;
+  const stack: Array<'{' | '['> = [];
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{' || ch === '[') {
+      stack.push(ch);
+    } else if (ch === '}' || ch === ']') {
+      const top = stack[stack.length - 1];
+      if ((ch === '}' && top === '{') || (ch === ']' && top === '[')) {
+        stack.pop();
+      } else {
+        return null;
+      }
+    }
+  }
+  if (inString || stack.length === 0 || stack.length > 2) return null;
+  let trimmed = input.trimEnd();
+  if (trimmed.endsWith(',')) {
+    trimmed = trimmed.slice(0, -1).trimEnd();
+  }
+  let suffix = '';
+  for (let i = stack.length - 1; i >= 0; i--) {
+    suffix += stack[i] === '{' ? '}' : ']';
+  }
+  return stripTrailingCommasOutsideStrings(`${trimmed}${suffix}`);
+}
+
 function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
   let body = rawBody.trim();
   body = body.replace(/^```(?:[a-z0-9_-]+)?\s*/i, '').replace(/\s*```$/i, '').trim();
@@ -306,8 +381,20 @@ function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
     firstBrace >= 0 && lastBrace > firstBrace ? body.slice(firstBrace, lastBrace + 1) : body;
   const sliced = tryParse(slice);
   if (sliced) return sliced;
-  // Resilient fallback: repair unescaped interior ASCII quotes inside Chinese/English prose and trailing commas
-  return tryParse(repairUnescapedJsonQuotes(slice));
+  // Resilient fallback 1: repair unescaped interior ASCII quotes inside Chinese/English prose and trailing commas
+  const repairedSlice = repairUnescapedJsonQuotes(slice);
+  const repairedParsed = tryParse(repairedSlice);
+  if (repairedParsed) return repairedParsed;
+  // Resilient fallback 2: repair 1–2 missing outer closing braces/brackets from firstBrace to EOF
+  if (firstBrace >= 0) {
+    const tailFromFirst = repairUnescapedJsonQuotes(body.slice(firstBrace));
+    const closed = repairUnclosedTrailingDelimiters(tailFromFirst);
+    if (closed) {
+      const closedParsed = tryParse(closed);
+      if (closedParsed) return closedParsed;
+    }
+  }
+  return null;
 }
 
 function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
@@ -493,6 +580,121 @@ export function parseScanReportFromText(raw: string): ScanReportArtifact | null 
   };
 }
 
+function classifyRepoLayer(relPath: string): 'web' | 'cloud' | 'host' | 'other' {
+  const lower = relPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').toLowerCase();
+  if (lower.startsWith('apps/web/')) return 'web';
+  if (lower.startsWith('apps/cloud/')) return 'cloud';
+  if (lower.startsWith('host/')) return 'host';
+  return 'other';
+}
+
+/**
+ * Normalizes and caps production files in `planSpec.allowedFiles`:
+ *  1. Expands bare directory prefixes (ending with `/`) into concrete files from scan findings when available.
+ *  2. Enforces <= 2 architecture layers (prevents single-round Host + Cloud + Web 3-layer mega-plans).
+ *  3. Hard-caps production files to `maxProdFiles` (default `MAX_PLAN_ALLOWED_PROD_FILES = 3`),
+ *     prioritizing files belonging to the target feature node slice while keeping up to 6 test files.
+ */
+export function capPlanAllowedFiles(
+  rawFiles: ReadonlyArray<string>,
+  opts?: {
+    fallbackNode?:
+      | Pick<ProjectFeatureNodeView, 'webPaths' | 'cloudPaths' | 'hostPaths'>
+      | null;
+    scanFindings?: ReadonlyArray<Pick<ScanReportFinding, 'filePaths'>> | null;
+    selectedFindingIndices?: ReadonlyArray<number>;
+    maxProdFiles?: number;
+  },
+): string[] {
+  const maxProd = opts?.maxProdFiles ?? MAX_PLAN_ALLOWED_PROD_FILES;
+  const normalizedRaw = cleanRelFileList(rawFiles, 20);
+  const rawTestAllowed = normalizedRaw.filter((p) => isLikelyTestRelPath(p));
+  const rawProdEntries = normalizedRaw.filter((p) => !isLikelyTestRelPath(p));
+
+  const findingConcreteFiles: string[] = [];
+  const findings = opts?.scanFindings ?? [];
+  const prioritizedIndices =
+    opts?.selectedFindingIndices && opts.selectedFindingIndices.length > 0
+      ? [
+          ...opts.selectedFindingIndices.filter((i) => i >= 0 && i < findings.length),
+          ...findings.map((_, i) => i).filter((i) => !opts.selectedFindingIndices!.includes(i)),
+        ]
+      : findings.map((_, i) => i);
+  for (const idx of prioritizedIndices) {
+    const f = findings[idx];
+    if (!f) continue;
+    for (const fp of cleanRelFileList(f.filePaths, 12)) {
+      if (!isLikelyTestRelPath(fp) && !fp.endsWith('/') && !findingConcreteFiles.includes(fp)) {
+        findingConcreteFiles.push(fp);
+      }
+    }
+  }
+
+  // Replace bare directory prefixes (e.g. `apps/web/src/features/pwa/`) with concrete finding paths
+  const expandedProd: string[] = [];
+  const pushUnique = (p: string) => {
+    if (p && !expandedProd.includes(p)) expandedProd.push(p);
+  };
+  for (const entry of rawProdEntries) {
+    if (entry.endsWith('/')) {
+      const lowerDir = entry.toLowerCase();
+      const matchedConcrete = findingConcreteFiles.filter((cf) =>
+        cf.toLowerCase().startsWith(lowerDir),
+      );
+      if (matchedConcrete.length > 0) {
+        for (const cf of matchedConcrete.slice(0, maxProd)) pushUnique(cf);
+      } else {
+        // Keep bare directory only if no concrete files exist at all
+        pushUnique(entry);
+      }
+    } else {
+      pushUnique(entry);
+    }
+  }
+
+  // Prioritize files within the target feature node slice
+  const nodePrefixes = [
+    ...(opts?.fallbackNode?.webPaths ?? []),
+    ...(opts?.fallbackNode?.cloudPaths ?? []),
+    ...(opts?.fallbackNode?.hostPaths ?? []),
+  ]
+    .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim().toLowerCase())
+    .filter(Boolean);
+  const inNodeSlice: string[] = [];
+  const outsideNodeSlice: string[] = [];
+  for (const p of expandedProd) {
+    const lower = p.toLowerCase();
+    const hitsNode =
+      nodePrefixes.length > 0 &&
+      nodePrefixes.some((pref) =>
+        pref.endsWith('/') ? lower.startsWith(pref) : lower === pref || lower.startsWith(`${pref}/`),
+      );
+    if (hitsNode) {
+      inNodeSlice.push(p);
+    } else {
+      outsideNodeSlice.push(p);
+    }
+  }
+  const orderedProd = [...inNodeSlice, ...outsideNodeSlice];
+
+  // Enforce <= 2 distinct runtime layers among (`web`, `cloud`, `host`)
+  const keptLayers = new Set<'web' | 'cloud' | 'host'>();
+  const layerBounded: string[] = [];
+  for (const p of orderedProd) {
+    const layer = classifyRepoLayer(p);
+    if (layer !== 'other') {
+      if (!keptLayers.has(layer) && keptLayers.size >= 2) {
+        continue;
+      }
+      keptLayers.add(layer);
+    }
+    layerBounded.push(p);
+    if (layerBounded.length >= maxProd) break;
+  }
+
+  return [...layerBounded, ...rawTestAllowed.slice(0, 6)];
+}
+
 export function parsePlanSpecFromText(
   raw: string,
   fallbackNode?:
@@ -502,6 +704,7 @@ export function parsePlanSpecFromText(
       > &
         Partial<Pick<ProjectFeatureNodeView, 'microSpec'>>)
     | null,
+  scanFindings?: ReadonlyArray<Pick<ScanReportFinding, 'filePaths'>> | null,
 ): PlanSpecArtifact | null {
   const obj = extractTaggedJsonObject(raw, 'PLAN_SPEC_JSON');
   if (!obj) return null;
@@ -529,41 +732,6 @@ export function parsePlanSpecFromText(
   const antiBandAidCheck = neutralizeEmbeddedSlashCommands(
     String(obj.antiBandAidCheck ?? '').trim(),
   ).slice(0, 400);
-  const rawAllowedFiles = cleanRelFileList(obj.allowedFiles, 20);
-  const rawProdAllowed = rawAllowedFiles.filter((p) => !isLikelyTestRelPath(p));
-  const rawTestAllowed = rawAllowedFiles.filter((p) => isLikelyTestRelPath(p));
-  let cappedProdAllowed = rawProdAllowed;
-  if (rawProdAllowed.length > MAX_PLAN_ALLOWED_PROD_FILES) {
-    const nodePrefixes = [
-      ...(fallbackNode?.webPaths ?? []),
-      ...(fallbackNode?.cloudPaths ?? []),
-      ...(fallbackNode?.hostPaths ?? []),
-    ]
-      .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim().toLowerCase())
-      .filter(Boolean);
-    const inNodeSlice: string[] = [];
-    const outsideNodeSlice: string[] = [];
-    for (const p of rawProdAllowed) {
-      const lower = p.toLowerCase();
-      const hitsNode = nodePrefixes.some((pref) =>
-        pref.endsWith('/') ? lower.startsWith(pref) : lower === pref || lower.startsWith(`${pref}/`),
-      );
-      if (hitsNode) {
-        inNodeSlice.push(p);
-      } else {
-        outsideNodeSlice.push(p);
-      }
-    }
-    cappedProdAllowed = [...inNodeSlice, ...outsideNodeSlice].slice(0, MAX_PLAN_ALLOWED_PROD_FILES);
-  }
-  const allowedFiles = [...cappedProdAllowed, ...rawTestAllowed.slice(0, 6)];
-  const nonGoals = cleanStringList(obj.nonGoals, 8, 220);
-  const sevenStateContract = neutralizeEmbeddedSlashCommands(
-    String(obj.sevenStateContract ?? '').trim(),
-  ).slice(0, 480);
-  const targetedTests = cleanStringList(obj.targetedTests, 8, 240).filter(
-    (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
-  );
   const selectedFindingIndices: number[] = [];
   if (Array.isArray(obj.selectedFindingIndices)) {
     const seenIdx = new Set<number>();
@@ -575,6 +743,19 @@ export function parsePlanSpecFromText(
       if (selectedFindingIndices.length >= 8) break;
     }
   }
+  const rawAllowedFiles = cleanRelFileList(obj.allowedFiles, 20);
+  const allowedFiles = capPlanAllowedFiles(rawAllowedFiles, {
+    fallbackNode: fallbackNode ?? null,
+    scanFindings: scanFindings ?? null,
+    selectedFindingIndices,
+  });
+  const nonGoals = cleanStringList(obj.nonGoals, 8, 220);
+  const sevenStateContract = neutralizeEmbeddedSlashCommands(
+    String(obj.sevenStateContract ?? '').trim(),
+  ).slice(0, 480);
+  const targetedTests = cleanStringList(obj.targetedTests, 8, 240).filter(
+    (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
+  );
   const microSpecCardId =
     typeof obj.microSpecCardId === 'string' && obj.microSpecCardId.trim()
       ? neutralizeEmbeddedSlashCommands(obj.microSpecCardId.trim()).slice(0, 32)
@@ -712,6 +893,38 @@ export function parseImplementReportFromText(raw: string): ImplementReportArtifa
   };
 }
 
+export function parseDeferredFindingsList(
+  raw: unknown,
+  maxItems = 4,
+): DeferredOptimizationFindingItem[] {
+  const deferredFindings: DeferredOptimizationFindingItem[] = [];
+  if (!Array.isArray(raw)) return deferredFindings;
+  for (const item of raw.slice(0, maxItems)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const title = neutralizeEmbeddedSlashCommands(String(rec.title ?? '').trim()).slice(0, 180);
+    const filePaths = cleanRelFileList(rec.filePaths, 6);
+    if (!title || filePaths.length === 0) continue;
+    const surfRaw = String(rec.surface ?? 'boundary').toLowerCase();
+    const sevRaw = String(rec.severity ?? 'medium').toLowerCase();
+    deferredFindings.push({
+      title,
+      description: neutralizeEmbeddedSlashCommands(String(rec.description ?? title).trim()).slice(
+        0,
+        420,
+      ),
+      evidence: neutralizeEmbeddedSlashCommands(String(rec.evidence ?? '').trim()).slice(0, 260),
+      filePaths,
+      surface: (['ui_ux', 'cloud', 'host', 'tests', 'boundary'].includes(surfRaw)
+        ? surfRaw
+        : 'boundary') as 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary',
+      severity: sevRaw === 'high' || sevRaw === 'low' ? sevRaw : 'medium',
+      disposalTrack: rec.disposalTrack === 'ui_review_card' ? 'ui_review_card' : 'auto_fix',
+    });
+  }
+  return deferredFindings;
+}
+
 export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact | null {
   const obj = extractTaggedJsonObject(raw, 'REVIEW_VERDICT_JSON');
   if (!obj) return null;
@@ -719,12 +932,17 @@ export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact |
   const issues = cleanStringList(obj.issues, 10, 320);
   const verdict: 'PASS' | 'REWORK' =
     rawVerdict === 'REWORK' || (rawVerdict !== 'PASS' && issues.length > 0) ? 'REWORK' : 'PASS';
+  const hasDeterministicBlocker =
+    typeof obj.hasDeterministicBlocker === 'boolean' ? obj.hasDeterministicBlocker : undefined;
+  const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
   return {
     verdict,
     summary: neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 500),
     scopeOk: obj.scopeOk !== false,
     antiBandAidOk: obj.antiBandAidOk !== false,
+    ...(hasDeterministicBlocker !== undefined ? { hasDeterministicBlocker } : {}),
     issues,
+    ...(deferredFindings.length > 0 ? { deferredFindings } : {}),
   };
 }
 
@@ -735,12 +953,47 @@ export function parseTestVerdictFromText(raw: string): TestVerdictArtifact | nul
   const issues = cleanStringList(obj.issues, 10, 320);
   const verdict: 'PASS' | 'REWORK' =
     rawVerdict === 'REWORK' || (rawVerdict !== 'PASS' && issues.length > 0) ? 'REWORK' : 'PASS';
+  const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
   return {
     verdict,
     summary: neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 500),
     executedCommands: cleanStringList(obj.executedCommands, 8, 220),
     addedTests: cleanRelFileList(obj.addedTests, 12),
     issues,
+    ...(deferredFindings.length > 0 ? { deferredFindings } : {}),
+  };
+}
+
+export function parseEvolverDeclarativeCheck(
+  raw: unknown,
+): EvolverDeclarativeCheckSpec | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const pathPrefix = String(rec.pathPrefix ?? '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+    .trim()
+    .slice(0, 120);
+  const excludeRaw =
+    typeof rec.excludePathPrefix === 'string'
+      ? rec.excludePathPrefix
+          .replace(/\\/g, '/')
+          .replace(/^\.\//, '')
+          .replace(/^\/+/, '')
+          .trim()
+          .slice(0, 120)
+      : '';
+  const regexRaw = String(rec.regex ?? '').trim();
+  const reason = neutralizeEmbeddedSlashCommands(String(rec.reason ?? '').trim()).slice(0, 220);
+  if (!pathPrefix || !regexRaw || !reason) return null;
+  const check = isSafeRegexPattern(regexRaw);
+  if (!check.ok) return null;
+  return {
+    pathPrefix,
+    ...(excludeRaw ? { excludePathPrefix: excludeRaw } : {}),
+    regex: regexRaw,
+    reason,
   };
 }
 
@@ -768,32 +1021,10 @@ export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifa
     typeof obj.lessonRuleMarkdown === 'string' && obj.lessonRuleMarkdown.trim()
       ? neutralizeEmbeddedSlashCommands(obj.lessonRuleMarkdown.trim()).slice(0, 2000)
       : null;
-  const deferredFindings: NonNullable<EvolverFeedbackArtifact['deferredFindings']> = [];
-  if (Array.isArray(obj.deferredFindings)) {
-    for (const item of obj.deferredFindings.slice(0, 4)) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const title = neutralizeEmbeddedSlashCommands(String(rec.title ?? '').trim()).slice(0, 180);
-      const filePaths = cleanRelFileList(rec.filePaths, 6);
-      if (!title || filePaths.length === 0) continue;
-      const surfRaw = String(rec.surface ?? 'boundary').toLowerCase();
-      const sevRaw = String(rec.severity ?? 'medium').toLowerCase();
-      deferredFindings.push({
-        title,
-        description: neutralizeEmbeddedSlashCommands(String(rec.description ?? title).trim()).slice(
-          0,
-          420,
-        ),
-        evidence: neutralizeEmbeddedSlashCommands(String(rec.evidence ?? '').trim()).slice(0, 260),
-        filePaths,
-        surface: (['ui_ux', 'cloud', 'host', 'tests', 'boundary'].includes(surfRaw)
-          ? surfRaw
-          : 'boundary') as 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary',
-        severity: sevRaw === 'high' || sevRaw === 'low' ? sevRaw : 'medium',
-        disposalTrack: rec.disposalTrack === 'ui_review_card' ? 'ui_review_card' : 'auto_fix',
-      });
-    }
-  }
+  const lessonDeclarativeCheck = parseEvolverDeclarativeCheck(
+    obj.lessonDeclarativeCheck ?? obj.declarativeCheckJson,
+  );
+  const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
   return {
     nodeHealthScore,
     summary,
@@ -801,6 +1032,7 @@ export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifa
     lessonRootCause,
     lessonFixSummary,
     lessonRuleMarkdown,
+    ...(lessonDeclarativeCheck ? { lessonDeclarativeCheck } : {}),
     deferredFindings,
   };
 }
@@ -824,9 +1056,51 @@ export function updatePipelineStage(
       : createInitialPipelineStages();
   const idx = base.findIndex((s) => s.role === role);
   if (idx >= 0) {
-    base[idx] = { ...base[idx]!, ...patch, role };
+    const prev = base[idx]!;
+    const prevCumulative =
+      typeof prev.cumulativeDurationMs === 'number' && Number.isFinite(prev.cumulativeDurationMs)
+        ? prev.cumulativeDurationMs
+        : typeof prev.durationMs === 'number' && Number.isFinite(prev.durationMs)
+          ? prev.durationMs
+          : 0;
+    const addedDuration =
+      typeof patch.durationMs === 'number' && Number.isFinite(patch.durationMs) && patch.durationMs >= 0
+        ? patch.durationMs
+        : null;
+    const nextCumulative =
+      addedDuration !== null
+        ? prevCumulative + addedDuration
+        : prevCumulative > 0
+          ? prevCumulative
+          : prev.cumulativeDurationMs;
+    const prevAttempts =
+      typeof prev.attemptCount === 'number' && Number.isFinite(prev.attemptCount)
+        ? prev.attemptCount
+        : prev.sessionId
+          ? 1
+          : 0;
+    const nextAttempts =
+      patch.status === 'running' ? prevAttempts + 1 : prevAttempts || undefined;
+    base[idx] = {
+      ...prev,
+      ...patch,
+      role,
+      ...(nextCumulative !== undefined ? { cumulativeDurationMs: nextCumulative } : {}),
+      ...(nextAttempts !== undefined ? { attemptCount: nextAttempts } : {}),
+    };
   } else {
-    base.push({ role, round: 0, ...patch });
+    const initialAttempts = patch.status === 'running' ? 1 : undefined;
+    const initialCumulative =
+      typeof patch.durationMs === 'number' && Number.isFinite(patch.durationMs) && patch.durationMs >= 0
+        ? patch.durationMs
+        : undefined;
+    base.push({
+      role,
+      round: 0,
+      ...patch,
+      ...(initialCumulative !== undefined ? { cumulativeDurationMs: initialCumulative } : {}),
+      ...(initialAttempts !== undefined ? { attemptCount: initialAttempts } : {}),
+    });
   }
   return base;
 }
@@ -1022,7 +1296,7 @@ export function buildArchitectRolePrompt(opts: {
     ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
     '### 阶段 ② 方案 Agent 职责与反微补丁守则（隔离沙箱只读设计，严禁改文件）',
     '1. 你可以自由使用 `read_file` 或只读检索命令确认函数签名与调用点，但**严禁修改、新建或删除任何文件**（Cloud 将执行确定性零变更校验）。',
-    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断（上方 `scanReport.findings` 按 `0 .. N-1` 索引编号）与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，在 `<PLAN_SPEC_JSON>` 中用 `"selectedFindingIndices": [0]` 明确标注本轮覆盖的 `findings` 下标，并将 `allowedFiles` 生产代码文件严格收敛到 **1–4 个具体源码文件**（硬上限 **<= 5 个生产文件**，超出部分会被 Cloud 解析器自动截断；目标生产代码净增 `<= 250` 行，使阶段 ③ 能在 5–15 分钟内高质量交付）；**未被 `selectedFindingIndices` 选中的其余同切片问题将由 Cloud 在本阶段结束后立即自动去重入池，放心保持克制绝不丢单！**',
+    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断（上方 `scanReport.findings` 按 `0 .. N-1` 索引编号）与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，在 `<PLAN_SPEC_JSON>` 中用 `"selectedFindingIndices": [0]` 明确标注本轮覆盖的 `findings` 下标，并将 `allowedFiles` 生产代码文件严格收敛到 **1–3 个具体源码文件**（硬上限 **<= 3 个生产文件**，严禁写裸目录前缀如 `foo/`，严禁单轮同时横跨 `host/` + `apps/cloud/` + `apps/web/` 三层；目标生产代码净增 `<= 300` 行，使阶段 ③ 能在 5–12 分钟内高质量交付）；**未被 `selectedFindingIndices` 选中的其余同切片问题将由 Cloud 在本阶段结束后立即自动去重入池，放心保持克制绝不丢单！**',
     mustConsolidate
       ? '3. **强制架构收敛模式**：当前节点已触发架构收敛阈值，必须将 `changeKind` 设为 `"arch_consolidation"`，做状态单一真相源归并/减法，严禁再叠加散装锁或局部补丁。'
       : '3. 准确分类 `changeKind`：修改生产前端界面/交互升级用 `"ui_ux"`，跨多模块架构收敛用 `"arch_consolidation"`，确定性后端/适配/边界缺陷用 `"bug_boundary"`，纯补齐测试覆盖用 `"test_gap"`。',
@@ -1050,12 +1324,68 @@ export function buildImplementerRolePrompt(opts: {
   reworkRound: number;
   reworkSource?: 'reviewer' | 'tester' | 'gate' | null;
   reworkIssues?: string[];
+  deferredSameSliceTitles?: ReadonlyArray<string>;
+  currentDiffBudget?: {
+    prodNetAdditions: number;
+    maxNetAdditions: number;
+    totalAdditions: number;
+    totalDeletions: number;
+  } | null;
+  isResumedThread?: boolean;
 }): string {
   const isRework = opts.reworkRound > 0;
   const microSpecBlock = formatMicroSpecContextMarkdown(
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
   );
+  const deferredTitles = (opts.deferredSameSliceTitles ?? [])
+    .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
+    .filter(Boolean)
+    .slice(0, 6);
+  const reworkBudgetBlock =
+    isRework && opts.currentDiffBudget
+      ? [
+          `### 当前返工 Diff 预算纪律（当前生产代码净增 +${opts.currentDiffBudget.prodNetAdditions} / 上限 ${opts.currentDiffBudget.maxNetAdditions} 行；含测试总变更 +${opts.currentDiffBudget.totalAdditions}/-${opts.currentDiffBudget.totalDeletions}）`,
+          '- **精准微创返工**：仅围绕下方返工清单做最小根因收敛与既有辅助函数复用，**严禁借返工顺手大面积改写无关段落、堆砌冗余状态机，或把上方「已分流至待修池」的独立问题拉回本轮实现**！',
+          '',
+        ]
+      : [];
+  if (isRework && opts.isResumedThread) {
+    return [
+      `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer · 第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮热恢复返工) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+      `隔离分支：\`${opts.branchName || 'worktree'}\` · 功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
+      '你正在复用上轮同一隔离分支的热上下文线程（无需重新通读全仓与无关规范），请直接围绕下方返工清单做精准微创修复并快速自测收口。',
+      '',
+      `### 白名单与边界提醒`,
+      `- 生产代码白名单（\`allowedFiles\`）：${opts.planSpec.allowedFiles.map((f) => `\`${f}\``).join(', ') || '（沿用上轮契约）'}`,
+      ...(opts.planSpec.nonGoals.length > 0
+        ? [`- 严禁触碰（\`nonGoals\`）：${opts.planSpec.nonGoals.map((g) => neutralizeEmbeddedSlashCommands(g)).join('；')}`]
+        : []),
+      '',
+      ...(deferredTitles.length > 0
+        ? [
+            '### 本切片已分流至待修池的独立问题（本轮严禁顺手合并修改）',
+            ...deferredTitles.map((t, i) => `  ${i + 1}. ${t}`),
+            '',
+          ]
+        : []),
+      ...reworkBudgetBlock,
+      ...(opts.reworkIssues && opts.reworkIssues.length > 0
+        ? [
+            `### 返工清单（来自 ${opts.reworkSource === 'reviewer' ? '阶段 ④ 审核 Agent' : opts.reworkSource === 'tester' ? '阶段 ⑤ 测试 Agent' : '硬门禁验证器'}，请逐项彻底解决）`,
+            ...opts.reworkIssues.map((iss, i) => `  ${i + 1}. ${neutralizeEmbeddedSlashCommands(iss)}`),
+            '',
+          ]
+        : []),
+      '### 极速热返工收口纪律',
+      '1. 仅修改与上述返工清单直接相关的最小代码范围及配套单测，严禁越出 `allowedFiles` 白名单。',
+      '2. 仅运行 1–2 个直接相关的定向测试文件验证通过即立刻输出 `<IMPLEMENT_REPORT_JSON>`（切勿重跑全仓慢测或反复检查依赖路径）。',
+      '3. 严禁写入密钥字面量，严禁触发 `／handoff` 或 `／learn`。完成后在末尾必须输出 `<IMPLEMENT_REPORT_JSON>`：',
+      '<IMPLEMENT_REPORT_JSON>',
+      '{"summary":"简明中文返工修复摘要","touchedFiles":["实际改动文件路径"],"selfTestNotes":"自测命令与结果"}',
+      '</IMPLEMENT_REPORT_JSON>',
+    ].join('\n');
+  }
   return [
     `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer${isRework ? ` · 第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮返工` : ''}) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `隔离分支：\`${opts.branchName || 'worktree'}\` · 功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
@@ -1065,7 +1395,15 @@ export function buildImplementerRolePrompt(opts: {
     neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
     '```',
     '',
+    ...(deferredTitles.length > 0
+      ? [
+          '### 本切片已分流至待修池的独立问题（本轮严禁顺手合并修改，保持单轮单一根因克制）',
+          ...deferredTitles.map((t, i) => `  ${i + 1}. ${t}`),
+          '',
+        ]
+      : []),
     ...(microSpecBlock ? [microSpecBlock, ''] : []),
+    ...reworkBudgetBlock,
     ...(isRework && opts.reworkIssues && opts.reworkIssues.length > 0
       ? [
           `### 返工清单（来自 ${opts.reworkSource === 'reviewer' ? '阶段 ④ 审核 Agent' : opts.reworkSource === 'tester' ? '阶段 ⑤ 测试 Agent' : '硬门禁验证器'}，请逐项彻底解决）`,
@@ -1081,7 +1419,7 @@ export function buildImplementerRolePrompt(opts: {
     opts.planSpec.changeKind === 'ui_ux'
       ? '2. **显性 UI 轨道与 Zero-Stub 铁律**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`.css`），全部颜色使用语义 CSS 变量以兼容 6 套主题；严守七态矩阵、Zero-Stub（每个可见按钮真实接通命令与失败回滚，未闭环入口隐藏）、同模块邻卡护栏、Desktop + `320px/375px` 无溢出、`.v5-mobile-icon-dock` 5 子节点与 IME `isComposing || keyCode === 229` 红线；严查 React `useEffect` 依赖数组避免自取消/旧闭包泄漏。'
       : '2. 保持修改克制精准（生产代码净增严控在方案预算内），严格遵守本切片微规格卡的七态边界与同模块邻卡护栏，严守 `pgSafeJson`、跨平台（Windows/POSIX）兼容、禁止 Cloud 使用 `node:fs` 访问宿主机仓库等工程红线。',
-    '3. **快测内环直出（避免耗时过长）**：新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；自测阶段**仅运行与本次改动直接相关的 1–2 个定向测试文件或单个 Go 子包**（例如 `pnpm --filter @cc-agent/web exec vitest run <目标.test.tsx>` 或 `go -C host test ./internal/<pkg>`），把完整模块测试集与跨文件回归留给阶段 ⑤ 测试 Agent 和 Gate 4 执行（严禁跑全仓测试或慢速浏览器 E2E）。**严禁在定向测试通过后反复统计文件总行数（如 `wc -l` / `Get-Content .Count`）或为凑行数预算反复删空行、压缩注释！** Cloud Gate 3 预算仅考核 Git Diff 生产代码净变更且测试文件完全豁免，定向自测全绿后请立即输出 `<IMPLEMENT_REPORT_JSON>` 收口。',
+    '3. **快测内环直出（避免耗时过长）**：隔离 Worktree 已挂载共享 `node_modules` 并预复制 `@cc-agent/protocol` 构建产物；自测阶段**仅运行与本次改动直接相关的 1–2 个定向测试文件或单个 Go 子包**（例如 `pnpm --filter @cc-agent/web exec vitest run <目标.test.tsx>` 或 `go -C host test ./internal/<pkg>`），若 Windows 沙箱限制跨目录链接访问导致单测命令受阻，请勿反复重试绕过，直接静态核对类型/逻辑并立即交由阶段 ⑤ 测试 Agent 与宿主机侧 Gate 4 完整执行。**严禁在定向测试通过后反复统计文件总行数（如 `wc -l` / `Get-Content .Count`）或为凑行数预算反复删空行、压缩注释！** Cloud Gate 3 预算仅考核 Git Diff 生产代码净变更且测试文件完全豁免，定向自测通过后请立即输出 `<IMPLEMENT_REPORT_JSON>` 收口。',
     '4. 严禁写入密钥字面量，严禁触发 `／handoff` 或 `／learn`。完成后在末尾必须输出 `<IMPLEMENT_REPORT_JSON>`：',
     '<IMPLEMENT_REPORT_JSON>',
     '{"summary":"简明中文修复摘要","touchedFiles":["实际改动文件路径"],"selfTestNotes":"自测命令与结果"}',
@@ -1099,9 +1437,22 @@ export function buildReviewerRolePrompt(opts: {
   diffExcerpt: string;
   outOfScopeFiles: string[];
   reworkRound: number;
+  reviewerReworkRound?: number;
+  deferredSameSliceTitles?: ReadonlyArray<string>;
+  currentDiffBudget?: {
+    prodNetAdditions: number;
+    maxNetAdditions: number;
+    totalAdditions: number;
+    totalDeletions: number;
+  } | null;
   priorApprovalContext?: {
     approvedRound: number;
     reworkSource: 'tester' | 'gate';
+    reworkIssues: string[];
+    deltaChangedFiles: string[];
+  } | null;
+  priorReviewerReworkContext?: {
+    previousRound: number;
     reworkIssues: string[];
     deltaChangedFiles: string[];
   } | null;
@@ -1110,7 +1461,12 @@ export function buildReviewerRolePrompt(opts: {
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
   );
+  const deferredTitles = (opts.deferredSameSliceTitles ?? [])
+    .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
+    .filter(Boolean)
+    .slice(0, 6);
   const priorCtx = opts.priorApprovalContext ?? null;
+  const priorRevCtx = !priorCtx ? (opts.priorReviewerReworkContext ?? null) : null;
   const incrementalReviewBlock = priorCtx
     ? [
         '### 增量复审契约（防移动球门铁律）',
@@ -1128,7 +1484,45 @@ export function buildReviewerRolePrompt(opts: {
         '- **增量复审红线**：请聚焦核查上述返工问题是否已根治，以及增量改动文件是否引入新回归或越界。**严禁「移动球门」**：对于上次已判 `PASS` 且本轮哈希未变的文件，除非存在确定性安全漏洞、编译/运行时崩溃或与本轮增量改动直接冲突，**禁止再以个人偏好、边缘假设或新想法重新打回**！',
         '',
       ]
-    : [];
+    : priorRevCtx
+      ? [
+          `### 审核返工增量验收冻结契约（第 ${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮 · 严禁移动球门与范围雪球）`,
+          `- 上一轮（第 ${priorRevCtx.previousRound} 轮）审核打回清单已冻结为以下 ${Math.max(1, priorRevCtx.reworkIssues.length)} 项：`,
+          ...(priorRevCtx.reworkIssues.length > 0
+            ? priorRevCtx.reworkIssues.map(
+                (iss, i) => `  ${i + 1}. ${neutralizeEmbeddedSlashCommands(iss)}`,
+              )
+            : ['  1. 核验上一轮审核打回意见是否已实质修复']),
+          `- 相比第 ${priorRevCtx.previousRound} 轮盲审快照，本轮返工**实际发生变更的文件**为：${
+            priorRevCtx.deltaChangedFiles.length > 0
+              ? priorRevCtx.deltaChangedFiles.map((f) => `\`${f}\``).join(', ')
+              : '（无新增文件哈希变化，请核验返工说明与现有实现）'
+          }`,
+          '- **验收清单冻结铁律**：本轮复审**仅验收两件事**：(a) 上述第 ' +
+            `${priorRevCtx.previousRound} 轮打回清单是否已实质解决；(b) 本轮增量改动是否引入**确定性 P0 阻断回归**（编译/运行时崩溃、数据损坏、越界文件、\`AGENTS.md\` 安全/架构硬红线违例、React \`useEffect\` 死循环/自取消，或 \`planSpec.rootCause\` 主功能完全失效）。`,
+          '- **严禁滚雪球扩围**：凡是上一轮未提出的次级高阶并发假设（如极端多重请求双失败叠加乱序）、锦上添花交互细节或历史旁路边界，**绝对禁止借此继续判 `"REWORK"`**！请一律设 `"verdict": "PASS"`、`"hasDeterministicBlocker": false`，并把这些次级发现结构化写入 `"deferredFindings"` 数组，由云端自动入池排期！',
+          '',
+        ]
+      : [];
+  const effectiveReviewerRound = opts.reviewerReworkRound ?? opts.reworkRound;
+  const finalRoundGuardBlock =
+    effectiveReviewerRound >= MAX_PIPELINE_REWORK_ROUNDS
+      ? [
+          `### 最终轮防误毁沙箱规则（第 ${effectiveReviewerRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）`,
+          '- 本轮已是返工上限前的最后一次审核；**再次输出 `"verdict": "REWORK"` 且 `"hasDeterministicBlocker": true` 将直接销毁整个隔离沙箱及全部已完成代码并跳过 ⑤ 定向测试与四重硬门禁**。',
+          '- 只要 `planSpec.rootCause` 与上轮核心阻断项已实质解决、无越界文件、无确定性崩溃/数据损坏/安全红线违例，请务必输出 `"verdict": "PASS"` 与 `"hasDeterministicBlocker": false`，让真实编译器、定向测试和四重硬门禁做客观把关，并将剩余次级边界写入 `"deferredFindings"` 转入待修池！',
+          '',
+        ]
+      : [];
+  const budget = opts.currentDiffBudget ?? null;
+  const diffBudgetWarnBlock =
+    budget && budget.maxNetAdditions > 0 && budget.prodNetAdditions >= Math.floor(budget.maxNetAdditions * 0.65)
+      ? [
+          `### ⚠ 生产代码净增预算警戒（当前生产净增 +${budget.prodNetAdditions} / 上限 ${budget.maxNetAdditions} 行；含测试 +${budget.totalAdditions}/-${budget.totalDeletions}）`,
+          '- 本轮生产改动规模已逼近或超出单轮克制预算，**严禁再提出会导致大面积扩写、新增跨入口子系统或拉入已分流功能的非阻断修改要求**；次级优化必须放入 `"deferredFindings"` 交由后续独立单卡实施。',
+          '',
+        ]
+      : [];
   return [
     `【6 角色多 Agent 自优化 · 阶段 ④ 审核 Agent (Reviewer · 独立盲审只读) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 当前返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
@@ -1139,8 +1533,17 @@ export function buildReviewerRolePrompt(opts: {
     neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
     '```',
     '',
+    ...(deferredTitles.length > 0
+      ? [
+          '### 本切片已分流至待修池的独立问题（非本轮验收范围，严禁以此未实现为由判 REWORK）',
+          ...deferredTitles.map((t, i) => `  ${i + 1}. ${t}`),
+          '',
+        ]
+      : []),
     ...(microSpecBlock ? [microSpecBlock, ''] : []),
     ...incrementalReviewBlock,
+    ...finalRoundGuardBlock,
+    ...diffBudgetWarnBlock,
     ...(opts.outOfScopeFiles.length > 0
       ? [
           `### ⚠ Cloud 确定性范围告警：发现超出 allowedFiles 白名单的生产文件：${opts.outOfScopeFiles.map((f) => `\`${f}\``).join(', ')}`,
@@ -1158,12 +1561,15 @@ export function buildReviewerRolePrompt(opts: {
     '### 阶段 ④ 审核 Agent 四轴红线检查（隔离沙箱纯静态只读盲审，严禁改文件/跑测试）',
     '0. **纯静态盲审红线（严禁跑测试/编译！）**：本隔离 Worktree 采用 `skipSetupScript: true` 创建（未安装局部 `apps/web/node_modules`），你是**纯静态代码/Diff 盲审角色**，仅允许使用 `read_file` 或只读检索命令（`git diff` / `rg` / `Select-String`）核实上下文，**严禁执行 `vitest` / `tsc` / `pnpm test` / `pnpm typecheck` / `go test` 等测试或编译命令**（全部动态测试与类型检查均由阶段 ⑤ 测试 Agent 与 Gate 4 负责），且**严禁修改、新建或删除任何文件**（Cloud 将在阶段结束时对比全文件补丁 SHA-256 哈希，任何改动都会导致本轮直接中止）。注意：测试文件与前端方案配套的 `apps/web/src/styles/theme.css` 属于白名单合法配套，不判越界。',
     '1. **契约与范围轴**：改动是否严格解决 `planSpec.rootCause`、遵守 `allowedFiles` 与 `nonGoals`？如为 `ui_ux` 方案，是否包含真实可见的前端生产组件改进（而非仅交测试文件）？',
-    '2. **微规格卡七态 / Zero-Stub / 邻卡护栏轴**：是否遗漏微规格卡涉及的七态边界（Empty/Loading/Error-Recoverable/Offline/Guarded）？是否存在未接线的假按钮/Stub？是否意外破坏同模块邻卡的不变量（如默认时间线视图回执外露、队列单调修订等）？',
+    '2. **微规格卡七态 / Zero-Stub / 邻卡护栏轴（严格限定在 `planSpec` 触及范围内）**：仅针对 `planSpec` 本次改动实际触及的入口与状态流核查七态边界与 Zero-Stub（是否存在未接线的假按钮/Stub、是否破坏同模块邻卡不变量）；**严禁要求本轮顺手实现本切片微规格卡中其他未触及子功能或上方已分流至待修池的独立问题**！',
     '3. **反微补丁与生命周期缺陷轴**：是否真正完成根因收敛而非叠加散装锁？重点审查 React `useEffect` 依赖数组（避免把 loading 状态放进依赖并同步 `setLoading(true)` 导致 cleanup 自取消、避免遗漏派生状态导致监听旧闭包泄漏）、异步竞态与内存/事件监听清理。',
     '4. **安全与边界轴**：是否违反 `AGENTS.md` 红线（Cloud 禁 `node:fs`、JSONB 需 `pgSafeJson`、IME 229、6 主题语义变量、320px/375px 移动端可达性、跨平台路径）？',
-    '5. 如存在确定性阻断问题且未超返工上限，请给出具体文件名/行号与可执行返工点并判 `"REWORK"`；若整体扎实符合方案契约与微规格卡则判 `"PASS"`（切勿吹毛求疵无谓打回）。在回复末尾必须输出：',
+    '5. **阻断分级与次级发现分流（防范围雪球核心）**：',
+    '   - 仅当存在**确定性 P0 阻断缺陷**（`planSpec.rootCause` 主需求未解决、编译/运行时确定性崩溃或数据损坏、越界文件、安全/硬红线违例、或上一轮打回项未闭环）时，才判 `"verdict": "REWORK"` 并设 `"hasDeterministicBlocker": true`（`issues` 精炼控制在 1–4 条可执行修改点）。',
+    '   - 若主方案扎实闭合，但你额外发现值得跟进的**次级并发边界、极端双失败场景或体验打磨建议**，请**不要因此判 `REWORK` 拖垮本轮**——直接判 `"verdict": "PASS"`、设 `"hasDeterministicBlocker": false`，并把这些次级发现填入 `"deferredFindings"`（最多 3 条，须附真实 `filePaths`），由云端自动沉淀进「待优化问题池」排期！',
+    '   在回复末尾必须输出：',
     '<REVIEW_VERDICT_JSON>',
-    '{"verdict":"PASS | REWORK","scopeOk":true,"antiBandAidOk":true,"summary":"审核结论摘要","issues":["仅当 REWORK 时填写具体问题与修改要求"]}',
+    '{"verdict":"PASS | REWORK","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":false,"summary":"审核结论摘要","issues":["仅当 REWORK 时填写 1-4 条确定性阻断问题与修改要求"],"deferredFindings":[{"title":"可选：次级边界问题标题","description":"具体场景与建议","evidence":"file.ts:123","filePaths":["真实相对路径"],"surface":"ui_ux|cloud|host|tests|boundary","severity":"medium"}]}',
     '</REVIEW_VERDICT_JSON>',
   ].join('\n');
 }
@@ -1177,6 +1583,7 @@ export function buildTesterRolePrompt(opts: {
   touchedFiles: string[];
   recommendedTestCommands: string[];
   reworkRound: number;
+  remainingTesterReworkRounds?: number;
 }): string {
   const activeCard = opts.activeMicroSpecCard ?? opts.featureNode.microSpec ?? null;
   const safeCommands = Array.from(
@@ -1188,9 +1595,22 @@ export function buildTesterRolePrompt(opts: {
     .filter((c) => c.trim() && !isForbiddenPerSliceSlowE2eCommand(c))
     .slice(0, 6);
   const microSpecBlock = formatMicroSpecContextMarkdown(activeCard, opts.siblingMicroSpecs);
+  const remainingTesterBudget =
+    typeof opts.remainingTesterReworkRounds === 'number'
+      ? Math.max(0, opts.remainingTesterReworkRounds)
+      : MAX_TESTER_REWORK_ROUNDS;
+  const testerBudgetGuard =
+    remainingTesterBudget === 0
+      ? [
+          '### ⚠ 测试返工配额终局护栏（剩余测试返工机会：0 轮）',
+          '- 当前已无剩余测试返工配额。请聚焦运行**既有回归测试与本轮已实现行为的定向验证**，确保编译器与全量相关回归真实通过；',
+          '- **严禁向测试文件中写入并残留尚未在生产代码实现的全新推测性对抗用例（这会直接导致 Gate 4 必败并销毁已验证改动）**！如发现值得后续拓展的边缘场景，请保持测试套件全绿并把该场景结构化写入 `"deferredFindings"` 入池排期！',
+          '',
+        ]
+      : [];
   return [
     `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · Tier-1 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
-    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
+    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}（剩余独立测试返工预算：${remainingTesterBudget}/${MAX_TESTER_REWORK_ROUNDS}）`,
     '',
     '### 方案契约与本次触及文件',
     `- 改动类型：\`${opts.planSpec.changeKind}\` — ${neutralizeEmbeddedSlashCommands(opts.planSpec.title)}`,
@@ -1198,6 +1618,7 @@ export function buildTesterRolePrompt(opts: {
     `- 已改动文件：${opts.touchedFiles.map((f) => `\`${f}\``).join(', ')}`,
     '',
     ...(microSpecBlock ? [microSpecBlock, ''] : []),
+    ...testerBudgetGuard,
     '### 推荐执行的 Tier-1 模块级定向验证命令（严禁运行全仓慢速 Playwright/浏览器 E2E）',
     ...(safeCommands.length > 0
       ? safeCommands.map((c) => `  - \`${c}\``)
@@ -1209,7 +1630,7 @@ export function buildTesterRolePrompt(opts: {
     '3. 运行上述 Tier-1 定向单测与 `pnpm typecheck`。若测试暴露出生产代码真实缺陷或编译失败，严禁自己改生产代码，改输出 `"verdict": "REWORK"` 并在 `issues` 中附上确切报错以打回阶段 ③ 修复 Agent！',
     '4. 完成后在回复末尾输出 `<TEST_VERDICT_JSON>`：',
     '<TEST_VERDICT_JSON>',
-    '{"verdict":"PASS | REWORK","summary":"测试覆盖与运行结论","executedCommands":["实际执行的命令"],"addedTests":["新增或更新的测试文件"],"issues":["仅当 REWORK 时填写具体失败信息"]}',
+    '{"verdict":"PASS | REWORK","summary":"测试覆盖与运行结论","executedCommands":["实际执行的命令"],"addedTests":["新增或更新的测试文件"],"issues":["仅当 REWORK 时填写具体失败信息"],"deferredFindings":[{"title":"可选：延后拓展的边缘测试/边界问题","description":"场景说明","evidence":"file.ts:123","filePaths":["真实相对路径"],"surface":"tests|boundary","severity":"low"}]}',
     '</TEST_VERDICT_JSON>',
   ].join('\n');
 }
@@ -1240,11 +1661,11 @@ export function buildEvolverRolePrompt(opts: {
     '',
     '### 阶段 ⑥ 反馈 Agent 要求（只读、无需调用工具、单轮直接输出 JSON，严禁改文件）',
     '1. 评估本次修复后该功能节点的健康评分（`nodeHealthScore: 0-100`）与简明中文收口摘要（`summary`）。',
-    '2. 仅当本次经历了审核/测试返工（`reworkRound > 0`）或提炼出跨会话可复用的工程护栏时，填写 `lessonTitle` / `lessonRootCause` / `lessonFixSummary` / `lessonRuleMarkdown` 反哺记忆库；日常普通修复置为 `null`（绝不制造碎片规则）。',
+    '2. 仅当本次经历了审核/测试返工（`reworkRound > 0`）或提炼出跨会话可复用的工程护栏时，填写 `lessonTitle` / `lessonRootCause` / `lessonFixSummary` / `lessonRuleMarkdown` 反哺记忆库（严守 L5 Propose-Only，仅生成 `proposed` 待审提案）；若该教训可表达为**无回溯风险的确定性静态正则守卫**，可额外填写 `lessonDeclarativeCheck`（否则置为 `null`）；日常普通修复上述字段全部置为 `null`（绝不制造碎片规则）。',
     '3. 仅当上游扫描顺带发现**位于其他功能节点/文件**的高价值待修项时才填入 `deferredFindings`；严禁对本次已修改的同一批文件再生成细碎尾随问题！',
     '4. 直接输出 `<EVOLVER_FEEDBACK_JSON>`：',
     '<EVOLVER_FEEDBACK_JSON>',
-    '{"nodeHealthScore":92,"summary":"面向用户的简明优化成果总结","lessonTitle":null,"lessonRootCause":null,"lessonFixSummary":null,"lessonRuleMarkdown":null,"deferredFindings":[]}',
+    '{"nodeHealthScore":92,"summary":"面向用户的简明优化成果总结","lessonTitle":null,"lessonRootCause":null,"lessonFixSummary":null,"lessonRuleMarkdown":null,"lessonDeclarativeCheck":null,"deferredFindings":[]}',
     '</EVOLVER_FEEDBACK_JSON>',
   ].join('\n');
 }

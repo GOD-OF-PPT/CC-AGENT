@@ -1,0 +1,975 @@
+import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { generateTotpCode } from '../src/auth/totp.js';
+import { CC_AGENT_BUILTIN_L3_ATOMIC_SLICES } from '../src/learning/featureTree.js';
+import {
+  MAX_PLAN_ALLOWED_PROD_FILES,
+  MAX_TESTER_REWORK_ROUNDS,
+  buildImplementerRolePrompt,
+  buildTesterRolePrompt,
+  capPlanAllowedFiles,
+  containsAnyMultiAgentTag,
+  createInitialPipelineStages,
+  parseEvolverFeedbackFromText,
+  parsePlanSpecFromText,
+  parseScanReportFromText,
+  parseTestVerdictFromText,
+  repairUnclosedTrailingDelimiters,
+  updatePipelineStage,
+} from '../src/learning/multiAgentPipeline.js';
+import { startCloudServer, type RunningCloudServer } from '../src/server.js';
+
+function extractCookie(setCookie: string | null, name: string): string | null {
+  if (!setCookie) return null;
+  const match = setCookie.match(new RegExp(`${name}=([^;]+)`));
+  return match ? `${name}=${match[1]}` : null;
+}
+
+describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
+  it('O-1/O-2/O-5/O-6/O-7 unit guards: unclosed brace repair, <=3 concrete/2-layer cap, hot-resume prompt, tester 0-budget guard, declarativeCheck validation, and cumulative stage telemetry', () => {
+    // O-1: Droid-style missing single outer `}` before closing XML tag is conservatively repaired
+    const droidMissingBrace =
+      '已完成扫描\n<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":72,"summary":"发现 1 项问题","findings":[{"title":"预算截断","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/context/service.ts"],"evidence":"service.ts:464","description":"中文截断"}]</SCAN_REPORT_JSON>';
+    const repairedScan = parseScanReportFromText(droidMissingBrace);
+    expect(repairedScan).toBeTruthy();
+    expect(repairedScan?.verdict).toBe('NEEDS_OPTIMIZATION');
+    expect(repairedScan?.findings).toHaveLength(1);
+    expect(repairedScan?.findings[0]?.title).toBe('预算截断');
+
+    // Mid-string truncation or >2 missing nesting levels MUST refuse to fabricate
+    expect(repairUnclosedTrailingDelimiters('{"verdict":"NEEDS_OPTIMIZATION","summary":"unclosed')).toBeNull();
+    expect(repairUnclosedTrailingDelimiters('{"a":{"b":{"c":1')).toBeNull();
+
+    // O-1: containsAnyMultiAgentTag detects all 6-role tags & legacy tags
+    expect(containsAnyMultiAgentTag('<PLAN_SPEC_JSON>{}</PLAN_SPEC_JSON>')).toBe(true);
+    expect(containsAnyMultiAgentTag('```REVIEW_VERDICT_JSON\n{}\n```')).toBe(true);
+    expect(containsAnyMultiAgentTag('<EVOLVER_FEEDBACK_JSON>{}</EVOLVER_FEEDBACK_JSON>')).toBe(true);
+    expect(containsAnyMultiAgentTag('plain text without tags')).toBe(false);
+
+    // O-2: capPlanAllowedFiles expands bare directory prefixes, limits to <=2 runtime layers and <=3 prod files
+    expect(MAX_PLAN_ALLOWED_PROD_FILES).toBe(3);
+    const slicePwa = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find(
+      (n) => n.nodeKey === 'observability.pwa-themes-modals.mobile-touch-sw-cache',
+    )!;
+    const expanded = capPlanAllowedFiles(
+      ['apps/web/src/features/pwa/', 'apps/web/public/sw.js', 'apps/web/src/features/pwa/sw.test.ts'],
+      {
+        fallbackNode: slicePwa,
+        scanFindings: [
+          {
+            filePaths: [
+              'apps/web/src/features/pwa/swRegistration.ts',
+              'apps/web/src/features/pwa/AddToHomeScreenGuide.tsx',
+            ],
+          },
+        ],
+        selectedFindingIndices: [0],
+      },
+    );
+    expect(expanded).not.toContain('apps/web/src/features/pwa/');
+    expect(expanded).toContain('apps/web/src/features/pwa/swRegistration.ts');
+    expect(expanded).toContain('apps/web/public/sw.js');
+    expect(expanded).toContain('apps/web/src/features/pwa/sw.test.ts');
+    expect(expanded.filter((f) => !f.endsWith('.test.ts')).length).toBeLessThanOrEqual(3);
+
+    // 3-layer mega-plan (host + cloud + web) must be trimmed to <=2 layers and <=3 prod files
+    const threeLayerPlan = parsePlanSpecFromText(
+      `<PLAN_SPEC_JSON>${JSON.stringify({
+        changeKind: 'bug_boundary',
+        title: '三层跨仓大包裁剪测试',
+        rootCause: 'test',
+        antiBandAidCheck: 'test',
+        allowedFiles: [
+          'apps/cloud/src/models/routes.ts',
+          'host/internal/adapters/manager.go',
+          'apps/web/src/features/workbench/composer/ModelPicker.tsx',
+          'apps/web/src/App.tsx',
+        ],
+        nonGoals: ['不跨三层'],
+        sevenStateContract: 'ready',
+        targetedTests: [],
+      })}</PLAN_SPEC_JSON>`,
+    );
+    expect(threeLayerPlan).toBeTruthy();
+    const layers = new Set(
+      threeLayerPlan!.allowedFiles.map((f) =>
+        f.startsWith('apps/web/') ? 'web' : f.startsWith('apps/cloud/') ? 'cloud' : 'host',
+      ),
+    );
+    expect(layers.size).toBeLessThanOrEqual(2);
+    expect(threeLayerPlan!.allowedFiles.length).toBeLessThanOrEqual(3);
+
+    // O-5: Hot-resume Implementer prompt is lean and explicitly signals thread reuse
+    const fakeNodeView = {
+      id: 'v_test',
+      projectId: 'prj_test',
+      ...slicePwa,
+      healthStatus: 'unscanned' as const,
+      healthScore: 100,
+      scanCount: 0,
+      repairCount: 0,
+      consecPatchCount: 0,
+      consecFailCount: 0,
+      openFindingsCount: 0,
+      recentErrorSignals: 0,
+      cooldownUntil: null,
+      inCooldown: false,
+      lastScannedAt: null,
+      lastRunId: null,
+      lastSummary: '',
+      updatedAt: new Date().toISOString(),
+    };
+    const resumedImplPrompt = buildImplementerRolePrompt({
+      projectName: 'CC-AGENT',
+      branchName: 'agent/t-opt-1',
+      featureNode: fakeNodeView,
+      planSpec: threeLayerPlan!,
+      reworkRound: 1,
+      reworkSource: 'reviewer',
+      reworkIssues: ['修复空值保护'],
+      isResumedThread: true,
+    });
+    expect(resumedImplPrompt).toContain('热恢复返工');
+    expect(resumedImplPrompt).toContain('修复空值保护');
+    expect(resumedImplPrompt).not.toContain('### 阶段 ② 方案 Agent 批准的改动契约');
+
+    // O-6: Tester 0-budget guard prompt + deferredFindings parsing
+    expect(MAX_TESTER_REWORK_ROUNDS).toBe(1);
+    const zeroBudgetTesterPrompt = buildTesterRolePrompt({
+      projectName: 'CC-AGENT',
+      featureNode: fakeNodeView,
+      planSpec: threeLayerPlan!,
+      touchedFiles: ['apps/cloud/src/models/routes.ts'],
+      recommendedTestCommands: ['pnpm typecheck'],
+      reworkRound: 2,
+      remainingTesterReworkRounds: 0,
+    });
+    expect(zeroBudgetTesterPrompt).toContain('剩余测试返工机会：0 轮');
+    expect(zeroBudgetTesterPrompt).toContain('deferredFindings');
+
+    const parsedTestWithDeferred = parseTestVerdictFromText(
+      `<TEST_VERDICT_JSON>${JSON.stringify({
+        verdict: 'PASS',
+        summary: '既有与本轮测试全绿',
+        executedCommands: ['vitest'],
+        addedTests: [],
+        issues: [],
+        deferredFindings: [
+          {
+            title: '补充中文句末标点斜杠中和用例',
+            description: '后续单卡拓展标点集合',
+            evidence: 'apps/cloud/src/context/ledger.ts:23',
+            filePaths: ['apps/cloud/src/context/ledger.ts'],
+            surface: 'tests',
+            severity: 'low',
+          },
+        ],
+      })}</TEST_VERDICT_JSON>`,
+    );
+    expect(parsedTestWithDeferred?.deferredFindings).toHaveLength(1);
+
+    // O-7: Evolver declarativeCheck validation accepts safe regex and rejects nested-quantifier ReDoS
+    const validEvolver = parseEvolverFeedbackFromText(
+      `<EVOLVER_FEEDBACK_JSON>${JSON.stringify({
+        nodeHealthScore: 94,
+        summary: '已收敛',
+        lessonTitle: '禁止直接绕过 safeRegex',
+        lessonRootCause: '手写正则失控',
+        lessonFixSummary: '统一经安全校验',
+        lessonRuleMarkdown: '统一使用安全校验器',
+        lessonDeclarativeCheck: {
+          pathPrefix: 'apps/cloud/src/learning/',
+          regex: 'limit\\(500\\)',
+          reason: '禁止硬编码 500 条流式事件截断',
+        },
+        deferredFindings: [],
+      })}</EVOLVER_FEEDBACK_JSON>`,
+    );
+    expect(validEvolver?.lessonDeclarativeCheck).toMatchObject({
+      pathPrefix: 'apps/cloud/src/learning/',
+      regex: 'limit\\(500\\)',
+    });
+
+    const redosEvolver = parseEvolverFeedbackFromText(
+      `<EVOLVER_FEEDBACK_JSON>${JSON.stringify({
+        nodeHealthScore: 91,
+        summary: '已收敛',
+        lessonTitle: '危险正则必须过滤',
+        lessonRuleMarkdown: '保留文档教训但丢弃危险正则',
+        lessonDeclarativeCheck: {
+          pathPrefix: 'apps/cloud/src/',
+          regex: '(a+)+$',
+          reason: 'ReDoS',
+        },
+        deferredFindings: [],
+      })}</EVOLVER_FEEDBACK_JSON>`,
+    );
+    expect(redosEvolver?.lessonTitle).toBe('危险正则必须过滤');
+    expect(redosEvolver?.lessonDeclarativeCheck).toBeUndefined();
+
+    // O-7: updatePipelineStage accumulates cumulativeDurationMs & attemptCount across rework rounds
+    let stages = createInitialPipelineStages();
+    stages = updatePipelineStage(stages, 'implementer', { status: 'running', round: 0, sessionId: 's0' });
+    stages = updatePipelineStage(stages, 'implementer', { status: 'passed', round: 0, durationMs: 1200 });
+    stages = updatePipelineStage(stages, 'implementer', { status: 'running', round: 1, sessionId: 's1' });
+    stages = updatePipelineStage(stages, 'implementer', { status: 'passed', round: 1, durationMs: 2500 });
+    stages = updatePipelineStage(stages, 'implementer', { status: 'running', round: 2, sessionId: 's2' });
+    stages = updatePipelineStage(stages, 'implementer', { status: 'passed', round: 2, durationMs: 1800 });
+    const implStage = stages.find((s) => s.role === 'implementer');
+    expect(implStage?.durationMs).toBe(1800);
+    expect(implStage?.cumulativeDurationMs).toBe(5500);
+    expect(implStage?.attemptCount).toBe(3);
+  });
+
+  it('O-1..O-7 end-to-end: >500 single-token deltas zero-truncation, Architect full-prompt failover, Implementer hot-resume & cold fallback, pre-review Gate 3 bounce, decoupled Tester repair, peak abort diff, and merged_manual completedAt preservation', async () => {
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-opt-v2-hardening-secret-32!!',
+      bootstrapToken: 'test-optv2-bootstrap',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T>(
+      pathname: string,
+      opts: { method?: string; body?: unknown } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = {};
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    let hostWs: WebSocket | null = null;
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'test-optv2-bootstrap', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-optv2-bootstrap',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'OPTV2-HOST' },
+      });
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'OPTV2-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.35',
+          defaultCloneRoot: '/tmp/repos',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+      const deviceToken = exchanged.data.deviceToken;
+
+      let seqCounter = 1;
+      let mockDiffFiles: Array<{
+        path: string;
+        status: string;
+        additions: number;
+        deletions: number;
+        patch: string;
+      }> = [];
+
+      interface ScriptStep {
+        status?: 'idle' | 'failed';
+        text: string;
+        /** When > 0, emit text split into >= N single-token delta host_events (reproducing Codex streaming) */
+        deltaChunkSize?: number;
+        preToolCalls?: number;
+        setDiff?: typeof mockDiffFiles;
+        externalThreadId?: string;
+        onStart?: (p: {
+          sessionId?: string;
+          harness?: string;
+          model?: string;
+          resumeThreadId?: string;
+          initialPrompt?: string;
+        }) => void;
+      }
+
+      let scriptQueue: ScriptStep[] = [];
+      const startedSessions: Array<{
+        sessionId: string;
+        harness: string;
+        model: string;
+        resumeThreadId?: string;
+        prompt: string;
+      }> = [];
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'OPTV2-HOST',
+                os: 'darwin',
+                arch: 'arm64',
+                version: '0.4.35',
+                capabilities: ['git.worktree.verify', 'session.release_lock'],
+                clis: [
+                  { kind: 'codex', installed: true, credentialPresent: true },
+                  { kind: 'claude', installed: true, credentialPresent: true },
+                ],
+              }),
+            ),
+          );
+        });
+        ws.on('error', reject);
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.create') {
+            const p = (frame.payload ?? {}) as { taskId?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: `/tmp/.cc-worktrees/${p.taskId}`,
+                      branchName: `agent/${p.taskId}`,
+                      baseBranch: 'main',
+                      mode: 'worktree',
+                      baselineSyncStatus: 'synced',
+                      baselineLocalAhead: 0,
+                      baselineRemoteAhead: 0,
+                      baselineHeadSha: '96dd652',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.diff') {
+            const totalAdditions = mockDiffFiles.reduce((s, f) => s + f.additions, 0);
+            const totalDeletions = mockDiffFiles.reduce((s, f) => s + f.deletions, 0);
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { files: mockDiffFiles, totalAdditions, totalDeletions } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.verify') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { ok: true, exitCode: 0, timedOut: false, durationMs: 20, output: 'ok' } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.finish') {
+            const p = (frame.payload ?? {}) as { action?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { action: p.action, mergedHead: 'c0ffee1234' } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'session.close') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('session.response', { ok: true, data: { released: true } }, { id: frame.id }),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'session.start') {
+            const p = (frame.payload ?? {}) as {
+              taskId?: string;
+              sessionId?: string;
+              harness?: string;
+              model?: string;
+              resumeThreadId?: string;
+              initialPrompt?: string;
+            };
+            const sid = p.sessionId ?? `ses_${seqCounter}`;
+            const nextStep = scriptQueue.shift();
+            startedSessions.push({
+              sessionId: sid,
+              harness: String(p.harness ?? ''),
+              model: String(p.model ?? ''),
+              resumeThreadId: p.resumeThreadId,
+              prompt: String(p.initialPrompt ?? ''),
+            });
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  {
+                    ok: true,
+                    data: {
+                      sessionId: sid,
+                      externalThreadId: nextStep?.externalThreadId ?? `ext_${sid}`,
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            if (nextStep) {
+              nextStep.onStart?.(p);
+              if (nextStep.setDiff) mockDiffFiles = nextStep.setDiff;
+              setTimeout(async () => {
+                if (nextStep.preToolCalls && nextStep.preToolCalls > 0) {
+                  for (let i = 0; i < nextStep.preToolCalls; i++) {
+                    ws.send(
+                      JSON.stringify(
+                        createWSFrame('host.event', {
+                          hostId,
+                          taskId: p.taskId,
+                          sessionId: sid,
+                          seq: seqCounter++,
+                          eventType: 'tool_result',
+                          payload: { toolName: 'read_file', ok: true },
+                        }),
+                      ),
+                    );
+                  }
+                }
+                if (nextStep.text) {
+                  if (nextStep.deltaChunkSize && nextStep.deltaChunkSize > 0) {
+                    // Direct fast bulk insert into host_events to simulate >700 Codex single-token deltas without WS event storm
+                    const chunkSize = nextStep.deltaChunkSize;
+                    const valuesSql: string[] = [];
+                    for (let pos = 0; pos < nextStep.text.length; pos += chunkSize) {
+                      const chunk = nextStep.text.slice(pos, pos + chunkSize);
+                      const seq = seqCounter++;
+                      const payloadLiteral = JSON.stringify({
+                        role: 'assistant',
+                        text: chunk,
+                        delta: true,
+                      }).replace(/'/g, "''");
+                      valuesSql.push(
+                        `('hev_delta_${sid}_${seq}', '${hostId}', ${seq}, '${p.taskId}', '${sid}', 'message', '${payloadLiteral}'::jsonb, NOW())`,
+                      );
+                    }
+                    await server.dbHandle.executeRaw(
+                      `INSERT INTO host_events (id, host_id, seq, task_id, session_id, event_type, payload_json, created_at) VALUES ${valuesSql.join(',')};`,
+                    );
+                  } else {
+                    ws.send(
+                      JSON.stringify(
+                        createWSFrame('host.event', {
+                          hostId,
+                          taskId: p.taskId,
+                          sessionId: sid,
+                          seq: seqCounter++,
+                          eventType: 'message',
+                          payload: { role: 'assistant', text: nextStep.text },
+                        }),
+                      ),
+                    );
+                  }
+                }
+                ws.send(
+                  JSON.stringify(
+                    createWSFrame('host.event', {
+                      hostId,
+                      taskId: p.taskId,
+                      sessionId: sid,
+                      seq: seqCounter++,
+                      eventType: 'status',
+                      payload: { status: nextStep.status ?? 'idle', turn: 'completed' },
+                    }),
+                  ),
+                );
+              }, 35);
+            }
+          }
+        });
+      });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'CC-AGENT',
+          repoPath: '/tmp/repos/CC-AGENT',
+          defaultBranch: 'main',
+        },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+
+      const cfgRes = await apiJson<{ config: { pipelineMode: string } }>(
+        `/api/learnings/projects/${projectId}/optimizer`,
+        {
+          method: 'POST',
+          body: {
+            enabled: true,
+            executionMode: 'isolated_worktree',
+            disposalPolicy: 'review_card',
+            uiDisposalPolicy: 'review_card',
+            pipelineMode: 'multi_agent_6role',
+            verifyCommands: ['pnpm typecheck'],
+            primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+            fallbackExecutors: [
+              { harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' },
+            ],
+          },
+        },
+      );
+      expect(cfgRes.status).toBe(200);
+
+      const waitForRun = async (runId: string) => {
+        const deadline = Date.now() + 18_000;
+        let lastSeen: { status?: string; pipelineStage?: string; summary?: string; reworkRound?: number } | null = null;
+        while (Date.now() < deadline) {
+          const r = await apiJson<{
+            runs: Array<{
+              id: string;
+              status: string;
+              pipelineStage?: string;
+              summary?: string;
+              reworkRound: number;
+              touchedFilesCount: number;
+              additions: number;
+              deletions: number;
+              completedAt: string | null;
+              stages: Array<{
+                role: string;
+                status: string;
+                verdict?: string;
+                cumulativeDurationMs?: number | null;
+                attemptCount?: number | null;
+              }>;
+              gateReport?: Record<string, unknown>;
+            }>;
+          }>(`/api/learnings/projects/${projectId}/optimizer`);
+          const found = r.data.runs.find((x) => x.id === runId);
+          if (found) {
+            lastSeen = {
+              status: found.status,
+              pipelineStage: found.pipelineStage,
+              summary: found.summary,
+              reworkRound: found.reworkRound,
+            };
+          }
+          if (found && ['review_ready', 'auto_merged', 'gate_failed', 'clean_noop'].includes(found.status)) {
+            return found;
+          }
+          await new Promise((res) => setTimeout(res, 70));
+        }
+        throw new Error(
+          `Timed out waiting for run ${runId} (lastSeen=${JSON.stringify(lastSeen)}, remainingScript=${scriptQueue.length}, totalStarted=${startedSessions.length})`,
+        );
+      };
+
+      // ==================== Scenario A: O-1 (>700 single-token deltas), O-2 (Architect retry), O-3 (full >6000-char failover prompt), O-7 (Evolver declarativeCheckJson proposed + merged_manual completedAt) ====================
+      const longPad = '背景说明：'.repeat(1300); // > 6,500 chars to prove lastStagePromptFull beats old 6000-char slice!
+      const archSpecJson =
+        '<PLAN_SPEC_JSON>' +
+        JSON.stringify({
+          changeKind: 'bug_boundary',
+          selectedFindingIndices: [0],
+          title: '消除流式 500 行事件截断缺陷',
+          rootCause: 'extractSessionFullAssistantText 仅取 500 条事件导致长输出丢失开标签',
+          antiBandAidCheck: '按工具边界 seq 顺序拉取完整回合消息',
+          allowedFiles: ['apps/cloud/src/context/service.ts'],
+          nonGoals: ['严禁改动前端 DiffReviewView', '严禁修改协议 Schema'],
+          sevenStateContract: '空事件、长流式 2000+ delta、多工具调用均完整还原',
+          targetedTests: [],
+        }) +
+        '</PLAN_SPEC_JSON>';
+      const revPassJson =
+        '<REVIEW_VERDICT_JSON>' +
+        JSON.stringify({
+          verdict: 'PASS',
+          scopeOk: true,
+          antiBandAidOk: true,
+          hasDeterministicBlocker: false,
+          summary: '超过 700 个单 token delta 的审核裁决块依然完整解析通过，零截断误判！',
+          issues: [],
+        }) +
+        '</REVIEW_VERDICT_JSON>';
+      const evolverJson =
+        '<EVOLVER_FEEDBACK_JSON>' +
+        JSON.stringify({
+          nodeHealthScore: 95,
+          summary: '长流式提取修复并通过全门禁验证',
+          lessonTitle: '流式事件提取严禁使用 500 行硬截断',
+          lessonRootCause: 'Codex 单 token 写入超过 500 条事件会砍掉 JSON 开标签',
+          lessonFixSummary: '改为先定位工具边界 seq 再升序拉取完整消息',
+          lessonRuleMarkdown: '所有流式事件聚合必须拉取完整回合消息，禁止 .limit(500)。',
+          lessonDeclarativeCheck: {
+            pathPrefix: 'apps/cloud/src/learning/',
+            regex: '\\.limit\\(500\\)',
+            reason: '禁止在流式消息提取中使用 500 行截断上限',
+          },
+          deferredFindings: [],
+        }) +
+        '</EVOLVER_FEEDBACK_JSON>';
+
+      let archRetryPrompt = '';
+      mockDiffFiles = [];
+      const paddedFindings = Array.from({ length: 6 }, (_, idx) => ({
+        title: `流式事件截断缺陷 #${idx + 1}`,
+        severity: idx === 0 ? 'high' : 'medium',
+        surface: 'cloud',
+        filePaths: ['apps/cloud/src/context/service.ts'],
+        evidence: `apps/cloud/src/context/service.ts:${100 + idx * 50} ${'详尽上下文证据'.repeat(20)}`,
+        description: `${'长描述说明用于撑大方案阶段提示词超过六千字符以验证全量容灾保真。'.repeat(14)} (${idx})`,
+      }));
+      scriptQueue = [
+        // ① Scanner emits Droid-style missing outer `}` before closing tag -> O-1 repairs without wasting failover!
+        {
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 70,
+              summary: longPad.slice(0, 200),
+              findings: paddedFindings,
+            }).slice(0, -1) +
+            '</SCAN_REPORT_JSON>',
+        },
+        // ② Architect attempt 1 emits malformed non-empty prose -> O-2 MUST retry (NOT silent degraded fallback!)
+        {
+          text: '抱歉，我只输出了分析散文，忘记写结构化 JSON 块。',
+        },
+        // ② Architect retry receives FULL >6,000-char prompt (O-3) and streams >700 single-token deltas (O-1)
+        {
+          onStart: (p) => {
+            archRetryPrompt = String(p.initialPrompt ?? '');
+          },
+          preToolCalls: 2,
+          deltaChunkSize: 1, // > 400-800 single-char deltas!
+          text: `前期排查说明：${'检查代码签名与边界条件。'.repeat(25)}\n${archSpecJson}`,
+        },
+        // ③ Implementer
+        {
+          externalThreadId: 'ext_impl_a',
+          setDiff: [
+            {
+              path: 'apps/cloud/src/context/service.ts',
+              status: 'modified',
+              additions: 20,
+              deletions: 5,
+              patch: '@@ -100,5 +100,20 @@\n+// zero-truncation stream fix',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"完成修复","touchedFiles":["apps/cloud/src/context/service.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // ④ Reviewer streams >600 single-token deltas (O-1)
+        {
+          preToolCalls: 1,
+          deltaChunkSize: 1,
+          text: `${'静态双轴盲审核对完成。'.repeat(30)}\n${revPassJson}`,
+        },
+        // ⑤ Tester PASS
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"定向测试通过","executedCommands":["pnpm typecheck"],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        // ⑥ Evolver streams >550 single-token deltas with lessonDeclarativeCheck (O-1 + O-7)
+        {
+          deltaChunkSize: 1,
+          text: `${'复盘沉淀中。'.repeat(35)}\n${evolverJson}`,
+        },
+      ];
+
+      const runAStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'workspace.diff-artifacts-handoff.portable-handoff-context' },
+        },
+      );
+      expect(runAStart.status).toBe(201);
+      const runADone = await waitForRun(runAStart.data.run.id);
+      expect(runADone.status).toBe('review_ready');
+      // O-3: Architect failover retry prompt preserved full tail `<PLAN_SPEC_JSON>` schema (>6000 chars!)
+      expect(archRetryPrompt.length).toBeGreaterThan(6000);
+      expect(archRetryPrompt).toContain('</PLAN_SPEC_JSON>');
+      // O-3: Ephemeral lastStagePromptFull stripped on settlement
+      expect(runADone.gateReport?.lastStagePromptFull).toBeUndefined();
+      // O-1: Architect nonGoals & sevenStateContract 100% preserved despite >700 single-token deltas!
+      const savedPlan = runADone.gateReport?.planSpec as { nonGoals?: string[]; sevenStateContract?: string } | undefined;
+      expect(savedPlan?.nonGoals).toEqual(['严禁改动前端 DiffReviewView', '严禁修改协议 Schema']);
+      expect(savedPlan?.sevenStateContract).toContain('2000+ delta');
+      expect(runADone.gateReport?.architectFallbackDegraded).toBeUndefined();
+
+      // O-7: Evolver distilled rule landed strictly as `proposed` WITH validated declarativeCheck
+      const learningsRes = await apiJson<{
+        items: Array<{ title: string; status: string; declarativeCheck?: Record<string, unknown> | null }>;
+      }>(`/api/learnings?projectId=${encodeURIComponent(projectId)}&scope=project`);
+      const evolverRule = learningsRes.data.items.find((i) =>
+        i.title.includes('流式事件提取严禁使用 500 行硬截断'),
+      );
+      expect(evolverRule).toBeTruthy();
+      expect(evolverRule?.status).toBe('proposed');
+      expect(evolverRule?.declarativeCheck).toMatchObject({
+        pathPrefix: 'apps/cloud/src/learning/',
+        regex: '\\.limit\\(500\\)',
+      });
+
+      // O-7: merged_manual preserves original pipeline completedAt & records manualMergedAt
+      const originalCompletedAt = runADone.completedAt;
+      expect(originalCompletedAt).toBeTruthy();
+      await new Promise((r) => setTimeout(r, 40));
+      const mergeA = await apiJson<{ run: { status: string; completedAt: string | null; gateReport?: Record<string, unknown> } }>(
+        `/api/learnings/optimization-runs/${runAStart.data.run.id}/dispose`,
+        { method: 'POST', body: { action: 'merge' } },
+      );
+      expect(mergeA.status).toBe(200);
+      expect(mergeA.data.run.status).toBe('merged_manual');
+      expect(mergeA.data.run.completedAt).toBe(originalCompletedAt);
+      expect(typeof mergeA.data.run.gateReport?.manualMergedAt).toBe('string');
+
+      // ==================== Scenario B: O-5 (Implementer hot-resume + failure cold fallback + Reviewer zero-resume isolation) & O-6 (Pre-review Gate 3 bounce + Decoupled Tester 1-round repair after Reviewer 2/2) ====================
+      mockDiffFiles = [];
+      const capturedStarts: Array<{
+        step: string;
+        resumeThreadId?: string;
+        prompt: string;
+      }> = [];
+      scriptQueue = [
+        // ① Scanner
+        {
+          text: '<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":72,"summary":"发现 MCP 派发边界缺陷","findings":[{"title":"MCP 派发锁顺序缺陷","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/mcp/routes.ts"],"evidence":"routes.ts:200","description":"修复顺序"}]}</SCAN_REPORT_JSON>',
+        },
+        // ② Architect
+        {
+          text: '<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","selectedFindingIndices":[0],"title":"修复 MCP 派发锁顺序","rootCause":"顺序反转","antiBandAidCheck":"单一状态机","allowedFiles":["apps/cloud/src/mcp/routes.ts"],"nonGoals":["不改前端"],"sevenStateContract":"并发稳定","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        // ③ Implementer R0: produces bloated +920 prod net additions (> 800!) -> O-6 Gate 3 MUST pre-review bounce directly to ③ Implementer R1 (hot-resumed!) WITHOUT invoking ④ Reviewer!
+        {
+          externalThreadId: 'ext_impl_hot_r0',
+          onStart: (p) => capturedStarts.push({ step: 'impl_r0', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          setDiff: [
+            {
+              path: 'apps/cloud/src/mcp/routes.ts',
+              status: 'modified',
+              additions: 930,
+              deletions: 10,
+              patch: '@@ -1,10 +1,930 @@\n+// bloated r0',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r0","touchedFiles":["apps/cloud/src/mcp/routes.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // ③ Implementer R1 (pre-Gate3 bounce, hot-resumed with ext_impl_hot_r0) -> simulates 30s handshake failure!
+        // O-5 MUST immediately cold-start retry on the SAME slot WITHOUT resumeThreadId and WITH full planSpec prompt!
+        {
+          status: 'failed',
+          onStart: (p) => capturedStarts.push({ step: 'impl_r1_resumed_fail', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          text: '',
+        },
+        // ③ Implementer R1 cold-start fallback succeeds and slims diff to +40!
+        {
+          externalThreadId: 'ext_impl_hot_r1',
+          onStart: (p) => capturedStarts.push({ step: 'impl_r1_cold_retry', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          setDiff: [
+            {
+              path: 'apps/cloud/src/mcp/routes.ts',
+              status: 'modified',
+              additions: 45,
+              deletions: 5,
+              patch: '@@ -1,5 +1,45 @@\n+// slimmed r1',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r1 slimmed","touchedFiles":["apps/cloud/src/mcp/routes.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // ④ Reviewer R1 (MUST NEVER receive resumeThreadId!) -> REWORK (reviewerReworkRound: 1 -> 2)
+        {
+          onStart: (p) => capturedStarts.push({ step: 'rev_r1', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":true,"summary":"补齐边界校验","issues":["routes.ts:20 补齐空指针保护"]}</REVIEW_VERDICT_JSON>',
+        },
+        // ③ Implementer R2 (hot-resumed with ext_impl_hot_r1!)
+        {
+          externalThreadId: 'ext_impl_hot_r2',
+          onStart: (p) => capturedStarts.push({ step: 'impl_r2_resumed', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          setDiff: [
+            {
+              path: 'apps/cloud/src/mcp/routes.ts',
+              status: 'modified',
+              additions: 52,
+              deletions: 5,
+              patch: '@@ -1,5 +1,52 @@\n+// r2 null guard',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r2 fixed","touchedFiles":["apps/cloud/src/mcp/routes.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // ④ Reviewer R2 (reviewerReworkRound = 2, exhausted!) -> PASS to ⑤ Tester
+        {
+          onStart: (p) => capturedStarts.push({ step: 'rev_r2', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":false,"summary":"审核通过","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        // ⑤ Tester R2: even though Reviewer already used 2/2, O-6 gives Tester 1 dedicated repair round!
+        {
+          onStart: (p) => capturedStarts.push({ step: 'tester_r2_rework', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          text: '<TEST_VERDICT_JSON>{"verdict":"REWORK","summary":"新增边界测试失败","executedCommands":["vitest"],"addedTests":["apps/cloud/test/mcp-host-boundary.test.ts"],"issues":["空数组时返回 undefined"]}</TEST_VERDICT_JSON>',
+        },
+        // ③ Implementer R3 (Tester dedicated repair pass, hot-resumed with ext_impl_hot_r2!)
+        {
+          externalThreadId: 'ext_impl_hot_r3',
+          onStart: (p) => capturedStarts.push({ step: 'impl_r3_tester_fix', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          setDiff: [
+            {
+              path: 'apps/cloud/src/mcp/routes.ts',
+              status: 'modified',
+              additions: 58,
+              deletions: 5,
+              patch: '@@ -1,5 +1,58 @@\n+// r3 fixed empty array for tester',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r3 fixed tester bug","touchedFiles":["apps/cloud/src/mcp/routes.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // ④ Reviewer R3 incremental re-review PASS (MUST NOT have resumeThreadId!)
+        {
+          onStart: (p) => capturedStarts.push({ step: 'rev_r3', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":false,"summary":"增量复核通过","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        // ⑤ Tester R3 (remainingTesterReworkRounds === 0!) PASS + emits 1 deferredFinding
+        {
+          onStart: (p) => capturedStarts.push({ step: 'tester_r3_pass', resumeThreadId: p.resumeThreadId, prompt: String(p.initialPrompt ?? '') }),
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"全绿","executedCommands":["pnpm typecheck"],"addedTests":[],"issues":[],"deferredFindings":[{"title":"后续可补压测长队列","description":"1000 项压测","evidence":"routes.ts:220","filePaths":["apps/cloud/src/mcp/routes.ts"],"surface":"tests","severity":"low"}]}</TEST_VERDICT_JSON>',
+        },
+        // ⑥ Evolver PASS
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":93,"summary":"经前置预算拦截与独立测试修复全绿收口","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+
+      const runBStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'orchestration.mcp-subtasks-team.mcp-dispatch-boundary' },
+        },
+      );
+      expect(runBStart.status).toBe(201);
+      const runBDone = await waitForRun(runBStart.data.run.id);
+      expect(runBDone.status).toBe('review_ready');
+      expect(runBDone.gateReport?.preReviewBudgetBounced).toBe(true);
+      expect(runBDone.gateReport?.testerReworkRound).toBe(1);
+      expect(runBDone.reworkRound).toBe(3);
+
+      // Verify O-5 hot-resume & cold-fallback sequence + strict Reviewer/Tester isolation
+      expect(capturedStarts.find((s) => s.step === 'impl_r0')?.resumeThreadId).toBeUndefined();
+      const r1Fail = capturedStarts.find((s) => s.step === 'impl_r1_resumed_fail');
+      expect(r1Fail?.resumeThreadId).toBe('ext_impl_hot_r0');
+      expect(r1Fail?.prompt).toContain('热恢复返工');
+      expect(r1Fail?.prompt).toContain('Gate 3 预算前置拦截');
+      const r1Cold = capturedStarts.find((s) => s.step === 'impl_r1_cold_retry');
+      expect(r1Cold?.resumeThreadId).toBeUndefined();
+      expect(r1Cold?.prompt).toContain('### 阶段 ② 方案 Agent 批准的改动契约');
+      expect(capturedStarts.find((s) => s.step === 'impl_r2_resumed')?.resumeThreadId).toBe('ext_impl_hot_r1');
+      expect(capturedStarts.find((s) => s.step === 'impl_r3_tester_fix')?.resumeThreadId).toBe('ext_impl_hot_r2');
+      // Reviewer & Tester NEVER receive resumeThreadId!
+      expect(capturedStarts.find((s) => s.step === 'rev_r1')?.resumeThreadId).toBeUndefined();
+      expect(capturedStarts.find((s) => s.step === 'rev_r2')?.resumeThreadId).toBeUndefined();
+      expect(capturedStarts.find((s) => s.step === 'rev_r3')?.resumeThreadId).toBeUndefined();
+      expect(capturedStarts.find((s) => s.step === 'tester_r2_rework')?.resumeThreadId).toBeUndefined();
+      // O-6: Tester R3 received 0-remaining-budget guard!
+      expect(capturedStarts.find((s) => s.step === 'tester_r3_pass')?.prompt).toContain('剩余测试返工机会：0 轮');
+      // O-7: Cumulative attemptCount on implementer tracked across all rounds!
+      expect(runBDone.stages.find((s) => s.role === 'implementer')?.attemptCount).toBeGreaterThanOrEqual(4);
+
+      // ==================== Scenario C: O-6 Pre-Review Gate 1 Sensitive File Block + O-7 Peak Diff Preserved on Abort ====================
+      mockDiffFiles = [];
+      let reviewerCalledOnSensitive = false;
+      scriptQueue = [
+        {
+          text: '<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":68,"summary":"中继边界检查","findings":[{"title":"中继校验","severity":"medium","surface":"cloud","filePaths":["apps/cloud/src/supervisor/service.ts"],"evidence":"service.ts:1","description":"desc"}]}</SCAN_REPORT_JSON>',
+        },
+        {
+          text: '<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"中继校验","rootCause":"rc","antiBandAidCheck":"ok","allowedFiles":["apps/cloud/src/supervisor/service.ts"],"nonGoals":[],"sevenStateContract":"ready","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [
+            { path: '.env.production', status: 'modified', additions: 12, deletions: 2, patch: '+SECRET=1' },
+            { path: 'apps/cloud/src/supervisor/service.ts', status: 'modified', additions: 30, deletions: 4, patch: '+// edit' },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"edited","touchedFiles":[".env.production","apps/cloud/src/supervisor/service.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          onStart: () => {
+            reviewerCalledOnSensitive = true;
+          },
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"summary":"should never run","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+      ];
+      const runCStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'orchestration.mcp-subtasks-team.subtask-steer-relay' },
+        },
+      );
+      expect(runCStart.status).toBe(201);
+      const runCDone = await waitForRun(runCStart.data.run.id);
+      expect(runCDone.status).toBe('gate_failed');
+      expect(reviewerCalledOnSensitive).toBe(false);
+      expect(runCDone.stages.find((s) => s.role === 'implementer')?.verdict).toBe('SENSITIVE_FILE_BLOCKED');
+      // O-7: Peak diff counts preserved on abort (NOT 0/0/0!)
+      expect(runCDone.touchedFilesCount).toBe(2);
+      expect(runCDone.additions).toBe(42);
+      expect(runCDone.deletions).toBe(6);
+      expect(runCDone.gateReport?.lastStagePromptFull).toBeUndefined();
+    } finally {
+      hostWs?.close();
+      await server.close();
+    }
+  }, 120_000);
+});

@@ -2211,11 +2211,11 @@ export const CC_AGENT_BUILTIN_L3_ATOMIC_SLICES: readonly FeatureNodeDefinition[]
     ],
     scenarios: [
       '① 扫描在隔离 Worktree 内联扫主锚 L3 与同 L2 邻卡（最多 8 条），Cloud 确定性拆分跨切片发现立即入池（若本切片 0 问题则秒停 HEALTHY_NOOP）',
-      '② 方案锁定 1 个根因主题（<=5 生产文件硬上限）并将同切片其余未选中发现立即入池；④ 审核纯静态盲审并在测试/门禁返工后启用增量复审防移动球门',
+      '② 方案锁定 1 个根因主题（<=3 具体生产文件硬上限，禁裸目录与三层巨石）并将同切片其余未选中发现立即入池且向 ③/④ 显式传递已分流边界（deferredSameSliceTitles）；④ 审核纯静态盲审，跨轮返工冻结验收清单（priorReviewerReworkContext）并将次级边界经 deferredFindings 分流入池防范围雪球',
     ],
     nonGoals: ['不改动功能树静态定义（S-6.2.1）', '不改动前端面板组件（S-6.2.3）'],
     thresholdsAndErrors: [
-      '0 字节空输出先单次重试后诚实拦截（严禁误判 HEALTHY_NOOP/PASS）；带标签 JSON 经 repairUnescapedJsonQuotes 容错中英文未转义引号',
+      '0 字节空输出或非法结构化块先凭完整 lastStagePromptFull 单次容灾重试后诚实拦截（严禁误判 HEALTHY_NOOP/PASS）；流式事件提取支持 <=8000 delta 零截断；带标签 JSON 容错未转义引号与缺末尾单闭合括号；最终轮（2/2）无确定性阻断（hasDeterministicBlocker=false）时将次级问题分流入池并放行至 ⑤ 测试与四重门禁',
       'Gate 3 优先按生产净增行数核算（不误杀扎实单测）；Gate 4 用 extractDiagnosticFailureExcerpt 保留根因失败段落而非截断尾部 ok 日志',
     ],
     sevenStateOverrides: {

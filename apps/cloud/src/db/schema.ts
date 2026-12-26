@@ -1140,6 +1140,8 @@ export interface OptimizationStageRecord {
   startedAt?: string | null;
   completedAt?: string | null;
   durationMs?: number | null;
+  cumulativeDurationMs?: number | null;
+  attemptCount?: number | null;
 }
 
 export type RoleExecutorOverrides = Partial<

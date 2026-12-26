@@ -7,7 +7,7 @@ import {
   type WorktreeReadFileCommand,
   type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, inArray, ne, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, ne, or } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import {
@@ -68,16 +68,21 @@ import {
 import {
   CC_AGENT_DEFAULT_FORBIDDEN_PATTERNS,
   evaluateGate2Invariants,
+  isSafeRegexPattern,
   type DeclarativeLearningCheckItem,
 } from './gateInvariants.js';
 import {
   MAX_PIPELINE_REWORK_ROUNDS,
+  MAX_PLAN_ALLOWED_PROD_FILES,
+  MAX_TESTER_REWORK_ROUNDS,
   buildArchitectRolePrompt,
   buildEvolverRolePrompt,
   buildImplementerRolePrompt,
   buildReviewerRolePrompt,
   buildScannerRolePrompt,
   buildTesterRolePrompt,
+  capPlanAllowedFiles,
+  containsAnyMultiAgentTag,
   createInitialPipelineStages,
   extractDiagnosticFailureExcerpt,
   findOutOfScopeTouchedFiles,
@@ -91,6 +96,7 @@ import {
   repairUnescapedJsonQuotes,
   stripMultiAgentTags,
   updatePipelineStage,
+  type DeferredOptimizationFindingItem,
   type EvolverFeedbackArtifact,
   type OptimizationBaselineSyncInfo,
   type OptimizationChangeKind,
@@ -116,6 +122,15 @@ export const BROAD_DISCOVERY_DIMENSION = 'global-broad-discovery';
 export const BACKLOG_LOW_WATERMARK = 4;
 export const BROAD_DISCOVERY_COOLDOWN_MS = 18 * 3_600_000;
 export const MAX_PER_RUN_SPILLOVER_FINDINGS = 6;
+export const MAX_REVIEWER_DEFERRED_FINDINGS = 3;
+export const MAX_STAGE_PROMPT_PREVIEW_CHARS = 6_000;
+export const MAX_STAGE_PROMPT_FULL_CHARS = 48_000;
+
+function stripEphemeralGateFields(report: Record<string, unknown>): Record<string, unknown> {
+  if (!('lastStagePromptFull' in report)) return report;
+  const { lastStagePromptFull: _drop, ...rest } = report;
+  return rest;
+}
 
 export type ProjectExecutionMode = 'isolated_worktree' | 'main_dir_readonly_report';
 export type ProjectDisposalPolicy = 'auto_merge_low_risk' | 'review_card';
@@ -4636,7 +4651,8 @@ export class ProjectSelfOptimizationEngine {
           isVisibleUiTrack,
           explicitFindingRun: Boolean(opts.findingIds && opts.findingIds.length > 0),
           claimedFindingIds: claimedFindings.map((f) => f.id),
-          lastStagePrompt: prompt.slice(0, 6000),
+          lastStagePrompt: prompt.slice(0, MAX_STAGE_PROMPT_PREVIEW_CHARS),
+          lastStagePromptFull: prompt.slice(0, MAX_STAGE_PROMPT_FULL_CHARS),
           ...(chosenFeatureNode ? { featureNodeKey: chosenFeatureNode.nodeKey, nodeSelectionReason } : {}),
           ...(activeMicroSpecCard ? { activeMicroSpecCard } : {}),
           ...(siblingMicroSpecs.length > 0 ? { siblingMicroSpecs } : {}),
@@ -4960,6 +4976,9 @@ export class ProjectSelfOptimizationEngine {
       nextReworkRound: number;
       summary: string;
       excludedSlotKeys?: ReadonlySet<string>;
+      resumeAnchor?: { externalThreadId: string; slotKey: string } | null;
+      resumedPrompt?: string | null;
+      isRetry?: boolean;
     }) => {
       // Guard: never launch a next/retry role session into an already cancelled/discarded task.
       const [latestTask] = await this.db
@@ -4985,18 +5004,64 @@ export class ProjectSelfOptimizationEngine {
         candidateTask.mode === 'worktree' && cfg.executionMode !== 'main_dir_readonly_report'
           ? 'auto_in_worktree'
           : 'read_only';
-      const started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
-        role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
-        harness: resolved.harness,
-        channelId: resolved.channelId,
-        model: resolved.model,
-        effort: resolved.effort,
-        permissionLevel: permLevel,
-        initialPrompt: params.prompt,
-        userVisiblePrompt: null,
-        skipInitialUserEvent: true,
-        preserveTaskStatus: true,
-      });
+      const resolvedSlotKey = `${execProject.hostId}::${resolved.harness.toLowerCase()}::${resolved.channelId || 'native'}::${resolved.model.toLowerCase()}`;
+      // Hard isolation invariant (O-5): ONLY `implementer` rework rounds may hot-resume the same
+      // thread when the resolved (host, harness, channel, model) slot matches identically.
+      // Reviewer / Tester / Scanner / Architect / Evolver NEVER receive `resumeThreadId`.
+      const canHotResume =
+        params.nextRole === 'implementer' &&
+        !params.isRetry &&
+        Boolean(params.resumeAnchor?.externalThreadId?.trim()) &&
+        params.resumeAnchor?.slotKey === resolvedSlotKey;
+      let usedResume = false;
+      let clearedBrokenAnchor = false;
+      let started: { id: string };
+      if (canHotResume && params.resumeAnchor) {
+        try {
+          started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
+            role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
+            harness: resolved.harness,
+            channelId: resolved.channelId,
+            model: resolved.model,
+            effort: resolved.effort,
+            permissionLevel: permLevel,
+            resumeThreadId: params.resumeAnchor.externalThreadId,
+            initialPrompt: params.resumedPrompt?.trim() ? params.resumedPrompt : params.prompt,
+            userVisiblePrompt: null,
+            skipInitialUserEvent: true,
+            preserveTaskStatus: true,
+          });
+          usedResume = true;
+        } catch {
+          // Seamless cold-start fallback with full self-contained `params.prompt`
+          clearedBrokenAnchor = true;
+          started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
+            role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
+            harness: resolved.harness,
+            channelId: resolved.channelId,
+            model: resolved.model,
+            effort: resolved.effort,
+            permissionLevel: permLevel,
+            initialPrompt: params.prompt,
+            userVisiblePrompt: null,
+            skipInitialUserEvent: true,
+            preserveTaskStatus: true,
+          });
+        }
+      } else {
+        started = await this.sessionService.startSessionForTask(candidateTask, execProject, {
+          role: OPTIMIZATION_ROLE_SESSION_NAMES[params.nextRole],
+          harness: resolved.harness,
+          channelId: resolved.channelId,
+          model: resolved.model,
+          effort: resolved.effort,
+          permissionLevel: permLevel,
+          initialPrompt: params.prompt,
+          userVisiblePrompt: null,
+          skipInitialUserEvent: true,
+          preserveTaskStatus: true,
+        });
+      }
       const startIso = new Date().toISOString();
       const updatedStages = updatePipelineStage(params.stages, params.nextRole, {
         status: 'running',
@@ -5020,7 +5085,10 @@ export class ProjectSelfOptimizationEngine {
           gateReportJson: sanitizePgValue({
             ...prevGateReport,
             ...params.gatePatch,
-            lastStagePrompt: params.prompt.slice(0, 6000),
+            lastStagePrompt: params.prompt.slice(0, MAX_STAGE_PROMPT_PREVIEW_CHARS),
+            lastStagePromptFull: params.prompt.slice(0, MAX_STAGE_PROMPT_FULL_CHARS),
+            lastLaunchUsedResume: usedResume,
+            ...(clearedBrokenAnchor ? { lastImplementerAnchor: null } : {}),
           }) as Record<string, unknown>,
           status: 'running',
           completedAt: null,
@@ -5135,6 +5203,11 @@ export class ProjectSelfOptimizationEngine {
           .replace(/^-|-$/g, '')
           .slice(0, 48);
         const slug = `opt-6role-${slugBase || crypto.randomUUID().slice(0, 8)}`;
+        const validatedDeclCheck =
+          evolverFeedback.lessonDeclarativeCheck &&
+          isSafeRegexPattern(evolverFeedback.lessonDeclarativeCheck.regex).ok
+            ? (sanitizePgValue(evolverFeedback.lessonDeclarativeCheck) as unknown as Record<string, unknown>)
+            : null;
         await this.db
           .insert(learningItems)
           .values({
@@ -5154,6 +5227,7 @@ export class ProjectSelfOptimizationEngine {
             rootCause: evolverFeedback.lessonRootCause || '',
             fixSummary: evolverFeedback.lessonFixSummary || '',
             contentMarkdown: evolverFeedback.lessonRuleMarkdown,
+            declarativeCheckJson: validatedDeclCheck,
             confidence: reworkRound > 0 ? 82 : 74,
             evidenceJson: sanitizePgValue([
               {
@@ -5215,12 +5289,12 @@ export class ProjectSelfOptimizationEngine {
         planSpec?.title ||
         `${featureNode.title} 6 角色流水线优化完成`;
 
-      const gateReport: Record<string, unknown> = {
+      const gateReport: Record<string, unknown> = stripEphemeralGateFields({
         ...prevGateReport,
         ...(evolverFeedback ? { evolverFeedback } : {}),
         ...(totalDiscoveredStage6 > 0 ? { discoveredFindingsCount: totalDiscoveredStage6 } : {}),
         aiSummary: finalSummaryText,
-      };
+      });
 
       const mustReviewCard =
         planSpec?.changeKind === 'ui_ux' ||
@@ -5384,6 +5458,7 @@ export class ProjectSelfOptimizationEngine {
       stageKey: OptimizationPipelineStage,
       reasonLabel: string,
       allowSameSlotFallback = false,
+      preferSameSlotColdFallback = false,
     ): Promise<boolean> => {
       const stageRetries =
         prevGateReport.stageRetries && typeof prevGateReport.stageRetries === 'object'
@@ -5396,10 +5471,37 @@ export class ProjectSelfOptimizationEngine {
           ? `${execProject.hostId}::${prevStageEntry.harness.toLowerCase()}::${prevStageEntry.channelId || 'native'}::${prevStageEntry.model.toLowerCase()}`
           : null;
       const lastPrompt =
-        typeof prevGateReport.lastStagePrompt === 'string' && prevGateReport.lastStagePrompt.trim()
-          ? prevGateReport.lastStagePrompt
-          : null;
+        typeof prevGateReport.lastStagePromptFull === 'string' &&
+        prevGateReport.lastStagePromptFull.trim()
+          ? prevGateReport.lastStagePromptFull
+          : typeof prevGateReport.lastStagePrompt === 'string' &&
+              prevGateReport.lastStagePrompt.trim()
+            ? prevGateReport.lastStagePrompt
+            : null;
       if (priorRetries >= 1 || !lastPrompt) return false;
+
+      if (preferSameSlotColdFallback && allowSameSlotFallback) {
+        try {
+          stageRetries[failedRole] = priorRetries + 1;
+          await launchNextRole({
+            nextRole: failedRole,
+            nextStage: stageKey,
+            prompt: lastPrompt,
+            stages: currentStages,
+            gatePatch: {
+              stageRetries,
+              lastImplementerAnchor: null,
+              lastLaunchUsedResume: false,
+            },
+            nextReworkRound: reworkRound,
+            summary: `阶段 ${failedRole} ${reasonLabel}，正在同槽位冷启重试一次（携带完整上下文）…`,
+            isRetry: true,
+          });
+          return true;
+        } catch {
+          // Fall through to cross-slot fallback below
+        }
+      }
 
       if (failedSlotKey) {
         try {
@@ -5419,10 +5521,16 @@ export class ProjectSelfOptimizationEngine {
               nextStage: stageKey,
               prompt: lastPrompt,
               stages: currentStages,
-              gatePatch: { stageRetries },
+              gatePatch: {
+                stageRetries,
+                ...(failedRole === 'implementer'
+                  ? { lastImplementerAnchor: null, lastLaunchUsedResume: false }
+                  : {}),
+              },
               nextReworkRound: reworkRound,
               summary: `阶段 ${failedRole} ${reasonLabel}，已自动切换备选模型 ${altExec.harness}/${altExec.model} 重试…`,
               excludedSlotKeys: excluded,
+              isRetry: true,
             });
             return true;
           }
@@ -5439,9 +5547,15 @@ export class ProjectSelfOptimizationEngine {
             nextStage: stageKey,
             prompt: lastPrompt,
             stages: currentStages,
-            gatePatch: { stageRetries },
+            gatePatch: {
+              stageRetries,
+              ...(failedRole === 'implementer'
+                ? { lastImplementerAnchor: null, lastLaunchUsedResume: false }
+                : {}),
+            },
             nextReworkRound: reworkRound,
             summary: `阶段 ${failedRole} ${reasonLabel}，正在同槽位自动重试一次…`,
+            isRetry: true,
           });
           return true;
         } catch {
@@ -5456,6 +5570,7 @@ export class ProjectSelfOptimizationEngine {
       verdictCode: string,
       reason: string,
       extraGatePatch: Record<string, unknown> = {},
+      diffCounts?: { touchedFilesCount: number; additions: number; deletions: number } | null,
     ) => {
       let failedStages = updatePipelineStage(currentStages, failedRole, {
         status: 'failed',
@@ -5474,6 +5589,21 @@ export class ProjectSelfOptimizationEngine {
           });
         }
       }
+      const fallbackDiffCounts =
+        prevGateReport.lastObservedDiffCounts &&
+        typeof prevGateReport.lastObservedDiffCounts === 'object'
+          ? (prevGateReport.lastObservedDiffCounts as {
+              touchedFilesCount?: number;
+              additions?: number;
+              deletions?: number;
+            })
+          : null;
+      const persistedTouched =
+        diffCounts?.touchedFilesCount ?? fallbackDiffCounts?.touchedFilesCount ?? run.touchedFilesCount ?? 0;
+      const persistedAdditions =
+        diffCounts?.additions ?? fallbackDiffCounts?.additions ?? run.additions ?? 0;
+      const persistedDeletions =
+        diffCounts?.deletions ?? fallbackDiffCounts?.deletions ?? run.deletions ?? 0;
       await cleanupDiscard();
       await this.releaseClaimedFindings(run.id, reason).catch(() => {});
       await this.updateFeatureNodeOnOutcome({
@@ -5489,12 +5619,17 @@ export class ProjectSelfOptimizationEngine {
           status: 'gate_failed',
           pipelineStage: 'settled',
           stagesJson: sanitizePgValue(failedStages) as OptimizationStageRecord[],
+          touchedFilesCount: persistedTouched,
+          additions: persistedAdditions,
+          deletions: persistedDeletions,
           summary: reason,
-          gateReportJson: sanitizePgValue({
-            ...prevGateReport,
-            ...extraGatePatch,
-            failedRole,
-          }) as Record<string, unknown>,
+          gateReportJson: sanitizePgValue(
+            stripEphemeralGateFields({
+              ...prevGateReport,
+              ...extraGatePatch,
+              failedRole,
+            }),
+          ) as Record<string, unknown>,
           completedAt: new Date(),
         })
         .where(eq(projectOptimizationRuns.id, run.id));
@@ -5510,7 +5645,17 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
       const failedRole = roleForStage(activeStage);
-      if (await tryRetryStageOnce(failedRole, activeStage, '遭遇执行异常', false)) {
+      const wasResumedImpl =
+        failedRole === 'implementer' && prevGateReport.lastLaunchUsedResume === true;
+      if (
+        await tryRetryStageOnce(
+          failedRole,
+          activeStage,
+          wasResumedImpl ? '热恢复会话异常' : '遭遇执行异常',
+          wasResumedImpl,
+          wasResumedImpl,
+        )
+      ) {
         return true;
       }
       await abortPipelineWithStageFailure(
@@ -5702,18 +5847,20 @@ export class ProjectSelfOptimizationEngine {
             status: 'clean_noop',
             pipelineStage: 'settled',
             stagesJson: sanitizePgValue(stagesDone) as OptimizationStageRecord[],
-            gateReportJson: sanitizePgValue({
-              ...prevGateReport,
-              scanReport,
-              aiSummary: healthySummary,
-              ...(totalDiscoveredAfterStage1 > 0
-                ? {
-                    discoveredFindingsCount: totalDiscoveredAfterStage1,
-                    stage1CrossSliceInserted,
-                  }
-                : {}),
-              gate1Diff: { passed: true, noop: true, healthyEarlyStop: true },
-            }) as Record<string, unknown>,
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...prevGateReport,
+                scanReport,
+                aiSummary: healthySummary,
+                ...(totalDiscoveredAfterStage1 > 0
+                  ? {
+                      discoveredFindingsCount: totalDiscoveredAfterStage1,
+                      stage1CrossSliceInserted,
+                    }
+                  : {}),
+                gate1Diff: { passed: true, noop: true, healthyEarlyStop: true },
+              }),
+            ) as Record<string, unknown>,
             summary: `① 扫描判定 [${featureNode.title}] 健康（${scanReport.healthScore}分），已秒停免打扰并置入 24h 冷却期${stage1CrossSliceInserted > 0 ? `（邻卡新入池 +${stage1CrossSliceInserted}）` : ''}：${scanReport.summary.slice(0, 120)}`,
             completedAt: new Date(),
           })
@@ -5783,24 +5930,40 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
       const scanReport = (prevGateReport.scanReport ?? null) as ScanReportArtifact | null;
-      let planSpec = parsePlanSpecFromText(fullAssistantText, featureNode);
-      if (!planSpec && fullAssistantText.trim().length === 0) {
+      let planSpec = parsePlanSpecFromText(
+        fullAssistantText,
+        featureNode,
+        scanReport?.findings ?? null,
+      );
+      let architectFallbackDegraded = false;
+      if (!planSpec) {
+        const isEmpty = fullAssistantText.trim().length === 0;
         if (
           await tryRetryStageOnce(
             'architect',
             'planning',
-            '输出为空（疑似工具中止）',
+            isEmpty ? '输出为空（疑似工具中止）' : '未输出合法 <PLAN_SPEC_JSON> 方案块',
             true,
           )
         ) {
           return true;
         }
-      }
-      if (!planSpec) {
-        const inferredFiles = Array.from(
-          new Set(
-            (scanReport?.findings ?? []).flatMap((f) => f.filePaths).filter(Boolean),
-          ),
+        architectFallbackDegraded = true;
+        // Degraded fallback after retry exhaustion: ONLY target top finding (never dump all 6-7 scan files!)
+        const primaryFinding = scanReport?.findings[0] ?? null;
+        const primaryFiles = primaryFinding
+          ? primaryFinding.filePaths.filter(Boolean)
+          : (scanReport?.findings ?? []).flatMap((f) => f.filePaths).filter(Boolean);
+        const cappedFallbackFiles = capPlanAllowedFiles(
+          primaryFiles.length > 0
+            ? primaryFiles
+            : [...featureNode.webPaths, ...featureNode.cloudPaths, ...featureNode.hostPaths],
+          {
+            fallbackNode: featureNode,
+            scanFindings: scanReport?.findings ?? null,
+            selectedFindingIndices: [0],
+            maxProdFiles: MAX_PLAN_ALLOWED_PROD_FILES,
+          },
         );
         planSpec = {
           changeKind:
@@ -5809,34 +5972,35 @@ export class ProjectSelfOptimizationEngine {
               : !nonFrontendSlice && (featureNode.defaultTrack === 'ui_review_card' || isVisibleUiTrack)
                 ? 'ui_ux'
                 : 'bug_boundary',
-          title: scanReport?.findings[0]?.title || `${featureNode.title} 根因优化`,
-          rootCause: aiExcerpt || scanReport?.summary || '修复扫描发现的根因缺陷',
+          title: primaryFinding?.title || `${featureNode.title} 根因优化`,
+          rootCause:
+            primaryFinding?.description ||
+            aiExcerpt ||
+            scanReport?.summary ||
+            '修复扫描发现的根因缺陷',
           antiBandAidCheck: '围绕功能节点根因做单一清晰收敛，不叠加微补丁',
-          allowedFiles:
-            inferredFiles.length > 0
-              ? inferredFiles
-              : [...featureNode.webPaths, ...featureNode.cloudPaths, ...featureNode.hostPaths].slice(
-                  0,
-                  8,
-                ),
-          nonGoals: ['不改动无关模块'],
+          allowedFiles: cappedFallbackFiles,
+          nonGoals: ['仅聚焦首条最高优根因缺陷，不改动其他未选中项及无关模块'],
           sevenStateContract: '覆盖正常、空态、错误与边界恢复路径',
           targetedTests: featureNode.testSuites.slice(0, 3),
+          ...(primaryFinding ? { selectedFindingIndices: [0] } : {}),
         };
       }
       if (planSpec.allowedFiles.length === 0) {
-        const inferredFallback = Array.from(
-          new Set(
-            (scanReport?.findings ?? []).flatMap((f) => f.filePaths).filter(Boolean),
-          ),
-        ).slice(0, 5);
-        planSpec.allowedFiles =
-          inferredFallback.length > 0
-            ? inferredFallback
-            : [...featureNode.webPaths, ...featureNode.cloudPaths, ...featureNode.hostPaths].slice(
-                0,
-                5,
-              );
+        const primaryFallback =
+          scanReport?.findings[0]?.filePaths.filter(Boolean) ??
+          (scanReport?.findings ?? []).flatMap((f) => f.filePaths).filter(Boolean);
+        planSpec.allowedFiles = capPlanAllowedFiles(
+          primaryFallback.length > 0
+            ? primaryFallback
+            : [...featureNode.webPaths, ...featureNode.cloudPaths, ...featureNode.hostPaths],
+          {
+            fallbackNode: featureNode,
+            scanFindings: scanReport?.findings ?? null,
+            selectedFindingIndices: planSpec.selectedFindingIndices ?? [0],
+            maxProdFiles: MAX_PLAN_ALLOWED_PROD_FILES,
+          },
+        );
       }
       if (
         (scanReport?.verdict === 'NEEDS_ARCH_CONSOLIDATION' || featureNode.consecPatchCount >= 3) &&
@@ -5891,6 +6055,7 @@ export class ProjectSelfOptimizationEngine {
       // into `project_optimization_findings` BEFORE Stage ③ runs so nothing is lost even if
       // Stage ③/④/⑤ hits rework cap or failure.
       let stage2SpilloverInserted = 0;
+      let deferredSameSliceTitles: string[] = [];
       const priorDiscoveredStage2 =
         typeof prevGateReport.discoveredFindingsCount === 'number' &&
         Number.isFinite(prevGateReport.discoveredFindingsCount)
@@ -5952,12 +6117,17 @@ export class ProjectSelfOptimizationEngine {
           }
         }
 
+        const unselectedCandidates = inSliceCandidates.filter((_, idx) => !coveredIndices.has(idx));
+        deferredSameSliceTitles = unselectedCandidates
+          .map((f) => neutralizeEmbeddedSlashCommands(f.title.trim()).slice(0, 140))
+          .filter(Boolean)
+          .slice(0, 6);
+
         const remainingSpillBudget = Math.max(
           0,
           MAX_PER_RUN_SPILLOVER_FINDINGS - priorDiscoveredStage2,
         );
-        const unselectedInSlice = inSliceCandidates
-          .filter((_, idx) => !coveredIndices.has(idx))
+        const unselectedInSlice = unselectedCandidates
           .slice(0, remainingSpillBudget)
           .map((f) => convertScanFindingToParsedInput(f, run.auditDimension))
           .filter((x): x is ParsedOptimizationFindingInput => Boolean(x));
@@ -5991,6 +6161,7 @@ export class ProjectSelfOptimizationEngine {
         siblingMicroSpecs,
         planSpec,
         reworkRound: 0,
+        deferredSameSliceTitles,
       });
       await launchNextRole({
         nextRole: 'implementer',
@@ -5999,6 +6170,8 @@ export class ProjectSelfOptimizationEngine {
         stages: stagesAfterArch,
         gatePatch: {
           planSpec,
+          ...(architectFallbackDegraded ? { architectFallbackDegraded: true } : {}),
+          ...(deferredSameSliceTitles.length > 0 ? { deferredSameSliceTitles } : {}),
           ...(activeMicroSpecCard ? { activeMicroSpecCard } : {}),
           ...(refinedBatchCards.length > 0 ? { refinedMicroSpecCount: refinedBatchCards.length } : {}),
           ...(totalDiscoveredAfterStage2 > 0
@@ -6093,6 +6266,63 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
 
+      // Capture Implementer thread anchor for O-5 hot-context rework resume
+      let capturedImplementerAnchor: { externalThreadId: string; slotKey: string } | null =
+        prevGateReport.lastImplementerAnchor &&
+        typeof prevGateReport.lastImplementerAnchor === 'object'
+          ? (prevGateReport.lastImplementerAnchor as {
+              externalThreadId: string;
+              slotKey: string;
+            })
+          : null;
+      if (run.sessionId) {
+        const [implSes] = await this.db
+          .select({
+            hostId: sessions.hostId,
+            harness: sessions.harness,
+            channelId: sessions.channelId,
+            model: sessions.model,
+            externalThreadId: sessions.externalThreadId,
+          })
+          .from(sessions)
+          .where(eq(sessions.id, run.sessionId))
+          .limit(1);
+        if (implSes?.externalThreadId?.trim() && implSes.harness && implSes.model) {
+          capturedImplementerAnchor = {
+            externalThreadId: implSes.externalThreadId.trim(),
+            slotKey: `${implSes.hostId}::${implSes.harness.toLowerCase()}::${implSes.channelId || 'native'}::${implSes.model.toLowerCase()}`,
+          };
+        }
+      }
+
+      const lastObservedDiffCounts = {
+        touchedFilesCount: touchedPaths.length,
+        additions: totalAdditions,
+        deletions: totalDeletions,
+      };
+
+      // Pre-Review Gate 1 (O-6): immediately abort on sensitive file edits without burning Reviewer/Tester tokens
+      const preSensitiveTouched = touchedPaths.filter(isSensitiveFilePath);
+      if (preSensitiveTouched.length > 0) {
+        const sensMsg = `③ 修复阶段触及敏感文件（${preSensitiveTouched.join(', ')}），Gate 1 已前置拦截中止并回收沙箱`;
+        await appendBlacklist(touchedPaths, sensMsg);
+        await abortPipelineWithStageFailure(
+          'implementer',
+          'SENSITIVE_FILE_BLOCKED',
+          sensMsg,
+          {
+            gate1Diff: {
+              passed: false,
+              touchedFiles: touchedPaths.slice(0, 20),
+              sensitiveTouched: preSensitiveTouched,
+            },
+            lastObservedDiffCounts,
+          },
+          lastObservedDiffCounts,
+        );
+        return true;
+      }
+
       const coChangeCompanions = cfg.invariants.coChangePairs.flatMap((p) => p.requiredAny);
       const outOfScopeFiles = planSpec
         ? findOutOfScopeTouchedFiles(
@@ -6112,16 +6342,162 @@ export class ProjectSelfOptimizationEngine {
           .slice(0, 16);
       }
 
+      const deferredSameSliceTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
+        ? (prevGateReport.deferredSameSliceTitles as unknown[])
+            .filter((x): x is string => typeof x === 'string')
+            .slice(0, 6)
+        : [];
+      const prodDiffFilesForBudget = diffFiles.filter((f) => Boolean(f.path) && !isTestFilePath(f.path));
+      const prodAddsForBudget = prodDiffFilesForBudget.reduce((acc, f) => acc + f.additions, 0);
+      const prodDelsForBudget = prodDiffFilesForBudget.reduce((acc, f) => acc + f.deletions, 0);
+      const currentDiffBudget = {
+        prodNetAdditions: Math.max(0, prodAddsForBudget - prodDelsForBudget),
+        maxNetAdditions: cfg.invariants.budget.maxNetAdditions,
+        totalAdditions,
+        totalDeletions,
+      };
+
+      // Pre-Review Gate 3 (O-6): catch bloated production diffs BEFORE wasting ④ Reviewer & ⑤ Tester!
+      const reviewerReworkRound = Number(prevGateReport.reviewerReworkRound ?? reworkRound);
+      const maxProdFilesBudget = cfg.invariants.budget.maxTouchedFiles;
+      const maxProdNetBudget = cfg.invariants.budget.maxNetAdditions;
+      const preGate3Exceeded =
+        prodDiffFilesForBudget.length > maxProdFilesBudget ||
+        currentDiffBudget.prodNetAdditions > maxProdNetBudget;
+      const preGate3HardExceeded =
+        currentDiffBudget.prodNetAdditions > Math.round(maxProdNetBudget * 1.5) ||
+        prodDiffFilesForBudget.length > maxProdFilesBudget + 4;
+      if (preGate3Exceeded && planSpec) {
+        const budgetIssue = `Gate 3 预算前置拦截：当前生产代码净增 +${currentDiffBudget.prodNetAdditions} 行（${prodDiffFilesForBudget.length} 文件）超出单轮预算上限 ${maxProdNetBudget} 行（${maxProdFilesBudget} 文件）。请在不删减核心根因修复与单测的前提下精简冗余实现或拆分非必要逻辑，将生产净增收敛至 <= ${maxProdNetBudget} 行。`;
+        if (reviewerReworkRound < MAX_PIPELINE_REWORK_ROUNDS) {
+          const nextRound = reworkRound + 1;
+          const nextRevRound = reviewerReworkRound + 1;
+          const stagesPreBudgetBounce = updatePipelineStage(currentStages, 'implementer', {
+            status: 'rework',
+            round: reworkRound,
+            verdict: 'PRE_GATE3_BUDGET_EXCEEDED',
+            summary: budgetIssue,
+            completedAt: now.toISOString(),
+            durationMs: computeStageDuration('implementer'),
+          });
+          const coldSlimPrompt = buildImplementerRolePrompt({
+            projectName: runProject.name,
+            branchName: run.branchName ?? null,
+            featureNode,
+            activeMicroSpecCard,
+            siblingMicroSpecs,
+            planSpec,
+            reworkRound: nextRound,
+            reworkSource: 'gate',
+            reworkIssues: [budgetIssue],
+            deferredSameSliceTitles,
+            currentDiffBudget,
+            isResumedThread: false,
+          });
+          const resumedSlimPrompt = buildImplementerRolePrompt({
+            projectName: runProject.name,
+            branchName: run.branchName ?? null,
+            featureNode,
+            activeMicroSpecCard,
+            siblingMicroSpecs,
+            planSpec,
+            reworkRound: nextRound,
+            reworkSource: 'gate',
+            reworkIssues: [budgetIssue],
+            deferredSameSliceTitles,
+            currentDiffBudget,
+            isResumedThread: true,
+          });
+          await launchNextRole({
+            nextRole: 'implementer',
+            nextStage: 'implementing',
+            prompt: coldSlimPrompt,
+            resumedPrompt: resumedSlimPrompt,
+            resumeAnchor: capturedImplementerAnchor,
+            stages: stagesPreBudgetBounce,
+            gatePatch: {
+              lastImplementerAnchor: capturedImplementerAnchor,
+              lastObservedDiffCounts,
+              lastReworkSource: 'gate',
+              lastReworkIssues: [budgetIssue],
+              reviewerReworkRound: nextRevRound,
+              preReviewBudgetBounced: true,
+            },
+            nextReworkRound: nextRound,
+            summary: `③ Gate 3 预算前置打回精简（生产净增 +${currentDiffBudget.prodNetAdditions}/${maxProdNetBudget} · 第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）`,
+          });
+          return true;
+        }
+        if (preGate3HardExceeded) {
+          const hardFailMsg = `③ 生产代码净增严重超标（+${currentDiffBudget.prodNetAdditions} 行 > 1.5×上限 ${Math.round(maxProdNetBudget * 1.5)} 行）且已达返工上限，Gate 3 已前置拦截并回收沙箱（避免空耗审核与测试）`;
+          await appendBlacklist(touchedPaths, hardFailMsg);
+          await abortPipelineWithStageFailure(
+            'implementer',
+            'GATE3_BUDGET_EXCEEDED',
+            hardFailMsg,
+            {
+              gate3Budget: {
+                passed: false,
+                touchedFilesCount: touchedPaths.length,
+                prodTouchedFilesCount: prodDiffFilesForBudget.length,
+                maxTouchedFiles: maxProdFilesBudget,
+                additions: totalAdditions,
+                deletions: totalDeletions,
+                netAdditions: Math.max(0, totalAdditions - totalDeletions),
+                prodNetAdditions: currentDiffBudget.prodNetAdditions,
+                maxNetAdditions: maxProdNetBudget,
+              },
+              lastObservedDiffCounts,
+            },
+            lastObservedDiffCounts,
+          );
+          return true;
+        }
+      }
+
       const prevApprovedHashes =
         prevGateReport.lastApprovedFileHashes &&
         typeof prevGateReport.lastApprovedFileHashes === 'object'
           ? (prevGateReport.lastApprovedFileHashes as Record<string, string>)
           : null;
+      const prevReviewedHashes =
+        prevGateReport.lastReviewedFileHashes &&
+        typeof prevGateReport.lastReviewedFileHashes === 'object'
+          ? (prevGateReport.lastReviewedFileHashes as Record<string, string>)
+          : null;
       const prevReworkSource = prevGateReport.lastReworkSource;
+      const computeDeltaFiles = (baselineHashes: Record<string, string>): string[] => {
+        const delta: string[] = [];
+        const currentPathSet = new Set(Object.keys(preReviewerFileHashes));
+        for (const [p, h] of Object.entries(preReviewerFileHashes)) {
+          if (baselineHashes[p] !== h) {
+            delta.push(p);
+          }
+        }
+        for (const prevPath of Object.keys(baselineHashes)) {
+          if (!currentPathSet.has(prevPath)) {
+            delta.push(prevPath);
+          }
+        }
+        return delta;
+      };
+      const prevReworkIssuesList = Array.isArray(prevGateReport.lastReworkIssues)
+        ? (prevGateReport.lastReworkIssues as unknown[])
+            .filter((x): x is string => typeof x === 'string')
+            .slice(0, 6)
+        : [];
+
       let priorApprovalContext:
         | {
             approvedRound: number;
             reworkSource: 'tester' | 'gate';
+            reworkIssues: string[];
+            deltaChangedFiles: string[];
+          }
+        | null = null;
+      let priorReviewerReworkContext:
+        | {
+            previousRound: number;
             reworkIssues: string[];
             deltaChangedFiles: string[];
           }
@@ -6131,48 +6507,53 @@ export class ProjectSelfOptimizationEngine {
         prevApprovedHashes &&
         (prevReworkSource === 'tester' || prevReworkSource === 'gate')
       ) {
-        const deltaChangedFiles: string[] = [];
-        const currentPathSet = new Set(Object.keys(preReviewerFileHashes));
-        for (const [p, h] of Object.entries(preReviewerFileHashes)) {
-          if (prevApprovedHashes[p] !== h) {
-            deltaChangedFiles.push(p);
-          }
-        }
-        for (const prevPath of Object.keys(prevApprovedHashes)) {
-          if (!currentPathSet.has(prevPath)) {
-            deltaChangedFiles.push(prevPath);
-          }
-        }
         priorApprovalContext = {
           approvedRound: Number(prevGateReport.lastApprovedReviewRound ?? 0),
           reworkSource: prevReworkSource,
-          reworkIssues: Array.isArray(prevGateReport.lastReworkIssues)
-            ? (prevGateReport.lastReworkIssues as unknown[])
-                .filter((x): x is string => typeof x === 'string')
-                .slice(0, 6)
-            : [],
-          deltaChangedFiles,
+          reworkIssues: prevReworkIssuesList,
+          deltaChangedFiles: computeDeltaFiles(prevApprovedHashes),
+        };
+      } else if (reworkRound > 0 && prevReworkSource === 'reviewer') {
+        priorReviewerReworkContext = {
+          previousRound: Number(
+            prevGateReport.lastReviewedRound ?? Math.max(0, reworkRound - 1),
+          ),
+          reworkIssues: prevReworkIssuesList,
+          deltaChangedFiles: prevReviewedHashes ? computeDeltaFiles(prevReviewedHashes) : [],
         };
       }
 
-      const deltaSet = new Set(priorApprovalContext?.deltaChangedFiles ?? []);
+      const deltaSet = new Set(
+        priorApprovalContext?.deltaChangedFiles ??
+          priorReviewerReworkContext?.deltaChangedFiles ??
+          [],
+      );
       const isIncrementalTrim = Boolean(priorApprovalContext && deltaSet.size > 0);
-      const orderedDiffFiles = isIncrementalTrim
-        ? [
-            ...diffFiles.filter((df) => deltaSet.has(df.path)),
-            ...diffFiles.filter((df) => !deltaSet.has(df.path)),
-          ]
-        : diffFiles;
+      const hasReviewerDeltaOrdering = Boolean(priorReviewerReworkContext && deltaSet.size > 0);
+      const orderedDiffFiles =
+        isIncrementalTrim || hasReviewerDeltaOrdering
+          ? [
+              ...diffFiles.filter((df) => deltaSet.has(df.path)),
+              ...diffFiles.filter((df) => !deltaSet.has(df.path)),
+            ]
+          : diffFiles;
       const diffStatLines = orderedDiffFiles.map((f) => {
-        if (!isIncrementalTrim) return `\`${f.path}\` (+${f.additions}/-${f.deletions})`;
-        return deltaSet.has(f.path)
-          ? `\`${f.path}\` (+${f.additions}/-${f.deletions}) [本轮返工增量变更]`
-          : `\`${f.path}\` (+${f.additions}/-${f.deletions}) [未变更·已于第 ${priorApprovalContext!.approvedRound} 轮通过]`;
+        if (isIncrementalTrim) {
+          return deltaSet.has(f.path)
+            ? `\`${f.path}\` (+${f.additions}/-${f.deletions}) [本轮返工增量变更]`
+            : `\`${f.path}\` (+${f.additions}/-${f.deletions}) [未变更·已于第 ${priorApprovalContext!.approvedRound} 轮通过]`;
+        }
+        if (hasReviewerDeltaOrdering) {
+          return deltaSet.has(f.path)
+            ? `\`${f.path}\` (+${f.additions}/-${f.deletions}) [本轮返工增量变更]`
+            : `\`${f.path}\` (+${f.additions}/-${f.deletions}) [本轮未再改动]`;
+        }
+        return `\`${f.path}\` (+${f.additions}/-${f.deletions})`;
       });
       const filesForDiffExcerpt = isIncrementalTrim
         ? diffFiles.filter((df) => deltaSet.has(df.path))
         : orderedDiffFiles;
-      const perFileSliceChars = isIncrementalTrim ? 3600 : 2600;
+      const perFileSliceChars = isIncrementalTrim || hasReviewerDeltaOrdering ? 3600 : 2600;
       let diffExcerpt = '';
       for (const df of filesForDiffExcerpt) {
         const chunk = `--- ${df.path} (+${df.additions}/-${df.deletions})\n${df.patch.slice(0, perFileSliceChars)}\n`;
@@ -6220,7 +6601,11 @@ export class ProjectSelfOptimizationEngine {
         diffExcerpt,
         outOfScopeFiles,
         reworkRound,
+        reviewerReworkRound,
+        deferredSameSliceTitles,
+        currentDiffBudget,
         priorApprovalContext,
+        priorReviewerReworkContext,
       });
       await launchNextRole({
         nextRole: 'reviewer',
@@ -6231,9 +6616,11 @@ export class ProjectSelfOptimizationEngine {
           outOfScopeFiles,
           implementReport: implReport,
           preReviewerFileHashes,
+          lastObservedDiffCounts,
+          ...(capturedImplementerAnchor ? { lastImplementerAnchor: capturedImplementerAnchor } : {}),
         },
         nextReworkRound: reworkRound,
-        summary: `④ ${priorApprovalContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}` : ''}）`,
+        summary: `④ ${priorApprovalContext || priorReviewerReworkContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}` : ''}）`,
       });
       return true;
     }
@@ -6241,6 +6628,11 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 4: ④ Reviewer ====================
     if (activeStage === 'reviewing') {
       const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const deferredSameSliceTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
+        ? (prevGateReport.deferredSameSliceTitles as unknown[])
+            .filter((x): x is string => typeof x === 'string')
+            .slice(0, 6)
+        : [];
       const outOfScopeFiles = Array.isArray(prevGateReport.outOfScopeFiles)
         ? (prevGateReport.outOfScopeFiles as string[])
         : [];
@@ -6303,20 +6695,130 @@ export class ProjectSelfOptimizationEngine {
       if (outOfScopeFiles.length > 0) {
         reviewVerdict.verdict = 'REWORK';
         reviewVerdict.scopeOk = false;
+        reviewVerdict.hasDeterministicBlocker = true;
         reviewVerdict.issues = [
           `存在超出方案白名单 allowedFiles 的生产文件改动：${outOfScopeFiles.join(', ')}（请还原越界文件或严格收敛在白名单内）`,
           ...reviewVerdict.issues,
         ];
       }
 
+      const priorDiscoveredStage4 =
+        typeof prevGateReport.discoveredFindingsCount === 'number' &&
+        Number.isFinite(prevGateReport.discoveredFindingsCount)
+          ? prevGateReport.discoveredFindingsCount
+          : 0;
+      const defaultDeferredSurface: OptimizationFindingSurface = isVisibleUiTrack
+        ? 'ui_ux'
+        : featureNode.hostPaths.length > 0 && featureNode.cloudPaths.length === 0
+          ? 'host'
+          : featureNode.cloudPaths.length > 0
+            ? 'cloud'
+            : 'boundary';
+      const fallbackProdFiles = (
+        planSpec?.allowedFiles && planSpec.allowedFiles.length > 0
+          ? planSpec.allowedFiles
+          : postReviewDiff.touchedPaths.filter((p) => !isTestFilePath(p))
+      ).slice(0, 3);
+
+      const ingestReviewerDeferred = async (
+        items: ReadonlyArray<DeferredOptimizationFindingItem>,
+      ): Promise<number> => {
+        if (items.length === 0) return 0;
+        const parsedItems = items
+          .slice(0, MAX_REVIEWER_DEFERRED_FINDINGS)
+          .map((df) =>
+            convertScanFindingToParsedInput(
+              {
+                title: df.title,
+                severity: df.severity ?? 'medium',
+                surface: df.surface ?? defaultDeferredSurface,
+                filePaths: df.filePaths.length > 0 ? df.filePaths : fallbackProdFiles,
+                evidence: df.evidence ?? '',
+                description: df.description || df.title,
+              },
+              run.auditDimension,
+            ),
+          )
+          .filter((x): x is ParsedOptimizationFindingInput => Boolean(x));
+        if (parsedItems.length === 0) return 0;
+        const ing = await this.ingestParsedFindings({
+          projectId: run.projectId,
+          canonicalRepoKey: repoKey,
+          sourceRunId: run.id,
+          parsed: parsedItems,
+        }).catch(() => ({ insertedCount: 0 }));
+        return ing.insertedCount;
+      };
+
+      const synthesizeDeferredFromIssues = (
+        issues: ReadonlyArray<string>,
+      ): DeferredOptimizationFindingItem[] => {
+        const out: DeferredOptimizationFindingItem[] = [];
+        for (const rawIssue of issues.slice(0, MAX_REVIEWER_DEFERRED_FINDINGS)) {
+          const clean = neutralizeEmbeddedSlashCommands(rawIssue.trim());
+          if (!clean) continue;
+          const pathMatches = Array.from(
+            clean.matchAll(/(?:apps|host|packages|scripts)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+/g),
+          ).map((m) => m[0]!);
+          const uniquePaths = Array.from(new Set(pathMatches)).slice(0, 4);
+          const filePaths = uniquePaths.length > 0 ? uniquePaths : fallbackProdFiles;
+          if (filePaths.length === 0) continue;
+          out.push({
+            title: clean.slice(0, 140),
+            description: clean.slice(0, 400),
+            evidence: uniquePaths[0] ?? '阶段 ④ 最终轮审核分流',
+            filePaths,
+            surface: defaultDeferredSurface,
+            severity: 'medium',
+          });
+        }
+        return out;
+      };
+
+      const reviewerReworkRound = Number(prevGateReport.reviewerReworkRound ?? reworkRound);
+      const testerReworkRound = Number(prevGateReport.testerReworkRound ?? 0);
+      const lastImplementerAnchor =
+        prevGateReport.lastImplementerAnchor &&
+        typeof prevGateReport.lastImplementerAnchor === 'object'
+          ? (prevGateReport.lastImplementerAnchor as {
+              externalThreadId: string;
+              slotKey: string;
+            })
+          : null;
+      const postRevProdDiff = postReviewDiff.diffFiles.filter(
+        (f) => Boolean(f.path) && !isTestFilePath(f.path),
+      );
+      const postRevProdNet = Math.max(
+        0,
+        postRevProdDiff.reduce((acc, f) => acc + f.additions, 0) -
+          postRevProdDiff.reduce((acc, f) => acc + f.deletions, 0),
+      );
+      const postReviewBudgetHardExceeded =
+        postRevProdNet > Math.round(cfg.invariants.budget.maxNetAdditions * 1.5) ||
+        postRevProdDiff.length > cfg.invariants.budget.maxTouchedFiles + 4;
+
+      let promotedFromFinalRoundNonBlocker = false;
       if (reviewVerdict.verdict === 'REWORK') {
-        if (reworkRound < MAX_PIPELINE_REWORK_ROUNDS && planSpec) {
+        if (reviewerReworkRound < MAX_PIPELINE_REWORK_ROUNDS && planSpec) {
+          const stage4ReworkDeferredInserted = await ingestReviewerDeferred(
+            reviewVerdict.deferredFindings ?? [],
+          );
+          const totalDiscoveredAfterStage4Rework =
+            priorDiscoveredStage4 + stage4ReworkDeferredInserted;
           const nextRound = reworkRound + 1;
+          const nextReviewerRound = reviewerReworkRound + 1;
+          const cappedReworkIssues = reviewVerdict.issues.slice(0, 4);
+          const reworkDiffBudget = {
+            prodNetAdditions: postRevProdNet,
+            maxNetAdditions: cfg.invariants.budget.maxNetAdditions,
+            totalAdditions: postReviewDiff.totalAdditions,
+            totalDeletions: postReviewDiff.totalDeletions,
+          };
           const stagesRework = updatePipelineStage(currentStages, 'reviewer', {
             status: 'rework',
             round: reworkRound,
             verdict: 'REWORK',
-            summary: reviewVerdict.summary || reviewVerdict.issues[0] || '审核打回返工',
+            summary: `${reviewVerdict.summary || cappedReworkIssues[0] || '审核打回返工'}${stage4ReworkDeferredInserted > 0 ? `（次级边界新入池 +${stage4ReworkDeferredInserted}）` : ''}`,
             artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
             completedAt: now.toISOString(),
             durationMs: computeStageDuration('reviewer'),
@@ -6331,76 +6833,150 @@ export class ProjectSelfOptimizationEngine {
             reworkRound: nextRound,
             reworkSource: 'reviewer',
             reworkIssues:
-              reviewVerdict.issues.length > 0
-                ? reviewVerdict.issues
+              cappedReworkIssues.length > 0
+                ? cappedReworkIssues
                 : [reviewVerdict.summary || '请依据审核意见修正问题'],
+            deferredSameSliceTitles,
+            currentDiffBudget: reworkDiffBudget,
+            isResumedThread: false,
+          });
+          const resumedReworkPrompt = buildImplementerRolePrompt({
+            projectName: runProject.name,
+            branchName: run.branchName ?? null,
+            featureNode,
+            activeMicroSpecCard,
+            siblingMicroSpecs,
+            planSpec,
+            reworkRound: nextRound,
+            reworkSource: 'reviewer',
+            reworkIssues:
+              cappedReworkIssues.length > 0
+                ? cappedReworkIssues
+                : [reviewVerdict.summary || '请依据审核意见修正问题'],
+            deferredSameSliceTitles,
+            currentDiffBudget: reworkDiffBudget,
+            isResumedThread: true,
           });
           await launchNextRole({
             nextRole: 'implementer',
             nextStage: 'implementing',
             prompt: reworkPrompt,
+            resumedPrompt: resumedReworkPrompt,
+            resumeAnchor: lastImplementerAnchor,
             stages: stagesRework,
             gatePatch: {
               lastReviewVerdict: reviewVerdict,
+              lastReviewedRound: reworkRound,
+              lastReviewedFileHashes: preReviewerHashes ?? {},
               lastReworkSource: 'reviewer',
-              lastReworkIssues: reviewVerdict.issues.slice(0, 6),
+              lastReworkIssues: cappedReworkIssues,
+              reviewerReworkRound: nextReviewerRound,
+              testerReworkRound,
+              ...(totalDiscoveredAfterStage4Rework > 0
+                ? {
+                    discoveredFindingsCount: totalDiscoveredAfterStage4Rework,
+                    stage4DeferredInserted:
+                      (Number(prevGateReport.stage4DeferredInserted ?? 0) || 0) +
+                      stage4ReworkDeferredInserted,
+                  }
+                : {}),
             },
             nextReworkRound: nextRound,
-            summary: `③ 审核打回返工（第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 100)}`,
+            summary: `③ 审核打回返工（第 ${nextReviewerRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）：${(cappedReworkIssues[0] || reviewVerdict.summary).slice(0, 100)}`,
           });
           return true;
         }
 
-        // Rework cap reached -> honest abort
-        let stagesAborted = updatePipelineStage(currentStages, 'reviewer', {
-          status: 'failed',
-          round: reworkRound,
-          verdict: 'REWORK_LIMIT_REACHED',
-          summary: `返工已达上限 ${MAX_PIPELINE_REWORK_ROUNDS} 轮仍未通过盲审：${reviewVerdict.issues[0] || reviewVerdict.summary}`,
-          artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
-          completedAt: now.toISOString(),
-          durationMs: computeStageDuration('reviewer'),
-        });
-        stagesAborted = updatePipelineStage(stagesAborted, 'tester', {
-          status: 'skipped',
-          round: reworkRound,
-          summary: '审核超返工上限，中止流水线',
-        });
-        stagesAborted = updatePipelineStage(stagesAborted, 'evolver', {
-          status: 'skipped',
-          round: reworkRound,
-          summary: '审核超返工上限，中止流水线',
-        });
-        const failMsg = `④ 审核 Agent 连续打回已达返工上限 (${MAX_PIPELINE_REWORK_ROUNDS} 轮)，已诚实中止并回收沙箱：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 140)}`;
-        await appendBlacklist(planSpec?.allowedFiles ?? [], failMsg);
-        await this.releaseClaimedFindings(run.id, failMsg).catch(() => {});
-        await cleanupDiscard();
-        await this.updateFeatureNodeOnOutcome({
-          projectId: run.projectId,
-          nodeKey: run.featureNodeKey,
-          runId: run.id,
-          outcome: 'failed',
-          summary: failMsg,
-        }).catch(() => {});
-        await this.db
-          .update(projectOptimizationRuns)
-          .set({
-            status: 'gate_failed',
-            pipelineStage: 'settled',
-            stagesJson: sanitizePgValue(stagesAborted) as OptimizationStageRecord[],
-            gateReportJson: sanitizePgValue({
-              ...prevGateReport,
-              reviewVerdict,
-              reworkLimitExceeded: true,
-            }) as Record<string, unknown>,
+        // Terminal rework round deterministic non-blocker convergence:
+        // When Reviewer confirms no out-of-scope edits, no severe budget overflow, and `hasDeterministicBlocker === false`,
+        // convert non-blocking issues to backlog findings and advance to Stage ⑤ Tester + Gate 1–4
+        // instead of discarding verified work.
+        if (
+          outOfScopeFiles.length === 0 &&
+          reviewVerdict.scopeOk !== false &&
+          reviewVerdict.hasDeterministicBlocker === false &&
+          !postReviewBudgetHardExceeded
+        ) {
+          promotedFromFinalRoundNonBlocker = true;
+          const existingDeferred = reviewVerdict.deferredFindings ?? [];
+          const promotedFromIssues =
+            existingDeferred.length >= MAX_REVIEWER_DEFERRED_FINDINGS
+              ? []
+              : synthesizeDeferredFromIssues(reviewVerdict.issues);
+          reviewVerdict.deferredFindings = [
+            ...existingDeferred,
+            ...promotedFromIssues,
+          ].slice(0, MAX_REVIEWER_DEFERRED_FINDINGS);
+          reviewVerdict.verdict = 'PASS';
+        } else {
+          // Rework cap reached with deterministic blocker (or legacy unspecified blocker) -> honest abort
+          const stage4AbortDeferredInserted = await ingestReviewerDeferred(
+            reviewVerdict.deferredFindings ?? [],
+          );
+          const totalDiscoveredOnAbort = priorDiscoveredStage4 + stage4AbortDeferredInserted;
+          let stagesAborted = updatePipelineStage(currentStages, 'reviewer', {
+            status: 'failed',
+            round: reworkRound,
+            verdict: 'REWORK_LIMIT_REACHED',
+            summary: `返工已达上限 ${MAX_PIPELINE_REWORK_ROUNDS} 轮仍未通过盲审：${reviewVerdict.issues[0] || reviewVerdict.summary}`,
+            artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
+            completedAt: now.toISOString(),
+            durationMs: computeStageDuration('reviewer'),
+          });
+          stagesAborted = updatePipelineStage(stagesAborted, 'tester', {
+            status: 'skipped',
+            round: reworkRound,
+            summary: '审核超返工上限，中止流水线',
+          });
+          stagesAborted = updatePipelineStage(stagesAborted, 'evolver', {
+            status: 'skipped',
+            round: reworkRound,
+            summary: '审核超返工上限，中止流水线',
+          });
+          const failMsg = `④ 审核 Agent 连续打回已达返工上限 (${MAX_PIPELINE_REWORK_ROUNDS} 轮)，已诚实中止并回收沙箱：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 140)}`;
+          await appendBlacklist(planSpec?.allowedFiles ?? [], failMsg);
+          await this.releaseClaimedFindings(run.id, failMsg).catch(() => {});
+          await cleanupDiscard();
+          await this.updateFeatureNodeOnOutcome({
+            projectId: run.projectId,
+            nodeKey: run.featureNodeKey,
+            runId: run.id,
+            outcome: 'failed',
             summary: failMsg,
-            completedAt: new Date(),
-          })
-          .where(eq(projectOptimizationRuns.id, run.id));
-        return true;
+          }).catch(() => {});
+          await this.db
+            .update(projectOptimizationRuns)
+            .set({
+              status: 'gate_failed',
+              pipelineStage: 'settled',
+              stagesJson: sanitizePgValue(stagesAborted) as OptimizationStageRecord[],
+              touchedFilesCount: postReviewDiff.touchedPaths.length,
+              additions: postReviewDiff.totalAdditions,
+              deletions: postReviewDiff.totalDeletions,
+              gateReportJson: sanitizePgValue(
+                stripEphemeralGateFields({
+                  ...prevGateReport,
+                  reviewVerdict,
+                  reworkLimitExceeded: true,
+                  ...(totalDiscoveredOnAbort > 0
+                    ? { discoveredFindingsCount: totalDiscoveredOnAbort }
+                    : {}),
+                }),
+              ) as Record<string, unknown>,
+              summary: failMsg,
+              completedAt: new Date(),
+            })
+            .where(eq(projectOptimizationRuns.id, run.id));
+          return true;
+        }
       }
 
-      // Reviewer PASS -> Snapshot production file hashes before launching ⑤ Tester
+      // Reviewer PASS (native PASS or final-round non-blocker convergence) ->
+      // Bank any secondary deferredFindings into backlog immediately, then snapshot prod hashes & launch ⑤ Tester.
+      const stage4PassDeferredInserted = await ingestReviewerDeferred(
+        reviewVerdict.deferredFindings ?? [],
+      );
+      const totalDiscoveredAfterStage4 = priorDiscoveredStage4 + stage4PassDeferredInserted;
       const { diffFiles, touchedPaths } = await fetchNormalizedDiff();
       const preTesterProdHashes: Record<string, string> = {};
       const approvedAllHashes: Record<string, string> = {};
@@ -6437,11 +7013,15 @@ export class ProjectSelfOptimizationEngine {
         .filter((c) => !isForbiddenPerSliceSlowE2eCommand(c))
         .slice(0, 6);
 
+      const stage4PassSummary = promotedFromFinalRoundNonBlocker
+        ? `最终轮无确定性阻断回归，已放行进入 ⑤ 定向测试与四重门禁${stage4PassDeferredInserted > 0 ? `（次级边界新入池 +${stage4PassDeferredInserted}）` : ''}：${reviewVerdict.summary || '次级边界已分流'}`
+        : `${reviewVerdict.summary || '双轴盲审通过'}${stage4PassDeferredInserted > 0 ? `（次级边界新入池 +${stage4PassDeferredInserted}）` : ''}`;
+
       const stagesAfterReview = updatePipelineStage(currentStages, 'reviewer', {
         status: 'passed',
         round: reworkRound,
-        verdict: 'PASS',
-        summary: reviewVerdict.summary || '双轴盲审通过',
+        verdict: promotedFromFinalRoundNonBlocker ? 'PASS_DEFERRED_EDGES' : 'PASS',
+        summary: stage4PassSummary,
         artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
         completedAt: now.toISOString(),
         durationMs: computeStageDuration('reviewer'),
@@ -6465,6 +7045,7 @@ export class ProjectSelfOptimizationEngine {
         touchedFiles: touchedPaths,
         recommendedTestCommands,
         reworkRound,
+        remainingTesterReworkRounds: Math.max(0, MAX_TESTER_REWORK_ROUNDS - testerReworkRound),
       });
       await launchNextRole({
         nextRole: 'tester',
@@ -6478,9 +7059,18 @@ export class ProjectSelfOptimizationEngine {
           lastApprovedFileHashes: preReviewerHashes ?? approvedAllHashes,
           lastReworkSource: null,
           lastReworkIssues: [],
+          ...(promotedFromFinalRoundNonBlocker ? { reviewerFinalRoundPromoted: true } : {}),
+          ...(totalDiscoveredAfterStage4 > 0
+            ? {
+                discoveredFindingsCount: totalDiscoveredAfterStage4,
+                stage4DeferredInserted:
+                  (Number(prevGateReport.stage4DeferredInserted ?? 0) || 0) +
+                  stage4PassDeferredInserted,
+              }
+            : {}),
         },
         nextReworkRound: reworkRound,
-        summary: `⑤ 定向测试与门禁验证中 [${featureNode.title}]（④ 审核通过，执行模块快测内环）`,
+        summary: `⑤ 定向测试与门禁验证中 [${featureNode.title}]（${promotedFromFinalRoundNonBlocker ? '④ 无阻断放行·次级边界已入池' : '④ 审核通过'}，执行模块快测内环${stage4PassDeferredInserted > 0 ? ` · 新入池 +${stage4PassDeferredInserted}` : ''}）`,
       });
       return true;
     }
@@ -6619,15 +7209,68 @@ export class ProjectSelfOptimizationEngine {
       let gate4Passed = false;
       let gate4Reason: string | null = null;
 
+      const testerReworkRound = Number(prevGateReport.testerReworkRound ?? 0);
+      const reviewerReworkRound = Number(prevGateReport.reviewerReworkRound ?? reworkRound);
+      const lastImplementerAnchor =
+        prevGateReport.lastImplementerAnchor &&
+        typeof prevGateReport.lastImplementerAnchor === 'object'
+          ? (prevGateReport.lastImplementerAnchor as {
+              externalThreadId: string;
+              slotKey: string;
+            })
+          : null;
+      // Decoupled Tester rework budget (O-6): ⑤ Tester always retains its own dedicated 1-round
+      // repair budget even if ④ Reviewer already exhausted 2/2 review rework rounds!
+      const canTesterRework =
+        testerReworkRound < MAX_TESTER_REWORK_ROUNDS && Boolean(planSpec);
+
+      // Bank any secondary deferredFindings surfaced by ⑤ Tester
+      let stage5DeferredInserted = 0;
+      if (testVerdict.deferredFindings && testVerdict.deferredFindings.length > 0) {
+        const parsedTesterDeferred = testVerdict.deferredFindings
+          .slice(0, MAX_REVIEWER_DEFERRED_FINDINGS)
+          .map((df) =>
+            convertScanFindingToParsedInput(
+              {
+                title: df.title,
+                severity: df.severity ?? 'low',
+                surface: df.surface ?? 'tests',
+                filePaths:
+                  df.filePaths.length > 0
+                    ? df.filePaths
+                    : touchedPaths.filter((p) => !isTestFilePath(p)).slice(0, 3),
+                evidence: df.evidence ?? '阶段 ⑤ 测试分流',
+                description: df.description || df.title,
+              },
+              run.auditDimension,
+            ),
+          )
+          .filter((x): x is ParsedOptimizationFindingInput => Boolean(x));
+        if (parsedTesterDeferred.length > 0) {
+          const ing = await this.ingestParsedFindings({
+            projectId: run.projectId,
+            canonicalRepoKey: repoKey,
+            sourceRunId: run.id,
+            parsed: parsedTesterDeferred,
+          }).catch(() => ({ insertedCount: 0 }));
+          stage5DeferredInserted = ing.insertedCount;
+        }
+      }
+      const priorDiscoveredStage5 =
+        typeof prevGateReport.discoveredFindingsCount === 'number' &&
+        Number.isFinite(prevGateReport.discoveredFindingsCount)
+          ? prevGateReport.discoveredFindingsCount
+          : 0;
+      const totalDiscoveredAfterStage5 = priorDiscoveredStage5 + stage5DeferredInserted;
+
       // Fast-path when ⑤ Tester already ran tests, reproduced defects, and requested REWORK
-      // with remaining rework budget — avoid wasting 30–60s re-running failing Gate 4 commands.
+      // with remaining tester rework budget — avoid wasting 30–60s re-running failing Gate 4 commands.
       const testerReworkFastPath =
         gate1Passed &&
         gate2Passed &&
         testVerdict.verdict === 'REWORK' &&
         testVerdict.issues.length > 0 &&
-        reworkRound < MAX_PIPELINE_REWORK_ROUNDS &&
-        Boolean(planSpec);
+        canTesterRework;
 
       if (testerReworkFastPath) {
         gate4Passed = false;
@@ -6720,6 +7363,9 @@ export class ProjectSelfOptimizationEngine {
           reason: gate4Reason,
           results: verifyResults,
         },
+        ...(totalDiscoveredAfterStage5 > 0
+          ? { discoveredFindingsCount: totalDiscoveredAfterStage5 }
+          : {}),
       };
 
       const isGate4InfraError = Boolean(gate4Reason && gate4Reason.startsWith('command_error:'));
@@ -6760,10 +7406,12 @@ export class ProjectSelfOptimizationEngine {
             touchedFilesCount: touchedPaths.length,
             additions: totalAdditions,
             deletions: totalDeletions,
-            gateReportJson: sanitizePgValue({
-              ...prevGateReport,
-              ...gateReportPatch,
-            }) as Record<string, unknown>,
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...prevGateReport,
+                ...gateReportPatch,
+              }),
+            ) as Record<string, unknown>,
             summary: `门禁拦截并已回收沙箱：${failReason}`,
             completedAt: new Date(),
           })
@@ -6779,8 +7427,9 @@ export class ProjectSelfOptimizationEngine {
             .filter((r) => !r.ok)
             .map((r) => `命令失败 \`${r.command}\` (exit=${r.exitCode}): ${r.excerpt.slice(0, 900)}`),
         ];
-        if (reworkRound < MAX_PIPELINE_REWORK_ROUNDS && planSpec) {
+        if (canTesterRework && planSpec) {
           const nextRound = reworkRound + 1;
+          const nextTesterRound = testerReworkRound + 1;
           const reworkSource: 'tester' | 'gate' =
             testVerdict.verdict === 'REWORK' && gate2Passed ? 'tester' : 'gate';
           const stagesRework = updatePipelineStage(currentStages, 'tester', {
@@ -6792,6 +7441,11 @@ export class ProjectSelfOptimizationEngine {
             completedAt: new Date().toISOString(),
             durationMs: computeStageDuration('tester'),
           });
+          const stage5DeferredTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
+            ? (prevGateReport.deferredSameSliceTitles as unknown[])
+                .filter((x): x is string => typeof x === 'string')
+                .slice(0, 6)
+            : [];
           const reworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
             branchName: run.branchName ?? null,
@@ -6803,19 +7457,51 @@ export class ProjectSelfOptimizationEngine {
             reworkSource,
             reworkIssues:
               failureIssues.length > 0 ? failureIssues : ['定向测试或门禁验证未通过，请排查修复'],
+            deferredSameSliceTitles: stage5DeferredTitles,
+            currentDiffBudget: {
+              prodNetAdditions,
+              maxNetAdditions: maxAdds,
+              totalAdditions,
+              totalDeletions,
+            },
+            isResumedThread: false,
+          });
+          const resumedReworkPrompt = buildImplementerRolePrompt({
+            projectName: runProject.name,
+            branchName: run.branchName ?? null,
+            featureNode,
+            activeMicroSpecCard,
+            siblingMicroSpecs,
+            planSpec,
+            reworkRound: nextRound,
+            reworkSource,
+            reworkIssues:
+              failureIssues.length > 0 ? failureIssues : ['定向测试或门禁验证未通过，请排查修复'],
+            deferredSameSliceTitles: stage5DeferredTitles,
+            currentDiffBudget: {
+              prodNetAdditions,
+              maxNetAdditions: maxAdds,
+              totalAdditions,
+              totalDeletions,
+            },
+            isResumedThread: true,
           });
           await launchNextRole({
             nextRole: 'implementer',
             nextStage: 'implementing',
             prompt: reworkPrompt,
+            resumedPrompt: resumedReworkPrompt,
+            resumeAnchor: lastImplementerAnchor,
             stages: stagesRework,
             gatePatch: {
               ...gateReportPatch,
               lastReworkSource: reworkSource,
               lastReworkIssues: failureIssues.slice(0, 6),
+              reviewerReworkRound,
+              testerReworkRound: nextTesterRound,
             },
             nextReworkRound: nextRound,
-            summary: `③ 测试/门禁打回返工（第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）：${(failureIssues[0] || '定向测试失败').slice(0, 100)}`,
+            summary: `③ 测试/门禁打回返工（独立测试修复 ${nextTesterRound}/${MAX_TESTER_REWORK_ROUNDS} · 总第 ${nextRound} 轮）：${(failureIssues[0] || '定向测试失败').slice(0, 100)}`,
           });
           return true;
         }
@@ -6854,10 +7540,12 @@ export class ProjectSelfOptimizationEngine {
             touchedFilesCount: touchedPaths.length,
             additions: totalAdditions,
             deletions: totalDeletions,
-            gateReportJson: sanitizePgValue({
-              ...prevGateReport,
-              ...gateReportPatch,
-            }) as Record<string, unknown>,
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...prevGateReport,
+                ...gateReportPatch,
+              }),
+            ) as Record<string, unknown>,
             summary: `⑤ 测试与门禁拦截（返工已达上限）并已回收沙箱：${failReason.slice(0, 150)}`,
             completedAt: new Date(),
           })
@@ -6901,11 +7589,13 @@ export class ProjectSelfOptimizationEngine {
             touchedFilesCount: touchedPaths.length,
             additions: totalAdditions,
             deletions: totalDeletions,
-            gateReportJson: sanitizePgValue({
-              ...prevGateReport,
-              ...gateReportPatch,
-              ...(pendingApprovalId ? { pendingApprovalId } : {}),
-            }) as Record<string, unknown>,
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...prevGateReport,
+                ...gateReportPatch,
+                ...(pendingApprovalId ? { pendingApprovalId } : {}),
+              }),
+            ) as Record<string, unknown>,
             summary: holdReason,
             completedAt: new Date(),
           })
@@ -7588,52 +8278,29 @@ export class ProjectSelfOptimizationEngine {
     taskId: string,
     sessionId?: string | null,
   ): Promise<string> {
-    const whereClause = sessionId
-      ? and(
-          eq(hostEvents.taskId, taskId),
-          eq(hostEvents.sessionId, sessionId),
-          inArray(hostEvents.eventType, ['message', 'tool_call', 'tool_result']),
-        )
-      : and(
-          eq(hostEvents.taskId, taskId),
-          inArray(hostEvents.eventType, ['message', 'tool_call', 'tool_result']),
-        );
-    const rows = await this.db
-      .select({
-        seq: hostEvents.seq,
-        eventType: hostEvents.eventType,
-        payloadJson: hostEvents.payloadJson,
-      })
-      .from(hostEvents)
-      .where(whereClause)
-      .orderBy(desc(hostEvents.seq))
-      .limit(500);
-    if (rows.length === 0) return '';
-    const ordered = [...rows].reverse();
-    let lastUserIdx = -1;
-    let lastToolIdx = -1;
-    for (let i = 0; i < ordered.length; i++) {
-      const ev = ordered[i]!;
-      if (ev.eventType === 'tool_call' || ev.eventType === 'tool_result') {
-        lastToolIdx = i;
-        continue;
-      }
-      const p =
-        ev.payloadJson && typeof ev.payloadJson === 'object'
-          ? (ev.payloadJson as Record<string, unknown>)
-          : null;
-      if (p?.role === 'user') lastUserIdx = i;
-    }
+    const MAX_MESSAGE_ROWS = 8_000;
+    const MAX_OUTPUT_CHARS = 128_000;
+    const baseScope = sessionId
+      ? and(eq(hostEvents.taskId, taskId), eq(hostEvents.sessionId, sessionId))
+      : eq(hostEvents.taskId, taskId);
 
-    const collectFrom = (startIdx: number): string => {
+    const assembleAfterLastUser = (
+      orderedRows: ReadonlyArray<{ payloadJson: unknown }>,
+    ): string => {
+      let lastUserIdx = -1;
+      for (let i = 0; i < orderedRows.length; i++) {
+        const p =
+          orderedRows[i]?.payloadJson && typeof orderedRows[i]!.payloadJson === 'object'
+            ? (orderedRows[i]!.payloadJson as Record<string, unknown>)
+            : null;
+        if (p?.role === 'user') lastUserIdx = i;
+      }
       const chunks: string[] = [];
       let prevWasDelta = false;
-      for (let i = startIdx + 1; i < ordered.length; i++) {
-        const ev = ordered[i]!;
-        if (ev.eventType !== 'message') continue;
+      for (let i = lastUserIdx + 1; i < orderedRows.length; i++) {
         const p =
-          ev.payloadJson && typeof ev.payloadJson === 'object'
-            ? (ev.payloadJson as Record<string, unknown>)
+          orderedRows[i]?.payloadJson && typeof orderedRows[i]!.payloadJson === 'object'
+            ? (orderedRows[i]!.payloadJson as Record<string, unknown>)
             : null;
         if (!p || p.role !== 'assistant' || typeof p.text !== 'string' || !p.text) continue;
         const isDelta = Boolean(p.delta);
@@ -7646,16 +8313,58 @@ export class ProjectSelfOptimizationEngine {
       return chunks.join('').trim();
     };
 
-    // Prefer the final summary emitted AFTER the last tool call, falling back to full turn
-    // if post-tool text is missing or lacks structured findings tags present earlier.
-    const postToolRaw = lastToolIdx >= lastUserIdx ? collectFrom(lastToolIdx) : '';
-    const fullTurnRaw = collectFrom(lastUserIdx);
+    // Step 1: Locate the latest tool boundary (tool_call / tool_result) with a 1-row index lookup.
+    const [lastToolRow] = await this.db
+      .select({ seq: hostEvents.seq })
+      .from(hostEvents)
+      .where(and(baseScope, inArray(hostEvents.eventType, ['tool_call', 'tool_result'])))
+      .orderBy(desc(hostEvents.seq))
+      .limit(1);
+    const lastToolSeq = lastToolRow?.seq ?? null;
+
+    // Step 2: Fast-path post-tool messages in ascending seq order (handles up to 8,000 single-token deltas!).
+    let postToolRaw = '';
+    if (lastToolSeq !== null) {
+      const postToolRows = await this.db
+        .select({ payloadJson: hostEvents.payloadJson })
+        .from(hostEvents)
+        .where(
+          and(
+            baseScope,
+            eq(hostEvents.eventType, 'message'),
+            gt(hostEvents.seq, lastToolSeq),
+          ),
+        )
+        .orderBy(asc(hostEvents.seq))
+        .limit(MAX_MESSAGE_ROWS);
+      postToolRaw = assembleAfterLastUser(postToolRows);
+      if (postToolRaw && containsAnyMultiAgentTag(postToolRaw)) {
+        return postToolRaw.length > MAX_OUTPUT_CHARS
+          ? postToolRaw.slice(-MAX_OUTPUT_CHARS)
+          : postToolRaw;
+      }
+    }
+
+    // Step 3: Full-turn message fetch (no tool calls, or structured tag appeared before the final tool call).
+    const recentMsgRows = await this.db
+      .select({ payloadJson: hostEvents.payloadJson })
+      .from(hostEvents)
+      .where(and(baseScope, eq(hostEvents.eventType, 'message')))
+      .orderBy(desc(hostEvents.seq))
+      .limit(MAX_MESSAGE_ROWS);
+    if (recentMsgRows.length === 0) {
+      return postToolRaw.length > MAX_OUTPUT_CHARS
+        ? postToolRaw.slice(-MAX_OUTPUT_CHARS)
+        : postToolRaw;
+    }
+    const orderedAll = [...recentMsgRows].reverse();
+    const fullTurnRaw = assembleAfterLastUser(orderedAll);
     const chosen =
       postToolRaw &&
-      (postToolRaw.includes('FINDINGS_JSON>') || !fullTurnRaw.includes('FINDINGS_JSON>'))
+      (containsAnyMultiAgentTag(postToolRaw) || !containsAnyMultiAgentTag(fullTurnRaw))
         ? postToolRaw
         : fullTurnRaw || postToolRaw;
-    return chosen.length > 64_000 ? chosen.slice(-64_000) : chosen;
+    return chosen.length > MAX_OUTPUT_CHARS ? chosen.slice(-MAX_OUTPUT_CHARS) : chosen;
   }
 
   private async extractSessionAssistantExcerpt(
@@ -8331,18 +9040,17 @@ export class ProjectSelfOptimizationEngine {
           .set({
             status: 'merged_manual',
             mergedCommitSha: mergedSha,
-            ...(resolvedIds.length > 0
-              ? {
-                  gateReportJson: sanitizePgValue({
-                    ...prevReport,
-                    resolvedFindingIds: resolvedIds,
-                  }) as Record<string, unknown>,
-                }
-              : {}),
+            gateReportJson: sanitizePgValue(
+              stripEphemeralGateFields({
+                ...prevReport,
+                ...(resolvedIds.length > 0 ? { resolvedFindingIds: resolvedIds } : {}),
+                manualMergedAt: new Date().toISOString(),
+              }),
+            ) as Record<string, unknown>,
             summary: cleanAi
               ? `已由 ${actor} 人工确认合入主分支：${cleanAi.slice(0, 150)}`
               : `已由 ${actor} 人工确认并合入主分支`,
-            completedAt: new Date(),
+            ...(run.completedAt ? {} : { completedAt: new Date() }),
           })
           .where(eq(projectOptimizationRuns.id, run.id));
         const planSpecObj =

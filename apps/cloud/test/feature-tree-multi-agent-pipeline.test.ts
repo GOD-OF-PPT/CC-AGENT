@@ -26,6 +26,7 @@ import {
   parseEvolverFeedbackFromText,
   parseMicroSpecBatchFromText,
   parsePlanSpecFromText,
+  parseReviewVerdictFromText,
   parseScanReportFromText,
   stripMultiAgentTags,
 } from '../src/learning/multiAgentPipeline.js';
@@ -1476,11 +1477,331 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
         featureNodeKey: 'workspace.diff-artifacts-handoff.diff-review-inspector',
         disposalTrack: 'ui_review_card',
       });
+
+      // ==================== Scenario 11: Stage ④ Round 0 PASS + deferredFindings & Stage ② deferredSameSliceTitles Isolation ====================
+      mockDiffFiles = [];
+      const capturedRound0Prompts: Record<string, string> = {};
+      scriptQueue = [
+        {
+          // ① Scanner finds 2 issues in same slice
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 72,
+              summary: 'S-1.4.2 发现 2 项独立问题',
+              findings: [
+                {
+                  title: 'Handoff 历史斜杠指令未中和',
+                  severity: 'high',
+                  surface: 'cloud',
+                  filePaths: ['apps/cloud/src/context/service.ts'],
+                  evidence: 'service.ts:451',
+                  description: '内嵌 /handoff 需要转全角',
+                },
+                {
+                  title: 'Handoff 预算裁剪日志缺少原始 token 计数',
+                  severity: 'low',
+                  surface: 'cloud',
+                  filePaths: ['apps/cloud/src/context/service.ts'],
+                  evidence: 'service.ts:512',
+                  description: '建议补齐诊断日志',
+                },
+              ],
+            }) +
+            '</SCAN_REPORT_JSON>',
+        },
+        {
+          // ② Architect selects ONLY finding #0; finding #1 spills over & populates deferredSameSliceTitles
+          text:
+            '<PLAN_SPEC_JSON>' +
+            JSON.stringify({
+              changeKind: 'bug_boundary',
+              selectedFindingIndices: [0],
+              title: '中和 Handoff 历史斜杠指令',
+              rootCause: '历史对话中的 /handoff 未转为全角导致二次解析',
+              antiBandAidCheck: '在统一渲染入口做规范化',
+              allowedFiles: ['apps/cloud/src/context/service.ts'],
+              nonGoals: ['不改动预算日志格式'],
+              sevenStateContract: '空态与异常均安全中和',
+              targetedTests: [],
+            }) +
+            '</PLAN_SPEC_JSON>',
+        },
+        {
+          // ③ Implementer receives deferredSameSliceTitles block
+          onStart: (p) => {
+            capturedRound0Prompts.implementer = String(p.initialPrompt ?? '');
+          },
+          setDiff: [
+            {
+              path: 'apps/cloud/src/context/service.ts',
+              status: 'modified',
+              additions: 14,
+              deletions: 2,
+              patch: '@@ -450,2 +450,14 @@\n+// neutralize slash commands',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"完成斜杠中和","touchedFiles":["apps/cloud/src/context/service.ts"],"selfTestNotes":"vitest ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          // ④ Reviewer receives deferredSameSliceTitles isolation block, passes cleanly & emits 1 deferredFinding
+          onStart: (p) => {
+            capturedRound0Prompts.reviewer = String(p.initialPrompt ?? '');
+          },
+          text:
+            '```REVIEW_VERDICT_JSON\n' +
+            JSON.stringify({
+              verdict: 'PASS',
+              scopeOk: true,
+              antiBandAidOk: true,
+              hasDeterministicBlocker: false,
+              summary: '主方案根因收敛清晰，顺带发现 1 项次级边界转入待修池',
+              issues: [],
+              deferredFindings: [
+                {
+                  title: 'Handoff 超长代码块内嵌斜杠需区分围栏上下文',
+                  description: '三级围栏内代码片段中的命令字样可单独豁免，后续单卡处理',
+                  evidence: 'apps/cloud/src/context/service.ts:465',
+                  filePaths: ['apps/cloud/src/context/service.ts'],
+                  surface: 'cloud',
+                  severity: 'low',
+                },
+              ],
+            }) +
+            '\n```',
+        },
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"定向测试通过","executedCommands":[],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":94,"summary":"完成斜杠中和且无返工","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const s11Start = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'workspace.diff-artifacts-handoff.portable-handoff-context' },
+        },
+      );
+      expect(s11Start.status).toBe(201);
+      const s11Done = await waitForRunStatus(s11Start.data.run.id, [
+        'auto_merged',
+        'review_ready',
+        'gate_failed',
+      ]);
+      expect(['auto_merged', 'review_ready']).toContain(s11Done.status);
+      expect(capturedRound0Prompts.implementer).toContain('本切片已分流至待修池的独立问题');
+      expect(capturedRound0Prompts.implementer).toContain('Handoff 预算裁剪日志缺少原始 token 计数');
+      expect(capturedRound0Prompts.reviewer).toContain('本切片已分流至待修池的独立问题');
+      expect(capturedRound0Prompts.reviewer).toContain('Handoff 预算裁剪日志缺少原始 token 计数');
+      expect(s11Done.stages.find((s) => s.role === 'reviewer')?.verdict).toBe('PASS');
+
+      const afterS11Opt = await apiJson<{
+        runs: Array<{ id: string; discoveredFindingsCount?: number }>;
+        findings: Array<{ title: string; status: string; sourceRunId: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(
+        afterS11Opt.data.runs.find((r) => r.id === s11Start.data.run.id)?.discoveredFindingsCount,
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        afterS11Opt.data.findings.some(
+          (f) =>
+            f.sourceRunId === s11Start.data.run.id &&
+            f.title.includes('Handoff 超长代码块内嵌斜杠需区分围栏上下文'),
+        ),
+      ).toBe(true);
+
+      // ==================== Scenario 12: Multi-Round Reviewer Rework Checklist Freeze + Final-Round (2/2) Non-Blocker Convergence ====================
+      mockDiffFiles = [];
+      const capturedReworkPrompts: { revRound1?: string; revRound2?: string; implRound1?: string } = {};
+      scriptQueue = [
+        {
+          text: '<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":70,"summary":"发现 MCP 派发队列同步问题","findings":[{"title":"MCP 派发同步版本缺单调校验","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/mcp/dispatch.ts"],"evidence":"dispatch.ts:210","description":"乱序回包覆盖"}]}</SCAN_REPORT_JSON>',
+        },
+        {
+          text: '<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"补齐 MCP 派发单调版本校验","rootCause":"缺版本号单调比较","antiBandAidCheck":"统一版本守卫","allowedFiles":["apps/cloud/src/mcp/dispatch.ts"],"nonGoals":[],"sevenStateContract":"并发不回退","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        {
+          // ③ Implementer round 0
+          setDiff: [
+            {
+              path: 'apps/cloud/src/mcp/dispatch.ts',
+              status: 'modified',
+              additions: 22,
+              deletions: 4,
+              patch: '@@ -210,4 +210,22 @@\n+// round 0 monotonic guard',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"round 0 完成","touchedFiles":["apps/cloud/src/mcp/dispatch.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          // ④ Reviewer round 0 -> REWORK (with deterministic blocker)
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":false,"hasDeterministicBlocker":true,"summary":"缺少版本号边界相等处理","issues":["apps/cloud/src/mcp/dispatch.ts:218 版本号相等时未丢弃重复回包"]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          // ③ Implementer round 1 receives rework budget discipline
+          onStart: (p) => {
+            capturedReworkPrompts.implRound1 = String(p.initialPrompt ?? '');
+          },
+          setDiff: [
+            {
+              path: 'apps/cloud/src/mcp/dispatch.ts',
+              status: 'modified',
+              additions: 28,
+              deletions: 5,
+              patch: '@@ -210,5 +210,28 @@\n+// round 1 monotonic <= guard',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"round 1 完成","touchedFiles":["apps/cloud/src/mcp/dispatch.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          // ④ Reviewer round 1 receives frozen checklist (priorReviewerReworkContext) -> REWORK again
+          onStart: (p) => {
+            capturedReworkPrompts.revRound1 = String(p.initialPrompt ?? '');
+          },
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":true,"summary":"清理重置时漏归零版本","issues":["apps/cloud/src/mcp/dispatch.ts:235 清空队列时未重置版本号"]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          // ③ Implementer round 2
+          setDiff: [
+            {
+              path: 'apps/cloud/src/mcp/dispatch.ts',
+              status: 'modified',
+              additions: 34,
+              deletions: 5,
+              patch: '@@ -210,5 +210,34 @@\n+// round 2 reset version on clear',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"round 2 完成","touchedFiles":["apps/cloud/src/mcp/dispatch.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          // ④ Reviewer round 2 (terminal) emits REWORK with hasDeterministicBlocker=false -> Cloud MUST promote to PASS_DEFERRED_EDGES & bank issue!
+          onStart: (p) => {
+            capturedReworkPrompts.revRound2 = String(p.initialPrompt ?? '');
+          },
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":false,"summary":"主问题与上轮清单已闭环，仅剩极端双故障次级边界","issues":["apps/cloud/src/mcp/dispatch.ts:240 断网重连与并发清空同时失败时可补指标埋点"]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"定向测试全绿","executedCommands":[],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":91,"summary":"最终轮非阻断放行并通过 ⑤ 测试落地","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const s12Start = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'orchestration.mcp-subtasks-team.mcp-dispatch-boundary' },
+        },
+      );
+      expect(s12Start.status).toBe(201);
+      const s12Done = await waitForRunStatus(s12Start.data.run.id, [
+        'auto_merged',
+        'review_ready',
+        'gate_failed',
+        'clean_noop',
+      ]);
+      expect(['auto_merged', 'review_ready']).toContain(s12Done.status);
+      expect(capturedReworkPrompts.implRound1).toContain('当前返工 Diff 预算纪律');
+      expect(capturedReworkPrompts.revRound1).toContain('审核返工增量验收冻结契约');
+      expect(capturedReworkPrompts.revRound1).toContain('版本号相等时未丢弃重复回包');
+      expect(capturedReworkPrompts.revRound1).toContain('[本轮返工增量变更]');
+      expect(capturedReworkPrompts.revRound2).toContain('最终轮防误毁沙箱规则');
+      expect(s12Done.stages.find((s) => s.role === 'reviewer')?.verdict).toBe('PASS_DEFERRED_EDGES');
+      expect(s12Done.stages.find((s) => s.role === 'tester')?.status).toBe('passed');
+
+      const afterS12Opt = await apiJson<{
+        findings: Array<{ title: string; sourceRunId: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(
+        afterS12Opt.data.findings.some(
+          (f) =>
+            f.sourceRunId === s12Start.data.run.id &&
+            f.title.includes('断网重连与并发清空同时失败时可补指标埋点'),
+        ),
+      ).toBe(true);
+
+      // ==================== Scenario 13: Final-Round (2/2) REWORK WITH hasDeterministicBlocker=true Still Honestly Aborts ====================
+      mockDiffFiles = [];
+      scriptQueue = [
+        {
+          text: '<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":65,"summary":"发现安全边界问题","findings":[{"title":"敏感路径校验遗漏","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/supervisor/steerRelay.ts"],"evidence":"steerRelay.ts:300","description":"越权路径"}]}</SCAN_REPORT_JSON>',
+        },
+        {
+          text: '<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"收紧路径校验","rootCause":"缺少规范化校验","antiBandAidCheck":"统一入口拦截","allowedFiles":["apps/cloud/src/supervisor/steerRelay.ts"],"nonGoals":[],"sevenStateContract":"错误态拦截","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/supervisor/steerRelay.ts',
+              status: 'modified',
+              additions: 10,
+              deletions: 1,
+              patch: '@@ -300,1 +300,10 @@\n+// r0',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r0","touchedFiles":["apps/cloud/src/supervisor/steerRelay.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":false,"hasDeterministicBlocker":true,"summary":"r0 blocker","issues":["仍存在路径穿越"]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/supervisor/steerRelay.ts',
+              status: 'modified',
+              additions: 14,
+              deletions: 1,
+              patch: '@@ -300,1 +300,14 @@\n+// r1',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r1","touchedFiles":["apps/cloud/src/supervisor/steerRelay.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":false,"hasDeterministicBlocker":true,"summary":"r1 blocker","issues":["Windows 反斜杠穿越未拦"]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/supervisor/steerRelay.ts',
+              status: 'modified',
+              additions: 16,
+              deletions: 1,
+              patch: '@@ -300,1 +300,16 @@\n+// r2',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"r2","touchedFiles":["apps/cloud/src/supervisor/steerRelay.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          // Terminal round with explicit deterministic P0 blocker MUST still abort honestly!
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":false,"hasDeterministicBlocker":true,"summary":"r2 仍存在确定性路径穿越漏洞","issues":["apps/cloud/src/supervisor/steerRelay.ts:308 仍可绕过"]}</REVIEW_VERDICT_JSON>',
+        },
+      ];
+      const s13Start = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'orchestration.mcp-subtasks-team.subtask-steer-relay' },
+        },
+      );
+      expect(s13Start.status).toBe(201);
+      const s13Done = await waitForRunStatus(s13Start.data.run.id, [
+        'auto_merged',
+        'review_ready',
+        'gate_failed',
+        'clean_noop',
+      ]);
+      expect(s13Done.status).toBe('gate_failed');
+      expect(s13Done.stages.find((s) => s.role === 'reviewer')?.verdict).toBe('REWORK_LIMIT_REACHED');
+      expect(s13Done.stages.find((s) => s.role === 'tester')?.status).toBe('skipped');
     } finally {
       hostWs?.close();
       await server.close();
     }
-  }, 90_000);
+  }, 150_000);
 
   it('enforces non-UI slice exemption, failure backoff cooldown, pending-review load-balancing, 5-file Architect cap, quote-resilient JSON parsing, Gate 4 failure excerpting, and static-only Reviewer prompt', () => {
     // 1. P0 #1: S-1.4.2 (backend_state under UI parent workspace.diff-artifacts-handoff) must have defaultTrack='auto_fix' and never map to web-visible-ui-ux
@@ -1669,7 +1990,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
     const s622 = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find((n) => n.microSpec?.cardId === 'S-6.2.2');
     const s623 = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find((n) => n.microSpec?.cardId === 'S-6.2.3');
     expect(s621?.microSpec?.thresholdsAndErrors.join(' ')).toContain('30m');
-    expect(s622?.microSpec?.scenarios.join(' ')).toContain('<=5');
+    expect(s622?.microSpec?.scenarios.join(' ')).toContain('<=3');
     expect(s623?.microSpec?.thresholdsAndErrors.join(' ')).toContain('18h');
     expect(s623?.microSpec?.sevenStateMatrix.guardedDisabled).toContain('同目录未改动文件');
 
@@ -1725,6 +2046,92 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
     const parsedJsonOnlyScan = parseScanReportFromText(jsonOnlyScanRaw);
     expect(parsedJsonOnlyScan?.verdict).toBe('NEEDS_OPTIMIZATION');
     expect(parsedJsonOnlyScan?.findings).toHaveLength(1);
+
+    // 8. Reviewer verdict parser (hasDeterministicBlocker + deferredFindings) & anti-snowball prompt contracts
+    const parsedRevWithDeferred = parseReviewVerdictFromText(
+      [
+        '审核结论如下：',
+        '```REVIEW_VERDICT_JSON',
+        JSON.stringify({
+          verdict: 'PASS',
+          scopeOk: true,
+          antiBandAidOk: true,
+          hasDeterministicBlocker: false,
+          summary: '主根因已收敛，次级并发边界已分流',
+          issues: [],
+          deferredFindings: [
+            {
+              title: '双失败撤销顺序协调',
+              description: '原请求与撤销双失败时回滚基线可后续独立完善',
+              evidence: 'apps/web/src/App.tsx:2327',
+              filePaths: ['apps/web/src/App.tsx'],
+              surface: 'ui_ux',
+              severity: 'medium',
+            },
+          ],
+        }),
+        '```',
+      ].join('\n'),
+    );
+    expect(parsedRevWithDeferred).toMatchObject({
+      verdict: 'PASS',
+      hasDeterministicBlocker: false,
+    });
+    expect(parsedRevWithDeferred?.deferredFindings).toHaveLength(1);
+    expect(parsedRevWithDeferred?.deferredFindings?.[0]?.title).toBe('双失败撤销顺序协调');
+
+    const parsedLegacyRev = parseReviewVerdictFromText(
+      '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":false,"summary":"legacy","issues":["fix it"]}</REVIEW_VERDICT_JSON>',
+    );
+    expect(parsedLegacyRev?.hasDeterministicBlocker).toBeUndefined();
+
+    const frozenReworkReviewerPrompt = buildReviewerRolePrompt({
+      projectName: 'CC-AGENT',
+      featureNode: makeView(sliceA),
+      planSpec: widePlan!,
+      diffStatLines: ['`apps/web/src/features/workbench/Composer.tsx` (+620/-40) [本轮返工增量变更]'],
+      diffExcerpt: '+const guard = true;',
+      outOfScopeFiles: [],
+      reworkRound: 2,
+      deferredSameSliceTitles: ['已分流独立问题：>150ms 加载态与批量重试'],
+      currentDiffBudget: {
+        prodNetAdditions: 580,
+        maxNetAdditions: 800,
+        totalAdditions: 900,
+        totalDeletions: 40,
+      },
+      priorReviewerReworkContext: {
+        previousRound: 1,
+        reworkIssues: ['补齐撤销保护判断'],
+        deltaChangedFiles: ['apps/web/src/features/workbench/Composer.tsx'],
+      },
+    });
+    expect(frozenReworkReviewerPrompt).toContain('本切片已分流至待修池的独立问题');
+    expect(frozenReworkReviewerPrompt).toContain('已分流独立问题：>150ms 加载态与批量重试');
+    expect(frozenReworkReviewerPrompt).toContain('审核返工增量验收冻结契约');
+    expect(frozenReworkReviewerPrompt).toContain('最终轮防误毁沙箱规则');
+    expect(frozenReworkReviewerPrompt).toContain('生产代码净增预算警戒');
+    expect(frozenReworkReviewerPrompt).toContain('"hasDeterministicBlocker":false');
+    expect(frozenReworkReviewerPrompt).toContain('"deferredFindings"');
+
+    const reworkImplPrompt = buildImplementerRolePrompt({
+      projectName: 'CC-AGENT',
+      branchName: 'evo/test',
+      featureNode: makeView(sliceA),
+      planSpec: widePlan!,
+      reworkRound: 1,
+      reworkSource: 'reviewer',
+      reworkIssues: ['补齐撤销保护判断'],
+      deferredSameSliceTitles: ['已分流独立问题：>150ms 加载态与批量重试'],
+      currentDiffBudget: {
+        prodNetAdditions: 580,
+        maxNetAdditions: 800,
+        totalAdditions: 900,
+        totalDeletions: 40,
+      },
+    });
+    expect(reworkImplPrompt).toContain('本切片已分流至待修池的独立问题');
+    expect(reworkImplPrompt).toContain('当前返工 Diff 预算纪律');
   });
 
   it('sanitizeRoleExecutorsMap strips accidental :builtin:/native:/channel: prefixes and drops corrupted non-codex gpt-6.2-sol stubs', () => {

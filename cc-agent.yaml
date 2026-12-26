@@ -2,5 +2,8 @@
 sharedDirectories:
   - node_modules
 
+includePatterns:
+  - packages/protocol/dist
+
 deploy:
   - ./scripts/deploy-prebuilt.sh
