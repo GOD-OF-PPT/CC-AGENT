@@ -105,6 +105,21 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
     expect(repairedDiscovery[0]!.disposalTrack).toBe('ui_review_card');
     expect(repairedDiscovery[1]!.surface).toBe('cloud');
 
+    // Markdown fenced ```OPTIMIZATION_FINDINGS_JSON ... ``` format is parsed & stripped cleanly
+    const fencedDiscovery = [
+      '四象限广度扫描完成。',
+      '```OPTIMIZATION_FINDINGS_JSON',
+      '[{"title":"Host diff 路径空格截断","description":"parseUnifiedDiff 使用 strings.Fields 拆分路径","evidence":"diff.go:131","filePaths":["host/internal/gitops/diff.go"],"surface":"host","severity":"medium"}]',
+      '```',
+    ].join('\n');
+    const parsedFencedDiscovery = extractStructuredFindingsFromText(
+      fencedDiscovery,
+      'OPTIMIZATION_FINDINGS_JSON',
+    );
+    expect(parsedFencedDiscovery).toHaveLength(1);
+    expect(parsedFencedDiscovery[0]!.surface).toBe('host');
+    expect(stripStructuredFindingsTags(fencedDiscovery)).toBe('四象限广度扫描完成。');
+
     const numstat = parseGitNumstatOutput(
       '12\t3\tapps/web/src/features/workbench/GoalHudPanel.tsx\n5\t0\tapps/cloud/src/learning/projectOptimizer.ts\n',
     );

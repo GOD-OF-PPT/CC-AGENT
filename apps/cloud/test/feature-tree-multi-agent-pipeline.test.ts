@@ -26,6 +26,8 @@ import {
   parseEvolverFeedbackFromText,
   parseMicroSpecBatchFromText,
   parsePlanSpecFromText,
+  parseScanReportFromText,
+  stripMultiAgentTags,
 } from '../src/learning/multiAgentPipeline.js';
 import {
   canonicalProjectRepoKey,
@@ -1699,6 +1701,30 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       `<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","selectedFindingIndices":[0,2,2,-1],"title":"定选测试","rootCause":"rc","antiBandAidCheck":"ok","allowedFiles":["apps/cloud/src/hosts/hub.ts"],"nonGoals":[],"sevenStateContract":"ready","targetedTests":[]}</PLAN_SPEC_JSON>`,
     );
     expect(parsedSelected?.selectedFindingIndices).toEqual([0, 2]);
+
+    // 7. Markdown fenced ```SCAN_REPORT_JSON ... ``` and trailing ```json schema fallback (deepseek-v4.1-flash-1214 live format)
+    const fencedScanRaw = [
+      '已完成只读联扫，发现 2 项真实缺陷。',
+      '```SCAN_REPORT_JSON',
+      '{"verdict":"NEEDS_OPTIMIZATION","healthScore":62,"summary":"发现 2 项真实缺陷","findings":[{"title":"历史斜杠指令未中和","severity":"high","surface":"boundary","filePaths":["apps/cloud/src/context/service.ts"],"evidence":"service.ts:451","description":"存在命令注入风险"},{"title":"parseUnifiedDiff 中文路径解析错乱","severity":"medium","surface":"host","filePaths":["host/internal/gitops/diff.go"],"evidence":"diff.go:131","description":"strings.Fields 拆分空格路径"}]}',
+      '```',
+    ].join('\n');
+    const parsedFencedScan = parseScanReportFromText(fencedScanRaw);
+    expect(parsedFencedScan).toBeTruthy();
+    expect(parsedFencedScan!.verdict).toBe('NEEDS_OPTIMIZATION');
+    expect(parsedFencedScan!.healthScore).toBe(62);
+    expect(parsedFencedScan!.findings).toHaveLength(2);
+    expect(stripMultiAgentTags(fencedScanRaw)).toBe('已完成只读联扫，发现 2 项真实缺陷。');
+
+    const jsonOnlyScanRaw = [
+      '诊断结论如下：',
+      '```json',
+      '{"verdict":"NEEDS_OPTIMIZATION","healthScore":71,"summary":"仅用 json 围栏输出","findings":[{"title":"预算截断","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/context/service.ts"],"evidence":"service.ts:720","description":"desc"}]}',
+      '```',
+    ].join('\n');
+    const parsedJsonOnlyScan = parseScanReportFromText(jsonOnlyScanRaw);
+    expect(parsedJsonOnlyScan?.verdict).toBe('NEEDS_OPTIMIZATION');
+    expect(parsedJsonOnlyScan?.findings).toHaveLength(1);
   });
 
   it('sanitizeRoleExecutorsMap strips accidental :builtin:/native:/channel: prefixes and drops corrupted non-codex gpt-6.2-sol stubs', () => {

@@ -482,7 +482,9 @@ export function stripStructuredFindingsTags(raw: string): string {
   return stripMultiAgentTags(
     raw
       .replace(/<OPTIMIZATION_FINDINGS_JSON>[\s\S]*?(?:<\/OPTIMIZATION_FINDINGS_JSON>|$)/gi, '')
-      .replace(/<DEFERRED_FINDINGS_JSON>[\s\S]*?(?:<\/DEFERRED_FINDINGS_JSON>|$)/gi, ''),
+      .replace(/<DEFERRED_FINDINGS_JSON>[\s\S]*?(?:<\/DEFERRED_FINDINGS_JSON>|$)/gi, '')
+      .replace(/```OPTIMIZATION_FINDINGS_JSON\b[\s\S]*?(?:```|$)/gi, '')
+      .replace(/```DEFERRED_FINDINGS_JSON\b[\s\S]*?(?:```|$)/gi, ''),
   )
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -531,29 +533,75 @@ export function extractStructuredFindingsFromText(
   defaultDimension = 'detail-and-boundary-completeness',
 ): ParsedOptimizationFindingInput[] {
   if (!rawText) return [];
+  const tryParseJsonArray = (rawBody: string): unknown[] | null => {
+    let jsonBody = rawBody.trim();
+    const fenceMatch = jsonBody.match(/```(?:[a-z0-9_-]+)?\s*([\s\S]*?)```/i);
+    if (fenceMatch?.[1]) {
+      jsonBody = fenceMatch[1].trim();
+    }
+    const arrStart = jsonBody.indexOf('[');
+    const arrEnd = jsonBody.lastIndexOf(']');
+    if (arrStart < 0 || arrEnd <= arrStart) return null;
+    const arrSlice = jsonBody.slice(arrStart, arrEnd + 1);
+    try {
+      const p = JSON.parse(arrSlice);
+      if (Array.isArray(p)) return p;
+    } catch {
+      try {
+        const p = JSON.parse(repairUnescapedJsonQuotes(arrSlice));
+        if (Array.isArray(p)) return p;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  let parsed: unknown[] | null = null;
   const openTag = `<${tagName}>`;
   const closeTag = `</${tagName}>`;
   const openIdx = rawText.toUpperCase().indexOf(openTag.toUpperCase());
-  if (openIdx < 0) return [];
-  const bodyStart = openIdx + openTag.length;
-  const closeIdx = rawText.toUpperCase().indexOf(closeTag.toUpperCase(), bodyStart);
-  let jsonBody = (closeIdx >= 0 ? rawText.slice(bodyStart, closeIdx) : rawText.slice(bodyStart)).trim();
-  const fenceMatch = jsonBody.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch?.[1]) {
-    jsonBody = fenceMatch[1].trim();
+  if (openIdx >= 0) {
+    const bodyStart = openIdx + openTag.length;
+    const closeIdx = rawText.toUpperCase().indexOf(closeTag.toUpperCase(), bodyStart);
+    parsed = tryParseJsonArray(
+      closeIdx >= 0 ? rawText.slice(bodyStart, closeIdx) : rawText.slice(bodyStart),
+    );
   }
-  const arrStart = jsonBody.indexOf('[');
-  const arrEnd = jsonBody.lastIndexOf(']');
-  if (arrStart < 0 || arrEnd <= arrStart) return [];
-  const arrSlice = jsonBody.slice(arrStart, arrEnd + 1);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(arrSlice);
-  } catch {
-    try {
-      parsed = JSON.parse(repairUnescapedJsonQuotes(arrSlice));
-    } catch {
-      return [];
+  if (!parsed) {
+    const fencePatterns = [
+      new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'),
+      new RegExp(
+        `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
+        'i',
+      ),
+    ];
+    for (const re of fencePatterns) {
+      const m = rawText.match(re);
+      if (m?.[1]) {
+        parsed = tryParseJsonArray(m[1]);
+        if (parsed) break;
+      }
+    }
+  }
+  if (!parsed && tagName === 'OPTIMIZATION_FINDINGS_JSON') {
+    const fencedBlocks = Array.from(rawText.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi));
+    for (let i = fencedBlocks.length - 1; i >= 0; i--) {
+      const candidate = fencedBlocks[i]?.[1] ? tryParseJsonArray(fencedBlocks[i]![1]!) : null;
+      if (
+        candidate &&
+        candidate.some(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            typeof (item as Record<string, unknown>).title === 'string' &&
+            (Array.isArray((item as Record<string, unknown>).filePaths) ||
+              Array.isArray((item as Record<string, unknown>).files)),
+        )
+      ) {
+        parsed = candidate;
+        break;
+      }
     }
   }
   if (!Array.isArray(parsed)) return [];
@@ -5500,12 +5548,23 @@ export class ProjectSelfOptimizationEngine {
             findings: [],
           };
         } else {
-          scanReport = {
-            verdict: 'HEALTHY_NOOP',
-            healthScore: 95,
-            summary: aiExcerpt || '功能节点主链路健康，无需修改',
-            findings: [],
-          };
+          if (
+            await tryRetryStageOnce(
+              'scanner',
+              'scanning',
+              '未输出可解析的结构化 SCAN_REPORT_JSON',
+              true,
+            )
+          ) {
+            return true;
+          }
+          await abortPipelineWithStageFailure(
+            'scanner',
+            'INVALID_SCAN_REPORT_FORMAT',
+            '① 扫描 Agent 未输出可解析的 <SCAN_REPORT_JSON> 结构化诊断（严禁将未解析输出误判为 24h 健康冷却），已安全回收沙箱',
+            { unparseableStageOutput: 'scanner' },
+          );
+          return true;
         }
       }
 

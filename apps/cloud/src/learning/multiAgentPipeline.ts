@@ -120,7 +120,8 @@ const MULTI_AGENT_TAG_NAMES = [
 export function stripMultiAgentTags(raw: string): string {
   let out = raw;
   for (const tag of MULTI_AGENT_TAG_NAMES) {
-    out = out.replace(new RegExp(`<${tag}>[\\s\\S]*?<\\/${tag}>`, 'gi'), '');
+    out = out.replace(new RegExp(`<${tag}>[\\s\\S]*?(?:<\\/${tag}>|$)`, 'gi'), '');
+    out = out.replace(new RegExp('```' + tag + '\\b[\\s\\S]*?(?:```|$)', 'gi'), '');
   }
   return out.trim();
 }
@@ -254,13 +255,39 @@ export function repairUnescapedJsonQuotes(input: string): string {
   return stripTrailingCommasOutsideStrings(out);
 }
 
-function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
-  if (!raw) return null;
-  const re = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i');
-  const match = raw.match(re);
-  if (!match) return null;
-  let body = match[1]!.trim();
-  body = body.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>): boolean {
+  switch (tagName.toUpperCase()) {
+    case 'SCAN_REPORT_JSON':
+      return (
+        typeof obj.verdict === 'string' &&
+        (Array.isArray(obj.findings) || typeof obj.healthScore === 'number')
+      );
+    case 'PLAN_SPEC_JSON':
+      return (
+        Array.isArray(obj.allowedFiles) &&
+        (typeof obj.changeKind === 'string' || typeof obj.rootCause === 'string')
+      );
+    case 'MICRO_SPEC_BATCH_JSON':
+      return Array.isArray(obj.cards);
+    case 'IMPLEMENT_REPORT_JSON':
+      return Array.isArray(obj.touchedFiles);
+    case 'REVIEW_VERDICT_JSON':
+      return typeof obj.verdict === 'string' && ('scopeOk' in obj || 'antiBandAidOk' in obj);
+    case 'TEST_VERDICT_JSON':
+      return (
+        typeof obj.verdict === 'string' &&
+        (Array.isArray(obj.executedCommands) || Array.isArray(obj.addedTests))
+      );
+    case 'EVOLVER_FEEDBACK_JSON':
+      return typeof obj.nodeHealthScore === 'number';
+    default:
+      return true;
+  }
+}
+
+function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
+  let body = rawBody.trim();
+  body = body.replace(/^```(?:[a-z0-9_-]+)?\s*/i, '').replace(/\s*```$/i, '').trim();
   const tryParse = (candidate: string): Record<string, unknown> | null => {
     try {
       const parsed = JSON.parse(candidate);
@@ -275,11 +302,44 @@ function extractTaggedJsonObject(raw: string, tagName: string): Record<string, u
   if (direct) return direct;
   const firstBrace = body.indexOf('{');
   const lastBrace = body.lastIndexOf('}');
-  const slice = firstBrace >= 0 && lastBrace > firstBrace ? body.slice(firstBrace, lastBrace + 1) : body;
+  const slice =
+    firstBrace >= 0 && lastBrace > firstBrace ? body.slice(firstBrace, lastBrace + 1) : body;
   const sliced = tryParse(slice);
   if (sliced) return sliced;
   // Resilient fallback: repair unescaped interior ASCII quotes inside Chinese/English prose and trailing commas
   return tryParse(repairUnescapedJsonQuotes(slice));
+}
+
+function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
+  if (!raw) return null;
+  // 1. XML tags (closed or unclosed at EOF), markdown fenced ```TAG_NAME ... ```, or label + ```json
+  const candidatePatterns = [
+    new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'),
+    new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'),
+    new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'),
+    new RegExp(
+      `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
+      'i',
+    ),
+  ];
+  for (const re of candidatePatterns) {
+    const match = raw.match(re);
+    if (!match?.[1]) continue;
+    const parsed = parseJsonObjectBody(match[1]);
+    if (parsed) return parsed;
+  }
+
+  // 2. Schema-keyed trailing ```json ... ``` fallback (only accepts objects matching tagName's schema)
+  const fencedMatches = Array.from(raw.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gi));
+  for (let i = fencedMatches.length - 1; i >= 0; i--) {
+    const body = fencedMatches[i]?.[1];
+    if (!body) continue;
+    const parsed = parseJsonObjectBody(body);
+    if (parsed && matchesTaggedObjectSchema(tagName, parsed)) {
+      return parsed;
+    }
+  }
+  return null;
 }
 
 function isLikelyTestRelPath(relPath: string): boolean {
