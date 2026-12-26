@@ -1256,6 +1256,83 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
             f.title.includes('apps/cloud/src/workflows/engine.ts'),
         ),
       ).toBe(true);
+
+      // ==================== Scenario F: Fullstack UI Slice (`S-1.3.2`) with Pure-Backend `bug_boundary` Plan Exempts Visible-UI Gate 2 ====================
+      mockDiffFiles = [];
+      scriptQueue = [
+        {
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 70,
+              summary: '发现审批单飞认领竞态',
+              findings: [
+                {
+                  title: '宿主机确认前已写入审批终态',
+                  severity: 'high',
+                  surface: 'cloud',
+                  filePaths: ['apps/cloud/src/approvals/routes.ts'],
+                  evidence: 'approvals/routes.ts:120',
+                  description: 'RPC 确认前写入终态会导致刷新误报成功',
+                },
+              ],
+            }) +
+            '</SCAN_REPORT_JSON>',
+        },
+        {
+          text:
+            '<PLAN_SPEC_JSON>' +
+            JSON.stringify({
+              changeKind: 'bug_boundary',
+              selectedFindingIndices: [0],
+              title: '分离审批单飞认领与终态写入',
+              rootCause: 'RPC 确认前写入终态',
+              antiBandAidCheck: '条件更新分离认领与终态',
+              allowedFiles: ['apps/cloud/src/approvals/routes.ts'],
+              nonGoals: ['前端弹层 409 刷新归后续 UI 切片'],
+              sevenStateContract: 'pending 等待确认后条件落库',
+              targetedTests: [],
+            }) +
+            '</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/approvals/routes.ts',
+              status: 'modified',
+              additions: 24,
+              deletions: 6,
+              patch: '@@ -120,6 +120,24 @@\n+// single-flight approval claim',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"完成审批单飞认领","touchedFiles":["apps/cloud/src/approvals/routes.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":false,"summary":"后端审批契约通过","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"定向单测通过","executedCommands":["pnpm typecheck"],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":95,"summary":"全栈切片纯后端修复免除误报并顺利收敛","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const runFStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'workspace.streaming-timeline-cards.approval-rpc-receipts' },
+        },
+      );
+      expect(runFStart.status).toBe(201);
+      const runFDone = await waitForRun(runFStart.data.run.id);
+      expect(runFDone.status).toBe('review_ready');
+      expect(runFDone.reworkRound).toBe(0);
+      expect(runFDone.gateReport?.uiVisibilityCheck).toMatchObject({
+        required: false,
+        passed: true,
+      });
     } finally {
       hostWs?.close();
       await server.close();

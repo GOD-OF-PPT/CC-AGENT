@@ -7359,8 +7359,26 @@ export class ProjectSelfOptimizationEngine {
       const sensitiveTouched = touchedPaths.filter(isSensitiveFilePath);
       const gate1Passed = sensitiveTouched.length === 0;
 
+      const nonTestProdDiffCount = diffFiles.filter(
+        (f) => Boolean(f.path) && !isTestFilePath(f.path),
+      ).length;
+      // Fullstack slices (`fullstack_ui`, e.g. S-1.3.2) own both `apps/web/` and `apps/cloud/` paths.
+      // When Stage ② Architect legitimately scopes a slice to a pure-backend `bug_boundary` /
+      // `arch_consolidation` fix (`allowedFiles` contains zero frontend paths) and Stage ③ modifies
+      // real backend production code (`nonTestProdDiffCount > 0`), do NOT falsely accuse the run of
+      // a test-only UI submission; still enforce `needsVisibleUiGuard` if 0 prod files were touched
+      // or if `planSpec` promised `ui_ux` / frontend files.
+      const planHasBackendOnlyScope = Boolean(
+        planSpec &&
+          planSpec.changeKind !== 'ui_ux' &&
+          planSpec.allowedFiles.length > 0 &&
+          !planSpec.allowedFiles.some(isProductionFrontendUiPath) &&
+          nonTestProdDiffCount > 0,
+      );
       const needsVisibleUiGuard =
-        (!nonFrontendSlice && (planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack)) ||
+        (!nonFrontendSlice &&
+          !planHasBackendOnlyScope &&
+          (planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack)) ||
         (planSpec?.changeKind === 'ui_ux' && planSpec.allowedFiles.some(isProductionFrontendUiPath));
       const productionUiFiles = touchedPaths.filter(isProductionFrontendUiPath);
       const appliedDeclarativeLearnings = await this.loadAppliedDeclarativeLearnings(run.projectId);
