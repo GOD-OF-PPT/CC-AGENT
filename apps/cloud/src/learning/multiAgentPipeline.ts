@@ -1215,6 +1215,53 @@ export function findOutOfScopeTouchedFiles(
   return outOfScope;
 }
 
+/**
+ * Deterministically detects when Stage ④ Reviewer rejects a clean, in-scope diff
+ * ONLY by demanding changes to production files outside `planSpec.allowedFiles`
+ * (e.g. asking for whitelist expansion on an excluded `nonGoal` file such as
+ * `apps/cloud/src/workflows/engine.ts` when `allowedFiles` is `["apps/cloud/src/quotas/routes.ts"]`).
+ */
+export function isOutOfScopeReviewDemand(
+  issues: ReadonlyArray<string>,
+  allowedFiles: ReadonlyArray<string>,
+  isTestFn: (p: string) => boolean,
+): boolean {
+  if (issues.length === 0 || allowedFiles.length === 0) return false;
+  const normAllowed = allowedFiles
+    .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase())
+    .filter(Boolean);
+  if (normAllowed.length === 0) return false;
+  const allowedSuffixes = Array.from(
+    new Set(
+      normAllowed.flatMap((ap) => {
+        if (ap.endsWith('/')) return [ap];
+        const parts = ap.split('/').filter(Boolean);
+        return parts.length >= 2 ? [ap, `${parts[parts.length - 2]}/${parts[parts.length - 1]}`] : [ap];
+      }),
+    ),
+  );
+  const pathPattern = /(?:apps|host|packages|scripts)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+/g;
+  for (const rawIssue of issues) {
+    const clean = String(rawIssue ?? '').trim();
+    if (!clean) return false;
+    const prodPaths = Array.from(clean.matchAll(pathPattern))
+      .map((m) => m[0]!.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase())
+      .filter((p) => p.length > 0 && !isTestFn(p));
+    if (prodPaths.length === 0) return false;
+    const touchesAllowed = prodPaths.some((p) =>
+      normAllowed.some((ap) =>
+        ap.endsWith('/') ? p.startsWith(ap) : p === ap || p.startsWith(`${ap}/`),
+      ),
+    );
+    if (touchesAllowed) return false;
+    const issueLower = clean.replace(/\\/g, '/').toLowerCase();
+    if (allowedSuffixes.some((sfx) => sfx.length >= 5 && issueLower.includes(sfx))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildScannerRolePrompt(opts: {
   projectName: string;
   branchName: string | null;
@@ -1409,7 +1456,13 @@ export function buildImplementerRolePrompt(opts: {
   const deferredTitles = (opts.deferredSameSliceTitles ?? [])
     .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
     .filter(Boolean)
-    .slice(0, 6);
+    .slice(0, 8);
+  const testerOutOfScopeEscapeBlock =
+    isRework && opts.reworkSource === 'tester'
+      ? [
+          '- **越界红灯单测解死锁规则**：若阶段 ⑤ 测试 Agent 报告的失败来自**阶段 ⑤ 本轮刚刚新增的单测断言**（非分支基线 `HEAD` 原有历史单测），且该断言实际要求修改 `allowedFiles` 白名单之外的生产文件或属于 `nonGoals` / 已分流待修项：**严禁停滞请求主控扩权（如“请主控单独授权”），也严禁在测试文件中保留会导致 Gate 4 必败的越界红灯断言**！请仅移除阶段 ⑤ 刚新增的那条越界断言（绝对禁止删改或弱化基线 `HEAD` 原有的任何既有测试，否则触发 Gate 2 `protect-tests` 拦截），确保基线回归与 `allowedFiles` 本轮目标单测 100% 绿灯通过，并在 `summary` 中注明该越界项归属待修池。',
+        ]
+      : [];
   const reworkBudgetBlock =
     isRework && opts.currentDiffBudget
       ? [
@@ -1447,6 +1500,7 @@ export function buildImplementerRolePrompt(opts: {
         : []),
       '### 极速热返工收口纪律',
       '1. 仅修改与上述返工清单直接相关的最小代码范围及配套单测，严禁越出 `allowedFiles` 白名单。',
+      ...testerOutOfScopeEscapeBlock,
       '2. 仅运行 1–2 个直接相关的定向测试文件验证通过即立刻输出 `<IMPLEMENT_REPORT_JSON>`（切勿重跑全仓慢测或反复检查依赖路径）。',
       '3. 严禁写入密钥字面量，严禁触发 `／handoff` 或 `／learn`。完成后在末尾必须输出 `<IMPLEMENT_REPORT_JSON>`：',
       '<IMPLEMENT_REPORT_JSON>',
@@ -1484,6 +1538,7 @@ export function buildImplementerRolePrompt(opts: {
     '   - 对应单元测试文件（`*.test.ts` / `*.test.tsx` / `*_test.go` / `apps/cloud/test/*`）；',
     '   - 若 `allowedFiles` 包含 `apps/web/` 组件，自动放行 `apps/web/src/styles/theme.css` 等样式文件；',
     '   - 耦合规范配套文件（如改 `AGENTS.md` 时同步 `CLAUDE.md`/`GEMINI.md`，改 `host/cmd/cc-host/main.go` 时同步 `SettingsPage.tsx`）。',
+    ...testerOutOfScopeEscapeBlock,
     opts.planSpec.changeKind === 'ui_ux'
       ? '2. **显性 UI 轨道与 Zero-Stub 铁律**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`.css`），全部颜色使用语义 CSS 变量以兼容 6 套主题；严守七态矩阵、Zero-Stub（每个可见按钮真实接通命令与失败回滚，未闭环入口隐藏）、同模块邻卡护栏、Desktop + `320px/375px` 无溢出、`.v5-mobile-icon-dock` 5 子节点与 IME `isComposing || keyCode === 229` 红线；严查 React `useEffect` 依赖数组避免自取消/旧闭包泄漏。'
       : '2. 保持修改克制精准（生产代码净增严控在方案预算内），严格遵守本切片微规格卡的七态边界与同模块邻卡护栏，严守 `pgSafeJson`、跨平台（Windows/POSIX）兼容、禁止 Cloud 使用 `node:fs` 访问宿主机仓库等工程红线。',
@@ -1532,7 +1587,7 @@ export function buildReviewerRolePrompt(opts: {
   const deferredTitles = (opts.deferredSameSliceTitles ?? [])
     .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
     .filter(Boolean)
-    .slice(0, 6);
+    .slice(0, 8);
   const priorCtx = opts.priorApprovalContext ?? null;
   const priorRevCtx = !priorCtx ? (opts.priorReviewerReworkContext ?? null) : null;
   const incrementalReviewBlock = priorCtx
@@ -1550,6 +1605,11 @@ export function buildReviewerRolePrompt(opts: {
             : '（无新增文件哈希变化，请核验返工说明与现有实现）'
         }`,
         '- **增量复审红线**：请聚焦核查上述返工问题是否已根治，以及增量改动文件是否引入新回归或越界。**严禁「移动球门」**：对于上次已判 `PASS` 且本轮哈希未变的文件，除非存在确定性安全漏洞、编译/运行时崩溃或与本轮增量改动直接冲突，**禁止再以个人偏好、边缘假设或新想法重新打回**！',
+        ...(priorCtx.reworkSource === 'tester'
+          ? [
+              '- **阶段 ⑤ 越界返工豁免铁律**：若阶段 ⑤ 测试 Agent 提出的返工项实际要求修改 `planSpec.allowedFiles` 白名单之外的生产文件或属于 `planSpec.nonGoals` / 已分流待修项，而阶段 ③ 在完整保留基线 `HEAD` 单测的前提下移除了阶段 ⑤ 误加的越界红灯断言、使白名单内改动与基线回归均保持洁净，你**必须判 `"verdict": "PASS"`、`"hasDeterministicBlocker": false`**，并将该白名单外问题填入 `"deferredFindings"` 入池（**严禁要求修改白名单外文件或输出“请主控单独授权”**）！',
+            ]
+          : []),
         '',
       ]
     : priorRevCtx
@@ -1634,6 +1694,7 @@ export function buildReviewerRolePrompt(opts: {
     '4. **安全与边界轴**：是否违反 `AGENTS.md` 红线（Cloud 禁 `node:fs`、JSONB 需 `pgSafeJson`、IME 229、6 主题语义变量、320px/375px 移动端可达性、跨平台路径）？',
     '5. **阻断分级与次级发现分流（防范围雪球核心）**：',
     '   - 仅当存在**确定性 P0 阻断缺陷**（`planSpec.rootCause` 主需求未解决、编译/运行时确定性崩溃或数据损坏、越界文件、安全/硬红线违例、或上一轮打回项未闭环）时，才判 `"verdict": "REWORK"` 并设 `"hasDeterministicBlocker": true`（`issues` 精炼控制在 1–4 条可执行修改点）。',
+    '   - **严禁越界索要修改或请求主控扩权**：阶段 ③ 被 `planSpec.allowedFiles` 与 `nonGoals` 硬锁死；你**绝对禁止**以 `allowedFiles` 白名单之外的生产文件未修复为由输出 `"verdict": "REWORK"`（更禁止输出“请主控单独授权修改某越界文件”）。若发现 `allowedFiles` 之外或属于 `nonGoals` / 已分流待修项的真实缺陷（包括阶段 ③ 为解除越界死锁而移除了阶段 ⑤ 误加的白名单外红灯断言、同时完整保留了 `HEAD` 基线单测与本轮白名单单测的情形），必须输出 `"verdict": "PASS"`、`"hasDeterministicBlocker": false`，并将该白名单外问题写入 `"deferredFindings"` 入池！',
     '   - 若主方案扎实闭合，但你额外发现值得跟进的**次级并发边界、极端双失败场景或体验打磨建议**，请**不要因此判 `REWORK` 拖垮本轮**——直接判 `"verdict": "PASS"`、设 `"hasDeterministicBlocker": false`，并把这些次级发现填入 `"deferredFindings"`（最多 3 条，须附真实 `filePaths`），由云端自动沉淀进「待优化问题池」排期！',
     '   在回复末尾必须输出：',
     '<REVIEW_VERDICT_JSON>',
@@ -1652,6 +1713,7 @@ export function buildTesterRolePrompt(opts: {
   recommendedTestCommands: string[];
   reworkRound: number;
   remainingTesterReworkRounds?: number;
+  deferredSameSliceTitles?: ReadonlyArray<string>;
 }): string {
   const activeCard = opts.activeMicroSpecCard ?? opts.featureNode.microSpec ?? null;
   const safeCommands = Array.from(
@@ -1663,6 +1725,10 @@ export function buildTesterRolePrompt(opts: {
     .filter((c) => c.trim() && !isForbiddenPerSliceSlowE2eCommand(c))
     .slice(0, 6);
   const microSpecBlock = formatMicroSpecContextMarkdown(activeCard, opts.siblingMicroSpecs);
+  const deferredTitles = (opts.deferredSameSliceTitles ?? [])
+    .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
+    .filter(Boolean)
+    .slice(0, 8);
   const remainingTesterBudget =
     typeof opts.remainingTesterReworkRounds === 'number'
       ? Math.max(0, opts.remainingTesterReworkRounds)
@@ -1680,11 +1746,25 @@ export function buildTesterRolePrompt(opts: {
     `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · Tier-1 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}（剩余独立测试返工预算：${remainingTesterBudget}/${MAX_TESTER_REWORK_ROUNDS}）`,
     '',
-    '### 方案契约与本次触及文件',
+    '### 方案契约与本次触及文件（严格验收边界 · 严禁越界造红灯）',
     `- 改动类型：\`${opts.planSpec.changeKind}\` — ${neutralizeEmbeddedSlashCommands(opts.planSpec.title)}`,
+    `- 本轮目标根因（\`rootCause\`）：${neutralizeEmbeddedSlashCommands(opts.planSpec.rootCause || opts.planSpec.title)}`,
+    `- 生产代码白名单（\`allowedFiles\` · 本轮唯一允许修复的生产文件）：${opts.planSpec.allowedFiles.length > 0 ? opts.planSpec.allowedFiles.map((f) => `\`${f}\``).join(', ') : '（以本次已改动生产文件为准）'}`,
+    ...(opts.planSpec.nonGoals.length > 0
+      ? [
+          `- 本轮明确排除项（\`nonGoals\` · 严禁为其编写失败红灯单测或借此触发 REWORK）：${opts.planSpec.nonGoals.map((g) => neutralizeEmbeddedSlashCommands(g)).join('；')}`,
+        ]
+      : []),
     `- 七态边界：${neutralizeEmbeddedSlashCommands(opts.planSpec.sevenStateContract || '覆盖正常、空态、错误与边界路径')}`,
     `- 已改动文件：${opts.touchedFiles.map((f) => `\`${f}\``).join(', ')}`,
     '',
+    ...(deferredTitles.length > 0
+      ? [
+          '### 已分流至待修池的邻卡/同切片独立问题（本轮严禁为其编写失败单测或要求修复）',
+          ...deferredTitles.map((t, i) => `  ${i + 1}. ${t}`),
+          '',
+        ]
+      : []),
     ...(microSpecBlock ? [microSpecBlock, ''] : []),
     ...testerBudgetGuard,
     '### 推荐执行的 Tier-1 模块级定向验证命令（严禁运行全仓慢速 Playwright/浏览器 E2E）',
@@ -1694,8 +1774,8 @@ export function buildTesterRolePrompt(opts: {
     '',
     '### 阶段 ⑤ 测试 Agent 职责边界',
     '1. **仅允许补充或完善测试文件（`*.test.ts` / `*.test.tsx` / `*_test.go`），严禁修改任何生产源码文件！**（Cloud 门禁将在你结束后校验生产文件哈希未变更。）',
-    '2. 对照上方微规格卡的 **七态矩阵、FD 错误/超时恢复、Zero-Stub 回滚与邻卡护栏**，检查本次改动是否已有覆盖成功态、异常/边界态、假时钟（Fake Timers）的定向回归单测；如缺失则补齐精炼测试。',
-    '3. 运行上述 Tier-1 定向单测与 `pnpm typecheck`。若测试暴露出生产代码真实缺陷或编译失败，严禁自己改生产代码，改输出 `"verdict": "REWORK"` 并在 `issues` 中附上确切报错以打回阶段 ③ 修复 Agent！',
+    '2. 对照上方微规格卡的 **七态矩阵、FD 错误/超时恢复、Zero-Stub 回滚与邻卡护栏**，**仅围绕本轮 `planSpec.rootCause` 与 `allowedFiles` 白名单内已实施的行为**检查并补齐精炼定向单测。微规格卡展示的是子模块全景，**绝对禁止**为 `planSpec.nonGoals`、上方「已分流至待修池的独立问题」或 `allowedFiles` 白名单之外的其他生产文件编写当前会失败的红灯断言！（阶段 ③ 被白名单硬锁死无权修改越界生产文件，留存越界红灯单测会导致流水线死锁并销毁沙箱。）若发现白名单外或 `nonGoals` 内的未修缺陷，**必须确保工作树内所有测试 100% 绿灯通过（移除任何针对越界文件的失败断言）**，输出 `"verdict": "PASS"` 并将其结构化填入 `"deferredFindings"` 由云端自动入池排期！',
+    '3. 运行上述 Tier-1 定向单测与 `pnpm typecheck`。仅当 (a) 既有基线回归测试被本轮改动破坏，或 (b) 严格针对 `allowedFiles` 白名单内本轮改动的单测暴露出 `allowedFiles` 内的真实缺陷或编译失败时，才输出 `"verdict": "REWORK"` 并在 `issues` 中附上确切报错以打回阶段 ③ 修复 Agent；严禁因白名单外文件的历史未修问题触发 `"REWORK"` 或在工作树残留失败测试！',
     '4. 完成后在回复末尾输出 `<TEST_VERDICT_JSON>`：',
     '<TEST_VERDICT_JSON>',
     '{"verdict":"PASS | REWORK","summary":"测试覆盖与运行结论","executedCommands":["实际执行的命令"],"addedTests":["新增或更新的测试文件"],"issues":["仅当 REWORK 时填写具体失败信息"],"deferredFindings":[{"title":"可选：延后拓展的边缘测试/边界问题","description":"场景说明","evidence":"file.ts:123","filePaths":["真实相对路径"],"surface":"tests|boundary","severity":"low"}]}',

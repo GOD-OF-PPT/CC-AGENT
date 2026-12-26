@@ -87,6 +87,7 @@ import {
   createInitialPipelineStages,
   extractDiagnosticFailureExcerpt,
   findOutOfScopeTouchedFiles,
+  isOutOfScopeReviewDemand,
   parseEvolverFeedbackFromText,
   parseImplementReportFromText,
   parseMicroSpecBatchFromText,
@@ -5881,6 +5882,7 @@ export class ProjectSelfOptimizationEngine {
       // and never contaminate this slice's disposal track.
       let inSliceFindings: ScanReportFinding[] = scanReport.findings;
       let stage1CrossSliceInserted = 0;
+      let stage1CrossSliceTitles: string[] = [];
       const priorDiscoveredStage1 =
         typeof prevGateReport.discoveredFindingsCount === 'number' &&
         Number.isFinite(prevGateReport.discoveredFindingsCount)
@@ -5898,11 +5900,17 @@ export class ProjectSelfOptimizationEngine {
           .where(eq(projectFeatureNodes.projectId, run.projectId))
           .catch(() => [] as ProjectFeatureNodeRow[]);
         const allNodeViews = allNodeRows.map((r) => serializeFeatureNodeRow(r));
+        const orderedNodeViews =
+          allNodeViews.length > 0
+            ? [featureNode, ...allNodeViews.filter((n) => n.nodeKey !== featureNode.nodeKey)]
+            : [];
         const keptInSlice: ScanReportFinding[] = [];
         const crossSlice: ScanReportFinding[] = [];
         for (const f of scanReport.findings) {
           const matchedKey =
-            allNodeViews.length > 0 ? matchPathsToFeatureNodeKey(allNodeViews, f.filePaths) : null;
+            orderedNodeViews.length > 0
+              ? matchPathsToFeatureNodeKey(orderedNodeViews, f.filePaths)
+              : null;
           if (matchedKey && matchedKey !== featureNode.nodeKey) {
             crossSlice.push(f);
           } else {
@@ -5911,6 +5919,10 @@ export class ProjectSelfOptimizationEngine {
         }
         inSliceFindings = keptInSlice;
         if (crossSlice.length > 0) {
+          stage1CrossSliceTitles = crossSlice
+            .map((f) => neutralizeEmbeddedSlashCommands(f.title.trim()).slice(0, 140))
+            .filter(Boolean)
+            .slice(0, 8);
           const parsedCross = crossSlice
             .slice(0, MAX_PER_RUN_SPILLOVER_FINDINGS)
             .map((f) => convertScanFindingToParsedInput(f, run.auditDimension))
@@ -6040,6 +6052,9 @@ export class ProjectSelfOptimizationEngine {
         stages: stagesAfterScan,
         gatePatch: {
           scanReport: scopedScanReport,
+          ...(stage1CrossSliceTitles.length > 0
+            ? { deferredSameSliceTitles: stage1CrossSliceTitles }
+            : {}),
           ...(totalDiscoveredAfterStage1 > 0
             ? {
                 discoveredFindingsCount: totalDiscoveredAfterStage1,
@@ -6191,7 +6206,12 @@ export class ProjectSelfOptimizationEngine {
       // into `project_optimization_findings` BEFORE Stage ③ runs so nothing is lost even if
       // Stage ③/④/⑤ hits rework cap or failure.
       let stage2SpilloverInserted = 0;
-      let deferredSameSliceTitles: string[] = [];
+      const priorDeferredTitlesStage2 = Array.isArray(prevGateReport.deferredSameSliceTitles)
+        ? (prevGateReport.deferredSameSliceTitles as unknown[])
+            .filter((x): x is string => typeof x === 'string')
+            .slice(0, 8)
+        : [];
+      let deferredSameSliceTitles: string[] = [...priorDeferredTitlesStage2];
       const priorDiscoveredStage2 =
         typeof prevGateReport.discoveredFindingsCount === 'number' &&
         Number.isFinite(prevGateReport.discoveredFindingsCount)
@@ -6254,10 +6274,12 @@ export class ProjectSelfOptimizationEngine {
         }
 
         const unselectedCandidates = inSliceCandidates.filter((_, idx) => !coveredIndices.has(idx));
-        deferredSameSliceTitles = unselectedCandidates
+        const stage2UnselectedTitles = unselectedCandidates
           .map((f) => neutralizeEmbeddedSlashCommands(f.title.trim()).slice(0, 140))
-          .filter(Boolean)
-          .slice(0, 6);
+          .filter(Boolean);
+        deferredSameSliceTitles = Array.from(
+          new Set([...stage2UnselectedTitles, ...priorDeferredTitlesStage2]),
+        ).slice(0, 8);
 
         const remainingSpillBudget = Math.max(
           0,
@@ -6491,7 +6513,7 @@ export class ProjectSelfOptimizationEngine {
       const deferredSameSliceTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
         ? (prevGateReport.deferredSameSliceTitles as unknown[])
             .filter((x): x is string => typeof x === 'string')
-            .slice(0, 6)
+            .slice(0, 8)
         : [];
       const prodDiffFilesForBudget = diffFiles.filter((f) => Boolean(f.path) && !isTestFilePath(f.path));
       const prodAddsForBudget = prodDiffFilesForBudget.reduce((acc, f) => acc + f.additions, 0);
@@ -6777,7 +6799,7 @@ export class ProjectSelfOptimizationEngine {
       const deferredSameSliceTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
         ? (prevGateReport.deferredSameSliceTitles as unknown[])
             .filter((x): x is string => typeof x === 'string')
-            .slice(0, 6)
+            .slice(0, 8)
         : [];
       const outOfScopeFiles = Array.isArray(prevGateReport.outOfScopeFiles)
         ? (prevGateReport.outOfScopeFiles as string[])
@@ -6944,6 +6966,29 @@ export class ProjectSelfOptimizationEngine {
         postRevProdDiff.length > cfg.invariants.budget.maxTouchedFiles + 4;
 
       let promotedFromFinalRoundNonBlocker = false;
+      let promotedFromOutOfScopeDemand = false;
+      if (
+        reviewVerdict.verdict === 'REWORK' &&
+        outOfScopeFiles.length === 0 &&
+        reviewVerdict.scopeOk !== false &&
+        !postReviewBudgetHardExceeded &&
+        planSpec &&
+        planSpec.allowedFiles.length > 0 &&
+        isOutOfScopeReviewDemand(reviewVerdict.issues, planSpec.allowedFiles, isTestFilePath)
+      ) {
+        promotedFromOutOfScopeDemand = true;
+        const existingDeferred = reviewVerdict.deferredFindings ?? [];
+        const synthesizedOutOfScope =
+          existingDeferred.length >= MAX_REVIEWER_DEFERRED_FINDINGS
+            ? []
+            : synthesizeDeferredFromIssues(reviewVerdict.issues);
+        reviewVerdict.deferredFindings = [
+          ...existingDeferred,
+          ...synthesizedOutOfScope,
+        ].slice(0, MAX_REVIEWER_DEFERRED_FINDINGS);
+        reviewVerdict.verdict = 'PASS';
+        reviewVerdict.hasDeterministicBlocker = false;
+      }
       if (reviewVerdict.verdict === 'REWORK') {
         if (reviewerReworkRound < MAX_PIPELINE_REWORK_ROUNDS && planSpec) {
           const stage4ReworkDeferredInserted = await ingestReviewerDeferred(
@@ -7159,14 +7204,18 @@ export class ProjectSelfOptimizationEngine {
         .filter((c) => !isForbiddenPerSliceSlowE2eCommand(c))
         .slice(0, 6);
 
-      const stage4PassSummary = promotedFromFinalRoundNonBlocker
-        ? `最终轮无确定性阻断回归，已放行进入 ⑤ 定向测试与四重门禁${stage4PassDeferredInserted > 0 ? `（次级边界新入池 +${stage4PassDeferredInserted}）` : ''}：${reviewVerdict.summary || '次级边界已分流'}`
-        : `${reviewVerdict.summary || '双轴盲审通过'}${stage4PassDeferredInserted > 0 ? `（次级边界新入池 +${stage4PassDeferredInserted}）` : ''}`;
+      const promotedNonBlocker =
+        promotedFromFinalRoundNonBlocker || promotedFromOutOfScopeDemand;
+      const stage4PassSummary = promotedFromOutOfScopeDemand
+        ? `审核仅要求修改白名单外文件，已自动分流至待修池并放行进入 ⑤ 定向测试与四重门禁${stage4PassDeferredInserted > 0 ? `（次级边界新入池 +${stage4PassDeferredInserted}）` : ''}：${reviewVerdict.summary || '白名单外需求已分流'}`
+        : promotedFromFinalRoundNonBlocker
+          ? `最终轮无确定性阻断回归，已放行进入 ⑤ 定向测试与四重门禁${stage4PassDeferredInserted > 0 ? `（次级边界新入池 +${stage4PassDeferredInserted}）` : ''}：${reviewVerdict.summary || '次级边界已分流'}`
+          : `${reviewVerdict.summary || '双轴盲审通过'}${stage4PassDeferredInserted > 0 ? `（次级边界新入池 +${stage4PassDeferredInserted}）` : ''}`;
 
       const stagesAfterReview = updatePipelineStage(currentStages, 'reviewer', {
         status: 'passed',
         round: reworkRound,
-        verdict: promotedFromFinalRoundNonBlocker ? 'PASS_DEFERRED_EDGES' : 'PASS',
+        verdict: promotedNonBlocker ? 'PASS_DEFERRED_EDGES' : 'PASS',
         summary: stage4PassSummary,
         artifactJson: sanitizePgValue(reviewVerdict) as unknown as Record<string, unknown>,
         completedAt: now.toISOString(),
@@ -7192,6 +7241,7 @@ export class ProjectSelfOptimizationEngine {
         recommendedTestCommands,
         reworkRound,
         remainingTesterReworkRounds: Math.max(0, MAX_TESTER_REWORK_ROUNDS - testerReworkRound),
+        deferredSameSliceTitles,
       });
       await launchNextRole({
         nextRole: 'tester',
@@ -7206,6 +7256,7 @@ export class ProjectSelfOptimizationEngine {
           lastReworkSource: null,
           lastReworkIssues: [],
           ...(promotedFromFinalRoundNonBlocker ? { reviewerFinalRoundPromoted: true } : {}),
+          ...(promotedFromOutOfScopeDemand ? { reviewerOutOfScopePromoted: true } : {}),
           ...(totalDiscoveredAfterStage4 > 0
             ? {
                 discoveredFindingsCount: totalDiscoveredAfterStage4,
@@ -7216,7 +7267,7 @@ export class ProjectSelfOptimizationEngine {
             : {}),
         },
         nextReworkRound: reworkRound,
-        summary: `⑤ 定向测试与门禁验证中 [${featureNode.title}]（${promotedFromFinalRoundNonBlocker ? '④ 无阻断放行·次级边界已入池' : '④ 审核通过'}，执行模块快测内环${stage4PassDeferredInserted > 0 ? ` · 新入池 +${stage4PassDeferredInserted}` : ''}）`,
+        summary: `⑤ 定向测试与门禁验证中 [${featureNode.title}]（${promotedFromOutOfScopeDemand ? '④ 白名单外需求已分流放行' : promotedFromFinalRoundNonBlocker ? '④ 无阻断放行·次级边界已入池' : '④ 审核通过'}，执行模块快测内环${stage4PassDeferredInserted > 0 ? ` · 新入池 +${stage4PassDeferredInserted}` : ''}）`,
       });
       return true;
     }
@@ -7592,7 +7643,7 @@ export class ProjectSelfOptimizationEngine {
           const stage5DeferredTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
             ? (prevGateReport.deferredSameSliceTitles as unknown[])
                 .filter((x): x is string => typeof x === 'string')
-                .slice(0, 6)
+                .slice(0, 8)
             : [];
           const reworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,

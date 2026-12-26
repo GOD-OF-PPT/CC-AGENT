@@ -1137,6 +1137,125 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
       expect(archFailedSlotModel).toBe('codex/gpt-5.4');
       expect(archFallbackSlotModel).toBe('claude/claude-sonnet-4-6');
       expect(runDDone.stages.find((s) => s.role === 'architect')?.status).toBe('passed');
+
+      // ==================== Scenario E: Stage ① Cross-Slice Titles Flow to Stage ⑤ Tester + Out-of-Scope Reviewer Demand Auto-Promotes to PASS_DEFERRED_EDGES ====================
+      mockDiffFiles = [];
+      let stage5TesterPrompt = '';
+      scriptQueue = [
+        {
+          // ① Scanner finds 1 in-slice item on quotas/routes.ts (shared apps/cloud/src/quotas/ dir tie-breaks to active S-2.4.3!) + 1 cross-slice item on workflows/engine.ts
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 68,
+              summary: '发现 2 项问题（1 项配额保护 + 1 项取消任务自动恢复）',
+              findings: [
+                {
+                  title: 'Free RPC 覆盖已耗尽 429 证据',
+                  severity: 'high',
+                  surface: 'cloud',
+                  filePaths: ['apps/cloud/src/quotas/routes.ts'],
+                  evidence: 'routes.ts:120',
+                  description: '未校验旧行 exhausted 与 resetAt',
+                },
+                {
+                  title: '手动取消后的任务被迟到 idle 自动重启',
+                  severity: 'high',
+                  surface: 'cloud',
+                  filePaths: ['apps/cloud/src/workflows/engine.ts'],
+                  evidence: 'engine.ts:2514',
+                  description: 'maybeSafePointReturn 漏检 cancelled',
+                },
+              ],
+            }) +
+            '</SCAN_REPORT_JSON>',
+        },
+        {
+          // ② Architect strictly scopes to quotas/routes.ts and puts manual-cancel recovery in nonGoals
+          text:
+            '<PLAN_SPEC_JSON>' +
+            JSON.stringify({
+              changeKind: 'bug_boundary',
+              selectedFindingIndices: [0],
+              title: '保护 429 耗尽证据免受 Free RPC 覆盖',
+              rootCause: 'routes.ts 合并前未检查旧行状态',
+              antiBandAidCheck: '在 upsertQuota 统一守卫',
+              allowedFiles: ['apps/cloud/src/quotas/routes.ts'],
+              nonGoals: ['手动取消后的自动恢复入口'],
+              sevenStateContract: '空态与异常安全保留原证据',
+              targetedTests: [],
+            }) +
+            '</PLAN_SPEC_JSON>',
+        },
+        {
+          // ③ Implementer cleanly touches ONLY quotas/routes.ts
+          setDiff: [
+            {
+              path: 'apps/cloud/src/quotas/routes.ts',
+              status: 'modified',
+              additions: 18,
+              deletions: 4,
+              patch: '@@ -120,4 +120,18 @@\n+// guard exhausted 429 evidence',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"保护 429 证据","touchedFiles":["apps/cloud/src/quotas/routes.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          // ④ Reviewer mistakenly demands out-of-scope edit to apps/cloud/src/workflows/engine.ts with hasDeterministicBlocker=true!
+          // Cloud MUST deterministically convert this out-of-scope demand to deferredFindings & promote to PASS_DEFERRED_EDGES without burning rework rounds!
+          text:
+            '<REVIEW_VERDICT_JSON>' +
+            JSON.stringify({
+              verdict: 'REWORK',
+              scopeOk: true,
+              antiBandAidOk: true,
+              hasDeterministicBlocker: true,
+              summary: '配额路由改动完整，但取消恢复入口尚未修复',
+              issues: [
+                '请主控单独授权修复 apps/cloud/src/workflows/engine.ts:2513-2516，对 task.status === cancelled 直接返回。保留 apps/cloud/test/cross-harness-boundaries.test.ts 断言。',
+              ],
+            }) +
+            '</REVIEW_VERDICT_JSON>',
+        },
+        {
+          // ⑤ Tester MUST receive allowedFiles, nonGoals, and Stage ① cross-slice deferredSameSliceTitles!
+          onStart: (p) => {
+            stage5TesterPrompt = String(p.initialPrompt ?? '');
+          },
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"白名单单测全绿","executedCommands":["pnpm typecheck"],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":95,"summary":"零返工收口，越界需求自动分流入池","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const runEStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'harnesses.quota-watchdog-failover.ledger-takeover-resume' },
+        },
+      );
+      expect(runEStart.status).toBe(201);
+      const runEDone = await waitForRun(runEStart.data.run.id);
+      expect(runEDone.status).toBe('review_ready');
+      expect(runEDone.reworkRound).toBe(0);
+      expect(runEDone.stages.find((s) => s.role === 'reviewer')?.verdict).toBe('PASS_DEFERRED_EDGES');
+      expect(runEDone.gateReport?.reviewerOutOfScopePromoted).toBe(true);
+      expect(stage5TesterPrompt).toContain('`apps/cloud/src/quotas/routes.ts`');
+      expect(stage5TesterPrompt).toContain('手动取消后的自动恢复入口');
+      expect(stage5TesterPrompt).toContain('手动取消后的任务被迟到 idle 自动重启');
+      expect(stage5TesterPrompt).toContain('严禁越界造红灯');
+      const optAfterE = await apiJson<{
+        findings: Array<{ title: string; sourceRunId: string | null }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(
+        optAfterE.data.findings.some(
+          (f) =>
+            f.sourceRunId === runEStart.data.run.id &&
+            f.title.includes('apps/cloud/src/workflows/engine.ts'),
+        ),
+      ).toBe(true);
     } finally {
       hostWs?.close();
       await server.close();

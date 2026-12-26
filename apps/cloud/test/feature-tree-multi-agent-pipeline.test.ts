@@ -21,8 +21,10 @@ import {
   buildImplementerRolePrompt,
   buildReviewerRolePrompt,
   buildScannerRolePrompt,
+  buildTesterRolePrompt,
   extractDiagnosticFailureExcerpt,
   findOutOfScopeTouchedFiles,
+  isOutOfScopeReviewDemand,
   parseEvolverFeedbackFromText,
   parseMicroSpecBatchFromText,
   parsePlanSpecFromText,
@@ -2132,6 +2134,75 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
     });
     expect(reworkImplPrompt).toContain('本切片已分流至待修池的独立问题');
     expect(reworkImplPrompt).toContain('当前返工 Diff 预算纪律');
+
+    // 9. Stage ⑤ Tester scope isolation, Implementer tester-rework escape hatch, Reviewer out-of-scope guard & deterministic isOutOfScopeReviewDemand
+    const isTest = (p: string) =>
+      /(?:^|\/)(?:__tests__|test|tests)\//.test(p) || /\.(?:test|spec)\.[a-z0-9]+$/i.test(p);
+    expect(
+      isOutOfScopeReviewDemand(
+        [
+          '请主控单独授权修复 apps/cloud/src/workflows/engine.ts:2513–2516，在 maybeSafePointReturn 读取任务后、任何回切操作前，对 task.status === cancelled 直接返回。保留 apps/cloud/test/cross-harness-boundaries.test.ts 中 Package 3b。',
+        ],
+        ['apps/cloud/src/quotas/routes.ts'],
+        isTest,
+      ),
+    ).toBe(true);
+    expect(
+      isOutOfScopeReviewDemand(
+        ['apps/cloud/src/quotas/routes.ts:412 未处理 resetAt === null'],
+        ['apps/cloud/src/quotas/routes.ts'],
+        isTest,
+      ),
+    ).toBe(false);
+    expect(
+      isOutOfScopeReviewDemand(
+        ['quotas/routes.ts 修改导出签名导致 apps/cloud/src/index.ts 编译报错'],
+        ['apps/cloud/src/quotas/routes.ts'],
+        isTest,
+      ),
+    ).toBe(false);
+    expect(
+      isOutOfScopeReviewDemand(
+        ['逻辑边界未覆盖空数组场景'],
+        ['apps/cloud/src/quotas/routes.ts'],
+        isTest,
+      ),
+    ).toBe(false);
+
+    const testerScopePrompt = buildTesterRolePrompt({
+      projectName: 'CC-AGENT',
+      featureNode: makeView(sliceA),
+      planSpec: {
+        ...widePlan!,
+        rootCause: 'isContradictoryFreeCodexRpc 缺少状态与重置时间保护',
+        allowedFiles: ['apps/cloud/src/quotas/routes.ts'],
+        nonGoals: ['手动取消后的自动恢复入口及 executor_switches 审计补写'],
+      },
+      touchedFiles: ['apps/cloud/src/quotas/routes.ts', 'apps/cloud/test/codex-quota-metadata.test.ts'],
+      recommendedTestCommands: ['pnpm --filter @cc-agent/cloud exec vitest run test/codex-quota-metadata.test.ts'],
+      reworkRound: 0,
+      remainingTesterReworkRounds: 1,
+      deferredSameSliceTitles: ['手动取消后自动重启任务（跨切片已入池）'],
+    });
+    expect(testerScopePrompt).toContain('isContradictoryFreeCodexRpc 缺少状态与重置时间保护');
+    expect(testerScopePrompt).toContain('`apps/cloud/src/quotas/routes.ts`');
+    expect(testerScopePrompt).toContain('手动取消后的自动恢复入口及 executor_switches 审计补写');
+    expect(testerScopePrompt).toContain('手动取消后自动重启任务（跨切片已入池）');
+    expect(testerScopePrompt).toContain('严禁越界造红灯');
+
+    const testerReworkImplPrompt = buildImplementerRolePrompt({
+      projectName: 'CC-AGENT',
+      branchName: 'evo/test',
+      featureNode: makeView(sliceA),
+      planSpec: widePlan!,
+      reworkRound: 1,
+      reworkSource: 'tester',
+      reworkIssues: ['Package 3b 失败：engine.ts 未处理 cancelled'],
+      deferredSameSliceTitles: ['手动取消后自动重启任务'],
+      isResumedThread: true,
+    });
+    expect(testerReworkImplPrompt).toContain('越界红灯单测解死锁规则');
+    expect(frozenReworkReviewerPrompt).toContain('严禁越界索要修改或请求主控扩权');
   });
 
   it('sanitizeRoleExecutorsMap strips accidental :builtin:/native:/channel: prefixes and drops corrupted non-codex gpt-6.2-sol stubs', () => {
