@@ -61,10 +61,44 @@ func runMockCodexAppServer() {
 			if d, err := time.ParseDuration(os.Getenv("CC_TEST_MOCK_INIT_DELAY")); err == nil && d > 0 {
 				time.Sleep(d)
 			}
+			initRes := map[string]any{"serverInfo": map[string]any{"name": "mock-codex"}}
+			if ch := strings.TrimSpace(os.Getenv("CC_TEST_MOCK_CODEX_HOME")); ch != "" {
+				initRes["codexHome"] = ch
+			}
 			_ = enc.Encode(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"result":  map[string]any{"serverInfo": map[string]any{"name": "mock-codex"}},
+				"result":  initRes,
+			})
+		case "config/read":
+			raw := strings.TrimSpace(os.Getenv("CC_TEST_MOCK_CONFIG_READ"))
+			if raw == "" {
+				raw = `{"config":{}}`
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  json.RawMessage(raw),
+			})
+		case "account/read":
+			raw := strings.TrimSpace(os.Getenv("CC_TEST_MOCK_ACCOUNT_READ"))
+			if raw == "" {
+				raw = `{}`
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  json.RawMessage(raw),
+			})
+		case "account/rateLimits/read":
+			raw := strings.TrimSpace(os.Getenv("CC_TEST_MOCK_RATE_LIMITS"))
+			if raw == "" {
+				raw = `{"rateLimits":{"limitId":"codex","planType":"pro","primary":{"usedPercent":12,"resetsAt":1893456000,"windowDurationMins":300}}}`
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  json.RawMessage(raw),
 			})
 		case "thread/resume":
 			if d, err := time.ParseDuration(os.Getenv("CC_TEST_MOCK_RESUME_DELAY")); err == nil && d > 0 {
@@ -100,6 +134,12 @@ func runMockCodexAppServer() {
 				"result": map[string]any{
 					"turn": map[string]any{"id": "turn-1"},
 				},
+			})
+		case "thread/unsubscribe":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"status": "unsubscribed"},
 			})
 		}
 	}
@@ -167,6 +207,17 @@ func TestStartSessionAutoForksOnActiveWriterConflict(t *testing.T) {
 	}
 	if !strings.Contains(logStr, `turn/start `) || !strings.Contains(logStr, `"threadId":"forked-thread-2"`) {
 		t.Fatalf("expected turn/start to use forked-thread-2, got:\n%s", logStr)
+	}
+
+	if err := handle.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	rawLog, err = os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read rpc log after close: %v", err)
+	}
+	if !strings.Contains(string(rawLog), `thread/unsubscribe {"threadId":"forked-thread-2"}`) {
+		t.Fatalf("expected thread/unsubscribe for forked-thread-2 on Close, got:\n%s", string(rawLog))
 	}
 }
 
