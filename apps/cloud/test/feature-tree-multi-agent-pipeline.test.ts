@@ -8,14 +8,22 @@ import {
   CC_AGENT_BUILTIN_FEATURE_TREE,
   CC_AGENT_BUILTIN_L3_ATOMIC_SLICES,
   isForbiddenPerSliceSlowE2eCommand,
+  isNonFrontendFeatureSlice,
+  mapFeatureNodeToAuditDimensionSlug,
   matchPathsToFeatureNodeKey,
   selectNextFeatureNodeForScan,
   synthesizeThirdPartyFeatureNodes,
   type ProjectFeatureNodeView,
 } from '../src/learning/featureTree.js';
 import {
+  MAX_PLAN_ALLOWED_PROD_FILES,
+  buildImplementerRolePrompt,
+  buildReviewerRolePrompt,
+  extractDiagnosticFailureExcerpt,
   findOutOfScopeTouchedFiles,
+  parseEvolverFeedbackFromText,
   parseMicroSpecBatchFromText,
+  parsePlanSpecFromText,
 } from '../src/learning/multiAgentPipeline.js';
 import {
   canonicalProjectRepoKey,
@@ -1030,6 +1038,13 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       const scopedDone = await waitForRunStatus(scopedStart.data.run.id, ['review_ready', 'auto_merged', 'gate_failed']);
       expect(scopedDone.status).toBe('review_ready');
       expect(scopedDone.reworkRound).toBe(1);
+      // Verify Round-1 Reviewer prompt received incremental re-review anti-moving-goalpost contract after Tester REWORK
+      const reviewerPromptsWithDelta = startedRoleSessions.filter(
+        (s) =>
+          s.prompt.includes('增量复审契约（防移动球门铁律）') &&
+          s.prompt.includes('StructuredCards.tsx'),
+      );
+      expect(reviewerPromptsWithDelta.length).toBeGreaterThanOrEqual(1);
       // Verify ONLY Domain-1 finding was claimed (Domain-5 AutomationsUsagePage remained open!) and Gate 3 passed prod budget
       const optDetail = await apiJson<{
         runs: Array<{ id: string; gateReport?: Record<string, unknown> }>;
@@ -1144,11 +1159,260 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
       expect(hardCapRun?.status).toBe('gate_failed');
       expect(hardCapRun?.pipelineStage).toBe('settled');
       expect(hardCapRun?.stages.find((s) => s.role === 'scanner')?.verdict).toBe('STAGE_TIMEOUT');
+      // ==================== Scenario 8: Pure Backend L3 Slice (S-1.4.2) Under UI Parent Passes Gate 2 & Auto-Merges ====================
+      mockDiffFiles = [];
+      scriptQueue = [
+        {
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 76,
+              summary: 'Portable Handoff 16k 预算裁剪存在边界缺失',
+              findings: [
+                {
+                  title: 'Handoff 预算裁剪保护当前目标',
+                  severity: 'medium',
+                  surface: 'cloud',
+                  filePaths: ['apps/cloud/src/context/handoff.ts'],
+                  evidence: 'handoff.ts',
+                  description: '确保超限裁剪保留当前目标段落',
+                },
+              ],
+            }) +
+            '</SCAN_REPORT_JSON>',
+        },
+        // Architect emits unescaped Chinese/ASCII quotes inside JSON prose + changeKind bug_boundary -> resilient parser MUST succeed!
+        {
+          text:
+            '<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"修复 "16k" Portable Handoff 预算裁剪","rootCause":"超限时未优先保留 "当前任务目标" 段落","antiBandAidCheck":"统一预算分配器单入口收敛","allowedFiles":["apps/cloud/src/context/handoff.ts"],"nonGoals":["不改动前端 DiffReviewView"],"sevenStateContract":"超限裁剪态","targetedTests":[]}</PLAN_SPEC_JSON>',
+        },
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/context/handoff.ts',
+              status: 'modified',
+              additions: 14,
+              deletions: 3,
+              patch: '@@ -1,3 +1,14 @@\n+// preserve active objective within 16k budget',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"完成 Handoff 16k 预算保护","touchedFiles":["apps/cloud/src/context/handoff.ts"],"selfTestNotes":"vitest ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"summary":"纯后端改动干净收敛","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"定向单测通过","executedCommands":[],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":95,"summary":"已完成 "S-1.4.2" Handoff 预算保护并全绿收口","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const backendSliceStart = await apiJson<{ run: { id: string; auditDimension: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'workspace.diff-artifacts-handoff.portable-handoff-context' },
+        },
+      );
+      expect(backendSliceStart.status).toBe(201);
+      expect(backendSliceStart.data.run.auditDimension).toBe('cloud-reliability');
+      const backendSliceDone = await waitForRunStatus(backendSliceStart.data.run.id, [
+        'auto_merged',
+        'review_ready',
+        'gate_failed',
+      ]);
+      expect(backendSliceDone.status).toBe('auto_merged');
+      expect(backendSliceDone.stages.every((s) => s.status === 'passed')).toBe(true);
     } finally {
       hostWs?.close();
       await server.close();
     }
   }, 90_000);
+
+  it('enforces non-UI slice exemption, failure backoff cooldown, pending-review load-balancing, 5-file Architect cap, quote-resilient JSON parsing, Gate 4 failure excerpting, and static-only Reviewer prompt', () => {
+    // 1. P0 #1: S-1.4.2 (backend_state under UI parent workspace.diff-artifacts-handoff) must have defaultTrack='auto_fix' and never map to web-visible-ui-ux
+    const s142 = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find(
+      (n) => n.nodeKey === 'workspace.diff-artifacts-handoff.portable-handoff-context',
+    );
+    expect(s142).toBeTruthy();
+    expect(s142!.defaultTrack).toBe('auto_fix');
+    expect(isNonFrontendFeatureSlice(s142, s142!.microSpec)).toBe(true);
+    expect(mapFeatureNodeToAuditDimensionSlug(s142!)).toBe('cloud-reliability');
+
+    // Quote-resilient tagged JSON parsing repairs unescaped interior ASCII quotes & trailing commas
+    const repairedPlan = parsePlanSpecFromText(
+      `<PLAN_SPEC_JSON>{"title":"修复 "待拉取" 提示","rootCause":"字段 "harness" 包含 ":builtin:" 前缀","antiBandAidCheck":"单入口规范化","allowedFiles":["apps/cloud/src/context/handoff.ts",],"nonGoals":[],"sevenStateContract":"空态与错误态","targetedTests":[],}</PLAN_SPEC_JSON>`,
+      {
+        title: s142!.title,
+        defaultTrack: 'ui_review_card', // Even if stale DB had ui_review_card, backend_state must NOT default to ui_ux!
+        webPaths: [],
+        cloudPaths: ['apps/cloud/src/context/'],
+        hostPaths: [],
+        testSuites: [],
+        microSpec: s142!.microSpec,
+      },
+    );
+    expect(repairedPlan).toBeTruthy();
+    expect(repairedPlan!.title).toContain('待拉取');
+    expect(repairedPlan!.changeKind).toBe('bug_boundary');
+
+    const repairedEvolver = parseEvolverFeedbackFromText(
+      `<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":91,"summary":"完成了 "S-1.4.2", 所有边界用例全绿","lessonTitle":null,"deferredFindings":[],}</EVOLVER_FEEDBACK_JSON>`,
+    );
+    expect(repairedEvolver).toBeTruthy();
+    expect(repairedEvolver!.nodeHealthScore).toBe(91);
+    expect(repairedEvolver!.summary).toContain('S-1.4.2');
+
+    // 2. P0 #2 & P2 #6: Failure backoff cooldown overrides needs_attention/openFindings AND pending review_ready load-balances across modules & domains
+    const nowMs = Date.parse('2026-12-26T00:00:00.000Z');
+    const makeView = (
+      def: (typeof CC_AGENT_BUILTIN_L3_ATOMIC_SLICES)[number],
+      overrides: Partial<ProjectFeatureNodeView> = {},
+    ): ProjectFeatureNodeView => ({
+      id: `v_${def.nodeKey}`,
+      projectId: 'prj_test',
+      ...def,
+      healthStatus: 'unscanned',
+      healthScore: 100,
+      scanCount: 0,
+      repairCount: 0,
+      consecPatchCount: 0,
+      consecFailCount: 0,
+      openFindingsCount: 0,
+      recentErrorSignals: 0,
+      cooldownUntil: null,
+      inCooldown: false,
+      lastScannedAt: null,
+      lastRunId: null,
+      lastSummary: '',
+      updatedAt: new Date(nowMs).toISOString(),
+      ...overrides,
+    });
+
+    const sliceA = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find(
+      (n) => n.nodeKey === 'workspace.composer-queue-drafts.ime-draft-stash',
+    )!;
+    const sliceASibling = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find(
+      (n) => n.nodeKey === 'workspace.composer-queue-drafts.queue-tray-sync',
+    )!;
+    const sliceDom1OtherMod = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find(
+      (n) => n.nodeKey === 'workspace.sidebar-navigation.v6-hierarchy-tasks',
+    )!;
+    const sliceDom2 = CC_AGENT_BUILTIN_L3_ATOMIC_SLICES.find(
+      (n) => n.nodeKey === 'harnesses.codex-claude-adapters.codex-lock-bloat',
+    )!;
+
+    // 2a. Failed node with consecFailCount=1 & active 30m cooldown MUST be skipped even with needs_attention + openFindingsCount=2
+    const backoffPick = selectNextFeatureNodeForScan(
+      [
+        makeView(sliceA, {
+          healthStatus: 'needs_attention',
+          scanCount: 1,
+          consecFailCount: 1,
+          openFindingsCount: 2,
+          cooldownUntil: new Date(nowMs + 25 * 60_000).toISOString(),
+          inCooldown: true,
+        }),
+        makeView(sliceDom2),
+      ],
+      { nowMs },
+    );
+    expect(backoffPick?.node.nodeKey).toBe(sliceDom2.nodeKey);
+
+    // 2b. Pending review_ready on sliceA skips sliceA and prefers Dom2 (+110) over Dom1 other module (+90) over sibling in same L2 module (+45)
+    const pendingSet = new Set([sliceA.nodeKey]);
+    const lbPickCrossDomain = selectNextFeatureNodeForScan(
+      [makeView(sliceA), makeView(sliceASibling), makeView(sliceDom1OtherMod), makeView(sliceDom2)],
+      { nowMs, pendingReviewNodeKeys: pendingSet },
+    );
+    expect(lbPickCrossDomain?.node.nodeKey).toBe(sliceDom2.nodeKey);
+
+    const lbPickSameDomainOtherMod = selectNextFeatureNodeForScan(
+      [makeView(sliceA), makeView(sliceASibling), makeView(sliceDom1OtherMod)],
+      { nowMs, pendingReviewNodeKeys: pendingSet },
+    );
+    expect(lbPickSameDomainOtherMod?.node.nodeKey).toBe(sliceDom1OtherMod.nodeKey);
+
+    // 3. P1 #3: Architect allowedFiles hard-capped to MAX_PLAN_ALLOWED_PROD_FILES (5), prioritizing node-scoped paths while keeping tests
+    const widePlan = parsePlanSpecFromText(
+      `<PLAN_SPEC_JSON>${JSON.stringify({
+        changeKind: 'ui_ux',
+        title: '过宽白名单裁剪测试',
+        rootCause: 'test',
+        antiBandAidCheck: 'test',
+        allowedFiles: [
+          'apps/web/src/App.tsx',
+          'apps/web/src/features/workbench/Composer.tsx',
+          'apps/web/src/features/workbench/WorkbenchPage.tsx',
+          'apps/web/src/features/workbench/composer/QueueTray.tsx',
+          'apps/web/src/features/workbench/composer/composerDraftStore.ts',
+          'apps/web/src/features/workbench/composer/stashStore.ts',
+          'apps/web/src/features/workbench/composer/composerTriggers.ts',
+          'apps/web/src/features/workbench/Composer.test.ts',
+        ],
+        nonGoals: [],
+        sevenStateContract: 'ready',
+        targetedTests: [],
+      })}</PLAN_SPEC_JSON>`,
+      sliceA,
+    );
+    expect(widePlan).toBeTruthy();
+    const prodAllowed = widePlan!.allowedFiles.filter((f) => !f.endsWith('.test.ts'));
+    expect(prodAllowed.length).toBe(MAX_PLAN_ALLOWED_PROD_FILES);
+    expect(prodAllowed).toContain('apps/web/src/features/workbench/Composer.tsx');
+    expect(prodAllowed).toContain('apps/web/src/features/workbench/composer/composerDraftStore.ts');
+    expect(prodAllowed).toContain('apps/web/src/features/workbench/composer/stashStore.ts');
+    expect(widePlan!.allowedFiles).toContain('apps/web/src/features/workbench/Composer.test.ts');
+
+    // 4. P1 #4: extractDiagnosticFailureExcerpt preserves early `--- FAIL:` block even when 20 passing packages follow
+    const longGoTestOutput = [
+      'ok  \tgithub.com/cc-agent/host/internal/adapters/claude\t0.12s',
+      '--- FAIL: TestWindowsConPTYKillTree (0.04s)',
+      '    pty_windows_test.go:188: expected child process exit code 0, got 1',
+      'FAIL\tgithub.com/cc-agent/host/internal/pty\t0.21s',
+      ...Array.from(
+        { length: 28 },
+        (_, i) => `ok  \tgithub.com/cc-agent/host/internal/pkg${String(i).padStart(2, '0')}\t0.05s`,
+      ),
+      'FAIL',
+    ].join('\n');
+    const excerpt = extractDiagnosticFailureExcerpt(longGoTestOutput, 900);
+    expect(excerpt).toContain('--- FAIL: TestWindowsConPTYKillTree');
+    expect(excerpt).toContain('pty_windows_test.go:188');
+    expect(excerpt).toContain('FAIL\tgithub.com/cc-agent/host/internal/pty');
+
+    // 5. P1 #4 & P2 #5: Implementer fast inner-loop & Reviewer static-only + incremental anti-moving-goalpost prompts
+    const implPrompt = buildImplementerRolePrompt({
+      projectName: 'CC-AGENT',
+      branchName: 'evo/test',
+      featureNode: makeView(sliceA),
+      planSpec: widePlan!,
+      reworkRound: 0,
+    });
+    expect(implPrompt).toContain('1–2 个定向测试文件或单个 Go 子包');
+
+    const reviewerPrompt = buildReviewerRolePrompt({
+      projectName: 'CC-AGENT',
+      featureNode: makeView(sliceA),
+      planSpec: widePlan!,
+      diffStatLines: ['`apps/web/src/features/workbench/Composer.tsx` (+10/-2)'],
+      diffExcerpt: '+const x = 1;',
+      outOfScopeFiles: [],
+      reworkRound: 1,
+      priorApprovalContext: {
+        approvedRound: 0,
+        reworkSource: 'tester',
+        reworkIssues: ['Escape key test failed'],
+        deltaChangedFiles: ['apps/web/src/features/workbench/Composer.tsx'],
+      },
+    });
+    expect(reviewerPrompt).toContain('skipSetupScript: true');
+    expect(reviewerPrompt).toContain('严禁执行 `vitest` / `tsc` / `pnpm test`');
+    expect(reviewerPrompt).toContain('增量复审契约（防移动球门铁律）');
+    expect(reviewerPrompt).toContain('Escape key test failed');
+  });
 
   it('sanitizeRoleExecutorsMap strips accidental :builtin:/native:/channel: prefixes and drops corrupted non-codex gpt-6.2-sol stubs', () => {
     const cleaned = sanitizeRoleExecutorsMap({

@@ -53,6 +53,7 @@ import {
   computeFeatureNodeRowId,
   flattenFeatureTreeNodes,
   isForbiddenPerSliceSlowE2eCommand,
+  isNonFrontendFeatureSlice,
   mapFeatureNodeToAuditDimensionSlug,
   matchPathsToFeatureNodeKey,
   parseFeatureMicroSpecCard,
@@ -73,6 +74,7 @@ import {
   buildScannerRolePrompt,
   buildTesterRolePrompt,
   createInitialPipelineStages,
+  extractDiagnosticFailureExcerpt,
   findOutOfScopeTouchedFiles,
   parseEvolverFeedbackFromText,
   parseImplementReportFromText,
@@ -1883,7 +1885,9 @@ export class ProjectSelfOptimizationEngine {
           })
           .where(eq(projectOptimizationRuns.id, run.id));
         if (run.featureNodeKey) {
-          await this.restoreFeatureNodeAfterAbort(run.projectId, run.featureNodeKey).catch(() => {});
+          await this.restoreFeatureNodeAfterAbort(run.projectId, run.featureNodeKey, undefined, {
+            applyFailureBackoff: true,
+          }).catch(() => {});
         }
         reconciled++;
       } finally {
@@ -2023,6 +2027,7 @@ export class ProjectSelfOptimizationEngine {
         const pathsDrifted =
           (cur.parentNodeKey ?? null) !== (def.parentNodeKey ?? null) ||
           (cur.depth ?? 2) !== (def.depth ?? 2) ||
+          cur.defaultTrack !== def.defaultTrack ||
           JSON.stringify(cur.webPathsJson ?? []) !== JSON.stringify(def.webPaths) ||
           JSON.stringify(cur.cloudPathsJson ?? []) !== JSON.stringify(def.cloudPaths) ||
           JSON.stringify(cur.hostPathsJson ?? []) !== JSON.stringify(def.hostPaths) ||
@@ -2127,12 +2132,29 @@ export class ProjectSelfOptimizationEngine {
       await this.refreshFeatureNodeSignals(project.id, repoKey).catch(() => {});
     }
 
-    const freshRows = await this.db
-      .select()
-      .from(projectFeatureNodes)
-      .where(eq(projectFeatureNodes.projectId, project.id))
-      .orderBy(asc(projectFeatureNodes.domainOrder), asc(projectFeatureNodes.nodeOrder));
-    return buildFeatureTreeView(project.id, freshRows);
+    const [freshRows, pendingReviewRows] = await Promise.all([
+      this.db
+        .select()
+        .from(projectFeatureNodes)
+        .where(eq(projectFeatureNodes.projectId, project.id))
+        .orderBy(asc(projectFeatureNodes.domainOrder), asc(projectFeatureNodes.nodeOrder)),
+      this.db
+        .select({ featureNodeKey: projectOptimizationRuns.featureNodeKey })
+        .from(projectOptimizationRuns)
+        .where(
+          and(
+            eq(projectOptimizationRuns.projectId, project.id),
+            eq(projectOptimizationRuns.status, 'review_ready'),
+          ),
+        )
+        .limit(50),
+    ]);
+    const pendingReviewNodeKeys = new Set(
+      pendingReviewRows
+        .map((r) => r.featureNodeKey)
+        .filter((k): k is string => typeof k === 'string' && k.trim().length > 0),
+    );
+    return buildFeatureTreeView(project.id, freshRows, Date.now(), pendingReviewNodeKeys);
   }
 
   private async refreshFeatureNodeSignals(projectId: string, repoKey: string): Promise<void> {
@@ -2273,6 +2295,7 @@ export class ProjectSelfOptimizationEngine {
     projectId: string,
     nodeKey: string,
     summaryNote?: string,
+    opts?: { applyFailureBackoff?: boolean; runId?: string | null },
   ): Promise<void> {
     const [row] = await this.db
       .select()
@@ -2280,6 +2303,29 @@ export class ProjectSelfOptimizationEngine {
       .where(and(eq(projectFeatureNodes.projectId, projectId), eq(projectFeatureNodes.nodeKey, nodeKey)))
       .limit(1);
     if (!row) return;
+    const now = new Date();
+    if (opts?.applyFailureBackoff) {
+      const nextFailCount = (row.consecFailCount ?? 0) + 1;
+      const backoffMs = nextFailCount >= 2 ? 18 * 3_600_000 : 30 * 60_000;
+      const nextHealth = row.consecPatchCount >= 3 ? 'consolidate_arch' : 'needs_attention';
+      await this.db
+        .update(projectFeatureNodes)
+        .set({
+          healthStatus: nextHealth,
+          scanCount: (row.scanCount ?? 0) + 1,
+          consecFailCount: nextFailCount,
+          cooldownUntil: new Date(now.getTime() + backoffMs),
+          lastScannedAt: now,
+          ...(opts.runId ? { lastRunId: opts.runId } : {}),
+          lastSummary: (
+            summaryNote ||
+            `巡检未通过（连续失败 ${nextFailCount} 次），进入 ${nextFailCount >= 2 ? '18 小时' : '30 分钟'} 退避冷却`
+          ).slice(0, 320),
+          updatedAt: now,
+        })
+        .where(eq(projectFeatureNodes.id, row.id));
+      return;
+    }
     const nextHealth =
       row.consecPatchCount >= 3
         ? 'consolidate_arch'
@@ -2293,7 +2339,7 @@ export class ProjectSelfOptimizationEngine {
       .set({
         healthStatus: nextHealth,
         ...(summaryNote ? { lastSummary: summaryNote.slice(0, 320) } : {}),
-        updatedAt: new Date(),
+        updatedAt: now,
       })
       .where(eq(projectFeatureNodes.id, row.id));
   }
@@ -2338,6 +2384,7 @@ export class ProjectSelfOptimizationEngine {
           healthScore: opts.healthScore ?? 95,
           scanCount: (row.scanCount ?? 0) + 1,
           consecPatchCount: 0,
+          consecFailCount: 0,
           cooldownUntil: new Date(now.getTime() + 24 * 3_600_000),
           lastScannedAt: now,
           lastRunId: opts.runId,
@@ -2360,6 +2407,7 @@ export class ProjectSelfOptimizationEngine {
           scanCount: (row.scanCount ?? 0) + 1,
           repairCount: (row.repairCount ?? 0) + 1,
           consecPatchCount: nextConsec,
+          consecFailCount: 0,
           cooldownUntil:
             nextHealth === 'healthy_cooldown' ? new Date(now.getTime() + 12 * 3_600_000) : null,
           lastScannedAt: now,
@@ -2378,6 +2426,8 @@ export class ProjectSelfOptimizationEngine {
           healthStatus: 'needs_attention',
           healthScore: opts.healthScore ?? 85,
           scanCount: (row.scanCount ?? 0) + 1,
+          consecFailCount: 0,
+          cooldownUntil: new Date(now.getTime() + 12 * 3_600_000),
           lastScannedAt: now,
           lastRunId: opts.runId,
           lastSummary: (opts.summary || '已生成待人工确认的 6 角色优化提案').slice(0, 320),
@@ -2386,7 +2436,10 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(projectFeatureNodes.id, row.id));
       return;
     }
-    await this.restoreFeatureNodeAfterAbort(opts.projectId, opts.nodeKey, opts.summary);
+    await this.restoreFeatureNodeAfterAbort(opts.projectId, opts.nodeKey, opts.summary, {
+      applyFailureBackoff: true,
+      runId: opts.runId,
+    });
   }
 
   private async resolveExecutorForRole(opts: {
@@ -3793,8 +3846,24 @@ export class ProjectSelfOptimizationEngine {
       }
 
       // Ensure Feature Tree and pick target executable leaf (explicit L3 slice > L2 module auto-routes to best L3 slice > L1 domain > finding > cold-zone weighted auto pick)
-      const featureTree = await this.ensureFeatureTree(project.id, { refreshSignals: true }).catch(
-        () => null,
+      const [featureTree, pendingReviewRows] = await Promise.all([
+        this.ensureFeatureTree(project.id, { refreshSignals: true }).catch(() => null),
+        this.db
+          .select({ featureNodeKey: projectOptimizationRuns.featureNodeKey })
+          .from(projectOptimizationRuns)
+          .where(
+            and(
+              eq(projectOptimizationRuns.projectId, project.id),
+              eq(projectOptimizationRuns.status, 'review_ready'),
+            ),
+          )
+          .limit(50)
+          .catch(() => [] as Array<{ featureNodeKey: string | null }>),
+      ]);
+      const pendingReviewNodeKeys = new Set(
+        pendingReviewRows
+          .map((r) => r.featureNodeKey)
+          .filter((k): k is string => typeof k === 'string' && k.trim().length > 0),
       );
       const allNodes = featureTree ? flattenFeatureTreeNodes(featureTree) : [];
       let chosenFeatureNode: ProjectFeatureNodeView | null = null;
@@ -3810,6 +3879,7 @@ export class ProjectSelfOptimizationEngine {
           const pickedChild = selectNextFeatureNodeForScan(allNodes, {
             parentNodeKey: directMatch.nodeKey,
             allowCooldownFallback: true,
+            pendingReviewNodeKeys,
           });
           chosenFeatureNode = pickedChild?.node ?? directMatch.children[0] ?? directMatch;
           nodeSelectionReason = pickedChild
@@ -3824,6 +3894,7 @@ export class ProjectSelfOptimizationEngine {
         const picked = selectNextFeatureNodeForScan(allNodes, {
           domainKey: opts.domainKey.trim(),
           allowCooldownFallback: true,
+          pendingReviewNodeKeys,
         });
         if (!picked) {
           throw new Error(`No available feature node found in domain: ${opts.domainKey}`);
@@ -3851,13 +3922,20 @@ export class ProjectSelfOptimizationEngine {
             ? (selectNextFeatureNodeForScan(allNodes, {
                 parentNodeKey: matched.nodeKey,
                 allowCooldownFallback: true,
+                pendingReviewNodeKeys,
               })?.node ?? matched.children[0] ?? matched)
             : (matched ??
-              selectNextFeatureNodeForScan(allNodes, { allowCooldownFallback: true })?.node ??
+              selectNextFeatureNodeForScan(allNodes, {
+                allowCooldownFallback: true,
+                pendingReviewNodeKeys,
+              })?.node ??
               null);
         nodeSelectionReason = '围绕待修问题池关联功能节点';
       } else if (allNodes.length > 0) {
-        const picked = selectNextFeatureNodeForScan(allNodes, { allowCooldownFallback: true });
+        const picked = selectNextFeatureNodeForScan(allNodes, {
+          allowCooldownFallback: true,
+          pendingReviewNodeKeys,
+        });
         if (picked) {
           chosenFeatureNode = picked.node;
           nodeSelectionReason = picked.reason;
@@ -3867,6 +3945,9 @@ export class ProjectSelfOptimizationEngine {
       const siblingMicroSpecs: SiblingMicroSpecSummary[] = chosenFeatureNode
         ? buildSiblingMicroSpecSummaries(allNodes, chosenFeatureNode)
         : [];
+
+      const activePipelineMode: ProjectPipelineMode =
+        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
 
       const dims = this.bridge.getAuditDimensions();
       let explicitDimSlug = opts.auditDimensionSlug ?? null;
@@ -3880,15 +3961,16 @@ export class ProjectSelfOptimizationEngine {
           explicitDimSlug = leadFinding.auditDimension;
         }
       }
-      if (!explicitDimSlug && chosenFeatureNode && (opts.featureNodeKey || opts.domainKey)) {
+      if (
+        !explicitDimSlug &&
+        chosenFeatureNode &&
+        (activePipelineMode === 'multi_agent_6role' || opts.featureNodeKey || opts.domainKey)
+      ) {
         explicitDimSlug = mapFeatureNodeToAuditDimensionSlug(chosenFeatureNode);
       }
       const chosenDim =
         (explicitDimSlug ? dims.find((d) => d.slug === explicitDimSlug) : undefined) ??
         dims[cfg.rotationCursor % dims.length]!;
-
-      const activePipelineMode: ProjectPipelineMode =
-        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
 
       claimedFindings = await this.claimFindingsForRun({
         canonicalRepoKey: repoKey,
@@ -3899,9 +3981,11 @@ export class ProjectSelfOptimizationEngine {
         allFeatureNodes: allNodes,
       }).catch(() => []);
 
+      const nonFrontendSlice = isNonFrontendFeatureSlice(chosenFeatureNode, activeMicroSpecCard);
       const isVisibleUiTrack =
-        chosenDim.slug === 'web-visible-ui-ux' ||
-        claimedFindings.some((f) => f.disposalTrack === 'ui_review_card');
+        !nonFrontendSlice &&
+        (chosenDim.slug === 'web-visible-ui-ux' ||
+          claimedFindings.some((f) => f.disposalTrack === 'ui_review_card'));
 
       const resolvedExec = await this.resolveExecutorForRole({
         role: 'scanner',
@@ -4426,17 +4510,19 @@ export class ProjectSelfOptimizationEngine {
     const claimedFindingIds = Array.isArray(prevGateReport.claimedFindingIds)
       ? (prevGateReport.claimedFindingIds as unknown[]).filter((x): x is string => typeof x === 'string')
       : [];
+    let activeMicroSpecCard: FeatureMicroSpecCard | null =
+      parseFeatureMicroSpecCard(prevGateReport.activeMicroSpecCard) ??
+      featureNode.microSpec ??
+      null;
+    const nonFrontendSlice = isNonFrontendFeatureSlice(featureNode, activeMicroSpecCard);
     const isVisibleUiTrack =
-      run.auditDimension === 'web-visible-ui-ux' || prevGateReport.isVisibleUiTrack === true;
+      !nonFrontendSlice &&
+      (run.auditDimension === 'web-visible-ui-ux' || prevGateReport.isVisibleUiTrack === true);
     const baselineSync =
       prevGateReport.baselineSync && typeof prevGateReport.baselineSync === 'object'
         ? (prevGateReport.baselineSync as OptimizationBaselineSyncInfo)
         : null;
 
-    let activeMicroSpecCard: FeatureMicroSpecCard | null =
-      parseFeatureMicroSpecCard(prevGateReport.activeMicroSpecCard) ??
-      featureNode.microSpec ??
-      null;
     let siblingMicroSpecs: SiblingMicroSpecSummary[] = Array.isArray(prevGateReport.siblingMicroSpecs)
       ? (prevGateReport.siblingMicroSpecs as SiblingMicroSpecSummary[])
       : [];
@@ -5269,7 +5355,7 @@ export class ProjectSelfOptimizationEngine {
           changeKind:
             scanReport?.verdict === 'NEEDS_ARCH_CONSOLIDATION' || featureNode.consecPatchCount >= 3
               ? 'arch_consolidation'
-              : featureNode.defaultTrack === 'ui_review_card' || isVisibleUiTrack
+              : !nonFrontendSlice && (featureNode.defaultTrack === 'ui_review_card' || isVisibleUiTrack)
                 ? 'ui_ux'
                 : 'bug_boundary',
           title: scanReport?.findings[0]?.title || `${featureNode.title} 根因优化`,
@@ -5292,6 +5378,13 @@ export class ProjectSelfOptimizationEngine {
         planSpec.changeKind !== 'ui_ux'
       ) {
         planSpec.changeKind = 'arch_consolidation';
+      }
+      if (
+        nonFrontendSlice &&
+        planSpec.changeKind === 'ui_ux' &&
+        !planSpec.allowedFiles.some(isProductionFrontendUiPath)
+      ) {
+        planSpec.changeKind = 'bug_boundary';
       }
 
       // Persist any AI-refined `<MICRO_SPEC_BATCH_JSON>` cards back onto `project_feature_nodes`
@@ -5451,11 +5544,72 @@ export class ProjectSelfOptimizationEngine {
             ['CLAUDE.md', 'GEMINI.md', ...coChangeCompanions],
           )
         : [];
-      const diffStatLines = diffFiles.map(
-        (f) => `\`${f.path}\` (+${f.additions}/-${f.deletions})`,
+      const preReviewerFileHashes: Record<string, string> = {};
+      for (const df of diffFiles) {
+        if (!df.path) continue;
+        preReviewerFileHashes[df.path] = crypto
+          .createHash('sha256')
+          .update(df.patch)
+          .digest('hex')
+          .slice(0, 16);
+      }
+
+      const prevApprovedHashes =
+        prevGateReport.lastApprovedFileHashes &&
+        typeof prevGateReport.lastApprovedFileHashes === 'object'
+          ? (prevGateReport.lastApprovedFileHashes as Record<string, string>)
+          : null;
+      const prevReworkSource = prevGateReport.lastReworkSource;
+      let priorApprovalContext:
+        | {
+            approvedRound: number;
+            reworkSource: 'tester' | 'gate';
+            reworkIssues: string[];
+            deltaChangedFiles: string[];
+          }
+        | null = null;
+      if (
+        reworkRound > 0 &&
+        prevApprovedHashes &&
+        (prevReworkSource === 'tester' || prevReworkSource === 'gate')
+      ) {
+        const deltaChangedFiles: string[] = [];
+        const currentPathSet = new Set(Object.keys(preReviewerFileHashes));
+        for (const [p, h] of Object.entries(preReviewerFileHashes)) {
+          if (prevApprovedHashes[p] !== h) {
+            deltaChangedFiles.push(p);
+          }
+        }
+        for (const prevPath of Object.keys(prevApprovedHashes)) {
+          if (!currentPathSet.has(prevPath)) {
+            deltaChangedFiles.push(prevPath);
+          }
+        }
+        priorApprovalContext = {
+          approvedRound: Number(prevGateReport.lastApprovedReviewRound ?? 0),
+          reworkSource: prevReworkSource,
+          reworkIssues: Array.isArray(prevGateReport.lastReworkIssues)
+            ? (prevGateReport.lastReworkIssues as unknown[])
+                .filter((x): x is string => typeof x === 'string')
+                .slice(0, 6)
+            : [],
+          deltaChangedFiles,
+        };
+      }
+
+      const deltaSet = new Set(priorApprovalContext?.deltaChangedFiles ?? []);
+      const orderedDiffFiles =
+        deltaSet.size > 0
+          ? [
+              ...diffFiles.filter((df) => deltaSet.has(df.path)),
+              ...diffFiles.filter((df) => !deltaSet.has(df.path)),
+            ]
+          : diffFiles;
+      const diffStatLines = orderedDiffFiles.map(
+        (f) => `\`${f.path}\` (+${f.additions}/-${f.deletions})${deltaSet.has(f.path) ? ' [本轮返工增量变更]' : ''}`,
       );
       let diffExcerpt = '';
-      for (const df of diffFiles) {
+      for (const df of orderedDiffFiles) {
         const chunk = `--- ${df.path} (+${df.additions}/-${df.deletions})\n${df.patch.slice(0, 2600)}\n`;
         if (diffExcerpt.length + chunk.length > 13_500) break;
         diffExcerpt += chunk;
@@ -5498,16 +5652,8 @@ export class ProjectSelfOptimizationEngine {
         diffExcerpt,
         outOfScopeFiles,
         reworkRound,
+        priorApprovalContext,
       });
-      const preReviewerFileHashes: Record<string, string> = {};
-      for (const df of diffFiles) {
-        if (!df.path) continue;
-        preReviewerFileHashes[df.path] = crypto
-          .createHash('sha256')
-          .update(df.patch)
-          .digest('hex')
-          .slice(0, 16);
-      }
       await launchNextRole({
         nextRole: 'reviewer',
         nextStage: 'reviewing',
@@ -5519,7 +5665,7 @@ export class ProjectSelfOptimizationEngine {
           preReviewerFileHashes,
         },
         nextReworkRound: reworkRound,
-        summary: `④ 独立双轴盲审中 [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}` : ''}）`,
+        summary: `④ ${priorApprovalContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}` : ''}）`,
       });
       return true;
     }
@@ -5629,7 +5775,11 @@ export class ProjectSelfOptimizationEngine {
             nextStage: 'implementing',
             prompt: reworkPrompt,
             stages: stagesRework,
-            gatePatch: { lastReviewVerdict: reviewVerdict },
+            gatePatch: {
+              lastReviewVerdict: reviewVerdict,
+              lastReworkSource: 'reviewer',
+              lastReworkIssues: reviewVerdict.issues.slice(0, 6),
+            },
             nextReworkRound: nextRound,
             summary: `③ 审核打回返工（第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 100)}`,
           });
@@ -5688,13 +5838,18 @@ export class ProjectSelfOptimizationEngine {
       // Reviewer PASS -> Snapshot production file hashes before launching ⑤ Tester
       const { diffFiles, touchedPaths } = await fetchNormalizedDiff();
       const preTesterProdHashes: Record<string, string> = {};
+      const approvedAllHashes: Record<string, string> = {};
       for (const df of diffFiles) {
-        if (!df.path || isTestFilePath(df.path)) continue;
-        preTesterProdHashes[df.path] = crypto
+        if (!df.path) continue;
+        const hash = crypto
           .createHash('sha256')
           .update(df.patch)
           .digest('hex')
           .slice(0, 16);
+        approvedAllHashes[df.path] = hash;
+        if (!isTestFilePath(df.path)) {
+          preTesterProdHashes[df.path] = hash;
+        }
       }
 
       const microSpecTier1Cmds = (activeMicroSpecCard?.tier1VerifyCommands ?? []).filter(
@@ -5754,6 +5909,10 @@ export class ProjectSelfOptimizationEngine {
         gatePatch: {
           reviewVerdict,
           preTesterProdHashes,
+          lastApprovedReviewRound: reworkRound,
+          lastApprovedFileHashes: preReviewerHashes ?? approvedAllHashes,
+          lastReworkSource: null,
+          lastReworkIssues: [],
         },
         nextReworkRound: reworkRound,
         summary: `⑤ 定向测试与门禁验证中 [${featureNode.title}]（④ 审核通过，执行模块快测内环）`,
@@ -5841,7 +6000,9 @@ export class ProjectSelfOptimizationEngine {
           }
         }
       }
-      const needsVisibleUiGuard = planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack;
+      const needsVisibleUiGuard =
+        (!nonFrontendSlice && (planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack)) ||
+        (planSpec?.changeKind === 'ui_ux' && planSpec.allowedFiles.some(isProductionFrontendUiPath));
       const productionUiFiles = touchedPaths.filter(isProductionFrontendUiPath);
       if (needsVisibleUiGuard && productionUiFiles.length === 0) {
         invariantViolations.push(
@@ -5937,7 +6098,9 @@ export class ProjectSelfOptimizationEngine {
               command: cmd,
               ok,
               exitCode: res.exitCode ?? (ok ? 0 : 1),
-              excerpt: String(res.output || '').slice(-400),
+              excerpt: ok
+                ? String(res.output || '').slice(-320)
+                : extractDiagnosticFailureExcerpt(String(res.output || ''), 1100),
             });
             if (!ok) {
               gate4Passed = false;
@@ -6055,10 +6218,12 @@ export class ProjectSelfOptimizationEngine {
           ...invariantViolations,
           ...verifyResults
             .filter((r) => !r.ok)
-            .map((r) => `命令失败 \`${r.command}\` (exit=${r.exitCode}): ${r.excerpt.slice(-260)}`),
+            .map((r) => `命令失败 \`${r.command}\` (exit=${r.exitCode}): ${r.excerpt.slice(0, 900)}`),
         ];
         if (reworkRound < MAX_PIPELINE_REWORK_ROUNDS && planSpec) {
           const nextRound = reworkRound + 1;
+          const reworkSource: 'tester' | 'gate' =
+            testVerdict.verdict === 'REWORK' && gate2Passed ? 'tester' : 'gate';
           const stagesRework = updatePipelineStage(currentStages, 'tester', {
             status: 'rework',
             round: reworkRound,
@@ -6076,7 +6241,7 @@ export class ProjectSelfOptimizationEngine {
             siblingMicroSpecs,
             planSpec,
             reworkRound: nextRound,
-            reworkSource: testVerdict.verdict === 'REWORK' ? 'tester' : 'gate',
+            reworkSource,
             reworkIssues:
               failureIssues.length > 0 ? failureIssues : ['定向测试或门禁验证未通过，请排查修复'],
           });
@@ -6085,7 +6250,11 @@ export class ProjectSelfOptimizationEngine {
             nextStage: 'implementing',
             prompt: reworkPrompt,
             stages: stagesRework,
-            gatePatch: gateReportPatch,
+            gatePatch: {
+              ...gateReportPatch,
+              lastReworkSource: reworkSource,
+              lastReworkIssues: failureIssues.slice(0, 6),
+            },
             nextReworkRound: nextRound,
             summary: `③ 测试/门禁打回返工（第 ${nextRound}/${MAX_PIPELINE_REWORK_ROUNDS} 轮）：${(failureIssues[0] || '定向测试失败').slice(0, 100)}`,
           });
@@ -6597,7 +6766,9 @@ export class ProjectSelfOptimizationEngine {
             command: cmd,
             ok,
             exitCode: res.exitCode ?? (ok ? 0 : 1),
-            excerpt: String(res.output || '').slice(-400),
+            excerpt: ok
+              ? String(res.output || '').slice(-320)
+              : extractDiagnosticFailureExcerpt(String(res.output || ''), 1100),
           });
           if (!ok) {
             gate4Passed = false;

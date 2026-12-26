@@ -1279,6 +1279,7 @@ export const projectFeatureNodes = pgTable(
     scanCount: integer('scan_count').notNull().default(0),
     repairCount: integer('repair_count').notNull().default(0),
     consecPatchCount: integer('consec_patch_count').notNull().default(0),
+    consecFailCount: integer('consec_fail_count').notNull().default(0),
     openFindingsCount: integer('open_findings_count').notNull().default(0),
     recentErrorSignals: integer('recent_error_signals').notNull().default(0),
     cooldownUntil: timestamp('cooldown_until', { withTimezone: true }),

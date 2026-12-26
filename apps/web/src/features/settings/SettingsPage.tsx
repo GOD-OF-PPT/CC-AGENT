@@ -28,7 +28,7 @@ import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 
-const LATEST_HOST_VERSION = '0.4.33';
+const LATEST_HOST_VERSION = '0.4.34';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   if (isWindowsOs(h.os)) {

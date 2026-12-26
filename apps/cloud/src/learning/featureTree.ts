@@ -297,6 +297,20 @@ export interface FeatureNodeDefinition {
   microSpec?: FeatureMicroSpecCard | null;
 }
 
+export function isNonFrontendFeatureSlice(
+  node?: Pick<ProjectFeatureNodeView, 'webPaths' | 'cloudPaths' | 'hostPaths' | 'microSpec'> | null,
+  card?: Pick<FeatureMicroSpecCard, 'surfaceKind'> | null,
+): boolean {
+  const surface = card?.surfaceKind ?? node?.microSpec?.surfaceKind ?? null;
+  if (surface === 'backend_state' || surface === 'host_runtime') return true;
+  if (!node) return false;
+  const hasWeb = Array.isArray(node.webPaths) && node.webPaths.length > 0;
+  const hasBackendOrHost =
+    (Array.isArray(node.cloudPaths) && node.cloudPaths.length > 0) ||
+    (Array.isArray(node.hostPaths) && node.hostPaths.length > 0);
+  return !hasWeb && hasBackendOrHost;
+}
+
 export interface ProjectFeatureNodeView {
   id: string;
   projectId: string;
@@ -327,6 +341,7 @@ export interface ProjectFeatureNodeView {
   scanCount: number;
   repairCount: number;
   consecPatchCount: number;
+  consecFailCount?: number;
   openFindingsCount: number;
   recentErrorSignals: number;
   cooldownUntil: string | null;
@@ -952,6 +967,19 @@ function buildBuiltinL3Slices(specs: ReadonlyArray<BuiltinL3SliceInput>): Featur
       },
     );
 
+    const l3WebPaths = sp.webPaths ?? [];
+    const l3CloudPaths = sp.cloudPaths ?? [];
+    const l3HostPaths = sp.hostPaths ?? [];
+    const isNonUiSlice = isNonFrontendFeatureSlice(
+      {
+        webPaths: l3WebPaths,
+        cloudPaths: l3CloudPaths,
+        hostPaths: l3HostPaths,
+        microSpec,
+      },
+      microSpec,
+    );
+
     out.push({
       nodeKey,
       parentNodeKey: sp.parentNodeKey,
@@ -963,10 +991,10 @@ function buildBuiltinL3Slices(specs: ReadonlyArray<BuiltinL3SliceInput>): Featur
       title: sp.title,
       description: sp.description,
       sourceKind: 'builtin',
-      defaultTrack: sp.defaultTrack ?? parent.defaultTrack,
-      webPaths: sp.webPaths ?? [],
-      cloudPaths: sp.cloudPaths ?? [],
-      hostPaths: sp.hostPaths ?? [],
+      defaultTrack: sp.defaultTrack ?? (isNonUiSlice ? 'auto_fix' : parent.defaultTrack),
+      webPaths: l3WebPaths,
+      cloudPaths: l3CloudPaths,
+      hostPaths: l3HostPaths,
       testSuites: sp.testSuites,
       userScenarios: sp.scenarios,
       microSpec,
@@ -2300,12 +2328,16 @@ export function serializeFeatureNodeRow(
       : row.cooldownUntil
         ? Date.parse(String(row.cooldownUntil))
         : NaN;
+  const consecFailCount = row.consecFailCount ?? 0;
+  const failureBackoffActive =
+    consecFailCount > 0 && Number.isFinite(cooldownMs) && cooldownMs > nowMs;
   const inCooldown =
-    row.healthStatus === 'healthy_cooldown' &&
-    Number.isFinite(cooldownMs) &&
-    cooldownMs > nowMs &&
-    (row.openFindingsCount ?? 0) === 0 &&
-    (row.recentErrorSignals ?? 0) === 0;
+    failureBackoffActive ||
+    (row.healthStatus === 'healthy_cooldown' &&
+      Number.isFinite(cooldownMs) &&
+      cooldownMs > nowMs &&
+      (row.openFindingsCount ?? 0) === 0 &&
+      (row.recentErrorSignals ?? 0) === 0);
   const parsedSpec = parseFeatureMicroSpecCard(row.microSpecJson);
   const depth: 2 | 3 = row.depth === 3 || Boolean(row.parentNodeKey) ? 3 : 2;
 
@@ -2342,6 +2374,7 @@ export function serializeFeatureNodeRow(
     scanCount: row.scanCount ?? 0,
     repairCount: row.repairCount ?? 0,
     consecPatchCount: row.consecPatchCount ?? 0,
+    consecFailCount,
     openFindingsCount: row.openFindingsCount ?? 0,
     recentErrorSignals: row.recentErrorSignals ?? 0,
     cooldownUntil:
@@ -2435,9 +2468,20 @@ export function selectNextFeatureNodeForScan(
     parentNodeKey?: string | null;
     nowMs?: number;
     allowCooldownFallback?: boolean;
+    pendingReviewNodeKeys?: ReadonlySet<string>;
   },
 ): NodeSelectionDecision | null {
   const nowMs = opts?.nowMs ?? Date.now();
+  const pendingReviewKeys = opts?.pendingReviewNodeKeys;
+  const pendingParentKeys = new Set<string>();
+  const pendingDomainKeys = new Set<string>();
+  if (pendingReviewKeys && pendingReviewKeys.size > 0) {
+    for (const n of nodes) {
+      if (!pendingReviewKeys.has(n.nodeKey)) continue;
+      if (n.parentNodeKey) pendingParentKeys.add(n.parentNodeKey);
+      pendingDomainKeys.add(n.domainKey);
+    }
+  }
   const parentKeysWithChildren = new Set(
     nodes
       .map((n) => n.parentNodeKey)
@@ -2453,13 +2497,25 @@ export function selectNextFeatureNodeForScan(
   if (filtered.length === 0) return null;
 
   const isEligible = (n: ProjectFeatureNodeView): boolean => {
+    // Never schedule a slice that already has a pending review_ready card awaiting user confirmation
+    if (pendingReviewKeys?.has(n.nodeKey)) return false;
+    const cdMs = n.cooldownUntil ? Date.parse(n.cooldownUntil) : NaN;
+    const activeCooldown = Number.isFinite(cdMs) && cdMs > nowMs;
+    // Failure backoff cooldown (30m on 1st failure, 18h on >=2 consecutive failures) ALWAYS applies
+    if ((n.consecFailCount ?? 0) > 0 && activeCooldown) return false;
+    // Pending review_ready cooldown (12h) applies while no new live error/finding signals arrived
+    if (
+      activeCooldown &&
+      n.healthStatus === 'needs_attention' &&
+      n.recentErrorSignals === 0 &&
+      n.openFindingsCount === 0
+    ) {
+      return false;
+    }
     if (n.recentErrorSignals > 0 || n.openFindingsCount > 0) return true;
     if (n.healthStatus === 'consolidate_arch' || n.healthStatus === 'needs_attention') return true;
     if (n.healthStatus === 'unscanned' || n.scanCount === 0) return true;
-    if (n.cooldownUntil) {
-      const cdMs = Date.parse(n.cooldownUntil);
-      if (Number.isFinite(cdMs) && cdMs > nowMs) return false;
-    }
+    if (activeCooldown) return false;
     return true;
   };
 
@@ -2509,6 +2565,22 @@ export function selectNextFeatureNodeForScan(
       score -= n.consecPatchCount * 8;
     }
 
+    // Penalize consecutive failure nodes so healthy cold zones take priority even after backoff expires
+    const consecFails = n.consecFailCount ?? 0;
+    if (consecFails > 0) {
+      score -= Math.min(3, consecFails) * 20;
+      reasons.push(`连续失败退避 (${consecFails}次)`);
+    }
+
+    // Load-balance away from modules/domains that already have pending review_ready cards to avoid merge conflicts
+    if (n.parentNodeKey && pendingParentKeys.has(n.parentNodeKey)) {
+      score -= 65;
+      reasons.push('同模块已有待合并提案，降权错峰');
+    } else if (pendingDomainKeys.has(n.domainKey)) {
+      score -= 20;
+      reasons.push('同域已有待合并提案，优先跨域巡检');
+    }
+
     if (fellBackToCooldown) {
       reasons.push('全树均在健康冷却期，选取冷却最早到期节点');
     } else if (reasons.length === 0) {
@@ -2541,6 +2613,7 @@ export function buildFeatureTreeView(
   projectId: string,
   rows: ReadonlyArray<ProjectFeatureNodeRow>,
   nowMs = Date.now(),
+  pendingReviewNodeKeys?: ReadonlySet<string>,
 ): ProjectFeatureTreeView {
   const views = rows
     .map((r) => serializeFeatureNodeRow(r, nowMs))
@@ -2705,7 +2778,11 @@ export function buildFeatureTreeView(
   const runningNodes = leafViews.filter((v) => v.healthStatus === 'running').length;
   const totalMicroSpecs = leafViews.filter((v) => Boolean(v.microSpec)).length;
   const verifiedMicroSpecs = leafViews.filter(isFeatureNodeSpecVerified).length;
-  const nextPick = selectNextFeatureNodeForScan(views, { nowMs, allowCooldownFallback: true });
+  const nextPick = selectNextFeatureNodeForScan(views, {
+    nowMs,
+    allowCooldownFallback: true,
+    pendingReviewNodeKeys,
+  });
 
   return {
     projectId,
@@ -3079,8 +3156,24 @@ export function synthesizeThirdPartyFeatureNodes(
 }
 
 export function mapFeatureNodeToAuditDimensionSlug(
-  node: Pick<ProjectFeatureNodeView, 'domainKey' | 'defaultTrack' | 'hostPaths' | 'webPaths'>,
+  node: Pick<ProjectFeatureNodeView, 'domainKey' | 'defaultTrack' | 'hostPaths' | 'webPaths'> &
+    Partial<Pick<ProjectFeatureNodeView, 'cloudPaths' | 'microSpec'>>,
 ): string {
+  const nonFrontend = isNonFrontendFeatureSlice(
+    {
+      webPaths: node.webPaths,
+      cloudPaths: node.cloudPaths ?? [],
+      hostPaths: node.hostPaths,
+      microSpec: node.microSpec ?? null,
+    },
+    node.microSpec ?? null,
+  );
+  if (nonFrontend) {
+    if (node.hostPaths.length > 0) return 'host-adapters-safety';
+    if (node.domainKey === 'evolution-governance') return 'tests-and-memory-hygiene';
+    if (node.domainKey === 'orchestration-workflows-git') return 'detail-and-boundary-completeness';
+    return 'cloud-reliability';
+  }
   if (node.defaultTrack === 'ui_review_card' && node.webPaths.length > 0) {
     return 'web-visible-ui-ux';
   }

@@ -1698,6 +1698,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
           enabled: true,
           executionMode: 'isolated_worktree',
           disposalPolicy: 'review_card',
+          pipelineMode: 'legacy_single_agent',
           verifyCommands: ['pnpm protocol:check', 'pnpm typecheck'],
           primaryExecutor: { harness: 'claude', channelId: null, model: 'opus', effort: 'high' },
         },

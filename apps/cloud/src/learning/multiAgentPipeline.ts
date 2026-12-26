@@ -6,6 +6,7 @@ import type {
 import {
   OPTIMIZATION_AGENT_ROLES,
   isForbiddenPerSliceSlowE2eCommand,
+  isNonFrontendFeatureSlice,
   sanitizeFeatureMicroSpecCard,
   type FeatureMicroSpecCard,
   type ProjectFeatureNodeView,
@@ -14,6 +15,7 @@ import {
 import { neutralizeEmbeddedSlashCommands } from './persona.js';
 
 export const MAX_PIPELINE_REWORK_ROUNDS = 2;
+export const MAX_PLAN_ALLOWED_PROD_FILES = 5;
 
 export type OptimizationChangeKind =
   | 'ui_ux'
@@ -122,6 +124,135 @@ export function stripMultiAgentTags(raw: string): string {
   return out.trim();
 }
 
+function stripTrailingCommasOutsideStrings(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j]!)) j++;
+      if (j < input.length && (input[j] === '}' || input[j] === ']')) {
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function repairUnescapedJsonQuotes(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let stringIsObjectKey = false;
+  const stack: Array<{ kind: '{' | '['; expectingKey: boolean }> = [];
+
+  const isValueStartAfterComma = (idx: number): boolean => {
+    let k = idx;
+    while (k < input.length && /\s/.test(input[k]!)) k++;
+    if (k >= input.length) return false;
+    const c = input[k]!;
+    if (
+      c === '"' ||
+      c === '{' ||
+      c === '[' ||
+      c === '}' ||
+      c === ']' ||
+      c === '-' ||
+      (c >= '0' && c <= '9')
+    ) {
+      return true;
+    }
+    return /^(?:true|false|null)(?:[\s,}\]]|$)/.test(input.slice(k));
+  };
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (!inString) {
+      if (ch === '"') {
+        inString = true;
+        escaped = false;
+        const top = stack[stack.length - 1];
+        stringIsObjectKey = Boolean(top && top.kind === '{' && top.expectingKey);
+        out += ch;
+      } else {
+        if (ch === '{') {
+          stack.push({ kind: '{', expectingKey: true });
+        } else if (ch === '[') {
+          stack.push({ kind: '[', expectingKey: false });
+        } else if (ch === '}' || ch === ']') {
+          stack.pop();
+        } else if (ch === ':') {
+          const top = stack[stack.length - 1];
+          if (top && top.kind === '{') top.expectingKey = false;
+        } else if (ch === ',') {
+          const top = stack[stack.length - 1];
+          if (top && top.kind === '{') top.expectingKey = true;
+        }
+        out += ch;
+      }
+      continue;
+    }
+
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '\n') {
+      out += '\\n';
+      continue;
+    }
+    if (ch === '\r') {
+      if (input[i + 1] !== '\n') out += '\\r';
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j]!)) j++;
+      const nextCh = j < input.length ? input[j]! : '';
+      const isClosingQuote =
+        nextCh === '' ||
+        nextCh === '}' ||
+        nextCh === ']' ||
+        (nextCh === ':' && stringIsObjectKey) ||
+        (nextCh === ',' && isValueStartAfterComma(j + 1));
+      if (isClosingQuote) {
+        inString = false;
+        out += '"';
+      } else {
+        out += '\\"';
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return stripTrailingCommasOutsideStrings(out);
+}
+
 function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
   if (!raw) return null;
   const re = new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i');
@@ -143,10 +274,86 @@ function extractTaggedJsonObject(raw: string, tagName: string): Record<string, u
   if (direct) return direct;
   const firstBrace = body.indexOf('{');
   const lastBrace = body.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    return tryParse(body.slice(firstBrace, lastBrace + 1));
+  const slice = firstBrace >= 0 && lastBrace > firstBrace ? body.slice(firstBrace, lastBrace + 1) : body;
+  const sliced = tryParse(slice);
+  if (sliced) return sliced;
+  // Resilient fallback: repair unescaped interior ASCII quotes inside Chinese/English prose and trailing commas
+  return tryParse(repairUnescapedJsonQuotes(slice));
+}
+
+function isLikelyTestRelPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  return (
+    lower.includes('.test.') ||
+    lower.includes('.spec.') ||
+    lower.endsWith('_test.go') ||
+    lower.startsWith('apps/cloud/test/') ||
+    lower.includes('/__tests__/')
+  );
+}
+
+const DIAGNOSTIC_FAILURE_ANCHOR_RE =
+  /^\s*(?:---\s*FAIL:|FAIL\t|FAIL\s+\S|×\s|✕\s|●\s|AssertionError\b|TypeError:|ReferenceError:|SyntaxError:|panic:|fatal error:|.*error TS\d+:|.*:\d+:\d+:\s+(?:undefined|cannot|expected|syntax error|not enough arguments|too many arguments)|Test Files\s+[1-9]\d*\s+failed|Tests\s+[1-9]\d*\s+failed)/i;
+
+/**
+ * Extracts high-signal failure diagnostic blocks (`--- FAIL:`, `FAIL\t`, Vitest `×`,
+ * `AssertionError`, `error TS`, `panic:`) so failing packages/tests are never hidden by
+ * tail-truncating long `go test ./...` or Vitest outputs to alphabetically later passing suites.
+ */
+export function extractDiagnosticFailureExcerpt(rawOutput: string, maxChars = 1100): string {
+  const stripped = String(rawOutput || '')
+    .replace(/\x1B\[[0-9;]*[A-Za-z]/g, '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+  if (!stripped) return '';
+  if (stripped.length <= maxChars) return stripped;
+
+  const lines = stripped.split('\n');
+  const anchorIndices: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (DIAGNOSTIC_FAILURE_ANCHOR_RE.test(lines[i]!)) {
+      anchorIndices.push(i);
+    }
   }
-  return null;
+  if (anchorIndices.length === 0) {
+    return stripped.slice(-maxChars);
+  }
+
+  const ranges: Array<[number, number]> = [];
+  for (const idx of anchorIndices) {
+    const start = Math.max(0, idx - 1);
+    const end = Math.min(lines.length - 1, idx + 12);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      ranges.push([start, end]);
+      if (ranges.length >= 4) break;
+    }
+  }
+
+  const bodyBudget = Math.max(300, Math.floor(maxChars * 0.78));
+  let extracted = '';
+  for (const [s, e] of ranges) {
+    const block = lines.slice(s, e + 1).join('\n');
+    const sep = extracted ? '\n...\n' : '';
+    if (extracted.length + sep.length + block.length > bodyBudget) {
+      const remain = bodyBudget - extracted.length - sep.length;
+      if (remain > 60) {
+        extracted += sep + block.slice(0, remain);
+      }
+      break;
+    }
+    extracted += sep + block;
+  }
+
+  const tailBudget = Math.max(160, maxChars - extracted.length - 20);
+  const tail = stripped.slice(-tailBudget).trim();
+  const lastCapturedLine = lines[ranges[ranges.length - 1]![1]] ?? '';
+  if (tail && !extracted.includes(tail.slice(-80)) && !tail.includes(lastCapturedLine)) {
+    return `${extracted}\n...\n${tail}`.slice(0, maxChars);
+  }
+  return extracted.slice(0, maxChars);
 }
 
 function cleanRelFileList(raw: unknown, maxCount = 24): string[] {
@@ -227,10 +434,20 @@ export function parseScanReportFromText(raw: string): ScanReportArtifact | null 
 
 export function parsePlanSpecFromText(
   raw: string,
-  fallbackNode?: Pick<ProjectFeatureNodeView, 'title' | 'defaultTrack' | 'webPaths' | 'cloudPaths' | 'hostPaths' | 'testSuites'> | null,
+  fallbackNode?:
+    | (Pick<
+        ProjectFeatureNodeView,
+        'title' | 'defaultTrack' | 'webPaths' | 'cloudPaths' | 'hostPaths' | 'testSuites'
+      > &
+        Partial<Pick<ProjectFeatureNodeView, 'microSpec'>>)
+    | null,
 ): PlanSpecArtifact | null {
   const obj = extractTaggedJsonObject(raw, 'PLAN_SPEC_JSON');
   if (!obj) return null;
+  const nonFrontendFallback = isNonFrontendFeatureSlice(
+    fallbackNode ?? null,
+    fallbackNode?.microSpec ?? null,
+  );
   const ckRaw = String(obj.changeKind ?? '').trim().toLowerCase();
   const changeKind: OptimizationChangeKind =
     ckRaw === 'ui_ux' ||
@@ -238,7 +455,7 @@ export function parsePlanSpecFromText(
     ckRaw === 'bug_boundary' ||
     ckRaw === 'test_gap'
       ? ckRaw
-      : fallbackNode?.defaultTrack === 'ui_review_card'
+      : !nonFrontendFallback && fallbackNode?.defaultTrack === 'ui_review_card'
         ? 'ui_ux'
         : 'bug_boundary';
   const title = neutralizeEmbeddedSlashCommands(
@@ -251,7 +468,34 @@ export function parsePlanSpecFromText(
   const antiBandAidCheck = neutralizeEmbeddedSlashCommands(
     String(obj.antiBandAidCheck ?? '').trim(),
   ).slice(0, 400);
-  const allowedFiles = cleanRelFileList(obj.allowedFiles, 20);
+  const rawAllowedFiles = cleanRelFileList(obj.allowedFiles, 20);
+  const rawProdAllowed = rawAllowedFiles.filter((p) => !isLikelyTestRelPath(p));
+  const rawTestAllowed = rawAllowedFiles.filter((p) => isLikelyTestRelPath(p));
+  let cappedProdAllowed = rawProdAllowed;
+  if (rawProdAllowed.length > MAX_PLAN_ALLOWED_PROD_FILES) {
+    const nodePrefixes = [
+      ...(fallbackNode?.webPaths ?? []),
+      ...(fallbackNode?.cloudPaths ?? []),
+      ...(fallbackNode?.hostPaths ?? []),
+    ]
+      .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim().toLowerCase())
+      .filter(Boolean);
+    const inNodeSlice: string[] = [];
+    const outsideNodeSlice: string[] = [];
+    for (const p of rawProdAllowed) {
+      const lower = p.toLowerCase();
+      const hitsNode = nodePrefixes.some((pref) =>
+        pref.endsWith('/') ? lower.startsWith(pref) : lower === pref || lower.startsWith(`${pref}/`),
+      );
+      if (hitsNode) {
+        inNodeSlice.push(p);
+      } else {
+        outsideNodeSlice.push(p);
+      }
+    }
+    cappedProdAllowed = [...inNodeSlice, ...outsideNodeSlice].slice(0, MAX_PLAN_ALLOWED_PROD_FILES);
+  }
+  const allowedFiles = [...cappedProdAllowed, ...rawTestAllowed.slice(0, 6)];
   const nonGoals = cleanStringList(obj.nonGoals, 8, 220);
   const sevenStateContract = neutralizeEmbeddedSlashCommands(
     String(obj.sevenStateContract ?? '').trim(),
@@ -663,7 +907,7 @@ export function buildArchitectRolePrompt(opts: {
     ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
     '### 阶段 ② 方案 Agent 职责与反微补丁守则（隔离沙箱只读设计，严禁改文件）',
     '1. 你可以自由使用 `read_file` 或只读检索命令确认函数签名与调用点，但**严禁修改、新建或删除任何文件**（Cloud 将执行确定性零变更校验）。',
-    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，将 `allowedFiles` 精确收敛到 **1–4 个具体源码文件**（目标生产代码净增 `<= 250` 行，使阶段 ③ 能在 5–15 分钟内高质量交付）；若阶段 ① 报告了多个相互独立的子问题，其余次要项必须写入 `nonGoals` 留待后续轮次或阶段 ⑥ `deferredFindings` 承接，严禁同轮贪多叠加。',
+    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，将 `allowedFiles` 生产代码文件严格收敛到 **1–4 个具体源码文件**（硬上限 **<= 5 个生产文件**，超出部分会被 Cloud 解析器自动截断；目标生产代码净增 `<= 250` 行，使阶段 ③ 能在 5–15 分钟内高质量交付）；若阶段 ① 报告了多个相互独立的子问题，其余次要项必须写入 `nonGoals` 留待后续轮次或阶段 ⑥ `deferredFindings` 承接，严禁同轮贪多叠加。',
     mustConsolidate
       ? '3. **强制架构收敛模式**：当前节点已触发架构收敛阈值，必须将 `changeKind` 设为 `"arch_consolidation"`，做状态单一真相源归并/减法，严禁再叠加散装锁或局部补丁。'
       : '3. 准确分类 `changeKind`：修改生产前端界面/交互升级用 `"ui_ux"`，跨多模块架构收敛用 `"arch_consolidation"`，确定性后端/适配/边界缺陷用 `"bug_boundary"`，纯补齐测试覆盖用 `"test_gap"`。',
@@ -722,7 +966,7 @@ export function buildImplementerRolePrompt(opts: {
     opts.planSpec.changeKind === 'ui_ux'
       ? '2. **显性 UI 轨道与 Zero-Stub 铁律**：必须真实修改 `apps/web/src/` 下的生产组件（`.tsx`）或主题样式（`.css`），全部颜色使用语义 CSS 变量以兼容 6 套主题；严守七态矩阵、Zero-Stub（每个可见按钮真实接通命令与失败回滚，未闭环入口隐藏）、同模块邻卡护栏、Desktop + `320px/375px` 无溢出、`.v5-mobile-icon-dock` 5 子节点与 IME `isComposing || keyCode === 229` 红线；严查 React `useEffect` 依赖数组避免自取消/旧闭包泄漏。'
       : '2. 保持修改克制精准（生产代码净增严控在方案预算内），严格遵守本切片微规格卡的七态边界与同模块邻卡护栏，严守 `pgSafeJson`、跨平台（Windows/POSIX）兼容、禁止 Cloud 使用 `node:fs` 访问宿主机仓库等工程红线。',
-    '3. 新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；完成后运行相关 Tier-1 定向测试与静态检查（`pnpm typecheck` / `go vet` / `go test`，严禁跑全仓慢速浏览器 E2E）。**严禁在定向测试与静态检查通过后反复统计文件总行数（如 `wc -l` / `Get-Content .Count`）或为凑行数预算反复删空行、压缩注释！** Cloud Gate 3 预算仅考核 Git Diff 生产代码净变更且测试文件完全豁免，自测全绿后请立即输出 `<IMPLEMENT_REPORT_JSON>` 收口。',
+    '3. **快测内环直出（避免耗时过长）**：新 worktree 跑 vitest 前如需协议类型可先执行 `pnpm --filter @cc-agent/protocol run build`；自测阶段**仅运行与本次改动直接相关的 1–2 个定向测试文件或单个 Go 子包**（例如 `pnpm --filter @cc-agent/web exec vitest run <目标.test.tsx>` 或 `go -C host test ./internal/<pkg>`），把完整模块测试集与跨文件回归留给阶段 ⑤ 测试 Agent 和 Gate 4 执行（严禁跑全仓测试或慢速浏览器 E2E）。**严禁在定向测试通过后反复统计文件总行数（如 `wc -l` / `Get-Content .Count`）或为凑行数预算反复删空行、压缩注释！** Cloud Gate 3 预算仅考核 Git Diff 生产代码净变更且测试文件完全豁免，定向自测全绿后请立即输出 `<IMPLEMENT_REPORT_JSON>` 收口。',
     '4. 严禁写入密钥字面量，严禁触发 `／handoff` 或 `／learn`。完成后在末尾必须输出 `<IMPLEMENT_REPORT_JSON>`：',
     '<IMPLEMENT_REPORT_JSON>',
     '{"summary":"简明中文修复摘要","touchedFiles":["实际改动文件路径"],"selfTestNotes":"自测命令与结果"}',
@@ -740,11 +984,36 @@ export function buildReviewerRolePrompt(opts: {
   diffExcerpt: string;
   outOfScopeFiles: string[];
   reworkRound: number;
+  priorApprovalContext?: {
+    approvedRound: number;
+    reworkSource: 'tester' | 'gate';
+    reworkIssues: string[];
+    deltaChangedFiles: string[];
+  } | null;
 }): string {
   const microSpecBlock = formatMicroSpecContextMarkdown(
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
   );
+  const priorCtx = opts.priorApprovalContext ?? null;
+  const incrementalReviewBlock = priorCtx
+    ? [
+        '### 增量复审契约（防移动球门铁律）',
+        `- 本任务在第 ${priorCtx.approvedRound} 轮已通过阶段 ④ 独立盲审（\`PASS\`）；本轮返工仅由「${priorCtx.reworkSource === 'tester' ? '阶段 ⑤ 测试 Agent' : '硬门禁验证器'}」触发，并非审核否决：`,
+        ...(priorCtx.reworkIssues.length > 0
+          ? priorCtx.reworkIssues.map(
+              (iss, i) => `  ${i + 1}. ${neutralizeEmbeddedSlashCommands(iss)}`,
+            )
+          : ['  1. 解决测试或门禁反馈的失败项']),
+        `- 相比上次审核通过时的快照，本轮返工**实际发生变更的文件**仅有：${
+          priorCtx.deltaChangedFiles.length > 0
+            ? priorCtx.deltaChangedFiles.map((f) => `\`${f}\``).join(', ')
+            : '（无新增文件哈希变化，请核验返工说明与现有实现）'
+        }`,
+        '- **增量复审红线**：请聚焦核查上述返工问题是否已根治，以及增量改动文件是否引入新回归或越界。**严禁「移动球门」**：对于上次已判 `PASS` 且本轮哈希未变的文件，除非存在确定性安全漏洞、编译/运行时崩溃或与本轮增量改动直接冲突，**禁止再以个人偏好、边缘假设或新想法重新打回**！',
+        '',
+      ]
+    : [];
   return [
     `【6 角色多 Agent 自优化 · 阶段 ④ 审核 Agent (Reviewer · 独立盲审只读) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 当前返工轮次：${opts.reworkRound}/${MAX_PIPELINE_REWORK_ROUNDS}`,
@@ -756,6 +1025,7 @@ export function buildReviewerRolePrompt(opts: {
     '```',
     '',
     ...(microSpecBlock ? [microSpecBlock, ''] : []),
+    ...incrementalReviewBlock,
     ...(opts.outOfScopeFiles.length > 0
       ? [
           `### ⚠ Cloud 确定性范围告警：发现超出 allowedFiles 白名单的生产文件：${opts.outOfScopeFiles.map((f) => `\`${f}\``).join(', ')}`,
@@ -770,8 +1040,8 @@ export function buildReviewerRolePrompt(opts: {
     neutralizeEmbeddedSlashCommands(opts.diffExcerpt),
     '```',
     '',
-    '### 阶段 ④ 审核 Agent 四轴红线检查（隔离沙箱只读盲审，严禁修改任何文件）',
-    '0. 你可以按需使用 `read_file` 或只读检索命令（`git diff` / `rg` / `Select-String`）核实上下文，但**严禁修改、新建或删除任何文件**（Cloud 将在阶段结束时对比全文件补丁 SHA-256 哈希，任何改动都会导致本轮直接中止）。注意：测试文件与前端方案配套的 `apps/web/src/styles/theme.css` 属于白名单合法配套，不判越界。',
+    '### 阶段 ④ 审核 Agent 四轴红线检查（隔离沙箱纯静态只读盲审，严禁改文件/跑测试）',
+    '0. **纯静态盲审红线（严禁跑测试/编译！）**：本隔离 Worktree 采用 `skipSetupScript: true` 创建（未安装局部 `apps/web/node_modules`），你是**纯静态代码/Diff 盲审角色**，仅允许使用 `read_file` 或只读检索命令（`git diff` / `rg` / `Select-String`）核实上下文，**严禁执行 `vitest` / `tsc` / `pnpm test` / `pnpm typecheck` / `go test` 等测试或编译命令**（全部动态测试与类型检查均由阶段 ⑤ 测试 Agent 与 Gate 4 负责），且**严禁修改、新建或删除任何文件**（Cloud 将在阶段结束时对比全文件补丁 SHA-256 哈希，任何改动都会导致本轮直接中止）。注意：测试文件与前端方案配套的 `apps/web/src/styles/theme.css` 属于白名单合法配套，不判越界。',
     '1. **契约与范围轴**：改动是否严格解决 `planSpec.rootCause`、遵守 `allowedFiles` 与 `nonGoals`？如为 `ui_ux` 方案，是否包含真实可见的前端生产组件改进（而非仅交测试文件）？',
     '2. **微规格卡七态 / Zero-Stub / 邻卡护栏轴**：是否遗漏微规格卡涉及的七态边界（Empty/Loading/Error-Recoverable/Offline/Guarded）？是否存在未接线的假按钮/Stub？是否意外破坏同模块邻卡的不变量（如默认时间线视图回执外露、队列单调修订等）？',
     '3. **反微补丁与生命周期缺陷轴**：是否真正完成根因收敛而非叠加散装锁？重点审查 React `useEffect` 依赖数组（避免把 loading 状态放进依赖并同步 `setLoading(true)` 导致 cleanup 自取消、避免遗漏派生状态导致监听旧闭包泄漏）、异步竞态与内存/事件监听清理。',
