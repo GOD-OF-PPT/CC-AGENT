@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import { App } from '../../App';
 import {
+  ApiError,
   approvalsApi,
   authApi,
   externalApi,
@@ -142,6 +143,22 @@ const TASK_B: TaskItem = {
   updatedAt: '2026-12-18T22:30:00.000Z',
 };
 
+const RESIDENT: TaskItem = {
+  ...TASK_A,
+  isResident: true,
+  source: 'resident_evolution',
+  pinnedAt: NOW_ISO,
+  pinOrder: -1,
+};
+
+function clickButton(selector: string, label?: string) {
+  const button = Array.from(document.querySelectorAll<HTMLButtonElement>(selector)).find(
+    (el) => !label || el.textContent?.includes(label),
+  );
+  expect(button).toBeDefined();
+  return act(async () => button!.click());
+}
+
 describe('Send button feedback & Archive session regressions', () => {
   let container: HTMLDivElement;
 
@@ -154,6 +171,7 @@ describe('Send button feedback & Archive session regressions', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     container.remove();
     document.body.innerHTML = '';
   });
@@ -351,9 +369,8 @@ describe('Send button feedback & Archive session regressions', () => {
     root.unmount();
   });
 
-  it('Bug 2b: Archiving the currently open session switches away from it and is not overwritten by stale list refresh', async () => {
-    mockViewport(390, true);
-
+  async function mountWorkspace(firstTask = TASK_A) {
+    let socket: StubWebSocket;
     class StubWebSocket {
       static OPEN = 1;
       readyState = 1;
@@ -361,6 +378,9 @@ describe('Send button feedback & Archive session regressions', () => {
       onmessage: ((e: { data: string }) => void) | null = null;
       onclose: (() => void) | null = null;
       onerror: (() => void) | null = null;
+      constructor() {
+        socket = this;
+      }
       send() {}
       close() {}
     }
@@ -380,9 +400,9 @@ describe('Send button feedback & Archive session regressions', () => {
     vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
     vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
     vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
-    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [TASK_A, TASK_B] });
+    const listSpy = vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [firstTask, TASK_B] });
     vi.spyOn(tasksApi, 'detail').mockImplementation(async (id: string): Promise<TaskDetailResponse> => {
-      const task = id === 't_beta' ? TASK_B : TASK_A;
+      const task = id === 't_beta' ? TASK_B : firstTask;
       return {
         task,
         sessions: [],
@@ -398,14 +418,28 @@ describe('Send button feedback & Archive session regressions', () => {
     const updateLifecycleSpy = vi
       .spyOn(tasksApi, 'updateLifecycle')
       .mockImplementation(async (id, patch) => ({
-        ...(id === 't_beta' ? TASK_B : TASK_A),
+        ...(id === 't_beta' ? TASK_B : firstTask),
         ...(patch.lifecycleState ? { lifecycleState: patch.lifecycleState } : {}),
+        ...(patch.pinned !== undefined ? { pinnedAt: patch.pinned ? NOW_ISO : null } : {}),
       }));
 
     const root = createRoot(container);
     await act(async () => {
       root.render(<App />);
     });
+    return {
+      root,
+      updateLifecycleSpy,
+      listSpy,
+      emitUpdate: (payload: Partial<TaskItem>) => socket.onmessage?.({
+        data: JSON.stringify({ type: 'task.updated', payload: { taskId: firstTask.id, ...payload } }),
+      }),
+    };
+  }
+
+  it('Bug 2b: Archiving the currently open session switches away from it and is not overwritten by stale list refresh', async () => {
+    mockViewport(390, true);
+    const { root, updateLifecycleSpy } = await mountWorkspace();
     // Flush initial workspace load
     await act(async () => {
       await Promise.resolve();
@@ -452,6 +486,244 @@ describe('Send button feedback & Archive session regressions', () => {
     expect(restoredHeaderText).toContain('Alpha 会话');
 
     root.unmount();
-    vi.unstubAllGlobals();
+  });
+
+  it('guards resident row actions, context menus and both drop targets, excluding residents from cleanup', async () => {
+    mockViewport(1280, false);
+    const onTogglePin = vi.fn();
+    const onToggleSettle = vi.fn();
+    const onBatchSettleCompleted = vi.fn();
+    const root = createRoot(container);
+    const render = (task: TaskItem, second: TaskItem = { ...TASK_B, status: 'queued' }) => act(async () => {
+      root.render(
+        <ThreadSidebar
+          collapsed={false}
+          hosts={[HOST]}
+          currentHost={HOST}
+          projects={[PROJECT]}
+          unifiedSessions={buildUnifiedSessions([task, second], [], [PROJECT])}
+          selection={{ kind: 'task', id: task.id }}
+          onSelectSession={vi.fn()}
+          onTogglePin={onTogglePin}
+          onToggleSettle={onToggleSettle}
+          onBatchSettleCompleted={onBatchSettleCompleted}
+        />,
+      );
+    });
+    await render(RESIDENT);
+    const row = container.querySelector<HTMLElement>('.sec-pinned .v3-thread-row')!;
+    const actions = row.querySelectorAll<HTMLButtonElement>('.v3-thread-action-btn:disabled');
+    expect(actions).toHaveLength(2);
+    for (const button of actions) {
+      expect(button.title).toContain('常驻自进化');
+      button.click();
+    }
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }));
+    });
+    expect(document.querySelectorAll('.v3-thread-ctx-menu button:disabled')).toHaveLength(2);
+    expect(document.querySelector('.v3-thread-ctx-menu')?.textContent).toContain('不能归档或取消置顶');
+    const drag = (target: Element, type: string) => act(async () => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, 'dataTransfer', {
+        value: { setData: vi.fn(), getData: () => 'task:t_alpha', types: ['application/x-cc-thread-key'] },
+      });
+      target.dispatchEvent(event);
+    });
+    await drag(row, 'dragstart');
+    const shelf = container.querySelector('.v3-rail-dropzone[aria-disabled="true"]')!;
+    expect(shelf.textContent).toContain('不能归档');
+    await drag(shelf, 'drop');
+    await drag(row, 'dragstart');
+    await drag(container.querySelector('.sec-active .v3-rail-section-bar')!, 'drop');
+    expect(container.textContent).toContain('不能归档或取消置顶');
+    expect(onTogglePin).not.toHaveBeenCalled();
+    expect(onToggleSettle).not.toHaveBeenCalled();
+    await render({ ...RESIDENT, pinnedAt: null, status: 'completed' });
+    expect(container.querySelector('.v3-rail-batch-btn')).toBeNull();
+    expect(container.querySelector('.sec-active [aria-label="置顶会话"]:enabled')).toBeTruthy();
+    // Mixed active section: only the non-resident completed session counts toward cleanup
+    await render({ ...RESIDENT, pinnedAt: null, pinOrder: null, status: 'completed' }, TASK_B);
+    const batchBtn = container.querySelector<HTMLButtonElement>('.v3-rail-batch-btn')!;
+    expect(batchBtn.title).toContain('将 1 条已完成会话一键结案');
+    await act(async () => batchBtn.click());
+    expect(onBatchSettleCompleted).toHaveBeenCalledWith([
+      expect.objectContaining({ key: 'task:t_beta' }),
+    ]);
+    expect(onBatchSettleCompleted.mock.calls[0]![0]).toHaveLength(1);
+    await act(async () => root.unmount());
+  });
+
+  it.each([320, 375])('keeps the resident protection visible on both mobile sheets at %ipx', async (width) => {
+    mockViewport(width, true);
+    const { root, updateLifecycleSpy } = await mountWorkspace(RESIDENT);
+    expect(container.querySelector('.v5-topbar-settle-btn')).toBeNull();
+    await clickButton('.v5-mob-title-trigger');
+    expect(document.querySelectorAll('.v5-cc-tile:disabled[title]')).toHaveLength(2);
+    expect(document.querySelector('.v5-mobile-control-sheet')?.textContent).toContain('不能归档或取消置顶');
+    await clickButton('.v5-mobile-control-sheet .v3-modal-close-btn');
+    await clickButton('.v3-thread-touch-more-btn');
+    expect(document.querySelectorAll('.v3-thread-action-sheet-row:disabled')).toHaveLength(2);
+    expect(document.querySelector('.v3-thread-action-sheet')?.textContent).toContain('不能归档或取消置顶');
+    expect(updateLifecycleSpy).not.toHaveBeenCalled();
+    await act(async () => root.unmount());
+  });
+
+  it('cancels the optimistic switch and suppresses success when the receipt protects the task', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy } = await mountWorkspace();
+    updateLifecycleSpy.mockResolvedValueOnce({ ...RESIDENT, title: '受保护的会话' });
+    await clickButton('.v5-topbar-settle-btn');
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('受保护的会话');
+    expect(container.querySelector('.v5-topbar-settle-btn')).toBeNull();
+    expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('受保护的会话');
+    expect(document.body.textContent).not.toContain('已归档「');
+    await clickButton('.v3-session-more-btn');
+    expect(container.querySelectorAll('.v3-session-more-menu button:disabled[title]')).toHaveLength(2);
+    expect(container.querySelector('.v3-session-more-menu')?.textContent).toContain('不能归档或取消置顶');
+    await act(async () => root.unmount());
+  });
+
+  it('updates open menus from lifecycle-only WS frames, including explicit null pin values', async () => {
+    mockViewport(1280, false);
+    const { root, emitUpdate } = await mountWorkspace({ ...TASK_A, pinnedAt: NOW_ISO });
+    await clickButton('.v3-session-more-btn');
+    await act(async () => emitUpdate({ pinnedAt: null, pinOrder: null, lifecycleState: 'settled' }));
+    expect(container.querySelector('.v3-session-more-menu')?.textContent).toContain('置顶会话');
+    expect(container.querySelector('.v3-session-more-menu')?.textContent).toContain('恢复到活跃');
+    await act(async () => emitUpdate({ pinnedAt: NOW_ISO, lifecycleState: 'active', isResident: true }));
+    expect(container.querySelectorAll('.v3-session-more-menu button:disabled[title]')).toHaveLength(2);
+    await act(async () => root.unmount());
+  });
+
+  it('restores the selected session after a 5xx and retries the original archive command', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy } = await mountWorkspace();
+    updateLifecycleSpy.mockRejectedValueOnce(new ApiError(503, '服务暂时不可用'));
+    await clickButton('.v5-topbar-settle-btn');
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('Alpha 会话');
+    expect(container.querySelector('.sec-active .v3-thread-title')?.textContent).toContain('Alpha 会话');
+    expect(document.querySelector('.v3-toast')?.textContent).toContain('服务暂时不可用');
+    expect(document.body.textContent).not.toContain('已归档「');
+    await clickButton('.v3-toast button', '重试');
+    expect(updateLifecycleSpy.mock.calls.filter(([, patch]) => patch.lifecycleState === 'settled')).toHaveLength(2);
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('Beta 活跃会话');
+    expect(document.body.textContent).toContain('已归档「Alpha 会话」');
+    await act(async () => root.unmount());
+  });
+
+  it('rolls back the original pin order, retries unpin and applies the server receipt', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy } = await mountWorkspace({ ...TASK_A, pinnedAt: NOW_ISO, pinOrder: -1 });
+    updateLifecycleSpy.mockRejectedValueOnce(new ApiError(500, '服务故障'));
+    await clickButton('.sec-pinned [aria-label="取消置顶"]');
+    expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('Alpha 会话');
+    expect(document.body.textContent).not.toContain('已取消置顶「');
+    updateLifecycleSpy.mockResolvedValueOnce({ ...TASK_A, title: '服务端标题', pinnedAt: null, pinOrder: null });
+    await clickButton('.v3-toast button', '重试');
+    expect(updateLifecycleSpy).toHaveBeenLastCalledWith('t_alpha', { pinned: false });
+    expect(container.querySelector('.sec-pinned')).toBeNull();
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('服务端标题');
+    expect(document.body.textContent).toContain('已取消置顶「服务端标题」');
+    await act(async () => root.unmount());
+  });
+
+  it('blocks unpinning a resident through the success-undo closure with the shared guard notice', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy } = await mountWorkspace({ ...RESIDENT, pinnedAt: null, pinOrder: null });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const pinButton = container.querySelector<HTMLButtonElement>('.sec-active [aria-label="置顶会话"]');
+    expect(pinButton).toBeTruthy();
+    expect(pinButton!.disabled).toBe(false);
+    await clickButton('.sec-active [aria-label="置顶会话"]');
+    expect(updateLifecycleSpy).toHaveBeenCalledWith('t_alpha', { pinned: true });
+    expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('Alpha 会话');
+    await clickButton('.v3-toast button', '撤销');
+    expect(updateLifecycleSpy.mock.calls.filter(([, patch]) => patch.pinned === false)).toHaveLength(0);
+    expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('Alpha 会话');
+    expect(document.querySelector('.v3-toast')?.textContent).toContain('常驻自进化');
+    await act(async () => root.unmount());
+  });
+
+  it('rolls back an optimistic pin after a 5xx and retries with the server receipt', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy } = await mountWorkspace();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    updateLifecycleSpy.mockRejectedValueOnce(new ApiError(502, '网关错误'));
+    await clickButton('.sec-active [aria-label="置顶会话"]');
+    expect(container.querySelector('.sec-pinned')).toBeNull();
+    expect(container.querySelector('.sec-active .v3-thread-title')?.textContent).toBe('Alpha 会话');
+    expect(document.querySelector('.v3-toast')?.textContent).toContain('网关错误');
+    expect(document.body.textContent).not.toContain('已置顶「');
+    updateLifecycleSpy.mockResolvedValueOnce({
+      ...TASK_A,
+      title: '置顶回执标题',
+      pinnedAt: NOW_ISO,
+      pinOrder: 0,
+    });
+    await clickButton('.v3-toast button', '重试');
+    expect(updateLifecycleSpy).toHaveBeenLastCalledWith('t_alpha', { pinned: true });
+    expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('置顶回执标题');
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('置顶回执标题');
+    expect(document.body.textContent).toContain('已置顶「置顶回执标题」');
+    await act(async () => root.unmount());
+  });
+
+  it('keeps a task pinned and warns without success when the unpin receipt refuses the change', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy } = await mountWorkspace({ ...TASK_A, pinnedAt: NOW_ISO, pinOrder: -1 });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    updateLifecycleSpy.mockResolvedValueOnce({ ...RESIDENT, title: '仍在置顶' });
+    await clickButton('.sec-pinned [aria-label="取消置顶"]');
+    expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('仍在置顶');
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('仍在置顶');
+    expect(document.querySelector('.v3-toast')?.textContent).toContain('常驻自进化');
+    expect(document.body.textContent).not.toContain('已取消置顶「');
+    await act(async () => root.unmount());
+  });
+
+  it('keeps an authoritative archive receipt when an earlier list refresh resolves late', async () => {
+    mockViewport(1280, false);
+    const { root, updateLifecycleSpy, listSpy, emitUpdate } = await mountWorkspace();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('Alpha 会话');
+    let resolveStale: (res: { items: TaskItem[] }) => void = () => {};
+    const staleList = new Promise<{ items: TaskItem[] }>((resolve) => {
+      resolveStale = resolve;
+    });
+    listSpy.mockReturnValueOnce(staleList);
+    await act(async () => emitUpdate({ status: 'review' }));
+    await vi.waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2), { timeout: 2000 });
+    await clickButton('.v5-topbar-settle-btn');
+    expect(updateLifecycleSpy).toHaveBeenCalledWith('t_alpha', { lifecycleState: 'settled' });
+    expect(container.querySelector('.sec-settled')).toBeTruthy();
+    const activeAfterArchive = Array.from(container.querySelectorAll('.sec-active .v3-thread-title')).map(
+      (el) => el.textContent?.trim(),
+    );
+    expect(activeAfterArchive).toEqual(['Beta 活跃会话']);
+    await act(async () => {
+      resolveStale({ items: [TASK_A, TASK_B] });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('.cc-session-bar')?.textContent).toContain('Beta 活跃会话');
+    const activeTitles = Array.from(container.querySelectorAll('.sec-active .v3-thread-title')).map(
+      (el) => el.textContent?.trim(),
+    );
+    expect(activeTitles).toEqual(['Beta 活跃会话']);
+    expect(container.querySelector('.sec-settled')).toBeTruthy();
+    await act(async () => root.unmount());
   });
 });
