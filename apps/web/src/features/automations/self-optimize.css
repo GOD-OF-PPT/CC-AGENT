@@ -1,0 +1,508 @@
+/* CC-AGENT Self-Optimization Workspace (Desktop + 375px/320px Mobile + 6 Themes) */
+
+.cc-so-root,
+.cc-so-stack,
+.cc-so-card-body,
+.cc-so-section,
+.cc-so-row-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.cc-so-root {
+  gap: 12px;
+}
+
+.cc-so-stack {
+  gap: 10px;
+}
+
+.cc-so-card-body {
+  gap: 8px;
+}
+
+.cc-so-root code,
+.cc-so-root .mono,
+.cc-so-wrap {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+/* Sticky-friendly compact context header */
+.cc-so-context-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-context-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cc-so-context-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.cc-so-context-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cc-so-context-meta {
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.cc-so-context-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cc-so-project-picker {
+  flex: 1 1 210px;
+  min-width: 0;
+  max-width: 300px;
+}
+
+/* Unified Split CTA dropdown */
+.cc-so-split-cta {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cc-so-split-main {
+  border-top-right-radius: 0 !important;
+  border-bottom-right-radius: 0 !important;
+}
+
+.cc-so-split-caret {
+  border-top-left-radius: 0 !important;
+  border-bottom-left-radius: 0 !important;
+  border-left: 1px solid rgba(255, 255, 255, 0.22) !important;
+  padding-left: 8px !important;
+  padding-right: 8px !important;
+  min-width: 30px;
+}
+
+.cc-so-split-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: min(320px, calc(100vw - 24px));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--raised, var(--panel));
+  border: 1px solid var(--hair);
+  box-shadow: var(--shadow-md, 0 10px 28px rgba(0, 0, 0, 0.16));
+}
+
+.cc-so-split-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .cc-so-split-item:not(:disabled):hover {
+    background: var(--hover);
+    border-color: var(--hair);
+  }
+}
+
+.cc-so-split-item:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+}
+
+.cc-so-split-item-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cc-so-split-item-desc {
+  font-size: 11px;
+  color: var(--dim);
+  line-height: 1.4;
+}
+
+/* Action Inbox (Elevated Tool Approvals + Pending Merge Proposals) */
+.cc-so-inbox {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--well);
+  border: 1.5px solid var(--accent);
+  min-width: 0;
+}
+
+.cc-so-inbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-approval-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1.5px solid var(--amber, var(--accent));
+  min-width: 0;
+}
+
+.cc-so-proposal-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  min-width: 0;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.cc-so-proposal-card.is-highlighted {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+/* Live Run Strip */
+.cc-so-live-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  min-width: 0;
+}
+
+/* Sub-view navigation bar */
+.cc-so-subtabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-subtabs {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.cc-so-subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Shared responsive row / grid helpers */
+.cc-so-flex-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-flex-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-so-grid-selects {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-grid-models {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-grid-dims {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-well {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-code-chip {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--well);
+  color: var(--text);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.cc-so-code-chip-panel {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--dim);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Reject note inline trap container */
+.cc-so-reject-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-reject-row .cc-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+/* Onboarding 3-step cold start card */
+.cc-so-onboarding {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-onboarding-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.cc-so-onboarding-step {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+/* Learning metadata de-noised bar */
+.cc-so-meta-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--quiet);
+  min-width: 0;
+}
+
+/* Feature tree search & filter bar */
+.cc-so-tree-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-so-tree-search {
+  flex: 1 1 190px;
+  min-width: 0;
+}
+
+/* Micro-spec focused deck tabs */
+.cc-so-spec-deck-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+/* Role dirty bar */
+.cc-so-dirty-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--well);
+  border: 1px solid var(--amber, var(--accent));
+  min-width: 0;
+}
+
+/* Mobile 375px & 320px responsive hardening */
+@media (max-width: 640px) {
+  .cc-so-context-bar {
+    padding: 10px;
+    gap: 8px;
+  }
+
+  .cc-so-context-controls {
+    width: 100%;
+  }
+
+  .cc-so-project-picker {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+
+  .cc-so-split-cta {
+    width: 100%;
+  }
+
+  .cc-so-split-main {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .cc-so-split-menu {
+    left: 0;
+    right: 0;
+    width: auto;
+  }
+
+  .cc-so-inbox,
+  .cc-so-panel,
+  .cc-so-well,
+  .cc-so-proposal-card,
+  .cc-so-onboarding {
+    padding: 9px 10px;
+  }
+
+  .cc-so-subtabs {
+    width: 100%;
+  }
+
+  .cc-so-subtabs button {
+    min-height: 34px;
+    font-size: 12px;
+  }
+
+  .cc-so-proposal-actions {
+    width: 100%;
+  }
+
+  .cc-so-proposal-actions .cc-btn-primary {
+    flex: 1 1 100%;
+    justify-content: center;
+    min-height: 36px;
+  }
+}
+
+@media (max-width: 360px) {
+  .cc-so-context-bar,
+  .cc-so-inbox,
+  .cc-so-panel,
+  .cc-so-well,
+  .cc-so-proposal-card {
+    padding: 8px;
+  }
+
+  .cc-so-subtabs button {
+    padding-left: 7px;
+    padding-right: 7px;
+    font-size: 11.5px;
+  }
+}

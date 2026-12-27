@@ -327,6 +327,10 @@ export function App() {
   );
   const [diffHasUnsavedDraft, setDiffHasUnsavedDraft] = useState(false);
   const [confirmDiscardDiffCloseOpen, setConfirmDiscardDiffCloseOpen] = useState(false);
+  const [automationsHasUnsavedDraft, setAutomationsHasUnsavedDraft] = useState(false);
+  const [pendingAutomationsLeaveTarget, setPendingAutomationsLeaveTarget] = useState<
+    SecondaryModalView | '__close__' | null
+  >(null);
   const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
   const secondaryCardRef = useRef<HTMLDivElement | null>(null);
   const takeoverBackdropRef = useRef<HTMLDivElement | null>(null);
@@ -713,13 +717,36 @@ export function App() {
       setConfirmDiscardDiffCloseOpen(true);
       return;
     }
+    if (secondaryView === 'automations' && automationsHasUnsavedDraft) {
+      setPendingAutomationsLeaveTarget('__close__');
+      return;
+    }
     setSecondaryView(null);
-  }, [secondaryView, diffHasUnsavedDraft]);
+  }, [secondaryView, diffHasUnsavedDraft, automationsHasUnsavedDraft]);
+
+  const requestSwitchSecondaryView = useCallback(
+    (next: SecondaryModalView) => {
+      if (secondaryView === 'automations' && next !== 'automations' && automationsHasUnsavedDraft) {
+        setPendingAutomationsLeaveTarget(next);
+        return;
+      }
+      setSecondaryView(next);
+    },
+    [secondaryView, automationsHasUnsavedDraft],
+  );
 
   useEffect(() => {
     if (secondaryView !== 'diff') {
       setDiffHasUnsavedDraft(false);
       setConfirmDiscardDiffCloseOpen(false);
+    }
+    if (secondaryView !== 'automations') {
+      setAutomationsHasUnsavedDraft(false);
+      setPendingAutomationsLeaveTarget(null);
+    }
+    if (secondaryView) {
+      const scrollBody = secondaryCardRef.current?.querySelector<HTMLElement>('.v3-secondary-modal-body');
+      if (scrollBody) scrollBody.scrollTop = 0;
     }
   }, [secondaryView]);
 
@@ -796,7 +823,7 @@ export function App() {
         if (
           hasActiveConfirmArm() ||
           document.querySelector(
-            `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .cc-ap-backdrop, .v3-pr-modal-card, .v3-new-task-card, .v3-terminal-shell.is-fullscreen, .v3-switch-preflight-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .v4-quota-info-sheet-backdrop, .cc-feedback-backdrop`,
+            `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, [data-escape-trap="true"], .v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .cc-ap-backdrop, .v3-pr-modal-card, .v3-new-task-card, .v3-terminal-shell.is-fullscreen, .v3-switch-preflight-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .v4-quota-info-sheet-backdrop, .cc-feedback-backdrop`,
           )
         ) {
           return;
@@ -2815,7 +2842,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'board'}
                       className={secondaryView === 'board' ? 'active' : ''}
-                      onClick={() => setSecondaryView('board')}
+                      onClick={() => requestSwitchSecondaryView('board')}
                     >
                       任务看板
                     </button>
@@ -2826,7 +2853,7 @@ export function App() {
                       className={secondaryView === 'automations' ? 'active' : ''}
                       onClick={() => {
                         setAutomationsInitialTab('schedules');
-                        setSecondaryView('automations');
+                        requestSwitchSecondaryView('automations');
                       }}
                     >
                       定时自动化
@@ -2836,7 +2863,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'workflows'}
                       className={secondaryView === 'workflows' ? 'active' : ''}
-                      onClick={() => setSecondaryView('workflows')}
+                      onClick={() => requestSwitchSecondaryView('workflows')}
                     >
                       工作流
                     </button>
@@ -2845,7 +2872,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'subscriptions'}
                       className={secondaryView === 'subscriptions' ? 'active' : ''}
-                      onClick={() => setSecondaryView('subscriptions')}
+                      onClick={() => requestSwitchSecondaryView('subscriptions')}
                     >
                       订阅额度
                     </button>
@@ -2854,7 +2881,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'usage'}
                       className={secondaryView === 'usage' ? 'active' : ''}
-                      onClick={() => setSecondaryView('usage')}
+                      onClick={() => requestSwitchSecondaryView('usage')}
                     >
                       用量统计
                     </button>
@@ -2909,6 +2936,8 @@ export function App() {
                   modelChannels={modelChannels}
                   modelCatalogs={modelCatalogs}
                   initialTab={automationsInitialTab}
+                  embeddedInSecondaryModal
+                  onDirtyChange={setAutomationsHasUnsavedDraft}
                   onRefreshModels={handleRefreshModels}
                   onProbeChannelModels={handleProbeChannelModels}
                   onRefreshChannels={handleRefreshChannels}
@@ -3040,6 +3069,22 @@ export function App() {
           setConfirmDiscardDiffCloseOpen(false);
           setDiffHasUnsavedDraft(false);
           setSecondaryView(null);
+        }}
+      />
+
+      <ConfirmModal
+        open={pendingAutomationsLeaveTarget !== null}
+        title="放弃未保存的自优化草稿？"
+        description="您在「CC-AGENT 自优化」中有尚未保存的 6 角色模型配置或驳回说明/反馈草稿，离开当前视图将会丢弃这些修改。"
+        confirmLabel="放弃草稿并离开"
+        cancelLabel="继续编辑"
+        danger
+        onCancel={() => setPendingAutomationsLeaveTarget(null)}
+        onConfirm={() => {
+          const target = pendingAutomationsLeaveTarget;
+          setPendingAutomationsLeaveTarget(null);
+          setAutomationsHasUnsavedDraft(false);
+          setSecondaryView(target === '__close__' ? null : target);
         }}
       />
 

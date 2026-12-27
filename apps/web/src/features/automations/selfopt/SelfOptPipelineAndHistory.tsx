@@ -1,0 +1,687 @@
+import { useEffect, type ReactNode } from 'react';
+import { Badge, Banner, Button } from '../../../components/ui/primitives';
+import { useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
+import type {
+  CcAgentSelfOptimizationStatus,
+  ProjectOptimizationRunItem,
+} from '../../../lib/api';
+import { SixRoleMiniBadges, SixRolePipelinePanel } from '../FeatureTreePipelinePanels';
+import {
+  deriveRunAiSummaryFallback,
+  deriveRunModuleTagsFallback,
+  deriveRunTouchedFilesFallback,
+  formatDateTimeSafe,
+  formatModuleTagMeta,
+  formatOptRunStatus,
+  type SelfOptBusyScopes,
+} from './types';
+
+export interface SelfOptPipelineAndHistoryProps {
+  selfOptStatus: CcAgentSelfOptimizationStatus | null;
+  projectName: string;
+  isResidentProject: boolean;
+  hostOffline: boolean;
+  hasActiveOptRun: boolean;
+  pendingReviewRuns: ProjectOptimizationRunItem[];
+  optimizationRuns: ProjectOptimizationRunItem[];
+  optRunFilter: 'all' | 'ui_ux' | 'broad_discovery' | 'gate_failed';
+  showAllOptRuns: boolean;
+  expandedDiffRunId: string | null;
+  loadingDiffRunId: string | null;
+  rejectNoteByRunId: Record<string, string>;
+  showHistoryRejectNoteRunId: string | null;
+  quickFeedback: string;
+  busyScopes: SelfOptBusyScopes;
+  optTaskId: string | null;
+  optTaskStatus: string | null;
+  formatRunStatus: (status: string) => string;
+  onChangeOptRunFilter: (next: 'all' | 'ui_ux' | 'broad_discovery' | 'gate_failed') => void;
+  onToggleShowAllOptRuns: () => void;
+  onToggleDiff: (runId: string) => void;
+  renderDiffBox: (runId: string) => ReactNode;
+  onJumpToProposal: (runId: string) => void;
+  onSetShowHistoryRejectNoteRunId: (runId: string | null) => void;
+  onChangeRejectNote: (runId: string, val: string) => void;
+  onDisposeRun: (run: ProjectOptimizationRunItem, action: 'merge' | 'discard', note?: string) => void;
+  onChangeQuickFeedback: (val: string) => void;
+  onSubmitQuickFeedback: () => void;
+  onOpenTask: (taskId: string) => void;
+}
+
+export function SelfOptPipelineAndHistory({
+  selfOptStatus,
+  projectName,
+  isResidentProject,
+  hostOffline,
+  hasActiveOptRun,
+  pendingReviewRuns,
+  optimizationRuns,
+  optRunFilter,
+  showAllOptRuns,
+  expandedDiffRunId,
+  loadingDiffRunId,
+  rejectNoteByRunId,
+  showHistoryRejectNoteRunId,
+  quickFeedback,
+  busyScopes,
+  optTaskId,
+  optTaskStatus,
+  formatRunStatus,
+  onChangeOptRunFilter,
+  onToggleShowAllOptRuns,
+  onToggleDiff,
+  renderDiffBox,
+  onJumpToProposal,
+  onSetShowHistoryRejectNoteRunId,
+  onChangeRejectNote,
+  onDisposeRun,
+  onChangeQuickFeedback,
+  onSubmitQuickFeedback,
+  onOpenTask,
+}: SelfOptPipelineAndHistoryProps) {
+  const discardConfirm = useKeyedConfirmArm(3500);
+  const forceMergeConfirm = useKeyedConfirmArm(4000);
+
+  // Capture Escape whenever history inline reject box is open (even if focus blurred)
+  useEffect(() => {
+    if (!showHistoryRejectNoteRunId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onSetShowHistoryRejectNoteRunId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [showHistoryRejectNoteRunId, onSetShowHistoryRejectNoteRunId]);
+
+  const filteredOptRuns = optimizationRuns.filter((r) => {
+    if (optRunFilter === 'ui_ux') {
+      return deriveRunModuleTagsFallback(r).includes('ui-ux');
+    }
+    if (optRunFilter === 'broad_discovery') {
+      return r.runKind === 'broad_discovery' || r.auditDimension === 'global-broad-discovery';
+    }
+    if (optRunFilter === 'gate_failed') {
+      return r.status === 'gate_failed';
+    }
+    return true;
+  });
+
+  const sixRoleRun =
+    optimizationRuns.find(
+      (r) =>
+        (r.status === 'running' || r.status === 'verifying') &&
+        (r.stages?.length ?? 0) > 0,
+    ) ??
+    optimizationRuns.find((r) => (r.stages?.length ?? 0) > 0) ??
+    null;
+
+  const latestOpt = optimizationRuns[0] ?? null;
+  const showConfirmStrip =
+    selfOptStatus?.projectConfig?.disposalPolicy === 'review_card' ||
+    hasActiveOptRun ||
+    pendingReviewRuns.length > 0;
+
+  return (
+    <div className="cc-so-stack">
+      {/* Compact 4-stage lifecycle progress bar (integrated above 6-Role Pipeline) */}
+      {showConfirmStrip && (() => {
+        const stageIdx =
+          pendingReviewRuns.length > 0
+            ? 3
+            : latestOpt?.status === 'verifying'
+              ? 2
+              : latestOpt?.status === 'running'
+                ? 1
+                : latestOpt?.status === 'merged_manual' || latestOpt?.status === 'auto_merged'
+                  ? 4
+                  : 0;
+        const stages = [
+          { idx: 1, label: '① 隔离沙箱巡检' },
+          { idx: 2, label: '② 四重组合门禁' },
+          { idx: 3, label: '③ 人工审查 Diff 确认' },
+          { idx: 4, label: '④ 合入主分支并回收' },
+        ];
+        const g4 = (latestOpt?.gateReport?.gate4Verifiers ?? null) as {
+          results?: Array<{ command?: string; ok?: boolean; excerpt?: string }>;
+        } | null;
+        const failedCmd = Array.isArray(g4?.results) ? g4!.results.find((r) => !r.ok) : null;
+
+        return (
+          <div className="cc-so-panel" data-testid="optimization-confirm-pipeline">
+            <div className="cc-so-flex-wrap">
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                人工确认闭环流程：
+              </span>
+              {stages.map((st) => {
+                const isCurrent = stageIdx === st.idx;
+                const isDone = stageIdx > st.idx;
+                return (
+                  <Badge
+                    key={st.idx}
+                    tone={isCurrent ? 'purple' : isDone ? 'green' : 'default'}
+                  >
+                    {isDone ? `✓ ${st.label}` : st.label}
+                  </Badge>
+                );
+              })}
+              {hasActiveOptRun && <Badge tone="amber">实时轮询同步中…</Badge>}
+            </div>
+            {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'gate_failed' && (
+              <Banner tone="amber">
+                <div className="cc-so-stack" style={{ gap: 4 }}>
+                  <span>
+                    最近一次隔离巡检（{latestOpt.auditDimension}）未进入人工确认：{latestOpt.summary}
+                  </span>
+                  {failedCmd?.excerpt && (
+                    <code className="mono cc-so-code-chip">
+                      {failedCmd.command ? `[${failedCmd.command}] ` : ''}
+                      {failedCmd.excerpt.slice(0, 260)}
+                    </code>
+                  )}
+                </div>
+              </Banner>
+            )}
+            {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'clean_noop' && (
+              <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                最近一次隔离巡检（{latestOpt.auditDimension}）判定仓库健康无需修改，已置入冷却期。
+              </span>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* 6-Role Multi-Agent Pipeline */}
+      {sixRoleRun && (
+        <div id="so-six-role-anchor">
+          <SixRolePipelinePanel run={sixRoleRun} onOpenTask={onOpenTask} />
+        </div>
+      )}
+
+      {/* Sandbox Execution History */}
+      <div className="cc-so-well" data-testid="optimization-runs-history">
+        <div className="cc-so-flex-between">
+          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+            隔离沙箱演化与四重门禁记录 ({filteredOptRuns.length}/{optimizationRuns.length})
+          </span>
+          {optimizationRuns.length > 0 && (
+            <div className="cc-so-flex-wrap">
+              {(
+                [
+                  { key: 'all', label: '全部记录' },
+                  { key: 'ui_ux', label: '🎨 含界面/交互' },
+                  { key: 'broad_discovery', label: '全仓广度扫描' },
+                  { key: 'gate_failed', label: '门禁拦截' },
+                ] as const
+              ).map((rf) => (
+                <Button
+                  key={rf.key}
+                  type="button"
+                  size="sm"
+                  variant={optRunFilter === rf.key ? 'primary' : 'ghost'}
+                  onClick={() => onChangeOptRunFilter(rf.key)}
+                >
+                  {rf.label}
+                </Button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {filteredOptRuns.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--dim)', padding: '6px 2px' }}>
+            {optimizationRuns.length === 0
+              ? '当前项目暂无隔离沙箱执行记录，点击顶部「一键启动巡检」即可开始首轮 6 角色隔离审计。'
+              : '当前筛选条件下暂无匹配的沙箱记录。'}
+          </div>
+        ) : (
+          <div className="cc-so-stack" style={{ gap: 6 }}>
+            {(showAllOptRuns ? filteredOptRuns : filteredOptRuns.slice(0, 6)).map((run) => {
+              const badgeMeta = formatOptRunStatus(run.status, run.runKind);
+              const modTags = deriveRunModuleTagsFallback(run);
+              const touchedFiles = deriveRunTouchedFilesFallback(run);
+              const aiSummaryText = deriveRunAiSummaryFallback(run);
+              const canViewDiff =
+                run.runKind !== 'broad_discovery' &&
+                (run.touchedFilesCount > 0 ||
+                  touchedFiles.length > 0 ||
+                  Boolean(run.mergedCommitSha) ||
+                  run.status === 'review_ready');
+              const isDiffOpen = expandedDiffRunId === run.id;
+              const pendingApproval = run.pendingToolApproval ?? null;
+              const anyDisposeBusy = Boolean(busyScopes.disposeRun);
+              const isDisposeBusy = busyScopes.disposeRun === run.id;
+              const gate2 = (run.gateReport?.gate2Invariants ?? null) as {
+                passed?: boolean;
+                violations?: string[];
+              } | null;
+              const hasRiskWarning =
+                gate2?.passed === false || run.baselineSync?.status === 'diverged';
+
+              return (
+                <div
+                  key={run.id}
+                  data-testid={`opt-run-row-${run.id}`}
+                  className="cc-so-panel"
+                  style={{
+                    borderColor: pendingApproval ? 'var(--amber, var(--accent))' : 'var(--hair)',
+                    fontSize: 11.5,
+                    gap: 6,
+                  }}
+                >
+                  <div className="cc-so-flex-between">
+                    <div className="cc-so-flex-wrap">
+                      <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
+                      {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
+                      <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                        {run.auditDimension} · {run.harness}/{run.model}
+                      </code>
+                      <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
+                      {modTags.map((tag) => {
+                        const tm = formatModuleTagMeta(tag);
+                        return (
+                          <Badge key={tag} tone={tm.tone}>
+                            {tm.label}
+                          </Badge>
+                        );
+                      })}
+                      {(run.resolvedFindingIds?.length ?? 0) > 0 && (
+                        <Badge tone="green">消纳问题池 {run.resolvedFindingIds!.length} 项</Badge>
+                      )}
+                      {(run.discoveredFindingsCount ?? 0) > 0 && (
+                        <Badge tone="blue">新入池 +{run.discoveredFindingsCount}</Badge>
+                      )}
+                      {run.touchedFilesCount > 0 && (
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                          {run.touchedFilesCount} 文件 ·{' '}
+                          <span style={{ color: 'var(--green)' }}>+{run.additions}</span>/
+                          <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
+                        </span>
+                      )}
+                      {run.mergedCommitSha && (
+                        <code className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                          #{run.mergedCommitSha.slice(0, 8)}
+                        </code>
+                      )}
+                    </div>
+
+                    <div className="cc-so-flex-wrap">
+                      {canViewDiff && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          loading={loadingDiffRunId === run.id}
+                          loadingLabel="加载 Diff…"
+                          onClick={() => onToggleDiff(run.id)}
+                        >
+                          {isDiffOpen ? '收起变更 Diff' : '查看变更 Diff'}
+                        </Button>
+                      )}
+                      {run.candidateTaskId &&
+                        (run.status === 'running' ||
+                          run.status === 'verifying' ||
+                          run.status === 'review_ready') && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => onOpenTask(run.candidateTaskId!)}
+                          >
+                            查看沙箱
+                          </Button>
+                        )}
+                      {run.status === 'review_ready' && (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => onJumpToProposal(run.id)}
+                          >
+                            顶部待办审查 ↑
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            data-tip={
+                              hostOffline
+                                ? '宿主机当前离线，暂不可合入主分支'
+                                : hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
+                                  ? '含门禁告警或分叉，4 秒内再次点击确认合入'
+                                  : undefined
+                            }
+                            loading={isDisposeBusy}
+                            loadingLabel="合入中…"
+                            disabled={anyDisposeBusy || hostOffline}
+                            onClick={() => {
+                              if (hasRiskWarning) {
+                                forceMergeConfirm.trigger(`hmerge:${run.id}`, () =>
+                                  onDisposeRun(run, 'merge'),
+                                );
+                              } else {
+                                onDisposeRun(run, 'merge');
+                              }
+                            }}
+                          >
+                            {hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
+                              ? '确认强制合入？'
+                              : '一键合入主分支'}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={anyDisposeBusy}
+                            onClick={() =>
+                              onSetShowHistoryRejectNoteRunId(
+                                showHistoryRejectNoteRunId === run.id ? null : run.id,
+                              )
+                            }
+                          >
+                            {showHistoryRejectNoteRunId === run.id ? '收起驳回说明' : '附说明驳回'}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={
+                              discardConfirm.armedKey === `hist:${run.id}` ? 'danger' : 'ghost'
+                            }
+                            data-tip={
+                              discardConfirm.armedKey === `hist:${run.id}`
+                                ? '3.5 秒内再次点击确认丢弃，按 Esc 取消'
+                                : undefined
+                            }
+                            loading={isDisposeBusy}
+                            loadingLabel="丢弃中…"
+                            disabled={anyDisposeBusy}
+                            onClick={() =>
+                              discardConfirm.trigger(`hist:${run.id}`, () =>
+                                onDisposeRun(run, 'discard', rejectNoteByRunId[run.id]),
+                              )
+                            }
+                          >
+                            {discardConfirm.armedKey === `hist:${run.id}` ? '确认丢弃？' : '丢弃沙箱'}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {pendingApproval && (
+                    <div className="cc-so-flex-between" style={{ padding: '4px 8px', borderRadius: 6, background: 'var(--well)' }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+                        ⚡ 等待工具权限审批：{pendingApproval.title}（已在页面顶部「待你处理」置顶）
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onJumpToProposal(run.id)}
+                      >
+                        去顶部审批 ↑
+                      </Button>
+                    </div>
+                  )}
+
+                  {run.status === 'review_ready' && showHistoryRejectNoteRunId === run.id && (
+                    <div className="cc-so-reject-row" data-escape-trap="true">
+                      <input
+                        className="cc-input"
+                        aria-label="驳回沙箱运行原因"
+                        value={rejectNoteByRunId[run.id] ?? ''}
+                        onChange={(e) => onChangeRejectNote(run.id, e.target.value)}
+                        placeholder="填写驳回原因（记录至防重复黑名单并反哺记忆，按 Esc 收起）…"
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                            if (e.key === 'Enter') e.preventDefault();
+                            return;
+                          }
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onSetShowHistoryRejectNoteRunId(null);
+                            return;
+                          }
+                          const noteText = (rejectNoteByRunId[run.id] ?? '').trim();
+                          if (e.key === 'Enter' && !e.shiftKey && noteText) {
+                            e.preventDefault();
+                            onDisposeRun(run, 'discard', noteText);
+                          }
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="danger"
+                        loading={isDisposeBusy}
+                        loadingLabel="提交中…"
+                        disabled={anyDisposeBusy || !(rejectNoteByRunId[run.id] ?? '').trim()}
+                        onClick={() => onDisposeRun(run, 'discard', rejectNoteByRunId[run.id])}
+                      >
+                        提交驳回并丢弃
+                      </Button>
+                    </div>
+                  )}
+
+                  <div style={{ color: 'var(--text)', lineHeight: 1.5 }} className="cc-so-wrap">
+                    {aiSummaryText || run.summary}
+                  </div>
+                  {aiSummaryText && run.summary && !run.summary.includes(aiSummaryText.slice(0, 24)) && (
+                    <div style={{ fontSize: 11, color: 'var(--dim)' }} className="cc-so-wrap">
+                      执行状态：{run.summary}
+                    </div>
+                  )}
+
+                  {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
+                    <details style={{ fontSize: 11.5, color: 'var(--red)' }}>
+                      <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
+                        查看 Gate 2 违规明细 ({gate2!.violations.length})
+                      </summary>
+                      <div className="cc-so-stack" style={{ gap: 4, marginTop: 6 }}>
+                        {gate2!.violations.map((v, idx) => (
+                          <div
+                            key={`${run.id}-hg2v-${idx}`}
+                            className="cc-so-wrap"
+                            style={{
+                              padding: '5px 8px',
+                              borderRadius: 6,
+                              background: 'var(--well)',
+                              color: 'var(--text)',
+                            }}
+                          >
+                            {v}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
+
+                  {touchedFiles.length > 0 && (
+                    <div className="cc-so-flex-wrap">
+                      {touchedFiles.slice(0, 8).map((fp) => (
+                        <code key={fp} className="mono cc-so-code-chip">
+                          {fp}
+                        </code>
+                      ))}
+                      {touchedFiles.length > 8 && (
+                        <span style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                          +{touchedFiles.length - 8} 个文件
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {isDiffOpen && renderDiffBox(run.id)}
+                </div>
+              );
+            })}
+
+            {filteredOptRuns.length > 6 && (
+              <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 2 }}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={onToggleShowAllOptRuns}
+                >
+                  {showAllOptRuns
+                    ? '收起历史记录'
+                    : `展开更多记录（共 ${filteredOptRuns.length} 条）`}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Compact Quick Feedback + Collapsible Resident Receipt & Schedule Log */}
+      <div className="cc-so-panel">
+        <form
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!quickFeedback.trim() || busyScopes.feedback) return;
+            onSubmitQuickFeedback();
+          }}
+          className="cc-so-flex-wrap"
+          style={{ gap: 8 }}
+        >
+          <input
+            className="cc-input"
+            style={{ flex: '1 1 240px', minWidth: 0 }}
+            value={quickFeedback}
+            onChange={(e) => onChangeQuickFeedback(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                }
+              }
+            }}
+            placeholder={
+              isResidentProject
+                ? '快速反馈 CC-AGENT 使用问题（简短描述即可，自动按底座表达转译规则全站根因排查）…'
+                : `附带项目「${projectName}」上下文提报问题给自优化管家…`
+            }
+            aria-label="快速反馈 CC-AGENT 使用问题"
+          />
+          <Button
+            type="submit"
+            size="sm"
+            loading={busyScopes.feedback}
+            loadingLabel="提报中…"
+            disabled={busyScopes.feedback || !quickFeedback.trim()}
+          >
+            提报给管家修复
+          </Button>
+        </form>
+
+        {(selfOptStatus?.latestResidentTurn ||
+          (selfOptStatus?.recentRuns?.length ?? 0) > 0 ||
+          Boolean(selfOptStatus?.recentSignals)) && (
+          <details style={{ fontSize: 12, color: 'var(--dim)', paddingTop: 4, borderTop: '1px dashed var(--hair)' }}>
+            <summary style={{ cursor: 'pointer', color: 'var(--ink)', fontWeight: 500 }}>
+              常驻管家最近回执与定时调度日志（72h 信号：错误 {selfOptStatus?.recentSignals?.errorCount ?? 0} · 失败任务 {selfOptStatus?.recentSignals?.failedTaskCount ?? 0} · 用户反馈/纠偏 {selfOptStatus?.recentSignals?.userCorrectionCount ?? 0} · 细节/边界遗漏 {selfOptStatus?.recentSignals?.boundaryOmissionCount ?? 0} · 累计 {selfOptStatus?.automation?.runCount ?? 0} 轮）
+            </summary>
+            <div className="cc-so-stack" style={{ marginTop: 8, gap: 8 }}>
+              {selfOptStatus?.latestResidentTurn && (
+                <div className="cc-so-well" style={{ gap: 4 }}>
+                  <div className="cc-so-flex-between">
+                    <div className="cc-so-flex-wrap">
+                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                        最近常驻管家巡检与修复回执
+                      </span>
+                      <Badge
+                        tone={
+                          optTaskStatus === 'running' ||
+                          selfOptStatus.latestResidentTurn.status === 'running'
+                            ? 'purple'
+                            : selfOptStatus.latestResidentTurn.status === 'failed' ||
+                                selfOptStatus.latestResidentTurn.status === 'interrupted'
+                              ? 'amber'
+                              : 'green'
+                        }
+                      >
+                        {optTaskStatus === 'running' ||
+                        selfOptStatus.latestResidentTurn.status === 'running'
+                          ? '巡检修复进行中'
+                          : selfOptStatus.latestResidentTurn.status === 'failed' ||
+                              selfOptStatus.latestResidentTurn.status === 'interrupted'
+                            ? '上次会话中断/失败'
+                            : '已完成巡检收口'}
+                      </Badge>
+                      <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                        {selfOptStatus.latestResidentTurn.harness}/{selfOptStatus.latestResidentTurn.model}
+                      </code>
+                      <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                        {formatDateTimeSafe(
+                          selfOptStatus.latestResidentTurn.endedAt ||
+                            selfOptStatus.latestResidentTurn.startedAt,
+                        )}
+                      </span>
+                    </div>
+                    {optTaskId && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onOpenTask(optTaskId)}
+                      >
+                        查看完整修复记录 →
+                      </Button>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text)', lineHeight: 1.5 }} className="cc-so-wrap">
+                    {selfOptStatus.latestResidentTurn.summaryExcerpt ||
+                      '暂无文本摘要，点击右侧进入常驻会话查看完整工具执行轨迹。'}
+                  </div>
+                </div>
+              )}
+
+              {(selfOptStatus?.recentRuns?.length ?? 0) > 0 && (
+                <div className="cc-so-stack" style={{ gap: 4 }}>
+                  {selfOptStatus!.recentRuns.slice(0, 4).map((run) => (
+                    <div
+                      key={run.id}
+                      className="cc-so-flex-between"
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div className="cc-so-flex-wrap">
+                        <Badge
+                          tone={
+                            run.status === 'woken' || run.status === 'dispatched'
+                              ? 'green'
+                              : run.status === 'failed'
+                                ? 'red'
+                                : 'default'
+                          }
+                        >
+                          {formatRunStatus(run.status)}
+                        </Badge>
+                        <span style={{ color: 'var(--text)' }}>{run.note || run.id}</span>
+                      </div>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                        {formatDateTimeSafe(run.triggeredAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </details>
+        )}
+      </div>
+    </div>
+  );
+}

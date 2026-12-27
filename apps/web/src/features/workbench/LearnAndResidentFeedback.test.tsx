@@ -717,16 +717,23 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     });
 
     expect(container.textContent).toContain('构建于「自进化记忆底座」之上');
-    expect(container.textContent).toContain('全绿自动合入主分支');
     expect(container.textContent).toContain('全绿已自动合入');
+    expect(container.textContent).toContain('全局 5 维巡检');
+    expect(container.textContent).toContain('细节/边界遗漏 3');
+    expect(container.textContent).toContain('0 */6 * * *');
+
+    // Switch to 策略与模型 sub-view for policy, foundation link, and model/rotation controls
+    const configSubTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('策略与模型')) as HTMLButtonElement;
+    expect(configSubTab).toBeTruthy();
+    await act(async () => {
+      configSubTab.click();
+    });
+    expect(container.textContent).toContain('全绿自动合入主分支');
     expect(container.textContent).toContain('底座驱动已连接');
     expect(container.textContent).toContain('CC-AGENT 自优化管家模型');
     expect(container.textContent).toContain('额度耗尽轮转备选链');
-    expect(container.textContent).toContain('全局 5 维巡检');
-    expect(container.textContent).toContain('维度 5/5');
-    expect(container.textContent).toContain('细节/边界遗漏 3');
-    expect(container.textContent).toContain('0 */6 * * *');
-    expect(container.textContent).toContain('IME 组合态回车守卫');
 
     // Adding a backup rotation slot on System 2 saves via updateResidentExecutor independently of System 1
     const addSys2BackupBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -745,6 +752,26 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
       }),
     );
 
+    // Switch to 功能树与问题池 sub-view to verify 5-dimension wheel
+    const exploreSubTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    expect(exploreSubTab).toBeTruthy();
+    await act(async () => {
+      exploreSubTab.click();
+    });
+    expect(container.textContent).toContain('维度 5/5');
+
+    // Switch to 规范与技能 sub-view to apply project rule
+    const learningsSubTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('规范与技能')) as HTMLButtonElement;
+    expect(learningsSubTab).toBeTruthy();
+    await act(async () => {
+      learningsSubTab.click();
+    });
+    expect(container.textContent).toContain('IME 组合态回车守卫');
+
     const applyBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('应用到仓库'),
     ) as HTMLButtonElement;
@@ -754,6 +781,14 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     });
     expect(applySpy).toHaveBeenCalledWith('lrn_1');
 
+    // Trigger global scan from unified Split CTA dropdown
+    const splitCaret = container.querySelector(
+      'button[aria-label="展开更多巡检模式"]',
+    ) as HTMLButtonElement;
+    expect(splitCaret).toBeTruthy();
+    await act(async () => {
+      splitCaret.click();
+    });
     const scanBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('立即全局扫描优化'),
     ) as HTMLButtonElement;
@@ -1490,6 +1525,13 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     await act(async () => {
       selfOptTab.click();
     });
+    const configSubTab1 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('策略与模型')) as HTMLButtonElement;
+    expect(configSubTab1).toBeTruthy();
+    await act(async () => {
+      configSubTab1.click();
+    });
 
     const autoCallsBeforeSwitch = listAutoSpy.mock.calls.length;
     const usageCallsBeforeSwitch = usageSpy.mock.calls.length;
@@ -2185,6 +2227,13 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     await act(async () => {
       selfOptTab.click();
     });
+    const configSubTab2 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('策略与模型')) as HTMLButtonElement;
+    expect(configSubTab2).toBeTruthy();
+    await act(async () => {
+      configSubTab2.click();
+    });
 
     const execTrigger = container.querySelector(
       'button[aria-label="选择 CC-AGENT 自优化管家执行器"]',
@@ -2489,13 +2538,20 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
       selfOptTab.click();
     });
 
-    // 1. Backlog section shows UI finding & disposal policy badge
+    // 1. Backlog section (under 功能树与问题池) shows UI finding & disposal policy badge
+    const exploreSubTab3 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    expect(exploreSubTab3).toBeTruthy();
+    await act(async () => {
+      exploreSubTab3.click();
+    });
     const backlogEl = container.querySelector('[data-testid="optimization-findings-backlog"]')!;
     expect(backlogEl).toBeTruthy();
     expect(backlogEl.textContent).toContain('Goal 状态栏暂停态缺少重试按钮与原因提示');
     expect(backlogEl.textContent).toContain('预览确认合入');
 
-    // 2. Active run displays inline sandbox tool approval banner and approves via approvalsApi.decide
+    // 2. Active run displays elevated inline sandbox tool approval banner in top Action Inbox and approves via approvalsApi.decide
     const approvalBanner = container.querySelector('[data-testid="sandbox-pending-approval-banner"]')!;
     expect(approvalBanner).toBeTruthy();
     expect(approvalBanner.textContent).toContain('允许沙箱执行 vitest');
@@ -2508,7 +2564,14 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     });
     expect(approveSpy).toHaveBeenCalledWith('apr_live_tool_9', 'allow_once');
 
-    // 3. Auto-merged historical run displays UI module badge, aiSummary, touched file, and expands Commit Diff
+    // 3. Switch back to 运行与流水线 for historical run summary & commit diff viewer
+    const overviewSubTab3 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('运行与流水线')) as HTMLButtonElement;
+    expect(overviewSubTab3).toBeTruthy();
+    await act(async () => {
+      overviewSubTab3.click();
+    });
     const mergedRow = container.querySelector('[data-testid="opt-run-row-por_merged_ui_1"]')!;
     expect(mergedRow).toBeTruthy();
     expect(mergedRow.textContent).toContain('🎨 界面/交互');
@@ -2833,7 +2896,14 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
       '在单一入口增加 512 上限',
     );
 
-    // 2. Feature Tree renders domains, coverage %, nodes & triggers syncProjectFeatureTree
+    // 2. Feature Tree (under 功能树与问题池) renders domains, coverage %, nodes & triggers syncProjectFeatureTree
+    const exploreSubTab4 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    expect(exploreSubTab4).toBeTruthy();
+    await act(async () => {
+      exploreSubTab4.click();
+    });
     const treeEl = container.querySelector('[data-testid="optimization-feature-tree"]')!;
     expect(treeEl).toBeTruthy();
     expect(treeEl.textContent).toContain('覆盖率 1/2 (50%)');
@@ -2846,7 +2916,14 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     });
     expect(syncTreeSpy).toHaveBeenCalledWith('prj_cc_ft');
 
-    // 3. Per-Role Model Override drawer shows 1/6 customized and saves roleExecutors via upsertProjectOptimizer
+    // 3. Per-Role Model Override drawer (under 策略与模型) shows 1/6 customized and saves roleExecutors via upsertProjectOptimizer
+    const configSubTab4 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('策略与模型')) as HTMLButtonElement;
+    expect(configSubTab4).toBeTruthy();
+    await act(async () => {
+      configSubTab4.click();
+    });
     const rolePanel = container.querySelector('[data-testid="optimization-role-executors"]')!;
     expect(rolePanel).toBeTruthy();
     expect(rolePanel.textContent).toContain('已自定义 1/6 角色');
@@ -3253,7 +3330,14 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
       selfOptTab.click();
     });
 
-    // 1. Findings backlog shows first 12 items + 展开全部 (15) toggle, expanding to all 15 and collapsing cleanly
+    // 1. Findings backlog (under 功能树与问题池) shows first 12 items + 展开全部 (15) toggle, expanding to all 15 and collapsing cleanly
+    const exploreSubTab5 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    expect(exploreSubTab5).toBeTruthy();
+    await act(async () => {
+      exploreSubTab5.click();
+    });
     const backlogEl = container.querySelector('[data-testid="optimization-findings-backlog"]')!;
     expect(backlogEl.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(12);
     expect(backlogEl.textContent).toContain('当前显示前 12 条（共 15 条匹配问题）');
@@ -3277,7 +3361,14 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     });
     expect(backlogEl.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(12);
 
-    // 2. History run row review_ready requires two-step ConfirmArm on 丢弃沙箱 (Escape disarms) AND supports inline 附说明驳回
+    // 2. History run row (under 运行与流水线) review_ready requires two-step ConfirmArm on 丢弃沙箱 (Escape disarms) AND supports inline 附说明驳回
+    const overviewSubTab5 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('运行与流水线')) as HTMLButtonElement;
+    expect(overviewSubTab5).toBeTruthy();
+    await act(async () => {
+      overviewSubTab5.click();
+    });
     const histRow = container.querySelector('[data-testid="opt-run-row-por_hist_rev_1"]')!;
     expect(histRow).toBeTruthy();
     const discardBtn = Array.from(histRow.querySelectorAll('button')).find(
@@ -3337,7 +3428,14 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
     });
     expect(disposeSpy).toHaveBeenCalledWith('por_hist_rev_1', 'discard', '320px 间距仍需微调');
 
-    // 3. Learning archive requires two-step ConfirmArm
+    // 3. Learning archive (under 规范与技能) requires two-step ConfirmArm
+    const learningsSubTab5 = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('规范与技能')) as HTMLButtonElement;
+    expect(learningsSubTab5).toBeTruthy();
+    await act(async () => {
+      learningsSubTab5.click();
+    });
     const archiveBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.getAttribute('aria-label') === '归档 窄屏日期选择器防溢出规范',
     )!;

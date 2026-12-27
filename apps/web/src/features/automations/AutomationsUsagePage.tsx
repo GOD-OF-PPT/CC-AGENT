@@ -1,5 +1,6 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import './self-optimize.css';
 import {
   approvalsApi,
   automationsApi,
@@ -19,7 +20,6 @@ import {
   type LearningRevisionItem,
   type ModelChannelItem,
   type OptimizationFindingSurface,
-  type OptimizationModuleTag,
   type ProjectFeatureDomainItem,
   type ProjectFeatureNodeItem,
   type ProjectItem,
@@ -34,12 +34,14 @@ import {
   type TaskItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
+import { SelfOptimizeWorkspace } from './selfopt/SelfOptimizeWorkspace';
 import {
-  FeatureTreePanel,
-  RoleExecutorsOverridePanel,
-  SixRoleMiniBadges,
-  SixRolePipelinePanel,
-} from './FeatureTreePipelinePanels';
+  EMPTY_SELF_OPT_BUSY,
+  formatDateTimeSafe,
+  scrollSecondaryModalBodyToTop,
+  type SelfOptBusyScopes,
+  type SelfOptSubView,
+} from './selfopt/types';
 import type { ModelTpsSnapshot } from '../../lib/modelTps';
 import { SubscriptionQuotaDashboard } from '../quotas/SubscriptionQuotaDashboard';
 import { UsageAnalyticsPage } from '../usage/UsageAnalyticsPage';
@@ -62,6 +64,8 @@ interface AutomationsUsagePageProps {
   modelChannels?: ModelChannelItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
   initialTab?: 'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize';
+  embeddedInSecondaryModal?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onProbeChannelModels?: (channelId: string) => Promise<void>;
   onRefreshChannels?: () => Promise<void>;
@@ -82,137 +86,6 @@ const TASK_DOMAIN_LABELS: Record<string, string> = {
   arch_plan: '架构 / 规划',
   general: '通用研发',
 };
-
-function formatOptRunStatus(
-  status: string,
-  runKind?: 'sandbox_repair' | 'broad_discovery',
-): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
-  if (runKind === 'broad_discovery') {
-    if (status === 'clean_noop') return { label: '全仓扫描完成', tone: 'blue' };
-    if (status === 'gate_failed') return { label: '全仓扫描中断', tone: 'red' };
-    return { label: '全仓扫描运行中', tone: 'purple' };
-  }
-  switch (status) {
-    case 'auto_merged':
-      return { label: '全绿已自动合入', tone: 'green' };
-    case 'merged_manual':
-      return { label: '已手动合入', tone: 'green' };
-    case 'review_ready':
-      return { label: '四重门禁待确认', tone: 'purple' };
-    case 'clean_noop':
-      return { label: '无缺陷跳过', tone: 'blue' };
-    case 'gate_failed':
-      return { label: '门禁拦截已回收', tone: 'red' };
-    case 'discarded':
-      return { label: '已丢弃沙箱', tone: 'default' };
-    case 'verifying':
-      return { label: '四重门禁验证中', tone: 'amber' };
-    default:
-      return { label: '沙箱巡检运行中', tone: 'purple' };
-  }
-}
-
-function formatModuleTagMeta(
-  tag: OptimizationModuleTag,
-): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
-  switch (tag) {
-    case 'ui-ux':
-      return { label: '🎨 界面/交互', tone: 'purple' };
-    case 'cloud':
-      return { label: '☁️ Cloud', tone: 'blue' };
-    case 'host-go':
-      return { label: '⚙️ Go Host', tone: 'amber' };
-    case 'protocol':
-      return { label: '📦 Protocol', tone: 'default' };
-    case 'tests':
-      return { label: '🧪 测试', tone: 'green' };
-    case 'docs-rules':
-      return { label: '📜 规范/技能', tone: 'default' };
-  }
-}
-
-function formatFindingSurfaceMeta(
-  surface: OptimizationFindingSurface,
-): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
-  switch (surface) {
-    case 'ui_ux':
-      return { label: '🎨 界面与交互', tone: 'purple' };
-    case 'cloud':
-      return { label: '☁️ Cloud', tone: 'blue' };
-    case 'host':
-      return { label: '⚙️ Go Host', tone: 'amber' };
-    case 'tests':
-      return { label: '🧪 测试缺口', tone: 'green' };
-    default:
-      return { label: '🛡️ 六维边界', tone: 'default' };
-  }
-}
-
-function formatFindingSeverityMeta(
-  severity: 'high' | 'medium' | 'low',
-): { label: string; tone: 'red' | 'amber' | 'default' } {
-  if (severity === 'high') return { label: '高优', tone: 'red' };
-  if (severity === 'medium') return { label: '中优', tone: 'amber' };
-  return { label: '低优', tone: 'default' };
-}
-
-function deriveRunModuleTagsFallback(run: ProjectOptimizationRunItem): OptimizationModuleTag[] {
-  if (Array.isArray(run.moduleTags) && run.moduleTags.length > 0) return run.moduleTags;
-  const files = deriveRunTouchedFilesFallback(run);
-  if (files.length === 0) return [];
-  const tags = new Set<OptimizationModuleTag>();
-  for (const raw of files) {
-    const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').trim();
-    const isTest =
-      /(?:^|\/)(?:__tests__\/|test\/)/i.test(norm) ||
-      /\.(?:test|spec)\.[a-z0-9]+$/i.test(norm) ||
-      /_test\.go$/i.test(norm);
-    if (isTest) {
-      tags.add('tests');
-    } else if (norm.startsWith('apps/web/src/') || norm.startsWith('apps/web/public/')) {
-      tags.add('ui-ux');
-    } else if (norm.startsWith('apps/cloud/src/')) {
-      tags.add('cloud');
-    } else if (norm.startsWith('host/')) {
-      tags.add('host-go');
-    } else if (norm.startsWith('packages/protocol/')) {
-      tags.add('protocol');
-    } else if (/^(?:AGENTS|CLAUDE|GEMINI)\.md$/i.test(norm) || norm.startsWith('.agents/')) {
-      tags.add('docs-rules');
-    }
-  }
-  return (['ui-ux', 'cloud', 'host-go', 'protocol', 'tests', 'docs-rules'] as OptimizationModuleTag[]).filter(
-    (t) => tags.has(t),
-  );
-}
-
-function deriveRunTouchedFilesFallback(run: ProjectOptimizationRunItem): string[] {
-  if (Array.isArray(run.touchedFiles) && run.touchedFiles.length > 0) return run.touchedFiles;
-  const g1 = (run.gateReport?.gate1Diff ?? null) as { touchedFiles?: unknown } | null;
-  if (Array.isArray(g1?.touchedFiles)) {
-    return (g1!.touchedFiles as unknown[]).filter((f): f is string => typeof f === 'string' && f.trim().length > 0);
-  }
-  return [];
-}
-
-function deriveRunAiSummaryFallback(run: ProjectOptimizationRunItem): string | null {
-  if (typeof run.aiSummary === 'string' && run.aiSummary.trim()) return run.aiSummary.trim();
-  const raw = typeof run.gateReport?.aiSummary === 'string' ? run.gateReport.aiSummary.trim() : '';
-  return raw || null;
-}
-
-function formatDateTimeSafe(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
 
 const FIVE_FIELD_CRON_BOUNDS: ReadonlyArray<readonly [number, number]> = [
   [0, 59],
@@ -601,7 +474,9 @@ export function AutomationsUsagePage({
   sessionTpsByTaskId = {},
   modelChannels = [],
   modelCatalogs = [],
-  initialTab,
+  initialTab = 'schedules',
+  embeddedInSecondaryModal = false,
+  onDirtyChange,
   onRefreshModels,
   onProbeChannelModels,
   onRefreshChannels,
@@ -613,14 +488,28 @@ export function AutomationsUsagePage({
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [activeTab, setActiveTab] = useState<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'>(
-    initialTab ?? 'schedules',
-  );
+  const [activeTab, setActiveTab] = useState<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'>(initialTab);
+  const [selfOptSubView, setSelfOptSubView] = useState<SelfOptSubView>('overview');
+  const [roleDraftDirty, setRoleDraftDirty] = useState(false);
+  const [pollErrorCount, setPollErrorCount] = useState(0);
+  const [selfOptBusy, setSelfOptBusy] = useState<SelfOptBusyScopes>(EMPTY_SELF_OPT_BUSY);
+  const selfOptFetchSeqRef = useRef(0);
+
+  const patchSelfOptBusy = useCallback((patch: Partial<SelfOptBusyScopes>) => {
+    setSelfOptBusy((prev) => ({ ...prev, ...patch }));
+  }, []);
+
   useEffect(() => {
-    if (initialTab) {
-      setActiveTab(initialTab);
-    }
+    setActiveTab(initialTab);
   }, [initialTab]);
+
+  const handleSelectSectionTab = useCallback(
+    (next: 'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize') => {
+      setActiveTab(next);
+      scrollSecondaryModalBodyToTop();
+    },
+    [],
+  );
   const [learnings, setLearnings] = useState<LearningItem[]>([]);
   const [episodes, setEpisodes] = useState<LearningEpisodeItem[]>([]);
   const [episodeCounts, setEpisodeCounts] = useState<{
@@ -706,11 +595,25 @@ export function AutomationsUsagePage({
   const [formError, setFormError] = useState<string | null>(null);
   const deleteConfirm = useKeyedConfirmArm(3500);
   const archiveConfirm = useKeyedConfirmArm(3500);
-  const discardRunConfirm = useKeyedConfirmArm(3500);
+
+  // Report unsaved self-optimization drafts upward so App.tsx protects modal close / view switch
+  const hasUnsavedSelfOptDraft = useMemo(() => {
+    if (roleDraftDirty) return true;
+    if (quickFeedback.trim().length > 0) return true;
+    return Object.values(rejectNoteByRunId).some((v) => v.trim().length > 0);
+  }, [roleDraftDirty, quickFeedback, rejectNoteByRunId]);
+
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedSelfOptDraft);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [hasUnsavedSelfOptDraft, onDirtyChange]);
 
   async function refresh(isManual = false, overrideOptProjectId?: string) {
     if (isManual) setRefreshing(true);
     setError(null);
+    const reqSeq = ++selfOptFetchSeqRef.current;
     const targetOptPid = (overrideOptProjectId ?? selectedOptProjectId).trim() || undefined;
     try {
       const [aRes, uRes, lRes, epRes, mRes, chRes, soRes, subRes] = await Promise.all([
@@ -735,9 +638,10 @@ export function AutomationsUsagePage({
         if (lRes.foundation) setFoundationStatus(lRes.foundation);
         setResidentStatus(lRes.resident ?? null);
       }
-      if (soRes) {
+      if (soRes && reqSeq === selfOptFetchSeqRef.current) {
         setSelfOptStatus(soRes);
-        if (!selectedOptProjectId && soRes.project?.id) {
+        setPollErrorCount(0);
+        if (!selectedOptProjectId && !overrideOptProjectId && soRes.project?.id) {
           setSelectedOptProjectId(soRes.project.id);
         }
       }
@@ -772,6 +676,7 @@ export function AutomationsUsagePage({
     channelId?: string | null;
   }) {
     setEvolutionBusy('sync-live-models');
+    patchSelfOptBusy({ syncModels: true });
     setError(null);
     setNotice(null);
     try {
@@ -833,6 +738,7 @@ export function AutomationsUsagePage({
       setError(formatUiError(err, '同步实时模型目录失败'));
     } finally {
       setEvolutionBusy(null);
+      patchSelfOptBusy({ syncModels: false });
     }
   }
 
@@ -842,54 +748,46 @@ export function AutomationsUsagePage({
 
   const optimizationRuns = selfOptStatus?.optimizationRuns ?? [];
   const optimizationFindings = selfOptStatus?.optimizationFindings ?? [];
-  const findingsSummary = selfOptStatus?.findingsSummary ?? null;
   const pendingReviewRuns = useMemo(
     () => optimizationRuns.filter((r) => r.status === 'review_ready'),
+    [optimizationRuns],
+  );
+  const pendingApprovalRuns = useMemo(
+    () => optimizationRuns.filter((r) => Boolean(r.pendingToolApproval)),
     [optimizationRuns],
   );
   const hasActiveOptRun = useMemo(
     () => optimizationRuns.some((r) => r.status === 'running' || r.status === 'verifying'),
     [optimizationRuns],
   );
-  const filteredFindings = useMemo(() => {
-    return optimizationFindings.filter((f) => {
-      if (findingStatusFilter !== 'all' && f.status !== findingStatusFilter) return false;
-      if (findingSurfaceFilter !== 'all' && f.surface !== findingSurfaceFilter) return false;
-      return true;
-    });
-  }, [optimizationFindings, findingStatusFilter, findingSurfaceFilter]);
-  const filteredOptRuns = useMemo(() => {
-    return optimizationRuns.filter((r) => {
-      if (optRunFilter === 'ui_ux') {
-        return deriveRunModuleTagsFallback(r).includes('ui-ux');
-      }
-      if (optRunFilter === 'broad_discovery') {
-        return r.runKind === 'broad_discovery' || r.auditDimension === 'global-broad-discovery';
-      }
-      if (optRunFilter === 'gate_failed') {
-        return r.status === 'gate_failed';
-      }
-      return true;
-    });
-  }, [optimizationRuns, optRunFilter]);
 
   // Bounded live progress polling while an isolated optimization sandbox is running or verifying
+  // Uses monotonic selfOptFetchSeqRef + surfaces degraded state after >= 2 consecutive errors
   useEffect(() => {
-    if (activeTab !== 'self_optimize' || !hasActiveOptRun) return;
+    if (activeTab !== 'self_optimize' || !hasActiveOptRun) {
+      setPollErrorCount(0);
+      return;
+    }
     let cancelled = false;
     let inFlight = false;
     const timer = window.setInterval(() => {
       if (cancelled || inFlight) return;
       inFlight = true;
+      const reqSeq = ++selfOptFetchSeqRef.current;
       const targetOptPid = selectedOptProjectId.trim() || undefined;
       void learningsApi
         .getSelfOptimization(targetOptPid)
         .then((soRes) => {
-          if (!cancelled && soRes) {
+          if (!cancelled && soRes && reqSeq === selfOptFetchSeqRef.current) {
             setSelfOptStatus(soRes);
+            setPollErrorCount(0);
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          if (!cancelled) {
+            setPollErrorCount((prev) => prev + 1);
+          }
+        })
         .finally(() => {
           inFlight = false;
         });
@@ -931,7 +829,7 @@ export function AutomationsUsagePage({
     decision: 'allow_once' | 'deny',
     runId: string,
   ) {
-    setEvolutionBusy(`tool-approve:${runId}:${decision}`);
+    patchSelfOptBusy({ toolApproval: `${runId}:${decision}` });
     setError(null);
     setNotice(null);
     try {
@@ -945,7 +843,7 @@ export function AutomationsUsagePage({
     } catch (err) {
       setError(formatUiError(err, '处理沙箱工具权限审批失败'));
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ toolApproval: null });
     }
   }
 
@@ -960,7 +858,7 @@ export function AutomationsUsagePage({
       : opts?.domain
         ? `feature-domain:${opts.domain.domainKey}`
         : 'feature-tree-auto';
-    setEvolutionBusy(busyId);
+    patchSelfOptBusy({ sandboxRun: busyId });
     setError(null);
     setNotice(null);
     try {
@@ -980,14 +878,14 @@ export function AutomationsUsagePage({
     } catch (err) {
       setError(formatUiError(err, '启动功能树 6 角色自优化流水线失败'));
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ sandboxRun: null });
     }
   }
 
   async function handleSyncFeatureTree() {
     const pid = selectedOptProjectId || selfOptStatus?.project?.id;
     if (!pid) return;
-    setEvolutionBusy('sync-feature-tree');
+    patchSelfOptBusy({ sandboxRun: 'sync-feature-tree' });
     setError(null);
     setNotice(null);
     try {
@@ -999,14 +897,14 @@ export function AutomationsUsagePage({
     } catch (err) {
       setError(formatUiError(err, '同步项目功能树失败'));
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ sandboxRun: null });
     }
   }
 
   async function handleSaveRoleExecutors(next: RoleExecutorOverrides) {
     const pid = selectedOptProjectId || selfOptStatus?.project?.id;
     if (!pid) return;
-    setEvolutionBusy('update-role-executors');
+    patchSelfOptBusy({ roleExecutors: true });
     setError(null);
     setNotice(null);
     try {
@@ -1030,6 +928,7 @@ export function AutomationsUsagePage({
         >
       >;
       await learningsApi.upsertProjectOptimizer(pid, { roleExecutors: normalized });
+      setRoleDraftDirty(false);
       const customCount = Object.values(normalized).filter((v) => Boolean(v?.model)).length;
       setNotice(
         customCount > 0
@@ -1040,33 +939,33 @@ export function AutomationsUsagePage({
     } catch (err) {
       setError(formatUiError(err, '保存 6 角色模型配置失败'));
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ roleExecutors: false });
     }
   }
 
   async function handleTriggerBroadDiscovery() {
     const pid = selectedOptProjectId || selfOptStatus?.project?.id;
     if (!pid) return;
-    setEvolutionBusy('broad-discovery');
+    patchSelfOptBusy({ sandboxRun: 'broad-discovery' });
     setError(null);
     setNotice(null);
     try {
       const res = await learningsApi.discoverProjectFindings(pid);
       setNotice(
-        `已启动全仓深度广度扫描（只读模式 · ${res.run.harness}/${res.run.model}），完成后将把界面/交互、Cloud、Host 与边界发现批量写入下方「待优化问题池」`,
+        `已启动全仓深度广度扫描（只读模式 · ${res.run.harness}/${res.run.model}），完成后将把界面/交互、Cloud、Host 与边界发现批量写入「功能树与问题池」`,
       );
       await refresh(false, pid);
     } catch (err) {
       setError(formatUiError(err, '启动全仓深度扫描入池失败'));
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ sandboxRun: null });
     }
   }
 
   async function handleRepairFindings(findingIds: string[], auditDimensionSlug?: string | null) {
     const pid = selectedOptProjectId || selfOptStatus?.project?.id;
     if (!pid || findingIds.length === 0) return;
-    setEvolutionBusy(`repair-finding:${findingIds[0]}`);
+    patchSelfOptBusy({ sandboxRun: `repair-finding:${findingIds[0]}` });
     setError(null);
     setNotice(null);
     try {
@@ -1083,7 +982,7 @@ export function AutomationsUsagePage({
     } catch (err) {
       setError(formatUiError(err, '启动问题池定向沙箱修复失败'));
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ sandboxRun: null });
     }
   }
 
@@ -1091,7 +990,7 @@ export function AutomationsUsagePage({
     finding: ProjectOptimizationFindingItem,
     nextStatus: 'open' | 'dismissed',
   ) {
-    setEvolutionBusy(`finding-status:${finding.id}`);
+    patchSelfOptBusy({ findingOp: finding.id });
     setError(null);
     setNotice(null);
     try {
@@ -1101,7 +1000,7 @@ export function AutomationsUsagePage({
     } catch (err) {
       setError(formatUiError(err, '更新问题池条目状态失败'));
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ findingOp: null });
     }
   }
 
@@ -1262,7 +1161,7 @@ export function AutomationsUsagePage({
     action: 'merge' | 'discard',
     note?: string,
   ) {
-    setEvolutionBusy(`${action}:${run.id}`);
+    patchSelfOptBusy({ disposeRun: run.id });
     setError(null);
     setNotice(null);
     try {
@@ -1292,7 +1191,7 @@ export function AutomationsUsagePage({
         ),
       );
     } finally {
-      setEvolutionBusy(null);
+      patchSelfOptBusy({ disposeRun: null });
     }
   }
 
@@ -2215,9 +2114,13 @@ export function AutomationsUsagePage({
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <div style={{ minWidth: 0, flex: '1 1 220px' }}>
-          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>定时自动化与用量统计</h1>
+          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>
+            {embeddedInSecondaryModal ? '定时自动化与自优化' : '定时自动化与用量统计'}
+          </h1>
           <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-            标准 5 段 Cron 与单次倒计时云端调度 · 多平台 Token 与限流趋势统计
+            {embeddedInSecondaryModal
+              ? '云端 Cron 与倒计时调度 · 个人自进化记忆底座 · 隔离沙箱多 Agent 自优化'
+              : '标准 5 段 Cron 与单次倒计时云端调度 · 多平台 Token 与限流趋势统计'}
           </p>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -2232,34 +2135,38 @@ export function AutomationsUsagePage({
               role="tab"
               aria-selected={activeTab === 'schedules'}
               className={activeTab === 'schedules' ? 'active' : ''}
-              onClick={() => setActiveTab('schedules')}
+              onClick={() => handleSelectSectionTab('schedules')}
             >
               定时任务 ({autos.length})
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'subscriptions'}
-              className={activeTab === 'subscriptions' ? 'active' : ''}
-              onClick={() => setActiveTab('subscriptions')}
-            >
-              订阅额度
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'usage'}
-              className={activeTab === 'usage' ? 'active' : ''}
-              onClick={() => setActiveTab('usage')}
-            >
-              用量统计
-            </button>
+            {!embeddedInSecondaryModal && (
+              <>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'subscriptions'}
+                  className={activeTab === 'subscriptions' ? 'active' : ''}
+                  onClick={() => handleSelectSectionTab('subscriptions')}
+                >
+                  订阅额度
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'usage'}
+                  className={activeTab === 'usage' ? 'active' : ''}
+                  onClick={() => handleSelectSectionTab('usage')}
+                >
+                  用量统计
+                </button>
+              </>
+            )}
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === 'evolution'}
               className={activeTab === 'evolution' ? 'active' : ''}
-              onClick={() => setActiveTab('evolution')}
+              onClick={() => handleSelectSectionTab('evolution')}
             >
               自进化记忆 ({learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})
             </button>
@@ -2268,12 +2175,15 @@ export function AutomationsUsagePage({
               role="tab"
               aria-selected={activeTab === 'self_optimize'}
               className={activeTab === 'self_optimize' ? 'active' : ''}
-              onClick={() => setActiveTab('self_optimize')}
+              onClick={() => handleSelectSectionTab('self_optimize')}
               style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
             >
               <span>
                 CC-AGENT 自优化 ({learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})
               </span>
+              {pendingApprovalRuns.length > 0 && (
+                <Badge tone="amber">待审批 {pendingApprovalRuns.length}</Badge>
+              )}
               {pendingReviewRuns.length > 0 && (
                 <Badge tone="purple">待确认 {pendingReviewRuns.length}</Badge>
               )}
@@ -3515,2492 +3425,661 @@ export function AutomationsUsagePage({
         </div>
       )}
 
-      {activeTab === 'self_optimize' && (
-        <div style={{ display: 'grid', gap: 12 }}>
-          <Card title="CC-AGENT 自优化系统（构建于「自进化记忆底座」之上）">
-            <div style={{ display: 'grid', gap: 10 }}>
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 10,
-                }}
-              >
-                <div style={{ display: 'grid', gap: 4, minWidth: 0, flex: '1 1 260px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong style={{ color: 'var(--ink)' }}>
-                      {optTaskMeta?.title ?? 'CC-AGENT 问题反馈与自优化管家'}
-                    </strong>
-                    <Badge
-                      tone={
-                        !(selfOptStatus?.provisioned ?? residentStatus?.provisioned)
-                          ? 'amber'
-                          : optTaskMeta?.status === 'running'
-                            ? 'purple'
-                            : optTaskMeta?.status === 'failed'
-                              ? 'amber'
-                              : 'green'
-                      }
-                    >
-                      {!(selfOptStatus?.provisioned ?? residentStatus?.provisioned)
-                        ? '待初始化'
-                        : optTaskMeta?.status === 'running'
-                          ? '巡检修复运行中'
-                          : optTaskMeta?.status === 'failed'
-                            ? '上次唤醒异常（待自动恢复）'
-                            : '常驻在线待命'}
-                    </Badge>
-                    {(selfOptStatus?.automation ?? residentStatus?.automation) && (
-                      <Badge
-                        tone={
-                          (selfOptStatus?.automation ?? residentStatus?.automation)?.enabled
-                            ? 'purple'
-                            : 'default'
-                        }
-                      >
-                        全局 {selfOptStatus?.auditDimensions?.length ?? 6} 维巡检 {(selfOptStatus?.automation ?? residentStatus?.automation)?.cronExpr}
-                      </Badge>
-                    )}
-                    <Badge tone="blue">System 2 · 基于自进化底座</Badge>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--dim)' }}>
-                    {optTaskMeta ? (
-                      <>
-                        优化目标仓库：{(selfOptStatus?.project ?? residentStatus?.project)?.name ?? 'CC-AGENT'}
-                        {(() => {
-                          const activeProj = selfOptStatus?.project ?? residentStatus?.project;
-                          const hName =
-                            activeProj?.hostName ||
-                            optTaskMeta.hostName ||
-                            (activeProj?.hostId ? hostById.get(activeProj.hostId)?.name : null);
-                          return hName && activeHosts.length > 1 ? ` (主机 ${hName})` : '';
-                        })()}{' '}
-                        · 管家模型：
-                        <span className="mono">
-                          {optTaskMeta.channelName ? `${optTaskMeta.channelName} · ` : ''}
-                          {boundOptHarness}/{boundOptModel} ({boundOptEffort})
-                        </span>
-                        {(selfOptStatus?.automation ?? residentStatus?.automation)?.lastRunAt
-                          ? ` · 最近巡检：${formatDateTimeSafe((selfOptStatus?.automation ?? residentStatus?.automation)?.lastRunAt)}`
-                          : ' · 尚未执行首次定时巡检'}
-                      </>
-                    ) : (
-                      `基于 System 1 自进化底座，自动维护 CC-AGENT 平台的问题反馈响应、${selfOptStatus?.auditDimensions?.length ?? 6} 维定时代码与显性界面交互体验审计及项目规范迭代`
-                    )}
-                  </div>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    loading={evolutionBusy === 'open-resident'}
-                    loadingLabel="初始化中…"
-                    disabled={Boolean(evolutionBusy)}
-                    onClick={async () => {
-                      setEvolutionBusy('open-resident');
-                      setError(null);
-                      try {
-                        const ensured = optTaskMeta
-                          ? { task: optTaskMeta }
-                          : await learningsApi.ensureResident();
-                        if ('provisioned' in ensured) setResidentStatus(ensured as ResidentEvolutionStatus);
-                        if (ensured.task?.id) {
-                          onOpenTask(ensured.task.id);
-                        }
-                      } catch (err) {
-                        setError(formatUiError(err, '进入常驻自优化会话失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                  >
-                    {optTaskMeta ? '进入常驻反馈会话 →' : '立即初始化常驻会话'}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    loading={evolutionBusy === 'broad-discovery'}
-                    loadingLabel="全仓扫描中…"
-                    disabled={
-                      Boolean(evolutionBusy) ||
-                      hasActiveOptRun ||
-                      !(selectedOptProjectId || selfOptStatus?.project?.id)
-                    }
-                    onClick={() => void handleTriggerBroadDiscovery()}
-                  >
-                    全仓深度扫描入池
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    loading={evolutionBusy === 'trigger-scan'}
-                    loadingLabel="扫描中…"
-                    disabled={Boolean(evolutionBusy)}
-                    onClick={async () => {
-                      setEvolutionBusy('trigger-scan');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        const targetPid = selectedOptProjectId || selfOptStatus?.project?.id || null;
-                        const res = await learningsApi.triggerScan(targetPid);
-                        if (res.optimizationRunId || res.disposalPolicy === 'review_card') {
-                          setNotice(
-                            res.disposalPolicy === 'review_card'
-                              ? '已启动隔离 Worktree 自优化沙箱：完成修复并通过四重门禁后，将自动在下方及顶部全局审批中心生成「待人工确认合入提案」'
-                              : '已启动隔离 Worktree 自优化沙箱：四重门禁全绿后将自动合入主分支，本页将自动轮询更新进度',
-                          );
-                        } else {
-                          setNotice(
-                            `已触发 CC-AGENT ${selfOptStatus?.auditDimensions?.length ?? 6} 维全局自优化扫描（状态：${formatRunStatus(res.status)}）`,
-                          );
-                        }
-                        await refresh(false, targetPid ?? undefined);
-                      } catch (err) {
-                        setError(formatUiError(err, '触发全局自优化扫描失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                  >
-                    立即全局扫描优化
-                  </Button>
-                </div>
-              </div>
+      {activeTab === 'self_optimize' && (() => {
+        const activeOptProject = selfOptStatus?.project ?? residentStatus?.project ?? null;
+        const activeProjectId = selectedOptProjectId || activeOptProject?.id || null;
+        const residentProjectId = residentStatus?.project?.id ?? null;
+        const isResidentProject =
+          !activeProjectId ||
+          !residentProjectId ||
+          activeProjectId === residentProjectId ||
+          (activeOptProject?.name ?? '').toLowerCase() === 'cc-agent';
+        const projectName = activeOptProject?.name ?? 'CC-AGENT';
+        const residentHostId = optTaskMeta?.hostId ?? activeOptProject?.hostId ?? null;
+        const effectiveOptHostId = optHostId ?? residentHostId;
+        const activeHostObj = activeOptProject?.hostId ? hostById.get(activeOptProject.hostId) : undefined;
+        const hostName =
+          activeOptProject?.hostName ||
+          optTaskMeta?.hostName ||
+          activeHostObj?.name ||
+          null;
+        const selfOptHostOffline =
+          activeOptProject?.hostOnline === false ||
+          selfOptStatus?.projectConfig?.hostOnline === false ||
+          (activeHostObj !== undefined && activeHostObj.online === false);
 
-              {pendingReviewRuns.length > 0 && (
-                <div
-                  data-testid="optimization-review-queue"
-                  style={{
-                    display: 'grid',
-                    gap: 10,
-                    padding: '12px',
-                    borderRadius: 10,
-                    background: 'var(--well)',
-                    border: '1.5px solid var(--accent)',
-                    minWidth: 0,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
-                        待人工确认的自优化合入提案 ({pendingReviewRuns.length})
-                      </strong>
-                      <Badge tone="purple">门禁已通过 · 等待确认</Badge>
-                    </div>
-                    <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                      审查下方代码 Diff 与四重门禁后确认合入或驳回（与顶部全局审批中心实时双向同步）
-                    </span>
-                  </div>
+        // Compute effective executor spec (projectConfig.primaryExecutor for non-resident projects)
+        const projPrim = !isResidentProject ? selfOptStatus?.projectConfig?.primaryExecutor ?? null : null;
+        const displayOptHostId = projPrim ? (projPrim.hostId ?? activeOptProject?.hostId ?? null) : effectiveOptHostId;
+        const displayOptHarness = (projPrim?.harness || optHarness) as HarnessKind;
+        const displayOptChannelId = projPrim ? (projPrim.channelId ?? null) : optChannelId;
+        const displayOptModel = projPrim?.model || optModel;
+        const displayOptEffort = projPrim?.effort || optEffort;
 
-                  {pendingReviewRuns.map((run) => {
-                    const report = run.gateReport || {};
-                    const gate1 = (report.gate1Diff ?? null) as {
-                      passed?: boolean;
-                      touchedFiles?: string[];
-                    } | null;
-                    const gate2 = (report.gate2Invariants ?? null) as {
-                      passed?: boolean;
-                      violations?: string[];
-                      declarativeChecksRun?: number;
-                      testTamperViolations?: Array<{ path?: string; evidence?: string }>;
-                    } | null;
-                    const gate3 = (report.gate3Budget ?? null) as { passed?: boolean } | null;
-                    const gate4 = (report.gate4Verifiers ?? null) as {
-                      passed?: boolean;
-                      reason?: string | null;
-                      results?: Array<{ command?: string; ok?: boolean; exitCode?: number }>;
-                    } | null;
-                    const aiSummary =
-                      typeof report.aiSummary === 'string' && report.aiSummary.trim()
-                        ? report.aiSummary.trim()
-                        : null;
-                    const lastMergeError = (report.lastMergeError ?? null) as {
-                      message?: string;
-                    } | null;
-                    const touchedFiles = Array.isArray(gate1?.touchedFiles)
-                      ? gate1!.touchedFiles.filter((f): f is string => typeof f === 'string')
-                      : [];
-                    const isDiffOpen = expandedDiffRunId === run.id;
-                    const isRejectNoteOpen = showRejectNoteRunId === run.id;
-                    const rejectNoteVal = rejectNoteByRunId[run.id] ?? '';
+        const currentRepoSlug = activeOptProject ? canonicalRepoSlugFrontend(activeOptProject) : '';
+        const projectHostIdsForRepo = (() => {
+          if (!currentRepoSlug) return null;
+          const ids = new Set<string>();
+          if (activeOptProject?.hostId) ids.add(activeOptProject.hostId);
+          for (const mp of selfOptStatus?.managedProjects ?? []) {
+            if (/[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(mp.repoPath || '')) continue;
+            if (
+              canonicalRepoSlugFrontend({ name: mp.projectName, repoPath: mp.repoPath }) ===
+              currentRepoSlug
+            ) {
+              ids.add(mp.hostId);
+            }
+          }
+          for (const p of projects) {
+            if (p.id.startsWith('proj_chat_') || /[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(p.repoPath || '')) {
+              continue;
+            }
+            if (canonicalRepoSlugFrontend(p) === currentRepoSlug) {
+              ids.add(p.hostId);
+            }
+          }
+          return ids;
+        })();
 
-                    return (
-                      <div
-                        key={run.id}
-                        style={{
-                          display: 'grid',
-                          gap: 8,
-                          padding: '10px 12px',
-                          borderRadius: 8,
-                          background: 'var(--panel)',
-                          border: '1px solid var(--hair)',
-                          minWidth: 0,
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: 6,
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                            <Badge tone="purple">待确认合入</Badge>
-                            <code className="mono" style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 600 }}>
-                              {run.branchName || run.id}
-                            </code>
-                            {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
-                            <Badge tone="blue">{run.auditDimension}</Badge>
-                            <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                              {run.harness}/{run.model}
-                            </code>
-                          </div>
-                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                            {run.touchedFilesCount} 文件 ·{' '}
-                            <span style={{ color: 'var(--green)' }}>+{run.additions}</span> /{' '}
-                            <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
-                          </span>
-                        </div>
+        const optSubSelect = buildSubscriptionSelectOptions({
+          activeHosts,
+          subscriptionCards,
+          catalogs: effectiveCatalogs,
+          quotas,
+          enabledChannels,
+          currentHostId: displayOptHostId,
+          currentHarness: displayOptHarness,
+          currentChannelId: displayOptChannelId,
+          projectHostIdsForRepo,
+        });
+        const optExecSelectValue = displayOptChannelId
+          ? `channel:${displayOptChannelId}`
+          : optSubSelect.usePerHostNative && displayOptHostId
+            ? `host:${displayOptHostId}::builtin:${displayOptHarness}`
+            : `builtin:${displayOptHarness}`;
+        const activeCh = displayOptChannelId ? channelById.get(displayOptChannelId) : undefined;
+        const resolvedCat = activeCh
+          ? resolveChannelModels(activeCh, displayOptModel, effectiveCatalogs, displayOptHostId)
+          : resolveHarnessModels(effectiveCatalogs, displayOptHostId, displayOptHarness, displayOptModel);
+        const modelOptions = resolvedCat.models.map((m) => ({
+          value: m.id,
+          label: formatModelOptionLabel(m),
+        }));
+        if (displayOptModel && !modelOptions.some((o) => o.value === displayOptModel)) {
+          modelOptions.unshift({ value: displayOptModel, label: `◎ ${displayOptModel}` });
+        }
+        const availableEfforts = resolvedCat.effortsForModel(displayOptModel || resolvedCat.defaultModel);
+        const resolvedEfforts = availableEfforts.length > 0 ? availableEfforts : ['low', 'medium', 'high'];
+        const singleFixedEffort = resolvedEfforts.length === 1;
+        const effortOptions = resolvedEfforts.map((e) => {
+          const baseLabel = EFFORT_LABELS[e] || e;
+          return {
+            value: e,
+            label: singleFixedEffort ? `${baseLabel} (固定)` : baseLabel,
+          };
+        });
 
-                        <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
+        const applyOptimizerExecChange = async (
+          nextHarness: HarnessKind,
+          nextChannelId: string | null,
+          nextModel: string,
+          nextEffort: string,
+          nextHostId?: string | null,
+        ) => {
+          const resolvedNextHostId = nextHostId !== undefined ? nextHostId : displayOptHostId;
+          patchSelfOptBusy({ primaryModel: true });
+          setError(null);
+          setNotice(null);
 
-                        <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.55, overflowWrap: 'anywhere' }}>
-                          {aiSummary || run.summary}
-                        </div>
+          if (!isResidentProject && activeProjectId) {
+            try {
+              await learningsApi.upsertProjectOptimizer(activeProjectId, {
+                primaryExecutor: {
+                  hostId: nextChannelId ? null : (resolvedNextHostId ?? null),
+                  harness: nextHarness,
+                  channelId: nextChannelId,
+                  model: nextModel,
+                  effort: nextEffort,
+                },
+              });
+              setNotice(
+                `已更新项目「${projectName}」自优化执行模型：${nextHarness}/${nextModel} (${nextEffort})（不影响 CC-AGENT 常驻管家）`,
+              );
+              await refresh(false, activeProjectId);
+            } catch (err) {
+              setError(formatUiError(err, `更新项目「${projectName}」自优化模型失败`));
+            } finally {
+              patchSelfOptBusy({ primaryModel: false });
+            }
+            return;
+          }
 
-                        {lastMergeError?.message && (
-                          <Banner tone="amber">
-                            上次合入遇阻（沙箱已安全保留）：{lastMergeError.message}
-                          </Banner>
-                        )}
-
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <Badge tone={gate1?.passed === false ? 'red' : 'green'}>
-                            {gate1?.passed === false ? '✗' : '✓'} Gate 1 敏感文件
-                          </Badge>
-                          <Badge tone={gate2?.passed === false ? 'red' : 'green'}>
-                            {gate2?.passed === false ? '✗' : '✓'} Gate 2 不变量与测试保护
-                            {typeof gate2?.declarativeChecksRun === 'number' && gate2.declarativeChecksRun > 0
-                              ? ` (${gate2.declarativeChecksRun} 条学习门禁)`
-                              : ''}
-                          </Badge>
-                          <Badge tone={gate3?.passed === false ? 'amber' : 'green'}>
-                            {gate3?.passed === false ? '!' : '✓'} Gate 3 改动规模预算
-                          </Badge>
-                          <Badge
-                            tone={
-                              gate4?.passed
-                                ? 'green'
-                                : gate4?.reason === 'no_verify_commands_configured'
-                                  ? 'amber'
-                                  : 'red'
-                            }
-                          >
-                            {gate4?.passed
-                              ? '✓ Gate 4 可执行验证全绿'
-                              : gate4?.reason === 'no_verify_commands_configured'
-                                ? '! Gate 4 未配置验证命令'
-                                : '✗ Gate 4 验证未通过'}
-                          </Badge>
-                          {Array.isArray(gate4?.results) &&
-                            gate4!.results.map((vr, idx) => (
-                              <code
-                                key={`${run.id}-vr-${idx}`}
-                                className="mono"
-                                style={{
-                                  fontSize: 11,
-                                  padding: '1px 6px',
-                                  borderRadius: 4,
-                                  background: 'var(--well)',
-                                  color: vr.ok ? 'var(--green)' : 'var(--red)',
-                                }}
-                              >
-                                {vr.ok ? '✓' : '✗'} {vr.command}
-                              </code>
-                            ))}
-                        </div>
-
-                        {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
-                          <details style={{ fontSize: 11.5, color: 'var(--red)' }}>
-                            <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
-                              查看 Gate 2 违规明细 ({gate2!.violations.length})
-                            </summary>
-                            <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
-                              {gate2!.violations.map((v, idx) => (
-                                <div
-                                  key={`${run.id}-g2v-${idx}`}
-                                  style={{
-                                    padding: '5px 8px',
-                                    borderRadius: 6,
-                                    background: 'var(--well)',
-                                    color: 'var(--text)',
-                                    overflowWrap: 'anywhere',
-                                  }}
-                                >
-                                  {v}
-                                </div>
-                              ))}
-                            </div>
-                          </details>
-                        )}
-
-                        {touchedFiles.length > 0 && (
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                            <span style={{ fontSize: 11, color: 'var(--quiet)' }}>变更文件：</span>
-                            {touchedFiles.slice(0, 10).map((fp) => (
-                              <code
-                                key={fp}
-                                className="mono"
-                                style={{
-                                  fontSize: 11,
-                                  padding: '1px 6px',
-                                  borderRadius: 4,
-                                  background: 'var(--well)',
-                                  color: 'var(--text)',
-                                  maxWidth: '100%',
-                                  overflowWrap: 'anywhere',
-                                }}
-                              >
-                                {fp}
-                              </code>
-                            ))}
-                            {touchedFiles.length > 10 && (
-                              <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                                +{touchedFiles.length - 10} 个文件
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: 8,
-                            paddingTop: 4,
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              loading={loadingDiffRunId === run.id}
-                              loadingLabel="加载 Diff…"
-                              onClick={() => void toggleOptimizationRunDiff(run.id)}
-                            >
-                              {isDiffOpen ? '收起代码变更 Diff' : '查看代码变更 Diff'}
-                            </Button>
-                            {run.candidateTaskId && (
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => onOpenTask(run.candidateTaskId!)}
-                              >
-                                查看沙箱会话轨迹 →
-                              </Button>
-                            )}
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="ghost"
-                              disabled={Boolean(evolutionBusy)}
-                              onClick={() =>
-                                setShowRejectNoteRunId((prev) => (prev === run.id ? null : run.id))
-                              }
-                            >
-                              {isRejectNoteOpen ? '收起驳回说明' : '附说明驳回'}
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="danger"
-                              data-tip={
-                                discardRunConfirm.armedKey === `queue:${run.id}`
-                                  ? '3.5 秒内再次点击确认丢弃，按 Esc 取消'
-                                  : undefined
-                              }
-                              loading={evolutionBusy === `discard:${run.id}`}
-                              loadingLabel="丢弃中…"
-                              disabled={Boolean(evolutionBusy)}
-                              onClick={() =>
-                                discardRunConfirm.trigger(`queue:${run.id}`, () =>
-                                  handleDisposeOptimizationRun(run, 'discard', rejectNoteVal),
-                                )
-                              }
-                            >
-                              {discardRunConfirm.armedKey === `queue:${run.id}`
-                                ? '确认驳回丢弃？'
-                                : '驳回并丢弃沙箱'}
-                            </Button>
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="primary"
-                              loading={evolutionBusy === `merge:${run.id}`}
-                              loadingLabel="合入中…"
-                              disabled={Boolean(evolutionBusy)}
-                              onClick={() => void handleDisposeOptimizationRun(run, 'merge')}
-                            >
-                              批准并合入主分支
-                            </Button>
-                          </div>
-                        </div>
-
-                        {isRejectNoteOpen && (
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              flexWrap: 'wrap',
-                              gap: 8,
-                              paddingTop: 4,
-                            }}
-                          >
-                            <input
-                              className="cc-input"
-                              aria-label="驳回优化提案原因"
-                              style={{ flex: '1 1 220px', minWidth: 0 }}
-                              value={rejectNoteVal}
-                              onChange={(e) =>
-                                setRejectNoteByRunId((prev) => ({
-                                  ...prev,
-                                  [run.id]: e.target.value,
-                                }))
-                              }
-                              placeholder="填写驳回原因（将记录到防重复黑名单并反哺自进化记忆）…"
-                              onKeyDown={(e) => {
-                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                                if (e.key === 'Escape') {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  setShowRejectNoteRunId(null);
-                                  return;
-                                }
-                                if (e.key === 'Enter' && !e.shiftKey && rejectNoteVal.trim()) {
-                                  e.preventDefault();
-                                  void handleDisposeOptimizationRun(run, 'discard', rejectNoteVal);
-                                }
-                              }}
-                            />
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="danger"
-                              loading={evolutionBusy === `discard:${run.id}`}
-                              loadingLabel="提交中…"
-                              disabled={Boolean(evolutionBusy) || !rejectNoteVal.trim()}
-                              onClick={() =>
-                                void handleDisposeOptimizationRun(run, 'discard', rejectNoteVal)
-                              }
-                            >
-                              提交驳回并丢弃
-                            </Button>
-                          </div>
-                        )}
-
-                        {isDiffOpen && renderOptimizationDiffBox(run.id)}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {selfOptStatus?.latestResidentTurn && (
-                <div
-                  style={{
-                    display: 'grid',
-                    gap: 6,
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    background: 'var(--panel)',
-                    border: '1px solid var(--hair)',
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-                        最近常驻管家巡检与修复回执
-                      </span>
-                      <Badge
-                        tone={
-                          optTaskMeta?.status === 'running' ||
-                          selfOptStatus.latestResidentTurn.status === 'running'
-                            ? 'purple'
-                            : selfOptStatus.latestResidentTurn.status === 'failed' ||
-                                selfOptStatus.latestResidentTurn.status === 'interrupted'
-                              ? 'amber'
-                              : 'green'
-                        }
-                      >
-                        {optTaskMeta?.status === 'running' ||
-                        selfOptStatus.latestResidentTurn.status === 'running'
-                          ? '巡检修复进行中'
-                          : selfOptStatus.latestResidentTurn.status === 'failed' ||
-                              selfOptStatus.latestResidentTurn.status === 'interrupted'
-                            ? '上次会话中断/失败'
-                            : '已完成巡检收口'}
-                      </Badge>
-                      <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                        {selfOptStatus.latestResidentTurn.harness}/{selfOptStatus.latestResidentTurn.model}
-                      </code>
-                      <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                        {formatDateTimeSafe(
-                          selfOptStatus.latestResidentTurn.endedAt ||
-                            selfOptStatus.latestResidentTurn.startedAt,
-                        )}
-                      </span>
-                    </div>
-                    {optTaskMeta?.id && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => onOpenTask(optTaskMeta.id)}
-                      >
-                        查看完整修复记录 →
-                      </Button>
-                    )}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: 'var(--text)',
-                      lineHeight: 1.5,
-                      overflowWrap: 'anywhere',
-                    }}
-                  >
-                    {selfOptStatus.latestResidentTurn.summaryExcerpt ||
-                      (optTaskMeta?.status === 'running'
-                        ? `正在执行 ${selfOptStatus?.auditDimensions?.length ?? 6} 维源码、界面体验、边界压测与回归验证，完成后将自动回填修复摘要…`
-                        : '暂无文本摘要，点击右侧进入常驻会话查看完整工具执行轨迹。')}
-                  </div>
-                </div>
-              )}
-
-              <div
-                style={{
-                  display: 'grid',
-                  gap: 8,
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  background: 'var(--well)',
-                  border: '1px solid var(--hair)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-                      通用多项目自优化控制台（隔离 Worktree 四重门禁）
-                    </span>
-                    <Badge tone={selfOptStatus?.projectConfig?.disposalPolicy === 'review_card' ? 'purple' : 'green'}>
-                      {selfOptStatus?.projectConfig?.disposalPolicy === 'review_card'
-                        ? '门禁通过后生成提案卡'
-                        : '全绿自动合入主分支'}
-                    </Badge>
-                    <Badge tone={(selfOptStatus?.projectConfig?.uiDisposalPolicy ?? 'review_card') === 'review_card' ? 'purple' : 'blue'}>
-                      {(selfOptStatus?.projectConfig?.uiDisposalPolicy ?? 'review_card') === 'review_card'
-                        ? '显性 UI：预览卡确认'
-                        : '显性 UI：全绿自动合入'}
-                    </Badge>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      loading={evolutionBusy === 'synth-bench'}
-                      loadingLabel="合成基准中…"
-                      disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
-                      onClick={async () => {
-                        const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-                        if (!pid) return;
-                        setEvolutionBusy('synth-bench');
-                        setError(null);
-                        setNotice(null);
-                        try {
-                          const res = await learningsApi.synthesizeProjectBench(pid);
-                          setNotice(
-                            `已合成项目热力图与不变量基准（分析 ${res.config.hotspotSummary.commitsAnalyzed} 次提交，验证命令 ${res.config.verifyCommands.length} 条）`,
-                          );
-                          await refresh(false, pid);
-                        } catch (err) {
-                          setError(formatUiError(err, '合成项目历史基准失败'));
-                        } finally {
-                          setEvolutionBusy(null);
-                        }
-                      }}
-                    >
-                      合成热力图与不变量
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="primary"
-                      loading={evolutionBusy === 'isolated-run'}
-                      loadingLabel="启动沙箱…"
-                      disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
-                      onClick={async () => {
-                        const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-                        if (!pid) return;
-                        setEvolutionBusy('isolated-run');
-                        setError(null);
-                        setNotice(null);
-                        try {
-                          const res = await learningsApi.triggerProjectOptimizationRun(pid);
-                          setNotice(
-                            `已启动隔离 Worktree 自优化沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}，完成后自动运行四重门禁）`,
-                          );
-                          await refresh(false, pid);
-                        } catch (err) {
-                          setError(formatUiError(err, '启动隔离 Worktree 巡检失败'));
-                        } finally {
-                          setEvolutionBusy(null);
-                        }
-                      }}
-                    >
-                      启动隔离 Worktree 巡检
-                    </Button>
-                  </div>
-                </div>
-
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
-                    gap: 8,
-                  }}
-                >
-                  <StudioSelect
-                    ariaLabel="选择自优化目标项目"
-                    value={selectedOptProjectId || selfOptStatus?.project?.id || ''}
-                    disabled={isGlobalActionBusy}
-                    searchable
-                    searchPlaceholder="搜索项目名称…"
-                    onChange={(nextPid) => {
-                      setSelectedOptProjectId(nextPid);
-                      setShowAllFindings(false);
-                      void refresh(false, nextPid);
-                    }}
-                    options={managedProjectOptions}
-                  />
-                  <StudioSelect
-                    ariaLabel="选择项目自优化合入策略"
-                    value={selfOptStatus?.projectConfig?.disposalPolicy ?? 'auto_merge_low_risk'}
-                    disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
-                    onChange={async (val) => {
-                      const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-                      if (!pid) return;
-                      setEvolutionBusy('update-proj-policy');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        await learningsApi.upsertProjectOptimizer(pid, {
-                          disposalPolicy: val as 'auto_merge_low_risk' | 'review_card',
-                          enabled: true,
-                        });
-                        setNotice(
-                          val === 'auto_merge_low_risk'
-                            ? '已设为「全绿自动合入」：四重门禁全绿即自动合入主分支'
-                            : '已设为「待确认提案卡」：四重门禁通过后等待你一键合入',
-                        );
-                        await refresh(false, pid);
-                      } catch (err) {
-                        setError(formatUiError(err, '更新项目自优化合入策略失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                    options={[
-                      { value: 'auto_merge_low_risk', label: '全绿自动合入 (auto_merge_low_risk)' },
-                      { value: 'review_card', label: '门禁通过待人工确认 (review_card)' },
-                    ]}
-                  />
-                  <StudioSelect
-                    ariaLabel="选择显性界面与交互变更合入策略"
-                    value={selfOptStatus?.projectConfig?.uiDisposalPolicy ?? 'review_card'}
-                    disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
-                    onChange={async (val) => {
-                      const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-                      if (!pid) return;
-                      setEvolutionBusy('update-ui-policy');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        await learningsApi.upsertProjectOptimizer(pid, {
-                          uiDisposalPolicy: val as 'auto_merge_low_risk' | 'review_card',
-                          enabled: true,
-                        });
-                        setNotice(
-                          val === 'review_card'
-                            ? '已设为「显性 UI 变更生成预览确认卡」：前端界面/交互升级过门禁后等你一眼审查 Diff 再合入，后端/底层防御仍按主策略运行'
-                            : '已设为「显性 UI 变更全绿自动合入」：显性界面与交互升级通过四重门禁后将直接自动合入主分支',
-                        );
-                        await refresh(false, pid);
-                      } catch (err) {
-                        setError(formatUiError(err, '更新显性 UI 变更策略失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                    options={[
-                      { value: 'review_card', label: '显性 UI：生成预览确认卡 (推荐)' },
-                      { value: 'auto_merge_low_risk', label: '显性 UI：全绿直接自动合入' },
-                    ]}
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    disabled={Boolean(evolutionBusy) || !(selectedOptProjectId || selfOptStatus?.project?.id)}
-                    onClick={async () => {
-                      const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-                      if (!pid) return;
-                      const nextEnabled = !(selfOptStatus?.projectConfig?.enabled ?? true);
-                      setEvolutionBusy('toggle-proj-opt');
-                      setError(null);
-                      setNotice(null);
-                      try {
-                        await learningsApi.upsertProjectOptimizer(pid, { enabled: nextEnabled });
-                        setNotice(nextEnabled ? '已为当前项目启用定时自优化管家' : '已暂停当前项目的定时自优化');
-                        await refresh(false, pid);
-                      } catch (err) {
-                        setError(formatUiError(err, '切换项目自优化开关失败'));
-                      } finally {
-                        setEvolutionBusy(null);
-                      }
-                    }}
-                  >
-                    {(selfOptStatus?.projectConfig?.enabled ?? true) ? '本项目自优化：已开启' : '本项目自优化：已暂停'}
-                  </Button>
-                </div>
-
-                {selfOptStatus?.projectConfig && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11.5, color: 'var(--dim)' }}>
-                    <span>门禁验证命令：</span>
-                    {selfOptStatus.projectConfig.verifyCommands.length > 0 ? (
-                      selfOptStatus.projectConfig.verifyCommands.map((cmd) => (
-                        <code key={cmd} className="mono" style={{ padding: '1px 5px', borderRadius: 4, background: 'var(--panel)' }}>
-                          {cmd}
-                        </code>
-                      ))
-                    ) : (
-                      <span>尚未配置（点「合成热力图与不变量」自动探测）</span>
-                    )}
-                    {selfOptStatus.projectConfig.hotspotSummary.topDirectories.slice(0, 3).map((h) => (
-                      <Badge key={h.path} tone="amber">
-                        热点 {h.path} ({h.fixCommits}修)
-                      </Badge>
-                    ))}
-                  </div>
-                )}
-
-                {(selfOptStatus?.projectConfig?.disposalPolicy === 'review_card' ||
-                  hasActiveOptRun ||
-                  pendingReviewRuns.length > 0) && (() => {
-                  const latestOpt = optimizationRuns[0] ?? null;
-                  const stageIdx =
-                    pendingReviewRuns.length > 0
-                      ? 3
-                      : latestOpt?.status === 'verifying'
-                        ? 2
-                        : latestOpt?.status === 'running'
-                          ? 1
-                          : latestOpt?.status === 'merged_manual' || latestOpt?.status === 'auto_merged'
-                            ? 4
-                            : 0;
-                  const stages = [
-                    { idx: 1, label: '① 隔离沙箱巡检' },
-                    { idx: 2, label: '② 四重组合门禁' },
-                    { idx: 3, label: '③ 人工审查 Diff 确认' },
-                    { idx: 4, label: '④ 合入主分支并回收' },
-                  ];
-                  return (
-                    <div
-                      data-testid="optimization-confirm-pipeline"
-                      style={{
-                        display: 'grid',
-                        gap: 6,
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: 'var(--panel)',
-                        border: '1px solid var(--hair)',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
-                          人工确认闭环流程：
-                        </span>
-                        {stages.map((st) => {
-                          const isCurrent = stageIdx === st.idx;
-                          const isDone = stageIdx > st.idx;
-                          return (
-                            <Badge
-                              key={st.idx}
-                              tone={isCurrent ? 'purple' : isDone ? 'green' : 'default'}
-                            >
-                              {isDone ? `✓ ${st.label}` : st.label}
-                            </Badge>
-                          );
-                        })}
-                        {hasActiveOptRun && <Badge tone="amber">实时轮询同步中…</Badge>}
-                      </div>
-                      <span style={{ fontSize: 11.5, color: 'var(--dim)', lineHeight: 1.45 }}>
-                        当前策略下，点击「立即全局扫描优化」或「启动隔离 Worktree 巡检」均会在独立沙箱分支执行；通过四重门禁后自动在此处与顶部全局审批中心生成确认提案，未经你点击「批准并合入主分支」绝不改动主目录。
-                      </span>
-                      {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'gate_failed' && (() => {
-                        const g4 = (latestOpt.gateReport?.gate4Verifiers ?? null) as {
-                          results?: Array<{ command?: string; ok?: boolean; excerpt?: string }>;
-                        } | null;
-                        const failedCmd = Array.isArray(g4?.results)
-                          ? g4!.results.find((r) => !r.ok)
-                          : null;
-                        return (
-                          <Banner tone="amber">
-                            <div style={{ display: 'grid', gap: 4 }}>
-                              <span>
-                                最近一次隔离巡检（{latestOpt.auditDimension}）未进入人工确认：{latestOpt.summary}
-                              </span>
-                              {failedCmd?.excerpt && (
-                                <code className="mono" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>
-                                  {failedCmd.command ? `[${failedCmd.command}] ` : ''}
-                                  {failedCmd.excerpt.slice(0, 260)}
-                                </code>
-                              )}
-                            </div>
-                          </Banner>
-                        );
-                      })()}
-                      {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'clean_noop' && (
-                        <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          最近一次隔离巡检（{latestOpt.auditDimension}）未产生代码变更（仓库健康或无需修改），因此无需人工确认合入。
-                        </span>
-                      )}
-                    </div>
-                  );
-                })()}
-
-                {(() => {
-                  const sixRoleRun =
-                    optimizationRuns.find(
-                      (r) =>
-                        (r.status === 'running' || r.status === 'verifying') &&
-                        (r.stages?.length ?? 0) > 0,
-                    ) ??
-                    optimizationRuns.find((r) => (r.stages?.length ?? 0) > 0) ??
-                    null;
-                  return sixRoleRun ? (
-                    <SixRolePipelinePanel run={sixRoleRun} onOpenTask={onOpenTask} />
-                  ) : null;
-                })()}
-
-                {selfOptStatus?.featureTree && selfOptStatus.featureTree.domains.length > 0 && (
-                  <FeatureTreePanel
-                    featureTree={selfOptStatus.featureTree}
-                    latestRun={optimizationRuns[0] ?? null}
-                    busyKey={evolutionBusy}
-                    hasActiveRun={hasActiveOptRun}
-                    onRunNextAuto={() => handleRunFeatureTree()}
-                    onRunDomain={(dom) => handleRunFeatureTree({ domain: dom })}
-                    onRunNode={(node) => handleRunFeatureTree({ node })}
-                    onSyncTree={() => handleSyncFeatureTree()}
-                  />
-                )}
-
-                <div
-                  data-testid="optimization-findings-backlog"
-                  style={{
-                    display: 'grid',
-                    gap: 8,
-                    padding: '9px 10px',
-                    borderRadius: 8,
-                    background: 'var(--panel)',
-                    border: '1px solid var(--hair)',
-                    minWidth: 0,
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: 6,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-                        待优化问题池（扫修分离 Backlog）
-                      </span>
-                      <Badge tone={(findingsSummary?.open ?? 0) > 0 ? 'purple' : 'default'}>
-                        待修 {findingsSummary?.open ?? 0}
-                      </Badge>
-                      {(findingsSummary?.openBySurface?.ui_ux ?? 0) > 0 && (
-                        <Badge tone="purple">🎨 界面/交互 {findingsSummary!.openBySurface.ui_ux}</Badge>
-                      )}
-                      {(findingsSummary?.inProgress ?? 0) > 0 && (
-                        <Badge tone="amber">修复中 {findingsSummary!.inProgress}</Badge>
-                      )}
-                      {(findingsSummary?.resolved ?? 0) > 0 && (
-                        <Badge tone="green">已解决 {findingsSummary!.resolved}</Badge>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        loading={evolutionBusy === 'broad-discovery'}
-                        loadingLabel="扫描入池中…"
-                        disabled={
-                          Boolean(evolutionBusy) ||
-                          hasActiveOptRun ||
-                          !(selectedOptProjectId || selfOptStatus?.project?.id)
-                        }
-                        onClick={() => void handleTriggerBroadDiscovery()}
-                      >
-                        全仓深度扫描入池
-                      </Button>
-                      {(findingsSummary?.open ?? 0) > 0 && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="primary"
-                          loading={Boolean(evolutionBusy && evolutionBusy.startsWith('repair-finding:'))}
-                          loadingLabel="沙箱启动中…"
-                          disabled={
-                            Boolean(evolutionBusy) ||
-                            hasActiveOptRun ||
-                            !(selectedOptProjectId || selfOptStatus?.project?.id)
-                          }
-                          onClick={() => {
-                            const openPool = optimizationFindings.filter((f) => f.status === 'open');
-                            const topLead = openPool[0];
-                            if (!topLead) return;
-                            const batchIds = openPool
-                              .filter((f) => f.disposalTrack === topLead.disposalTrack)
-                              .slice(0, 2)
-                              .map((f) => f.id);
-                            void handleRepairFindings(batchIds, topLead.auditDimension);
-                          }}
-                        >
-                          按优先级沙箱修复下一批
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    {(
-                      [
-                        { key: 'open', label: `待修复 (${findingsSummary?.open ?? 0})` },
-                        { key: 'in_progress', label: `修复中 (${findingsSummary?.inProgress ?? 0})` },
-                        { key: 'resolved', label: `已解决 (${findingsSummary?.resolved ?? 0})` },
-                        { key: 'dismissed', label: `已忽略 (${findingsSummary?.dismissed ?? 0})` },
-                        { key: 'all', label: `全部 (${findingsSummary?.total ?? optimizationFindings.length})` },
-                      ] as const
-                    ).map((st) => (
-                      <Button
-                        key={st.key}
-                        type="button"
-                        size="sm"
-                        variant={findingStatusFilter === st.key ? 'primary' : 'ghost'}
-                        onClick={() => setFindingStatusFilter(st.key)}
-                      >
-                        {st.label}
-                      </Button>
-                    ))}
-                    <span style={{ color: 'var(--hair)' }}>|</span>
-                    {(
-                      [
-                        { key: 'all', label: '全维度' },
-                        { key: 'ui_ux', label: '🎨 界面/交互' },
-                        { key: 'cloud', label: '☁️ Cloud' },
-                        { key: 'host', label: '⚙️ Go Host' },
-                        { key: 'boundary', label: '🛡️ 六维边界' },
-                        { key: 'tests', label: '🧪 测试缺口' },
-                      ] as const
-                    ).map((sf) => (
-                      <Button
-                        key={sf.key}
-                        type="button"
-                        size="sm"
-                        variant={findingSurfaceFilter === sf.key ? 'primary' : 'ghost'}
-                        onClick={() => setFindingSurfaceFilter(sf.key)}
-                      >
-                        {sf.label}
-                      </Button>
-                    ))}
-                  </div>
-
-                  {filteredFindings.length === 0 ? (
-                    <div style={{ fontSize: 11.5, color: 'var(--dim)', padding: '4px 2px', lineHeight: 1.5 }}>
-                      {optimizationFindings.length === 0
-                        ? '问题池暂无沉淀条目。点击「全仓深度扫描入池」即可一次性横跨界面交互、Cloud、Go Host 与六维边界扫描出 8–14 项带源码实证的待修问题，随后分批进隔离沙箱闭环修复。'
-                        : '当前筛选条件下暂无匹配问题条目。'}
-                    </div>
-                  ) : (
-                    <div style={{ display: 'grid', gap: 6 }}>
-                      {(showAllFindings ? filteredFindings : filteredFindings.slice(0, 12)).map((finding) => {
-                        const surfaceMeta = formatFindingSurfaceMeta(finding.surface);
-                        const sevMeta = formatFindingSeverityMeta(finding.severity);
-                        return (
-                          <div
-                            key={finding.id}
-                            data-testid={`opt-finding-${finding.id}`}
-                            style={{
-                              display: 'grid',
-                              gap: 5,
-                              padding: '8px 10px',
-                              borderRadius: 6,
-                              background: 'var(--well)',
-                              border: '1px solid var(--hair)',
-                              minWidth: 0,
-                            }}
-                          >
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                flexWrap: 'wrap',
-                                gap: 6,
-                              }}
-                            >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
-                                <Badge tone={sevMeta.tone}>{sevMeta.label}</Badge>
-                                <Badge tone={surfaceMeta.tone}>{surfaceMeta.label}</Badge>
-                                <Badge tone={finding.disposalTrack === 'ui_review_card' ? 'purple' : 'green'}>
-                                  {finding.disposalTrack === 'ui_review_card' ? '预览确认合入' : '全绿自动合入'}
-                                </Badge>
-                                {finding.status === 'in_progress' && <Badge tone="amber">沙箱修复中</Badge>}
-                                {finding.status === 'resolved' && (
-                                  <Badge tone="green">
-                                    已解决{finding.resolvedCommitSha ? ` #${finding.resolvedCommitSha.slice(0, 8)}` : ''}
-                                  </Badge>
-                                )}
-                                {finding.status === 'dismissed' && <Badge tone="default">已忽略</Badge>}
-                                {finding.attemptCount >= 3 && finding.status === 'open' && (
-                                  <Badge tone="red">多次门禁未过 · 建议手动审查</Badge>
-                                )}
-                              </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                                {finding.status === 'open' && (
-                                  <>
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      variant="primary"
-                                      loading={evolutionBusy === `repair-finding:${finding.id}`}
-                                      loadingLabel="启动沙箱…"
-                                      disabled={Boolean(evolutionBusy) || hasActiveOptRun}
-                                      onClick={() =>
-                                        void handleRepairFindings([finding.id], finding.auditDimension)
-                                      }
-                                    >
-                                      立即沙箱修复
-                                    </Button>
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      variant="ghost"
-                                      loading={evolutionBusy === `finding-status:${finding.id}`}
-                                      disabled={Boolean(evolutionBusy)}
-                                      onClick={() => void handleUpdateFindingStatus(finding, 'dismissed')}
-                                    >
-                                      忽略
-                                    </Button>
-                                  </>
-                                )}
-                                {finding.status === 'dismissed' && (
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="ghost"
-                                    loading={evolutionBusy === `finding-status:${finding.id}`}
-                                    disabled={Boolean(evolutionBusy)}
-                                    onClick={() => void handleUpdateFindingStatus(finding, 'open')}
-                                  >
-                                    重新打开
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)', overflowWrap: 'anywhere' }}>
-                              {finding.title}
-                            </div>
-                            {finding.description && finding.description !== finding.title && (
-                              <div style={{ fontSize: 11.5, color: 'var(--text)', lineHeight: 1.48, overflowWrap: 'anywhere' }}>
-                                {finding.description}
-                              </div>
-                            )}
-                            {finding.evidence && (
-                              <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
-                                源码实证：{finding.evidence}
-                              </div>
-                            )}
-                            {finding.lastError && finding.status === 'open' && (
-                              <div style={{ fontSize: 11, color: 'var(--red)', overflowWrap: 'anywhere' }}>
-                                上次未合入原因：{finding.lastError}
-                              </div>
-                            )}
-                            {finding.filePaths.length > 0 && (
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                                {finding.filePaths.slice(0, 6).map((fp) => (
-                                  <code
-                                    key={fp}
-                                    className="mono"
-                                    style={{
-                                      fontSize: 10.5,
-                                      padding: '1px 5px',
-                                      borderRadius: 4,
-                                      background: 'var(--panel)',
-                                      color: 'var(--dim)',
-                                      maxWidth: '100%',
-                                      overflowWrap: 'anywhere',
-                                    }}
-                                  >
-                                    {fp}
-                                  </code>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                      {filteredFindings.length > 12 && (
-                        <div
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            flexWrap: 'wrap',
-                            gap: 6,
-                            paddingTop: 2,
-                          }}
-                        >
-                          <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                            {showAllFindings
-                              ? `已显示全部 ${filteredFindings.length} 条问题`
-                              : `当前显示前 12 条（共 ${filteredFindings.length} 条匹配问题）`}
-                          </span>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => setShowAllFindings((prev) => !prev)}
-                          >
-                            {showAllFindings ? '收起问题列表' : `展开全部 (${filteredFindings.length})`}
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {(selfOptStatus?.optimizationRuns?.length ?? 0) > 0 && (
-                  <div
-                    data-testid="optimization-runs-history"
-                    style={{ display: 'grid', gap: 6, paddingTop: 6, borderTop: '1px dashed var(--hair)', minWidth: 0 }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 6,
-                      }}
-                    >
-                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
-                        隔离沙箱演化与四重门禁记录 ({filteredOptRuns.length}/{selfOptStatus!.optimizationRuns!.length})
-                      </span>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                        {(
-                          [
-                            { key: 'all', label: '全部记录' },
-                            { key: 'ui_ux', label: '🎨 含界面/交互' },
-                            { key: 'broad_discovery', label: '全仓广度扫描' },
-                            { key: 'gate_failed', label: '门禁拦截' },
-                          ] as const
-                        ).map((rf) => (
-                          <Button
-                            key={rf.key}
-                            type="button"
-                            size="sm"
-                            variant={optRunFilter === rf.key ? 'primary' : 'ghost'}
-                            onClick={() => setOptRunFilter(rf.key)}
-                          >
-                            {rf.label}
-                          </Button>
-                        ))}
-                      </div>
-                    </div>
-                    {(showAllOptRuns ? filteredOptRuns : filteredOptRuns.slice(0, 6)).map((run) => {
-                      const badgeMeta = formatOptRunStatus(run.status, run.runKind);
-                      const modTags = deriveRunModuleTagsFallback(run);
-                      const touchedFiles = deriveRunTouchedFilesFallback(run);
-                      const aiSummaryText = deriveRunAiSummaryFallback(run);
-                      const canViewDiff =
-                        run.runKind !== 'broad_discovery' &&
-                        (run.touchedFilesCount > 0 ||
-                          touchedFiles.length > 0 ||
-                          Boolean(run.mergedCommitSha) ||
-                          run.status === 'review_ready');
-                      const isDiffOpen = expandedDiffRunId === run.id;
-                      const pendingApproval = run.pendingToolApproval ?? null;
-                      return (
-                        <div
-                          key={run.id}
-                          data-testid={`opt-run-row-${run.id}`}
-                          style={{
-                            display: 'grid',
-                            gap: 6,
-                            padding: '8px 10px',
-                            borderRadius: 6,
-                            background: 'var(--panel)',
-                            border: pendingApproval
-                              ? '1.5px solid var(--amber, var(--accent))'
-                              : '1px solid var(--hair)',
-                            fontSize: 11.5,
-                            minWidth: 0,
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              flexWrap: 'wrap',
-                              gap: 6,
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
-                              <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
-                              {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
-                              <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                                {run.auditDimension} · {run.harness}/{run.model}
-                              </code>
-                              <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
-                              {modTags.map((tag) => {
-                                const tm = formatModuleTagMeta(tag);
-                                return (
-                                  <Badge key={tag} tone={tm.tone}>
-                                    {tm.label}
-                                  </Badge>
-                                );
-                              })}
-                              {(run.resolvedFindingIds?.length ?? 0) > 0 && (
-                                <Badge tone="green">消纳问题池 {run.resolvedFindingIds!.length} 项</Badge>
-                              )}
-                              {(run.discoveredFindingsCount ?? 0) > 0 && (
-                                <Badge tone="blue">新入池 +{run.discoveredFindingsCount}</Badge>
-                              )}
-                              {run.touchedFilesCount > 0 && (
-                                <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
-                                  {run.touchedFilesCount} 文件 ·{' '}
-                                  <span style={{ color: 'var(--green)' }}>+{run.additions}</span>/
-                                  <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
-                                </span>
-                              )}
-                              {run.mergedCommitSha && (
-                                <code className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                                  #{run.mergedCommitSha.slice(0, 8)}
-                                </code>
-                              )}
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              {canViewDiff && (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="ghost"
-                                  loading={loadingDiffRunId === run.id}
-                                  loadingLabel="加载 Diff…"
-                                  onClick={() => void toggleOptimizationRunDiff(run.id)}
-                                >
-                                  {isDiffOpen ? '收起变更 Diff' : '查看变更 Diff'}
-                                </Button>
-                              )}
-                              {run.candidateTaskId &&
-                                (run.status === 'running' ||
-                                  run.status === 'verifying' ||
-                                  run.status === 'review_ready') && (
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="ghost"
-                                    onClick={() => onOpenTask(run.candidateTaskId!)}
-                                  >
-                                    查看沙箱
-                                  </Button>
-                                )}
-                              {run.status === 'review_ready' && (
-                                <>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="primary"
-                                    loading={evolutionBusy === `merge:${run.id}`}
-                                    loadingLabel="合入中…"
-                                    disabled={Boolean(evolutionBusy)}
-                                    onClick={() => void handleDisposeOptimizationRun(run, 'merge')}
-                                  >
-                                    一键合入主分支
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="ghost"
-                                    disabled={Boolean(evolutionBusy)}
-                                    onClick={() =>
-                                      setShowHistoryRejectNoteRunId((prev) =>
-                                        prev === run.id ? null : run.id,
-                                      )
-                                    }
-                                  >
-                                    {showHistoryRejectNoteRunId === run.id
-                                      ? '收起驳回说明'
-                                      : '附说明驳回'}
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant={
-                                      discardRunConfirm.armedKey === `hist:${run.id}`
-                                        ? 'danger'
-                                        : 'ghost'
-                                    }
-                                    data-tip={
-                                      discardRunConfirm.armedKey === `hist:${run.id}`
-                                        ? '3.5 秒内再次点击确认丢弃，按 Esc 取消'
-                                        : undefined
-                                    }
-                                    loading={evolutionBusy === `discard:${run.id}`}
-                                    loadingLabel="丢弃中…"
-                                    disabled={Boolean(evolutionBusy)}
-                                    onClick={() =>
-                                      discardRunConfirm.trigger(`hist:${run.id}`, () =>
-                                        handleDisposeOptimizationRun(
-                                          run,
-                                          'discard',
-                                          rejectNoteByRunId[run.id],
-                                        ),
-                                      )
-                                    }
-                                  >
-                                    {discardRunConfirm.armedKey === `hist:${run.id}`
-                                      ? '确认丢弃？'
-                                      : '丢弃沙箱'}
-                                  </Button>
-                                </>
-                              )}
-                            </div>
-                          </div>
-
-                          {run.status === 'review_ready' &&
-                            showHistoryRejectNoteRunId === run.id && (
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  flexWrap: 'wrap',
-                                  gap: 8,
-                                  paddingTop: 2,
-                                }}
-                              >
-                                <input
-                                  className="cc-input"
-                                  aria-label="驳回沙箱运行原因"
-                                  style={{ flex: '1 1 200px', minWidth: 0 }}
-                                  value={rejectNoteByRunId[run.id] ?? ''}
-                                  onChange={(e) =>
-                                    setRejectNoteByRunId((prev) => ({
-                                      ...prev,
-                                      [run.id]: e.target.value,
-                                    }))
-                                  }
-                                  placeholder="填写驳回原因（记录至防重复黑名单并反哺记忆）…"
-                                  onKeyDown={(e) => {
-                                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                                    if (e.key === 'Escape') {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      setShowHistoryRejectNoteRunId(null);
-                                      return;
-                                    }
-                                    const noteText = (rejectNoteByRunId[run.id] ?? '').trim();
-                                    if (e.key === 'Enter' && !e.shiftKey && noteText) {
-                                      e.preventDefault();
-                                      void handleDisposeOptimizationRun(run, 'discard', noteText);
-                                    }
-                                  }}
-                                />
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="danger"
-                                  loading={evolutionBusy === `discard:${run.id}`}
-                                  loadingLabel="提交中…"
-                                  disabled={
-                                    Boolean(evolutionBusy) ||
-                                    !(rejectNoteByRunId[run.id] ?? '').trim()
-                                  }
-                                  onClick={() =>
-                                    void handleDisposeOptimizationRun(
-                                      run,
-                                      'discard',
-                                      rejectNoteByRunId[run.id],
-                                    )
-                                  }
-                                >
-                                  提交驳回并丢弃
-                                </Button>
-                              </div>
-                            )}
-
-                          {pendingApproval && (
-                            <div
-                              data-testid="sandbox-pending-approval-banner"
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                flexWrap: 'wrap',
-                                gap: 8,
-                                padding: '7px 9px',
-                                borderRadius: 6,
-                                background: 'var(--well)',
-                                border: '1px solid var(--amber, var(--accent))',
-                              }}
-                            >
-                              <div style={{ display: 'grid', gap: 2, minWidth: 0, flex: '1 1 220px' }}>
-                                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
-                                  沙箱等待工具权限审批：{pendingApproval.title}
-                                </span>
-                                {pendingApproval.commandText && (
-                                  <code
-                                    className="mono"
-                                    style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}
-                                  >
-                                    {pendingApproval.commandText.slice(0, 220)}
-                                  </code>
-                                )}
-                              </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="primary"
-                                  loading={evolutionBusy === `tool-approve:${run.id}:allow_once`}
-                                  loadingLabel="批准中…"
-                                  disabled={Boolean(evolutionBusy)}
-                                  onClick={() =>
-                                    void handleSandboxToolApproval(
-                                      pendingApproval.approvalId,
-                                      'allow_once',
-                                      run.id,
-                                    )
-                                  }
-                                >
-                                  批准本次执行
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="danger"
-                                  loading={evolutionBusy === `tool-approve:${run.id}:deny`}
-                                  loadingLabel="拒绝中…"
-                                  disabled={Boolean(evolutionBusy)}
-                                  onClick={() =>
-                                    void handleSandboxToolApproval(
-                                      pendingApproval.approvalId,
-                                      'deny',
-                                      run.id,
-                                    )
-                                  }
-                                >
-                                  拒绝
-                                </Button>
-                              </div>
-                            </div>
-                          )}
-
-                          <div style={{ color: 'var(--text)', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-                            {aiSummaryText || run.summary}
-                          </div>
-                          {aiSummaryText && run.summary && !run.summary.includes(aiSummaryText.slice(0, 24)) && (
-                            <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
-                              执行状态：{run.summary}
-                            </div>
-                          )}
-
-                          {(() => {
-                            const histGate2 = (run.gateReport?.gate2Invariants ?? null) as {
-                              violations?: string[];
-                            } | null;
-                            if (!Array.isArray(histGate2?.violations) || histGate2.violations.length === 0) {
-                              return null;
-                            }
-                            return (
-                              <details style={{ fontSize: 11.5, color: 'var(--red)' }}>
-                                <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
-                                  查看 Gate 2 违规明细 ({histGate2.violations.length})
-                                </summary>
-                                <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
-                                  {histGate2.violations.map((v, idx) => (
-                                    <div
-                                      key={`${run.id}-hg2v-${idx}`}
-                                      style={{
-                                        padding: '5px 8px',
-                                        borderRadius: 6,
-                                        background: 'var(--well)',
-                                        color: 'var(--text)',
-                                        overflowWrap: 'anywhere',
-                                      }}
-                                    >
-                                      {v}
-                                    </div>
-                                  ))}
-                                </div>
-                              </details>
-                            );
-                          })()}
-
-                          {touchedFiles.length > 0 && (
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-                              {touchedFiles.slice(0, 8).map((fp) => (
-                                <code
-                                  key={fp}
-                                  className="mono"
-                                  style={{
-                                    fontSize: 10.5,
-                                    padding: '1px 5px',
-                                    borderRadius: 4,
-                                    background: 'var(--well)',
-                                    color: 'var(--dim)',
-                                    maxWidth: '100%',
-                                    overflowWrap: 'anywhere',
-                                  }}
-                                >
-                                  {fp}
-                                </code>
-                              ))}
-                              {touchedFiles.length > 8 && (
-                                <span style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
-                                  +{touchedFiles.length - 8} 个文件
-                                </span>
-                              )}
-                            </div>
-                          )}
-
-                          {isDiffOpen && renderOptimizationDiffBox(run.id)}
-                        </div>
-                      );
-                    })}
-                    {filteredOptRuns.length > 6 && (
-                      <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 2 }}>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setShowAllOptRuns((prev) => !prev)}
-                        >
-                          {showAllOptRuns
-                            ? '收起历史记录'
-                            : `展开更多记录（共 ${filteredOptRuns.length} 条）`}
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                  padding: '8px 10px',
-                  borderRadius: 8,
-                  background: 'var(--panel)',
-                  border: '1px solid var(--hair)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12, color: 'var(--dim)' }}>
-                  <Badge tone="purple">底座驱动已连接</Badge>
-                  <span>
-                    实时调用「自进化记忆底座」：个人风格{' '}
-                    <strong style={{ color: 'var(--ink)' }}>
-                      {selfOptStatus?.foundationDependency?.personaStyleCount ??
-                        foundationStatus?.globalCounts?.personaStyle ??
-                        0}
-                    </strong>{' '}
-                    · 人类表达转译{' '}
-                    <strong style={{ color: 'var(--ink)' }}>
-                      {selfOptStatus?.foundationDependency?.expressionDefectCount ??
-                        foundationStatus?.globalCounts?.expressionDefect ??
-                        0}
-                    </strong>{' '}
-                    · 工程盲区护栏{' '}
-                    <strong style={{ color: 'var(--ink)' }}>
-                      {selfOptStatus?.foundationDependency?.defectGuardrailCount ??
-                        foundationStatus?.globalCounts?.defectGuardrail ??
-                        0}
-                    </strong>{' '}
-                    · 待消化 CC-AGENT 痛点物料{' '}
-                    <strong style={{ color: 'var(--ink)' }}>
-                      {selfOptStatus?.foundationDependency?.pendingCcAgentFrictionCount ?? 0}
-                    </strong>
-                  </span>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setActiveTab('evolution')}
-                >
-                  查看底座记忆 →
-                </Button>
-              </div>
-
-              {(() => {
-                const residentHostId =
-                  optTaskMeta?.hostId ??
-                  (selfOptStatus?.project ?? residentStatus?.project)?.hostId ??
-                  null;
-                const effectiveOptHostId = optHostId ?? residentHostId;
-                const activeOptProject = selfOptStatus?.project ?? residentStatus?.project ?? null;
-                const currentRepoSlug = activeOptProject
-                  ? canonicalRepoSlugFrontend(activeOptProject)
-                  : '';
-                const projectHostIdsForRepo = (() => {
-                  if (!currentRepoSlug) return null;
-                  const ids = new Set<string>();
-                  if (activeOptProject?.hostId) ids.add(activeOptProject.hostId);
-                  for (const mp of selfOptStatus?.managedProjects ?? []) {
-                    if (/[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(mp.repoPath || '')) continue;
-                    if (
-                      canonicalRepoSlugFrontend({
-                        name: mp.projectName,
-                        repoPath: mp.repoPath,
-                      }) === currentRepoSlug
-                    ) {
-                      ids.add(mp.hostId);
-                    }
+          const crossHostSwitch = Boolean(
+            !nextChannelId &&
+              resolvedNextHostId &&
+              residentHostId &&
+              resolvedNextHostId !== residentHostId,
+          );
+          optPrimarySavingRef.current = true;
+          if (resolvedNextHostId) setOptHostId(resolvedNextHostId);
+          setOptHarness(nextHarness);
+          setOptChannelId(nextChannelId);
+          setOptModel(nextModel);
+          setOptEffort(nextEffort);
+          try {
+            const updated = await learningsApi.updateResidentExecutor({
+              ...(crossHostSwitch
+                ? {
+                    projectId: activeProjectId,
+                    hostId: resolvedNextHostId,
                   }
-                  for (const p of projects) {
-                    if (p.id.startsWith('proj_chat_') || /[\\/]\.cc-worktrees(?:[\\/]|$)/i.test(p.repoPath || '')) {
-                      continue;
-                    }
-                    if (canonicalRepoSlugFrontend(p) === currentRepoSlug) {
-                      ids.add(p.hostId);
-                    }
-                  }
-                  return ids;
-                })();
-                const optSubSelect = buildSubscriptionSelectOptions({
-                  activeHosts,
-                  subscriptionCards,
-                  catalogs: effectiveCatalogs,
-                  quotas,
-                  enabledChannels,
-                  currentHostId: effectiveOptHostId,
-                  currentHarness: optHarness,
-                  currentChannelId: optChannelId,
-                  projectHostIdsForRepo,
-                });
-                const optExecSelectValue = optChannelId
-                  ? `channel:${optChannelId}`
-                  : optSubSelect.usePerHostNative && effectiveOptHostId
-                    ? `host:${effectiveOptHostId}::builtin:${optHarness}`
-                    : `builtin:${optHarness}`;
-                const activeCh = optChannelId ? channelById.get(optChannelId) : undefined;
-                const resolvedCat = activeCh
-                  ? resolveChannelModels(activeCh, optModel, effectiveCatalogs, effectiveOptHostId)
-                  : resolveHarnessModels(effectiveCatalogs, effectiveOptHostId, optHarness, optModel);
-                const modelOptions = resolvedCat.models.map((m) => ({
-                  value: m.id,
-                  label: formatModelOptionLabel(m),
-                }));
-                if (optModel && !modelOptions.some((o) => o.value === optModel)) {
-                  modelOptions.unshift({ value: optModel, label: `◎ ${optModel}` });
-                }
-                const availableEfforts = resolvedCat.effortsForModel(optModel || resolvedCat.defaultModel);
-                const resolvedEfforts = availableEfforts.length > 0 ? availableEfforts : ['low', 'medium', 'high'];
-                const singleFixedEffort = resolvedEfforts.length === 1;
-                const effortOptions = resolvedEfforts.map((e) => {
-                  const baseLabel = EFFORT_LABELS[e] || e;
-                  return {
-                    value: e,
-                    label: singleFixedEffort ? `${baseLabel} (固定)` : baseLabel,
-                  };
-                });
+                : {}),
+              harness: nextHarness,
+              channelId: nextChannelId,
+              model: nextModel,
+              effort: nextEffort,
+            });
+            applyResidentUpdateToLocalState(updated);
+            if (updated.task) {
+              setOptHostId(updated.task.hostId ?? resolvedNextHostId ?? null);
+              setOptHarness(
+                (updated.task.effectiveHarness || updated.task.harness || nextHarness) as HarnessKind,
+              );
+              setOptChannelId(
+                updated.task.effectiveChannelId !== undefined
+                  ? updated.task.effectiveChannelId
+                  : (updated.task.channelId ?? nextChannelId),
+              );
+              setOptModel(updated.task.effectiveModel || updated.task.model || nextModel);
+              setOptEffort(updated.task.effectiveEffort || updated.task.effort || nextEffort);
+            }
+            if (updated.project?.id && updated.project.id !== activeProjectId) {
+              setSelectedOptProjectId(updated.project.id);
+              const reqSeq = ++selfOptFetchSeqRef.current;
+              const freshSo = await learningsApi
+                .getSelfOptimization(updated.project.id)
+                .catch(() => null);
+              if (freshSo && reqSeq === selfOptFetchSeqRef.current) setSelfOptStatus(freshSo);
+            }
+            const chLabel = nextChannelId ? channelById.get(nextChannelId)?.name : null;
+            const hostLabel =
+              !nextChannelId && (updated.task?.hostId || resolvedNextHostId)
+                ? updated.task?.hostName ||
+                  hostById.get(updated.task?.hostId || resolvedNextHostId || '')?.name ||
+                  null
+                : null;
+            setNotice(
+              `已同步 CC-AGENT 自优化管家模型：${hostLabel && activeHosts.length > 1 ? `[主机 ${hostLabel}] ` : ''}${chLabel ? `${chLabel} · ` : ''}${updated.task?.effectiveHarness ?? nextHarness}/${updated.task?.effectiveModel ?? nextModel} (${updated.task?.effectiveEffort ?? nextEffort})（与工作台常驻会话双向同步，独立于底座洗炼模型）`,
+            );
+          } catch (err) {
+            setOptHostId(boundOptHostId);
+            setOptHarness(boundOptHarness);
+            setOptChannelId(boundOptChannelId);
+            if (boundOptModel) setOptModel(boundOptModel);
+            if (boundOptEffort) setOptEffort(boundOptEffort);
+            setError(formatUiError(err, '更新 CC-AGENT 自优化管家模型失败'));
+          } finally {
+            optPrimarySavingRef.current = false;
+            patchSelfOptBusy({ primaryModel: false });
+          }
+        };
 
-                const applyOptimizerExecChange = async (
-                  nextHarness: HarnessKind,
-                  nextChannelId: string | null,
-                  nextModel: string,
-                  nextEffort: string,
-                  nextHostId?: string | null,
-                ) => {
-                  const resolvedNextHostId = nextHostId !== undefined ? nextHostId : effectiveOptHostId;
-                  const crossHostSwitch = Boolean(
-                    !nextChannelId &&
-                      resolvedNextHostId &&
-                      residentHostId &&
-                      resolvedNextHostId !== residentHostId,
-                  );
-                  const currentProjId = selectedOptProjectId || selfOptStatus?.project?.id || null;
-                  optPrimarySavingRef.current = true;
-                  if (resolvedNextHostId) setOptHostId(resolvedNextHostId);
-                  setOptHarness(nextHarness);
-                  setOptChannelId(nextChannelId);
-                  setOptModel(nextModel);
-                  setOptEffort(nextEffort);
-                  setEvolutionBusy('update-optimizer-primary');
+        const effectiveRotationChain: ExecutorRotationChainView | undefined = !isResidentProject && selfOptStatus?.projectConfig
+          ? {
+              fallbackExecutors: selfOptStatus.projectConfig.fallbackExecutors,
+              autoPoolFallbackEnabled: selfOptStatus.projectConfig.autoPoolFallbackEnabled,
+              slots: selfOptStatus.rotationChain?.slots ?? [],
+              effectiveNext: selfOptStatus.rotationChain?.effectiveNext ?? null,
+            }
+          : selfOptStatus?.rotationChain ?? residentStatus?.rotationChain;
+
+        return (
+          <SelfOptimizeWorkspace
+            selfOptStatus={selfOptStatus}
+            residentStatus={residentStatus}
+            foundationStatus={foundationStatus}
+            learnings={learnings}
+            selectedOptProjectId={selectedOptProjectId}
+            managedProjectOptions={managedProjectOptions}
+            projectName={projectName}
+            hostName={hostName}
+            hostOffline={selfOptHostOffline}
+            showHostInMeta={activeHosts.length > 1}
+            isResidentProject={isResidentProject}
+            optTaskMeta={optTaskMeta}
+            boundOptHarness={displayOptHarness}
+            boundOptModel={displayOptModel || resolvedCat.defaultModel}
+            boundOptEffort={displayOptEffort}
+            hasActiveOptRun={hasActiveOptRun}
+            pollDegraded={pollErrorCount >= 2}
+            pendingReviewRuns={pendingReviewRuns}
+            pendingApprovalRuns={pendingApprovalRuns}
+            optimizationRuns={optimizationRuns}
+            optimizationFindings={optimizationFindings}
+            subView={selfOptSubView}
+            onChangeSubView={setSelfOptSubView}
+            findingStatusFilter={findingStatusFilter}
+            findingSurfaceFilter={findingSurfaceFilter}
+            showAllFindings={showAllFindings}
+            optRunFilter={optRunFilter}
+            showAllOptRuns={showAllOptRuns}
+            selfOptFilter={selfOptFilter}
+            expandedDiffRunId={expandedDiffRunId}
+            loadingDiffRunId={loadingDiffRunId}
+            rejectNoteByRunId={rejectNoteByRunId}
+            showRejectNoteRunId={showRejectNoteRunId}
+            showHistoryRejectNoteRunId={showHistoryRejectNoteRunId}
+            quickFeedback={quickFeedback}
+            roleDraftDirty={roleDraftDirty}
+            busyScopes={selfOptBusy}
+            optExecSelectValue={optExecSelectValue}
+            optExecOptions={optSubSelect.options}
+            optModelValue={displayOptModel || resolvedCat.defaultModel}
+            optModelOptions={modelOptions}
+            optEffortValue={
+              effortOptions.some((o) => o.value === displayOptEffort)
+                ? displayOptEffort
+                : effortOptions[0]?.value || 'high'
+            }
+            optEffortOptions={effortOptions}
+            singleFixedEffort={singleFixedEffort}
+            effectiveCatalogs={effectiveCatalogs}
+            channelById={channelById}
+            effectiveOptHostId={displayOptHostId}
+            formatRunStatus={formatRunStatus}
+            renderDiffBox={renderOptimizationDiffBox}
+            renderRotationChain={() =>
+              renderRotationChainSection({
+                systemKey: 'resident',
+                systemLabel: 'CC-AGENT 自优化管家',
+                hostId: displayOptHostId,
+                primary: {
+                  hostId: displayOptHostId,
+                  harness: displayOptHarness,
+                  channelId: displayOptChannelId,
+                  model: displayOptModel || resolvedCat.defaultModel,
+                },
+                chain: effectiveRotationChain,
+                busy: selfOptBusy.rotationChain,
+                projectHostIdsForRepo,
+                onSaveChain: async ({ fallbackExecutors, autoPoolFallbackEnabled }) => {
+                  const optimisticSlots: ExecutorFallbackSlot[] = fallbackExecutors.map((item) => ({
+                    ...(item.hostId
+                      ? { hostId: item.hostId, hostName: hostById.get(item.hostId)?.name ?? null }
+                      : {}),
+                    harness: item.harness,
+                    channelId: item.channelId ?? null,
+                    channelName: item.channelId ? (channelById.get(item.channelId)?.name ?? null) : null,
+                    model: item.model,
+                    effort: item.effort || 'high',
+                  }));
+                  patchSelfOptBusy({ rotationChain: true });
                   setError(null);
                   setNotice(null);
+
+                  if (!isResidentProject && activeProjectId) {
+                    try {
+                      await learningsApi.upsertProjectOptimizer(activeProjectId, {
+                        fallbackExecutors,
+                        autoPoolFallbackEnabled,
+                      });
+                      setNotice(
+                        `已更新项目「${projectName}」轮转备选链（${fallbackExecutors.length} 个备选模型，富余池兜底：${autoPoolFallbackEnabled ? '开' : '关'}）`,
+                      );
+                      await refresh(false, activeProjectId);
+                    } catch (err) {
+                      setError(formatUiError(err, `保存项目「${projectName}」轮转备选链失败`));
+                    } finally {
+                      patchSelfOptBusy({ rotationChain: false });
+                    }
+                    return;
+                  }
+
+                  setResidentStatus((prev) =>
+                    prev && prev.rotationChain
+                      ? {
+                          ...prev,
+                          rotationChain: {
+                            ...prev.rotationChain,
+                            fallbackExecutors: optimisticSlots,
+                            autoPoolFallbackEnabled,
+                          },
+                        }
+                      : prev,
+                  );
+                  setSelfOptStatus((prev) =>
+                    prev && prev.rotationChain
+                      ? {
+                          ...prev,
+                          rotationChain: {
+                            ...prev.rotationChain,
+                            fallbackExecutors: optimisticSlots,
+                            autoPoolFallbackEnabled,
+                          },
+                        }
+                      : prev,
+                  );
                   try {
                     const updated = await learningsApi.updateResidentExecutor({
-                      ...(crossHostSwitch
-                        ? {
-                            projectId: currentProjId,
-                            hostId: resolvedNextHostId,
-                          }
-                        : {}),
-                      harness: nextHarness,
-                      channelId: nextChannelId,
-                      model: nextModel,
-                      effort: nextEffort,
+                      fallbackExecutors,
+                      autoPoolFallbackEnabled,
                     });
                     applyResidentUpdateToLocalState(updated);
-                    if (updated.task) {
-                      setOptHostId(updated.task.hostId ?? resolvedNextHostId ?? null);
-                      setOptHarness(
-                        (updated.task.effectiveHarness || updated.task.harness || nextHarness) as HarnessKind,
-                      );
-                      setOptChannelId(
-                        updated.task.effectiveChannelId !== undefined
-                          ? updated.task.effectiveChannelId
-                          : (updated.task.channelId ?? nextChannelId),
-                      );
-                      setOptModel(updated.task.effectiveModel || updated.task.model || nextModel);
-                      setOptEffort(updated.task.effectiveEffort || updated.task.effort || nextEffort);
-                    }
-                    if (updated.project?.id && updated.project.id !== currentProjId) {
-                      setSelectedOptProjectId(updated.project.id);
-                      const freshSo = await learningsApi
-                        .getSelfOptimization(updated.project.id)
-                        .catch(() => null);
-                      if (freshSo) setSelfOptStatus(freshSo);
-                    }
-                    const chLabel = nextChannelId ? channelById.get(nextChannelId)?.name : null;
-                    const hostLabel =
-                      !nextChannelId && (updated.task?.hostId || resolvedNextHostId)
-                        ? updated.task?.hostName ||
-                          hostById.get(updated.task?.hostId || resolvedNextHostId || '')?.name ||
-                          null
-                        : null;
                     setNotice(
-                      `已同步 CC-AGENT 自优化管家模型：${hostLabel && activeHosts.length > 1 ? `[主机 ${hostLabel}] ` : ''}${chLabel ? `${chLabel} · ` : ''}${updated.task?.effectiveHarness ?? nextHarness}/${updated.task?.effectiveModel ?? nextModel} (${updated.task?.effectiveEffort ?? nextEffort})（与工作台常驻会话双向同步，独立于底座洗炼模型）`,
+                      `已更新 CC-AGENT 自优化管家轮转备选链（${updated.rotationChain?.fallbackExecutors.length ?? fallbackExecutors.length} 个备选模型，富余池兜底：${autoPoolFallbackEnabled ? '开' : '关'}）`,
                     );
                   } catch (err) {
-                    setOptHostId(boundOptHostId);
-                    setOptHarness(boundOptHarness);
-                    setOptChannelId(boundOptChannelId);
-                    if (boundOptModel) setOptModel(boundOptModel);
-                    if (boundOptEffort) setOptEffort(boundOptEffort);
-                    setError(formatUiError(err, '更新 CC-AGENT 自优化管家模型失败'));
+                    setError(formatUiError(err, '保存 CC-AGENT 自优化管家轮转备选链失败'));
                   } finally {
-                    optPrimarySavingRef.current = false;
-                    setEvolutionBusy(null);
+                    patchSelfOptBusy({ rotationChain: false });
                   }
-                };
-
-                return (
-                  <div
-                    style={{
-                      display: 'grid',
-                      gap: 8,
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      background: 'var(--well)',
-                      border: '1px solid var(--hair)',
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-                          CC-AGENT 自优化管家模型
-                        </span>
-                        <Badge tone="default">共 {modelOptions.length} 个可选模型</Badge>
-                        <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          枚举全宿主机原生订阅与跨主机共享订阅渠道（对齐「订阅额度」），用于修复 CC-AGENT 问题与 6 小时 {selfOptStatus?.auditDimensions?.length ?? 6} 维巡检
-                        </span>
-                      </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        loading={evolutionBusy === 'sync-live-models'}
-                        loadingLabel="同步模型中…"
-                        disabled={Boolean(evolutionBusy)}
-                        onClick={() =>
-                          void handleSyncLiveModels({
-                            hostId: effectiveOptHostId,
-                            channelId: optChannelId,
-                          })
-                        }
-                      >
-                        刷新实时模型
-                      </Button>
-                    </div>
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-                        gap: 8,
-                      }}
-                    >
-                      <StudioSelect
-                        ariaLabel="选择 CC-AGENT 自优化管家执行器"
-                        value={optExecSelectValue}
-                        disabled={evolutionBusy === 'update-optimizer-primary'}
-                        searchable
-                        searchPlaceholder="搜索主机、Antigravity、Codex、Droid 订阅…"
-                        onChange={(raw) => {
-                          const parsed = parseExecutorSelectValue(raw, effectiveOptHostId);
-                          if (parsed.kind === 'channel') {
-                            const ch = channelById.get(parsed.channelId);
-                            if (ch) {
-                              const cat = resolveChannelModels(
-                                ch,
-                                undefined,
-                                effectiveCatalogs,
-                                effectiveOptHostId,
-                              );
-                              void applyOptimizerExecChange(
-                                ch.carrierHarness,
-                                ch.id,
-                                cat.defaultModel || optModel,
-                                cat.defaultEffort || 'high',
-                                effectiveOptHostId,
-                              );
-                            }
-                          } else {
-                            const nextH = parsed.harness;
-                            const nextHostId = parsed.hostId ?? effectiveOptHostId;
-                            const cat = resolveHarnessModels(effectiveCatalogs, nextHostId, nextH);
-                            void applyOptimizerExecChange(
-                              nextH,
-                              null,
-                              cat.defaultModel || optModel,
-                              cat.defaultEffort || 'high',
-                              nextHostId,
-                            );
-                          }
-                        }}
-                        options={optSubSelect.options}
-                      />
-                      <StudioSelect
-                        ariaLabel="选择 CC-AGENT 自优化管家模型"
-                        value={optModel || resolvedCat.defaultModel}
-                        disabled={evolutionBusy === 'update-optimizer-primary' || modelOptions.length === 0}
-                        searchable
-                        allowCustomValue
-                        searchPlaceholder="搜索模型 ID 或名称（支持直接输入新模型 ID）…"
-                        onChange={(nextModel) => {
-                          const effList = resolvedCat.effortsForModel(nextModel);
-                          const nextEff = effList.includes(optEffort)
-                            ? optEffort
-                            : effList.includes('high')
-                              ? 'high'
-                              : effList[effList.length - 1] || 'high';
-                          void applyOptimizerExecChange(optHarness, optChannelId, nextModel, nextEff);
-                        }}
-                        options={modelOptions}
-                      />
-                      <StudioSelect
-                        ariaLabel="选择 CC-AGENT 自优化管家思考档位"
-                        value={effortOptions.some((o) => o.value === optEffort) ? optEffort : effortOptions[0]?.value || 'high'}
-                        disabled={evolutionBusy === 'update-optimizer-primary' || singleFixedEffort}
-                        onChange={(nextEffort) => {
-                          void applyOptimizerExecChange(
-                            optHarness,
-                            optChannelId,
-                            optModel || resolvedCat.defaultModel,
-                            nextEffort,
-                          );
-                        }}
-                        options={effortOptions}
-                      />
-                    </div>
-
-                    {renderRotationChainSection({
-                      systemKey: 'resident',
-                      systemLabel: 'CC-AGENT 自优化管家',
-                      hostId: effectiveOptHostId,
-                      primary: {
-                        hostId: effectiveOptHostId,
-                        harness: optHarness,
-                        channelId: optChannelId,
-                        model: optModel || resolvedCat.defaultModel,
-                      },
-                      chain: selfOptStatus?.rotationChain ?? residentStatus?.rotationChain,
-                      busy: evolutionBusy === 'update-optimizer-chain',
-                      projectHostIdsForRepo,
-                      onSaveChain: async ({ fallbackExecutors, autoPoolFallbackEnabled }) => {
-                        const optimisticSlots: ExecutorFallbackSlot[] = fallbackExecutors.map((item) => ({
-                          ...(item.hostId
-                            ? { hostId: item.hostId, hostName: hostById.get(item.hostId)?.name ?? null }
-                            : {}),
-                          harness: item.harness,
-                          channelId: item.channelId ?? null,
-                          channelName: item.channelId ? (channelById.get(item.channelId)?.name ?? null) : null,
-                          model: item.model,
-                          effort: item.effort || 'high',
-                        }));
-                        setResidentStatus((prev) =>
-                          prev && prev.rotationChain
-                            ? {
-                                ...prev,
-                                rotationChain: {
-                                  ...prev.rotationChain,
-                                  fallbackExecutors: optimisticSlots,
-                                  autoPoolFallbackEnabled,
-                                },
-                              }
-                            : prev,
-                        );
-                        setSelfOptStatus((prev) =>
-                          prev && prev.rotationChain
-                            ? {
-                                ...prev,
-                                rotationChain: {
-                                  ...prev.rotationChain,
-                                  fallbackExecutors: optimisticSlots,
-                                  autoPoolFallbackEnabled,
-                                },
-                              }
-                            : prev,
-                        );
-                        setEvolutionBusy('update-optimizer-chain');
-                        setError(null);
-                        setNotice(null);
-                        try {
-                          const updated = await learningsApi.updateResidentExecutor({
-                            fallbackExecutors,
-                            autoPoolFallbackEnabled,
-                          });
-                          applyResidentUpdateToLocalState(updated);
-                          setNotice(
-                            `已更新 CC-AGENT 自优化管家轮转备选链（${updated.rotationChain?.fallbackExecutors.length ?? fallbackExecutors.length} 个备选模型，富余池兜底：${autoPoolFallbackEnabled ? '开' : '关'}）`,
-                          );
-                        } catch (err) {
-                          setError(formatUiError(err, '保存 CC-AGENT 自优化管家轮转备选链失败'));
-                        } finally {
-                          setEvolutionBusy(null);
-                        }
-                      },
-                    })}
-
-                    <RoleExecutorsOverridePanel
-                      roleExecutors={selfOptStatus?.projectConfig?.roleExecutors}
-                      subOptions={optSubSelect.options}
-                      effectiveCatalogs={effectiveCatalogs}
-                      channelById={channelById}
-                      defaultHostId={effectiveOptHostId ?? ''}
-                      busy={evolutionBusy === 'update-role-executors'}
-                      syncingModels={evolutionBusy === 'sync-live-models'}
-                      onSyncModels={() =>
-                        void handleSyncLiveModels({ hostId: effectiveOptHostId })
-                      }
-                      onSave={handleSaveRoleExecutors}
-                    />
-                  </div>
+                },
+              })
+            }
+            renderArchiveButton={renderLearningArchiveButton}
+            renderRevisionsSection={renderLearningRevisionsSection}
+            onSelectProject={(nextPid) => {
+              setSelectedOptProjectId(nextPid);
+              setShowAllFindings(false);
+              setExpandedDiffRunId(null);
+              setShowRejectNoteRunId(null);
+              setShowHistoryRejectNoteRunId(null);
+              setPollErrorCount(0);
+              void refresh(false, nextPid);
+            }}
+            onRetryPoll={() => {
+              setPollErrorCount(0);
+              void refresh(false, activeProjectId ?? undefined);
+            }}
+            onOpenResidentSession={async () => {
+              patchSelfOptBusy({ openResident: true });
+              setError(null);
+              try {
+                const ensured = optTaskMeta
+                  ? { task: optTaskMeta }
+                  : await learningsApi.ensureResident();
+                if ('provisioned' in ensured) setResidentStatus(ensured as ResidentEvolutionStatus);
+                if (ensured.task?.id) {
+                  onOpenTask(ensured.task.id);
+                } else {
+                  await refresh(false, activeProjectId ?? undefined);
+                }
+              } catch (err) {
+                setError(formatUiError(err, '进入常驻自优化会话失败'));
+              } finally {
+                patchSelfOptBusy({ openResident: false });
+              }
+            }}
+            onRunPrimarySmartScan={async () => {
+              const pid = activeProjectId;
+              if (!pid) return;
+              if (selfOptStatus?.featureTree?.domains?.length) {
+                await handleRunFeatureTree();
+                return;
+              }
+              patchSelfOptBusy({ sandboxRun: 'isolated-run' });
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.triggerProjectOptimizationRun(pid);
+                setNotice(
+                  `已启动隔离 Worktree 自优化沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}，完成后自动运行四重门禁）`,
                 );
-              })()}
-
-              <form
-                noValidate
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const msg = quickFeedback.trim();
-                  if (!msg || evolutionBusy) return;
-                  setEvolutionBusy('send-feedback');
-                  setError(null);
-                  setNotice(null);
-                  try {
-                    const res = await learningsApi.sendFeedback({ message: msg });
-                    setQuickFeedback('');
-                    setNotice(
-                      res.delivery === 'queued'
-                        ? '已将问题反馈入队至 CC-AGENT 常驻自优化管家（当前会话空闲后自动结合底座意图转译修复）'
-                        : '已派发至 CC-AGENT 常驻自优化管家（自动结合底座意图转译定位根因）',
-                    );
-                    await refresh(false);
-                  } catch (err) {
-                    setError(formatUiError(err, '提交 CC-AGENT 使用反馈失败'));
-                  } finally {
-                    setEvolutionBusy(null);
-                  }
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  flexWrap: 'wrap',
-                  paddingTop: 4,
-                  borderTop: '1px solid var(--hair)',
-                }}
-              >
-                <input
-                  className="cc-input"
-                  style={{ flex: '1 1 240px' }}
-                  value={quickFeedback}
-                  onChange={(e) => setQuickFeedback(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  }}
-                  placeholder="快速反馈 CC-AGENT 使用问题（简短描述即可，自动按底座表达转译规则全站根因排查）…"
-                  aria-label="快速反馈 CC-AGENT 使用问题"
-                />
-                <Button
-                  type="submit"
-                  size="sm"
-                  loading={evolutionBusy === 'send-feedback'}
-                  loadingLabel="提报中…"
-                  disabled={Boolean(evolutionBusy) || !quickFeedback.trim()}
-                >
-                  提报给管家修复
-                </Button>
-              </form>
-
-              {(selfOptStatus?.auditDimensions?.length ?? 0) > 0 && (
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                    gap: 8,
-                    paddingTop: 6,
-                    borderTop: '1px solid var(--hair)',
-                  }}
-                >
-                  {selfOptStatus!.auditDimensions.map((dim) => (
-                    <div
-                      key={dim.slug}
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: dim.isNext ? 'var(--well)' : 'var(--panel)',
-                        border: dim.isNext ? '1px solid var(--accent, var(--ink))' : '1px solid var(--hair)',
-                        display: 'grid',
-                        gap: 3,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-                        <span style={{ fontSize: 11, color: 'var(--dim)' }}>
-                          维度 {dim.index + 1}/{selfOptStatus!.auditDimensions.length}
-                        </span>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                          {dim.isNext && <Badge tone="purple">下一轮重点</Badge>}
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            loading={evolutionBusy === `dim-scan:${dim.slug}`}
-                            loadingLabel="启动中…"
-                            disabled={
-                              Boolean(evolutionBusy) ||
-                              hasActiveOptRun ||
-                              !(selectedOptProjectId || selfOptStatus?.project?.id)
-                            }
-                            onClick={async () => {
-                              const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-                              if (!pid) return;
-                              setEvolutionBusy(`dim-scan:${dim.slug}`);
-                              setError(null);
-                              setNotice(null);
-                              try {
-                                const res = await learningsApi.triggerProjectOptimizationRun(pid, {
-                                  auditDimensionSlug: dim.slug,
-                                });
-                                setNotice(
-                                  `已定向启动「维度 ${dim.index + 1}/${selfOptStatus!.auditDimensions.length} · ${dim.title}」隔离沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}）`,
-                                );
-                                await refresh(false, pid);
-                              } catch (err) {
-                                setError(formatUiError(err, `定向启动维度「${dim.title}」巡检失败`));
-                              } finally {
-                                setEvolutionBusy(null);
-                              }
-                            }}
-                          >
-                            定向扫描
-                          </Button>
-                        </div>
-                      </div>
-                      <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{dim.title}</strong>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {selfOptStatus && (
-                <div
-                  style={{
-                    display: 'grid',
-                    gap: 6,
-                    paddingTop: 6,
-                    borderTop: '1px solid var(--hair)',
-                    fontSize: 12,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                    <span style={{ fontWeight: 600, color: 'var(--ink)' }}>
-                      近期自优化巡检与修复记录（72h 信号：错误 {selfOptStatus.recentSignals?.errorCount ?? 0} · 失败任务{' '}
-                      {selfOptStatus.recentSignals?.failedTaskCount ?? 0} · 用户反馈/纠偏{' '}
-                      {selfOptStatus.recentSignals?.userCorrectionCount ?? 0} · 细节/边界遗漏{' '}
-                      {selfOptStatus.recentSignals?.boundaryOmissionCount ?? 0}）
-                    </span>
-                    <span style={{ fontSize: 11, color: 'var(--dim)' }}>
-                      累计轮次：{selfOptStatus.automation?.runCount ?? 0}
-                    </span>
-                  </div>
-                  {(selfOptStatus.recentRuns?.length ?? 0) > 0 ? (
-                    <div style={{ display: 'grid', gap: 4 }}>
-                      {selfOptStatus.recentRuns.slice(0, 4).map((run) => (
-                        <div
-                          key={run.id}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            flexWrap: 'wrap',
-                            gap: 6,
-                            padding: '6px 8px',
-                            borderRadius: 6,
-                            background: 'var(--well)',
-                            border: '1px solid var(--hair)',
-                            fontSize: 11.5,
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                            <Badge
-                              tone={
-                                run.status === 'woken' || run.status === 'dispatched'
-                                  ? 'green'
-                                  : run.status === 'failed'
-                                    ? 'red'
-                                    : 'default'
-                              }
-                            >
-                              {formatRunStatus(run.status)}
-                            </Badge>
-                            <span style={{ color: 'var(--text)' }}>{run.note || run.id}</span>
-                          </div>
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                            {formatDateTimeSafe(run.triggeredAt)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                      暂无定时巡检记录，可点击上方「立即全局扫描优化」启动本轮审计。
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </Card>
-
-          <Card
-            title={`CC-AGENT 平台自优化规范与专属诊断技能库 (${learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})`}
-          >
-            {(() => {
-              const projectActiveLearnings = learnings.filter(
-                (l) => l.status !== 'archived' && l.scope !== 'global',
-              );
-              const projectProposedCount = projectActiveLearnings.filter(
-                (l) => l.status === 'proposed',
-              ).length;
-              const visibleProjectLearnings = projectActiveLearnings
-                .filter((l) => {
-                  if (selfOptFilter === 'all') return true;
-                  if (selfOptFilter === 'proposed') return l.status === 'proposed';
-                  if (selfOptFilter === 'project_skill') {
-                    return l.category === 'project_skill' || l.kind === 'skill';
-                  }
-                  return l.category !== 'project_skill' && l.kind !== 'skill';
-                })
-                .sort((a, b) => {
-                  if (a.status === 'proposed' && b.status !== 'proposed') return -1;
-                  if (a.status !== 'proposed' && b.status === 'proposed') return 1;
-                  return 0;
+                await refresh(false, pid);
+              } catch (err) {
+                setError(formatUiError(err, '启动隔离 Worktree 巡检失败'));
+              } finally {
+                patchSelfOptBusy({ sandboxRun: null });
+              }
+            }}
+            onTriggerGlobalScan={async () => {
+              patchSelfOptBusy({ sandboxRun: 'trigger-scan' });
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.triggerScan(activeProjectId);
+                if (res.optimizationRunId || res.disposalPolicy === 'review_card') {
+                  setNotice(
+                    res.disposalPolicy === 'review_card'
+                      ? '已启动隔离 Worktree 自优化沙箱：完成修复并通过四重门禁后，将自动在顶部「待你处理」及全局审批中心生成待确认合入提案'
+                      : '已启动隔离 Worktree 自优化沙箱：四重门禁全绿后将自动合入主分支，本页将自动轮询更新进度',
+                  );
+                } else {
+                  setNotice(
+                    `已触发 CC-AGENT ${selfOptStatus?.auditDimensions?.length ?? 6} 维全局自优化扫描（状态：${formatRunStatus(res.status)}）`,
+                  );
+                }
+                await refresh(false, activeProjectId ?? undefined);
+              } catch (err) {
+                setError(formatUiError(err, '触发全局自优化扫描失败'));
+              } finally {
+                patchSelfOptBusy({ sandboxRun: null });
+              }
+            }}
+            onTriggerBroadDiscovery={handleTriggerBroadDiscovery}
+            onRunFeatureTree={handleRunFeatureTree}
+            onSyncFeatureTree={handleSyncFeatureTree}
+            onRepairFindings={handleRepairFindings}
+            onUpdateFindingStatus={handleUpdateFindingStatus}
+            onTriggerDimensionScan={async (slug, title, index, total) => {
+              if (!activeProjectId) return;
+              patchSelfOptBusy({ sandboxRun: `dim-scan:${slug}` });
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.triggerProjectOptimizationRun(activeProjectId, {
+                  auditDimensionSlug: slug,
                 });
-              return (
-                <>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                      沉淀于 CC-AGENT 仓库自身的工程规范（<code className="mono">AGENTS.md / .agents/rules/</code>，同步 CLAUDE/GEMINI）与专属诊断技能
-                    </span>
-                    <div className="v3-segmented" role="group" aria-label="筛选 CC-AGENT 项目沉淀" style={{ flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className={selfOptFilter === 'all' ? 'active' : ''}
-                        onClick={() => setSelfOptFilter('all')}
-                      >
-                        全部项目沉淀
-                      </button>
-                      <button
-                        type="button"
-                        className={selfOptFilter === 'proposed' ? 'active' : ''}
-                        onClick={() => setSelfOptFilter('proposed')}
-                      >
-                        待审批 ({projectProposedCount})
-                      </button>
-                      <button
-                        type="button"
-                        className={selfOptFilter === 'project_rule' ? 'active' : ''}
-                        onClick={() => setSelfOptFilter('project_rule')}
-                      >
-                        架构与交互规范
-                      </button>
-                      <button
-                        type="button"
-                        className={selfOptFilter === 'project_skill' ? 'active' : ''}
-                        onClick={() => setSelfOptFilter('project_skill')}
-                      >
-                        专属诊断技能
-                      </button>
-                    </div>
-                  </div>
-                  {projectProposedCount > 0 && selfOptFilter !== 'proposed' && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        padding: '8px 10px',
-                        marginBottom: 10,
-                        borderRadius: 8,
-                        background: 'var(--well)',
-                        border: '1px solid var(--amber)',
-                      }}
-                    >
-                      <span style={{ fontSize: 12, color: 'var(--ink)' }}>
-                        有 <strong>{projectProposedCount}</strong> 条项目规范提案等待审批。
-                      </span>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => setSelfOptFilter('proposed')}
-                      >
-                        仅看待审批 ({projectProposedCount})
-                      </Button>
-                    </div>
-                  )}
-                  {visibleProjectLearnings.length === 0 ? (
-                    <StatePanel
-                      variant="empty"
-                      title={selfOptFilter === 'proposed' ? '当前没有待审批的项目规范提案' : '暂无 CC-AGENT 项目自优化规范'}
-                      description={
-                        selfOptFilter === 'proposed'
-                          ? '所有项目规范提案均已审批或归档。'
-                          : '点击上方「立即全局扫描优化」或向管家提报问题，修复后将自动沉淀至本库。'
-                      }
-                    />
-                  ) : (
-                    <div style={{ display: 'grid', gap: 8 }}>
-                      {visibleProjectLearnings.map((item) => (
-                        <div
-                          key={item.id}
-                          style={{
-                            display: 'grid',
-                            gap: 6,
-                            padding: '10px 12px',
-                            borderRadius: 8,
-                            background: 'var(--well)',
-                            border: '1px solid var(--hair)',
-                          }}
-                        >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                              <Badge tone="blue">CC-AGENT 自优化</Badge>
-                              <Badge tone="default">
-                                {item.category === 'project_skill' || item.kind === 'skill' ? '专属技能' : '项目规范'}
-                              </Badge>
-                              <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
-                                {item.status === 'applied' ? '已生效' : '待确认'}
-                              </Badge>
-                              {item.declarativeCheck && Object.keys(item.declarativeCheck).length > 0 && (
-                                <Badge tone="green">可执行门禁</Badge>
-                              )}
-                              <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
-                                {item.injectionTier === 'domain_triggered'
-                                  ? '按需挂载'
-                                  : item.injectionTier === 'on_demand_skill'
-                                    ? '按需技能'
-                                    : '首轮核心'}
-                              </Badge>
-                              <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
-                                效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
-                                {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
-                              </Badge>
-                              {typeof item.hitCount === 'number' && item.hitCount > 1 && (
-                                <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
-                              )}
-                              {typeof item.confidence === 'number' && (
-                                <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                                  置信度 {item.confidence}%
-                                </span>
-                              )}
-                              <strong style={{ fontSize: 13, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{item.title}</strong>
-                              <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)', overflowWrap: 'anywhere' }}>
-                                {item.targetPath}
-                              </code>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              {item.status === 'proposed' && (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="primary"
-                                  loading={evolutionBusy === `apply:${item.id}`}
-                                  loadingLabel="应用中…"
-                                  disabled={Boolean(evolutionBusy)}
-                                  onClick={async () => {
-                                    setEvolutionBusy(`apply:${item.id}`);
-                                    setError(null);
-                                    setNotice(null);
-                                    try {
-                                      const applied = await learningsApi.apply(item.id);
-                                      if (applied.sync && applied.sync.writtenToHost === false) {
-                                        setNotice(
-                                          `已批准云端生效「${item.title}」，当前宿主机离线（重连后可重新应用同步至仓库）`,
-                                        );
-                                      } else {
-                                        setNotice(`已应用项目规范「${item.title}」并同步 CLAUDE.md / GEMINI.md`);
-                                      }
-                                      await refresh(false);
-                                    } catch (err) {
-                                      setError(formatUiError(err, `应用「${item.title}」失败`));
-                                    } finally {
-                                      setEvolutionBusy(null);
-                                    }
-                                  }}
-                                >
-                                  应用到仓库
-                                </Button>
-                              )}
-                              {renderLearningArchiveButton(item)}
-                            </div>
-                          </div>
-                      {(item.problemSummary || item.rootCause || item.fixSummary) && (
-                        <div style={{ display: 'grid', gap: 2, fontSize: 12, color: 'var(--text)' }}>
-                          {item.problemSummary && <div>问题：{item.problemSummary}</div>}
-                          {item.rootCause && <div style={{ color: 'var(--dim)' }}>根因：{item.rootCause}</div>}
-                          {item.fixSummary && <div style={{ color: 'var(--dim)' }}>防复发约定：{item.fixSummary}</div>}
-                        </div>
-                      )}
-                      {Array.isArray(item.evidence) && item.evidence.length > 0 && (
-                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          <summary style={{ cursor: 'pointer' }}>
-                            关联实证摘录 ({item.evidence.length} 条真实历史操作弧)
-                          </summary>
-                          <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
-                            {item.evidence.map((ev, idx) => (
-                              <div
-                                key={`${ev.arcId}_${idx}`}
-                                style={{
-                                  padding: '6px 8px',
-                                  borderRadius: 6,
-                                  background: 'var(--panel)',
-                                  fontSize: 11.5,
-                                }}
-                              >
-                                <span style={{ color: 'var(--quiet)', marginRight: 6 }}>
-                                  [{ev.projectName || ev.sourceKind}
-                                  {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
-                                </span>
-                                {ev.excerpt}
-                              </div>
-                            ))}
-                          </div>
-                        </details>
-                      )}
-                      {item.contentMarkdown && (
-                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          <summary style={{ cursor: 'pointer' }}>查看沉淀正文</summary>
-                          <pre
-                            className="mono"
-                            style={{
-                              margin: '6px 0 0',
-                              padding: 8,
-                              borderRadius: 6,
-                              background: 'var(--panel)',
-                              overflowX: 'auto',
-                              whiteSpace: 'pre-wrap',
-                              fontSize: 11,
-                            }}
-                          >
-                            {item.contentMarkdown}
-                          </pre>
-                        </details>
-                      )}
-                      {renderLearningRevisionsSection(item)}
-                    </div>
-                  ))}
-                    </div>
-                  )}
-                </>
+                setNotice(
+                  `已定向启动「维度 ${index + 1}/${total} · ${title}」隔离沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}）`,
+                );
+                await refresh(false, activeProjectId);
+              } catch (err) {
+                setError(formatUiError(err, `定向启动维度「${title}」巡检失败`));
+              } finally {
+                patchSelfOptBusy({ sandboxRun: null });
+              }
+            }}
+            onSandboxToolApproval={(approvalId, decision, runId) =>
+              void handleSandboxToolApproval(approvalId, decision, runId)
+            }
+            onDisposeRun={(run, action, note) => void handleDisposeOptimizationRun(run, action, note)}
+            onToggleDiff={(runId) => void toggleOptimizationRunDiff(runId)}
+            onSetShowRejectNoteRunId={setShowRejectNoteRunId}
+            onSetShowHistoryRejectNoteRunId={setShowHistoryRejectNoteRunId}
+            onChangeRejectNote={(runId, val) =>
+              setRejectNoteByRunId((prev) => ({ ...prev, [runId]: val }))
+            }
+            onChangeFindingStatusFilter={setFindingStatusFilter}
+            onChangeFindingSurfaceFilter={setFindingSurfaceFilter}
+            onToggleShowAllFindings={() => setShowAllFindings((prev) => !prev)}
+            onChangeOptRunFilter={setOptRunFilter}
+            onToggleShowAllOptRuns={() => setShowAllOptRuns((prev) => !prev)}
+            onChangeSelfOptFilter={setSelfOptFilter}
+            onUpdateDisposalPolicy={async (val) => {
+              if (!activeProjectId) return;
+              patchSelfOptBusy({ policySave: 'update-proj-policy' });
+              setError(null);
+              setNotice(null);
+              try {
+                await learningsApi.upsertProjectOptimizer(activeProjectId, {
+                  disposalPolicy: val,
+                  enabled: true,
+                });
+                setNotice(
+                  val === 'auto_merge_low_risk'
+                    ? '已设为「全绿自动合入」：四重门禁全绿即自动合入主分支'
+                    : '已设为「待确认提案卡」：四重门禁通过后等待你一键合入',
+                );
+                await refresh(false, activeProjectId);
+              } catch (err) {
+                setError(formatUiError(err, '更新项目自优化合入策略失败'));
+              } finally {
+                patchSelfOptBusy({ policySave: null });
+              }
+            }}
+            onUpdateUiDisposalPolicy={async (val) => {
+              if (!activeProjectId) return;
+              patchSelfOptBusy({ policySave: 'update-ui-policy' });
+              setError(null);
+              setNotice(null);
+              try {
+                await learningsApi.upsertProjectOptimizer(activeProjectId, {
+                  uiDisposalPolicy: val,
+                  enabled: true,
+                });
+                setNotice(
+                  val === 'review_card'
+                    ? '已设为「显性 UI 变更生成预览确认卡」：前端界面/交互升级过门禁后等你一眼审查 Diff 再合入'
+                    : '已设为「显性 UI 变更全绿自动合入」：显性界面与交互升级通过四重门禁后将直接自动合入主分支',
+                );
+                await refresh(false, activeProjectId);
+              } catch (err) {
+                setError(formatUiError(err, '更新显性 UI 变更策略失败'));
+              } finally {
+                patchSelfOptBusy({ policySave: null });
+              }
+            }}
+            onToggleProjectEnabled={async () => {
+              if (!activeProjectId) return;
+              const nextEnabled = !(selfOptStatus?.projectConfig?.enabled ?? true);
+              patchSelfOptBusy({ policySave: 'toggle-proj-opt' });
+              setError(null);
+              setNotice(null);
+              try {
+                await learningsApi.upsertProjectOptimizer(activeProjectId, { enabled: nextEnabled });
+                setNotice(nextEnabled ? '已为当前项目启用定时自优化管家' : '已暂停当前项目的定时自优化');
+                await refresh(false, activeProjectId);
+              } catch (err) {
+                setError(formatUiError(err, '切换项目自优化开关失败'));
+              } finally {
+                patchSelfOptBusy({ policySave: null });
+              }
+            }}
+            onSynthesizeBench={async () => {
+              if (!activeProjectId) return;
+              patchSelfOptBusy({ policySave: 'synth-bench' });
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.synthesizeProjectBench(activeProjectId);
+                setNotice(
+                  `已合成项目热力图与不变量基准（分析 ${res.config.hotspotSummary.commitsAnalyzed} 次提交，验证命令 ${res.config.verifyCommands.length} 条）`,
+                );
+                await refresh(false, activeProjectId);
+              } catch (err) {
+                setError(formatUiError(err, '合成项目历史基准失败'));
+              } finally {
+                patchSelfOptBusy({ policySave: null });
+              }
+            }}
+            onSelectExecutorRaw={(raw) => {
+              const parsed = parseExecutorSelectValue(raw, displayOptHostId);
+              if (parsed.kind === 'channel') {
+                const ch = channelById.get(parsed.channelId);
+                if (ch) {
+                  const cat = resolveChannelModels(
+                    ch,
+                    undefined,
+                    effectiveCatalogs,
+                    displayOptHostId,
+                  );
+                  void applyOptimizerExecChange(
+                    ch.carrierHarness,
+                    ch.id,
+                    cat.defaultModel || displayOptModel,
+                    cat.defaultEffort || 'high',
+                    displayOptHostId,
+                  );
+                }
+              } else {
+                const nextH = parsed.harness;
+                const nextHostId = parsed.hostId ?? displayOptHostId;
+                const cat = resolveHarnessModels(effectiveCatalogs, nextHostId, nextH);
+                void applyOptimizerExecChange(
+                  nextH,
+                  null,
+                  cat.defaultModel || displayOptModel,
+                  cat.defaultEffort || 'high',
+                  nextHostId,
+                );
+              }
+            }}
+            onSelectModel={(nextModel) => {
+              const effList = resolvedCat.effortsForModel(nextModel);
+              const nextEff = effList.includes(displayOptEffort)
+                ? displayOptEffort
+                : effList.includes('high')
+                  ? 'high'
+                  : effList[effList.length - 1] || 'high';
+              void applyOptimizerExecChange(displayOptHarness, displayOptChannelId, nextModel, nextEff);
+            }}
+            onSelectEffort={(nextEffort) => {
+              void applyOptimizerExecChange(
+                displayOptHarness,
+                displayOptChannelId,
+                displayOptModel || resolvedCat.defaultModel,
+                nextEffort,
               );
-            })()}
-          </Card>
-        </div>
-      )}
+            }}
+            onSyncLiveModels={() =>
+              void handleSyncLiveModels({
+                hostId: displayOptHostId,
+                channelId: displayOptChannelId,
+              })
+            }
+            onSaveRoleExecutors={handleSaveRoleExecutors}
+            onRoleDraftDirtyChange={setRoleDraftDirty}
+            onChangeQuickFeedback={setQuickFeedback}
+            onSubmitQuickFeedback={async () => {
+              const msg = quickFeedback.trim();
+              if (!msg) return;
+              patchSelfOptBusy({ feedback: true });
+              setError(null);
+              setNotice(null);
+              try {
+                const res = await learningsApi.sendFeedback({
+                  message: msg,
+                  ...(activeProjectId ? { projectId: activeProjectId } : {}),
+                });
+                setQuickFeedback('');
+                setNotice(
+                  res.delivery === 'queued'
+                    ? '已将问题反馈入队至 CC-AGENT 常驻自优化管家（当前会话空闲后自动结合底座意图转译修复）'
+                    : '已派发至 CC-AGENT 常驻自优化管家（自动结合底座意图转译定位根因）',
+                );
+                await refresh(false, activeProjectId ?? undefined);
+              } catch (err) {
+                setError(formatUiError(err, '提交 CC-AGENT 使用反馈失败'));
+              } finally {
+                patchSelfOptBusy({ feedback: false });
+              }
+            }}
+            onApplyLearning={async (item) => {
+              patchSelfOptBusy({ learningOp: `apply:${item.id}` });
+              setError(null);
+              setNotice(null);
+              try {
+                const applied = await learningsApi.apply(item.id);
+                if (applied.sync && applied.sync.writtenToHost === false) {
+                  setNotice(
+                    `已批准云端生效「${item.title}」，当前宿主机离线（重连后可重新应用同步至仓库）`,
+                  );
+                } else {
+                  setNotice(`已应用项目规范「${item.title}」并同步 CLAUDE.md / GEMINI.md`);
+                }
+                await refresh(false, activeProjectId ?? undefined);
+              } catch (err) {
+                setError(formatUiError(err, `应用「${item.title}」失败`));
+              } finally {
+                patchSelfOptBusy({ learningOp: null });
+              }
+            }}
+            onOpenFoundationTab={() => handleSelectSectionTab('evolution')}
+            onOpenTask={onOpenTask}
+          />
+        );
+      })()}
 
       {activeTab === 'schedules' && (
         <>

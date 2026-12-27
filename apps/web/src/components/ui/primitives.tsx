@@ -429,7 +429,8 @@ export function StudioSelect({
     const availW = Math.max(120, vw - margin * 2);
     const minWidth = Math.min(availW, Math.max(rect.width, isSearchEnabled ? 220 : 168));
     const maxWidth = Math.min(availW, Math.max(minWidth, isSearchEnabled ? 440 : 340));
-    const measuredW = menuRef.current ? Math.min(maxWidth, Math.max(minWidth, Math.ceil(menuRef.current.getBoundingClientRect().width))) : minWidth;
+    const estimatedW = isSearchEnabled ? maxWidth : minWidth;
+    const measuredW = menuRef.current ? Math.min(maxWidth, Math.max(minWidth, Math.ceil(menuRef.current.getBoundingClientRect().width))) : estimatedW;
     const left = Math.max(margin, Math.min(rect.left, vw - measuredW - margin));
     const visibleTop = offsetTop + margin;
     const visibleBottom = offsetTop + vh - margin;
@@ -495,18 +496,25 @@ export function StudioSelect({
   }, [open]);
 
   // Re-clamp menu horizontal position once actual menu width is rendered
+  const hasMenuPos = Boolean(menuPos);
   useLayoutEffect(() => {
-    if (!open || !menuRef.current || !triggerRef.current || typeof window === 'undefined') return;
+    if (!open || !hasMenuPos || !menuRef.current || !triggerRef.current || typeof window === 'undefined') return;
     const vv = window.visualViewport;
     const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
     const margin = 8;
+    const maxAllowedW = Math.max(120, vw - margin * 2);
     const mRect = menuRef.current.getBoundingClientRect();
     const tRect = triggerRef.current.getBoundingClientRect();
     if (mRect.width > 0) {
-      const clampedLeft = Math.max(margin, Math.min(tRect.left, vw - Math.ceil(mRect.width) - margin));
-      setMenuPos((prev) => (prev && Math.abs(prev.left - clampedLeft) > 1 ? { ...prev, left: clampedLeft } : prev));
+      const effectiveW = Math.min(Math.ceil(mRect.width), maxAllowedW);
+      const clampedLeft = Math.max(margin, Math.min(tRect.left, vw - effectiveW - margin));
+      setMenuPos((prev) =>
+        prev && (Math.abs(prev.left - clampedLeft) > 1 || prev.maxWidth > maxAllowedW)
+          ? { ...prev, left: clampedLeft, maxWidth: Math.min(prev.maxWidth, maxAllowedW) }
+          : prev,
+      );
     }
-  }, [open, visibleOptions.length]);
+  }, [open, hasMenuPos, visibleOptions.length, searchQuery]);
 
   // Re-clamp highlightIdx whenever dynamic or filtered options change while menu is open
   useEffect(() => {

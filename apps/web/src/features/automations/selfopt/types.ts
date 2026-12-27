@@ -1,0 +1,194 @@
+import type {
+  OptimizationFindingSurface,
+  OptimizationModuleTag,
+  ProjectOptimizationRunItem,
+} from '../../../lib/api';
+
+export type SelfOptSubView = 'overview' | 'explore' | 'config' | 'learnings';
+
+export interface SelfOptBusyScopes {
+  sandboxRun: string | null;
+  disposeRun: string | null;
+  toolApproval: string | null;
+  findingOp: string | null;
+  policySave: string | null;
+  primaryModel: boolean;
+  rotationChain: boolean;
+  roleExecutors: boolean;
+  syncModels: boolean;
+  feedback: boolean;
+  learningOp: string | null;
+  openResident: boolean;
+}
+
+export const EMPTY_SELF_OPT_BUSY: SelfOptBusyScopes = {
+  sandboxRun: null,
+  disposeRun: null,
+  toolApproval: null,
+  findingOp: null,
+  policySave: null,
+  primaryModel: false,
+  rotationChain: false,
+  roleExecutors: false,
+  syncModels: false,
+  feedback: false,
+  learningOp: null,
+  openResident: false,
+};
+
+export function formatOptRunStatus(
+  status: string,
+  runKind?: 'sandbox_repair' | 'broad_discovery',
+): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+  if (runKind === 'broad_discovery') {
+    if (status === 'clean_noop') return { label: '全仓扫描完成', tone: 'blue' };
+    if (status === 'gate_failed') return { label: '全仓扫描中断', tone: 'red' };
+    return { label: '全仓扫描运行中', tone: 'purple' };
+  }
+  switch (status) {
+    case 'auto_merged':
+      return { label: '全绿已自动合入', tone: 'green' };
+    case 'merged_manual':
+      return { label: '已手动合入', tone: 'green' };
+    case 'review_ready':
+      return { label: '四重门禁待确认', tone: 'purple' };
+    case 'clean_noop':
+      return { label: '无缺陷跳过', tone: 'blue' };
+    case 'gate_failed':
+      return { label: '门禁拦截已回收', tone: 'red' };
+    case 'discarded':
+      return { label: '已丢弃沙箱', tone: 'default' };
+    case 'verifying':
+      return { label: '四重门禁验证中', tone: 'amber' };
+    default:
+      return { label: '沙箱巡检运行中', tone: 'purple' };
+  }
+}
+
+export function formatModuleTagMeta(
+  tag: OptimizationModuleTag,
+): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+  switch (tag) {
+    case 'ui-ux':
+      return { label: '🎨 界面/交互', tone: 'purple' };
+    case 'cloud':
+      return { label: '☁️ Cloud', tone: 'blue' };
+    case 'host-go':
+      return { label: '⚙️ Go Host', tone: 'amber' };
+    case 'protocol':
+      return { label: '📦 Protocol', tone: 'default' };
+    case 'tests':
+      return { label: '🧪 测试', tone: 'green' };
+    case 'docs-rules':
+      return { label: '📜 规范/技能', tone: 'default' };
+  }
+}
+
+export function formatFindingSurfaceMeta(
+  surface: OptimizationFindingSurface,
+): { label: string; tone: 'green' | 'purple' | 'amber' | 'red' | 'blue' | 'default' } {
+  switch (surface) {
+    case 'ui_ux':
+      return { label: '🎨 界面与交互', tone: 'purple' };
+    case 'cloud':
+      return { label: '☁️ Cloud', tone: 'blue' };
+    case 'host':
+      return { label: '⚙️ Go Host', tone: 'amber' };
+    case 'tests':
+      return { label: '🧪 测试缺口', tone: 'green' };
+    default:
+      return { label: '🛡️ 六维边界', tone: 'default' };
+  }
+}
+
+export function formatFindingSeverityMeta(
+  severity: 'high' | 'medium' | 'low',
+): { label: string; tone: 'red' | 'amber' | 'default' } {
+  if (severity === 'high') return { label: '高优', tone: 'red' };
+  if (severity === 'medium') return { label: '中优', tone: 'amber' };
+  return { label: '低优', tone: 'default' };
+}
+
+export function deriveRunTouchedFilesFallback(run: ProjectOptimizationRunItem): string[] {
+  if (Array.isArray(run.touchedFiles) && run.touchedFiles.length > 0) return run.touchedFiles;
+  const g1 = (run.gateReport?.gate1Diff ?? null) as { touchedFiles?: unknown } | null;
+  if (Array.isArray(g1?.touchedFiles)) {
+    return (g1!.touchedFiles as unknown[]).filter(
+      (f): f is string => typeof f === 'string' && f.trim().length > 0,
+    );
+  }
+  return [];
+}
+
+export function deriveRunModuleTagsFallback(run: ProjectOptimizationRunItem): OptimizationModuleTag[] {
+  if (Array.isArray(run.moduleTags) && run.moduleTags.length > 0) return run.moduleTags;
+  const files = deriveRunTouchedFilesFallback(run);
+  if (files.length === 0) return [];
+  const tags = new Set<OptimizationModuleTag>();
+  for (const raw of files) {
+    const norm = raw.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    const isTest =
+      /(?:^|\/)(?:__tests__\/|test\/)/i.test(norm) ||
+      /\.(?:test|spec)\.[a-z0-9]+$/i.test(norm) ||
+      /_test\.go$/i.test(norm);
+    if (isTest) {
+      tags.add('tests');
+    } else if (norm.startsWith('apps/web/src/') || norm.startsWith('apps/web/public/')) {
+      tags.add('ui-ux');
+    } else if (norm.startsWith('apps/cloud/src/')) {
+      tags.add('cloud');
+    } else if (norm.startsWith('host/')) {
+      tags.add('host-go');
+    } else if (norm.startsWith('packages/protocol/')) {
+      tags.add('protocol');
+    } else if (/^(?:AGENTS|CLAUDE|GEMINI)\.md$/i.test(norm) || norm.startsWith('.agents/')) {
+      tags.add('docs-rules');
+    }
+  }
+  return (['ui-ux', 'cloud', 'host-go', 'protocol', 'tests', 'docs-rules'] as OptimizationModuleTag[]).filter(
+    (t) => tags.has(t),
+  );
+}
+
+export function deriveRunAiSummaryFallback(run: ProjectOptimizationRunItem): string | null {
+  if (typeof run.aiSummary === 'string' && run.aiSummary.trim()) return run.aiSummary.trim();
+  const raw = typeof run.gateReport?.aiSummary === 'string' ? run.gateReport.aiSummary.trim() : '';
+  return raw || null;
+}
+
+export function formatDateTimeSafe(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function formatCronHumanHint(cronExpr?: string | null): string {
+  const c = (cronExpr ?? '').trim();
+  if (!c) return '';
+  if (c === '0 */6 * * *') return '每 6 小时整点';
+  if (c === '0 */4 * * *') return '每 4 小时整点';
+  if (c === '0 */12 * * *') return '每 12 小时整点';
+  if (c === '0 9 * * *') return '每天 09:00';
+  const everyH = /^0 \*\/(\d+) \* \* \*$/.exec(c);
+  if (everyH) return `每 ${everyH[1]} 小时整点`;
+  const everyM = /^\*\/(\d+) \* \* \* \*$/.exec(c);
+  if (everyM) return `每 ${everyM[1]} 分钟`;
+  return c;
+}
+
+export function scrollSecondaryModalBodyToTop(el?: HTMLElement | null) {
+  if (typeof document === 'undefined') return;
+  const scrollHost =
+    el?.closest<HTMLElement>('.v3-secondary-modal-body') ??
+    document.querySelector<HTMLElement>('.v3-secondary-modal-body');
+  if (scrollHost) {
+    scrollHost.scrollTop = 0;
+  }
+}

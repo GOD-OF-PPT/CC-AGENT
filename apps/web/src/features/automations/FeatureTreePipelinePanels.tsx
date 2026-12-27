@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Badge, Banner, Button, StudioSelect } from '../../components/ui/primitives';
 import type {
   ExecutorFallbackSlot,
@@ -192,12 +192,14 @@ function MicroSpecCardBody({
   sliceNode,
   busyKey,
   hasActiveRun,
+  disabledTip,
   onRunSlice,
 }: {
   card: FeatureMicroSpecCardItem;
   sliceNode?: ProjectFeatureNodeItem | null;
   busyKey?: string | null;
   hasActiveRun?: boolean;
+  disabledTip?: string;
   onRunSlice?: (node: ProjectFeatureNodeItem) => Promise<void>;
 }) {
   const isVerified =
@@ -216,6 +218,7 @@ function MicroSpecCardBody({
       data-testid={`micro-spec-card-${card.cardId}`}
       style={{
         display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
         gap: 6,
         padding: '8px 10px',
         borderRadius: 7,
@@ -250,6 +253,7 @@ function MicroSpecCardBody({
             size="sm"
             variant="ghost"
             data-testid={`run-micro-spec-${sliceNode.nodeKey}`}
+            data-tip={Boolean(busyKey) || Boolean(hasActiveRun) ? disabledTip : undefined}
             loading={busyKey === `feature-node:${sliceNode.nodeKey}`}
             loadingLabel="启动中…"
             disabled={Boolean(busyKey) || Boolean(hasActiveRun)}
@@ -404,6 +408,7 @@ export function SixRolePipelinePanel({
       data-testid="optimization-six-role-pipeline"
       style={{
         display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
         gap: 8,
         padding: '10px 12px',
         borderRadius: 8,
@@ -465,13 +470,16 @@ export function SixRolePipelinePanel({
       </div>
 
       <div
+        role="group"
+        aria-label="6 角色流水线阶段"
         style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(126px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 126px), 1fr))',
           gap: 6,
+          minWidth: 0,
         }}
       >
-        {SIX_ROLE_ORDER.map((role) => {
+        {SIX_ROLE_ORDER.map((role, roleIdx) => {
           const rec = stageMap.get(role);
           const st = rec?.status ?? 'pending';
           const isSelected = selectedRole === role;
@@ -483,6 +491,17 @@ export function SixRolePipelinePanel({
               data-testid={`six-role-step-${role}`}
               aria-pressed={isSelected}
               onClick={() => setSelectedRole(role)}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowRight') {
+                  e.preventDefault();
+                  const nextRole = SIX_ROLE_ORDER[(roleIdx + 1) % SIX_ROLE_ORDER.length]!;
+                  setSelectedRole(nextRole);
+                } else if (e.key === 'ArrowLeft') {
+                  e.preventDefault();
+                  const prevRole = SIX_ROLE_ORDER[(roleIdx - 1 + SIX_ROLE_ORDER.length) % SIX_ROLE_ORDER.length]!;
+                  setSelectedRole(prevRole);
+                }
+              }}
               style={{
                 textAlign: 'left',
                 display: 'grid',
@@ -624,48 +643,113 @@ export function FeatureTreePanel({
   latestRun,
   busyKey,
   hasActiveRun,
+  hostOffline = false,
   onRunNextAuto,
   onRunDomain,
   onRunNode,
   onSyncTree,
+  onJumpToFindings,
 }: {
   featureTree: ProjectFeatureTreeView;
   latestRun?: ProjectOptimizationRunItem | null;
   busyKey: string | null;
   hasActiveRun: boolean;
+  hostOffline?: boolean;
   onRunNextAuto: () => Promise<void>;
   onRunDomain: (domain: ProjectFeatureDomainItem) => Promise<void>;
   onRunNode: (node: ProjectFeatureNodeItem) => Promise<void>;
   onSyncTree: () => Promise<void>;
+  onJumpToFindings?: (nodeKey: string) => void;
 }) {
   const [expandedDomains, setExpandedDomains] = useState<Record<string, boolean>>({});
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
   const [expandedSpecBatches, setExpandedSpecBatches] = useState<Record<string, boolean>>({});
   const [expandedSliceSpecs, setExpandedSliceSpecs] = useState<Record<string, boolean>>({});
+  const [treeSearch, setTreeSearch] = useState('');
+  const [treeStatusFilter, setTreeStatusFilter] = useState<
+    'all' | 'unscanned' | 'needs_attention' | 'consolidate_arch' | 'healthy_cooldown'
+  >('all');
   const summary = featureTree.summary;
   const baselineBadge = formatBaselineBadge(latestRun?.baselineSync);
   const hasThreeLevels =
     typeof summary.totalModules === 'number' && summary.totalNodes > summary.totalModules;
   const totalMicroSpecs = summary.totalMicroSpecs ?? 0;
   const verifiedMicroSpecs = summary.verifiedMicroSpecs ?? 0;
+  const runBlocked = Boolean(busyKey) || hasActiveRun || hostOffline;
+  const runDisabledTip = hostOffline
+    ? '宿主机当前离线，暂不可启动沙箱巡检'
+    : hasActiveRun
+      ? '单飞保护：已有隔离沙箱运行中，完成后可再次启动'
+      : busyKey
+        ? '操作处理中，请稍候…'
+        : undefined;
 
   useEffect(() => {
     setExpandedDomains((prev) => {
       if (Object.keys(prev).length > 0) return prev;
-      const initial: Record<string, boolean> = {};
-      for (const dom of featureTree.domains) {
-        if (
-          dom.runningNodes > 0 ||
-          dom.consolidateArchNodes > 0 ||
-          dom.recentErrorSignals > 0 ||
-          dom.domainOrder === 1
-        ) {
-          initial[dom.domainKey] = true;
-        }
-      }
-      return initial;
+      const priorityDom =
+        featureTree.domains.find((d) => d.runningNodes > 0) ??
+        featureTree.domains.find((d) => d.consolidateArchNodes > 0) ??
+        featureTree.domains.find((d) => d.domainOrder === 1) ??
+        featureTree.domains[0];
+      return priorityDom ? { [priorityDom.domainKey]: true } : {};
     });
   }, [featureTree.projectId, featureTree.domains.length]);
+
+  const filteredDomains = useMemo(() => {
+    const q = treeSearch.trim().toLowerCase();
+    const matchNode = (n: ProjectFeatureNodeItem): boolean => {
+      if (treeStatusFilter !== 'all') {
+        if (treeStatusFilter === 'unscanned' && !(n.scanCount === 0 || n.healthStatus === 'unscanned')) {
+          return false;
+        }
+        if (
+          treeStatusFilter === 'needs_attention' &&
+          !(n.healthStatus === 'needs_attention' || n.openFindingsCount > 0 || n.recentErrorSignals > 0)
+        ) {
+          return false;
+        }
+        if (
+          treeStatusFilter === 'consolidate_arch' &&
+          !(n.healthStatus === 'consolidate_arch' || n.consecPatchCount >= 3)
+        ) {
+          return false;
+        }
+        if (
+          treeStatusFilter === 'healthy_cooldown' &&
+          !(n.healthStatus === 'healthy_cooldown' && n.inCooldown)
+        ) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      const hay = [
+        n.nodeKey,
+        n.title,
+        n.description,
+        ...n.webPaths,
+        ...n.cloudPaths,
+        ...n.hostPaths,
+        ...(n.microSpec ? [n.microSpec.cardId, n.microSpec.title] : []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    };
+
+    if (!q && treeStatusFilter === 'all') return featureTree.domains;
+    return featureTree.domains
+      .map((dom) => {
+        const domainTitleHit = q ? dom.domainTitle.toLowerCase().includes(q) : false;
+        const nodes = dom.nodes.filter((mod) => {
+          if (domainTitleHit && treeStatusFilter === 'all') return true;
+          if (matchNode(mod)) return true;
+          return (mod.children ?? []).some((ch) => matchNode(ch));
+        });
+        return { ...dom, nodes };
+      })
+      .filter((dom) => dom.nodes.length > 0);
+  }, [featureTree.domains, treeSearch, treeStatusFilter]);
 
   useEffect(() => {
     setExpandedModules((prev) => {
@@ -704,6 +788,7 @@ export function FeatureTreePanel({
       data-testid="optimization-feature-tree"
       style={{
         display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
         gap: 10,
         padding: '10px 12px',
         borderRadius: 8,
@@ -775,9 +860,10 @@ export function FeatureTreePanel({
             type="button"
             size="sm"
             variant="ghost"
+            data-tip={hostOffline ? '宿主机当前离线，暂不可同步仓库功能树' : undefined}
             loading={busyKey === 'sync-feature-tree'}
             loadingLabel="同步中…"
-            disabled={Boolean(busyKey)}
+            disabled={Boolean(busyKey) || hostOffline}
             onClick={() => void onSyncTree()}
           >
             同步功能树
@@ -786,9 +872,10 @@ export function FeatureTreePanel({
             type="button"
             size="sm"
             variant="primary"
+            data-tip={runBlocked ? runDisabledTip : undefined}
             loading={busyKey === 'feature-tree-auto'}
             loadingLabel="启动 6-Agent…"
-            disabled={Boolean(busyKey) || hasActiveRun}
+            disabled={runBlocked}
             onClick={() => void onRunNextAuto()}
           >
             按功能树冷区自动巡检下一项
@@ -816,9 +903,60 @@ export function FeatureTreePanel({
         />
       </div>
 
-      <div style={{ display: 'grid', gap: 8 }}>
-        {featureTree.domains.map((dom) => {
-          const isOpen = Boolean(expandedDomains[dom.domainKey]);
+      {/* Search & health status filter toolbar */}
+      {featureTree.domains.length > 1 && (
+        <div className="cc-so-tree-toolbar">
+          <input
+            className="cc-input cc-so-tree-search"
+            type="text"
+            aria-label="搜索功能树节点、路径或规格卡"
+            value={treeSearch}
+            onChange={(e) => setTreeSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'Escape' && treeSearch) {
+                e.preventDefault();
+                e.stopPropagation();
+                setTreeSearch('');
+              }
+            }}
+            placeholder="搜索功能域、模块、路径或微规格卡 ID…"
+          />
+          <div className="cc-so-flex-wrap">
+            {(
+              [
+                { key: 'all', label: '全部' },
+                { key: 'unscanned', label: `冷区 (${summary.unscannedNodes})` },
+                { key: 'needs_attention', label: `待优化 (${summary.needsAttentionNodes})` },
+                { key: 'consolidate_arch', label: `架构收敛 (${summary.consolidateArchNodes})` },
+                { key: 'healthy_cooldown', label: `冷却中 (${summary.healthyCooldownNodes})` },
+              ] as const
+            ).map((st) => (
+              <Button
+                key={st.key}
+                type="button"
+                size="sm"
+                variant={treeStatusFilter === st.key ? 'primary' : 'ghost'}
+                onClick={() => setTreeStatusFilter(st.key)}
+              >
+                {st.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8, minWidth: 0 }}>
+        {filteredDomains.length === 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--dim)', padding: '8px 4px' }}>
+            当前筛选条件下无匹配功能节点，可清空关键词或切回「全部」。
+          </div>
+        ) : (
+          filteredDomains.map((dom) => {
+            const isOpen =
+              Boolean(treeSearch.trim()) ||
+              treeStatusFilter !== 'all' ||
+              Boolean(expandedDomains[dom.domainKey]);
           return (
             <div
               key={dom.domainKey}
@@ -885,9 +1023,10 @@ export function FeatureTreePanel({
                   type="button"
                   size="sm"
                   variant="ghost"
+                  data-tip={runBlocked ? runDisabledTip : undefined}
                   loading={busyKey === `feature-domain:${dom.domainKey}`}
                   loadingLabel="启动中…"
-                  disabled={Boolean(busyKey) || hasActiveRun}
+                  disabled={runBlocked}
                   onClick={() => void onRunDomain(dom)}
                 >
                   巡检此功能域
@@ -945,9 +1084,20 @@ export function FeatureTreePanel({
                             {node.recentErrorSignals > 0 && (
                               <Badge tone="amber">⚡ 报错信号 {node.recentErrorSignals}</Badge>
                             )}
-                            {node.openFindingsCount > 0 && (
-                              <Badge tone="purple">📌 待修 {node.openFindingsCount}</Badge>
-                            )}
+                            {node.openFindingsCount > 0 &&
+                              (onJumpToFindings ? (
+                                <button
+                                  type="button"
+                                  className="cc-badge cc-badge-purple"
+                                  style={{ cursor: 'pointer', border: '1px solid var(--accent)' }}
+                                  data-tip="点击筛选查看该节点在问题池中的待修条目"
+                                  onClick={() => onJumpToFindings(node.nodeKey)}
+                                >
+                                  📌 待修 {node.openFindingsCount} →
+                                </button>
+                              ) : (
+                                <Badge tone="purple">📌 待修 {node.openFindingsCount}</Badge>
+                              ))}
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                             {specBatch.length > 0 && (
@@ -986,9 +1136,10 @@ export function FeatureTreePanel({
                               type="button"
                               size="sm"
                               variant="ghost"
+                              data-tip={runBlocked ? runDisabledTip : undefined}
                               loading={busyKey === `feature-node:${node.nodeKey}`}
                               loadingLabel="启动中…"
-                              disabled={Boolean(busyKey) || hasActiveRun}
+                              disabled={runBlocked}
                               onClick={() => void onRunNode(node)}
                             >
                               {hasChildren ? '巡检此模块' : '扫描优化此功能'}
@@ -1058,7 +1209,8 @@ export function FeatureTreePanel({
                                   card={card}
                                   sliceNode={childByKey.get(card.sliceNodeKey) ?? (hasChildren ? null : node)}
                                   busyKey={busyKey}
-                                  hasActiveRun={hasActiveRun}
+                                  hasActiveRun={hasActiveRun || hostOffline}
+                                  disabledTip={runDisabledTip}
                                   onRunSlice={onRunNode}
                                 />
                               ))}
@@ -1141,9 +1293,10 @@ export function FeatureTreePanel({
                                         size="sm"
                                         variant="ghost"
                                         data-testid={`run-feature-slice-${child.nodeKey}`}
+                                        data-tip={runBlocked ? runDisabledTip : undefined}
                                         loading={busyKey === `feature-node:${child.nodeKey}`}
                                         loadingLabel="启动中…"
-                                        disabled={Boolean(busyKey) || hasActiveRun}
+                                        disabled={runBlocked}
                                         onClick={() => void onRunNode(child)}
                                       >
                                         扫描优化此切片
@@ -1161,7 +1314,8 @@ export function FeatureTreePanel({
                                       card={child.microSpec}
                                       sliceNode={child}
                                       busyKey={busyKey}
-                                      hasActiveRun={hasActiveRun}
+                                      hasActiveRun={hasActiveRun || hostOffline}
+                                      disabledTip={runDisabledTip}
                                       onRunSlice={onRunNode}
                                     />
                                   )}
@@ -1177,7 +1331,8 @@ export function FeatureTreePanel({
               )}
             </div>
           );
-        })}
+        })
+        )}
       </div>
     </div>
   );
@@ -1352,6 +1507,22 @@ export function normalizeRoleExecutorsMap(
   return out;
 }
 
+function serializeRoleOverridesForDiff(map: RoleExecutorOverrides): string {
+  return JSON.stringify(
+    SIX_ROLE_ORDER.map((role) => {
+      const s = map[role];
+      if (!s || !s.model?.trim()) return null;
+      return {
+        hostId: s.channelId ? null : (s.hostId ?? null),
+        harness: s.harness,
+        channelId: s.channelId ?? null,
+        model: s.model.trim(),
+        effort: s.effort || 'high',
+      };
+    }),
+  );
+}
+
 export function RoleExecutorsOverridePanel({
   roleExecutors,
   subOptions,
@@ -1361,6 +1532,7 @@ export function RoleExecutorsOverridePanel({
   busy,
   syncingModels = false,
   onSyncModels,
+  onDirtyChange,
   onSave,
 }: {
   roleExecutors?: RoleExecutorOverrides;
@@ -1371,18 +1543,38 @@ export function RoleExecutorsOverridePanel({
   busy: boolean;
   syncingModels?: boolean;
   onSyncModels?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
   onSave: (next: RoleExecutorOverrides) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState<RoleExecutorOverrides>(() =>
-    normalizeRoleExecutorsMap(roleExecutors, defaultHostId, effectiveCatalogs, channelById),
+  const persistedNormalized = useMemo(
+    () => normalizeRoleExecutorsMap(roleExecutors, defaultHostId, effectiveCatalogs, channelById),
+    [JSON.stringify(roleExecutors ?? {}), defaultHostId, effectiveCatalogs, channelById],
+  );
+  const [draft, setDraft] = useState<RoleExecutorOverrides>(() => persistedNormalized);
+
+  useEffect(() => {
+    setDraft(persistedNormalized);
+  }, [JSON.stringify(roleExecutors ?? {}), defaultHostId]);
+
+  const normalizedDraft = useMemo(
+    () => normalizeRoleExecutorsMap(draft, defaultHostId, effectiveCatalogs, channelById),
+    [draft, defaultHostId, effectiveCatalogs, channelById],
+  );
+
+  const isDirty = useMemo(
+    () =>
+      serializeRoleOverridesForDiff(normalizedDraft) !==
+      serializeRoleOverridesForDiff(persistedNormalized),
+    [normalizedDraft, persistedNormalized],
   );
 
   useEffect(() => {
-    setDraft(
-      normalizeRoleExecutorsMap(roleExecutors, defaultHostId, effectiveCatalogs, channelById),
-    );
-  }, [JSON.stringify(roleExecutors ?? {})]);
+    onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isDirty, onDirtyChange]);
 
   const customCount = SIX_ROLE_ORDER.filter((r) => Boolean(draft[r]?.model)).length;
 
@@ -1391,6 +1583,7 @@ export function RoleExecutorsOverridePanel({
       data-testid="optimization-role-executors"
       style={{
         display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
         gap: 8,
         paddingTop: 8,
         borderTop: '1px dashed var(--hair)',
@@ -1406,15 +1599,18 @@ export function RoleExecutorsOverridePanel({
           gap: 6,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
           <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
             按角色单独指定模型（6 角色关注点分离）
           </span>
           <Badge tone={customCount > 0 ? 'purple' : 'default'}>
             {customCount > 0 ? `已自定义 ${customCount}/6 角色` : '全部继承主/备轮转链'}
           </Badge>
+          {isDirty && (
+            <Badge tone="amber">有未保存修改</Badge>
+          )}
           <span style={{ fontSize: 11, color: 'var(--dim)' }}>
-            如方案/审核可指定高推理旗舰，修复/测试用高吞吐模型；任一角色遇 429 自动走备选池兜底
+            修改需点击「保存 6 角色模型分配」生效；未指定角色继续继承主/备轮转链并在 429 时自动兜底
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -1629,6 +1825,23 @@ export function RoleExecutorsOverridePanel({
             );
           })}
 
+          {isDirty && (
+            <div className="cc-so-dirty-bar" data-testid="role-executors-dirty-bar">
+              <span style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 500 }}>
+                6 角色模型分配有未保存修改（与上方主模型/备选链不同，需点击右侧按钮显式保存生效）
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => setDraft(persistedNormalized)}
+              >
+                放弃未保存修改
+              </Button>
+            </div>
+          )}
+
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' }}>
             <Button
               type="button"
@@ -1657,11 +1870,7 @@ export function RoleExecutorsOverridePanel({
               loading={busy}
               loadingLabel="保存中…"
               disabled={busy}
-              onClick={() =>
-                void onSave(
-                  normalizeRoleExecutorsMap(draft, defaultHostId, effectiveCatalogs, channelById),
-                )
-              }
+              onClick={() => void onSave(normalizedDraft)}
             >
               保存 6 角色模型分配
             </Button>
