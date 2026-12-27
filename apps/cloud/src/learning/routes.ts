@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
-import type { RoleExecutorOverrides } from '../db/schema.js';
+import type { FeedbackStatus, RoleExecutorOverrides } from '../db/schema.js';
 import type { LearningCategory, LearningScope } from './persona.js';
 import { TASK_DOMAINS, type TaskDomain } from './rsiKernel.js';
 import type { LearningAndEvolutionService } from './service.js';
@@ -154,10 +154,57 @@ const ensureResidentSchema = z.object({
   cronExpr: z.string().min(5).max(80).optional(),
 });
 
+const feedbackAttachmentSchema = z.object({
+  name: z.string().min(1).max(200),
+  mimeType: z.string().min(1).max(80),
+  dataBase64: z.string().min(1).max(6_000_000),
+});
+
+const feedbackContextSchema = z
+  .object({
+    view: z.string().max(64).nullable().optional(),
+    routePath: z.string().max(200).nullable().optional(),
+    activeTaskId: z.string().max(80).nullable().optional(),
+    activeTaskTitle: z.string().max(140).nullable().optional(),
+    activeHarness: z.string().max(40).nullable().optional(),
+    activeModel: z.string().max(120).nullable().optional(),
+    activeProjectId: z.string().max(80).nullable().optional(),
+    activeProjectName: z.string().max(120).nullable().optional(),
+    viewportWidth: z.number().finite().nullable().optional(),
+    viewportHeight: z.number().finite().nullable().optional(),
+    deviceKind: z.enum(['desktop', 'mobile']).nullable().optional(),
+    themePreset: z.string().max(40).nullable().optional(),
+    themeMode: z.enum(['light', 'dark']).nullable().optional(),
+    recentError: z.string().max(400).nullable().optional(),
+  })
+  .optional();
+
 const feedbackSchema = z.object({
   message: z.string().min(1).max(20_000),
   fromTaskId: z.string().min(1).nullable().optional(),
   projectId: z.string().min(1).nullable().optional(),
+  kind: z.enum(['bug', 'optimization']).optional(),
+  attachments: z.array(feedbackAttachmentSchema).max(4).optional(),
+  context: feedbackContextSchema.nullable().optional(),
+});
+
+const submitUserFeedbackSchema = z.object({
+  message: z.string().min(1).max(10_000),
+  kind: z.enum(['bug', 'optimization']).optional(),
+  executionMode: z.enum(['self_optimize_pipeline', 'resident_session']).optional(),
+  attachments: z.array(feedbackAttachmentSchema).max(4).optional(),
+  context: feedbackContextSchema.nullable().optional(),
+  projectId: z.string().min(1).nullable().optional(),
+  fromTaskId: z.string().min(1).nullable().optional(),
+});
+
+const retryFeedbackSchema = z.object({
+  executionMode: z.enum(['self_optimize_pipeline', 'resident_session']).optional(),
+});
+
+const disposeFeedbackSchema = z.object({
+  action: z.enum(['merge', 'discard']),
+  note: z.string().max(1000).optional(),
 });
 
 const runPipelineSchema = z.object({
@@ -506,6 +553,128 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
     }
   });
 
+  router.get('/feedbacks', async (c) => {
+    const statusRaw = c.req.query('status')?.trim();
+    const limitRaw = Number(c.req.query('limit') ?? 40);
+    const validStatuses = new Set<FeedbackStatus>([
+      'queued',
+      'running',
+      'review_ready',
+      'completed',
+      'failed',
+      'discarded',
+    ]);
+    const status =
+      statusRaw && validStatuses.has(statusRaw as FeedbackStatus)
+        ? (statusRaw as FeedbackStatus)
+        : null;
+    const res = await service.listUserFeedbacks({
+      status,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 40,
+    });
+    return c.json(res);
+  });
+
+  router.get('/feedbacks/:id', async (c) => {
+    const id = c.req.param('id');
+    const feedback = await service.getUserFeedback(id);
+    if (!feedback) {
+      return c.json({ error: 'Feedback report not found' }, 404);
+    }
+    return c.json({ feedback });
+  });
+
+  router.get('/feedbacks/:id/attachments/:attId', async (c) => {
+    const id = c.req.param('id');
+    const attId = c.req.param('attId');
+    const att = await service.getUserFeedbackAttachment(id, attId);
+    if (!att) {
+      return c.json({ error: 'Feedback attachment not found' }, 404);
+    }
+    return new Response(new Uint8Array(att.bytes), {
+      status: 200,
+      headers: {
+        'content-type': att.mimeType,
+        'content-length': String(att.bytes.byteLength),
+        'cache-control': 'private, max-age=86400',
+        'x-content-type-options': 'nosniff',
+      },
+    });
+  });
+
+  router.post('/feedbacks', async (c) => {
+    const auth = c.get('auth');
+    const parsed = submitUserFeedbackSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: 'Invalid feedback submission payload', details: parsed.error.flatten() },
+        400,
+      );
+    }
+    try {
+      const res = await service.submitUserFeedback({
+        message: parsed.data.message,
+        kind: parsed.data.kind,
+        executionMode: parsed.data.executionMode,
+        attachments: parsed.data.attachments ?? null,
+        context: parsed.data.context ?? null,
+        projectId: parsed.data.projectId ?? null,
+        fromTaskId: parsed.data.fromTaskId ?? null,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, res.delivery === 'queued' ? 202 : 201);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  router.post('/feedbacks/:id/retry', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = retryFeedbackSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid retry feedback payload' }, 400);
+    }
+    try {
+      const res = await service.retryUserFeedback({
+        feedbackId: id,
+        executionMode: parsed.data.executionMode,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, res.delivery === 'queued' ? 202 : 200);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('不存在') ? 404 : 400);
+    }
+  });
+
+  router.post('/feedbacks/:id/dispose', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const parsed = disposeFeedbackSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid dispose feedback payload' }, 400);
+    }
+    try {
+      const res = await service.disposeUserFeedback({
+        feedbackId: id,
+        action: parsed.data.action,
+        note: parsed.data.note,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('不存在') ? 404 : 400);
+    }
+  });
+
   router.post('/resident/feedback', async (c) => {
     const auth = c.get('auth');
     const parsed = feedbackSchema.safeParse(await c.req.json().catch(() => null));
@@ -517,6 +686,9 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
         message: parsed.data.message,
         fromTaskId: parsed.data.fromTaskId ?? null,
         projectId: parsed.data.projectId ?? null,
+        kind: parsed.data.kind,
+        attachments: parsed.data.attachments ?? null,
+        context: parsed.data.context ?? null,
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),

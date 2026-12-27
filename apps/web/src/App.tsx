@@ -24,6 +24,8 @@ import { ConfirmModal, hasActiveConfirmArm } from './components/ui/ConfirmArm';
 import { Banner, Button } from './components/ui/primitives';
 import { ApprovalSheet, type ApprovalItem } from './features/approvals/ApprovalSheet';
 import { AutomationsUsagePage } from './features/automations/AutomationsUsagePage';
+import { FeedbackFloatingButton } from './features/feedback/FeedbackFloatingButton';
+import { FeedbackModal } from './features/feedback/FeedbackModal';
 import { SubscriptionQuotaDashboard } from './features/quotas/SubscriptionQuotaDashboard';
 import { UsageAnalyticsPage } from './features/usage/UsageAnalyticsPage';
 import { LoginPage } from './features/auth/LoginPage';
@@ -69,6 +71,9 @@ import {
   tasksApi,
   type AuthUser,
   type ExternalSessionItem,
+  type FeedbackClientContext,
+  type FeedbackReportItem,
+  type FeedbackSummaryCounts,
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
@@ -86,6 +91,7 @@ import {
   getNextThemePreset,
   getThemeColorMeta,
   getThemePresetDefinition,
+  isDharmaLightTheme,
   normalizeThemePreset,
   THEME_PRESET_STORAGE_KEY,
   type ThemePreset,
@@ -292,6 +298,33 @@ export function App() {
     null,
   );
   const [secondaryView, setSecondaryView] = useState<SecondaryModalView>(null);
+  const [automationsInitialTab, setAutomationsInitialTab] = useState<
+    'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'
+  >('schedules');
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackInitialTab, setFeedbackInitialTab] = useState<'submit' | 'history'>('submit');
+  const [feedbackHighlightId, setFeedbackHighlightId] = useState<string | null>(null);
+  const [feedbacks, setFeedbacks] = useState<FeedbackReportItem[]>([]);
+  const [feedbackServerSummary, setFeedbackServerSummary] =
+    useState<FeedbackSummaryCounts | null>(null);
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [lastSeenFeedbackAt, setLastSeenFeedbackAt] = useState<string>(() => {
+    try {
+      return localStorage.getItem('cc_feedback_last_seen_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const feedbackOpenRef = useRef(false);
+  feedbackOpenRef.current = feedbackOpen;
+  const [recentUiError, setRecentUiError] = useState<string | null>(null);
+  const [viewportSnapshot, setViewportSnapshot] = useState<{ w: number | null; h: number | null }>(
+    () => ({
+      w: typeof window !== 'undefined' ? window.innerWidth : null,
+      h: typeof window !== 'undefined' ? window.innerHeight : null,
+    }),
+  );
   const [diffHasUnsavedDraft, setDiffHasUnsavedDraft] = useState(false);
   const [confirmDiscardDiffCloseOpen, setConfirmDiscardDiffCloseOpen] = useState(false);
   const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
@@ -763,7 +796,7 @@ export function App() {
         if (
           hasActiveConfirmArm() ||
           document.querySelector(
-            `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .cc-ap-backdrop, .v3-pr-modal-card, .v3-new-task-card, .v3-terminal-shell.is-fullscreen, .v3-switch-preflight-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .v4-quota-info-sheet-backdrop`,
+            `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .cc-ap-backdrop, .v3-pr-modal-card, .v3-new-task-card, .v3-terminal-shell.is-fullscreen, .v3-switch-preflight-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .v4-quota-info-sheet-backdrop, .cc-feedback-backdrop`,
           )
         ) {
           return;
@@ -1188,6 +1221,52 @@ export function App() {
           .then((chRes) => setModelChannels(chRes.items))
           .catch(() => {});
       }
+      if (frame.type === 'feedback.updated') {
+        const p = (frame.payload ?? {}) as {
+          feedback?: FeedbackReportItem;
+          previousStatus?: string | null;
+        };
+        if (p.feedback && p.feedback.id) {
+          const incoming = p.feedback;
+          setFeedbacks((prev) => {
+            const exists = prev.some((x) => x.id === incoming.id);
+            return exists
+              ? prev.map((x) => (x.id === incoming.id ? incoming : x))
+              : [incoming, ...prev];
+          });
+          setFeedbackServerSummary(null);
+          const statusChanged =
+            p.previousStatus && p.previousStatus !== incoming.status;
+          if (
+            statusChanged &&
+            !feedbackOpenRef.current &&
+            (incoming.status === 'review_ready' ||
+              incoming.status === 'completed' ||
+              incoming.status === 'failed')
+          ) {
+            const toastMsg =
+              incoming.status === 'review_ready'
+                ? '您的反馈已完成自优化修复，待查看 Diff 并确认合入'
+                : incoming.status === 'completed'
+                  ? '您的反馈已通过 CC-AGENT 自优化完成修复'
+                  : '您的反馈自优化执行遇阻，请查看原因或一键重试';
+            showToast(toastMsg, {
+              tone:
+                incoming.status === 'completed'
+                  ? 'success'
+                  : incoming.status === 'failed'
+                    ? 'error'
+                    : 'info',
+              actionLabel: '查看结果',
+              undo: () => {
+                setFeedbackHighlightId(incoming.id);
+                setFeedbackInitialTab('history');
+                setFeedbackOpen(true);
+              },
+            });
+          }
+        }
+      }
       if (frame.type === 'task.updated') {
         const p = (frame.payload ?? {}) as {
           taskId?: string;
@@ -1470,9 +1549,11 @@ export function App() {
   const deepLinkRef = useRef<{
     taskId: string | null;
     approvalId: string | null;
+    feedbackId: string | null;
     view: string | null;
     taskConsumed: boolean;
     approvalConsumed: boolean;
+    feedbackConsumed: boolean;
     viewConsumed: boolean;
   } | null>(null);
   if (deepLinkRef.current === null && typeof window !== 'undefined') {
@@ -1481,12 +1562,167 @@ export function App() {
     deepLinkRef.current = {
       taskId: sp.get('task'),
       approvalId: sp.get('approval'),
+      feedbackId: sp.get('feedback'),
       view: vParam,
       taskConsumed: false,
       approvalConsumed: false,
+      feedbackConsumed: false,
       viewConsumed: false,
     };
   }
+
+  const refreshFeedbackList = useCallback(async () => {
+    setFeedbackLoading(true);
+    setFeedbackError(null);
+    try {
+      const res = await learningsApi.listFeedbacks({ limit: 40 });
+      setFeedbacks(res.items);
+      setFeedbackServerSummary(res.summary);
+    } catch (err) {
+      setFeedbackError(formatUiError(err, '加载反馈与自优化记录失败'));
+    } finally {
+      setFeedbackLoading(false);
+    }
+  }, []);
+
+  const feedbackSummary = useMemo<FeedbackSummaryCounts>(() => {
+    if (feedbackServerSummary) return feedbackServerSummary;
+    let latestUpdatedAt: string | null = null;
+    for (const item of feedbacks) {
+      if (!latestUpdatedAt || item.updatedAt > latestUpdatedAt) {
+        latestUpdatedAt = item.updatedAt;
+      }
+    }
+    return {
+      total: feedbacks.length,
+      queued: feedbacks.filter((x) => x.status === 'queued').length,
+      running: feedbacks.filter((x) => x.status === 'running').length,
+      reviewReady: feedbacks.filter((x) => x.status === 'review_ready').length,
+      completed: feedbacks.filter((x) => x.status === 'completed').length,
+      failed: feedbacks.filter((x) => x.status === 'failed').length,
+      discarded: feedbacks.filter((x) => x.status === 'discarded').length,
+      latestUpdatedAt,
+    };
+  }, [feedbacks, feedbackServerSummary]);
+
+  const markFeedbackSeen = useCallback((iso?: string) => {
+    const stamp = iso || new Date().toISOString();
+    setLastSeenFeedbackAt(stamp);
+    try {
+      localStorage.setItem('cc_feedback_last_seen_v1', stamp);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const openFeedbackModal = useCallback(
+    (tab: 'submit' | 'history' = 'submit', highlightId: string | null = null) => {
+      setFeedbackInitialTab(tab);
+      setFeedbackHighlightId(highlightId);
+      setFeedbackOpen(true);
+      if (tab === 'history') {
+        markFeedbackSeen();
+      }
+      void refreshFeedbackList().catch(() => {});
+    },
+    [markFeedbackSeen, refreshFeedbackList],
+  );
+
+  // Capture latest unhandled UI error text (sanitized) and live viewport size for feedback context
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onErr = (ev: ErrorEvent) => {
+      if (ev.message) setRecentUiError(String(ev.message).slice(0, 300));
+    };
+    const onRej = (ev: PromiseRejectionEvent) => {
+      const msg =
+        ev.reason instanceof Error
+          ? ev.reason.message
+          : typeof ev.reason === 'string'
+            ? ev.reason
+            : '';
+      if (msg) setRecentUiError(msg.slice(0, 300));
+    };
+    const onResize = () => {
+      setViewportSnapshot({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener('error', onErr);
+    window.addEventListener('unhandledrejection', onRej);
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('error', onErr);
+      window.removeEventListener('unhandledrejection', onRej);
+      window.removeEventListener('resize', onResize);
+    };
+  }, []);
+
+  // Load feedback summary on login and poll gently only while feedback items are actively running/queued
+  useEffect(() => {
+    if (!user) return;
+    void refreshFeedbackList().catch(() => {});
+  }, [user, refreshFeedbackList]);
+
+  const hasActiveFeedbackRuns = useMemo(
+    () => feedbacks.some((f) => f.status === 'running' || f.status === 'queued'),
+    [feedbacks],
+  );
+
+  useEffect(() => {
+    if (!user || !hasActiveFeedbackRuns) return;
+    const timer = window.setInterval(() => {
+      void refreshFeedbackList().catch(() => {});
+    }, 12_000);
+    return () => window.clearInterval(timer);
+  }, [user, hasActiveFeedbackRuns, refreshFeedbackList]);
+
+  const hasUnreadFeedbackResult = useMemo(() => {
+    if (!feedbacks.length) return false;
+    return feedbacks.some(
+      (f) =>
+        (f.status === 'completed' || f.status === 'review_ready' || f.status === 'failed') &&
+        (!lastSeenFeedbackAt || f.updatedAt > lastSeenFeedbackAt),
+    );
+  }, [feedbacks, lastSeenFeedbackAt]);
+
+  const feedbackContextSnapshot = useMemo<FeedbackClientContext>(() => {
+    const activeTaskObj = selectedTaskId
+      ? tasks.find((t) => t.id === selectedTaskId) ?? null
+      : null;
+    const activeProjectObj = activeTaskObj?.projectId
+      ? projects.find((p) => p.id === activeTaskObj.projectId) ?? null
+      : selection.kind === 'new' && selection.projectId
+        ? projects.find((p) => p.id === selection.projectId) ?? null
+        : null;
+    const vw = viewportSnapshot.w;
+    const vh = viewportSnapshot.h;
+    return {
+      view: secondaryView ?? 'workbench',
+      routePath: typeof window !== 'undefined' ? window.location.pathname : '/',
+      activeTaskId: activeTaskObj?.id ?? null,
+      activeTaskTitle: activeTaskObj?.title ?? null,
+      activeHarness: activeTaskObj?.harness ?? null,
+      activeModel: activeTaskObj?.model ?? null,
+      activeProjectId: activeProjectObj?.id ?? null,
+      activeProjectName: activeProjectObj?.name ?? null,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      deviceKind: vw !== null && vw <= 860 ? 'mobile' : 'desktop',
+      themePreset,
+      themeMode: theme,
+      recentError: recentUiError,
+    };
+  }, [
+    selectedTaskId,
+    tasks,
+    projects,
+    selection,
+    secondaryView,
+    themePreset,
+    theme,
+    viewportSnapshot,
+    recentUiError,
+    feedbackOpen,
+  ]);
 
   useEffect(() => {
     const onOpenSubscriptions = () => {
@@ -1525,11 +1761,17 @@ export function App() {
       if (hit) setActiveApproval(hit);
       urlDirty = true;
     }
+    if (dl.feedbackId && !dl.feedbackConsumed) {
+      dl.feedbackConsumed = true;
+      openFeedbackModal('history', dl.feedbackId);
+      urlDirty = true;
+    }
     if (urlDirty && (!dl.approvalId || dl.approvalConsumed)) {
       try {
         const nextUrl = new URL(window.location.href);
         nextUrl.searchParams.delete('task');
         nextUrl.searchParams.delete('approval');
+        nextUrl.searchParams.delete('feedback');
         nextUrl.searchParams.delete('view');
         nextUrl.searchParams.delete('tab');
         const cleaned =
@@ -1541,13 +1783,14 @@ export function App() {
         // ignore
       }
     }
-  }, [user, approvals, handleSelectSession]);
+  }, [user, approvals, handleSelectSession, openFeedbackModal]);
 
   // Signal global overlay state so Dharma wooden-fish & HostOfflineNotifications yield to active modals
   const hasGlobalOverlay =
     jumpOpen ||
     settingsOpen ||
     shortcutsHelpOpen ||
+    feedbackOpen ||
     Boolean(secondaryView) ||
     newTaskOpen ||
     addProjectOpen ||
@@ -2361,7 +2604,10 @@ export function App() {
           setJumpOpen(true);
         }}
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
-        onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onOpenSecondaryView={(v) => {
+          if (v === 'automations') setAutomationsInitialTab('schedules');
+          setSecondaryView(v);
+        }}
         onProbeWs={() => {
           const status = wsRef.current?.probeWithResult() ?? 'disconnected';
           if (status === 'started') {
@@ -2578,7 +2824,10 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'automations'}
                       className={secondaryView === 'automations' ? 'active' : ''}
-                      onClick={() => setSecondaryView('automations')}
+                      onClick={() => {
+                        setAutomationsInitialTab('schedules');
+                        setSecondaryView('automations');
+                      }}
                     >
                       定时自动化
                     </button>
@@ -2659,6 +2908,7 @@ export function App() {
                   sessionTpsByTaskId={sessionTpsByTaskId}
                   modelChannels={modelChannels}
                   modelCatalogs={modelCatalogs}
+                  initialTab={automationsInitialTab}
                   onRefreshModels={handleRefreshModels}
                   onProbeChannelModels={handleProbeChannelModels}
                   onRefreshChannels={handleRefreshChannels}
@@ -2871,6 +3121,7 @@ export function App() {
           });
         }}
         onOpenNewTask={() => openNewTaskModal(inheritedProjectId)}
+        onOpenFeedbackModal={() => openFeedbackModal('submit')}
         onOpenResidentFeedback={() => {
           void learningsApi
             .ensureResident()
@@ -2887,7 +3138,10 @@ export function App() {
         onOpenAddProject={() => openAddProjectModal(selectedHostId, false)}
         onNewThreadInContext={startNewThreadInContext}
         onOpenSettings={() => openSettingsModal('models')}
-        onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onOpenSecondaryView={(v) => {
+          if (v === 'automations') setAutomationsInitialTab('schedules');
+          setSecondaryView(v);
+        }}
         onToggleSidebar={handleToggleSidebar}
         onToggleInspector={() =>
           setWorkspaceCommandReq({ kind: 'toggle_inspector', seq: Date.now() })
@@ -2981,6 +3235,50 @@ export function App() {
           </div>
         </div>
       )}
+
+      {/* Floating Feedback Trigger & CC-AGENT Self-Optimization Feedback Drawer */}
+      <FeedbackFloatingButton
+        summary={feedbackSummary}
+        hasUnreadResult={hasUnreadFeedbackResult}
+        hidden={hasGlobalOverlay}
+        isDharmaLight={isDharmaLightTheme(theme, themePreset)}
+        onOpen={(tab) => openFeedbackModal(tab ?? 'submit')}
+      />
+
+      <FeedbackModal
+        open={feedbackOpen}
+        initialTab={feedbackInitialTab}
+        highlightFeedbackId={feedbackHighlightId}
+        feedbacks={feedbacks}
+        summary={feedbackSummary}
+        loadingList={feedbackLoading}
+        listError={feedbackError}
+        contextSnapshot={feedbackContextSnapshot}
+        onClose={() => {
+          setFeedbackOpen(false);
+          setFeedbackHighlightId(null);
+          markFeedbackSeen();
+        }}
+        onRefreshList={refreshFeedbackList}
+        onFeedbackChanged={(item) => {
+          setFeedbacks((prev) => {
+            const exists = prev.some((x) => x.id === item.id);
+            return exists
+              ? prev.map((x) => (x.id === item.id ? item : x))
+              : [item, ...prev];
+          });
+          setFeedbackServerSummary(null);
+          markFeedbackSeen(item.updatedAt);
+        }}
+        onOpenSelfOptimizeConsole={() => {
+          setAutomationsInitialTab('self_optimize');
+          setSecondaryView('automations');
+        }}
+        onOpenTask={(tid) => {
+          handleSelectSession({ kind: 'task', id: tid });
+        }}
+        onToast={showToast}
+      />
 
       {/* Right-side Remote Host Offline / Recovery Notifications */}
       <HostOfflineNotifications

@@ -270,6 +270,7 @@ const (
 	WSFrameTypeChannelProbe WSFrameType = "channel.probe"
 	WSFrameTypeChannelProbeReport WSFrameType = "channel.probe.report"
 	WSFrameTypeChannelsUpdated WSFrameType = "channels.updated"
+	WSFrameTypeFeedbackUpdated WSFrameType = "feedback.updated"
 	WSFrameTypeError WSFrameType = "error"
 )
 
@@ -350,6 +351,7 @@ var AllWSFrameTypes = []WSFrameType{
 	WSFrameTypeChannelProbe,
 	WSFrameTypeChannelProbeReport,
 	WSFrameTypeChannelsUpdated,
+	WSFrameTypeFeedbackUpdated,
 	WSFrameTypeError,
 }
 

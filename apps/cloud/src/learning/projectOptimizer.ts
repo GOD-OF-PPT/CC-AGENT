@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import {
   createWSFrame,
   HARNESS_KINDS,
+  type ArtifactWriteCommand,
+  type AttachmentPayload,
   type HarnessKind,
   type WorktreeCreateCommand,
   type WorktreeReadFileCommand,
@@ -26,6 +28,8 @@ import {
   tasks,
   type ApprovalRow,
   type ExecutorFallbackSlot,
+  type FeedbackClientContext,
+  type FeedbackKind,
   type OptimizationAgentRole,
   type OptimizationPipelineStage,
   type OptimizationStageRecord,
@@ -107,7 +111,14 @@ import {
   type ScanReportArtifact,
   type ScanReportFinding,
   type TestVerdictArtifact,
+  type UserFeedbackPipelineContext,
 } from './multiAgentPipeline.js';
+import {
+  buildFeedbackBriefMarkdown,
+  formatFeedbackContextSummary,
+  inferFeatureNodeKeyForFeedback,
+  inferFeedbackSurface,
+} from './feedback.js';
 import {
   GLOBAL_SCOPE_KEY,
   neutralizeEmbeddedSlashCommands,
@@ -377,6 +388,7 @@ export interface ProjectOptimizerHostBridge {
     harness: string;
     text: string;
   }): Promise<void>;
+  onOptimizationRunUpdated?(runId: string): Promise<void> | void;
 }
 
 export interface ProjectOptimizationRunDiffView {
@@ -1791,6 +1803,7 @@ export class ProjectSelfOptimizationEngine {
                 completedAt: new Date(),
               })
               .where(eq(projectOptimizationRuns.id, run.id));
+            await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
             reconciled++;
           }
           continue;
@@ -2059,6 +2072,7 @@ export class ProjectSelfOptimizationEngine {
             applyFailureBackoff: true,
           }).catch(() => {});
         }
+        await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
         reconciled++;
       } finally {
         if (ownsLock) {
@@ -3787,6 +3801,7 @@ export class ProjectSelfOptimizationEngine {
         .from(projectOptimizationRuns)
         .where(eq(projectOptimizationRuns.id, runId))
         .limit(1);
+      await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(runId)).catch(() => {});
       return serializeProjectOptimizationRun(created!);
     } catch (launchErr) {
       if (!createdRunRow && createdTask) {
@@ -4023,6 +4038,7 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(projectOptimizationRuns.id, run.id));
     } finally {
       this.verifyingRunIds.delete(run.id);
+      await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
     }
   }
 
@@ -4101,6 +4117,103 @@ export class ProjectSelfOptimizationEngine {
     return true;
   }
 
+  async hasActiveRunForProject(projectId: string): Promise<boolean> {
+    await this.reconcileStaleRuns(projectId).catch(() => {});
+    if (this.activeProjectLocks.has(projectId)) return true;
+    const [existing] = await this.db
+      .select({ id: projectOptimizationRuns.id })
+      .from(projectOptimizationRuns)
+      .where(
+        and(
+          eq(projectOptimizationRuns.projectId, projectId),
+          inArray(projectOptimizationRuns.status, ['running', 'verifying']),
+        ),
+      )
+      .limit(1);
+    return Boolean(existing);
+  }
+
+  async createFeedbackFinding(opts: {
+    projectId: string;
+    feedbackId: string;
+    kind: FeedbackKind;
+    message: string;
+    hasAttachments: boolean;
+    context?: FeedbackClientContext | null;
+  }): Promise<{ findingId: string; featureNodeKey: string | null; surface: OptimizationFindingSurface }> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, opts.projectId))
+      .limit(1);
+    if (!project) {
+      throw new Error('Target project not found');
+    }
+    const repoKey = canonicalProjectRepoKey(project);
+    const featureTree = await this.ensureFeatureTree(project.id, { refreshSignals: false }).catch(
+      () => null,
+    );
+    const allNodes = featureTree ? flattenFeatureTreeNodes(featureTree) : [];
+    const featureNodeKey = inferFeatureNodeKeyForFeedback(allNodes, {
+      message: opts.message,
+      kind: opts.kind,
+      hasAttachments: opts.hasAttachments,
+      context: opts.context,
+    });
+    const matchedNode = featureNodeKey
+      ? (allNodes.find((n) => n.nodeKey === featureNodeKey) ?? null)
+      : null;
+    const surface = inferFeedbackSurface({
+      message: opts.message,
+      kind: opts.kind,
+      hasAttachments: opts.hasAttachments,
+      context: opts.context,
+    });
+    const disposalTrack: OptimizationFindingTrack =
+      surface === 'ui_ux' || opts.hasAttachments ? 'ui_review_card' : 'auto_fix';
+    const auditDimension = matchedNode
+      ? mapFeatureNodeToAuditDimensionSlug(matchedNode)
+      : surface === 'ui_ux'
+        ? 'web-visible-ui-ux'
+        : 'edge-boundary-resilience';
+    const kindPrefix = opts.kind === 'optimization' ? '[用户优化建议]' : '[用户问题反馈]';
+    const redactedMsg = redactLearningSecrets(opts.message.trim()).text;
+    const cleanSnippet = neutralizeEmbeddedSlashCommands(redactedMsg).replace(/\s+/g, ' ');
+    const title = `${kindPrefix} ${cleanSnippet.slice(0, 120)}`;
+    const ctxLine = formatFeedbackContextSummary(opts.context);
+    const description = [
+      neutralizeEmbeddedSlashCommands(redactedMsg).slice(0, 1600),
+      ...(ctxLine ? [`上下文：${neutralizeEmbeddedSlashCommands(redactLearningSecrets(ctxLine).text)}`] : []),
+    ].join('\n');
+    const filePaths = matchedNode
+      ? [...matchedNode.webPaths, ...matchedNode.cloudPaths, ...matchedNode.hostPaths].slice(0, 4)
+      : [];
+    const findingId = `pof_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date();
+    await this.db
+      .insert(projectOptimizationFindings)
+      .values({
+        id: findingId,
+        projectId: project.id,
+        canonicalRepoKey: repoKey,
+        fingerprint: `fb:${opts.feedbackId}`,
+        auditDimension,
+        featureNodeKey,
+        surface,
+        disposalTrack,
+        severity: 'high',
+        title,
+        description,
+        evidence: `feedback:${opts.feedbackId}${opts.hasAttachments ? ' (含截图附件)' : ''}`,
+        filePathsJson: sanitizePgValue(filePaths) as string[],
+        status: 'open',
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoNothing();
+    return { findingId, featureNodeKey, surface };
+  }
+
   /**
    * Module A2-2: Starts an isolated `git worktree` autonomous optimization run for ANY project.
    * Never touches the user's `main_dir` dirty working tree!
@@ -4113,6 +4226,13 @@ export class ProjectSelfOptimizationEngine {
     pipelineMode?: ProjectPipelineMode | null;
     customFocus?: string | null;
     findingIds?: string[] | null;
+    attachments?: AttachmentPayload[] | null;
+    feedbackMeta?: {
+      feedbackId: string;
+      kind: FeedbackKind;
+      message: string;
+      context?: FeedbackClientContext | null;
+    } | null;
     actor: string;
     ip?: string;
     userAgent?: string;
@@ -4254,6 +4374,22 @@ export class ProjectSelfOptimizationEngine {
         }
         chosenFeatureNode = picked.node;
         nodeSelectionReason = `功能域定向巡检（${picked.reason}）`;
+      } else if (opts.feedbackMeta && allNodes.length > 0) {
+        const inferredKey = inferFeatureNodeKeyForFeedback(allNodes, {
+          message: opts.feedbackMeta.message,
+          kind: opts.feedbackMeta.kind,
+          hasAttachments: Boolean(opts.attachments && opts.attachments.length > 0),
+          context: opts.feedbackMeta.context,
+        });
+        const matched = inferredKey ? (allNodes.find((n) => n.nodeKey === inferredKey) ?? null) : null;
+        chosenFeatureNode =
+          matched ??
+          selectNextFeatureNodeForScan(allNodes, {
+            allowCooldownFallback: true,
+            pendingReviewNodeKeys,
+          })?.node ??
+          null;
+        nodeSelectionReason = `用户反馈智能路由（${opts.feedbackMeta.feedbackId}）`;
       } else if (opts.findingIds && opts.findingIds.length > 0) {
         const [leadFinding] = await this.db
           .select({
@@ -4335,10 +4471,21 @@ export class ProjectSelfOptimizationEngine {
       }).catch(() => []);
 
       const nonFrontendSlice = isNonFrontendFeatureSlice(chosenFeatureNode, activeMicroSpecCard);
+      const hasFeedbackAttachments = Boolean(opts.attachments && opts.attachments.length > 0);
+      const feedbackSurface = opts.feedbackMeta
+        ? inferFeedbackSurface({
+            message: opts.feedbackMeta.message,
+            kind: opts.feedbackMeta.kind,
+            hasAttachments: hasFeedbackAttachments,
+            context: opts.feedbackMeta.context,
+          })
+        : null;
       const isVisibleUiTrack =
-        !nonFrontendSlice &&
-        (chosenDim.slug === 'web-visible-ui-ux' ||
-          claimedFindings.some((f) => f.disposalTrack === 'ui_review_card'));
+        (!nonFrontendSlice &&
+          (chosenDim.slug === 'web-visible-ui-ux' ||
+            claimedFindings.some((f) => f.disposalTrack === 'ui_review_card'))) ||
+        feedbackSurface === 'ui_ux' ||
+        hasFeedbackAttachments;
 
       const resolvedExec = await this.resolveExecutorForRole({
         role: 'scanner',
@@ -4418,6 +4565,75 @@ export class ProjectSelfOptimizationEngine {
           : isVisibleUiTrack && cfg.uiDisposalPolicy === 'review_card'
             ? 'review_card'
             : cfg.disposalPolicy;
+
+      // Stage user feedback screenshots & brief into git-excluded `.agents/task/` inside the isolated worktree
+      // so every role in the 6-agent pipeline can inspect them without ever polluting `git diff`!
+      const stagedAttachmentPaths: string[] = [];
+      const feedbackAttachments = Array.isArray(opts.attachments) ? opts.attachments.slice(0, 4) : [];
+      if (
+        (feedbackAttachments.length > 0 || opts.feedbackMeta) &&
+        worktreePath &&
+        this.hub.isHostOnline(execProject.hostId)
+      ) {
+        const fbTag = opts.feedbackMeta?.feedbackId
+          ? opts.feedbackMeta.feedbackId.replace(/[^a-zA-Z0-9_-]+/g, '')
+          : shortId;
+        for (let i = 0; i < feedbackAttachments.length; i++) {
+          const att = feedbackAttachments[i]!;
+          const extMatch = att.name.match(/\.(png|jpe?g|webp|gif)$/i);
+          const ext = extMatch
+            ? extMatch[1]!.toLowerCase()
+            : att.mimeType.toLowerCase().includes('jpeg')
+              ? 'jpg'
+              : 'png';
+          const relPath = `attachments/${fbTag}_${i + 1}.${ext}`;
+          const written = await this.hub
+            .requestHost<{ path?: string }>(
+              execProject.hostId,
+              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                worktreePath,
+                relPath,
+                content: att.dataBase64,
+                isBase64: true,
+              }),
+              20_000,
+            )
+            .catch(() => null);
+          if (written?.path) {
+            stagedAttachmentPaths.push(`.agents/task/${relPath}`);
+          }
+        }
+        if (opts.feedbackMeta) {
+          const briefMd = buildFeedbackBriefMarkdown({
+            feedbackId: opts.feedbackMeta.feedbackId,
+            kind: opts.feedbackMeta.kind,
+            message: opts.feedbackMeta.message,
+            context: opts.feedbackMeta.context,
+            stagedAttachmentPaths,
+          });
+          await this.hub
+            .requestHost<{ path?: string }>(
+              execProject.hostId,
+              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                worktreePath,
+                relPath: 'feedback-brief.md',
+                content: briefMd,
+                isBase64: false,
+              }),
+              10_000,
+            )
+            .catch(() => null);
+        }
+      }
+      const userFeedbackCtx: UserFeedbackPipelineContext | null = opts.feedbackMeta
+        ? {
+            feedbackId: opts.feedbackMeta.feedbackId,
+            kind: opts.feedbackMeta.kind,
+            message: redactLearningSecrets(opts.feedbackMeta.message.trim()).text,
+            contextSummary: formatFeedbackContextSummary(opts.feedbackMeta.context) || null,
+            stagedAttachmentPaths,
+          }
+        : null;
 
       const now = new Date();
       const hiddenArchiveTs = new Date(0);
@@ -4577,6 +4793,7 @@ export class ProjectSelfOptimizationEngine {
           hotspotLines,
           blacklistEntries,
           customFocus: opts.customFocus,
+          userFeedback: userFeedbackCtx,
         });
       } else {
         stage1RoleName = PROJECT_OPTIMIZER_ROLE;
@@ -4642,6 +4859,7 @@ export class ProjectSelfOptimizationEngine {
         userVisiblePrompt: null,
         skipInitialUserEvent: true,
         preserveTaskStatus: true,
+        ...(feedbackAttachments.length > 0 ? { attachments: feedbackAttachments } : {}),
       });
 
       const initialStages =
@@ -4685,7 +4903,10 @@ export class ProjectSelfOptimizationEngine {
           runKind: 'sandbox_repair',
           pipelineMode: activePipelineMode,
           isVisibleUiTrack,
-          explicitFindingRun: Boolean(opts.findingIds && opts.findingIds.length > 0),
+          explicitFindingRun: Boolean(
+            (opts.findingIds && opts.findingIds.length > 0) || Boolean(userFeedbackCtx),
+          ),
+          ...(userFeedbackCtx ? { isFeedbackRun: true, userFeedback: userFeedbackCtx } : {}),
           claimedFindingIds: claimedFindings.map((f) => f.id),
           lastStagePrompt: prompt.slice(0, MAX_STAGE_PROMPT_PREVIEW_CHARS),
           ...(activePipelineMode === 'multi_agent_6role'
@@ -4762,6 +4983,7 @@ export class ProjectSelfOptimizationEngine {
         .from(projectOptimizationRuns)
         .where(eq(projectOptimizationRuns.id, runId))
         .limit(1);
+      await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(runId)).catch(() => {});
       return serializeProjectOptimizationRun(created!);
     } catch (launchErr) {
       if (!createdRunRow && markedFeatureNodeKey) {
@@ -4820,6 +5042,7 @@ export class ProjectSelfOptimizationEngine {
       await this.runProjectOptimizerTurnSettledInner(run, info);
     } finally {
       this.verifyingRunIds.delete(run.id);
+      await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
     }
   }
 
@@ -5194,6 +5417,7 @@ export class ProjectSelfOptimizationEngine {
             : params.summary,
         })
         .where(eq(projectOptimizationRuns.id, run.id));
+      await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
     };
 
     const loadClaimedLines = async (): Promise<string[]> => {
@@ -5889,7 +6113,14 @@ export class ProjectSelfOptimizationEngine {
           ? prevGateReport.discoveredFindingsCount
           : 0;
 
+      const isFeedbackRun = prevGateReport.isFeedbackRun === true;
+      const storedUserFeedback =
+        prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+          ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+          : null;
+
       if (
+        !isFeedbackRun &&
         scanReport.findings.length > 0 &&
         scanReport.verdict !== 'NEEDS_ARCH_CONSOLIDATION' &&
         run.featureNodeKey
@@ -6044,6 +6275,7 @@ export class ProjectSelfOptimizationEngine {
         scanReport: scopedScanReport,
         claimedLines,
         foundationBrief,
+        userFeedback: storedUserFeedback,
       });
       await launchNextRole({
         nextRole: 'architect',
@@ -6311,6 +6543,10 @@ export class ProjectSelfOptimizationEngine {
         completedAt: now.toISOString(),
         durationMs: computeStageDuration('architect'),
       });
+      const storedUserFeedbackArch =
+        prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+          ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+          : null;
       const implPrompt = buildImplementerRolePrompt({
         projectName: runProject.name,
         branchName: run.branchName ?? null,
@@ -6320,6 +6556,7 @@ export class ProjectSelfOptimizationEngine {
         planSpec,
         reworkRound: 0,
         deferredSameSliceTitles,
+        userFeedback: storedUserFeedbackArch,
       });
       await launchNextRole({
         nextRole: 'implementer',
@@ -6548,6 +6785,10 @@ export class ProjectSelfOptimizationEngine {
             completedAt: now.toISOString(),
             durationMs: computeStageDuration('implementer'),
           });
+          const storedFbStage3 =
+            prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+              ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+              : null;
           const coldSlimPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
             branchName: run.branchName ?? null,
@@ -6561,6 +6802,7 @@ export class ProjectSelfOptimizationEngine {
             deferredSameSliceTitles,
             currentDiffBudget,
             isResumedThread: false,
+            userFeedback: storedFbStage3,
           });
           const resumedSlimPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
@@ -6575,6 +6817,7 @@ export class ProjectSelfOptimizationEngine {
             deferredSameSliceTitles,
             currentDiffBudget,
             isResumedThread: true,
+            userFeedback: storedFbStage3,
           });
           await launchNextRole({
             nextRole: 'implementer',
@@ -6749,6 +6992,10 @@ export class ProjectSelfOptimizationEngine {
         durationMs: computeStageDuration('implementer'),
       });
 
+      const storedUserFeedbackRev =
+        prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+          ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+          : null;
       const reviewerPrompt = buildReviewerRolePrompt({
         projectName: runProject.name,
         featureNode,
@@ -6774,6 +7021,7 @@ export class ProjectSelfOptimizationEngine {
         currentDiffBudget,
         priorApprovalContext,
         priorReviewerReworkContext,
+        userFeedback: storedUserFeedbackRev,
       });
       await launchNextRole({
         nextRole: 'reviewer',
@@ -7014,6 +7262,10 @@ export class ProjectSelfOptimizationEngine {
             completedAt: now.toISOString(),
             durationMs: computeStageDuration('reviewer'),
           });
+          const storedFbStage4 =
+            prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+              ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+              : null;
           const reworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
             branchName: run.branchName ?? null,
@@ -7030,6 +7282,7 @@ export class ProjectSelfOptimizationEngine {
             deferredSameSliceTitles,
             currentDiffBudget: reworkDiffBudget,
             isResumedThread: false,
+            userFeedback: storedFbStage4,
           });
           const resumedReworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
@@ -7047,6 +7300,7 @@ export class ProjectSelfOptimizationEngine {
             deferredSameSliceTitles,
             currentDiffBudget: reworkDiffBudget,
             isResumedThread: true,
+            userFeedback: storedFbStage4,
           });
           await launchNextRole({
             nextRole: 'implementer',
@@ -7663,6 +7917,10 @@ export class ProjectSelfOptimizationEngine {
                 .filter((x): x is string => typeof x === 'string')
                 .slice(0, 8)
             : [];
+          const storedFbStage5 =
+            prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+              ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+              : null;
           const reworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
             branchName: run.branchName ?? null,
@@ -7682,6 +7940,7 @@ export class ProjectSelfOptimizationEngine {
               totalDeletions,
             },
             isResumedThread: false,
+            userFeedback: storedFbStage5,
           });
           const resumedReworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
@@ -7702,6 +7961,7 @@ export class ProjectSelfOptimizationEngine {
               totalDeletions,
             },
             isResumedThread: true,
+            userFeedback: storedFbStage5,
           });
           await launchNextRole({
             nextRole: 'implementer',
@@ -9403,6 +9663,8 @@ export class ProjectSelfOptimizationEngine {
     if (!opts?.fromApprovalId) {
       await this.syncLinkedReviewApprovals(run, action, trimmedNote || undefined).catch(() => {});
     }
+
+    await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
 
     const [updated] = await this.db
       .select()

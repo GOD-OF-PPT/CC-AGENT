@@ -152,6 +152,7 @@
       "channel.probe",
       "channel.probe.report",
       "channels.updated",
+      "feedback.updated",
       "error"
     ]
   },

@@ -3,6 +3,7 @@ import {
   createWSFrame,
   HARNESS_KINDS,
   type AgentsMdSyncCommand,
+  type AttachmentPayload,
   type ExternalReadCommand,
   type GitLearningWriteCommand,
   type HarnessKind,
@@ -21,6 +22,7 @@ import {
   automations,
   executorSwitches,
   externalSessions,
+  feedbackReports,
   hostEvents,
   hosts,
   learningEpisodes,
@@ -28,6 +30,7 @@ import {
   modelCatalogs,
   modelChannels,
   projectOptimizationConfigs,
+  projectOptimizationRuns,
   projects,
   quotaStates,
   selfEvolutionConfig,
@@ -38,11 +41,18 @@ import {
   threadCheckpoints,
   type ChannelModelDef,
   type ExecutorFallbackSlot,
+  type FeedbackClientContext,
+  type FeedbackExecutionMode,
+  type FeedbackKind,
+  type FeedbackReportRow,
+  type FeedbackStatus,
   type LearningEpisodeRow,
   type LearningItemRow,
+  type OptimizationStageRecord,
   type ProjectRow,
   type SelfEvolutionConfigRow,
   type StagedSwitchState,
+  type StoredFeedbackAttachment,
   type TaskRow,
 } from '../db/schema.js';
 import { parseExternalTranscript } from '../external/transcript.js';
@@ -95,6 +105,20 @@ import {
   type ProjectOptimizationRunView,
   type ProjectPipelineMode,
 } from './projectOptimizer.js';
+import {
+  buildFeedbackCustomFocus,
+  decodeStoredFeedbackAttachment,
+  formatFeedbackContextSummary,
+  MAX_FEEDBACK_MESSAGE_CHARS,
+  normalizeFeedbackAttachments,
+  sanitizeFeedbackClientContext,
+  serializeFeedbackReport,
+  storedAttachmentsToWirePayloads,
+  summarizeFeedbackReports,
+  type FeedbackAttachmentInput,
+  type FeedbackReportView,
+  type FeedbackSummaryCounts,
+} from './feedback.js';
 import {
   appendLearningRevision,
   backfillMissingInitialRevisions,
@@ -998,11 +1022,14 @@ export class LearningAndEvolutionService {
   private readonly taskService?: TaskService;
   private readonly sessionService: SessionService;
   private readonly skillsService?: SkillsCatalogService;
+  private readonly pushService?: PushService;
   private readonly selfOptimization: CcAgentSelfOptimizationService;
   private readonly projectOptimizer: ProjectSelfOptimizationEngine;
   private automationScheduler?: AutomationScheduler;
   private readonly autoDistillDebounceMs: number;
   private ensureInFlight: Promise<ResidentEvolutionStatus | null> | null = null;
+  private readonly feedbackDrainLocks = new Set<string>();
+  private readonly feedbackRetryLocks = new Set<string>();
   private residentExecutorMutationChain: Promise<unknown> = Promise.resolve();
   private foundationExecutorMutationChain: Promise<unknown> = Promise.resolve();
   private readonly hostGlobalSyncDigest = new Map<string, string>();
@@ -1051,6 +1078,7 @@ export class LearningAndEvolutionService {
     this.taskService = deps.taskService;
     this.sessionService = deps.sessionService;
     this.skillsService = deps.skillsService;
+    this.pushService = deps.pushService;
     this.automationScheduler = deps.automationScheduler;
     this.autoDistillDebounceMs = deps.autoDistillDebounceMs ?? 90_000;
     this.selfOptimization = new CcAgentSelfOptimizationService({
@@ -1113,6 +1141,9 @@ export class LearningAndEvolutionService {
             signalTypeOverride: 'review_rejection',
           });
         },
+        onOptimizationRunUpdated: async (runId) => {
+          await this.syncFeedbackReportsForOptimizationRun(runId);
+        },
       },
     });
     this.sessionService.onTaskTurnSettled((info) => {
@@ -1133,10 +1164,16 @@ export class LearningAndEvolutionService {
       }
       if (info.status === 'failed' && info.sessionId) {
         void this.maybeAutoRotateResidentOnRateLimit(info.taskId, info.sessionId).catch(() => {});
+        void this.syncFeedbackReportsForResidentTurn(info.taskId, info.sessionId, 'failed').catch(
+          () => {},
+        );
         return;
       }
       if (info.status === 'idle' && info.sessionId) {
         void this.maybeRotateResidentContextOnSettle(info.taskId, info.sessionId).catch(() => {});
+        void this.syncFeedbackReportsForResidentTurn(info.taskId, info.sessionId, 'idle').catch(
+          () => {},
+        );
         void this.onPrimaryTurnSettledRsiHook(info.taskId, info.sessionId).catch(() => {});
         void this.scheduleAutoDistillationIfReady(info.taskId, { immediate: false }).catch(() => {});
       }
@@ -7601,6 +7638,8 @@ export class LearningAndEvolutionService {
     actor: string,
     ip?: string,
     userAgent?: string,
+    attachments?: AttachmentPayload[],
+    opts?: { bypassIsolatedRedirect?: boolean },
   ): Promise<{
     sessionId: string;
     executor: ResolvedDistillationExecutor;
@@ -7610,7 +7649,11 @@ export class LearningAndEvolutionService {
     // Route BOTH manual (`立即全局扫描优化`) and periodic (`system:cron`) global scans through
     // the isolated worktree + 4-Gate sandbox whenever an enabled project_optimization_configs
     // row requests `isolated_worktree` or `review_card`, so human confirmation is never bypassed.
-    if (!renderedPrompt.startsWith('【CC-AGENT 自优化问题反馈')) {
+    const isDirectResidentFeedback =
+      opts?.bypassIsolatedRedirect === true ||
+      renderedPrompt.startsWith('【CC-AGENT 自优化问题反馈') ||
+      renderedPrompt.startsWith('【CC-AGENT 自优化体验优化建议');
+    if (!isDirectResidentFeedback) {
       const [optCfg] = await this.db
         .select()
         .from(projectOptimizationConfigs)
@@ -7678,7 +7721,7 @@ export class LearningAndEvolutionService {
           const sent = await this.sessionService.sendMessage(
             residentTask,
             renderedPrompt,
-            undefined,
+            attachments && attachments.length > 0 ? attachments : undefined,
             actor,
             ip,
             userAgent,
@@ -7701,6 +7744,7 @@ export class LearningAndEvolutionService {
           effort: resolved.effort,
           initialPrompt: `${backupBanner}${renderedPrompt}`,
           userVisiblePrompt: renderedPrompt,
+          attachments: attachments && attachments.length > 0 ? attachments : undefined,
           preserveTaskStatus: true,
         });
         await this.db
@@ -7740,6 +7784,11 @@ export class LearningAndEvolutionService {
     message: string;
     fromTaskId?: string | null;
     projectId?: string | null;
+    kind?: FeedbackKind;
+    context?: FeedbackClientContext | null;
+    attachments?: FeedbackAttachmentInput[] | null;
+    feedbackId?: string | null;
+    skipFeedbackRecord?: boolean;
     actor: string;
     ip?: string;
     userAgent?: string;
@@ -7748,11 +7797,18 @@ export class LearningAndEvolutionService {
     delivery: 'dispatched' | 'queued';
     sessionId?: string;
     queueItemId?: string;
+    feedbackId?: string;
   }> {
     const trimmed = opts.message.trim();
     if (!trimmed) {
       throw new Error('Feedback message must not be empty');
     }
+
+    const { stored: storedAttachments, wire: wireAttachments } = normalizeFeedbackAttachments(
+      opts.attachments,
+    );
+    const sanitizedContext = sanitizeFeedbackClientContext(opts.context);
+    const kind: FeedbackKind = opts.kind === 'optimization' ? 'optimization' : 'bug';
 
     const ensured = await this.ensureResidentFeedbackSession({
       projectId: opts.projectId ?? null,
@@ -7775,9 +7831,17 @@ export class LearningAndEvolutionService {
       .buildFoundationBriefMarkdown()
       .catch(() => '');
     const sourceTag = opts.fromTaskId ? `（来自会话 \`${opts.fromTaskId}\`）` : '';
+    const redactedTrimmed = redactLearningSecrets(trimmed).text;
+    const safePromptMessage = neutralizeEmbeddedSlashCommands(redactedTrimmed);
+    const ctxLine = formatFeedbackContextSummary(sanitizedContext);
+    const kindLabel = kind === 'optimization' ? '体验优化建议' : '问题反馈';
     const formattedPrompt = [
-      `【CC-AGENT 自优化问题反馈${sourceTag}】`,
-      trimmed,
+      `【CC-AGENT 自优化${kindLabel}${sourceTag}】`,
+      safePromptMessage,
+      ...(ctxLine ? [`页面上下文：${neutralizeEmbeddedSlashCommands(ctxLine)}`] : []),
+      ...(wireAttachments.length > 0
+        ? [`已附带 ${wireAttachments.length} 张截图，请结合截图直观定位视觉与交互根因。`]
+        : []),
       ...(foundationBrief ? ['', foundationBrief] : []),
       '',
       '请基于上方 System 1 自进化底座中的「人类表达意图转译」与个人工艺标准，按 `.agents/skills/cc-agent-self-optimize/SKILL.md` 与 `.agents/skills/learn/SKILL.md` 定位同源根因、全站举一反三排查、补充回归测试并修复；验证通过后通过 `record_learning(apply: true)` 沉淀可复用规则或技能（跨项目个人习惯/表达转译/盲区护栏用 `scope: "global"`，CC-AGENT 平台专属规范用 `scope: "project"`）。',
@@ -7789,31 +7853,82 @@ export class LearningAndEvolutionService {
       residentTask.status === 'plan_review' ||
       !this.hub.isHostOnline(residentTask.hostId);
 
+    let delivery: 'dispatched' | 'queued';
+    let sessionId: string | undefined;
+    let queueItemId: string | undefined;
     if (isBusy) {
       const queued = await this.sessionService.enqueueMessage(
         residentTask.id,
         formattedPrompt,
-        undefined,
+        wireAttachments.length > 0 ? wireAttachments : undefined,
         undefined,
       );
-      return {
-        taskId: residentTask.id,
-        delivery: 'queued',
-        queueItemId: queued.item.id,
-      };
+      delivery = 'queued';
+      queueItemId = queued.item.id;
+    } else {
+      const sent = await this.wakeResidentForScheduledScan(
+        residentTask,
+        formattedPrompt,
+        opts.actor,
+        opts.ip,
+        opts.userAgent,
+        wireAttachments.length > 0 ? wireAttachments : undefined,
+        { bypassIsolatedRedirect: true },
+      );
+      delivery = 'dispatched';
+      sessionId = sent.sessionId;
     }
 
-    const sent = await this.wakeResidentForScheduledScan(
-      residentTask,
-      formattedPrompt,
-      opts.actor,
-      opts.ip,
-      opts.userAgent,
-    );
+    let persistedFeedbackId = opts.feedbackId ?? undefined;
+    if (!opts.skipFeedbackRecord) {
+      const fbId = persistedFeedbackId || `fb_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      persistedFeedbackId = fbId;
+      const now = new Date();
+      const status: FeedbackStatus = delivery === 'queued' ? 'queued' : 'running';
+      const deliveryNote =
+        delivery === 'queued'
+          ? !this.hub.isHostOnline(residentTask.hostId)
+            ? 'CC-AGENT 宿主机当前离线，已排入常驻管家待处理队列，上线后自动修复'
+            : '常驻自优化管家会话正忙，已自动排入待处理队列'
+          : '已直发至 CC-AGENT 常驻自优化管家会话，正在定位修复…';
+      await this.db
+        .insert(feedbackReports)
+        .values({
+          id: fbId,
+          projectId: residentTask.projectId,
+          hostId: residentTask.hostId,
+          kind,
+          executionMode: 'resident_session',
+          message: redactedTrimmed.slice(0, MAX_FEEDBACK_MESSAGE_CHARS),
+          attachmentsJson: sanitizePgValue(storedAttachments) as StoredFeedbackAttachment[],
+          contextJson: sanitizePgValue(sanitizedContext) as FeedbackClientContext,
+          status,
+          deliveryNote,
+          residentTaskId: residentTask.id,
+          residentSessionId: sessionId ?? null,
+          residentQueueItemId: queueItemId ?? null,
+          actor: opts.actor,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing()
+        .catch(() => {});
+      const [createdFb] = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(eq(feedbackReports.id, fbId))
+        .limit(1);
+      if (createdFb) {
+        this.broadcastFeedbackUpdated(createdFb, null);
+      }
+    }
+
     return {
       taskId: residentTask.id,
-      delivery: 'dispatched',
-      sessionId: sent.sessionId,
+      delivery,
+      ...(sessionId ? { sessionId } : {}),
+      ...(queueItemId ? { queueItemId } : {}),
+      ...(persistedFeedbackId ? { feedbackId: persistedFeedbackId } : {}),
     };
   }
 
@@ -8052,5 +8167,989 @@ export class LearningAndEvolutionService {
     return this.projectOptimizer.disposeOptimizationRun(runId, action, actor, ip, userAgent, {
       note,
     });
+  }
+
+  // ==================== User Feedback Floating Trigger + Self-Optimization Closed-Loop ====================
+
+  private broadcastFeedbackUpdated(
+    row: FeedbackReportRow,
+    previousStatus: FeedbackStatus | null,
+  ): void {
+    const view = serializeFeedbackReport(row);
+    this.hub.broadcastToClients(
+      createWSFrame('feedback.updated', {
+        feedback: view,
+        previousStatus,
+      }),
+    );
+  }
+
+  async submitUserFeedback(opts: {
+    message: string;
+    kind?: FeedbackKind;
+    executionMode?: FeedbackExecutionMode;
+    attachments?: FeedbackAttachmentInput[] | null;
+    context?: FeedbackClientContext | null;
+    projectId?: string | null;
+    fromTaskId?: string | null;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<{ feedback: FeedbackReportView; delivery: 'dispatched' | 'queued' }> {
+    const trimmed = opts.message.trim();
+    if (!trimmed) {
+      throw new Error('请填写具体的问题描述或优化建议');
+    }
+    if (trimmed.length > MAX_FEEDBACK_MESSAGE_CHARS) {
+      throw new Error(`反馈内容超出 ${MAX_FEEDBACK_MESSAGE_CHARS} 字上限`);
+    }
+    const safeStoredMessage = redactLearningSecrets(trimmed).text;
+
+    const kind: FeedbackKind = opts.kind === 'optimization' ? 'optimization' : 'bug';
+    const executionMode: FeedbackExecutionMode =
+      opts.executionMode === 'resident_session' ? 'resident_session' : 'self_optimize_pipeline';
+    const { stored: storedAttachments, wire: wireAttachments } = normalizeFeedbackAttachments(
+      opts.attachments,
+    );
+    const sanitizedContext = sanitizeFeedbackClientContext({
+      ...(opts.context ?? {}),
+      ...(opts.fromTaskId && !opts.context?.activeTaskId ? { activeTaskId: opts.fromTaskId } : {}),
+    });
+
+    const ccProject = await this.findCcAgentProject(opts.projectId ?? null);
+    if (!ccProject) {
+      throw new Error('未检测到 CC-AGENT 仓库项目，请先在在线宿主机登记 CC-AGENT 项目后再提交自优化反馈');
+    }
+
+    const feedbackId = `fb_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const now = new Date();
+
+    // Durable write before dispatch so user text & screenshots are never lost
+    await this.db.insert(feedbackReports).values({
+      id: feedbackId,
+      projectId: ccProject.id,
+      hostId: ccProject.hostId,
+      kind,
+      executionMode,
+      message: safeStoredMessage,
+      attachmentsJson: sanitizePgValue(storedAttachments) as StoredFeedbackAttachment[],
+      contextJson: sanitizePgValue(sanitizedContext) as FeedbackClientContext,
+      status: 'queued',
+      deliveryNote: '反馈已落库，正在调度 CC-AGENT 自优化流程…',
+      actor: opts.actor,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'feedback.submitted',
+      targetType: 'feedback_report',
+      targetId: feedbackId,
+      detail: {
+        projectId: ccProject.id,
+        kind,
+        executionMode,
+        attachmentCount: storedAttachments.length,
+        hasContext: Object.keys(sanitizedContext).length > 0,
+      },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+
+    if (executionMode === 'resident_session') {
+      try {
+        const res = await this.reportIssueToResident({
+          message: safeStoredMessage,
+          fromTaskId: opts.fromTaskId ?? sanitizedContext.activeTaskId ?? null,
+          projectId: ccProject.id,
+          kind,
+          context: sanitizedContext,
+          attachments: opts.attachments,
+          feedbackId,
+          skipFeedbackRecord: true,
+          actor: opts.actor,
+          ip: opts.ip,
+          userAgent: opts.userAgent,
+        });
+        const nextStatus: FeedbackStatus = res.delivery === 'queued' ? 'queued' : 'running';
+        const deliveryNote =
+          res.delivery === 'queued'
+            ? !this.hub.isHostOnline(ccProject.hostId)
+              ? 'CC-AGENT 宿主机当前离线，已排入常驻管家待处理队列，上线后自动修复'
+              : '常驻自优化管家正忙，已排入待处理队列，当前会话空闲后自动执行'
+            : '已派发至 CC-AGENT 常驻自优化管家会话，正在定位根因并修复…';
+        await this.db
+          .update(feedbackReports)
+          .set({
+            status: nextStatus,
+            deliveryNote,
+            residentTaskId: res.taskId,
+            residentSessionId: res.sessionId ?? null,
+            residentQueueItemId: res.queueItemId ?? null,
+            updatedAt: new Date(),
+          })
+          .where(eq(feedbackReports.id, feedbackId));
+        const [updated] = await this.db
+          .select()
+          .from(feedbackReports)
+          .where(eq(feedbackReports.id, feedbackId))
+          .limit(1);
+        if (updated) this.broadcastFeedbackUpdated(updated, null);
+        return { feedback: serializeFeedbackReport(updated!), delivery: res.delivery };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        await this.db
+          .update(feedbackReports)
+          .set({
+            status: 'failed',
+            deliveryNote: `投递常驻管家会话失败：${errMsg.slice(0, 200)}`,
+            lastError: errMsg.slice(0, 600),
+            updatedAt: new Date(),
+          })
+          .where(eq(feedbackReports.id, feedbackId));
+        const [failedRow] = await this.db
+          .select()
+          .from(feedbackReports)
+          .where(eq(feedbackReports.id, feedbackId))
+          .limit(1);
+        if (failedRow) this.broadcastFeedbackUpdated(failedRow, null);
+        return { feedback: serializeFeedbackReport(failedRow!), delivery: 'queued' };
+      }
+    }
+
+    // Default: CC-AGENT 6-Role Isolated Self-Optimization Pipeline
+    const findingMeta = await this.projectOptimizer
+      .createFeedbackFinding({
+        projectId: ccProject.id,
+        feedbackId,
+        kind,
+        message: safeStoredMessage,
+        hasAttachments: storedAttachments.length > 0,
+        context: sanitizedContext,
+      })
+      .catch(() => null);
+
+    if (findingMeta) {
+      await this.db
+        .update(feedbackReports)
+        .set({
+          findingId: findingMeta.findingId,
+          updatedAt: new Date(),
+        })
+        .where(eq(feedbackReports.id, feedbackId));
+    }
+
+    return await this.tryDispatchPipelineFeedback({
+      feedbackId,
+      project: ccProject,
+      kind,
+      message: safeStoredMessage,
+      context: sanitizedContext,
+      wireAttachments,
+      findingId: findingMeta?.findingId ?? null,
+      featureNodeKey: findingMeta?.featureNodeKey ?? null,
+      actor: opts.actor,
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+  }
+
+  private async tryDispatchPipelineFeedback(opts: {
+    feedbackId: string;
+    project: ProjectRow;
+    kind: FeedbackKind;
+    message: string;
+    context: FeedbackClientContext;
+    wireAttachments: AttachmentPayload[];
+    findingId: string | null;
+    featureNodeKey: string | null;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<{ feedback: FeedbackReportView; delivery: 'dispatched' | 'queued' }> {
+    const [prevRow] = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.id, opts.feedbackId))
+      .limit(1);
+    const prevStatus = (prevRow?.status as FeedbackStatus | undefined) ?? null;
+
+    const hostOnline = this.hub.isHostOnline(opts.project.hostId);
+    const hasActiveRun = await this.projectOptimizer
+      .hasActiveRunForProject(opts.project.id)
+      .catch(() => false);
+
+    if (!hostOnline || hasActiveRun) {
+      const deliveryNote = !hostOnline
+        ? 'CC-AGENT 宿主机当前离线，已持久保存反馈与截图并登记至待修池，宿主机恢复在线后自动启动 6 角色自优化'
+        : '当前 CC-AGENT 隔离自优化沙箱正在执行其他任务，您的反馈已排入优先队列，将在当前任务完成后自动启动';
+      await this.db
+        .update(feedbackReports)
+        .set({
+          status: 'queued',
+          deliveryNote,
+          lastError: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(feedbackReports.id, opts.feedbackId));
+      const [queuedRow] = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(eq(feedbackReports.id, opts.feedbackId))
+        .limit(1);
+      if (queuedRow) this.broadcastFeedbackUpdated(queuedRow, prevStatus);
+      return { feedback: serializeFeedbackReport(queuedRow!), delivery: 'queued' };
+    }
+
+    try {
+      const customFocus = buildFeedbackCustomFocus({
+        feedbackId: opts.feedbackId,
+        kind: opts.kind,
+        message: opts.message,
+        context: opts.context,
+      });
+      const run = await this.projectOptimizer.startIsolatedOptimizationRun({
+        projectId: opts.project.id,
+        featureNodeKey: opts.featureNodeKey,
+        customFocus,
+        findingIds: opts.findingId ? [opts.findingId] : null,
+        attachments: opts.wireAttachments.length > 0 ? opts.wireAttachments : null,
+        feedbackMeta: {
+          feedbackId: opts.feedbackId,
+          kind: opts.kind,
+          message: opts.message,
+          context: opts.context,
+        },
+        actor: opts.actor,
+        ip: opts.ip,
+        userAgent: opts.userAgent,
+      });
+
+      const runGate =
+        run.gateReport && typeof run.gateReport === 'object'
+          ? (run.gateReport as Record<string, unknown>)
+          : {};
+      const runFeedbackMeta =
+        runGate.userFeedback && typeof runGate.userFeedback === 'object'
+          ? (runGate.userFeedback as { feedbackId?: string; stagedAttachmentPaths?: string[] })
+          : null;
+      // Guard single-flight race against BOTH other feedback runs AND unrelated scheduled/manual runs
+      if (!runFeedbackMeta || runFeedbackMeta.feedbackId !== opts.feedbackId) {
+        await this.db
+          .update(feedbackReports)
+          .set({
+            status: 'queued',
+            deliveryNote:
+              '当前 CC-AGENT 隔离自优化沙箱已被并发任务占用，您的反馈已排入队列，将在当前任务完成后自动启动',
+            updatedAt: new Date(),
+          })
+          .where(eq(feedbackReports.id, opts.feedbackId));
+        const [queuedRow] = await this.db
+          .select()
+          .from(feedbackReports)
+          .where(eq(feedbackReports.id, opts.feedbackId))
+          .limit(1);
+        if (queuedRow) this.broadcastFeedbackUpdated(queuedRow, prevStatus);
+        return { feedback: serializeFeedbackReport(queuedRow!), delivery: 'queued' };
+      }
+
+      const stagedPaths = Array.isArray(runFeedbackMeta.stagedAttachmentPaths)
+        ? runFeedbackMeta.stagedAttachmentPaths
+        : [];
+      const prevAtts = Array.isArray(prevRow?.attachmentsJson)
+        ? (prevRow!.attachmentsJson as StoredFeedbackAttachment[])
+        : [];
+      const enrichedAtts = prevAtts.map((att, idx) =>
+        stagedPaths[idx] ? { ...att, stagedRelPath: stagedPaths[idx] } : att,
+      );
+
+      await this.db
+        .update(feedbackReports)
+        .set({
+          status: 'running',
+          deliveryNote: run.summary || '已启动 CC-AGENT 隔离沙箱 6 角色自优化流水线…',
+          optimizationRunId: run.id,
+          pipelineStage: run.pipelineStage,
+          stagesJson: sanitizePgValue(run.stages) as OptimizationStageRecord[],
+          attachmentsJson: sanitizePgValue(enrichedAtts) as StoredFeedbackAttachment[],
+          lastError: null,
+          completedAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(feedbackReports.id, opts.feedbackId));
+
+      // Guard fast-settling race: if the optimization run already transitioned out of running/verifying
+      // before optimizationRunId was written onto feedback_reports, re-sync immediately!
+      const [latestRunRow] = await this.db
+        .select({ status: projectOptimizationRuns.status })
+        .from(projectOptimizationRuns)
+        .where(eq(projectOptimizationRuns.id, run.id))
+        .limit(1);
+      if (latestRunRow && latestRunRow.status !== 'running' && latestRunRow.status !== 'verifying') {
+        await this.syncFeedbackReportsForOptimizationRun(run.id);
+      }
+
+      const [runningRow] = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(eq(feedbackReports.id, opts.feedbackId))
+        .limit(1);
+      if (runningRow && runningRow.status === 'running') {
+        this.broadcastFeedbackUpdated(runningRow, prevStatus);
+      }
+      return { feedback: serializeFeedbackReport(runningRow!), delivery: 'dispatched' };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isOfflineErr = /offline|离线|not connected|socket/i.test(errMsg);
+      const nextStatus: FeedbackStatus = isOfflineErr ? 'queued' : 'failed';
+      await this.db
+        .update(feedbackReports)
+        .set({
+          status: nextStatus,
+          deliveryNote: isOfflineErr
+            ? 'CC-AGENT 宿主机暂不可达，反馈已安全排队，恢复在线后自动启动自优化'
+            : `启动自优化流水线遇阻：${errMsg.slice(0, 220)}`,
+          lastError: errMsg.slice(0, 600),
+          updatedAt: new Date(),
+        })
+        .where(eq(feedbackReports.id, opts.feedbackId));
+      const [errRow] = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(eq(feedbackReports.id, opts.feedbackId))
+        .limit(1);
+      if (errRow) this.broadcastFeedbackUpdated(errRow, prevStatus);
+      return { feedback: serializeFeedbackReport(errRow!), delivery: 'queued' };
+    }
+  }
+
+  async listUserFeedbacks(opts?: {
+    status?: FeedbackStatus | null;
+    limit?: number;
+  }): Promise<{ items: FeedbackReportView[]; summary: FeedbackSummaryCounts }> {
+    const limit = Math.max(1, Math.min(100, Number(opts?.limit ?? 40) || 40));
+    const ccProject = await this.findCcAgentProject().catch(() => null);
+    if (ccProject) {
+      await this.projectOptimizer.reconcileStaleRuns(ccProject.id).catch(() => {});
+    }
+
+    const allRows = await this.db
+      .select()
+      .from(feedbackReports)
+      .orderBy(desc(feedbackReports.createdAt))
+      .limit(100);
+    const allViews = allRows.map((row) => serializeFeedbackReport(row));
+    const summary = summarizeFeedbackReports(allViews);
+    const filtered = opts?.status
+      ? allViews.filter((item) => item.status === opts.status)
+      : allViews;
+    return {
+      items: filtered.slice(0, limit),
+      summary,
+    };
+  }
+
+  async getUserFeedback(id: string): Promise<FeedbackReportView | null> {
+    const [row] = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.id, id))
+      .limit(1);
+    return row ? serializeFeedbackReport(row) : null;
+  }
+
+  async getUserFeedbackAttachment(
+    feedbackId: string,
+    attachmentId: string,
+  ): Promise<{ mimeType: string; bytes: Buffer; name: string } | null> {
+    const [row] = await this.db
+      .select({ attachmentsJson: feedbackReports.attachmentsJson })
+      .from(feedbackReports)
+      .where(eq(feedbackReports.id, feedbackId))
+      .limit(1);
+    if (!row || !Array.isArray(row.attachmentsJson)) return null;
+    const hit = (row.attachmentsJson as StoredFeedbackAttachment[]).find(
+      (a) => a.id === attachmentId,
+    );
+    if (!hit) return null;
+    const decoded = decodeStoredFeedbackAttachment(hit);
+    if (!decoded) return null;
+    return { mimeType: decoded.mimeType, bytes: decoded.bytes, name: hit.name };
+  }
+
+  async onResidentQueueItemDispatched(
+    queueItemId: string,
+    taskId: string,
+    sessionId: string,
+  ): Promise<void> {
+    const [row] = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(
+        and(
+          eq(feedbackReports.residentQueueItemId, queueItemId),
+          eq(feedbackReports.residentTaskId, taskId),
+          eq(feedbackReports.status, 'queued'),
+        ),
+      )
+      .limit(1);
+    if (!row) return;
+    await this.db
+      .update(feedbackReports)
+      .set({
+        status: 'running',
+        residentSessionId: sessionId,
+        deliveryNote: '常驻自优化管家已开始处理您的排队反馈…',
+        updatedAt: new Date(),
+      })
+      .where(eq(feedbackReports.id, row.id));
+    const [updated] = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.id, row.id))
+      .limit(1);
+    if (updated) this.broadcastFeedbackUpdated(updated, 'queued');
+  }
+
+  async retryUserFeedback(opts: {
+    feedbackId: string;
+    executionMode?: FeedbackExecutionMode;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<{ feedback: FeedbackReportView; delivery: 'dispatched' | 'queued' }> {
+    if (this.feedbackRetryLocks.has(opts.feedbackId)) {
+      const existing = await this.getUserFeedback(opts.feedbackId);
+      if (!existing) throw new Error('反馈记录不存在');
+      return {
+        feedback: existing,
+        delivery: existing.status === 'running' ? 'dispatched' : 'queued',
+      };
+    }
+    this.feedbackRetryLocks.add(opts.feedbackId);
+    try {
+      const [row] = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(eq(feedbackReports.id, opts.feedbackId))
+        .limit(1);
+      if (!row) {
+        throw new Error('反馈记录不存在');
+      }
+      if (row.status === 'running') {
+        return { feedback: serializeFeedbackReport(row), delivery: 'dispatched' };
+      }
+      if (row.status === 'review_ready' || row.status === 'completed') {
+        throw new Error('该反馈已生成待确认提案或已完成修复，仅失败、已驳回或排队中的反馈支持重试');
+      }
+
+      const targetMode: FeedbackExecutionMode =
+        opts.executionMode ??
+        (row.executionMode === 'resident_session' ? 'resident_session' : 'self_optimize_pipeline');
+      const ccProject = await this.findCcAgentProject(row.projectId ?? null);
+      if (!ccProject) {
+        throw new Error('未检测到 CC-AGENT 仓库项目，无法重新启动自优化');
+      }
+
+      const storedAtts = Array.isArray(row.attachmentsJson)
+        ? (row.attachmentsJson as StoredFeedbackAttachment[])
+        : [];
+      const wireAttachments = storedAttachmentsToWirePayloads(storedAtts);
+      const ctx =
+        row.contextJson && typeof row.contextJson === 'object'
+          ? (row.contextJson as FeedbackClientContext)
+          : {};
+      const kind: FeedbackKind = row.kind === 'optimization' ? 'optimization' : 'bug';
+
+      await this.db
+        .update(feedbackReports)
+        .set({
+          projectId: ccProject.id,
+          hostId: ccProject.hostId,
+          executionMode: targetMode,
+          lastError: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(feedbackReports.id, row.id));
+
+      if (targetMode === 'resident_session') {
+        const res = await this.reportIssueToResident({
+          message: row.message,
+          fromTaskId: ctx.activeTaskId ?? null,
+          projectId: ccProject.id,
+          kind,
+          context: ctx,
+          attachments: wireAttachments,
+          feedbackId: row.id,
+          skipFeedbackRecord: true,
+          actor: opts.actor,
+          ip: opts.ip,
+          userAgent: opts.userAgent,
+        });
+        const nextStatus: FeedbackStatus = res.delivery === 'queued' ? 'queued' : 'running';
+        await this.db
+          .update(feedbackReports)
+          .set({
+            status: nextStatus,
+            deliveryNote:
+              res.delivery === 'queued'
+                ? '已重新投递至常驻自优化管家队列，空闲后自动修复'
+                : '已转交 CC-AGENT 常驻自优化管家会话，正在排查修复…',
+            residentTaskId: res.taskId,
+            residentSessionId: res.sessionId ?? null,
+            residentQueueItemId: res.queueItemId ?? null,
+            completedAt: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(feedbackReports.id, row.id));
+        const [updated] = await this.db
+          .select()
+          .from(feedbackReports)
+          .where(eq(feedbackReports.id, row.id))
+          .limit(1);
+        if (updated) this.broadcastFeedbackUpdated(updated, row.status as FeedbackStatus);
+        return { feedback: serializeFeedbackReport(updated!), delivery: res.delivery };
+      }
+
+      let findingId = row.findingId ?? null;
+      let featureNodeKey: string | null = null;
+      if (!findingId) {
+        const createdFinding = await this.projectOptimizer
+          .createFeedbackFinding({
+            projectId: ccProject.id,
+            feedbackId: row.id,
+            kind,
+            message: row.message,
+            hasAttachments: storedAtts.length > 0,
+            context: ctx,
+          })
+          .catch(() => null);
+        if (createdFinding) {
+          findingId = createdFinding.findingId;
+          featureNodeKey = createdFinding.featureNodeKey;
+          await this.db
+            .update(feedbackReports)
+            .set({ findingId, updatedAt: new Date() })
+            .where(eq(feedbackReports.id, row.id));
+        }
+      }
+
+      return await this.tryDispatchPipelineFeedback({
+        feedbackId: row.id,
+        project: ccProject,
+        kind,
+        message: row.message,
+        context: ctx,
+        wireAttachments,
+        findingId,
+        featureNodeKey,
+        actor: opts.actor,
+        ip: opts.ip,
+        userAgent: opts.userAgent,
+      });
+    } finally {
+      this.feedbackRetryLocks.delete(opts.feedbackId);
+    }
+  }
+
+  async disposeUserFeedback(opts: {
+    feedbackId: string;
+    action: 'merge' | 'discard';
+    note?: string;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<{ feedback: FeedbackReportView; run: ProjectOptimizationRunView }> {
+    const [row] = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.id, opts.feedbackId))
+      .limit(1);
+    if (!row) {
+      throw new Error('反馈记录不存在');
+    }
+    if (!row.optimizationRunId) {
+      throw new Error('该反馈尚未关联可处置的自优化沙箱提案');
+    }
+    const run = await this.projectOptimizer.disposeOptimizationRun(
+      row.optimizationRunId,
+      opts.action,
+      opts.actor,
+      opts.ip,
+      opts.userAgent,
+      { note: opts.note },
+    );
+    await this.syncFeedbackReportsForOptimizationRun(run.id);
+    const [updated] = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.id, row.id))
+      .limit(1);
+    return { feedback: serializeFeedbackReport(updated!), run };
+  }
+
+  async syncFeedbackReportsForOptimizationRun(runId: string): Promise<void> {
+    const [run] = await this.db
+      .select()
+      .from(projectOptimizationRuns)
+      .where(eq(projectOptimizationRuns.id, runId))
+      .limit(1);
+    if (!run) return;
+
+    const gateObj =
+      run.gateReportJson && typeof run.gateReportJson === 'object'
+        ? (run.gateReportJson as Record<string, unknown>)
+        : {};
+    let linked = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.optimizationRunId, run.id));
+    // Fallback match by gateObj.userFeedback.feedbackId so fast-settling runs never orphan rows
+    const metaFbId =
+      gateObj.userFeedback && typeof gateObj.userFeedback === 'object'
+        ? typeof (gateObj.userFeedback as { feedbackId?: unknown }).feedbackId === 'string'
+          ? (gateObj.userFeedback as { feedbackId: string }).feedbackId
+          : null
+        : null;
+    if (linked.length === 0 && metaFbId) {
+      linked = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(
+          and(
+            eq(feedbackReports.id, metaFbId),
+            eq(feedbackReports.executionMode, 'self_optimize_pipeline'),
+            isNull(feedbackReports.optimizationRunId),
+          ),
+        )
+        .limit(1);
+    }
+    const aiSummaryRaw =
+      typeof gateObj.aiSummary === 'string' && gateObj.aiSummary.trim()
+        ? gateObj.aiSummary.trim()
+        : '';
+    const evolverObj =
+      gateObj.evolverFeedback && typeof gateObj.evolverFeedback === 'object'
+        ? (gateObj.evolverFeedback as { summary?: string })
+        : null;
+    const bestSummary =
+      (evolverObj?.summary && evolverObj.summary.trim()) || aiSummaryRaw || run.summary || '';
+
+    const touchedSet = new Set<string>();
+    const addPaths = (arr: unknown) => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim()) touchedSet.add(item.trim());
+        else if (
+          item &&
+          typeof item === 'object' &&
+          typeof (item as { path?: unknown }).path === 'string'
+        ) {
+          const p = String((item as { path: string }).path).trim();
+          if (p) touchedSet.add(p);
+        }
+      }
+    };
+    const gate1Obj =
+      gateObj.gate1Diff && typeof gateObj.gate1Diff === 'object'
+        ? (gateObj.gate1Diff as Record<string, unknown>)
+        : null;
+    const verifiedMeta =
+      gateObj.verifiedDiffMeta && typeof gateObj.verifiedDiffMeta === 'object'
+        ? (gateObj.verifiedDiffMeta as Record<string, unknown>)
+        : null;
+    const implObj =
+      gateObj.implementReport && typeof gateObj.implementReport === 'object'
+        ? (gateObj.implementReport as Record<string, unknown>)
+        : null;
+    addPaths(verifiedMeta?.touchedPaths);
+    addPaths(gate1Obj?.touchedFiles);
+    addPaths(gateObj.diffSnapshot);
+    addPaths(implObj?.touchedFiles);
+    const touchedFiles = Array.from(touchedSet).slice(0, 24);
+
+    let mappedStatus: FeedbackStatus;
+    let resolutionSummary = '';
+    let deliveryNote = run.summary || '';
+    let lastError: string | null = null;
+    let completedAt: Date | null = null;
+
+    switch (run.status) {
+      case 'running':
+      case 'verifying':
+        mappedStatus = 'running';
+        deliveryNote = run.summary || 'CC-AGENT 自优化流水线正在执行中…';
+        break;
+      case 'review_ready':
+        mappedStatus = 'review_ready';
+        resolutionSummary = bestSummary
+          ? `已完成修复并通过门禁检验，等待确认合入：${bestSummary}`
+          : '已完成修复并通过门禁检验，请查看 Diff 后一键确认合入';
+        deliveryNote = '已生成待确认合入提案，可在下方查看 Diff 并一键合入或驳回';
+        break;
+      case 'auto_merged':
+        mappedStatus = 'completed';
+        resolutionSummary = bestSummary
+          ? `已通过 CC-AGENT 自优化流程自动修复并合入主分支：${bestSummary}`
+          : '已通过 CC-AGENT 自优化流程自动修复并合入主分支';
+        deliveryNote = '已完成修复并自动合入主分支';
+        completedAt = run.completedAt ?? new Date();
+        break;
+      case 'merged_manual':
+        mappedStatus = 'completed';
+        resolutionSummary = bestSummary
+          ? `已完成修复并经确认合入主分支：${bestSummary}`
+          : '已完成修复并经人工确认合入主分支';
+        deliveryNote = '已确认合入主分支';
+        completedAt = run.completedAt ?? new Date();
+        break;
+      case 'clean_noop':
+        mappedStatus = 'completed';
+        resolutionSummary = bestSummary
+          ? `自优化扫描排查完成（未产生代码修改）：${bestSummary}`
+          : '自优化扫描排查完成，未检测到需要改动的确定性缺陷';
+        deliveryNote = '排查完成（无需代码修改）';
+        completedAt = run.completedAt ?? new Date();
+        break;
+      case 'discarded':
+        mappedStatus = 'discarded';
+        resolutionSummary = bestSummary || '已驳回本次自优化提案并清理隔离沙箱';
+        deliveryNote = '提案已驳回，可随时重新发起或转交管家会话';
+        completedAt = run.completedAt ?? new Date();
+        break;
+      default:
+        mappedStatus = 'failed';
+        resolutionSummary = bestSummary || '自优化流水线未能完成修复，请查看原因或重试';
+        deliveryNote = '自优化执行未通过，可一键重试或转交常驻管家会话处理';
+        lastError = run.summary || '优化流程异常中止';
+        completedAt = run.completedAt ?? new Date();
+        break;
+    }
+
+    const stages = Array.isArray(run.stagesJson)
+      ? (run.stagesJson as OptimizationStageRecord[])
+      : [];
+
+    for (const fb of linked) {
+      const prevStatus = fb.status as FeedbackStatus;
+      const now = new Date();
+      await this.db
+        .update(feedbackReports)
+        .set({
+          optimizationRunId: run.id,
+          status: mappedStatus,
+          deliveryNote,
+          pipelineStage: run.pipelineStage ?? null,
+          stagesJson: sanitizePgValue(stages) as OptimizationStageRecord[],
+          resolutionSummary: resolutionSummary || fb.resolutionSummary,
+          touchedFilesJson: sanitizePgValue(
+            touchedFiles.length > 0 ? touchedFiles : fb.touchedFilesJson,
+          ) as string[],
+          additions: run.additions ?? fb.additions,
+          deletions: run.deletions ?? fb.deletions,
+          mergedCommitSha: run.mergedCommitSha ?? fb.mergedCommitSha,
+          lastError,
+          updatedAt: now,
+          ...(completedAt ? { completedAt } : {}),
+        })
+        .where(eq(feedbackReports.id, fb.id));
+
+      const [updated] = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(eq(feedbackReports.id, fb.id))
+        .limit(1);
+      if (updated) {
+        this.broadcastFeedbackUpdated(updated, prevStatus);
+        if (
+          prevStatus !== mappedStatus &&
+          (mappedStatus === 'review_ready' ||
+            mappedStatus === 'completed' ||
+            mappedStatus === 'failed') &&
+          this.pushService
+        ) {
+          const title =
+            mappedStatus === 'review_ready'
+              ? 'CC-AGENT 反馈优化已完成，待确认合入'
+              : mappedStatus === 'completed'
+                ? 'CC-AGENT 反馈已自动修复完成'
+                : 'CC-AGENT 反馈自优化需要关注';
+          const body = (updated.resolutionSummary || updated.deliveryNote || updated.message).slice(
+            0,
+            180,
+          );
+          await this.pushService
+            .notifyOwner({
+              title,
+              body,
+              url: `/?feedback=${encodeURIComponent(updated.id)}`,
+              tag: `feedback-${updated.id}-${mappedStatus}`,
+              urgent: mappedStatus === 'review_ready',
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    if (run.status !== 'running' && run.status !== 'verifying') {
+      void this.drainQueuedFeedbackReports(run.projectId).catch(() => {});
+    }
+  }
+
+  async syncFeedbackReportsForResidentTurn(
+    taskId: string,
+    sessionId: string | null,
+    turnStatus: 'idle' | 'failed',
+  ): Promise<void> {
+    const linked = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(
+        and(
+          eq(feedbackReports.residentTaskId, taskId),
+          eq(feedbackReports.executionMode, 'resident_session'),
+          eq(feedbackReports.status, 'running'),
+        ),
+      )
+      .orderBy(asc(feedbackReports.createdAt));
+    if (linked.length === 0) return;
+
+    const target =
+      (sessionId ? linked.find((r) => r.residentSessionId === sessionId) : null) ??
+      linked.find((r) => !r.residentSessionId) ??
+      null;
+    if (!target) return;
+
+    let excerpt = '';
+    if (sessionId) {
+      const evRows = await this.db
+        .select({ payloadJson: hostEvents.payloadJson })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.sessionId, sessionId), eq(hostEvents.eventType, 'message')))
+        .orderBy(desc(hostEvents.seq))
+        .limit(12);
+      for (const ev of evRows) {
+        const p =
+          ev.payloadJson && typeof ev.payloadJson === 'object'
+            ? (ev.payloadJson as Record<string, unknown>)
+            : null;
+        if (!p || p.role !== 'assistant') continue;
+        const txt = typeof p.text === 'string' ? p.text.trim() : '';
+        if (txt) {
+          excerpt = txt.slice(0, 600);
+          break;
+        }
+      }
+    }
+
+    const prevStatus = target.status as FeedbackStatus;
+    const nextStatus: FeedbackStatus = turnStatus === 'idle' ? 'completed' : 'failed';
+    const now = new Date();
+    const resolutionSummary =
+      turnStatus === 'idle'
+        ? excerpt || '常驻自优化管家已完成本轮反馈排查与回复，可点击「查看执行会话」查阅完整细节'
+        : excerpt || '常驻自优化管家执行本轮反馈时遇到异常，请进入会话查看或重试';
+
+    await this.db
+      .update(feedbackReports)
+      .set({
+        status: nextStatus,
+        deliveryNote: turnStatus === 'idle' ? '常驻管家已完成处理并回复' : '常驻管家执行异常',
+        resolutionSummary,
+        lastError: turnStatus === 'failed' ? resolutionSummary.slice(0, 400) : null,
+        completedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(feedbackReports.id, target.id));
+
+    const [updated] = await this.db
+      .select()
+      .from(feedbackReports)
+      .where(eq(feedbackReports.id, target.id))
+      .limit(1);
+    if (updated) {
+      this.broadcastFeedbackUpdated(updated, prevStatus);
+      if (prevStatus !== nextStatus && this.pushService) {
+        await this.pushService
+          .notifyOwner({
+            title:
+              nextStatus === 'completed'
+                ? 'CC-AGENT 常驻管家已回复您的反馈'
+                : 'CC-AGENT 常驻管家处理反馈失败',
+            body: resolutionSummary.slice(0, 180),
+            url: `/?feedback=${encodeURIComponent(updated.id)}`,
+            tag: `feedback-resident-${updated.id}`,
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  async drainQueuedFeedbackReports(projectId?: string | null): Promise<number> {
+    const targetProject = projectId
+      ? (await this.db.select().from(projects).where(eq(projects.id, projectId)).limit(1))[0] ??
+        null
+      : await this.findCcAgentProject().catch(() => null);
+    if (!targetProject) return 0;
+
+    if (this.feedbackDrainLocks.has(targetProject.id)) return 0;
+    this.feedbackDrainLocks.add(targetProject.id);
+    try {
+      if (!this.hub.isHostOnline(targetProject.hostId)) return 0;
+      const busy = await this.projectOptimizer
+        .hasActiveRunForProject(targetProject.id)
+        .catch(() => true);
+      if (busy) return 0;
+
+      const [nextQueued] = await this.db
+        .select()
+        .from(feedbackReports)
+        .where(
+          and(
+            eq(feedbackReports.projectId, targetProject.id),
+            eq(feedbackReports.executionMode, 'self_optimize_pipeline'),
+            eq(feedbackReports.status, 'queued'),
+          ),
+        )
+        .orderBy(asc(feedbackReports.createdAt))
+        .limit(1);
+      if (!nextQueued) return 0;
+
+      const storedAtts = Array.isArray(nextQueued.attachmentsJson)
+        ? (nextQueued.attachmentsJson as StoredFeedbackAttachment[])
+        : [];
+      const wireAttachments = storedAttachmentsToWirePayloads(storedAtts);
+      const ctx =
+        nextQueued.contextJson && typeof nextQueued.contextJson === 'object'
+          ? (nextQueued.contextJson as FeedbackClientContext)
+          : {};
+      const res = await this.tryDispatchPipelineFeedback({
+        feedbackId: nextQueued.id,
+        project: targetProject,
+        kind: nextQueued.kind === 'optimization' ? 'optimization' : 'bug',
+        message: nextQueued.message,
+        context: ctx,
+        wireAttachments,
+        findingId: nextQueued.findingId ?? null,
+        featureNodeKey: null,
+        actor: nextQueued.actor || 'system:feedback-queue',
+      });
+      return res.delivery === 'dispatched' ? 1 : 0;
+    } finally {
+      this.feedbackDrainLocks.delete(targetProject.id);
+    }
+  }
+
+  async drainQueuedFeedbackReportsForHost(hostId: string): Promise<number> {
+    const hostProjects = await this.db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.hostId, hostId));
+    let total = 0;
+    for (const p of hostProjects) {
+      total += await this.drainQueuedFeedbackReports(p.id).catch(() => 0);
+    }
+    return total;
   }
 }

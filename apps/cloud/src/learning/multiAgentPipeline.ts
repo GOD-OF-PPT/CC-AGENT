@@ -13,7 +13,7 @@ import {
   type SiblingMicroSpecSummary,
 } from './featureTree.js';
 import { isSafeRegexPattern } from './gateInvariants.js';
-import { neutralizeEmbeddedSlashCommands } from './persona.js';
+import { neutralizeEmbeddedSlashCommands, redactLearningSecrets } from './persona.js';
 
 export const MAX_PIPELINE_REWORK_ROUNDS = 2;
 export const MAX_TESTER_REWORK_ROUNDS = 1;
@@ -1262,6 +1262,43 @@ export function isOutOfScopeReviewDemand(
   return true;
 }
 
+export interface UserFeedbackPipelineContext {
+  feedbackId: string;
+  kind: 'bug' | 'optimization';
+  message: string;
+  contextSummary?: string | null;
+  stagedAttachmentPaths?: string[];
+}
+
+export function formatUserFeedbackContextMarkdown(
+  userFeedback?: UserFeedbackPipelineContext | null,
+): string {
+  if (!userFeedback || !userFeedback.message.trim()) return '';
+  const kindLabel = userFeedback.kind === 'optimization' ? '体验优化建议' : '使用问题修复';
+  const safeMessage = neutralizeEmbeddedSlashCommands(
+    redactLearningSecrets(userFeedback.message.trim()).text,
+  ).slice(0, 3000);
+  const lines = [
+    `### 用户主动提交的反馈单（优先级最高 · \`${userFeedback.feedbackId}\` · ${kindLabel}）`,
+    `- **原始反馈内容**：${safeMessage}`,
+  ];
+  if (userFeedback.contextSummary?.trim()) {
+    lines.push(
+      `- **页面运行上下文**：${neutralizeEmbeddedSlashCommands(redactLearningSecrets(userFeedback.contextSummary.trim()).text).slice(0, 600)}`,
+    );
+  }
+  if (userFeedback.stagedAttachmentPaths && userFeedback.stagedAttachmentPaths.length > 0) {
+    lines.push(
+      `- **附带截图文件（已落盘至隔离沙箱 git-excluded 目录，请务必结合截图定位）**：${userFeedback.stagedAttachmentPaths.map((p) => `\`${p}\``).join(', ')}`,
+    );
+  }
+  lines.push(
+    '- **反馈详情文件**：`.agents/task/feedback-brief.md`（若需完整回看原始描述与截图清单可直接读取）。',
+    '- **要求**：本次任务由用户主动点击页面悬浮反馈按钮发起，请直接围绕上述反馈定位真实根因并实施修复/优化（如根因位于预选功能节点之外的关联文件，允许跨文件准确检索并纳入方案白名单），收口时输出面向用户的清晰中文修复结论。',
+  );
+  return lines.join('\n');
+}
+
 export function buildScannerRolePrompt(opts: {
   projectName: string;
   branchName: string | null;
@@ -1279,6 +1316,7 @@ export function buildScannerRolePrompt(opts: {
   hotspotLines: string[];
   blacklistEntries: unknown[];
   customFocus?: string | null;
+  userFeedback?: UserFeedbackPipelineContext | null;
 }): string {
   const safeProject = neutralizeEmbeddedSlashCommands(opts.projectName);
   const safeNodeTitle = neutralizeEmbeddedSlashCommands(opts.featureNode.title);
@@ -1319,9 +1357,11 @@ export function buildScannerRolePrompt(opts: {
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
   );
+  const userFeedbackBlock = formatUserFeedbackContextMarkdown(opts.userFeedback);
 
   return [
     `【6 角色多 Agent 自优化 · 阶段 ① 扫描 Agent (Scanner · L2 整批只读联扫) · ${safeProject}】`,
+    ...(userFeedbackBlock ? ['', userFeedbackBlock] : []),
     `目标功能域：${neutralizeEmbeddedSlashCommands(opts.featureNode.domainTitle)}`,
     `目标主锚节点：\`${opts.featureNode.nodeKey}\`（层级 L${opts.featureNode.depth ?? 2}）— **${safeNodeTitle}**`,
     `节点说明：${neutralizeEmbeddedSlashCommands(opts.featureNode.description)}`,
@@ -1389,18 +1429,21 @@ export function buildArchitectRolePrompt(opts: {
   scanReport: ScanReportArtifact;
   claimedLines: string[];
   foundationBrief: string;
+  userFeedback?: UserFeedbackPipelineContext | null;
 }): string {
   const mustConsolidate =
     opts.scanReport.verdict === 'NEEDS_ARCH_CONSOLIDATION' ||
     opts.featureNode.consecPatchCount >= 3;
   const activeCard = opts.activeMicroSpecCard ?? opts.featureNode.microSpec ?? null;
   const microSpecBlock = formatMicroSpecContextMarkdown(activeCard, opts.siblingMicroSpecs);
+  const userFeedbackBlock = formatUserFeedbackContextMarkdown(opts.userFeedback);
   const shouldRefineSynthesizedSpec = activeCard?.source === 'ai_synthesized';
   return [
     `【6 角色多 Agent 自优化 · 阶段 ② 方案 Agent (Architect · 只读设计) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\`（层级 L${opts.featureNode.depth ?? 2}）— ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
     `节点历史：连续修补次数=${opts.featureNode.consecPatchCount} · 默认轨道=${opts.featureNode.defaultTrack}`,
     '',
+    ...(userFeedbackBlock ? [userFeedbackBlock, ''] : []),
     ...(microSpecBlock ? [microSpecBlock, ''] : []),
     '### 阶段 ① 扫描 Agent 的结构化诊断结论',
     '```json',
@@ -1447,12 +1490,14 @@ export function buildImplementerRolePrompt(opts: {
     totalDeletions: number;
   } | null;
   isResumedThread?: boolean;
+  userFeedback?: UserFeedbackPipelineContext | null;
 }): string {
   const isRework = opts.reworkRound > 0;
   const microSpecBlock = formatMicroSpecContextMarkdown(
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
   );
+  const userFeedbackBlock = formatUserFeedbackContextMarkdown(opts.userFeedback);
   const deferredTitles = (opts.deferredSameSliceTitles ?? [])
     .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
     .filter(Boolean)
@@ -1517,6 +1562,7 @@ export function buildImplementerRolePrompt(opts: {
     neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
     '```',
     '',
+    ...(userFeedbackBlock ? [userFeedbackBlock, ''] : []),
     ...(deferredTitles.length > 0
       ? [
           '### 本切片已分流至待修池的独立问题（本轮严禁顺手合并修改，保持单轮单一根因克制）',
@@ -1579,11 +1625,13 @@ export function buildReviewerRolePrompt(opts: {
     reworkIssues: string[];
     deltaChangedFiles: string[];
   } | null;
+  userFeedback?: UserFeedbackPipelineContext | null;
 }): string {
   const microSpecBlock = formatMicroSpecContextMarkdown(
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
   );
+  const userFeedbackBlock = formatUserFeedbackContextMarkdown(opts.userFeedback);
   const deferredTitles = (opts.deferredSameSliceTitles ?? [])
     .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
     .filter(Boolean)
@@ -1661,6 +1709,7 @@ export function buildReviewerRolePrompt(opts: {
     neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
     '```',
     '',
+    ...(userFeedbackBlock ? [userFeedbackBlock, ''] : []),
     ...(deferredTitles.length > 0
       ? [
           '### 本切片已分流至待修池的独立问题（非本轮验收范围，严禁以此未实现为由判 REWORK）',

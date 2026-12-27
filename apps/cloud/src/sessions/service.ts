@@ -3660,6 +3660,9 @@ export class SessionService {
         .where(eq(sessionMessages.id, crossSession.messageId))
         .catch(() => {});
     }
+    void this.learningService
+      ?.onResidentQueueItemDispatched(nextItem.id, task.id, sent.sessionId)
+      .catch(() => {});
     return true;
   }
 

@@ -3620,6 +3620,94 @@ export interface ProjectOptimizationRunDiffResponse {
   }>;
 }
 
+export type FeedbackKind = 'bug' | 'optimization';
+export type FeedbackExecutionMode = 'self_optimize_pipeline' | 'resident_session';
+export type FeedbackStatus =
+  | 'queued'
+  | 'running'
+  | 'review_ready'
+  | 'completed'
+  | 'failed'
+  | 'discarded';
+
+export interface FeedbackAttachmentInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface FeedbackAttachmentItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl: string;
+  stagedRelPath?: string;
+}
+
+export interface FeedbackClientContext {
+  view?: string | null;
+  routePath?: string | null;
+  activeTaskId?: string | null;
+  activeTaskTitle?: string | null;
+  activeHarness?: string | null;
+  activeModel?: string | null;
+  activeProjectId?: string | null;
+  activeProjectName?: string | null;
+  viewportWidth?: number | null;
+  viewportHeight?: number | null;
+  deviceKind?: 'desktop' | 'mobile' | null;
+  themePreset?: string | null;
+  themeMode?: 'light' | 'dark' | null;
+  recentError?: string | null;
+}
+
+export interface FeedbackReportItem {
+  id: string;
+  projectId: string | null;
+  hostId: string | null;
+  kind: FeedbackKind;
+  executionMode: FeedbackExecutionMode;
+  message: string;
+  attachments: FeedbackAttachmentItem[];
+  context: FeedbackClientContext;
+  status: FeedbackStatus;
+  deliveryNote: string;
+  findingId: string | null;
+  optimizationRunId: string | null;
+  residentTaskId: string | null;
+  residentSessionId: string | null;
+  residentQueueItemId: string | null;
+  pipelineStage: string | null;
+  stages: OptimizationStageRecord[];
+  resolutionSummary: string;
+  touchedFiles: string[];
+  additions: number;
+  deletions: number;
+  mergedCommitSha: string | null;
+  lastError: string | null;
+  actor: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface FeedbackSummaryCounts {
+  total: number;
+  queued: number;
+  running: number;
+  reviewReady: number;
+  completed: number;
+  failed: number;
+  discarded: number;
+  latestUpdatedAt: string | null;
+}
+
+export interface FeedbackListResponse {
+  items: FeedbackReportItem[];
+  summary: FeedbackSummaryCounts;
+}
+
 export interface ManagedProjectOptimizerSummaryItem {
   projectId: string;
   projectName: string;
@@ -4144,16 +4232,74 @@ export const learningsApi = {
       body: JSON.stringify(payload ?? {}),
     });
   },
-  sendFeedback(payload: { message: string; fromTaskId?: string | null; projectId?: string | null }) {
+  sendFeedback(payload: {
+    message: string;
+    fromTaskId?: string | null;
+    projectId?: string | null;
+    kind?: FeedbackKind;
+    attachments?: FeedbackAttachmentInput[];
+    context?: FeedbackClientContext | null;
+  }) {
     return apiFetch<{
       taskId: string;
       delivery: 'dispatched' | 'queued';
       sessionId?: string;
       queueItemId?: string;
+      feedbackId?: string;
     }>('/api/learnings/resident/feedback', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  listFeedbacks(params?: { status?: FeedbackStatus | null; limit?: number }) {
+    const sp = new URLSearchParams();
+    if (params?.status) sp.set('status', params.status);
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString() ? `?${sp.toString()}` : '';
+    return apiFetch<FeedbackListResponse>(`/api/learnings/feedbacks${qs}`);
+  },
+  getFeedback(id: string) {
+    return apiFetch<{ feedback: FeedbackReportItem }>(
+      `/api/learnings/feedbacks/${encodeURIComponent(id)}`,
+    );
+  },
+  submitFeedback(payload: {
+    message: string;
+    kind?: FeedbackKind;
+    executionMode?: FeedbackExecutionMode;
+    attachments?: FeedbackAttachmentInput[];
+    context?: FeedbackClientContext | null;
+    projectId?: string | null;
+    fromTaskId?: string | null;
+  }) {
+    return apiFetch<{ feedback: FeedbackReportItem; delivery: 'dispatched' | 'queued' }>(
+      '/api/learnings/feedbacks',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: 120_000,
+      },
+    );
+  },
+  retryFeedback(id: string, payload?: { executionMode?: FeedbackExecutionMode }) {
+    return apiFetch<{ feedback: FeedbackReportItem; delivery: 'dispatched' | 'queued' }>(
+      `/api/learnings/feedbacks/${encodeURIComponent(id)}/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload ?? {}),
+        timeoutMs: 120_000,
+      },
+    );
+  },
+  disposeFeedback(id: string, payload: { action: 'merge' | 'discard'; note?: string }) {
+    return apiFetch<{ feedback: FeedbackReportItem; run: ProjectOptimizationRunItem }>(
+      `/api/learnings/feedbacks/${encodeURIComponent(id)}/dispose`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        timeoutMs: 60_000,
+      },
+    );
   },
   triggerScan(projectId?: string | null) {
     return apiFetch<{

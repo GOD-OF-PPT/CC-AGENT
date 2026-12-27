@@ -41,6 +41,7 @@ export interface JumpPaletteModalProps {
   onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   onStartSessionWithPrompt?: (initialPrompt: string) => void;
   onOpenNewTask: () => void;
+  onOpenFeedbackModal?: () => void;
   onOpenResidentFeedback?: () => void;
   onOpenAddProject?: () => void;
   onNewThreadInContext?: () => void;
@@ -117,6 +118,7 @@ export function JumpPaletteModal({
   onOpenWorkspaceFile,
   onStartSessionWithPrompt,
   onOpenNewTask,
+  onOpenFeedbackModal,
   onOpenResidentFeedback,
   onOpenAddProject,
   onNewThreadInContext,
@@ -265,6 +267,9 @@ export function JumpPaletteModal({
         : [{ kind: 'action' as const, key: 'act:new', label: '+ 新建会话（独立弹窗）', hint: '新建会话', run: onOpenNewTask }]),
       ...(onOpenAddProject
         ? [{ kind: 'action' as const, key: 'act:new-project', label: '+ 新建项目（浏览目录 / 扫描 / GitHub 克隆）', hint: '新建项目', run: onOpenAddProject }]
+        : []),
+      ...(onOpenFeedbackModal
+        ? [{ kind: 'action' as const, key: 'act:feedback-modal', label: '提交使用反馈与截图 · 启动 CC-AGENT 自优化', hint: '反馈', run: onOpenFeedbackModal }]
         : []),
       ...(onOpenResidentFeedback
         ? [{ kind: 'action' as const, key: 'act:resident-feedback', label: '问题反馈 · 打开常驻自进化会话（修复 + /learn）', hint: '/feedback', run: onOpenResidentFeedback }]

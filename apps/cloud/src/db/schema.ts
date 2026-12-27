@@ -1299,6 +1299,83 @@ export const projectFeatureNodes = pgTable(
   ],
 );
 
+export type FeedbackKind = 'bug' | 'optimization';
+export type FeedbackExecutionMode = 'self_optimize_pipeline' | 'resident_session';
+export type FeedbackStatus =
+  | 'queued'
+  | 'running'
+  | 'review_ready'
+  | 'completed'
+  | 'failed'
+  | 'discarded';
+
+export interface StoredFeedbackAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl: string;
+  stagedRelPath?: string;
+}
+
+export interface FeedbackClientContext {
+  view?: string | null;
+  routePath?: string | null;
+  activeTaskId?: string | null;
+  activeTaskTitle?: string | null;
+  activeHarness?: string | null;
+  activeModel?: string | null;
+  activeProjectId?: string | null;
+  activeProjectName?: string | null;
+  viewportWidth?: number | null;
+  viewportHeight?: number | null;
+  deviceKind?: 'desktop' | 'mobile' | null;
+  themePreset?: string | null;
+  themeMode?: 'light' | 'dark' | null;
+  recentError?: string | null;
+}
+
+export const feedbackReports = pgTable(
+  'feedback_reports',
+  {
+    id: text('id').primaryKey(),
+    projectId: text('project_id').references(() => projects.id, { onDelete: 'set null' }),
+    hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+    kind: text('kind').notNull().default('bug'), // 'bug' | 'optimization'
+    executionMode: text('execution_mode').notNull().default('self_optimize_pipeline'), // 'self_optimize_pipeline' | 'resident_session'
+    message: text('message').notNull(),
+    attachmentsJson: jsonb('attachments_json')
+      .$type<StoredFeedbackAttachment[]>()
+      .notNull()
+      .default([]),
+    contextJson: jsonb('context_json').$type<FeedbackClientContext>().notNull().default({}),
+    status: text('status').notNull().default('queued'), // 'queued' | 'running' | 'review_ready' | 'completed' | 'failed' | 'discarded'
+    deliveryNote: text('delivery_note').notNull().default(''),
+    findingId: text('finding_id'),
+    optimizationRunId: text('optimization_run_id'),
+    residentTaskId: text('resident_task_id'),
+    residentSessionId: text('resident_session_id'),
+    residentQueueItemId: text('resident_queue_item_id'),
+    pipelineStage: text('pipeline_stage'),
+    stagesJson: jsonb('stages_json').$type<OptimizationStageRecord[]>().notNull().default([]),
+    resolutionSummary: text('resolution_summary').notNull().default(''),
+    touchedFilesJson: jsonb('touched_files_json').$type<string[]>().notNull().default([]),
+    additions: integer('additions').notNull().default(0),
+    deletions: integer('deletions').notNull().default(0),
+    mergedCommitSha: text('merged_commit_sha'),
+    lastError: text('last_error'),
+    actor: text('actor').notNull().default('owner'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_feedback_reports_created').on(table.createdAt),
+    index('idx_feedback_reports_status_created').on(table.status, table.createdAt),
+    index('idx_feedback_reports_opt_run').on(table.optimizationRunId),
+  ],
+);
+
 export const schema = {
   users,
   credentials,
@@ -1347,6 +1424,7 @@ export const schema = {
   projectOptimizationRuns,
   projectOptimizationFindings,
   projectFeatureNodes,
+  feedbackReports,
 };
 
 export type Schema = typeof schema;
@@ -1380,4 +1458,5 @@ export type ProjectOptimizationConfigRow = typeof projectOptimizationConfigs.$in
 export type ProjectOptimizationRunRow = typeof projectOptimizationRuns.$inferSelect;
 export type ProjectOptimizationFindingRow = typeof projectOptimizationFindings.$inferSelect;
 export type ProjectFeatureNodeRow = typeof projectFeatureNodes.$inferSelect;
+export type FeedbackReportRow = typeof feedbackReports.$inferSelect;
 export { integer };

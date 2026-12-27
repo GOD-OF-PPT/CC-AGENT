@@ -191,6 +191,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
         .ensureResidentFeedbackSession({ hostId })
         .catch(() => {})
         .then(() => learningService.syncGlobalLearningsToHost(hostId))
+        .catch(() => {})
+        .then(() => learningService.drainQueuedFeedbackReportsForHost(hostId))
         .catch(() => {});
       learningService.scheduleFoundationAutoCycleForHost(hostId, 20_000);
     });

@@ -61,6 +61,7 @@ interface AutomationsUsagePageProps {
   sessionTpsByTaskId?: Record<string, ModelTpsSnapshot>;
   modelChannels?: ModelChannelItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
+  initialTab?: 'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize';
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onProbeChannelModels?: (channelId: string) => Promise<void>;
   onRefreshChannels?: () => Promise<void>;
@@ -600,6 +601,7 @@ export function AutomationsUsagePage({
   sessionTpsByTaskId = {},
   modelChannels = [],
   modelCatalogs = [],
+  initialTab,
   onRefreshModels,
   onProbeChannelModels,
   onRefreshChannels,
@@ -611,7 +613,14 @@ export function AutomationsUsagePage({
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [activeTab, setActiveTab] = useState<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'>('schedules');
+  const [activeTab, setActiveTab] = useState<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'>(
+    initialTab ?? 'schedules',
+  );
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
   const [learnings, setLearnings] = useState<LearningItem[]>([]);
   const [episodes, setEpisodes] = useState<LearningEpisodeItem[]>([]);
   const [episodeCounts, setEpisodeCounts] = useState<{

@@ -34,6 +34,7 @@ const OVERLAY_LAYER_SELECTOR = [
   '.v3-shortcuts-backdrop',
   '.v3-text-modal-backdrop',
   '.cc-lightbox-backdrop',
+  '.cc-feedback-lightbox',
   '.v4-quota-info-sheet-backdrop',
   '.v5-mobile-control-sheet',
   '.v3-mobile-sheet-backdrop',
