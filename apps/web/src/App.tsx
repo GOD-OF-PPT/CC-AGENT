@@ -42,6 +42,7 @@ import {
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './features/workbench/sessionGrouping';
+import { RESIDENT_LIFECYCLE_REASON } from './features/workbench/ThreadSidebar';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
 import {
   areQueueItemsEqual,
@@ -165,6 +166,9 @@ function loadJsonRecord<T>(key: string): Record<string, T> {
     return {};
   }
 }
+
+type LifecycleChange = { pinned: boolean } | { lifecycleState: 'active' | 'settled' };
+type LifecycleFields = Pick<TaskItem, 'pinnedAt' | 'pinOrder' | 'lifecycleState' | 'isResident' | 'residentKind'>;
 
 function mergeRefreshedTaskDetail(
   prev: TaskDetailResponse | null,
@@ -337,12 +341,17 @@ export function App() {
   const hasAutoSelectedRef = useRef(false);
 
   const selectedTaskId = selection.kind === 'task' ? selection.id : null;
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
   const selectedTaskIdRef = useRef<string | null>(null);
   selectedTaskIdRef.current = selectedTaskId;
   const taskDetailRef = useRef<TaskDetailResponse | null>(null);
   taskDetailRef.current = taskDetail;
   const taskDetailCacheRef = useRef<Map<string, TaskDetailResponse>>(new Map());
+  const restoredSelectionRef = useRef<WorkbenchSelection | null>(null);
   const pendingTaskLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
+  const lifecycleChangesRef = useRef(new Map<string, LifecycleFields>());
+  const pendingChangesRef = useRef(new Map<string, { pin?: LifecycleFields; settle?: LifecycleFields }>());
   const pendingExtLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
   const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
   const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
@@ -361,6 +370,40 @@ export function App() {
       const oldestKey = cache.keys().next().value;
       if (oldestKey) cache.delete(oldestKey);
     }
+  }, []);
+
+  const applyTaskUpdate = useCallback((id: string, patch: Partial<TaskItem>) => {
+    if (Object.keys(patch).length === 0) return;
+    const update = (task: TaskItem) => ({ ...task, ...patch });
+    setTasks((prev) => prev.map((task) => (task.id === id ? update(task) : task)));
+    setTaskDetail((prev) => prev?.task.id === id ? { ...prev, task: update(prev.task) } : prev);
+    const cached = taskDetailCacheRef.current.get(id);
+    if (cached) cacheTaskDetail({ ...cached, task: update(cached.task) });
+
+    const fields: LifecycleFields = {};
+    if (patch.lifecycleState !== undefined) fields.lifecycleState = patch.lifecycleState;
+    if (patch.pinnedAt !== undefined) fields.pinnedAt = patch.pinnedAt;
+    if (patch.pinOrder !== undefined) fields.pinOrder = patch.pinOrder;
+    if (patch.isResident !== undefined) fields.isResident = patch.isResident;
+    if (patch.residentKind !== undefined) fields.residentKind = patch.residentKind;
+    if (Object.keys(fields).length) {
+      lifecycleChangesRef.current.set(id, { ...lifecycleChangesRef.current.get(id), ...fields });
+    }
+  }, [cacheTaskDetail]);
+
+  // A list or detail fetch started before a lifecycle change can finish after its receipt.
+  const reconcileLifecycle = useCallback((task: TaskItem, atStart: LifecycleFields | undefined) => {
+    const latest = lifecycleChangesRef.current.get(task.id);
+    const pending = pendingChangesRef.current.get(task.id);
+    const batchState = pendingTaskLifecycleRef.current.get(task.id);
+    if (latest === atStart && !pending && !batchState) return task;
+    return {
+      ...task,
+      ...(latest !== atStart ? latest : undefined),
+      ...pending?.pin,
+      ...pending?.settle,
+      ...(batchState ? { lifecycleState: batchState } : {}),
+    };
   }, []);
 
   const setQueueSyncRecord = useCallback((taskId: string, record: QueueSyncRecord) => {
@@ -409,6 +452,7 @@ export function App() {
   );
 
   const updateSelection = useCallback((next: WorkbenchSelection) => {
+    selectionRef.current = next;
     selectedTaskIdRef.current = next.kind === 'task' ? next.id : null;
     setDetailError(null);
     if (next.kind === 'task') {
@@ -542,6 +586,8 @@ export function App() {
       offlineHostIds,
     ],
   );
+  const unifiedSessionsRef = useRef(unifiedSessions);
+  unifiedSessionsRef.current = unifiedSessions;
 
   // Dynamic browser tab title with attention/running badge (T3 Code ThreadActivityAnnouncer pattern)
   useEffect(() => {
@@ -785,6 +831,7 @@ export function App() {
   const workspaceHasLoadedRef = useRef(false);
 
   const refreshWorkspace = useCallback(async () => {
+    const lifecycleAtStart = new Map(lifecycleChangesRef.current);
     try {
       const [hRes, pRes, tRes, aRes, extRes, mRes, qRes, chRes] = await Promise.all([
         hostsApi.list(),
@@ -799,13 +846,7 @@ export function App() {
       workspaceHasLoadedRef.current = true;
       setWorkspaceError(null);
       setAuthExpiredNotice(false);
-      const mergedTasks =
-        pendingTaskLifecycleRef.current.size > 0
-          ? tRes.items.map((t) => {
-              const override = pendingTaskLifecycleRef.current.get(t.id);
-              return override ? { ...t, lifecycleState: override } : t;
-            })
-          : tRes.items;
+      const mergedTasks = tRes.items.map((t) => reconcileLifecycle(t, lifecycleAtStart.get(t.id)));
       const mergedExts =
         pendingExtLifecycleRef.current.size > 0
           ? extRes.items.map((ext) => {
@@ -850,7 +891,7 @@ export function App() {
         setWorkspaceError(formatUiError(err, '工作区初始化数据加载失败，请检查网络后重试'));
       }
     }
-  }, [updateSelection]);
+  }, [reconcileLifecycle, updateSelection]);
 
   const scheduleWorkspaceRefresh = useCallback((delayMs = 400) => {
     if (workspaceRefreshTimerRef.current !== null) return;
@@ -908,13 +949,11 @@ export function App() {
     };
     const reqQueueEpoch = queueSyncByTaskRef.current.get(id)?.epoch ?? 0;
     const reqCpEpoch = checkpointEpochByTaskRef.current.get(id) ?? 0;
+    const lifecycleAtStart = lifecycleChangesRef.current.get(id);
     entry.promise = (async () => {
       try {
         const rawDetail = await tasksApi.detail(id);
-        const pendingLc = pendingTaskLifecycleRef.current.get(id);
-        const d = pendingLc
-          ? { ...rawDetail, task: { ...rawDetail.task, lifecycleState: pendingLc } }
-          : rawDetail;
+        const d = { ...rawDetail, task: reconcileLifecycle(rawDetail.task, lifecycleAtStart) };
         const existing =
           taskDetailRef.current?.task.id === id
             ? taskDetailRef.current
@@ -986,7 +1025,7 @@ export function App() {
     })();
     inFlightDetailRef.current = entry;
     return entry.promise;
-  }, [cacheTaskDetail, setQueueSyncRecord, showToast]);
+  }, [cacheTaskDetail, reconcileLifecycle, setQueueSyncRecord, showToast]);
 
   const handlePrependTaskHistory = useCallback(
     (taskId: string, page: TaskHistoryPageResponse) => {
@@ -1201,6 +1240,11 @@ export function App() {
           model?: string;
           effort?: string;
           watchdogEnabled?: boolean;
+          lifecycleState?: TaskItem['lifecycleState'];
+          pinnedAt?: string | null;
+          pinOrder?: number | null;
+          isResident?: boolean;
+          residentKind?: string | null;
           goal?: TaskItem['goal'];
           stagedSwitch?: TaskItem['stagedSwitch'];
           preparedHandoff?: TaskItem['preparedHandoff'];
@@ -1209,22 +1253,8 @@ export function App() {
         const hasStagedSwitchField = Object.prototype.hasOwnProperty.call(p, 'stagedSwitch');
         const hasPreparedHandoffField = Object.prototype.hasOwnProperty.call(p, 'preparedHandoff');
         const hasChannelIdField = Object.prototype.hasOwnProperty.call(p, 'channelId');
-        if (
-          p.taskId &&
-          (typeof p.title === 'string' ||
-            typeof p.description === 'string' ||
-            typeof p.status === 'string' ||
-            typeof p.harness === 'string' ||
-            hasChannelIdField ||
-            typeof p.model === 'string' ||
-            typeof p.effort === 'string' ||
-            typeof p.watchdogEnabled === 'boolean' ||
-            hasGoalField ||
-            hasStagedSwitchField ||
-            hasPreparedHandoffField)
-        ) {
-          const patchTask = (t: TaskItem): TaskItem => ({
-            ...t,
+        if (p.taskId) {
+          applyTaskUpdate(p.taskId, {
             ...(typeof p.title === 'string' ? { title: p.title } : {}),
             ...(typeof p.description === 'string' ? { description: p.description } : {}),
             ...(typeof p.status === 'string' ? { status: p.status } : {}),
@@ -1233,19 +1263,17 @@ export function App() {
             ...(typeof p.model === 'string' ? { model: p.model } : {}),
             ...(typeof p.effort === 'string' ? { effort: p.effort } : {}),
             ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
+            ...(p.lifecycleState === 'active' || p.lifecycleState === 'settled'
+              ? { lifecycleState: p.lifecycleState }
+              : {}),
+            ...(p.pinnedAt === null || typeof p.pinnedAt === 'string' ? { pinnedAt: p.pinnedAt } : {}),
+            ...(p.pinOrder === null || typeof p.pinOrder === 'number' ? { pinOrder: p.pinOrder } : {}),
+            ...(typeof p.isResident === 'boolean' ? { isResident: p.isResident } : {}),
+            ...(p.residentKind === null || typeof p.residentKind === 'string' ? { residentKind: p.residentKind } : {}),
             ...(hasGoalField ? { goal: p.goal ?? null } : {}),
             ...(hasStagedSwitchField ? { stagedSwitch: p.stagedSwitch ?? null } : {}),
             ...(hasPreparedHandoffField ? { preparedHandoff: p.preparedHandoff ?? null } : {}),
           });
-          setTasks((prev) => prev.map((t) => (t.id === p.taskId ? patchTask(t) : t)));
-          setTaskDetail((prev) =>
-            prev && prev.task.id === p.taskId
-              ? {
-                  ...prev,
-                  task: patchTask(prev.task),
-                }
-              : prev,
-          );
         }
         if (
           p.source === 'external_sessions_synced' &&
@@ -1422,11 +1450,16 @@ export function App() {
     scheduleExternalSessionsRefresh,
     scheduleDetailRefresh,
     cacheTaskDetail,
+    applyTaskUpdate,
     applyAuthoritativeQueueForTask,
   ]);
 
   useEffect(() => {
+    const restored = restoredSelectionRef.current;
+    restoredSelectionRef.current = null;
     if (user && selectedTaskId) {
+      // Rollback already restored the cached detail with the authoritative lifecycle receipt.
+      if (restored === selectionRef.current && taskDetailCacheRef.current.has(selectedTaskId)) return;
       void refreshTaskDetail(selectedTaskId);
     } else if (!selectedTaskId) {
       setTaskDetail(null);
@@ -1451,11 +1484,11 @@ export function App() {
       void tasksApi
         .updateLifecycle(next.id, { markVisited: true })
         .then((updated) => {
-          setTasks((prev) => prev.map((t) => (t.id === updated.id ? { ...t, ...updated } : t)));
+          applyTaskUpdate(updated.id, { lastVisitedAt: updated.lastVisitedAt });
         })
         .catch(() => {});
     }
-  }, []);
+  }, [applyTaskUpdate]);
 
   const handleSelectSession = useCallback(
     (next: WorkbenchSelection) => {
@@ -1702,29 +1735,96 @@ export function App() {
     }
   }
 
+  async function changeTaskLifecycle(
+    item: UnifiedSessionItem,
+    change: LifecycleChange,
+    undo?: { returnTo?: WorkbenchSelection },
+  ) {
+    const current = unifiedSessionsRef.current.find((s) => s.key === item.key);
+    if (!current) return;
+    const pin = 'pinned' in change;
+    const archiving = !pin && change.lifecycleState === 'settled';
+    if ((item.isResident || current.isResident) && (archiving || (pin && !change.pinned))) {
+      showToast(RESIDENT_LIFECYCLE_REASON, { tone: 'info' });
+      return;
+    }
+
+    const previous: LifecycleFields = pin
+      ? { pinnedAt: current.task?.pinnedAt ?? null, pinOrder: current.task?.pinOrder ?? null }
+      : { lifecycleState: current.lifecycleState };
+    const optimistic: LifecycleFields = pin
+      ? { pinnedAt: change.pinned ? new Date().toISOString() : null, pinOrder: change.pinned ? current.pinOrder : null }
+      : { lifecycleState: change.lifecycleState };
+    const action = pin ? 'pin' : 'settle';
+    const pending = pendingChangesRef.current;
+    pending.set(item.id, { ...pending.get(item.id), [action]: optimistic });
+    applyTaskUpdate(item.id, optimistic);
+
+    const previousSelection = selectionRef.current;
+    const wasSelected = previousSelection.kind === 'task' && previousSelection.id === item.id;
+    const nextSelection = archiving && wasSelected
+      ? pickNextActiveSelection(new Set([item.key]), current.projectId, current.hostId)
+      : undo?.returnTo;
+    if (nextSelection) updateSelection(nextSelection);
+
+    const restoreSelection = () => {
+      if (nextSelection && selectionRef.current === nextSelection) {
+        restoredSelectionRef.current = previousSelection;
+        updateSelection(previousSelection);
+      }
+    };
+    const finish = () => {
+      const changes = pending.get(item.id);
+      if (changes?.[action] !== optimistic) return false;
+      delete changes[action];
+      if (!changes.pin && !changes.settle) pending.delete(item.id);
+      return true;
+    };
+    const verb = pin ? (change.pinned ? '置顶' : '取消置顶') : (archiving ? '归档' : '恢复');
+    let updated: TaskItem;
+    try {
+      updated = await tasksApi.updateLifecycle(item.id, change);
+    } catch (err) {
+      if (!finish()) return;
+      applyTaskUpdate(item.id, previous);
+      restoreSelection();
+      showToast(`${verb}「${current.title}」失败，已恢复原状态：${formatUiError(err)}`, {
+        tone: 'error',
+        actionLabel: '重试',
+        undo: () => void changeTaskLifecycle(item, change, undo),
+      });
+      return;
+    }
+
+    if (!finish()) return;
+    const remaining = pending.get(item.id);
+    applyTaskUpdate(item.id, { ...updated, ...remaining?.pin, ...remaining?.settle });
+    const confirmed = pin
+      ? Boolean(updated.pinnedAt) === change.pinned
+      : updated.lifecycleState === change.lifecycleState;
+    if (!confirmed) {
+      restoreSelection();
+      showToast(
+        updated.isResident ? RESIDENT_LIFECYCLE_REASON : `未能${verb}「${current.title}」，已同步服务端状态`,
+        { tone: 'warning' },
+      );
+      return;
+    }
+    if (nextSelection && selectionRef.current === nextSelection) markThreadVisited(nextSelection);
+    if (!undo) {
+      const reverse: LifecycleChange = pin ? { pinned: current.pinned } : { lifecycleState: current.lifecycleState };
+      const returnTo = archiving && wasSelected ? previousSelection : undefined;
+      showToast(`已${verb}「${updated.title}」${!pin && !archiving ? '到活跃列表' : ''}`, () => {
+        void changeTaskLifecycle(item, reverse, { returnTo });
+      });
+    }
+  }
+
   function handleTogglePin(item: UnifiedSessionItem) {
     const prevPinned = item.pinned;
     const nextPinned = !prevPinned;
     if (item.kind === 'task') {
-      const apply = (val: boolean) => {
-        setTasks((prev) =>
-          prev.map((t) =>
-            t.id === item.id ? { ...t, pinnedAt: val ? new Date().toISOString() : null } : t,
-          ),
-        );
-        void tasksApi.updateLifecycle(item.id, { pinned: val }).catch((err) => {
-          setTasks((prev) =>
-            prev.map((t) =>
-              t.id === item.id ? { ...t, pinnedAt: val ? null : new Date().toISOString() } : t,
-            ),
-          );
-          showToast(`置顶状态同步失败，已恢复原状态：${formatUiError(err)}`, { tone: 'error' });
-        });
-      };
-      apply(nextPinned);
-      showToast(nextPinned ? `已置顶「${item.title}」` : `已取消置顶「${item.title}」`, () =>
-        apply(prevPinned),
-      );
+      void changeTaskLifecycle(item, { pinned: nextPinned });
     } else {
       const applyLocal = (val: boolean) => {
         setLocalPinnedKeys((prev) => {
@@ -1782,54 +1882,7 @@ export function App() {
     const prevSelection = selection;
 
     if (item.kind === 'task') {
-      const applyTaskState = (val: 'active' | 'settled') => {
-        setTasks((prev) => prev.map((t) => (t.id === item.id ? { ...t, lifecycleState: val } : t)));
-        setTaskDetail((prev) =>
-          prev && prev.task.id === item.id
-            ? { ...prev, task: { ...prev.task, lifecycleState: val } }
-            : prev,
-        );
-        const cached = taskDetailCacheRef.current.get(item.id);
-        if (cached) {
-          taskDetailCacheRef.current.set(item.id, {
-            ...cached,
-            task: { ...cached.task, lifecycleState: val },
-          });
-        }
-      };
-      const apply = (val: 'active' | 'settled') => {
-        pendingTaskLifecycleRef.current.set(item.id, val);
-        applyTaskState(val);
-        void tasksApi
-          .updateLifecycle(item.id, { lifecycleState: val })
-          .then(() => {
-            if (pendingTaskLifecycleRef.current.get(item.id) === val) {
-              pendingTaskLifecycleRef.current.delete(item.id);
-            }
-          })
-          .catch(() => {
-            if (pendingTaskLifecycleRef.current.get(item.id) === val) {
-              pendingTaskLifecycleRef.current.delete(item.id);
-              applyTaskState(val === 'settled' ? 'active' : 'settled');
-              showToast('归档状态同步失败，请检查网络连接');
-            }
-          });
-      };
-      apply(nextState);
-      if (nextState === 'settled' && wasSelected) {
-        handleSelectSession(
-          pickNextActiveSelection(new Set([item.key]), item.projectId, item.hostId),
-        );
-      }
-      showToast(
-        nextState === 'settled' ? `已归档「${item.title}」` : `已恢复「${item.title}」到活跃列表`,
-        () => {
-          apply(prevState);
-          if (nextState === 'settled' && wasSelected) {
-            handleSelectSession(prevSelection);
-          }
-        },
-      );
+      void changeTaskLifecycle(item, { lifecycleState: nextState });
     } else {
       const applyLocal = (val: 'active' | 'settled') => {
         pendingExtLifecycleRef.current.set(item.id, val);
