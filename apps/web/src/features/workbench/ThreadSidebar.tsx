@@ -567,21 +567,19 @@ export function ThreadSidebar({
     [activeBaseFiltered],
   );
 
-  const inboxItems = useMemo(
-    () => baseFiltered.filter(isInboxAttentionSession),
-    [baseFiltered],
+  const matchingSessions = useMemo(
+    () => harnessFilter ? baseFiltered.filter((item) => item.harness === harnessFilter) : baseFiltered,
+    [baseFiltered, harnessFilter],
   );
-
-  const filtered = useMemo(() => {
-    let list = baseFiltered;
-    if (harnessFilter) {
-      list = list.filter((item) => item.harness === harnessFilter);
-    }
-    if (inboxOnly) {
-      list = list.filter(isInboxAttentionSession);
-    }
-    return list;
-  }, [baseFiltered, harnessFilter, inboxOnly]);
+  const inboxItems = useMemo(
+    () => matchingSessions.filter(isInboxAttentionSession),
+    [matchingSessions],
+  );
+  const filtered = inboxOnly ? inboxItems : matchingSessions;
+  const selectedInboxIndex = inboxItems.findIndex(isSelected);
+  const nextInboxItem = !inboxItems.length || (inboxItems.length === 1 && selectedInboxIndex === 0)
+    ? undefined
+    : inboxItems[(selectedInboxIndex + 1) % inboxItems.length];
 
   const draggingItem = useMemo(
     () => (draggingThreadKey ? unifiedSessions.find((s) => s.key === draggingThreadKey) ?? null : null),
@@ -607,13 +605,6 @@ export function ThreadSidebar({
         onTogglePin(item);
       }
     }
-  }
-
-  function handleJumpNextInbox() {
-    if (inboxItems.length === 0) return;
-    const curIdx = inboxItems.findIndex((it) => isSelected(it));
-    const nextItem = inboxItems[(curIdx + 1) % inboxItems.length];
-    if (nextItem) handleSelect(nextItem);
   }
 
   const lifecycleGroups = useMemo(
@@ -663,7 +654,7 @@ export function ThreadSidebar({
 
     const list = Array.from(map.values()).filter((g) => {
       if (!g.projectId && g.rows.length === 0) return false;
-      if (harnessFilter && g.rows.length === 0) return false;
+      if ((harnessFilter || inboxOnly) && g.rows.length === 0) return false;
       if (!q) return true;
       return g.rows.length > 0 || g.name.toLowerCase().includes(q);
     });
@@ -699,7 +690,7 @@ export function ThreadSidebar({
       return a.name.localeCompare(b.name);
     });
     return list;
-  }, [projects, filtered, hostFilterId, query, harnessFilter]);
+  }, [projects, filtered, hostFilterId, query, harnessFilter, inboxOnly]);
 
   // Host resource pressure check (>= 88% RAM or < 10 GiB free disk)
   const hostPressure = useMemo(() => {
@@ -1361,9 +1352,22 @@ export function ThreadSidebar({
     () => projects.filter((p) => !isScratchChatProject(p)).length,
     [projects],
   );
-  const showFilterRows = isMobileTouch
-    ? mobileFiltersOpen
-    : desktopFiltersOpen || hasHostOrHarnessFilter;
+  const showFilterRows = isMobileTouch ? mobileFiltersOpen : desktopFiltersOpen;
+  function resetFilters() {
+    setHarnessFilter(null);
+    setInboxOnly(false);
+    setQuery('');
+    onChangeHostFilter?.(null);
+  }
+  const viewCount = hasClearableFilter ? (
+    <button type="button" className="cc-sidebar-filter-reset" onClick={resetFilters}>
+      重置筛选
+    </button>
+  ) : (
+    <span className="cc-sidebar-view-count mono">
+      {mode === 'project' ? `${realProjectCount} 项目` : `${harnessCounts.total} 会话`}
+    </span>
+  );
 
   return (
     <aside
@@ -1423,9 +1427,12 @@ export function ThreadSidebar({
               <button
                 type="button"
                 className="v4-search-clear-btn"
-                data-tip="清空筛选"
-                aria-label="清空筛选"
-                onClick={() => setQuery('')}
+                data-tip="清空搜索"
+                aria-label="清空搜索"
+                onClick={(event) => {
+                  event.currentTarget.parentElement?.querySelector('input')?.focus();
+                  setQuery('');
+                }}
               >
                 <CloseIcon size={11} />
               </button>
@@ -1449,7 +1456,7 @@ export function ThreadSidebar({
               type="button"
               className={`v4-rail-icon-btn v5-filter-toggle-btn ${mobileFiltersOpen || hasActiveFilter ? 'active' : ''}`}
               aria-expanded={mobileFiltersOpen}
-              aria-label="展开筛选与分组"
+              aria-label={mobileFiltersOpen ? '收起筛选与分组' : '展开筛选与分组'}
               onClick={() => setMobileFiltersOpen((v) => !v)}
             >
               <FilterFunnelIcon size={15} />
@@ -1506,27 +1513,10 @@ export function ThreadSidebar({
               </button>
             </div>
             <div className="cc-sidebar-view-right">
-              {hasClearableFilter ? (
-                <button
-                  type="button"
-                  className="cc-sidebar-filter-reset"
-                  onClick={() => {
-                    setHarnessFilter(null);
-                    setInboxOnly(false);
-                    setQuery('');
-                    onChangeHostFilter?.(null);
-                  }}
-                >
-                  重置筛选
-                </button>
-              ) : (
-                <span className="cc-sidebar-view-count mono">
-                  {mode === 'project' ? `${realProjectCount} 项目` : `${harnessCounts.total} 会话`}
-                </span>
-              )}
+              {viewCount}
               <button
                 type="button"
-                className={`v4-rail-icon-btn cc-desktop-filter-toggle ${desktopFiltersOpen || hasHostOrHarnessFilter ? 'active' : ''}`}
+                className={`v4-rail-icon-btn cc-desktop-filter-toggle ${showFilterRows || hasHostOrHarnessFilter ? 'active' : ''}`}
                 aria-expanded={showFilterRows}
                 aria-label={showFilterRows ? '收起主机与引擎筛选' : '按主机或引擎筛选'}
                 data-tip={showFilterRows ? '收起主机与引擎筛选' : '按主机 / 引擎筛选'}
@@ -1545,6 +1535,7 @@ export function ThreadSidebar({
             <button
               type="button"
               className={`v3-host-filter-chip ${!hostFilterId ? 'active' : ''}`}
+              aria-pressed={!hostFilterId}
               onClick={() => onChangeHostFilter(null)}
             >
               全部
@@ -1554,6 +1545,7 @@ export function ThreadSidebar({
                 key={h.id}
                 type="button"
                 className={`v3-host-filter-chip ${hostFilterId === h.id ? 'active' : ''}`}
+                aria-pressed={hostFilterId === h.id}
                 data-tip={`${h.name} (${h.online ? '在线' : '离线'})`}
                 onClick={() => onChangeHostFilter(hostFilterId === h.id ? null : h.id)}
               >
@@ -1701,6 +1693,7 @@ export function ThreadSidebar({
                 <span>按项目</span>
               </button>
             </div>
+            {viewCount}
             {onDiscoverProjects && (
               <DisabledHint
                 disabled={!currentHost?.online}
@@ -1730,15 +1723,15 @@ export function ThreadSidebar({
               onClick={() => setInboxOnly((v) => !v)}
             >
               <ShieldAlertIcon size={13} />
-              <span>{isMobileTouch ? `待处理 (${inboxItems.length})` : `待处理收件箱 (${inboxItems.length})`}</span>
+              <span>{isMobileTouch ? '待处理' : '待处理收件箱'} ({formatSessionCountBadge(inboxItems.length)})</span>
             </button>
-            {inboxItems.length > 0 && (
+            {nextInboxItem && (
               <button
                 type="button"
                 className={`v3-inbox-next-btn ${isMobileTouch ? 'is-icon-only' : ''}`}
-                title="跳转到下一条待审批 / 待审阅会话"
+                data-tip={`下一条 · ${nextInboxItem.title}`}
                 aria-label="跳转到下一条待处理会话"
-                onClick={handleJumpNextInbox}
+                onClick={() => handleSelect(nextInboxItem)}
               >
                 {!isMobileTouch && <span>下一条</span>}
                 <ArrowRightIcon size={isMobileTouch ? 14 : 11} />
@@ -1845,23 +1838,18 @@ export function ThreadSidebar({
           lifecycleGroups.length === 0 ? (
             <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
               <span>
-                {inboxOnly
-                  ? '收件箱已清空，当前无待审批或待审阅会话。'
-                  : hasClearableFilter
-                    ? '当前筛选条件下暂无匹配会话。'
-                    : '暂无会话。点击上方新建图标开启对话，或点击同步图标扫描宿主机。'}
+                {unifiedSessions.length === 0
+                  ? '暂无会话。选择「新建会话」开始对话，或同步宿主机历史。'
+                  : inboxOnly
+                    ? '当前筛选范围内没有待处理会话。'
+                    : '当前筛选条件下暂无匹配会话。'}
               </span>
               {hasClearableFilter && (
                 <div>
                   <button
                     type="button"
                     className="v4-harness-clear-btn"
-                    onClick={() => {
-                      setInboxOnly(false);
-                      setHarnessFilter(null);
-                      setQuery('');
-                      onChangeHostFilter?.(null);
-                    }}
+                    onClick={resetFilters}
                   >
                     清除筛选
                   </button>
@@ -1971,12 +1959,7 @@ export function ThreadSidebar({
                 <button
                   type="button"
                   className="v4-harness-clear-btn"
-                  onClick={() => {
-                    setInboxOnly(false);
-                    setHarnessFilter(null);
-                    setQuery('');
-                    onChangeHostFilter?.(null);
-                  }}
+                  onClick={resetFilters}
                 >
                   清除筛选
                 </button>

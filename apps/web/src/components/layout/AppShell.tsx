@@ -121,6 +121,11 @@ interface AppShellProps {
   children: ReactNode;
 }
 
+export function checkMobileDrawerMode() {
+  return typeof window !== 'undefined' &&
+    (window.innerWidth <= 860 || (window.innerHeight <= 560 && isCoarsePointerDevice()));
+}
+
 export function AppShell({
   user,
   theme,
@@ -165,9 +170,6 @@ export function AppShell({
   onLogout,
   children,
 }: AppShellProps) {
-  const checkMobileDrawerMode = () =>
-    typeof window !== 'undefined' &&
-    (window.innerWidth <= 860 || (window.innerHeight <= 560 && isCoarsePointerDevice()));
   const [isMobileViewport, setIsMobileViewport] = useState(checkMobileDrawerMode);
   const [internalCollapsed, setInternalCollapsed] = useState(checkMobileDrawerMode);
   const sidebarCollapsed = controlledCollapsed ?? internalCollapsed;
@@ -793,7 +795,6 @@ export function AppShell({
                           className={`v3-header-popover-row ${isCur ? 'active' : ''}`}
                           onClick={() => {
                             onSelectHost(h.id);
-                            setHostFilterId((prev) => (prev ? h.id : prev));
                             setHostMenuOpen(false);
                           }}
                         >
@@ -1476,11 +1477,8 @@ export function AppShell({
           footerSlot={sidebarFooterSlot}
           hosts={hosts}
           currentHost={currentHost}
-          hostFilterId={hostFilterId}
-          onChangeHostFilter={(nextHostId) => {
-            setHostFilterId(nextHostId);
-            if (nextHostId) onSelectHost(nextHostId);
-          }}
+          hostFilterId={activeHosts.some((host) => host.id === hostFilterId) ? hostFilterId : null}
+          onChangeHostFilter={setHostFilterId}
           projects={projects}
           unifiedSessions={unifiedSessions}
           worktreeProgressByTask={worktreeProgressByTask}

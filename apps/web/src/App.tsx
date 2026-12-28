@@ -6,7 +6,7 @@ import type {
   PermissionLevel,
 } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppShell } from './components/layout/AppShell';
+import { AppShell, checkMobileDrawerMode } from './components/layout/AppShell';
 import {
   HostOfflineNotifications,
   reconcileHostNotifications,
@@ -266,14 +266,12 @@ export function App() {
   );
 
   // Modals & Toasts
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(
-    () => typeof window !== 'undefined' && window.innerWidth <= 860,
-  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(checkMobileDrawerMode);
   const desktopSidebarCollapsedRef = useRef(false);
   const handleToggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => {
       const next = !prev;
-      if (typeof window !== 'undefined' && window.innerWidth > 860) {
+      if (!checkMobileDrawerMode()) {
         desktopSidebarCollapsedRef.current = next;
       }
       return next;
@@ -675,22 +673,17 @@ export function App() {
     }
   }, [theme, themePreset]);
 
-  // Auto-collapse sidebar drawer on mobile (<= 860px) and restore desktop state when returning (> 860px)
+  // Preserve the desktop rail preference across mobile drawer transitions, including rotation.
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(max-width: 860px)');
-    const onChange = (e: MediaQueryListEvent) => {
-      if (e.matches) {
-        setSidebarCollapsed(true);
-      } else {
-        setSidebarCollapsed(desktopSidebarCollapsedRef.current);
-      }
+    let drawer = checkMobileDrawerMode();
+    const onChange = () => {
+      const next = checkMobileDrawerMode();
+      if (drawer === next) return;
+      drawer = next;
+      setSidebarCollapsed(drawer || desktopSidebarCollapsedRef.current);
     };
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', onChange);
-      return () => mq.removeEventListener('change', onChange);
-    }
-    return undefined;
+    window.addEventListener('resize', onChange);
+    return () => window.removeEventListener('resize', onChange);
   }, []);
 
   // F6 / Shift+F6 four-region workspace focus ring (sidebar -> timeline -> composer -> inspector)

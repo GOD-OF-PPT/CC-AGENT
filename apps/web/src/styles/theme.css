@@ -10899,6 +10899,9 @@ body,
 .v3-sidebar-controls {
   padding: 0 2px 6px;
   gap: 6px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .v3-search-box {
@@ -12971,7 +12974,7 @@ select.cc-input.v4-kanban-select {
 
 /* Sticky section headers for 200+ session orientation */
 .v3-rail-section {
-  margin-bottom: 12px;
+  margin-bottom: 6px;
 }
 
 .v3-rail-section-bar {
@@ -12981,8 +12984,8 @@ select.cc-input.v4-kanban-select {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 4px 2px 5px;
-  margin-bottom: 4px;
+  padding: 2px 2px 3px;
+  margin-bottom: 2px;
   background: color-mix(in srgb, var(--rail) 92%, transparent);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -12992,7 +12995,7 @@ select.cc-input.v4-kanban-select {
 .v3-rail-section-head {
   padding: 2px 5px;
   color: var(--dim);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
 }
@@ -15911,7 +15914,7 @@ select.cc-input.v4-kanban-select {
   height: 32px;
   border-radius: 8px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
@@ -15963,22 +15966,22 @@ select.cc-input.v4-kanban-select {
 }
 .cc-sidebar-mode-seg button {
   height: 24px;
-  padding: 0 9px;
+  padding: 0 6px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
+  font-size: 12px;
   white-space: nowrap;
 }
 .cc-sidebar-filter-reset {
-  border: 1px solid var(--amberline);
-  background: var(--amberwash);
-  color: var(--amber);
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--ink);
   font-family: inherit;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 5px;
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
@@ -15989,8 +15992,8 @@ select.cc-input.v4-kanban-select {
   }
 }
 .cc-sidebar-view-count {
-  font-size: 10.5px;
-  color: var(--quiet);
+  font-size: 11px;
+  color: var(--dim);
   white-space: nowrap;
   padding-right: 2px;
 }
@@ -18160,7 +18163,7 @@ html[data-kb-open='1'] .cc-ide-composer {
   }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 860px), (max-height: 560px) and (pointer: coarse) {
   .v3-shell {
     padding-top: env(safe-area-inset-top, 0px);
     background: var(--bg);
@@ -19179,7 +19182,7 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
 }
 
 /* Short landscape phone viewports (<=500px height): let the whole sidebar drawer scroll smoothly instead of crushing thread list; keep iPhone SE (667px) pinned footer intact */
-@media (max-width: 860px) and (max-height: 500px) {
+@media (max-width: 860px) and (max-height: 500px), (max-height: 560px) and (pointer: coarse) {
   .v3-sidebar {
     overflow-y: auto !important;
     -webkit-overflow-scrolling: touch;
@@ -19329,11 +19332,11 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     -webkit-tap-highlight-color: transparent;
   }
 
-  .v4-search-clear-btn {
-    width: 34px !important;
-    min-width: 34px !important;
-    height: 34px !important;
-    min-height: 34px !important;
+  .v3-sidebar .v4-search-clear-btn {
+    width: 44px !important;
+    min-width: 44px !important;
+    height: 44px !important;
+    min-height: 44px !important;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -19397,6 +19400,10 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     min-width: 0 !important;
     overflow: hidden !important;
     padding: 2px 4px 2px 10px !important;
+  }
+  .v3-sidebar .v3-search-box {
+    min-height: 46px !important;
+    padding-block: 0 !important;
   }
 
   .v4-brand-btn,
@@ -20363,18 +20370,18 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     padding: 0 8px 0 calc(var(--rail-bar-w, 44px) + 10px) !important;
   }
   .v3-sidebar .v3-search-box .v4-search-jump-kbd {
-    width: 34px !important;
-    min-width: 34px !important;
-    height: 34px !important;
-    min-height: 34px !important;
+    width: 44px !important;
+    min-width: 44px !important;
+    height: 44px !important;
+    min-height: 44px !important;
     border: 0 !important;
     background: transparent !important;
     color: var(--quiet) !important;
     padding: 0 !important;
   }
   .v3-sidebar .v3-rail-batch-btn {
-    min-height: 28px !important;
-    height: 28px !important;
+    min-height: 44px !important;
+    height: 44px !important;
     padding: 0 9px !important;
     border-radius: 999px !important;
     font-size: 11px !important;
@@ -20584,6 +20591,16 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   }
   .v5-mobile-filter-fold {
     padding-top: 2px;
+    flex-wrap: wrap;
+  }
+  .v5-mobile-filter-fold .v3-segmented button,
+  .v5-mobile-filter-fold .cc-sidebar-filter-reset,
+  .v3-sidebar-host-filter .v3-host-filter-chip,
+  .v3-sidebar .v3-rail-section-head,
+  .v3-sidebar .v3-thread-children-toggle,
+  .v3-sidebar .v4-harness-clear-btn {
+    min-height: 44px !important;
+    min-width: 44px;
   }
   .v5-mobile-icon-dock {
     display: grid;
@@ -20978,19 +20995,22 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     min-height: 32px !important;
   }
   .v4-harness-chip.v5-h-icon-chip {
-    min-height: 38px !important;
-    height: 38px !important;
+    min-height: 44px !important;
+    height: 44px !important;
+  }
+  .v5-harness-icon-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
   }
   .v3-inbox-triage-pill {
-    min-height: 40px !important;
-    height: 40px !important;
+    min-height: 44px !important;
+    height: 44px !important;
     font-size: 12px !important;
   }
   .v3-inbox-next-btn.is-icon-only {
-    width: 40px !important;
-    min-width: 40px !important;
-    height: 40px !important;
-    min-height: 40px !important;
+    width: 44px !important;
+    min-width: 44px !important;
+    height: 44px !important;
+    min-height: 44px !important;
     padding: 0 !important;
     justify-content: center !important;
   }

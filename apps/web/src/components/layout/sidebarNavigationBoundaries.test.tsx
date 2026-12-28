@@ -757,6 +757,66 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       return { container, root, props };
     }
 
+    it('counts and rotates only through pending sessions matching the host, search and engine', () => {
+      const first = makeSession({ id: 'first', key: 'task:first', title: '合并', status: 'waiting_approval' });
+      const last = makeSession({ id: 'last', key: 'task:last', title: '合并', status: 'failed' });
+      const onSelectSession = vi.fn();
+      const { container, root, props } = renderSidebar({
+        onSelectSession,
+        hosts: [makeHost(), makeHost({ id: 'h2' })],
+        hostFilterId: 'h1',
+        unifiedSessions: [
+          first,
+          makeSession({ ...first, key: 'task:other', id: 'other', harness: 'claude' }),
+          makeSession({ ...first, key: 'task:remote', id: 'remote', hostId: 'h2' }),
+          last,
+          makeSession({ ...first, key: 'task:unrelated', id: 'unrelated', title: '发布' }),
+          makeSession({ ...first, key: 'task:closed', id: 'closed', lifecycleState: 'settled' }),
+        ],
+      });
+      const click = (selector: string) => act(() => container.querySelector<HTMLButtonElement>(selector)!.click());
+      const search = (text: string) => {
+        const input = container.querySelector<HTMLInputElement>('.v3-search-box input')!;
+        act(() => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, text);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      };
+      const next = '.v3-inbox-next-btn';
+      const count = () => container.querySelector('.v3-inbox-triage-pill')?.textContent;
+      const select = (id: string) => act(() => root.render(
+        <ThreadSidebar {...props} selection={{ kind: 'task', id }} />,
+      ));
+      click('.cc-desktop-filter-toggle');
+      click('.v5-h-icon-chip.h-codex, .v5-h-icon-chip.h-co');
+      search('合并');
+      expect(count()).toContain('(2)');
+      click(next);
+      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'first' });
+      select(first.id);
+      click(next);
+      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'last' });
+      select(last.id);
+      click(next);
+      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'first' });
+      click('.v3-inbox-triage-pill');
+      search('发布');
+      expect(count()).toContain('(1)');
+      click(next);
+      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'unrelated' });
+      select('unrelated');
+      expect(container.querySelector(next)).toBeNull();
+      search('没有匹配');
+      expect(count()).toContain('(0)');
+      expect(container.querySelector(next)).toBeNull();
+      click('.v4-search-clear-btn');
+      expect(count()).toContain('(3)');
+      click('.cc-desktop-filter-toggle');
+      expect(container.querySelector('.v5-harness-icon-grid')).toBeNull();
+      click('.cc-sidebar-filter-reset');
+      expect(count()).toContain('(4)');
+    });
+
     it('does not hijack Enter/Space on nested row buttons to onSelectSession and guards IME 229/isComposing on row keydown', () => {
       mockViewport(1440, 900, false);
       const onSelectSession = vi.fn();
