@@ -2437,10 +2437,12 @@ export interface AutomationItem {
   name: string;
   cronExpr: string;
   timezone: string;
-  mode: 'task' | 'workflow' | 'watchdog_task' | 'wake_task';
+  mode: 'task' | 'workflow' | 'watchdog_task' | 'wake_task' | 'backlog_drain';
   workflowId: string | null;
   targetTaskId?: string | null;
   prompt: string;
+  drainMode?: 'serial' | 'parallel';
+  maxConcurrency?: number;
   harness: HarnessKind;
   channelId?: string | null;
   model: string;
@@ -2501,9 +2503,11 @@ export const automationsApi = {
     runAt?: string | null;
     maxRuns?: number | null;
     timezone?: string;
-    mode?: 'task' | 'workflow' | 'watchdog_task' | 'wake_task';
+    mode?: 'task' | 'workflow' | 'watchdog_task' | 'wake_task' | 'backlog_drain';
     targetTaskId?: string | null;
     prompt: string;
+    drainMode?: 'serial' | 'parallel';
+    maxConcurrency?: number;
     harness?: HarnessKind;
     channelId?: string | null;
     model?: string;
@@ -2520,11 +2524,13 @@ export const automationsApi = {
     payload: {
       name?: string;
       cronExpr?: string;
-      mode?: 'task' | 'workflow' | 'watchdog_task' | 'wake_task';
+      mode?: 'task' | 'workflow' | 'watchdog_task' | 'wake_task' | 'backlog_drain';
       targetTaskId?: string | null;
       offlinePolicy?: 'queue' | 'skip';
       enabled?: boolean;
       prompt?: string;
+      drainMode?: 'serial' | 'parallel';
+      maxConcurrency?: number;
     },
   ) {
     return apiFetch<{ ok: true; id: string }>(`/api/automations/${encodeURIComponent(id)}`, {

@@ -28,8 +28,53 @@ import type { SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import type { WorkflowEngine } from '../workflows/engine.js';
 
-export const AUTOMATION_MODES = ['task', 'workflow', 'watchdog_task', 'wake_task'] as const;
+export const AUTOMATION_MODES = ['task', 'workflow', 'watchdog_task', 'wake_task', 'backlog_drain'] as const;
 export type AutomationMode = (typeof AUTOMATION_MODES)[number];
+export type BacklogDrainScheduleMode = 'serial' | 'parallel';
+
+const BACKLOG_DRAIN_MARKER_RE = /\s*\[drain:(serial|parallel)(?::(\d+))?\]\s*/gi;
+
+export function parseBacklogDrainAutomationSpec(prompt?: string | null): {
+  mode: BacklogDrainScheduleMode;
+  maxConcurrency: number;
+} {
+  const raw = String(prompt ?? '').trim();
+  if (raw) {
+    const markerMatch = raw.match(/\[drain:(serial|parallel)(?::(\d+))?\]/i);
+    if (markerMatch) {
+      const m = markerMatch[1]!.toLowerCase() === 'serial' ? 'serial' : 'parallel';
+      const c = markerMatch[2] ? Number(markerMatch[2]) : m === 'serial' ? 1 : 2;
+      return m === 'serial'
+        ? { mode: 'serial', maxConcurrency: 1 }
+        : { mode: 'parallel', maxConcurrency: Math.max(2, Math.min(3, Number.isFinite(c) ? Math.floor(c) : 2)) };
+    }
+    if (/\bmode\s*=\s*serial\b/i.test(raw) || /串行/.test(raw)) {
+      return { mode: 'serial', maxConcurrency: 1 };
+    }
+    const parMatch = raw.match(/(?:maxConcurrency\s*=\s*|并行\s*)([23])/i);
+    if (parMatch) {
+      return { mode: 'parallel', maxConcurrency: Number(parMatch[1]) };
+    }
+  }
+  return { mode: 'parallel', maxConcurrency: 2 };
+}
+
+export function formatBacklogDrainAutomationPrompt(
+  prompt: string | undefined,
+  drainMode: BacklogDrainScheduleMode,
+  maxConcurrency: number,
+): string {
+  const normMode: BacklogDrainScheduleMode = drainMode === 'serial' ? 'serial' : 'parallel';
+  const normConcurrency =
+    normMode === 'serial' ? 1 : Math.max(2, Math.min(3, Math.floor(Number.isFinite(maxConcurrency) ? maxConcurrency : 2)));
+  const cleaned = String(prompt ?? '').replace(BACKLOG_DRAIN_MARKER_RE, ' ').trim();
+  const baseText =
+    cleaned ||
+    (normMode === 'serial'
+      ? '串行修复功能树与问题池中所有待修问题'
+      : '并发修复功能树与问题池中所有待修问题');
+  return `${baseText} [drain:${normMode}:${normConcurrency}]`;
+}
 
 const DEFAULT_WATCHDOG_PROMPT =
   '【云端防停守护续跑】检测到当前任务已停在待复核/空闲状态。请立即从中断处继续调用工具推进执行，每完成一批验证即提交并推送。任务全量完成前严禁仅输出过渡文字结束回合，也不要在正文中提及或拼出完成标记词；仅在全部闭环后另起单独一行输出 `[WATCHDOG_DONE]`。';
@@ -316,6 +361,8 @@ export interface CreateScheduleInput {
   workflowId?: string;
   targetTaskId?: string | null;
   prompt?: string;
+  drainMode?: BacklogDrainScheduleMode;
+  maxConcurrency?: number;
   harness?: HarnessKind;
   channelId?: string | null;
   model?: string;
@@ -339,6 +386,8 @@ const createAutomationSchema = z.object({
   workflowId: z.string().max(120).optional(),
   targetTaskId: z.string().max(120).nullable().optional(),
   prompt: z.string().max(20_000).default(''),
+  drainMode: z.enum(['serial', 'parallel']).optional(),
+  maxConcurrency: z.number().int().min(1).max(3).optional(),
   harness: z.enum(HARNESS_KINDS).optional(),
   channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).optional(),
@@ -359,6 +408,8 @@ const patchAutomationSchema = z.object({
   offlinePolicy: z.enum(['queue', 'skip']).optional(),
   enabled: z.boolean().optional(),
   prompt: z.string().max(20_000).optional(),
+  drainMode: z.enum(['serial', 'parallel']).optional(),
+  maxConcurrency: z.number().int().min(1).max(3).optional(),
 });
 
 export class AutomationScheduler {
@@ -466,13 +517,17 @@ export class AutomationScheduler {
   private async settleDueRunAtOnNonCountedStatus(
     auto: typeof automations.$inferSelect,
     now: Date,
-    status: 'skipped_missing_target' | 'skipped_terminal' | 'skipped_offline' | 'failed',
+    status: 'skipped_missing_target' | 'skipped_terminal' | 'skipped_offline' | 'skipped_empty' | 'failed',
   ): Promise<void> {
     const runAtMs = parseRunAtMs(auto.runAt);
     if (runAtMs === null || now.getTime() < runAtMs) return;
 
     const isOneShot = isOneShotAutomation(auto);
-    if (status === 'skipped_missing_target' || status === 'skipped_terminal') {
+    if (
+      status === 'skipped_missing_target' ||
+      status === 'skipped_terminal' ||
+      status === 'skipped_empty'
+    ) {
       await this.db
         .update(automations)
         .set(isOneShot ? { enabled: false, runAt: null, lastRunAt: now } : { runAt: null, lastRunAt: now })
@@ -814,6 +869,9 @@ export class AutomationScheduler {
       if (!projectId) {
         throw new Error('projectId is required');
       }
+      if (mode === 'backlog_drain' && projectId.startsWith('proj_chat_')) {
+        throw new Error('backlog_drain requires a code repository project');
+      }
       const [proj] = await this.db
         .select()
         .from(projects)
@@ -826,13 +884,34 @@ export class AutomationScheduler {
       hostId = proj.hostId;
     }
 
+    const drainSpec =
+      mode === 'backlog_drain'
+        ? (() => {
+            const parsed = parseBacklogDrainAutomationSpec(input.prompt);
+            const effMode = input.drainMode ?? parsed.mode;
+            const effConc =
+              effMode === 'serial'
+                ? 1
+                : Math.max(2, Math.min(3, input.maxConcurrency ?? parsed.maxConcurrency ?? 2));
+            return { mode: effMode, maxConcurrency: effConc };
+          })()
+        : null;
+    const effectivePrompt =
+      mode === 'backlog_drain' && drainSpec
+        ? formatBacklogDrainAutomationPrompt(input.prompt, drainSpec.mode, drainSpec.maxConcurrency)
+        : (input.prompt ?? '');
+
     const id = `auto_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const defaultName =
       mode === 'wake_task'
         ? `定时唤醒 ${resolvedTargetTaskId}`
-        : effectiveCronExpr === '@once'
-          ? '单次延时任务'
-          : '定时任务';
+        : mode === 'backlog_drain'
+          ? drainSpec?.mode === 'serial'
+            ? '定时串行修复问题池全部待修'
+            : '定时并发修复问题池全部待修'
+          : effectiveCronExpr === '@once'
+            ? '单次延时任务'
+            : '定时任务';
 
     await this.db.insert(automations).values({
       id,
@@ -844,7 +923,7 @@ export class AutomationScheduler {
       mode,
       workflowId: mode === 'workflow' ? resolvedWorkflowId : (resolvedWorkflowId ?? null),
       targetTaskId: resolvedTargetTaskId,
-      prompt: input.prompt ?? '',
+      prompt: effectivePrompt,
       harness,
       channelId,
       model,
@@ -1694,7 +1773,39 @@ export class AutomationScheduler {
       let note = hostOnline ? 'Dispatched immediately' : 'Queued offline pending host reconnect';
 
       try {
-        if (auto.mode === 'workflow') {
+        if (auto.mode === 'backlog_drain') {
+          if (!this.learningService) {
+            throw new Error('Learning service unavailable for backlog_drain automation');
+          }
+          const spec = parseBacklogDrainAutomationSpec(auto.prompt);
+          try {
+            const drained = await this.learningService.startProjectBacklogDrain({
+              projectId: auto.projectId,
+              mode: spec.mode,
+              maxConcurrency: spec.maxConcurrency,
+              actor,
+              ip,
+              userAgent,
+            });
+            taskId = drained.startedRun?.candidateTaskId ?? null;
+            status =
+              !hostOnline || drained.drainState.pausedReason === 'host_offline_waiting'
+                ? 'queued_offline'
+                : 'dispatched';
+            note = drained.message;
+          } catch (drainErr) {
+            const errMsg = (drainErr as Error).message || String(drainErr);
+            if (
+              errMsg.includes('当前没有待修复的问题条目') ||
+              errMsg.includes('均为多次门禁失败卡住项')
+            ) {
+              status = 'skipped_empty';
+              note = errMsg;
+            } else {
+              throw drainErr;
+            }
+          }
+        } else if (auto.mode === 'workflow') {
           const wfId = auto.workflowId?.trim() || '';
           if (!wfId) {
             throw new Error('Missing workflowId for workflow automation');
@@ -1748,8 +1859,8 @@ export class AutomationScheduler {
         triggeredAt: now,
       });
       await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
-      if (status === 'failed') {
-        await this.settleDueRunAtOnNonCountedStatus(auto, now, 'failed');
+      if (status === 'failed' || status === 'skipped_empty') {
+        await this.settleDueRunAtOnNonCountedStatus(auto, now, status);
       } else {
         await this.finalizeExecutionAccounting(auto, now, status);
       }
@@ -1775,7 +1886,16 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
   const router = new Hono<AuthEnv>();
 
   router.get('/', async (c) => {
-    const items = await db.select().from(automations).orderBy(desc(automations.createdAt));
+    const rawItems = await db.select().from(automations).orderBy(desc(automations.createdAt));
+    const items = rawItems.map((item) => {
+      if (item.mode !== 'backlog_drain') return item;
+      const spec = parseBacklogDrainAutomationSpec(item.prompt);
+      return {
+        ...item,
+        drainMode: spec.mode,
+        maxConcurrency: spec.maxConcurrency,
+      };
+    });
     const runs = await db.select().from(automationRuns).orderBy(desc(automationRuns.triggeredAt)).limit(50);
     return c.json({ items, recentRuns: runs });
   });
@@ -1878,7 +1998,25 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
     }
 
     let nextPrompt: string | undefined = parsed.data.prompt;
-    if (nextMode === 'watchdog_task' && resolvedTargetTask) {
+    if (
+      nextMode === 'backlog_drain' &&
+      (parsed.data.drainMode !== undefined ||
+        parsed.data.maxConcurrency !== undefined ||
+        parsed.data.prompt !== undefined ||
+        existing.mode !== 'backlog_drain')
+    ) {
+      const baseSpec = parseBacklogDrainAutomationSpec(parsed.data.prompt ?? existing.prompt);
+      const effMode = parsed.data.drainMode ?? baseSpec.mode;
+      const effConc =
+        effMode === 'serial'
+          ? 1
+          : Math.max(2, Math.min(3, parsed.data.maxConcurrency ?? baseSpec.maxConcurrency ?? 2));
+      nextPrompt = formatBacklogDrainAutomationPrompt(
+        parsed.data.prompt ?? existing.prompt,
+        effMode,
+        effConc,
+      );
+    } else if (nextMode === 'watchdog_task' && resolvedTargetTask) {
       if (parsed.data.prompt !== undefined) {
         nextPrompt = parsed.data.prompt.trim()
           ? parsed.data.prompt.trim()

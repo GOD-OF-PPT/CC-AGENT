@@ -655,14 +655,24 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         mode: {
           type: 'string',
-          enum: ['wake_task', 'watchdog_task', 'task'],
-          description: 'wake_task（默认）：到点唤醒已有会话；watchdog_task：防停守护已有会话；task：到点新建独立任务。',
+          enum: ['wake_task', 'watchdog_task', 'task', 'backlog_drain'],
+          description:
+            'wake_task（默认）：到点唤醒已有会话；watchdog_task：防停守护已有会话；task：到点新建独立任务；backlog_drain：到点按串行或并行模式自动修复项目功能树与问题池全部待修问题。',
         },
         targetTaskId: {
           type: 'string',
           description: '目标会话 ID（wake_task/watchdog_task 默认取当前会话 taskId）。',
         },
-        projectId: { type: 'string', description: 'mode=task 时的目标项目 ID。' },
+        projectId: { type: 'string', description: 'mode=task 或 mode=backlog_drain 时的目标项目 ID。' },
+        drainMode: {
+          type: 'string',
+          enum: ['parallel', 'serial'],
+          description: 'mode=backlog_drain 时的调度模式（parallel 并发互斥，serial 串行单路）。',
+        },
+        maxConcurrency: {
+          type: 'integer',
+          description: 'mode=backlog_drain 且 drainMode=parallel 时的并发沙箱上限（2 或 3）。',
+        },
         name: { type: 'string', description: '定时器名称。' },
         cronExpr: {
           type: 'string',
@@ -705,7 +715,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         scheduleId: { type: 'string', description: '定时器 ID（auto_...）。' },
         targetTaskId: { type: 'string', description: '按目标会话 ID 筛选并删除对应模式的定时器。' },
-        mode: { type: 'string', enum: ['wake_task', 'watchdog_task', 'task'] },
+        mode: { type: 'string', enum: ['wake_task', 'watchdog_task', 'task', 'backlog_drain'] },
       },
     },
   },
@@ -2296,7 +2306,10 @@ export class McpOrchestrationService {
         }
         const rawMode = typeof args.mode === 'string' ? args.mode.trim() : 'wake_task';
         const mode: AutomationMode =
-          rawMode === 'watchdog_task' || rawMode === 'task' || rawMode === 'workflow'
+          rawMode === 'watchdog_task' ||
+          rawMode === 'task' ||
+          rawMode === 'workflow' ||
+          rawMode === 'backlog_drain'
             ? rawMode
             : 'wake_task';
         const targetTaskId =
@@ -2305,7 +2318,7 @@ export class McpOrchestrationService {
           null;
         const created = await this.deps.automationScheduler.createSchedule({
           mode,
-          targetTaskId: mode === 'task' ? null : targetTaskId,
+          targetTaskId: mode === 'task' || mode === 'backlog_drain' ? null : targetTaskId,
           projectId: typeof args.projectId === 'string' ? args.projectId.trim() : undefined,
           name: typeof args.name === 'string' ? args.name.trim() : undefined,
           cronExpr: typeof args.cronExpr === 'string' ? args.cronExpr.trim() : undefined,
@@ -2314,6 +2327,10 @@ export class McpOrchestrationService {
           maxRuns: typeof args.maxRuns === 'number' ? args.maxRuns : undefined,
           timezone: typeof args.timezone === 'string' ? args.timezone.trim() : 'Asia/Shanghai',
           prompt: typeof args.prompt === 'string' ? args.prompt : '',
+          drainMode:
+            args.drainMode === 'serial' || args.drainMode === 'parallel' ? args.drainMode : undefined,
+          maxConcurrency:
+            typeof args.maxConcurrency === 'number' ? args.maxConcurrency : undefined,
           offlinePolicy:
             args.offlinePolicy === 'queue' || args.offlinePolicy === 'skip'
               ? args.offlinePolicy
@@ -2398,7 +2415,11 @@ export class McpOrchestrationService {
           (!scheduleId ? effectiveTaskId ?? undefined : undefined);
         const rawMode = typeof args.mode === 'string' ? args.mode.trim() : undefined;
         const mode: AutomationMode | undefined =
-          rawMode === 'wake_task' || rawMode === 'watchdog_task' || rawMode === 'task' || rawMode === 'workflow'
+          rawMode === 'wake_task' ||
+          rawMode === 'watchdog_task' ||
+          rawMode === 'task' ||
+          rawMode === 'workflow' ||
+          rawMode === 'backlog_drain'
             ? rawMode
             : undefined;
         return this.deps.automationScheduler.deleteSchedule({

@@ -2,6 +2,11 @@ import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
 import { describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import {
+  formatBacklogDrainAutomationPrompt,
+  matchesCron,
+  parseBacklogDrainAutomationSpec,
+} from '../src/automations/routes.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import {
   canonicalProjectRepoKey,
@@ -1899,4 +1904,299 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       await server.close();
     }
   }, 40_000);
+
+  it('schedules and triggers mode=backlog_drain cron (00:30 Asia/Shanghai) for parallel backlog repair, empty skip, and offline queueing', async () => {
+    // Pure helper & Asia/Shanghai 00:30 cron matching verification
+    expect(matchesCron('30 0 * * *', new Date('2026-12-28T16:30:00.000Z'), 'Asia/Shanghai')).toBe(true);
+    expect(matchesCron('30 0 * * *', new Date('2026-12-28T16:29:00.000Z'), 'Asia/Shanghai')).toBe(false);
+    expect(parseBacklogDrainAutomationSpec(formatBacklogDrainAutomationPrompt('', 'parallel', 2))).toEqual({
+      mode: 'parallel',
+      maxConcurrency: 2,
+    });
+    expect(parseBacklogDrainAutomationSpec(formatBacklogDrainAutomationPrompt('每日清池', 'parallel', 3))).toEqual({
+      mode: 'parallel',
+      maxConcurrency: 3,
+    });
+    expect(parseBacklogDrainAutomationSpec(formatBacklogDrainAutomationPrompt('稳健模式', 'serial', 3))).toEqual({
+      mode: 'serial',
+      maxConcurrency: 1,
+    });
+
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-sched-drain-secret-32-chars!!',
+      bootstrapToken: 'test-sched-drain-boot',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T>(
+      pathname: string,
+      opts: { method?: string; body?: unknown } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = {};
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    let hostWs: WebSocket | null = null;
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'test-sched-drain-boot', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-sched-drain-boot',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'SCHED-DRAIN-HOST' },
+      });
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'SCHED-DRAIN-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.36',
+          defaultCloneRoot: '/tmp/repos',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+      const deviceToken = exchanged.data.deviceToken;
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'cc-agent', repoPath: '/tmp/repos/cc-agent' },
+      });
+      const projectId = projRes.data.id;
+
+      // Create daily 00:30 parallel backlog drain schedule
+      const created = await apiJson<{ id: string; mode: string; cronExpr: string; prompt: string }>(
+        '/api/automations',
+        {
+          method: 'POST',
+          body: {
+            projectId,
+            mode: 'backlog_drain',
+            name: '每日凌晨并发修复功能树与问题池全部待修',
+            cronExpr: '30 0 * * *',
+            timezone: 'Asia/Shanghai',
+            drainMode: 'parallel',
+            maxConcurrency: 2,
+            offlinePolicy: 'queue',
+          },
+        },
+      );
+      expect(created.status).toBe(201);
+      expect(created.data.mode).toBe('backlog_drain');
+      expect(created.data.cronExpr).toBe('30 0 * * *');
+      expect(created.data.prompt).toContain('[drain:parallel:2]');
+
+      // GET /api/automations enriches drainMode & maxConcurrency
+      const listRes = await apiJson<{
+        items: Array<{ id: string; mode: string; drainMode?: string; maxConcurrency?: number }>;
+      }>('/api/automations');
+      const listed = listRes.data.items.find((a) => a.id === created.data.id);
+      expect(listed?.drainMode).toBe('parallel');
+      expect(listed?.maxConcurrency).toBe(2);
+
+      // Connect online mock host
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'SCHED-DRAIN-HOST',
+                os: 'darwin',
+                arch: 'arm64',
+                version: '0.4.36',
+                capabilities: ['git.worktree.verify', 'session.release_lock'],
+                clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
+              }),
+            ),
+          );
+        });
+        ws.on('error', reject);
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.create') {
+            const p = (frame.payload ?? {}) as { taskId?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: `/tmp/.cc-worktrees/${p.taskId}`,
+                      branchName: `opt/${p.taskId}`,
+                      baseBranch: 'main',
+                      mode: 'worktree',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'session.start' || frame.type === 'session.send') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('session.response', { ok: true, data: { started: true } }, { id: frame.id }),
+              ),
+            );
+          }
+        });
+      });
+
+      // 1. Trigger when backlog is empty -> graceful skipped_empty (NOT failed)
+      const emptyTrig = await apiJson<{ status: string }>(
+        `/api/automations/${created.data.id}/trigger`,
+        { method: 'POST' },
+      );
+      expect(emptyTrig.status).toBe(201);
+      expect(emptyTrig.data.status).toBe('skipped_empty');
+
+      // 2. Seed 2 disjoint open findings -> trigger dispatches 2 parallel runs!
+      const { projectOptimizationFindings } = await import('../src/db/schema.js');
+      const repoKey = canonicalProjectRepoKey({ name: 'cc-agent', repoPath: '/tmp/repos/cc-agent' });
+      await server.dbHandle.db.insert(projectOptimizationFindings).values([
+        {
+          id: 'pof_sched_1',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_sched_1',
+          auditDimension: 'cloud-reliability',
+          surface: 'cloud',
+          disposalTrack: 'auto_fix',
+          severity: 'high',
+          title: 'Cloud host ack ordering guard',
+          description: 'Fix ack ordering',
+          evidence: 'hosts/hub.ts',
+          filePathsJson: ['apps/cloud/src/hosts/hub.ts'],
+          status: 'open',
+          attemptCount: 0,
+        },
+        {
+          id: 'pof_sched_2',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_sched_2',
+          auditDimension: 'web-pwa-ux',
+          surface: 'ui_ux',
+          disposalTrack: 'ui_review_card',
+          severity: 'medium',
+          title: 'Settings viewport overflow guard',
+          description: 'Fix narrow viewport overflow',
+          evidence: 'settings/SettingsPage.tsx',
+          filePathsJson: ['apps/web/src/features/settings/SettingsPage.tsx'],
+          status: 'open',
+          attemptCount: 0,
+        },
+      ]);
+
+      // Configure single-agent fast sandbox mode so trigger kicks both immediately
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'PATCH',
+        body: { pipelineMode: 'single_agent', enabled: true },
+      });
+
+      const onlineTrig = await apiJson<{ status: string; taskId: string | null }>(
+        `/api/automations/${created.data.id}/trigger`,
+        { method: 'POST' },
+      );
+      expect(onlineTrig.status).toBe(201);
+      expect(onlineTrig.data.status).toBe('dispatched');
+      expect(onlineTrig.data.taskId).toBeTruthy();
+
+      const optAfter = await apiJson<{
+        config: { backlogDrainState?: { active: boolean; mode: string; maxConcurrency: number } | null };
+        runs: Array<{ id: string; status: string }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(optAfter.data.config.backlogDrainState?.active).toBe(true);
+      expect(optAfter.data.config.backlogDrainState?.mode).toBe('parallel');
+      expect(optAfter.data.config.backlogDrainState?.maxConcurrency).toBe(2);
+      expect(optAfter.data.runs.filter((r) => r.status === 'running')).toHaveLength(2);
+
+      // 3. Disconnect host + pause drain -> trigger queues offline cleanly!
+      await apiJson(`/api/learnings/projects/${projectId}/findings/pause-delegate`, {
+        method: 'POST',
+      });
+      hostWs!.close();
+      await new Promise((r) => setTimeout(r, 150));
+
+      const { projectOptimizationFindings: pofTable } = await import('../src/db/schema.js');
+      await server.dbHandle.db.insert(pofTable).values({
+        id: 'pof_sched_3',
+        projectId,
+        canonicalRepoKey: repoKey,
+        fingerprint: 'fp_sched_3',
+        auditDimension: 'host-adapters-safety',
+        surface: 'host',
+        disposalTrack: 'auto_fix',
+        severity: 'high',
+        title: 'Host reconnect timer cleanup',
+        description: 'Clean timer on disconnect',
+        evidence: 'host/internal/transport/client.go',
+        filePathsJson: ['host/internal/transport/client.go'],
+        status: 'open',
+        attemptCount: 0,
+      });
+
+      const offlineTrig = await apiJson<{ status: string }>(
+        `/api/automations/${created.data.id}/trigger`,
+        { method: 'POST' },
+      );
+      expect(offlineTrig.status).toBe(201);
+      expect(offlineTrig.data.status).toBe('queued_offline');
+    } finally {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.close();
+      }
+      await server.close();
+    }
+  }, 30_000);
 });

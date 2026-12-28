@@ -78,11 +78,30 @@ interface AutomationsUsagePageProps {
   onOpenTask: (taskId: string) => void;
 }
 
-const DEFAULT_CRON_BY_MODE: Record<'task' | 'watchdog_task' | 'wake_task', string> = {
+type CreateAutomationMode = 'task' | 'watchdog_task' | 'wake_task' | 'backlog_drain';
+
+const DEFAULT_CRON_BY_MODE: Record<CreateAutomationMode, string> = {
   task: '0 9 * * *',
   watchdog_task: '*/3 * * * *',
   wake_task: '*/30 * * * *',
+  backlog_drain: '30 0 * * *',
 };
+
+function parseBacklogDrainSpecClient(
+  item: Pick<AutomationItem, 'prompt' | 'drainMode' | 'maxConcurrency'>,
+): { mode: 'serial' | 'parallel'; maxConcurrency: number } {
+  if (item.drainMode === 'serial') return { mode: 'serial', maxConcurrency: 1 };
+  if (item.drainMode === 'parallel') {
+    return { mode: 'parallel', maxConcurrency: Math.max(2, Math.min(3, item.maxConcurrency ?? 2)) };
+  }
+  const m = String(item.prompt ?? '').match(/\[drain:(serial|parallel)(?::(\d+))?\]/i);
+  if (m) {
+    if (m[1]!.toLowerCase() === 'serial') return { mode: 'serial', maxConcurrency: 1 };
+    const c = m[2] ? Number(m[2]) : 2;
+    return { mode: 'parallel', maxConcurrency: Math.max(2, Math.min(3, Number.isFinite(c) ? c : 2)) };
+  }
+  return { mode: 'parallel', maxConcurrency: 2 };
+}
 
 const TASK_DOMAIN_LABELS: Record<string, string> = {
   ui_pwa: 'Web / 移动端 UI',
@@ -149,6 +168,7 @@ export function formatAutomationRunStatus(status: string): string {
   if (status === 'skipped_user_interrupted') return '人工中断保护跳过';
   if (status === 'skipped_terminal') return '目标已终态跳过';
   if (status === 'skipped_missing_target') return '目标不存在跳过';
+  if (status === 'skipped_empty') return '问题池暂无待修已跳过';
   if (status === 'failed' || status === 'error') return '执行失败';
   return `状态：${status}`;
 }
@@ -578,7 +598,8 @@ export function AutomationsUsagePage({
   const [createOpen, setCreateOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 640));
   const [showAllRuns, setShowAllRuns] = useState(false);
   const [projectId, setProjectId] = useState(projects[0]?.id || '');
-  const [mode, setMode] = useState<'task' | 'watchdog_task' | 'wake_task'>('task');
+  const [mode, setMode] = useState<CreateAutomationMode>('task');
+  const [drainPreset, setDrainPreset] = useState<'parallel:2' | 'parallel:3' | 'serial:1'>('parallel:2');
   const [targetTaskId, setTargetTaskId] = useState('');
   const [name, setName] = useState('');
   const [triggerKind, setTriggerKind] = useState<'cron' | 'delay'>('cron');
@@ -1726,7 +1747,10 @@ export function AutomationsUsagePage({
 
   async function handleCreate() {
     const isExistingTaskMode = mode === 'watchdog_task' || mode === 'wake_task';
-    const pid = projectId || projects[0]?.id;
+    const isBacklogDrainMode = mode === 'backlog_drain';
+    const pid = isBacklogDrainMode
+      ? projectId || selectedOptProjectId || selfOptStatus?.project?.id || projects[0]?.id
+      : projectId || projects[0]?.id;
     const trimmedTarget = targetTaskId.trim();
     const parsedDelayMins = Number(delayMinutes);
     setFormError(null);
@@ -1768,6 +1792,12 @@ export function AutomationsUsagePage({
       const resolvedModel = autoModel.trim() || resolvedCreateCat.defaultModel;
       const resolvedEffort = autoEffort.trim() || resolvedCreateCat.defaultEffort || 'high';
       const delaySec = Math.max(1, Math.round(parsedDelayMins * 60));
+      const parsedDrain =
+        drainPreset === 'serial:1'
+          ? { drainMode: 'serial' as const, maxConcurrency: 1 }
+          : drainPreset === 'parallel:3'
+            ? { drainMode: 'parallel' as const, maxConcurrency: 3 }
+            : { drainMode: 'parallel' as const, maxConcurrency: 2 };
       await automationsApi.create({
         ...(isExistingTaskMode ? { targetTaskId: trimmedTarget } : { projectId: pid }),
         mode,
@@ -1783,9 +1813,13 @@ export function AutomationsUsagePage({
             }),
         timezone: 'Asia/Shanghai',
         prompt: prompt.trim() || name.trim(),
-        harness,
-        ...(channelId ? { channelId } : {}),
-        ...(resolvedModel ? { model: resolvedModel, effort: resolvedEffort } : {}),
+        ...(isBacklogDrainMode
+          ? parsedDrain
+          : {
+              harness,
+              ...(channelId ? { channelId } : {}),
+              ...(resolvedModel ? { model: resolvedModel, effort: resolvedEffort } : {}),
+            }),
         offlinePolicy,
       });
       setName('');
@@ -1794,11 +1828,13 @@ export function AutomationsUsagePage({
       setNotice(
         mode === 'watchdog_task'
           ? '已创建云端防停守护规则'
-          : triggerKind === 'delay'
-            ? `已创建单次倒计时唤醒（约 ${parsedDelayMins} 分钟 / ${delaySec} 秒后触发一次）`
-            : mode === 'wake_task'
-              ? '已创建定时唤醒规则'
-              : '已创建 Cron 定时自动化任务',
+          : isBacklogDrainMode
+            ? `已创建定时问题池清池任务（${parsedDrain.drainMode === 'parallel' ? `并行 ${parsedDrain.maxConcurrency} 路` : '串行 1 路'}）`
+            : triggerKind === 'delay'
+              ? `已创建单次倒计时唤醒（约 ${parsedDelayMins} 分钟 / ${delaySec} 秒后触发一次）`
+              : mode === 'wake_task'
+                ? '已创建定时唤醒规则'
+                : '已创建 Cron 定时自动化任务',
       );
       await refresh(false);
     } catch (err) {
@@ -1811,6 +1847,7 @@ export function AutomationsUsagePage({
   function renderModeBadge(autoMode: AutomationItem['mode']) {
     if (autoMode === 'watchdog_task') return <Badge tone="amber">防停守护</Badge>;
     if (autoMode === 'wake_task') return <Badge tone="purple">定时唤醒</Badge>;
+    if (autoMode === 'backlog_drain') return <Badge tone="green">定时清池</Badge>;
     if (autoMode === 'workflow') return <Badge tone="blue">工作流</Badge>;
     return <Badge tone="default">新建任务</Badge>;
   }
@@ -4100,7 +4137,7 @@ export function AutomationsUsagePage({
                     ariaLabel="选择自动化模式"
                     value={mode}
                     onChange={(raw) => {
-                      const next = raw as 'task' | 'watchdog_task' | 'wake_task';
+                      const next = raw as CreateAutomationMode;
                       const wasDefaultCron = Object.values(DEFAULT_CRON_BY_MODE).includes(cronExpr.trim());
                       setMode(next);
                       setFormError(null);
@@ -4111,6 +4148,13 @@ export function AutomationsUsagePage({
                       } else if (next === 'wake_task') {
                         if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.wake_task);
                         setOfflinePolicy('skip');
+                      } else if (next === 'backlog_drain') {
+                        setTriggerKind('cron');
+                        if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.backlog_drain);
+                        setOfflinePolicy('queue');
+                        const defaultOptPid = selectedOptProjectId || selfOptStatus?.project?.id;
+                        if (defaultOptPid) setProjectId(defaultOptPid);
+                        if (!name.trim()) setName('每日凌晨并发修复功能树与问题池全部待修');
                       } else {
                         if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.task);
                         setOfflinePolicy('queue');
@@ -4118,20 +4162,40 @@ export function AutomationsUsagePage({
                     }}
                     options={[
                       { value: 'task', label: '新建独立会话' },
+                      { value: 'backlog_drain', label: '定时并发清池（功能树与问题池全部待修）' },
                       { value: 'watchdog_task', label: '防停守护已有会话' },
                       { value: 'wake_task', label: '定时唤醒已有会话 / 巡检汇报' },
                     ]}
                   />
                 </div>
                 <div className="cc-field">
-                  <span className="cc-label">{mode === 'task' ? '目标项目' : '目标会话'}</span>
-                  {mode === 'task' ? (
+                  <span className="cc-label">
+                    {mode === 'task' || mode === 'backlog_drain' ? '目标项目' : '目标会话'}
+                  </span>
+                  {mode === 'task' || mode === 'backlog_drain' ? (
                     <StudioSelect
                       ariaLabel="选择目标项目"
                       value={projectId}
                       onChange={setProjectId}
                       placeholder="暂无已登记项目（请先新建项目）"
-                      options={projects.map((p) => ({ value: p.id, label: p.name }))}
+                      options={
+                        mode === 'backlog_drain' && (selfOptStatus?.managedProjects?.length ?? 0) > 0
+                          ? [
+                              ...selfOptStatus!.managedProjects!.map((mp) => ({
+                                value: mp.projectId,
+                                label: `${mp.projectName} (${mp.hostName || mp.hostId})`,
+                                group: '已托管自优化仓库',
+                              })),
+                              ...projects
+                                .filter(
+                                  (p) =>
+                                    !p.id.startsWith('proj_chat_') &&
+                                    !selfOptStatus!.managedProjects!.some((mp) => mp.projectId === p.id),
+                                )
+                                .map((p) => ({ value: p.id, label: p.name, group: '其他项目' })),
+                            ]
+                          : projects.map((p) => ({ value: p.id, label: p.name }))
+                      }
                     />
                   ) : (
                     <div style={{ display: 'grid', gap: 6 }}>
@@ -4244,7 +4308,22 @@ export function AutomationsUsagePage({
                     />
                   )}
                 </label>
-                {(() => {
+                {mode === 'backlog_drain' ? (
+                  <div className="cc-field">
+                    <span className="cc-label">清池调度并发</span>
+                    <StudioSelect
+                      ariaLabel="选择定时清池并发策略"
+                      value={drainPreset}
+                      onChange={(raw) => setDrainPreset(raw as 'parallel:2' | 'parallel:3' | 'serial:1')}
+                      options={[
+                        { value: 'parallel:2', label: '并行 2 路（推荐 · 跨模块互斥防冲突）' },
+                        { value: 'parallel:3', label: '并行 3 路（高速 · 跨模块互斥防冲突）' },
+                        { value: 'serial:1', label: '串行 1 路（稳健单通道）' },
+                      ]}
+                    />
+                    <FieldHint>将自动沿用目标项目「策略与模型」已保存的 6 角色模型与备选轮转链</FieldHint>
+                  </div>
+                ) : (() => {
                   const createHostId = projects.find((p) => p.id === (projectId || projects[0]?.id))?.hostId ?? null;
                   const createCh = channelId ? channelById.get(channelId) : undefined;
                   const createCat = createCh
@@ -4411,6 +4490,11 @@ export function AutomationsUsagePage({
                   const triggerKey = `trigger:${a.id}`;
                   const delKey = `delete:${a.id}`;
                   const rowBusy = busyKey === toggleKey || busyKey === triggerKey || busyKey === delKey;
+                  const drainSpec = a.mode === 'backlog_drain' ? parseBacklogDrainSpecClient(a) : null;
+                  const projName =
+                    selfOptStatus?.managedProjects?.find((mp) => mp.projectId === a.projectId)?.projectName ||
+                    projects.find((p) => p.id === a.projectId)?.name ||
+                    null;
                   return (
                     <div
                       key={a.id}
@@ -4431,6 +4515,13 @@ export function AutomationsUsagePage({
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                           <strong style={{ color: 'var(--ink)', fontSize: 13 }}>{a.name}</strong>
                           {renderModeBadge(a.mode)}
+                          {drainSpec && (
+                            <Badge tone="blue">
+                              {drainSpec.mode === 'parallel'
+                                ? `并行 ${drainSpec.maxConcurrency} 路`
+                                : '串行 1 路'}
+                            </Badge>
+                          )}
                           <Badge tone={a.enabled ? 'green' : 'default'}>{a.enabled ? '运行中' : '已暂停'}</Badge>
                           {(a.maxRuns != null || (a.runCount ?? 0) > 0) && (
                             <Badge tone="blue">
@@ -4443,7 +4534,11 @@ export function AutomationsUsagePage({
                             ? `单次 ${formatDateTimeSafe(a.runAt)}`
                             : `${a.cronExpr} (${a.timezone || 'Asia/Shanghai'})`}
                           {' · '}
-                          {a.channelId ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})` : a.harness}
+                          {a.mode === 'backlog_drain'
+                            ? `${projName ? `${projName} · ` : ''}沿用项目 6 角色模型与轮转链`
+                            : a.channelId
+                              ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})`
+                              : a.harness}
                           {' · '}离线：{a.offlinePolicy === 'skip' ? '跳过' : '排队补跑'}
                           {a.lastRunAt ? ` · 上次：${formatDateTimeSafe(a.lastRunAt)}` : ''}
                         </div>

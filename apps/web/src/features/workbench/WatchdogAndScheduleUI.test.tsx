@@ -1,7 +1,10 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AutomationsUsagePage } from '../automations/AutomationsUsagePage';
+import {
+  AutomationsUsagePage,
+  formatAutomationRunStatus,
+} from '../automations/AutomationsUsagePage';
 import { NewTaskModal } from '../tasks/NewTaskModal';
 import { automationsApi, tasksApi, teamsApi, usageApi, type HostItem, type ProjectItem } from '../../lib/api';
 
@@ -191,6 +194,131 @@ describe('Watchdog toggle & one-shot countdown UI', () => {
         delaySeconds: 900,
         maxRuns: 1,
         timezone: 'Asia/Shanghai',
+      }),
+    );
+  });
+
+  it('creates and displays a daily 00:30 parallel backlog_drain schedule cleanly', async () => {
+    expect(formatAutomationRunStatus('skipped_empty')).toBe('问题池暂无待修已跳过');
+
+    vi.spyOn(automationsApi, 'list').mockResolvedValue({
+      items: [
+        {
+          id: 'auto_drain_existing',
+          projectId: 'prj_cc',
+          hostId: 'hst_win',
+          name: '每日凌晨并发修复功能树与问题池全部待修',
+          cronExpr: '30 0 * * *',
+          timezone: 'Asia/Shanghai',
+          mode: 'backlog_drain',
+          workflowId: null,
+          targetTaskId: null,
+          prompt: '并发修复功能树与问题池中所有待修问题 [drain:parallel:2]',
+          drainMode: 'parallel',
+          maxConcurrency: 2,
+          harness: 'codex',
+          model: 'gpt-6.2-sol',
+          effort: 'high',
+          offlinePolicy: 'queue',
+          enabled: true,
+          lastRunAt: null,
+          runCount: 0,
+        },
+      ],
+      recentRuns: [],
+    });
+    vi.spyOn(usageApi, 'summary').mockResolvedValue({
+      disclaimer: 'est',
+      totals: { sessions: 0, inputTokens: 0, outputTokens: 0, imageCalls: 0, rateLimits: 0 },
+      byHarness: [],
+    } as never);
+    const createSpy = vi.spyOn(automationsApi, 'create').mockResolvedValue({
+      id: 'auto_drain_new',
+      projectId: 'prj_cc',
+      hostId: 'hst_win',
+      name: '每日凌晨并发修复功能树与问题池全部待修',
+      cronExpr: '30 0 * * *',
+      timezone: 'Asia/Shanghai',
+      mode: 'backlog_drain',
+      workflowId: null,
+      targetTaskId: null,
+      prompt: '并发修复功能树与问题池中所有待修问题 [drain:parallel:3]',
+      drainMode: 'parallel',
+      maxConcurrency: 3,
+      harness: 'codex',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      offlinePolicy: 'queue',
+      enabled: true,
+      lastRunAt: null,
+      runCount: 0,
+    });
+
+    const projects: ProjectItem[] = [
+      {
+        id: 'prj_cc',
+        hostId: 'hst_win',
+        name: 'cc-agent',
+        repoPath: 'E:\\githome\\cc-agent',
+        defaultBranch: 'main',
+      } as ProjectItem,
+    ];
+
+    await act(async () => {
+      root.render(<AutomationsUsagePage projects={projects} onOpenTask={() => {}} />);
+    });
+
+    // Existing backlog_drain row renders mode badge, concurrency badge, and inherited 6-role hint
+    expect(container.textContent).toContain('定时清池');
+    expect(container.textContent).toContain('并行 2 路');
+    expect(container.textContent).toContain('沿用项目 6 角色模型与轮转链');
+
+    // Switch mode to backlog_drain
+    const modeSelect = container.querySelector('[aria-label="选择自动化模式"]') as HTMLElement;
+    await act(async () => {
+      modeSelect.click();
+    });
+    const drainOpt = Array.from(document.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('定时并发清池'),
+    ) as HTMLElement;
+    await act(async () => {
+      drainOpt.click();
+    });
+
+    // Cron defaults to 30 0 * * * and per-task model picker is replaced by concurrency selector
+    const cronInput = container.querySelector('input[placeholder="0 9 * * *"]') as HTMLInputElement;
+    expect(cronInput.value).toBe('30 0 * * *');
+    expect(container.querySelector('[aria-label="选择定时任务执行模型"]')).toBeNull();
+
+    // Switch concurrency to parallel 3-way
+    const concSelect = container.querySelector('[aria-label="选择定时清池并发策略"]') as HTMLElement;
+    await act(async () => {
+      concSelect.click();
+    });
+    const par3Opt = Array.from(document.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('并行 3 路'),
+    ) as HTMLElement;
+    await act(async () => {
+      par3Opt.click();
+    });
+
+    const submitBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('创建定时任务'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      submitBtn.click();
+    });
+
+    expect(createSpy).toHaveBeenCalledTimes(1);
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: 'prj_cc',
+        mode: 'backlog_drain',
+        cronExpr: '30 0 * * *',
+        timezone: 'Asia/Shanghai',
+        drainMode: 'parallel',
+        maxConcurrency: 3,
+        offlinePolicy: 'queue',
       }),
     );
   });
