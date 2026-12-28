@@ -5549,7 +5549,7 @@ export function WorkbenchPage({
                 historyTruncatedByHost={Boolean(extPreview?.historyTruncatedByHost)}
                 hasLoadedOlderHistory={extLoadedOlderCount > 0}
                 onLoadMoreHistory={handleLoadMoreExternalHistory}
-                onLoadHistoryGap={(key) => void handleLoadMoreExternalHistory(key)}
+                onLoadHistoryGap={handleLoadMoreExternalHistory}
                 onRefreshHistory={() => void loadExternalPreview(selectedExternal.id)}
                 emptyText="暂未解析到可读历史消息（可能因本地会话尚无对话或宿主机离线）。你可以直接在下方输入框发送新指令，通过原生 Resume 原地续聊。"
                 onOpenFilePath={handleOpenFileFromChat}

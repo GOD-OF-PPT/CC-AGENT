@@ -2848,7 +2848,7 @@ export interface ConversationTimelineProps {
   historyTruncatedByHost?: boolean;
   hasLoadedOlderHistory?: boolean;
   onLoadMoreHistory?: () => Promise<boolean | void> | void;
-  onLoadHistoryGap?: (key: string) => void;
+  onLoadHistoryGap?: (key: string) => Promise<boolean>;
   onRefreshHistory?: () => void;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onOpenFilePath: (filePath: string, line?: number) => void;
@@ -3037,6 +3037,7 @@ export function ConversationTimeline({
     prevScrollHeight: number;
     anchor: ReadingAnchor;
     prevFirstBlockId: string | null;
+    gapKey?: string;
   } | null>(null);
 
   const effectiveViewMode: TimelineViewMode = findOpen ? 'showAll' : viewMode;
@@ -3131,8 +3132,8 @@ export function ConversationTimeline({
   }, [threadKey, loading, visibleBlocks.length, hasMoreHistory]);
 
   const triggerLoadMore = useCallback(
-    async (source: 'scroll' | 'wheel' | 'button') => {
-      if (!hasMoreHistory || loadingMoreHistory || loadLockRef.current || !onLoadMoreHistory) {
+    async (source: 'scroll' | 'wheel' | 'button', gapKey?: string) => {
+      if (loadingMoreHistory || loadLockRef.current || (gapKey ? !onLoadHistoryGap : !hasMoreHistory || !onLoadMoreHistory)) {
         return;
       }
       if (source !== 'button' && Date.now() - lastLoadDoneAtRef.current < 240) {
@@ -3151,13 +3152,14 @@ export function ConversationTimeline({
           prevScrollHeight: el.scrollHeight,
           anchor: captureReadingAnchor(el),
           prevFirstBlockId: visibleBlocksRef.current[0]?.id ?? null,
+          gapKey,
         };
         prependSnapshotRef.current = capturedSnap;
       }
 
       let failedOrEmpty = false;
       try {
-        const added = await onLoadMoreHistory();
+        const added = gapKey ? await onLoadHistoryGap?.(gapKey) : await onLoadMoreHistory?.();
         if (added === false) {
           failedOrEmpty = true;
         }
@@ -3187,7 +3189,7 @@ export function ConversationTimeline({
         }
       }
     },
-    [hasMoreHistory, loadingMoreHistory, onLoadMoreHistory, detachFollow, scrollRef, threadKey],
+    [hasMoreHistory, loadingMoreHistory, onLoadMoreHistory, onLoadHistoryGap, detachFollow, scrollRef, threadKey],
   );
 
   // Restore exact reading position synchronously after older blocks are prepended above the viewport
@@ -3201,7 +3203,7 @@ export function ConversationTimeline({
     }
     const curFirstId = visibleBlocks[0]?.id ?? null;
     // A live tail arrival is not a page prepend. Keep the request's anchor until the head changes.
-    if (curFirstId === snap.prevFirstBlockId) {
+    if (curFirstId === snap.prevFirstBlockId && (!snap.gapKey || loadingMoreHistory)) {
       if (loadingMoreHistory && scrollRef.current) {
         restoreReadingAnchor(scrollRef.current, snap.anchor);
       }
@@ -3608,7 +3610,7 @@ export function ConversationTimeline({
                         className="v3-history-btn"
                         disabled={loadingMoreHistory}
                         onClick={() => {
-                          if (block.canLoadGap) onLoadHistoryGap?.(block.gapKey!);
+                          if (block.canLoadGap) void triggerLoadMore('button', block.gapKey);
                           else onRefreshHistory?.();
                         }}
                       >
