@@ -2921,12 +2921,14 @@ pre,
 .cc-history-divider {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   max-width: 860px;
   width: 100%;
   margin: 4px auto;
-  font-size: 11px;
-  color: var(--quiet);
+  font-size: 12px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
 }
 
 .cc-history-divider::before,
@@ -20473,6 +20475,14 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .v5-mob-title-trigger {
+    container-type: inline-size;
+  }
+  @container (max-width: 180px) {
+    .v5-mob-sub-row .v5-mob-tps {
+      display: none;
+    }
+  }
   .v5-mob-sub-row .v5-status-dot-text {
     flex-shrink: 0;
     font-size: 11px;
@@ -20727,7 +20737,7 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   }
   .v5-sheet-head {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
     padding-bottom: 8px;
@@ -20744,37 +20754,35 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     font-size: 14.5px;
     font-weight: 700;
     color: var(--ink);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .v5-sheet-sub {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
+    flex-wrap: wrap;
     gap: 6px;
     min-width: 0;
-    font-size: 11px;
+    font-size: 12px;
     color: var(--dim);
-    overflow: hidden;
   }
   .v5-sheet-sub > span {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .v5-sheet-branch {
     display: inline-flex;
     align-items: center;
     gap: 3px;
     min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
+    flex-basis: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .v5-sheet-branch > span {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
   }
   .v5-sheet-seg-4 {
     display: grid;

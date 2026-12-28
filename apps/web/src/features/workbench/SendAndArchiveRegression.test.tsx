@@ -19,6 +19,7 @@ import {
   tasksApi,
   type AuthUser,
   type ExternalSessionItem,
+  type ExternalSessionPreviewResponse,
   type HostItem,
   type ProjectItem,
   type TaskDetailResponse,
@@ -389,6 +390,55 @@ describe('Send button feedback & Archive session regressions', () => {
     vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
     vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
   }
+
+  it.each(['refresh-first', 'older-first'] as const)('merges disjoint external tail and concurrent history: %s', async order => {
+    mockWorkspace();
+    mockViewport(1280, false);
+    const item: ExternalSessionItem = {
+      id: 'external-' + order, externalId: 'native', hostId: HOST.id, harness: 'codex',
+      title: '外部回放', cwd: PROJECT.repoPath, activeWriting: false, updatedAt: NOW_ISO, syncedAt: NOW_ISO,
+    };
+    const page = (start: number, end: number, nextCursor: string | null): ExternalSessionPreviewResponse => ({
+      item, projectId: PROJECT.id, online: true, hasMore: !!nextCursor, nextCursor,
+      messages: Array.from({ length: end - start }, (_, index) => ({
+        id: 'm' + (start + index), text: '第' + (start + index) + '条', role: 'assistant',
+      })),
+    });
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [item] });
+    let refresh!: () => void;
+    let older!: () => void;
+    const preview = vi.spyOn(externalApi, 'preview').mockImplementation(async (_, opts) => {
+      if (opts?.before === 'older') return new Promise(resolve => { older = () => resolve(page(0, 4, null)); });
+      if (opts?.before === 'bridge') return page(5, 86, 'older');
+      if (preview.mock.calls.length === 1) return page(3, 9, 'older');
+      return new Promise(resolve => { refresh = () => resolve(page(85, 165, 'bridge')); });
+    });
+    const root = createRoot(container);
+    await act(async () => root.render(<App />));
+    const click = async (selector: string) => act(async () => container.querySelector<HTMLElement>(selector)!.click());
+    await click('.v3-history-btn');
+    await click('button[aria-label="刷新外部会话"]');
+    if (order === 'refresh-first') {
+      await act(async () => refresh());
+      await act(async () => older());
+    } else {
+      await act(async () => older());
+      await act(async () => refresh());
+    }
+    const ids = () => Array.from(container.querySelectorAll<HTMLElement>('[data-block-id^="hist-m-"]')).map(el => el.dataset.blockId);
+    expect(ids()).toContain('hist-m-m0');
+    expect(ids()).toContain('hist-m-m5');
+    expect(ids()).toContain('hist-m-m164');
+    expect(ids()).toHaveLength(89);
+    expect(new Set(ids()).size).toBe(89);
+    expect(container.querySelector('.cc-history-divider')?.textContent).toContain('缺页');
+    await click('.cc-history-divider .v3-history-btn');
+    expect(ids()).toEqual(Array.from({length: 165}, (_, i) => 'hist-m-m' + i));
+    expect(container.querySelector('.cc-history-divider')).toBeNull();
+    expect(preview.mock.calls.map(call => call[1]?.before)).toEqual([undefined, 'older', undefined, 'bridge']);
+    act(() => root.unmount());
+  });
 
   it('keeps the external draft until a conflicting takeover is explicitly confirmed', async () => {
     mockWorkspace();

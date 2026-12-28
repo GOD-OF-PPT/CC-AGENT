@@ -173,6 +173,8 @@ export type TimelineBlock =
       type: 'divider';
       id: string;
       label: string;
+      gapKey?: string;
+      canLoadGap?: boolean;
       timestamp?: string;
     }
   | {
@@ -2846,6 +2848,8 @@ export interface ConversationTimelineProps {
   historyTruncatedByHost?: boolean;
   hasLoadedOlderHistory?: boolean;
   onLoadMoreHistory?: () => Promise<boolean | void> | void;
+  onLoadHistoryGap?: (key: string) => void;
+  onRefreshHistory?: () => void;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onOpenFilePath: (filePath: string, line?: number) => void;
   onSelectThread?: (taskId: string) => void;
@@ -2985,6 +2989,8 @@ export function ConversationTimeline({
   historyTruncatedByHost = false,
   hasLoadedOlderHistory = false,
   onLoadMoreHistory,
+  onLoadHistoryGap,
+  onRefreshHistory,
   onDecideApproval,
   onOpenFilePath,
   onSelectThread,
@@ -3596,6 +3602,19 @@ export function ConversationTimeline({
                 return (
                   <div data-block-id={block.id} className="cc-history-divider">
                     <span>{block.label}</span>
+                    {block.gapKey && (block.canLoadGap ? onLoadHistoryGap : onRefreshHistory) && (
+                      <button
+                        type="button"
+                        className="v3-history-btn"
+                        disabled={loadingMoreHistory}
+                        onClick={() => {
+                          if (block.canLoadGap) onLoadHistoryGap?.(block.gapKey!);
+                          else onRefreshHistory?.();
+                        }}
+                      >
+                        {loadingMoreHistory ? '加载中…' : block.canLoadGap ? '加载缺页' : '重新同步'}
+                      </button>
+                    )}
                   </div>
                 );
               }
