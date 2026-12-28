@@ -216,6 +216,7 @@ const createTeamTemplateSchema = z.object({
 });
 
 const updateTeamTemplateSchema = z.object({
+  expectedUpdatedAt: z.string().datetime().optional(),
   name: z.string().min(1).max(120).optional(),
   description: z.string().max(1000).optional(),
   roles: z.array(roleBindingSchema).min(1).max(10).optional(),
@@ -636,29 +637,35 @@ export function createTeamRoutes(db: AppDb, teamService: TeamService): Hono<Auth
       return c.json({ error: 'Invalid team template update', details: parsed.error.flatten() }, 400);
     }
 
-    const [existing] = await db.select().from(teamTemplates).where(eq(teamTemplates.id, id)).limit(1);
-    if (!existing) {
-      return c.json({ error: 'Team template not found' }, 404);
-    }
+    const { expectedUpdatedAt, name, description, roles } = parsed.data;
+    return db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(teamTemplates).where(eq(teamTemplates.id, id)).for('update');
+      if (!existing) return c.json({ error: 'Team template not found' }, 404);
+      const latest = formatTeamTemplate(existing);
+      if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== latest.updatedAt) {
+        return c.json({ error: 'TEAM_TEMPLATE_VERSION_CONFLICT', latest }, 409);
+      }
 
-    const updates: Record<string, unknown> = { updatedAt: new Date() };
-    if (parsed.data.name !== undefined) updates.name = parsed.data.name;
-    if (parsed.data.description !== undefined) updates.description = parsed.data.description;
-    if (parsed.data.roles !== undefined) updates.rolesJson = parsed.data.roles;
-
-    await db.update(teamTemplates).set(updates).where(eq(teamTemplates.id, id));
-    await recordAudit(db, {
-      actor: auth.user.username,
-      action: 'team_template.updated',
-      targetType: 'team_template',
-      targetId: id,
-      detail: { name: parsed.data.name, rolesCount: parsed.data.roles?.length },
-      ip: getClientIp(c),
-      userAgent: c.req.header('user-agent'),
+      const [updated] = await tx.update(teamTemplates)
+        .set({
+          name,
+          description,
+          rolesJson: roles,
+          updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
+        })
+        .where(eq(teamTemplates.id, id))
+        .returning();
+      await recordAudit(tx, {
+        actor: auth.user.username,
+        action: 'team_template.updated',
+        targetType: 'team_template',
+        targetId: id,
+        detail: { name, rolesCount: roles?.length },
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(formatTeamTemplate(updated));
     });
-
-    const [updated] = await db.select().from(teamTemplates).where(eq(teamTemplates.id, id)).limit(1);
-    return c.json(formatTeamTemplate(updated));
   });
 
   router.delete('/:id', async (c) => {
