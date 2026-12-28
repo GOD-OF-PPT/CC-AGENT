@@ -139,6 +139,16 @@ const patchOptimizationFindingSchema = z.object({
   status: z.enum(['open', 'dismissed']),
 });
 
+const batchOptimizationFindingStatusSchema = z.object({
+  findingIds: z.array(z.string().min(1).max(80)).min(1).max(200),
+  status: z.enum(['open', 'dismissed']),
+});
+
+const batchLearningActionSchema = z.object({
+  ids: z.array(z.string().min(1).max(80)).min(1).max(100),
+  action: z.enum(['apply', 'archive']),
+});
+
 const disposeOptimizationRunSchema = z.object({
   action: z.enum(['merge', 'discard']),
   note: z.string().max(1000).optional(),
@@ -930,7 +940,7 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
     const projectId = c.req.param('projectId');
     const statusRaw = c.req.query('status')?.trim();
     const surfaceRaw = c.req.query('surface')?.trim();
-    const limitRaw = Number(c.req.query('limit') ?? 80);
+    const limitRaw = Number(c.req.query('limit') ?? 300);
     const status =
       statusRaw === 'open' ||
       statusRaw === 'in_progress' ||
@@ -949,9 +959,35 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
     const res = await service.listProjectFindings(projectId, {
       status,
       surface,
-      limit: Number.isFinite(limitRaw) ? limitRaw : 80,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 300,
     });
     return c.json(res);
+  });
+
+  router.post('/projects/:projectId/findings/batch-status', async (c) => {
+    const auth = c.get('auth');
+    const projectId = c.req.param('projectId');
+    const parsed = batchOptimizationFindingStatusSchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
+    if (!parsed.success) {
+      return c.json(
+        { error: 'Invalid batch finding status payload', details: parsed.error.flatten() },
+        400,
+      );
+    }
+    try {
+      const res = await service.batchUpdateProjectFindingsStatus(
+        projectId,
+        parsed.data.findingIds,
+        parsed.data.status,
+        auth.user.username,
+      );
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
   });
 
   router.patch('/optimization-findings/:findingId', async (c) => {
@@ -1054,6 +1090,30 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
     } catch (err) {
       const msg = (err as Error).message;
       return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.post('/batch-action', async (c) => {
+    const auth = c.get('auth');
+    const parsed = batchLearningActionSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json(
+        { error: 'Invalid batch learning action payload', details: parsed.error.flatten() },
+        400,
+      );
+    }
+    try {
+      const res = await service.batchLearningAction(
+        parsed.data.ids,
+        parsed.data.action,
+        auth.user.username,
+        getClientIp(c),
+        c.req.header('user-agent'),
+      );
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, 400);
     }
   });
 

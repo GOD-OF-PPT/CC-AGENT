@@ -34,6 +34,7 @@ import {
   type TaskItem,
   type UsageSummaryResponse,
 } from '../../lib/api';
+import { FoundationLearningsList } from './selfopt/FoundationLearningsList';
 import { SelfOptimizeWorkspace } from './selfopt/SelfOptimizeWorkspace';
 import {
   EMPTY_SELF_OPT_BUSY,
@@ -1001,6 +1002,76 @@ export function AutomationsUsagePage({
       setError(formatUiError(err, '更新问题池条目状态失败'));
     } finally {
       patchSelfOptBusy({ findingOp: null });
+    }
+  }
+
+  async function handleBatchUpdateFindingsStatus(
+    findingIds: string[],
+    nextStatus: 'open' | 'dismissed',
+  ): Promise<boolean> {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid || findingIds.length === 0) return false;
+    patchSelfOptBusy({ findingOp: `batch:${nextStatus}` });
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.batchUpdateOptimizationFindings(pid, findingIds, nextStatus);
+      const verb = nextStatus === 'dismissed' ? '批量忽略' : '批量重新打开';
+      const skipSuffix = res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 项修复中/不可变更条目）` : '';
+      setNotice(`已${verb} ${res.updatedCount} 项问题${skipSuffix}`);
+      await refresh(false, pid);
+      return true;
+    } catch (err) {
+      setError(formatUiError(err, nextStatus === 'dismissed' ? '批量忽略问题失败' : '批量重新打开问题失败'));
+      return false;
+    } finally {
+      patchSelfOptBusy({ findingOp: null });
+    }
+  }
+
+  async function handleBatchLearningAction(
+    ids: string[],
+    action: 'apply' | 'archive',
+    scope: 'project' | 'global',
+  ): Promise<boolean> {
+    if (ids.length === 0) return false;
+    if (scope === 'project') {
+      patchSelfOptBusy({ learningOp: `batch:${action}` });
+    } else {
+      setEvolutionBusy(`batch:${action}`);
+    }
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.batchAction(ids, action);
+      const verb = action === 'apply' ? (scope === 'global' ? '批量全局生效' : '批量应用到仓库') : '批量归档';
+      const parts: string[] = [`${verb}完成：成功 ${res.succeededCount} 条`];
+      if (res.offlinePendingCount > 0) {
+        parts.push(`其中 ${res.offlinePendingCount} 条因宿主机离线已云端生效（重连后同步）`);
+      }
+      if (res.skippedCount > 0) {
+        parts.push(`跳过 ${res.skippedCount} 条`);
+      }
+      if (res.failedCount > 0) {
+        const firstErr = res.failed[0]?.error;
+        parts.push(`失败 ${res.failedCount} 条${firstErr ? `（${firstErr}）` : ''}`);
+      }
+      if (res.failedCount > 0 && res.succeededCount === 0) {
+        setError(parts.join('，'));
+      } else {
+        setNotice(parts.join('，'));
+      }
+      await refresh(false, scope === 'project' ? selectedOptProjectId || selfOptStatus?.project?.id || undefined : undefined);
+      return res.failedCount === 0;
+    } catch (err) {
+      setError(formatUiError(err, action === 'apply' ? '批量应用规范失败' : '批量归档规范失败'));
+      return false;
+    } finally {
+      if (scope === 'project') {
+        patchSelfOptBusy({ learningOp: null });
+      } else {
+        setEvolutionBusy(null);
+      }
     }
   }
 
@@ -3069,281 +3140,35 @@ export function AutomationsUsagePage({
           <Card
             title={`个人自进化底座记忆库：个人风格 · 人类表达转译 · 盲区护栏 · 跨项目技能 (${learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})`}
           >
-            {(() => {
-              const globalActiveLearnings = learnings.filter(
-                (l) => l.status !== 'archived' && l.scope === 'global',
-              );
-              const globalProposedCount = globalActiveLearnings.filter(
-                (l) => l.status === 'proposed',
-              ).length;
-              const visibleLearnings = globalActiveLearnings
-                .filter((l) => {
-                  if (foundationFilter === 'all') return true;
-                  if (foundationFilter === 'proposed') return l.status === 'proposed';
-                  return l.category === foundationFilter;
-                })
-                .sort((a, b) => {
-                  if (a.status === 'proposed' && b.status !== 'proposed') return -1;
-                  if (a.status !== 'proposed' && b.status === 'proposed') return 1;
-                  return 0;
-                });
-              const categoryLabel = (item: LearningItem): string => {
-                switch (item.category) {
-                  case 'persona_style':
-                    return '个人风格';
-                  case 'expression_defect':
-                    return '表达缺陷转译';
-                  case 'defect_guardrail':
-                    return '工程盲区护栏';
-                  case 'portable_skill':
-                    return '跨项目技能';
-                  default:
-                    return item.kind === 'skill' ? '全局技能' : '全局规则';
+            <FoundationLearningsList
+              learnings={learnings}
+              filter={foundationFilter}
+              busyKey={evolutionBusy}
+              onChangeFilter={setFoundationFilter}
+              onApplySingle={async (item) => {
+                setEvolutionBusy(`apply:${item.id}`);
+                setError(null);
+                setNotice(null);
+                try {
+                  const applied = await learningsApi.apply(item.id);
+                  if (applied.sync && applied.sync.writtenToHost === false) {
+                    setNotice(
+                      `已批准云端生效「${item.title}」，当前宿主机离线（重连后自动同步至 ~/.agents/）`,
+                    );
+                  } else {
+                    setNotice(`已全局生效「${item.title}」并同步至宿主机 ~/.agents/`);
+                  }
+                  await refresh(false);
+                } catch (err) {
+                  setError(formatUiError(err, `应用「${item.title}」失败`));
+                } finally {
+                  setEvolutionBusy(null);
                 }
-              };
-              return (
-                <>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
-                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                      全局个人助手基座自动注入所有项目首轮会话；L5 后台洗炼与跨项目晋升默认进入待审批，人工确认后生效并同步至宿主机 <code className="mono">~/.agents/</code>
-                    </span>
-                    <div className="v3-segmented" role="group" aria-label="筛选底座记忆分类" style={{ flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className={foundationFilter === 'all' ? 'active' : ''}
-                        onClick={() => setFoundationFilter('all')}
-                      >
-                        全部底座
-                      </button>
-                      <button
-                        type="button"
-                        className={foundationFilter === 'proposed' ? 'active' : ''}
-                        onClick={() => setFoundationFilter('proposed')}
-                      >
-                        待审批 ({globalProposedCount})
-                      </button>
-                      <button
-                        type="button"
-                        className={foundationFilter === 'persona_style' ? 'active' : ''}
-                        onClick={() => setFoundationFilter('persona_style')}
-                      >
-                        个人风格
-                      </button>
-                      <button
-                        type="button"
-                        className={foundationFilter === 'expression_defect' ? 'active' : ''}
-                        onClick={() => setFoundationFilter('expression_defect')}
-                      >
-                        表达缺陷转译
-                      </button>
-                      <button
-                        type="button"
-                        className={foundationFilter === 'defect_guardrail' ? 'active' : ''}
-                        onClick={() => setFoundationFilter('defect_guardrail')}
-                      >
-                        工程盲区护栏
-                      </button>
-                      <button
-                        type="button"
-                        className={foundationFilter === 'portable_skill' ? 'active' : ''}
-                        onClick={() => setFoundationFilter('portable_skill')}
-                      >
-                        跨项目技能
-                      </button>
-                    </div>
-                  </div>
-                  {globalProposedCount > 0 && foundationFilter !== 'proposed' && (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        padding: '8px 10px',
-                        marginBottom: 10,
-                        borderRadius: 8,
-                        background: 'var(--well)',
-                        border: '1px solid var(--amber)',
-                      }}
-                    >
-                      <span style={{ fontSize: 12, color: 'var(--ink)' }}>
-                        有 <strong>{globalProposedCount}</strong> 条 L5 自进化提案等待人工审批（未审批前不会自动注入或改写宿主机规则）。
-                      </span>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => setFoundationFilter('proposed')}
-                      >
-                        仅看待审批 ({globalProposedCount})
-                      </Button>
-                    </div>
-                  )}
-                  {visibleLearnings.length === 0 ? (
-                    <StatePanel
-                      variant="empty"
-                      title={foundationFilter === 'proposed' ? '当前没有待审批的底座提案' : '暂无匹配底座记忆'}
-                      description={
-                        foundationFilter === 'proposed'
-                          ? '所有 L5 底座自进化提案均已审批或归档。'
-                          : '点击上方「运行历史清洗洗炼」或「AI 模型洗炼」，即可持续沉淀个人风格与人类表达转译规则。'
-                      }
-                    />
-                  ) : (
-                    <div style={{ display: 'grid', gap: 8 }}>
-                      {visibleLearnings.map((item) => (
-                        <div
-                          key={item.id}
-                          style={{
-                            display: 'grid',
-                            gap: 6,
-                            padding: '10px 12px',
-                            borderRadius: 8,
-                            background: 'var(--well)',
-                            border: '1px solid var(--hair)',
-                          }}
-                        >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                              <Badge tone="purple">自进化底座</Badge>
-                              <Badge
-                                tone={
-                                  item.category === 'expression_defect'
-                                    ? 'blue'
-                                    : item.category === 'defect_guardrail'
-                                      ? 'amber'
-                                      : 'default'
-                                }
-                              >
-                                {categoryLabel(item)}
-                              </Badge>
-                              <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
-                                {item.status === 'applied' ? '已生效' : '待确认'}
-                              </Badge>
-                              {item.declarativeCheck && Object.keys(item.declarativeCheck).length > 0 && (
-                                <Badge tone="green">可执行门禁</Badge>
-                              )}
-                              <Badge tone={item.injectionTier === 'domain_triggered' ? 'blue' : 'default'}>
-                                {item.injectionTier === 'domain_triggered'
-                                  ? '按需挂载'
-                                  : item.injectionTier === 'on_demand_skill'
-                                    ? '按需技能'
-                                    : '首轮核心'}
-                              </Badge>
-                              <Badge tone={(item.utilityScore ?? 0.6) >= 0.65 ? 'green' : (item.utilityScore ?? 0.6) < 0.4 ? 'amber' : 'default'}>
-                                效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
-                                {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
-                              </Badge>
-                              {typeof item.hitCount === 'number' && item.hitCount > 1 && (
-                                <Badge tone="default">关联强化 ×{item.hitCount}</Badge>
-                              )}
-                              {typeof item.confidence === 'number' && (
-                                <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                                  置信度 {item.confidence}%
-                                </span>
-                              )}
-                              <strong style={{ fontSize: 13, color: 'var(--ink)', overflowWrap: 'anywhere' }}>{item.title}</strong>
-                              <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)', overflowWrap: 'anywhere' }}>
-                                {item.targetPath}
-                              </code>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                              {item.status === 'proposed' && (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="primary"
-                                  loading={evolutionBusy === `apply:${item.id}`}
-                                  loadingLabel="应用中…"
-                                  disabled={Boolean(evolutionBusy)}
-                                  onClick={async () => {
-                                    setEvolutionBusy(`apply:${item.id}`);
-                                    setError(null);
-                                    setNotice(null);
-                                    try {
-                                      const applied = await learningsApi.apply(item.id);
-                                      if (applied.sync && applied.sync.writtenToHost === false) {
-                                        setNotice(
-                                          `已批准云端生效「${item.title}」，当前宿主机离线（重连后自动同步至 ~/.agents/）`,
-                                        );
-                                      } else {
-                                        setNotice(`已全局生效「${item.title}」并同步至宿主机 ~/.agents/`);
-                                      }
-                                      await refresh(false);
-                                    } catch (err) {
-                                      setError(formatUiError(err, `应用「${item.title}」失败`));
-                                    } finally {
-                                      setEvolutionBusy(null);
-                                    }
-                                  }}
-                                >
-                                  全局生效
-                                </Button>
-                              )}
-                              {renderLearningArchiveButton(item)}
-                            </div>
-                          </div>
-                      {(item.problemSummary || item.rootCause || item.fixSummary) && (
-                        <div style={{ display: 'grid', gap: 2, fontSize: 12, color: 'var(--text)' }}>
-                          {item.problemSummary && <div>现象/表达特征：{item.problemSummary}</div>}
-                          {item.rootCause && <div style={{ color: 'var(--dim)' }}>深层根因：{item.rootCause}</div>}
-                          {item.fixSummary && <div style={{ color: 'var(--dim)' }}>助手执行与转译约定：{item.fixSummary}</div>}
-                        </div>
-                      )}
-                      {Array.isArray(item.evidence) && item.evidence.length > 0 && (
-                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          <summary style={{ cursor: 'pointer' }}>
-                            关联实证摘录 ({item.evidence.length} 条真实历史操作弧)
-                          </summary>
-                          <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
-                            {item.evidence.map((ev, idx) => (
-                              <div
-                                key={`${ev.arcId}_${idx}`}
-                                style={{
-                                  padding: '6px 8px',
-                                  borderRadius: 6,
-                                  background: 'var(--panel)',
-                                  fontSize: 11.5,
-                                }}
-                              >
-                                <span style={{ color: 'var(--quiet)', marginRight: 6 }}>
-                                  [{ev.projectName || ev.sourceKind}
-                                  {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
-                                </span>
-                                {ev.excerpt}
-                              </div>
-                            ))}
-                          </div>
-                        </details>
-                      )}
-                      {item.contentMarkdown && (
-                        <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                          <summary style={{ cursor: 'pointer' }}>查看沉淀正文</summary>
-                          <pre
-                            className="mono"
-                            style={{
-                              margin: '6px 0 0',
-                              padding: 8,
-                              borderRadius: 6,
-                              background: 'var(--panel)',
-                              overflowX: 'auto',
-                              whiteSpace: 'pre-wrap',
-                              fontSize: 11,
-                            }}
-                          >
-                            {item.contentMarkdown}
-                          </pre>
-                        </details>
-                      )}
-                      {renderLearningRevisionsSection(item)}
-                    </div>
-                  ))}
-                    </div>
-                  )}
-                </>
-              );
-            })()}
+              }}
+              onBatchAction={(ids, action) => handleBatchLearningAction(ids, action, 'global')}
+              renderArchiveButton={renderLearningArchiveButton}
+              renderRevisionsSection={renderLearningRevisionsSection}
+            />
           </Card>
 
           <Card title={`全项目日常清洗关联物料流 (${episodeCounts.total})`}>
@@ -3861,6 +3686,7 @@ export function AutomationsUsagePage({
             onSyncFeatureTree={handleSyncFeatureTree}
             onRepairFindings={handleRepairFindings}
             onUpdateFindingStatus={handleUpdateFindingStatus}
+            onBatchUpdateFindingsStatus={handleBatchUpdateFindingsStatus}
             onTriggerDimensionScan={async (slug, title, index, total) => {
               if (!activeProjectId) return;
               patchSelfOptBusy({ sandboxRun: `dim-scan:${slug}` });
@@ -4075,6 +3901,9 @@ export function AutomationsUsagePage({
                 patchSelfOptBusy({ learningOp: null });
               }
             }}
+            onBatchLearningAction={(ids, action) =>
+              handleBatchLearningAction(ids, action, 'project')
+            }
             onOpenFoundationTab={() => handleSelectSectionTab('evolution')}
             onOpenTask={onOpenTask}
           />

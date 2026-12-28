@@ -202,6 +202,8 @@ export interface ProjectOptimizationFindingsSummary {
   resolved: number;
   dismissed: number;
   openBySurface: Record<OptimizationFindingSurface, number>;
+  openBySeverity?: { high: number; medium: number; low: number };
+  openPoisonedCount?: number;
 }
 
 export interface DeclarativeCoChangePair {
@@ -963,7 +965,9 @@ export function summarizeOptimizationFindings(
     tests: 0,
     boundary: 0,
   };
+  const openBySeverity = { high: 0, medium: 0, low: 0 };
   let open = 0;
+  let openPoisonedCount = 0;
   let inProgress = 0;
   let resolved = 0;
   let dismissed = 0;
@@ -2795,7 +2799,7 @@ export class ProjectSelfOptimizationEngine {
       .from(projectOptimizationFindings)
       .where(eq(projectOptimizationFindings.canonicalRepoKey, repoKey))
       .orderBy(desc(projectOptimizationFindings.createdAt))
-      .limit(120);
+      .limit(500);
 
     const sevWeight: Record<string, number> = { high: 0, medium: 1, low: 2 };
     const statusWeight: Record<string, number> = {
@@ -2863,6 +2867,115 @@ export class ProjectSelfOptimizationEngine {
       .where(eq(projectOptimizationFindings.id, findingId))
       .limit(1);
     return serializeProjectOptimizationFinding(updated!);
+  }
+
+  async batchUpdateFindingStatus(
+    projectId: string,
+    findingIds: ReadonlyArray<string>,
+    nextStatus: 'open' | 'dismissed',
+    actor: string,
+  ): Promise<{
+    updatedIds: string[];
+    unchangedIds: string[];
+    skipped: Array<{ id: string; reason: string }>;
+    updatedCount: number;
+    skippedCount: number;
+    summary: ProjectOptimizationFindingsSummary;
+  }> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .limit(1);
+    if (!project) throw new Error('Project not found');
+    const repoKey = canonicalProjectRepoKey(project);
+
+    const uniqueIds = Array.from(
+      new Set(findingIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+    ).slice(0, 200);
+    if (uniqueIds.length === 0) {
+      const current = await this.listFindings(projectId, { limit: 1 });
+      return {
+        updatedIds: [],
+        unchangedIds: [],
+        skipped: [],
+        updatedCount: 0,
+        skippedCount: 0,
+        summary: current.summary,
+      };
+    }
+
+    const rows = await this.db
+      .select()
+      .from(projectOptimizationFindings)
+      .where(
+        and(
+          eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+          inArray(projectOptimizationFindings.id, uniqueIds),
+        ),
+      );
+    const rowById = new Map(rows.map((r) => [r.id, r]));
+
+    const eligibleIds: string[] = [];
+    const unchangedIds: string[] = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+
+    for (const id of uniqueIds) {
+      const row = rowById.get(id);
+      if (!row) {
+        skipped.push({ id, reason: '未找到或不属于当前项目' });
+        continue;
+      }
+      if (row.status === 'in_progress') {
+        skipped.push({ id, reason: '沙箱修复中，暂不可变更状态' });
+        continue;
+      }
+      if (row.status === nextStatus) {
+        unchangedIds.push(id);
+        continue;
+      }
+      eligibleIds.push(id);
+    }
+
+    if (eligibleIds.length > 0) {
+      const now = new Date();
+      await this.db
+        .update(projectOptimizationFindings)
+        .set({
+          status: nextStatus,
+          ...(nextStatus === 'open' ? { claimedRunId: null, lastError: null, attemptCount: 0 } : {}),
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+            inArray(projectOptimizationFindings.id, eligibleIds),
+          ),
+        );
+      await recordAudit(this.db, {
+        actor,
+        action: 'project_optimizer.findings_batch_status_updated',
+        targetType: 'project',
+        targetId: projectId,
+        detail: {
+          to: nextStatus,
+          updatedCount: eligibleIds.length,
+          unchangedCount: unchangedIds.length,
+          skippedCount: skipped.length,
+          findingIds: eligibleIds.slice(0, 50),
+        },
+      }).catch(() => {});
+    }
+
+    const refreshed = await this.listFindings(projectId, { limit: 1 });
+    return {
+      updatedIds: eligibleIds,
+      unchangedIds,
+      skipped,
+      updatedCount: eligibleIds.length,
+      skippedCount: skipped.length,
+      summary: refreshed.summary,
+    };
   }
 
   private async ingestParsedFindings(opts: {

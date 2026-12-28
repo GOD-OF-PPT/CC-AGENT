@@ -95,6 +95,7 @@ export interface SelfOptimizeWorkspaceProps {
   onSyncFeatureTree: () => Promise<void>;
   onRepairFindings: (findingIds: string[], auditDimensionSlug?: string | null) => Promise<void>;
   onUpdateFindingStatus: (finding: ProjectOptimizationFindingItem, nextStatus: 'open' | 'dismissed') => Promise<void>;
+  onBatchUpdateFindingsStatus: (findingIds: string[], nextStatus: 'open' | 'dismissed') => Promise<boolean>;
   onTriggerDimensionScan: (slug: string, title: string, index: number, total: number) => Promise<void>;
   onSandboxToolApproval: (approvalId: string, decision: 'allow_once' | 'deny', runId: string) => void;
   onDisposeRun: (run: ProjectOptimizationRunItem, action: 'merge' | 'discard', note?: string) => void;
@@ -121,6 +122,7 @@ export interface SelfOptimizeWorkspaceProps {
   onChangeQuickFeedback: (val: string) => void;
   onSubmitQuickFeedback: () => void;
   onApplyLearning: (item: LearningItem) => void;
+  onBatchLearningAction: (ids: string[], action: 'apply' | 'archive') => Promise<boolean>;
   onOpenFoundationTab: () => void;
   onOpenTask: (taskId: string) => void;
 }
@@ -682,6 +684,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           onTriggerBroadDiscovery={props.onTriggerBroadDiscovery}
           onRepairFindings={props.onRepairFindings}
           onUpdateFindingStatus={props.onUpdateFindingStatus}
+          onBatchUpdateFindingsStatus={props.onBatchUpdateFindingsStatus}
           onTriggerDimensionScan={props.onTriggerDimensionScan}
         />
       )}
@@ -731,6 +734,8 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           busyScopes={busyScopes}
           onChangeFilter={props.onChangeSelfOptFilter}
           onApplyLearning={props.onApplyLearning}
+          onBatchLearningAction={props.onBatchLearningAction}
+          onOpenResidentSession={isResidentProject ? props.onOpenResidentSession : undefined}
           renderArchiveButton={props.renderArchiveButton}
           renderRevisionsSection={props.renderRevisionsSection}
         />

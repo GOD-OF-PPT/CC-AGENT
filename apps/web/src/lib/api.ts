@@ -3559,6 +3559,8 @@ export interface ProjectOptimizationFindingsSummaryItem {
   resolved: number;
   dismissed: number;
   openBySurface: Record<OptimizationFindingSurface, number>;
+  openBySeverity?: { high: number; medium: number; low: number };
+  openPoisonedCount?: number;
 }
 
 export interface ProjectOptimizationRunItem {
@@ -4346,6 +4348,21 @@ export const learningsApi = {
       body: JSON.stringify({ status: 'archived' }),
     });
   },
+  batchAction(ids: string[], action: 'apply' | 'archive') {
+    return apiFetch<{
+      action: 'apply' | 'archive';
+      succeededCount: number;
+      failedCount: number;
+      skippedCount: number;
+      offlinePendingCount: number;
+      succeeded: Array<{ id: string; title: string; writtenToHost?: boolean }>;
+      failed: Array<{ id: string; title?: string; error: string }>;
+      skipped: Array<{ id: string; reason: string }>;
+    }>('/api/learnings/batch-action', {
+      method: 'POST',
+      body: JSON.stringify({ ids, action }),
+    });
+  },
   listRevisions(id: string) {
     return apiFetch<{ items: LearningRevisionItem[] }>(
       `/api/learnings/${encodeURIComponent(id)}/revisions`,
@@ -4512,6 +4529,23 @@ export const learningsApi = {
         body: JSON.stringify({ status }),
       },
     );
+  },
+  batchUpdateOptimizationFindings(
+    projectId: string,
+    findingIds: string[],
+    status: 'open' | 'dismissed',
+  ) {
+    return apiFetch<{
+      updatedIds: string[];
+      unchangedIds: string[];
+      skipped: Array<{ id: string; reason: string }>;
+      updatedCount: number;
+      skippedCount: number;
+      summary: ProjectOptimizationFindingsSummaryItem;
+    }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/findings/batch-status`, {
+      method: 'POST',
+      body: JSON.stringify({ findingIds, status }),
+    });
   },
   triggerProjectOptimizationRun(
     projectId: string,

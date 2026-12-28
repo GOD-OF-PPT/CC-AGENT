@@ -432,6 +432,232 @@
   min-width: 0;
 }
 
+/* Problem-First Triage Summary, Batch Toolbar & Structured Decision Cards */
+.cc-so-triage-banner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-triage-banner.is-amber {
+  border-color: var(--amber, var(--accent));
+}
+
+.cc-so-triage-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-so-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.cc-so-stat-chip.is-warn {
+  border-color: var(--red, var(--amber));
+  color: var(--red, var(--ink));
+}
+
+.cc-so-stat-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: var(--ink);
+}
+
+@media (hover: hover) {
+  .cc-so-stat-chip:hover {
+    border-color: var(--accent);
+    background: var(--hover);
+  }
+}
+
+.cc-so-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cc-so-dot.is-red {
+  background: var(--red);
+}
+
+.cc-so-dot.is-amber {
+  background: var(--amber);
+}
+
+.cc-so-dot.is-muted {
+  background: var(--quiet);
+}
+
+.cc-so-triage-guide {
+  font-size: 11.5px;
+  color: var(--dim);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cc-so-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-batch-bar.is-active {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  background: var(--panel);
+  border: 1.5px solid var(--accent);
+  box-shadow: var(--shadow-sm, 0 4px 12px rgba(0, 0, 0, 0.1));
+}
+
+.cc-so-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cc-so-checkbox {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cc-so-triage-card {
+  gap: 6px;
+  transition: border-color 0.15s ease;
+}
+
+.cc-so-triage-card.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, var(--well));
+}
+
+.cc-so-triage-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-triage-title-wrap {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.cc-so-triage-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.cc-so-triage-desc {
+  font-size: 12px;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.cc-so-triage-error {
+  font-size: 11.5px;
+  color: var(--red);
+  line-height: 1.45;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--red) 8%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--red) 30%, var(--hair));
+}
+
+.cc-so-decision-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  min-width: 0;
+}
+
+.cc-so-decision-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.48;
+  min-width: 0;
+}
+
+.cc-so-decision-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--quiet);
+  padding-top: 1px;
+  white-space: nowrap;
+}
+
+.cc-so-decision-val {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  color: var(--text);
+  min-width: 0;
+}
+
+.cc-so-rule-preview {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--well);
+  border: 1px solid var(--hair);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dim);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
 /* Mobile 375px & 320px responsive hardening */
 @media (max-width: 640px) {
   .cc-so-context-bar {
@@ -488,6 +714,21 @@
     flex: 1 1 100%;
     justify-content: center;
     min-height: 36px;
+  }
+
+  .cc-so-triage-banner,
+  .cc-so-batch-bar {
+    padding: 8px;
+  }
+
+  .cc-so-decision-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+
+  .cc-so-checkbox {
+    width: 18px;
+    height: 18px;
   }
 }
 

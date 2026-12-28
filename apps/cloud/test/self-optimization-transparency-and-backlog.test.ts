@@ -4,6 +4,7 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import {
+  canonicalProjectRepoKey,
   classifyOptimizationModuleTags,
   extractStructuredFindingsFromText,
   parseGitNumstatOutput,
@@ -1218,4 +1219,244 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       await server.close();
     }
   }, 45_000);
+
+  it('supports batch finding status transitions (with in_progress & cross-project safety), >80 findings listing without truncation, and sequential batch learning apply/archive', async () => {
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-batch-triage-secret-32-chars!!',
+      bootstrapToken: 'test-batch-bootstrap',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T,>(
+      pathname: string,
+      opts: { method?: string; body?: unknown } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = {};
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: {
+            bootstrapToken: 'test-batch-bootstrap',
+            username: 'admin',
+            displayName: 'Admin',
+          },
+        },
+      );
+      expect(startRes.status).toBe(200);
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-batch-bootstrap',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      expect(comp.status).toBe(200);
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'BATCH-HOST' },
+      });
+      const exchanged = await apiJson<{ hostId: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'BATCH-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.35',
+          defaultCloneRoot: '/repos',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+
+      const projARes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'RepoA', repoPath: '/repos/repo-a', defaultBranch: 'main' },
+      });
+      const projBRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'RepoB', repoPath: '/repos/repo-b', defaultBranch: 'main' },
+      });
+      const projA = projARes.data.id;
+      const projB = projBRes.data.id;
+
+      // Seed 95 open findings in RepoA (1 poisoned, 1 in_progress) + 1 open finding in RepoB
+      const repoKeyA = canonicalProjectRepoKey({ id: projA, name: 'RepoA', repoPath: '/repos/repo-a' });
+      const repoKeyB = canonicalProjectRepoKey({ id: projB, name: 'RepoB', repoPath: '/repos/repo-b' });
+      for (let i = 1; i <= 95; i++) {
+        const sev = i <= 10 ? 'high' : i <= 30 ? 'medium' : 'low';
+        const status = i === 1 ? 'in_progress' : 'open';
+        const attempts = i === 2 ? 3 : 0;
+        await server.dbHandle.executeRaw(
+          `INSERT INTO project_optimization_findings (id, project_id, canonical_repo_key, audit_dimension, surface, severity, fingerprint, title, description, evidence, file_paths_json, disposal_track, status, attempt_count, last_error)
+           VALUES ('pof_a_${i}', '${projA}', '${repoKeyA}', 'cloud-reliability', 'cloud', '${sev}', 'fp_a_${i}', '问题 #${i}', '描述 #${i}', 'ev #${i}', '[]', 'auto_fix', '${status}', ${attempts}, ${attempts >= 3 ? "'多次超时'" : 'NULL'});`,
+        );
+      }
+      await server.dbHandle.executeRaw(
+        `INSERT INTO project_optimization_findings (id, project_id, canonical_repo_key, audit_dimension, surface, severity, fingerprint, title, description, evidence, file_paths_json, disposal_track, status, attempt_count)
+         VALUES ('pof_b_1', '${projB}', '${repoKeyB}', 'cloud-reliability', 'cloud', 'high', 'fp_b_1', '他项目问题', '描述', 'ev', '[]', 'auto_fix', 'open', 0);`,
+      );
+
+      // 1. Default listing returns all 95 items (no longer truncated at 80) + accurate severity/poisoned summary
+      const listRes = await apiJson<{
+        items: Array<{ id: string }>;
+        summary: {
+          total: number;
+          open: number;
+          inProgress: number;
+          openBySeverity?: { high: number; medium: number; low: number };
+          openPoisonedCount?: number;
+        };
+      }>(`/api/learnings/projects/${projA}/findings`);
+      expect(listRes.status).toBe(200);
+      expect(listRes.data.items).toHaveLength(95);
+      expect(listRes.data.summary.open).toBe(94);
+      expect(listRes.data.summary.inProgress).toBe(1);
+      expect(listRes.data.summary.openBySeverity).toEqual({ high: 9, medium: 20, low: 65 });
+      expect(listRes.data.summary.openPoisonedCount).toBe(1);
+
+      // 2. Batch dismiss protects in_progress (`pof_a_1`) and cross-project (`pof_b_1`), dismisses `pof_a_2` & `pof_a_3`
+      const batchDismiss = await apiJson<{
+        updatedIds: string[];
+        skipped: Array<{ id: string; reason: string }>;
+        updatedCount: number;
+        skippedCount: number;
+        summary: { open: number; dismissed: number };
+      }>(`/api/learnings/projects/${projA}/findings/batch-status`, {
+        method: 'POST',
+        body: {
+          findingIds: ['pof_a_1', 'pof_a_2', 'pof_a_3', 'pof_b_1'],
+          status: 'dismissed',
+        },
+      });
+      expect(batchDismiss.status).toBe(200);
+      expect(batchDismiss.data.updatedCount).toBe(2);
+      expect(batchDismiss.data.updatedIds.sort()).toEqual(['pof_a_2', 'pof_a_3']);
+      expect(batchDismiss.data.skippedCount).toBe(2);
+      expect(batchDismiss.data.skipped.map((s) => s.id).sort()).toEqual(['pof_a_1', 'pof_b_1']);
+      expect(batchDismiss.data.summary.dismissed).toBe(2);
+
+      // 3. Batch reopen resets poisoned `attemptCount` and `lastError`
+      const batchReopen = await apiJson<{
+        updatedCount: number;
+        summary: { openPoisonedCount?: number; dismissed: number };
+      }>(`/api/learnings/projects/${projA}/findings/batch-status`, {
+        method: 'POST',
+        body: { findingIds: ['pof_a_2'], status: 'open' },
+      });
+      expect(batchReopen.status).toBe(200);
+      expect(batchReopen.data.updatedCount).toBe(1);
+      expect(batchReopen.data.summary.openPoisonedCount).toBe(0);
+      expect(batchReopen.data.summary.dismissed).toBe(1);
+
+      // 4. Batch learning apply & archive (sequential, idempotent, honest offlinePendingCount)
+      const lrn1 = await apiJson<{ item: { id: string } }>('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          category: 'project_rule',
+          projectId: projA,
+          kind: 'rule',
+          slug: 'security-cloud-boundary',
+          title: '云端服务严禁直接访问本地文件系统',
+          targetPath: '.agents/rules/security-cloud-boundary.md',
+          problemSummary: '云端直接调用 fs 读取宿主机仓库',
+          fixSummary: '统一改为 HostHub WSS 帧协议',
+          contentMarkdown: '# Cloud Boundary\n- Never use node:fs on repoPath',
+          apply: false,
+        },
+      });
+      const lrn2 = await apiJson<{ item: { id: string } }>('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          category: 'project_skill',
+          projectId: projA,
+          kind: 'skill',
+          slug: 'mobile-viewport-audit',
+          title: '移动端 320px 视口溢出专项排查技能',
+          targetPath: '.agents/skills/mobile-viewport-audit/SKILL.md',
+          problemSummary: '窄屏工具栏出现横向滚动条',
+          fixSummary: '为弹性容器补充 min-width: 0 与 flex-wrap',
+          contentMarkdown: '# Mobile Audit\n- Verify 320px and 375px zero overflow',
+          apply: false,
+        },
+      });
+      const id1 = lrn1.data.item.id;
+      const id2 = lrn2.data.item.id;
+      expect(id1).not.toBe(id2);
+
+      const batchApply = await apiJson<{
+        succeededCount: number;
+        failedCount: number;
+        skippedCount: number;
+        offlinePendingCount: number;
+      }>('/api/learnings/batch-action', {
+        method: 'POST',
+        body: { ids: [id1, id2, 'lrn_missing'], action: 'apply' },
+      });
+      expect(batchApply.status).toBe(200);
+      expect(batchApply.data.succeededCount).toBe(2);
+      expect(batchApply.data.failedCount).toBe(0);
+      expect(batchApply.data.skippedCount).toBe(1);
+      expect(batchApply.data.offlinePendingCount).toBe(2);
+
+      // Re-applying already applied items skips them cleanly
+      const batchApplyAgain = await apiJson<{
+        succeededCount: number;
+        skippedCount: number;
+      }>('/api/learnings/batch-action', {
+        method: 'POST',
+        body: { ids: [id1], action: 'apply' },
+      });
+      expect(batchApplyAgain.status).toBe(200);
+      expect(batchApplyAgain.data.succeededCount).toBe(0);
+      expect(batchApplyAgain.data.skippedCount).toBe(1);
+
+      // Batch archive both
+      const batchArchive = await apiJson<{
+        succeededCount: number;
+        failedCount: number;
+      }>('/api/learnings/batch-action', {
+        method: 'POST',
+        body: { ids: [id1, id2], action: 'archive' },
+      });
+      expect(batchArchive.status).toBe(200);
+      expect(batchArchive.data.succeededCount).toBe(2);
+      expect(batchArchive.data.failedCount).toBe(0);
+    } finally {
+      await server.close();
+    }
+  }, 30_000);
 });

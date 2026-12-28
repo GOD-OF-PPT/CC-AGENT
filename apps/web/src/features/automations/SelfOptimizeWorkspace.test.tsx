@@ -729,4 +729,472 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origW });
     }
   });
+
+  it('supports problem-first triage summary, search Escape isolation, >4 sandbox batch guard, and two-step batch dismiss/repair on Findings Backlog', async () => {
+    const batchFindingsSpy = vi
+      .spyOn(learningsApi, 'batchUpdateOptimizationFindings')
+      .mockResolvedValue({
+        updatedIds: ['pof_low_1', 'pof_low_2'],
+        unchangedIds: [],
+        skipped: [],
+        updatedCount: 2,
+        skippedCount: 0,
+        summary: {
+          total: 5,
+          open: 3,
+          inProgress: 0,
+          resolved: 0,
+          dismissed: 2,
+          openBySurface: { ui_ux: 2, cloud: 1, host: 0, tests: 0, boundary: 0 },
+          openBySeverity: { high: 2, medium: 1, low: 0 },
+          openPoisonedCount: 1,
+        },
+      });
+    const repairSpy = vi
+      .spyOn(learningsApi, 'triggerProjectOptimizationRun')
+      .mockResolvedValue({
+        run: {
+          id: 'por_batch_1',
+          projectId: 'proj_cc',
+          hostId: 'host_mac',
+          candidateTaskId: 't-sb-b1',
+          sessionId: 's-sb-b1',
+          auditDimension: 'web-visible-ui-ux',
+          branchName: 'cc-opt/batch-1',
+          worktreePath: '/tmp/wt-b1',
+          harness: 'codex',
+          channelId: null,
+          model: 'gpt-5.4',
+          usedFallback: false,
+          status: 'running',
+          disposalPolicy: 'review_card',
+          touchedFilesCount: 0,
+          additions: 0,
+          deletions: 0,
+          gateReport: {},
+          summary: '沙箱启动',
+          mergedCommitSha: null,
+          createdAt: '2026-12-28T06:00:00Z',
+          completedAt: null,
+        },
+      });
+
+    const findings = [
+      {
+        id: 'pof_high_1',
+        projectId: 'proj_cc',
+        canonicalRepoKey: 'cc-agent',
+        sourceRunId: 'run_d',
+        auditDimension: 'web-visible-ui-ux',
+        surface: 'ui_ux' as const,
+        severity: 'high' as const,
+        title: '高优：设置弹窗窄屏溢出',
+        description: '320px 视口下工具栏横向溢出',
+        evidence: 'SettingsPage.tsx:120',
+        filePaths: ['apps/web/src/features/settings/SettingsPage.tsx'],
+        disposalTrack: 'ui_review_card' as const,
+        status: 'open' as const,
+        claimedRunId: null,
+        resolvedRunId: null,
+        resolvedCommitSha: null,
+        attemptCount: 0,
+        lastError: null,
+        createdAt: '2026-12-28T05:00:00Z',
+        updatedAt: '2026-12-28T05:00:00Z',
+      },
+      {
+        id: 'pof_poison_1',
+        projectId: 'proj_cc',
+        canonicalRepoKey: 'cc-agent',
+        sourceRunId: 'run_d',
+        auditDimension: 'cloud-reliability',
+        surface: 'cloud' as const,
+        severity: 'high' as const,
+        title: '卡住项：长连接心跳超时重连',
+        description: '三次自动门禁失败需要人工检查',
+        evidence: 'hub.ts:88',
+        filePaths: ['apps/cloud/src/hosts/hub.ts'],
+        disposalTrack: 'auto_fix' as const,
+        status: 'open' as const,
+        claimedRunId: null,
+        resolvedRunId: null,
+        resolvedCommitSha: null,
+        attemptCount: 3,
+        lastError: 'vitest 超时未通过',
+        createdAt: '2026-12-28T04:00:00Z',
+        updatedAt: '2026-12-28T04:00:00Z',
+      },
+      {
+        id: 'pof_med_1',
+        projectId: 'proj_cc',
+        canonicalRepoKey: 'cc-agent',
+        sourceRunId: 'run_d',
+        auditDimension: 'web-visible-ui-ux',
+        surface: 'ui_ux' as const,
+        severity: 'medium' as const,
+        title: '中优：日志折叠按钮提示不清',
+        description: '需要更清晰文案',
+        evidence: 'Timeline.tsx:44',
+        filePaths: ['apps/web/src/features/workbench/ConversationTimeline.tsx'],
+        disposalTrack: 'ui_review_card' as const,
+        status: 'open' as const,
+        claimedRunId: null,
+        resolvedRunId: null,
+        resolvedCommitSha: null,
+        attemptCount: 0,
+        lastError: null,
+        createdAt: '2026-12-28T03:00:00Z',
+        updatedAt: '2026-12-28T03:00:00Z',
+      },
+      {
+        id: 'pof_low_1',
+        projectId: 'proj_cc',
+        canonicalRepoKey: 'cc-agent',
+        sourceRunId: 'run_d',
+        auditDimension: 'tests-and-memory-hygiene',
+        surface: 'tests' as const,
+        severity: 'low' as const,
+        title: '低优：补充边界单测 A',
+        description: '覆盖空状态',
+        evidence: 'test.ts:1',
+        filePaths: ['apps/web/src/App.test.tsx'],
+        disposalTrack: 'auto_fix' as const,
+        status: 'open' as const,
+        claimedRunId: null,
+        resolvedRunId: null,
+        resolvedCommitSha: null,
+        attemptCount: 0,
+        lastError: null,
+        createdAt: '2026-12-28T02:00:00Z',
+        updatedAt: '2026-12-28T02:00:00Z',
+      },
+      {
+        id: 'pof_low_2',
+        projectId: 'proj_cc',
+        canonicalRepoKey: 'cc-agent',
+        sourceRunId: 'run_d',
+        auditDimension: 'tests-and-memory-hygiene',
+        surface: 'tests' as const,
+        severity: 'low' as const,
+        title: '低优：补充边界单测 B',
+        description: '覆盖重复点击',
+        evidence: 'test.ts:2',
+        filePaths: ['apps/web/src/App.test.tsx'],
+        disposalTrack: 'auto_fix' as const,
+        status: 'open' as const,
+        claimedRunId: null,
+        resolvedRunId: null,
+        resolvedCommitSha: null,
+        attemptCount: 0,
+        lastError: null,
+        createdAt: '2026-12-28T01:00:00Z',
+        updatedAt: '2026-12-28T01:00:00Z',
+      },
+    ];
+
+    const so = makeBaseSelfOpt({
+      optimizationFindings: findings,
+      findingsSummary: {
+        total: 5,
+        open: 5,
+        inProgress: 0,
+        resolved: 0,
+        dismissed: 0,
+        openBySurface: { ui_ux: 2, cloud: 1, host: 0, tests: 2, boundary: 0 },
+        openBySeverity: { high: 2, medium: 1, low: 2 },
+        openPoisonedCount: 1,
+      },
+    });
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const exploreTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    await act(async () => {
+      exploreTab.click();
+    });
+
+    // 1. Triage summary displays severity & poisoned breakdown clearly
+    const summaryEl = container.querySelector('[data-testid="findings-triage-summary"]')!;
+    expect(summaryEl).toBeTruthy();
+    expect(summaryEl.textContent).toContain('高优 2');
+    expect(summaryEl.textContent).toContain('低优 2');
+    expect(summaryEl.textContent).toContain('卡住项（≥3次失败）1');
+
+    // 2. Search input clears on Escape without leaking to parent modal
+    const modalEscapeSpy = vi.fn();
+    const onWinEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) modalEscapeSpy();
+    };
+    window.addEventListener('keydown', onWinEsc);
+    try {
+      const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="搜索问题池条目"]')!;
+      await act(async () => {
+        setInputValue(searchInput, '心跳');
+      });
+      expect(container.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(1);
+      await act(async () => {
+        searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(searchInput.value).toBe('');
+      expect(modalEscapeSpy).not.toHaveBeenCalled();
+      expect(container.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(5);
+
+      // 3. Selecting all 5 disables 批量沙箱修复 (>4 cap) with honest data-tip
+      const selectAllCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="全选当前筛选问题"]')!;
+      await act(async () => {
+        selectAllCheckbox.click();
+      });
+      const batchBar = container.querySelector('[data-testid="findings-batch-bar"]')!;
+      const batchRepairBtn = Array.from(batchBar.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('批量沙箱修复 (5)'),
+      ) as HTMLButtonElement;
+      expect(batchRepairBtn.disabled).toBe(true);
+      expect(batchRepairBtn.getAttribute('data-tip')).toContain('最多认领 4 项');
+
+      // 4. Quick-select 选全部低优 (2) -> 2-step ConfirmArm on 批量忽略 (Escape disarms, 2nd click fires batch API)
+      const selectLowBtn = Array.from(batchBar.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('选全部低优 (2)'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        selectLowBtn.click();
+      });
+      const batchDismissBtn = Array.from(batchBar.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('批量忽略 (2)'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        batchDismissBtn.click();
+      });
+      expect(batchFindingsSpy).not.toHaveBeenCalled();
+      expect(batchDismissBtn.textContent).toContain('确认忽略 2 项？');
+
+      // Escape disarms ConfirmArm without firing batch dismiss or closing parent modal
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(batchDismissBtn.textContent).toContain('批量忽略 (2)');
+      expect(modalEscapeSpy).not.toHaveBeenCalled();
+
+      // Arm + confirm triggers batch API with exact 2 low-priority IDs
+      await act(async () => {
+        batchDismissBtn.click();
+      });
+      await act(async () => {
+        batchDismissBtn.click();
+      });
+      expect(batchFindingsSpy).toHaveBeenCalledWith('proj_cc', ['pof_low_1', 'pof_low_2'], 'dismissed');
+
+      // 5. Select 1 finding and run 批量沙箱修复 (1)
+      const highCheck = container.querySelector<HTMLInputElement>('input[aria-label="选择问题 高优：设置弹窗窄屏溢出"]')!;
+      await act(async () => {
+        highCheck.click();
+      });
+      const repairOneBtn = Array.from(batchBar.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('批量沙箱修复 (1)'),
+      ) as HTMLButtonElement;
+      expect(repairOneBtn.disabled).toBe(false);
+      await act(async () => {
+        repairOneBtn.click();
+      });
+      expect(repairSpy).toHaveBeenCalledWith(
+        'proj_cc',
+        expect.objectContaining({ findingIds: ['pof_high_1'], auditDimensionSlug: 'web-visible-ui-ux' }),
+      );
+    } finally {
+      window.removeEventListener('keydown', onWinEsc);
+    }
+  });
+
+  it('renders Problem->Rule->Impact preview cards and supports batch apply & two-step batch archive for both Project Learnings and Global Foundation', async () => {
+    const batchActionSpy = vi.spyOn(learningsApi, 'batchAction').mockResolvedValue({
+      action: 'apply',
+      succeededCount: 2,
+      failedCount: 0,
+      skippedCount: 0,
+      offlinePendingCount: 0,
+      succeeded: [
+        { id: 'lrn_p1', title: '禁止在云端直读 repoPath', writtenToHost: true },
+        { id: 'lrn_p2', title: '窄屏按钮保持单行不溢出', writtenToHost: true },
+      ],
+      failed: [],
+      skipped: [],
+    });
+
+    const items: LearningItem[] = [
+      {
+        id: 'lrn_p1',
+        scope: 'project',
+        category: 'project_rule',
+        projectId: 'proj_cc',
+        hostId: 'host_mac',
+        sourceTaskId: null,
+        sourceSessionId: null,
+        kind: 'rule',
+        status: 'proposed',
+        slug: 'no-cloud-fs',
+        title: '禁止在云端直读 repoPath',
+        targetPath: '.agents/rules/security-boundary.md',
+        problemSummary: '云端服务误用 node:fs 访问宿主机仓库',
+        rootCause: '未通过 HostHub WSS 帧代理',
+        fixSummary: '所有 repoPath 读写走 HostHub',
+        contentMarkdown: '---\ndescription: security\n---\n# Boundary\n- 严禁在 apps/cloud/src/ 直接使用 node:fs\n- 改用 HostHub 帧协议',
+        confidence: 92,
+        hitCount: 2,
+        evidence: [],
+        declarativeCheck: { kind: 'forbidden_regex', pathPrefix: 'apps/cloud/src/', regex: 'node:fs', reason: 'boundary' },
+        appliedAt: null,
+        createdAt: '2026-12-28T05:00:00Z',
+        updatedAt: '2026-12-28T05:00:00Z',
+      },
+      {
+        id: 'lrn_p2',
+        scope: 'project',
+        category: 'project_rule',
+        projectId: 'proj_cc',
+        hostId: 'host_mac',
+        sourceTaskId: null,
+        sourceSessionId: null,
+        kind: 'rule',
+        status: 'proposed',
+        slug: 'mobile-nowrap',
+        title: '窄屏按钮保持单行不溢出',
+        targetPath: '.agents/rules/mobile-craft.md',
+        problemSummary: '320px 视口下操作条溢出',
+        rootCause: '缺少 min-width: 0',
+        fixSummary: '容器统一加 min-width: 0 与 flex-wrap',
+        contentMarkdown: '- 所有工具条必须允许 flex-wrap',
+        confidence: 78,
+        hitCount: 1,
+        evidence: [],
+        declarativeCheck: null,
+        appliedAt: null,
+        createdAt: '2026-12-28T04:00:00Z',
+        updatedAt: '2026-12-28T04:00:00Z',
+      },
+      {
+        id: 'lrn_g1',
+        scope: 'global',
+        category: 'defect_guardrail',
+        projectId: null,
+        hostId: null,
+        sourceTaskId: null,
+        sourceSessionId: null,
+        kind: 'rule',
+        status: 'proposed',
+        slug: 'global-guard-1',
+        title: '全局：禁止未经验证声称通过',
+        targetPath: '.agents/rules/verify-first.md',
+        problemSummary: '偶发未跑测试直接汇报完成',
+        rootCause: '跳过门禁检查',
+        fixSummary: '每次交付前必跑全量检查',
+        contentMarkdown: '# Verify First\n- 必须执行测试后再回复完成',
+        confidence: 90,
+        hitCount: 3,
+        evidence: [],
+        declarativeCheck: null,
+        appliedAt: null,
+        createdAt: '2026-12-28T05:00:00Z',
+        updatedAt: '2026-12-28T05:00:00Z',
+      },
+    ];
+
+    const so = makeBaseSelfOpt();
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items,
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: { applied: 0, proposed: 2, archived: 0, total: 2 },
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    // 1. Project Learnings tab: inline preview visible without clicking <details>
+    const learnSubTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('规范与技能')) as HTMLButtonElement;
+    await act(async () => {
+      learnSubTab.click();
+    });
+    const card1 = container.querySelector('[data-testid="project-learning-card-lrn_p1"]')!;
+    expect(card1.textContent).toContain('严禁在 apps/cloud/src/ 直接使用 node:fs');
+    expect(card1.textContent).toContain('自动加入 Gate 2 静态门禁');
+
+    // Quick-select 选可执行门禁 (1) -> selects only lrn_p1 -> 批量应用到仓库 (1)
+    const projBatchBar = container.querySelector('[data-testid="project-learnings-batch-bar"]')!;
+    const selectGateBtn = Array.from(projBatchBar.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('选可执行门禁 (1)'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      selectGateBtn.click();
+    });
+    const batchApplyBtn = Array.from(projBatchBar.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('批量应用到仓库 (1)'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      batchApplyBtn.click();
+    });
+    expect(batchActionSpy).toHaveBeenCalledWith(['lrn_p1'], 'apply');
+
+    // 2. Switch to Global Foundation tab (自进化记忆) -> select all & two-step batch archive
+    const evoTab = Array.from(
+      container.querySelectorAll('.cc-auto-section-tabs button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('自进化记忆')) as HTMLButtonElement;
+    await act(async () => {
+      evoTab.click();
+    });
+    const globalCard = container.querySelector('[data-testid="foundation-learning-card-lrn_g1"]')!;
+    expect(globalCard.textContent).toContain('必须执行测试后再回复完成');
+
+    const globalBatchBar = container.querySelector('[data-testid="foundation-learnings-batch-bar"]')!;
+    const globalAllCheck = globalBatchBar.querySelector<HTMLInputElement>('input[aria-label="全选当前底座记忆列表"]')!;
+    await act(async () => {
+      globalAllCheck.click();
+    });
+    const globalArchiveBtn = Array.from(globalBatchBar.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('批量归档 (1)'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      globalArchiveBtn.click();
+    });
+    expect(globalArchiveBtn.textContent).toContain('确认归档 1 条？');
+    await act(async () => {
+      globalArchiveBtn.click();
+    });
+    expect(batchActionSpy).toHaveBeenCalledWith(['lrn_g1'], 'archive');
+  });
 });

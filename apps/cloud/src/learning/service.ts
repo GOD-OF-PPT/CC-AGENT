@@ -7653,6 +7653,96 @@ export class LearningAndEvolutionService {
     return serializeLearningItem(updated!);
   }
 
+  async batchLearningAction(
+    ids: ReadonlyArray<string>,
+    action: 'apply' | 'archive',
+    actor: string,
+    ip?: string,
+    userAgent?: string,
+  ): Promise<{
+    action: 'apply' | 'archive';
+    succeededCount: number;
+    failedCount: number;
+    skippedCount: number;
+    offlinePendingCount: number;
+    succeeded: Array<{ id: string; title: string; writtenToHost?: boolean }>;
+    failed: Array<{ id: string; title?: string; error: string }>;
+    skipped: Array<{ id: string; reason: string }>;
+  }> {
+    const uniqueIds = Array.from(
+      new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0)),
+    ).slice(0, 100);
+    const succeeded: Array<{ id: string; title: string; writtenToHost?: boolean }> = [];
+    const failed: Array<{ id: string; title?: string; error: string }> = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+    let offlinePendingCount = 0;
+
+    // Sequential execution guarantees safe read-modify-write merging when multiple rules target AGENTS.md
+    for (const id of uniqueIds) {
+      const [existing] = await this.db
+        .select()
+        .from(learningItems)
+        .where(eq(learningItems.id, id))
+        .limit(1);
+      if (!existing) {
+        skipped.push({ id, reason: '未找到对应规范/技能条目' });
+        continue;
+      }
+      if (action === 'apply') {
+        if (existing.status === 'applied') {
+          skipped.push({ id, reason: '该条目已处于生效状态' });
+          continue;
+        }
+        if (existing.status === 'archived') {
+          skipped.push({ id, reason: '该条目已归档' });
+          continue;
+        }
+        try {
+          const applied = await this.applyLearning(id, actor, ip, userAgent);
+          const written = applied.sync?.writtenToHost;
+          if (written === false) offlinePendingCount++;
+          succeeded.push({
+            id,
+            title: applied.item.title,
+            ...(typeof written === 'boolean' ? { writtenToHost: written } : {}),
+          });
+        } catch (err) {
+          failed.push({
+            id,
+            title: existing.title,
+            error: (err as Error).message || '应用失败',
+          });
+        }
+      } else {
+        if (existing.status === 'archived') {
+          skipped.push({ id, reason: '该条目已处于归档状态' });
+          continue;
+        }
+        try {
+          const updated = await this.updateLearningStatus(id, 'archived', actor, ip, userAgent);
+          succeeded.push({ id, title: updated.title });
+        } catch (err) {
+          failed.push({
+            id,
+            title: existing.title,
+            error: (err as Error).message || '归档失败',
+          });
+        }
+      }
+    }
+
+    return {
+      action,
+      succeededCount: succeeded.length,
+      failedCount: failed.length,
+      skippedCount: skipped.length,
+      offlinePendingCount,
+      succeeded,
+      failed,
+      skipped,
+    };
+  }
+
   /**
    * Dispatches a scheduled global scan or reactive `/feedback` prompt to System 2 (`t-evo-*`)
    * using System 2's independent 3-tier quota-exhaustion rotation chain (Primary -> ordered
@@ -8163,6 +8253,15 @@ export class LearningAndEvolutionService {
     actor: string,
   ): Promise<ProjectOptimizationFindingView> {
     return this.projectOptimizer.updateFindingStatus(findingId, status, actor);
+  }
+
+  async batchUpdateProjectFindingsStatus(
+    projectId: string,
+    findingIds: ReadonlyArray<string>,
+    status: 'open' | 'dismissed',
+    actor: string,
+  ) {
+    return this.projectOptimizer.batchUpdateFindingStatus(projectId, findingIds, status, actor);
   }
 
   async startIsolatedOptimizationRun(opts: {
