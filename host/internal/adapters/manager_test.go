@@ -3,6 +3,10 @@ package adapters
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -79,6 +83,246 @@ type fakeACPAdapter struct {
 	kind   protocol.HarnessKind
 	closed *atomic.Bool
 	onCB   func(cb SessionCallbacks)
+}
+
+func linkSessionDirectory(t *testing.T, target, link string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		if output, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+			t.Fatalf("junction: %v: %s", err, output)
+		}
+	} else if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagerRejectsRedirectedWorkspaceBeforeLaunch(t *testing.T) {
+	repo, outside := t.TempDir(), t.TempDir()
+	link := filepath.Join(repo, "linked")
+	if err := os.Mkdir(filepath.Join(outside, "child"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkSessionDirectory(t, outside, link)
+	mgr := NewManager(nil, nil, nil)
+	mgr.Register(&fakeACPAdapter{kind: protocol.HarnessKindCodex, onCB: func(SessionCallbacks) {
+		t.Fatal("adapter started for a forbidden path")
+	}})
+	for _, name := range []string{".git", ".ssh", ".aws", ".codex", ".env"} {
+		if err := os.Mkdir(filepath.Join(repo, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.VolumeName(repo) + string(os.PathSeparator)
+	traversal := repo + string(os.PathSeparator) + ".." + string(os.PathSeparator) + filepath.Base(repo)
+	for _, cwd := range []string{"", "relative/path", root, traversal, filepath.Join(repo, "missing"), link, filepath.Join(link, "child"),
+		filepath.Join(repo, ".git"), filepath.Join(repo, ".ssh"), filepath.Join(repo, ".aws"),
+		filepath.Join(repo, ".codex"), filepath.Join(repo, ".env")} {
+		_, err := mgr.StartSession(protocol.SessionStartCommand{
+			Harness: protocol.HarnessKindCodex, WorktreePath: cwd,
+		})
+		if !errors.Is(err, errForbiddenWorkspace) {
+			t.Fatalf("cwd %q: %v", cwd, err)
+		}
+	}
+}
+
+func TestManagerRechecksScratchBeforeSendAndSteer(t *testing.T) {
+	repo, outside := t.TempDir(), t.TempDir()
+	mgr := NewManager(nil, nil, nil)
+	mgr.Register(&fakeACPAdapter{kind: protocol.HarnessKindCodex, closed: &atomic.Bool{}})
+	defer mgr.CloseAll()
+	items := []protocol.AttachmentPayload{{Name: "image.png", DataBase64: "YQ=="}}
+	_, err := mgr.StartSession(protocol.SessionStartCommand{
+		SessionID: "test", Harness: protocol.HarnessKindCodex, WorktreePath: repo, Attachments: items,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskDir := filepath.Join(repo, ".agents", "task")
+	if _, err := os.Stat(filepath.Join(taskDir, "attachments", "image.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(taskDir, taskDir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	linkSessionDirectory(t, outside, taskDir)
+	for _, err := range []error{
+		mgr.Send(protocol.SessionSendCommand{SessionID: "test"}),
+		mgr.Steer(protocol.SessionSteerCommand{SessionID: "test", Attachments: items}),
+	} {
+		if !errors.Is(err, errForbiddenWorkspace) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if _, err := stageAttachments(repo, items); !errors.Is(err, errForbiddenWorkspace) {
+		t.Fatalf("stageAttachments: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "attachments")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("external scratch directory was created: %v", err)
+	}
+}
+
+func TestManagerRejectsRedirectedScratchAttachmentsAndSkills(t *testing.T) {
+	t.Run("redirected scratch blocks start and attachment writes", func(t *testing.T) {
+		repo, outside := t.TempDir(), t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, ".agents"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkSessionDirectory(t, outside, filepath.Join(repo, ".agents", "task"))
+		mgr := NewManager(nil, nil, nil)
+		mgr.Register(&fakeACPAdapter{kind: protocol.HarnessKindCodex, onCB: func(SessionCallbacks) {
+			t.Fatal("adapter started for redirected scratch workspace")
+		}})
+		items := []protocol.AttachmentPayload{{Name: "image.png", DataBase64: "YQ=="}}
+		if _, err := mgr.StartSession(protocol.SessionStartCommand{
+			Harness: protocol.HarnessKindCodex, WorktreePath: repo, Attachments: items,
+		}); !errors.Is(err, errForbiddenWorkspace) {
+			t.Fatalf("StartSession error = %v", err)
+		}
+		if _, err := stageAttachments(repo, items); !errors.Is(err, errForbiddenWorkspace) {
+			t.Fatalf("stageAttachments error = %v", err)
+		}
+		if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+			t.Fatalf("outside scratch directory was modified: %v, %v", entries, err)
+		}
+	})
+
+	t.Run("protected attachment names are rejected before creating scratch", func(t *testing.T) {
+		repo := t.TempDir()
+		for _, name := range []string{".env", "id_rsa", "secrets.json", "server.pem"} {
+			_, err := stageAttachments(repo, []protocol.AttachmentPayload{{Name: name, DataBase64: "YQ=="}})
+			if !errors.Is(err, errForbiddenWorkspace) {
+				t.Fatalf("attachment %q: %v", name, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(repo, ".agents")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("scratch directory should not be created for rejected attachments: %v", err)
+		}
+	})
+
+	t.Run("redirected skill destination is rejected before launch", func(t *testing.T) {
+		repo, outside := t.TempDir(), t.TempDir()
+		skills := filepath.Join(repo, ".agents", "task", "skills")
+		if err := os.MkdirAll(skills, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		linkSessionDirectory(t, outside, filepath.Join(skills, "linked"))
+		mgr := NewManager(nil, nil, nil)
+		mgr.Register(&fakeACPAdapter{kind: protocol.HarnessKindCodex, onCB: func(SessionCallbacks) {
+			t.Fatal("adapter started for redirected skill directory")
+		}})
+		if _, err := mgr.StartSession(protocol.SessionStartCommand{
+			Harness: protocol.HarnessKindCodex, WorktreePath: repo, BridgeSkillSlugs: []string{"linked"},
+		}); !errors.Is(err, errForbiddenWorkspace) {
+			t.Fatalf("StartSession error = %v", err)
+		}
+	})
+}
+
+func TestStageAttachmentsRejectsRedirectedExistingTarget(t *testing.T) {
+	repo, outside := t.TempDir(), t.TempDir()
+	dir := filepath.Join(repo, ".agents", "task", "attachments")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "sentinel.txt"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkSessionDirectory(t, outside, filepath.Join(dir, "image.png"))
+	if _, err := stageAttachments(repo, []protocol.AttachmentPayload{{Name: "image.png", DataBase64: "YQ=="}}); !errors.Is(err, errForbiddenWorkspace) {
+		t.Fatalf("stageAttachments error = %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(outside, "sentinel.txt")); err != nil || string(data) != "keep" {
+		t.Fatalf("outside file changed: %q, %v", string(data), err)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 1 {
+		t.Fatalf("outside directory changed: %v, %v", entries, err)
+	}
+}
+
+type steerableFakeHandle struct {
+	closed     *atomic.Bool
+	sendCalls  atomic.Int32
+	steerCalls atomic.Int32
+	interrupts atomic.Int32
+}
+
+func (h *steerableFakeHandle) Send(_ context.Context, _ string, _ []StagedFile) error {
+	h.sendCalls.Add(1)
+	return nil
+}
+func (h *steerableFakeHandle) Steer(_ context.Context, _ string, _ []StagedFile) error {
+	h.steerCalls.Add(1)
+	return nil
+}
+func (h *steerableFakeHandle) Interrupt(_ context.Context) error {
+	h.interrupts.Add(1)
+	return nil
+}
+func (h *steerableFakeHandle) SetModel(_, _ string) error                     { return nil }
+func (h *steerableFakeHandle) SetPermission(_ protocol.PermissionLevel) error { return nil }
+func (h *steerableFakeHandle) ExternalThreadID() string                       { return "ext_steerable_1" }
+func (h *steerableFakeHandle) Close() error {
+	if h.closed != nil {
+		h.closed.Store(true)
+	}
+	return nil
+}
+
+type steerableFakeAdapter struct {
+	kind   protocol.HarnessKind
+	handle *steerableFakeHandle
+}
+
+func (a *steerableFakeAdapter) Kind() protocol.HarnessKind { return a.kind }
+func (a *steerableFakeAdapter) StartSession(_ context.Context, _ StartParams, _ SessionCallbacks) (SessionHandle, error) {
+	return a.handle, nil
+}
+func (a *steerableFakeAdapter) PollQuota(_ context.Context, _ string) ([]protocol.QuotaSnapshotItem, error) {
+	return nil, nil
+}
+func (a *steerableFakeAdapter) ListModels(_ context.Context, _ string) ([]ModelInfo, error) {
+	return nil, nil
+}
+
+func TestManagerBlocksSteerableSendAndSteerAfterScratchRedirect(t *testing.T) {
+	repo, outside := t.TempDir(), t.TempDir()
+	handle := &steerableFakeHandle{closed: &atomic.Bool{}}
+	mgr := NewManager(nil, nil, nil)
+	mgr.Register(&steerableFakeAdapter{kind: protocol.HarnessKindCodex, handle: handle})
+	defer mgr.CloseAll()
+	items := []protocol.AttachmentPayload{{Name: "image.png", DataBase64: "YQ=="}}
+	if _, err := mgr.StartSession(protocol.SessionStartCommand{
+		SessionID: "steerable", Harness: protocol.HarnessKindCodex, WorktreePath: repo, Attachments: items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Send(protocol.SessionSendCommand{SessionID: "steerable", Prompt: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Steer(protocol.SessionSteerCommand{SessionID: "steerable", Prompt: "steer"}); err != nil {
+		t.Fatal(err)
+	}
+	if handle.sendCalls.Load() != 1 || handle.steerCalls.Load() != 1 {
+		t.Fatalf("expected normal send/steer before redirect: send=%d steer=%d", handle.sendCalls.Load(), handle.steerCalls.Load())
+	}
+	taskDir := filepath.Join(repo, ".agents", "task")
+	if err := os.Rename(taskDir, taskDir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	linkSessionDirectory(t, outside, taskDir)
+	if err := mgr.Send(protocol.SessionSendCommand{SessionID: "steerable", Prompt: "hi", Attachments: items}); !errors.Is(err, errForbiddenWorkspace) {
+		t.Fatalf("Send error = %v", err)
+	}
+	if err := mgr.Steer(protocol.SessionSteerCommand{SessionID: "steerable", Prompt: "steer", Attachments: items}); !errors.Is(err, errForbiddenWorkspace) {
+		t.Fatalf("Steer error = %v", err)
+	}
+	if handle.sendCalls.Load() != 1 || handle.steerCalls.Load() != 1 || handle.interrupts.Load() != 0 {
+		t.Fatalf("handle invoked after redirect: send=%d steer=%d interrupts=%d", handle.sendCalls.Load(), handle.steerCalls.Load(), handle.interrupts.Load())
+	}
+	if _, err := os.Stat(filepath.Join(outside, "attachments")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("outside attachments created: %v", err)
+	}
 }
 
 func (a *fakeACPAdapter) Kind() protocol.HarnessKind { return a.kind }

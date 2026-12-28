@@ -7,6 +7,7 @@ import {
   projects,
   sessions,
   taskHandoffContracts,
+  taskPlans,
   tasks,
 } from '../src/db/schema.js';
 import { sha256Hex } from '../src/auth/session.js';
@@ -240,6 +241,7 @@ describe('host-authenticated MCP task boundary', () => {
     for (const [name, args, taskId] of [
       ['dispatch', { title: 'offline', goal: 'test' }, 'tsk_mcp_owner'],
       ['dispatch', { parentTaskId: 'tsk_mcp_owner', title: 'offline', goal: 'test' }, null],
+      ['submit_plan', { requireApproval: false, steps: [{ title: 'offline', goal: 'test' }] }, 'tsk_mcp_owner'],
       ['create_task', { title: 'offline', projectId: 'prj_mcp_owner' }, 'tsk_mcp_owner'],
       ['create_task', { title: 'offline', projectId: 'prj_mcp_owner' }, null],
     ] as const) {
@@ -275,6 +277,7 @@ describe('host-authenticated MCP task boundary', () => {
     const unknownTool = await call('not_a_tool', {});
     expect(unknownTool.error).toMatchObject({ code: -32000, message: expect.stringContaining('Unknown MCP tool') });
     const rows = await db.select().from(tasks);
+    expect(await db.select().from(taskPlans)).toEqual([]);
     expect(rows).toHaveLength(2);
     expect(rows.find((t) => t.id === 'tsk_mcp_foreign')?.permissionLevel).not.toBe('full_auto');
   });
