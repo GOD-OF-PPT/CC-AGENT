@@ -6,7 +6,7 @@ import {
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { quotaStates } from '../src/db/schema.js';
+import { projects, quotaStates, tasks } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -343,9 +343,23 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
                 'mcp.inject',
               ],
               clis: [
-                { kind: 'codex', installed: true, credentialPresent: true, version: '0.35.0' },
+                {
+                  kind: 'codex',
+                  installed: true,
+                  credentialPresent: true,
+                  version: '0.35.0',
+                  binaryPath: '/opt/cc-host/bin/codex',
+                  credentialDir: '/Users/dev/.codex',
+                },
                 { kind: 'antigravity', installed: true, credentialPresent: true, version: '1.2.0' },
-                { kind: 'claude', installed: true, credentialPresent: true, version: '2.1.0' },
+                {
+                  kind: 'claude',
+                  installed: true,
+                  credentialPresent: true,
+                  version: '2.1.0',
+                  binaryPath: '/opt/cc-host/bin/claude',
+                  credentialDir: '/Users/dev/.claude',
+                },
                 { kind: 'droid', installed: true, credentialPresent: true, version: '0.200.0' },
                 { kind: 'dsh', installed: false, credentialPresent: false, version: '' },
               ],
@@ -542,6 +556,22 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     const rawJson = JSON.stringify(out);
     expect(rawJson).not.toContain('tok_SECRET_CODEX_ALT_KEY');
     expect(rawJson).not.toContain('fk-SECRET-FACTORY-SUB-B');
+    expect(rawJson).not.toContain('relay.example.com');
+    expect(rawJson).not.toContain('/opt/cc-host/bin/codex');
+    expect(rawJson).not.toContain('/Users/dev/.codex');
+    expect(rawJson).not.toContain('credentialDir');
+
+    const listedHosts = await hostMcpCall<{
+      structuredContent: { hosts: Array<{ id: string; clis: Array<Record<string, unknown>> }> };
+    }>('tools/call', { name: 'list_hosts', arguments: {} });
+    const hostsJson = JSON.stringify(listedHosts);
+    expect(hostsJson).not.toMatch(/credentialDir|binaryPath|\/opt\/cc-host|\/Users\/dev\/\.codex/);
+    expect(listedHosts.result?.structuredContent.hosts.find((h) => h.id === hostId)?.clis).toEqual(
+      expect.arrayContaining([
+        { kind: 'codex', installed: true, version: '0.35.0', credentialPresent: true },
+        { kind: 'claude', installed: true, version: '2.1.0', credentialPresent: true },
+      ]),
+    );
 
     expect(out.hostId).toBe(hostId);
     expect(out.currentSession).toMatchObject({
@@ -584,28 +614,108 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     expect(out.dispatchGuide).toContain('create_task');
   });
 
+  it('rejects out-of-scope directories and models before task creation or host session start', async () => {
+    const db = server.dbHandle.db;
+    const before = await db.select({ id: tasks.id }).from(tasks);
+    const starts = startedSessions.length;
+    for (const [name, args, reason] of [
+      ['dispatch', { cwd: '/Users/dev/repos/another-project' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: '../.ssh' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: '/Users/dev/repos/cross-sub-repo/.git' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: 'src/.ssh' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: '/Users/dev/repos/cross-sub-repo/../cross-sub-repo-evil' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: '/Users/dev/repos/.cc-worktrees/unregistered-t-1' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { model: 'gemini-4-carbon' }, 'MODEL_NOT_FOUND'],
+      ['dispatch', { model: 123 }, 'MODEL_NOT_FOUND'],
+      ['dispatch', { harness: 'bogus' }, 'RESOURCE_NOT_FOUND'],
+      ['dispatch', { channelId: 'native:bogus' }, 'RESOURCE_NOT_FOUND'],
+      ['dispatch', { channelId: 'missing-channel' }, 'missing-channel'],
+      ['dispatch', { harness: 'antigravity', model: 'gpt-5.4' }, 'MODEL_NOT_FOUND'],
+      ['dispatch', { channelId: 'native:antigravity', harness: 'claude', model: 'opus' }, 'MODEL_NOT_FOUND'],
+      ['dispatch', { channelId: 'codex-alt', model: 'gpt-5.4' }, 'MODEL_NOT_FOUND'],
+      ['create_task', { harness: 'codex', model: 'unknown-id' }, 'MODEL_NOT_FOUND'],
+      ['create_task', { model: 42 }, 'MODEL_NOT_FOUND'],
+      ['create_task', { harness: 'bogus' }, 'RESOURCE_NOT_FOUND'],
+      ['create_task', { channelId: 'native:bogus' }, 'RESOURCE_NOT_FOUND'],
+      ['create_task', { channelId: 'missing-channel' }, 'missing-channel'],
+      ['create_task', { channelId: 'native:codex', model: 'gpt-5.4-alt' }, 'MODEL_NOT_FOUND'],
+      ['create_task', { channelId: chCodexAltId, model: 'GPT-5.4 Alt Team' }, 'MODEL_NOT_FOUND'],
+    ] as const) {
+      const result = await hostMcpCall('tools/call', {
+        name, arguments: { title: 'Rejected task', goal: 'test', ...args },
+      });
+      expect(result.error?.message, JSON.stringify(args)).toContain(reason);
+    }
+    for (const [args, reason] of [
+      [{ parentTaskId: codexTaskId, cwd: '../.ssh' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      [{ parentTaskId: codexTaskId, model: 'no-such-model' }, 'MODEL_NOT_FOUND'],
+    ] as const) {
+      const result = await hostMcpCall('tools/call', {
+        name: 'dispatch',
+        arguments: { title: 'Rejected headerless task', goal: 'test', ...args },
+      }, '');
+      expect(result.error?.message, JSON.stringify(args)).toContain(reason);
+    }
+    expect(await db.select({ id: tasks.id }).from(tasks)).toEqual(before);
+    expect(startedSessions).toHaveLength(starts);
+  });
+
+  it('allows a registered app worktree but rejects the same host’s app-admin worktree before dispatch', async () => {
+    const db = server.dbHandle.db;
+    const base = '/Users/dev/repos';
+    const appRoot = `${base}/.cc-worktrees/app-t-1`;
+    const adminRoot = `${base}/.cc-worktrees/app-admin-t-2`;
+    await db.insert(projects).values([
+      { id: 'prj_app', hostId, name: 'app', repoPath: `${base}/app` },
+      { id: 'prj_app_admin', hostId, name: 'app-admin', repoPath: `${base}/app-admin` },
+    ]);
+    await db.insert(tasks).values([
+      { id: 't-1', projectId: 'prj_app', hostId, title: 'app', mode: 'worktree', worktreePath: appRoot },
+      { id: 't-2', projectId: 'prj_app_admin', hostId, title: 'app-admin', mode: 'worktree', worktreePath: adminRoot },
+    ]);
+    const dispatch = (cwd: string) => hostMcpCall<{ structuredContent: { subtaskId: string } }>('tools/call', {
+      name: 'dispatch',
+      arguments: { cwd, title: 'worktree check', goal: 'test', harness: 'codex', model: 'gpt-5.4' },
+    }, 't-1');
+    const allowed = await dispatch(`${appRoot}/src`);
+    expect(allowed.error).toBeUndefined();
+    const childId = allowed.result!.structuredContent.subtaskId;
+    await waitFor(async () => startedSessions.find((s) => s.taskId === childId));
+    const before = await db.select({ id: tasks.id, worktreePath: tasks.worktreePath }).from(tasks);
+    expect(before.find((t) => t.id === childId)?.worktreePath).toBe(`${appRoot}/src`);
+    const starts = startedSessions.length;
+    for (const cwd of [adminRoot, `${adminRoot}/src`]) {
+      expect((await dispatch(cwd)).error?.message).toContain('WORKSPACE_PATH_FORBIDDEN');
+    }
+    expect(await db.select({ id: tasks.id }).from(tasks)).toHaveLength(before.length);
+    expect(startedSessions).toHaveLength(starts);
+  });
+
   it('dispatches tasks from a Codex session to another native subscription, inferred model, same-carrier channel slug, and Factory subscription channel', async () => {
     // 1. Explicit harness='antigravity' without role or model -> auto-picks live Antigravity default model & channelId=null
     const d1 = await hostMcpCall<{
-      structuredContent: { subtaskId: string; harness: string; channelId: string | null; model: string };
+      structuredContent: { subtaskId: string; harness: string; channelId: string | null; model: string; effort: string };
     }>('tools/call', {
       name: 'dispatch',
       arguments: {
         title: 'Antigravity 跨订阅子任务',
         goal: '使用 Antigravity 官方订阅审查接口设计',
         harness: 'antigravity',
+        effort: 'low',
       },
     });
     expect(d1.status).toBe(200);
     expect(d1.result?.structuredContent?.harness).toBe('antigravity');
     expect(d1.result?.structuredContent?.channelId).toBeNull();
     expect(d1.result?.structuredContent?.model).toBe('gemini-4-carbon-high');
+    expect(d1.result?.structuredContent?.effort).toBe('high');
 
     const start1 = await waitFor(async () =>
       startedSessions.find((s) => s.taskId === d1.result!.structuredContent.subtaskId),
     );
     expect(start1.harness).toBe('antigravity');
     expect(start1.model).toBe('gemini-4-carbon-high');
+    expect(start1.effort).toBe('high');
     expect(start1.channel).toBeUndefined();
 
     // 2. Model-only dispatch ('claude-opus-5-5-high') without harness -> auto-infers Antigravity native subscription
@@ -634,6 +744,7 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
         goal: '使用第二 Codex 渠道执行测试',
         harness: 'codex',
         channelId: 'codex-alt',
+        model: 'gpt-5.4-alt',
       },
     });
     expect(d3.status).toBe(200);
@@ -668,6 +779,33 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     expect(start4.harness).toBe('droid');
     expect(start4.channel?.channelId).toBe(chFactorySubId);
     expect(start4.channel?.wireProtocol).toBe('factory_subscription');
+
+    // 5. Headerless MCP call resolves an own-host parent explicitly and validates its exact model
+    const d5 = await hostMcpCall<{
+      structuredContent: { subtaskId: string; harness: string; channelId: string | null; model: string; effort: string };
+    }>('tools/call', {
+      name: 'dispatch',
+      arguments: {
+        parentTaskId: codexTaskId,
+        title: '无请求头显式父任务派发',
+        goal: '使用 Claude 原生订阅执行任务',
+        harness: 'claude',
+        model: 'opus',
+      },
+    }, '');
+    expect(d5.status).toBe(200);
+    expect(d5.result?.structuredContent).toMatchObject({
+      harness: 'claude',
+      channelId: null,
+      model: 'opus',
+      effort: 'high',
+    });
+    const start5 = await waitFor(async () =>
+      startedSessions.find((s) => s.taskId === d5.result!.structuredContent.subtaskId),
+    );
+    expect(start5.harness).toBe('claude');
+    expect(start5.model).toBe('opus');
+    expect(start5.channel).toBeUndefined();
   });
 
   it('opens independent sessions via create_task without projectId, resolves target subscription models, and starts execution immediately', async () => {
@@ -749,5 +887,82 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     expect(c3.result?.structuredContent?.harness).toBe('antigravity');
     expect(c3.result?.structuredContent?.channelId).toBeNull();
     expect(c3.result?.structuredContent?.model).toBe('gemini-4-carbon-high');
+
+    // 4. Caller bound to a custom channel dispatches to a native subscription without leaking parent channelId
+    const c2TaskId = c2.result!.structuredContent.taskId;
+    const c4 = await hostMcpCall<{
+      structuredContent: {
+        taskId: string;
+        projectId: string;
+        harness: string;
+        channelId: string | null;
+        model: string;
+        effort: string;
+      };
+    }>('tools/call', {
+      name: 'create_task',
+      arguments: {
+        title: '渠道会话跨引擎到原生 Antigravity',
+        prompt: '使用原生 Antigravity 模型执行独立任务',
+        harness: 'antigravity',
+        model: 'gemini-4-carbon-high',
+      },
+    }, c2TaskId);
+    expect(c4.status).toBe(200);
+    expect(c4.result?.structuredContent).toMatchObject({
+      projectId,
+      harness: 'antigravity',
+      channelId: null,
+      model: 'gemini-4-carbon-high',
+      effort: 'high',
+    });
+    const c4Start = await waitFor(async () =>
+      startedSessions.find((s) => s.taskId === c4.result!.structuredContent.taskId),
+    );
+    expect(c4Start.harness).toBe('antigravity');
+    expect(c4Start.channel).toBeUndefined();
+
+    // 5. Model-only create_task from a channel-bound caller infers the owning native subscription
+    const c5 = await hostMcpCall<{
+      structuredContent: { taskId: string; projectId: string; harness: string; channelId: string | null; model: string };
+    }>('tools/call', {
+      name: 'create_task',
+      arguments: {
+        title: '仅凭模型推断原生订阅',
+        prompt: '使用 claude-opus-5-5-high 执行任务',
+        model: 'claude-opus-5-5-high',
+      },
+    }, c2TaskId);
+    expect(c5.status).toBe(200);
+    expect(c5.result?.structuredContent).toMatchObject({
+      projectId,
+      harness: 'antigravity',
+      channelId: null,
+      model: 'claude-opus-5-5-high',
+    });
+
+    // 6. Model-only create_task resolves a custom channel model when no native catalog owns it
+    const c6 = await hostMcpCall<{
+      structuredContent: { taskId: string; projectId: string; harness: string; channelId: string | null; model: string };
+    }>('tools/call', {
+      name: 'create_task',
+      arguments: {
+        title: '仅凭模型推断自定义渠道',
+        prompt: '使用 gpt-5.4-alt 执行任务',
+        model: 'gpt-5.4-alt',
+      },
+    });
+    expect(c6.status).toBe(200);
+    expect(c6.result?.structuredContent).toMatchObject({
+      projectId,
+      harness: 'codex',
+      channelId: chCodexAltId,
+      model: 'gpt-5.4-alt',
+    });
+    const c6Start = await waitFor(async () =>
+      startedSessions.find((s) => s.taskId === c6.result!.structuredContent.taskId),
+    );
+    expect(c6Start.channel?.channelId).toBe(chCodexAltId);
+    expect(c6Start.model).toBe('gpt-5.4-alt');
   });
 });
