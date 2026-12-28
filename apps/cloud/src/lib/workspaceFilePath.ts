@@ -326,6 +326,59 @@ function splitPathSegments(canonicalAbsPath: string): string[] {
   return canonicalAbsPath.split('/');
 }
 
+/** Worktree roots must be registered to this project on the target host. */
+export function resolveScopedWorkspaceDirectory(
+  requestedPath: string,
+  repoPath: string,
+  worktreeRoots: readonly (string | null)[] = [],
+): string {
+  const root = canonicalRootSlashPath(repoPath);
+  const raw = requestedPath.trim().replace(/\\/g, '/');
+  const forbidden = () => new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: cwd is outside the project or protected');
+  if (!root || !raw || raw.startsWith('//') || /[\x00-\x1f]|%[\da-f]{2}/i.test(raw)) {
+    throw forbidden();
+  }
+  const isWin = WIN_DRIVE_RE.test(root);
+  const input = isWin ? raw.replace(/^\/([A-Za-z]:\/)/, '$1') : raw;
+  if (isAbsolutePath(input) && WIN_DRIVE_RE.test(input) !== isWin) throw forbidden();
+  const parts = input.replace(WIN_DRIVE_RE, '').split('/');
+  if (parts.some((part) => part === '..' || part.includes(':') ||
+    (isWin && part !== '.' && /[. ]$|[<>"|?*]/.test(part)))) {
+    throw forbidden();
+  }
+
+  const target = normalizeAbsoluteSlashPath(isAbsolutePath(input) ? input : `${root}/${input}`);
+  const segments = splitPathSegments(target);
+  const project = splitPathSegments(root);
+  const worktrees = [...project.slice(0, -1), '.cc-worktrees'];
+  if (!matchPrefixSegments(segments, project, isWin)) {
+    const inWorktree = worktreeRoots.some((registered) => {
+      const canonical = registered && canonicalRootSlashPath(registered);
+      if (!canonical) return false;
+      const tree = splitPathSegments(canonical);
+      return tree.length === worktrees.length + 1 &&
+        matchPrefixSegments(tree, worktrees, isWin) && matchPrefixSegments(segments, tree, isWin);
+    });
+    if (!inWorktree) throw forbidden();
+  }
+
+  const system = segments[1]?.toLowerCase() ?? '';
+  const systemRoots = isWin
+    ? ['windows', 'program files', 'program files (x86)', 'programdata']
+    : ['etc', 'bin', 'sbin', 'usr', 'sys', 'proc', 'dev', 'boot', 'root', 'system', 'private'];
+  if (systemRoots.includes(system)) throw forbidden();
+  for (let i = 1; i < segments.length; i++) {
+    const name = segments[i]!.toLowerCase();
+    const subpath = segments[i + 1]?.toLowerCase() ?? '';
+    if (name === '.git' || name === 'appdata' || PROTECTED_HOME_TOP_DIRS.has(name) || isSensitiveFileName(name) ||
+      (name === '.config' && PROTECTED_CONFIG_SUBDIRS.has(subpath)) ||
+      (name === '.local' && subpath === 'share' && PROTECTED_LOCAL_SHARE_SUBDIRS.has(segments[i + 2]?.toLowerCase() ?? ''))) {
+      throw forbidden();
+    }
+  }
+  return isWin ? target.replace(/\//g, '\\') : target;
+}
+
 function dedupeRoots(
   candidates: Array<string | null | undefined>,
   isWin: boolean,
