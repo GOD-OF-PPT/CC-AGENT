@@ -2908,6 +2908,8 @@ export class McpOrchestrationService {
           learningItemIds,
           limit,
           actor,
+          sourceTaskId: effectiveTaskId ?? null,
+          sourceSessionId: ctx.sessionId ?? null,
         });
         return res as unknown as Record<string, unknown>;
       }
