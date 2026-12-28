@@ -740,6 +740,7 @@ export function WorkbenchPage({
     setHeaderMoreOpen(false);
     setViewFilterOpen(false);
     setTimelineFindOpen(false);
+    setLightbox(null);
     setEditingHeaderTitle(false);
     if (typeof window !== 'undefined' && window.innerWidth <= 920) {
       setInspectorOpen(false);

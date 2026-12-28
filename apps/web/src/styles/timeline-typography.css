@@ -21,42 +21,37 @@
   font-optical-sizing: auto;
 }
 
-.v3-block-slot.slot-deliverable .v3-msg-assistant:not(.is-commentary) > [data-msg-body] > .cc-md,
-[data-theme-preset='monochrome'] .v3-block-slot.slot-deliverable .v3-msg-assistant:not(.is-commentary) > [data-msg-body] > .cc-md {
-  font-size: 14px;
-  font-weight: 420;
-  line-height: 1.74;
-  letter-spacing: 0.006em;
-  color: color-mix(in srgb, var(--ink) 92%, var(--text));
+.v3-block-slot.slot-deliverable .v3-msg-assistant:not(.is-commentary) > [data-msg-body] > .cc-md {
+  font-size: 16px;
+  line-height: 1.78;
+  letter-spacing: 0.005em;
+  gap: 16px;
+  color: var(--ink);
 }
 
-.v3-msg-user .cc-md,
-[data-theme-preset='monochrome'] .v3-msg-user .cc-md {
-  font-size: 14px;
+.v3-msg-user .cc-md {
+  font-size: 15px;
   font-weight: 430;
-  line-height: 1.64;
+  line-height: 1.68;
   letter-spacing: 0.005em;
   color: var(--ink);
 }
 
-.v3-block-slot.slot-process .v3-msg-assistant.is-commentary .cc-md,
-.v3-block-slot.slot-commentary .v3-msg-assistant.is-commentary .cc-md {
+.v3-msg-assistant.is-commentary .cc-md {
   font-size: 14px;
-  font-weight: 420;
-  line-height: 1.74;
-  letter-spacing: 0.006em;
-  color: color-mix(in srgb, var(--ink) 92%, var(--text));
+  line-height: 1.65;
+  color: var(--dim);
 }
 
-/* 2. Clean 4-Tier Editorial Heading Scale (18 / 16 / 15 / 14px, Borderless H2–H4) */
+/* 2. Headings retain their hierarchy above the 16px answer text. */
 .cc-md-heading {
   font-family: var(--font-sans);
   color: var(--ink);
   font-weight: 600;
   line-height: 1.4;
   letter-spacing: -0.012em;
-  margin-top: 18px;
-  margin-bottom: 2px;
+  margin-top: 12px;
+  margin-bottom: 0;
 }
 
 .cc-md-heading.is-first {
@@ -64,7 +59,7 @@
 }
 
 .cc-md-heading.h-lv1 {
-  font-size: 18px;
+  font-size: 22px;
   line-height: 1.36;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--hair);
@@ -73,7 +68,7 @@
 .cc-md-heading.h-lv2,
 [data-theme='light'] .cc-md-heading.h-lv2,
 .light .cc-md-heading.h-lv2 {
-  font-size: 16px;
+  font-size: 19px;
   line-height: 1.4;
   padding: 0;
   border-bottom: 0;
@@ -85,15 +80,15 @@
 }
 
 .cc-md-heading.h-lv3 {
-  font-size: 15px;
+  font-size: 17px;
   line-height: 1.44;
-  margin-top: 14px;
+  margin-top: 8px;
 }
 
 .cc-md-heading.h-lv4 {
-  font-size: 14px;
+  font-size: 16px;
   line-height: 1.5;
-  margin-top: 10px;
+  margin-top: 6px;
   color: var(--ink);
 }
 
@@ -105,12 +100,12 @@
 
 /* 3. Geometric List Bullets & Baseline-Aligned Tabular Sans Ordered Numbers */
 .cc-md-nested-list {
-  gap: 6px;
+  gap: 8px;
 }
 
 .cc-md-nested-row {
   gap: 8px;
-  line-height: 1.72;
+  line-height: inherit;
 }
 
 .cc-md-marker.bullet {
@@ -198,7 +193,7 @@
   background: transparent !important;
   box-shadow: none !important;
   padding: 11px 14px;
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.62;
   font-variant-ligatures: none;
   font-variant-numeric: tabular-nums;
@@ -208,11 +203,11 @@
   font-family: var(--font-sans);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  opacity: 0.65;
+  color: var(--dim);
 }
 
 .cc-md-table {
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.58;
   font-variant-numeric: tabular-nums;
 }
@@ -223,14 +218,15 @@
 }
 
 .cc-md-table th {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
 
 .cc-md-quote,
 .cc-md-callout {
-  font-size: 13.5px;
-  line-height: 1.66;
+  font-size: 0.94em;
+  line-height: 1.7;
+  color: var(--text);
 }
 
 .cc-md-callout-title {

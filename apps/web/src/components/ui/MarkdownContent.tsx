@@ -42,14 +42,12 @@ function LocalImagePreviewCard({
   filePath,
   onZoomImage,
   onOpenFilePath,
-  onLoadFailed,
 }: {
   src: string;
   alt: string;
   filePath: string;
   onZoomImage?: (src: string, alt?: string, filePath?: string) => void;
   onOpenFilePath?: (filePath: string) => void;
-  onLoadFailed?: () => void;
 }) {
   const [failed, setFailed] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
@@ -57,13 +55,10 @@ function LocalImagePreviewCard({
   const label = alt || getFileBasename(filePath);
 
   if (failed) {
-    if (onLoadFailed) {
-      return null;
-    }
     return (
       <div className="cc-md-local-img-fallback">
         <ImageIcon size={13} />
-        <span className="mono">{getFileBasename(filePath)}</span>
+        <span className="mono">图片加载失败 · {filePath}</span>
         <button
           type="button"
           className="cc-mini-btn"
@@ -105,10 +100,7 @@ function LocalImagePreviewCard({
         alt={label}
         className="cc-md-local-img"
         loading="lazy"
-        onError={() => {
-          setFailed(true);
-          onLoadFailed?.();
-        }}
+        onError={() => setFailed(true)}
       />
       <span className="cc-md-local-img-caption mono">{getFileBasename(filePath)}</span>
     </button>
@@ -135,7 +127,7 @@ function ExternalMarkdownImage({
     return (
       <span className="cc-md-local-img-fallback" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
         <ImageIcon size={13} />
-        <span>图片加载失败：{alt}</span>
+        <span>图片加载失败：{alt || (src.startsWith('data:') ? '内嵌图片' : src)}</span>
         {!src.startsWith('data:') && (
           <button
             type="button"
@@ -663,7 +655,8 @@ function CodeBlock({
   const runMultiConfirm = useConfirmArm(3500);
   const codeLines = code.split('\n');
   const isLong = codeLines.length > 48;
-  const [collapsed, setCollapsed] = useState(isLong);
+  const [folded, setFolded] = useState<boolean | null>(null);
+  const collapsed = isLong && (folded ?? true);
   const isDiff = lang.toLowerCase() === 'diff' || lang.toLowerCase() === 'patch';
   const displayed = collapsed ? codeLines.slice(0, 24) : codeLines;
   const displayedText = displayed.join('\n');
@@ -723,7 +716,7 @@ function CodeBlock({
             <button
               type="button"
               className="cc-md-copy"
-              onClick={() => setCollapsed((v) => !v)}
+              onClick={() => setFolded(!collapsed)}
             >
               {collapsed ? `展开 (${codeLines.length} 行)` : '折叠'}
             </button>
@@ -798,7 +791,7 @@ function CodeBlock({
             type="button"
             className="cc-md-collapsed-hint"
             style={{ display: 'block', width: '100%', border: 0, background: 'transparent', cursor: 'pointer', textAlign: 'center' }}
-            onClick={() => setCollapsed(false)}
+            onClick={() => setFolded(false)}
           >
             … 点击展开其余 {codeLines.length - displayed.length} 行 …
           </button>
@@ -807,7 +800,7 @@ function CodeBlock({
             type="button"
             className="cc-md-collapsed-hint"
             style={{ display: 'block', width: '100%', border: 0, background: 'transparent', cursor: 'pointer', textAlign: 'center' }}
-            onClick={() => setCollapsed(true)}
+            onClick={() => setFolded(true)}
           >
             收起代码块 ({codeLines.length} 行)
           </button>
@@ -882,7 +875,6 @@ export function MarkdownContent({
   onRunCommandInTerminal,
   resolveLocalImageUrl,
 }: MarkdownContentProps) {
-  const [failedGalleryPaths, setFailedGalleryPaths] = useState<Record<string, true>>({});
   const [galleryExpanded, setGalleryExpanded] = useState(false);
   if (!text) return null;
 
@@ -937,9 +929,12 @@ export function MarkdownContent({
         codeLines.push(lines[i]!);
         i++;
       }
-      if (i < lines.length) i++;
+      const closed = i < lines.length;
+      if (closed) i++;
       const cleanCode = stripCommonIndent(codeLines, baseIndent).join('\n');
-      if (lang.toLowerCase() === 'mermaid') {
+      if (!closed) {
+        blocks.push(<pre key={`cb-${blockIdx++}`} className="cc-md-pre mono">{cleanCode}</pre>);
+      } else if (lang.toLowerCase() === 'mermaid') {
         blocks.push(<MermaidBlock key={`mmd-${blockIdx++}`} code={cleanCode} onZoomImage={onZoomImage} />);
       } else {
         blocks.push(
@@ -1232,7 +1227,6 @@ export function MarkdownContent({
 
   const allReferencedImages = resolveLocalImageUrl
     ? extractReferencedLocalImagesAll(text)
-        .filter((item) => !failedGalleryPaths[item.path])
         .map((item) => {
           const url = resolveLocalImageUrl(item.path);
           return url ? { ...item, url } : null;
@@ -1249,17 +1243,12 @@ export function MarkdownContent({
         <div className="cc-md-local-img-gallery" aria-label="图片预览">
           {referencedImages.map((img) => (
             <LocalImagePreviewCard
-              key={img.path}
+              key={img.url}
               src={img.url}
               alt={img.label}
               filePath={img.path}
               onZoomImage={onZoomImage}
               onOpenFilePath={onOpenFilePath}
-              onLoadFailed={() =>
-                setFailedGalleryPaths((prev) =>
-                  prev[img.path] ? prev : { ...prev, [img.path]: true },
-                )
-              }
             />
           ))}
           {hiddenGalleryCount > 0 && (

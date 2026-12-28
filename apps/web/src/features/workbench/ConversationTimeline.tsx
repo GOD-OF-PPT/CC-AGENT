@@ -4133,15 +4133,23 @@ export function ConversationTimeline({
                     </div>
                   )}
                   {block.text && (
-                    <div data-msg-body={block.id}>
-                      <MarkdownContent
-                        text={block.text}
-                        onOpenFilePath={onOpenFilePath}
-                        onZoomImage={onZoomImage}
-                        resolveLocalImageUrl={resolveLocalImageUrl}
-                        onRunCommandInTerminal={onRunCommandInTerminal}
-                      />
-                    </div>
+                    <>
+                      {!isCommentary && (
+                        <div className="v3-msg-assistant-head">
+                          <HarnessBadge kind={block.harness ?? harness} />
+                          {block.model && <span className="v3-msg-model">{block.model}</span>}
+                        </div>
+                      )}
+                      <div data-msg-body={block.id}>
+                        <MarkdownContent
+                          text={block.text}
+                          onOpenFilePath={onOpenFilePath}
+                          onZoomImage={onZoomImage}
+                          resolveLocalImageUrl={resolveLocalImageUrl}
+                          onRunCommandInTerminal={onRunCommandInTerminal}
+                        />
+                      </div>
+                    </>
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
                     <div className="cc-msg-images">

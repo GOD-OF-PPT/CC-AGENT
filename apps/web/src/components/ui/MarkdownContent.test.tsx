@@ -3,6 +3,27 @@ import { describe, expect, it } from 'vitest';
 import { MarkdownContent, parseCodeFenceHeader } from './MarkdownContent';
 
 describe('MarkdownContent P1 GFM & code toolbar enhancements', () => {
+  it('shows an unfinished shell fence as readable text and enables the terminal only after closing it', () => {
+    const body = '```bash\npnpm test';
+    const render = (text: string) => renderToStaticMarkup(
+      <MarkdownContent text={text} onRunCommandInTerminal={() => {}} />,
+    );
+    expect(render(body)).toContain('pnpm test');
+    expect(render(body)).not.toContain('发送到右侧终端');
+    expect(render(body + '\n```')).toContain('发送到右侧终端');
+  });
+
+  it('folds only above 48 lines, with 24 visible before expanding', () => {
+    const render = (count: number) => renderToStaticMarkup(
+      <MarkdownContent text={['```', ...Array.from({ length: count }, (_, i) => `row-${i + 1};`), '```'].join('\n')} />,
+    );
+    expect(render(48)).toContain('row-48;');
+    const folded = render(49);
+    expect(folded).toContain('row-24;');
+    expect(folded).not.toContain('row-25;');
+    expect(folded).toContain('展开 (49 行)');
+  });
+
   it('parses code fence language and optional file title', () => {
     expect(parseCodeFenceHeader('ts title="src/app.ts"')).toEqual({
       lang: 'ts',
