@@ -3197,6 +3197,9 @@ export function ConversationTimeline({
     }
     const curFirstId = visibleBlocks[0]?.id ?? null;
     if (visibleBlocks.length <= snap.prevBlockCount && curFirstId === snap.prevFirstBlockId) {
+      if (loadingMoreHistory && scrollRef.current) {
+        restoreReadingAnchor(scrollRef.current, snap.anchor);
+      }
       return;
     }
     prependSnapshotRef.current = null;
@@ -3213,7 +3216,7 @@ export function ConversationTimeline({
       if (!prependSnapshotRef.current) suspendFollowRef.current = false;
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [visibleBlocks, threadKey, scrollRef]);
+  }, [visibleBlocks, threadKey, scrollRef, loadingMoreHistory]);
 
   // Trigger older history loading when user scrolls near top, or wheels/pulls up while already at top
   useEffect(() => {
