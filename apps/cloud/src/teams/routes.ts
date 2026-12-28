@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS, type HarnessKind, type PermissionLevel } from '@cc-agent/protocol';
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, inArray, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -8,7 +8,8 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import { clampEffortForModel } from '../context/preflight.js';
 import type { AppDb } from '../db/index.js';
-import { hosts, modelCatalogs, modelChannels, quotaStates, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
+import { hosts, modelCatalogs, modelChannels, quotaStates, tasks, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
+import { sanitizePgValue } from '../lib/pgSafeJson.js';
 
 export const STANDARD_ROLES = [
   'orchestrator',
@@ -106,6 +107,17 @@ export async function buildTeamOrchestratorInitialPrompt(
 }
 
 export const DEFAULT_CODING_TEAM_ID = 'tpl_default_coding_team';
+
+// PostgreSQL btrim defaults to ASCII spaces. Match String.prototype.trim() in getTemplate.
+const TEMPLATE_REF_WHITESPACE =
+  ' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a' +
+  '\u2028\u2029\u202f\u205f\u3000\ufeff';
+
+export class TeamTemplateNotFoundError extends Error {
+  constructor(templateId: string) {
+    super(`TEAM_TEMPLATE_NOT_FOUND: ${templateId}`);
+  }
+}
 
 export const DEFAULT_CODING_TEAM_ROLES: RoleBinding[] = [
   {
@@ -414,27 +426,15 @@ export class TeamService {
   }
 
   async getTemplate(templateId?: string | null): Promise<TeamTemplateRow | null> {
-    if (templateId) {
-      const [found] = await this.db
-        .select()
-        .from(teamTemplates)
-        .where(eq(teamTemplates.id, templateId))
-        .limit(1);
-      if (found) return found;
-      const [bySlug] = await this.db
-        .select()
-        .from(teamTemplates)
-        .where(eq(teamTemplates.slug, templateId))
-        .limit(1);
-      if (bySlug) return bySlug;
-    }
-
-    const [def] = await this.db
+    const ref = templateId?.trim() || DEFAULT_CODING_TEAM_ID;
+    const [found] = await this.db
       .select()
       .from(teamTemplates)
-      .where(eq(teamTemplates.id, DEFAULT_CODING_TEAM_ID))
+      .where(eq(teamTemplates.id, ref))
       .limit(1);
-    return def ?? null;
+    if (found || ref === DEFAULT_CODING_TEAM_ID) return found ?? null;
+    const [bySlug] = await this.db.select().from(teamTemplates).where(eq(teamTemplates.slug, ref)).limit(1);
+    return bySlug ?? null;
   }
 
   /**
@@ -446,11 +446,20 @@ export class TeamService {
     teamTemplateId: string | null | undefined,
     roleInput: string,
   ): Promise<ResolvedRoleExecutor> {
+    const tpl = await this.getTemplate(teamTemplateId);
+    if (!tpl && teamTemplateId?.trim()) throw new TeamTemplateNotFoundError(teamTemplateId);
+    return this.resolveTemplateRole(hostId, tpl, roleInput);
+  }
+
+  async resolveTemplateRole(
+    hostId: string,
+    tpl: TeamTemplateRow | null,
+    roleInput: string,
+  ): Promise<ResolvedRoleExecutor> {
     const role = (STANDARD_ROLES.includes(roleInput as StandardRole)
       ? roleInput
       : 'implementer') as StandardRole;
 
-    const tpl = await this.getTemplate(teamTemplateId);
     const bindings = (tpl?.rolesJson ?? DEFAULT_CODING_TEAM_ROLES) as RoleBinding[];
     const binding =
       bindings.find((r) => r.role === role) ??
@@ -655,26 +664,57 @@ export function createTeamRoutes(db: AppDb, teamService: TeamService): Hono<Auth
   router.delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [existing] = await db.select().from(teamTemplates).where(eq(teamTemplates.id, id)).limit(1);
-    if (!existing) {
-      return c.json({ error: 'Team template not found' }, 404);
-    }
-    if (existing.isDefault) {
-      return c.json({ error: 'Default team template cannot be deleted' }, 400);
-    }
+    return db.transaction(async (tx) => {
+      const [existing] = await tx.select().from(teamTemplates).where(eq(teamTemplates.id, id)).for('update');
+      if (!existing) return c.json({ error: 'Team template not found' }, 404);
+      if (existing.isDefault) return c.json({ error: 'Default team template cannot be deleted' }, 400);
 
-    await db.delete(teamTemplates).where(eq(teamTemplates.id, id));
-    await recordAudit(db, {
-      actor: auth.user.username,
-      action: 'team_template.deleted',
-      targetType: 'team_template',
-      targetId: id,
-      detail: { slug: existing.slug },
-      ip: getClientIp(c),
-      userAgent: c.req.header('user-agent'),
+      const normalizedRef = sql<string>`btrim(${tasks.teamTemplateId}, ${TEMPLATE_REF_WHITESPACE})`;
+      const references = await tx
+        .select({
+          id: tasks.id,
+          status: tasks.status,
+          lifecycleState: tasks.lifecycleState,
+          archivedAt: tasks.archivedAt,
+        })
+        .from(tasks)
+        .where(inArray(normalizedRef, [id, existing.slug]))
+        .for('update');
+      const activeTaskIds = references
+        .filter((task) =>
+          !task.archivedAt &&
+          task.lifecycleState !== 'settled' &&
+          task.status !== 'completed' &&
+          task.status !== 'cancelled',
+        )
+        .map((task) => task.id);
+      if (activeTaskIds.length) {
+        return c.json({ error: 'TEAM_TEMPLATE_IN_USE', activeTaskCount: activeTaskIds.length, activeTaskIds }, 409);
+      }
+
+      if (references.length) {
+        const archive = sanitizePgValue({ archivedTeamTemplate: { id, slug: existing.slug, name: existing.name } });
+        await tx
+          .update(tasks)
+          .set({
+            teamTemplateId: null,
+            sourceRefJson: sql`${tasks.sourceRefJson} || ${JSON.stringify(archive)}::jsonb`,
+            updatedAt: new Date(),
+          })
+          .where(inArray(tasks.id, references.map((task) => task.id)));
+      }
+      await tx.delete(teamTemplates).where(eq(teamTemplates.id, id));
+      await recordAudit(tx, {
+        actor: auth.user.username,
+        action: 'team_template.deleted',
+        targetType: 'team_template',
+        targetId: id,
+        detail: { slug: existing.slug },
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json({ ok: true });
     });
-
-    return c.json({ ok: true });
   });
 
   return router;

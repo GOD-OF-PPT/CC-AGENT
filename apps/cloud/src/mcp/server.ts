@@ -66,6 +66,7 @@ import {
   isHarnessInstalledOnHost,
   resolveLiveHarnessModel,
   STANDARD_ROLES,
+  TeamTemplateNotFoundError,
   type StandardRole,
   type TeamService,
 } from '../teams/routes.js';
@@ -3381,19 +3382,23 @@ export class McpOrchestrationService {
     effort: string;
     permissionLevel: PermissionLevel;
     originHarness: string | null;
+    teamTemplateId: string | null;
   }> {
-    const roleResolved = await this.deps.teamService.resolveRoleExecutor(
-      parent.hostId,
-      parent.teamTemplateId,
-      role,
-    );
+    const templateRef = parent.teamTemplateId?.trim();
+    const archived = parent.sourceRefJson?.archivedTeamTemplate as { id?: string } | undefined;
+    const template = !templateRef && archived ? null : await this.deps.teamService.getTemplate(templateRef);
+    const missingId = template ? null : templateRef || archived?.id;
+    const roleResolved = missingId
+      ? null
+      : await this.deps.teamService.resolveTemplateRole(parent.hostId, template, role);
     const sw = await this.isParentCrossHarnessSwitched(parent);
+    const context = { originHarness: sw.originHarness, teamTemplateId: templateRef ? template?.id ?? null : null };
     const inheritedFullAuto = parent.permissionLevel === 'full_auto' && role !== 'supervisor';
     const defaultPerm: PermissionLevel = inheritedFullAuto
       ? 'full_auto'
       : role === 'reviewer' || role === 'supervisor'
         ? 'read_only'
-        : (roleResolved.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
+        : (roleResolved?.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
 
     const channelRef = await this.resolveChannelReference(explicit.channelId);
     const explicitHarness =
@@ -3401,11 +3406,11 @@ export class McpOrchestrationService {
     const explicitModel = explicit.model?.trim() || '';
     const explicitEffort = explicit.effort?.trim() || '';
 
-    if (explicit.mcp && explicitModel) {
+    if ((explicit.mcp || missingId) && explicitModel) {
       const selected = await this.resolveMcpModel(
         parent.hostId, channelRef, explicit.harness, explicitModel, explicitEffort, parent,
       );
-      return { ...selected, permissionLevel: defaultPerm, originHarness: sw.originHarness };
+      return { ...selected, permissionLevel: defaultPerm, ...context };
     }
 
     // Branch 1: Explicit target subscription/custom channel (never clobbered by parent.channelId!)
@@ -3426,7 +3431,7 @@ export class McpOrchestrationService {
         explicitEffort ||
         (sameChannel ? parent.effort : '') ||
         channelRef.defaultEffort ||
-        roleResolved.effort ||
+        roleResolved?.effort ||
         'high';
       return {
         harness: chosenHarness,
@@ -3434,12 +3439,12 @@ export class McpOrchestrationService {
         model: chosenModel,
         effort: chosenEffort,
         permissionLevel: defaultPerm,
-        originHarness: sw.originHarness,
+        ...context,
       };
     }
 
     // Branch 2: Explicit harness or explicit native channel
-    if (explicitHarness !== undefined || channelRef.kind === 'native') {
+    if (explicitHarness !== undefined || (channelRef.kind === 'native' && roleResolved)) {
       const targetHarness = (explicitHarness ?? parent.harness) as HarnessKind;
       if (targetHarness === parent.harness && channelRef.kind !== 'native') {
         const switchToNative = await this.shouldSwitchParentChannelToNative(
@@ -3467,13 +3472,13 @@ export class McpOrchestrationService {
           model: live.model,
           effort: live.effort,
           permissionLevel: defaultPerm,
-          originHarness: sw.originHarness,
+          ...context,
         };
       }
 
       const reqEffort =
         explicitEffort ||
-        (roleResolved.harness === targetHarness ? roleResolved.effort : '') ||
+        (roleResolved?.harness === targetHarness ? roleResolved.effort : '') ||
         FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.effort ||
         'high';
       const live =
@@ -3487,7 +3492,7 @@ export class McpOrchestrationService {
               reqEffort,
             ).catch(() => ({ model: explicitModel, effort: reqEffort }));
       const roleFallbackModel =
-        roleResolved.harness === targetHarness && !roleResolved.channelId ? roleResolved.model : '';
+        roleResolved?.harness === targetHarness && !roleResolved.channelId ? roleResolved.model : '';
       return {
         harness: targetHarness,
         channelId: null,
@@ -3498,7 +3503,7 @@ export class McpOrchestrationService {
           'default',
         effort: live.effort || reqEffort,
         permissionLevel: defaultPerm,
-        originHarness: sw.originHarness,
+        ...context,
       };
     }
 
@@ -3516,12 +3521,13 @@ export class McpOrchestrationService {
           model: inferred.model,
           effort: explicitEffort || inferred.effort,
           permissionLevel: defaultPerm,
-          originHarness: sw.originHarness,
+          ...context,
         };
       }
     }
 
     // Branch 4: Pure role/switched-parent inheritance (preserves existing cross-harness boundaries)
+    if (!roleResolved) throw new TeamTemplateNotFoundError(missingId!);
     if (sw.switched) {
       const inheritedHarness = parent.harness as HarnessKind;
       const inheritedChannelId = parent.channelId ?? null;
@@ -3543,7 +3549,7 @@ export class McpOrchestrationService {
         model: live.model,
         effort: live.effort,
         permissionLevel: defaultPerm,
-        originHarness: sw.originHarness,
+        ...context,
       };
     }
 
@@ -3553,7 +3559,7 @@ export class McpOrchestrationService {
       model: explicitModel || roleResolved.model,
       effort: explicitEffort || roleResolved.effort,
       permissionLevel: inheritedFullAuto ? 'full_auto' : roleResolved.permissionLevel,
-      originHarness: sw.originHarness,
+      ...context,
     };
   }
 
@@ -3987,7 +3993,7 @@ export class McpOrchestrationService {
       permissionLevel: chosenPerm,
       parentTaskId: parent.id,
       role: opts.role,
-      teamTemplateId: parent.teamTemplateId,
+      teamTemplateId: resolved.teamTemplateId,
       autoStart: false,
       actor: opts.actor,
     });
