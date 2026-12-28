@@ -433,6 +433,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
   it('expires non-mcp_ approvals and converges waiting_approval tasks across offline grace, cc-host restart, manual interrupt & quota exhaustion while protecting mcp_ gates', async () => {
     const { hostId, deviceToken } = await pairHost('Waiting-Approval-Reconcile-Host');
 
+    let pendingRpc: WSFrame | undefined;
     const connectHost = async (lastSeq: number) => {
       const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
         headers: { Authorization: `Bearer ${deviceToken}` },
@@ -444,6 +445,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       ws.on('message', (raw) => {
         try {
           const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'session.approve') pendingRpc = frame;
           if (
             frame.id &&
             (frame.type === 'session.interrupt' || frame.type === 'session.close')
@@ -789,6 +791,40 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       .from(approvals)
       .where(eq(approvals.id, 'apr_cli_quota_1'));
     expect(quotaAp?.decisionNote).toBe('已失效（会话配额耗尽已终止）');
+
+    // A release wins over a late RPC timeout. The stale response cannot restore the approval.
+    const { db } = server.dbHandle;
+    const taskId = 't_wait_release_1';
+    const sessionId = 'ses_wait_release_1';
+    const approvalId = 'apr_cli_release_1';
+    await db.insert(tasks).values({
+      id: taskId, projectId: 'prj_wait_apr_1', hostId, title: 'Release during approval',
+      status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4',
+    });
+    await db.insert(sessions).values({
+      id: sessionId, taskId, hostId, harness: 'codex', model: 'gpt-5.4', status: 'waiting_approval',
+    });
+    await db.insert(approvals).values({
+      id: approvalId, taskId, sessionId, hostId, harness: 'codex', rpcRequestId: 'rpc_cli_release_1',
+      category: 'tool_permission', title: 'Release during approval', status: 'pending',
+    });
+    const decision = apiJson<{ code: string }>(`/api/approvals/${approvalId}/decide`, {
+      method: 'POST', body: { decision: 'deny_with_note', note: '请先检查' },
+    });
+    const rpc = await waitFor(async () => pendingRpc);
+    const release = await apiJson(`/api/tasks/${taskId}/release-lock`, { method: 'POST' });
+    expect(release.status).toBe(200);
+    const [expired] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
+    expect(expired).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机会话已释放）' });
+    const [releasedTask] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+    expect(releasedTask?.status).toBe('review');
+    hostWs.send(JSON.stringify({
+      ...createWSFrame('session.response', { ok: false, error: 'Host RPC timed out' }),
+      id: rpc.id,
+    }));
+    expect(await decision).toMatchObject({ status: 409, data: { code: 'session_inactive' } });
+    const [afterTimeout] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
+    expect(afterTimeout).toEqual(expired);
 
     hostWs.close();
   });
