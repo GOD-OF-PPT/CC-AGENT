@@ -1,6 +1,7 @@
 import type { HarnessKind, PermissionLevel, WorktreeMode } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  ChevronRightIcon,
   CloseIcon,
   FolderIcon,
   NewChatIcon,
@@ -99,6 +100,9 @@ export function NewTaskModal({
   const [prComments, setPrComments] = useState<GithubPRCommentItem[]>([]);
   const [selectedCommentIds, setSelectedCommentIds] = useState<string[]>([]);
   const [sourceLoading, setSourceLoading] = useState(false);
+  const [sourceError, setSourceError] = useState<string | null>(null);
+  const [prCommentsError, setPrCommentsError] = useState<string | null>(null);
+  const [sourceReloadSeq, setSourceReloadSeq] = useState(0);
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -115,6 +119,7 @@ export function NewTaskModal({
   const [watchdogEnabled, setWatchdogEnabled] = useState(false);
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -123,17 +128,25 @@ export function NewTaskModal({
   const formRef = useRef<HTMLFormElement | null>(null);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
+  const submitInFlightRef = useRef(false);
+  const sourceReqSeqRef = useRef(0);
+  const prCommentsReqSeqRef = useRef(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const voiceRecRef = useRef<any>(null);
   const wasOpenRef = useRef(false);
   const lastInjectedSeqRef = useRef(0);
 
-  useBackDismiss(open, onClose, 'new-task-modal');
+  const requestClose = useCallback(() => {
+    if (busy || submitInFlightRef.current) return;
+    onClose();
+  }, [busy, onClose]);
+
+  useBackDismiss(open, requestClose, 'new-task-modal');
   useModalFocus({
     open,
     containerRef: cardRef,
     canClose: !busy,
-    onClose,
+    onClose: requestClose,
     initialFocusSelector: isFinePointerDevice() ? '.cc-nt-prompt-input' : undefined,
   });
 
@@ -175,7 +188,8 @@ export function NewTaskModal({
     if (cardRef.current) {
       cleanups.push(
         attachTouchScrollGuard(cardRef.current, {
-          verticalScrollSelectors: ['.v3-new-task-body'],
+          verticalScrollSelectors: ['.cc-nt-source-list', '.v3-new-task-body'],
+          horizontalScrollSelectors: ['.cc-new-harness-pills', '.cc-nt-source-seg', '.cc-nt-dispatch-seg'],
           allowSelfVerticalScroll: true,
         }),
       );
@@ -188,12 +202,23 @@ export function NewTaskModal({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      sourceReqSeqRef.current += 1;
+      prCommentsReqSeqRef.current += 1;
+      submitInFlightRef.current = false;
+      setBusy(false);
+      setBusyActionKey(null);
+      setSourceLoading(false);
+      setSourceError(null);
+      setPrCommentsError(null);
       return;
     }
     const justOpened = !wasOpenRef.current;
     wasOpenRef.current = true;
     if (!justOpened) return;
     setError(null);
+    setSourceError(null);
+    setPrCommentsError(null);
+    setBusyActionKey(null);
     setSourceMode('manual');
     setDispatchMode('single');
     setAdvancedOpen(false);
@@ -274,47 +299,62 @@ export function NewTaskModal({
   }, [open]);
 
   useEffect(() => {
-    if (!open || sourceMode === 'manual') return;
+    if (!open || sourceMode === 'manual') {
+      sourceReqSeqRef.current += 1;
+      prCommentsReqSeqRef.current += 1;
+      setSourceLoading(false);
+      setSourceError(null);
+      setPrCommentsError(null);
+      return;
+    }
+    const reqSeq = ++sourceReqSeqRef.current;
+    prCommentsReqSeqRef.current += 1;
     setIssues([]);
     setPrs([]);
     setSelectedPr(null);
     setPrComments([]);
     setSelectedCommentIds([]);
+    setSourceError(null);
+    setPrCommentsError(null);
     if (!projectId) {
       setSourceLoading(false);
       return;
     }
-    let cancelled = false;
     setSourceLoading(true);
     setError(null);
     const req =
       sourceMode === 'issue'
         ? githubApi.listIssues(projectId).then((res) => {
-            if (!cancelled) setIssues(res.items);
+            if (sourceReqSeqRef.current === reqSeq) setIssues(res.items);
           })
         : githubApi.listPrs(projectId).then((res) => {
-            if (!cancelled) {
+            if (sourceReqSeqRef.current === reqSeq) {
               setPrs(res.items);
             }
           });
     req
       .catch((err) => {
-        if (!cancelled) {
+        if (sourceReqSeqRef.current === reqSeq) {
           setIssues([]);
           setPrs([]);
           setSelectedPr(null);
           setPrComments([]);
           setSelectedCommentIds([]);
-          setError(formatUiError(err, '读取 GitHub 数据失败'));
+          setSourceError(
+            formatUiError(
+              err,
+              sourceMode === 'issue' ? '读取 GitHub Issues 失败' : '读取 GitHub Pull Requests 失败',
+            ),
+          );
         }
       })
       .finally(() => {
-        if (!cancelled) setSourceLoading(false);
+        if (sourceReqSeqRef.current === reqSeq) setSourceLoading(false);
       });
     return () => {
-      cancelled = true;
+      sourceReqSeqRef.current += 1;
     };
-  }, [open, sourceMode, projectId]);
+  }, [open, sourceMode, projectId, sourceReloadSeq]);
 
   const enabledChannels = modelChannels.filter((c) => c.enabled);
   const selectedChannel = channelId ? modelChannels.find((c) => c.id === channelId) ?? null : null;
@@ -328,10 +368,12 @@ export function NewTaskModal({
   const selectedHost = activeHosts.find((h) => h.id === hostId) ?? null;
   const selectedProject = projectId ? hostProjects.find((p) => p.id === projectId) ?? null : null;
   const isFreeChat = !selectedProject;
+  const showModelPanel = sourceMode !== 'manual' || dispatchMode === 'single';
   const selectedHostCli = !selectedChannel
     ? (selectedHost?.clis ?? []).find((c) => c.kind === harness)
     : undefined;
   const selectedHostMissingCli = Boolean(selectedHostCli && !selectedHostCli.installed);
+  const effectiveMissingCli = showModelPanel && selectedHostMissingCli;
 
   function handleSelectHost(nextHostId: string) {
     setHostId(nextHostId);
@@ -428,7 +470,10 @@ export function NewTaskModal({
 
   async function handleSwitchSourceMode(next: 'manual' | 'issue' | 'pr') {
     setSourceMode(next);
-    if (next === 'manual') return;
+    if (next === 'manual') {
+      setError(null);
+      return;
+    }
     const pid = projectId || hostProjects[0]?.id;
     if (!pid) {
       setError('导入 GitHub Issue / PR 需要先选择一个已登记的项目，可点击「+ 新建项目」添加。');
@@ -440,9 +485,12 @@ export function NewTaskModal({
   }
 
   async function handleCreateFromIssue(issue: GithubIssueItem) {
+    if (busy || submitInFlightRef.current || effectiveMissingCli) return;
     const pid = projectId || hostProjects[0]?.id;
     if (!pid) return;
+    submitInFlightRef.current = true;
     setBusy(true);
+    setBusyActionKey(`issue:${issue.number}`);
     setError(null);
     try {
       const created = await githubApi.createTaskFromIssue(pid, issue.number, {
@@ -461,30 +509,41 @@ export function NewTaskModal({
     } catch (err) {
       setError(formatUiError(err, 'Issue 转任务失败'));
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
+      setBusyActionKey(null);
     }
   }
 
   async function handleSelectPr(pr: GithubPRItem) {
     const pid = projectId || hostProjects[0]?.id;
     if (!pid) return;
+    const reqSeq = ++prCommentsReqSeqRef.current;
     setSelectedPr(pr);
+    setPrComments([]);
+    setSelectedCommentIds([]);
+    setPrCommentsError(null);
     setSourceLoading(true);
     setError(null);
     try {
       const res = await githubApi.listPrComments(pid, pr.number);
+      if (prCommentsReqSeqRef.current !== reqSeq) return;
       setPrComments(res.comments);
       setSelectedCommentIds(res.comments.map((c) => c.id));
     } catch (err) {
+      if (prCommentsReqSeqRef.current !== reqSeq) return;
       setPrComments([]);
       setSelectedCommentIds([]);
-      setError(formatUiError(err, '读取 PR 评论失败'));
+      setPrCommentsError(formatUiError(err, '读取 PR 评论失败'));
     } finally {
-      setSourceLoading(false);
+      if (prCommentsReqSeqRef.current === reqSeq) {
+        setSourceLoading(false);
+      }
     }
   }
 
   async function handleCreatePrFixTask() {
+    if (busy || submitInFlightRef.current || effectiveMissingCli) return;
     const pid = projectId || hostProjects[0]?.id;
     if (!pid || !selectedPr) return;
     const picked = prComments.filter((c) => selectedCommentIds.includes(c.id));
@@ -492,7 +551,9 @@ export function NewTaskModal({
       setError('请至少勾选一条 PR Review 评论');
       return;
     }
+    submitInFlightRef.current = true;
     setBusy(true);
+    setBusyActionKey('pr-fix');
     setError(null);
     try {
       const created = await githubApi.createPrFixTask(pid, selectedPr.number, {
@@ -512,12 +573,20 @@ export function NewTaskModal({
     } catch (err) {
       setError(formatUiError(err, '创建 PR 评论修复任务失败'));
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
+      setBusyActionKey(null);
     }
   }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (busy || submitInFlightRef.current) return;
+    if (sourceMode !== 'manual') return;
+    if (effectiveMissingCli) {
+      setError(`目标宿主机 ${selectedHost?.name ?? ''} 未检测到 ${harness.toUpperCase()} CLI，请切换宿主机或模型来源。`);
+      return;
+    }
     const pid = selectedProject?.id ?? null;
     if (!pid && !hostId) {
       setError('请先选择一台宿主机，或在「设置」中配对宿主机。');
@@ -527,7 +596,9 @@ export function NewTaskModal({
       setError('多角色团队模板编排需要绑定一个目标项目，请在上方「项目」中选择或新建项目。');
       return;
     }
+    submitInFlightRef.current = true;
     setBusy(true);
+    setBusyActionKey('submit');
     setError(null);
     try {
       const created = await tasksApi.create(
@@ -565,7 +636,9 @@ export function NewTaskModal({
     } catch (err) {
       setError(formatUiError(err, '创建会话失败'));
     } finally {
+      submitInFlightRef.current = false;
       setBusy(false);
+      setBusyActionKey(null);
     }
   }
 
@@ -577,7 +650,7 @@ export function NewTaskModal({
       aria-label="新建会话"
       className="v3-modal-backdrop v3-new-task-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div ref={cardRef} className="v3-modal-card v3-new-task-card" tabIndex={-1}>
@@ -618,13 +691,13 @@ export function NewTaskModal({
             title="关闭 (Esc)"
             aria-label="关闭"
             disabled={busy}
-            onClick={onClose}
+            onClick={requestClose}
           >
             <CloseIcon size={15} />
           </button>
         </div>
 
-        <form ref={formRef} onSubmit={handleSubmit} className="cc-nt-modal-form">
+        <form ref={formRef} noValidate onSubmit={handleSubmit} className="cc-nt-modal-form">
         <div className="v3-new-task-body">
           {error && (
             <div ref={errorBannerRef} style={{ marginBottom: 10 }}>
@@ -675,7 +748,7 @@ export function NewTaskModal({
                       const hCli = !selectedChannel
                         ? (h.clis ?? []).find((c) => c.kind === harness)
                         : undefined;
-                      const missingCli = Boolean(hCli && !hCli.installed);
+                      const missingCli = showModelPanel && Boolean(hCli && !hCli.installed);
                       const osShort = formatHostOsShort(h.os);
                       return (
                         <button
@@ -766,7 +839,14 @@ export function NewTaskModal({
                   onChange={(e) => setDescription(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy) {
+                    if (
+                      (e.metaKey || e.ctrlKey) &&
+                      e.key === 'Enter' &&
+                      !busy &&
+                      !submitInFlightRef.current &&
+                      sourceMode === 'manual' &&
+                      !effectiveMissingCli
+                    ) {
                       e.preventDefault();
                       formRef.current?.requestSubmit();
                     }
@@ -777,7 +857,7 @@ export function NewTaskModal({
             )}
 
             {/* Layer 1C: Primary Model & Harness Selection (also visible in Issue/PR import so user sees target model) */}
-            {dispatchMode === 'single' && (
+            {showModelPanel && (
               <div className="cc-new-harness-panel">
                 <div className="cc-new-harness-row">
                   <span className="cc-new-harness-label">模型来源</span>
@@ -886,8 +966,8 @@ export function NewTaskModal({
                   </div>
                 </div>
 
-                {selectedHostMissingCli && selectedHost && (
-                  <div className="cc-new-host-cli-alert">
+                {effectiveMissingCli && selectedHost && (
+                  <div className="cc-new-host-cli-alert" role="alert">
                     目标宿主机 {selectedHost.name} 未检测到 {harness.toUpperCase()} CLI，请切换宿主机或模型来源。
                   </div>
                 )}
@@ -901,9 +981,12 @@ export function NewTaskModal({
               onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
             >
               <summary className="cc-nt-advanced-summary">
-                <span className="cc-nt-advanced-title">高级配置与导入</span>
+                <span className="cc-nt-advanced-title-wrap">
+                  <ChevronRightIcon size={14} className="cc-nt-advanced-chev" aria-hidden="true" />
+                  <span className="cc-nt-advanced-title">高级配置与导入</span>
+                </span>
                 <span className="cc-nt-advanced-pills mono">
-                  {dispatchMode === 'team' ? '5 角色团队' : '单执行器'}
+                  {sourceMode === 'manual' && dispatchMode === 'team' ? '5 角色团队' : '单执行器'}
                   {!isFreeChat ? ` · ${mode === 'worktree' ? 'Worktree' : '主目录'}` : ''}
                   {` · ${permissionLevel === 'auto_in_worktree' ? '自动权限' : permissionLevel === 'read_only' ? '只读' : permissionLevel === 'full_auto' ? '全放开' : '写审批'}`}
                   {watchdogEnabled ? ' · 24h 守护' : ''}
@@ -912,10 +995,11 @@ export function NewTaskModal({
 
               <div className="cc-nt-advanced-body">
                 <div className="cc-nt-adv-switches">
-                  <div className="cc-segment cc-nt-source-seg">
+                  <div className="cc-segment cc-nt-source-seg" role="group" aria-label="选择任务创建来源">
                     <button
                       type="button"
                       className={sourceMode === 'manual' ? 'active' : ''}
+                      aria-pressed={sourceMode === 'manual'}
                       onClick={() => void handleSwitchSourceMode('manual')}
                     >
                       直接新建
@@ -923,6 +1007,7 @@ export function NewTaskModal({
                     <button
                       type="button"
                       className={sourceMode === 'issue' ? 'active' : ''}
+                      aria-pressed={sourceMode === 'issue'}
                       onClick={() => void handleSwitchSourceMode('issue')}
                     >
                       GitHub Issue
@@ -930,6 +1015,7 @@ export function NewTaskModal({
                     <button
                       type="button"
                       className={sourceMode === 'pr' ? 'active' : ''}
+                      aria-pressed={sourceMode === 'pr'}
                       onClick={() => void handleSwitchSourceMode('pr')}
                     >
                       PR Review 修复
@@ -937,10 +1023,11 @@ export function NewTaskModal({
                   </div>
 
                   {sourceMode === 'manual' && (
-                    <div className="cc-segment cc-nt-dispatch-seg">
+                    <div className="cc-segment cc-nt-dispatch-seg" role="group" aria-label="选择执行编排模式">
                       <button
                         type="button"
                         className={dispatchMode === 'single' ? 'active' : ''}
+                        aria-pressed={dispatchMode === 'single'}
                         onClick={() => setDispatchMode('single')}
                       >
                         单个执行器
@@ -948,6 +1035,7 @@ export function NewTaskModal({
                       <button
                         type="button"
                         className={dispatchMode === 'team' ? 'active' : ''}
+                        aria-pressed={dispatchMode === 'team'}
                         onClick={() => setDispatchMode('team')}
                       >
                         团队模板 (5 角色)
@@ -957,13 +1045,29 @@ export function NewTaskModal({
                 </div>
 
                 {sourceMode === 'issue' ? (
-                  <div style={{ display: 'grid', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
+                  <div className="cc-nt-source-list" style={{ display: 'grid', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
                     {!projectId ? (
                       <div style={{ fontSize: 12, color: 'var(--dim)' }}>
                         请先在上方「会话上下文」中选择或新建一个已登记项目，才能读取该仓库的 GitHub Issues。
                       </div>
                     ) : sourceLoading ? (
                       <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在加载项目 GitHub Issues…</div>
+                    ) : sourceError ? (
+                      <Banner
+                        tone="error"
+                        action={
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={sourceLoading}
+                            onClick={() => setSourceReloadSeq((s) => s + 1)}
+                          >
+                            重试
+                          </Button>
+                        }
+                      >
+                        {sourceError}
+                      </Banner>
                     ) : issues.length === 0 ? (
                       <div style={{ fontSize: 12, color: 'var(--dim)' }}>未找到开放中的 Issue</div>
                     ) : (
@@ -995,8 +1099,10 @@ export function NewTaskModal({
                             type="button"
                             size="sm"
                             variant="primary"
-                            disabled={busy || selectedHostMissingCli}
-                            title={selectedHostMissingCli ? `目标宿主机未安装 ${harness.toUpperCase()} CLI` : undefined}
+                            loading={busy && busyActionKey === `issue:${iss.number}`}
+                            loadingLabel="创建中…"
+                            disabled={busy || effectiveMissingCli}
+                            title={effectiveMissingCli ? `目标宿主机未安装 ${harness.toUpperCase()} CLI` : undefined}
                             onClick={() => void handleCreateFromIssue(iss)}
                           >
                             一键建任务
@@ -1014,39 +1120,57 @@ export function NewTaskModal({
                     ) : sourceLoading ? (
                       <div style={{ fontSize: 12, color: 'var(--dim)' }}>正在加载 PR 与 Review 评论…</div>
                     ) : !selectedPr ? (
-                      <div style={{ display: 'grid', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
-                        {prs.length === 0 ? (
-                          <div style={{ fontSize: 12, color: 'var(--dim)' }}>未找到开放中的 Pull Request</div>
-                        ) : (
-                          prs.map((pr) => (
-                            <button
-                              key={pr.number}
+                      sourceError ? (
+                        <Banner
+                          tone="error"
+                          action={
+                            <Button
                               type="button"
-                              className="cc-nav-item"
-                              onClick={() => void handleSelectPr(pr)}
-                              style={{ justifyContent: 'space-between', minWidth: 0, background: 'var(--well)', border: '1px solid var(--hair)' }}
+                              size="sm"
+                              disabled={sourceLoading}
+                              onClick={() => setSourceReloadSeq((s) => s + 1)}
                             >
-                              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                #{pr.number} {pr.title}
-                              </span>
-                              <span
-                                className="mono"
-                                style={{
-                                  fontSize: 11,
-                                  color: 'var(--dim)',
-                                  maxWidth: '42%',
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                  flexShrink: 0,
-                                }}
+                              重试
+                            </Button>
+                          }
+                        >
+                          {sourceError}
+                        </Banner>
+                      ) : (
+                        <div className="cc-nt-source-list" style={{ display: 'grid', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
+                          {prs.length === 0 ? (
+                            <div style={{ fontSize: 12, color: 'var(--dim)' }}>未找到开放中的 Pull Request</div>
+                          ) : (
+                            prs.map((pr) => (
+                              <button
+                                key={pr.number}
+                                type="button"
+                                className="cc-nav-item cc-nt-pr-row"
+                                onClick={() => void handleSelectPr(pr)}
+                                style={{ justifyContent: 'space-between', minWidth: 0, background: 'var(--well)', border: '1px solid var(--hair)' }}
                               >
-                                {pr.headRefName}
-                              </span>
-                            </button>
-                          ))
-                        )}
-                      </div>
+                                <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  #{pr.number} {pr.title}
+                                </span>
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: 11,
+                                    color: 'var(--dim)',
+                                    maxWidth: '42%',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {pr.headRefName}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )
                     ) : (
                       <div style={{ display: 'grid', gap: 8 }}>
                         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
@@ -1054,68 +1178,102 @@ export function NewTaskModal({
                             PR #{selectedPr.number} ({selectedPr.headRefName})
                           </strong>
                           <div style={{ display: 'flex', gap: 6 }}>
+                            {prComments.length > 0 && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() =>
+                                  setSelectedCommentIds(
+                                    selectedCommentIds.length === prComments.length ? [] : prComments.map((c) => c.id),
+                                  )
+                                }
+                              >
+                                {selectedCommentIds.length === prComments.length ? '取消全选' : '全选'}
+                              </Button>
+                            )}
                             <Button
                               type="button"
                               size="sm"
                               variant="ghost"
-                              onClick={() =>
-                                setSelectedCommentIds(
-                                  selectedCommentIds.length === prComments.length ? [] : prComments.map((c) => c.id),
-                                )
-                              }
+                              onClick={() => {
+                                prCommentsReqSeqRef.current += 1;
+                                setSelectedPr(null);
+                                setPrComments([]);
+                                setSelectedCommentIds([]);
+                                setPrCommentsError(null);
+                                setSourceLoading(false);
+                              }}
                             >
-                              {selectedCommentIds.length === prComments.length ? '取消全选' : '全选'}
-                            </Button>
-                            <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedPr(null)}>
                               切换 PR
                             </Button>
                           </div>
                         </div>
-                        <div style={{ maxHeight: 160, overflowY: 'auto', display: 'grid', gap: 5 }}>
-                          {prComments.map((cm) => {
-                            const checked = selectedCommentIds.includes(cm.id);
-                            return (
-                              <label
-                                key={cm.id}
-                                style={{
-                                  display: 'flex',
-                                  gap: 8,
-                                  alignItems: 'flex-start',
-                                  padding: '6px 8px',
-                                  borderRadius: 6,
-                                  background: 'var(--well)',
-                                  border: '1px solid var(--hair)',
-                                  fontSize: 12,
-                                  cursor: 'pointer',
-                                }}
+                        {prCommentsError ? (
+                          <Banner
+                            tone="error"
+                            action={
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={sourceLoading}
+                                onClick={() => void handleSelectPr(selectedPr)}
                               >
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={(e) =>
-                                    setSelectedCommentIds((prev) =>
-                                      e.target.checked ? [...prev, cm.id] : prev.filter((x) => x !== cm.id),
-                                    )
-                                  }
-                                />
-                                <div>
-                                  <div className="mono" style={{ fontSize: 11, color: 'var(--blue)' }}>
-                                    {cm.path ? `${cm.path}:${cm.line || 1}` : cm.kind} · {cm.author || 'reviewer'}
+                                重试
+                              </Button>
+                            }
+                          >
+                            {prCommentsError}
+                          </Banner>
+                        ) : (
+                          <div className="cc-nt-source-list" style={{ maxHeight: 160, overflowY: 'auto', display: 'grid', gap: 5 }}>
+                            {prComments.map((cm) => {
+                              const checked = selectedCommentIds.includes(cm.id);
+                              return (
+                                <label
+                                  key={cm.id}
+                                  style={{
+                                    display: 'flex',
+                                    gap: 8,
+                                    alignItems: 'flex-start',
+                                    padding: '6px 8px',
+                                    borderRadius: 6,
+                                    background: 'var(--well)',
+                                    border: '1px solid var(--hair)',
+                                    fontSize: 12,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) =>
+                                      setSelectedCommentIds((prev) =>
+                                        e.target.checked ? [...prev, cm.id] : prev.filter((x) => x !== cm.id),
+                                      )
+                                    }
+                                  />
+                                  <div>
+                                    <div className="mono" style={{ fontSize: 11, color: 'var(--blue)' }}>
+                                      {cm.path ? `${cm.path}:${cm.line || 1}` : cm.kind} · {cm.author || 'reviewer'}
+                                    </div>
+                                    <div style={{ color: 'var(--text)', marginTop: 2 }}>{cm.body}</div>
                                   </div>
-                                  <div style={{ color: 'var(--text)', marginTop: 2 }}>{cm.body}</div>
-                                </div>
-                              </label>
-                            );
-                          })}
-                          {prComments.length === 0 && (
-                            <div style={{ fontSize: 12, color: 'var(--dim)' }}>该 PR 暂无 Review 评论</div>
-                          )}
-                        </div>
+                                </label>
+                              );
+                            })}
+                            {prComments.length === 0 && (
+                              <div style={{ fontSize: 12, color: 'var(--dim)' }}>该 PR 暂无 Review 评论</div>
+                            )}
+                          </div>
+                        )}
                         <Button
                           type="button"
                           variant="primary"
                           block
-                          disabled={busy || selectedCommentIds.length === 0 || selectedHostMissingCli}
+                          loading={busy && busyActionKey === 'pr-fix'}
+                          loadingLabel="创建中…"
+                          disabled={busy || selectedCommentIds.length === 0 || effectiveMissingCli}
                           onClick={() => void handleCreatePrFixTask()}
                         >
                           创建 PR 评论修复任务 ({selectedCommentIds.length} 条)
@@ -1185,6 +1343,11 @@ export function NewTaskModal({
                           className="cc-input"
                           value={title}
                           onChange={(e) => setTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                              e.preventDefault();
+                            }
+                          }}
                           placeholder="留空按首条消息命名"
                         />
                       </label>
@@ -1251,21 +1414,21 @@ export function NewTaskModal({
             落盘：{selectedHost?.name ?? '未选宿主机'}
             {selectedProject ? ` / ${selectedProject.name}` : '（自由对话）'}
             {' · '}
-            {dispatchMode === 'team'
+            {sourceMode === 'manual' && dispatchMode === 'team'
               ? '团队编排'
               : `${selectedChannel ? `${selectedChannel.name} → ` : ''}${harness.toUpperCase()} · ${model || '默认模型'}`}
           </span>
           <div className="cc-ap-confirm-actions">
-            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onClose}>
+            <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={requestClose}>
               取消
             </Button>
             {sourceMode === 'manual' && (
               <Button
                 type="submit"
                 variant="primary"
-                loading={busy}
+                loading={busy && busyActionKey === 'submit'}
                 loadingLabel="正在创建…"
-                disabled={busy || !hostId || selectedHostMissingCli || (dispatchMode === 'team' && isFreeChat)}
+                disabled={busy || !hostId || effectiveMissingCli || (dispatchMode === 'team' && isFreeChat)}
               >
                 {!selectedHost
                   ? '请先配对宿主机'

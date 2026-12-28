@@ -37,6 +37,7 @@ const OVERLAY_LAYER_SELECTOR = [
   '.cc-feedback-lightbox',
   '.v4-quota-info-sheet-backdrop',
   '.v5-mobile-control-sheet',
+  '.v3-stash-popover.is-mobile-sheet',
   '.v3-mobile-sheet-backdrop',
   '.v3-model-sheet-backdrop',
 ].join(', ');
@@ -167,7 +168,9 @@ export function useModalFocus({
 
       if (trapTab && e.key === 'Tab') {
         const active = document.activeElement;
-        if (active instanceof Element && active.closest(CHILD_DISMISSIBLE_POPOVER_SELECTOR)) {
+        const childPop =
+          active instanceof Element ? active.closest(CHILD_DISMISSIBLE_POPOVER_SELECTOR) : null;
+        if (childPop && childPop !== container && !childPop.contains(container)) {
           return;
         }
         const focusables = getVisibleFocusables(container);

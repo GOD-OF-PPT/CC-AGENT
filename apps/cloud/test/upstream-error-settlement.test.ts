@@ -4,7 +4,10 @@ import { describe, expect, it } from 'vitest';
 import { createDb } from '../src/db/index.js';
 import { hostEvents, hosts, projects, sessions, tasks, threadQueueItems } from '../src/db/schema.js';
 import type { HostHub } from '../src/hosts/hub.js';
-import { SessionService } from '../src/sessions/service.js';
+import {
+  detectTerminalUpstreamErrorText,
+  SessionService,
+} from '../src/sessions/service.js';
 
 type HostEventListener = (hostId: string, env: SequencedEventEnvelope) => Promise<void> | void;
 
@@ -346,6 +349,109 @@ describe('Upstream 503 / terminal error turn settlement', () => {
 
       const [retriedTask] = await db.select().from(tasks).where(eq(tasks.id, 't_stuck')).limit(1);
       expect(retriedTask?.status).toBe('running');
+    } finally {
+      sessionService.stop();
+      await dbHandle.close();
+    }
+  });
+
+  it('detects Antigravity 400 FAILED_PRECONDITION location banner emitted with turn:completed and settles session as failed', async () => {
+    expect(
+      detectTerminalUpstreamErrorText(
+        '\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n',
+      ),
+    ).toEqual({
+      kind: 'location_unsupported',
+      summary: 'FAILED_PRECONDITION (code 400): User location is not supported for the API use.',
+      harnessWide: true,
+    });
+    expect(detectTerminalUpstreamErrorText('Error: 429 Rate limit exceeded')).toEqual({
+      kind: 'rate_limit',
+      summary: 'Error: 429 Rate limit exceeded',
+      harnessWide: false,
+    });
+    // Normal coding prose discussing a 400 error MUST NOT be misclassified as an upstream failure
+    expect(
+      detectTerminalUpstreamErrorText(
+        `${'已完成诊断与修复说明。'.repeat(60)}\n我们在测试中验证了 FAILED_PRECONDITION (code 400): User location is not supported for the API use. 的处理逻辑。`,
+      ),
+    ).toBeNull();
+
+    const { db, dbHandle, sessionService, emitHostEvent } = await setupHarness();
+    try {
+      await db.insert(tasks).values({
+        id: 't_agy_geo',
+        projectId: 'prj_err_1',
+        hostId: 'h_err_1',
+        title: 'geo blocked antigravity turn',
+        description: 'test',
+        mode: 'main_dir',
+        worktreePath: 'E:/githome/demo',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        permissionLevel: 'L1',
+        status: 'running',
+      });
+      await db.insert(sessions).values({
+        id: 'ses_agy_geo',
+        taskId: 't_agy_geo',
+        hostId: 'h_err_1',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'xhigh',
+        permissionLevel: 'L1',
+        externalThreadId: 'agy_thread_geo',
+        status: 'running',
+      });
+      await db.insert(hostEvents).values([
+        {
+          id: 'ev_agy_u1',
+          hostId: 'h_err_1',
+          seq: 1,
+          taskId: 't_agy_geo',
+          sessionId: 'ses_agy_geo',
+          eventType: 'message',
+          payloadJson: { role: 'user', text: 'run test' },
+          createdAt: new Date(),
+        },
+        {
+          id: 'ev_agy_a1',
+          hostId: 'h_err_1',
+          seq: 2,
+          taskId: 't_agy_geo',
+          sessionId: 'ses_agy_geo',
+          eventType: 'message',
+          payloadJson: {
+            role: 'assistant',
+            text: '\n⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.\n',
+          },
+          createdAt: new Date(),
+        },
+      ]);
+
+      const settledStatuses: string[] = [];
+      sessionService.onTaskTurnSettled((info) => {
+        if (info.sessionId === 'ses_agy_geo') settledStatuses.push(info.status);
+      });
+
+      await emitHostEvent({
+        seq: 3,
+        taskId: 't_agy_geo',
+        sessionId: 'ses_agy_geo',
+        eventType: 'status',
+        payload: { status: 'idle', turn: 'completed' },
+      });
+
+      const [taskAfter] = await db.select().from(tasks).where(eq(tasks.id, 't_agy_geo')).limit(1);
+      const [sesAfter] = await db
+        .select()
+        .from(sessions)
+        .where(eq(sessions.id, 'ses_agy_geo'))
+        .limit(1);
+      expect(taskAfter?.status).toBe('failed');
+      expect(sesAfter?.status).toBe('failed');
+      expect(settledStatuses).toEqual(['failed']);
     } finally {
       sessionService.stop();
       await dbHandle.close();

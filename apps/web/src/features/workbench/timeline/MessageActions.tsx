@@ -14,6 +14,7 @@ import {
 import type { ComposerChipItem, ThreadCheckpointItem } from '../../../lib/api';
 import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import {
+  attachTouchScrollGuard,
   isFinePointerDevice,
   useBackDismiss,
   VISUAL_VIEWPORT_EVENT,
@@ -80,8 +81,14 @@ export function UserMessageActions({
   const busy = busyMode !== null;
   const disabledHintTimerRef = useRef<number | null>(null);
   const rewindWrapRef = useRef<HTMLDivElement | null>(null);
+  const rewindTriggerRef = useRef<HTMLButtonElement | null>(null);
   const rewindPopRef = useRef<HTMLDivElement | null>(null);
-  const [popPos, setPopPos] = useState<{ left: number; top: number; openBelow: boolean } | null>(null);
+  const [popPos, setPopPos] = useState<{
+    left: number;
+    top: number;
+    openBelow: boolean;
+    maxHeight: number;
+  } | null>(null);
 
   useBackDismiss(confirmOpen, () => {
     if (!busy) setConfirmOpen(false);
@@ -104,17 +111,31 @@ export function UserMessageActions({
     const update = () => {
       if (!rewindWrapRef.current) return;
       const rect = rewindWrapRef.current.getBoundingClientRect();
-      const popW = Math.min(286, window.innerWidth - 20);
-      const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.right - popW));
-      const openBelow = rect.top < 200;
-      const top = openBelow ? Math.min(window.innerHeight - 160, rect.bottom + 6) : Math.max(10, rect.top - 6);
-      setPopPos({ left, top, openBelow });
+      const vv = window.visualViewport;
+      const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+      const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+      const margin = 10;
+      const maxHeight = Math.max(120, vh - margin * 2);
+      const popRect = rewindPopRef.current?.getBoundingClientRect();
+      const popW = Math.min(286, vw - margin * 2);
+      const popH = Math.min(maxHeight, popRect && popRect.height > 20 ? Math.ceil(popRect.height) : 160);
+      const left = Math.max(margin, Math.min(vw - popW - margin, rect.right - popW));
+      const spaceAbove = rect.top - (offsetTop + margin) - 6;
+      const spaceBelow = offsetTop + vh - margin - rect.bottom - 6;
+      const openBelow = spaceAbove < popH && spaceBelow > spaceAbove;
+      const top = openBelow
+        ? Math.max(offsetTop + margin, Math.min(offsetTop + vh - margin - popH, rect.bottom + 6))
+        : Math.min(offsetTop + vh - margin, Math.max(offsetTop + margin + popH, rect.top - 6));
+      setPopPos({ left, top, openBelow, maxHeight });
     };
     update();
+    const raf = window.requestAnimationFrame(update);
     window.addEventListener('resize', update);
     window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
     window.addEventListener('scroll', update, true);
     return () => {
+      window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', update);
       window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
@@ -123,11 +144,23 @@ export function UserMessageActions({
 
   useEffect(() => {
     if (!confirmOpen && !disabledHint) return;
+    const focusRaf =
+      confirmOpen && isFinePointerDevice()
+        ? window.requestAnimationFrame(() => {
+            const firstBtn = rewindPopRef.current?.querySelector<HTMLButtonElement>('button:not([disabled])');
+            if (firstBtn) firstBtn.focus();
+            else rewindPopRef.current?.focus();
+          })
+        : null;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        if (confirmOpen && !busy) setConfirmOpen(false);
+        e.stopPropagation();
+        if (confirmOpen && !busy) {
+          setConfirmOpen(false);
+          window.requestAnimationFrame(() => rewindTriggerRef.current?.focus());
+        }
         if (disabledHint) setDisabledHint(null);
       }
     };
@@ -142,11 +175,16 @@ export function UserMessageActions({
         if (disabledHint) setDisabledHint(null);
       }
     };
-    window.addEventListener('keydown', onKey);
-    document.addEventListener('pointerdown', onPointerDown);
+    const detachTouch = rewindPopRef.current
+      ? attachTouchScrollGuard(rewindPopRef.current, { allowSelfVerticalScroll: true })
+      : undefined;
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
     return () => {
-      window.removeEventListener('keydown', onKey);
-      document.removeEventListener('pointerdown', onPointerDown);
+      if (focusRaf !== null) window.cancelAnimationFrame(focusRaf);
+      detachTouch?.();
+      window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, [confirmOpen, disabledHint, busy]);
 
@@ -226,6 +264,7 @@ export function UserMessageActions({
       {isTaskMode && onRewindAndEdit && (
         <div ref={rewindWrapRef} className="v3-rewind-inline-wrap">
           <button
+            ref={rewindTriggerRef}
             type="button"
             className={`v3-msg-act-btn v5-icon-act ${rewindDisabled ? 'is-disabled' : ''}`}
             aria-disabled={rewindDisabled}
@@ -279,6 +318,7 @@ export function UserMessageActions({
             createPortal(
               <div
                 ref={rewindPopRef}
+                tabIndex={-1}
                 className="v3-rewind-confirm-pop is-fixed-portal"
                 role="dialog"
                 aria-label="确认从此消息回退重编"
@@ -287,6 +327,7 @@ export function UserMessageActions({
                     ? {
                         left: popPos.left,
                         top: popPos.top,
+                        maxHeight: popPos.maxHeight,
                         transform: popPos.openBelow ? undefined : 'translateY(-100%)',
                       }
                     : { visibility: 'hidden' }
@@ -327,7 +368,10 @@ export function UserMessageActions({
                     type="button"
                     className="cc-mini-btn"
                     disabled={busy}
-                    onClick={() => setConfirmOpen(false)}
+                    onClick={() => {
+                      setConfirmOpen(false);
+                      window.requestAnimationFrame(() => rewindTriggerRef.current?.focus());
+                    }}
                   >
                     取消
                   </button>

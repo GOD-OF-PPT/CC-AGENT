@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowUpIcon,
   CheckIcon,
@@ -34,9 +34,11 @@ import {
   useBackDismiss,
 } from '../../lib/mobileTouch';
 import { formatUiError } from '../../lib/uiError';
-import { useModalFocus } from '../../lib/useModalFocus';
+import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
 
 type AddProjectTab = 'browse' | 'discover' | 'github';
+
+const TAB_ORDER: AddProjectTab[] = ['browse', 'discover', 'github'];
 
 interface AddProjectModalProps {
   open: boolean;
@@ -153,6 +155,7 @@ export function AddProjectModal({
   const [nameInput, setNameInput] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [dirFilter, setDirFilter] = useState('');
+  const [dirFilterFocused, setDirFilterFocused] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [openNewChatAfter, setOpenNewChatAfter] = useState(true);
 
@@ -166,6 +169,7 @@ export function AddProjectModal({
   const [ghLoading, setGhLoading] = useState(false);
   const [ghError, setGhError] = useState<string | null>(null);
   const [ghQuery, setGhQuery] = useState('');
+  const [ghQueryFocused, setGhQueryFocused] = useState(false);
   const [manualCloneInput, setManualCloneInput] = useState('');
 
   // Shared submit/error state
@@ -173,16 +177,27 @@ export function AddProjectModal({
   const [error, setError] = useState<string | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
 
+  const tabIdPrefix = useId();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const browseReqSeqRef = useRef(0);
   const ghReqSeqRef = useRef(0);
   const discoverReqSeqRef = useRef(0);
+  const submitInFlightRef = useRef(false);
+  const busyKeyRef = useRef<string | null>(null);
+  busyKeyRef.current = busyKey;
+  const tabRefs = useRef<Record<AddProjectTab, HTMLButtonElement | null>>({
+    browse: null,
+    discover: null,
+    github: null,
+  });
+  const dirFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const ghQueryInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
 
   const isDirty = Boolean(nameTouched || manualCloneInput.trim());
   const requestClose = useCallback(() => {
-    if (busyKey || discoverBusy) return;
+    if (busyKey || discoverBusy || submitInFlightRef.current) return;
     if (isDirty) {
       setDiscardOpen(true);
       return;
@@ -190,13 +205,45 @@ export function AddProjectModal({
     onClose();
   }, [busyKey, discoverBusy, isDirty, onClose]);
 
+  const selectTab = useCallback((next: AddProjectTab, focusTab = false) => {
+    setTab(next);
+    setError(null);
+    setDirFilterFocused(false);
+    setGhQueryFocused(false);
+    if (focusTab) {
+      tabRefs.current[next]?.focus();
+    }
+  }, []);
+
   useBackDismiss(open, requestClose, 'add-project-modal');
   useModalFocus({
-    open: open && !discardOpen,
+    open,
     containerRef: cardRef,
     canClose: !busyKey && !discoverBusy,
     onClose: requestClose,
   });
+
+  // Escape-to-clear for focused non-empty filter inputs (registered after useModalFocus)
+  useEffect(() => {
+    if (!open || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.key !== 'Escape' || e.defaultPrevented) return;
+      if (!isTopmostModalContainer(cardRef.current)) return;
+      if (tab === 'browse' && document.activeElement === dirFilterInputRef.current && dirFilter) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDirFilter('');
+        return;
+      }
+      if (tab === 'github' && document.activeElement === ghQueryInputRef.current && ghQuery) {
+        e.preventDefault();
+        e.stopPropagation();
+        setGhQuery('');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, tab, dirFilter, ghQuery]);
 
   const selectedHost = useMemo(
     () => activeHosts.find((h) => h.id === hostId) ?? activeHosts.find((h) => h.online) ?? activeHosts[0] ?? null,
@@ -209,10 +256,21 @@ export function AddProjectModal({
     [projects, selectedHost?.id],
   );
 
-  // Initialize when modal opens
+  // Initialize when modal opens; invalidate in-flight requests and reset transient flags when closed
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      browseReqSeqRef.current += 1;
+      ghReqSeqRef.current += 1;
+      discoverReqSeqRef.current += 1;
+      submitInFlightRef.current = false;
+      setDiscoverBusy(false);
+      setBrowseLoading(false);
+      setGhLoading(false);
+      setBusyKey(null);
+      setDiscardOpen(false);
+      setDirFilterFocused(false);
+      setGhQueryFocused(false);
       return;
     }
     if (wasOpenRef.current) return;
@@ -230,9 +288,11 @@ export function AddProjectModal({
     setDiscoverNotice(null);
     setDiscardOpen(false);
     setDirFilter('');
+    setDirFilterFocused(false);
     setNameTouched(false);
     setManualCloneInput('');
     setGhQuery('');
+    setGhQueryFocused(false);
   }, [open, defaultHostId, activeHosts]);
 
   // Touch scroll locks
@@ -243,7 +303,8 @@ export function AddProjectModal({
     if (cardRef.current) {
       cleanups.push(
         attachTouchScrollGuard(cardRef.current, {
-          verticalScrollSelectors: ['.cc-ap-body', '.cc-ap-list'],
+          verticalScrollSelectors: ['.cc-ap-list', '.cc-ap-body'],
+          horizontalScrollSelectors: ['.cc-ap-host-pills', '.cc-ap-tabs'],
           allowSelfVerticalScroll: true,
         }),
       );
@@ -287,15 +348,25 @@ export function AddProjectModal({
   // Auto-load root directory whenever modal opens or selected host changes
   useEffect(() => {
     if (!open || !selectedHost?.id) return;
+    browseReqSeqRef.current += 1;
     ghReqSeqRef.current += 1;
     discoverReqSeqRef.current += 1;
+    if (!busyKeyRef.current) {
+      submitInFlightRef.current = false;
+    }
     setBrowseData(null);
     setBrowseError(null);
+    setBrowseLoading(false);
+    setDiscoverBusy(false);
+    setDirFilter('');
+    setDirFilterFocused(false);
     setError(null);
     setGhRepos([]);
     setGhLoadedHostId(null);
     setGhError(null);
     setGhLoading(false);
+    setGhQuery('');
+    setGhQueryFocused(false);
     setPathInput(selectedHost.cloneRoot ?? '');
     setNameInput(deriveProjectNameFromPath(selectedHost.cloneRoot ?? ''));
     setNameTouched(false);
@@ -377,13 +448,14 @@ export function AddProjectModal({
   if (!open) return null;
 
   async function registerPath(targetPath: string, customName?: string, key = 'submit') {
-    if (!selectedHost) return;
+    if (!selectedHost || busyKey || discoverBusy || submitInFlightRef.current) return;
     const cleanPath = targetPath.trim();
     const cleanName = (customName ?? deriveProjectNameFromPath(cleanPath)).trim();
     if (!cleanPath || !cleanName) {
       setError('请先选择或输入有效的本地项目路径与项目名称。');
       return;
     }
+    submitInFlightRef.current = true;
     setBusyKey(key);
     setError(null);
     try {
@@ -398,21 +470,32 @@ export function AddProjectModal({
     } catch (err) {
       setError(formatUiError(err, '添加项目失败'));
     } finally {
+      submitInFlightRef.current = false;
       setBusyKey(null);
     }
   }
 
   async function handleConfirmCurrent(e: FormEvent) {
     e.preventDefault();
+    if (!selectedHost || busyKey || discoverBusy || submitInFlightRef.current) return;
+    if (!pathInput.trim() || !nameInput.trim()) {
+      setError('请先选择或输入有效的本地项目路径与项目名称。');
+      return;
+    }
     if (
       browseData?.currentRegisteredProjectId &&
       pathInput.trim() === browseData.currentPath
     ) {
       const existing = hostProjects.find((p) => p.id === browseData.currentRegisteredProjectId);
       if (existing) {
-        onSelectHost?.(existing.hostId);
-        onProjectAdded({ ...existing, alreadyExisted: true }, { openNewChat: openNewChatAfter });
-        onClose();
+        submitInFlightRef.current = true;
+        try {
+          onSelectHost?.(existing.hostId);
+          onProjectAdded({ ...existing, alreadyExisted: true }, { openNewChat: openNewChatAfter });
+          onClose();
+        } finally {
+          submitInFlightRef.current = false;
+        }
         return;
       }
     }
@@ -420,23 +503,30 @@ export function AddProjectModal({
   }
 
   async function handleOpenExistingEntry(entry: HostBrowseDirEntry) {
+    if (busyKey || discoverBusy || submitInFlightRef.current) return;
     const existing = entry.projectId
       ? projects.find((p) => p.id === entry.projectId)
       : undefined;
     if (existing) {
-      onSelectHost?.(existing.hostId);
-      onProjectAdded(
-        { ...existing, alreadyExisted: true },
-        { openNewChat: openedFromNewSession ? true : openNewChatAfter },
-      );
-      onClose();
+      submitInFlightRef.current = true;
+      try {
+        onSelectHost?.(existing.hostId);
+        onProjectAdded(
+          { ...existing, alreadyExisted: true },
+          { openNewChat: openedFromNewSession ? true : openNewChatAfter },
+        );
+        onClose();
+      } finally {
+        submitInFlightRef.current = false;
+      }
     } else {
       await registerPath(entry.path, entry.name, `entry:${entry.path}`);
     }
   }
 
   async function handleRunDiscover() {
-    if (!selectedHost) return;
+    if (!selectedHost || !selectedHost.online || busyKey || discoverBusy || submitInFlightRef.current) return;
+    submitInFlightRef.current = true;
     const reqSeq = ++discoverReqSeqRef.current;
     const targetHostId = selectedHost.id;
     const targetHostName = selectedHost.name;
@@ -461,13 +551,15 @@ export function AddProjectModal({
       setError(formatUiError(err, '扫描宿主机项目失败'));
     } finally {
       if (discoverReqSeqRef.current === reqSeq) {
+        submitInFlightRef.current = false;
         setDiscoverBusy(false);
       }
     }
   }
 
   async function handleCloneRepo(item: { nameWithOwner: string; cloneUrl?: string; repoName?: string }, key: string) {
-    if (!selectedHost) return;
+    if (!selectedHost || busyKey || discoverBusy || submitInFlightRef.current) return;
+    submitInFlightRef.current = true;
     setBusyKey(key);
     setError(null);
     try {
@@ -483,12 +575,14 @@ export function AddProjectModal({
     } catch (err) {
       setError(formatUiError(err, '克隆 GitHub 仓库失败'));
     } finally {
+      submitInFlightRef.current = false;
       setBusyKey(null);
     }
   }
 
   async function handleManualCloneSubmit(e: FormEvent) {
     e.preventDefault();
+    if (!selectedHost || !selectedHost.online || busyKey || discoverBusy || submitInFlightRef.current) return;
     const parsed = parseRepoInputForClone(manualCloneInput);
     if (!parsed) {
       setError('请输入有效的仓库标识（如 owner/repo 或 https://github.com/owner/repo.git）。');
@@ -497,6 +591,7 @@ export function AddProjectModal({
     await handleCloneRepo(parsed, 'manual-clone');
   }
 
+  const isActionBusy = Boolean(busyKey) || discoverBusy;
   const currentIsAlreadyRegistered = Boolean(
     browseData?.currentRegisteredProjectId && pathInput.trim() === browseData.currentPath,
   );
@@ -509,7 +604,7 @@ export function AddProjectModal({
       aria-label="新建项目"
       className="v3-modal-backdrop cc-ap-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busyKey && !discoverBusy) requestClose();
+        if (e.target === e.currentTarget && !isActionBusy && !submitInFlightRef.current) requestClose();
       }}
     >
       <div ref={cardRef} className="v3-modal-card wide cc-ap-card" tabIndex={-1}>
@@ -531,7 +626,7 @@ export function AddProjectModal({
             className="v3-modal-close-btn"
             title="关闭 (Esc)"
             aria-label="关闭"
-            disabled={Boolean(busyKey) || discoverBusy}
+            disabled={isActionBusy}
             onClick={requestClose}
           >
             <CloseIcon size={15} />
@@ -556,6 +651,7 @@ export function AddProjectModal({
                       type="button"
                       className={`cc-new-harness-pill ${active ? 'active' : ''}`}
                       aria-pressed={active}
+                      disabled={Boolean(busyKey)}
                       onClick={() => {
                         setHostId(h.id);
                         onSelectHost?.(h.id);
@@ -576,54 +672,67 @@ export function AddProjectModal({
             role="tablist"
             aria-label="新增项目方式"
             onKeyDown={(e) => {
-              const order: AddProjectTab[] = ['browse', 'discover', 'github'];
-              const idx = order.indexOf(tab);
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              const idx = TAB_ORDER.indexOf(tab);
               if (e.key === 'ArrowRight') {
                 e.preventDefault();
-                setTab(order[(idx + 1) % order.length]!);
-                setError(null);
+                selectTab(TAB_ORDER[(idx + 1) % TAB_ORDER.length]!, true);
               } else if (e.key === 'ArrowLeft') {
                 e.preventDefault();
-                setTab(order[(idx - 1 + order.length) % order.length]!);
-                setError(null);
+                selectTab(TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length]!, true);
+              } else if (e.key === 'Home') {
+                e.preventDefault();
+                selectTab(TAB_ORDER[0]!, true);
+              } else if (e.key === 'End') {
+                e.preventDefault();
+                selectTab(TAB_ORDER[TAB_ORDER.length - 1]!, true);
               }
             }}
           >
             <button
+              ref={(el) => {
+                tabRefs.current.browse = el;
+              }}
+              id={`${tabIdPrefix}-tab-browse`}
               type="button"
               role="tab"
               aria-selected={tab === 'browse'}
+              aria-controls={selectedHost ? `${tabIdPrefix}-panel-browse` : undefined}
+              tabIndex={tab === 'browse' ? 0 : -1}
               className={tab === 'browse' ? 'active' : ''}
-              onClick={() => {
-                setTab('browse');
-                setError(null);
-              }}
+              onClick={() => selectTab('browse')}
             >
               <FolderIcon size={13} />
               <span>浏览本机目录</span>
             </button>
             <button
+              ref={(el) => {
+                tabRefs.current.discover = el;
+              }}
+              id={`${tabIdPrefix}-tab-discover`}
               type="button"
               role="tab"
               aria-selected={tab === 'discover'}
+              aria-controls={selectedHost ? `${tabIdPrefix}-panel-discover` : undefined}
+              tabIndex={tab === 'discover' ? 0 : -1}
               className={tab === 'discover' ? 'active' : ''}
-              onClick={() => {
-                setTab('discover');
-                setError(null);
-              }}
+              onClick={() => selectTab('discover')}
             >
               <ZapIcon size={13} />
               <span>一键扫描发现</span>
             </button>
             <button
+              ref={(el) => {
+                tabRefs.current.github = el;
+              }}
+              id={`${tabIdPrefix}-tab-github`}
               type="button"
               role="tab"
               aria-selected={tab === 'github'}
+              aria-controls={selectedHost ? `${tabIdPrefix}-panel-github` : undefined}
+              tabIndex={tab === 'github' ? 0 : -1}
               className={tab === 'github' ? 'active' : ''}
-              onClick={() => {
-                setTab('github');
-                setError(null);
-              }}
+              onClick={() => selectTab('github')}
             >
               <GlobeIcon size={13} />
               <span>从 GitHub 克隆</span>
@@ -643,7 +752,12 @@ export function AddProjectModal({
               暂无已配对宿主机，请先前往「设置 → 宿主机」生成配对码并运行 <code>cc-host pair</code>。
             </div>
           ) : tab === 'browse' ? (
-            <div className="cc-ap-browse">
+            <div
+              className="cc-ap-browse"
+              role="tabpanel"
+              id={`${tabIdPrefix}-panel-browse`}
+              aria-labelledby={`${tabIdPrefix}-tab-browse`}
+            >
               {/* Quick roots */}
               {browseData && browseData.quickRoots.length > 0 && (
                 <div className="cc-ap-quick-roots">
@@ -760,7 +874,23 @@ export function AddProjectModal({
 
               {browseError && (
                 <div style={{ margin: '6px 0' }}>
-                  <Banner tone="amber">{browseError}</Banner>
+                  <Banner
+                    tone="amber"
+                    action={
+                      selectedHost.online ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={browseLoading}
+                          onClick={() => void loadDirectory(selectedHost.id, pathInput.trim() || browseData?.currentPath || undefined)}
+                        >
+                          重试
+                        </Button>
+                      ) : undefined
+                    }
+                  >
+                    {browseError}
+                  </Banner>
                 </div>
               )}
 
@@ -770,9 +900,13 @@ export function AddProjectModal({
                   <div className="cc-ap-search-wrap">
                     <SearchIcon size={12} className="cc-ap-search-ic" />
                     <input
+                      ref={dirFilterInputRef}
                       className="cc-ap-search-input"
                       value={dirFilter}
                       onChange={(e) => setDirFilter(e.target.value)}
+                      onFocus={() => setDirFilterFocused(true)}
+                      onBlur={() => setDirFilterFocused(false)}
+                      data-escape-trap={tab === 'browse' && dirFilterFocused && Boolean(dirFilter) ? 'true' : undefined}
                       placeholder="过滤当前目录下的子文件夹…"
                       aria-label="过滤子文件夹"
                     />
@@ -781,7 +915,10 @@ export function AddProjectModal({
                         type="button"
                         className="v4-search-clear-btn"
                         aria-label="清空子文件夹筛选"
-                        onClick={() => setDirFilter('')}
+                        onClick={() => {
+                          setDirFilter('');
+                          dirFilterInputRef.current?.focus();
+                        }}
                       >
                         <CloseIcon size={10} />
                       </button>
@@ -828,22 +965,28 @@ export function AddProjectModal({
                           title={`进入 ${entry.path}`}
                         >
                           <FolderIcon size={14} className="cc-ap-dir-ic" />
-                          <span className="cc-ap-dir-name mono">{entry.name}</span>
-                          {entry.markers.length > 0 && (
-                            <span className="cc-ap-dir-markers">
-                              {entry.markers.map((m) => (
-                                <span key={m} className="cc-ap-marker-tag">
-                                  {m}
-                                </span>
-                              ))}
-                            </span>
-                          )}
-                          {entry.alreadyRegistered && (
-                            <span className="cc-ap-registered-pill">
-                              <CheckIcon size={10} />
-                              <span>已添加</span>
-                            </span>
-                          )}
+                          <span className="cc-ap-dir-info">
+                            <span className="cc-ap-dir-name mono">{entry.name}</span>
+                            {(entry.markers.length > 0 || entry.alreadyRegistered) && (
+                              <span className="cc-ap-dir-meta">
+                                {entry.markers.length > 0 && (
+                                  <span className="cc-ap-dir-markers">
+                                    {entry.markers.map((m) => (
+                                      <span key={m} className="cc-ap-marker-tag">
+                                        {m}
+                                      </span>
+                                    ))}
+                                  </span>
+                                )}
+                                {entry.alreadyRegistered && (
+                                  <span className="cc-ap-registered-pill">
+                                    <CheckIcon size={10} />
+                                    <span>已添加</span>
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </span>
                           <ChevronRightIcon size={12} style={{ marginLeft: 'auto', color: 'var(--quiet)', flexShrink: 0 }} aria-hidden="true" />
                         </button>
                         <div className="cc-ap-dir-actions">
@@ -852,7 +995,7 @@ export function AddProjectModal({
                               type="button"
                               size="sm"
                               variant="ghost"
-                              disabled={Boolean(busyKey)}
+                              disabled={isActionBusy}
                               onClick={() => void handleOpenExistingEntry(entry)}
                             >
                               去对话
@@ -862,7 +1005,7 @@ export function AddProjectModal({
                               type="button"
                               size="sm"
                               variant="primary"
-                              disabled={Boolean(busyKey)}
+                              disabled={isActionBusy}
                               onClick={() => void registerPath(entry.path, entry.name, `entry:${entry.path}`)}
                             >
                               {rowBusy ? '添加中…' : '选为项目'}
@@ -876,7 +1019,12 @@ export function AddProjectModal({
               </div>
             </div>
           ) : tab === 'discover' ? (
-            <div className="cc-ap-discover">
+            <div
+              className="cc-ap-discover"
+              role="tabpanel"
+              id={`${tabIdPrefix}-panel-discover`}
+              aria-labelledby={`${tabIdPrefix}-tab-discover`}
+            >
               <div className="cc-ap-discover-hero">
                 <div className="cc-ap-discover-copy">
                   <strong>自动扫描 {selectedHost.name} 本地工作区</strong>
@@ -889,7 +1037,7 @@ export function AddProjectModal({
                 <Button
                   type="button"
                   variant="primary"
-                  disabled={!selectedHost.online || discoverBusy}
+                  disabled={!selectedHost.online || isActionBusy}
                   onClick={() => void handleRunDiscover()}
                 >
                   <RefreshIcon size={13} className={discoverBusy ? 'v5-spin' : undefined} />
@@ -922,10 +1070,17 @@ export function AddProjectModal({
                           type="button"
                           size="sm"
                           variant="ghost"
+                          disabled={isActionBusy}
                           onClick={() => {
-                            onSelectHost?.(p.hostId);
-                            onProjectAdded({ ...p, alreadyExisted: true }, { openNewChat: true });
-                            onClose();
+                            if (busyKey || discoverBusy || submitInFlightRef.current) return;
+                            submitInFlightRef.current = true;
+                            try {
+                              onSelectHost?.(p.hostId);
+                              onProjectAdded({ ...p, alreadyExisted: true }, { openNewChat: true });
+                              onClose();
+                            } finally {
+                              submitInFlightRef.current = false;
+                            }
                           }}
                         >
                           去对话
@@ -937,21 +1092,31 @@ export function AddProjectModal({
               </div>
             </div>
           ) : (
-            <div className="cc-ap-github">
-              <form onSubmit={handleManualCloneSubmit} className="cc-ap-manual-clone">
+            <div
+              className="cc-ap-github"
+              role="tabpanel"
+              id={`${tabIdPrefix}-panel-github`}
+              aria-labelledby={`${tabIdPrefix}-tab-github`}
+            >
+              <form noValidate onSubmit={handleManualCloneSubmit} className="cc-ap-manual-clone">
                 <input
-                  className="cc-input mono"
-                  style={{ minHeight: 34, fontSize: 12 }}
+                  className="cc-input mono cc-ap-manual-clone-input"
                   value={manualCloneInput}
                   onChange={(e) => setManualCloneInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                      e.preventDefault();
+                    }
+                  }}
                   placeholder="直接输入 owner/repo 或 Git URL（将克隆至宿主机托管目录）"
-                  disabled={!selectedHost.online || Boolean(busyKey)}
+                  aria-label="Git 仓库地址或 owner/repo"
+                  disabled={!selectedHost.online || isActionBusy}
                 />
                 <Button
                   type="submit"
                   size="sm"
                   variant="primary"
-                  disabled={!selectedHost.online || Boolean(busyKey) || !manualCloneInput.trim()}
+                  disabled={!selectedHost.online || isActionBusy || !manualCloneInput.trim()}
                 >
                   <DownloadIcon size={12} />
                   <span>{busyKey === 'manual-clone' ? '克隆中…' : '克隆'}</span>
@@ -962,9 +1127,13 @@ export function AddProjectModal({
                 <div className="cc-ap-search-wrap">
                   <SearchIcon size={12} className="cc-ap-search-ic" />
                   <input
+                    ref={ghQueryInputRef}
                     className="cc-ap-search-input"
                     value={ghQuery}
                     onChange={(e) => setGhQuery(e.target.value)}
+                    onFocus={() => setGhQueryFocused(true)}
+                    onBlur={() => setGhQueryFocused(false)}
+                    data-escape-trap={tab === 'github' && ghQueryFocused && Boolean(ghQuery) ? 'true' : undefined}
                     placeholder="搜索你的 GitHub 仓库…"
                     aria-label="搜索 GitHub 仓库"
                   />
@@ -973,7 +1142,10 @@ export function AddProjectModal({
                       type="button"
                       className="v4-search-clear-btn"
                       aria-label="清空仓库搜索"
-                      onClick={() => setGhQuery('')}
+                      onClick={() => {
+                        setGhQuery('');
+                        ghQueryInputRef.current?.focus();
+                      }}
                     >
                       <CloseIcon size={10} />
                     </button>
@@ -996,7 +1168,7 @@ export function AddProjectModal({
                 </span>
                 <button
                   type="button"
-                  className="cc-mini-btn"
+                  className="cc-mini-btn cc-ap-icon-btn"
                   title="重新拉取 GitHub 仓库"
                   aria-label="重新拉取 GitHub 仓库"
                   disabled={!selectedHost.online || ghLoading}
@@ -1063,7 +1235,7 @@ export function AddProjectModal({
                           type="button"
                           size="sm"
                           variant="primary"
-                          disabled={Boolean(busyKey)}
+                          disabled={isActionBusy}
                           onClick={() =>
                             void handleCloneRepo(
                               { nameWithOwner: repo.nameWithOwner, repoName: repo.name },
@@ -1084,18 +1256,22 @@ export function AddProjectModal({
 
         {/* Pinned Footer outside scroll area so mobile never clips confirm CTA */}
         {selectedHost && tab === 'browse' && (
-          <form onSubmit={handleConfirmCurrent} className="cc-ap-confirm-bar cc-ap-pinned-footer">
+          <form noValidate onSubmit={handleConfirmCurrent} className="cc-ap-confirm-bar cc-ap-pinned-footer">
             <div className="cc-ap-confirm-fields">
               <label className="cc-ap-name-field">
                 <span className="cc-ap-field-label">项目名称</span>
                 <input
-                  className="cc-input"
-                  style={{ minHeight: 32, fontSize: 12.5 }}
-                  required
+                  className="cc-input cc-ap-name-input"
+                  aria-required="true"
                   value={nameInput}
                   onChange={(e) => {
                     setNameInput(e.target.value);
                     setNameTouched(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                      e.preventDefault();
+                    }
                   }}
                   placeholder="自动取文件夹名，可自定义"
                 />
@@ -1112,14 +1288,14 @@ export function AddProjectModal({
               )}
             </div>
             <div className="cc-ap-confirm-actions">
-              <Button type="button" size="sm" variant="ghost" disabled={Boolean(busyKey)} onClick={requestClose}>
+              <Button type="button" size="sm" variant="ghost" disabled={isActionBusy} onClick={requestClose}>
                 取消
               </Button>
               <Button
                 type="submit"
                 size="sm"
                 variant="primary"
-                disabled={Boolean(busyKey) || !pathInput.trim() || !nameInput.trim()}
+                disabled={isActionBusy || !pathInput.trim() || !nameInput.trim()}
               >
                 <PlusIcon size={12} />
                 <span>

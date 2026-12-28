@@ -388,6 +388,14 @@ func ReadFile(worktreePath, relPath string) (map[string]any, error) {
 		}, nil
 	}
 
+	// Reject non-image binary database/protobuf stores before reading megabytes into JSON.
+	lowTarget := strings.ToLower(target)
+	for _, binExt := range []string{".db", ".sqlite", ".sqlite3", ".pb", "-wal", "-shm", "-journal", ".wal", ".shm", ".journal"} {
+		if strings.HasSuffix(lowTarget, binExt) {
+			return nil, errors.New("binary file preview is not supported")
+		}
+	}
+
 	f, err := os.Open(target)
 	if err != nil {
 		return nil, err
@@ -396,7 +404,7 @@ func ReadFile(worktreePath, relPath string) (map[string]any, error) {
 
 	// Large JSONL transcript files: keep first 128KB (session_meta / opening prompt)
 	// + last 2MB (latest conversation turns & final report), aligned on newline boundaries.
-	if strings.HasSuffix(strings.ToLower(target), ".jsonl") {
+	if strings.HasSuffix(lowTarget, ".jsonl") {
 		const maxJsonlDirect = 2 * 1024 * 1024
 		if st.Size() <= maxJsonlDirect {
 			raw, err := io.ReadAll(f)
@@ -447,6 +455,13 @@ func ReadFile(worktreePath, relPath string) (map[string]any, error) {
 	truncated := st.Size() > maxBytes
 	buf := make([]byte, min(int(st.Size()), maxBytes))
 	n, _ := io.ReadFull(f, buf)
+	sampleLen := min(n, 512)
+	if sampleLen > 0 {
+		sample := buf[:sampleLen]
+		if bytes.HasPrefix(sample, []byte("SQLite format 3\x00")) || bytes.Count(sample, []byte{0}) >= 2 {
+			return nil, errors.New("binary file preview is not supported")
+		}
+	}
 	return map[string]any{
 		"path":      filepath.ToSlash(relPath),
 		"content":   string(buf[:n]),

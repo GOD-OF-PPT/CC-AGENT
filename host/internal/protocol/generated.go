@@ -806,6 +806,12 @@ type ExternalSessionSummary struct {
 	ActiveWriting bool `json:"activeWriting"`
 	Snippet string `json:"snippet,omitempty"`
 	FilePath string `json:"filePath,omitempty"`
+	FileSize int64 `json:"fileSize,omitempty"`
+}
+
+// ExternalScanCommand: Scan local external CLI session metadata on Host, optionally skipping full payload when fingerprint matches.
+type ExternalScanCommand struct {
+	IfNoneMatch string `json:"ifNoneMatch,omitempty"`
 }
 
 // ExternalReadCommand: Directly read a local external CLI session transcript on Host without guessing directory paths.
@@ -815,6 +821,7 @@ type ExternalReadCommand struct {
 	FilePath string `json:"filePath,omitempty"`
 	MaxBytes int64 `json:"maxBytes,omitempty"`
 	EndOffset int64 `json:"endOffset,omitempty"`
+	SkipHead bool `json:"skipHead,omitempty"`
 }
 
 // ExternalCheckLockCommand: Check whether a local external session file is currently actively written before takeover.

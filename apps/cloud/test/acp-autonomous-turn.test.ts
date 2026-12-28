@@ -1,7 +1,7 @@
 import { desc, eq } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
 import { createDb } from '../src/db/index.js';
-import { hosts, projects, sessions, tasks } from '../src/db/schema.js';
+import { hostEvents, hosts, projects, sessions, tasks } from '../src/db/schema.js';
 import { HostHub } from '../src/hosts/hub.js';
 import { SessionService } from '../src/sessions/service.js';
 
@@ -297,6 +297,56 @@ describe('ACP autonomous post-idle wakeups, idle session.send status sync, and l
       const [tRow] = await dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId));
       expect(sRow?.status).toBe('released');
       expect(tRow?.status).toBe('review');
+    } finally {
+      sessionService.stop();
+      await dbHandle.close();
+    }
+  });
+
+  it('hasRecentLiveSessionActivity orders host_events chronologically rather than by random UUID id', async () => {
+    const dbHandle = await createDb('memory://');
+    await dbHandle.ensureSchema();
+    const hub = new HostHub(dbHandle.db);
+    const sessionService = new SessionService(dbHandle.db, hub, {
+      acpIdleReleaseMs: 0,
+      acpExtendedQuietDefaultMs: 60_000,
+    });
+    try {
+      const { hostId, taskId, sessionId } = await seedDroidTaskFixture(dbHandle, 'chrono', {
+        sessionStatus: 'running',
+        taskStatus: 'running',
+      });
+
+      const now = Date.now();
+      // Insert an old event with a lexicographically LARGER UUID id and a fresh event with a SMALLER id.
+      // Ordering by `desc(hostEvents.id)` would pick the stale row and falsely report inactivity.
+      await dbHandle.db.insert(hostEvents).values([
+        {
+          id: 'hev_ffffffff-ffff-4fff-8fff-ffffffffffff',
+          hostId,
+          seq: 1,
+          taskId,
+          sessionId,
+          eventType: 'tool_call',
+          payloadJson: { callId: 'old_call', toolName: 'Read' },
+          createdAt: new Date(now - 10 * 60_000),
+        },
+        {
+          id: 'hev_00000000-0000-4000-8000-000000000001',
+          hostId,
+          seq: 2,
+          taskId,
+          sessionId,
+          eventType: 'tool_call',
+          payloadJson: { callId: 'fresh_call', toolName: 'Execute' },
+          createdAt: new Date(now - 2_000),
+        },
+      ]);
+
+      const hasRecent = await (
+        sessionService as unknown as { hasRecentLiveSessionActivity: (sid: string) => Promise<boolean> }
+      ).hasRecentLiveSessionActivity(sessionId);
+      expect(hasRecent).toBe(true);
     } finally {
       sessionService.stop();
       await dbHandle.close();

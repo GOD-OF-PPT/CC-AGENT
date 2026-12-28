@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type TouchEvent as ReactTouchEvent,
 } from 'react';
@@ -179,7 +180,13 @@ export function ThreadSidebar({
   const [ctxMenu, setCtxMenu] = useState<{ item: UnifiedSessionItem; x: number; y: number } | null>(null);
   const [draggingThreadKey, setDraggingThreadKey] = useState<string | null>(null);
   const [dropZoneHover, setDropZoneHover] = useState<'pinned' | 'active' | 'settled' | null>(null);
+  const sidebarAsideRef = useRef<HTMLElement | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const ctxTriggerRef = useRef<HTMLElement | null>(null);
+  const snoozeMenuRef = useRef<HTMLDivElement | null>(null);
+  const snoozeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const onCloseMobileDrawerRef = useRef(onCloseMobileDrawer);
+  onCloseMobileDrawerRef.current = onCloseMobileDrawer;
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [desktopFiltersOpen, setDesktopFiltersOpen] = useState(false);
   const drawerSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
@@ -321,9 +328,161 @@ export function ThreadSidebar({
     return () => window.clearInterval(timer);
   }, []);
 
+  function handlePopupMenuKeyDown(
+    e: ReactKeyboardEvent<HTMLDivElement>,
+    menuEl: HTMLDivElement | null,
+    onClose: () => void,
+    restoreFocusEl?: HTMLElement | null,
+  ) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      onClose();
+      restoreFocusEl?.focus();
+      return;
+    }
+    if (
+      e.key !== 'ArrowDown' &&
+      e.key !== 'ArrowUp' &&
+      e.key !== 'Home' &&
+      e.key !== 'End'
+    ) {
+      return;
+    }
+    if (!menuEl) return;
+    const items = Array.from(
+      menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const curIdx = items.findIndex((el) => el === document.activeElement);
+    let nextIdx = 0;
+    if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = items.length - 1;
+    } else if (e.key === 'ArrowDown') {
+      nextIdx = curIdx >= 0 ? (curIdx + 1) % items.length : 0;
+    } else {
+      nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
+    }
+    items[nextIdx]?.focus();
+  }
+
+  // Native left-swipe-to-close + touch scroll containment on mobile drawer (order guarantees swipe & long-press cancel run before stopPropagation)
+  useEffect(() => {
+    const el = sidebarAsideRef.current;
+    if (!el || !isMobileTouch || collapsed) {
+      drawerSwipeRef.current = null;
+      return;
+    }
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (!e.touches) {
+        drawerSwipeRef.current = null;
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (e.touches.length !== 1) {
+        drawerSwipeRef.current = null;
+        cancelRowLongPress();
+        return;
+      }
+      const target = e.target instanceof Element ? e.target : null;
+      if (
+        target?.closest(
+          'input, textarea, select, [contenteditable="true"], [contenteditable=""], [data-no-drawer-swipe]',
+        )
+      ) {
+        drawerSwipeRef.current = null;
+        return;
+      }
+      const hostStrip = target?.closest<HTMLElement>('.v3-sidebar-host-filter');
+      if (hostStrip && hostStrip.scrollWidth > hostStrip.clientWidth + 1) {
+        drawerSwipeRef.current = null;
+        return;
+      }
+      const t = e.touches[0];
+      if (!t) return;
+      drawerSwipeRef.current = { x: t.clientX, y: t.clientY, active: true };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!e.touches) {
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (e.touches.length !== 1) {
+        cancelRowLongPress();
+        return;
+      }
+      const t = e.touches[0];
+      if (!t) return;
+      if (rowLongPressTimerRef.current && rowLongPressOriginRef.current) {
+        if (
+          Math.hypot(
+            t.clientX - rowLongPressOriginRef.current.x,
+            t.clientY - rowLongPressOriginRef.current.y,
+          ) > 10
+        ) {
+          cancelRowLongPress();
+        }
+      }
+      const s = drawerSwipeRef.current;
+      if (!s || !s.active) return;
+      const dx = t.clientX - s.x;
+      const dy = Math.abs(t.clientY - s.y);
+      if (dy > 30 && dy > Math.abs(dx)) {
+        s.active = false;
+        return;
+      }
+      if (dx <= -56 && dy < 32) {
+        s.active = false;
+        cancelRowLongPress();
+        onCloseMobileDrawerRef.current?.();
+      }
+    };
+
+    const onTouchEnd = () => {
+      drawerSwipeRef.current = null;
+      cancelRowLongPress();
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+
+    const detachTouchGuard = attachTouchScrollGuard(el, {
+      verticalScrollSelectors: ['.v3-sidebar-scroll', '.v3-header-popover-list', '.v4-rail-popover'],
+      horizontalScrollSelectors: ['.v3-sidebar-host-filter'],
+      allowSelfVerticalScroll: true,
+    });
+
+    return () => {
+      drawerSwipeRef.current = null;
+      cancelRowLongPress();
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+      detachTouchGuard();
+    };
+  }, [isMobileTouch, collapsed]);
+
   useEffect(() => {
     if (!snoozeMenuKey) return;
-    const onDown = () => {
+    const raf = window.requestAnimationFrame(() => {
+      const first = snoozeMenuRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      );
+      first?.focus();
+    });
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && (snoozeMenuRef.current?.contains(target) || snoozeTriggerRef.current?.contains(target))) {
+        return;
+      }
       setSnoozeMenuKey(null);
       setSnoozeMenuPos(null);
     };
@@ -334,19 +493,33 @@ export function ThreadSidebar({
         e.stopPropagation();
         setSnoozeMenuKey(null);
         setSnoozeMenuPos(null);
+        snoozeTriggerRef.current?.focus();
       }
     };
-    window.addEventListener('pointerdown', onDown);
+    const onResize = () => {
+      setSnoozeMenuKey(null);
+      setSnoozeMenuPos(null);
+    };
+    document.addEventListener('pointerdown', onDown, true);
     window.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', onResize);
     return () => {
-      window.removeEventListener('pointerdown', onDown);
+      window.cancelAnimationFrame(raf);
+      document.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', onResize);
     };
   }, [snoozeMenuKey]);
 
   // Close desktop right-click context menu on outside pointerdown, Escape, or resize
   useEffect(() => {
     if (!ctxMenu) return;
+    const raf = window.requestAnimationFrame(() => {
+      const first = ctxMenuRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      );
+      first?.focus();
+    });
     const onDown = (e: PointerEvent) => {
       if (ctxMenuRef.current && ctxMenuRef.current.contains(e.target as Node)) return;
       setCtxMenu(null);
@@ -357,6 +530,7 @@ export function ThreadSidebar({
         e.preventDefault();
         e.stopPropagation();
         setCtxMenu(null);
+        ctxTriggerRef.current?.focus();
       }
     };
     const onResize = () => setCtxMenu(null);
@@ -364,6 +538,7 @@ export function ThreadSidebar({
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
+      window.cancelAnimationFrame(raf);
       document.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);
@@ -767,6 +942,9 @@ export function ThreadSidebar({
           if (isRenaming) return;
           e.preventDefault();
           e.stopPropagation();
+          ctxTriggerRef.current = e.currentTarget;
+          setSnoozeMenuKey(null);
+          setSnoozeMenuPos(null);
           const menuW = 204;
           const menuH = 250;
           const x = Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX));
@@ -794,6 +972,8 @@ export function ThreadSidebar({
         }}
         onKeyDown={(e) => {
           if (isRenaming) return;
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.target !== e.currentTarget) return;
           if (e.key === 'F2' && onRenameSession) {
             e.preventDefault();
             startRename(item);
@@ -823,7 +1003,7 @@ export function ThreadSidebar({
           onDropFilesOnSession(item, files);
           onCloseMobileDrawer?.();
         }}
-        title={isDragTarget ? `松手将文件附加到「${item.title}」` : item.title}
+        title={isDragTarget ? `松手将文件附加到「${item.title}」` : undefined}
       >
         <div className="v3-thread-glyph">{renderGlyph(item)}</div>
         <div className="v3-thread-body">
@@ -852,7 +1032,7 @@ export function ThreadSidebar({
                 }}
               />
             ) : (
-              <span className="v3-thread-title">{item.title}</span>
+              <span className="v3-thread-title" title={item.title}>{item.title}</span>
             )}
             <span className="v3-thread-time" title={formatFullTimestamp(item.updatedAt)}>
               {formatShortTime(item.updatedAt)}
@@ -986,6 +1166,7 @@ export function ThreadSidebar({
                 type="button"
                 className="v3-thread-action-btn"
                 title="重命名 (双击或 F2)"
+                aria-label={`重命名会话「${item.title}」`}
                 onClick={(e) => {
                   e.stopPropagation();
                   startRename(item);
@@ -998,6 +1179,8 @@ export function ThreadSidebar({
               type="button"
               className="v3-thread-action-btn"
               title={item.pinned ? '取消置顶' : '置顶会话'}
+              aria-label={item.pinned ? `取消置顶会话「${item.title}」` : `置顶会话「${item.title}」`}
+              aria-pressed={item.pinned}
               onClick={(e) => {
                 e.stopPropagation();
                 onTogglePin(item);
@@ -1016,12 +1199,17 @@ export function ThreadSidebar({
                   type="button"
                   className={`v3-thread-action-btn ${isSnoozed ? 'active' : ''}`}
                   title={isSnoozed ? '管理延后提醒' : '延后提醒 Snooze（遇审批/报错自动唤醒）'}
+                  aria-label={isSnoozed ? `管理延后提醒「${item.title}」` : `延后提醒「${item.title}」`}
+                  aria-haspopup="menu"
+                  aria-expanded={snoozeMenuKey === item.key}
                   onClick={(e) => {
                     if (snoozeMenuKey === item.key) {
                       setSnoozeMenuKey(null);
                       setSnoozeMenuPos(null);
                       return;
                     }
+                    snoozeTriggerRef.current = e.currentTarget;
+                    setCtxMenu(null);
                     const rect = e.currentTarget.getBoundingClientRect();
                     const menuW = 148;
                     const menuH = isSnoozed ? 148 : 114;
@@ -1039,8 +1227,10 @@ export function ThreadSidebar({
                   typeof document !== 'undefined' &&
                   createPortal(
                     <div
+                      ref={snoozeMenuRef}
                       className="v3-snooze-menu is-portaled"
                       role="menu"
+                      aria-label="延后提醒选项"
                       style={{
                         position: 'fixed',
                         left: snoozeMenuPos.left,
@@ -1051,9 +1241,21 @@ export function ThreadSidebar({
                       onPointerDown={(e) => e.stopPropagation()}
                       onMouseDown={(e) => e.stopPropagation()}
                       onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) =>
+                        handlePopupMenuKeyDown(
+                          e,
+                          snoozeMenuRef.current,
+                          () => {
+                            setSnoozeMenuKey(null);
+                            setSnoozeMenuPos(null);
+                          },
+                          snoozeTriggerRef.current,
+                        )
+                      }
                     >
                       <button
                         type="button"
+                        role="menuitem"
                         onClick={() => {
                           onSnoozeSession(item, Date.now() + 60 * 60 * 1000);
                           setSnoozeMenuKey(null);
@@ -1064,6 +1266,7 @@ export function ThreadSidebar({
                       </button>
                       <button
                         type="button"
+                        role="menuitem"
                         onClick={() => {
                           onSnoozeSession(item, nextMorning9AmMs());
                           setSnoozeMenuKey(null);
@@ -1074,6 +1277,7 @@ export function ThreadSidebar({
                       </button>
                       <button
                         type="button"
+                        role="menuitem"
                         onClick={() => {
                           onSnoozeSession(item, 0);
                           setSnoozeMenuKey(null);
@@ -1085,6 +1289,7 @@ export function ThreadSidebar({
                       {isSnoozed && (
                         <button
                           type="button"
+                          role="menuitem"
                           onClick={() => {
                             onSnoozeSession(item, null);
                             setSnoozeMenuKey(null);
@@ -1103,6 +1308,7 @@ export function ThreadSidebar({
               type="button"
               className="v3-thread-action-btn"
               title={isSettled ? '恢复到活跃' : `结案 Settle (5s 可 ${formatShortcutForOs('⌘Z')} 撤销)`}
+              aria-label={isSettled ? `恢复会话「${item.title}」到活跃` : `结案会话「${item.title}」`}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleSettle(item);
@@ -1161,38 +1367,11 @@ export function ThreadSidebar({
 
   return (
     <aside
+      ref={sidebarAsideRef}
       data-workspace-area="sidebar"
       className={`v3-sidebar ${collapsed ? 'collapsed' : ''}`}
       style={!collapsed && width ? { width } : undefined}
       aria-label="会话列表"
-      onTouchStart={(e) => {
-        if (!isMobileTouch || collapsed || e.touches.length !== 1) return;
-        const t = e.touches[0];
-        if (!t) return;
-        drawerSwipeRef.current = { x: t.clientX, y: t.clientY, active: true };
-      }}
-      onTouchMove={(e) => {
-        const s = drawerSwipeRef.current;
-        if (!s || !s.active || e.touches.length !== 1) return;
-        const t = e.touches[0];
-        if (!t) return;
-        const dx = t.clientX - s.x;
-        const dy = Math.abs(t.clientY - s.y);
-        if (dy > 30 && dy > Math.abs(dx)) {
-          s.active = false;
-          return;
-        }
-        if (dx <= -56 && dy < 32) {
-          s.active = false;
-          onCloseMobileDrawer?.();
-        }
-      }}
-      onTouchEnd={() => {
-        drawerSwipeRef.current = null;
-      }}
-      onTouchCancel={() => {
-        drawerSwipeRef.current = null;
-      }}
     >
       {headerSlot && <div className="v4-sidebar-header-slot">{headerSlot}</div>}
       <div className="v3-sidebar-controls v5-sidebar-controls">
@@ -1217,7 +1396,7 @@ export function ThreadSidebar({
             aria-label="新建项目"
             onClick={triggerAddProject}
           >
-            {isMobileTouch ? <PlusIcon size={13} /> : <FolderIcon size={14} />}
+            <FolderIcon size={14} />
             <span className="cc-sidebar-sec-label">{isMobileTouch ? '项目' : '新建项目'}</span>
           </button>
         </div>
@@ -1523,15 +1702,20 @@ export function ThreadSidebar({
               </button>
             </div>
             {onDiscoverProjects && (
-              <button
-                type="button"
-                className="v4-rail-icon-btn v4-sidebar-sync-btn"
-                disabled={syncing || !currentHost?.online}
-                onClick={onDiscoverProjects}
-                aria-label="同步宿主机项目与本地历史"
+              <DisabledHint
+                disabled={!currentHost?.online}
+                reason={!currentHost?.online ? '当前宿主机离线，上线后可同步项目与本地历史' : undefined}
               >
-                <RefreshIcon size={14} className={syncing ? 'v5-spin' : undefined} />
-              </button>
+                <button
+                  type="button"
+                  className="v4-rail-icon-btn v4-sidebar-sync-btn"
+                  disabled={syncing || !currentHost?.online}
+                  onClick={onDiscoverProjects}
+                  aria-label="同步宿主机项目与本地历史"
+                >
+                  <RefreshIcon size={14} className={syncing ? 'v5-spin' : undefined} />
+                </button>
+              </DisabledHint>
             )}
           </div>
         )}
@@ -1585,7 +1769,11 @@ export function ThreadSidebar({
       <div
         className="v3-sidebar-scroll"
         onScroll={() => {
-          if (snoozeMenuKey) setSnoozeMenuKey(null);
+          cancelRowLongPress();
+          if (snoozeMenuKey) {
+            setSnoozeMenuKey(null);
+            setSnoozeMenuPos(null);
+          }
           if (ctxMenu) setCtxMenu(null);
         }}
       >
@@ -1978,6 +2166,7 @@ export function ThreadSidebar({
           title={`拖拽调整宽度（向左拖过阈值可收起，快捷键 ${formatShortcutForOs('⌘B')}；方向键微调，Enter 恢复默认）`}
           onPointerDown={startSidebarResize}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             const cur = width ?? 268;
             if (e.key === 'ArrowLeft') {
               e.preventDefault();
@@ -2003,6 +2192,14 @@ export function ThreadSidebar({
             aria-label={`会话操作：${ctxMenu.item.title}`}
             className="v3-thread-ctx-menu"
             style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            onKeyDown={(e) =>
+              handlePopupMenuKeyDown(
+                e,
+                ctxMenuRef.current,
+                () => setCtxMenu(null),
+                ctxTriggerRef.current,
+              )
+            }
           >
             {ctxMenu.item.projectId && (
               <button

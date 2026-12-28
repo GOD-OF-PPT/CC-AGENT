@@ -2933,6 +2933,25 @@ export function isEmptyDroidProbeSession(
 
 const EMPTY_ANTIGRAVITY_SQLITE_PROBE_MAX_BYTES = 440_000;
 
+export function isBinaryNonTextTranscriptPath(filePath: string | null | undefined): boolean {
+  if (!filePath || typeof filePath !== 'string') return false;
+  const low = filePath.trim().toLowerCase();
+  if (!low) return false;
+  return (
+    low.endsWith('.db') ||
+    low.endsWith('.sqlite') ||
+    low.endsWith('.sqlite3') ||
+    low.endsWith('.pb') ||
+    low.endsWith('-wal') ||
+    low.endsWith('-shm') ||
+    low.endsWith('-journal') ||
+    low.endsWith('.wal') ||
+    low.endsWith('.shm') ||
+    low.endsWith('.journal') ||
+    low.endsWith('.bin')
+  );
+}
+
 export function isEmptyAntigravityProbeSession(
   harness: string,
   title: string | null | undefined,

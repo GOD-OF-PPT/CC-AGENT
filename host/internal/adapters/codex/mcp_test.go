@@ -158,3 +158,38 @@ func TestBuildCodexForkParamsPreservesHistory(t *testing.T) {
 		t.Fatalf("expected fallback fork params to omit excludeTurns")
 	}
 }
+
+func TestCodexApprovalRPCPropagatesHighRiskPolicyCategory(t *testing.T) {
+	var gotCategory string
+	s := &codexSession{
+		ctx:       context.Background(),
+		permLevel: protocol.PermissionLevelAutoInWorktree,
+		params:    adapters.StartParams{WorktreePath: "/tmp/wt"},
+		cb: adapters.SessionCallbacks{
+			EvaluatePolicy: policy.Evaluate,
+			RequestApproval: func(_ context.Context, req adapters.ApprovalRequest) (adapters.ApprovalResolution, error) {
+				gotCategory = req.Category
+				return adapters.ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny}, nil
+			},
+		},
+	}
+
+	params, _ := json.Marshal(map[string]any{
+		"command": "cat .env|head",
+	})
+	res, err := s.handleApprovalRPC(rpc.RawMessage{
+		ID:     json.RawMessage(`9`),
+		Method: "item/commandExecution/requestApproval",
+		Params: params,
+	})
+	if err != nil {
+		t.Fatalf("handleApprovalRPC failed: %v", err)
+	}
+	respMap, ok := res.(map[string]any)
+	if !ok || respMap["decision"] != "decline" {
+		t.Fatalf("expected decline response, got %#v", res)
+	}
+	if gotCategory != "sensitive_read" {
+		t.Fatalf("expected ApprovalRequest.Category=sensitive_read, got %q", gotCategory)
+	}
+}

@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -737,5 +738,173 @@ func TestScanAllCachesUnchangedFilesAndInvalidatesOnUpdate(t *testing.T) {
 	items3 := ScanAll()
 	if got := findByID(items3, "droid-cache-test"); got == nil || got.Title != "Updated Droid Title v2" {
 		t.Fatalf("expected cache invalidation after file update, got %+v", got)
+	}
+}
+
+func TestReadTranscriptRejectsBinarySQLiteAndProtobufStores(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", home)
+	convDir := filepath.Join(home, ".gemini", "antigravity", "conversations")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a multi-MB SQLite-like binary payload that would explode >3x in JSON if read
+	binPayload := make([]byte, 2*1024*1024)
+	copy(binPayload, []byte("SQLite format 3\x00"))
+	for i := 16; i < len(binPayload); i++ {
+		binPayload[i] = byte((i*31 + 17) & 0xff)
+	}
+
+	dbPath := filepath.Join(convDir, "11111111-2222-3333-4444-555555555555.db")
+	pbPath := filepath.Join(convDir, "22222222-3333-4444-5555-666666666666.pb")
+	rawPath := filepath.Join(convDir, "33333333-4444-5555-6666-777777777777.dat")
+	for _, p := range []string{dbPath, pbPath, rawPath} {
+		if err := os.WriteFile(p, binPayload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		id   string
+		path string
+	}{
+		{"sqlite_db", "11111111-2222-3333-4444-555555555555", dbPath},
+		{"protobuf_pb", "22222222-3333-4444-5555-666666666666", pbPath},
+		{"sniffed_sqlite_dat", "33333333-4444-5555-6666-777777777777", rawPath},
+	} {
+		res, err := ReadTranscript(protocol.ExternalReadCommand{
+			Harness:    protocol.HarnessKindAntigravity,
+			ExternalId: tc.id,
+			FilePath:   tc.path,
+		})
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if isBin, _ := res["binary"].(bool); !isBin {
+			t.Fatalf("%s: expected binary=true, got %+v", tc.name, res)
+		}
+		if content, _ := res["content"].(string); content != "" {
+			t.Fatalf("%s: expected empty content for binary store, got %d bytes", tc.name, len(content))
+		}
+		if sz, _ := res["size"].(int64); sz != int64(len(binPayload)) {
+			t.Fatalf("%s: expected size=%d, got %v", tc.name, len(binPayload), res["size"])
+		}
+		encoded, merr := json.Marshal(res)
+		if merr != nil {
+			t.Fatalf("%s: marshal failed: %v", tc.name, merr)
+		}
+		if len(encoded) > 512 {
+			t.Fatalf("%s: expected lightweight metadata frame (<512B), got %d bytes", tc.name, len(encoded))
+		}
+	}
+}
+
+func TestReadTranscriptSkipHeadOmits256KBHeadWhileKeepingCodexTurnContext(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", home)
+	dayDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "28")
+	if err := os.MkdirAll(dayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extID := "01a29000-1111-7222-8333-eeeeeeeeeeee"
+	rolloutPath := filepath.Join(dayDir, "rollout-2026-12-28T08-00-00-"+extID+".jsonl")
+
+	var sb strings.Builder
+	sb.WriteString(`{"type":"session_meta","payload":{"id":"` + extID + `","cwd":"/tmp/skip-head"}}` + "\n")
+	sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"` + strings.Repeat("H", 220*1024) + `"}]}}` + "\n")
+	sb.WriteString(`{"type":"turn_context","payload":{"model":"gpt-6.2-sol","effort":"high"}}` + "\n")
+	chunkPad := strings.Repeat("A", 32*1024)
+	for i := 0; i < 8; i++ {
+		sb.WriteString(`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + chunkPad + `"}]}}` + "\n")
+	}
+	if err := os.WriteFile(rolloutPath, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resSkip, err := ReadTranscript(protocol.ExternalReadCommand{
+		Harness:    protocol.HarnessKindCodex,
+		ExternalId: extID,
+		FilePath:   rolloutPath,
+		MaxBytes:   96 * 1024,
+		SkipHead:   true,
+	})
+	if err != nil {
+		t.Fatalf("ReadTranscript(SkipHead=true) failed: %v", err)
+	}
+	headSkip, _ := resSkip["headContent"].(string)
+	if len(headSkip) > 2048 {
+		t.Fatalf("expected SkipHead=true to omit 220KB opening prompt, got headContent len=%d", len(headSkip))
+	}
+	if !strings.Contains(headSkip, `"model":"gpt-6.2-sol"`) {
+		t.Fatalf("expected SkipHead=true to retain tiny Codex turn_context rescue, got %q", headSkip)
+	}
+	if strings.Contains(headSkip, strings.Repeat("H", 1024)) {
+		t.Fatalf("SkipHead=true leaked opening developer prompt into headContent")
+	}
+
+	// Non-Codex JSONL with SkipHead=true should omit headContent completely
+	claudeDir := filepath.Join(home, ".claude", "projects", "demo")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudePath := filepath.Join(claudeDir, "claude-skip-head.jsonl")
+	var csb strings.Builder
+	csb.WriteString(`{"type":"user","message":{"role":"user","content":"` + strings.Repeat("C", 180*1024) + `"}}` + "\n")
+	for i := 0; i < 6; i++ {
+		csb.WriteString(`{"type":"assistant","message":{"role":"assistant","content":"` + chunkPad + `"}}` + "\n")
+	}
+	if err := os.WriteFile(claudePath, []byte(csb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resClaude, err := ReadTranscript(protocol.ExternalReadCommand{
+		Harness:    protocol.HarnessKindClaude,
+		ExternalId: "claude-skip-head",
+		FilePath:   claudePath,
+		MaxBytes:   64 * 1024,
+		SkipHead:   true,
+	})
+	if err != nil {
+		t.Fatalf("ReadTranscript(Claude SkipHead=true) failed: %v", err)
+	}
+	if _, hasHead := resClaude["headContent"]; hasHead {
+		t.Fatalf("expected Claude SkipHead=true to omit headContent entirely")
+	}
+}
+
+func TestScanAllPopulatesFileSizeAndFingerprintShortCircuits(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CC_SCAN_HOME", home)
+	claudeDir := filepath.Join(home, ".claude", "projects", "fp-demo")
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(claudeDir, "fp-session-1.jsonl")
+	body1 := `{"type":"user","cwd":"/tmp/fp-demo","message":{"role":"user","content":"hello fingerprint"}}` + "\n"
+	if err := os.WriteFile(p, []byte(body1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	items1, fp1, unchanged1 := ScanAllWithFingerprint("")
+	if unchanged1 || fp1 == "" || len(items1) != 1 {
+		t.Fatalf("expected initial scan with fingerprint, got unchanged=%v fp=%q len=%d", unchanged1, fp1, len(items1))
+	}
+	if items1[0].FileSize != int64(len(body1)) {
+		t.Fatalf("expected FileSize=%d, got %d", len(body1), items1[0].FileSize)
+	}
+
+	items2, fp2, unchanged2 := ScanAllWithFingerprint(fp1)
+	if !unchanged2 || fp2 != fp1 || items2 != nil {
+		t.Fatalf("expected unchanged=true on matching fingerprint, got unchanged=%v fp=%q items=%v", unchanged2, fp2, items2)
+	}
+
+	body2 := body1 + `{"type":"assistant","message":{"role":"assistant","content":"new reply appended"}}` + "\n"
+	if err := os.WriteFile(p, []byte(body2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	items3, fp3, unchanged3 := ScanAllWithFingerprint(fp1)
+	if unchanged3 || fp3 == fp1 || len(items3) != 1 || items3[0].FileSize != int64(len(body2)) {
+		t.Fatalf("expected changed fingerprint and updated FileSize=%d, got unchanged=%v fpEqual=%v items=%+v", len(body2), unchanged3, fp3 == fp1, items3)
 	}
 }

@@ -250,15 +250,28 @@ func TestPolicySecurityBoundaryHardening(t *testing.T) {
 			t.Fatalf("auto_in_worktree should allow non-secret file %q, got %+v", safeFile, wtRes)
 		}
 	}
-	// Shell commands attempting to read sensitive files or dump env
+	// Shell commands attempting to read sensitive files or dump env (including glued operators & inline scripts)
 	for _, badReadCmd := range []string{
 		"cat .env",
+		"cat .env|head",
+		"cat .env&&echo ok",
+		"cat .env>out.txt",
+		"head</app/.env.production",
+		"cat id_rsa|base64",
+		`python3 -c 'print(open(".env").read())'`,
+		`node -e "fs.readFileSync('/home/u/.ssh/id_rsa','utf8')"`,
 		"head -n 20 remote-connection.txt",
 		"grep SECRET .env.local",
 		"Get-Content .\\remote-connection.txt",
 		"cat ~/.ssh/id_ed25519",
+		"cat ~/.claude/.credentials.json",
+		"cat ~/.npmrc",
+		"cat /proc/self/environ",
 		"printenv",
+		"/usr/bin/printenv",
 		"env | grep TOKEN",
+		"/usr/bin/env | grep TOKEN",
+		"env -0",
 	} {
 		wtRes := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Bash", badReadCmd, "")
 		if wtRes.Action != "ask" || wtRes.Category != "sensitive_read" {
@@ -269,7 +282,18 @@ func TestPolicySecurityBoundaryHardening(t *testing.T) {
 			t.Fatalf("read_only must deny cmd %q, got %+v", badReadCmd, roRes)
 		}
 	}
-	// Symlink inside worktree pointing to .env -> caught as sensitive_read
+	// Non-regression: env assignment prefix, env -u, and .env.example remain allowed in auto_in_worktree
+	for _, okCmd := range []string{
+		"env FOO=bar pnpm test",
+		"env -u NODE_OPTIONS pnpm test",
+		"cat .env.example|head",
+	} {
+		wtRes := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Bash", okCmd, "")
+		if wtRes.Action != "allow" {
+			t.Fatalf("auto_in_worktree should allow safe cmd %q, got %+v", okCmd, wtRes)
+		}
+	}
+	// Symlinks pointing to .env -> caught as sensitive_read (both absolute, relative inside worktree, and with empty worktreeRoot)
 	if runtime.GOOS != "windows" {
 		envTarget := filepath.Join(outsideDir, ".env")
 		_ = os.WriteFile(envTarget, []byte("SECRET=1\n"), 0o600)
@@ -278,6 +302,26 @@ func TestPolicySecurityBoundaryHardening(t *testing.T) {
 			res := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Read", "", envLink)
 			if res.Action != "ask" || res.Category != "sensitive_read" {
 				t.Fatalf("symlink to .env must ask/sensitive_read, got %+v", res)
+			}
+			// Even when worktreeRoot is empty, absolute symlink to .env must still be caught
+			emptyWtRes := Evaluate(protocol.PermissionLevelAutoInWorktree, "", nil, "Read", "", envLink)
+			if emptyWtRes.Action != "ask" || emptyWtRes.Category != "sensitive_read" {
+				t.Fatalf("symlink to .env with empty worktreeRoot must ask/sensitive_read, got %+v", emptyWtRes)
+			}
+		}
+
+		// Relative symlink INSIDE worktree pointing to .env INSIDE worktree (when process CWD != worktree)
+		inWtEnv := filepath.Join(wt, ".env")
+		_ = os.WriteFile(inWtEnv, []byte("SECRET=inside\n"), 0o600)
+		relLink := filepath.Join(wt, "notes.txt")
+		if err := os.Symlink(inWtEnv, relLink); err == nil {
+			relRes := Evaluate(protocol.PermissionLevelAutoInWorktree, wt, nil, "Read", "", "notes.txt")
+			if relRes.Action != "ask" || relRes.Category != "sensitive_read" {
+				t.Fatalf("relative symlink inside worktree to .env must ask/sensitive_read, got %+v", relRes)
+			}
+			relRoRes := Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Read", "", "notes.txt")
+			if relRoRes.Action != "deny" {
+				t.Fatalf("read_only must deny relative symlink inside worktree to .env, got %+v", relRoRes)
 			}
 		}
 	}

@@ -596,18 +596,22 @@ describe('Feedback Floating Trigger & CC-AGENT Self-Optimization Closed-Loop', (
         sentMessages.some((m) => m.sessionId === resSesId && m.attachmentCount === 1);
       expect(receivedAtts).toBe(true);
 
-      hostWs.send(
-        JSON.stringify(
-          createWSFrame('host.event', {
-            seq: hostSeq++,
-            hostId: exchanged.data.hostId,
-            sessionId: resSesId,
-            taskId: resTaskId,
-            eventType: 'message',
-            payload: { role: 'assistant', text: '常驻管家已完成日志排查并修复完成。' },
-          }),
-        ),
-      );
+      // Stream assistant reply as realistic token-by-token `delta: true` chunks to prove
+      // syncFeedbackReportsForResidentTurn coalesces the full reply instead of slicing only the last token ("。")
+      for (const chunk of ['常驻管家', '已完成日志排查', '并修复完成', '。']) {
+        hostWs.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              seq: hostSeq++,
+              hostId: exchanged.data.hostId,
+              sessionId: resSesId,
+              taskId: resTaskId,
+              eventType: 'message',
+              payload: { role: 'assistant', delta: true, text: chunk },
+            }),
+          ),
+        );
+      }
       hostWs.send(
         JSON.stringify(
           createWSFrame('host.event', {
@@ -623,17 +627,31 @@ describe('Feedback Floating Trigger & CC-AGENT Self-Optimization Closed-Loop', (
 
       let residentFbStatus = '';
       let residentSummary = '';
+      let residentAttUrl = '';
       for (let i = 0; i < 30; i++) {
         await new Promise((r) => setTimeout(r, 80));
         const detail = await apiJson<{
-          feedback: { status: string; resolutionSummary: string };
+          feedback: {
+            status: string;
+            resolutionSummary: string;
+            attachments: Array<{ id: string; name: string; dataUrl: string }>;
+          };
         }>(`/api/learnings/feedbacks/${fbResidentRes.data.feedback.id}`);
         residentFbStatus = detail.data.feedback.status;
         residentSummary = detail.data.feedback.resolutionSummary;
+        residentAttUrl = detail.data.feedback.attachments[0]?.dataUrl ?? '';
         if (residentFbStatus === 'completed') break;
       }
       expect(residentFbStatus).toBe('completed');
-      expect(residentSummary).toContain('常驻管家已完成日志排查');
+      expect(residentSummary).toBe('常驻管家已完成日志排查并修复完成。');
+      expect(residentAttUrl).toContain('/api/learnings/feedbacks/');
+      // Verify attachment binary download remains intact after SQL-side dataUrl stripping on list/get
+      const rawAttRes = await fetch(`${server.url}${residentAttUrl}`, {
+        headers: { cookie: sessionCookie },
+      });
+      expect(rawAttRes.status).toBe(200);
+      expect(rawAttRes.headers.get('content-type')).toBe('image/png');
+      expect((await rawAttRes.arrayBuffer()).byteLength).toBeGreaterThan(0);
     } finally {
       hostWs?.close();
       await server.close();

@@ -142,6 +142,21 @@ describe('FeedbackFloatingButton & FeedbackModal interactions and boundaries', (
       btn.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     });
     expect(localStorage.getItem('cc_feedback_fab_y_ratio_v1')).toBeNull();
+
+    // Drag again and reset via right-click (contextmenu) without opening modal
+    await act(async () => {
+      btn.dispatchEvent(makePointerEvent('pointerdown', 500));
+      btn.dispatchEvent(makePointerEvent('pointermove', 340));
+      btn.dispatchEvent(makePointerEvent('pointerup', 340));
+    });
+    expect(localStorage.getItem('cc_feedback_fab_y_ratio_v1')).toBeTruthy();
+    expect(btn.getAttribute('data-tip')).toContain('右键恢复默认位置');
+    const clicksBeforeContext = onOpen.mock.calls.length;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(localStorage.getItem('cc_feedback_fab_y_ratio_v1')).toBeNull();
+    expect(onOpen.mock.calls.length).toBe(clicksBeforeContext);
   });
 
   it('FeedbackModal submits text + screenshot, guards IME 229, isolates Lightbox Escape, and preserves draft on error', async () => {
@@ -402,7 +417,7 @@ describe('FeedbackFloatingButton & FeedbackModal interactions and boundaries', (
     expect(diffSpy).toHaveBeenLastCalledWith('por_rev_1');
     expect(container.textContent).toContain('.cc-fixed { gap: 8px; }');
 
-    // Open reject form & verify Escape closes ONLY reject form (not parent modal)
+    // Open reject form -> Escape closes ONLY reject form, while header close button stays enabled
     const rejectBtn = Array.from(container.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === '驳回',
     ) as HTMLButtonElement;
@@ -410,12 +425,20 @@ describe('FeedbackFloatingButton & FeedbackModal interactions and boundaries', (
       rejectBtn.click();
     });
     expect(container.querySelector('.cc-feedback-reject-box')).toBeTruthy();
+    const headerCloseBtn = container.querySelector(
+      'button[aria-label="关闭反馈弹窗"]',
+    ) as HTMLButtonElement;
+    expect(headerCloseBtn.disabled).toBe(false);
 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(container.querySelector('.cc-feedback-reject-box')).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
+
+    // Verify syntax-colored diff lines rendered cleanly
+    expect(container.querySelector('.cc-feedback-diff-line.is-hunk')).toBeTruthy();
+    expect(container.querySelector('.cc-feedback-diff-line.is-add')).toBeTruthy();
 
     // Approve & merge
     disposeSpy.mockResolvedValueOnce({
@@ -446,5 +469,184 @@ describe('FeedbackFloatingButton & FeedbackModal interactions and boundaries', (
     expect(retrySpy).toHaveBeenCalledWith('fb_failed_2', {
       executionMode: 'self_optimize_pipeline',
     });
+  });
+
+  it('FeedbackModal upgrades stage observability, diff truncation CTA, tab scroll reset, highlight scroll, and broken thumbnail fallback', async () => {
+    const longPatch = `@@ -1,2 +1,400 @@\n-old line\n${'+new line with visible diff styling\n'.repeat(240)}`;
+    vi.spyOn(learningsApi, 'getOptimizationRunDiff').mockResolvedValue({
+      runId: 'por_long_1',
+      projectId: 'prj_cc',
+      branchName: 'evo/cc-agent-long',
+      status: 'review_ready',
+      totalAdditions: 240,
+      totalDeletions: 1,
+      files: [
+        {
+          path: 'apps/web/src/features/feedback/FeedbackModal.tsx',
+          additions: 240,
+          deletions: 1,
+          patch: longPatch,
+        },
+      ],
+    });
+
+    const reworkItem: FeedbackReportItem = {
+      id: 'fb_obs_1',
+      projectId: 'prj_cc',
+      hostId: 'hst_1',
+      kind: 'optimization',
+      executionMode: 'self_optimize_pipeline',
+      message: '长 Diff 与返工阶段可观测性',
+      attachments: [
+        {
+          id: 'att_broken_1',
+          name: 'missing.png',
+          mimeType: 'image/png',
+          sizeBytes: 1200,
+          dataUrl: '/api/learnings/feedbacks/fb_obs_1/attachments/att_broken_1',
+        },
+      ],
+      context: {},
+      status: 'running',
+      deliveryNote: '正在返工修复',
+      findingId: 'pof_obs',
+      optimizationRunId: 'por_long_1',
+      residentTaskId: null,
+      residentSessionId: null,
+      residentQueueItemId: null,
+      pipelineStage: 'implementing',
+      stages: [
+        { role: 'scanner', status: 'passed', round: 0, durationMs: 4200, model: 'gpt-5.4' },
+        {
+          role: 'reviewer',
+          status: 'rework',
+          round: 1,
+          model: 'gemini-4-neon',
+          summary: '请补齐 320px 窄屏截断提示与可访问性状态',
+        },
+      ],
+      resolutionSummary: '',
+      touchedFiles: [],
+      additions: 0,
+      deletions: 0,
+      mergedCommitSha: null,
+      lastError: null,
+      actor: 'admin',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedAt: null,
+    };
+
+    const settledLongDiffItem: FeedbackReportItem = {
+      ...reworkItem,
+      id: 'fb_obs_2',
+      status: 'review_ready',
+      attachments: [],
+      stages: [
+        { role: 'scanner', status: 'passed', round: 0 },
+        { role: 'implementer', status: 'running', round: 0 },
+      ],
+      resolutionSummary: '大补丁已生成',
+      touchedFiles: ['apps/web/src/features/feedback/FeedbackModal.tsx'],
+      additions: 240,
+      deletions: 1,
+    };
+
+    const onClose = vi.fn();
+    const onOpenSelfOptimizeConsole = vi.fn();
+    const scrollIntoViewMock = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      await act(async () => {
+        root.render(
+          <FeedbackModal
+            open={true}
+            initialTab="history"
+            highlightFeedbackId="fb_obs_2"
+            feedbacks={[reworkItem, settledLongDiffItem]}
+            summary={{
+              total: 2,
+              queued: 0,
+              running: 1,
+              reviewReady: 1,
+              completed: 0,
+              failed: 0,
+              discarded: 0,
+              latestUpdatedAt: reworkItem.updatedAt,
+            }}
+            contextSnapshot={{}}
+            onClose={onClose}
+            onRefreshList={vi.fn().mockResolvedValue(undefined)}
+            onFeedbackChanged={vi.fn()}
+            onOpenSelfOptimizeConsole={onOpenSelfOptimizeConsole}
+            onOpenTask={vi.fn()}
+            onToast={vi.fn()}
+          />,
+        );
+      });
+
+      // Highlighted card scrolled into view automatically
+      expect(scrollIntoViewMock).toHaveBeenCalled();
+
+      // Rework stage renders dedicated amber chip, tooltip without title, and live spotlight hint
+      const reworkChip = container.querySelector('.cc-feedback-stage-chip.is-rework') as HTMLElement;
+      expect(reworkChip).toBeTruthy();
+      expect(reworkChip.textContent).toContain('↺');
+      expect(reworkChip.getAttribute('data-tip')).toContain('返工中');
+      expect(reworkChip.getAttribute('title')).toBeNull();
+      const liveHint = container.querySelector('[data-testid="feedback-stage-live-hint-fb_obs_1"]');
+      expect(liveHint?.textContent).toContain('返工阶段 ④ 审核');
+      expect(liveHint?.textContent).toContain('请补齐 320px 窄屏截断提示');
+
+      // Settled review_ready item normalizes stale running/pending chips into passed/skipped
+      const settledCard = container.querySelector('[data-testid="feedback-item-fb_obs_2"]')!;
+      expect(settledCard.querySelector('.cc-feedback-stage-chip.is-running')).toBeNull();
+      expect(settledCard.querySelector('.cc-feedback-stage-chip.is-skipped')).toBeTruthy();
+
+      // Broken thumbnail image gracefully degrades to fallback chip
+      const thumbImg = container.querySelector('.cc-feedback-mini-thumb img') as HTMLImageElement;
+      expect(thumbImg).toBeTruthy();
+      await act(async () => {
+        thumbImg.dispatchEvent(new Event('error'));
+      });
+      expect(container.querySelector('.cc-feedback-mini-thumb.is-broken')?.textContent).toContain(
+        '图片不可用',
+      );
+
+      // Long diff shows colored lines + honest truncation bar with direct Self-Optimize Console CTA
+      const diffBtn = Array.from(settledCard.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('查看 Diff'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        diffBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(settledCard.querySelector('.cc-feedback-diff-line.is-del')).toBeTruthy();
+      const consoleLink = settledCard.querySelector(
+        '.cc-feedback-diff-console-link',
+      ) as HTMLButtonElement;
+      expect(consoleLink).toBeTruthy();
+      expect(settledCard.textContent).toContain('已截断展示前 6,000 字符');
+      await act(async () => {
+        consoleLink.click();
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(onOpenSelfOptimizeConsole).toHaveBeenCalledTimes(1);
+
+      // Switching tabs resets scrollTop to 0
+      const scrollBody = container.querySelector('.v3-modal-scroll-body') as HTMLDivElement;
+      scrollBody.scrollTop = 240;
+      const submitTab = Array.from(container.querySelectorAll('[role="tab"]')).find((t) =>
+        t.textContent?.includes('提交反馈'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        submitTab.click();
+      });
+      expect(scrollBody.scrollTop).toBe(0);
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
   });
 });

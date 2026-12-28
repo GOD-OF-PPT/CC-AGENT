@@ -23,6 +23,8 @@ export function SelectionToolbar({
   const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle');
   const scrollStartTopRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
+  const selOpenRef = useRef(false);
+  selOpenRef.current = sel !== null;
 
   useEffect(() => {
     return () => {
@@ -69,7 +71,10 @@ export function SelectionToolbar({
         setSel(null);
         return;
       }
-      const x = Math.min(Math.max(rect.left + rect.width / 2, 96), window.innerWidth - 96);
+      const vw = window.visualViewport?.width ?? window.innerWidth;
+      const citeTruncated = text.length > MAX_CITE_CHARS;
+      const halfW = Math.min(vw / 2, citeTruncated ? 112 : 84);
+      const x = Math.min(Math.max(rect.left + rect.width / 2, halfW), Math.max(halfW, vw - halfW));
       const isTouch = !isFinePointerDevice();
       const vh = window.visualViewport?.height ?? window.innerHeight;
       const headerRect = document.querySelector('.cc-session-bar')?.getBoundingClientRect();
@@ -86,7 +91,7 @@ export function SelectionToolbar({
       setSel({
         blockId,
         text,
-        citeTruncated: text.length > MAX_CITE_CHARS,
+        citeTruncated,
         x,
         y,
         below,
@@ -109,7 +114,10 @@ export function SelectionToolbar({
     };
     const onResize = () => setSel(null);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && selOpenRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
         setSel(null);
       }
     };
@@ -122,7 +130,7 @@ export function SelectionToolbar({
     document.addEventListener('selectionchange', onSelectionChange);
     document.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('resize', onResize);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     const scrollEl = scrollRef.current;
     scrollEl?.addEventListener('scroll', onScroll, { passive: true });
     return () => {
@@ -130,7 +138,7 @@ export function SelectionToolbar({
       document.removeEventListener('selectionchange', onSelectionChange);
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('resize', onResize);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       scrollEl?.removeEventListener('scroll', onScroll);
     };
   }, [scrollRef]);
@@ -146,7 +154,9 @@ export function SelectionToolbar({
       onPointerDown={(e) => {
         if (e.pointerType === 'mouse') e.preventDefault();
       }}
-      onMouseDown={(e) => e.preventDefault()}
+      onMouseDown={(e) => {
+        if (isFinePointerDevice()) e.preventDefault();
+      }}
     >
       <button
         type="button"

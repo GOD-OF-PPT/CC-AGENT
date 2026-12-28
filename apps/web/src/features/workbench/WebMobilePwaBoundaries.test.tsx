@@ -245,10 +245,10 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
         trigger.click();
       });
 
-      // Only ONE theme popover should mount (inside mini-rail, not duplicated in collapsed sidebar)
-      const popovers = container.querySelectorAll('[data-testid="theme-preset-popover"]');
+      // Only ONE theme popover should mount (portaled to document.body with fixed positioning, not duplicated)
+      const popovers = document.body.querySelectorAll('[data-testid="theme-preset-popover"]');
       expect(popovers).toHaveLength(1);
-      expect(miniRail.contains(popovers[0]!)).toBe(true);
+      expect(popovers[0]!.classList.contains('is-fixed-portal')).toBe(true);
 
       // Simulate real pointerdown + click on dark mode button inside mini-rail popover
       const darkBtn = popovers[0]!.querySelector('button[aria-label="切换深色"]') as HTMLButtonElement;
@@ -258,7 +258,7 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
         darkBtn.click();
       });
       expect(onToggleTheme).toHaveBeenCalledTimes(1);
-      expect(container.querySelectorAll('[data-testid="theme-preset-popover"]')).toHaveLength(1);
+      expect(document.body.querySelectorAll('[data-testid="theme-preset-popover"]')).toHaveLength(1);
 
       // IME composing Escape must NOT dismiss popover
       act(() => {
@@ -266,7 +266,7 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
         Object.defineProperty(imeEsc, 'isComposing', { value: true });
         window.dispatchEvent(imeEsc);
       });
-      expect(container.querySelectorAll('[data-testid="theme-preset-popover"]')).toHaveLength(1);
+      expect(document.body.querySelectorAll('[data-testid="theme-preset-popover"]')).toHaveLength(1);
 
       // Simulate real pointerdown + click on a theme preset option -> selects and closes
       const presetOpt = popovers[0]!.querySelectorAll('.v4-theme-preset-option')[0] as HTMLButtonElement;
@@ -276,18 +276,18 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
         presetOpt.click();
       });
       expect(onSelectThemePreset).toHaveBeenCalledTimes(1);
-      expect(container.querySelector('[data-testid="theme-preset-popover"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="theme-preset-popover"]')).toBeNull();
 
       // Reopen and verify non-IME Escape dismisses popover and stops propagation
       act(() => {
         trigger.click();
       });
-      expect(container.querySelectorAll('[data-testid="theme-preset-popover"]')).toHaveLength(1);
+      expect(document.body.querySelectorAll('[data-testid="theme-preset-popover"]')).toHaveLength(1);
       outerEscapeSpy.mockClear();
       act(() => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
       });
-      expect(container.querySelector('[data-testid="theme-preset-popover"]')).toBeNull();
+      expect(document.body.querySelector('[data-testid="theme-preset-popover"]')).toBeNull();
       expect(outerEscapeSpy).not.toHaveBeenCalled();
 
       act(() => root.unmount());

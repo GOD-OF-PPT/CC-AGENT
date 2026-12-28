@@ -487,6 +487,12 @@ export interface ExternalSessionSummary {
   activeWriting: boolean;
   snippet?: string;
   filePath?: string;
+  fileSize?: number;
+}
+
+/** Scan local external CLI session metadata on Host, optionally skipping full payload when fingerprint matches. */
+export interface ExternalScanCommand {
+  ifNoneMatch?: string;
 }
 
 /** Directly read a local external CLI session transcript on Host without guessing directory paths. */
@@ -496,6 +502,7 @@ export interface ExternalReadCommand {
   filePath?: string;
   maxBytes?: number;
   endOffset?: number;
+  skipHead?: boolean;
 }
 
 /** Check whether a local external session file is currently actively written before takeover. */

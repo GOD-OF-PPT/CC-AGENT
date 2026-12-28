@@ -9,6 +9,7 @@ import {
   type AttachmentPayload,
   type ExternalCheckLockCommand,
   type ExternalReadCommand,
+  type ExternalScanCommand,
   type ExternalSessionSummary,
   type HarnessKind,
   type PermissionLevel,
@@ -78,6 +79,7 @@ import {
   codexRateLimitsToQuotaSnapshot,
   extractTranscriptHeadMeta,
   inspectTranscriptLiveState,
+  isBinaryNonTextTranscriptPath,
   isEmptyAntigravityProbeSession,
   isEmptyDroidProbeSession,
   mergeExternalContextMeta,
@@ -96,6 +98,7 @@ import {
 export {
   extractTranscriptHeadMeta,
   inspectTranscriptLiveState,
+  isBinaryNonTextTranscriptPath,
   isEmptyAntigravityProbeSession,
   isEmptyDroidProbeSession,
   mergeExternalContextMeta,
@@ -119,6 +122,25 @@ const TRANSCRIPT_CACHE_MAX_ENTRIES = 32;
 const TRANSCRIPT_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_EMPTY_CHUNK_HOPS = 8;
 const CACHED_OFFLINE_MESSAGE_CAP = 60;
+const POLL_SCHEDULER_TICK_MS = 15_000;
+const ACTIVE_HOST_POLL_INTERVAL_MS = 15_000;
+const IDLE_HOST_POLL_INTERVAL_MS = 45_000;
+const LEGACY_PROBE_COOLDOWN_MS = 60_000;
+const PROBE_FAIL_BASE_COOLDOWN_MS = 2 * 60_000;
+const PROBE_FAIL_MAX_COOLDOWN_MS = 30 * 60_000;
+const MAX_ENRICH_PROBES_PER_CYCLE = 12;
+const MAX_PROBE_CONCURRENCY = 3;
+const MAX_LEGACY_CODEX_PROBES_PER_CYCLE = 10;
+const MAX_LEGACY_RECENT_PROBES_PER_CYCLE = 8;
+const MAX_PROBE_STATE_ENTRIES = 4096;
+
+interface ExternalProbeState {
+  failCount: number;
+  cooldownUntilMs: number;
+  lastLegacyProbeAtMs: number;
+  sizeAtState?: number;
+  updatedMsAtState?: number;
+}
 
 interface CachedTranscriptChunk {
   messages: ExternalPreviewMessage[];
@@ -875,6 +897,11 @@ export class ExternalSessionService {
   private readonly takeoverLocks = new Map<string, Promise<void>>();
   private readonly transcriptChunkCache = new Map<string, CachedTranscriptChunk>();
   private readonly knownSubagentKeys = new Set<string>();
+  private readonly lastScanFingerprintByHost = new Map<string, string>();
+  private readonly lastPollCompletedAtByHost = new Map<string, number>();
+  private readonly hostHasActiveWriting = new Map<string, boolean>();
+  private readonly probeStateByExtId = new Map<string, ExternalProbeState>();
+  private readonly quotaSampledStateByExtId = new Map<string, { size: number; updatedMs: number }>();
   private pollTimer: NodeJS.Timeout | null = null;
 
   constructor(db: AppDb, hub: HostHub) {
@@ -882,18 +909,31 @@ export class ExternalSessionService {
     this.hub = hub;
     this.hub.setHostFrameHandler((hostId, frame) => this.handleHostFrame(hostId, frame));
     this.hub.onHostOnline((hostId) => {
+      this.lastScanFingerprintByHost.delete(hostId);
+      this.lastPollCompletedAtByHost.delete(hostId);
       void this.discoverHostWorkspace(hostId).catch(() => {});
     });
     this.hub.onHostOffline((hostId) => {
+      this.lastScanFingerprintByHost.delete(hostId);
+      this.lastPollCompletedAtByHost.delete(hostId);
+      this.hostHasActiveWriting.delete(hostId);
       void this.clearHostActiveWriting(hostId).catch(() => {});
     });
     if (!process.env.VITEST && process.env.NODE_ENV !== 'test') {
       this.pollTimer = setInterval(() => {
         if (!this.hub.hasConnectedClients()) return;
+        const nowMs = Date.now();
         for (const hostId of this.hub.getOnlineHostIds()) {
+          const intervalMs = this.hostHasActiveWriting.get(hostId)
+            ? ACTIVE_HOST_POLL_INTERVAL_MS
+            : IDLE_HOST_POLL_INTERVAL_MS;
+          const lastCompleted = this.lastPollCompletedAtByHost.get(hostId) ?? 0;
+          if (lastCompleted > 0 && nowMs - lastCompleted < intervalMs) {
+            continue;
+          }
           void this.discoverHostWorkspace(hostId, { skipProjects: true }).catch(() => {});
         }
-      }, 12_000);
+      }, POLL_SCHEDULER_TICK_MS);
       this.pollTimer.unref?.();
     }
   }
@@ -1108,10 +1148,44 @@ export class ExternalSessionService {
         const dirCache = new Map<string, HostFileEntry[]>();
         let freshest: ExtractedCodexRateLimits | null = null;
         await runWithConcurrency(recentCodex, 3, async (ext) => {
+          const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+          const filePathStr = typeof summary.filePath === 'string' ? summary.filePath : '';
+          if (isBinaryNonTextTranscriptPath(filePathStr)) return;
+          const curUpdatedMs =
+            ext.updatedAtExt instanceof Date
+              ? ext.updatedAtExt.getTime()
+              : Date.parse(String(ext.updatedAtExt)) || 0;
+          const curSize =
+            typeof summary.scannedFileSize === 'number'
+              ? summary.scannedFileSize
+              : typeof summary.lastFileSize === 'number'
+                ? summary.lastFileSize
+                : -1;
+          const prevSampled = this.quotaSampledStateByExtId.get(ext.id);
+          if (
+            prevSampled &&
+            !ext.activeWriting &&
+            curSize >= 0 &&
+            prevSampled.size === curSize &&
+            prevSampled.updatedMs >= curUpdatedMs
+          ) {
+            return;
+          }
           const readRes = await this.readExternalTranscript(ext, hostRow, dirCache, {
             maxBytes: 131_072,
             skipSidecar: true,
+            skipHead: true,
           });
+          if (readRes) {
+            if (this.quotaSampledStateByExtId.size > 512) {
+              const oldest = this.quotaSampledStateByExtId.keys().next().value;
+              if (oldest) this.quotaSampledStateByExtId.delete(oldest);
+            }
+            this.quotaSampledStateByExtId.set(ext.id, {
+              size: typeof readRes.size === 'number' ? readRes.size : curSize,
+              updatedMs: curUpdatedMs,
+            });
+          }
           const rl = readRes?.liveState.codexRateLimits;
           if (rl && (!freshest || rl.sampledAtMs >= freshest.sampledAtMs)) {
             freshest = rl;
@@ -1201,6 +1275,15 @@ export class ExternalSessionService {
       const nextFilePath = isNewer
         ? raw.filePath?.trim() || prev.item.filePath || ''
         : prev.item.filePath || raw.filePath?.trim() || '';
+      const rawFileSize =
+        typeof raw.fileSize === 'number' && Number.isFinite(raw.fileSize) && raw.fileSize > 0
+          ? raw.fileSize
+          : undefined;
+      const prevFileSize =
+        typeof prev.item.fileSize === 'number' && Number.isFinite(prev.item.fileSize) && prev.item.fileSize > 0
+          ? prev.item.fileSize
+          : undefined;
+      const nextFileSize = isNewer ? (rawFileSize ?? prevFileSize) : (prevFileSize ?? rawFileSize);
       const nextActiveWriting = isNewer ? Boolean(raw.activeWriting) : Boolean(prev.item.activeWriting);
 
       dedupMap.set(key, {
@@ -1210,6 +1293,7 @@ export class ExternalSessionService {
           title: nextTitle,
           cwd: nextCwd,
           filePath: nextFilePath,
+          ...(nextFileSize !== undefined ? { fileSize: nextFileSize } : {}),
           snippet: raw.snippet || prev.item.snippet,
           activeWriting: nextActiveWriting,
           authoritativeTitle: prevAuthTitle || incomingAuthTitle,
@@ -1261,11 +1345,24 @@ export class ExternalSessionService {
           prevSummary.lifecycleState === 'settled' &&
           validUpdated.getTime() > curUpdatedMs &&
           Boolean(item.activeWriting);
+        const scannedFileSize =
+          typeof item.fileSize === 'number' && Number.isFinite(item.fileSize) && item.fileSize > 0
+            ? item.fileSize
+            : undefined;
+        const resolvedFilePath = item.filePath || (typeof prevSummary.filePath === 'string' ? prevSummary.filePath : '');
+        const isBinaryStore = isBinaryNonTextTranscriptPath(resolvedFilePath);
         const nextSummary: Record<string, unknown> = {
           ...prevSummary,
           ...(reactivateSettledExt ? { lifecycleState: 'active' } : {}),
           ...(item.snippet ? { snippet: item.snippet } : {}),
           ...(item.filePath ? { filePath: item.filePath } : {}),
+          ...(scannedFileSize !== undefined ? { scannedFileSize } : {}),
+          ...(isBinaryStore
+            ? {
+                parserVersion: TRANSCRIPT_PARSER_VERSION,
+                ...(scannedFileSize !== undefined ? { lastFileSize: scannedFileSize } : {}),
+              }
+            : {}),
         };
         if (
           nextTitle !== cur.title ||
@@ -1289,6 +1386,11 @@ export class ExternalSessionService {
           .where(eq(externalSessions.id, cur.id));
       } else {
         changed = true;
+        const scannedFileSize =
+          typeof item.fileSize === 'number' && Number.isFinite(item.fileSize) && item.fileSize > 0
+            ? item.fileSize
+            : undefined;
+        const isBinaryStore = isBinaryNonTextTranscriptPath(item.filePath);
         await this.db.insert(externalSessions).values({
           id: `ext_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
           hostId,
@@ -1301,6 +1403,13 @@ export class ExternalSessionService {
           summaryJson: {
             ...(item.snippet ? { snippet: item.snippet } : {}),
             ...(item.filePath ? { filePath: item.filePath } : {}),
+            ...(scannedFileSize !== undefined ? { scannedFileSize } : {}),
+            ...(isBinaryStore
+              ? {
+                  parserVersion: TRANSCRIPT_PARSER_VERSION,
+                  ...(scannedFileSize !== undefined ? { lastFileSize: scannedFileSize } : {}),
+                }
+              : {}),
           },
           syncedAt: now,
         });
@@ -1347,6 +1456,69 @@ export class ExternalSessionService {
     }
   }
 
+  private getProbeState(
+    extId: string,
+    curSize: number | undefined,
+    curUpdatedMs: number,
+  ): ExternalProbeState | undefined {
+    const st = this.probeStateByExtId.get(extId);
+    if (!st) return undefined;
+    const sizeChanged =
+      curSize !== undefined && st.sizeAtState !== undefined && curSize !== st.sizeAtState;
+    const timeAdvanced =
+      curUpdatedMs > 0 && st.updatedMsAtState !== undefined && curUpdatedMs > st.updatedMsAtState;
+    if (sizeChanged || timeAdvanced) {
+      this.probeStateByExtId.delete(extId);
+      return undefined;
+    }
+    return st;
+  }
+
+  private setProbeState(extId: string, state: ExternalProbeState): void {
+    this.probeStateByExtId.delete(extId);
+    this.probeStateByExtId.set(extId, state);
+    if (this.probeStateByExtId.size > MAX_PROBE_STATE_ENTRIES) {
+      const oldest = this.probeStateByExtId.keys().next().value;
+      if (oldest) this.probeStateByExtId.delete(oldest);
+    }
+  }
+
+  private recordProbeFailure(
+    extId: string,
+    curSize: number | undefined,
+    curUpdatedMs: number,
+    nowMs: number,
+  ): void {
+    const prev = this.probeStateByExtId.get(extId);
+    const failCount = (prev?.failCount ?? 0) + 1;
+    const backoffMs = Math.min(
+      PROBE_FAIL_MAX_COOLDOWN_MS,
+      PROBE_FAIL_BASE_COOLDOWN_MS * Math.pow(4, Math.min(failCount - 1, 3)),
+    );
+    this.setProbeState(extId, {
+      failCount,
+      cooldownUntilMs: nowMs + backoffMs,
+      lastLegacyProbeAtMs: nowMs,
+      sizeAtState: curSize,
+      updatedMsAtState: curUpdatedMs,
+    });
+  }
+
+  private recordProbeSuccess(
+    extId: string,
+    curSize: number | undefined,
+    curUpdatedMs: number,
+    nowMs: number,
+  ): void {
+    this.setProbeState(extId, {
+      failCount: 0,
+      cooldownUntilMs: 0,
+      lastLegacyProbeAtMs: nowMs,
+      sizeAtState: curSize,
+      updatedMsAtState: curUpdatedMs,
+    });
+  }
+
   private async readExternalTranscript(
     ext: Pick<
       typeof externalSessions.$inferSelect,
@@ -1354,7 +1526,7 @@ export class ExternalSessionService {
     >,
     hostRow: typeof hosts.$inferSelect,
     dirCache?: Map<string, HostFileEntry[]>,
-    opts?: { maxBytes?: number; endOffset?: number; skipSidecar?: boolean },
+    opts?: { maxBytes?: number; endOffset?: number; skipSidecar?: boolean; skipHead?: boolean },
   ): Promise<{
     parsed: ParsedTranscript;
     liveState: TranscriptLiveState;
@@ -1372,6 +1544,10 @@ export class ExternalSessionService {
       typeof summaryObj.filePath === 'string' && summaryObj.filePath.trim()
         ? summaryObj.filePath.trim()
         : undefined;
+    // Never issue external.read or git.worktree.read_file for binary SQLite/protobuf stores.
+    if (isBinaryNonTextTranscriptPath(knownFilePath)) {
+      return null;
+    }
     const requestingRange = typeof opts?.endOffset === 'number' && opts.endOffset > 0;
     const hasRangeCap = this.hub.hasHostCapability(ext.hostId, 'external.read_range');
 
@@ -1385,6 +1561,7 @@ export class ExternalSessionService {
           content?: string;
           headContent?: string;
           size?: number;
+          binary?: boolean;
           truncated?: boolean;
           startOffset?: number;
           endOffset?: number;
@@ -1397,9 +1574,13 @@ export class ExternalSessionService {
             filePath: knownFilePath,
             maxBytes: requestedMaxBytes,
             ...(requestingRange ? { endOffset: Math.floor(opts!.endOffset!) } : {}),
+            ...(opts?.skipHead ? { skipHead: true } : {}),
           }),
           10_000,
         );
+        if (direct?.binary === true || isBinaryNonTextTranscriptPath(direct?.path)) {
+          return null;
+        }
         const supportsByteRange =
           typeof direct?.startOffset === 'number' && typeof direct?.endOffset === 'number';
         const hasContent =
@@ -1469,7 +1650,11 @@ export class ExternalSessionService {
             filePath: resolvedPath,
           };
         }
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (/timed out|offline|disconnected|binary/i.test(msg)) {
+          return null;
+        }
         // Fall through to legacy git.worktree.read_file fallback unless range read was explicitly requested
       }
       if (requestingRange) {
@@ -1511,6 +1696,7 @@ export class ExternalSessionService {
       truncatedByHost: boolean;
       relPath: string;
     } | null> => {
+      if (isBinaryNonTextTranscriptPath(relPath)) return null;
       try {
         const res = await this.hub.requestHost<{
           path?: string;
@@ -1832,7 +2018,7 @@ export class ExternalSessionService {
    */
   async discoverHostWorkspace(
     hostId: string,
-    opts?: { skipProjects?: boolean },
+    opts?: { skipProjects?: boolean; forceScan?: boolean },
   ): Promise<{ discoveredSessions: number; projectsDiscovered: number }> {
     const inFlight = this.discoveringHosts.get(hostId);
     if (inFlight) {
@@ -1850,7 +2036,7 @@ export class ExternalSessionService {
 
   private async runDiscoverHostWorkspace(
     hostId: string,
-    opts?: { skipProjects?: boolean },
+    opts?: { skipProjects?: boolean; forceScan?: boolean },
   ): Promise<{ discoveredSessions: number; projectsDiscovered: number }> {
     try {
       const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
@@ -1868,6 +2054,7 @@ export class ExternalSessionService {
       let discoveredSessions = 0;
       let stateChanged = false;
       let scanSucceeded = false;
+      let scanUnchanged = false;
       let scannedItems: UpsertExternalItem[] = [];
       let directCodex: Awaited<ReturnType<ExternalSessionService['discoverCodexFromHostFiles']>> = {
         items: [],
@@ -1875,14 +2062,20 @@ export class ExternalSessionService {
         sizeByLowerId: new Map(),
         walkedSessionsDir: false,
       };
+      const hasScanMetaCap = this.hub.hasHostCapability(hostId, 'external.scan_meta');
 
       if (this.hub.isHostOnline(hostId)) {
         const useDirectCodexWalk = isLegacyCodexScannerVersion(hostRow.version);
+        const prevFingerprint =
+          hasScanMetaCap && !opts?.forceScan ? this.lastScanFingerprintByHost.get(hostId) : undefined;
         const [scanRes, codexRes] = await Promise.all([
           this.hub
-            .requestHost<{ items?: ExternalSessionSummary[] }>(
+            .requestHost<{ items?: ExternalSessionSummary[]; unchanged?: boolean; fingerprint?: string }>(
               hostId,
-              createWSFrame('external.scan', {}),
+              createWSFrame<ExternalScanCommand>(
+                'external.scan',
+                prevFingerprint ? { ifNoneMatch: prevFingerprint } : {},
+              ),
               10_000,
             )
             .catch(() => null),
@@ -1892,11 +2085,18 @@ export class ExternalSessionService {
         ]);
         directCodex = codexRes;
         if (scanRes) {
-          scannedItems = Array.isArray(scanRes.items) ? scanRes.items : [];
+          if (typeof scanRes.fingerprint === 'string' && scanRes.fingerprint.trim()) {
+            this.lastScanFingerprintByHost.set(hostId, scanRes.fingerprint.trim());
+          }
           scanSucceeded = true;
+          if (scanRes.unchanged === true && !directCodex.walkedSessionsDir) {
+            scanUnchanged = true;
+          } else {
+            scannedItems = Array.isArray(scanRes.items) ? scanRes.items : [];
+          }
         }
         const combinedItems: UpsertExternalItem[] = [...scannedItems, ...directCodex.items];
-        if (combinedItems.length > 0) {
+        if (!scanUnchanged && combinedItems.length > 0) {
           const upsertStats = await this.upsertItemsWithStats(hostId, combinedItems);
           discoveredSessions = upsertStats.upserted;
           if (upsertStats.changed) stateChanged = true;
@@ -1990,6 +2190,7 @@ export class ExternalSessionService {
           row.harness === 'codex' && directCodex.walkedSessionsDir && directCodex.items.length < 1000;
         const hostScanCap = isLegacyCodexScannerVersion(hostRow.version) ? 200 : 1000;
         if (
+          !scanUnchanged &&
           !isTakenOver &&
           (scanSucceeded || directCodex.walkedSessionsDir) &&
           scannedKeySet.size > 0 &&
@@ -2005,108 +2206,209 @@ export class ExternalSessionService {
         keptHostRows.push(row);
       }
 
+      if (scanUnchanged) {
+        discoveredSessions = keptHostRows.length;
+      }
+
       // 2. Bounded parallel live transcript enrichment & turn-lifecycle status probing
       const hostExternalRows = keptHostRows;
       const dirCache = new Map<string, HostFileEntry[]>();
+      const nowMs = Date.now();
 
       const probeSet = new Map<
         string,
-        { ext: (typeof hostExternalRows)[number]; fullPreview: boolean }
+        {
+          ext: (typeof hostExternalRows)[number];
+          fullPreview: boolean;
+          curSize?: number;
+          curUpdatedMs: number;
+        }
       >();
-      const addProbe = (ext: (typeof hostExternalRows)[number], fullPreview: boolean) => {
+      const addProbe = (
+        ext: (typeof hostExternalRows)[number],
+        fullPreview: boolean,
+        curSize: number | undefined,
+        curUpdatedMs: number,
+      ) => {
         const prev = probeSet.get(ext.id);
         if (!prev) {
-          probeSet.set(ext.id, { ext, fullPreview });
+          probeSet.set(ext.id, { ext, fullPreview, curSize, curUpdatedMs });
         } else if (fullPreview && !prev.fullPreview) {
           prev.fullPreview = true;
         }
       };
 
-      // Category 1: sessions needing initial title/cwd/preview enrichment (up to 60)
+      const resolveKnownSize = (
+        ext: (typeof hostExternalRows)[number],
+        summary: Record<string, unknown>,
+      ): number | undefined => {
+        const lowerId = ext.externalId.trim().toLowerCase();
+        const dirSize = ext.harness === 'codex' ? directCodex.sizeByLowerId.get(lowerId) : undefined;
+        if (typeof dirSize === 'number' && dirSize > 0) return dirSize;
+        if (typeof summary.scannedFileSize === 'number' && summary.scannedFileSize > 0) {
+          return summary.scannedFileSize;
+        }
+        return undefined;
+      };
+
+      // Category 1: sessions needing initial title/cwd/preview enrichment (bounded per cycle)
       let enrichCount = 0;
       for (const ext of hostExternalRows) {
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
         const filePathStr = typeof summary.filePath === 'string' ? summary.filePath : '';
-        const isProbedBinaryAntigravityDb =
-          ext.harness === 'antigravity' &&
-          /\.db$/i.test(filePathStr) &&
-          typeof summary.lastFileSize === 'number' &&
-          Number(summary.parserVersion ?? 0) >= TRANSCRIPT_PARSER_VERSION;
-        if (isProbedBinaryAntigravityDb) {
+        if (isBinaryNonTextTranscriptPath(filePathStr)) {
+          continue;
+        }
+        const curSize = resolveKnownSize(ext, summary);
+        const curUpdatedMs =
+          ext.updatedAtExt instanceof Date ? ext.updatedAtExt.getTime() : Date.parse(String(ext.updatedAtExt)) || 0;
+        const probeState = this.getProbeState(ext.id, curSize, curUpdatedMs);
+        if (probeState && probeState.cooldownUntilMs > nowMs) {
+          continue;
+        }
+        const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
+        const prevSize = typeof summary.lastFileSize === 'number' ? summary.lastFileSize : -1;
+        const lastProbedUpdatedMs =
+          typeof summary.lastProbedUpdatedMs === 'number' ? summary.lastProbedUpdatedMs : 0;
+        const sizeUnchanged = curSize !== undefined && prevSize >= 0 && curSize === prevSize;
+        const sizeChanged = curSize !== undefined && prevSize >= 0 && curSize !== prevSize;
+        const alreadyProbedCurrentVersion =
+          !isStaleParser &&
+          !sizeChanged &&
+          (sizeUnchanged || (lastProbedUpdatedMs > 0 && curUpdatedMs <= lastProbedUpdatedMs));
+        if (alreadyProbedCurrentVersion) {
           continue;
         }
         const needsTitle = isGenericExternalTitle(ext.title);
         const needsCwd = !ext.cwd;
-        const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
         const needsPreview =
           isStaleParser || !Array.isArray(summary.lastMessages) || summary.lastMessages.length === 0;
         if (needsTitle || needsCwd || needsPreview) {
-          if (enrichCount < 60) {
-            addProbe(ext, true);
+          if (enrichCount < MAX_ENRICH_PROBES_PER_CYCLE) {
+            addProbe(ext, true, curSize, curUpdatedMs);
             enrichCount++;
           }
         }
       }
 
-      // Category 2 & 3: currently activeWriting, or file size / session_index timestamp changed
+      // Category 2 & 3: currently activeWriting, or file size / session_index / scan timestamp changed
       for (const ext of hostExternalRows) {
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+        const filePathStr = typeof summary.filePath === 'string' ? summary.filePath : '';
+        if (isBinaryNonTextTranscriptPath(filePathStr)) {
+          continue;
+        }
         const lowerId = ext.externalId.trim().toLowerCase();
         const curUpdatedMs =
           ext.updatedAtExt instanceof Date ? ext.updatedAtExt.getTime() : Date.parse(String(ext.updatedAtExt)) || 0;
-        const dirSize = ext.harness === 'codex' ? directCodex.sizeByLowerId.get(lowerId) : undefined;
+        const curSize = resolveKnownSize(ext, summary);
+        const probeState = this.getProbeState(ext.id, curSize, curUpdatedMs);
+        if (probeState && probeState.cooldownUntilMs > nowMs) {
+          continue;
+        }
         const prevSize = typeof summary.lastFileSize === 'number' ? summary.lastFileSize : -1;
+        const lastProbedUpdatedMs =
+          typeof summary.lastProbedUpdatedMs === 'number' ? summary.lastProbedUpdatedMs : 0;
         const idxMeta = ext.harness === 'codex' ? directCodex.indexByLowerId.get(lowerId) : undefined;
+        const sizeChanged = curSize !== undefined && curSize !== prevSize;
+        const timeAdvanced = lastProbedUpdatedMs > 0 && curUpdatedMs > lastProbedUpdatedMs;
         if (
           ext.activeWriting ||
-          (dirSize !== undefined && dirSize !== prevSize) ||
+          sizeChanged ||
+          timeAdvanced ||
           (idxMeta && idxMeta.updatedAtMs > curUpdatedMs)
         ) {
-          addProbe(ext, false);
+          addProbe(ext, false, curSize, curUpdatedMs);
         }
       }
 
-      // Category 4: non-worktree Codex sessions (up to 45) — ensures resumed/pinned main-repo
-      // threads on Windows NTFS are checked live even when open write handles lag directory stats
-      let nonWorktreeCodexCount = 0;
-      for (const ext of hostExternalRows) {
-        if (ext.harness !== 'codex') continue;
-        const cwdNorm = ext.cwd ? normalizePathKey(ext.cwd, isWin) : '';
-        if (!cwdNorm || !cwdNorm.includes('/.codex/worktrees/')) {
-          if (nonWorktreeCodexCount < 45) {
-            addProbe(ext, false);
-            nonWorktreeCodexCount++;
+      // Category 4 & 5: Legacy fallback ONLY for older hosts without `external.scan_meta`
+      // (modern v0.4.36+ hosts report live fileSize/updatedAt/activeWriting locally in external.scan).
+      if (!hasScanMetaCap) {
+        if (isWin) {
+          let nonWorktreeCodexCount = 0;
+          for (const ext of hostExternalRows) {
+            if (ext.harness !== 'codex') continue;
+            const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+            const filePathStr = typeof summary.filePath === 'string' ? summary.filePath : '';
+            if (isBinaryNonTextTranscriptPath(filePathStr)) continue;
+            const cwdNorm = ext.cwd ? normalizePathKey(ext.cwd, isWin) : '';
+            if (!cwdNorm || !cwdNorm.includes('/.codex/worktrees/')) {
+              const curSize = resolveKnownSize(ext, summary);
+              const curUpdatedMs =
+                ext.updatedAtExt instanceof Date
+                  ? ext.updatedAtExt.getTime()
+                  : Date.parse(String(ext.updatedAtExt)) || 0;
+              const probeState = this.getProbeState(ext.id, curSize, curUpdatedMs);
+              if (
+                probeState &&
+                (probeState.cooldownUntilMs > nowMs ||
+                  nowMs - probeState.lastLegacyProbeAtMs < LEGACY_PROBE_COOLDOWN_MS)
+              ) {
+                continue;
+              }
+              if (nonWorktreeCodexCount < MAX_LEGACY_CODEX_PROBES_PER_CYCLE) {
+                addProbe(ext, false, curSize, curUpdatedMs);
+                nonWorktreeCodexCount++;
+              }
+            }
           }
         }
-      }
 
-      // Category 5: top 25 most recent remaining sessions (covers live worktree runs like 推栏 R6)
-      let recentOtherCount = 0;
-      for (const ext of hostExternalRows) {
-        if (probeSet.has(ext.id)) continue;
-        if (recentOtherCount >= 25) break;
-        addProbe(ext, false);
-        recentOtherCount++;
+        let recentOtherCount = 0;
+        for (const ext of hostExternalRows) {
+          if (probeSet.has(ext.id)) continue;
+          const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
+          const filePathStr = typeof summary.filePath === 'string' ? summary.filePath : '';
+          if (isBinaryNonTextTranscriptPath(filePathStr)) continue;
+          const curSize = resolveKnownSize(ext, summary);
+          const curUpdatedMs =
+            ext.updatedAtExt instanceof Date
+              ? ext.updatedAtExt.getTime()
+              : Date.parse(String(ext.updatedAtExt)) || 0;
+          const probeState = this.getProbeState(ext.id, curSize, curUpdatedMs);
+          if (
+            probeState &&
+            (probeState.cooldownUntilMs > nowMs ||
+              nowMs - probeState.lastLegacyProbeAtMs < LEGACY_PROBE_COOLDOWN_MS)
+          ) {
+            continue;
+          }
+          if (recentOtherCount >= MAX_LEGACY_RECENT_PROBES_PER_CYCLE) break;
+          addProbe(ext, false, curSize, curUpdatedMs);
+          recentOtherCount++;
+        }
       }
 
       const deletedIds = new Set<string>();
       const probeEntries = Array.from(probeSet.values());
       let freshestCodexRateLimits: ExtractedCodexRateLimits | null = null;
-      await runWithConcurrency(probeEntries, 6, async ({ ext, fullPreview }) => {
+      await runWithConcurrency(probeEntries, MAX_PROBE_CONCURRENCY, async ({ ext, fullPreview, curSize, curUpdatedMs }) => {
         if (!this.hub.isHostOnline(hostId)) return;
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
         const needsTitle = isGenericExternalTitle(ext.title);
         const needsCwd = !ext.cwd;
         const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
+        const prevSize = typeof summary.lastFileSize === 'number' ? summary.lastFileSize : -1;
+        const lastProbedUpdatedMs =
+          typeof summary.lastProbedUpdatedMs === 'number' ? summary.lastProbedUpdatedMs : 0;
+        const preReadSizeUnchanged = curSize !== undefined && prevSize >= 0 && curSize === prevSize;
+        const preReadSizeChanged = curSize !== undefined && prevSize >= 0 && curSize !== prevSize;
+        const alreadyProbedCurrentVersion =
+          !isStaleParser &&
+          !preReadSizeChanged &&
+          (preReadSizeUnchanged || (lastProbedUpdatedMs > 0 && curUpdatedMs <= lastProbedUpdatedMs));
         const needsPreview =
           isStaleParser || !Array.isArray(summary.lastMessages) || summary.lastMessages.length === 0;
-        const wantFull = fullPreview || needsTitle || needsCwd || needsPreview;
+        const wantFull = fullPreview || (!alreadyProbedCurrentVersion && (needsTitle || needsCwd || needsPreview));
 
         const readRes = await this.readExternalTranscript(ext, hostRow, dirCache, {
           maxBytes: wantFull ? undefined : 98_304,
           skipSidecar: !wantFull,
+          skipHead: !wantFull,
         });
         if (!readRes) {
+          this.recordProbeFailure(ext.id, curSize, curUpdatedMs, Date.now());
           if (isStaleParser && Array.isArray(summary.lastMessages) && summary.lastMessages.length > 0) {
             const cleaned = sanitizeCachedMessages(summary.lastMessages as ExternalPreviewMessage[]);
             await this.db
@@ -2115,6 +2417,7 @@ export class ExternalSessionService {
                 summaryJson: {
                   ...summary,
                   parserVersion: TRANSCRIPT_PARSER_VERSION,
+                  lastProbedUpdatedMs: curUpdatedMs || Date.now(),
                   contextMeta: {
                     ...((summary.contextMeta as Record<string, unknown>) ?? {}),
                     ...cleaned.contextMeta,
@@ -2127,6 +2430,12 @@ export class ExternalSessionService {
           return;
         }
         const { parsed, liveState, size, relPath, filePath } = readRes;
+        this.recordProbeSuccess(
+          ext.id,
+          typeof size === 'number' ? size : curSize,
+          curUpdatedMs,
+          Date.now(),
+        );
         if (ext.harness === 'codex' && liveState.codexRateLimits) {
           if (
             !freshestCodexRateLimits ||
@@ -2180,8 +2489,6 @@ export class ExternalSessionService {
           return;
         }
 
-        const curUpdatedMs =
-          ext.updatedAtExt instanceof Date ? ext.updatedAtExt.getTime() : Date.parse(String(ext.updatedAtExt)) || 0;
         const lastMsgDate = latestMessageTimestamp(parsed.messages);
         const bestUpdatedMs = Math.max(
           curUpdatedMs,
@@ -2196,6 +2503,7 @@ export class ExternalSessionService {
           typeof size === 'number'
             ? size
             : directCodex.sizeByLowerId.get(lowerId) ??
+              (typeof summary.scannedFileSize === 'number' ? summary.scannedFileSize : undefined) ??
               (typeof summary.lastFileSize === 'number' ? summary.lastFileSize : undefined);
 
         const metaChanged =
@@ -2205,13 +2513,15 @@ export class ExternalSessionService {
           bestUpdatedMs > curUpdatedMs;
         const sizeChanged =
           typeof nextFileSize === 'number' && nextFileSize !== summary.lastFileSize;
+        const probedWatermarkChanged =
+          bestUpdatedMs > 0 && bestUpdatedMs > lastProbedUpdatedMs;
         const cachedLatestMs = latestCachedMessageTimestampMs(summary.lastMessages);
         const tailCacheBehind =
           parsed.messages.length > 0 &&
           lastMsgDate !== null &&
           (cachedLatestMs === null || lastMsgDate.getTime() > cachedLatestMs + 1000);
 
-        if (!wantFull && !metaChanged && !sizeChanged && !tailCacheBehind) {
+        if (!wantFull && !metaChanged && !sizeChanged && !tailCacheBehind && !probedWatermarkChanged) {
           return;
         }
         if (metaChanged) {
@@ -2265,6 +2575,7 @@ export class ExternalSessionService {
               ...(relPath ? { transcriptRelPath: relPath } : {}),
               ...(filePath ? { filePath } : {}),
               ...(typeof nextFileSize === 'number' ? { lastFileSize: nextFileSize } : {}),
+              ...(bestUpdatedMs > 0 ? { lastProbedUpdatedMs: bestUpdatedMs } : {}),
             },
           })
           .where(eq(externalSessions.id, ext.id));
@@ -2384,6 +2695,12 @@ export class ExternalSessionService {
         }
       }
 
+      this.lastPollCompletedAtByHost.set(hostId, Date.now());
+      this.hostHasActiveWriting.set(
+        hostId,
+        activeExternalRows.some((row) => Boolean(row.activeWriting)),
+      );
+
       if (stateChanged || projectsDiscovered > 0) {
         this.hub.broadcastToClients(
           createWSFrame('task.updated', {
@@ -2415,7 +2732,7 @@ export class ExternalSessionService {
     for (const h of allHosts) {
       if (h.revokedAt || !this.hub.isHostOnline(h.id)) continue;
       try {
-        const res = await this.discoverHostWorkspace(h.id);
+        const res = await this.discoverHostWorkspace(h.id, { forceScan: true });
         totalDiscovered += res.discoveredSessions;
         projectsDiscovered += res.projectsDiscovered;
         syncedHosts++;
@@ -2738,7 +3055,8 @@ export class ExternalSessionService {
     let historyTruncatedByHost = false;
 
     let refreshedFromHost = false;
-    if (online && hostRow) {
+    const knownPreviewFilePath = typeof summary.filePath === 'string' ? summary.filePath : null;
+    if (online && hostRow && !isBinaryNonTextTranscriptPath(knownPreviewFilePath)) {
       const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
         maxBytes: opts?.maxBytes,
       });

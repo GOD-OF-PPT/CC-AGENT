@@ -28,8 +28,11 @@ import { Composer } from './Composer';
 import { buildTimelineBlocks, ConversationTimeline } from './ConversationTimeline';
 import { RightInspectorDock } from './RightInspectorDock';
 import { parseLeadingShellCommand } from './composer/composerTriggers';
-import { extractContextUsage } from './composer/ContextUsageRing';
+import { ContextUsageRing, extractContextUsage } from './composer/ContextUsageRing';
+import { ModelTpsBadge } from './composer/ModelTpsBadge';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
+import { UserMessageActions } from './timeline/MessageActions';
+import { SelectionToolbar } from './timeline/SelectionToolbar';
 import { QuestionCard } from './timeline/StructuredCards';
 
 const NOW_ISO = '2026-12-20T12:00:00.000Z';
@@ -2071,5 +2074,210 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     expect(container.textContent).toContain('加载更早');
 
     act(() => root.unmount());
+  });
+
+  it('ContextUsageRing and ModelTpsBadge clamp top >= margin & maxHeight under shrunk mobile visualViewport and restore focus on close button', async () => {
+    const origVV = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    Object.defineProperty(window, 'visualViewport', {
+      configurable: true,
+      value: { width: 320, height: 240, offsetTop: 0, addEventListener: vi.fn(), removeEventListener: vi.fn() },
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => {
+        root.render(
+          <div>
+            <ContextUsageRing
+              usage={{ usedTokens: 160_000, windowTokens: 200_000, percent: 80, isWarning: true }}
+              taskId="task_mobile_vv"
+            />
+            <ModelTpsBadge
+              tps={{
+                harness: 'codex',
+                model: 'gpt-5.4',
+                modelKey: 'codex:gpt-5.4',
+                channelId: null,
+                phase: 'streaming',
+                currentTps: 42.5,
+                averageTps: 40.1,
+                effectiveTps: 38.2,
+                peakTps: 55.0,
+                outputTokens: 640,
+                exactTokens: true,
+                ttftMs: 920,
+                activeDecodeMs: 15000,
+                updatedAtMs: Date.now(),
+                isHistorical: false,
+              }}
+            />
+          </div>,
+        );
+      });
+
+      const ctxBtn = container.querySelector('.v3-ctx-ring-btn') as HTMLButtonElement;
+      const tpsBtn = container.querySelector('.v3-tps-pill-btn') as HTMLButtonElement;
+      vi.spyOn(ctxBtn.parentElement!, 'getBoundingClientRect').mockReturnValue({
+        top: 60, bottom: 84, left: 240, right: 300, width: 60, height: 24, x: 240, y: 60, toJSON: () => ({}),
+      });
+      vi.spyOn(tpsBtn.parentElement!, 'getBoundingClientRect').mockReturnValue({
+        top: 60, bottom: 84, left: 10, right: 100, width: 90, height: 24, x: 10, y: 60, toJSON: () => ({}),
+      });
+
+      // Open ContextUsageRing under 320x240 viewport: top must NEVER go negative and maxHeight must stay <= 220
+      await act(async () => {
+        ctxBtn.click();
+      });
+      const ctxPop = document.body.querySelector('.v3-ctx-ring-popover') as HTMLElement;
+      expect(ctxPop).toBeTruthy();
+      expect(Number.parseFloat(ctxPop.style.top)).toBeGreaterThanOrEqual(10);
+      expect(Number.parseFloat(ctxPop.style.maxHeight)).toBeLessThanOrEqual(220);
+
+      const ctxClose = ctxPop.querySelector('button[aria-label="关闭上下文详情"]') as HTMLButtonElement;
+      await act(async () => {
+        ctxClose.click();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(document.body.querySelector('.v3-ctx-ring-popover')).toBeNull();
+      expect(document.activeElement).toBe(ctxBtn);
+
+      // Open ModelTpsBadge under 320x240 viewport: top >= 10, maxHeight <= 220, close button restores focus
+      await act(async () => {
+        tpsBtn.click();
+      });
+      const tpsPop = document.body.querySelector('.v3-tps-popover') as HTMLElement;
+      expect(tpsPop).toBeTruthy();
+      expect(Number.parseFloat(tpsPop.style.top)).toBeGreaterThanOrEqual(10);
+      expect(Number.parseFloat(tpsPop.style.maxHeight)).toBeLessThanOrEqual(220);
+
+      const tpsClose = tpsPop.querySelector('button[aria-label="关闭吞吐详情"]') as HTMLButtonElement;
+      await act(async () => {
+        tpsClose.click();
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(document.body.querySelector('.v3-tps-popover')).toBeNull();
+      expect(document.activeElement).toBe(tpsBtn);
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      if (origVV) Object.defineProperty(window, 'visualViewport', origVV);
+      else delete (window as unknown as Record<string, unknown>).visualViewport;
+    }
+  });
+
+  it('UserMessageActions rewind popover & SelectionToolbar capture Escape cleanly and ignore IME 229', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    const parentEscSpy = vi.fn();
+    const onParentEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') parentEscSpy();
+    };
+    window.addEventListener('keydown', onParentEsc);
+
+    try {
+      // 1. UserMessageActions Rewind popover captures Escape & restores trigger focus
+      await act(async () => {
+        root.render(
+          <UserMessageActions
+            blockId="u1"
+            text="请帮我检查移动端弹窗"
+            timestamp="2026-12-20T12:05:00.000Z"
+            isTaskMode={true}
+            taskMode="worktree"
+            isRunning={false}
+            checkpoints={[
+              {
+                id: 'cp_1',
+                taskId: 'task_1',
+                turnSeq: 1,
+                refName: 'refs/cc-agent/checkpoints/task_1/1',
+                baseCommit: 'abc1234',
+                additions: 4,
+                deletions: 1,
+                status: 'active',
+                label: '回合 #1',
+                createdAt: '2026-12-20T12:00:00.000Z',
+                authoredFiles: [],
+              },
+            ]}
+            onRewindAndEdit={vi.fn(async () => {})}
+          />,
+        );
+      });
+
+      const rewindBtn = container.querySelector('button[aria-label="回退重编"]') as HTMLButtonElement;
+      await act(async () => {
+        rewindBtn.click();
+      });
+      expect(document.body.querySelector('.v3-rewind-confirm-pop')).toBeTruthy();
+
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(document.body.querySelector('.v3-rewind-confirm-pop')).toBeNull();
+      expect(parentEscSpy).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(rewindBtn);
+
+      // 2. SelectionToolbar ignores IME 229 Escape and captures real Escape without leaking
+      function SelectionHarness() {
+        const scrollRef = useRef<HTMLDivElement | null>(null);
+        return (
+          <div ref={scrollRef}>
+            <div data-msg-body="blk_1">这是一段用于测试划词引用工具栏边界的长文本</div>
+            <SelectionToolbar scrollRef={scrollRef} onCite={vi.fn()} />
+          </div>
+        );
+      }
+      await act(async () => {
+        root.render(<SelectionHarness />);
+      });
+      const msgEl = container.querySelector('[data-msg-body="blk_1"]')!;
+      const range = document.createRange();
+      range.selectNodeContents(msgEl);
+      Object.defineProperty(range, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({
+          top: 220, bottom: 244, left: 40, right: 260, width: 220, height: 24, x: 40, y: 220, toJSON: () => ({}),
+        }),
+      });
+      const fakeSel = {
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => '这是一段用于测试划词引用工具栏边界的长文本',
+        getRangeAt: () => range,
+        removeAllRanges: vi.fn(),
+      };
+      const getSelSpy = vi.spyOn(window, 'getSelection').mockReturnValue(fakeSel as unknown as Selection);
+      await act(async () => {
+        document.dispatchEvent(new Event('selectionchange'));
+        await new Promise((r) => setTimeout(r, 110));
+      });
+      expect(container.querySelector('.v3-selection-toolbar')).toBeTruthy();
+
+      // IME 229 Escape must NOT dismiss SelectionToolbar
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 229, bubbles: true }));
+      });
+      expect(container.querySelector('.v3-selection-toolbar')).toBeTruthy();
+
+      // Real Escape closes SelectionToolbar and stops propagation
+      parentEscSpy.mockClear();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(container.querySelector('.v3-selection-toolbar')).toBeNull();
+      expect(parentEscSpy).not.toHaveBeenCalled();
+      getSelSpy.mockRestore();
+    } finally {
+      window.removeEventListener('keydown', onParentEsc);
+      act(() => root.unmount());
+      container.remove();
+    }
   });
 });

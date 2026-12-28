@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +16,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cc-agent/host/internal/protocol"
 	"cc-agent/host/internal/redact"
@@ -59,6 +63,23 @@ func ScanAll() []protocol.ExternalSessionSummary {
 		out = out[:1000]
 	}
 	return out
+}
+
+// ScanAllWithFingerprint returns external session summaries along with a stable SHA-256
+// fingerprint. When ifNoneMatch matches the current fingerprint, items is nil and
+// unchanged is true so callers can skip serializing and transmitting unchanged scan payloads.
+func ScanAllWithFingerprint(ifNoneMatch string) ([]protocol.ExternalSessionSummary, string, bool) {
+	items := ScanAll()
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return items, "", false
+	}
+	sum := sha256.Sum256(raw)
+	fp := hex.EncodeToString(sum[:])
+	if trimmed := strings.TrimSpace(ifNoneMatch); trimmed != "" && trimmed == fp {
+		return nil, fp, true
+	}
+	return items, fp, false
 }
 
 type codexIndexMeta struct {
@@ -265,9 +286,13 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 			upd = meta.updatedAt
 		}
 		var activeWriting bool
+		fileSize := fi.Size()
+		// On Windows NTFS, open write handles can lag directory ModTime/Size until opened;
+		// force a live handle inspection when session_index reports a newer timestamp.
+		winIndexNewer := runtime.GOOS == "windows" && hasMeta && !meta.updatedAt.IsZero() && meta.updatedAt.After(fi.ModTime().UTC())
 		// Reuse cached tail lifecycle for quiescent historical rollouts (>2m old, not inTurn,
 		// unchanged size+mtime) while still live-inspecting active/recent files (NTFS-safe).
-		if cached.hasTailState && !cached.inTurn && now.Sub(fi.ModTime().UTC()) >= activeWriteWindow*2 {
+		if !winIndexNewer && cached.hasTailState && !cached.inTurn && now.Sub(fi.ModTime().UTC()) >= activeWriteWindow*2 {
 			if !cached.lastEventTS.IsZero() && cached.lastEventTS.After(upd) {
 				upd = cached.lastEventTS
 			}
@@ -279,7 +304,11 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 		} else {
 			var lastEvTS time.Time
 			var seenLC, inTurn bool
-			upd, activeWriting, lastEvTS, seenLC, inTurn = inspectCodexRolloutStateDetailed(filePath, upd, now)
+			var liveSize int64
+			upd, activeWriting, lastEvTS, seenLC, inTurn, liveSize = inspectCodexRolloutStateDetailed(filePath, upd, now)
+			if liveSize > 0 {
+				fileSize = liveSize
+			}
 			cached.hasTailState = true
 			cached.lastEventTS = lastEvTS
 			cached.seenLifecycle = seenLC
@@ -320,6 +349,7 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 			UpdatedAt:     upd.Format(time.RFC3339),
 			ActiveWriting: activeWriting,
 			FilePath:      filePath,
+			FileSize:      fileSize,
 		})
 	}
 	return out
@@ -329,20 +359,20 @@ func scanCodex(home string, now time.Time) []protocol.ExternalSessionSummary {
 // using an open handle (bypassing stale Windows NTFS directory ModTime on active handles)
 // to extract the latest event timestamp and turn lifecycle state (task_started vs task_complete/turn_aborted).
 func inspectCodexRolloutState(filePath string, baseUpd time.Time, now time.Time) (time.Time, bool) {
-	upd, active, _, _, _ := inspectCodexRolloutStateDetailed(filePath, baseUpd, now)
+	upd, active, _, _, _, _ := inspectCodexRolloutStateDetailed(filePath, baseUpd, now)
 	return upd, active
 }
 
-func inspectCodexRolloutStateDetailed(filePath string, baseUpd time.Time, now time.Time) (time.Time, bool, time.Time, bool, bool) {
+func inspectCodexRolloutStateDetailed(filePath string, baseUpd time.Time, now time.Time) (time.Time, bool, time.Time, bool, bool, int64) {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return baseUpd, now.Sub(baseUpd) < activeWriteWindow, time.Time{}, false, false
+		return baseUpd, now.Sub(baseUpd) < activeWriteWindow, time.Time{}, false, false, 0
 	}
 	defer f.Close()
 
 	st, err := f.Stat()
 	if err != nil {
-		return baseUpd, now.Sub(baseUpd) < activeWriteWindow, time.Time{}, false, false
+		return baseUpd, now.Sub(baseUpd) < activeWriteWindow, time.Time{}, false, false, 0
 	}
 	upd := baseUpd
 	if mt := st.ModTime().UTC(); mt.After(upd) {
@@ -356,7 +386,7 @@ func inspectCodexRolloutStateDetailed(filePath string, baseUpd time.Time, now ti
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, tailCap))
 	if err != nil || len(raw) == 0 {
-		return upd, now.Sub(upd) < activeWriteWindow, time.Time{}, false, false
+		return upd, now.Sub(upd) < activeWriteWindow, time.Time{}, false, false, size
 	}
 	text := string(raw)
 	if size > tailCap {
@@ -421,9 +451,9 @@ func inspectCodexRolloutStateDetailed(filePath string, baseUpd time.Time, now ti
 		upd = lastEventTS
 	}
 	if seenLifecycle {
-		return upd, inTurn && now.Sub(upd) < codexTurnLivenessWindow, lastEventTS, true, inTurn
+		return upd, inTurn && now.Sub(upd) < codexTurnLivenessWindow, lastEventTS, true, inTurn, size
 	}
-	return upd, now.Sub(upd) < activeWriteWindow, lastEventTS, false, inTurn
+	return upd, now.Sub(upd) < activeWriteWindow, lastEventTS, false, inTurn, size
 }
 
 // isCodexSubagentOrInternalRollout inspects the opening session_meta line of a Codex
@@ -596,6 +626,7 @@ func scanClaude(home string, now time.Time) []protocol.ExternalSessionSummary {
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
 			FilePath:      p,
+			FileSize:      info.Size(),
 		})
 		return nil
 	})
@@ -657,6 +688,7 @@ func scanDroid(home string, now time.Time) []protocol.ExternalSessionSummary {
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
 			FilePath:      p,
+			FileSize:      info.Size(),
 		})
 		return nil
 	})
@@ -983,14 +1015,17 @@ func scanAntigravityDesktop(home string, now time.Time) []protocol.ExternalSessi
 			transcriptPath := filepath.Join(appDir, "brain", extID, ".system_generated", "logs", "transcript.jsonl")
 			filePath := ""
 			var fileMod time.Time
+			var fileSize int64
 			if st, serr := os.Stat(transcriptPath); serr == nil && !st.IsDir() {
 				filePath = transcriptPath
 				fileMod = st.ModTime().UTC()
+				fileSize = st.Size()
 			} else {
 				convDB := filepath.Join(appDir, "conversations", extID+".db")
 				if st, serr := os.Stat(convDB); serr == nil && !st.IsDir() {
 					filePath = convDB
 					fileMod = st.ModTime().UTC()
+					fileSize = st.Size()
 				}
 			}
 
@@ -1033,6 +1068,7 @@ func scanAntigravityDesktop(home string, now time.Time) []protocol.ExternalSessi
 				UpdatedAt:     updatedAt.UTC().Format(time.RFC3339),
 				ActiveWriting: running,
 				FilePath:      filePath,
+				FileSize:      fileSize,
 			})
 		}
 		return out
@@ -1076,6 +1112,7 @@ func scanAntigravityDesktop(home string, now time.Time) []protocol.ExternalSessi
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: now.Sub(mod) < activeWriteWindow,
 			FilePath:      transcriptPath,
+			FileSize:      st.Size(),
 		})
 	}
 	return out
@@ -1298,6 +1335,7 @@ func scanAntigravity(home string, now time.Time) []protocol.ExternalSessionSumma
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: activeWriting,
 			FilePath:      filepath.Join(root, cand.name),
+			FileSize:      cand.info.Size(),
 		})
 	}
 	return out
@@ -1576,6 +1614,73 @@ func locateTranscriptPath(home string, harness protocol.HarnessKind, externalID 
 	return ""
 }
 
+func isBinaryTranscriptPath(target string) bool {
+	low := strings.ToLower(strings.TrimSpace(target))
+	for _, sfx := range []string{
+		".db", ".sqlite", ".sqlite3", ".pb",
+		"-wal", "-shm", "-journal",
+		".wal", ".shm", ".journal", ".bin",
+	} {
+		if strings.HasSuffix(low, sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikeBinarySample(sample []byte) bool {
+	if len(sample) == 0 {
+		return false
+	}
+	if bytes.HasPrefix(sample, []byte("SQLite format 3\x00")) {
+		return true
+	}
+	nulCount := 0
+	nonTextBytes := 0
+	for i := 0; i < len(sample); {
+		b := sample[i]
+		if b == 0 {
+			nulCount++
+			nonTextBytes++
+			i++
+			continue
+		}
+		if b < 0x20 {
+			if b != '\t' && b != '\n' && b != '\r' {
+				nonTextBytes++
+			}
+			i++
+			continue
+		}
+		if b < 0x80 {
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRune(sample[i:])
+		if r == utf8.RuneError && width == 1 {
+			nonTextBytes++
+		}
+		i += width
+	}
+	if nulCount >= 2 {
+		return true
+	}
+	return len(sample) >= 32 && nonTextBytes*100/len(sample) > 15
+}
+
+func binaryTranscriptMetadataResponse(target string, size int64) map[string]any {
+	return map[string]any{
+		"path":          target,
+		"size":          size,
+		"binary":        true,
+		"truncated":     false,
+		"startOffset":   int64(0),
+		"endOffset":     int64(0),
+		"hasMoreBefore": false,
+		"content":       "",
+	}
+}
+
 // ReadTranscript directly locates and reads an external CLI session transcript on disk
 // without relying on the 500-entry directory listing limit of git.worktree.files.
 func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
@@ -1624,6 +1729,12 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 	}
 	size := st.Size()
 
+	// Never read binary SQLite/Protobuf stores (.db/.pb/WAL) into JSON text — raw binary bytes
+	// expand >3x under UTF-8/JSON escaping and trigger multi-MB bandwidth storms.
+	if isBinaryTranscriptPath(target) {
+		return binaryTranscriptMetadataResponse(target, size), nil
+	}
+
 	maxBytes := cmd.MaxBytes
 	if maxBytes <= 0 || maxBytes > 2*1024*1024 {
 		maxBytes = 1536 * 1024 // 1.5MB default
@@ -1644,6 +1755,15 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 		var magic [4]byte
 		if n, _ := f.ReadAt(magic[:], 0); n == 4 && isZstdBytes(magic[:]) {
 			isCompressedJSONL = true
+		}
+	}
+
+	// Defense-in-depth binary sniff for non-zstd, non-JSONL files (e.g. misnamed SQLite/protobuf)
+	if !isCompressedJSONL && !isJSONL && size > 0 {
+		var probe [512]byte
+		pn, _ := f.ReadAt(probe[:], 0)
+		if looksLikeBinarySample(probe[:pn]) {
+			return binaryTranscriptMetadataResponse(target, size), nil
 		}
 	}
 
@@ -1682,7 +1802,7 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 			endOffset = decodedSize
 			hasMoreBefore = startOffset > 0
 			truncated = hasMoreBefore
-			if hasMoreBefore {
+			if hasMoreBefore && !cmd.SkipHead {
 				headCap := int64(64 * 1024)
 				if headCap > startOffset {
 					headCap = startOffset
@@ -1735,29 +1855,33 @@ func ReadTranscript(cmd protocol.ExternalReadCommand) (map[string]any, error) {
 		truncated = hasMoreBefore
 
 		if hasMoreBefore {
-			headCap := int64(256 * 1024)
-			if headCap > startOffset {
-				headCap = startOffset
-			}
-			if headCap > 0 {
-				headBuf := make([]byte, headCap)
-				hn, _ := f.ReadAt(headBuf, 0)
-				headSlice := headBuf[:hn]
-				if idx := bytes.LastIndexByte(headSlice, '\n'); idx > 0 {
-					headSlice = headSlice[:idx+1]
+			if !cmd.SkipHead {
+				headCap := int64(256 * 1024)
+				if headCap > startOffset {
+					headCap = startOffset
 				}
-				headContent = string(headSlice)
+				if headCap > 0 {
+					headBuf := make([]byte, headCap)
+					hn, _ := f.ReadAt(headBuf, 0)
+					headSlice := headBuf[:hn]
+					if idx := bytes.LastIndexByte(headSlice, '\n'); idx > 0 {
+						headSlice = headSlice[:idx+1]
+					}
+					headContent = string(headSlice)
+				}
 			}
 			// On large Codex rollout JSONLs (>1.5MB), the latest turn's tool output can push the
 			// most recent `turn_context` line out of the tail window, while opening instructions
 			// (~180KB+) can push the first `turn_context` out of small head slices. Scan backward
 			// locally for the latest `turn_context` line (~1KB) so Cloud always gets exact model/effort.
-			if !containsTurnContextLine(content) {
+			if cmd.Harness == protocol.HarnessKindCodex && !containsTurnContextLine(content) {
 				if latestTC := findLatestTurnContextLine(f, startOffset); latestTC != "" {
-					if headContent != "" && !strings.HasSuffix(headContent, "\n") {
-						headContent += "\n"
+					if !cmd.SkipHead || len(latestTC) <= 16*1024 {
+						if headContent != "" && !strings.HasSuffix(headContent, "\n") {
+							headContent += "\n"
+						}
+						headContent += latestTC + "\n"
 					}
-					headContent += latestTC + "\n"
 				}
 			}
 		}

@@ -1651,6 +1651,7 @@ export function WorkbenchPage({
         }
       } catch (err) {
         setError(formatUiError(err, '目标模式操作失败'));
+        throw err;
       }
     },
     [activeTask, onRefreshDetail, onRefreshWorkspace, showTransientNotice],

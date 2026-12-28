@@ -919,9 +919,10 @@ func isClaudeRateLimitText(raw string) bool {
 		return false
 	}
 	for _, needle := range []string{
-		"rate_limit", "rate limit", "overloaded", "quota exceeded", "insufficient_quota",
+		"rate_limit", "rate limit", "ratelimit", "overloaded", "quota exceeded", "insufficient_quota",
 		"credit balance is too low", "insufficient balance", "payment required",
-		"status 402", "too many requests", "(429)",
+		"status 402", "(402)", "usage limit", "usage_limit", "too many requests",
+		"status 429", "status: 429", "http 429", "code 429", "code: 429", "(429)",
 	} {
 		if strings.Contains(lowRaw, needle) {
 			return true
@@ -1389,12 +1390,19 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 			}
 			if env.IsError {
 				redacted := redact.String(env.Result)
-				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
-					"message": redacted,
-				})
+				if !isRateLimit {
+					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+						"message": redacted,
+					})
+				}
+				reason := "error"
+				if isRateLimit {
+					reason = "rate_limit"
+				}
 				s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeStatus, map[string]any{
 					"status": "failed",
 					"turn":   "failed",
+					"reason": reason,
 					"error":  redacted,
 				})
 			} else {
@@ -1436,7 +1444,13 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 	}
 
 	sendAllowWith := func(updated any) {
-		_ = s.proc.SendRaw(map[string]any{
+		s.mu.Lock()
+		proc := s.proc
+		s.mu.Unlock()
+		if proc == nil {
+			return
+		}
+		_ = proc.SendRaw(map[string]any{
 			"type": "control_response",
 			"response": map[string]any{
 				"subtype":    "success",
@@ -1457,7 +1471,13 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 		if reason == "" {
 			reason = "Denied by user policy"
 		}
-		_ = s.proc.SendRaw(map[string]any{
+		s.mu.Lock()
+		proc := s.proc
+		s.mu.Unlock()
+		if proc == nil {
+			return
+		}
+		_ = proc.SendRaw(map[string]any{
 			"type": "control_response",
 			"response": map[string]any{
 				"subtype":    "success",
@@ -1501,6 +1521,8 @@ func (s *claudeSession) handleControlRequest(requestID string, rawReq json.RawMe
 		if pol.Category == "user_question" {
 			isQuestionTool = true
 			category = "user_question"
+		} else if c := strings.TrimSpace(pol.Category); c != "" && c != "write_or_exec" {
+			category = c
 		}
 	}
 

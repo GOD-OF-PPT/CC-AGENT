@@ -5,7 +5,8 @@ import type { FeedbackSummaryCounts } from '../../lib/api';
 const FAB_Y_STORAGE_KEY = 'cc_feedback_fab_y_ratio_v1';
 const DRAG_THRESHOLD_PX = 6;
 const MIN_TOP_PX = 72;
-const MIN_BOTTOM_PX = 96;
+const MIN_BOTTOM_DESKTOP_PX = 96;
+const MIN_BOTTOM_MOBILE_PX = 168;
 
 function loadSavedRatio(): number | null {
   try {
@@ -19,8 +20,9 @@ function loadSavedRatio(): number | null {
   return null;
 }
 
-function clampTopPx(topPx: number, viewportHeight: number): number {
-  const maxTop = Math.max(MIN_TOP_PX, viewportHeight - MIN_BOTTOM_PX);
+function clampTopPx(topPx: number, viewportHeight: number, isMobile: boolean): number {
+  const minBottom = isMobile ? MIN_BOTTOM_MOBILE_PX : MIN_BOTTOM_DESKTOP_PX;
+  const maxTop = Math.max(MIN_TOP_PX, viewportHeight - minBottom);
   return Math.max(MIN_TOP_PX, Math.min(maxTop, Math.round(topPx)));
 }
 
@@ -44,6 +46,9 @@ export function FeedbackFloatingButton({
   const [viewportHeight, setViewportHeight] = useState<number>(() =>
     typeof window !== 'undefined' ? window.visualViewport?.height || window.innerHeight : 800,
   );
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth <= 860 : false,
+  );
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const dragRef = useRef<{
@@ -63,6 +68,7 @@ export function FeedbackFloatingButton({
       const vh = vv?.height || window.innerHeight;
       setViewportHeight(vh);
       const isMobile = window.innerWidth <= 860;
+      setIsMobileViewport(isMobile);
       setKeyboardOpen(isMobile && Boolean(vv && window.innerHeight - vv.height > 120));
     };
     syncViewport();
@@ -81,23 +87,24 @@ export function FeedbackFloatingButton({
   const runningCount = (summary?.running ?? 0) + (summary?.queued ?? 0);
   const reviewReadyCount = summary?.reviewReady ?? 0;
 
-  let tipText = '提交问题反馈或优化建议（支持截图 · 自动接入 CC-AGENT 自优化流程，可上下拖动，双击复位）';
+  const resetHint = yRatio !== null ? ' · 右键恢复默认位置' : ' · 可上下拖动调整位置';
+  let tipText = `提交问题反馈或优化建议（支持截图 · 自动接入 CC-AGENT 自优化流程${resetHint}）`;
   let statusTone: 'idle' | 'running' | 'review' | 'unread' = 'idle';
   if (reviewReadyCount > 0) {
-    tipText = `有 ${reviewReadyCount} 条反馈自优化已完成并待确认合入（点击查看 Diff）`;
+    tipText = `有 ${reviewReadyCount} 条反馈自优化已完成并待确认合入（点击查看 Diff${resetHint}）`;
     statusTone = 'review';
   } else if (runningCount > 0) {
-    tipText = `CC-AGENT 自优化正在处理 ${runningCount} 条反馈（点击查看实时进度或继续反馈）`;
+    tipText = `CC-AGENT 自优化正在处理 ${runningCount} 条反馈（点击查看实时进度或继续反馈${resetHint}）`;
     statusTone = 'running';
   } else if (hasUnreadResult) {
-    tipText = '有新的反馈优化回执可查看';
+    tipText = `有新的反馈优化回执可查看（${yRatio !== null ? '右键恢复默认位置' : '可上下拖动'}）`;
     statusTone = 'unread';
   }
 
   const inlineStyle: CSSProperties | undefined =
     yRatio !== null && !keyboardOpen
       ? {
-          top: `${clampTopPx(yRatio * viewportHeight, viewportHeight)}px`,
+          top: `${clampTopPx(yRatio * viewportHeight, viewportHeight, isMobileViewport)}px`,
           bottom: 'auto',
         }
       : undefined;
@@ -130,8 +137,12 @@ export function FeedbackFloatingButton({
       setDragging(true);
     }
     if (!state.moved) return;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : viewportHeight;
-    const nextTop = clampTopPx(state.startTop + dy, vh);
+    const vh =
+      typeof window !== 'undefined'
+        ? window.visualViewport?.height || window.innerHeight
+        : viewportHeight;
+    const isMobile = typeof window !== 'undefined' ? window.innerWidth <= 860 : isMobileViewport;
+    const nextTop = clampTopPx(state.startTop + dy, vh, isMobile);
     const nextRatio = Math.max(0.08, Math.min(0.92, nextTop / Math.max(vh, 1)));
     state.lastRatio = nextRatio;
     setYRatio(nextRatio);
@@ -171,15 +182,26 @@ export function FeedbackFloatingButton({
     onOpen(reviewReadyCount > 0 || hasUnreadResult ? 'history' : 'submit');
   };
 
-  const handleDoubleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const resetPosition = () => {
     setYRatio(null);
     try {
       localStorage.removeItem(FAB_Y_STORAGE_KEY);
     } catch {
       // ignore
     }
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resetPosition();
+  };
+
+  const handleContextMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (yRatio === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    resetPosition();
   };
 
   return (
@@ -208,6 +230,7 @@ export function FeedbackFloatingButton({
       onPointerCancel={finishDrag}
       onClick={handleClick}
       onDoubleClick={handleDoubleClick}
+      onContextMenu={handleContextMenu}
     >
       <span className="cc-feedback-fab-icon" aria-hidden="true">
         <FeedbackIcon size={17} />

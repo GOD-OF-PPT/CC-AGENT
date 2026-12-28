@@ -45,7 +45,10 @@ import type { ApprovalService } from '../approvals/routes.js';
 import type { HostHub } from '../hosts/hub.js';
 import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import type { PushService } from '../push/service.js';
-import type { SessionService } from '../sessions/service.js';
+import {
+  detectTerminalUpstreamErrorText,
+  type SessionService,
+} from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import {
   CC_AGENT_BUILTIN_ALL_FEATURE_NODES,
@@ -968,6 +971,12 @@ export function summarizeOptimizationFindings(
     if (f.status === 'open') {
       open++;
       openBySurface[f.surface] = (openBySurface[f.surface] ?? 0) + 1;
+      if (f.severity === 'high' || f.severity === 'medium' || f.severity === 'low') {
+        openBySeverity[f.severity]++;
+      }
+      if ((f.attemptCount ?? 0) >= 3) {
+        openPoisonedCount++;
+      }
     } else if (f.status === 'in_progress') {
       inProgress++;
     } else if (f.status === 'resolved') {
@@ -983,6 +992,8 @@ export function summarizeOptimizationFindings(
     resolved,
     dismissed,
     openBySurface,
+    openBySeverity,
+    openPoisonedCount,
   };
 }
 
@@ -2660,9 +2671,12 @@ export class ProjectSelfOptimizationEngine {
     project: ProjectRow;
     explicitCrossHostIds: ReadonlySet<string>;
     excludedSlotKeys?: ReadonlySet<string>;
+    excludedHarnessKeys?: ReadonlySet<string>;
   }) {
     const slotKeyOf = (s: { hostId?: string | null; harness: string; channelId?: string | null; model: string }) =>
       `${(s.hostId || opts.project.hostId).trim()}::${s.harness.toLowerCase()}::${s.channelId || 'native'}::${s.model.toLowerCase()}`;
+    const harnessKeyOf = (s: { hostId?: string | null; harness: string }) =>
+      `${(s.hostId || opts.project.hostId).trim()}::${s.harness.toLowerCase()}`;
 
     const roleOverride = opts.cfg.roleExecutors?.[opts.role] ?? null;
     const rawOrdered: ExecutorFallbackSlot[] = [];
@@ -2672,14 +2686,23 @@ export class ProjectSelfOptimizationEngine {
       if (fb?.model) rawOrdered.push(fb);
     }
 
-    const deduped: ExecutorFallbackSlot[] = [];
-    const seen = new Set<string>();
-    for (const s of rawOrdered) {
-      const k = slotKeyOf(s);
-      if (seen.has(k)) continue;
-      if (opts.excludedSlotKeys?.has(k)) continue;
-      seen.add(k);
-      deduped.push(s);
+    const collectCandidates = (honorExcludedHarnesses: boolean): ExecutorFallbackSlot[] => {
+      const out: ExecutorFallbackSlot[] = [];
+      const seen = new Set<string>();
+      for (const s of rawOrdered) {
+        const k = slotKeyOf(s);
+        if (seen.has(k)) continue;
+        if (opts.excludedSlotKeys?.has(k)) continue;
+        if (honorExcludedHarnesses && opts.excludedHarnessKeys?.has(harnessKeyOf(s))) continue;
+        seen.add(k);
+        out.push(s);
+      }
+      return out;
+    };
+
+    let deduped = collectCandidates(true);
+    if (deduped.length === 0 && (opts.excludedHarnessKeys?.size ?? 0) > 0) {
+      deduped = collectCandidates(false);
     }
 
     const lead = deduped[0] ?? opts.cfg.primaryExecutor;
@@ -2797,7 +2820,7 @@ export class ProjectSelfOptimizationEngine {
       if (opts?.surface && f.surface !== opts.surface) return false;
       return true;
     });
-    const cap = Math.max(1, Math.min(opts?.limit ?? 80, 120));
+    const cap = Math.max(1, Math.min(opts?.limit ?? 300, 500));
     return {
       items: filtered.slice(0, cap),
       summary,
@@ -5237,6 +5260,7 @@ export class ProjectSelfOptimizationEngine {
       nextReworkRound: number;
       summary: string;
       excludedSlotKeys?: ReadonlySet<string>;
+      excludedHarnessKeys?: ReadonlySet<string>;
       resumeAnchor?: { externalThreadId: string; slotKey: string } | null;
       resumedPrompt?: string | null;
       isRetry?: boolean;
@@ -5258,6 +5282,15 @@ export class ProjectSelfOptimizationEngine {
           ? 'auto_in_worktree'
           : 'read_only';
       const attemptedSlotKeys = new Set<string>(params.excludedSlotKeys ?? []);
+      const persistedFailedHarnesses = Array.isArray(prevGateReport.runFailedHarnessKeys)
+        ? (prevGateReport.runFailedHarnessKeys as unknown[]).filter(
+            (x): x is string => typeof x === 'string' && x.trim().length > 0,
+          )
+        : [];
+      const effectiveExcludedHarnesses = new Set<string>([
+        ...persistedFailedHarnesses,
+        ...(params.excludedHarnessKeys ?? []),
+      ]);
       const MAX_LAUNCH_SLOT_ATTEMPTS = 4;
       let resolved: Awaited<ReturnType<typeof this.resolveExecutorForRole>> | null = null;
       let started: { id: string } | null = null;
@@ -5276,6 +5309,7 @@ export class ProjectSelfOptimizationEngine {
             project: execProject,
             explicitCrossHostIds: new Set<string>(),
             excludedSlotKeys: attemptedSlotKeys,
+            excludedHarnessKeys: effectiveExcludedHarnesses,
           });
         } catch (resolveErr) {
           lastLaunchErr = resolveErr;
@@ -5788,11 +5822,36 @@ export class ProjectSelfOptimizationEngine {
       reasonLabel: string,
       allowSameSlotFallback = false,
       preferSameSlotColdFallback = false,
+      opts?: { isUpstreamFailure?: boolean; markHarnessFailed?: boolean },
     ): Promise<boolean> => {
+      const MAX_UPSTREAM_FAILOVER_RETRIES = 3;
       const stageRetries =
         prevGateReport.stageRetries && typeof prevGateReport.stageRetries === 'object'
           ? { ...(prevGateReport.stageRetries as Record<string, number>) }
           : {};
+      const stageUpstreamRetries =
+        prevGateReport.stageUpstreamRetries &&
+        typeof prevGateReport.stageUpstreamRetries === 'object'
+          ? { ...(prevGateReport.stageUpstreamRetries as Record<string, number>) }
+          : {};
+      const stageFailedSlotKeysRaw =
+        prevGateReport.stageFailedSlotKeys &&
+        typeof prevGateReport.stageFailedSlotKeys === 'object'
+          ? (prevGateReport.stageFailedSlotKeys as Record<string, unknown>)
+          : {};
+      const stageFailedSlotKeys: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(stageFailedSlotKeysRaw)) {
+        if (Array.isArray(v)) {
+          stageFailedSlotKeys[k] = v.filter((x): x is string => typeof x === 'string' && x.length > 0);
+        }
+      }
+      const runFailedHarnessKeys = new Set<string>(
+        Array.isArray(prevGateReport.runFailedHarnessKeys)
+          ? (prevGateReport.runFailedHarnessKeys as unknown[]).filter(
+              (x): x is string => typeof x === 'string' && x.trim().length > 0,
+            )
+          : [],
+      );
       const resumeColdFallbackRounds =
         prevGateReport.resumeColdFallbackRounds &&
         typeof prevGateReport.resumeColdFallbackRounds === 'object'
@@ -5800,12 +5859,22 @@ export class ProjectSelfOptimizationEngine {
           : {};
       const roundRetryKey = `${failedRole}:r${reworkRound}`;
       const priorRetries = Number(stageRetries[roundRetryKey] ?? 0);
+      const priorUpstreamRetries = Number(stageUpstreamRetries[roundRetryKey] ?? 0);
       const priorResumeColdFallbacks = Number(resumeColdFallbackRounds[roundRetryKey] ?? 0);
       const prevStageEntry = currentStages.find((s) => s.role === failedRole);
       const failedSlotKey =
         prevStageEntry?.harness && prevStageEntry?.model
           ? `${execProject.hostId}::${prevStageEntry.harness.toLowerCase()}::${prevStageEntry.channelId || 'native'}::${prevStageEntry.model.toLowerCase()}`
           : null;
+      const cumulativeExcludedSlots = new Set<string>(stageFailedSlotKeys[roundRetryKey] ?? []);
+      if (failedSlotKey) {
+        cumulativeExcludedSlots.add(failedSlotKey);
+      }
+      if (opts?.markHarnessFailed && prevStageEntry?.harness) {
+        runFailedHarnessKeys.add(`${execProject.hostId}::${prevStageEntry.harness.toLowerCase()}`);
+      }
+      stageFailedSlotKeys[roundRetryKey] = Array.from(cumulativeExcludedSlots);
+      const nextRunFailedHarnesses = Array.from(runFailedHarnessKeys);
       const lastPrompt =
         typeof prevGateReport.lastStagePromptFull === 'string' &&
         prevGateReport.lastStagePromptFull.trim()
@@ -5845,6 +5914,9 @@ export class ProjectSelfOptimizationEngine {
               stages: stagesWithAttemptDuration,
               gatePatch: {
                 stageRetries,
+                stageUpstreamRetries,
+                stageFailedSlotKeys,
+                runFailedHarnessKeys: nextRunFailedHarnesses,
                 resumeColdFallbackRounds,
                 lastImplementerAnchor: null,
                 lastLaunchUsedResume: false,
@@ -5860,21 +5932,30 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
-      if (priorRetries >= 1) return false;
+      const isUpstreamFail = Boolean(opts?.isUpstreamFailure);
+      if (isUpstreamFail) {
+        if (priorUpstreamRetries >= MAX_UPSTREAM_FAILOVER_RETRIES) return false;
+      } else if (priorRetries >= 1) {
+        return false;
+      }
 
       if (failedSlotKey) {
         try {
-          const excluded = new Set<string>([failedSlotKey]);
           const altExec = await this.resolveExecutorForRole({
             role: failedRole,
             cfg,
             project: execProject,
             explicitCrossHostIds: new Set<string>(),
-            excludedSlotKeys: excluded,
+            excludedSlotKeys: cumulativeExcludedSlots,
+            excludedHarnessKeys: runFailedHarnessKeys,
           });
           const altKey = `${execProject.hostId}::${altExec.harness.toLowerCase()}::${altExec.channelId || 'native'}::${altExec.model.toLowerCase()}`;
-          if (altKey !== failedSlotKey) {
-            stageRetries[roundRetryKey] = priorRetries + 1;
+          if (!cumulativeExcludedSlots.has(altKey)) {
+            if (isUpstreamFail) {
+              stageUpstreamRetries[roundRetryKey] = priorUpstreamRetries + 1;
+            } else {
+              stageRetries[roundRetryKey] = priorRetries + 1;
+            }
             await launchNextRole({
               nextRole: failedRole,
               nextStage: stageKey,
@@ -5882,6 +5963,9 @@ export class ProjectSelfOptimizationEngine {
               stages: stagesWithAttemptDuration,
               gatePatch: {
                 stageRetries,
+                stageUpstreamRetries,
+                stageFailedSlotKeys,
+                runFailedHarnessKeys: nextRunFailedHarnesses,
                 resumeColdFallbackRounds,
                 ...(failedRole === 'implementer'
                   ? { lastImplementerAnchor: null, lastLaunchUsedResume: false }
@@ -5889,7 +5973,8 @@ export class ProjectSelfOptimizationEngine {
               },
               nextReworkRound: reworkRound,
               summary: `阶段 ${failedRole} ${reasonLabel}，已自动切换备选模型 ${altExec.harness}/${altExec.model} 重试…`,
-              excludedSlotKeys: excluded,
+              excludedSlotKeys: cumulativeExcludedSlots,
+              excludedHarnessKeys: runFailedHarnessKeys,
               isRetry: true,
             });
             return true;
@@ -5899,7 +5984,7 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
-      if (allowSameSlotFallback && !triedSameSlotColdFallback) {
+      if (allowSameSlotFallback && !triedSameSlotColdFallback && priorRetries < 1) {
         try {
           stageRetries[roundRetryKey] = priorRetries + 1;
           await launchNextRole({
@@ -5909,6 +5994,9 @@ export class ProjectSelfOptimizationEngine {
             stages: stagesWithAttemptDuration,
             gatePatch: {
               stageRetries,
+              stageUpstreamRetries,
+              stageFailedSlotKeys,
+              runFailedHarnessKeys: nextRunFailedHarnesses,
               resumeColdFallbackRounds,
               ...(failedRole === 'implementer'
                 ? { lastImplementerAnchor: null, lastLaunchUsedResume: false }
@@ -5996,7 +6084,60 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(projectOptimizationRuns.id, run.id));
     };
 
-    // ==================== Handle Role Failure with 1-Time Fallback Retry ====================
+    const inspectSessionUpstreamError = async (
+      assistantTextHint?: string,
+    ): Promise<{ summary: string; harnessWide: boolean } | null> => {
+      const fromAssistant = assistantTextHint
+        ? detectTerminalUpstreamErrorText(assistantTextHint)
+        : null;
+      if (fromAssistant) {
+        return { summary: fromAssistant.summary, harnessWide: fromAssistant.harnessWide };
+      }
+      if (!run.sessionId) return null;
+      const errRows = await this.db
+        .select({
+          eventType: hostEvents.eventType,
+          payloadJson: hostEvents.payloadJson,
+        })
+        .from(hostEvents)
+        .where(
+          and(
+            eq(hostEvents.sessionId, run.sessionId),
+            inArray(hostEvents.eventType, ['error', 'rate_limit', 'status', 'message']),
+          ),
+        )
+        .orderBy(desc(hostEvents.seq))
+        .limit(12);
+      for (const row of errRows) {
+        const p = (row.payloadJson ?? {}) as Record<string, unknown>;
+        if (row.eventType === 'message') {
+          if (p.role === 'assistant' && typeof p.text === 'string') {
+            const det = detectTerminalUpstreamErrorText(p.text);
+            if (det) return { summary: det.summary, harnessWide: det.harnessWide };
+          }
+          continue;
+        }
+        const rawMsg =
+          typeof p.message === 'string'
+            ? p.message
+            : typeof p.error === 'string'
+              ? p.error
+              : '';
+        if (!rawMsg.trim()) continue;
+        const det = detectTerminalUpstreamErrorText(rawMsg);
+        if (det) return { summary: det.summary, harnessWide: det.harnessWide };
+        if (row.eventType === 'rate_limit' || row.eventType === 'error' || p.status === 'failed') {
+          const compact = rawMsg.replace(/\s+/g, ' ').trim().slice(0, 180);
+          return {
+            summary: compact,
+            harnessWide: /user location is not supported|UNAUTHENTICATED|PERMISSION_DENIED/i.test(compact),
+          };
+        }
+      }
+      return null;
+    };
+
+    // ==================== Handle Role Failure with Multi-Slot Upstream Failover ====================
     if (info.status === 'failed') {
       if (activeStage === 'feedback') {
         await finalizeStage6Disposal(
@@ -6008,22 +6149,38 @@ export class ProjectSelfOptimizationEngine {
       const failedRole = roleForStage(activeStage);
       const wasResumedImpl =
         failedRole === 'implementer' && prevGateReport.lastLaunchUsedResume === true;
+      const upstreamErr = await inspectSessionUpstreamError().catch(() => null);
+      const retryReason = wasResumedImpl
+        ? '热恢复会话异常'
+        : upstreamErr?.summary
+          ? `遭遇上游异常（${upstreamErr.summary.slice(0, 80)}）`
+          : '遭遇执行异常';
       if (
         await tryRetryStageOnce(
           failedRole,
           activeStage,
-          wasResumedImpl ? '热恢复会话异常' : '遭遇执行异常',
+          retryReason,
           wasResumedImpl,
           wasResumedImpl,
+          {
+            isUpstreamFailure: true,
+            markHarnessFailed: Boolean(upstreamErr?.harnessWide),
+          },
         )
       ) {
         return true;
       }
+      const failReasonText = upstreamErr?.summary
+        ? `6 角色流水线在阶段 ${failedRole} 遭遇上游执行异常（${upstreamErr.summary.slice(0, 140)}），备选槽位均不可用，已回收沙箱并释放认领问题`
+        : `6 角色流水线在阶段 ${failedRole} 执行失败，已回收沙箱并释放认领问题`;
       await abortPipelineWithStageFailure(
         failedRole,
-        'SESSION_FAILED',
-        `6 角色流水线在阶段 ${failedRole} 执行失败，已回收沙箱并释放认领问题`,
-        { sessionFailed: true },
+        upstreamErr ? 'UPSTREAM_EXECUTOR_ERROR' : 'SESSION_FAILED',
+        failReasonText,
+        {
+          sessionFailed: true,
+          ...(upstreamErr ? { upstreamErrorSummary: upstreamErr.summary } : {}),
+        },
       );
       return true;
     }
@@ -6033,6 +6190,42 @@ export class ProjectSelfOptimizationEngine {
       run.sessionId,
     ).catch(() => '');
     const aiExcerpt = this.compactAssistantExcerpt(fullAssistantText);
+
+    // Defense-in-depth: if an ACP CLI emitted a standalone upstream error banner (e.g.
+    // `⚠ FAILED_PRECONDITION (code 400): User location is not supported...`) without
+    // setting `status: failed`, treat it as an upstream executor failure instead of
+    // misclassifying it as MALFORMED_TEST_VERDICT / MALFORMED_REVIEW_VERDICT.
+    if (activeStage !== 'feedback') {
+      const inlineUpstream = detectTerminalUpstreamErrorText(fullAssistantText);
+      if (inlineUpstream) {
+        const failedRole = roleForStage(activeStage);
+        if (
+          await tryRetryStageOnce(
+            failedRole,
+            activeStage,
+            `遭遇上游异常（${inlineUpstream.summary.slice(0, 80)}）`,
+            false,
+            false,
+            {
+              isUpstreamFailure: true,
+              markHarnessFailed: inlineUpstream.harnessWide,
+            },
+          )
+        ) {
+          return true;
+        }
+        await abortPipelineWithStageFailure(
+          failedRole,
+          'UPSTREAM_EXECUTOR_ERROR',
+          `6 角色流水线在阶段 ${failedRole} 遭遇上游执行异常（${inlineUpstream.summary.slice(0, 140)}），备选槽位均不可用，已回收沙箱并释放认领问题`,
+          {
+            sessionFailed: true,
+            upstreamErrorSummary: inlineUpstream.summary,
+          },
+        );
+        return true;
+      }
+    }
 
     // ==================== Stage 1: ① Scanner ====================
     if (activeStage === 'scanning') {

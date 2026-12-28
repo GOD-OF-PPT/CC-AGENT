@@ -55,11 +55,15 @@ import {
   type StoredFeedbackAttachment,
   type TaskRow,
 } from '../db/schema.js';
-import { parseExternalTranscript } from '../external/transcript.js';
+import {
+  isBinaryNonTextTranscriptPath,
+  parseExternalTranscript,
+} from '../external/transcript.js';
 import type { HostHub } from '../hosts/hub.js';
 import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import type { PushService } from '../push/service.js';
 import type { SessionService } from '../sessions/service.js';
+import { coalesceTaskEventsForWire } from '../sessions/wireProjection.js';
 import type { SkillsCatalogService } from '../skills/routes.js';
 import type { TaskService } from '../tasks/service.js';
 import { isHarnessInstalledOnHost, resolveLiveHarnessModel } from '../teams/routes.js';
@@ -1180,6 +1184,34 @@ export class LearningAndEvolutionService {
     });
   }
 
+  private async extractLatestAssistantReply(sessionId: string): Promise<string> {
+    const rawRows = await this.db
+      .select({
+        id: hostEvents.id,
+        seq: hostEvents.seq,
+        sessionId: hostEvents.sessionId,
+        eventType: hostEvents.eventType,
+        payloadJson: hostEvents.payloadJson,
+        createdAt: hostEvents.createdAt,
+      })
+      .from(hostEvents)
+      .where(and(eq(hostEvents.sessionId, sessionId), eq(hostEvents.eventType, 'message')))
+      .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+      .limit(400);
+    if (rawRows.length === 0) return '';
+    const coalesced = coalesceTaskEventsForWire([...rawRows].reverse());
+    for (let i = coalesced.length - 1; i >= 0; i -= 1) {
+      const p =
+        coalesced[i]?.payload && typeof coalesced[i]!.payload === 'object'
+          ? (coalesced[i]!.payload as Record<string, unknown>)
+          : null;
+      if (!p || p.role !== 'assistant') continue;
+      const txt = typeof p.text === 'string' ? p.text.trim() : '';
+      if (txt) return txt;
+    }
+    return '';
+  }
+
   private async onPrimaryTurnSettledRsiHook(taskId: string, sessionId: string): Promise<void> {
     const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     if (
@@ -1191,7 +1223,7 @@ export class LearningAndEvolutionService {
       return;
     }
 
-    const [taskEps, taskSwitches, taskCheckpoints, taskEvents] = await Promise.all([
+    const [taskEps, taskSwitches, taskCheckpoints] = await Promise.all([
       this.db
         .select()
         .from(learningEpisodes)
@@ -1207,12 +1239,6 @@ export class LearningAndEvolutionService {
         .from(threadCheckpoints)
         .where(eq(threadCheckpoints.taskId, taskId))
         .limit(10),
-      this.db
-        .select({ payloadJson: hostEvents.payloadJson })
-        .from(hostEvents)
-        .where(and(eq(hostEvents.sessionId, sessionId), eq(hostEvents.eventType, 'message')))
-        .orderBy(desc(hostEvents.id))
-        .limit(4),
     ]);
 
     const steerCount = taskEps.filter(
@@ -1242,13 +1268,11 @@ export class LearningAndEvolutionService {
     // Evo-Harness Solver-side candidate micro-reflection attached to recent pending friction episodes
     const pendingTaskEps = taskEps.filter((e) => e.status === 'pending' && e.signalWeight >= 2);
     if (pendingTaskEps.length > 0) {
-      const assistantMsg = taskEvents
-        .map((ev) => (ev.payloadJson && typeof ev.payloadJson === 'object' ? (ev.payloadJson as Record<string, unknown>) : {}))
-        .find((p) => p.role === 'assistant' && typeof p.text === 'string' && String(p.text).trim());
+      const latestAssistantText = await this.extractLatestAssistantReply(sessionId).catch(() => '');
       const lesson = extractSolverCandidateLesson({
         initialPrompt: task.description || task.title,
         corrections: correctionExcerpts.slice(0, 3),
-        finalAssistantSummary: typeof assistantMsg?.text === 'string' ? assistantMsg.text : '',
+        finalAssistantSummary: latestAssistantText,
         touchedFiles,
         harness: task.harness,
         model: task.model,
@@ -1286,7 +1310,7 @@ export class LearningAndEvolutionService {
       .select({ eventType: hostEvents.eventType, payloadJson: hostEvents.payloadJson })
       .from(hostEvents)
       .where(and(eq(hostEvents.sessionId, sessionId), inArray(hostEvents.eventType, ['error', 'rate_limit'])))
-      .orderBy(desc(hostEvents.id))
+      .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
       .limit(4);
     const isQuotaOrRateLimit = recentEvs.some((ev) => {
       if (ev.eventType === 'rate_limit') return true;
@@ -1691,6 +1715,7 @@ export class LearningAndEvolutionService {
         typeof summaryObj?.filePath === 'string' && summaryObj.filePath.trim()
           ? summaryObj.filePath.trim()
           : undefined;
+      if (isBinaryNonTextTranscriptPath(filePath)) continue;
       try {
         const readRes = await this.hub.requestHost<{ content?: string }>(
           ext.hostId,
@@ -1699,6 +1724,7 @@ export class LearningAndEvolutionService {
             externalId: ext.externalId,
             ...(filePath ? { filePath } : {}),
             maxBytes: 192 * 1024,
+            skipHead: true,
           }),
           8_000,
         );
@@ -6175,6 +6201,7 @@ export class LearningAndEvolutionService {
           typeof summaryObj?.filePath === 'string' && summaryObj.filePath.trim()
             ? summaryObj.filePath.trim()
             : undefined;
+        if (isBinaryNonTextTranscriptPath(filePath)) continue;
         if (!this.hub.isHostOnline(ext.hostId)) continue;
         if (!this.hub.hasHostCapability(ext.hostId, 'external.read')) continue;
         try {
@@ -6185,6 +6212,7 @@ export class LearningAndEvolutionService {
               externalId: ext.externalId,
               ...(filePath ? { filePath } : {}),
               maxBytes: 256 * 1024,
+              skipHead: true,
             }),
             8_000,
           );
@@ -8291,7 +8319,7 @@ export class LearningAndEvolutionService {
           })
           .where(eq(feedbackReports.id, feedbackId));
         const [updated] = await this.db
-          .select()
+          .select(this.feedbackReportSlimColumns())
           .from(feedbackReports)
           .where(eq(feedbackReports.id, feedbackId))
           .limit(1);
@@ -8309,7 +8337,7 @@ export class LearningAndEvolutionService {
           })
           .where(eq(feedbackReports.id, feedbackId));
         const [failedRow] = await this.db
-          .select()
+          .select(this.feedbackReportSlimColumns())
           .from(feedbackReports)
           .where(eq(feedbackReports.id, feedbackId))
           .limit(1);
@@ -8394,7 +8422,7 @@ export class LearningAndEvolutionService {
         })
         .where(eq(feedbackReports.id, opts.feedbackId));
       const [queuedRow] = await this.db
-        .select()
+        .select(this.feedbackReportSlimColumns())
         .from(feedbackReports)
         .where(eq(feedbackReports.id, opts.feedbackId))
         .limit(1);
@@ -8446,7 +8474,7 @@ export class LearningAndEvolutionService {
           })
           .where(eq(feedbackReports.id, opts.feedbackId));
         const [queuedRow] = await this.db
-          .select()
+          .select(this.feedbackReportSlimColumns())
           .from(feedbackReports)
           .where(eq(feedbackReports.id, opts.feedbackId))
           .limit(1);
@@ -8491,7 +8519,7 @@ export class LearningAndEvolutionService {
       }
 
       const [runningRow] = await this.db
-        .select()
+        .select(this.feedbackReportSlimColumns())
         .from(feedbackReports)
         .where(eq(feedbackReports.id, opts.feedbackId))
         .limit(1);
@@ -8515,13 +8543,47 @@ export class LearningAndEvolutionService {
         })
         .where(eq(feedbackReports.id, opts.feedbackId));
       const [errRow] = await this.db
-        .select()
+        .select(this.feedbackReportSlimColumns())
         .from(feedbackReports)
         .where(eq(feedbackReports.id, opts.feedbackId))
         .limit(1);
       if (errRow) this.broadcastFeedbackUpdated(errRow, prevStatus);
       return { feedback: serializeFeedbackReport(errRow!), delivery: 'queued' };
     }
+  }
+
+  private feedbackReportSlimColumns() {
+    // Strip multi-MB base64 `dataUrl` image blobs inside PostgreSQL/PGlite before transferring
+    // rows over the wire so listing 100 feedback reports never spikes Node.js V8 heap on small VPS.
+    return {
+      id: feedbackReports.id,
+      projectId: feedbackReports.projectId,
+      hostId: feedbackReports.hostId,
+      kind: feedbackReports.kind,
+      executionMode: feedbackReports.executionMode,
+      message: feedbackReports.message,
+      attachmentsJson: sql<StoredFeedbackAttachment[]>`CASE WHEN jsonb_typeof(${feedbackReports.attachmentsJson}) = 'array' THEN COALESCE((SELECT jsonb_agg(elem - 'dataUrl') FROM jsonb_array_elements(${feedbackReports.attachmentsJson}) AS elem), '[]'::jsonb) ELSE '[]'::jsonb END`,
+      contextJson: feedbackReports.contextJson,
+      status: feedbackReports.status,
+      deliveryNote: feedbackReports.deliveryNote,
+      findingId: feedbackReports.findingId,
+      optimizationRunId: feedbackReports.optimizationRunId,
+      residentTaskId: feedbackReports.residentTaskId,
+      residentSessionId: feedbackReports.residentSessionId,
+      residentQueueItemId: feedbackReports.residentQueueItemId,
+      pipelineStage: feedbackReports.pipelineStage,
+      stagesJson: feedbackReports.stagesJson,
+      resolutionSummary: feedbackReports.resolutionSummary,
+      touchedFilesJson: feedbackReports.touchedFilesJson,
+      additions: feedbackReports.additions,
+      deletions: feedbackReports.deletions,
+      mergedCommitSha: feedbackReports.mergedCommitSha,
+      lastError: feedbackReports.lastError,
+      actor: feedbackReports.actor,
+      createdAt: feedbackReports.createdAt,
+      updatedAt: feedbackReports.updatedAt,
+      completedAt: feedbackReports.completedAt,
+    };
   }
 
   async listUserFeedbacks(opts?: {
@@ -8535,7 +8597,7 @@ export class LearningAndEvolutionService {
     }
 
     const allRows = await this.db
-      .select()
+      .select(this.feedbackReportSlimColumns())
       .from(feedbackReports)
       .orderBy(desc(feedbackReports.createdAt))
       .limit(100);
@@ -8552,7 +8614,7 @@ export class LearningAndEvolutionService {
 
   async getUserFeedback(id: string): Promise<FeedbackReportView | null> {
     const [row] = await this.db
-      .select()
+      .select(this.feedbackReportSlimColumns())
       .from(feedbackReports)
       .where(eq(feedbackReports.id, id))
       .limit(1);
@@ -8584,7 +8646,7 @@ export class LearningAndEvolutionService {
     sessionId: string,
   ): Promise<void> {
     const [row] = await this.db
-      .select()
+      .select({ id: feedbackReports.id })
       .from(feedbackReports)
       .where(
         and(
@@ -8605,7 +8667,7 @@ export class LearningAndEvolutionService {
       })
       .where(eq(feedbackReports.id, row.id));
     const [updated] = await this.db
-      .select()
+      .select(this.feedbackReportSlimColumns())
       .from(feedbackReports)
       .where(eq(feedbackReports.id, row.id))
       .limit(1);
@@ -8704,7 +8766,7 @@ export class LearningAndEvolutionService {
           })
           .where(eq(feedbackReports.id, row.id));
         const [updated] = await this.db
-          .select()
+          .select(this.feedbackReportSlimColumns())
           .from(feedbackReports)
           .where(eq(feedbackReports.id, row.id))
           .limit(1);
@@ -8762,7 +8824,7 @@ export class LearningAndEvolutionService {
     userAgent?: string;
   }): Promise<{ feedback: FeedbackReportView; run: ProjectOptimizationRunView }> {
     const [row] = await this.db
-      .select()
+      .select({ id: feedbackReports.id, optimizationRunId: feedbackReports.optimizationRunId })
       .from(feedbackReports)
       .where(eq(feedbackReports.id, opts.feedbackId))
       .limit(1);
@@ -8782,7 +8844,7 @@ export class LearningAndEvolutionService {
     );
     await this.syncFeedbackReportsForOptimizationRun(run.id);
     const [updated] = await this.db
-      .select()
+      .select(this.feedbackReportSlimColumns())
       .from(feedbackReports)
       .where(eq(feedbackReports.id, row.id))
       .limit(1);
@@ -8802,7 +8864,7 @@ export class LearningAndEvolutionService {
         ? (run.gateReportJson as Record<string, unknown>)
         : {};
     let linked = await this.db
-      .select()
+      .select(this.feedbackReportSlimColumns())
       .from(feedbackReports)
       .where(eq(feedbackReports.optimizationRunId, run.id));
     // Fallback match by gateObj.userFeedback.feedbackId so fast-settling runs never orphan rows
@@ -8814,7 +8876,7 @@ export class LearningAndEvolutionService {
         : null;
     if (linked.length === 0 && metaFbId) {
       linked = await this.db
-        .select()
+        .select(this.feedbackReportSlimColumns())
         .from(feedbackReports)
         .where(
           and(
@@ -8956,7 +9018,7 @@ export class LearningAndEvolutionService {
         .where(eq(feedbackReports.id, fb.id));
 
       const [updated] = await this.db
-        .select()
+        .select(this.feedbackReportSlimColumns())
         .from(feedbackReports)
         .where(eq(feedbackReports.id, fb.id))
         .limit(1);
@@ -9003,7 +9065,7 @@ export class LearningAndEvolutionService {
     turnStatus: 'idle' | 'failed',
   ): Promise<void> {
     const linked = await this.db
-      .select()
+      .select(this.feedbackReportSlimColumns())
       .from(feedbackReports)
       .where(
         and(
@@ -9023,23 +9085,9 @@ export class LearningAndEvolutionService {
 
     let excerpt = '';
     if (sessionId) {
-      const evRows = await this.db
-        .select({ payloadJson: hostEvents.payloadJson })
-        .from(hostEvents)
-        .where(and(eq(hostEvents.sessionId, sessionId), eq(hostEvents.eventType, 'message')))
-        .orderBy(desc(hostEvents.seq))
-        .limit(12);
-      for (const ev of evRows) {
-        const p =
-          ev.payloadJson && typeof ev.payloadJson === 'object'
-            ? (ev.payloadJson as Record<string, unknown>)
-            : null;
-        if (!p || p.role !== 'assistant') continue;
-        const txt = typeof p.text === 'string' ? p.text.trim() : '';
-        if (txt) {
-          excerpt = txt.slice(0, 600);
-          break;
-        }
+      const fullReply = await this.extractLatestAssistantReply(sessionId).catch(() => '');
+      if (fullReply) {
+        excerpt = fullReply.slice(0, 600);
       }
     }
 
@@ -9064,7 +9112,7 @@ export class LearningAndEvolutionService {
       .where(eq(feedbackReports.id, target.id));
 
     const [updated] = await this.db
-      .select()
+      .select(this.feedbackReportSlimColumns())
       .from(feedbackReports)
       .where(eq(feedbackReports.id, target.id))
       .limit(1);

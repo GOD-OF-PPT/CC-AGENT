@@ -205,6 +205,62 @@ export function lookupSharedDroidAnchor(
   return lookupHarnessAnchor(anchors, 'droid', channelId, sourceRefJson);
 }
 
+export interface TerminalUpstreamErrorInfo {
+  kind: 'location_unsupported' | 'rate_limit' | 'auth_failed' | 'upstream_error';
+  summary: string;
+  harnessWide: boolean;
+}
+
+/**
+ * Detects standalone terminal upstream API error banners emitted as normal assistant
+ * messages (e.g. Antigravity ACP emitting `⚠ FAILED_PRECONDITION (code 400): User location
+ * is not supported for the API use.` followed by `turn: completed`), while ignoring normal
+ * multi-paragraph assistant replies that merely discuss error codes in prose.
+ */
+export function detectTerminalUpstreamErrorText(rawText: string): TerminalUpstreamErrorInfo | null {
+  const trimmed = String(rawText ?? '').trim();
+  if (!trimmed || trimmed.length > 800) return null;
+  const compact = trimmed.replace(/\s+/g, ' ').slice(0, 260);
+  if (
+    /^(?:⚠\s*)?(?:error:\s*)?(?:FAILED_PRECONDITION\s*(?:\(code\s*400\))?\s*:?\s*)?.*user location is not supported for the api use/i.test(
+      compact,
+    ) ||
+    /^(?:⚠\s*)?FAILED_PRECONDITION\s*\(code\s*400\)\s*:/i.test(compact)
+  ) {
+    return {
+      kind: 'location_unsupported',
+      summary: compact.replace(/^⚠\s*/, ''),
+      harnessWide: true,
+    };
+  }
+  if (
+    /^(?:⚠\s*)?(?:error:\s*)?(?:429\s+rate\s+limit\s+exceeded|RESOURCE_EXHAUSTED\s*\(code\s*429\)|too\s+many\s+requests)/i.test(
+      compact,
+    )
+  ) {
+    return {
+      kind: 'rate_limit',
+      summary: compact.replace(/^⚠\s*/, ''),
+      harnessWide: false,
+    };
+  }
+  if (/^(?:⚠\s*)?(?:UNAUTHENTICATED|PERMISSION_DENIED)\s*\(code\s*40[13]\)\s*:/i.test(compact)) {
+    return {
+      kind: 'auth_failed',
+      summary: compact.replace(/^⚠\s*/, ''),
+      harnessWide: true,
+    };
+  }
+  if (/^(?:⚠\s*)?(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\s*\(code\s*50[0234]\)\s*:/i.test(compact)) {
+    return {
+      kind: 'upstream_error',
+      summary: compact.replace(/^⚠\s*/, ''),
+      harnessWide: false,
+    };
+  }
+  return null;
+}
+
 export function isCodexActiveWriterError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   return /already has an active writer/i.test(raw);
@@ -884,7 +940,7 @@ export class SessionService {
           inArray(hostEvents.eventType, Array.from(LIVE_ACTIVITY_EVENT_TYPES)),
         ),
       )
-      .orderBy(desc(hostEvents.id))
+      .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
       .limit(1);
     if (!latestEv) return false;
     const evMs =
@@ -7117,7 +7173,7 @@ export class SessionService {
                 inArray(hostEvents.eventType, ['tool_call', 'message']),
               ),
             )
-            .orderBy(desc(hostEvents.id))
+            .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
             .limit(8)
             .then((rows) =>
               rows.filter(
@@ -7149,6 +7205,50 @@ export class SessionService {
             .where(eq(sessions.id, env.sessionId));
         }
         return;
+      }
+
+      // Some ACP CLIs (notably Antigravity) report fatal upstream API rejections such as
+      // `⚠ FAILED_PRECONDITION (code 400): User location is not supported for the API use.`
+      // as a lone assistant text message followed by `status: idle, turn: completed` rather
+      // than an `error` event. Settle those turns as failed so queues pause and optimizer
+      // failover advances cleanly instead of misclassifying them as malformed output.
+      if (statusStr === 'idle' && payload.turn === 'completed' && env.sessionId) {
+        const recentTurnEvents = await this.db
+          .select({
+            eventType: hostEvents.eventType,
+            payloadJson: hostEvents.payloadJson,
+          })
+          .from(hostEvents)
+          .where(
+            and(
+              eq(hostEvents.sessionId, env.sessionId),
+              inArray(hostEvents.eventType, ['message', 'tool_call']),
+            ),
+          )
+          .orderBy(desc(hostEvents.seq))
+          .limit(20);
+        let sawToolInTurn = false;
+        const turnAssistantChunks: string[] = [];
+        for (const ev of recentTurnEvents) {
+          if (ev.eventType === 'tool_call') {
+            sawToolInTurn = true;
+            break;
+          }
+          const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
+          if (p.role === 'user') break;
+          if (p.role === 'assistant' && typeof p.text === 'string' && p.text.trim()) {
+            turnAssistantChunks.unshift(p.text);
+          }
+        }
+        if (!sawToolInTurn && turnAssistantChunks.length > 0) {
+          const detectedUpstream = detectTerminalUpstreamErrorText(turnAssistantChunks.join(''));
+          if (detectedUpstream) {
+            await this.settleFailedTurn(hostId, env, sessionRow, {
+              reason: detectedUpstream.kind,
+            });
+            return;
+          }
+        }
       }
 
       if (statusStr === 'idle' && payload.turn === 'completed' && sessionHarness) {

@@ -474,3 +474,41 @@ func TestCreateWorktreeSyncRemoteBaselineStates(t *testing.T) {
 	}
 	_, _ = FinishWorktree(cloneA, wtAhead.WorktreePath, wtAhead.BranchName, "main", "discard", "")
 }
+
+func TestReadFileRejectsBinaryStoresAndPreservesTextAndImages(t *testing.T) {
+	dir := t.TempDir()
+	dbFile := filepath.Join(dir, "session.db")
+	pbFile := filepath.Join(dir, "state.pb")
+	rawBin := filepath.Join(dir, "opaque.dat")
+	txtFile := filepath.Join(dir, "notes.txt")
+	pngFile := filepath.Join(dir, "dot.png")
+
+	sqliteHeader := append([]byte("SQLite format 3\x00"), make([]byte, 256)...)
+	if err := os.WriteFile(dbFile, sqliteHeader, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pbFile, []byte{0x0a, 0x00, 0x12, 0x00, 0xff}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rawBin, sqliteHeader, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txtFile, []byte("hello text\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pngFile, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rel := range []string{"session.db", "state.pb", "opaque.dat"} {
+		if _, err := ReadFile(dir, rel); err == nil {
+			t.Fatalf("expected ReadFile(%s) to reject binary file", rel)
+		}
+	}
+	if res, err := ReadFile(dir, "notes.txt"); err != nil || res["content"] != "hello text\n" {
+		t.Fatalf("expected ReadFile(notes.txt) to succeed, got err=%v res=%+v", err, res)
+	}
+	if res, err := ReadFile(dir, "dot.png"); err != nil || res["isBase64"] != true || res["mimeType"] != "image/png" {
+		t.Fatalf("expected ReadFile(dot.png) image preview to succeed, got err=%v res=%+v", err, res)
+	}
+}

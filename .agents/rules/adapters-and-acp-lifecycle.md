@@ -26,3 +26,8 @@ Distilled from historical CC-AGENT host adapter regressions (`4fece84`, `c3a5f06
 - Filter non-actionable ghost transcripts during host scans: 0-step Antigravity probes (`01280ad`), empty Droid `"New Session"` stubs (`fe5736a`), and internal Codex/Claude subagent rollouts (`376370d`).
 - Surface diverged Desktop sessions cleanly after a CLI fork so users can inspect both lineages (`9631619`).
 - Refresh tail metadata caches on external session updates so `detectedEffort` (e.g., `xhigh` vs `low`) never regresses (`fb7499b`).
+
+## 5. Policy `sensitive_read` Hardening & Adapter Signal Parity
+
+- **Symlink & Shell-Delimiter Safety (`policy.go`)**: Always resolve relative `targetPath` against `worktreeRoot` before `EvalSymlinks` (and still resolve absolute symlinks when `worktreeRoot == ""`) so in-worktree relative symlinks to `.env` cannot bypass `sensitive_read`. Tokenize shell commands on both whitespace and shell/code delimiters (`|&;<>()[]{},'"\``) so glued pipelines (`cat .env|head`, `open(".env")`) and `env -0` / `/proc/*/environ` are caught without breaking safe `env FOO=bar` or `.env.example`.
+- **Approval Category & Claude Rate-Limit Parity**: Propagate non-empty high-risk `pol.Category` (`sensitive_read`, `git_push`, `destructive_delete`, `out_of_worktree`, `network_install`, `system_config`, `user_question`) verbatim into `ApprovalRequest.Category` across `acp`, `claude`, and `codex` instead of hardcoding `"tool_permission"`. Keep Claude's `isClaudeRateLimitText` aligned with ACP HTTP `429` tokens and emit `status: failed` with `"reason": "rate_limit"` (without a duplicate `error` event) when a rate limit arrives via a `result` (`is_error: true`) envelope.

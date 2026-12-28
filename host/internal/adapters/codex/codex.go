@@ -1795,6 +1795,7 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 		level := s.permLevel
 		s.mu.Unlock()
 
+		elicitCategory := "tool_permission"
 		if s.cb.EvaluatePolicy != nil {
 			pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, policyToolName, "", "")
 			switch pol.Action {
@@ -1811,6 +1812,9 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 				}
 				return elicitResp(false), nil
 			}
+			if c := strings.TrimSpace(pol.Category); c != "" && c != "write_or_exec" {
+				elicitCategory = c
+			}
 		}
 
 		if s.cb.RequestApproval == nil {
@@ -1823,7 +1827,7 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 		}
 		res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
 			RPCRequestID: rpcReqID,
-			Category:     "tool_permission",
+			Category:     elicitCategory,
 			Title:        title,
 			CommandText:  redact.String(strings.TrimSpace(ep.Message)),
 			RawInput:     json.RawMessage(msg.Params),
@@ -1892,6 +1896,7 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 	level := s.permLevel
 	s.mu.Unlock()
 
+	approvalCategory := "tool_permission"
 	if s.cb.EvaluatePolicy != nil {
 		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, policyToolName, cmdText, targetPath)
 		switch pol.Action {
@@ -1908,6 +1913,9 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 			}
 			return map[string]any{"decision": declineVal}, nil
 		}
+		if c := strings.TrimSpace(pol.Category); c != "" && c != "write_or_exec" {
+			approvalCategory = c
+		}
 	}
 
 	if s.cb.RequestApproval == nil {
@@ -1921,7 +1929,7 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 	}
 	res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
 		RPCRequestID: rpcReqID,
-		Category:     "tool_permission",
+		Category:     approvalCategory,
 		Title:        title,
 		CommandText:  redact.String(cmdText),
 		FilePath:     targetPath,

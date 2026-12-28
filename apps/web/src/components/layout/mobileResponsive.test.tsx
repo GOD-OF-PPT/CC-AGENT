@@ -833,8 +833,8 @@ describe('iPhone Safari & mobile responsive layout', () => {
     expect(css).toContain('.v3-rewind-confirm-pop.is-fixed-portal');
     expect(css).toContain('.v3-ctx-ring-popover.is-fixed-portal');
 
-    // NewTaskModal explicitly whitelists its scrollable body for touch-scroll guard
-    expect(newTaskSrc).toContain("verticalScrollSelectors: ['.v3-new-task-body']");
+    // NewTaskModal explicitly whitelists its scrollable source lists and body for touch-scroll guard
+    expect(newTaskSrc).toContain("verticalScrollSelectors: ['.cc-nt-source-list', '.v3-new-task-body']");
 
     // RightInspectorDock switches to detail panel on mobile when requestedPreview opens a file
     expect(dockSrc).toContain("setMobileFileView('detail');");

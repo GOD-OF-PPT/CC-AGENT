@@ -259,7 +259,7 @@ export function ModelPicker({
       const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
       const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
       const margin = 12;
-      const width = Math.min(496, Math.max(300, vw - margin * 2));
+      const width = Math.min(496, Math.max(240, vw - margin * 2));
       const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
       const spaceAbove = Math.max(0, rect.top - (offsetTop + margin) - 8);
       const spaceBelow = Math.max(0, offsetTop + vh - margin - rect.bottom - 8);

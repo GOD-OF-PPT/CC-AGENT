@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"cc-agent/host/internal/adapters"
 	"cc-agent/host/internal/guard"
@@ -18,7 +19,7 @@ var (
 	reGitPush           = regexp.MustCompile(`(?i)\bgit` + gitGlobalFlagsRe + `\s+push\b`)
 	reNetworkInstall    = regexp.MustCompile(`(?i)((curl|wget)\b[^|]*\|\s*(sh|bash|zsh|pwsh|powershell)|\b(npm|pnpm|yarn)\s+(i|install|add)\s+(-g|--global)\b|\bpip3?\s+install\b|\bbrew\s+install\b|\bapt(-get)?\s+install\b|\bplaywright\s+install\b|\b(choco|winget)\s+install\b)`)
 	reSystemConfig      = regexp.MustCompile(`(?i)(\bsudo\b|\blaunchctl\b|\bsystemctl\b|\bsc\.exe\b|\breg\s+(add|delete)\b|/etc/|/Library/Launch|C:\\Windows\\System32)`)
-	reEnvDumpCmd        = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:printenv\b|env\s*(?:$|[|;&>])|(?:get-childitem|gci|dir|ls)\s+env:)`)
+	reEnvDumpCmd        = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:(?:[/\\]\S*[/\\])?printenv\b|(?:[/\\]\S*[/\\])?env(?:\s+(?:-0|--null)\b|\s*(?:$|[|;&>]))|(?:get-childitem|gci|dir|ls)\s+env:)`)
 )
 
 // Evaluate applies the unified 4-tier permission matrix plus non-overridable
@@ -117,14 +118,20 @@ func Evaluate(
 }
 
 func classifyHighRisk(worktreeRoot, toolName, cmd, targetPath string) (string, string) {
-	if targetPath != "" && isSensitiveSecretPath(targetPath) {
-		return "sensitive_read", "accessing secret or credential file requires explicit approval"
-	}
-	if targetPath != "" && worktreeRoot != "" {
-		resolved := resolvePathWithAncestors(targetPath)
-		if resolved != targetPath && isSensitiveSecretPath(resolved) {
+	if targetPath != "" {
+		if isSensitiveSecretPath(targetPath) {
+			return "sensitive_read", "accessing secret or credential file requires explicit approval"
+		}
+		symlinkCandidate := targetPath
+		if !filepath.IsAbs(symlinkCandidate) && worktreeRoot != "" {
+			symlinkCandidate = filepath.Join(worktreeRoot, symlinkCandidate)
+		}
+		resolved := resolvePathWithAncestors(symlinkCandidate)
+		if resolved != symlinkCandidate && isSensitiveSecretPath(resolved) {
 			return "sensitive_read", "accessing secret or credential file via symlink requires explicit approval"
 		}
+	}
+	if targetPath != "" && worktreeRoot != "" {
 		if !isInsideDir(worktreeRoot, targetPath) {
 			if !(isReadOnlyTool(toolName, cmd) && isKnownReadOnlySkillOrConfigPath(targetPath)) {
 				return "out_of_worktree", "target path escapes task worktree boundary"
@@ -164,7 +171,12 @@ func isSensitiveSecretPath(candidate string) bool {
 		return true
 	}
 	if base == "remote-connection.txt" || base == "id_rsa" || base == "id_ed25519" ||
+		base == "id_ecdsa" || base == "id_dsa" ||
+		base == ".netrc" || base == ".npmrc" || base == ".pypirc" ||
 		base == "secrets.json" || base == "secrets.yaml" || base == "secrets.yml" || base == "secrets.toml" {
+		return true
+	}
+	if strings.HasPrefix(norm, "/proc/") && base == "environ" {
 		return true
 	}
 	if strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") ||
@@ -175,6 +187,9 @@ func isSensitiveSecretPath(candidate string) bool {
 		"/.ssh/",
 		"/.aws/credentials",
 		"/.codex/auth.json",
+		"/.claude/.credentials.json",
+		"/.gemini/oauth_creds.json",
+		"/.config/gh/hosts.yml",
 		"/.factory/auth",
 		"/.cc-agent/host.json",
 	} {
@@ -185,13 +200,24 @@ func isSensitiveSecretPath(candidate string) bool {
 	return false
 }
 
+func isCommandSecretDelimiter(r rune) bool {
+	if unicode.IsSpace(r) {
+		return true
+	}
+	switch r {
+	case '|', '&', ';', '<', '>', '(', ')', '[', ']', '{', '}', ',', '"', '\'', '`':
+		return true
+	default:
+		return false
+	}
+}
+
 func commandAccessesSensitiveSecret(cmd string) bool {
 	if reEnvDumpCmd.MatchString(cmd) {
 		return true
 	}
-	for _, rawTok := range strings.Fields(cmd) {
-		tok := strings.Trim(rawTok, "\"'`,;()[]{}")
-		tok = strings.TrimLeft(tok, "@<>")
+	for _, rawTok := range strings.FieldsFunc(cmd, isCommandSecretDelimiter) {
+		tok := strings.TrimLeft(rawTok, "@")
 		if tok == "" {
 			continue
 		}
@@ -199,7 +225,7 @@ func commandAccessesSensitiveSecret(cmd string) bool {
 			return true
 		}
 		if eqIdx := strings.IndexByte(tok, '='); eqIdx > 0 && eqIdx+1 < len(tok) {
-			val := strings.Trim(tok[eqIdx+1:], "\"'`@")
+			val := strings.TrimLeft(tok[eqIdx+1:], "@")
 			if isSensitiveSecretPath(val) {
 				return true
 			}

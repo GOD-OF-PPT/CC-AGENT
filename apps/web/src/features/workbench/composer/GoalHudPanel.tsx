@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { hasActiveConfirmArm, useConfirmArm } from '../../../components/ui/ConfirmArm';
 import { Button } from '../../../components/ui/primitives';
 import {
   CheckIcon,
@@ -17,6 +18,25 @@ import {
   type GoalModeStatus,
   type TaskGoalContract,
 } from '../../../lib/api';
+import { attachTouchScrollGuard, isFinePointerDevice } from '../../../lib/mobileTouch';
+import { formatUiError } from '../../../lib/uiError';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR } from '../../../lib/useModalFocus';
+
+const UPPER_OVERLAY_OR_POPOVER_SELECTOR = [
+  '[aria-modal="true"]',
+  '.v3-modal-backdrop',
+  '.v3-approval-sheet-backdrop',
+  '.v5-mobile-control-sheet',
+  '.v3-model-sheet-backdrop',
+  '.v3-mobile-sheet-backdrop',
+  '.v3-overflow-popover',
+  '.cc-composer-popover',
+  '.v4-theme-preset-popover',
+  '.v4-rail-popover',
+  '.v3-snooze-menu',
+  '.v3-thread-ctx-menu',
+  CHILD_DISMISSIBLE_POPOVER_SELECTOR,
+].join(', ');
 
 export interface DraftGoalState {
   enabled: boolean;
@@ -85,9 +105,11 @@ export function GoalHudPanel({
 }: GoalHudPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [showVerifyLog, setShowVerifyLog] = useState(false);
   const [suggestedCmds, setSuggestedCmds] = useState<string[]>([]);
   const [newAcText, setNewAcText] = useState('');
+  const stopGoalConfirm = useConfirmArm(3500);
 
   // Local editable form state synced when expanded or taskGoal changes
   const [editObjective, setEditObjective] = useState('');
@@ -98,20 +120,74 @@ export function GoalHudPanel({
   const [isEditorDirty, setIsEditorDirty] = useState(false);
 
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const objectiveRef = useRef<HTMLTextAreaElement | null>(null);
   const fetchedSuggestionsForRef = useRef<string | null>(null);
   const prevTaskIdRef = useRef<string | null | undefined>(taskId);
   const prevDrawerOpenRef = useRef(false);
+  const wasDrawerOpenForResetRef = useRef(false);
 
   const isDrawerOpen = expanded || openConfigurator;
   const isTaskWithGoal = composerMode === 'task' && Boolean(taskGoal);
   const isVisible = isTaskWithGoal || draftGoal.enabled || openConfigurator;
+  const controlsDisabled = busy || saving;
+  const controlsDisabledRef = useRef(controlsDisabled);
+  controlsDisabledRef.current = controlsDisabled;
+  const onCloseConfiguratorRef = useRef(onCloseConfigurator);
+  onCloseConfiguratorRef.current = onCloseConfigurator;
+  const taskIdRef = useRef(taskId);
+  taskIdRef.current = taskId;
+
+  useEffect(() => {
+    setActionError(null);
+    stopGoalConfirm.disarm();
+  }, [taskId, stopGoalConfirm.disarm]);
+
+  useEffect(() => {
+    const prevOpen = wasDrawerOpenForResetRef.current;
+    wasDrawerOpenForResetRef.current = isDrawerOpen;
+    if (prevOpen && !isDrawerOpen) {
+      setActionError(null);
+      stopGoalConfirm.disarm();
+    }
+  }, [isDrawerOpen, stopGoalConfirm.disarm]);
 
   useEffect(() => {
     if (!openConfigurator) return;
     setExpanded(true);
-    window.setTimeout(() => objectiveRef.current?.focus(), 0);
+    if (!isFinePointerDevice()) return;
+    const timer = window.setTimeout(() => objectiveRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
   }, [openConfigurator]);
+
+  useEffect(() => {
+    if (!isVisible || !isDrawerOpen || !drawerRef.current) return;
+    return attachTouchScrollGuard(drawerRef.current, {
+      verticalScrollSelectors: ['.v3-goal-ac-list', '.v3-goal-verify-log'],
+      allowSelfVerticalScroll: true,
+    });
+  }, [isVisible, isDrawerOpen]);
+
+  useEffect(() => {
+    if (!isVisible || !isDrawerOpen) return;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented || hasActiveConfirmArm()) return;
+      if (document.querySelector(UPPER_OVERLAY_OR_POPOVER_SELECTOR)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (controlsDisabledRef.current) return;
+      setActionError(null);
+      stopGoalConfirm.disarm();
+      setIsEditorDirty(false);
+      setExpanded(false);
+      onCloseConfiguratorRef.current?.();
+      toggleBtnRef.current?.focus();
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [isVisible, isDrawerOpen, stopGoalConfirm.disarm]);
 
   // Sync editor state from active taskGoal or draftGoal when drawer opens or source updates,
   // while protecting unsaved user edits in an open dirty drawer from background WS turn updates.
@@ -186,22 +262,34 @@ export function GoalHudPanel({
   if (!isVisible) return null;
 
   const statusMeta = taskGoal ? STATUS_META[taskGoal.status] : null;
-  const controlsDisabled = busy || saving;
 
-  async function runTaskAction(payload: GoalActionPayload) {
-    if (!onGoalAction) return;
+  async function runTaskAction(payload: GoalActionPayload): Promise<boolean> {
+    if (!onGoalAction) return false;
+    const reqTaskId = taskId;
     setSaving(true);
+    setActionError(null);
     try {
       await onGoalAction(payload);
+      return true;
+    } catch (err) {
+      if (taskIdRef.current === reqTaskId) {
+        setActionError(formatUiError(err, '目标操作失败，请重试'));
+      }
+      return false;
     } finally {
       setSaving(false);
     }
   }
 
-  function closeDrawer() {
+  function closeDrawer(restoreFocus = false) {
+    setActionError(null);
+    stopGoalConfirm.disarm();
     setIsEditorDirty(false);
     setExpanded(false);
     onCloseConfigurator?.();
+    if (restoreFocus) {
+      toggleBtnRef.current?.focus();
+    }
   }
 
   function handleAddCriterion() {
@@ -218,7 +306,9 @@ export function GoalHudPanel({
   }
 
   function handleToggleCriterion(id: string) {
-    const nextList = editCriteria.map((item) => {
+    const reqTaskId = taskId;
+    const prevList = editCriteria;
+    const nextList = prevList.map((item) => {
       if (item.id !== id) return item;
       const nextPass = !item.passes;
       return {
@@ -232,6 +322,10 @@ export function GoalHudPanel({
       void runTaskAction({
         action: 'update',
         acceptanceCriteria: nextList,
+      }).then((ok) => {
+        if (!ok && taskIdRef.current === reqTaskId) {
+          setEditCriteria(prevList);
+        }
       });
     }
   }
@@ -242,27 +336,50 @@ export function GoalHudPanel({
   }
 
   async function handleSaveContract(reviveNow: boolean) {
+    const reqTaskId = taskId;
     const cleanedObjective = editObjective.trim();
     const cleanedCmd = editVerifyCmd.trim() || null;
+    const pendingAc = newAcText.trim();
+    const mergedCriteria: GoalAcceptanceCriterion[] = pendingAc
+      ? [
+          ...editCriteria,
+          {
+            id: allocateCriterionId(editCriteria),
+            title: pendingAc.slice(0, 280),
+            passes: false,
+            locked: false,
+          },
+        ]
+      : editCriteria;
 
     if (composerMode === 'task' && onGoalAction) {
-      await runTaskAction({
+      const ok = await runTaskAction({
         action: taskGoal ? 'update' : 'arm',
         ...(cleanedObjective ? { objective: cleanedObjective } : {}),
-        ...(editCriteria.length > 0 ? { acceptanceCriteria: editCriteria } : {}),
+        ...(taskGoal || mergedCriteria.length > 0 ? { acceptanceCriteria: mergedCriteria } : {}),
         verifyCommand: cleanedCmd,
         maxIterations: editMaxIter,
         autoRotateContext: editAutoRotate,
         reviveNow,
       });
-      closeDrawer();
+      if (ok && taskIdRef.current === reqTaskId) {
+        if (pendingAc) {
+          setEditCriteria(mergedCriteria);
+          setNewAcText('');
+        }
+        closeDrawer(true);
+      }
       return;
     }
 
+    if (pendingAc) {
+      setEditCriteria(mergedCriteria);
+      setNewAcText('');
+    }
     onChangeDraftGoal({
       enabled: true,
       objective: cleanedObjective,
-      acceptanceCriteria: editCriteria.map((c) => ({
+      acceptanceCriteria: mergedCriteria.map((c) => ({
         id: c.id,
         title: c.title,
         passes: c.passes,
@@ -272,7 +389,7 @@ export function GoalHudPanel({
       maxIterations: editMaxIter,
       autoRotateContext: editAutoRotate,
     });
-    closeDrawer();
+    closeDrawer(true);
   }
 
   return (
@@ -376,30 +493,44 @@ export function GoalHudPanel({
                 type="button"
                 className="cc-mini-btn"
                 disabled={controlsDisabled}
-                onClick={() => (isDrawerOpen ? closeDrawer() : setExpanded(true))}
+                onClick={() => (isDrawerOpen ? closeDrawer(true) : setExpanded(true))}
               >
                 {isDrawerOpen ? '收起' : '清单/配置'}
               </button>
-              <button
-                type="button"
-                className="cc-mini-btn"
-                title="退出目标模式"
-                aria-label="退出目标模式"
-                disabled={controlsDisabled}
-                onClick={() => {
-                  closeDrawer();
-                  void runTaskAction({ action: 'stop' });
-                }}
-              >
-                <CloseIcon size={11} />
-              </button>
+              {(() => {
+                const needsStopConfirm =
+                  taskGoal.status === 'active' || taskGoal.status === 'verifying';
+                const isStopArmed = needsStopConfirm && stopGoalConfirm.armed;
+                const executeStop = async () => {
+                  const ok = await runTaskAction({ action: 'stop' });
+                  if (ok) closeDrawer();
+                };
+                return (
+                  <button
+                    type="button"
+                    className={`cc-mini-btn${isStopArmed ? ' v3-inline-confirm-danger' : ''}`}
+                    title={isStopArmed ? '再次点击确认退出目标模式' : '退出目标模式'}
+                    aria-label={isStopArmed ? '确认退出目标模式' : '退出目标模式'}
+                    disabled={controlsDisabled}
+                    onClick={() => {
+                      if (needsStopConfirm) {
+                        stopGoalConfirm.trigger(executeStop);
+                      } else {
+                        void executeStop();
+                      }
+                    }}
+                  >
+                    {isStopArmed ? <span>确认退出?</span> : <CloseIcon size={11} />}
+                  </button>
+                );
+              })()}
             </>
           ) : (
             <>
               <button
                 type="button"
                 className="cc-mini-btn"
-                onClick={() => (isDrawerOpen ? closeDrawer() : setExpanded(true))}
+                onClick={() => (isDrawerOpen ? closeDrawer(true) : setExpanded(true))}
               >
                 {isDrawerOpen ? '收起配置' : '配置契约'}
               </button>
@@ -420,22 +551,26 @@ export function GoalHudPanel({
         </div>
       </div>
 
+      {actionError && (
+        <div className="v3-goal-inline-error" role="alert">
+          <span className="v3-goal-inline-error-text">{actionError}</span>
+          <button
+            type="button"
+            className="cc-mini-btn v3-goal-inline-error-close"
+            aria-label="关闭目标错误提示"
+            onClick={() => setActionError(null)}
+          >
+            <CloseIcon size={10} />
+          </button>
+        </div>
+      )}
+
       {/* Expandable Contract & Interactive Acceptance Checklist Drawer */}
       {isDrawerOpen && (
         <div
+          ref={drawerRef}
           className="v3-goal-hud-drawer"
           data-escape-trap="true"
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!controlsDisabled) {
-                closeDrawer();
-                window.setTimeout(() => toggleBtnRef.current?.focus(), 0);
-              }
-            }
-          }}
         >
           <div className="v3-goal-hud-field">
             <label className="v3-goal-hud-label">目标总纲（留空时自动以发送的首条指令作为目标）</label>
@@ -549,6 +684,8 @@ export function GoalHudPanel({
                       key={cmd}
                       type="button"
                       className={`v3-goal-suggest-chip mono ${editVerifyCmd === cmd ? 'active' : ''}`}
+                      disabled={controlsDisabled}
+                      aria-pressed={editVerifyCmd === cmd}
                       onClick={() => {
                         setEditVerifyCmd(cmd);
                         setIsEditorDirty(true);
@@ -571,6 +708,8 @@ export function GoalHudPanel({
                       key={n}
                       type="button"
                       className={`v3-goal-suggest-chip mono ${editMaxIter === n ? 'active' : ''}`}
+                      disabled={controlsDisabled}
+                      aria-pressed={editMaxIter === n}
                       onClick={() => {
                         setEditMaxIter(n);
                         setIsEditorDirty(true);
@@ -623,7 +762,7 @@ export function GoalHudPanel({
                 size="sm"
                 variant="ghost"
                 disabled={controlsDisabled}
-                onClick={closeDrawer}
+                onClick={() => closeDrawer(true)}
               >
                 取消
               </Button>

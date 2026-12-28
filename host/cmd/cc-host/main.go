@@ -40,12 +40,13 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.35"
+const HostVersion = "0.4.36"
 
 var HostCapabilities = []string{
 	"models.catalog",
 	"external.read",
 	"external.read_range",
+	"external.scan_meta",
 	"session.live_settings",
 	"head_tail_read",
 	"command.output.stream",
@@ -263,6 +264,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 	var client *transport.Client
 	var ptyMgr *hostpty.Manager
 	var adapterMgr *adapters.Manager
+	externalReadSem := make(chan struct{}, 3)
 
 	adapterMgr = adapters.NewManager(
 		inhibitor,
@@ -543,8 +545,24 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				}()
 			case protocol.WSFrameTypeExternalScan:
 				go func() {
-					items := scanner.ScanAll()
-					raw, _ := json.Marshal(map[string]any{"items": items})
+					var cmd protocol.ExternalScanCommand
+					if len(frame.Payload) > 0 {
+						_ = json.Unmarshal(frame.Payload, &cmd)
+					}
+					items, fp, unchanged := scanner.ScanAllWithFingerprint(cmd.IfNoneMatch)
+					var payload map[string]any
+					if unchanged {
+						payload = map[string]any{
+							"unchanged":   true,
+							"fingerprint": fp,
+						}
+					} else {
+						payload = map[string]any{
+							"items":       items,
+							"fingerprint": fp,
+						}
+					}
+					raw, _ := json.Marshal(payload)
 					_ = client.SendFrame(protocol.WSFrame{
 						Type:    protocol.WSFrameTypeExternalReport,
 						ID:      frame.ID,
@@ -577,6 +595,12 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				}()
 			case protocol.WSFrameTypeExternalRead:
 				go func() {
+					select {
+					case externalReadSem <- struct{}{}:
+						defer func() { <-externalReadSem }()
+					case <-cmdCtx.Done():
+						return
+					}
 					var cmd protocol.ExternalReadCommand
 					if err := json.Unmarshal(frame.Payload, &cmd); err != nil {
 						raw, _ := json.Marshal(protocol.GitResponsePayload{Ok: false, Error: err.Error()})

@@ -1,4 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   type AuthUser,
   type HostItem,
@@ -15,9 +24,12 @@ import {
 } from '../../lib/theme';
 import {
   attachBackdropTouchLock,
+  attachTouchScrollGuard,
   isCoarsePointerDevice,
   useBackDismiss,
+  VISUAL_VIEWPORT_EVENT,
 } from '../../lib/mobileTouch';
+import { formatShortcutForOs } from '../../lib/shortcuts';
 import { ConfirmModal, hasActiveConfirmArm } from '../ui/ConfirmArm';
 import type { ModelTpsSnapshot } from '../../lib/modelTps';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
@@ -189,13 +201,18 @@ export function AppShell({
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hostMenuRef = useRef<HTMLDivElement | null>(null);
+  const hostTriggerRef = useRef<HTMLButtonElement | null>(null);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
+  const themeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const themePopoverRef = useRef<HTMLDivElement | null>(null);
+  const closeDrawerBtnRef = useRef<HTMLButtonElement | null>(null);
   const mobileScrimRef = useRef<HTMLDivElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const railBarRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const expandBtnRef = useRef<HTMLButtonElement | null>(null);
   const wasMobileDrawerOpenRef = useRef(false);
+  const [themePopoverStyle, setThemePopoverStyle] = useState<CSSProperties | null>(null);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -243,10 +260,16 @@ export function AppShell({
   useEffect(() => {
     if (!hostMenuOpen && !themeMenuOpen) return;
     const onDown = (e: PointerEvent) => {
-      if (hostMenuOpen && hostMenuRef.current && !hostMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node | null;
+      if (hostMenuOpen && hostMenuRef.current && target && !hostMenuRef.current.contains(target)) {
         setHostMenuOpen(false);
       }
-      if (themeMenuOpen && themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+      if (
+        themeMenuOpen &&
+        target &&
+        !themeMenuRef.current?.contains(target) &&
+        !themePopoverRef.current?.contains(target)
+      ) {
         setThemeMenuOpen(false);
       }
     };
@@ -255,8 +278,15 @@ export function AppShell({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        const wasThemeOpen = themeMenuOpen;
+        const wasHostOpen = hostMenuOpen;
         setHostMenuOpen(false);
         setThemeMenuOpen(false);
+        if (wasThemeOpen) {
+          themeTriggerRef.current?.focus();
+        } else if (wasHostOpen) {
+          hostTriggerRef.current?.focus();
+        }
       }
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -267,6 +297,190 @@ export function AppShell({
     };
   }, [hostMenuOpen, themeMenuOpen]);
 
+  const computeThemePopoverStyle = (): CSSProperties => {
+    const margin = 8;
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    const vw = Math.max(
+      200,
+      Math.round(vv?.width ?? (typeof window !== 'undefined' ? window.innerWidth : 390) ?? 390),
+    );
+    const layoutH = Math.max(
+      200,
+      Math.round((typeof window !== 'undefined' ? window.innerHeight : 844) || vv?.height || 844),
+    );
+    const vh = Math.max(200, Math.round(vv?.height ?? layoutH));
+    const offsetTop = Math.max(0, Math.round(vv?.offsetTop ?? 0));
+    const isMiniRail = !isMobileViewport && sidebarCollapsed;
+    const width = isMobileViewport
+      ? Math.max(180, Math.min(268, vw - margin * 2))
+      : Math.max(180, Math.min(220, vw - margin * 2));
+
+    const triggerEl = themeTriggerRef.current;
+    const rect = triggerEl?.getBoundingClientRect();
+    const hasRect = Boolean(rect && (rect.width > 0 || rect.height > 0));
+
+    let left: number;
+    let bottom: number;
+
+    if (!hasRect || !rect) {
+      left = isMiniRail ? 60 : margin;
+      bottom = isMobileViewport ? 68 : 56;
+    } else if (isMiniRail) {
+      left = Math.round(rect.right + 8);
+      bottom = Math.round(layoutH - rect.bottom);
+    } else if (isMobileViewport) {
+      const dockEl = triggerEl?.closest('.v5-mobile-icon-dock');
+      const dockRect = dockEl?.getBoundingClientRect();
+      const hasDockRect = Boolean(dockRect && (dockRect.width > 0 || dockRect.height > 0));
+      const anchorTop = hasDockRect && dockRect ? dockRect.top : rect.top;
+      const preferredLeft =
+        hasDockRect && dockRect
+          ? dockRect.left + (dockRect.width - width) / 2
+          : rect.left + rect.width / 2 - width / 2;
+      left = Math.round(preferredLeft);
+      bottom = Math.round(layoutH - anchorTop + 8);
+    } else {
+      left = Math.round(rect.right - width);
+      bottom = Math.round(layoutH - rect.top + 8);
+    }
+
+    const maxLeft = Math.max(margin, vw - width - margin);
+    left = Math.max(margin, Math.min(maxLeft, left));
+
+    const minMaxHeight = 140;
+    const minBottom = Math.max(margin, layoutH - (offsetTop + vh) + margin);
+    const maxBottom = Math.max(minBottom, layoutH - (offsetTop + margin) - minMaxHeight);
+    bottom = Math.max(minBottom, Math.min(maxBottom, bottom));
+    const maxHeight = Math.max(minMaxHeight, Math.floor(layoutH - bottom - offsetTop - margin));
+
+    return { left, bottom, width, maxHeight };
+  };
+
+  useLayoutEffect(() => {
+    if (!themeMenuOpen || typeof window === 'undefined') {
+      setThemePopoverStyle(null);
+      return;
+    }
+    const updatePos = () => {
+      const next = computeThemePopoverStyle();
+      setThemePopoverStyle((prev) => {
+        if (
+          prev &&
+          prev.left === next.left &&
+          prev.bottom === next.bottom &&
+          prev.width === next.width &&
+          prev.maxHeight === next.maxHeight
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, updatePos);
+    window.addEventListener('scroll', updatePos, true);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, updatePos);
+      window.removeEventListener('scroll', updatePos, true);
+    };
+  }, [themeMenuOpen, isMobileViewport, sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!themeMenuOpen) return;
+    const pop = themePopoverRef.current;
+    const detachGuard = pop ? attachTouchScrollGuard(pop, { allowSelfVerticalScroll: true }) : undefined;
+    const raf = window.requestAnimationFrame(() => {
+      const curPop = themePopoverRef.current;
+      if (!curPop) return;
+      const target =
+        curPop.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]') ??
+        curPop.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
+      target?.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      detachGuard?.();
+    };
+  }, [themeMenuOpen]);
+
+  const handleThemePopoverKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const pop = themePopoverRef.current;
+    if (!pop) return;
+
+    if (e.key === 'Tab') {
+      const focusables = Array.from(
+        pop.querySelectorAll<HTMLButtonElement>(
+          '.v4-theme-mode-btn:not(:disabled), [role="menuitemradio"]:not(:disabled)',
+        ),
+      );
+      if (focusables.length === 0) {
+        e.preventDefault();
+        setThemeMenuOpen(false);
+        themeTriggerRef.current?.focus();
+        return;
+      }
+      const curIdx = focusables.findIndex((el) => el === document.activeElement);
+      const leavingBackward = e.shiftKey && curIdx <= 0;
+      const leavingForward = !e.shiftKey && curIdx === focusables.length - 1;
+      if (leavingBackward || leavingForward) {
+        e.preventDefault();
+        setThemeMenuOpen(false);
+        themeTriggerRef.current?.focus();
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const modeBtns = Array.from(
+        pop.querySelectorAll<HTMLButtonElement>('.v4-theme-mode-btn:not(:disabled)'),
+      );
+      const modeIdx = modeBtns.findIndex((el) => el === document.activeElement);
+      if (modeIdx >= 0 && modeBtns.length > 1) {
+        e.preventDefault();
+        const nextModeIdx =
+          e.key === 'ArrowRight'
+            ? (modeIdx + 1) % modeBtns.length
+            : (modeIdx - 1 + modeBtns.length) % modeBtns.length;
+        modeBtns[nextModeIdx]?.focus();
+      }
+      return;
+    }
+
+    if (
+      e.key !== 'ArrowDown' &&
+      e.key !== 'ArrowUp' &&
+      e.key !== 'Home' &&
+      e.key !== 'End'
+    ) {
+      return;
+    }
+    const items = Array.from(
+      pop.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const curIdx = items.findIndex((el) => el === document.activeElement);
+    let nextIdx = 0;
+    if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = items.length - 1;
+    } else if (e.key === 'ArrowDown') {
+      if (curIdx >= 0) {
+        nextIdx = (curIdx + 1) % items.length;
+      } else {
+        const activeIdx = items.findIndex((el) => el.getAttribute('aria-checked') === 'true');
+        nextIdx = activeIdx >= 0 ? activeIdx : 0;
+      }
+    } else {
+      nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
+    }
+    items[nextIdx]?.focus();
+  };
+
   const mobileDrawerOpen = isMobileViewport && !sidebarCollapsed;
 
   useBackDismiss(mobileDrawerOpen, toggleSidebar, 'mobile-sidebar-drawer');
@@ -276,7 +490,7 @@ export function AppShell({
   useEffect(() => {
     setHostMenuOpen(false);
     setThemeMenuOpen(false);
-  }, [sidebarCollapsed]);
+  }, [sidebarCollapsed, isMobileViewport]);
 
   // Lock background timeline touch scrolling, inert main content, & handle Escape while mobile drawer is open
   useEffect(() => {
@@ -286,13 +500,25 @@ export function AppShell({
       if (mainEl && 'inert' in mainEl) mainEl.inert = false;
       if (wasMobileDrawerOpenRef.current) {
         wasMobileDrawerOpenRef.current = false;
-        window.requestAnimationFrame(() => expandBtnRef.current?.focus());
+        const restoreRaf = window.requestAnimationFrame(() => expandBtnRef.current?.focus());
+        return () => window.cancelAnimationFrame(restoreRaf);
       }
       return;
     }
+    const opening = !wasMobileDrawerOpenRef.current;
     wasMobileDrawerOpenRef.current = true;
     document.body.classList.add('v3-mobile-overlay-open');
     if (mainEl && 'inert' in mainEl) mainEl.inert = true;
+
+    let openFocusRaf: number | null = null;
+    if (opening) {
+      openFocusRaf = window.requestAnimationFrame(() => {
+        openFocusRaf = null;
+        const active = document.activeElement;
+        if (active instanceof Element && active.closest('aside.v3-sidebar')) return;
+        closeDrawerBtnRef.current?.focus();
+      });
+    }
 
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
@@ -303,7 +529,7 @@ export function AppShell({
         !hasActiveConfirmArm() &&
         !document.documentElement.hasAttribute('data-overlay-open') &&
         !document.querySelector(
-          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-text-modal-backdrop, .v3-snooze-menu, .v3-thread-ctx-menu, .v3-terminal-shell.is-fullscreen',
+          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-text-modal-backdrop, .v3-snooze-menu, .v3-thread-ctx-menu, .v4-theme-preset-popover, .v3-terminal-shell.is-fullscreen',
         )
       ) {
         e.preventDefault();
@@ -316,6 +542,7 @@ export function AppShell({
       ? attachBackdropTouchLock(mobileScrimRef.current)
       : undefined;
     return () => {
+      if (openFocusRaf !== null) window.cancelAnimationFrame(openFocusRaf);
       document.body.classList.remove('v3-mobile-overlay-open');
       if (mainEl && 'inert' in mainEl) mainEl.inert = false;
       window.removeEventListener('keydown', onKey);
@@ -338,7 +565,11 @@ export function AppShell({
         return;
       }
       const target = e.target instanceof Element ? e.target : null;
-      if (target?.closest('pre, code, table, .cc-file-code, .v3-diff-body, input, textarea, [data-no-drawer-swipe]')) {
+      if (
+        target?.closest(
+          'pre, code, table, .cc-file-code, .v3-diff-body, input, textarea, select, [contenteditable="true"], [contenteditable=""], .cc-dock, .v4-mobile-dock-scrim, .v5-mobile-control-sheet, .v3-model-popover, .v3-branch-popover, .v3-modal-backdrop, [data-no-drawer-swipe]',
+        )
+      ) {
         mobileSwipeRef.current = null;
         return;
       }
@@ -474,6 +705,7 @@ export function AppShell({
         <div className="v4-brand-actions">
           <div ref={hostMenuRef} className="v3-header-popover-wrap v5-host-inline-wrap">
             <button
+              ref={hostTriggerRef}
               type="button"
               className={`v5-host-chip ${isDegraded ? 'offline' : ''}`}
               aria-haspopup="dialog"
@@ -482,7 +714,9 @@ export function AppShell({
                 if (isDegraded) {
                   onProbeOrReconnect();
                 } else {
-                  setHostMenuOpen((v) => !v);
+                  const next = !hostMenuOpen;
+                  setHostMenuOpen(next);
+                  if (next) setThemeMenuOpen(false);
                 }
               }}
               data-tip={
@@ -661,11 +895,12 @@ export function AppShell({
             )}
           </div>
           <button
+            ref={closeDrawerBtnRef}
             type="button"
             className="v4-rail-icon-btn"
             onClick={toggleSidebar}
             data-tip={isMobileViewport ? '关闭抽屉' : '收起左侧会话轨'}
-            data-kbd={isMobileViewport ? undefined : '⌘B'}
+            data-kbd={isMobileViewport ? undefined : formatShortcutForOs('⌘B')}
             aria-label="收起左侧会话轨"
           >
             {isMobileViewport ? <CloseIcon size={15} /> : <SidebarIcon size={14} />}
@@ -684,11 +919,14 @@ export function AppShell({
     (onSelectThemePreset || onToggleThemePreset) && (
       <div className="v4-rail-theme-picker" ref={activeSurface ? themeMenuRef : undefined}>
         <button
+          ref={activeSurface ? themeTriggerRef : undefined}
           type="button"
           className={`v4-rail-icon-btn ${extraCls} ${activeSurface && themeMenuOpen ? 'active' : ''}`}
           onClick={() => {
             if (onSelectThemePreset) {
-              setThemeMenuOpen((v) => !v);
+              const next = !themeMenuOpen;
+              setThemeMenuOpen(next);
+              if (next) setHostMenuOpen(false);
             } else {
               onToggleThemePreset?.();
             }
@@ -701,75 +939,84 @@ export function AppShell({
           <ContrastIcon size={iconSize} />
           {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
         </button>
-        {activeSurface && themeMenuOpen && onSelectThemePreset && (
-          <div
-            className="v4-theme-preset-popover"
-            role="menu"
-            aria-label="选择视觉主题风格"
-            data-testid="theme-preset-popover"
-          >
-            <div className="v4-theme-preset-popover-head">
-              <span>视觉风格</span>
-              <div className="v4-theme-mode-seg" role="group" aria-label="明暗模式">
-                <button
-                  type="button"
-                  className={`v4-theme-mode-btn ${theme === 'light' ? 'active' : ''}`}
-                  aria-pressed={theme === 'light'}
-                  aria-label="切换浅色"
-                  onClick={() => {
-                    if (theme !== 'light') onToggleTheme();
-                  }}
-                >
-                  <SunIcon size={12} />
-                  <span>浅色</span>
-                </button>
-                <button
-                  type="button"
-                  className={`v4-theme-mode-btn ${theme === 'dark' ? 'active' : ''}`}
-                  aria-pressed={theme === 'dark'}
-                  aria-label="切换深色"
-                  onClick={() => {
-                    if (theme !== 'dark') onToggleTheme();
-                  }}
-                >
-                  <MoonIcon size={12} />
-                  <span>深色</span>
-                </button>
-              </div>
-            </div>
-            {THEME_PRESETS.map((preset) => {
-              const isActive = preset.id === themePreset;
-              const swatches = theme === 'light' ? preset.swatches.light : preset.swatches.dark;
-              const subLabel = theme === 'light' ? preset.lightLabel : preset.darkLabel;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={isActive}
-                  className={`v4-theme-preset-option ${isActive ? 'active' : ''}`}
-                  onClick={() => {
-                    onSelectThemePreset(preset.id);
-                    setThemeMenuOpen(false);
-                  }}
-                >
-                  <span
-                    className="v4-theme-preset-swatch"
-                    style={{
-                      background: `linear-gradient(135deg, ${swatches[0]} 0%, ${swatches[1]} 50%, ${swatches[2]} 50%, ${swatches[2]} 100%)`,
+        {activeSurface &&
+          themeMenuOpen &&
+          onSelectThemePreset &&
+          typeof document !== 'undefined' &&
+          createPortal(
+            <div
+              ref={themePopoverRef}
+              className="v4-theme-preset-popover is-fixed-portal"
+              role="menu"
+              aria-label="选择视觉主题风格"
+              data-testid="theme-preset-popover"
+              style={themePopoverStyle ?? computeThemePopoverStyle()}
+              onKeyDown={handleThemePopoverKeyDown}
+            >
+              <div className="v4-theme-preset-popover-head">
+                <span>视觉风格</span>
+                <div className="v4-theme-mode-seg" role="group" aria-label="明暗模式">
+                  <button
+                    type="button"
+                    className={`v4-theme-mode-btn ${theme === 'light' ? 'active' : ''}`}
+                    aria-pressed={theme === 'light'}
+                    aria-label="切换浅色"
+                    onClick={() => {
+                      if (theme !== 'light') onToggleTheme();
                     }}
-                    aria-hidden="true"
-                  />
-                  <span className="v4-theme-preset-meta">
-                    <span className="v4-theme-preset-name">{preset.name}</span>
-                    <span className="v4-theme-preset-sub">{subLabel}</span>
-                  </span>
-                  {isActive && <CheckIcon size={12} className="v4-theme-preset-check" />}
-                </button>
-              );
-            })}
-          </div>
-        )}
+                  >
+                    <SunIcon size={12} />
+                    <span>浅色</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`v4-theme-mode-btn ${theme === 'dark' ? 'active' : ''}`}
+                    aria-pressed={theme === 'dark'}
+                    aria-label="切换深色"
+                    onClick={() => {
+                      if (theme !== 'dark') onToggleTheme();
+                    }}
+                  >
+                    <MoonIcon size={12} />
+                    <span>深色</span>
+                  </button>
+                </div>
+              </div>
+              {THEME_PRESETS.map((preset) => {
+                const isActive = preset.id === themePreset;
+                const swatches = theme === 'light' ? preset.swatches.light : preset.swatches.dark;
+                const subLabel = theme === 'light' ? preset.lightLabel : preset.darkLabel;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isActive}
+                    className={`v4-theme-preset-option ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      onSelectThemePreset(preset.id);
+                      setThemeMenuOpen(false);
+                      themeTriggerRef.current?.focus();
+                    }}
+                  >
+                    <span
+                      className="v4-theme-preset-swatch"
+                      style={{
+                        background: `linear-gradient(135deg, ${swatches[0]} 0%, ${swatches[1]} 50%, ${swatches[2]} 50%, ${swatches[2]} 100%)`,
+                      }}
+                      aria-hidden="true"
+                    />
+                    <span className="v4-theme-preset-meta">
+                      <span className="v4-theme-preset-name">{preset.name}</span>
+                      <span className="v4-theme-preset-sub">{subLabel}</span>
+                    </span>
+                    {isActive && <CheckIcon size={12} className="v4-theme-preset-check" />}
+                  </button>
+                );
+              })}
+            </div>,
+            document.body,
+          )}
       </div>
     );
 
@@ -778,7 +1025,7 @@ export function AppShell({
       {warningQuotas.length > 0 && (
         <button
           type="button"
-          className="v5-quota-warn-strip"
+          className={`v5-quota-warn-strip${warningQuotas.some((q) => q.exhausted) ? ' is-danger' : ''}`}
           onClick={() => {
             closeMobileSidebarIfOpen();
             onOpenSettings('quotas');
@@ -917,12 +1164,12 @@ export function AppShell({
               className="cc-rail-settings-btn"
               onClick={() => onOpenSettings('hosts')}
               data-tip="打开设置"
-              data-kbd="⌘,"
+              data-kbd={formatShortcutForOs('⌘,')}
               aria-label="设置"
             >
               <SettingsIcon size={13} />
               <span>设置</span>
-              <span className="v3-kbd">⌘,</span>
+              <span className="v3-kbd">{formatShortcutForOs('⌘,')}</span>
             </button>
             <div className="v5-rail-foot-group">
               {onOpenShortcutsHelp && (
@@ -931,7 +1178,7 @@ export function AppShell({
                   className="v4-rail-icon-btn"
                   onClick={onOpenShortcutsHelp}
                   data-tip="快捷键与触发器"
-                  data-kbd="⌘/"
+                  data-kbd={formatShortcutForOs('⌘/')}
                   aria-label="快捷键速查表"
                 >
                   <CommandIcon size={14} />
@@ -1036,7 +1283,7 @@ export function AppShell({
                 type="button"
                 className="v4-rail-icon-btn"
                 data-tip="展开左侧会话轨"
-                data-kbd="⌘B"
+                data-kbd={formatShortcutForOs('⌘B')}
                 aria-label="展开左侧会话轨"
                 onClick={toggleSidebar}
               >
@@ -1055,7 +1302,7 @@ export function AppShell({
                 type="button"
                 className="v4-rail-icon-btn v4-rail-jump-quick"
                 data-tip="快速跳转会话、文件或命令"
-                data-kbd="⌘J"
+                data-kbd={formatShortcutForOs('⌘J')}
                 aria-label="快速跳转"
                 onClick={onOpenJumpPalette}
               >
@@ -1161,7 +1408,7 @@ export function AppShell({
                 type="button"
                 className="v4-rail-icon-btn"
                 data-tip="设置"
-                data-kbd="⌘,"
+                data-kbd={formatShortcutForOs('⌘,')}
                 aria-label="设置"
                 onClick={() => onOpenSettings('models')}
               >
@@ -1190,7 +1437,7 @@ export function AppShell({
                   type="button"
                   className="v4-rail-icon-btn"
                   data-tip="快捷键与触发器"
-                  data-kbd="⌘/"
+                  data-kbd={formatShortcutForOs('⌘/')}
                   aria-label="快捷键速查表"
                   onClick={onOpenShortcutsHelp}
                 >

@@ -390,3 +390,60 @@ done
 		mu.Unlock()
 	})
 }
+
+func TestClaudeRateLimitResultReasonAndApprovalCategoryPropagation(t *testing.T) {
+	var events []emittedClaudeEvent
+	var quotaUpdates []protocol.QuotaSnapshotItem
+	ses := newTestClaudeSession(&events)
+	ses.cb.OnQuotaUpdate = func(item protocol.QuotaSnapshotItem) {
+		quotaUpdates = append(quotaUpdates, item)
+	}
+
+	// 1. Rate-limit error delivered via `result` with `is_error: true` and HTTP 429 text
+	ses.handleLine(rpc.RawMessage{
+		Raw: json.RawMessage(`{"type":"result","is_error":true,"result":"API Error: HTTP 429 rate limited"}`),
+	})
+
+	if len(quotaUpdates) != 1 || quotaUpdates[0].Status != protocol.QuotaStatusExhausted {
+		t.Fatalf("expected 1 exhausted quota update on HTTP 429 result, got %+v", quotaUpdates)
+	}
+	sawRateLimit := false
+	sawGenericError := false
+	sawFailedRateLimitStatus := false
+	for _, ev := range events {
+		switch ev.eventType {
+		case protocol.UnifiedEventTypeRateLimit:
+			sawRateLimit = true
+		case protocol.UnifiedEventTypeError:
+			sawGenericError = true
+		case protocol.UnifiedEventTypeStatus:
+			if m, ok := ev.payload.(map[string]any); ok && m["status"] == "failed" && m["reason"] == "rate_limit" {
+				sawFailedRateLimitStatus = true
+			}
+		}
+	}
+	if !sawRateLimit || sawGenericError || !sawFailedRateLimitStatus {
+		t.Fatalf("expected rate_limit + failed(reason=rate_limit) without duplicate error, got events=%+v", events)
+	}
+
+	// 2. High-risk policy category propagates verbatim to RequestApproval
+	var gotCategory string
+	sesCat := &claudeSession{
+		ctx:       context.Background(),
+		permLevel: protocol.PermissionLevelAutoInWorktree,
+		params:    adapters.StartParams{WorktreePath: "/tmp/wt"},
+		cb: adapters.SessionCallbacks{
+			EvaluatePolicy: func(protocol.PermissionLevel, string, []string, string, string, string) adapters.PolicyDecision {
+				return adapters.PolicyDecision{Action: "ask", Category: "sensitive_read", Reason: "secret file"}
+			},
+			RequestApproval: func(_ context.Context, req adapters.ApprovalRequest) (adapters.ApprovalResolution, error) {
+				gotCategory = req.Category
+				return adapters.ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny}, nil
+			},
+		},
+	}
+	sesCat.handleControlRequest("req_cat_1", json.RawMessage(`{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cat .env|head"}}`))
+	if gotCategory != "sensitive_read" {
+		t.Fatalf("expected ApprovalRequest.Category=sensitive_read, got %q", gotCategory)
+	}
+}

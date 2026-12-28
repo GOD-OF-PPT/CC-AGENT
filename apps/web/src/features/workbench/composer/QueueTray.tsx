@@ -277,15 +277,18 @@ export function QueueTray({
   const hasPausedQueue =
     userItems.some((item) => item.status === 'paused') || pausedSystemItems.length > 0;
   const hasUndo = undoCount > 0 && Boolean(onUndoRemove);
+  const isCollapsedBar =
+    trayCollapsed && !editingItemId && !hasPausedQueue && !trayError && !hasUndo;
+  const hasQueueList = userItems.length > 0 && !isCollapsedBar;
 
   useEffect(() => {
     setTrayCollapsed(isTouch);
   }, [isTouch]);
 
   useEffect(() => {
-    if (!listRef.current) return;
+    if (!hasQueueList || !listRef.current) return;
     return attachTouchScrollGuard(listRef.current, { allowSelfVerticalScroll: true });
-  }, [userItems.length]);
+  }, [hasQueueList, userItems.length]);
 
   // Auto-open collapsed tray and expand list when editing an item or when queue pauses
   useEffect(() => {
@@ -318,7 +321,7 @@ export function QueueTray({
     }
   }
 
-  function moveItem(fromIndex: number, toIndex: number) {
+  function moveItem(fromIndex: number, toIndex: number, focusMovedGrip = false) {
     if (localBusy) return;
     if (
       fromIndex === toIndex ||
@@ -333,11 +336,24 @@ export function QueueTray({
     const [moved] = next.splice(fromIndex, 1);
     if (!moved) return;
     next.splice(toIndex, 0, moved);
+    const movedId = moved.id;
+    if (toIndex >= effectiveThreshold && !expanded) {
+      setExpanded(true);
+    }
     void runQueueAction(
-      `reorder:${moved.id}`,
+      `reorder:${movedId}`,
       () => onReorderIds(next.map((x) => x.id)),
       '调整队列顺序失败',
-    );
+    ).then(() => {
+      if (!focusMovedGrip) return;
+      window.requestAnimationFrame(() => {
+        const rows = listRef.current?.querySelectorAll<HTMLElement>('.v3-queue-row');
+        const targetRow = rows
+          ? Array.from(rows).find((row) => row.dataset.queueId === movedId)
+          : null;
+        targetRow?.querySelector<HTMLButtonElement>('button.v3-queue-grip')?.focus();
+      });
+    });
   }
 
   if (userItems.length === 0 && pausedSystemItems.length === 0) {
@@ -450,8 +466,6 @@ export function QueueTray({
     );
   }
 
-  const isCollapsedBar =
-    trayCollapsed && !editingItemId && !hasPausedQueue && !trayError && !hasUndo;
   const hiddenCount =
     !expanded && userItems.length > effectiveThreshold
       ? userItems.length - effectiveThreshold
@@ -689,13 +703,45 @@ export function QueueTray({
                 setDragItemId(null);
                 setDragOverItemId(null);
               }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return;
+                if (userItems.length <= 1 || localBusy || editingItemId) return;
+                if (e.key === 'ArrowUp' && idx > 0) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  moveItem(idx, idx - 1, true);
+                } else if (e.key === 'ArrowDown' && idx < userItems.length - 1) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  moveItem(idx, idx + 1, true);
+                }
+              }}
             >
               <span className="v3-queue-lead mono">
                 <span className="v3-queue-idx">#{idx + 1}</span>
-                {canDrag && (
-                  <span className="v3-queue-grip" aria-hidden="true" title="拖动调整顺序">
+                {!isTouch && userItems.length > 1 && !editingItemId && (
+                  <button
+                    type="button"
+                    className="v3-queue-grip"
+                    disabled={localBusy}
+                    aria-label={`调整第 ${idx + 1} 条排队指令顺序（按 ↑/↓ 移动）`}
+                    title="拖动或按 ↑/↓ 调整顺序"
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (idx > 0) moveItem(idx, idx - 1, true);
+                      } else if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (idx < userItems.length - 1) moveItem(idx, idx + 1, true);
+                      }
+                    }}
+                  >
                     ⋮⋮
-                  </span>
+                  </button>
                 )}
               </span>
 
@@ -710,6 +756,7 @@ export function QueueTray({
                     setExpandedItemId((cur) => (cur === item.id ? null : item.id));
                   }}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
                       setExpandedItemId((cur) => (cur === item.id ? null : item.id));

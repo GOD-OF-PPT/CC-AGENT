@@ -924,9 +924,11 @@ export function extractSolverCandidateLesson(params: {
     boundaryDimension = 'security-and-input-sanitization';
   }
 
-  const ruleSeed = params.finalAssistantSummary.trim()
+  const rawRuleSeed = params.finalAssistantSummary.trim()
     ? stripEphemeral(params.finalAssistantSummary).slice(0, 220)
     : stripEphemeral(params.corrections.join('；')).slice(0, 220);
+  const ruleSeed =
+    rawRuleSeed.length < 4 && triggerScenario.length >= 4 ? triggerScenario : rawRuleSeed;
 
   return {
     triggerScenario,

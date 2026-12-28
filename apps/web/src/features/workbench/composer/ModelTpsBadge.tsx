@@ -2,7 +2,7 @@ import type { HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseIcon, ZapIcon } from '../../../components/ui/icons';
-import { VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../../lib/mobileTouch';
+import { attachTouchScrollGuard, VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../../lib/mobileTouch';
 import { formatTpsNumber, type ModelTpsSnapshot } from '../../../lib/modelTps';
 
 const HARNESS_LABELS: Record<HarnessKind, string> = {
@@ -37,7 +37,12 @@ export function ModelTpsBadge({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
-  const [popPos, setPopPos] = useState<{ left: number; top: number; openBelow: boolean } | null>(null);
+  const [popPos, setPopPos] = useState<{
+    left: number;
+    top: number;
+    openBelow: boolean;
+    maxHeight: number;
+  } | null>(null);
 
   useBackDismiss(open, () => setOpen(false), 'model-tps-popover');
 
@@ -67,17 +72,19 @@ export function ModelTpsBadge({
       const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
       const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
       const margin = 10;
+      const maxHeight = Math.max(120, vh - margin * 2);
       const popRect = popoverRef.current?.getBoundingClientRect();
       const popW = Math.min(264, vw - margin * 2);
-      const popH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : 176;
+      const rawH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : 176;
+      const popH = Math.min(maxHeight, rawH);
       const left = Math.max(margin, Math.min(vw - popW - margin, rect.left));
       const spaceAbove = rect.top - (offsetTop + margin) - 6;
       const spaceBelow = offsetTop + vh - margin - rect.bottom - 6;
       const openBelow = spaceBelow >= popH || spaceBelow >= spaceAbove;
       const top = openBelow
-        ? Math.min(offsetTop + vh - margin - popH, rect.bottom + 6)
-        : Math.max(offsetTop + margin + popH, rect.top - 6);
-      setPopPos({ left, top, openBelow });
+        ? Math.max(offsetTop + margin, Math.min(offsetTop + vh - margin - popH, rect.bottom + 6))
+        : Math.min(offsetTop + vh - margin, Math.max(offsetTop + margin + popH, rect.top - 6));
+      setPopPos({ left, top, openBelow, maxHeight });
     };
     update();
     const raf = window.requestAnimationFrame(update);
@@ -116,10 +123,14 @@ export function ModelTpsBadge({
         triggerRef.current?.focus();
       }
     };
+    const detachTouch = popoverRef.current
+      ? attachTouchScrollGuard(popoverRef.current, { allowSelfVerticalScroll: true })
+      : undefined;
     document.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyCapture, true);
     return () => {
       window.cancelAnimationFrame(raf);
+      detachTouch?.();
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyCapture, true);
     };
@@ -192,6 +203,7 @@ export function ModelTpsBadge({
                 ? {
                     left: popPos.left,
                     top: popPos.top,
+                    maxHeight: popPos.maxHeight,
                     transform: popPos.openBelow ? undefined : 'translateY(-100%)',
                   }
                 : { visibility: 'hidden' }
@@ -209,7 +221,10 @@ export function ModelTpsBadge({
                 className="cc-mini-btn"
                 aria-label="关闭吞吐详情"
                 style={{ padding: '1px 4px', minHeight: 22 }}
-                onClick={() => setOpen(false)}
+                onClick={() => {
+                  setOpen(false);
+                  window.requestAnimationFrame(() => triggerRef.current?.focus());
+                }}
               >
                 <CloseIcon size={11} />
               </button>

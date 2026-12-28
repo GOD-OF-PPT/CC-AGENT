@@ -246,7 +246,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     act(() => {
       presetBtn.click();
     });
-    const popover = container.querySelector('[data-testid="theme-preset-popover"]');
+    const popover = document.body.querySelector('[data-testid="theme-preset-popover"]');
     expect(popover).toBeTruthy();
     const options = Array.from(popover!.querySelectorAll('[role="menuitemradio"]')) as HTMLButtonElement[];
     expect(options).toHaveLength(3);
@@ -260,7 +260,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
       options[1]!.click();
     });
     expect(onSelectThemePreset).toHaveBeenCalledWith('song_zen');
-    expect(container.querySelector('[data-testid="theme-preset-popover"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="theme-preset-popover"]')).toBeNull();
 
     // In Monochrome (without onSelectThemePreset), falls back cleanly to onToggleThemePreset and shows Precision mark
     act(() => {

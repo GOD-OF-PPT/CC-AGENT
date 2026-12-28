@@ -89,10 +89,28 @@ function rejectUpgrade(socket: Duplex, statusCode: number, reason: string): void
   socket.destroy();
 }
 
+const WS_PER_MESSAGE_DEFLATE = {
+  zlibDeflateOptions: {
+    level: 3,
+    memLevel: 7,
+  },
+  clientNoContextTakeover: true,
+  serverNoContextTakeover: true,
+  serverMaxWindowBits: 13,
+  concurrencyLimit: 10,
+  threshold: 8192,
+};
+
 export class HostHub {
   private readonly db: AppDb;
-  private readonly hostWss = new WebSocketServer({ noServer: true });
-  private readonly clientWss = new WebSocketServer({ noServer: true });
+  private readonly hostWss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
+  });
+  private readonly clientWss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: WS_PER_MESSAGE_DEFLATE,
+  });
   private readonly hostSockets = new Map<string, WebSocket>();
   private readonly hostNames = new Map<string, string>();
   private readonly hostCapabilities = new Map<string, Set<string>>();

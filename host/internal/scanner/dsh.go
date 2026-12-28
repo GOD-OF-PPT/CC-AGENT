@@ -814,6 +814,7 @@ func scanDsh(home string, now time.Time) []protocol.ExternalSessionSummary {
 			UpdatedAt:     mod.Format(time.RFC3339),
 			ActiveWriting: activeWriting,
 			FilePath:      item.filePath,
+			FileSize:      item.size,
 		})
 	}
 	return out

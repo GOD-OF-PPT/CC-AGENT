@@ -44,9 +44,12 @@ type Client struct {
 	metricsProvider MetricsProvider
 	onConnected     func()
 
-	writeMu sync.Mutex
-	connMu  sync.RWMutex
-	conn    *websocket.Conn
+	writeMu             sync.Mutex
+	outboundWindowStart time.Time
+	outboundWindowBytes int64
+	lastTrafficWarnAt   time.Time
+	connMu              sync.RWMutex
+	conn                *websocket.Conn
 }
 
 type ClientOptions struct {
@@ -134,15 +137,37 @@ func (c *Client) SendFrame(frame protocol.WSFrame) error {
 	return c.writeJSON(conn, frame)
 }
 
+const (
+	largeOutboundFrameWarnBytes   = 2 * 1024 * 1024
+	outboundTrafficWarnPerMinBytes = 25 * 1024 * 1024
+)
+
 func (c *Client) writeJSON(conn *websocket.Conn, frame protocol.WSFrame) error {
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	now := time.Now()
 	wt := c.keepalive.WriteTimeout
 	if wt <= 0 {
 		wt = 20 * time.Second
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(wt))
-	return conn.WriteJSON(frame)
+	if len(raw) >= largeOutboundFrameWarnBytes {
+		fmt.Printf("[cc-host] warn: large outbound ws frame type=%s bytes=%d\n", frame.Type, len(raw))
+	}
+	if c.outboundWindowStart.IsZero() || now.Sub(c.outboundWindowStart) >= time.Minute {
+		c.outboundWindowStart = now
+		c.outboundWindowBytes = 0
+	}
+	c.outboundWindowBytes += int64(len(raw))
+	if c.outboundWindowBytes >= outboundTrafficWarnPerMinBytes && (c.lastTrafficWarnAt.IsZero() || now.Sub(c.lastTrafficWarnAt) >= time.Minute) {
+		c.lastTrafficWarnAt = now
+		fmt.Printf("[cc-host] warn: high outbound ws traffic %.2f MB in last 60s (last frame type=%s bytes=%d)\n", float64(c.outboundWindowBytes)/(1024*1024), frame.Type, len(raw))
+	}
+	_ = conn.SetWriteDeadline(now.Add(wt))
+	return conn.WriteMessage(websocket.TextMessage, raw)
 }
 
 // stripJSONNullEscapes removes raw NUL bytes and odd-backslash JSON `\u0000` escapes
@@ -253,8 +278,9 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 	headers.Set("X-Host-ID", c.cfg.HostID)
 
 	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
-		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout:  10 * time.Second,
+		Proxy:             http.ProxyFromEnvironment,
+		EnableCompression: true,
 	}
 
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
@@ -264,6 +290,7 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 		}
 		return false, err
 	}
+	conn.EnableWriteCompression(true)
 
 	connectedAt := time.Now()
 	var welcomeReceived atomic.Bool

@@ -334,3 +334,43 @@ func TestHandleServerRequestAllowsAntigravityCCAgentMCPInReadOnly(t *testing.T) 
 		t.Fatalf("expected reject_once for third-party MCP call in read_only, got %s", string(raw3))
 	}
 }
+
+func TestHandleServerRequestPropagatesHighRiskPolicyCategory(t *testing.T) {
+	var gotCategory string
+	ses := &Session{
+		ctx:       context.Background(),
+		permLevel: protocol.PermissionLevelAutoInWorktree,
+		cb: adapters.SessionCallbacks{
+			EvaluatePolicy: func(protocol.PermissionLevel, string, []string, string, string, string) adapters.PolicyDecision {
+				return adapters.PolicyDecision{Action: "ask", Category: "sensitive_read", Reason: "secret file"}
+			},
+			RequestApproval: func(_ context.Context, req adapters.ApprovalRequest) (adapters.ApprovalResolution, error) {
+				gotCategory = req.Category
+				return adapters.ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny}, nil
+			},
+		},
+	}
+
+	_, err := ses.handleServerRequest(rpc.RawMessage{
+		ID:     json.RawMessage(`"req_sec_1"`),
+		Method: "session/request_permission",
+		Params: json.RawMessage(`{
+			"toolCall": {
+				"name": "read_file",
+				"title": "Read .env",
+				"kind": "read",
+				"rawInput": {"file_path": "/tmp/wt/.env"}
+			},
+			"options": [
+				{"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+				{"optionId": "reject_once", "kind": "reject_once", "name": "Reject once"}
+			]
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("handleServerRequest failed: %v", err)
+	}
+	if gotCategory != "sensitive_read" {
+		t.Fatalf("expected ApprovalRequest.Category=sensitive_read, got %q", gotCategory)
+	}
+}

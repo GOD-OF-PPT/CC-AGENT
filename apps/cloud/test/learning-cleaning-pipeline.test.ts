@@ -18,6 +18,7 @@ import {
 import { canonicalProjectRepoKey } from '../src/learning/projectOptimizer.js';
 import {
   compileStageAwareAssistantPreamble,
+  extractSolverCandidateLesson,
   isAutonomousL5SessionContext,
 } from '../src/learning/rsiKernel.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
@@ -307,6 +308,29 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
     expect(compiled.preamble).toContain('Stage/Domain-Triggered Rules');
     expect(compiled.preamble).toContain('分层验证门禁');
     expect(compiled.preamble).not.toMatch(/(?:^|[\s(`])\/(?:handoff|learn|plan|clear|compact)\b/i);
+
+    // Solver candidate micro-reflection must never degrade to a 1-3 char streaming stub (e.g. "我")
+    const stubLesson = extractSolverCandidateLesson({
+      initialPrompt: '清理构建缓存并验证端口占用',
+      corrections: ['不用了，帮我清空 target 目录'],
+      finalAssistantSummary: '我',
+      touchedFiles: [],
+      harness: 'codex',
+      model: 'gpt-5.4',
+    });
+    expect(stubLesson).toBeTruthy();
+    expect(stubLesson!.strippedRule).toBe('不用了，帮我清空 target 目录');
+
+    const richLesson = extractSolverCandidateLesson({
+      initialPrompt: '排查数据库写入报错',
+      corrections: ['不要用随机 UUID 排序事件表'],
+      finalAssistantSummary: '已将 host_events 倒序查询统一改为 created_at DESC, seq DESC',
+      touchedFiles: ['apps/cloud/src/sessions/service.ts'],
+      harness: 'codex',
+      model: 'gpt-5.4',
+    });
+    expect(richLesson).toBeTruthy();
+    expect(richLesson!.strippedRule).toBe('已将 host_events 倒序查询统一改为 created_at DESC, seq DESC');
   });
 
   describe('Live Cloud Integration: Corpus Ingestion, Global Skill Sync, New-Project Preamble Injection & Bottom-Layer Live Hooks', () => {

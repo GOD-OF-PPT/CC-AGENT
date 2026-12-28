@@ -14,7 +14,7 @@ export function isApplePlatform(): boolean {
  */
 export function formatShortcutForOs(shortcut: string): string {
   if (!shortcut || isApplePlatform()) return shortcut;
-  const parts = shortcut.split('/').map((segment) => {
+  const parts = shortcut.split(/\s+\/\s+/).map((segment) => {
     const trimmed = segment.trim();
     if (!trimmed) return trimmed;
     let out = trimmed

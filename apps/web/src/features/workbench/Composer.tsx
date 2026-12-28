@@ -51,7 +51,7 @@ import {
 import { getEffortSignalLevel } from '../../components/ui/IconFirst';
 import { Button, StudioSelect } from '../../components/ui/primitives';
 import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { CHILD_DISMISSIBLE_POPOVER_SELECTOR } from '../../lib/useModalFocus';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from '../../lib/useModalFocus';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import {
@@ -97,6 +97,7 @@ import {
   isFinePointerDevice,
   useBackDismiss,
   useIsMobileTouch,
+  VISUAL_VIEWPORT_EVENT,
 } from '../../lib/mobileTouch';
 import { BaseBranchPicker } from './composer/BaseBranchPicker';
 import {
@@ -783,20 +784,34 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const caretPosRef = useRef(caretPos);
   caretPosRef.current = caretPos;
   const [barWidth, setBarWidth] = useState<number>(() =>
-    typeof window !== 'undefined' ? Math.max(280, Math.min(960, window.innerWidth - 28)) : 960,
+    typeof window !== 'undefined' ? Math.max(280, Math.min(724, window.innerWidth - 28)) : 724,
   );
   const isMobileTouch = useIsMobileTouch(860);
   const interruptConfirm = useConfirmArm(3500);
   const clearDraftConfirm = useConfirmArm(3500);
   const clearStashConfirm = useConfirmArm(3500);
+  const [overflowDesktopPos, setOverflowDesktopPos] = useState<{
+    left: number;
+    bottom: number;
+    maxHeight: number;
+  } | null>(null);
+  const [stashDesktopPos, setStashDesktopPos] = useState<{
+    left: number;
+    bottom: number;
+    maxHeight: number;
+  } | null>(null);
 
   const speechRecRef = useRef<SpeechRecognitionLike | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
   const stashWrapRef = useRef<HTMLDivElement | null>(null);
+  const stashTriggerRef = useRef<HTMLButtonElement | null>(null);
   const stashPopoverRef = useRef<HTMLDivElement | null>(null);
   const stashBackdropRef = useRef<HTMLDivElement | null>(null);
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const overflowPopoverRef = useRef<HTMLDivElement | null>(null);
   const overflowBackdropRef = useRef<HTMLDivElement | null>(null);
+  const quickSlashTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const prevThreadKeyRef = useRef(threadKey);
   const completionPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextConfirmTimerRef = useRef<number | null>(null);
 
@@ -863,6 +878,28 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // Reset cross-harness staging, history recall, queue edit, voice & confirm arms on thread switch
   useEffect(() => {
+    const prevThreadKey = prevThreadKeyRef.current;
+    const savedPreQueueDraft = preQueueEditDraftRef.current;
+    const hasSavedPreQueueDraft = Boolean(
+      savedPreQueueDraft &&
+        (savedPreQueueDraft.prompt.trim() || savedPreQueueDraft.chips.length > 0),
+    );
+    if (hasSavedPreQueueDraft && savedPreQueueDraft) {
+      if (prevThreadKey && prevThreadKey !== threadKey) {
+        pushThreadStash(prevThreadKey, savedPreQueueDraft);
+        onNotice(
+          `切换会话前已将原未发草稿自动暂存至原会话暂存栈（切回后按 ${formatShortcutForOs('⌘S')} 恢复）`,
+        );
+      } else {
+        onChangeChips(savedPreQueueDraft.chips);
+        syncPromptAndCaret(savedPreQueueDraft.prompt, savedPreQueueDraft.prompt.length, {
+          skipFocus: true,
+          preserveUndo: false,
+        });
+      }
+    }
+    prevThreadKeyRef.current = threadKey;
+
     setPendingHarness(null);
     setPendingChannelId(undefined);
     setPendingModel('');
@@ -886,6 +923,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setOverflowOpen(false);
     setQuickPickerMode(null);
     setQuickPickerQuery('');
+    setQuickPickerFeedback(null);
     setShellModeBypassed(false);
     isComposingRef.current = false;
     setIsComposing(false);
@@ -895,6 +933,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     interruptConfirm.disarm();
     clearDraftConfirm.disarm();
     clearStashConfirm.disarm();
+    stashDeleteConfirm.disarm();
+    draftClearConfirm.disarm();
     if (speechRecRef.current) {
       try {
         speechRecRef.current.stop();
@@ -1081,8 +1121,164 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
   }, []);
 
-  const stashUseSheet = isMobileTouch || barWidth < 820;
-  useBackDismiss(stashMenuOpen && stashUseSheet, () => setStashMenuOpen(false), 'stash-sheet');
+  const stashUseSheet = isMobileTouch;
+  const quickPickerOpen = Boolean(quickPickerMode);
+
+  function closeStashMenu(restoreFocus = false, opts?: { skipStashTrigger?: boolean }) {
+    clearStashConfirm.disarm();
+    stashDeleteConfirm.disarm();
+    setStashMenuOpen(false);
+    if (restoreFocus) {
+      const target =
+        !opts?.skipStashTrigger && stashTriggerRef.current?.isConnected
+          ? stashTriggerRef.current
+          : overflowTriggerRef.current?.isConnected
+            ? overflowTriggerRef.current
+            : textareaRef.current;
+      target?.focus();
+    }
+  }
+
+  function closeOverflowMenu(restoreFocus = false) {
+    setOverflowOpen(false);
+    if (restoreFocus && overflowTriggerRef.current?.isConnected) {
+      overflowTriggerRef.current.focus();
+    }
+  }
+
+  function closeQuickPicker(restoreFocus = false) {
+    setQuickPickerFeedback(null);
+    setQuickPickerMode(null);
+    if (restoreFocus) {
+      const target = quickSlashTriggerRef.current?.isConnected
+        ? quickSlashTriggerRef.current
+        : overflowTriggerRef.current?.isConnected
+          ? overflowTriggerRef.current
+          : textareaRef.current;
+      target?.focus();
+    }
+  }
+
+  useEffect(() => {
+    setQuickPickerFeedback(null);
+  }, [quickPickerOpen]);
+
+  useModalFocus({
+    open: overflowOpen && isMobileTouch,
+    containerRef: overflowPopoverRef,
+    trapTab: true,
+    handleEscape: false,
+    restoreFocus: false,
+  });
+
+  useModalFocus({
+    open: stashMenuOpen && stashes.length > 0 && stashUseSheet,
+    containerRef: stashPopoverRef,
+    trapTab: true,
+    handleEscape: false,
+    restoreFocus: false,
+  });
+
+  useModalFocus({
+    open: quickPickerOpen,
+    containerRef: quickPickerSheetRef,
+    trapTab: true,
+    handleEscape: false,
+    restoreFocus: false,
+  });
+
+  useBackDismiss(stashMenuOpen && stashUseSheet, () => closeStashMenu(false), 'stash-sheet');
+
+  // Compute viewport-clamped fixed desktop coordinates for '+' tools menu popover
+  useLayoutEffect(() => {
+    if (!overflowOpen || isMobileTouch || !overflowTriggerRef.current || typeof window === 'undefined') {
+      setOverflowDesktopPos(null);
+      return;
+    }
+    const update = () => {
+      const el = overflowTriggerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        setOverflowDesktopPos((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const vv = window.visualViewport;
+      const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+      const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+      const margin = 10;
+      const popoverW = Math.min(296, Math.max(220, vw - margin * 2));
+      const left = Math.max(margin, Math.min(rect.left, vw - popoverW - margin));
+      const layoutH = window.innerHeight || vh;
+      const rawBottom = layoutH - rect.top + 8;
+      const bottom = Math.max(margin, Math.min(rawBottom, layoutH - margin - 120));
+      const availableAbove = Math.max(120, rect.top - (offsetTop + margin) - 8);
+      const maxHeight = Math.max(140, Math.min(vh - margin * 2, Math.floor(availableAbove)));
+      setOverflowDesktopPos((prev) =>
+        prev && prev.left === left && prev.bottom === bottom && prev.maxHeight === maxHeight
+          ? prev
+          : { left, bottom, maxHeight },
+      );
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [overflowOpen, isMobileTouch]);
+
+  // Compute viewport-clamped fixed desktop coordinates for multi-slot stash popover
+  useLayoutEffect(() => {
+    if (
+      !stashMenuOpen ||
+      stashes.length === 0 ||
+      stashUseSheet ||
+      typeof window === 'undefined'
+    ) {
+      setStashDesktopPos(null);
+      return;
+    }
+    const update = () => {
+      const el = stashTriggerRef.current ?? stashWrapRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        setStashDesktopPos((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const vv = window.visualViewport;
+      const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+      const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+      const margin = 10;
+      const popoverW = Math.min(320, Math.max(220, vw - margin * 2));
+      const left = Math.max(margin, Math.min(rect.left, vw - popoverW - margin));
+      const layoutH = window.innerHeight || vh;
+      const rawBottom = layoutH - rect.top + 8;
+      const bottom = Math.max(margin, Math.min(rawBottom, layoutH - margin - 120));
+      const availableAbove = Math.max(120, rect.top - (offsetTop + margin) - 8);
+      const maxHeight = Math.max(140, Math.min(vh - margin * 2, Math.floor(availableAbove)));
+      setStashDesktopPos((prev) =>
+        prev && prev.left === left && prev.bottom === bottom && prev.maxHeight === maxHeight
+          ? prev
+          : { left, bottom, maxHeight },
+      );
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
+    window.addEventListener('scroll', update, true);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
+      window.removeEventListener('scroll', update, true);
+    };
+  }, [stashMenuOpen, stashes.length, stashUseSheet]);
 
   // Close multi-slot stash popover/sheet on outside pointerdown or capture Escape (iOS Safari compatible)
   useEffect(() => {
@@ -1095,7 +1291,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (stashWrapRef.current && target && stashWrapRef.current.contains(target)) {
         return;
       }
-      setStashMenuOpen(false);
+      closeStashMenu(false);
     };
     const onKeyCapture = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -1103,7 +1299,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         if (e.defaultPrevented || hasActiveConfirmArm()) return;
         e.preventDefault();
         e.stopPropagation();
-        setStashMenuOpen(false);
+        closeStashMenu(true);
       }
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -1146,7 +1342,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return () => ro.disconnect();
   }, []);
 
-  useBackDismiss(overflowOpen && isMobileTouch, () => setOverflowOpen(false), 'composer-deck-sheet');
+  useBackDismiss(overflowOpen && isMobileTouch, () => closeOverflowMenu(false), 'composer-deck-sheet');
 
   // Close narrow overflow popover/sheet on outside pointerdown or capture Escape (iOS Safari compatible)
   useEffect(() => {
@@ -1173,7 +1369,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       ) {
         return;
       }
-      setOverflowOpen(false);
+      closeOverflowMenu(false);
     };
     const onKeyCapture = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -1189,7 +1385,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
         e.preventDefault();
         e.stopPropagation();
-        setOverflowOpen(false);
+        closeOverflowMenu(true);
       }
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -1213,7 +1409,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     };
   }, [overflowOpen, isMobileTouch]);
 
-  useBackDismiss(Boolean(quickPickerMode) && isMobileTouch, () => setQuickPickerMode(null), 'composer-quick-picker');
+  useBackDismiss(Boolean(quickPickerMode) && isMobileTouch, () => closeQuickPicker(false), 'composer-quick-picker');
 
   useEffect(() => {
     if (!quickPickerMode) return;
@@ -1223,7 +1419,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        setQuickPickerMode(null);
+        closeQuickPicker(true);
       }
     };
     window.addEventListener('keydown', onKeyCapture, true);
@@ -2225,14 +2421,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   function handleClearAllStashes() {
     const res = clearAllThreadStashesDetailed(threadKey);
     setStashes(listThreadStashes(threadKey));
-    setStashMenuOpen(false);
+    closeStashMenu(false);
     if (res.degradedToMemory) {
       onNotice('本地存储写入受限，已在当前会话内存中清空暂存草稿');
     }
   }
 
   function handleStashActionFromToolbar() {
-    setOverflowOpen(false);
+    closeOverflowMenu(false);
     if (editingQueueId) {
       onNotice('正在编辑排队消息，请先保存或按 Esc 取消后再使用草稿暂存');
       return;
@@ -2242,7 +2438,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       toggleDraftStash();
     } else if (stashes.length > 0 || listThreadStashes(threadKey).length > 0) {
       setStashes(listThreadStashes(threadKey));
-      setStashMenuOpen((v) => !v);
+      if (stashMenuOpen) closeStashMenu(false);
+      else setStashMenuOpen(true);
     } else {
       onNotice('输入框为空，暂无可暂存内容');
     }
@@ -2369,7 +2566,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   ) {
     onChangeChips(entry.chips);
     setStashes(opts?.items ?? listThreadStashes(threadKey));
-    setStashMenuOpen(false);
+    closeStashMenu(false);
     setHistoryIdx(null);
     const evictNote = opts?.evicted ? '（超出 20 条上限，最早一条已淘汰）' : '';
     if (opts?.swappedPrev) {
@@ -2437,12 +2634,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       const attCount = attachmentsRef.current.length;
       const attNote = attCount > 0 ? `（当前 ${attCount} 个附件已保留）` : '';
       const evictNote = pushed.evicted ? '，最早一条已淘汰' : '';
+      const stashShortcut = formatShortcutForOs('⌘S');
       if (pushed.degradedToMemory) {
         onNotice(
-          `本地存储空间不足或受限，当前草稿已降级暂存至会话内存（共 ${pushed.items.length} 条${attNote}${evictNote} · 按 ⌘S 恢复）`,
+          `本地存储空间不足或受限，当前草稿已降级暂存至会话内存（共 ${pushed.items.length} 条${attNote}${evictNote} · 按 ${stashShortcut} 恢复）`,
         );
       } else {
-        onNotice(`当前草稿已压入暂存栈（共 ${pushed.items.length} 条${attNote}${evictNote} · 按 ⌘S 恢复）`);
+        onNotice(
+          `当前草稿已压入暂存栈（共 ${pushed.items.length} 条${attNote}${evictNote} · 按 ${stashShortcut} 恢复）`,
+        );
       }
     } else if (stashes.length > 0 || listThreadStashes(threadKey).length > 0) {
       const popped = popLatestThreadStashDetailed(threadKey);
@@ -3077,7 +3277,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     stashMenuOpen &&
     stashes.length > 0 &&
     !stashUseSheet && (
-      <div ref={stashPopoverRef} className="v3-stash-popover" role="dialog" aria-label="多槽位草稿暂存栈">
+      <div
+        ref={stashPopoverRef}
+        className={`v3-stash-popover${stashDesktopPos ? ' is-fixed-clamped' : ''}`}
+        style={
+          stashDesktopPos
+            ? {
+                left: `${stashDesktopPos.left}px`,
+                bottom: `${stashDesktopPos.bottom}px`,
+                maxHeight: `${stashDesktopPos.maxHeight}px`,
+              }
+            : undefined
+        }
+        role="dialog"
+        aria-label="多槽位草稿暂存栈"
+      >
         <div className="v3-stash-popover-head">
           <span>暂存草稿栈 ({stashes.length})</span>
           <button
@@ -3116,7 +3330,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 onClick={() => {
                   const next = deleteThreadStashById(threadKey, entry.id);
                   setStashes(next);
-                  if (next.length === 0) setStashMenuOpen(false);
+                  if (next.length === 0) closeStashMenu(true, { skipStashTrigger: true });
                 }}
               >
                 <CloseIcon size={11} />
@@ -3911,8 +4125,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               className="cc-mini-btn"
               onClick={() => {
                 readLiveComposerDraft();
-                if (stashUseSheet) setOverflowOpen(false);
-                setStashMenuOpen((v) => !v);
+                if (stashUseSheet) closeOverflowMenu(false);
+                if (stashMenuOpen) closeStashMenu(false);
+                else setStashMenuOpen(true);
               }}
             >
               {stashes.length > 1 ? `全部 (${stashes.length})` : '查看全文'}
@@ -4385,7 +4600,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Stratified Bottom Control Bar: Cluster A (Execution Context) | Cluster B (Tools) + Primary CTA */}
       <div
         ref={composerBarRef}
-        className={`cc-composer-bar ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}`}
+        className={`cc-composer-bar ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
+          editingQueueId ? ' is-editing-queue-bar' : ''
+        }${
+          composerMode === 'task' &&
+          isRunning &&
+          !editingQueueId &&
+          !pendingCrossHarness &&
+          !shellMode &&
+          Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0 || isComposing)
+            ? ' is-running-draft-bar'
+            : ''
+        }${isDictating ? ' is-dictating-bar' : ''}`}
       >
         <div className="cc-composer-left">
           <div className="cc-composer-exec-group">
@@ -4437,7 +4663,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               className="cc-mini-btn v5-icon-pill-btn"
               data-tip="上传截图或文件"
-              data-kbd="⌘V"
+              data-kbd={formatShortcutForOs('⌘V')}
               aria-label="添加附件"
               onClick={() => fileInputRef.current?.click()}
             >
@@ -4446,13 +4672,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
             {isMobileTouch && !(isRunning && Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0)) && (
               <button
+                ref={quickSlashTriggerRef}
                 type="button"
                 className={`cc-mini-btn v5-icon-pill-btn ${quickPickerMode ? 'active' : ''}`}
                 aria-label="打开内置功能与技能面板"
                 onClick={() => {
-                  setOverflowOpen(false);
+                  closeOverflowMenu(false);
                   setQuickPickerQuery('');
-                  setQuickPickerMode((cur) => (cur ? null : 'slash'));
+                  if (quickPickerMode) closeQuickPicker(false);
+                  else setQuickPickerMode('slash');
                 }}
               >
                 <SlashBoxIcon size={14} />
@@ -4500,14 +4728,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             {!isMobileTouch && stashes.length > 0 && (
               <div className="v3-stash-wrap" ref={stashWrapRef}>
                 <button
+                  ref={stashTriggerRef}
                   type="button"
                   className="cc-mini-btn v5-icon-pill-btn has-stash"
                   aria-label={`查看暂存草稿栈 (${stashes.length})`}
                   data-tip={`已暂存 ${stashes.length} 条草稿`}
-                  data-kbd="⌘S"
+                  data-kbd={formatShortcutForOs('⌘S')}
                   onClick={() => {
                     readLiveComposerDraft();
-                    setStashMenuOpen((v) => !v);
+                    if (stashMenuOpen) closeStashMenu(false);
+                    else setStashMenuOpen(true);
                   }}
                 >
                   <ArchiveIcon size={13} />
@@ -4520,6 +4750,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             {/* Always-Available Structured '+' Tools Menu (Desktop structured popover / Mobile sheet) */}
             <div ref={overflowWrapRef} className="v3-overflow-wrap">
               <button
+                ref={overflowTriggerRef}
                 type="button"
                 className={`cc-mini-btn ${isMobileTouch ? 'v5-icon-pill-btn' : ''} cc-composer-tools-trigger v3-overflow-trigger ${overflowOpen ? 'active' : ''} ${shellMode || isDictating || (isNarrowBar && planMode) ? 'has-badge' : ''}`}
                 aria-haspopup="dialog"
@@ -4528,8 +4759,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 data-tip="插入工具与运行选项"
                 onClick={() => {
                   readLiveComposerDraft();
-                  setQuickPickerMode(null);
-                  setOverflowOpen((v) => !v);
+                  closeQuickPicker(false);
+                  if (overflowOpen) closeOverflowMenu(false);
+                  else setOverflowOpen(true);
                 }}
               >
                 <PlusIcon size={13} />
@@ -4538,7 +4770,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               {overflowOpen && !isMobileTouch && (
                 <div
                   ref={overflowPopoverRef}
-                  className="v3-overflow-popover cc-tools-menu-popover"
+                  className={`v3-overflow-popover cc-tools-menu-popover${overflowDesktopPos ? ' is-fixed-clamped' : ''}`}
+                  style={
+                    overflowDesktopPos
+                      ? {
+                          left: `${overflowDesktopPos.left}px`,
+                          bottom: `${overflowDesktopPos.bottom}px`,
+                          maxHeight: `${overflowDesktopPos.maxHeight}px`,
+                        }
+                      : undefined
+                  }
                   role="dialog"
                   aria-label="更多发送选项"
                 >
@@ -4650,7 +4891,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       </span>
                       <span className="cc-tools-menu-item-right">
                         {isDictating && <span className="cc-tools-status-badge">录音中</span>}
-                        <span className="v3-kbd">⌘⇧D</span>
+                        <span className="v3-kbd">{formatShortcutForOs('⌘⇧D')}</span>
                       </span>
                     </button>
                     <button
@@ -4668,7 +4909,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                               : '暂存当前草稿'}
                         </span>
                       </span>
-                      <span className="v3-kbd">⌘S</span>
+                      <span className="v3-kbd">{formatShortcutForOs('⌘S')}</span>
                     </button>
                   </div>
 
@@ -4764,7 +5005,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     >
                       {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
                       <span>保存并{steerVerb}</span>
-                      {barWidth >= 760 && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
+                      {barWidth >= 600 && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
                     </button>
                   )}
                   <button
@@ -4789,7 +5030,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
             if (composerMode === 'task' && (isRunning || isWaitingApproval) && !pendingCrossHarness && !shellMode) {
               const showLabeledPills = !isNarrowBar || (isMobileTouch && hasDraftContent);
-              const showRunKbds = !isMobileTouch && barWidth >= 760;
+              const showRunKbds = !isMobileTouch && barWidth >= 600;
               const queueSubmitting = localSubmittingMode === 'queue';
               const steerSubmitting = localSubmittingMode === 'steer';
               return (
@@ -4853,7 +5094,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         onClick={() => void dispatchSubmit('queue')}
                         aria-label="加入排队"
                         data-tip="加入排队（当前回合结束后按序发送）"
-                        data-kbd={runningEnterMode === 'queue' || slashBlocksSteer ? '⏎' : '⌘⏎'}
+                        data-kbd={runningEnterMode === 'queue' || slashBlocksSteer ? '⏎' : formatShortcutForOs('⌘⏎')}
                       >
                         {queueSubmitting ? (
                           <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
@@ -4886,7 +5127,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                               ? '不中断当前回合，在下一工具节点注入'
                               : '当前引擎不支持无损插队，将中断当前回合并立即发送'
                         }
-                        data-kbd={runningEnterMode === 'steer' ? '⏎' : '⌘⏎'}
+                        data-kbd={runningEnterMode === 'steer' ? '⏎' : formatShortcutForOs('⌘⏎')}
                       >
                         {steerSubmitting ? (
                           <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
@@ -5070,7 +5311,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </button>
             )}
             <button type="button" onClick={handleStashActionFromToolbar}>
-              ⌘S 暂存{stashes.length > 0 ? ` (${stashes.length})` : ''}
+              {formatShortcutForOs('⌘S')} 暂存{stashes.length > 0 ? ` (${stashes.length})` : ''}
             </button>
           </div>
           <span className="cc-composer-hint-kbd">
@@ -5099,7 +5340,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               ref={overflowBackdropRef}
               className="v3-model-sheet-backdrop"
               aria-hidden="true"
-              onClick={() => setOverflowOpen(false)}
+              onClick={() => closeOverflowMenu(false)}
             />
             <div
               ref={overflowPopoverRef}
@@ -5115,7 +5356,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   type="button"
                   className="v3-modal-close-btn"
                   aria-label="关闭控制板"
-                  onClick={() => setOverflowOpen(false)}
+                  onClick={() => closeOverflowMenu(true)}
                 >
                   <CloseIcon size={15} />
                 </button>
@@ -5490,7 +5731,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               ref={stashBackdropRef}
               className="v3-model-sheet-backdrop"
               aria-hidden="true"
-              onClick={() => setStashMenuOpen(false)}
+              onClick={() => closeStashMenu(false)}
             />
             <div
               ref={stashPopoverRef}
@@ -5515,7 +5756,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       type="button"
                       className="v3-model-sheet-close"
                       aria-label="关闭暂存草稿栈"
-                      onClick={() => setStashMenuOpen(false)}
+                      onClick={() => closeStashMenu(true)}
                     >
                       <CloseIcon size={14} />
                     </button>
@@ -5551,7 +5792,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         stashDeleteConfirm.trigger(entry.id, () => {
                           const next = deleteThreadStashById(threadKey, entry.id);
                           setStashes(next);
-                          if (next.length === 0) setStashMenuOpen(false);
+                          if (next.length === 0) closeStashMenu(true, { skipStashTrigger: true });
                         })
                       }
                     >
@@ -5578,7 +5819,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               ref={quickPickerBackdropRef}
               className="v3-model-sheet-backdrop"
               aria-hidden="true"
-              onClick={() => setQuickPickerMode(null)}
+              onClick={() => closeQuickPicker(false)}
             />
             <div
               ref={quickPickerSheetRef}
@@ -5623,7 +5864,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     type="button"
                     className="v3-modal-close-btn"
                     aria-label="关闭技能与命令面板"
-                    onClick={() => setQuickPickerMode(null)}
+                    onClick={() => closeQuickPicker(true)}
                   >
                     <CloseIcon size={15} />
                   </button>
@@ -5666,7 +5907,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </div>
               )}
 
-              <div className="cc-quick-picker-list" role="listbox">
+              <div
+                className="cc-quick-picker-list"
+                role="listbox"
+                aria-label={quickPickerMode === 'skill' ? '本地技能列表' : '内置功能与斜杠命令列表'}
+              >
                 {(() => {
                   const q = quickPickerQuery.trim().toLowerCase();
                   if (quickPickerMode === 'slash') {
@@ -5716,9 +5961,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           {groupLabel && <div className="cc-popover-group-label">{groupLabel}</div>}
                           <button
                             type="button"
+                            role="option"
+                            aria-selected={false}
                             className="cc-quick-picker-row"
                             onClick={() => {
-                              setQuickPickerMode(null);
+                              closeQuickPicker(false);
                               applySlashEntry(item, true);
                             }}
                           >
@@ -5771,9 +6018,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         {groupLabel && <div className="cc-popover-group-label">{groupLabel}</div>}
                         <button
                           type="button"
+                          role="option"
+                          aria-selected={false}
                           className="cc-quick-picker-row"
                           onClick={() => {
-                            setQuickPickerMode(null);
+                            closeQuickPicker(false);
                             applySkillChip(item, true);
                           }}
                         >

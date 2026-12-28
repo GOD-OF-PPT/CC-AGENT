@@ -657,7 +657,14 @@
         { "name": "updatedAt", "type": "string", "required": true },
         { "name": "activeWriting", "type": "boolean", "required": true },
         { "name": "snippet", "type": "string", "required": false },
-        { "name": "filePath", "type": "string", "required": false }
+        { "name": "filePath", "type": "string", "required": false },
+        { "name": "fileSize", "type": "integer", "required": false }
+      ]
+    },
+    "ExternalScanCommand": {
+      "description": "Scan local external CLI session metadata on Host, optionally skipping full payload when fingerprint matches.",
+      "fields": [
+        { "name": "ifNoneMatch", "type": "string", "required": false }
       ]
     },
     "ExternalReadCommand": {
@@ -667,7 +674,8 @@
         { "name": "externalId", "type": "string", "required": true },
         { "name": "filePath", "type": "string", "required": false },
         { "name": "maxBytes", "type": "integer", "required": false },
-        { "name": "endOffset", "type": "integer", "required": false }
+        { "name": "endOffset", "type": "integer", "required": false },
+        { "name": "skipHead", "type": "boolean", "required": false }
       ]
     },
     "ExternalCheckLockCommand": {

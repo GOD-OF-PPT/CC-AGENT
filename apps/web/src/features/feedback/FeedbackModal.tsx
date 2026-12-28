@@ -118,6 +118,74 @@ const STAGE_META: ReadonlyArray<{
   { role: 'evolver', short: '⑥ 沉淀' },
 ];
 
+const MAX_INLINE_PATCH_CHARS = 6000;
+
+function normalizeFeedbackStageStatus(
+  status: OptimizationStageRecord['status'],
+  feedbackStatus: FeedbackStatus,
+): OptimizationStageRecord['status'] {
+  if (feedbackStatus === 'running' || feedbackStatus === 'queued') {
+    return status;
+  }
+  if (status === 'running') {
+    return feedbackStatus === 'failed' ? 'failed' : 'passed';
+  }
+  if (status === 'pending') {
+    return 'skipped';
+  }
+  return status;
+}
+
+function formatStageGlyph(status: OptimizationStageRecord['status']): string {
+  switch (status) {
+    case 'passed':
+      return '✓';
+    case 'running':
+      return '●';
+    case 'rework':
+      return '↺';
+    case 'failed':
+      return '✗';
+    case 'skipped':
+      return '–';
+    default:
+      return '○';
+  }
+}
+
+function formatStageStatusText(status: OptimizationStageRecord['status']): string {
+  switch (status) {
+    case 'passed':
+      return '已通过';
+    case 'running':
+      return '执行中';
+    case 'rework':
+      return '返工中';
+    case 'failed':
+      return '失败';
+    case 'skipped':
+      return '已跳过';
+    default:
+      return '待执行';
+  }
+}
+
+function formatStageDuration(ms?: number | null): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${ms}ms`;
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m${sec % 60}s`;
+}
+
+function classifyDiffLine(line: string): 'hunk' | 'meta' | 'add' | 'del' | 'ctx' {
+  if (line.startsWith('@@')) return 'hunk';
+  if (line.startsWith('+++') || line.startsWith('---')) return 'meta';
+  if (line.startsWith('+')) return 'add';
+  if (line.startsWith('-')) return 'del';
+  return 'ctx';
+}
+
 function formatFeedbackStatusMeta(status: FeedbackStatus): {
   label: string;
   tone: 'default' | 'blue' | 'green' | 'amber' | 'red' | 'purple';
@@ -219,21 +287,33 @@ export function FeedbackModal({
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [rejectNote, setRejectNote] = useState('');
   const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
+  const [lightboxImgError, setLightboxImgError] = useState(false);
+  const [brokenAttachmentIds, setBrokenAttachmentIds] = useState<Record<string, boolean>>({});
   const [refreshingList, setRefreshingList] = useState(false);
 
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const lightboxCardRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const screenshotsRef = useRef<LocalFeedbackScreenshot[]>(screenshots);
+  screenshotsRef.current = screenshots;
 
   const supportsScreenCapture = useMemo(() => canCaptureDisplayScreenshot(), []);
   const submitShortcutLabel = useMemo(() => formatShortcutForOs('⌘⏎'), []);
   const pasteShortcutLabel = useMemo(() => formatShortcutForOs('⌘V'), []);
 
-  // Sync tab when reopened
+  // Sync tab when reopened and clean stale transient sub-states on close
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setRejectingId(null);
+      setRejectNote('');
+      setLightbox(null);
+      setLightboxImgError(false);
+      setBrokenAttachmentIds({});
+      return;
+    }
     setActiveTab(initialTab);
     if (highlightFeedbackId) {
       setHistoryFilter('all');
@@ -241,6 +321,25 @@ export function FeedbackModal({
     setFormError(null);
     setFormNotice(null);
   }, [open, initialTab, highlightFeedbackId]);
+
+  // Reset modal inner scroll offset when switching tabs (PWA hierarchy invariant)
+  useEffect(() => {
+    if (!open) return;
+    if (scrollBodyRef.current) {
+      scrollBodyRef.current.scrollTop = 0;
+    }
+  }, [open, activeTab]);
+
+  // Auto-scroll highlighted feedback card into view (e.g. from Push deep-link)
+  useEffect(() => {
+    if (!open || activeTab !== 'history' || !highlightFeedbackId) return;
+    const cardEl = cardRef.current?.querySelector<HTMLElement>(
+      `[data-testid="feedback-item-${highlightFeedbackId}"]`,
+    );
+    if (cardEl && typeof cardEl.scrollIntoView === 'function') {
+      cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [open, activeTab, highlightFeedbackId, feedbacks.length]);
 
   // Persist text/option draft automatically
   useEffect(() => {
@@ -284,9 +383,10 @@ export function FeedbackModal({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [open, lightbox, rejectingId]);
 
-  const canCloseModal = !submitting && !capturingScreen && !lightbox && !rejectingId;
+  const isModalBusy = submitting || capturingScreen;
+  const canDismissModalOnEscape = !isModalBusy && !lightbox && !rejectingId;
 
-  useBackDismiss(open && !submitting && !capturingScreen, onClose, 'feedback-modal');
+  useBackDismiss(open && !isModalBusy, onClose, 'feedback-modal');
   useBackDismiss(
     open && Boolean(rejectingId),
     () => {
@@ -297,7 +397,10 @@ export function FeedbackModal({
   );
   useBackDismiss(
     open && Boolean(lightbox),
-    () => setLightbox(null),
+    () => {
+      setLightbox(null);
+      setLightboxImgError(false);
+    },
     'feedback-lightbox',
   );
   // Keep initialFocusSelector stable across tab switches so useModalFocus never tears down mid-modal
@@ -306,31 +409,35 @@ export function FeedbackModal({
     open,
     containerRef: cardRef,
     onClose,
-    canClose: canCloseModal,
+    canClose: canDismissModalOnEscape,
     initialFocusSelector: stableInitialFocusSelector,
   });
   useModalFocus({
     open: open && Boolean(lightbox),
     containerRef: lightboxCardRef,
-    onClose: () => setLightbox(null),
+    onClose: () => {
+      setLightbox(null);
+      setLightboxImgError(false);
+    },
     handleEscape: false,
   });
 
-  const handleAddFiles = useCallback(
-    async (files: FileList | File[]) => {
-      const list = Array.from(files);
-      if (list.length === 0) return;
-      setFormError(null);
-      const { added, errors } = await processFeedbackImageFiles(list, screenshots);
-      if (added.length > 0) {
-        setScreenshots((prev) => [...prev, ...added].slice(0, MAX_FEEDBACK_SCREENSHOTS));
-      }
-      if (errors.length > 0) {
-        setFormError(errors[0] ?? '部分截图未能添加');
-      }
-    },
-    [screenshots],
-  );
+  const handleAddFiles = useCallback(async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setFormError(null);
+    const { added, errors } = await processFeedbackImageFiles(list, screenshotsRef.current);
+    if (added.length > 0) {
+      setScreenshots((prev) => {
+        const next = [...prev, ...added].slice(0, MAX_FEEDBACK_SCREENSHOTS);
+        screenshotsRef.current = next;
+        return next;
+      });
+    }
+    if (errors.length > 0) {
+      setFormError(errors[0] ?? '部分截图未能添加');
+    }
+  }, []);
 
   const handlePaste = useCallback(
     (e: ReactClipboardEvent<HTMLElement>) => {
@@ -565,7 +672,7 @@ export function FeedbackModal({
       className={`v3-modal-backdrop cc-feedback-backdrop${capturingScreen ? ' is-capturing' : ''}`}
       data-testid="feedback-modal-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget && canCloseModal) onClose();
+        if (e.target === e.currentTarget && !isModalBusy) onClose();
       }}
     >
       <div
@@ -600,7 +707,7 @@ export function FeedbackModal({
             type="button"
             className="v3-modal-close-btn"
             aria-label="关闭反馈弹窗"
-            disabled={!canCloseModal}
+            disabled={isModalBusy}
             onClick={onClose}
           >
             <CloseIcon size={15} />
@@ -640,7 +747,7 @@ export function FeedbackModal({
           </button>
         </div>
 
-        <div className="v3-modal-scroll-body cc-feedback-body">
+        <div ref={scrollBodyRef} className="v3-modal-scroll-body cc-feedback-body">
           {activeTab === 'submit' ? (
             <div className="cc-feedback-form" data-testid="feedback-submit-panel">
               {formError && (
@@ -808,7 +915,10 @@ export function FeedbackModal({
                           type="button"
                           className="cc-feedback-thumb-preview"
                           aria-label={`放大预览截图 ${shot.name}`}
-                          onClick={() => setLightbox({ url: shot.previewUrl, title: shot.name })}
+                          onClick={() => {
+                            setLightboxImgError(false);
+                            setLightbox({ url: shot.previewUrl, title: shot.name });
+                          }}
                         >
                           <img src={shot.previewUrl} alt={shot.name} />
                         </button>
@@ -957,6 +1067,7 @@ export function FeedbackModal({
                     loadingLabel="刷新中…"
                     onClick={async () => {
                       setRefreshingList(true);
+                      setBrokenAttachmentIds({});
                       try {
                         await onRefreshList();
                       } finally {
@@ -1044,17 +1155,41 @@ export function FeedbackModal({
 
                         {item.attachments.length > 0 && (
                           <div className="cc-feedback-item-thumbs">
-                            {item.attachments.map((att) => (
-                              <button
-                                key={att.id}
-                                type="button"
-                                className="cc-feedback-mini-thumb"
-                                aria-label={`查看截图 ${att.name}`}
-                                onClick={() => setLightbox({ url: att.dataUrl, title: att.name })}
-                              >
-                                <img src={att.dataUrl} alt={att.name} />
-                              </button>
-                            ))}
+                            {item.attachments.map((att) => {
+                              const isBroken = Boolean(brokenAttachmentIds[att.id]);
+                              return isBroken ? (
+                                <span
+                                  key={att.id}
+                                  className="cc-feedback-mini-thumb is-broken"
+                                  data-tip={`截图「${att.name}」暂不可用`}
+                                  aria-label={`截图 ${att.name} 加载失败`}
+                                >
+                                  图片不可用
+                                </span>
+                              ) : (
+                                <button
+                                  key={att.id}
+                                  type="button"
+                                  className="cc-feedback-mini-thumb"
+                                  aria-label={`查看截图 ${att.name}`}
+                                  onClick={() => {
+                                    setLightboxImgError(false);
+                                    setLightbox({ url: att.dataUrl, title: att.name });
+                                  }}
+                                >
+                                  <img
+                                    src={att.dataUrl}
+                                    alt={att.name}
+                                    onError={() =>
+                                      setBrokenAttachmentIds((prev) => ({
+                                        ...prev,
+                                        [att.id]: true,
+                                      }))
+                                    }
+                                  />
+                                </button>
+                              );
+                            })}
                           </div>
                         )}
 
@@ -1062,22 +1197,67 @@ export function FeedbackModal({
                           <div className="cc-feedback-item-context">{ctxSummary}</div>
                         )}
 
-                        {item.stages.length > 0 && (
-                          <div className="cc-feedback-stage-strip" aria-label="6 角色流水线阶段进度">
-                            {STAGE_META.map((st) => {
-                              const rec = stageByRole.get(st.role);
-                              const stStatus = rec?.status ?? 'pending';
-                              return (
-                                <span
-                                  key={st.role}
-                                  className={`cc-feedback-stage-chip is-${stStatus}`}
+                        {item.stages.length > 0 && (() => {
+                          const normalizedStages = STAGE_META.map((st) => {
+                            const rec = stageByRole.get(st.role);
+                            const stStatus = normalizeFeedbackStageStatus(
+                              rec?.status ?? 'pending',
+                              item.status,
+                            );
+                            return { ...st, rec, stStatus };
+                          });
+                          const spotlightStage =
+                            normalizedStages.find((s) => s.stStatus === 'running') ??
+                            normalizedStages.find((s) => s.stStatus === 'rework') ??
+                            normalizedStages.find((s) => s.stStatus === 'failed' && s.rec?.summary);
+                          return (
+                            <div className="cc-feedback-stage-block">
+                              <div className="cc-feedback-stage-strip" aria-label="6 角色流水线阶段进度">
+                                {normalizedStages.map((st) => {
+                                  const dur = formatStageDuration(st.rec?.durationMs);
+                                  const tipParts = [
+                                    `${st.short} · ${formatStageStatusText(st.stStatus)}`,
+                                    st.rec?.model ? st.rec.model : '',
+                                    dur ? `耗时 ${dur}` : '',
+                                    st.rec?.summary ? st.rec.summary.slice(0, 120) : '',
+                                  ].filter(Boolean);
+                                  return (
+                                    <span
+                                      key={st.role}
+                                      className={`cc-feedback-stage-chip is-${st.stStatus}`}
+                                      data-tip={tipParts.join(' · ')}
+                                    >
+                                      <span className="cc-feedback-stage-glyph" aria-hidden="true">
+                                        {formatStageGlyph(st.stStatus)}
+                                      </span>
+                                      <span>{st.short}</span>
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                              {spotlightStage && (
+                                <div
+                                  className={`cc-feedback-stage-live-hint is-${spotlightStage.stStatus}`}
+                                  data-testid={`feedback-stage-live-hint-${item.id}`}
                                 >
-                                  {st.short}
-                                </span>
-                              );
-                            })}
-                          </div>
-                        )}
+                                  <strong>
+                                    {spotlightStage.stStatus === 'running'
+                                      ? `当前阶段 ${spotlightStage.short}`
+                                      : spotlightStage.stStatus === 'rework'
+                                        ? `返工阶段 ${spotlightStage.short}`
+                                        : `遇阻阶段 ${spotlightStage.short}`}
+                                  </strong>
+                                  {spotlightStage.rec?.model && (
+                                    <code>{spotlightStage.rec.model}</code>
+                                  )}
+                                  {spotlightStage.rec?.summary && (
+                                    <span>{spotlightStage.rec.summary.slice(0, 160)}</span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {(item.resolutionSummary || item.deliveryNote || item.lastError) && (
                           <div
@@ -1277,21 +1457,57 @@ export function FeedbackModal({
                               />
                             ) : runDiff && runDiff.files.length > 0 ? (
                               <div className="cc-feedback-diff-files">
-                                {runDiff.files.map((f) => (
-                                  <div key={f.path} className="cc-feedback-diff-file">
-                                    <div className="cc-feedback-diff-file-head">
-                                      <code>{f.path}</code>
-                                      <span>
-                                        +{f.additions} / -{f.deletions}
-                                      </span>
+                                {runDiff.files.map((f) => {
+                                  const rawPatch = f.patch || '';
+                                  const isTruncated = rawPatch.length > MAX_INLINE_PATCH_CHARS;
+                                  const displayPatch = isTruncated
+                                    ? rawPatch.slice(0, MAX_INLINE_PATCH_CHARS)
+                                    : rawPatch;
+                                  const patchLines = displayPatch ? displayPatch.split('\n') : [];
+                                  return (
+                                    <div key={f.path} className="cc-feedback-diff-file">
+                                      <div className="cc-feedback-diff-file-head">
+                                        <code>{f.path}</code>
+                                        <span className="cc-feedback-diff-file-stats">
+                                          <span className="is-add">+{f.additions}</span>
+                                          {' / '}
+                                          <span className="is-del">-{f.deletions}</span>
+                                        </span>
+                                      </div>
+                                      {patchLines.length > 0 && (
+                                        <pre className="cc-feedback-diff-patch">
+                                          {patchLines.map((line, idx) => (
+                                            <span
+                                              key={idx}
+                                              className={`cc-feedback-diff-line is-${classifyDiffLine(line)}`}
+                                            >
+                                              {line}
+                                              {idx < patchLines.length - 1 ? '\n' : ''}
+                                            </span>
+                                          ))}
+                                        </pre>
+                                      )}
+                                      {isTruncated && (
+                                        <div className="cc-feedback-diff-truncated">
+                                          <span>
+                                            已截断展示前 {MAX_INLINE_PATCH_CHARS.toLocaleString()} 字符（共{' '}
+                                            {rawPatch.length.toLocaleString()} 字符）
+                                          </span>
+                                          <button
+                                            type="button"
+                                            className="cc-feedback-diff-console-link"
+                                            onClick={() => {
+                                              onClose();
+                                              onOpenSelfOptimizeConsole();
+                                            }}
+                                          >
+                                            前往自优化控制台查看完整 Diff →
+                                          </button>
+                                        </div>
+                                      )}
                                     </div>
-                                    {f.patch && (
-                                      <pre className="cc-feedback-diff-patch">
-                                        {f.patch.slice(0, 6000)}
-                                      </pre>
-                                    )}
-                                  </div>
-                                ))}
+                                  );
+                                })}
                               </div>
                             ) : (
                               <div className="cc-feedback-diff-empty">
@@ -1336,7 +1552,20 @@ export function FeedbackModal({
                 <CloseIcon size={15} />
               </button>
             </div>
-            <img src={lightbox.url} alt={lightbox.title} />
+            {lightboxImgError ? (
+              <StatePanel
+                variant="error"
+                title="截图加载失败"
+                description="原图可能已被清理或当前网络不可达，请刷新反馈列表后重试。"
+                compact
+              />
+            ) : (
+              <img
+                src={lightbox.url}
+                alt={lightbox.title}
+                onError={() => setLightboxImgError(true)}
+              />
+            )}
           </div>
         </div>
       )}

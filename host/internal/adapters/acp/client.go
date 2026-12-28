@@ -652,6 +652,7 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 		}
 	}
 
+	approvalCategory := "tool_permission"
 	if s.cb.EvaluatePolicy != nil {
 		pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, policyTool, cmdText, targetPath)
 		switch pol.Action {
@@ -668,6 +669,9 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 			}
 			return pickOption(false), nil
 		}
+		if c := strings.TrimSpace(pol.Category); c != "" && c != "write_or_exec" {
+			approvalCategory = c
+		}
 	}
 
 	if s.cb.RequestApproval == nil {
@@ -683,7 +687,7 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 	s.pendingApprovals.Add(1)
 	res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
 		RPCRequestID: rpcReqID,
-		Category:     "tool_permission",
+		Category:     approvalCategory,
 		Title:        title,
 		CommandText:  redact.String(cmdText),
 		FilePath:     targetPath,
