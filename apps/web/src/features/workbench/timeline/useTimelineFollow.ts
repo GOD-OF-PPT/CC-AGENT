@@ -1,7 +1,23 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { VISUAL_VIEWPORT_EVENT } from '../../../lib/mobileTouch';
 
 const FOLLOW_THRESHOLD_PX = 80;
+export const TimelineHydrationContext = createContext<ReadonlyMap<string, string> | undefined>(undefined);
+
+function hydratedBlockId(id: string, aliases: ReadonlyMap<string, string> | undefined): string {
+  // Structured blocks (e.g. q- and mdq-) retain their prefix across hydration.
+  const start = id.indexOf('ws_');
+  if (start < 0 || !aliases) return id;
+  let target = id.slice(start);
+  // Several earlier deltas may arrive in a single React batch before hydration.
+  for (let i = 0; i < aliases.size; i++) {
+    const next = aliases.get(target);
+    if (!next || next === target) break;
+    target = next;
+  }
+  return id.slice(0, start) + target;
+}
+
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 const INNER_SCROLLABLE_SELECTOR =
   '.v3-tool-pre, .v3-inline-diff-lines, .cc-md-pre, .cc-md-table-wrap, .v3-text-modal-pre, .v3-mermaid-svg';
@@ -84,6 +100,7 @@ export function useTimelineFollow(params: {
   const [isFollowing, setIsFollowing] = useState(true);
   const [unreadCount, setUnreadCount] = useState(0);
   const [firstUnreadBlockId, setFirstUnreadBlockId] = useState<string | null>(null);
+  const hydratedIds = useContext(TimelineHydrationContext);
 
   const followingRef = useRef(true);
   followingRef.current = isFollowing;
@@ -167,15 +184,21 @@ export function useTimelineFollow(params: {
     }
 
     const prevCount = prevCountRef.current;
-    const prevFirst = prevFirstBlockIdRef.current;
-    const prevLast = prevLastBlockIdRef.current;
-    const prevMeaningful = prevMeaningfulIdsRef.current;
+    const prevFirst = prevFirstBlockIdRef.current && hydratedBlockId(prevFirstBlockIdRef.current, hydratedIds);
+    const prevLast = prevLastBlockIdRef.current && hydratedBlockId(prevLastBlockIdRef.current, hydratedIds);
+    const prevMeaningful = hydratedIds?.size
+      ? prevMeaningfulIdsRef.current.map((id) => hydratedBlockId(id, hydratedIds))
+      : prevMeaningfulIdsRef.current;
     const curIds = meaningfulIds ?? [];
 
     prevCountRef.current = blockCount;
     prevFirstBlockIdRef.current = firstBlockId;
     prevLastBlockIdRef.current = lastBlockId;
     prevMeaningfulIdsRef.current = curIds;
+
+    if (hydratedIds?.size) {
+      setFirstUnreadBlockId((id) => id && hydratedBlockId(id, hydratedIds));
+    }
 
     // Initial async hydration of an opened thread: snap straight to latest message at bottom
     if (prevCount === 0 && blockCount > 0) {
@@ -218,7 +241,7 @@ export function useTimelineFollow(params: {
         setFirstUnreadBlockId((prev) => prev ?? newlyAppendedMeaningful[0]!);
       }
     }
-  }, [blockCount, firstBlockId, lastBlockId, meaningfulIds, threadKey, scrollToBottomNow, suspendFollowRef]);
+  }, [blockCount, firstBlockId, lastBlockId, meaningfulIds, hydratedIds, threadKey, scrollToBottomNow, suspendFollowRef]);
 
   // Listen to scroll + upward wheel/touch gestures to immediately detach auto-follow
   useEffect(() => {

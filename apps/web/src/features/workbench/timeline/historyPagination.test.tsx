@@ -2,8 +2,9 @@
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConversationTimeline, type TimelineBlock } from '../ConversationTimeline';
-import { computeNewlyAppendedIds } from './useTimelineFollow';
+import { buildTimelineBlocks, ConversationTimeline, type TimelineBlock } from '../ConversationTimeline';
+import { insertLiveEvent, liveEventId, mergeTimelineEvents, type TaskEventItem } from './timelineModel';
+import { computeNewlyAppendedIds, TimelineHydrationContext } from './useTimelineFollow';
 
 function makePair(turn: number): TimelineBlock[] {
   return [
@@ -47,6 +48,121 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
       computeNewlyAppendedIds(['m-5', 'm-6'], ['m-1', 'm-2', 'm-5', 'm-6', 'm-7', 'm-8']),
     ).toEqual(['m-7', 'm-8']);
     expect(computeNewlyAppendedIds([], ['m-5', 'm-6'])).toEqual([]);
+  });
+
+  it('moves the unread marker through a late first delta and hydration without counting either twice', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const delta = (seq: number, text: string): TaskEventItem => ({
+      id: liveEventId('ses_1', seq),
+      sessionId: 'ses_1',
+      eventType: 'message',
+      seq,
+      payload: { role: 'assistant', text, delta: true },
+      createdAt: '2026-12-09T01:00:14.000Z',
+    });
+    const late = delta(11, '甲');
+    const firstArrival = delta(12, '乙');
+    const render = (events: TaskEventItem[], aliases?: ReadonlyMap<string, string>, prepend = false) => {
+      const blocks = buildTimelineBlocks({ liveEvents: events, harness: 'codex' });
+      act(() => root.render(
+        <TimelineHydrationContext.Provider value={aliases}>
+          <ConversationTimeline
+            blocks={[...(prepend ? makePair(4) : []), ...makePair(5), ...blocks]}
+            viewMode="showAll"
+            threadKey="task:stream"
+            harness="codex"
+            emptyText="empty"
+            onOpenFilePath={vi.fn()}
+            onZoomImage={vi.fn()}
+          />
+        </TimelineHydrationContext.Provider>,
+      ));
+    };
+    const markerBody = () => container.querySelector('.v3-unread-marker')?.parentElement?.querySelector('[data-msg-body]');
+    const pill = () => container.querySelector('.v3-jump-bottom-btn')?.textContent;
+    render([]);
+    const scroll = container.querySelector('.v3-timeline-scroll') as HTMLDivElement;
+    Object.defineProperties(scroll, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } });
+    act(() => {
+      scroll.scrollTop = 100;
+      scroll.dispatchEvent(new Event('scroll'));
+    });
+    render([firstArrival]);
+    expect(pill()).toContain('1 条新消息');
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(firstArrival.id);
+    const filled = insertLiveEvent([firstArrival], late);
+    render(filled.events, filled.hydratedIds);
+    expect(pill()).toContain('1 条新消息');
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(late.id);
+    expect(markerBody()?.textContent).toBe('甲乙');
+    expect(scroll.scrollTop).toBe(100);
+    const hydrated = mergeTimelineEvents(filled.events, [{
+      ...firstArrival,
+      id: 'hev_answer',
+      payload: { role: 'assistant', text: '甲乙', streamChunkCount: 2 },
+    }], filled.hydratedIds);
+    render(hydrated.events, hydrated.hydratedIds, true);
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe('hev_answer');
+    expect(pill()).toContain('1 条新消息');
+    expect(scroll.scrollTop).toBe(100);
+    render([...hydrated.events, delta(13, '丙')], hydrated.hydratedIds, true);
+    expect(markerBody()?.textContent).toBe('甲乙丙');
+    expect(pill()).toContain('1 条新消息');
+    act(() => root.unmount());
+  });
+
+  it('traverses a batched chain of late first deltas in one render without inflating unread count', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const delta = (seq: number, text: string): TaskEventItem => ({
+      id: liveEventId('ses_1', seq),
+      sessionId: 'ses_1',
+      eventType: 'message',
+      seq,
+      payload: { role: 'assistant', text, delta: true },
+      createdAt: '2026-12-09T01:00:14.000Z',
+    });
+    const render = (events: TaskEventItem[], aliases?: ReadonlyMap<string, string>) => {
+      const blocks = buildTimelineBlocks({ liveEvents: events, harness: 'codex' });
+      act(() => root.render(
+        <TimelineHydrationContext.Provider value={aliases}>
+          <ConversationTimeline
+            blocks={[...makePair(5), ...blocks]}
+            viewMode="showAll"
+            threadKey="task:stream-batched"
+            harness="codex"
+            emptyText="empty"
+            onOpenFilePath={vi.fn()}
+            onZoomImage={vi.fn()}
+          />
+        </TimelineHydrationContext.Provider>,
+      ));
+    };
+    const markerBody = () => container.querySelector('.v3-unread-marker')?.parentElement?.querySelector('[data-msg-body]');
+    const pill = () => container.querySelector('.v3-jump-bottom-btn')?.textContent;
+    render([]);
+    const scroll = container.querySelector('.v3-timeline-scroll') as HTMLDivElement;
+    Object.defineProperties(scroll, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } });
+    act(() => {
+      scroll.scrollTop = 100;
+      scroll.dispatchEvent(new Event('scroll'));
+    });
+    const firstArrival = delta(12, '乙');
+    render([firstArrival]);
+    expect(pill()).toContain('1 条新消息');
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(firstArrival.id);
+    // Two earlier deltas arriving in the same React batch form ws_12 -> ws_11 -> ws_10.
+    const late11 = insertLiveEvent([firstArrival], delta(11, '甲'));
+    const late10 = insertLiveEvent(late11.events, delta(10, '零'), late11.hydratedIds);
+    render(late10.events, late10.hydratedIds);
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(liveEventId('ses_1', 10));
+    expect(markerBody()?.textContent).toBe('零甲乙');
+    expect(pill()).toContain('1 条新消息');
+    expect(scroll.scrollTop).toBe(100);
+    act(() => root.unmount());
   });
 
   it('triggers onLoadMoreHistory on upward scroll/wheel/button, preserves scrollTop anchor without unread false alarm, and still tracks tail appends', async () => {
