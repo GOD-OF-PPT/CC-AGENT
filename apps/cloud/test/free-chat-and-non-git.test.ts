@@ -75,6 +75,7 @@ describe('Free-chat session creation & non-Git directory fallback', () => {
       // Diff on free-chat task returns empty without touching host git
       const diff = await taskService.getDiff(created);
       expect(diff).toEqual({ files: [], totalAdditions: 0, totalDeletions: 0 });
+      expect(await taskService.getDiff({ ...created, sourceRefJson: null })).toEqual(diff);
       expect(requests.filter((r) => r.frame.type === 'git.worktree.diff')).toHaveLength(0);
 
       // Sending first message auto-titles from prompt and starts CLI session in scratch workDir
@@ -135,6 +136,13 @@ describe('Free-chat session creation & non-Git directory fallback', () => {
               'not a git repository: git rev-parse --is-inside-work-tree: fatal: not a git repository (or any of the parent directories): .git',
             );
           }
+          if (frame.type === 'git.worktree.diff') {
+            const wt = (frame.payload as { worktreePath?: string }).worktreePath;
+            if (wt === 'E:/githome/valid-git') {
+              return { files: [], totalAdditions: 0, totalDeletions: 0 };
+            }
+            throw new Error('fatal: not a git repository');
+          }
           throw new Error(`Unexpected RPC: ${frame.type}`);
         },
       } as unknown as HostHub;
@@ -158,6 +166,21 @@ describe('Free-chat session creation & non-Git directory fallback', () => {
       // Diff returns clean empty object instead of erroring
       const diff = await taskService.getDiff(created);
       expect(diff).toEqual({ files: [], totalAdditions: 0, totalDeletions: 0 });
+      expect(requests.filter((r) => r.frame.type === 'git.worktree.diff')).toHaveLength(0);
+      const bound = { ...created, sourceRefJson: null };
+      await expect(taskService.getDiff(bound)).rejects.toThrow('not a git repository');
+      expect(requests.filter((r) => r.frame.type === 'git.worktree.diff')).toHaveLength(1);
+      await expect(taskService.getDiff({ ...bound, worktreePath: null })).rejects.toThrow('工作树路径');
+      expect(requests.filter((r) => r.frame.type === 'git.worktree.diff')).toHaveLength(1);
+      await expect(taskService.getDiff({ ...bound, worktreePath: '   ' })).rejects.toThrow('工作树路径');
+      expect(requests.filter((r) => r.frame.type === 'git.worktree.diff')).toHaveLength(1);
+      const valid = { ...bound, worktreePath: 'E:/githome/valid-git' };
+      await expect(taskService.getDiff(valid)).resolves.toEqual({
+        files: [],
+        totalAdditions: 0,
+        totalDeletions: 0,
+      });
+      expect(requests.filter((r) => r.frame.type === 'git.worktree.diff')).toHaveLength(2);
     } finally {
       await dbHandle.close();
     }

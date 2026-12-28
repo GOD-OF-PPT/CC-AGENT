@@ -671,27 +671,27 @@ export class TaskService {
       task.sourceRefJson && typeof task.sourceRefJson === 'object'
         ? (task.sourceRefJson as Record<string, unknown>)
         : null;
-    if (!task.worktreePath || ref?.freeChat === true || ref?.nonGitFallback === true) {
+    if (
+      ref?.freeChat === true ||
+      ref?.nonGitFallback === true ||
+      task.projectId.startsWith(SCRATCH_CHAT_PROJECT_PREFIX)
+    ) {
       return { files: [], totalAdditions: 0, totalDeletions: 0 };
     }
-    try {
-      return await this.hub.requestHost<{
-        files: unknown[];
-        totalAdditions: number;
-        totalDeletions: number;
-      }>(
-        task.hostId,
-        createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
-          worktreePath: task.worktreePath,
-          baseBranch: task.baseBranch,
-        }),
-      );
-    } catch (err) {
-      if (isNotGitRepoError(err)) {
-        return { files: [], totalAdditions: 0, totalDeletions: 0 };
-      }
-      throw err;
+    if (!task.worktreePath?.trim()) {
+      throw new Error('任务缺少 Git 工作树路径');
     }
+    return this.hub.requestHost<{
+      files: unknown[];
+      totalAdditions: number;
+      totalDeletions: number;
+    }>(
+      task.hostId,
+      createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
+        worktreePath: task.worktreePath,
+        baseBranch: task.baseBranch,
+      }),
+    );
   }
 
   async listFiles(task: TaskRow, subPath?: string) {
