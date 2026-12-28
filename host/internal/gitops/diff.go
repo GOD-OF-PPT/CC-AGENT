@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -27,52 +29,215 @@ type FileEntry struct {
 	Size  int64  `json:"size"`
 }
 
-// ComputeDiff returns structured diffs for tracked changes (vs baseBranch or HEAD)
-// plus untracked files inside worktreePath (FR-REV-01).
-func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
+func gitWorktreeRoot(worktreePath string) (string, error) {
+	if strings.TrimSpace(worktreePath) == "" {
+		return "", errors.New("worktreePath is required")
+	}
 	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return "", err
+	}
+	// Git can discover a parent repository after a linked worktree loses its .git file.
+	top, err := runGitRaw(absWT, nil, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	root, err := os.Stat(absWT)
+	if err != nil {
+		return "", err
+	}
+	actual, err := os.Stat(strings.TrimSuffix(top, "\n"))
+	if err != nil || !os.SameFile(root, actual) {
+		return "", fmt.Errorf("not a git worktree root: %s", absWT)
+	}
+	return absWT, nil
+}
+
+func isTaskPath(rel string) bool {
+	rel = strings.ToLower(rel)
+	return rel == ".agents/task" || strings.HasPrefix(rel, ".agents/task/")
+}
+
+func protectedPath(rel string) bool {
+	if isTaskPath(rel) {
+		return true
+	}
+	// Match policy's sensitive_read rules without importing the adapter/scanner cycle.
+	norm := "/" + strings.ToLower(path.Clean(strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")))
+	base := path.Base(norm)
+	switch base {
+	case ".git", ".env", "remote-connection.txt", "id_rsa", "id_ed25519",
+		"secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml":
+		return true
+	}
+	if strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample" && base != ".env.template" {
+		return true
+	}
+	switch path.Ext(base) {
+	case ".pem", ".key", ".p12", ".pfx":
+		return true
+	}
+	for _, marker := range []string{"/.git/", "/.ssh/", "/.aws/credentials", "/.codex/auth.json", "/.factory/auth", "/.cc-agent/host.json"} {
+		if strings.Contains(norm, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Return the local target on success, or the Git path to exclude on failure.
+// Missing leaves are legitimate tracked deletions and may need to be restored.
+func worktreeFile(root, rel string) (string, bool) {
+	local := filepath.FromSlash(rel)
+	if !filepath.IsLocal(local) {
+		return rel, false
+	}
+	// The worktree root itself may be an alias for a sensitive directory.
+	realRoot := resolveGitOpsPath(root)
+	protected := protectedPath(rel) || protectedPath(filepath.Join(root, local)) ||
+		(realRoot != root && protectedPath(filepath.Join(realRoot, local)))
+	full := root
+	parts := strings.Split(rel, "/")
+	for i, part := range parts {
+		if protected && i == len(parts)-1 {
+			break
+		}
+		full = filepath.Join(full, part)
+		info, err := os.Lstat(full)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return rel, false
+		}
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			// Git validates exclusions too. Never pass a path below a link to git add.
+			if i != len(parts)-1 {
+				return strings.Join(parts[:i+1], "/"), false
+			}
+			real, err := filepath.EvalSymlinks(full)
+			if err != nil || !isWithinRoot(root, real) || protectedPath(real) {
+				return rel, false
+			}
+			target, err := filepath.Rel(realRoot, real)
+			if err != nil || protectedPath(filepath.ToSlash(target)) {
+				return rel, false
+			}
+			return target, true
+		}
+	}
+	if protected {
+		return rel, false
+	}
+	return local, true
+}
+
+// Exclude guarded paths before Git reads worktree content or writes an index.
+func guardedPathspec(root string, paths ...[]string) []string {
+	spec := []string{"--", "."}
+	seen := make(map[string]bool)
+	for _, list := range paths {
+		for _, rel := range list {
+			if _, checked := seen[rel]; checked {
+				continue
+			}
+			blocked, ok := worktreeFile(root, rel)
+			seen[rel] = false
+			if !ok && !seen[blocked] {
+				seen[blocked] = true
+				spec = append(spec, ":(top,exclude,literal)"+blocked)
+			}
+		}
+	}
+	return spec
+}
+
+func treePaths(root, tree string) ([]string, error) {
+	return gitPaths(root, "ls-tree", "-r", "--name-only", tree)
+}
+
+func gitPatch(root string, revisions ...string) ([]protocol.GitDiffFile, error) {
+	var lists [][]string
+	for _, rev := range revisions {
+		paths, err := treePaths(root, rev)
+		if err != nil {
+			return nil, err
+		}
+		lists = append(lists, paths)
+	}
+	if len(revisions) == 1 {
+		paths, err := gitPaths(root, "ls-files", "--cached")
+		if err != nil {
+			return nil, err
+		}
+		lists = append(lists, paths)
+	}
+	args := append([]string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/"}, revisions...)
+	raw, err := runGitRaw(root, nil, append(args, guardedPathspec(root, lists...)...)...)
 	if err != nil {
 		return nil, err
 	}
+	return parseUnifiedDiff(raw), nil
+}
 
-	diffTarget := "HEAD"
+// ComputeDiff returns tracked changes (vs baseBranch or HEAD) plus untracked files.
+func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
+	absWT, err := gitWorktreeRoot(worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	diffTarget, err := runGit(absWT, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(baseBranch) != "" {
-		if mb, err := runGit(absWT, "merge-base", baseBranch, "HEAD"); err == nil && mb != "" {
-			diffTarget = mb
+		diffTarget, err = runGit(absWT, "merge-base", baseBranch, diffTarget)
+		if err != nil {
+			return nil, err
 		}
 	}
-
-	rawDiff, _ := runGit(absWT, "diff", "--no-color", "--unified=3", diffTarget)
-	files := parseUnifiedDiff(rawDiff)
+	files, err := gitPatch(absWT, diffTarget)
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[string]bool, len(files))
 	for _, f := range files {
 		seen[f.Path] = true
 	}
 
-	// Include untracked non-ignored files (excluding .agents/task/ and shared node_modules symlinks)
-	untrackedRaw, _ := runGit(absWT, "ls-files", "--others", "--exclude-standard")
-	for _, rel := range strings.Split(untrackedRaw, "\n") {
-		rel = strings.TrimSpace(rel)
-		if rel == "" || seen[rel] || strings.HasPrefix(rel, ".agents/task/") {
+	untracked, err := gitPaths(absWT, "ls-files", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(absWT)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	for _, rel := range untracked {
+		if seen[rel] || rel == "node_modules" || strings.HasSuffix(rel, "/node_modules") {
 			continue
 		}
-		slashRel := filepath.ToSlash(rel)
-		if slashRel == "node_modules" || strings.HasSuffix(slashRel, "/node_modules") {
+		target, ok := worktreeFile(absWT, rel)
+		if !ok {
 			continue
 		}
-		full := filepath.Join(absWT, filepath.FromSlash(rel))
-		if lst, lerr := os.Lstat(full); lerr == nil && lst.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-			if targetSt, terr := os.Stat(full); terr == nil && targetSt.IsDir() {
-				continue
-			}
-		}
-		st, err := os.Stat(full)
-		if err != nil || st.IsDir() || st.Size() > 512*1024 {
+		st, err := root.Stat(target)
+		if err != nil || !st.Mode().IsRegular() {
 			continue
 		}
-		raw, err := os.ReadFile(full)
+		if st.Size() > 512*1024 {
+			files = append(files, protocol.GitDiffFile{Path: rel, Status: "added", Lines: []protocol.GitDiffLine{}})
+			continue
+		}
+		f, err := root.Open(target)
 		if err != nil {
-			continue
+			return nil, err
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, 512*1024))
+		f.Close()
+		if err != nil {
+			return nil, err
 		}
 		contentLines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 		if len(contentLines) > 0 && contentLines[len(contentLines)-1] == "" {
@@ -88,7 +253,7 @@ func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
 			})
 		}
 		files = append(files, protocol.GitDiffFile{
-			Path:      filepath.ToSlash(rel),
+			Path:      rel,
 			Status:    "added",
 			Additions: int64(len(diffLines)),
 			Deletions: 0,
@@ -96,6 +261,10 @@ func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
 		})
 	}
 
+	return summarizeDiff(files), nil
+}
+
+func summarizeDiff(files []protocol.GitDiffFile) *DiffResult {
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 
 	var totalAdd, totalDel int64
@@ -107,116 +276,120 @@ func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
 		Files:          files,
 		TotalAdditions: totalAdd,
 		TotalDeletions: totalDel,
-	}, nil
+	}
+}
+
+func decodeGitPath(path string) string {
+	if strings.HasPrefix(path, "\"") {
+		if decoded, err := strconv.Unquote(path); err == nil {
+			return decoded
+		}
+	}
+	return path
+}
+
+// Mode-only and binary patches have no ---/+++ headers. For a plain
+// unquoted pair the two names are identical, even if the name contains " b/".
+func gitHeaderPath(pair string) string {
+	if first, err := strconv.QuotedPrefix(pair); err == nil {
+		pair = strings.TrimPrefix(pair[len(first):], " ")
+	} else if mid := len(pair) / 2; mid < len(pair) && pair[mid] == ' ' &&
+		strings.TrimPrefix(pair[:mid], "a/") == strings.TrimPrefix(pair[mid+1:], "b/") {
+		pair = pair[mid+1:]
+	} else if _, dest, ok := strings.Cut(pair, " b/"); ok {
+		return dest
+	} else if _, dest, ok := strings.Cut(pair, " \"b/"); ok {
+		pair = "\"b/" + dest
+	}
+	return strings.TrimPrefix(decodeGitPath(pair), "b/")
 }
 
 func parseUnifiedDiff(raw string) []protocol.GitDiffFile {
-	if strings.TrimSpace(raw) == "" {
-		return []protocol.GitDiffFile{}
-	}
-	var files []protocol.GitDiffFile
+	files := []protocol.GitDiffFile{}
 	var current *protocol.GitDiffFile
 	var oldLine, newLine int64
-
-	flush := func() {
-		if current != nil {
-			if current.Lines == nil {
-				current.Lines = []protocol.GitDiffLine{}
-			}
-			files = append(files, *current)
-			current = nil
-		}
-	}
-
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		if strings.HasPrefix(line, "diff --git ") {
-			flush()
-			parts := strings.Fields(line)
-			filePath := "unknown"
-			if len(parts) >= 4 {
-				filePath = strings.TrimPrefix(parts[3], "b/")
-			}
-			current = &protocol.GitDiffFile{
-				Path:   filePath,
-				Status: "modified",
-				Lines:  []protocol.GitDiffLine{},
-			}
+	inHunk := false
+	for _, line := range strings.Split(strings.TrimSuffix(raw, "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if pair, ok := strings.CutPrefix(line, "diff --git "); ok {
+			files = append(files, protocol.GitDiffFile{
+				Path: gitHeaderPath(pair), Status: "modified", Lines: []protocol.GitDiffLine{},
+			})
+			current = &files[len(files)-1]
+			inHunk = false
 			continue
 		}
 		if current == nil {
 			continue
 		}
-		if strings.HasPrefix(line, "new file mode") {
-			current.Status = "added"
-			continue
-		}
-		if strings.HasPrefix(line, "deleted file mode") {
-			current.Status = "deleted"
-			continue
-		}
-		if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "index ") {
-			continue
-		}
 		if strings.HasPrefix(line, "@@ ") {
+			inHunk = true
 			oldLine, newLine = parseHunkHeader(line)
-			current.Lines = append(current.Lines, protocol.GitDiffLine{
-				OldLine: 0,
-				NewLine: 0,
-				Kind:    "hunk",
-				Text:    line,
-			})
+			current.Lines = append(current.Lines, protocol.GitDiffLine{Kind: "hunk", Text: line})
 			continue
 		}
-		if strings.HasPrefix(line, "+") {
+		if !inHunk {
+			switch {
+			case strings.HasPrefix(line, "new file mode"):
+				current.Status = "added"
+			case strings.HasPrefix(line, "deleted file mode"):
+				current.Status = "deleted"
+			case strings.HasPrefix(line, "+++ "), strings.HasPrefix(line, "--- "):
+				path, _, _ := strings.Cut(line[4:], "\t")
+				if path != "/dev/null" {
+					prefix := "b/"
+					if line[0] == '-' {
+						prefix = "a/"
+					}
+					current.Path = strings.TrimPrefix(decodeGitPath(path), prefix)
+				}
+			case strings.HasPrefix(line, "rename to "), strings.HasPrefix(line, "copy to "):
+				_, path, _ := strings.Cut(line, " to ")
+				current.Path = decodeGitPath(path)
+			}
+			continue
+		}
+		if line == "" { // diff.suppressBlankEmpty
+			line = " "
+		}
+		entry := protocol.GitDiffLine{Text: line[1:]}
+		switch line[0] {
+		case '+':
+			entry.Kind, entry.NewLine = "add", newLine
+			newLine++
 			current.Additions++
-			current.Lines = append(current.Lines, protocol.GitDiffLine{
-				OldLine: 0,
-				NewLine: newLine,
-				Kind:    "add",
-				Text:    line[1:],
-			})
-			newLine++
-		} else if strings.HasPrefix(line, "-") {
+		case '-':
+			entry.Kind, entry.OldLine = "del", oldLine
+			oldLine++
 			current.Deletions++
-			current.Lines = append(current.Lines, protocol.GitDiffLine{
-				OldLine: oldLine,
-				NewLine: 0,
-				Kind:    "del",
-				Text:    line[1:],
-			})
-			oldLine++
-		} else if strings.HasPrefix(line, " ") {
-			current.Lines = append(current.Lines, protocol.GitDiffLine{
-				OldLine: oldLine,
-				NewLine: newLine,
-				Kind:    "ctx",
-				Text:    line[1:],
-			})
+		case ' ':
+			entry.Kind, entry.OldLine, entry.NewLine = "ctx", oldLine, newLine
 			oldLine++
 			newLine++
+		default:
+			continue
+		}
+		current.Lines = append(current.Lines, entry)
+	}
+	filtered := files[:0]
+	for _, file := range files {
+		if !protectedPath(file.Path) {
+			filtered = append(filtered, file)
 		}
 	}
-	flush()
-	return files
+	return filtered
 }
 
 func parseHunkHeader(header string) (int64, int64) {
-	// Format: @@ -12,4 +15,7 @@
-	var oldStart, newStart int64 = 1, 1
-	fields := strings.Fields(header)
-	for _, f := range fields {
-		if strings.HasPrefix(f, "-") && len(f) > 1 {
-			num := strings.SplitN(f[1:], ",", 2)[0]
-			if v, err := strconv.ParseInt(num, 10, 64); err == nil {
-				oldStart = v
-			}
-		} else if strings.HasPrefix(f, "+") && len(f) > 1 {
-			num := strings.SplitN(f[1:], ",", 2)[0]
-			if v, err := strconv.ParseInt(num, 10, 64); err == nil {
-				newStart = v
-			}
-		}
+	ranges, _, _ := strings.Cut(strings.TrimPrefix(header, "@@ "), " @@")
+	fields := strings.Fields(ranges)
+	if len(fields) != 2 {
+		return 1, 1
 	}
+	old, _, _ := strings.Cut(strings.TrimPrefix(fields[0], "-"), ",")
+	new, _, _ := strings.Cut(strings.TrimPrefix(fields[1], "+"), ",")
+	oldStart, _ := strconv.ParseInt(old, 10, 64)
+	newStart, _ := strconv.ParseInt(new, 10, 64)
 	return oldStart, newStart
 }
 
