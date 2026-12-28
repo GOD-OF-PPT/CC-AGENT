@@ -5231,6 +5231,7 @@ export class ProjectSelfOptimizationEngine {
               channelId: resolvedExec.channelId,
               model: resolvedExec.model,
               usedFallback: resolvedExec.usedFallback,
+              fallbackReason: resolvedExec.fallbackReason ?? null,
               startedAt: now.toISOString(),
             })
           : [];
@@ -6461,6 +6462,11 @@ export class ProjectSelfOptimizationEngine {
         channelId: resolved.channelId,
         model: resolved.model,
         usedFallback: resolved.usedFallback || usedLaunchFailover,
+        fallbackReason:
+          resolved.fallbackReason ??
+          (usedLaunchFailover
+            ? `原选模型启动会话失败，已自动切换至 ${resolved.harness}/${resolved.model}`
+            : null),
         startedAt: startIso,
         completedAt: null,
         durationMs: null,

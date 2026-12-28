@@ -1378,4 +1378,151 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     });
     expect(pauseSpy).toHaveBeenCalledWith('proj_cc');
   });
+
+  it('clearly distinguishes historical 6-role fallback snapshots from current saved roleExecutors config and exposes fallbackReason', async () => {
+    const so = makeBaseSelfOpt({
+      projectConfig: {
+        ...makeBaseSelfOpt().projectConfig!,
+        primaryExecutor: {
+          hostId: 'host_mac',
+          harness: 'codex',
+          channelId: null,
+          model: 'gpt-6.2-sol',
+          effort: 'xhigh',
+        },
+        roleExecutors: {
+          scanner: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'xhigh' },
+          architect: { hostId: 'host_mac', harness: 'antigravity', channelId: null, model: 'gemini-4-carbon', effort: 'high' },
+          implementer: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'xhigh' },
+          reviewer: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'xhigh' },
+          tester: { hostId: 'host_mac', harness: 'droid', channelId: 'ch_droid', model: 'deepseek-v4.1-flash-1214', effort: 'max' },
+          evolver: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'xhigh' },
+        },
+        updatedAt: '2026-12-28T08:22:48Z',
+      },
+      optimizationRuns: [
+        {
+          id: 'por_hist_fb_1',
+          projectId: 'proj_cc',
+          hostId: 'host_mac',
+          candidateTaskId: 't-opt-fb1',
+          sessionId: 's-opt-fb1',
+          auditDimension: 'web-visible-ui-ux',
+          featureNodeTitle: '问题池精准认领结项',
+          pipelineStage: 'settled',
+          reworkRound: 0,
+          stages: [
+            {
+              role: 'scanner',
+              status: 'passed',
+              round: 0,
+              harness: 'antigravity',
+              model: 'gemini-4-neon',
+              usedFallback: true,
+              fallbackReason: 'codex 订阅配额已耗尽 (100%)，已按轮转链切换',
+              verdict: 'NEEDS_OPTIMIZATION',
+              durationMs: 13000,
+            },
+            {
+              role: 'architect',
+              status: 'passed',
+              round: 0,
+              harness: 'antigravity',
+              model: 'gemini-4-neon',
+              usedFallback: false,
+              verdict: 'ui_ux',
+              durationMs: 7000,
+            },
+            {
+              role: 'implementer',
+              status: 'passed',
+              round: 0,
+              harness: 'antigravity',
+              model: 'gemini-4-neon',
+              usedFallback: true,
+              fallbackReason: 'codex 订阅配额已耗尽 (100%)',
+              verdict: 'NO_CHANGES',
+              durationMs: 7000,
+            },
+            { role: 'reviewer', status: 'pending', round: 0 },
+            { role: 'tester', status: 'pending', round: 0 },
+            { role: 'evolver', status: 'pending', round: 0 },
+          ],
+          branchName: 'cc-opt/fb1',
+          worktreePath: '/tmp/wt-fb1',
+          harness: 'antigravity',
+          channelId: null,
+          model: 'gemini-4-neon',
+          usedFallback: true,
+          status: 'clean_noop',
+          disposalPolicy: 'review_card',
+          touchedFilesCount: 0,
+          additions: 0,
+          deletions: 0,
+          gateReport: {},
+          summary: '③ 修复阶段复核确认无需代码修改',
+          mergedCommitSha: null,
+          createdAt: '2026-12-28T04:27:43Z',
+          completedAt: '2026-12-28T04:28:10Z',
+        },
+      ],
+    });
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const pipeEl = container.querySelector('[data-testid="optimization-six-role-pipeline"]')!;
+    expect(pipeEl).toBeTruthy();
+    expect(pipeEl.textContent).toContain('上次运行快照');
+    expect(pipeEl.textContent).toContain('含配额/异常回退');
+
+    // Current saved 6-role config diff strip clearly shows what will run next
+    const diffStrip = container.querySelector('[data-testid="six-role-current-config-diff"]')!;
+    expect(diffStrip).toBeTruthy();
+    expect(diffStrip.textContent).toContain('当前已保存 6 角色配置（下轮运行生效）');
+    expect(diffStrip.textContent).toContain('codex/gpt-6.2-sol');
+    expect(diffStrip.textContent).toContain('antigravity/gemini-4-carbon');
+    expect(diffStrip.textContent).toContain('droid/deepseek-v4.1-flash-1214');
+
+    // Stage card displays 回退 pill and detail box reveals exact fallbackReason
+    const scanStep = container.querySelector('[data-testid="six-role-step-scanner"]') as HTMLButtonElement;
+    expect(scanStep.textContent).toContain('回退');
+    await act(async () => {
+      scanStep.click();
+    });
+    expect(container.querySelector('[data-testid="six-role-stage-detail"]')?.textContent).toContain(
+      'codex 订阅配额已耗尽 (100%)',
+    );
+
+    // Clicking 调整策略与模型 → switches straight to config sub-tab
+    const goConfigBtn = Array.from(diffStrip.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('调整策略与模型'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      goConfigBtn.click();
+    });
+    const configTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('策略与模型')) as HTMLButtonElement;
+    expect(configTab.getAttribute('aria-selected')).toBe('true');
+  });
 });

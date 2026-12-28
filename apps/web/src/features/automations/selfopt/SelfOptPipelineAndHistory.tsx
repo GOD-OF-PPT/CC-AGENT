@@ -46,6 +46,7 @@ export interface SelfOptPipelineAndHistoryProps {
   onChangeQuickFeedback: (val: string) => void;
   onSubmitQuickFeedback: () => void;
   onOpenTask: (taskId: string) => void;
+  onOpenConfig?: () => void;
 }
 
 export function SelfOptPipelineAndHistory({
@@ -78,6 +79,7 @@ export function SelfOptPipelineAndHistory({
   onChangeQuickFeedback,
   onSubmitQuickFeedback,
   onOpenTask,
+  onOpenConfig,
 }: SelfOptPipelineAndHistoryProps) {
   const discardConfirm = useKeyedConfirmArm(3500);
   const forceMergeConfirm = useKeyedConfirmArm(4000);
@@ -197,7 +199,12 @@ export function SelfOptPipelineAndHistory({
       {/* 6-Role Multi-Agent Pipeline */}
       {sixRoleRun && (
         <div id="so-six-role-anchor">
-          <SixRolePipelinePanel run={sixRoleRun} onOpenTask={onOpenTask} />
+          <SixRolePipelinePanel
+            run={sixRoleRun}
+            projectConfig={selfOptStatus?.projectConfig ?? null}
+            onOpenTask={onOpenTask}
+            onOpenConfig={onOpenConfig}
+          />
         </div>
       )}
 

@@ -1135,6 +1135,7 @@ export interface OptimizationStageRecord {
   channelId?: string | null;
   model?: string | null;
   usedFallback?: boolean;
+  fallbackReason?: string | null;
   verdict?: string | null;
   summary?: string | null;
   artifactJson?: Record<string, unknown> | null;

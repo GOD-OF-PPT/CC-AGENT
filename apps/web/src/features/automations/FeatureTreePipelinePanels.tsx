@@ -11,10 +11,12 @@ import type {
   ProjectFeatureDomainItem,
   ProjectFeatureNodeItem,
   ProjectFeatureTreeView,
+  ProjectOptimizationConfigItem,
   ProjectOptimizationRunItem,
   RoleExecutorOverrides,
   StoredHarnessCatalogItem,
 } from '../../lib/api';
+import { formatDateTimeSafe, formatOptRunStatus } from './selfopt/types';
 import {
   EFFORT_LABELS,
   formatModelOptionLabel,
@@ -374,10 +376,14 @@ export function SixRoleMiniBadges({
 
 export function SixRolePipelinePanel({
   run,
+  projectConfig,
   onOpenTask,
+  onOpenConfig,
 }: {
   run: ProjectOptimizationRunItem;
+  projectConfig?: ProjectOptimizationConfigItem | null;
   onOpenTask?: (taskId: string) => void;
+  onOpenConfig?: () => void;
 }) {
   const stages = (run.stages ?? []).map((s) => ({
     ...s,
@@ -399,9 +405,45 @@ export function SixRolePipelinePanel({
 
   const activeRec = stageMap.get(selectedRole) ?? null;
   const baselineBadge = formatBaselineBadge(run.baselineSync);
+  const isLiveRun = run.status === 'running' || run.status === 'verifying';
+  const runStatusMeta = formatOptRunStatus(run.status, run.runKind);
+  const runCreatedText = formatDateTimeSafe(run.createdAt);
   const isHealthyEarlyStop =
     run.status === 'clean_noop' &&
     stageMap.get('scanner')?.verdict === 'HEALTHY_NOOP';
+  const anyStageUsedFallback =
+    Boolean(run.usedFallback) || stages.some((s) => Boolean(s.usedFallback));
+
+  // Resolve current saved 6-role configuration (for honest comparison when showing a historical snapshot)
+  const configuredRoleModels = SIX_ROLE_ORDER.map((role) => {
+    const slot = projectConfig?.roleExecutors?.[role] ?? projectConfig?.primaryExecutor ?? null;
+    return {
+      role,
+      harness: slot?.harness ?? null,
+      model: slot?.model ?? null,
+      label: slot?.model ? `${slot.harness}/${slot.model}` : null,
+    };
+  });
+  const hasSavedConfig = configuredRoleModels.some((c) => Boolean(c.label));
+  const runCreatedMs = Date.parse(run.createdAt);
+  const configUpdatedMs = projectConfig?.updatedAt ? Date.parse(projectConfig.updatedAt) : Number.NaN;
+  const configUpdatedAfterRun =
+    !isLiveRun &&
+    Number.isFinite(runCreatedMs) &&
+    Number.isFinite(configUpdatedMs) &&
+    configUpdatedMs > runCreatedMs + 2_000;
+  const hasModelDiffFromSavedConfig =
+    hasSavedConfig &&
+    configuredRoleModels.some((cfgRole) => {
+      const rec = stageMap.get(cfgRole.role);
+      if (!rec?.model || !cfgRole.model) return false;
+      return (
+        (rec.harness || '').toLowerCase() !== (cfgRole.harness || '').toLowerCase() ||
+        rec.model.toLowerCase() !== cfgRole.model.toLowerCase()
+      );
+    });
+  const showCurrentConfigDiffStrip =
+    !isLiveRun && hasSavedConfig && (hasModelDiffFromSavedConfig || configUpdatedAfterRun);
 
   return (
     <div
@@ -430,6 +472,16 @@ export function SixRolePipelinePanel({
           <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
             6 角色多 Agent 关注点分离流水线
           </span>
+          {isLiveRun ? (
+            <Badge tone="purple">实时运行中</Badge>
+          ) : (
+            <Badge tone={runStatusMeta.tone}>
+              上次运行快照 · {runCreatedText} · {runStatusMeta.label}
+            </Badge>
+          )}
+          {anyStageUsedFallback && (
+            <Badge tone="amber">含配额/异常回退</Badge>
+          )}
           {run.featureNodeTitle && (
             <Badge tone="blue">{run.featureNodeTitle}</Badge>
           )}
@@ -469,6 +521,37 @@ export function SixRolePipelinePanel({
         )}
       </div>
 
+      {/* Honest Config-vs-Snapshot Notice when displaying a historical run whose models differ from current saved config */}
+      {showCurrentConfigDiffStrip && (
+        <div className="cc-so-pipeline-config-diff" data-testid="six-role-current-config-diff">
+          <div className="cc-so-flex-between">
+            <div className="cc-so-flex-wrap">
+              <Badge tone="blue">当前已保存 6 角色配置（下轮运行生效）</Badge>
+              <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                {configUpdatedAfterRun && anyStageUsedFallback
+                  ? `下方为 ${runCreatedText} 历史快照（当时曾触发额度/异常回退）；你在 ${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的最新配置将在下一次沙箱运行生效。`
+                  : configUpdatedAfterRun
+                    ? `下方为 ${runCreatedText} 历史快照；你在 ${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的最新配置将在下一次运行生效。`
+                    : `下方历史运行曾因额度耗尽或启动异常自动回退至备选模型，并非配置失效；下轮运行将优先使用以下最新配置：`}
+              </span>
+            </div>
+            {onOpenConfig && (
+              <Button type="button" size="sm" variant="ghost" onClick={onOpenConfig}>
+                调整策略与模型 →
+              </Button>
+            )}
+          </div>
+          <div className="cc-so-pipeline-role-chips">
+            {configuredRoleModels.map((cfgRole) => (
+              <span key={cfgRole.role} className="cc-so-pipeline-role-chip">
+                <span style={{ color: 'var(--quiet)' }}>{SIX_ROLE_DISPLAY[cfgRole.role].shortLabel}</span>
+                <code className="mono">{cfgRole.label || '继承主模型'}</code>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div
         role="group"
         aria-label="6 角色流水线阶段"
@@ -490,6 +573,11 @@ export function SixRolePipelinePanel({
               type="button"
               data-testid={`six-role-step-${role}`}
               aria-pressed={isSelected}
+              data-tip={
+                rec?.usedFallback
+                  ? rec.fallbackReason || '原选模型配额耗尽或不可用，已按轮转链自动回退'
+                  : undefined
+              }
               onClick={() => setSelectedRole(role)}
               onKeyDown={(e) => {
                 if (e.key === 'ArrowRight') {
@@ -522,11 +610,16 @@ export function SixRolePipelinePanel({
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
                   {formatStageGlyph(st)} {SIX_ROLE_DISPLAY[role].shortLabel}
                 </span>
-                {dur && (
-                  <span className="mono" style={{ fontSize: 10, color: 'var(--quiet)' }}>
-                    {dur}
-                  </span>
-                )}
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  {rec?.usedFallback && (
+                    <span className="cc-so-fallback-pill">回退</span>
+                  )}
+                  {dur && (
+                    <span className="mono" style={{ fontSize: 10, color: 'var(--quiet)' }}>
+                      {dur}
+                    </span>
+                  )}
+                </span>
               </div>
               <div
                 className="mono"
@@ -599,6 +692,11 @@ export function SixRolePipelinePanel({
               {SIX_ROLE_DISPLAY[selectedRole].hint}
             </span>
           </div>
+          {activeRec.usedFallback && (
+            <div className="cc-so-triage-error" style={{ color: 'var(--amber, var(--ink))', borderColor: 'var(--amber, var(--hair))', background: 'var(--panel)' }}>
+              回退原因：{activeRec.fallbackReason || '当时配置的主模型/角色模型额度耗尽或启动异常，已按轮转备选链自动切换'}
+            </div>
+          )}
           <div style={{ color: 'var(--text)', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
             {activeRec.summary ||
               (activeRec.status === 'running'

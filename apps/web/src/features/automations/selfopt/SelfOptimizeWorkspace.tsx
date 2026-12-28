@@ -680,6 +680,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           onChangeQuickFeedback={props.onChangeQuickFeedback}
           onSubmitQuickFeedback={props.onSubmitQuickFeedback}
           onOpenTask={props.onOpenTask}
+          onOpenConfig={() => handleSwitchSubView('config')}
         />
       )}
 
