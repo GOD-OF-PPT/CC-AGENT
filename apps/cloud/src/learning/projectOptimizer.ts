@@ -1917,6 +1917,16 @@ export class ProjectSelfOptimizationEngine {
       const mergedInvariants = opts?.invariants
         ? { ...parseInvariants(existing.invariantsJson), ...opts.invariants }
         : undefined;
+      const existingPrimary = (existing.primaryExecutorJson as ExecutorFallbackSlot | null) ?? null;
+      const existingPrimaryKey = existingPrimary?.model?.trim()
+        ? rotationSlotExactKey(existingPrimary, project.hostId)
+        : null;
+      const nextPrimaryKey =
+        opts?.primaryExecutor && opts.primaryExecutor.model?.trim()
+          ? rotationSlotExactKey(opts.primaryExecutor, project.hostId)
+          : null;
+      const primaryExecutorChanged =
+        opts?.primaryExecutor !== undefined && existingPrimaryKey !== nextPrimaryKey;
       let resolvedFallbacksToWrite: ExecutorFallbackSlot[] | undefined;
       if (opts?.fallbackExecutors !== undefined) {
         resolvedFallbacksToWrite = pruneFallbackSlotsMatchingPrimary(
@@ -1924,13 +1934,13 @@ export class ProjectSelfOptimizationEngine {
           null,
           opts.fallbackExecutors,
         ).cleaned;
-      } else if (primaryExecutor) {
+      } else if (primaryExecutorChanged && opts?.primaryExecutor) {
         const currentFallbacks = Array.isArray(existing.fallbackExecutorsJson)
           ? (existing.fallbackExecutorsJson as ExecutorFallbackSlot[])
           : [];
         const pruned = pruneFallbackSlotsMatchingPrimary(
           project.hostId,
-          primaryExecutor,
+          opts.primaryExecutor,
           currentFallbacks,
         );
         if (pruned.removedCount > 0) {
