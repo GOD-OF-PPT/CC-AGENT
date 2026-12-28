@@ -114,8 +114,14 @@ export function refreshExternalHistory(
   if (!tail || !tail.messages.length) return withWindows(fresh, [next]);
   const first = current.findIndex((window) => overlaps(window.messages, messages));
   if (first < 0) return withWindows(fresh, [...current, next]);
-  const overlapping = current[first]!;
-  const known = current.slice(first).flatMap((window) => window.messages);
+  // A replay of an older window carries no evidence about the gaps after it.
+  let end = first + 1;
+  for (let index = end; index < current.length; index++) {
+    if (overlaps(current[index]!.messages, messages)) end = index + 1;
+  }
+  const touched = current.slice(first, end);
+  const overlapping = touched[0]!;
+  const known = touched.flatMap((window) => window.messages);
   const ids = new Set(messages.map((message) => message.id));
   const overlap = known.findIndex((message) => ids.has(message.id));
   const last = known.findIndex((message) => message.id === messages.at(-1)?.id);
@@ -123,9 +129,9 @@ export function refreshExternalHistory(
   const merged = {
     ...overlapping,
     messages: joinMessages(joinMessages(known.slice(0, overlap), messages), suffix),
-    truncated: current.slice(first).some((window) => window.truncated) || next.truncated,
+    truncated: touched.some((window) => window.truncated) || next.truncated,
   };
-  return withWindows(fresh, [...current.slice(0, first), merged]);
+  return withWindows(fresh, [...current.slice(0, first), merged, ...current.slice(end)]);
 }
 
 export function prependExternalHistory(

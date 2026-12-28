@@ -610,6 +610,10 @@ describe('Send button feedback & Archive session regressions', () => {
     await act(async () => {
       titleTrigger.click();
     });
+    const sheet = document.body.querySelector('.v5-sheet-title-col')!;
+    expect(sheet.textContent?.match(/待审查/g)).toHaveLength(1);
+    expect(sheet.textContent).toContain(TASK_A.branchName);
+    expect(sheet.textContent).not.toContain('TPS');
 
     const archiveTile = Array.from(document.body.querySelectorAll('button.v5-cc-tile')).find((b) =>
       b.textContent?.includes('归档'),

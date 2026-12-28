@@ -20784,6 +20784,21 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     min-width: 0;
     overflow-wrap: anywhere;
   }
+  .v5-sheet-status {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    align-items: baseline;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .v5-sheet-status .mono {
+    font-size: 12px;
+    color: var(--dim);
+    font-weight: 500;
+  }
   .v5-sheet-seg-4 {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));

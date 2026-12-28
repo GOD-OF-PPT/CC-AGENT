@@ -85,4 +85,22 @@ describe('External history windows', () => {
     expect(after.windows).toHaveLength(2);
     expect(new Set(after.preview.messages.map(m => m.id)).size).toBe(6);
   });
+
+  it('retains both gaps and cursors when only an early window is replayed while the tail grows', () => {
+    const a = refreshExternalHistory(undefined, response(byteRange(0, 0, 5), 'older'));
+    const b = refreshExternalHistory(a, response(byteRange(400, 90, 100), 'bridge-a'));
+    const c = refreshExternalHistory(b, response(byteRange(800, 200, 210), 'bridge-b'));
+    const replay = refreshExternalHistory(c, response(byteRange(8, 1, 4)));
+    expect(replay.windows.map(w => w.nextCursor)).toEqual(['older', 'bridge-a', 'bridge-b']);
+    expect(replay.windows.map(w => w.messages.length)).toEqual([5, 10, 10]);
+    expect(replay.windows[2].key).toBe(c.windows[2].key);
+    const bridge = prependExternalHistory(replay, replay.windows[1].key, {
+      messages: byteRange(100, 4, 90), nextCursor: null, truncated: false,
+    });
+    expect(bridge.windows.map(w => w.nextCursor)).toEqual(['older', 'bridge-b']);
+    expect(bridge.windows[1].messages).toEqual(c.windows[2].messages);
+    const late = refreshExternalHistory(bridge, response(byteRange(200, 92, 100)));
+    expect(late.windows.map(w => w.nextCursor)).toEqual(['older', 'bridge-b']);
+    expect(late.preview.messages).toHaveLength(110);
+  });
 });

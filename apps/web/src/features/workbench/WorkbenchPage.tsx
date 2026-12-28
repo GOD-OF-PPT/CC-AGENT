@@ -3899,6 +3899,16 @@ export function WorkbenchPage({
   }, [composerMode, resolvedModelCatalog.defaultModel, resolvedModelCatalog.defaultEffort, resolvedModelCatalog.models.length]);
 
   const mobileSessionSheetVisible = mobileSessionSheetOpen && Boolean(activeTask || selectedExternal);
+  const currentExternal = extPreview?.item ?? selectedExternal;
+  const externalOnline = currentExternal
+    ? hosts.find((host) => host.id === currentExternal.hostId)?.online ?? extPreview?.online ?? true
+    : false;
+  const currentStatus = activeSessionItem?.lifecycleState === 'settled' || activeTask?.lifecycleState === 'settled'
+    ? '已结案'
+    : activeTask
+      ? TASK_STATUS_LABEL[activeTask.status]
+      : !externalOnline ? '离线' : currentExternal?.activeWriting ? '写入中' : '本地历史';
+  const currentTps = (activeTask ? resolvedActiveSessionTps : externalSessionTps)?.currentTps;
 
   useBackDismiss(mobileSessionSheetVisible, () => setMobileSessionSheetOpen(false), 'mobile-session-sheet');
 
@@ -4191,7 +4201,6 @@ export function WorkbenchPage({
     repoLabel?: string;
     branchLabel?: string | null;
     statusTone?: 'accent' | 'amber' | 'green' | 'red' | 'muted';
-    status: string;
     sessionTps?: ModelTpsSnapshot | null;
   }) {
     return (
@@ -4215,7 +4224,7 @@ export function WorkbenchPage({
             {opts.statusTone && opts.statusTone !== 'muted' && (
               <span className={`v4-status-dot tone-${opts.statusTone}`} />
             )}
-            <span className="v5-status-dot-text">{opts.status}</span>
+            <span className="v5-status-dot-text">{currentStatus}</span>
             <V5HarnessBadge harness={opts.harness} size="xs" />
             {opts.sessionTps && (opts.sessionTps.currentTps ?? 0) > 0 && (
               <span
@@ -4432,7 +4441,6 @@ export function WorkbenchPage({
                   repoLabel: activeTaskProject?.name || undefined,
                   branchLabel: activeTask.branchName,
                   sessionTps: resolvedActiveSessionTps,
-                  status: activeTask.lifecycleState === 'settled' ? '已结案' : TASK_STATUS_LABEL[activeTask.status],
                   statusTone:
                     activeTask.status === 'waiting_approval' || activeTask.status === 'plan_review'
                       ? 'amber'
@@ -4576,12 +4584,12 @@ export function WorkbenchPage({
                             ? 'red'
                             : 'muted'
                   }`}
-                  data-tip={`状态：${TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}`}
-                  aria-label={`状态：${TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}`}
+                  data-tip={`状态：${currentStatus}`}
+                  aria-label={`状态：${currentStatus}`}
                 >
                   <span className="v4-status-dot" />
                   <span className="v5-status-dot-text">
-                    {activeTask.lifecycleState === 'settled' ? '已结案' : TASK_STATUS_LABEL[activeTask.status]}
+                    {currentStatus}
                   </span>
                 </span>
                 <ModelTpsBadge
@@ -5181,8 +5189,7 @@ export function WorkbenchPage({
           <>
             {(() => {
               const extItem = extPreview?.item ?? selectedExternal;
-              const extHost = hosts.find((h) => h.id === extItem.hostId) ?? null;
-              const extHostOnline = extHost ? extHost.online : true;
+              const extHostOnline = externalOnline;
               const displayTitle = customTitlesByKey[`ext:${selectedExternal.id}`] ?? extItem.title;
               return isMobileTouch ? (
                 <>
@@ -5191,7 +5198,6 @@ export function WorkbenchPage({
                     harness: extItem.harness,
                     repoLabel: activeExternalProject?.name || undefined,
                     sessionTps: externalSessionTps,
-                    status: !extHostOnline ? '离线' : extItem.activeWriting ? '写入中' : '本地历史',
                     statusTone: extItem.activeWriting && extHostOnline ? 'amber' : 'muted',
                   })}
                   {renderMobileAttentionStrip()}
@@ -5296,7 +5302,7 @@ export function WorkbenchPage({
                     )}
                     <span className="v5-status-dot-pill">
                       <span className="v5-status-dot-text">
-                        {!extHostOnline ? '离线' : extItem.activeWriting ? '写入中' : '本地历史'}
+                        {currentStatus}
                       </span>
                     </span>
                     <ModelTpsBadge
@@ -6354,6 +6360,12 @@ export function WorkbenchPage({
                         <GitBranchIcon size={10} />
                         {activeTask.branchName}
                       </span>
+                    )}
+                  </div>
+                  <div className="v5-sheet-status">
+                    <span>{currentStatus}</span>
+                    {currentTps != null && currentTps > 0 && (
+                      <span className="mono">TPS {formatTpsNumber(currentTps)} tok/s</span>
                     )}
                   </div>
                 </div>
