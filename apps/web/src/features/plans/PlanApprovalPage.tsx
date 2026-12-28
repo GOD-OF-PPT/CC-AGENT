@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   tasksApi,
   type PlanStepItem,
@@ -7,7 +7,7 @@ import {
   type TaskItem,
   type TaskPlanResponse,
 } from '../../lib/api';
-import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { RefreshIcon } from '../../components/ui/icons';
 import {
   Badge,
@@ -77,69 +77,125 @@ interface PlanApprovalPageProps {
   onBack?: () => void;
   onOpenSubtask: (taskId: string) => void;
   onPlanChanged: () => Promise<void>;
+  onUnsavedDraftChange?: (dirty: boolean) => void;
+  onBusyChange?: (busy: boolean) => void;
+  discardPromptOpen?: boolean;
 }
 
-export function PlanApprovalPage({
+// A retry resumes at the failed request, including reads after a successful write.
+const actionErrors = {
+  load: '加载任务计划失败',
+  save: '保存计划失败',
+  approve: '保存步骤修改失败（尚未派发）',
+  dispatch: '步骤修改已保存，但确认派发失败',
+  reject: '退回修改失败',
+  reload: '步骤已保存，刷新计划失败',
+  sync: '审批已提交，刷新计划失败',
+  notify: '审批已提交，刷新工作台失败',
+};
+type PlanAction = keyof typeof actionErrors;
+
+export function PlanApprovalPage(props: PlanApprovalPageProps) {
+  return <TaskPlanApproval key={props.task.id} {...props} />;
+}
+
+function TaskPlanApproval({
   task,
   onBack,
   onOpenSubtask,
   onPlanChanged,
+  onUnsavedDraftChange,
+  onBusyChange,
+  discardPromptOpen,
 }: PlanApprovalPageProps) {
   const [data, setData] = useState<TaskPlanResponse | null>(null);
   const [steps, setSteps] = useState<PlanStepItem[]>([]);
-  const [depDrafts, setDepDrafts] = useState<Record<number, string>>({});
+  const [depDrafts, setDepDrafts] = useState<string[]>([]);
   const [feedback, setFeedback] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [activeAction, setActiveAction] = useState<'save' | 'approve' | 'reject' | null>(null);
+  const [activeAction, setActiveAction] = useState<PlanAction | null>(null);
+  const [showLoading, setShowLoading] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [savedSnapshot, setSavedSnapshot] = useState('[]');
+  const [error, setError] = useState<{ message: string; retry: PlanAction } | null>(null);
   const [copiedSubtaskId, setCopiedSubtaskId] = useState<string | null>(null);
-  const loadSeqRef = useRef(0);
-  const backConfirm = useConfirmArm(3500);
-  const approveConfirm = useConfirmArm(4000);
+  const inFlightActionRef = useRef<symbol | null>(null);
+  const callbacks = useRef({ onPlanChanged, onUnsavedDraftChange, onBusyChange });
+  callbacks.current = { onPlanChanged, onUnsavedDraftChange, onBusyChange };
+  const confirm = useKeyedConfirmArm(4000);
+  const { disarm } = confirm;
   const copyFb = useCopyFeedback(1600);
 
-  const load = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    setLoading(true);
+  useLayoutEffect(() => () => {
+    inFlightActionRef.current = null;
+    callbacks.current.onBusyChange?.(false);
+    callbacks.current.onUnsavedDraftChange?.(false);
+  }, []);
+
+  const runAction = useCallback(async (action: PlanAction, draft?: { steps: PlanStepItem[]; feedback: string }) => {
+    if (inFlightActionRef.current) return;
+    const request = Symbol(action);
+    inFlightActionRef.current = request;
+    callbacks.current.onBusyChange?.(true);
+    setActiveAction(action);
     setError(null);
-    setLoadFailed(false);
+    if (action !== 'reload' && action !== 'sync' && action !== 'notify') setNotice(null);
+    const timer = window.setTimeout(() => {
+      if (inFlightActionRef.current === request) setShowLoading(true);
+    }, 150);
+
+    let phase = action;
     try {
-      const res = await tasksApi.getPlan(task.id);
-      if (seq !== loadSeqRef.current) return;
-      setData(res);
-      const nextSteps = res.plan?.steps ?? [];
-      setSteps(nextSteps);
-      setSavedSnapshot(JSON.stringify(nextSteps));
-      const drafts: Record<number, string> = {};
-      nextSteps.forEach((st, idx) => {
-        drafts[idx] = st.dependsOn.join(', ');
-      });
-      setDepDrafts(drafts);
+      if (draft && (action === 'save' || action === 'approve')) {
+        await tasksApi.updatePlan(task.id, draft.steps);
+        if (inFlightActionRef.current !== request) return;
+        setData((prev) => prev?.plan ? { ...prev, plan: { ...prev.plan, steps: draft.steps } } : prev);
+        if (action === 'save') setNotice('已保存计划步骤修改');
+        phase = action === 'save' ? 'reload' : 'dispatch';
+      }
+      if (phase === 'dispatch') {
+        const res = await tasksApi.approvePlan(task.id);
+        if (inFlightActionRef.current !== request) return;
+        setNotice(`计划已确认！已并行派发 ${res.dispatchedSubtaskIds.length} 个就绪子任务，并已唤醒编排者。`);
+        phase = 'sync';
+      }
+      if (phase === 'reject' && draft) {
+        await tasksApi.rejectPlan(task.id, draft.feedback.trim());
+        if (inFlightActionRef.current !== request) return;
+        setNotice('已将修改意见发回编排者重拟计划');
+        phase = 'sync';
+      }
+      if (phase === 'load' || phase === 'reload' || phase === 'sync') {
+        const res = await tasksApi.getPlan(task.id);
+        if (inFlightActionRef.current !== request) return;
+        const nextSteps = res.plan?.steps ?? [];
+        setData(res);
+        setSteps(nextSteps);
+        setDepDrafts(nextSteps.map((st) => st.dependsOn.join(', ')));
+        if (phase !== 'reload') setFeedback('');
+        if (phase === 'sync') phase = 'notify';
+      }
+      if (phase === 'notify') await callbacks.current.onPlanChanged();
     } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setLoadFailed(true);
-      setError(formatUiError(err, '加载任务计划失败'));
+      if (inFlightActionRef.current !== request) return;
+      const reason = formatUiError(err, '请重试');
+      setError({ message: `${actionErrors[phase]}：${reason}`, retry: phase });
     } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false);
+      window.clearTimeout(timer);
+      if (inFlightActionRef.current === request) {
+        inFlightActionRef.current = null;
+        setActiveAction(null);
+        setShowLoading(false);
+        callbacks.current.onBusyChange?.(false);
       }
     }
   }, [task.id]);
 
-  useEffect(() => {
-    setData(null);
-    setSteps([]);
-    setDepDrafts({});
-    setFeedback('');
-    setNotice(null);
-    setError(null);
-    setLoadFailed(false);
-    setSavedSnapshot('[]');
-    void load();
-  }, [task.id, load]);
+  useLayoutEffect(() => {
+    void runAction('load');
+  }, [runAction]);
+
+  useLayoutEffect(() => {
+    if (discardPromptOpen) disarm();
+  }, [discardPromptOpen, disarm]);
 
   const validStepNos = useMemo(() => new Set(steps.map((s) => s.stepNo)), [steps]);
 
@@ -183,114 +239,83 @@ export function PlanApprovalPage({
 
   const dependencyCycle = useMemo(() => findDependencyCycle(steps), [steps]);
 
-  function updateStep(index: number, patch: Partial<PlanStepItem>) {
+  function beginEdit() {
+    if (inFlightActionRef.current) return false;
+    disarm();
+    // A new edit invalidates permission to replace the previous draft or dispatch it.
+    if (error?.retry === 'load' || error?.retry === 'reload' || error?.retry === 'dispatch' || error?.retry === 'approve') {
+      setError(null);
+    }
+    return true;
+  }
+
+  function updateStep(index: number, patch: Partial<PlanStepItem>, rawDependency?: string) {
+    if (!beginEdit()) return;
+    if (rawDependency !== undefined) {
+      setDepDrafts((prev) => prev.map((raw, idx) => idx === index ? rawDependency : raw));
+    }
     setSteps((prev) => prev.map((st, idx) => (idx === index ? { ...st, ...patch } : st)));
   }
 
   const plan = data?.plan ?? null;
   const editable = plan?.status === 'pending_review' || plan?.status === 'rejected';
   const busy = activeAction !== null;
-  const isDirty = editable && JSON.stringify(steps) !== savedSnapshot;
-  const hasUnsavedWork = isDirty || Boolean(feedback.trim());
+  const locked = busy || error?.retry === 'sync' || discardPromptOpen;
+  const isDirty = editable && (
+    JSON.stringify(steps) !== JSON.stringify(plan.steps) ||
+    plan.steps.some((st, idx) => depDrafts[idx] !== st.dependsOn.join(', '))
+  );
+  const hasUnsavedWork = isDirty || feedback.length > 0;
   const readyCount = steps.filter((s) => s.dependsOn.length === 0).length;
+  const canSubmitSteps = editable && !locked && steps.length > 0 && !dependencyCycle;
+  const canReject = editable && !locked && Boolean(feedback.trim());
 
-  async function handleSave() {
-    if (dependencyCycle) {
-      setError(`检测到循环依赖（${dependencyCycle.join(' → ')}），请先解除后再保存`);
-      return;
-    }
-    setActiveAction('save');
-    setError(null);
-    setNotice(null);
-    try {
-      await tasksApi.updatePlan(task.id, steps);
-      setSavedSnapshot(JSON.stringify(steps));
-      setNotice('已保存计划步骤修改');
-      await load();
-    } catch (err) {
-      setError(formatUiError(err, '保存计划失败'));
-    } finally {
-      setActiveAction(null);
+  useLayoutEffect(() => {
+    onUnsavedDraftChange?.(hasUnsavedWork);
+  }, [hasUnsavedWork, onUnsavedDraftChange]);
+
+  function submit(action: PlanAction) {
+    if (inFlightActionRef.current) return;
+    if ((action === 'save' || action === 'approve' || action === 'dispatch') && !canSubmitSteps) return;
+    if (action === 'reject' && !canReject) return;
+    disarm();
+    void runAction(action, { steps, feedback });
+  }
+
+  function requestDiscard(key: string, proceed: () => void) {
+    if (inFlightActionRef.current) return;
+    if (hasUnsavedWork) confirm.trigger(key, proceed);
+    else proceed();
+  }
+
+  function requestApprove() {
+    if (!inFlightActionRef.current && canSubmitSteps) {
+      confirm.trigger('approve', () => submit(error?.retry === 'dispatch' ? 'dispatch' : 'approve'));
     }
   }
 
-  async function executeApprove() {
-    if (steps.length === 0) {
-      setError('当前计划没有可执行步骤，无法确认派发');
-      return;
-    }
-    if (dependencyCycle) {
-      setError(`检测到循环依赖（${dependencyCycle.join(' → ')}），请先修正前置依赖`);
-      return;
-    }
-    setActiveAction('approve');
-    setError(null);
-    setNotice(null);
-    try {
-      await tasksApi.updatePlan(task.id, steps);
-      setSavedSnapshot(JSON.stringify(steps));
-    } catch (err) {
-      setError(`保存步骤修改失败（尚未派发）：${formatUiError(err, '请重试')}`);
-      setActiveAction(null);
-      return;
-    }
-    try {
-      const res = await tasksApi.approvePlan(task.id);
-      setNotice(`计划已确认！已并行派发 ${res.dispatchedSubtaskIds.length} 个就绪子任务，并已唤醒编排者。`);
-      await load();
-      await onPlanChanged();
-    } catch (err) {
-      setError(`步骤修改已保存，但确认派发失败：${formatUiError(err, '请重试确认派发')}`);
-    } finally {
-      setActiveAction(null);
-    }
-  }
-
-  async function handleReject() {
-    if (!feedback.trim()) {
-      setError('请填写退回修改意见，以便编排者重拟计划');
-      return;
-    }
-    setActiveAction('reject');
-    setError(null);
-    setNotice(null);
-    try {
-      await tasksApi.rejectPlan(task.id, feedback.trim());
-      setNotice('已将修改意见发回编排者重拟计划');
-      setFeedback('');
-      await load();
-      await onPlanChanged();
-    } catch (err) {
-      setError(formatUiError(err, '退回修改失败'));
-    } finally {
-      setActiveAction(null);
-    }
-  }
-
-  const initialLoading = loading && data === null;
-  const refreshing = loading && data !== null;
+  const approveArmed = confirm.armedKey === 'approve';
+  const saving = showLoading && activeAction === 'save';
+  const approving = showLoading && (activeAction === 'approve' || activeAction === 'dispatch');
+  const refreshing = showLoading && (activeAction === 'load' || activeAction === 'reload' || activeAction === 'sync');
   const statusMeta = plan
     ? PLAN_STATUS_LABELS[plan.status] ?? { label: plan.status, tone: 'default' as const }
     : null;
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
+    <div aria-busy={showLoading} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14, overflowWrap: 'anywhere' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10, minWidth: 0, flex: '1 1 220px' }}>
           {onBack && (
             <Button
               type="button"
               size="sm"
-              variant={backConfirm.armed ? 'danger' : 'ghost'}
-              onClick={() => {
-                if (hasUnsavedWork) {
-                  backConfirm.trigger(onBack);
-                } else {
-                  onBack();
-                }
-              }}
+              variant={confirm.armedKey === 'back' ? 'danger' : 'ghost'}
+              disabled={busy || discardPromptOpen}
+              style={{ whiteSpace: 'normal', height: 'auto', minHeight: 27, maxWidth: '100%' }}
+              onClick={() => requestDiscard('back', onBack)}
             >
-              {backConfirm.armed ? '确认放弃未保存修改并返回？' : '← 返回工作台'}
+              {confirm.armedKey === 'back' ? '确认放弃未保存修改并返回？' : '← 返回工作台'}
             </Button>
           )}
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
@@ -301,26 +326,32 @@ export function PlanApprovalPage({
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          {isDirty && <Badge tone="amber">有未保存修改</Badge>}
+          {hasUnsavedWork && <Badge tone="amber">有未保存修改</Badge>}
           {statusMeta && <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>}
           <Button
             type="button"
             size="sm"
-            variant="ghost"
-            disabled={loading || busy}
-            onClick={() => void load()}
+            variant={confirm.armedKey === 'refresh' ? 'danger' : 'ghost'}
+            disabled={locked}
+            style={{ whiteSpace: 'normal', height: 'auto', minHeight: 27, maxWidth: '100%' }}
+            onClick={() => requestDiscard('refresh', () => submit('load'))}
           >
             <RefreshIcon size={12} className={refreshing ? 'v3-spin-icon' : ''} />
-            {refreshing ? '刷新中…' : '刷新'}
+            {refreshing ? '刷新中…' : confirm.armedKey === 'refresh' ? '确认放弃未保存修改并刷新？' : '刷新'}
           </Button>
         </div>
       </div>
 
-      {error && (
-        <Banner tone="error" onDismiss={() => setError(null)}>
-          {error}
+      {error && data && (
+        <Banner
+          tone="error"
+          onDismiss={error.retry === 'sync' ? undefined : () => setError(null)}
+          action={<Button type="button" size="sm" disabled={busy || discardPromptOpen} onClick={() => submit(error.retry)}>重试</Button>}
+        >
+          {error.message}
         </Banner>
       )}
+      {showLoading && activeAction === 'notify' && <Banner>正在刷新工作台…</Banner>}
       {notice && (
         <Banner tone="green" onDismiss={() => setNotice(null)}>
           {notice}
@@ -337,18 +368,20 @@ export function PlanApprovalPage({
         </Banner>
       )}
 
-      {initialLoading ? (
-        <Card title="正在加载拆解计划…">
-          <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>读取步骤清单与子任务依赖…</div>
-        </Card>
-      ) : loadFailed && !data ? (
-        <StatePanel
-          variant="error"
-          title="加载任务计划失败"
-          description={error || '网络异常或服务暂不可用，请重试。'}
-          actionLabel="重试加载"
-          onAction={() => void load()}
-        />
+      {!data ? (
+        error ? (
+          <StatePanel
+            variant="error"
+            title="加载任务计划失败"
+            description={error.message}
+            actionLabel="重试加载"
+            onAction={() => submit('load')}
+          />
+        ) : showLoading ? (
+          <Card title="正在加载拆解计划…">
+            <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>读取步骤清单与子任务依赖…</div>
+          </Card>
+        ) : null
       ) : !plan ? (
         <Card title="暂无待确认计划">
           <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>
@@ -362,13 +395,14 @@ export function PlanApprovalPage({
               <StatePanel
                 variant="empty"
                 title="计划步骤为空"
-                description="当前计划未包含任何可执行步骤，请在右侧填写修改意见退回编排者补充。"
+                description={editable ? '当前计划未包含任何可执行步骤，请填写修改意见退回编排者补充。' : '当前计划没有可执行步骤。'}
               />
             ) : (
               steps.map((st, idx) => {
                 const meta = ROLE_META[st.role] ?? ROLE_META.implementer;
                 const rawDep = depDrafts[idx] ?? st.dependsOn.join(', ');
                 const depWarning = editable ? diagnoseDepInput(rawDep, st.stepNo) : null;
+                const subtaskKey = `subtask:${st.subtaskId}`;
                 return (
                   <Card
                     key={`${st.stepNo}-${idx}`}
@@ -395,13 +429,13 @@ export function PlanApprovalPage({
                       </div>
                     }
                   >
-                    <div style={{ display: 'grid', gap: 8 }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8 }}>
                       <div className="cc-step-fields">
                         <label className="cc-field">
                           <span className="cc-label">步骤标题</span>
                           <input
                             className="cc-input"
-                            disabled={!editable}
+                            disabled={!editable || locked}
                             value={st.title}
                             onChange={(e) => updateStep(idx, { title: e.target.value })}
                           />
@@ -410,7 +444,7 @@ export function PlanApprovalPage({
                           <span className="cc-label">角色</span>
                           <StudioSelect
                             ariaLabel={`步骤 ${st.stepNo} 角色`}
-                            disabled={!editable}
+                            disabled={!editable || locked}
                             value={st.role}
                             onChange={(val) => updateStep(idx, { role: val as StandardRole })}
                             options={(Object.keys(ROLE_META) as StandardRole[]).map((rk) => ({
@@ -423,7 +457,7 @@ export function PlanApprovalPage({
                           <span className="cc-label">执行器</span>
                           <StudioSelect
                             ariaLabel={`步骤 ${st.stepNo} 执行器`}
-                            disabled={!editable}
+                            disabled={!editable || locked}
                             value={st.harness || 'codex'}
                             onChange={(val) => updateStep(idx, { harness: val as HarnessKind })}
                             options={[
@@ -439,7 +473,7 @@ export function PlanApprovalPage({
                           <span className="cc-label">模型</span>
                           <input
                             className="cc-input mono"
-                            disabled={!editable}
+                            disabled={!editable || locked}
                             value={st.model || ''}
                             onChange={(e) => updateStep(idx, { model: e.target.value })}
                           />
@@ -450,7 +484,7 @@ export function PlanApprovalPage({
                         <span className="cc-label">执行目标</span>
                         <textarea
                           className="cc-input"
-                          disabled={!editable}
+                          disabled={!editable || locked}
                           style={{ minHeight: 62, padding: 8, resize: 'vertical' }}
                           value={st.goal}
                           onChange={(e) => updateStep(idx, { goal: e.target.value })}
@@ -458,44 +492,48 @@ export function PlanApprovalPage({
                       </label>
 
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                        <div style={{ display: 'grid', gap: 4 }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 4 }}>
                           <label style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, fontSize: 12, color: 'var(--dim)' }}>
                             <span>前置依赖步骤编号 (逗号分隔)：</span>
                             <input
                               className="cc-input mono"
-                              disabled={!editable}
+                              disabled={!editable || locked}
                               inputMode="text"
                               autoCapitalize="none"
                               autoCorrect="off"
                               spellCheck={false}
                               placeholder="如 1, 2"
-                              style={{ width: 132 }}
+                              style={{ width: 132, maxWidth: '100%' }}
                               value={rawDep}
                               onChange={(e) => {
                                 const raw = e.target.value;
-                                setDepDrafts((prev) => ({ ...prev, [idx]: raw }));
-                                const deps = parseDependsOn(raw, st.stepNo);
-                                updateStep(idx, { dependsOn: deps });
+                                updateStep(idx, { dependsOn: parseDependsOn(raw, st.stepNo) }, raw);
                               }}
-                              onBlur={() => {
-                                const deps = parseDependsOn(depDrafts[idx] ?? '', st.stepNo);
-                                updateStep(idx, { dependsOn: deps });
-                                setDepDrafts((prev) => ({ ...prev, [idx]: deps.join(', ') }));
+                              onBlur={(e) => {
+                                if (inFlightActionRef.current) return;
+                                const normalized = parseDependsOn(e.currentTarget.value, st.stepNo).join(', ');
+                                if (normalized !== e.currentTarget.value) {
+                                  setDepDrafts((prev) => prev.map((raw, index) => index === idx ? normalized : raw));
+                                }
                               }}
                             />
                           </label>
                           {depWarning && <FieldHint tone="error">{depWarning}</FieldHint>}
                         </div>
                         {st.subtaskId && (
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
                             <Button
                               type="button"
                               size="sm"
-                              variant="ghost"
+                              variant={confirm.armedKey === subtaskKey ? 'danger' : 'ghost'}
+                              disabled={busy || discardPromptOpen}
                               title={st.subtaskId}
-                              onClick={() => onOpenSubtask(st.subtaskId!)}
+                              style={{ whiteSpace: 'normal', height: 'auto', minHeight: 27, minWidth: 0 }}
+                              onClick={() => requestDiscard(subtaskKey, () => onOpenSubtask(st.subtaskId!))}
                             >
-                              查看子任务 {st.subtaskId.slice(0, 10)} →
+                              {confirm.armedKey === subtaskKey
+                                ? '确认放弃未保存修改并查看子任务？'
+                                : `查看子任务 ${st.subtaskId.slice(0, 10)} →`}
                             </Button>
                             <button
                               type="button"
@@ -532,17 +570,17 @@ export function PlanApprovalPage({
                 </div>
               </div>
               {editable && (
-                <div style={{ display: 'grid', gap: 8, marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--hair)' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8, marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--hair)' }}>
                   <Button
                     type="button"
                     variant="primary"
                     block
-                    loading={activeAction === 'approve'}
+                    loading={approving}
                     loadingLabel="正在确认并派发…"
-                    disabled={busy || steps.length === 0 || Boolean(dependencyCycle)}
-                    onClick={() => approveConfirm.trigger(() => void executeApprove())}
+                    disabled={!canSubmitSteps}
+                    onClick={requestApprove}
                   >
-                    {approveConfirm.armed
+                    {approveArmed
                       ? `再次点击确认派发 ${readyCount} 个就绪子任务`
                       : '确认并派发'}
                   </Button>
@@ -550,10 +588,10 @@ export function PlanApprovalPage({
                   <Button
                     type="button"
                     block
-                    loading={activeAction === 'save'}
+                    loading={saving}
                     loadingLabel="保存中…"
-                    disabled={busy || Boolean(dependencyCycle)}
-                    onClick={() => void handleSave()}
+                    disabled={!canSubmitSteps}
+                    onClick={() => submit('save')}
                   >
                     仅保存修改
                   </Button>
@@ -563,22 +601,25 @@ export function PlanApprovalPage({
 
             {editable && (
               <Card title="退回修改意见">
-                <div style={{ display: 'grid', gap: 8 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8 }}>
                   <textarea
                     className="cc-input"
                     style={{ minHeight: 76, padding: 8, resize: 'vertical' }}
+                    disabled={locked}
                     value={feedback}
-                    onChange={(e) => setFeedback(e.target.value)}
+                    onChange={(e) => {
+                      if (beginEdit()) setFeedback(e.target.value);
+                    }}
                     placeholder="指出需要拆分、合并或调整执行器的步骤，编排者将自动重拟…"
                   />
                   <Button
                     type="button"
                     variant="danger"
                     size="sm"
-                    loading={activeAction === 'reject'}
+                    loading={showLoading && activeAction === 'reject'}
                     loadingLabel="退回中…"
-                    disabled={busy || !feedback.trim()}
-                    onClick={() => void handleReject()}
+                    disabled={!canReject}
+                    onClick={() => submit('reject')}
                   >
                     退回修改
                   </Button>
@@ -590,26 +631,29 @@ export function PlanApprovalPage({
         </div>
       )}
       {plan && editable && (
-        <div className="cc-plan-mobile-sticky-bar">
+        <div className="cc-plan-mobile-sticky-bar" style={{ flexWrap: 'wrap' }}>
           <span
             style={{
               fontSize: 11.5,
-              color: dependencyCycle ? 'var(--red)' : isDirty ? 'var(--amber)' : 'var(--dim)',
+              color: dependencyCycle ? 'var(--red)' : hasUnsavedWork ? 'var(--amber)' : 'var(--dim)',
+              flex: '1 1 64px',
+              minWidth: 0,
               marginRight: 'auto',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
             }}
           >
-            {dependencyCycle ? '存在循环依赖' : isDirty ? '有未保存修改' : `可立即派发 ${readyCount} 步`}
+            {steps.length === 0 ? '暂无步骤' : dependencyCycle ? '存在循环依赖' : hasUnsavedWork ? '有未保存修改' : `可立即派发 ${readyCount} 步`}
           </span>
           <Button
             type="button"
             size="sm"
-            loading={activeAction === 'save'}
+            loading={saving}
             loadingLabel="保存中…"
-            disabled={busy || Boolean(dependencyCycle)}
-            onClick={() => void handleSave()}
+            disabled={!canSubmitSteps}
+            style={{ minWidth: 0, padding: '6px 4px', whiteSpace: 'normal', height: 'auto' }}
+            onClick={() => submit('save')}
           >
             保存修改
           </Button>
@@ -617,12 +661,13 @@ export function PlanApprovalPage({
             type="button"
             variant="primary"
             size="sm"
-            loading={activeAction === 'approve'}
+            loading={approving}
             loadingLabel="正在派发…"
-            disabled={busy || steps.length === 0 || Boolean(dependencyCycle)}
-            onClick={() => approveConfirm.trigger(() => void executeApprove())}
+            disabled={!canSubmitSteps}
+            style={{ minWidth: 0, padding: '6px 4px', whiteSpace: 'normal', height: 'auto' }}
+            onClick={requestApprove}
           >
-            {approveConfirm.armed ? `确认派发(${readyCount})` : '确认并派发'}
+            {approveArmed ? `确认派发(${readyCount})` : '确认并派发'}
           </Button>
         </div>
       )}

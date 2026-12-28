@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { MermaidBlock } from '../../components/ui/MermaidBlock';
 import { inferToastTone, ToastHost, type ToastItem } from '../../components/ui/ToastHost';
-import { ApiError, skillsApi, tasksApi, type PlanStepItem, type QuotaStateItem, type TaskItem } from '../../lib/api';
+import {
+  ApiError, approvalsApi, authApi, externalApi, hostsApi, modelChannelsApi, modelsApi, projectsApi,
+  quotasApi, skillsApi, tasksApi, type PlanStepItem, type QuotaStateItem, type TaskItem, type TaskPlanResponse,
+} from '../../lib/api';
+import { WsSupervisor } from '../../lib/wsSupervisor';
 import { formatQuotaCountdown, resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
@@ -59,6 +63,25 @@ function makeTask(overrides: Partial<TaskItem> = {}): TaskItem {
     updatedAt: NOW_ISO,
     ...overrides,
   };
+}
+
+function makePlan(taskId = 'task_1'): TaskPlanResponse {
+  return {
+    plan: {
+      id: 'plan_1', taskId, status: 'pending_review', feedbackNote: null, createdAt: NOW_ISO, updatedAt: NOW_ISO,
+      steps: [
+        { stepNo: 1, title: '接口', goal: '实现', role: 'implementer', dependsOn: [], subtaskId: 'sub_1' },
+        { stepNo: 2, title: '复核', goal: '验证', role: 'reviewer', dependsOn: [1], subtaskId: 'sub_2' },
+      ],
+    },
+    subtasks: [],
+  };
+}
+
+function editPlanField(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const proto = input instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 function makeApproval(overrides: Partial<ApprovalItem> = {}): ApprovalItem {
@@ -872,6 +895,324 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
       act(() => root.unmount());
       localStorage.clear();
       vi.useRealTimers();
+    }
+  });
+
+  it('S-3.2.2: guards plan modal exits and switches while editing or refreshing, including same-tick Escape', async () => {
+    const task = makeTask();
+    // The terminal probes Canvas support when the workbench modules load in jsdom.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    const { App } = await import('../../App');
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} });
+    vi.spyOn(WsSupervisor.prototype, 'connect').mockImplementation(() => {});
+    vi.spyOn(authApi, 'status').mockResolvedValue({
+      bootstrapped: true, authenticated: true, cfAccessEnabled: false, csrfToken: null,
+      user: {
+        id: 'u1', username: 'user', displayName: '用户', createdAt: NOW_ISO,
+        preferences: { theme: 'light', defaultCloneRootWindows: '', defaultCloneRootMac: '', dndEnabled: false, dndStart: '23:00', dndEnd: '08:00' },
+      },
+    });
+    vi.spyOn(hostsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(projectsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(approvalsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
+    vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(skillsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [task] });
+    vi.spyOn(tasksApi, 'detail').mockResolvedValue({
+      task, sessions: [], events: [], approvals: [], artifacts: [], comments: [], switches: [], queueItems: [], checkpoints: [],
+    });
+    let failRefresh!: (err: Error) => void;
+    const load = vi.spyOn(tasksApi, 'getPlan').mockResolvedValue(makePlan());
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const modal = () => container.querySelector<HTMLElement>('[aria-label="二级视图"]')!;
+    const button = (label: string) => Array.from(modal().querySelectorAll('button')).find((b) => b.textContent?.includes(label))!;
+    const escape = (keyCode = 27) => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode, bubbles: true, cancelable: true }));
+    const switchView = () => window.dispatchEvent(new Event('cc-agent:open-subscriptions'));
+    const prompt = () => document.querySelector('.v3-confirm-modal-backdrop');
+    try {
+      await act(async () => { root.render(<App />); });
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '确认计划')!.click();
+      });
+      load.mockClear();
+      load.mockImplementationOnce(() => new Promise((_, reject) => { failRefresh = reject; }));
+      const dependency = modal().querySelectorAll<HTMLInputElement>('input[placeholder="如 1, 2"]')[1]!;
+      act(() => editPlanField(dependency, '1, '));
+      expect(modal().textContent).toContain('有未保存修改');
+      act(() => { escape(229); });
+      expect(prompt()).toBeNull();
+      act(() => { escape(); });
+      expect(prompt()?.textContent).toContain('放弃未保存的计划草稿');
+      act(() => { escape(); });
+      expect(prompt()).toBeNull();
+      expect(dependency.value).toBe('1, ');
+      act(() => modal().click());
+      expect(prompt()?.textContent).toContain('放弃未保存的计划草稿');
+      act(() => { escape(229); });
+      expect(prompt()).toBeTruthy();
+      act(() => { escape(); });
+      expect(prompt()).toBeNull();
+      act(() => modal().querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click());
+      expect(prompt()?.textContent).toContain('放弃未保存的计划草稿');
+      act(() => {
+        prompt()!.querySelector<HTMLButtonElement>('.v3-confirm-modal-foot .cc-btn-ghost')!.click();
+      });
+      expect(prompt()).toBeNull();
+      expect(dependency.value).toBe('1, ');
+      act(() => button('刷新').click());
+      expect(load).not.toHaveBeenCalled();
+      act(() => {
+        const refresh = button('并刷新');
+        refresh.click();
+        refresh.click();
+        escape();
+        switchView();
+      });
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(prompt()).toBeNull();
+      expect(modal().querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.disabled).toBe(true);
+      await act(async () => { failRefresh(new ApiError(504, 'HTTP 504')); });
+      expect(dependency.value).toBe('1, ');
+      expect(modal().textContent).toContain('超时');
+      await act(async () => { button('重试').click(); });
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(dependency.value).toBe('1');
+      const feedback = modal().querySelectorAll<HTMLTextAreaElement>('textarea')[2]!;
+      act(() => editPlanField(feedback, '补充验证'));
+      act(() => { switchView(); });
+      expect(prompt()?.textContent).toContain('放弃草稿并切换');
+      act(() => { escape(); });
+      expect(feedback.value).toBe('补充验证');
+      act(() => { switchView(); });
+      act(() => prompt()!.querySelector<HTMLButtonElement>('.cc-btn-danger')!.click());
+      expect(modal().textContent).not.toContain('经理执行计划');
+      expect(modal().querySelector('textarea')).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('S-3.2.2: shares the 0ms lock across actions, retries only the failed request, and isolates task changes', async () => {
+    vi.useFakeTimers();
+    const load = vi.spyOn(tasksApi, 'getPlan').mockResolvedValue(makePlan());
+    const update = vi.spyOn(tasksApi, 'updatePlan').mockResolvedValue({ ok: true, id: 'plan_1', status: 'pending_review', steps: makePlan().plan!.steps });
+    let failDispatch!: (err: Error) => void;
+    const approve = vi.spyOn(tasksApi, 'approvePlan')
+      .mockImplementationOnce(() => new Promise((_, reject) => { failDispatch = reject; }))
+      .mockResolvedValue({ ok: true, planId: 'plan_1', status: 'approved', dispatchedSubtaskIds: ['sub_1'] });
+    const reject = vi.spyOn(tasksApi, 'rejectPlan').mockRejectedValue(new ApiError(503, 'Host offline'));
+    const onOpenSubtask = vi.fn();
+    const onBack = vi.fn();
+    const onBusyChange = vi.fn();
+    const onPlanChanged = vi.fn(async () => {});
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const render = (id: string) => root.render(
+      <PlanApprovalPage task={makeTask({ id })} {...{ onBack, onOpenSubtask, onBusyChange, onPlanChanged }} />,
+    );
+    const button = (label: string) => Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes(label))!;
+    try {
+      await act(async () => { render('task_1'); });
+      const feedback = container.querySelectorAll<HTMLTextAreaElement>('textarea')[2]!;
+      act(() => editPlanField(feedback, '补充测试'));
+      act(() => button('查看子任务 sub_1').click());
+      act(() => button('查看子任务 sub_2').click());
+      expect(onOpenSubtask).not.toHaveBeenCalled();
+      act(() => button('并查看子任务').click());
+      expect(onOpenSubtask).toHaveBeenCalledWith('sub_2');
+      await act(async () => { button('退回修改').click(); });
+      expect(container.textContent).toContain('离线');
+      expect(feedback.value).toBe('补充测试');
+      await act(async () => { button('重试').click(); });
+      expect(reject).toHaveBeenCalledTimes(2);
+      act(() => button('确认并派发').click());
+      await act(async () => {
+        const dispatch = button('再次点击确认派发');
+        dispatch.click();
+        dispatch.click();
+        button('仅保存修改').click();
+        button('退回修改').click();
+        expect(onBusyChange).toHaveBeenLastCalledWith(true);
+      });
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(approve).toHaveBeenCalledTimes(1);
+      expect(reject).toHaveBeenCalledTimes(2);
+      expect(button('返回工作台').disabled).toBe(true);
+      act(() => { vi.advanceTimersByTime(149); });
+      expect(container.querySelector('.cc-btn-spinner')).toBeNull();
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(container.textContent).toContain('正在确认并派发');
+      await act(async () => { failDispatch(new ApiError(503, 'Host offline')); });
+      expect(onBusyChange).toHaveBeenLastCalledWith(false);
+      expect(feedback.value).toBe('补充测试');
+      load.mockRejectedValueOnce(new ApiError(504, 'HTTP 504'));
+      await act(async () => { button('重试').click(); });
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(approve).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain('审批已提交，刷新计划失败');
+      expect(feedback.value).toBe('补充测试');
+      load.mockResolvedValueOnce({ ...makePlan(), plan: { ...makePlan().plan!, status: 'approved' } });
+      await act(async () => { button('重试').click(); });
+      expect(approve).toHaveBeenCalledTimes(2);
+      expect(onPlanChanged).toHaveBeenCalledTimes(1);
+      let resolveOld!: (data: TaskPlanResponse) => void;
+      load.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
+        .mockResolvedValueOnce(makePlan('task_2'));
+      act(() => button('刷新').click());
+      await act(async () => { render('task_2'); });
+      const title = container.querySelector<HTMLInputElement>('input.cc-input')!;
+      act(() => editPlanField(title, '任务二草稿'));
+      await act(async () => { resolveOld(makePlan()); });
+      expect(title.value).toBe('任务二草稿');
+      expect(container.textContent).toContain('有未保存修改');
+      expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    } finally {
+      act(() => root.unmount());
+      vi.useRealTimers();
+    }
+  });
+
+  it('S-3.2.2: empty step plan disables save/approve with explicit hints while keeping reject available after feedback', async () => {
+    vi.spyOn(tasksApi, 'getPlan').mockResolvedValue({
+      plan: {
+        id: 'plan_empty', taskId: 'task_1', status: 'pending_review', feedbackNote: null,
+        createdAt: NOW_ISO, updatedAt: NOW_ISO, steps: [],
+      },
+      subtasks: [],
+    });
+    const update = vi.spyOn(tasksApi, 'updatePlan').mockResolvedValue({
+      ok: true, id: 'plan_empty', status: 'pending_review', steps: [],
+    });
+    const approve = vi.spyOn(tasksApi, 'approvePlan').mockResolvedValue({
+      ok: true, planId: 'plan_empty', status: 'approved', dispatchedSubtaskIds: [],
+    });
+    const reject = vi.spyOn(tasksApi, 'rejectPlan').mockResolvedValue({
+      ok: true, planId: 'plan_empty', status: 'rejected',
+    });
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const matching = (label: string) =>
+      Array.from(container.querySelectorAll('button')).filter((b) => b.textContent?.includes(label));
+    const flush = async () => {
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    };
+    try {
+      await act(async () => {
+        root.render(<PlanApprovalPage task={makeTask()} onOpenSubtask={vi.fn()} onPlanChanged={vi.fn(async () => {})} />);
+        await flush();
+      });
+      expect(container.textContent).toContain('计划步骤为空');
+      expect(container.textContent).toContain('暂无步骤，无法派发');
+      expect(container.querySelector('.cc-plan-mobile-sticky-bar')?.textContent).toContain('暂无步骤');
+      const approveBtns = matching('确认并派发');
+      const saveBtns = matching('保存修改');
+      expect(approveBtns).toHaveLength(2);
+      expect(saveBtns).toHaveLength(2);
+      expect(approveBtns.every((b) => b.disabled)).toBe(true);
+      expect(saveBtns.every((b) => b.disabled)).toBe(true);
+      act(() => {
+        approveBtns[0]!.click();
+        saveBtns[0]!.click();
+      });
+      expect(update).not.toHaveBeenCalled();
+      expect(approve).not.toHaveBeenCalled();
+      const feedback = container.querySelector<HTMLTextAreaElement>('.cc-plan-sidebar textarea')!;
+      act(() => editPlanField(feedback, '请补充可执行步骤'));
+      const rejectBtn = matching('退回修改')[0]!;
+      expect(rejectBtn.disabled).toBe(false);
+      await act(async () => {
+        rejectBtn.click();
+        await flush();
+      });
+      expect(reject).toHaveBeenCalledWith('task_1', '请补充可执行步骤');
+      expect(update).not.toHaveBeenCalled();
+      expect(approve).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it('S-3.2.2: retries only the failed save/reload/notify phase and preserves drafts across 503/504 failures', async () => {
+    const basePlan = makePlan();
+    let storedSteps = structuredClone(basePlan.plan!.steps);
+    let currentStatus: 'pending_review' | 'approved' = 'pending_review';
+    const load = vi.spyOn(tasksApi, 'getPlan').mockImplementation(async () => ({
+      plan: { ...basePlan.plan!, status: currentStatus, steps: structuredClone(storedSteps) },
+      subtasks: [],
+    }));
+    const update = vi.spyOn(tasksApi, 'updatePlan')
+      .mockRejectedValueOnce(new ApiError(503, 'Host offline'))
+      .mockImplementation(async (_taskId, nextSteps) => {
+        storedSteps = structuredClone(nextSteps);
+        return { ok: true, id: 'plan_1', status: currentStatus, steps: nextSteps };
+      });
+    const approve = vi.spyOn(tasksApi, 'approvePlan').mockImplementation(async () => {
+      currentStatus = 'approved';
+      return { ok: true, planId: 'plan_1', status: 'approved', dispatchedSubtaskIds: ['sub_1'] };
+    });
+    const onPlanChanged = vi.fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new ApiError(504, 'HTTP 504'))
+      .mockResolvedValue(undefined);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const button = (label: string) =>
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes(label))!;
+    const flush = async () => {
+      for (let i = 0; i < 12; i += 1) await Promise.resolve();
+    };
+    try {
+      await act(async () => {
+        root.render(<PlanApprovalPage task={makeTask()} onOpenSubtask={vi.fn()} onPlanChanged={onPlanChanged} />);
+        await flush();
+      });
+      const title = container.querySelector<HTMLInputElement>('input.cc-input')!;
+      act(() => editPlanField(title, '接口鉴权重写'));
+      await act(async () => {
+        button('仅保存修改').click();
+        await flush();
+      });
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('保存计划失败');
+      expect(container.textContent).toContain('离线');
+      expect(title.value).toBe('接口鉴权重写');
+      expect(load).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        button('重试').click();
+        await flush();
+      });
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain('已保存计划步骤修改');
+      expect(container.querySelector<HTMLInputElement>('input.cc-input')!.value).toBe('接口鉴权重写');
+      act(() => button('确认并派发').click());
+      await act(async () => {
+        button('再次点击确认派发').click();
+        await flush();
+      });
+      expect(update).toHaveBeenCalledTimes(3);
+      expect(approve).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(3);
+      expect(onPlanChanged).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('审批已提交，刷新工作台失败');
+      expect(container.textContent).toContain('步骤配置仅支持只读查看');
+      await act(async () => {
+        button('重试').click();
+        await flush();
+      });
+      expect(update).toHaveBeenCalledTimes(3);
+      expect(approve).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(3);
+      expect(onPlanChanged).toHaveBeenCalledTimes(2);
+      expect(container.textContent).not.toContain('刷新工作台失败');
+      expect(container.textContent).toContain('计划已确认');
+    } finally {
+      act(() => root.unmount());
     }
   });
 

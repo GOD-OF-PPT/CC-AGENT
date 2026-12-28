@@ -296,8 +296,10 @@ export function App() {
     null,
   );
   const [secondaryView, setSecondaryView] = useState<SecondaryModalView>(null);
-  const [diffHasUnsavedDraft, setDiffHasUnsavedDraft] = useState(false);
-  const [confirmDiscardDiffCloseOpen, setConfirmDiscardDiffCloseOpen] = useState(false);
+  const [planTask, setPlanTask] = useState<TaskItem | null>(null);
+  const [pendingSecondaryView, setPendingSecondaryView] = useState<{ target: SecondaryModalView } | null>(null);
+  const [secondaryBusy, setSecondaryBusy] = useState(false);
+  const secondaryGuardRef = useRef({ dirty: false, busy: false });
   const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
   const secondaryCardRef = useRef<HTMLDivElement | null>(null);
   const takeoverBackdropRef = useRef<HTMLDivElement | null>(null);
@@ -721,20 +723,33 @@ export function App() {
   const stepActiveThreadRef = useRef<(dir: -1 | 1) => void>(() => {});
   const startNewInContextRef = useRef<() => void>(() => {});
 
-  const requestCloseSecondaryView = useCallback(() => {
-    if (secondaryView === 'diff' && diffHasUnsavedDraft) {
-      setConfirmDiscardDiffCloseOpen(true);
+  const onSecondaryDraftChange = useCallback((dirty: boolean) => {
+    secondaryGuardRef.current.dirty = dirty;
+  }, []);
+  const onSecondaryBusyChange = useCallback((busy: boolean) => {
+    secondaryGuardRef.current.busy = busy;
+    setSecondaryBusy(busy);
+  }, []);
+
+  const commitSecondaryView = useCallback((next: SecondaryModalView) => {
+    if (secondaryGuardRef.current.busy) return;
+    secondaryGuardRef.current.dirty = false;
+    setPendingSecondaryView(null);
+    // Keep the editor bound to its opening task across workspace/detail refreshes.
+    setPlanTask(next === 'plan' ? activeSelectedTask : null);
+    setSecondaryView(next);
+  }, [activeSelectedTask]);
+
+  const requestSecondaryView = useCallback((next: SecondaryModalView) => {
+    if (secondaryGuardRef.current.busy || pendingSecondaryView || next === secondaryView) return;
+    if (secondaryGuardRef.current.dirty) {
+      setPendingSecondaryView({ target: next });
       return;
     }
-    setSecondaryView(null);
-  }, [secondaryView, diffHasUnsavedDraft]);
+    commitSecondaryView(next);
+  }, [secondaryView, pendingSecondaryView, commitSecondaryView]);
 
-  useEffect(() => {
-    if (secondaryView !== 'diff') {
-      setDiffHasUnsavedDraft(false);
-      setConfirmDiscardDiffCloseOpen(false);
-    }
-  }, [secondaryView]);
+  const requestCloseSecondaryView = useCallback(() => requestSecondaryView(null), [requestSecondaryView]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1524,11 +1539,11 @@ export function App() {
   useEffect(() => {
     const onOpenSubscriptions = () => {
       setSettingsOpen(false);
-      setSecondaryView('subscriptions');
+      requestSecondaryView('subscriptions');
     };
     window.addEventListener('cc-agent:open-subscriptions', onOpenSubscriptions);
     return () => window.removeEventListener('cc-agent:open-subscriptions', onOpenSubscriptions);
-  }, []);
+  }, [requestSecondaryView]);
 
   useEffect(() => {
     if (!user || !deepLinkRef.current) return;
@@ -1542,10 +1557,10 @@ export function App() {
     if (dl.view && !dl.viewConsumed) {
       dl.viewConsumed = true;
       if (dl.view === 'subscriptions') {
-        setSecondaryView('subscriptions');
+        requestSecondaryView('subscriptions');
         urlDirty = true;
       } else if (dl.view === 'usage') {
-        setSecondaryView('usage');
+        requestSecondaryView('usage');
         urlDirty = true;
       } else if (dl.view === 'quotas') {
         openSettingsModal('quotas');
@@ -1574,7 +1589,7 @@ export function App() {
         // ignore
       }
     }
-  }, [user, approvals, handleSelectSession]);
+  }, [user, approvals, handleSelectSession, requestSecondaryView]);
 
   // Signal global overlay state so Dharma wooden-fish & HostOfflineNotifications yield to active modals
   const hasGlobalOverlay =
@@ -1630,6 +1645,7 @@ export function App() {
     open: Boolean(secondaryView),
     containerRef: secondaryCardRef,
     onClose: requestCloseSecondaryView,
+    canClose: !secondaryBusy,
     handleEscape: false,
   });
 
@@ -2321,6 +2337,8 @@ export function App() {
     try {
       await authApi.logout();
       setSettingsOpen(false);
+      setPendingSecondaryView(null);
+      setPlanTask(null);
       setSecondaryView(null);
       setJumpOpen(false);
       setShortcutsHelpOpen(false);
@@ -2368,6 +2386,7 @@ export function App() {
   }
 
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+  const displayedPlanTask = planTask ?? activeSelectedTask;
 
   return (
     <>
@@ -2414,7 +2433,7 @@ export function App() {
           setJumpOpen(true);
         }}
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
-        onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onOpenSecondaryView={requestSecondaryView}
         onProbeWs={() => {
           const status = wsRef.current?.probeWithResult() ?? 'disconnected';
           if (status === 'started') {
@@ -2502,10 +2521,10 @@ export function App() {
             handleSelectSession({ kind: 'task', id: t.id });
           }}
           onTaskCreatedInBackground={handleTasksCreatedInBackground}
-          onOpenDiffReview={() => setSecondaryView('diff')}
-          onOpenPlanApproval={() => setSecondaryView('plan')}
-          onOpenTimeline={() => setSecondaryView('timeline')}
-          onOpenUsageAnalytics={() => setSecondaryView('usage')}
+          onOpenDiffReview={() => requestSecondaryView('diff')}
+          onOpenPlanApproval={() => requestSecondaryView('plan')}
+          onOpenTimeline={() => requestSecondaryView('timeline')}
+          onOpenUsageAnalytics={() => requestSecondaryView('usage')}
           onOpenResidentFeedback={async (feedbackPrompt) => {
             try {
               const trimmed = feedbackPrompt?.trim();
@@ -2590,7 +2609,7 @@ export function App() {
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onOpenSubscriptionBoard={() => {
           setSettingsOpen(false);
-          setSecondaryView('subscriptions');
+          requestSecondaryView('subscriptions');
         }}
         onLogout={handleLogout}
         onToast={showToast}
@@ -2622,7 +2641,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'board'}
                       className={secondaryView === 'board' ? 'active' : ''}
-                      onClick={() => setSecondaryView('board')}
+                      onClick={() => requestSecondaryView('board')}
                     >
                       任务看板
                     </button>
@@ -2631,7 +2650,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'automations'}
                       className={secondaryView === 'automations' ? 'active' : ''}
-                      onClick={() => setSecondaryView('automations')}
+                      onClick={() => requestSecondaryView('automations')}
                     >
                       定时自动化
                     </button>
@@ -2640,7 +2659,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'workflows'}
                       className={secondaryView === 'workflows' ? 'active' : ''}
-                      onClick={() => setSecondaryView('workflows')}
+                      onClick={() => requestSecondaryView('workflows')}
                     >
                       工作流
                     </button>
@@ -2649,7 +2668,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'subscriptions'}
                       className={secondaryView === 'subscriptions' ? 'active' : ''}
-                      onClick={() => setSecondaryView('subscriptions')}
+                      onClick={() => requestSecondaryView('subscriptions')}
                     >
                       订阅额度
                     </button>
@@ -2658,7 +2677,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'usage'}
                       className={secondaryView === 'usage' ? 'active' : ''}
-                      onClick={() => setSecondaryView('usage')}
+                      onClick={() => requestSecondaryView('usage')}
                     >
                       用量统计
                     </button>
@@ -2678,6 +2697,7 @@ export function App() {
                 className="v3-modal-close-btn"
                 title="关闭 (Esc)"
                 aria-label="关闭"
+                disabled={secondaryBusy}
                 onClick={requestCloseSecondaryView}
               >
                 <CloseIcon size={15} />
@@ -2692,14 +2712,14 @@ export function App() {
                   unifiedSessions={unifiedSessions}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                   onOpenExternal={(extId) => {
                     handleSelectSession({ kind: 'external', id: extId });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                   onOpenNewTask={() => {
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                     openNewTaskModal(null);
                   }}
                 />
@@ -2717,7 +2737,7 @@ export function App() {
                   onRefreshChannels={handleRefreshChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                 />
               ) : secondaryView === 'subscriptions' ? (
@@ -2727,9 +2747,9 @@ export function App() {
                   modelChannels={modelChannels}
                   sessionTpsByTaskId={sessionTpsByTaskId}
                   selectedHostId={selectedHostId}
-                  onOpenUsageAnalytics={() => setSecondaryView('usage')}
+                  onOpenUsageAnalytics={() => requestSecondaryView('usage')}
                   onOpenQuotaSettings={() => {
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                     openSettingsModal('quotas');
                   }}
                   onToast={showToast}
@@ -2739,10 +2759,10 @@ export function App() {
                   projects={projects}
                   hosts={hosts}
                   modelChannels={modelChannels}
-                  onOpenSubscriptionBoard={() => setSecondaryView('subscriptions')}
+                  onOpenSubscriptionBoard={() => requestSecondaryView('subscriptions')}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                 />
               ) : secondaryView === 'workflows' ? (
@@ -2760,12 +2780,12 @@ export function App() {
                     void refreshWorkspace();
                     if (autoJump) {
                       handleSelectSession({ kind: 'task', id: taskId });
-                      setSecondaryView(null);
+                      requestCloseSecondaryView();
                     }
                   }}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                 />
               ) : secondaryView === 'diff' && taskDetail ? (
@@ -2773,27 +2793,28 @@ export function App() {
                   task={taskDetail.task}
                   comments={taskDetail.comments}
                   onRefresh={() => refreshTaskDetail(selectedTaskId)}
-                  onBack={() => {
-                    setDiffHasUnsavedDraft(false);
-                    setSecondaryView(null);
-                  }}
-                  onUnsavedDraftChange={setDiffHasUnsavedDraft}
+                  onBack={() => commitSecondaryView(null)}
+                  onUnsavedDraftChange={onSecondaryDraftChange}
                   onAttachToComposer={() => {
-                    setDiffHasUnsavedDraft(false);
-                    setSecondaryView(null);
+                    commitSecondaryView(null);
                     setWorkspaceCommandReq({ kind: 'attach_review_comments', seq: Date.now() });
                   }}
                 />
-              ) : secondaryView === 'plan' && taskDetail ? (
+              ) : secondaryView === 'plan' && displayedPlanTask ? (
                 <PlanApprovalPage
-                  task={taskDetail.task}
+                  task={displayedPlanTask}
+                  discardPromptOpen={pendingSecondaryView !== null}
+                  onUnsavedDraftChange={onSecondaryDraftChange}
+                  onBusyChange={onSecondaryBusyChange}
+                  onBack={() => commitSecondaryView(null)}
                   onOpenSubtask={(subId) => {
+                    if (secondaryGuardRef.current.busy) return;
+                    commitSecondaryView(null);
                     handleSelectSession({ kind: 'task', id: subId });
-                    setSecondaryView(null);
                   }}
                   onPlanChanged={async () => {
                     await refreshWorkspace();
-                    await refreshTaskDetail(selectedTaskId);
+                    await refreshTaskDetail(displayedPlanTask.id);
                   }}
                 />
               ) : secondaryView === 'timeline' && taskDetail ? (
@@ -2801,7 +2822,7 @@ export function App() {
                   task={taskDetail.task}
                   onOpenSubtask={(subId) => {
                     handleSelectSession({ kind: 'task', id: subId });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                 />
               ) : detailError ? (
@@ -2832,17 +2853,18 @@ export function App() {
       )}
 
       <ConfirmModal
-        open={confirmDiscardDiffCloseOpen}
-        title="放弃未保存的行内批注草稿？"
-        description="您在 Diff 审查页输入的行内批注尚未保存，关闭视图将丢弃当前未保存的草稿内容。"
-        confirmLabel="放弃草稿并关闭"
+        open={pendingSecondaryView !== null}
+        title={secondaryView === 'diff' ? '放弃未保存的行内批注草稿？' : '放弃未保存的计划草稿？'}
+        description={secondaryView === 'diff'
+          ? '您在 Diff 审查页输入的行内批注尚未保存，关闭视图将丢弃当前未保存的草稿内容。'
+          : '计划步骤、前置依赖或退回意见尚未保存，离开当前计划将丢弃这些修改。'}
+        confirmLabel={pendingSecondaryView?.target ? '放弃草稿并切换' : '放弃草稿并关闭'}
         cancelLabel="继续编辑"
         danger
-        onCancel={() => setConfirmDiscardDiffCloseOpen(false)}
+        busy={secondaryBusy}
+        onCancel={() => setPendingSecondaryView(null)}
         onConfirm={() => {
-          setConfirmDiscardDiffCloseOpen(false);
-          setDiffHasUnsavedDraft(false);
-          setSecondaryView(null);
+          if (pendingSecondaryView) commitSecondaryView(pendingSecondaryView.target);
         }}
       />
 
@@ -2940,7 +2962,7 @@ export function App() {
         onOpenAddProject={() => openAddProjectModal(selectedHostId, false)}
         onNewThreadInContext={startNewThreadInContext}
         onOpenSettings={() => openSettingsModal('models')}
-        onOpenSecondaryView={(v) => setSecondaryView(v)}
+        onOpenSecondaryView={requestSecondaryView}
         onToggleSidebar={handleToggleSidebar}
         onToggleInspector={() =>
           setWorkspaceCommandReq({ kind: 'toggle_inspector', seq: Date.now() })
