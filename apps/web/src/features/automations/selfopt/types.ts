@@ -120,6 +120,48 @@ export function deriveRunTouchedFilesFallback(run: ProjectOptimizationRunItem): 
   return [];
 }
 
+export type RotationSlotConflictKind = 'duplicate_primary' | 'same_quota_pool' | 'ok';
+
+export function getRotationSlotQuotaPoolKey(
+  slot: { hostId?: string | null; harness: string; channelId?: string | null; model: string },
+  defaultHostId?: string | null,
+): string {
+  const ch = slot.channelId?.trim() || null;
+  if (ch) return `channel:${ch}`;
+  const hId = slot.hostId?.trim() || defaultHostId?.trim() || 'default';
+  const harness = slot.harness.trim().toLowerCase();
+  if (harness === 'antigravity') {
+    const agPool = /(?:claude|gpt)/i.test(slot.model || '') ? 'claude-gpt' : 'gemini';
+    return `native:${hId}:antigravity:${agPool}`;
+  }
+  return `native:${hId}:${harness}`;
+}
+
+export function inspectRotationSlotConflict(
+  slot: { hostId?: string | null; harness: string; channelId?: string | null; model: string },
+  primary: { hostId?: string | null; harness: string; channelId?: string | null; model: string },
+  defaultHostId?: string | null,
+): RotationSlotConflictKind {
+  const slotCh = slot.channelId?.trim() || null;
+  const primCh = primary.channelId?.trim() || null;
+  const slotHost = slotCh ? 'shared' : (slot.hostId?.trim() || defaultHostId?.trim() || '');
+  const primHost = primCh ? 'shared' : (primary.hostId?.trim() || defaultHostId?.trim() || '');
+  const sameExec =
+    slotHost === primHost &&
+    slot.harness.trim().toLowerCase() === primary.harness.trim().toLowerCase() &&
+    slotCh === primCh;
+  if (sameExec && slot.model.trim().toLowerCase() === primary.model.trim().toLowerCase()) {
+    return 'duplicate_primary';
+  }
+  if (
+    getRotationSlotQuotaPoolKey(slot, defaultHostId) ===
+    getRotationSlotQuotaPoolKey(primary, defaultHostId)
+  ) {
+    return 'same_quota_pool';
+  }
+  return 'ok';
+}
+
 export function deriveRunModuleTagsFallback(run: ProjectOptimizationRunItem): OptimizationModuleTag[] {
   if (Array.isArray(run.moduleTags) && run.moduleTags.length > 0) return run.moduleTags;
   const files = deriveRunTouchedFilesFallback(run);

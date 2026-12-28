@@ -96,6 +96,7 @@ import {
   PROJECT_OPTIMIZER_ROLE,
   PROJECT_OPTIMIZER_SOURCE,
   ProjectSelfOptimizationEngine,
+  pruneFallbackSlotsMatchingPrimary,
   type ManagedProjectOptimizerSummary,
   type OptimizationFindingStatus,
   type OptimizationFindingSurface,
@@ -2558,10 +2559,31 @@ export class LearningAndEvolutionService {
         throw new Error('Model must not be empty');
       }
 
-      const nextFallbacks =
-        opts.fallbackExecutors !== undefined
-          ? await this.normalizeFallbackChain(targetHost?.id ?? null, resolved, opts.fallbackExecutors)
-          : undefined;
+      let nextFallbacks: ExecutorFallbackSlot[] | undefined;
+      if (opts.fallbackExecutors !== undefined) {
+        nextFallbacks = await this.normalizeFallbackChain(
+          targetHost?.id ?? null,
+          resolved,
+          opts.fallbackExecutors,
+        );
+      } else if (primaryChanged) {
+        const existingFallbacks = Array.isArray(cfg.fallbackExecutorsJson)
+          ? (cfg.fallbackExecutorsJson as ExecutorFallbackSlot[])
+          : [];
+        const pruned = pruneFallbackSlotsMatchingPrimary(
+          targetHost?.id ?? cfg.hostId ?? null,
+          {
+            hostId: resolved.channelId ? null : (targetHost?.id ?? cfg.hostId ?? null),
+            harness: resolved.harness,
+            channelId: resolved.channelId,
+            model: resolved.model,
+          },
+          existingFallbacks,
+        );
+        if (pruned.removedCount > 0) {
+          nextFallbacks = pruned.cleaned;
+        }
+      }
 
       const now = new Date();
       await this.db
@@ -4189,9 +4211,34 @@ export class LearningAndEvolutionService {
         inheritedFallbacks.length > 0 &&
         (!Array.isArray(existingRef.fallbackExecutors) || existingRef.fallbackExecutors.length === 0)
       ) {
-        normalizedChain = inheritedFallbacks;
+        normalizedChain = pruneFallbackSlotsMatchingPrimary(
+          residentTask.hostId,
+          {
+            hostId: resolved.channelId ? null : residentTask.hostId,
+            harness: resolved.harness,
+            channelId: resolved.channelId,
+            model: resolved.model,
+          },
+          inheritedFallbacks,
+        ).cleaned;
         existingRef.fallbackExecutors = normalizedChain;
         refChanged = true;
+      } else if (primaryChanged && Array.isArray(existingRef.fallbackExecutors)) {
+        const pruned = pruneFallbackSlotsMatchingPrimary(
+          residentTask.hostId,
+          {
+            hostId: resolved.channelId ? null : residentTask.hostId,
+            harness: resolved.harness,
+            channelId: resolved.channelId,
+            model: resolved.model,
+          },
+          existingRef.fallbackExecutors as ExecutorFallbackSlot[],
+        );
+        if (pruned.removedCount > 0) {
+          normalizedChain = pruned.cleaned;
+          existingRef.fallbackExecutors = normalizedChain;
+          refChanged = true;
+        }
       }
       if (typeof opts.autoPoolFallbackEnabled === 'boolean') {
         existingRef.autoPoolFallbackEnabled = opts.autoPoolFallbackEnabled;

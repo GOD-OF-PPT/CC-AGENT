@@ -40,6 +40,8 @@ import { SelfOptimizeWorkspace } from './selfopt/SelfOptimizeWorkspace';
 import {
   EMPTY_SELF_OPT_BUSY,
   formatDateTimeSafe,
+  getRotationSlotQuotaPoolKey,
+  inspectRotationSlotConflict,
   scrollSecondaryModalBodyToTop,
   type SelfOptBusyScopes,
   type SelfOptSubView,
@@ -1755,6 +1757,10 @@ export function AutomationsUsagePage({
       ...(primary.channelId ? [primary.channelId] : []),
       ...existingFallbacks.map((f) => f.channelId).filter((id): id is string => Boolean(id)),
     ]);
+    const usedPoolKeys = new Set<string>([
+      getRotationSlotQuotaPoolKey(primary, targetHostId),
+      ...existingFallbacks.map((f) => getRotationSlotQuotaPoolKey(f, targetHostId)),
+    ]);
 
     for (const ch of enabledChannels) {
       if (usedChannelIds.has(ch.id)) continue;
@@ -1772,7 +1778,7 @@ export function AutomationsUsagePage({
       }
     }
 
-    // Also consider healthy peer-host native subscriptions (e.g. Windows Antigravity when Mac Antigravity is primary)
+    // Prefer healthy native subscriptions in a DIFFERENT quota pool from primary & existing fallbacks
     for (const card of subscriptionCards) {
       if (card.channelId || !card.hostId) continue;
       if (projectHostIdsForRepo && projectHostIdsForRepo.size > 0 && !projectHostIdsForRepo.has(card.hostId)) {
@@ -1783,8 +1789,9 @@ export function AutomationsUsagePage({
       if (card.window5h?.status === 'exhausted' || card.windowWeekly?.status === 'exhausted') continue;
       const cat = resolveHarnessModels(effectiveCatalogs, card.hostId, cardH);
       const model = cat.defaultModel || 'gpt-5.4';
+      const candSlot = { hostId: card.hostId, harness: cardH, channelId: null, model };
       const key = `${card.hostId}::${cardH}::::${model}`;
-      if (!usedKeys.has(key)) {
+      if (!usedKeys.has(key) && !usedPoolKeys.has(getRotationSlotQuotaPoolKey(candSlot, targetHostId))) {
         return {
           ...(card.hostId !== targetHostId
             ? { hostId: card.hostId, hostName: card.hostName ?? hostById.get(card.hostId)?.name ?? null }
@@ -1859,6 +1866,9 @@ export function AutomationsUsagePage({
     const autoPoolEnabled = chain?.autoPoolFallbackEnabled ?? true;
     const primarySlot = chain?.slots?.[0];
     const effectiveNext = chain?.effectiveNext ?? null;
+    const duplicateFallbackCount = fallbacks.filter(
+      (slot) => inspectRotationSlotConflict(slot, primary, targetHostId) === 'duplicate_primary',
+    ).length;
 
     const persistFallbacks = (nextList: ExecutorFallbackSlot[], nextAutoPool = autoPoolEnabled) => {
       void onSaveChain({
@@ -1919,6 +1929,23 @@ export function AutomationsUsagePage({
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {duplicateFallbackCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  const cleaned = fallbacks.filter(
+                    (slot) =>
+                      inspectRotationSlotConflict(slot, primary, targetHostId) !== 'duplicate_primary',
+                  );
+                  persistFallbacks(cleaned, autoPoolEnabled);
+                }}
+              >
+                清理重复顺位 ({duplicateFallbackCount})
+              </Button>
+            )}
             <Button
               type="button"
               size="sm"
@@ -2049,18 +2076,25 @@ export function AutomationsUsagePage({
                 return { model: chosenModel, effort: chosenEffort };
               };
 
+              const slotConflict = inspectRotationSlotConflict(slot, primary, targetHostId);
+              const isDupPrimary = slotConflict === 'duplicate_primary';
+              const isSamePool = slotConflict === 'same_quota_pool';
+
               return (
                 <div
                   key={`${systemKey}_fb_${idx}`}
+                  data-testid={`rotation-slot-${systemKey}-${idx}`}
                   style={{
                     display: 'grid',
                     gap: 6,
                     padding: '7px 9px',
                     borderRadius: 6,
                     background: 'var(--panel)',
-                    border: slotHealth?.isActiveCandidate
-                      ? '1px solid var(--accent, var(--ink))'
-                      : '1px solid var(--hair)',
+                    border: isDupPrimary
+                      ? '1px solid var(--amber, var(--accent))'
+                      : slotHealth?.isActiveCandidate
+                        ? '1px solid var(--accent, var(--ink))'
+                        : '1px solid var(--hair)',
                     minWidth: 0,
                   }}
                 >
@@ -2078,16 +2112,27 @@ export function AutomationsUsagePage({
                       {slotHostName && (activeHosts.length > 1 || slot.hostId) && (
                         <Badge tone="default">主机 {slotHostName}</Badge>
                       )}
-                      {slotHealth && (
-                        <Badge tone={slotHealth.healthy ? 'green' : 'amber'}>
-                          {slotHealth.healthy
-                            ? slotHealth.usedPercent > 0
-                              ? `健康 · 已用 ${Math.round(slotHealth.usedPercent)}%`
-                              : '健康可用'
-                            : slotHealth.reason || `额度已满 (${Math.round(slotHealth.usedPercent)}%)`}
-                        </Badge>
+                      {isDupPrimary ? (
+                        <Badge tone="amber">与主模型重复 · 轮转将跳过</Badge>
+                      ) : (
+                        <>
+                          {slotHealth && (
+                            <Badge tone={slotHealth.healthy ? 'green' : 'amber'}>
+                              {slotHealth.healthy
+                                ? slotHealth.usedPercent > 0
+                                  ? `健康 · 已用 ${Math.round(slotHealth.usedPercent)}%`
+                                  : '健康可用'
+                                : slotHealth.reason || `额度已满 (${Math.round(slotHealth.usedPercent)}%)`}
+                            </Badge>
+                          )}
+                          {isSamePool && (
+                            <Badge tone="amber">同配额池 · 主模型耗尽时联动受限</Badge>
+                          )}
+                        </>
                       )}
-                      {slotHealth?.isActiveCandidate && <Badge tone="purple">当前接管顺位</Badge>}
+                      {!isDupPrimary && slotHealth?.isActiveCandidate && (
+                        <Badge tone="purple">当前接管顺位</Badge>
+                      )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                       <Button

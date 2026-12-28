@@ -210,6 +210,47 @@ export function normalizeDrainModeAndConcurrency(
     maxConcurrency: Math.max(2, Math.min(MAX_DRAIN_PARALLEL_CONCURRENCY, rawC)),
   };
 }
+
+export function rotationSlotExactKey(
+  slot: { hostId?: string | null; harness: string; channelId?: string | null; model: string },
+  defaultHostId?: string | null,
+): string {
+  const ch = slot.channelId?.trim() || null;
+  const hId = ch ? 'shared' : (slot.hostId?.trim() || defaultHostId?.trim() || '');
+  return `${hId}::${slot.harness.trim().toLowerCase()}::${ch ?? 'native'}::${slot.model.trim().toLowerCase()}`;
+}
+
+/**
+ * Removes fallback slots that duplicate the primary executor (e.g. after switching primary to
+ * a model that previously lived in the fallback chain) and deduplicates remaining slots.
+ */
+export function pruneFallbackSlotsMatchingPrimary(
+  defaultHostId: string | null | undefined,
+  primary: { hostId?: string | null; harness: string; channelId?: string | null; model: string } | null | undefined,
+  fallbacks: ReadonlyArray<ExecutorFallbackSlot>,
+): { cleaned: ExecutorFallbackSlot[]; removedCount: number } {
+  const primaryKey = primary?.model?.trim()
+    ? rotationSlotExactKey(primary, defaultHostId)
+    : null;
+  const seen = new Set<string>();
+  const cleaned: ExecutorFallbackSlot[] = [];
+  let removedCount = 0;
+  for (const fb of fallbacks) {
+    if (!fb || !fb.model?.trim()) {
+      removedCount++;
+      continue;
+    }
+    const key = rotationSlotExactKey(fb, defaultHostId);
+    if ((primaryKey && key === primaryKey) || seen.has(key)) {
+      removedCount++;
+      continue;
+    }
+    seen.add(key);
+    cleaned.push(fb);
+    if (cleaned.length >= 5) break;
+  }
+  return { cleaned, removedCount };
+}
 export const BROAD_DISCOVERY_COOLDOWN_MS = 18 * 3_600_000;
 export const MAX_PER_RUN_SPILLOVER_FINDINGS = 6;
 export const MAX_REVIEWER_DEFERRED_FINDINGS = 3;
@@ -1876,6 +1917,26 @@ export class ProjectSelfOptimizationEngine {
       const mergedInvariants = opts?.invariants
         ? { ...parseInvariants(existing.invariantsJson), ...opts.invariants }
         : undefined;
+      let resolvedFallbacksToWrite: ExecutorFallbackSlot[] | undefined;
+      if (opts?.fallbackExecutors !== undefined) {
+        resolvedFallbacksToWrite = pruneFallbackSlotsMatchingPrimary(
+          project.hostId,
+          null,
+          opts.fallbackExecutors,
+        ).cleaned;
+      } else if (primaryExecutor) {
+        const currentFallbacks = Array.isArray(existing.fallbackExecutorsJson)
+          ? (existing.fallbackExecutorsJson as ExecutorFallbackSlot[])
+          : [];
+        const pruned = pruneFallbackSlotsMatchingPrimary(
+          project.hostId,
+          primaryExecutor,
+          currentFallbacks,
+        );
+        if (pruned.removedCount > 0) {
+          resolvedFallbacksToWrite = pruned.cleaned;
+        }
+      }
       await this.db
         .update(projectOptimizationConfigs)
         .set({
@@ -1898,9 +1959,9 @@ export class ProjectSelfOptimizationEngine {
                   : null,
               }
             : {}),
-          ...(opts?.fallbackExecutors !== undefined
+          ...(resolvedFallbacksToWrite !== undefined
             ? {
-                fallbackExecutorsJson: sanitizePgValue(opts.fallbackExecutors) as ExecutorFallbackSlot[],
+                fallbackExecutorsJson: sanitizePgValue(resolvedFallbacksToWrite) as ExecutorFallbackSlot[],
               }
             : {}),
           ...(opts?.roleExecutors !== undefined

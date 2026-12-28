@@ -11,6 +11,7 @@ import {
   normalizeDrainModeAndConcurrency,
   parseGitNumstatOutput,
   parseGitUnifiedDiffOutput,
+  pruneFallbackSlotsMatchingPrimary,
   stripStructuredFindingsTags,
 } from '../src/learning/projectOptimizer.js';
 
@@ -1467,6 +1468,23 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
     expect(normalizeDrainModeAndConcurrency('serial', 3)).toEqual({ mode: 'serial', maxConcurrency: 1 });
     expect(normalizeDrainModeAndConcurrency('parallel', 9)).toEqual({ mode: 'parallel', maxConcurrency: 3 });
     expect(normalizeDrainModeAndConcurrency('parallel', 1)).toEqual({ mode: 'parallel', maxConcurrency: 2 });
+
+    // Primary-switch auto-dedup removes exact duplicates of new primary & internal duplicates
+    const prunedRes = pruneFallbackSlotsMatchingPrimary(
+      'hst_win',
+      { hostId: 'hst_win', harness: 'codex', channelId: null, model: 'gpt-6.2-sol' },
+      [
+        { harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'xhigh' },
+        { harness: 'codex', channelId: 'ch_hub', model: 'gpt-6.2-sol', effort: 'xhigh' },
+        { harness: 'codex', channelId: 'ch_hub', model: 'gpt-6.2-sol', effort: 'high' },
+        { harness: 'droid', channelId: 'ch_hugo', model: 'deepseek-v4.1-flash-1214', effort: 'max' },
+      ],
+    );
+    expect(prunedRes.removedCount).toBe(2);
+    expect(prunedRes.cleaned.map((s) => `${s.harness}:${s.channelId ?? 'native'}`)).toEqual([
+      'codex:ch_hub',
+      'droid:ch_hugo',
+    ]);
 
     const scopeWebA = extractFindingConflictScopes({
       filePaths: ['apps/web/src/features/automations/SelfOptTreeAndBacklog.tsx'],

@@ -1525,4 +1525,128 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     ).find((b) => b.textContent?.includes('策略与模型')) as HTMLButtonElement;
     expect(configTab.getAttribute('aria-selected')).toBe('true');
   });
+
+  it('flags duplicate-primary and same-quota-pool rotation slots, respects Antigravity dual pools, and provides 1-click duplicate cleanup', async () => {
+    const { inspectRotationSlotConflict } = await import('./selfopt/types');
+    expect(
+      inspectRotationSlotConflict(
+        { harness: 'codex', channelId: null, model: 'gpt-6.2-sol' },
+        { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol' },
+        'host_mac',
+      ),
+    ).toBe('duplicate_primary');
+    expect(
+      inspectRotationSlotConflict(
+        { harness: 'codex', channelId: null, model: 'gpt-5.4' },
+        { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol' },
+        'host_mac',
+      ),
+    ).toBe('same_quota_pool');
+    // Antigravity Gemini vs Claude/GPT are separate quota pools!
+    expect(
+      inspectRotationSlotConflict(
+        { harness: 'antigravity', channelId: null, model: 'claude-opus-4-6' },
+        { hostId: 'host_mac', harness: 'antigravity', channelId: null, model: 'gemini-4-carbon' },
+        'host_mac',
+      ),
+    ).toBe('ok');
+
+    const updateResSpy = vi.spyOn(learningsApi, 'updateResidentExecutor').mockResolvedValue({
+      provisioned: true,
+      project: makeBaseSelfOpt().project,
+      task: makeBaseSelfOpt().task,
+      automation: makeBaseSelfOpt().automation,
+      rotationChain: {
+        fallbackExecutors: [
+          { harness: 'codex', channelId: 'ch_hub', channelName: 'hub', model: 'gpt-6.2-sol', effort: 'xhigh' },
+        ],
+        autoPoolFallbackEnabled: true,
+        slots: [],
+        effectiveNext: null,
+      },
+      nextAuditDimension: makeBaseSelfOpt().nextAuditDimension,
+      learningCounts: makeBaseSelfOpt().projectLearningCounts,
+    } as never);
+
+    const so = makeBaseSelfOpt({
+      task: {
+        ...makeBaseSelfOpt().task!,
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effectiveHarness: 'codex',
+        effectiveModel: 'gpt-6.2-sol',
+      },
+      rotationChain: {
+        fallbackExecutors: [
+          { harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'xhigh' },
+          { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          { harness: 'codex', channelId: 'ch_hub', channelName: 'hub', model: 'gpt-6.2-sol', effort: 'xhigh' },
+        ],
+        autoPoolFallbackEnabled: true,
+        slots: [
+          { slotIndex: 0, role: 'primary', hostId: 'host_mac', hostName: 'MacBook-Pro', harness: 'codex', channelId: null, channelName: null, model: 'gpt-6.2-sol', effort: 'xhigh', healthy: true, usedPercent: 15, reason: null, isActiveCandidate: true },
+          { slotIndex: 1, role: 'fallback', hostId: 'host_mac', hostName: 'MacBook-Pro', harness: 'codex', channelId: null, channelName: null, model: 'gpt-6.2-sol', effort: 'xhigh', healthy: true, usedPercent: 15, reason: null, isActiveCandidate: false },
+          { slotIndex: 2, role: 'fallback', hostId: 'host_mac', hostName: 'MacBook-Pro', harness: 'codex', channelId: null, channelName: null, model: 'gpt-5.4', effort: 'high', healthy: true, usedPercent: 15, reason: null, isActiveCandidate: false },
+          { slotIndex: 3, role: 'fallback', hostId: 'host_mac', hostName: 'MacBook-Pro', harness: 'codex', channelId: 'ch_hub', channelName: 'hub', model: 'gpt-6.2-sol', effort: 'xhigh', healthy: true, usedPercent: 0, reason: null, isActiveCandidate: false },
+        ],
+        effectiveNext: null,
+      },
+    });
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        rotationChain: so.rotationChain,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const configSubTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('策略与模型')) as HTMLButtonElement;
+    await act(async () => {
+      configSubTab.click();
+    });
+
+    // Slot #2 (idx 0) shows duplicate warning; Slot #3 (idx 1) shows same-quota-pool warning; Slot #4 (idx 2) is clean
+    const slot0 = container.querySelector('[data-testid="rotation-slot-resident-0"]')!;
+    const slot1 = container.querySelector('[data-testid="rotation-slot-resident-1"]')!;
+    const slot2 = container.querySelector('[data-testid="rotation-slot-resident-2"]')!;
+    expect(slot0.textContent).toContain('与主模型重复 · 轮转将跳过');
+    expect(slot1.textContent).toContain('同配额池 · 主模型耗尽时联动受限');
+    expect(slot2.textContent).not.toContain('与主模型重复');
+    expect(slot2.textContent).not.toContain('同配额池');
+
+    // Clicking 清理重复顺位 (1) removes only the exact-duplicate slot #2
+    const cleanBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('清理重复顺位 (1)'),
+    ) as HTMLButtonElement;
+    expect(cleanBtn).toBeTruthy();
+    await act(async () => {
+      cleanBtn.click();
+    });
+    expect(updateResSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fallbackExecutors: [
+          expect.objectContaining({ harness: 'codex', channelId: null, model: 'gpt-5.4' }),
+          expect.objectContaining({ harness: 'codex', channelId: 'ch_hub', model: 'gpt-6.2-sol' }),
+        ],
+      }),
+    );
+  });
 });
