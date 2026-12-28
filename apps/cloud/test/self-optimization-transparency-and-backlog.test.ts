@@ -431,8 +431,8 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
                   {
                     ok: true,
                     data:
-                      p.action === 'merge'
-                        ? { action: 'merge', mergedHead: mockMergedSha, commitSha: mockMergedSha }
+                      p.action === 'merge' || p.action === 'guarded_merge'
+                        ? { action: 'merge', mergedHead: mockMergedSha, commitSha: mockMergedSha, cleaned: true }
                         : { action: 'discard', cleaned: true },
                   },
                   { id: frame.id },
@@ -1041,7 +1041,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           if (frame.type === 'git.worktree.finish') {
             ws.send(
               JSON.stringify(
-                createWSFrame('git.response', { ok: true, data: { action: 'discard' } }, { id: frame.id }),
+                createWSFrame('git.response', { ok: true, data: { action: 'discard', cleaned: true } }, { id: frame.id }),
               ),
             );
             return;

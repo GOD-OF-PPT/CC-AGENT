@@ -383,7 +383,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { action: p.action, mergedHead: 'feed9999aaaa' } },
+                  { ok: true, data: { action: p.action, mergedHead: 'feed9999aaaa', cleaned: true } },
                   { id: frame.id },
                 ),
               ),

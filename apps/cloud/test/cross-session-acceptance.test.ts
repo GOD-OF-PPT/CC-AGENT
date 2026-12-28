@@ -447,6 +447,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
                     action: p.action,
                     commitSha: 'a1b2c3d',
                     mergedHead: 'f9e8d7c',
+                    cleaned: true,
                     pushed: Boolean(p.push),
                     pushedBranch: 'main',
                     deployed: Boolean(p.deployCommand),
