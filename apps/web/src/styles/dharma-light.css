@@ -1445,7 +1445,8 @@
     transform: none !important;
   }
 
-  .dharma-muyu-root.is-collapsed {
+  .dharma-muyu-root.is-collapsed,
+  .dharma-muyu-root.is-lifted.is-collapsed {
     bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 8px - var(--dharma-drag-y, 0px));
   }
 
@@ -1565,7 +1566,7 @@
   .dharma-muyu-controls {
     bottom: 74px;
     right: 0;
-    gap: 8px;
+    gap: 14px;
   }
 
   .dharma-muyu-controls.is-controls-align-left {
@@ -1632,10 +1633,10 @@
 
   .dharma-muyu-pill {
     position: relative;
-    width: 32px;
-    height: 32px;
-    min-width: 32px;
-    min-height: 32px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0;
     border-radius: 999px;
     justify-content: center;
@@ -1644,12 +1645,6 @@
 
   .dharma-muyu-pill-label {
     display: none;
-  }
-
-  .dharma-muyu-pill::before {
-    content: '';
-    position: absolute;
-    inset: -6px 0;
   }
 
   .dharma-chapter-seal {
@@ -1677,7 +1672,7 @@
   .dharma-muyu-ctrl-btn::before {
     content: '';
     position: absolute;
-    inset: -6px -4px;
+    inset: -7px;
   }
 
   .dharma-muyu-ctrl-btn svg {

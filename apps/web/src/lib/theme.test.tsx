@@ -762,6 +762,25 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
 
       const railBg = parseColor('var(--rail)', tokens);
 
+      const primary = resolvePropsForTailSelectors(mode, preset, new Set(['.cc-sidebar-primary-cta']));
+      const hovered = resolvePropsForTailSelectors(
+        mode,
+        preset,
+        new Set(['.cc-sidebar-primary-cta', '.cc-sidebar-primary-cta:hover']),
+        (media) => media === null || media === '(hover: hover)',
+      );
+      for (const [state, button] of [['default', primary], ['hover', hovered]] as const) {
+        const bg = compositeOver(parseColor(button.background!, tokens), railBg);
+        const ratio = contrastRatio(parseColor(button.color!, tokens), bg);
+        expect(ratio, `${preset}/${mode} create conversation ${state} (${ratio.toFixed(2)}:1)`).toBeGreaterThanOrEqual(4.5);
+      }
+      const codeBg = parseColor('var(--well)', tokens);
+      for (const selector of ['.hljs-title', '.hljs-keyword', '.hljs-string', '.hljs-number', '.hljs-variable']) {
+        const syntax = resolvePropsForTailSelectors(mode, preset, new Set([selector]));
+        const ratio = contrastRatio(parseColor(syntax.color!, tokens), codeBg);
+        expect(ratio, `${preset}/${mode} ${selector} on --well (${ratio.toFixed(2)}:1)`).toBeGreaterThanOrEqual(4.5);
+      }
+
       // Empty Kanban column (.cc-kanban-col.is-empty: 58% --surface over .v3-modal-card --bg)
       const modalCardProps = resolvePropsForTailSelectors(mode, preset, new Set(['.v3-modal-card']));
       const modalBg = parseColor(modalCardProps.background!, tokens);
