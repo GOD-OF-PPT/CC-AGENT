@@ -25,7 +25,13 @@ import {
   type TaskItem,
 } from '../../lib/api';
 import { Composer } from './Composer';
-import { loadThreadTextAndChips, saveThreadTextAndChips } from './composer/composerDraftStore';
+import {
+  loadThreadAttachments,
+  loadThreadTextAndChips,
+  saveThreadAttachmentsDebounced,
+  saveThreadAttachmentsImmediate,
+  saveThreadTextAndChips,
+} from './composer/composerDraftStore';
 import { ThreadSidebar } from './ThreadSidebar';
 import { buildUnifiedSessions } from './sessionGrouping';
 
@@ -408,6 +414,106 @@ describe('Send button feedback & Archive session regressions', () => {
     const cancel = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent === '取消')!;
     act(() => cancel.click());
     expect(input.value).toBe('续聊草稿');
+    act(() => root.unmount());
+  });
+
+  it.each(['append', 'replace', 'fail'] as const)('isolates a late forced takeover receipt from newer attachments: %s', async (scenario) => {
+    mockWorkspace();
+    const a: ExternalSessionItem = {
+      id: 'draft-' + scenario, externalId: 'local-a', hostId: HOST.id, harness: 'codex', title: '本地 A',
+      cwd: PROJECT.repoPath, activeWriting: false, updatedAt: NOW_ISO, syncedAt: NOW_ISO,
+    };
+    const b = { ...a, id: 'other-' + scenario, externalId: 'local-b', title: '本地 B' };
+    const keyA = 'ext:' + a.id;
+    const keyB = 'ext:' + b.id;
+    const oldFile = { id: 'old', name: 'old.txt', mimeType: 'text/plain', size: 1, dataBase64: 'QQ==' };
+    const newFile = scenario === 'replace'
+      ? { ...oldFile, dataBase64: 'Qg==' }
+      : { ...oldFile, id: 'new', name: 'new.txt', dataBase64: 'Qg==' };
+    const otherFile = { ...oldFile, id: 'other', name: 'other.txt' };
+    saveThreadTextAndChips(keyA, '提交 A', []);
+    saveThreadAttachmentsImmediate(keyA, [oldFile]);
+    saveThreadTextAndChips(keyB, '保留 B', []);
+    saveThreadAttachmentsImmediate(keyB, [otherFile]);
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(tasksApi, 'detail').mockResolvedValue({
+      task: TASK_A, sessions: [], events: [], approvals: [], comments: [], artifacts: [], switches: [],
+    });
+    vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [a, b] });
+    vi.spyOn(externalApi, 'preview').mockImplementation(async id => ({
+      item: id === a.id ? a : b, projectId: PROJECT.id, online: true, messages: [],
+    }));
+    let complete!: () => void;
+    const takeover = vi.spyOn(externalApi, 'takeover')
+      .mockRejectedValueOnce(new ApiError(409, '桌面写入中'))
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        complete = () => scenario === 'fail'
+          ? reject(new ApiError(503, '宿主机离线'))
+          : resolve({ ok: true, taskId: TASK_A.id, sessionId: 's1', harness: 'codex', externalThreadId: a.externalId });
+      }));
+    const root = createRoot(container);
+    await act(async () => root.render(<App />));
+    const click = async (selector: string) => act(async () => container.querySelector<HTMLElement>(selector)!.click());
+    await click('button[aria-label="发送"]');
+    await act(async () => Array.from(document.body.querySelectorAll('button')).find(button => button.textContent === '强制原地续聊')!.click());
+    expect(takeover).toHaveBeenCalledTimes(2);
+    expect(takeover.mock.calls[1][1]?.attachments?.map(file => file.name)).toEqual(['old.txt']);
+    await click('.v5-mobile-menu-btn');
+    await click('.v3-thread-row[aria-label*="本地 B"]');
+    expect(container.querySelector<HTMLTextAreaElement>('.cc-composer-input')?.value).toBe('保留 B');
+    saveThreadAttachmentsDebounced(keyA, scenario === 'append' ? [oldFile, newFile] : [newFile]);
+    await act(async () => complete());
+    expect(await loadThreadAttachments(keyA)).toEqual([newFile]);
+    expect(loadThreadTextAndChips(keyA).prompt).toBe(scenario === 'fail' ? '提交 A' : '');
+    expect(await loadThreadAttachments(keyB)).toEqual([otherFile]);
+    expect(loadThreadTextAndChips(keyB).prompt).toBe('保留 B');
+    expect(container.querySelector<HTMLTextAreaElement>('.cc-composer-input')?.value).toBe('保留 B');
+    await click('.v5-mobile-menu-btn');
+    await click('.v3-thread-row[aria-label*="本地 A"]');
+    expect(container.querySelector<HTMLTextAreaElement>('.cc-composer-input')?.value).toBe(scenario === 'fail' ? '提交 A' : '');
+    expect(container.textContent).toContain(newFile.name);
+    act(() => root.unmount());
+  });
+
+  it('restores the failed message without replacing an attachment added after optimistic clear', async () => {
+    mockWorkspace();
+    const first = { ...TASK_A, id: 'draft-send', status: 'completed' as const };
+    const other = { ...TASK_B, id: 'other-send' };
+    const keyA = 'task:' + first.id;
+    const keyB = 'task:' + other.id;
+    const original = { id: 'first', name: 'first.txt', mimeType: 'text/plain', size: 1, dataBase64: 'QQ==' };
+    const replacement = { ...original, id: 'later', name: 'later.txt', dataBase64: 'Qg==' };
+    saveThreadTextAndChips(keyA, '提交前的指令', []);
+    saveThreadAttachmentsImmediate(keyA, [original]);
+    saveThreadTextAndChips(keyB, '另一条草稿', []);
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [first, other] });
+    vi.spyOn(tasksApi, 'detail').mockImplementation(async id => ({
+      task: id === first.id ? first : other,
+      sessions: [], events: [], approvals: [], comments: [], artifacts: [], switches: [],
+    }));
+    vi.spyOn(tasksApi, 'updateLifecycle').mockResolvedValue(other);
+    let rejectSend!: () => void;
+    const send = vi.spyOn(tasksApi, 'sendMessage').mockImplementation(() => new Promise((_, reject) => {
+      rejectSend = () => reject(new ApiError(503, '宿主机离线'));
+    }));
+    const root = createRoot(container);
+    await act(async () => root.render(<App />));
+    const click = async (selector: string) => act(async () => container.querySelector<HTMLElement>(selector)!.click());
+    await click('button[aria-label="发送"]');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await loadThreadAttachments(keyA)).toEqual([]);
+    await click('.v5-mobile-menu-btn');
+    await click('.v3-thread-row[aria-label*="Beta 活跃会话"]');
+    saveThreadAttachmentsDebounced(keyA, [replacement]);
+    await act(async () => rejectSend());
+    expect(await loadThreadAttachments(keyA)).toEqual([replacement]);
+    expect(loadThreadTextAndChips(keyA).prompt).toBe('提交前的指令');
+    expect(loadThreadTextAndChips(keyB).prompt).toBe('另一条草稿');
+    expect(container.querySelector<HTMLTextAreaElement>('.cc-composer-input')?.value).toBe('另一条草稿');
+    await click('.v5-mobile-menu-btn');
+    await click('.v3-thread-row[aria-label*="Alpha 会话"]');
+    expect(container.textContent).toContain('later.txt');
+    expect(container.querySelector<HTMLTextAreaElement>('.cc-composer-input')?.value).toBe('提交前的指令');
     act(() => root.unmount());
   });
 

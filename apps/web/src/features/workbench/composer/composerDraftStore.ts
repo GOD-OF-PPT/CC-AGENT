@@ -220,18 +220,11 @@ async function writeAttachmentsToIdb(
   threadKey: string,
   attachments: ComposerAttachment[],
 ): Promise<void> {
-  const pruneEmptyMemoryTombstone = () => {
-    if (
-      attachments.length === 0 &&
-      memoryAttachments.get(threadKey)?.length === 0 &&
-      !pendingWritePayloads.has(threadKey)
-    ) {
-      memoryAttachments.delete(threadKey);
-    }
-  };
   const db = await openDraftDb();
-  if (!db) {
-    pruneEmptyMemoryTombstone();
+  if (!db) return;
+  // An older open request can finish after a newer save or clear. Only the newest snapshot may write.
+  if (memoryAttachments.get(threadKey) !== attachments) {
+    db.close();
     return;
   }
   await new Promise<void>((resolve) => {
@@ -245,7 +238,6 @@ async function writeAttachmentsToIdb(
         store.put(attachments, threadKey);
       }
       tx.oncomplete = () => {
-        pruneEmptyMemoryTombstone();
         db.close();
         resolve();
       };
@@ -260,31 +252,35 @@ async function writeAttachmentsToIdb(
   });
 }
 
+export function readThreadAttachmentsSnapshot(threadKey: string): ComposerAttachment[] | undefined {
+  const snapshot = memoryAttachments.get(threadKey);
+  return snapshot && [...snapshot];
+}
+
 export async function loadThreadAttachments(threadKey: string): Promise<ComposerAttachment[]> {
   if (!threadKey) return [];
-  const inMem = memoryAttachments.get(threadKey);
-  if (inMem !== undefined) {
-    return [...inMem];
-  }
+  const inMem = readThreadAttachmentsSnapshot(threadKey);
+  if (inMem !== undefined) return inMem;
   const db = await openDraftDb();
-  if (!db) return [];
+  if (!db) return readThreadAttachmentsSnapshot(threadKey) ?? [];
   return new Promise<ComposerAttachment[]>((resolve) => {
     try {
       const tx = db.transaction(IDB_STORE, 'readonly');
       const req = tx.objectStore(IDB_STORE).get(threadKey);
       req.onsuccess = () => {
-        const res = Array.isArray(req.result) ? (req.result as ComposerAttachment[]) : [];
+        const res = memoryAttachments.get(threadKey) ??
+          (Array.isArray(req.result) ? (req.result as ComposerAttachment[]) : []);
         memoryAttachments.set(threadKey, res);
         db.close();
         resolve([...res]);
       };
       req.onerror = () => {
         db.close();
-        resolve([]);
+        resolve(readThreadAttachmentsSnapshot(threadKey) ?? []);
       };
     } catch {
       db.close();
-      resolve([]);
+      resolve(readThreadAttachmentsSnapshot(threadKey) ?? []);
     }
   });
 }
@@ -301,12 +297,9 @@ export function saveThreadAttachmentsImmediate(
     debounceTimers.delete(threadKey);
   }
   pendingWritePayloads.delete(threadKey);
-  if (attachments.length === 0) {
-    memoryAttachments.delete(threadKey);
-  } else {
-    memoryAttachments.set(threadKey, [...attachments]);
-  }
-  void writeAttachmentsToIdb(threadKey, attachments);
+  const snapshot = [...attachments];
+  memoryAttachments.set(threadKey, snapshot);
+  void writeAttachmentsToIdb(threadKey, snapshot);
 }
 
 export function saveThreadAttachmentsDebounced(
@@ -315,12 +308,8 @@ export function saveThreadAttachmentsDebounced(
 ): void {
   if (!threadKey) return;
   ensureFlushListeners();
-  if (attachments.length === 0) {
-    memoryAttachments.delete(threadKey);
-  } else {
-    memoryAttachments.set(threadKey, [...attachments]);
-  }
   const snapshot = [...attachments];
+  memoryAttachments.set(threadKey, snapshot);
   pendingWritePayloads.set(threadKey, snapshot);
   const existingTimer = debounceTimers.get(threadKey);
   if (existingTimer !== undefined) {
@@ -336,13 +325,6 @@ export function saveThreadAttachmentsDebounced(
 
 export function clearThreadFullDraft(threadKey: string): void {
   if (!threadKey) return;
-  const existingTimer = debounceTimers.get(threadKey);
-  if (existingTimer !== undefined) {
-    clearTimeout(existingTimer);
-    debounceTimers.delete(threadKey);
-  }
-  pendingWritePayloads.delete(threadKey);
-  memoryAttachments.set(threadKey, []);
   saveThreadTextAndChips(threadKey, '', []);
-  void writeAttachmentsToIdb(threadKey, []);
+  saveThreadAttachmentsImmediate(threadKey, []);
 }

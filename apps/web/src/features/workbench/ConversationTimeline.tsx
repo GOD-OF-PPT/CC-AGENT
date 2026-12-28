@@ -3030,7 +3030,6 @@ export function ConversationTimeline({
     threadKey: string;
     prevScrollHeight: number;
     anchor: ReadingAnchor;
-    prevBlockCount: number;
     prevFirstBlockId: string | null;
   } | null>(null);
 
@@ -3145,7 +3144,6 @@ export function ConversationTimeline({
           threadKey,
           prevScrollHeight: el.scrollHeight,
           anchor: captureReadingAnchor(el),
-          prevBlockCount: visibleBlocksRef.current.length,
           prevFirstBlockId: visibleBlocksRef.current[0]?.id ?? null,
         };
         prependSnapshotRef.current = capturedSnap;
@@ -3196,7 +3194,8 @@ export function ConversationTimeline({
       return;
     }
     const curFirstId = visibleBlocks[0]?.id ?? null;
-    if (visibleBlocks.length <= snap.prevBlockCount && curFirstId === snap.prevFirstBlockId) {
+    // A live tail arrival is not a page prepend. Keep the request's anchor until the head changes.
+    if (curFirstId === snap.prevFirstBlockId) {
       if (loadingMoreHistory && scrollRef.current) {
         restoreReadingAnchor(scrollRef.current, snap.anchor);
       }
@@ -3229,6 +3228,13 @@ export function ConversationTimeline({
       const curTop = el.scrollTop;
       const movedUp = curTop < prevTop;
       prevTop = curTop;
+      const snap = prependSnapshotRef.current;
+      if (snap?.threadKey === threadKey) {
+        // Scrolling while the request is in flight supersedes the original reading position.
+        snap.anchor = captureReadingAnchor(el);
+        snap.prevScrollHeight = el.scrollHeight;
+        return;
+      }
       if (
         !hasSettledThreadRef.current ||
         suspendFollowRef.current ||
@@ -3306,7 +3312,7 @@ export function ConversationTimeline({
       el.removeEventListener('touchmove', onTouchMove);
       el.removeEventListener('touchend', onTouchEnd);
     };
-  }, [scrollRef, onLoadMoreHistory, hasMoreHistory, loadingMoreHistory, triggerLoadMore]);
+  }, [scrollRef, threadKey, onLoadMoreHistory, hasMoreHistory, loadingMoreHistory, triggerLoadMore]);
 
   const [jumpMissNotice, setJumpMissNotice] = useState<string | null>(null);
   const [brokenImgKeys, setBrokenImgKeys] = useState<Record<string, boolean>>({});

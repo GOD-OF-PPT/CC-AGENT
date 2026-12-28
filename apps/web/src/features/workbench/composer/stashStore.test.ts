@@ -54,6 +54,7 @@ describe('Phase 3 multi-slot stashStore', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('supports LIFO multi-slot pushing, selective take, individual delete, and max-slot capping', () => {
@@ -336,6 +337,49 @@ describe('Phase 3 multi-slot stashStore', () => {
     const afterHeal = pushThreadStash(swapKey, { prompt: 'replacement draft 2', chips: [] });
     expect(afterHeal.map((s) => s.prompt)).toEqual(['replacement draft 2', 'replacement draft 1']);
     expect(swapStorage.getItem(`${LEGACY_STASH_PREFIX}${swapKey}`)).toBeNull();
+  });
+
+  it('lets the latest attachment snapshot win when IndexedDB opens or reads finish out of order', async () => {
+    const key = 'ext:delayed-idb';
+    const oldFile = { id: 'a', name: 'a.txt', mimeType: 'text/plain', size: 1, dataBase64: 'QQ==' };
+    const newFile = { ...oldFile, dataBase64: 'Qg==' };
+    const put = vi.fn();
+    const remove = vi.fn();
+    const read = { result: [oldFile], onsuccess: vi.fn() };
+    const db = {
+      close: vi.fn(),
+      transaction: () => ({
+        objectStore: () => ({ put, delete: remove, get: () => read }),
+      }),
+    };
+    const opens: Array<{ result: typeof db; onsuccess: () => void }> = [];
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        const request = { result: db, onsuccess: vi.fn() };
+        opens.push(request);
+        return request;
+      },
+    });
+    const loading = loadThreadAttachments(key);
+    opens[0].onsuccess();
+    await Promise.resolve();
+    saveThreadAttachmentsImmediate(key, [oldFile]);
+    saveThreadAttachmentsDebounced(key, [newFile]);
+    flushPendingAttachmentDrafts();
+    opens[2].onsuccess();
+    opens[1].onsuccess();
+    await Promise.resolve();
+    read.onsuccess();
+    expect(await loading).toEqual([newFile]);
+    expect(put.mock.calls).toEqual([[[newFile], key]]);
+    saveThreadAttachmentsImmediate(key, [oldFile]);
+    clearThreadFullDraft(key);
+    opens[4].onsuccess();
+    opens[3].onsuccess();
+    await Promise.resolve();
+    expect(remove).toHaveBeenCalledWith(key);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(await loadThreadAttachments(key)).toEqual([]);
   });
 
   it('supports fake-timer debounced attachment persistence, immediate flush, and cross-session failed-send rollback under QuotaExceededError', async () => {

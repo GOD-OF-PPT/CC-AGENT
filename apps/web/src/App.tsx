@@ -373,6 +373,8 @@ export function App() {
   const hasAutoSelectedRef = useRef(false);
 
   const selectedTaskId = selection.kind === 'task' ? selection.id : null;
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
   const selectedTaskIdRef = useRef<string | null>(null);
   selectedTaskIdRef.current = selectedTaskId;
   const taskDetailRef = useRef<TaskDetailResponse | null>(null);
@@ -445,6 +447,7 @@ export function App() {
   );
 
   const updateSelection = useCallback((next: WorkbenchSelection) => {
+    selectionRef.current = next;
     selectedTaskIdRef.current = next.kind === 'task' ? next.id : null;
     setDetailError(null);
     if (next.kind === 'task') {
@@ -2490,9 +2493,11 @@ export function App() {
       setTakeoverConflict(null);
       onConfirmed?.();
       hasAutoSelectedRef.current = true;
-      updateSelection({ kind: 'task', id: res.taskId });
+      if (selectionRef.current.kind === 'external' && selectionRef.current.id === ext.id) {
+        updateSelection({ kind: 'task', id: res.taskId });
+      }
       await refreshWorkspace();
-      await refreshTaskDetail(res.taskId);
+      if (selectedTaskIdRef.current === res.taskId) await refreshTaskDetail(res.taskId);
       return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {

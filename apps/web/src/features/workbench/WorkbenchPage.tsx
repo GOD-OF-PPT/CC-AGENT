@@ -146,9 +146,9 @@ import {
   formatCodexAsyncQuestionReply,
 } from './timeline/structuredTools';
 import {
-  clearThreadFullDraft,
   loadThreadAttachments,
   loadThreadTextAndChips,
+  readThreadAttachmentsSnapshot,
   saveThreadAttachmentsDebounced,
   saveThreadAttachmentsImmediate,
   saveThreadTextAndChips,
@@ -1891,47 +1891,58 @@ export function WorkbenchPage({
   }): Promise<boolean> {
     const submitThreadKey = threadDraftKey;
     const isStillOnSubmitThread = () => prevDraftKeyRef.current === submitThreadKey;
+    const currentPrompt = opts.promptOverride ?? prompt;
+    const currentDraft = () => {
+      if (isStillOnSubmitThread() && attachmentsOwnerKeyRef.current === submitThreadKey) return liveDraftRef.current;
+      return {
+        ...loadThreadTextAndChips(submitThreadKey),
+        attachments: readThreadAttachmentsSnapshot(submitThreadKey),
+      };
+    };
     const clearSubmittedDraft = () => {
-      if (isStillOnSubmitThread()) {
-        const current = liveDraftRef.current;
-        if (current.prompt !== prompt && current.prompt !== opts.promptOverride) return;
-        if (current.chips !== chips || current.attachments !== attachments) return;
-      } else {
-        const saved = loadThreadTextAndChips(submitThreadKey);
-        if (saved.prompt !== prompt || JSON.stringify(saved.chips) !== JSON.stringify(chips)) return;
+      const current = currentDraft();
+      const clearText = current.prompt === prompt || current.prompt === currentPrompt;
+      const clearChips = JSON.stringify(current.chips) === JSON.stringify(chips);
+      if (clearText || clearChips) {
+        saveThreadTextAndChips(submitThreadKey, clearText ? '' : current.prompt, clearChips ? [] : current.chips);
+        if (isStillOnSubmitThread()) {
+          if (clearText) setPrompt('');
+          if (clearChips) setChips([]);
+        }
       }
-      clearThreadFullDraft(submitThreadKey);
-      if (isStillOnSubmitThread()) {
-        setPrompt('');
-        setChips([]);
-        setAttachments([]);
-      }
+
+      if (!current.attachments?.length || !attachments.length) return;
+      const submitted = new Map(attachments.map((file) => [file.id, file]));
+      const remaining = current.attachments.filter((file) => {
+        const sent = submitted.get(file.id);
+        return !sent || file.name !== sent.name || file.mimeType !== sent.mimeType ||
+          file.dataBase64 !== sent.dataBase64;
+      });
+      if (remaining.length === current.attachments.length) return;
+      saveThreadAttachmentsImmediate(submitThreadKey, remaining);
+      if (attachmentsOwnerKeyRef.current === submitThreadKey) setAttachments(remaining);
     };
     const restoreSubmittedDraft = (
       p: string,
       c: ComposerChipItem[],
       a: ComposerAttachment[],
     ) => {
+      const current = currentDraft();
+      if (current.prompt || current.chips.length) {
+        if (isStillOnSubmitThread()) showTransientNotice('上一条发送失败，已保留正在输入的新内容');
+        return;
+      }
+      saveThreadTextAndChips(submitThreadKey, p, c);
       if (isStillOnSubmitThread()) {
-        const hasNewUserInput = Boolean(promptRef.current.trim() || chipsRef.current.length > 0 || liveDraftRef.current.attachments.length);
-        if (hasNewUserInput) {
-          showTransientNotice('上一条发送失败；已保留你当前正在输入的新内容，未强行覆盖');
-          return;
-        }
-        saveThreadTextAndChips(submitThreadKey, p, c);
-        saveThreadAttachmentsImmediate(submitThreadKey, a);
         setPrompt(p);
         setChips(c);
-        setAttachments(a);
-      } else {
-        const saved = loadThreadTextAndChips(submitThreadKey);
-        if (saved.prompt || saved.chips.length) return;
-        saveThreadTextAndChips(submitThreadKey, p, c);
+      }
+      if (current.attachments?.length === 0 && a.length > 0) {
         saveThreadAttachmentsImmediate(submitThreadKey, a);
+        if (attachmentsOwnerKeyRef.current === submitThreadKey) setAttachments(a);
       }
     };
 
-    const currentPrompt = opts.promptOverride ?? prompt;
     const applyPlanForHarness = (
       text: string,
       targetHarness: HarnessKind,

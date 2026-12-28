@@ -121,6 +121,63 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
     vi.useRealTimers();
   });
 
+  it.each([false, true])('keeps the paging anchor through a tail arrival and older history, user moved: %s', async (moves) => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const blocks = [...makePair(2), ...makePair(3), ...makePair(4)];
+    let complete!: () => void;
+    const load = vi.fn(() => new Promise<boolean>((resolve) => {
+      complete = () => resolve(true);
+    }));
+    const show = (items: TimelineBlock[], loadingMoreHistory = false) => act(() => root.render(
+      <ConversationTimeline
+        blocks={items}
+        threadKey="task:delayed"
+        viewMode="showAll"
+        harness="codex"
+        hasMoreHistory
+        loadingMoreHistory={loadingMoreHistory}
+        onLoadMoreHistory={load}
+        emptyText=""
+        onOpenFilePath={vi.fn()}
+        onZoomImage={vi.fn()}
+      />,
+    ));
+    show(blocks);
+    const el = container.querySelector<HTMLDivElement>('.v3-timeline-scroll')!;
+    const nodes = () => Array.from(el.querySelectorAll<HTMLElement>('[data-block-id]'));
+    Object.defineProperties(el, {
+      scrollHeight: { get: () => nodes().length * 100 },
+      clientHeight: { get: () => 180 },
+    });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const top = this === el ? 0 : nodes().indexOf(this) * 100 - el.scrollTop;
+      return { top, bottom: top + 100, height: 100 } as DOMRect;
+    });
+    const scrollTo = (top: number) => act(() => {
+      el.scrollTop = top;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    scrollTo(420);
+    scrollTo(120);
+    expect(load).toHaveBeenCalledTimes(1);
+    show(blocks, true);
+    const updated = [...blocks, ...makePair(5)];
+    show(updated, true);
+    if (moves) scrollTo(246);
+    const top = moves ? 246 : 120;
+    expect(el.scrollTop).toBe(top);
+    await act(async () => {
+      complete();
+      show([...makePair(0), ...makePair(1), ...updated]);
+    });
+    expect(Math.abs(el.scrollTop - (top + 400))).toBeLessThanOrEqual(2);
+    expect(container.querySelector('.v3-jump-bottom-btn')?.textContent).toContain('1 条新消息');
+    expect(container.querySelectorAll('.v3-unread-marker')).toHaveLength(1);
+    act(() => root.unmount());
+  });
+
   it('triggers onLoadMoreHistory on upward scroll/wheel/button, preserves scrollTop anchor without unread false alarm, and still tracks tail appends', async () => {
     let mockScrollHeight = 600;
     const mockClientHeight = 300;

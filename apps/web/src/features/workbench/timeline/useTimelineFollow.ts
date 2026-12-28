@@ -316,7 +316,11 @@ export function useTimelineFollow(params: {
       touchStartY = null;
     };
     const onScroll = () => {
-      if (suspendFollowRef?.current || restoringRef.current) return;
+      if (restoringRef.current) return;
+      if (suspendFollowRef?.current) {
+        if (!followingRef.current) anchorRef.current = captureReadingAnchor(el);
+        return;
+      }
       const curTop = el.scrollTop;
       const scrolledUp = curTop < lastScrollTopRef.current - 4;
       lastScrollTopRef.current = curTop;
