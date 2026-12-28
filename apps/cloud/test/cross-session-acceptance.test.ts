@@ -3,7 +3,7 @@ import { eq, inArray } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { tasks } from '../src/db/schema.js';
+import { tasks, teamTemplates } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { formatPromptWithChips } from '../src/sessions/service.js';
 import { DEFAULT_CODING_TEAM_ID, TeamService } from '../src/teams/routes.js';
@@ -628,6 +628,36 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     expect((await apiJson(`/api/team-templates/${unused.data.id}`, { method: 'DELETE' })).status).toBe(200);
     expect(await teams.getTemplate(unused.data.id)).toBeNull();
     expect((await apiJson(`/api/team-templates/${unused.data.id}`, { method: 'DELETE' })).status).toBe(404);
+  });
+
+  it('serializes competing team edits, returns the winning snapshot and keeps legacy PUT compatible', async () => {
+    const created = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'team-version-check',
+        name: '版本校验',
+        roles: [{ role: 'reviewer', label: 'Review', harness: 'codex', model: 'gpt-6.2-sol' }],
+      },
+    });
+    expect(created.status).toBe(201);
+    const path = `/api/team-templates/${created.data.id}`;
+    const base = new Date(Date.now() + 60_000);
+    await server.dbHandle.db.update(teamTemplates).set({ updatedAt: base }).where(eq(teamTemplates.id, created.data.id));
+    const put = (body: unknown) => apiJson<{ updatedAt: string; name: string }>(path, { method: 'PUT', body });
+    const results = await Promise.all(['甲', '乙'].map((name) => put({ name, expectedUpdatedAt: base.toISOString() })));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const winner = results.find((r) => r.status === 200)!.data;
+    expect(Date.parse(winner.updatedAt)).toBe(base.getTime() + 1);
+    expect(results.find((r) => r.status === 409)!.data).toEqual({
+      error: 'TEAM_TEMPLATE_VERSION_CONFLICT',
+      latest: winner,
+    });
+    const legacy = await put({ description: '旧客户端' });
+    expect(legacy.status).toBe(200);
+    expect(legacy.data).toMatchObject({ name: winner.name, description: '旧客户端', roles: [{ role: 'reviewer' }] });
+    expect(Date.parse(legacy.data.updatedAt)).toBeGreaterThan(Date.parse(winner.updatedAt));
+    expect((await apiJson(path, { method: 'DELETE' })).status).toBe(200);
+    expect((await put({ expectedUpdatedAt: legacy.data.updatedAt, name: '已删除' })).status).toBe(404);
   });
 
   it('guards live template references, archives history and requires explicit recovery for stale parents', async () => {

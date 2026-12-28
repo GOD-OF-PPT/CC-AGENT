@@ -22143,6 +22143,29 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
+}
+.cc-wf-shell .v3-segmented,
+.cc-wf-team-actions {
+  display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  gap: 4px;
+}
+.cc-wf-team-recovery {
+  color: var(--ink);
+}
+.cc-wf-team-actions {
+  margin-top: 8px;
+  gap: 8px;
+}
+.cc-wf-shell .v3-segmented button,
+.cc-wf-team-actions .cc-btn {
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .cc-wf-top-actions .v3-segmented button {
   display: inline-flex;
@@ -22948,6 +22971,7 @@ html[data-kb-open='1'] .v3-channel-form-footer {
     flex-direction: column;
     align-items: stretch;
   }
+  .cc-wf-mode-switch,
   .cc-wf-scenario-grid,
   .cc-wf-steps-grid,
   .cc-wf-context-grid,
