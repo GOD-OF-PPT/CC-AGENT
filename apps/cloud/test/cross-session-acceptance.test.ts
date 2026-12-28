@@ -1,9 +1,12 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { eq, inArray } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import { tasks } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { formatPromptWithChips } from '../src/sessions/service.js';
+import { DEFAULT_CODING_TEAM_ID, TeamService } from '../src/teams/routes.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -561,6 +564,205 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
       hostWs.close();
     }
     await server.close();
+  });
+
+  it('rejects missing team references in role resolution and task creation, including explicit executors', async () => {
+    const teams = new TeamService(server.dbHandle.db);
+    const missing = 'missing-custom-team';
+    for (const defaultRef of [undefined, null, '', '   ']) {
+      expect((await teams.getTemplate(defaultRef))?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    }
+    expect(await teams.getTemplate(missing)).toBeNull();
+    expect((await teams.getTemplate(DEFAULT_CODING_TEAM_ID))?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    expect(await teams.resolveRoleExecutor(hostId, null, 'reviewer')).toMatchObject({
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+      permissionLevel: 'read_only',
+    });
+    await expect(teams.resolveRoleExecutor(hostId, missing, 'reviewer')).rejects.toThrow('TEAM_TEMPLATE_NOT_FOUND');
+    const agents = await callHostMcp<{ teamTemplate: { id: string } | null }>('list_agents', {});
+    expect(agents.teamTemplate?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    const missingAgents = await callHostMcp<{ teamTemplate: { id: string } | null }>('list_agents', {
+      teamTemplateId: missing,
+    });
+    expect(missingAgents.teamTemplate).toBeNull();
+    expect((await apiJson(`/api/team-templates/${DEFAULT_CODING_TEAM_ID}`, { method: 'DELETE' })).status).toBe(400);
+    expect((await teams.getTemplate(DEFAULT_CODING_TEAM_ID))?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    expect((await apiJson('/api/team-templates/tpl_missing_404', { method: 'DELETE' })).status).toBe(404);
+
+    for (const executor of [{}, { harness: 'codex', model: 'gpt-6.2-sol' }, { model: 'gpt-6.2-sol' }]) {
+      const result = await apiJson<{ error: string }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title: 'Missing team', teamTemplateId: missing, ...executor },
+      });
+      expect(result.status).toBe(400);
+      expect(result.data.error).toContain('TEAM_TEMPLATE_NOT_FOUND');
+    }
+    await expect(callHostMcp('create_task', {
+      projectId,
+      title: 'Missing team via MCP',
+      teamTemplateId: missing,
+    })).rejects.toThrow('TEAM_TEMPLATE_NOT_FOUND');
+
+    const plain = await apiJson<{ id: string; teamTemplateId: string | null; harness: string; role: string | null }>(
+      '/api/tasks',
+      { method: 'POST', body: { projectId, title: 'Plain session', autoStart: false } },
+    );
+    expect(plain.status).toBe(201);
+    expect(plain.data).toMatchObject({ teamTemplateId: null, harness: 'codex', role: null });
+    await server.dbHandle.db
+      .update(tasks)
+      .set({ status: 'completed', lifecycleState: 'settled' })
+      .where(eq(tasks.id, plain.data.id));
+
+    const unused = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'team-unused-delete',
+        name: '未使用团队',
+        roles: [{ role: 'implementer', label: 'Impl', harness: 'codex', model: 'gpt-6.2-sol' }],
+      },
+    });
+    expect(unused.status).toBe(201);
+    expect((await apiJson(`/api/team-templates/${unused.data.id}`, { method: 'DELETE' })).status).toBe(200);
+    expect(await teams.getTemplate(unused.data.id)).toBeNull();
+    expect((await apiJson(`/api/team-templates/${unused.data.id}`, { method: 'DELETE' })).status).toBe(404);
+  });
+
+  it('guards live template references, archives history and requires explicit recovery for stale parents', async () => {
+    const db = server.dbHandle.db;
+    const slug = 'team-reference-check';
+    const name = '团队 🧩';
+    const created = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug,
+        name,
+        roles: [{ role: 'reviewer', label: 'Review', harness: 'codex', model: 'gpt-6.2-sol' }],
+      },
+    });
+    expect(created.status).toBe(201);
+    const { id } = created.data;
+    const parent = await apiJson<{ id: string; teamTemplateId: string; harness: string; model: string }>('/api/tasks', {
+      method: 'POST',
+      body: { projectId, title: 'Team parent', role: 'reviewer', teamTemplateId: ` ${slug} `, autoStart: false },
+    });
+    expect(parent.status).toBe(201);
+    expect(parent.data).toMatchObject({ teamTemplateId: id, harness: 'codex', model: 'gpt-6.2-sol' });
+
+    const explicitParent = await apiJson<{ id: string; teamTemplateId: string; harness: string; model: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Explicit executor team parent',
+        role: 'reviewer',
+        teamTemplateId: ` ${slug} `,
+        harness: 'claude',
+        model: 'claude-opus-4-6',
+        autoStart: false,
+      },
+    });
+    expect(explicitParent.status).toBe(201);
+    expect(explicitParent.data).toMatchObject({
+      teamTemplateId: id,
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+    });
+
+    const base = { projectId, hostId, title: 'Legacy reference', teamTemplateId: slug };
+    await db.insert(tasks).values([
+      { ...base, id: 't-live-slug', status: 'failed', teamTemplateId: ` ${slug} `, sourceRefJson: { retained: 'slug' } },
+      { ...base, id: 't-live-id', teamTemplateId: ` \t${id}\u3000 `, sourceRefJson: { retained: 'id' } },
+      { ...base, id: 't-completed', status: 'completed', sourceRefJson: { retained: '原始来源' } },
+      { ...base, id: 't-cancelled', status: 'cancelled', teamTemplateId: id },
+      { ...base, id: 't-archived', archivedAt: new Date() },
+      { ...base, id: 't-stale', teamTemplateId: 'tpl_deleted', originalHarness: 'claude' },
+    ]);
+    const validChild = await callHostMcp<{ subtaskId: string }>('dispatch', {
+      parentTaskId: 't-live-slug',
+      role: 'reviewer',
+      title: 'Valid review',
+      goal: 'Review the changes',
+    });
+    const [storedValidChild] = await db.select().from(tasks).where(eq(tasks.id, validChild.subtaskId));
+    expect(storedValidChild).toMatchObject({
+      parentTaskId: 't-live-slug',
+      teamTemplateId: id,
+      harness: 'codex',
+      model: 'gpt-6.2-sol',
+    });
+
+    const remove = () => apiJson<{ error: string; activeTaskCount: number; activeTaskIds: string[] }>(
+      `/api/team-templates/${id}`, { method: 'DELETE' },
+    );
+    const blocked = await remove();
+    expect(blocked.status).toBe(409);
+    expect(blocked.data).toMatchObject({ error: 'TEAM_TEMPLATE_IN_USE', activeTaskCount: 5 });
+    expect(blocked.data.activeTaskIds.sort()).toEqual([
+      parent.data.id,
+      explicitParent.data.id,
+      validChild.subtaskId,
+      't-live-slug',
+      't-live-id',
+    ].sort());
+    expect((await new TeamService(db).getTemplate(id))?.id).toBe(id);
+    const listed = await apiJson<{ items: Array<{ id: string }> }>('/api/team-templates');
+    expect(listed.data.items.some((tpl) => tpl.id === id)).toBe(true);
+    const [untouched] = await db.select().from(tasks).where(eq(tasks.id, 't-completed'));
+    expect(untouched.teamTemplateId).toBe(slug);
+    expect(untouched.sourceRefJson).toEqual({ retained: '原始来源' });
+
+    await db.update(tasks).set({ lifecycleState: 'settled' }).where(inArray(tasks.id, blocked.data.activeTaskIds));
+    expect((await remove()).status).toBe(200);
+    expect(await new TeamService(db).getTemplate(id)).toBeNull();
+    expect((await remove()).status).toBe(404);
+    const history = await db.select().from(tasks).where(inArray(tasks.id, [
+      parent.data.id, explicitParent.data.id, validChild.subtaskId,
+      't-live-slug', 't-live-id', 't-completed', 't-cancelled', 't-archived',
+    ]));
+    expect(history).toHaveLength(8);
+    for (const task of history) {
+      expect(task.teamTemplateId).toBeNull();
+      expect(task.sourceRefJson.archivedTeamTemplate).toEqual({ id, slug, name });
+    }
+    expect(history.find((task) => task.id === 't-completed')?.sourceRefJson.retained).toBe('原始来源');
+    expect(history.find((task) => task.id === 't-live-slug')?.sourceRefJson.retained).toBe('slug');
+    expect(history.find((task) => task.id === 't-live-id')?.sourceRefJson.retained).toBe('id');
+    const [stale] = await db.select().from(tasks).where(eq(tasks.id, 't-stale'));
+    expect(stale).toMatchObject({ teamTemplateId: 'tpl_deleted', originalHarness: 'claude' });
+    expect(stale.sourceRefJson.archivedTeamTemplate).toBeUndefined();
+
+    for (const parentTaskId of [parent.data.id, 't-stale']) {
+      const args = { parentTaskId, role: 'reviewer', title: 'Review', goal: 'Review the changes' };
+      await expect(callHostMcp('dispatch', args)).rejects.toThrow('TEAM_TEMPLATE_NOT_FOUND');
+      const child = await callHostMcp<{ subtaskId: string }>('dispatch', {
+        ...args, harness: 'codex', model: 'gpt-6.2-sol',
+      });
+      const [stored] = await db.select().from(tasks).where(eq(tasks.id, child.subtaskId));
+      expect(stored).toMatchObject({
+        parentTaskId,
+        teamTemplateId: null,
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        permissionLevel: 'read_only',
+      });
+    }
+
+    const modelOnlyChild = await callHostMcp<{ subtaskId: string }>('dispatch', {
+      parentTaskId: parent.data.id,
+      role: 'reviewer',
+      title: 'Review via explicit model',
+      goal: 'Review the changes',
+      model: 'claude-opus-4-6',
+    });
+    const [storedModelOnly] = await db.select().from(tasks).where(eq(tasks.id, modelOnlyChild.subtaskId));
+    expect(storedModelOnly).toMatchObject({
+      parentTaskId: parent.data.id,
+      teamTemplateId: null,
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+      permissionLevel: 'read_only',
+    });
   });
 
   it('preserves taskId in @thread chips and formats handoff:accept chips cleanly', () => {

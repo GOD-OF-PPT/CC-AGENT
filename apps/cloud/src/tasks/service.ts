@@ -14,7 +14,7 @@ import {
 import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { hostEvents, hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
+import { hostEvents, hosts, projects, tasks, teamTemplates, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
   inferHostUserHomeDir,
@@ -24,7 +24,7 @@ import {
 } from '../lib/workspaceFilePath.js';
 import type { TaskGoalContract } from '../goals/types.js';
 import { readWorkspaceFileWithFallback } from '../skills/routes.js';
-import type { TeamService } from '../teams/routes.js';
+import { TeamService, TeamTemplateNotFoundError } from '../teams/routes.js';
 
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
 
@@ -174,7 +174,7 @@ function deriveDefaultTaskTitle(
 export class TaskService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
-  private teamService: TeamService | null = null;
+  private teamService: TeamService;
   private onTaskDispatched: TaskDispatchedHook | null = null;
   private readonly drainingHosts = new Set<string>();
   private readonly dispatchingTasks = new Set<string>();
@@ -182,6 +182,7 @@ export class TaskService {
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
     this.hub = hub;
+    this.teamService = new TeamService(db);
     this.hub.onHostOnline((hostId) => this.drainConcurrencyQueue(hostId));
   }
 
@@ -293,6 +294,10 @@ export class TaskService {
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskRow> {
+    const templateRef = input.teamTemplateId?.trim();
+    const template = templateRef ? await this.teamService.getTemplate(templateRef) : null;
+    if (templateRef && !template) throw new TeamTemplateNotFoundError(templateRef);
+    const teamTemplateId = template?.id ?? null;
     const explicitProjectId = input.projectId?.trim() || null;
     let project: ProjectRow | undefined;
     if (explicitProjectId) {
@@ -334,14 +339,10 @@ export class TaskService {
     let resolvedModel = input.model ?? 'gpt-6.2-sol';
     let resolvedEffort = input.effort ?? 'xhigh';
     let resolvedPermission: PermissionLevel = input.permissionLevel ?? 'auto_in_worktree';
-    const effectiveRole = input.role ?? (input.teamTemplateId ? 'orchestrator' : null);
+    const effectiveRole = input.role ?? (template ? 'orchestrator' : null);
 
-    if (input.teamTemplateId && !input.harness && !resolvedChannelId && this.teamService && effectiveRole) {
-      const resolved = await this.teamService.resolveRoleExecutor(
-        project.hostId,
-        input.teamTemplateId,
-        effectiveRole,
-      );
+    if (template && !input.harness && !resolvedChannelId && effectiveRole) {
+      const resolved = await this.teamService.resolveTemplateRole(project.hostId, template, effectiveRole);
       resolvedHarness = resolved.harness;
       resolvedChannelId = resolved.channelId ?? null;
       resolvedModel = input.model ?? resolved.model;
@@ -358,7 +359,7 @@ export class TaskService {
     // Guard against drainConcurrencyQueue double-dispatching this task while worktree/session init is in flight
     this.dispatchingTasks.add(taskId);
     try {
-      await this.db.insert(tasks).values({
+      const values: typeof tasks.$inferInsert = {
         id: taskId,
         projectId: project.id,
         hostId: project.hostId,
@@ -381,14 +382,25 @@ export class TaskService {
         imageBudgetLimit: input.imageBudgetLimit ?? null,
         parentTaskId: input.parentTaskId ?? null,
         role: effectiveRole,
-        teamTemplateId: input.teamTemplateId ?? null,
+        teamTemplateId,
         source: input.source ?? (isFreeChat ? 'chat' : 'manual'),
         sourceRefJson: {
           ...(input.sourceRefJson ?? {}),
           ...(isFreeChat ? { freeChat: true } : {}),
           ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),
         },
-      });
+      };
+      if (teamTemplateId) {
+        // Serialize the final reference check and insert with template deletion.
+        await this.db.transaction(async (tx) => {
+          const [current] = await tx.select({ id: teamTemplates.id }).from(teamTemplates)
+            .where(eq(teamTemplates.id, teamTemplateId)).for('share');
+          if (!current) throw new TeamTemplateNotFoundError(teamTemplateId);
+          await tx.insert(tasks).values(values);
+        });
+      } else {
+        await this.db.insert(tasks).values(values);
+      }
 
       await recordAudit(this.db, {
         actor: input.actor,
@@ -402,7 +414,7 @@ export class TaskService {
           channelId: resolvedChannelId,
           mode,
           role: effectiveRole,
-          teamTemplateId: input.teamTemplateId ?? null,
+          teamTemplateId,
           parentTaskId: input.parentTaskId ?? null,
           queuedOffline: !hostOnline,
         },
