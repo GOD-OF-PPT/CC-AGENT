@@ -2161,17 +2161,28 @@ export function App() {
       if (!clean || clean === item.title) return;
       const prevTitle = item.title;
       if (item.kind === 'task') {
-        const apply = (val: string) => {
-          setTasks((prev) => prev.map((t) => (t.id === item.id ? { ...t, title: val } : t)));
+        const updateTitle = (val: string, expected?: string) => {
+          const change = (task: TaskItem) =>
+            task.id === item.id && (expected === undefined || task.title === expected)
+              ? { ...task, title: val }
+              : task;
+          setTasks((prev) => prev.map(change));
           setTaskDetail((prev) =>
-            prev && prev.task.id === item.id ? { ...prev, task: { ...prev.task, title: val } } : prev,
+            prev && prev.task.id === item.id ? { ...prev, task: change(prev.task) } : prev,
           );
+          const cached = taskDetailCacheRef.current.get(item.id);
+          if (cached) taskDetailCacheRef.current.set(item.id, { ...cached, task: change(cached.task) });
+        };
+        const apply = (val: string, fallback: string) => {
+          updateTitle(val);
           void tasksApi.updateSettings(item.id, { title: val }).catch(() => {
-            showToast('重命名同步失败，请检查网络连接');
+            updateTitle(fallback, val);
+            showToast('重命名未同步，已恢复上次标题', { tone: 'error' });
+            void refreshWorkspace();
           });
         };
-        apply(clean);
-        showToast(`已重命名为「${clean}」`, () => apply(prevTitle));
+        apply(clean, prevTitle);
+        showToast(`已重命名为「${clean}」`, () => apply(prevTitle, clean));
       } else {
         const prevOverride = customTitlesByKey[item.key];
         const applyLocal = (val: string | undefined) => {
@@ -2191,7 +2202,7 @@ export function App() {
         showToast(`已重命名为「${clean}」`, () => applyLocal(prevOverride));
       }
     },
-    [customTitlesByKey, showToast],
+    [customTitlesByKey, refreshWorkspace, showToast],
   );
 
   const handleSnoozeSession = useCallback(

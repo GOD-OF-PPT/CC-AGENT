@@ -817,6 +817,35 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(count()).toContain('(4)');
     });
 
+    it('retains selected, unread and failed signals with a long branch and complete details on touch', () => {
+      mockViewport(320, 640, true);
+      const item = makeSession({
+        status: 'failed',
+        unread: true,
+        title: '合并前检查'.repeat(16),
+        projectLabel: 'Atlas',
+        role: 'implementer',
+        parentTitle: '验收',
+        supersededAttempts: 2,
+      });
+      const { container } = renderSidebar({
+        selection: { kind: 'task', id: item.id },
+        unifiedSessions: [item],
+      });
+      const row = container.querySelector<HTMLElement>('.v3-thread-row')!;
+      expect(row.getAttribute('aria-current')).toBe('true');
+      expect(row.getAttribute('aria-label')).toContain('未读');
+      expect(row.querySelector('.v3-thread-unread')).toBeTruthy();
+      expect(row.querySelector('.v3-thread-status')?.textContent).toBe('失败');
+      expect(row.querySelector('.v3-thread-project')?.textContent).toBe('Atlas');
+      act(() => row.querySelector<HTMLButtonElement>('.v3-thread-touch-more-btn')!.click());
+      expect(document.body.querySelector('.v3-thread-action-sheet-title')?.textContent).toBe(item.title);
+      const details = document.body.querySelector('.v3-thread-action-sheet-sub')!.textContent;
+      expect(details).toContain('实现');
+      expect(details).toContain('父任务 验收');
+      expect(details).toContain('已合并 2 次重试');
+    });
+
     it('does not hijack Enter/Space on nested row buttons to onSelectSession and guards IME 229/isComposing on row keydown', () => {
       mockViewport(1440, 900, false);
       const onSelectSession = vi.fn();
@@ -834,7 +863,8 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       const actionButtons = Array.from(
         row.querySelectorAll<HTMLButtonElement>('.v3-thread-actions > button, .v3-snooze-wrap > button'),
       );
-      expect(actionButtons).toHaveLength(4); // Rename, Pin, Snooze, Settle
+      expect(actionButtons).toHaveLength(5); // Details, Rename, Pin, Snooze, Settle
+      expect(actionButtons[0].getAttribute('aria-label')).toContain('会话详情');
 
       // Pressing Enter or Space on any nested action button must NOT hijack to onSelectSession
       for (const btn of actionButtons) {
