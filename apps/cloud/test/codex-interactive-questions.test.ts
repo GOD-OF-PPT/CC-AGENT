@@ -385,18 +385,35 @@ describe('ApprovalService secret redaction and remote resolution', () => {
         },
       });
 
-      await hostEventListener!('host_q1', {
+      const sibling = {
+        hostId: 'host_q1',
+        taskId: 'task_q1',
+        sessionId: 'ses_q1',
+        harness: 'codex',
+        status: 'pending',
+      };
+      await db.insert(approvals).values({
+        ...sibling,
+        id: 'apr_proposal',
+        rpcRequestId: 'mcp_proposal',
+        category: 'optimization_review',
+        title: '优化提案',
+      });
+      const remoteEvent: SequencedEventEnvelope = {
         hostId: 'host_q1',
         taskId: 'task_q1',
         sessionId: 'ses_q1',
         seq: 3,
         eventType: 'status',
-        timestamp: new Date().toISOString(),
+        ts: new Date().toISOString(),
         payload: {
           kind: 'approval_resolved_remotely',
           rpcRequestId: 'rpc_remote_2',
         },
-      });
+      };
+      broadcasts.length = 0;
+      await hostEventListener!('host_q1', remoteEvent);
+      await hostEventListener!('host_q1', remoteEvent);
 
       const [remoteAp] = await db.select().from(approvals).where(eq(approvals.rpcRequestId, 'rpc_remote_2'));
       expect(remoteAp?.status).toBe('denied');
@@ -404,6 +421,187 @@ describe('ApprovalService secret redaction and remote resolution', () => {
 
       const [updatedTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_q1'));
       expect(updatedTask?.status).toBe('running');
+      expect(broadcasts).toMatchObject([
+        {
+          type: 'approval.updated',
+          payload: {
+            approvalId: remoteAp!.id,
+            taskId: 'task_q1',
+            sessionId: 'ses_q1',
+            status: 'denied',
+            decision: 'deny',
+            note: remoteAp!.decisionNote,
+            decisionNote: remoteAp!.decisionNote,
+          },
+        },
+        { type: 'task.updated', payload: { taskId: 'task_q1', status: 'running' } },
+      ]);
+
+      // A session-wide settlement can claim a late CLI approval without reviving the cancelled task.
+      await db.update(tasks).set({ status: 'cancelled' }).where(eq(tasks.id, 'task_q1'));
+      await db.insert(approvals).values({
+        ...sibling,
+        id: 'apr_late',
+        rpcRequestId: 'rpc_late',
+        category: 'tool_permission',
+        title: '迟到的审批',
+      });
+      broadcasts.length = 0;
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 4,
+        payload: { kind: 'approval_resolved_remotely' },
+      });
+      const [proposal] = await db.select().from(approvals).where(eq(approvals.id, 'apr_proposal'));
+      const [cancelled] = await db.select().from(tasks).where(eq(tasks.id, 'task_q1'));
+      expect(proposal?.status).toBe('pending');
+      expect(cancelled?.status).toBe('cancelled');
+      expect(broadcasts).toMatchObject([
+        { type: 'approval.updated', payload: { approvalId: 'apr_late', status: 'denied' } },
+      ]);
+
+      // Session status matrix & mcp_/blocking guards under approval_resolved_remotely:
+      // failed -> failed, ended/idle -> review, starting/waiting_approval -> running only when no blocking CLI approval remains.
+      await db.insert(tasks).values([
+        { id: 'task_ws_failed', projectId: 'proj_q1', hostId: 'host_q1', title: 'WS Failed', status: 'waiting_approval', harness: 'codex', model: 'gpt-6.2-sol' },
+        { id: 'task_ws_ended', projectId: 'proj_q1', hostId: 'host_q1', title: 'WS Ended', status: 'waiting_approval', harness: 'codex', model: 'gpt-6.2-sol' },
+        { id: 'task_ws_idle', projectId: 'proj_q1', hostId: 'host_q1', title: 'WS Idle', status: 'waiting_approval', harness: 'codex', model: 'gpt-6.2-sol' },
+        { id: 'task_ws_starting', projectId: 'proj_q1', hostId: 'host_q1', title: 'WS Starting', status: 'waiting_approval', harness: 'codex', model: 'gpt-6.2-sol' },
+        { id: 'task_ws_mcp_block', projectId: 'proj_q1', hostId: 'host_q1', title: 'WS MCP Block', status: 'waiting_approval', harness: 'codex', model: 'gpt-6.2-sol' },
+      ]);
+      await db.insert(sessions).values([
+        { id: 'ses_ws_failed', taskId: 'task_ws_failed', hostId: 'host_q1', harness: 'codex', model: 'gpt-6.2-sol', status: 'failed' },
+        { id: 'ses_ws_ended', taskId: 'task_ws_ended', hostId: 'host_q1', harness: 'codex', model: 'gpt-6.2-sol', status: 'waiting_approval', endedAt: new Date() },
+        { id: 'ses_ws_idle', taskId: 'task_ws_idle', hostId: 'host_q1', harness: 'codex', model: 'gpt-6.2-sol', status: 'idle' },
+        { id: 'ses_ws_starting', taskId: 'task_ws_starting', hostId: 'host_q1', harness: 'codex', model: 'gpt-6.2-sol', status: 'starting' },
+        { id: 'ses_ws_mcp_block', taskId: 'task_ws_mcp_block', hostId: 'host_q1', harness: 'codex', model: 'gpt-6.2-sol', status: 'waiting_approval' },
+      ]);
+      await db.insert(approvals).values([
+        { ...sibling, id: 'apr_ws_failed_cli', taskId: 'task_ws_failed', sessionId: 'ses_ws_failed', rpcRequestId: 'rpc_ws_failed_cli', category: 'tool_permission', title: 'failed 会话审批' },
+        { ...sibling, id: 'apr_ws_failed_opt', taskId: 'task_ws_failed', sessionId: 'ses_ws_failed', rpcRequestId: 'mcp_ws_failed_opt', category: 'optimization_review', title: 'failed 会话优化提案' },
+        { ...sibling, id: 'apr_ws_ended_cli', taskId: 'task_ws_ended', sessionId: 'ses_ws_ended', rpcRequestId: 'rpc_ws_ended_cli', category: 'tool_permission', title: 'ended 会话审批' },
+        { ...sibling, id: 'apr_ws_idle_cli', taskId: 'task_ws_idle', sessionId: 'ses_ws_idle', rpcRequestId: 'rpc_ws_idle_cli', category: 'tool_permission', title: 'idle 会话审批' },
+        { ...sibling, id: 'apr_ws_starting_1', taskId: 'task_ws_starting', sessionId: 'ses_ws_starting', rpcRequestId: 'rpc_ws_starting_1', category: 'tool_permission', title: 'starting 审批 1' },
+        { ...sibling, id: 'apr_ws_starting_2', taskId: 'task_ws_starting', sessionId: 'ses_ws_starting', rpcRequestId: 'rpc_ws_starting_2', category: 'tool_permission', title: 'starting 审批 2' },
+        { ...sibling, id: 'apr_ws_starting_opt', taskId: 'task_ws_starting', sessionId: 'ses_ws_starting', rpcRequestId: 'mcp_ws_starting_opt', category: 'optimization_review', title: 'starting 优化提案' },
+        { ...sibling, id: 'apr_ws_mcp_ask', taskId: 'task_ws_mcp_block', sessionId: 'ses_ws_mcp_block', rpcRequestId: 'mcp_ws_ask_block', category: 'ask_human', title: '非优化类 mcp_ 门禁' },
+      ]);
+
+      // failed session -> task settles to failed; mcp_ optimization_review stays pending without blocking.
+      broadcasts.length = 0;
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 5,
+        taskId: 'task_ws_failed',
+        sessionId: 'ses_ws_failed',
+        payload: { kind: 'approval_resolved_remotely', rpcRequestId: 'rpc_ws_failed_cli' },
+      });
+      const [wsFailedCli] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ws_failed_cli'));
+      const [wsFailedOpt] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ws_failed_opt'));
+      const [wsFailedTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ws_failed'));
+      expect(wsFailedCli).toMatchObject({ status: 'denied', decisionNote: '已在远端/桌面端处理' });
+      expect(wsFailedOpt?.status).toBe('pending');
+      expect(wsFailedTask?.status).toBe('failed');
+      expect(broadcasts).toMatchObject([
+        {
+          type: 'approval.updated',
+          payload: {
+            approvalId: 'apr_ws_failed_cli',
+            sessionId: 'ses_ws_failed',
+            status: 'denied',
+            decisionNote: '已在远端/桌面端处理',
+          },
+        },
+        { type: 'task.updated', payload: { taskId: 'task_ws_failed', status: 'failed' } },
+      ]);
+
+      // Ended (endedAt set even while waiting_approval) and idle sessions settle waiting tasks to review.
+      broadcasts.length = 0;
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 6,
+        taskId: 'task_ws_ended',
+        sessionId: 'ses_ws_ended',
+        payload: { kind: 'approval_resolved_remotely', rpcRequestId: 'rpc_ws_ended_cli' },
+      });
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 7,
+        taskId: 'task_ws_idle',
+        sessionId: 'ses_ws_idle',
+        payload: { kind: 'approval_resolved_remotely', rpcRequestId: 'rpc_ws_idle_cli' },
+      });
+      const [wsEndedTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ws_ended'));
+      const [wsIdleTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ws_idle'));
+      expect(wsEndedTask?.status).toBe('review');
+      expect(wsIdleTask?.status).toBe('review');
+      expect(broadcasts).toMatchObject([
+        { type: 'approval.updated', payload: { approvalId: 'apr_ws_ended_cli', sessionId: 'ses_ws_ended' } },
+        { type: 'task.updated', payload: { taskId: 'task_ws_ended', status: 'review' } },
+        { type: 'approval.updated', payload: { approvalId: 'apr_ws_idle_cli', sessionId: 'ses_ws_idle' } },
+        { type: 'task.updated', payload: { taskId: 'task_ws_idle', status: 'review' } },
+      ]);
+
+      // Session-wide settle leaves mcp_ ask_human approvals untouched (notLike rpcRequestId 'mcp_%'),
+      // and a targeted mcp_ event is a no-op.
+      broadcasts.length = 0;
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 8,
+        taskId: 'task_ws_mcp_block',
+        sessionId: 'ses_ws_mcp_block',
+        payload: { kind: 'approval_resolved_remotely' },
+      });
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 9,
+        taskId: 'task_ws_mcp_block',
+        sessionId: 'ses_ws_mcp_block',
+        payload: { kind: 'approval_resolved_remotely', rpcRequestId: 'mcp_ws_ask_block' },
+      });
+      const [wsMcpAsk] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ws_mcp_ask'));
+      const [wsMcpBlockTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ws_mcp_block'));
+      expect(wsMcpAsk?.status).toBe('pending');
+      expect(wsMcpBlockTask?.status).toBe('waiting_approval');
+      expect(broadcasts).toHaveLength(0);
+
+      // starting session: sibling CLI approval keeps waiting_approval; once cleared, mcp_ optimization_review does not block running.
+      broadcasts.length = 0;
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 10,
+        taskId: 'task_ws_starting',
+        sessionId: 'ses_ws_starting',
+        payload: { kind: 'approval_resolved_remotely', rpcRequestId: 'rpc_ws_starting_1' },
+      });
+      const [startAp1] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ws_starting_1'));
+      const [startAp2Before] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ws_starting_2'));
+      const [startTaskBefore] = await db.select().from(tasks).where(eq(tasks.id, 'task_ws_starting'));
+      expect(startAp1?.status).toBe('denied');
+      expect(startAp2Before?.status).toBe('pending');
+      expect(startTaskBefore?.status).toBe('waiting_approval');
+      expect(broadcasts).toMatchObject([
+        { type: 'approval.updated', payload: { approvalId: 'apr_ws_starting_1', sessionId: 'ses_ws_starting' } },
+      ]);
+
+      broadcasts.length = 0;
+      await hostEventListener!('host_q1', {
+        ...remoteEvent,
+        seq: 11,
+        taskId: 'task_ws_starting',
+        sessionId: 'ses_ws_starting',
+        payload: { kind: 'approval_resolved_remotely', rpcRequestId: 'rpc_ws_starting_2' },
+      });
+      const [startAp2] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ws_starting_2'));
+      const [startOpt] = await db.select().from(approvals).where(eq(approvals.id, 'apr_ws_starting_opt'));
+      const [startTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_ws_starting'));
+      expect(startAp2?.status).toBe('denied');
+      expect(startOpt?.status).toBe('pending');
+      expect(startTask?.status).toBe('running');
+      expect(broadcasts).toMatchObject([
+        { type: 'approval.updated', payload: { approvalId: 'apr_ws_starting_2', sessionId: 'ses_ws_starting' } },
+        { type: 'task.updated', payload: { taskId: 'task_ws_starting', status: 'running' } },
+      ]);
       void createWSFrame;
     } finally {
       await dbHandle.close();
@@ -538,7 +736,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
           hostId: 'host_rpc_guard',
           harness: 'codex',
           model: 'gpt-5.4',
-          status: 'running',
+          status: 'waiting_approval',
         },
       ]);
 
@@ -684,6 +882,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
 
       // 5. Approval not pending on active session -> 409, marked 已在远端/桌面端处理, task converges to running
       nextRpcBehavior = 'not_pending';
+      broadcasts.length = 0;
       const r409Remote = await app.request('/api/approvals/apr_remote_gone/decide', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -695,6 +894,142 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       expect(remoteGoneAp?.status).toBe('denied');
       expect(remoteGoneAp?.decisionNote).toBe('已在远端/桌面端处理');
       expect(remoteTask?.status).toBe('running');
+      expect(broadcasts).toMatchObject([
+        { type: 'approval.updated', payload: { approvalId: 'apr_remote_gone', sessionId: 'ses_remote_1' } },
+        { type: 'task.updated', payload: { taskId: 'task_remote_apr', status: 'running' } },
+      ]);
+
+      // 6. Remote-settled status matrix across session states:
+      // failed/ended sessions keep the session_inactive cascade contract (failed -> failed, waiting_approval+endedAt -> review),
+      // while active idle -> review and active waiting_approval -> running (ignoring mcp_ optimization_review, respecting sibling CLI blocks).
+      await db.insert(tasks).values([
+        { id: 'task_http_failed_remote', projectId: 'proj_rpc_guard', hostId: 'host_rpc_guard', title: 'HTTP Failed Remote', status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4' },
+        { id: 'task_http_ended_remote', projectId: 'proj_rpc_guard', hostId: 'host_rpc_guard', title: 'HTTP Ended Remote', status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4' },
+        { id: 'task_http_idle_remote', projectId: 'proj_rpc_guard', hostId: 'host_rpc_guard', title: 'HTTP Idle Remote', status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4' },
+        { id: 'task_http_wait_opt_remote', projectId: 'proj_rpc_guard', hostId: 'host_rpc_guard', title: 'HTTP Wait Opt Remote', status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4' },
+        { id: 'task_http_wait_sib_remote', projectId: 'proj_rpc_guard', hostId: 'host_rpc_guard', title: 'HTTP Wait Sibling Remote', status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4' },
+      ]);
+      await db.insert(sessions).values([
+        { id: 'ses_http_failed_remote', taskId: 'task_http_failed_remote', hostId: 'host_rpc_guard', harness: 'codex', model: 'gpt-5.4', status: 'failed' },
+        { id: 'ses_http_ended_remote', taskId: 'task_http_ended_remote', hostId: 'host_rpc_guard', harness: 'codex', model: 'gpt-5.4', status: 'waiting_approval', endedAt: new Date() },
+        { id: 'ses_http_idle_remote', taskId: 'task_http_idle_remote', hostId: 'host_rpc_guard', harness: 'codex', model: 'gpt-5.4', status: 'idle' },
+        { id: 'ses_http_wait_opt_remote', taskId: 'task_http_wait_opt_remote', hostId: 'host_rpc_guard', harness: 'codex', model: 'gpt-5.4', status: 'waiting_approval' },
+        { id: 'ses_http_wait_sib_remote', taskId: 'task_http_wait_sib_remote', hostId: 'host_rpc_guard', harness: 'codex', model: 'gpt-5.4', status: 'waiting_approval' },
+      ]);
+      await db.insert(approvals).values([
+        { id: 'apr_http_failed_remote', taskId: 'task_http_failed_remote', sessionId: 'ses_http_failed_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'rpc_http_failed_remote', category: 'tool_permission', title: 'failed 会话远端已决', status: 'pending' },
+        { id: 'apr_http_failed_opt', taskId: 'task_http_failed_remote', sessionId: 'ses_http_failed_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'mcp_http_failed_opt', category: 'optimization_review', title: 'failed 会话优化提案', status: 'pending' },
+        { id: 'apr_http_ended_remote', taskId: 'task_http_ended_remote', sessionId: 'ses_http_ended_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'rpc_http_ended_remote', category: 'tool_permission', title: 'ended 会话远端已决', status: 'pending' },
+        { id: 'apr_http_idle_remote', taskId: 'task_http_idle_remote', sessionId: 'ses_http_idle_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'rpc_http_idle_remote', category: 'tool_permission', title: 'idle 会话远端已决', status: 'pending' },
+        { id: 'apr_http_wait_opt_remote', taskId: 'task_http_wait_opt_remote', sessionId: 'ses_http_wait_opt_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'rpc_http_wait_opt_remote', category: 'tool_permission', title: 'waiting_approval 会话远端已决', status: 'pending' },
+        { id: 'apr_http_wait_opt_proposal', taskId: 'task_http_wait_opt_remote', sessionId: 'ses_http_wait_opt_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'mcp_http_wait_opt_proposal', category: 'optimization_review', title: 'waiting_approval 会话优化提案', status: 'pending' },
+        { id: 'apr_http_wait_sib_1', taskId: 'task_http_wait_sib_remote', sessionId: 'ses_http_wait_sib_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'rpc_http_wait_sib_1', category: 'tool_permission', title: '伴生目标审批', status: 'pending' },
+        { id: 'apr_http_wait_sib_2', taskId: 'task_http_wait_sib_remote', sessionId: 'ses_http_wait_sib_remote', hostId: 'host_rpc_guard', harness: 'codex', rpcRequestId: 'rpc_http_wait_sib_2', category: 'tool_permission', title: '未决阻塞审批', status: 'pending' },
+      ]);
+
+      // failed session -> session_inactive cascade settles task to failed while preserving mcp_ proposal
+      broadcasts.length = 0;
+      await expect(svc.decide('apr_http_failed_remote', 'allow_once', undefined, 'owner')).rejects.toMatchObject({
+        httpStatus: 409,
+        code: 'session_inactive',
+      });
+      const [httpFailedAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_failed_remote'));
+      const [httpFailedOpt] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_failed_opt'));
+      const [httpFailedTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_http_failed_remote'));
+      expect(httpFailedAp).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机会话已结束）' });
+      expect(httpFailedOpt?.status).toBe('pending');
+      expect(httpFailedTask?.status).toBe('failed');
+      expect(broadcasts).toMatchObject([
+        {
+          type: 'approval.updated',
+          payload: {
+            approvalId: 'apr_http_failed_remote',
+            sessionId: 'ses_http_failed_remote',
+            status: 'denied',
+            decisionNote: '已失效（宿主机会话已结束）',
+          },
+        },
+        { type: 'task.updated', payload: { taskId: 'task_http_failed_remote', status: 'failed' } },
+      ]);
+
+      // waiting_approval session with endedAt set -> session_inactive cascade settles task to review
+      broadcasts.length = 0;
+      await expect(svc.decide('apr_http_ended_remote', 'allow_once', undefined, 'owner')).rejects.toMatchObject({
+        httpStatus: 409,
+        code: 'session_inactive',
+      });
+      const [httpEndedAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_ended_remote'));
+      const [httpEndedTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_http_ended_remote'));
+      expect(httpEndedAp).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机会话已结束）' });
+      expect(httpEndedTask?.status).toBe('review');
+      expect(broadcasts).toMatchObject([
+        {
+          type: 'approval.updated',
+          payload: {
+            approvalId: 'apr_http_ended_remote',
+            sessionId: 'ses_http_ended_remote',
+            status: 'denied',
+            decisionNote: '已失效（宿主机会话已结束）',
+          },
+        },
+        { type: 'task.updated', payload: { taskId: 'task_http_ended_remote', status: 'review' } },
+      ]);
+
+      // Active idle session (not ended) on 409 remote_resolved -> approval denied in remote note & task -> review
+      broadcasts.length = 0;
+      await expect(svc.decide('apr_http_idle_remote', 'allow_once', undefined, 'owner')).rejects.toMatchObject({
+        httpStatus: 409,
+        code: 'approval_not_pending',
+      });
+      const [httpIdleAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_idle_remote'));
+      const [httpIdleTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_http_idle_remote'));
+      expect(httpIdleAp).toMatchObject({ status: 'denied', decisionNote: '已在远端/桌面端处理' });
+      expect(httpIdleTask?.status).toBe('review');
+      expect(broadcasts).toMatchObject([
+        {
+          type: 'approval.updated',
+          payload: {
+            approvalId: 'apr_http_idle_remote',
+            sessionId: 'ses_http_idle_remote',
+            status: 'denied',
+            decisionNote: '已在远端/桌面端处理',
+          },
+        },
+        { type: 'task.updated', payload: { taskId: 'task_http_idle_remote', status: 'review' } },
+      ]);
+
+      // Active waiting_approval session with only mcp_ optimization_review pending -> task recovers to running
+      broadcasts.length = 0;
+      await expect(svc.decide('apr_http_wait_opt_remote', 'allow_once', undefined, 'owner')).rejects.toMatchObject({
+        httpStatus: 409,
+        code: 'approval_not_pending',
+      });
+      const [httpWaitOptAp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_wait_opt_remote'));
+      const [httpWaitOptProp] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_wait_opt_proposal'));
+      const [httpWaitOptTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_http_wait_opt_remote'));
+      expect(httpWaitOptAp?.status).toBe('denied');
+      expect(httpWaitOptProp?.status).toBe('pending');
+      expect(httpWaitOptTask?.status).toBe('running');
+      expect(broadcasts).toMatchObject([
+        { type: 'approval.updated', payload: { approvalId: 'apr_http_wait_opt_remote', sessionId: 'ses_http_wait_opt_remote' } },
+        { type: 'task.updated', payload: { taskId: 'task_http_wait_opt_remote', status: 'running' } },
+      ]);
+
+      // Sibling blocking CLI approval still pending -> task stays waiting_approval and no task.updated broadcast
+      broadcasts.length = 0;
+      await expect(svc.decide('apr_http_wait_sib_1', 'allow_once', undefined, 'owner')).rejects.toMatchObject({
+        httpStatus: 409,
+        code: 'approval_not_pending',
+      });
+      const [httpSibAp1] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_wait_sib_1'));
+      const [httpSibAp2] = await db.select().from(approvals).where(eq(approvals.id, 'apr_http_wait_sib_2'));
+      const [httpSibTask] = await db.select().from(tasks).where(eq(tasks.id, 'task_http_wait_sib_remote'));
+      expect(httpSibAp1?.status).toBe('denied');
+      expect(httpSibAp2?.status).toBe('pending');
+      expect(httpSibTask?.status).toBe('waiting_approval');
+      expect(broadcasts).toMatchObject([
+        { type: 'approval.updated', payload: { approvalId: 'apr_http_wait_sib_1', sessionId: 'ses_http_wait_sib_remote' } },
+      ]);
     } finally {
       await dbHandle.close();
     }
