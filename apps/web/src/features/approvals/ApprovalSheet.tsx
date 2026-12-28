@@ -75,6 +75,7 @@ export function ApprovalCard({
   const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [alreadyResolvedHint, setAlreadyResolvedHint] = useState(false);
+  const decidingRef = useRef<string | null>(null);
   const cardRef = useRef<HTMLElement | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
   const focusTimerRef = useRef<number | null>(null);
@@ -86,6 +87,7 @@ export function ApprovalCard({
 
   // Reset local state if card instance is ever reused for a different approval ID without keying
   useEffect(() => {
+    decidingRef.current = null;
     setShowNote(false);
     setShowRawJson(false);
     setNote('');
@@ -122,21 +124,24 @@ export function ApprovalCard({
   }, [approval.rawInputJson]);
 
   async function act(decision: ApprovalDecisionKind) {
-    if (busy) return;
+    if (busy || decidingRef.current === approval.id) return;
     if (decision === 'deny_with_note' && !note.trim()) {
       setEmptyNoteHint(true);
       noteInputRef.current?.focus();
       return;
     }
+    decidingRef.current = approval.id;
     setActiveDecision(decision);
     setError(null);
     setAlreadyResolvedHint(false);
     setEmptyNoteHint(false);
     try {
       await onDecide(approval.id, decision, decision === 'deny_with_note' ? note.trim() : undefined);
+      if (decidingRef.current !== approval.id) return;
       setShowNote(false);
       setNote('');
     } catch (err) {
+      if (decidingRef.current !== approval.id) return;
       const isConflictOrGone = isApprovalConflictOrGoneError(err);
       setAlreadyResolvedHint(isConflictOrGone);
       setError(
@@ -148,7 +153,10 @@ export function ApprovalCard({
         ),
       );
     } finally {
-      setActiveDecision(null);
+      if (decidingRef.current === approval.id) {
+        decidingRef.current = null;
+        setActiveDecision(null);
+      }
     }
   }
 
@@ -225,6 +233,7 @@ export function ApprovalCard({
   if (questions && questions.length > 0) {
     return (
       <QuestionCard
+        key={approval.id}
         questions={questions}
         interactive={approval.status === 'pending'}
         resolvedStatus={approval.status}

@@ -547,6 +547,15 @@ export function ThreadSidebar({
   }, [ctxMenu]);
 
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
+  const projectHosts = useMemo(() => {
+    const byName = new Map<string, Set<string>>();
+    for (const item of unifiedSessions) {
+      const ids = byName.get(item.projectLabel) ?? new Set<string>();
+      ids.add(item.hostId);
+      byName.set(item.projectLabel, ids);
+    }
+    return byName;
+  }, [unifiedSessions]);
 
   const baseFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -866,7 +875,7 @@ export function ThreadSidebar({
   function rowStatus(item: UnifiedSessionItem) {
     if (item.lifecycleState === 'settled') return '已结案';
     if (item.status === 'waiting_approval') return '待审批';
-    if (item.status === 'plan_review') return '待计划';
+    if (item.status === 'plan_review') return '计划待确认';
     if (item.status === 'review') return '待审查';
     if (item.status === 'failed') return '失败';
     if (item.status === 'cancelled') return '已取消';
@@ -913,6 +922,9 @@ export function ThreadSidebar({
     const isRenaming = renamingKey === item.key;
     const isDragTarget = dragOverKey === item.key;
     const status = rowStatus(item);
+    const projectLabel = (projectHosts.get(item.projectLabel)?.size ?? 0) > 1
+      ? `${item.projectLabel} · ${activeHosts.find((host) => host.id === item.hostId)?.name ?? item.hostId}`
+      : item.projectLabel;
     const isRunningRow = status === '运行中';
     const isAttentionRow = !isSettled && (isInboxAttentionSession(item) || Boolean(wtProg?.requiresApproval));
     const isIdleRow = !isRunningRow && !isAttentionRow && !selected;
@@ -926,7 +938,7 @@ export function ThreadSidebar({
         role="button"
         tabIndex={0}
         aria-current={selected ? 'true' : undefined}
-        aria-label={[item.title, status, item.unread && '未读', item.projectLabel, item.task?.branchName, item.harness].filter(Boolean).join(' · ')}
+        aria-label={[item.title, status, item.unread && '未读', projectLabel, item.task?.branchName, item.harness].filter(Boolean).join(' · ')}
         draggable={isFinePointerDevice() && !isRenaming && mode === 'lifecycle'}
         className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''} ${draggingThreadKey === item.key ? 'is-dragging' : ''} ${snoozeMenuKey === item.key ? 'has-open-actions' : ''}`}
         onClick={() => {
@@ -1052,11 +1064,14 @@ export function ThreadSidebar({
               </span>
             )}
           </div>
+          {item.isResident && <span className="v3-thread-resident">常驻自进化</span>}
           <div className="v3-thread-sub">
             <HarnessBadge harness={item.harness} size="xs" />
-            <span className="v3-thread-project" title={item.projectLabel}>{item.projectLabel}</span>
+            <span className="v3-thread-project" title={projectLabel}><bdi dir="auto">{projectLabel}</bdi></span>
             {item.task?.branchName && (
-              <span className="v3-thread-branch" title={item.task.branchName}>{item.task.branchName}</span>
+              <span className="v3-thread-branch" title={item.task.branchName}>
+                <bdi dir="ltr">{item.task.branchName}</bdi>
+              </span>
             )}
             {showRowTps && (
               <span className={`v3-thread-tps mono ${rowTps?.phase === 'streaming' ? 'is-streaming' : ''}`}>

@@ -3048,7 +3048,8 @@ export function ConversationTimeline({
   visibleBlocksRef.current = visibleBlocks;
 
   const firstBlockId = visibleBlocks[0]?.id ?? null;
-  const lastBlockId = visibleBlocks[visibleBlocks.length - 1]?.id ?? null;
+  const lastBlock = visibleBlocks[visibleBlocks.length - 1];
+  const lastBlockId = lastBlock?.id ?? null;
 
   const meaningfulIds = useMemo(
     () =>
@@ -3074,6 +3075,7 @@ export function ConversationTimeline({
       blockCount: visibleBlocks.length,
       firstBlockId,
       lastBlockId,
+      tailTextLength: lastBlock?.type === 'message' ? lastBlock.text.length : 0,
       meaningfulIds,
       suspendFollowRef,
     });

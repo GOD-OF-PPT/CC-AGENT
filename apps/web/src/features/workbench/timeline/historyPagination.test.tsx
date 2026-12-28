@@ -63,6 +63,8 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
           harness="codex"
           emptyText="empty"
           loading={loading}
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
         />,
       );
     });
@@ -108,6 +110,12 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
     expect(scroll.scrollTop).toBe(128);
     show('task:a', withOlder);
     expect(container.querySelector('.v3-jump-bottom-btn')).toBeNull();
+    expect(scroll.scrollTop).toBeGreaterThanOrEqual(scroll.scrollHeight - scroll.clientHeight);
+    read(110);
+    read(scroll.scrollHeight - scroll.clientHeight - 25);
+    expect(container.querySelector('.v3-jump-bottom-btn')).toBeNull();
+    show('task:a', [...withOlder.slice(0, -1), { ...tail, text: '多一段文字，同一行' } as TimelineBlock]);
+    act(() => vi.advanceTimersByTime(32));
     expect(scroll.scrollTop).toBeGreaterThanOrEqual(scroll.scrollHeight - scroll.clientHeight);
     act(() => root.unmount());
     vi.useRealTimers();

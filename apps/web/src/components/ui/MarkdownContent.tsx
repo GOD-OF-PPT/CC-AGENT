@@ -711,7 +711,7 @@ function CodeBlock({
             </span>
           )}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+        <div className="cc-md-code-actions">
           {isLong && (
             <button
               type="button"

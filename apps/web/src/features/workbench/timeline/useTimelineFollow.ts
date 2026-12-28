@@ -107,6 +107,7 @@ export function useTimelineFollow(params: {
   blockCount: number;
   firstBlockId?: string | null;
   lastBlockId?: string | null;
+  tailTextLength?: number;
   meaningfulIds?: ReadonlyArray<string>;
   suspendFollowRef?: RefObject<boolean>;
   positions?: Map<string, TimelinePosition>;
@@ -119,6 +120,7 @@ export function useTimelineFollow(params: {
     blockCount,
     firstBlockId = null,
     lastBlockId = null,
+    tailTextLength = 0,
     meaningfulIds,
     suspendFollowRef,
     loading = false,
@@ -138,6 +140,7 @@ export function useTimelineFollow(params: {
   const prevCountRef = useRef(blockCount);
   const prevFirstBlockIdRef = useRef<string | null>(firstBlockId);
   const prevLastBlockIdRef = useRef<string | null>(lastBlockId);
+  const prevTailLengthRef = useRef(tailTextLength);
   const prevMeaningfulIdsRef = useRef<ReadonlyArray<string>>(meaningfulIds ?? []);
   const programmaticJumpUntilRef = useRef<number>(0);
 
@@ -236,6 +239,7 @@ export function useTimelineFollow(params: {
     const prevCount = prevCountRef.current;
     const prevFirst = prevFirstBlockIdRef.current;
     const prevLast = prevLastBlockIdRef.current;
+    const tailGrew = tailTextLength > prevTailLengthRef.current;
     const prevMeaningful = prevMeaningfulIdsRef.current;
     const curIds = meaningfulIds ?? [];
     const wasRestoring = restoringRef.current;
@@ -243,6 +247,7 @@ export function useTimelineFollow(params: {
     prevCountRef.current = blockCount;
     prevFirstBlockIdRef.current = firstBlockId;
     prevLastBlockIdRef.current = lastBlockId;
+    prevTailLengthRef.current = tailTextLength;
     prevMeaningfulIdsRef.current = curIds;
 
     if (wasRestoring && anchorRef.current) {
@@ -263,7 +268,7 @@ export function useTimelineFollow(params: {
     const appended = computeNewlyAppendedIds(prevMeaningful, curIds);
     if (followingRef.current && !suspendFollowRef?.current) {
       if (prevCount === 0) scrollToBottomNow();
-      if (prevCount === 0 || lastBlockId !== prevLast || appended.length > 0) {
+      if (prevCount === 0 || lastBlockId !== prevLast || appended.length > 0 || tailGrew) {
         const frame = window.requestAnimationFrame(() => {
           if (followingRef.current && !suspendFollowRef?.current) scrollToBottomNow();
         });
@@ -273,7 +278,7 @@ export function useTimelineFollow(params: {
       setUnreadCount((count) => count + appended.length);
       setFirstUnreadBlockId((id) => id ?? appended[0]!);
     }
-  }, [threadKey, loading, blockCount, firstBlockId, lastBlockId, meaningfulIds, scrollRef, scrollToBottomNow, suspendFollowRef]);
+  }, [threadKey, loading, blockCount, firstBlockId, lastBlockId, tailTextLength, meaningfulIds, scrollRef, scrollToBottomNow, suspendFollowRef]);
 
   // Listen to scroll + upward wheel/touch gestures to immediately detach auto-follow
   useEffect(() => {

@@ -235,7 +235,7 @@
 
 /* 5. Historical Tool Groups, Reasoning Rows & Timeline Cards */
 .v3-tool-group-head {
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.45;
   gap: 7px;
 }
@@ -246,7 +246,7 @@
 }
 
 .v3-tool-group-title {
-  font-weight: 450;
+  font-weight: 500;
   color: var(--dim);
 }
 
@@ -262,13 +262,13 @@
   border-radius: 0;
   font-family: var(--font-sans);
   font-size: 12px;
-  color: var(--quiet);
+  color: var(--dim);
   font-variant-numeric: tabular-nums;
 }
 
 .v3-tool-row,
 .v3-reasoning-headline {
-  font-size: 12.5px;
+  font-size: 13px;
   line-height: 1.5;
   gap: 8px;
 }
@@ -288,7 +288,7 @@
 
 .v3-tool-summary {
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -300,12 +300,12 @@
 .v3-reasoning-pre,
 .v3-reasoning-markdown,
 .v3-reasoning-markdown .cc-md {
-  font-size: 12.5px !important;
-  line-height: 1.65 !important;
+  font-size: 14px !important;
+  line-height: 1.7 !important;
 }
 
 .v3-turn-rollup-title,
 .v3-question-opt-label,
 .v3-error-card-head {
-  font-size: 13px;
+  font-size: 14px;
 }

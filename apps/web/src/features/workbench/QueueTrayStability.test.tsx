@@ -575,6 +575,26 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     expect(container.textContent).toContain(qUser.prompt);
     expect(container.textContent).not.toContain('[SUBTASK_EVENT]');
 
+    // An optimistic ID has no server-side operation target until the queue receipt arrives.
+    act(() => {
+      root.render(
+        <QueueTray
+          items={[{ ...qUser, id: 'opt_q_pending' }]}
+          busy={false}
+          editingItemId={null}
+          onEditInComposer={vi.fn()}
+          onReorderIds={vi.fn()}
+          onMergeAll={vi.fn()}
+          onClearAll={onClearAll}
+          onPromote={vi.fn()}
+          onDelete={vi.fn()}
+          onResume={onResume}
+        />,
+      );
+    });
+    expect(container.querySelector('.v3-queue-row')?.textContent).toContain('待确认');
+    expect(container.querySelector('.v3-queue-actions')).toBeNull();
+
     // 4) Only paused [SUBTASK_EVENT] -> renders compact paused recovery banner with 继续发送, no raw protocol text or 编辑/插队
     act(() => {
       root.render(

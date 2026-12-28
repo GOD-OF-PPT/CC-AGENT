@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 import { App } from '../../App';
 import {
+  ApiError,
   approvalsApi,
   authApi,
   externalApi,
@@ -24,6 +25,7 @@ import {
   type TaskItem,
 } from '../../lib/api';
 import { Composer } from './Composer';
+import { loadThreadTextAndChips, saveThreadTextAndChips } from './composer/composerDraftStore';
 import { ThreadSidebar } from './ThreadSidebar';
 import { buildUnifiedSessions } from './sessionGrouping';
 
@@ -351,7 +353,7 @@ describe('Send button feedback & Archive session regressions', () => {
     root.unmount();
   });
 
-  it('Bug 2b: Archiving the currently open session switches away from it and is not overwritten by stale list refresh', async () => {
+  function mockWorkspace() {
     mockViewport(390, true);
 
     class StubWebSocket {
@@ -380,6 +382,37 @@ describe('Send button feedback & Archive session regressions', () => {
     vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
     vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
     vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+  }
+
+  it('keeps the external draft until a conflicting takeover is explicitly confirmed', async () => {
+    mockWorkspace();
+    const item: ExternalSessionItem = {
+      id: 'ext-a', externalId: 'local-a', hostId: HOST.id, harness: 'codex', title: '本地历史',
+      cwd: PROJECT.repoPath, activeWriting: false, updatedAt: NOW_ISO, syncedAt: NOW_ISO,
+    };
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [item] });
+    vi.spyOn(externalApi, 'preview').mockResolvedValue({ item, projectId: PROJECT.id, online: true, messages: [] });
+    const takeover = vi.spyOn(externalApi, 'takeover').mockRejectedValue(new ApiError(409, '桌面写入中'));
+    const draftKey = 'ext:' + item.id;
+    saveThreadTextAndChips(draftKey, '续聊草稿', []);
+    const root = createRoot(container);
+    await act(async () => root.render(<App />));
+    const input = container.querySelector<HTMLTextAreaElement>('.cc-composer-input')!;
+    expect(input.value).toBe('续聊草稿');
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click());
+    expect(takeover).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain('强制原地续聊');
+    expect(input.value).toBe('续聊草稿');
+    expect(loadThreadTextAndChips(draftKey).prompt).toBe('续聊草稿');
+    const cancel = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent === '取消')!;
+    act(() => cancel.click());
+    expect(input.value).toBe('续聊草稿');
+    act(() => root.unmount());
+  });
+
+  it('Bug 2b: Archiving the currently open session switches away from it and is not overwritten by stale list refresh', async () => {
+    mockWorkspace();
     vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [TASK_A, TASK_B] });
     vi.spyOn(tasksApi, 'detail').mockImplementation(async (id: string): Promise<TaskDetailResponse> => {
       const task = id === 't_beta' ? TASK_B : TASK_A;

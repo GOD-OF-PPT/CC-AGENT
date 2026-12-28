@@ -272,7 +272,8 @@ export function QueueTray({
   const pausedSystemItems = items.filter(
     (item) => isSystemQueueItem(item) && item.status === 'paused',
   );
-  const localBusy = actionBusyKey !== null;
+  const hasUnconfirmed = userItems.some((item) => item.id.startsWith('opt_q_'));
+  const localBusy = actionBusyKey !== null || hasUnconfirmed;
   const dispatchBusy = busy || localBusy;
   const hasPausedQueue =
     userItems.some((item) => item.status === 'paused') || pausedSystemItems.length > 0;
@@ -485,7 +486,9 @@ export function QueueTray({
             if (isTouch) setExpanded(true);
           }}
         >
-          <span className="v3-queue-collapse-badge mono">队列 {userItems.length}</span>
+          <span className="v3-queue-collapse-badge mono">
+            队列 {userItems.length}{hasUnconfirmed && ' · 待确认'}
+          </span>
           <span className="v3-queue-collapse-preview">
             {firstPreview || `共 ${userItems.length} 条待发指令`}
           </span>
@@ -777,7 +780,9 @@ export function QueueTray({
                 </span>
               )}
 
-              {isEditing ? (
+              {item.id.startsWith('opt_q_') ? (
+                <span className="v3-queue-wait-tag" role="status">待确认</span>
+              ) : isEditing ? (
                 <span className="v3-queue-editing-pill">编辑中</span>
               ) : (
                 <div className="v3-queue-actions">

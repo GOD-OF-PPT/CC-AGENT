@@ -178,7 +178,7 @@ const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 const TASK_STATUS_LABEL: Record<string, string> = {
   running: '执行中',
   waiting_approval: '待审批',
-  plan_review: '待确认计划',
+  plan_review: '计划待确认',
   review: '待审查',
   completed: '已完成',
   failed: '失败',
@@ -418,7 +418,11 @@ interface WorkbenchPageProps {
   ) => void;
   onPrependTaskHistory?: (taskId: string, page: TaskHistoryPageResponse) => void;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
-  onTakeoverExternal: (ext: ExternalSessionItem, opts?: TakeoverSubmitOptions) => Promise<void>;
+  onTakeoverExternal: (
+    ext: ExternalSessionItem,
+    opts?: TakeoverSubmitOptions,
+    onConfirmed?: () => void,
+  ) => Promise<boolean | void>;
   onTaskCreated: (task: TaskItem) => void;
   onTaskCreatedInBackground?: (tasks: TaskItem[]) => void;
   onOpenDiffReview: () => void;
@@ -1888,6 +1892,14 @@ export function WorkbenchPage({
     const submitThreadKey = threadDraftKey;
     const isStillOnSubmitThread = () => prevDraftKeyRef.current === submitThreadKey;
     const clearSubmittedDraft = () => {
+      if (isStillOnSubmitThread()) {
+        const current = liveDraftRef.current;
+        if (current.prompt !== prompt && current.prompt !== opts.promptOverride) return;
+        if (current.chips !== chips || current.attachments !== attachments) return;
+      } else {
+        const saved = loadThreadTextAndChips(submitThreadKey);
+        if (saved.prompt !== prompt || JSON.stringify(saved.chips) !== JSON.stringify(chips)) return;
+      }
       clearThreadFullDraft(submitThreadKey);
       if (isStillOnSubmitThread()) {
         setPrompt('');
@@ -1901,7 +1913,7 @@ export function WorkbenchPage({
       a: ComposerAttachment[],
     ) => {
       if (isStillOnSubmitThread()) {
-        const hasNewUserInput = Boolean(promptRef.current.trim() || chipsRef.current.length > 0);
+        const hasNewUserInput = Boolean(promptRef.current.trim() || chipsRef.current.length > 0 || liveDraftRef.current.attachments.length);
         if (hasNewUserInput) {
           showTransientNotice('上一条发送失败；已保留你当前正在输入的新内容，未强行覆盖');
           return;
@@ -1912,6 +1924,8 @@ export function WorkbenchPage({
         setChips(c);
         setAttachments(a);
       } else {
+        const saved = loadThreadTextAndChips(submitThreadKey);
+        if (saved.prompt || saved.chips.length) return;
         saveThreadTextAndChips(submitThreadKey, p, c);
         saveThreadAttachmentsImmediate(submitThreadKey, a);
       }
@@ -2224,7 +2238,7 @@ export function WorkbenchPage({
         const chosenEffort = isCrossHarness
           ? (effTargetEffortInput || resolvedResumeCatalog.defaultEffort || undefined)
           : (shouldSendExplicitEffort ? resumeEffort : undefined);
-        await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+        const confirmed = await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           initialPrompt: finalPrompt || undefined,
           ...(isCrossHarness ? { targetHarness: effectiveTargetHarness } : {}),
           ...(effTargetChannelInput !== undefined ? { targetChannelId: effTargetChannelInput } : {}),
@@ -2239,7 +2253,8 @@ export function WorkbenchPage({
               }
             : {}),
           attachments: stripAttachmentsForApi(),
-        });
+        }, clearSubmittedDraft);
+        if (confirmed === false) return false;
         setStagedExternalSwitch(null);
         if (isCrossHarness) {
           const chName = effTargetChannelInput
@@ -2249,7 +2264,7 @@ export function WorkbenchPage({
             `已通过便携账本与环境桥接将本地会话切换至 ${chName ? `${chName} (${effectiveTargetHarness})` : effectiveTargetHarness} 并下发指令`,
           );
         }
-        clearSubmittedDraft();
+        if (confirmed === undefined) clearSubmittedDraft();
         return true;
       } catch (err) {
         setError(err instanceof Error ? err.message : '原生续聊启动失败');
@@ -2451,7 +2466,7 @@ export function WorkbenchPage({
       setError(null);
       showTransientNotice(`正在唤醒 ${switchLabel} 从断点继续执行…`);
       try {
-        await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+        const confirmed = await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           targetHarness: params.targetHarness,
           ...(params.targetChannelId !== undefined ? { targetChannelId: params.targetChannelId } : {}),
           model: params.targetModel || undefined,
@@ -2462,6 +2477,7 @@ export function WorkbenchPage({
           bridgeMcpNames: params.bridgeMcpNames,
           bridgeSkillSlugs: params.bridgeSkillSlugs,
         });
+        if (confirmed === false) return;
         setStagedExternalSwitch(null);
         showTransientNotice(`已切换至 ${switchLabel} 并从断点继续执行${bridgeNote}`);
       } catch (err) {
@@ -2949,12 +2965,13 @@ export function WorkbenchPage({
           const shouldSendExplicitEffort =
             resumeEffortTouchedRef.current ||
             Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
-          await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+          const confirmed = await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
             initialPrompt: trimmed,
             model: shouldSendExplicitModel ? resumeModel : undefined,
             effort: shouldSendExplicitEffort ? resumeEffort : undefined,
             permissionLevel: resumePerm,
           });
+          if (confirmed === false) return;
           showTransientNotice('已发送回答并原地续聊');
         } catch (err) {
           setError(err instanceof Error ? err.message : '发送回答失败');
@@ -3485,12 +3502,13 @@ export function WorkbenchPage({
           const shouldSendExplicitEffort =
             resumeEffortTouchedRef.current ||
             Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
-          await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+          const confirmed = await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
             initialPrompt: wireText,
             model: shouldSendExplicitModel ? resumeModel : undefined,
             effort: shouldSendExplicitEffort ? resumeEffort : undefined,
             permissionLevel: resumePerm,
           });
+          if (confirmed === false) throw new Error('等待确认续聊，回答已保留。');
           showTransientNotice('已提交提问回答并接管续聊');
         } catch (err) {
           setError(err instanceof Error ? err.message : '提交外部会话提问回答失败');

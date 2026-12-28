@@ -817,6 +817,37 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(count()).toContain('(4)');
     });
 
+    it('distinguishes the five execution states, unread attention and settlement independently', () => {
+      const states = [
+        ['waiting_approval', '待审批'],
+        ['plan_review', '计划待确认'],
+        ['review', '待审查'],
+        ['completed', '已完成'],
+        ['failed', '失败'],
+      ] as const;
+      const sessions = states.map(([status], index) => makeSession({
+        id: status, key: 'task:' + status, status, title: '同名回放',
+        projectLabel: index % 2 ? 'Relay CLI' : 'Atlas Web',
+      }));
+      const { container, root, props } = renderSidebar({ unifiedSessions: sessions });
+      const count = () => container.querySelector('.v3-inbox-triage-pill')?.textContent;
+      expect(count()).toContain('(4)');
+      expect(container.querySelectorAll('.sec-needs_you .v3-thread-row')).toHaveLength(2);
+      for (const [status, label] of states) {
+        const row = container.querySelector(`.v3-thread-row[aria-label*="${label}"]`)!;
+        expect(row.querySelector('.v3-thread-status')?.textContent).toBe(label);
+        expect(row.querySelector('.v3-thread-project')?.textContent).toBe(sessions.find(s => s.status === status)?.projectLabel);
+      }
+      const update = (items: UnifiedSessionItem[]) => act(() => root.render(
+        <ThreadSidebar {...props} unifiedSessions={items} />,
+      ));
+      update(sessions.map(item => ({ ...item, unread: item.status === 'completed' })));
+      expect(count()).toContain('(5)');
+      expect(container.querySelectorAll('.sec-needs_you .v3-thread-row')).toHaveLength(2);
+      update(sessions.map(item => ({ ...item, lifecycleState: item.status === 'review' ? 'settled' : 'active' })));
+      expect(count()).toContain('(3)');
+    });
+
     it('retains selected, unread and failed signals with a long branch and complete details on touch', () => {
       mockViewport(320, 640, true);
       const item = makeSession({

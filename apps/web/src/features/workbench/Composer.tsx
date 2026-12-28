@@ -747,7 +747,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const editingQueueBaselineRef = useRef<{ prompt: string; chipsKey: string } | null>(null);
   const committingQueueEditRef = useRef(false);
   const userQueueItems = useMemo(
-    () => queueItems.filter((it) => !isSystemQueueItem(it)),
+    () => queueItems.filter((it) => !isSystemQueueItem(it) && !it.id.startsWith('opt_q_')),
     [queueItems],
   );
   const hasVisibleQueueTray =
@@ -4154,6 +4154,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       >
       {showDockedQueueTray && (
         <QueueTray
+          key={threadKey}
           items={queueItems}
           busy={busy}
           isRunning={isRunning}

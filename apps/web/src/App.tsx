@@ -343,6 +343,7 @@ export function App() {
   const [takeoverConflict, setTakeoverConflict] = useState<{
     ext: ExternalSessionItem;
     reason: string;
+    onConfirmed?: () => void;
     opts?: {
       initialPrompt?: string;
       resumeInterrupted?: boolean;
@@ -2481,18 +2482,22 @@ export function App() {
       bridgeSkillSlugs?: string[];
       attachments?: Array<{ name: string; mimeType: string; dataBase64: string }>;
     },
+    onConfirmed?: () => void,
   ) {
     setTakeoverBusy(true);
     try {
       const res = await externalApi.takeover(ext.id, { force, ...(opts ?? {}) });
       setTakeoverConflict(null);
+      onConfirmed?.();
       hasAutoSelectedRef.current = true;
       updateSelection({ kind: 'task', id: res.taskId });
       await refreshWorkspace();
       await refreshTaskDetail(res.taskId);
+      return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        setTakeoverConflict({ ext, reason: err.message, opts });
+        setTakeoverConflict({ ext, reason: err.message, opts, onConfirmed });
+        return false;
       } else {
         throw err;
       }
@@ -2502,9 +2507,17 @@ export function App() {
   }
 
   async function handleDecideApproval(id: string, decision: ApprovalDecisionKind, note?: string) {
-    await approvalsApi.decide(id, decision, note);
+    try {
+      await approvalsApi.decide(id, decision, note);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        await refreshWorkspace();
+        if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+      }
+      throw error;
+    }
     await refreshWorkspace();
-    if (selectedTaskId) await refreshTaskDetail(selectedTaskId);
+    if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
   }
 
   function toggleTheme() {
@@ -2720,7 +2733,7 @@ export function App() {
           onSyncTaskQueue={applyAuthoritativeQueueForTask}
           onPrependTaskHistory={handlePrependTaskHistory}
           onDecideApproval={handleDecideApproval}
-          onTakeoverExternal={(ext, opts) => handleTakeoverExternal(ext, false, opts)}
+          onTakeoverExternal={(ext, opts, onConfirmed) => handleTakeoverExternal(ext, false, opts, onConfirmed)}
           onTaskCreated={(t) => {
             setTasks((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
             handleSelectSession({ kind: 'task', id: t.id });
@@ -3275,7 +3288,9 @@ export function App() {
                 size="sm"
                 disabled={takeoverBusy}
                 onClick={() =>
-                  void handleTakeoverExternal(takeoverConflict.ext, true, takeoverConflict.opts)
+                  void handleTakeoverExternal(
+                    takeoverConflict.ext, true, takeoverConflict.opts, takeoverConflict.onConfirmed,
+                  ).catch((error) => showToast(formatUiError(error, '续聊失败，请重试'), { tone: 'error' }))
                 }
               >
                 {takeoverBusy ? '唤醒中…' : '强制原地续聊'}
