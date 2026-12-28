@@ -45,6 +45,14 @@ import {
 import { RESIDENT_LIFECYCLE_REASON } from './features/workbench/ThreadSidebar';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
 import {
+  hasLiveGap,
+  insertLiveEvent,
+  liveEventId,
+  mergeTimelineEvents,
+  type TaskEventItem,
+} from './features/workbench/timeline/timelineModel';
+import { TimelineHydrationContext } from './features/workbench/timeline/useTimelineFollow';
+import {
   areQueueItemsEqual,
   attachQueueRevision,
   readQueueRevision,
@@ -170,30 +178,23 @@ function loadJsonRecord<T>(key: string): Record<string, T> {
 type LifecycleChange = { pinned: boolean } | { lifecycleState: 'active' | 'settled' };
 type LifecycleFields = Pick<TaskItem, 'pinnedAt' | 'pinOrder' | 'lifecycleState' | 'isResident' | 'residentKind'>;
 
+type TimelineDetail = TaskDetailResponse & { hydratedIds?: ReadonlyMap<string, string> };
+
 function mergeRefreshedTaskDetail(
-  prev: TaskDetailResponse | null,
+  prev: TimelineDetail | undefined,
   fresh: TaskDetailResponse,
-): TaskDetailResponse {
-  if (!prev || prev.task.id !== fresh.task.id) return fresh;
-
-  let mergedEvents = fresh.events;
-  let preservedOlderPrefix = false;
-  if (fresh.events.length > 0 && prev.events.length > 0) {
-    const freshIds = new Set(fresh.events.map((e) => e.id));
-    const overlapIdx = prev.events.findIndex((e) => freshIds.has(e.id));
-    if (overlapIdx > 0) {
-      mergedEvents = [...prev.events.slice(0, overlapIdx), ...fresh.events];
-      preservedOlderPrefix = true;
-    }
-  }
-
-  const prevPag = prev.eventsPagination;
+  buffered: TaskEventItem[],
+): TimelineDetail {
+  const { events, preservedOlderPrefix, hydratedIds } = mergeTimelineEvents(
+    prev?.events ?? buffered, fresh.events, prev?.hydratedIds,
+  );
+  const prevPag = prev?.eventsPagination;
   const freshPag = fresh.eventsPagination;
   let mergedPagination = freshPag;
   if (preservedOlderPrefix && prevPag) {
     mergedPagination = {
       ...prevPag,
-      totalEvents: Math.max(prevPag.totalEvents, freshPag?.totalEvents ?? mergedEvents.length),
+      totalEvents: Math.max(prevPag.totalEvents, freshPag?.totalEvents ?? events.length),
     };
   } else if (
     prevPag &&
@@ -208,7 +209,8 @@ function mergeRefreshedTaskDetail(
 
   return {
     ...fresh,
-    events: mergedEvents,
+    events,
+    hydratedIds,
     ...(mergedPagination ? { eventsPagination: mergedPagination } : {}),
   };
 }
@@ -240,7 +242,7 @@ export function App() {
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
-  const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
+  const [taskDetail, setTaskDetail] = useState<TimelineDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -347,9 +349,7 @@ export function App() {
   selectionRef.current = selection;
   const selectedTaskIdRef = useRef<string | null>(null);
   selectedTaskIdRef.current = selectedTaskId;
-  const taskDetailRef = useRef<TaskDetailResponse | null>(null);
-  taskDetailRef.current = taskDetail;
-  const taskDetailCacheRef = useRef<Map<string, TaskDetailResponse>>(new Map());
+  const taskDetailCacheRef = useRef(new Map<string, TimelineDetail>());
   const restoredSelectionRef = useRef<WorkbenchSelection | null>(null);
   const pendingTaskLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
   const lifecycleChangesRef = useRef(new Map<string, LifecycleFields>());
@@ -357,14 +357,14 @@ export function App() {
   const pendingExtLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
   const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
   const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
-  const lastSeenPosSeqBySessionRef = useRef<Map<string, number>>(new Map());
-  const inFlightDetailRef = useRef<{ id: string; promise: Promise<void>; pending: boolean } | null>(null);
+  const bufferedEventsRef = useRef(new Map<string, TaskEventItem[]>());
+  const inFlightDetailRef = useRef(new Map<string, { promise: Promise<void>; pending: boolean }>());
   const trailingDetailTimerRef = useRef<number | null>(null);
-  const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number } | null>(null);
+  const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number; gapOnly: boolean } | null>(null);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
   const externalRefreshTimerRef = useRef<number | null>(null);
 
-  const cacheTaskDetail = useCallback((next: TaskDetailResponse) => {
+  const cacheTaskDetail = useCallback((next: TimelineDetail) => {
     const cache = taskDetailCacheRef.current;
     cache.delete(next.task.id);
     cache.set(next.task.id, next);
@@ -444,9 +444,7 @@ export function App() {
         if (areQueueItemsEqual(prevItems, nextItems) && prevRev === nextRev) {
           return prev;
         }
-        const updated = attachQueueRevision({ ...prev, queueItems: nextItems }, nextRev);
-        cacheTaskDetail(updated);
-        return updated;
+        return attachQueueRevision({ ...prev, queueItems: nextItems }, nextRev);
       });
       return true;
     },
@@ -936,6 +934,23 @@ export function App() {
     }, delayMs);
   }, []);
 
+  const scheduleDetailRefresh = useCallback((id: string, delayMs = 600, gapOnly = false) => {
+    const nextFireAt = Date.now() + delayMs;
+    const existing = trailingDetailTargetRef.current;
+    if (trailingDetailTimerRef.current !== null) {
+      if (existing && existing.taskId === id && existing.fireAt <= nextFireAt && (!existing.gapOnly || gapOnly)) return;
+      window.clearTimeout(trailingDetailTimerRef.current);
+    }
+    trailingDetailTargetRef.current = { taskId: id, fireAt: nextFireAt, gapOnly };
+    trailingDetailTimerRef.current = window.setTimeout(() => {
+      trailingDetailTimerRef.current = null;
+      trailingDetailTargetRef.current = null;
+      if (selectedTaskIdRef.current !== id) return;
+      if (gapOnly && !hasLiveGap(taskDetailCacheRef.current.get(id)?.events ?? [])) return;
+      void refreshTaskDetailRef.current(id);
+    }, delayMs);
+  }, []);
+
   const refreshTaskDetail = useCallback(async (id: string | null) => {
     if (trailingDetailTimerRef.current !== null) {
       window.clearTimeout(trailingDetailTimerRef.current);
@@ -943,22 +958,21 @@ export function App() {
       trailingDetailTargetRef.current = null;
     }
     if (!id) {
-      inFlightDetailRef.current = null;
       setTaskDetail(null);
       setDetailLoading(false);
       return;
     }
-    if (inFlightDetailRef.current?.id === id) {
-      inFlightDetailRef.current.pending = true;
-      return inFlightDetailRef.current.promise;
+    const inFlight = inFlightDetailRef.current.get(id);
+    if (inFlight) {
+      inFlight.pending = true;
+      return inFlight.promise;
     }
 
     if (!taskDetailCacheRef.current.has(id)) {
       setDetailLoading(true);
     }
 
-    const entry: { id: string; promise: Promise<void>; pending: boolean } = {
-      id,
+    const entry = {
       pending: false,
       promise: Promise.resolve(),
     };
@@ -969,11 +983,9 @@ export function App() {
       try {
         const rawDetail = await tasksApi.detail(id);
         const d = { ...rawDetail, task: reconcileLifecycle(rawDetail.task, lifecycleAtStart) };
-        const existing =
-          taskDetailRef.current?.task.id === id
-            ? taskDetailRef.current
-            : (taskDetailCacheRef.current.get(id) ?? null);
-        const merged = mergeRefreshedTaskDetail(existing, d);
+        const existing = taskDetailCacheRef.current.get(id);
+        const buffered = bufferedEventsRef.current.get(id) ?? [];
+        const merged = mergeRefreshedTaskDetail(existing, d, buffered);
         const rawQueueItems = Array.isArray(d.queueItems) ? d.queueItems : [];
         const rawQueueRev = readQueueRevision(d);
         const queueRecon = reconcileQueueDetailSnapshot(
@@ -985,7 +997,7 @@ export function App() {
         setQueueSyncRecord(id, queueRecon.record);
         const cpChangedDuringFetch =
           (checkpointEpochByTaskRef.current.get(id) ?? 0) !== reqCpEpoch;
-        const reconciled: TaskDetailResponse = attachQueueRevision(
+        const reconciled = attachQueueRevision(
           {
             ...merged,
             queueItems: queueRecon.items,
@@ -995,19 +1007,14 @@ export function App() {
           },
           queueRecon.revision,
         );
-        for (const evItem of reconciled.events) {
-          if (evItem.seq > 0) {
-            const seqKey = `${id}::${evItem.sessionId ?? ''}`;
-            const prevMax = lastSeenPosSeqBySessionRef.current.get(seqKey) ?? 0;
-            if (evItem.seq > prevMax) {
-              lastSeenPosSeqBySessionRef.current.set(seqKey, evItem.seq);
-            }
-          }
-        }
+        bufferedEventsRef.current.delete(id);
         cacheTaskDetail(reconciled);
         if (selectedTaskIdRef.current === id) {
           setTaskDetail(reconciled);
           setDetailError(null);
+          if (hasLiveGap(reconciled.events) && !hasLiveGap(existing?.events ?? [])) {
+            scheduleDetailRefresh(id, 1500, true);
+          }
         }
       } catch (err) {
         if (selectedTaskIdRef.current === id) {
@@ -1022,83 +1029,36 @@ export function App() {
         if (selectedTaskIdRef.current === id) {
           setDetailLoading(false);
         }
-        if (inFlightDetailRef.current === entry) {
-          inFlightDetailRef.current = null;
-        }
+        inFlightDetailRef.current.delete(id);
         if (entry.pending && selectedTaskIdRef.current === id) {
-          const fireAt = Date.now() + 220;
-          trailingDetailTargetRef.current = { taskId: id, fireAt };
-          trailingDetailTimerRef.current = window.setTimeout(() => {
-            trailingDetailTimerRef.current = null;
-            trailingDetailTargetRef.current = null;
-            if (selectedTaskIdRef.current === id) {
-              void refreshTaskDetailRef.current(id);
-            }
-          }, 220);
+          scheduleDetailRefresh(id, 220);
         }
       }
     })();
-    inFlightDetailRef.current = entry;
+    inFlightDetailRef.current.set(id, entry);
     return entry.promise;
-  }, [cacheTaskDetail, reconcileLifecycle, setQueueSyncRecord, showToast]);
+  }, [cacheTaskDetail, reconcileLifecycle, scheduleDetailRefresh, setQueueSyncRecord, showToast]);
 
   const handlePrependTaskHistory = useCallback(
     (taskId: string, page: TaskHistoryPageResponse) => {
-      const apply = (prev: TaskDetailResponse | null): TaskDetailResponse | null => {
-        if (!prev || prev.task.id !== taskId) return prev;
-        if (page.kind === 'events') {
-          const existingIds = new Set(prev.events.map((e) => e.id));
-          const uniqueOlder = page.events.filter((e) => !existingIds.has(e.id));
-          const nextDetail: TaskDetailResponse = {
-            ...prev,
-            events: uniqueOlder.length > 0 ? [...uniqueOlder, ...prev.events] : prev.events,
-            eventsPagination: {
-              hasMore: page.hasMore,
-              nextCursor: page.nextCursor,
-              totalEvents: Math.max(page.totalEvents, prev.eventsPagination?.totalEvents ?? 0),
-              historyTruncatedByHost: page.historyTruncatedByHost,
-            },
-          };
-          cacheTaskDetail(nextDetail);
-          return nextDetail;
-        }
-        const nextDetail: TaskDetailResponse = {
-          ...prev,
-          eventsPagination: {
-            hasMore: page.hasMore,
-            nextCursor: page.nextCursor,
-            totalEvents: prev.eventsPagination?.totalEvents ?? prev.events.length,
-            historyTruncatedByHost: page.historyTruncatedByHost,
-          },
-        };
-        cacheTaskDetail(nextDetail);
-        return nextDetail;
+      const cached = taskDetailCacheRef.current.get(taskId);
+      if (!cached) return;
+      const existingIds = new Set(cached.events.map((event) => event.id));
+      const older = page.kind === 'events' ? page.events.filter((event) => !existingIds.has(event.id)) : [];
+      const events = older.length ? [...older, ...cached.events] : cached.events;
+      const eventsPagination = {
+        hasMore: page.hasMore,
+        nextCursor: page.nextCursor,
+        totalEvents: page.kind === 'events'
+          ? Math.max(page.totalEvents, cached.eventsPagination?.totalEvents ?? 0)
+          : cached.eventsPagination?.totalEvents ?? cached.events.length,
+        historyTruncatedByHost: page.historyTruncatedByHost,
       };
-      setTaskDetail((prev) => apply(prev));
+      cacheTaskDetail({ ...cached, events, eventsPagination });
+      setTaskDetail((prev) => prev?.task.id === taskId ? { ...prev, events, eventsPagination } : prev);
     },
     [cacheTaskDetail],
   );
-
-  const scheduleDetailRefresh = useCallback((id: string, delayMs = 600) => {
-    const nextFireAt = Date.now() + delayMs;
-    const existing = trailingDetailTargetRef.current;
-    if (trailingDetailTimerRef.current !== null) {
-      if (existing && existing.taskId === id && existing.fireAt <= nextFireAt) {
-        return;
-      }
-      window.clearTimeout(trailingDetailTimerRef.current);
-      trailingDetailTimerRef.current = null;
-      trailingDetailTargetRef.current = null;
-    }
-    trailingDetailTargetRef.current = { taskId: id, fireAt: nextFireAt };
-    trailingDetailTimerRef.current = window.setTimeout(() => {
-      trailingDetailTimerRef.current = null;
-      trailingDetailTargetRef.current = null;
-      if (selectedTaskIdRef.current === id) {
-        void refreshTaskDetailRef.current(id);
-      }
-    }, delayMs);
-  }, []);
 
   const refreshWorkspaceRef = useRef(refreshWorkspace);
   refreshWorkspaceRef.current = refreshWorkspace;
@@ -1343,9 +1303,7 @@ export function App() {
           }
           setTaskDetail((prev) => {
             if (!prev || prev.task.id !== p.taskId) return prev;
-            const updated = { ...prev, checkpoints: upsertCp(prev.checkpoints) };
-            cacheTaskDetail(updated);
-            return updated;
+            return { ...prev, checkpoints: upsertCp(prev.checkpoints) };
           });
         }
       }
@@ -1365,74 +1323,33 @@ export function App() {
         if (isLifecycleEvent) {
           scheduleWorkspaceRefresh(350);
         }
-        if (ev.taskId && ev.taskId === selectedTaskIdRef.current) {
-          const curDetail = taskDetailRef.current;
-          if (curDetail && curDetail.task.id === ev.taskId && typeof ev.seq === 'number' && ev.eventType) {
-            const seqVal = ev.seq;
-            const eventType = ev.eventType;
-            const payloadObj = ev.payload ?? {};
-            const createdAt = ev.ts ?? new Date().toISOString();
-            const sessionId = ev.sessionId ?? null;
-            let seqGapDetected = false;
-            if (seqVal > 0) {
-              const seqKey = `${ev.taskId}::${sessionId ?? ''}`;
-              let prevMaxPosSeq = lastSeenPosSeqBySessionRef.current.get(seqKey) ?? 0;
-              for (const x of curDetail.events) {
-                if (x.seq > 0 && (!sessionId || !x.sessionId || x.sessionId === sessionId)) {
-                  if (x.seq > prevMaxPosSeq) prevMaxPosSeq = x.seq;
-                }
-              }
-              if (prevMaxPosSeq > 0 && seqVal > prevMaxPosSeq + 1) {
-                seqGapDetected = true;
-              }
-              if (seqVal > prevMaxPosSeq) {
-                lastSeenPosSeqBySessionRef.current.set(seqKey, seqVal);
-              }
-            }
-            setTaskDetail((prev) => {
-              if (!prev || prev.task.id !== ev.taskId) return prev;
-              if (prev.events.some((x) => x.seq === seqVal)) return prev;
-              if (seqVal > 0) {
-                let maxPosSeq = 0;
-                for (const x of prev.events) {
-                  if (x.seq > 0 && (!sessionId || !x.sessionId || x.sessionId === sessionId)) {
-                    if (x.seq > maxPosSeq) maxPosSeq = x.seq;
-                  }
-                }
-                if (seqVal <= maxPosSeq) return prev;
-              }
-              const nextEv = {
-                id: `ws_${seqVal}`,
-                seq: seqVal,
-                sessionId,
-                eventType,
-                payload: payloadObj,
-                createdAt,
-              };
-              const nextEvents = [...prev.events, nextEv];
-              // Keep contiguous trailing positive host seqs in monotonic seq order
-              if (seqVal > 0) {
-                let tailStart = nextEvents.length - 1;
-                while (tailStart > 0 && nextEvents[tailStart - 1].seq > 0) {
-                  tailStart--;
-                }
-                if (nextEvents.length - tailStart > 1) {
-                  const tail = nextEvents.slice(tailStart).sort((a, b) => a.seq - b.seq);
-                  nextEvents.splice(tailStart, tail.length, ...tail);
-                }
-              }
-              const updatedDetail = { ...prev, events: nextEvents };
-              cacheTaskDetail(updatedDetail);
-              return updatedDetail;
-            });
-            if (isLifecycleEvent) {
-              void refreshTaskDetailRef.current(ev.taskId);
-            } else if (seqGapDetected) {
-              scheduleDetailRefresh(ev.taskId, 1500);
-            }
-          } else {
-            void refreshTaskDetailRef.current(ev.taskId);
-          }
+        const id = ev.taskId;
+        if (!id || id !== selectedTaskIdRef.current || typeof ev.seq !== 'number' || !Number.isFinite(ev.seq) || !ev.eventType) return;
+        const sessionId = ev.sessionId ?? null;
+        const frameEvent: TaskEventItem = {
+          id: liveEventId(sessionId, ev.seq),
+          seq: ev.seq,
+          sessionId,
+          eventType: ev.eventType,
+          payload: ev.payload ?? {},
+          createdAt: ev.ts ?? new Date().toISOString(),
+        };
+        // Publish the event set synchronously so a same-tick detail response
+        // sees every frame, even before React commits the batched state updates.
+        const cached = taskDetailCacheRef.current.get(id);
+        const buffered = bufferedEventsRef.current.get(id);
+        const current = cached?.events ?? buffered ?? [];
+        const { events, gap, hydratedIds } = insertLiveEvent(current, frameEvent, cached?.hydratedIds);
+        if (events === current) return;
+        if (cached) {
+          cacheTaskDetail({ ...cached, events, hydratedIds });
+          setTaskDetail((prev) => prev?.task.id === id ? { ...prev, events, hydratedIds } : prev);
+          if (gap) scheduleDetailRefresh(id, 1500, true);
+        } else {
+          bufferedEventsRef.current.set(id, events);
+        }
+        if (isLifecycleEvent || (!cached && !buffered && !inFlightDetailRef.current.has(id))) {
+          void refreshTaskDetailRef.current(id);
         }
       }
     });
@@ -2389,7 +2306,7 @@ export function App() {
   const displayedPlanTask = planTask ?? activeSelectedTask;
 
   return (
-    <>
+    <TimelineHydrationContext.Provider value={taskDetail?.hydratedIds}>
       <AppShell
         user={user}
         theme={theme}
@@ -3069,6 +2986,6 @@ export function App() {
 
       {/* Queued Toned Undo / Action Toast Host */}
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
-    </>
+    </TimelineHydrationContext.Provider>
   );
 }
