@@ -433,6 +433,52 @@
 }
 
 /* Problem-First Triage Summary, Batch Toolbar & Structured Decision Cards */
+.cc-so-delegate-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--well);
+  border: 1.5px solid var(--accent);
+  min-width: 0;
+}
+
+.cc-so-delegate-bar.is-running {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  border-color: var(--accent);
+}
+
+.cc-so-delegate-bar.is-waiting {
+  border-color: var(--amber, var(--accent));
+}
+
+.cc-so-delegate-bar.is-completed {
+  border-color: var(--green, var(--hair));
+  background: color-mix(in srgb, var(--green) 6%, var(--well));
+}
+
+.cc-so-delegate-bar.is-breaker {
+  border-color: var(--red, var(--amber));
+  background: color-mix(in srgb, var(--red) 6%, var(--well));
+}
+
+.cc-so-delegate-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cc-so-delegate-hint {
+  font-size: 11.5px;
+  color: var(--dim);
+  line-height: 1.48;
+  overflow-wrap: anywhere;
+}
+
 .cc-so-triage-banner {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -717,8 +763,15 @@
   }
 
   .cc-so-triage-banner,
-  .cc-so-batch-bar {
+  .cc-so-batch-bar,
+  .cc-so-delegate-bar {
     padding: 8px;
+  }
+
+  .cc-so-delegate-bar .cc-btn-primary {
+    width: 100%;
+    justify-content: center;
+    min-height: 36px;
   }
 
   .cc-so-decision-row {

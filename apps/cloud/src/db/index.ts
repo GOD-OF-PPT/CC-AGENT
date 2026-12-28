@@ -835,6 +835,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `ALTER TABLE project_optimization_configs ADD COLUMN IF NOT EXISTS pipeline_mode TEXT NOT NULL DEFAULT 'multi_agent_6role';`,
   `ALTER TABLE project_optimization_configs ADD COLUMN IF NOT EXISTS sync_remote_before_run BOOLEAN NOT NULL DEFAULT TRUE;`,
   `ALTER TABLE project_optimization_configs ADD COLUMN IF NOT EXISTS role_executors_json JSONB NOT NULL DEFAULT '{}'::jsonb;`,
+  `ALTER TABLE project_optimization_configs ADD COLUMN IF NOT EXISTS backlog_drain_state_json JSONB;`,
   `ALTER TABLE project_optimization_runs ADD COLUMN IF NOT EXISTS feature_node_key TEXT;`,
   `ALTER TABLE project_optimization_runs ADD COLUMN IF NOT EXISTS feature_node_title TEXT;`,
   `ALTER TABLE project_optimization_runs ADD COLUMN IF NOT EXISTS pipeline_stage TEXT NOT NULL DEFAULT 'scanning';`,

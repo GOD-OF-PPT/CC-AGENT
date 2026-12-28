@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button } from '../../../components/ui/primitives';
 import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import type {
+  BacklogDrainMode,
   CcAgentSelfOptimizationStatus,
   OptimizationFindingSurface,
   ProjectFeatureDomainItem,
@@ -17,6 +18,20 @@ import {
 } from './types';
 
 export type FindingSeverityFilter = 'all' | 'high' | 'medium' | 'low' | 'poisoned';
+export type DelegateModePreset = 'serial_1' | 'parallel_2' | 'parallel_3';
+
+function presetToPayload(preset: DelegateModePreset): { mode: BacklogDrainMode; maxConcurrency: number } {
+  if (preset === 'parallel_2') return { mode: 'parallel', maxConcurrency: 2 };
+  if (preset === 'parallel_3') return { mode: 'parallel', maxConcurrency: 3 };
+  return { mode: 'serial', maxConcurrency: 1 };
+}
+
+function stateToPreset(mode?: BacklogDrainMode, maxConcurrency?: number): DelegateModePreset {
+  if (mode === 'parallel') {
+    return (maxConcurrency ?? 2) >= 3 ? 'parallel_3' : 'parallel_2';
+  }
+  return 'serial_1';
+}
 
 export interface SelfOptTreeAndBacklogProps {
   selfOptStatus: CcAgentSelfOptimizationStatus | null;
@@ -26,6 +41,7 @@ export interface SelfOptTreeAndBacklogProps {
   findingSurfaceFilter: 'all' | OptimizationFindingSurface;
   showAllFindings: boolean;
   hasActiveOptRun: boolean;
+  activeRunningCount?: number;
   hostOffline: boolean;
   activeProjectId: string | null;
   busyScopes: SelfOptBusyScopes;
@@ -38,6 +54,8 @@ export interface SelfOptTreeAndBacklogProps {
   onRepairFindings: (findingIds: string[], auditDimensionSlug?: string | null) => Promise<void>;
   onUpdateFindingStatus: (finding: ProjectOptimizationFindingItem, nextStatus: 'open' | 'dismissed') => Promise<void>;
   onBatchUpdateFindingsStatus?: (findingIds: string[], nextStatus: 'open' | 'dismissed') => Promise<boolean>;
+  onDelegateAllFindings?: (opts: { mode: BacklogDrainMode; maxConcurrency: number }) => Promise<void>;
+  onPauseDelegateAllFindings?: () => Promise<void>;
   onTriggerDimensionScan: (slug: string, title: string, index: number, total: number) => Promise<void>;
 }
 
@@ -51,6 +69,7 @@ export function SelfOptTreeAndBacklog({
   findingSurfaceFilter,
   showAllFindings,
   hasActiveOptRun,
+  activeRunningCount = 0,
   hostOffline,
   activeProjectId,
   busyScopes,
@@ -63,6 +82,8 @@ export function SelfOptTreeAndBacklog({
   onRepairFindings,
   onUpdateFindingStatus,
   onBatchUpdateFindingsStatus,
+  onDelegateAllFindings,
+  onPauseDelegateAllFindings,
   onTriggerDimensionScan,
 }: SelfOptTreeAndBacklogProps) {
   const [nodeFilterKey, setNodeFilterKey] = useState<string | null>(null);
@@ -73,6 +94,18 @@ export function SelfOptTreeAndBacklog({
   const batchDismissConfirm = useConfirmArm(3500);
 
   const findingsSummary = selfOptStatus?.findingsSummary ?? null;
+  const drainState = selfOptStatus?.projectConfig?.backlogDrainState ?? null;
+  const drainActive = Boolean(drainState?.active);
+  const [delegatePreset, setDelegatePreset] = useState<DelegateModePreset>(() =>
+    drainState ? stateToPreset(drainState.mode, drainState.maxConcurrency) : 'parallel_2',
+  );
+
+  // Keep preset aligned when switching projects or when server drain state updates
+  useEffect(() => {
+    if (drainState) {
+      setDelegatePreset(stateToPreset(drainState.mode, drainState.maxConcurrency));
+    }
+  }, [activeProjectId, drainState?.mode, drainState?.maxConcurrency]);
 
   // Reset transient filters & selections when switching project
   useEffect(() => {
@@ -124,6 +157,8 @@ export function SelfOptTreeAndBacklog({
   const openPoisonedCount =
     findingsSummary?.openPoisonedCount ??
     openPoolAll.filter((f) => f.attemptCount >= 3).length;
+  const eligibleOpenCount = Math.max(0, openTotal - openPoisonedCount);
+  const effectiveRunningCount = activeRunningCount > 0 ? activeRunningCount : hasActiveOptRun ? 1 : 0;
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
 
@@ -368,7 +403,7 @@ export function SelfOptTreeAndBacklog({
             <Button
               type="button"
               size="sm"
-              variant="primary"
+              variant="ghost"
               data-tip={nextAutoBatchTip}
               loading={Boolean(busyScopes.sandboxRun && busyScopes.sandboxRun.startsWith('repair-finding:'))}
               loadingLabel="沙箱启动中…"
@@ -382,11 +417,181 @@ export function SelfOptTreeAndBacklog({
                 );
               }}
             >
-              按优先级沙箱修复下一批
+              仅试跑下一批
             </Button>
           )}
         </div>
       </div>
+
+      {/* Hero One-Click Butler Auto-Drain Delegation Panel (Serial 1-way / Parallel 2-3-way with Conflict Isolation) */}
+      {onDelegateAllFindings && (drainActive || openTotal > 0 || drainState?.pausedReason === 'completed' || drainState?.pausedReason === 'circuit_breaker') && (
+        drainActive && drainState ? (
+          <div
+            className={`cc-so-delegate-bar is-running${
+              drainState.pausedReason === 'review_backlog_cap' ||
+              drainState.pausedReason === 'host_offline_waiting'
+                ? ' is-waiting'
+                : ''
+            }`}
+            data-testid="findings-drain-banner"
+          >
+            <div className="cc-so-delegate-row">
+              <div className="cc-so-flex-wrap">
+                <Badge
+                  tone={
+                    drainState.pausedReason === 'review_backlog_cap' ||
+                    drainState.pausedReason === 'host_offline_waiting'
+                      ? 'amber'
+                      : 'purple'
+                  }
+                >
+                  {drainState.pausedReason === 'review_backlog_cap'
+                    ? '待确认提案满 6 项 · 自动等待审查'
+                    : drainState.pausedReason === 'host_offline_waiting'
+                      ? '宿主机离线 · 上线后自动继续'
+                      : '管家持续清池调度中'}
+                </Badge>
+                <Badge tone="blue">
+                  {drainState.mode === 'parallel'
+                    ? `并行 ${effectiveRunningCount}/${drainState.maxConcurrency} 路（跨模块互斥）`
+                    : '串行 1 路（稳健）'}
+                </Badge>
+                <span style={{ fontSize: 12, color: 'var(--ink)' }}>
+                  剩余可自动修 <strong>{eligibleOpenCount}</strong> 项 · 已调度{' '}
+                  <strong>{drainState.processedRunsCount}</strong> 轮 · 已解决{' '}
+                  <strong>{drainState.resolvedCount}</strong> 项
+                  {drainState.reviewReadyCount > 0 && (
+                    <> · 待确认合入 <strong>{drainState.reviewReadyCount}</strong> 项</>
+                  )}
+                </span>
+              </div>
+              <div className="cc-so-flex-wrap">
+                <div className="v3-segmented" role="group" aria-label="实时切换管家并发模式">
+                  {(
+                    [
+                      { key: 'serial_1', label: '串行 1路' },
+                      { key: 'parallel_2', label: '并行 2路' },
+                      { key: 'parallel_3', label: '并行 3路' },
+                    ] as const
+                  ).map((opt) => {
+                    const activeOpt = stateToPreset(drainState.mode, drainState.maxConcurrency) === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        className={activeOpt ? 'active' : ''}
+                        disabled={anyFindingBusy || activeOpt}
+                        onClick={() => {
+                          setDelegatePreset(opt.key);
+                          void onDelegateAllFindings(presetToPayload(opt.key));
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {onPauseDelegateAllFindings && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    loading={busyScopes.findingOp === 'pause-delegate'}
+                    loadingLabel="暂停中…"
+                    disabled={anyFindingBusy}
+                    onClick={() => void onPauseDelegateAllFindings()}
+                  >
+                    暂停委托
+                  </Button>
+                )}
+              </div>
+            </div>
+            <div className="cc-so-delegate-hint">
+              {drainState.pausedNote
+                ? drainState.pausedNote
+                : drainState.mode === 'parallel'
+                  ? '管家正在并行调度跨模块独立 Worktree 沙箱：同文件/同模块自动串行排队防冲突，主分支合入严格加锁；每轮结束后自动接力下一批，你可随时离开页面。'
+                  : '管家正在串行逐批调度隔离沙箱：每轮通过四重门禁后自动接力下一批，零合入冲突风险，你可随时离开页面。'}
+            </div>
+          </div>
+        ) : (
+          <div className="cc-so-stack" style={{ gap: 6 }}>
+            {(drainState?.pausedReason === 'completed' || drainState?.pausedReason === 'circuit_breaker') && (
+              <div
+                className={`cc-so-delegate-bar ${
+                  drainState.pausedReason === 'completed' ? 'is-completed' : 'is-breaker'
+                }`}
+                data-testid="findings-drain-receipt"
+              >
+                <div className="cc-so-flex-wrap">
+                  <Badge tone={drainState.pausedReason === 'completed' ? 'green' : 'red'}>
+                    {drainState.pausedReason === 'completed' ? '上次委托清池已完成' : '上次委托已自动熔断'}
+                  </Badge>
+                  <span style={{ fontSize: 12, color: 'var(--ink)' }} className="cc-so-wrap">
+                    {drainState.pausedNote}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {openTotal > 0 && (
+              <div className="cc-so-delegate-bar" data-testid="findings-delegate-panel">
+                <div className="cc-so-delegate-row">
+                  <div className="cc-so-flex-wrap">
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
+                      调度方式：
+                    </span>
+                    <div className="v3-segmented" role="group" aria-label="选择管家调度并发模式">
+                      <button
+                        type="button"
+                        className={delegatePreset === 'serial_1' ? 'active' : ''}
+                        onClick={() => setDelegatePreset('serial_1')}
+                      >
+                        串行 (1路稳健)
+                      </button>
+                      <button
+                        type="button"
+                        className={delegatePreset === 'parallel_2' ? 'active' : ''}
+                        onClick={() => setDelegatePreset('parallel_2')}
+                      >
+                        并行 (2路加速)
+                      </button>
+                      <button
+                        type="button"
+                        className={delegatePreset === 'parallel_3' ? 'active' : ''}
+                        onClick={() => setDelegatePreset('parallel_3')}
+                      >
+                        并行 (3路极速)
+                      </button>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    data-tip={
+                      eligibleOpenCount === 0
+                        ? '当前仅剩多次门禁失败卡住项，请先勾选「批量重新打开」重置或人工审查'
+                        : undefined
+                    }
+                    loading={busyScopes.findingOp === 'delegate-all'}
+                    loadingLabel="委托启动中…"
+                    disabled={anyFindingBusy || !activeProjectId || eligibleOpenCount === 0}
+                    onClick={() => void onDelegateAllFindings(presetToPayload(delegatePreset))}
+                  >
+                    一键委托管家处理全部待修 ({eligibleOpenCount})
+                  </Button>
+                </div>
+                <div className="cc-so-delegate-hint">
+                  {delegatePreset === 'serial_1'
+                    ? '串行 1 路：每次运行 1 个隔离 Worktree，零文件冲突风险、最省资源与并发额度；完成后自动接力下一批直至清池。'
+                    : `并行 ${delegatePreset === 'parallel_3' ? 3 : 2} 路：同时运行最多 ${delegatePreset === 'parallel_3' ? 3 : 2} 个独立 Worktree 提速清池，按文件路径/模块自动互斥防冲突（同模块自动排队），主分支合入串行加锁；待确认提案满 6 项或连续 4 轮失败自动暂停保护。`}
+                </div>
+              </div>
+            )}
+          </div>
+        )
+      )}
 
       {/* 3-Second Triage Summary: What's in the pool & how to handle it */}
       {openTotal > 0 && (

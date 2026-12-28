@@ -1149,6 +1149,31 @@ export type RoleExecutorOverrides = Partial<
   Record<OptimizationAgentRole, ExecutorFallbackSlot | null>
 >;
 
+export type BacklogDrainMode = 'serial' | 'parallel';
+
+export interface BacklogDrainState {
+  active: boolean;
+  mode: BacklogDrainMode;
+  maxConcurrency: number;
+  startedAt: string | null;
+  startedBy: string | null;
+  initialEligibleCount: number;
+  processedRunsCount: number;
+  resolvedCount: number;
+  reviewReadyCount: number;
+  consecutiveFailures: number;
+  lastRunId: string | null;
+  lastEventAt: string | null;
+  pausedReason:
+    | 'completed'
+    | 'manual_pause'
+    | 'circuit_breaker'
+    | 'review_backlog_cap'
+    | 'host_offline_waiting'
+    | null;
+  pausedNote: string | null;
+}
+
 export const projectOptimizationConfigs = pgTable('project_optimization_configs', {
   projectId: text('project_id')
     .primaryKey()
@@ -1177,6 +1202,7 @@ export const projectOptimizationConfigs = pgTable('project_optimization_configs'
   invariantsJson: jsonb('invariants_json').$type<Record<string, unknown>>().notNull().default({}),
   hotspotSummaryJson: jsonb('hotspot_summary_json').$type<Record<string, unknown>>().notNull().default({}),
   failureBlacklistJson: jsonb('failure_blacklist_json').$type<unknown[]>().notNull().default([]),
+  backlogDrainStateJson: jsonb('backlog_drain_state_json').$type<BacklogDrainState | null>(),
   rotationCursor: integer('rotation_cursor').notNull().default(0),
   lastSynthesizedAt: timestamp('last_synthesized_at', { withTimezone: true }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

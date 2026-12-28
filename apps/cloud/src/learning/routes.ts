@@ -144,6 +144,11 @@ const batchOptimizationFindingStatusSchema = z.object({
   status: z.enum(['open', 'dismissed']),
 });
 
+const delegateBacklogDrainSchema = z.object({
+  mode: z.enum(['serial', 'parallel']).optional(),
+  maxConcurrency: z.number().int().min(1).max(3).optional(),
+});
+
 const batchLearningActionSchema = z.object({
   ids: z.array(z.string().min(1).max(80)).min(1).max(100),
   action: z.enum(['apply', 'archive']),
@@ -983,6 +988,49 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
         parsed.data.status,
         auth.user.username,
       );
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.post('/projects/:projectId/findings/delegate-all', async (c) => {
+    const auth = c.get('auth');
+    const projectId = c.req.param('projectId');
+    const parsed = delegateBacklogDrainSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json(
+        { error: 'Invalid delegate-all payload', details: parsed.error.flatten() },
+        400,
+      );
+    }
+    try {
+      const res = await service.startProjectBacklogDrain({
+        projectId,
+        mode: parsed.data.mode ?? null,
+        maxConcurrency: parsed.data.maxConcurrency ?? null,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res, res.startedRun ? 201 : 200);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.post('/projects/:projectId/findings/pause-delegate', async (c) => {
+    const auth = c.get('auth');
+    const projectId = c.req.param('projectId');
+    try {
+      const res = await service.pauseProjectBacklogDrain({
+        projectId,
+        actor: auth.user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
       return c.json(res);
     } catch (err) {
       const msg = (err as Error).message;

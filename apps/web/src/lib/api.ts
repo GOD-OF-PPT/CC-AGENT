@@ -3473,6 +3473,31 @@ export interface ProjectFeatureTreeView {
   domains: ProjectFeatureDomainItem[];
 }
 
+export type BacklogDrainMode = 'serial' | 'parallel';
+
+export interface BacklogDrainStateItem {
+  active: boolean;
+  mode: BacklogDrainMode;
+  maxConcurrency: number;
+  startedAt: string | null;
+  startedBy: string | null;
+  initialEligibleCount: number;
+  processedRunsCount: number;
+  resolvedCount: number;
+  reviewReadyCount: number;
+  consecutiveFailures: number;
+  lastRunId: string | null;
+  lastEventAt: string | null;
+  pausedReason:
+    | 'completed'
+    | 'manual_pause'
+    | 'circuit_breaker'
+    | 'review_backlog_cap'
+    | 'host_offline_waiting'
+    | null;
+  pausedNote: string | null;
+}
+
 export interface ProjectOptimizationConfigItem {
   projectId: string;
   projectName: string;
@@ -3504,6 +3529,7 @@ export interface ProjectOptimizationConfigItem {
     synthesizedAt: string | null;
   };
   failureBlacklistCount: number;
+  backlogDrainState?: BacklogDrainStateItem | null;
   rotationCursor: number;
   lastSynthesizedAt: string | null;
   updatedAt: string;
@@ -4545,6 +4571,31 @@ export const learningsApi = {
     }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/findings/batch-status`, {
       method: 'POST',
       body: JSON.stringify({ findingIds, status }),
+    });
+  },
+  delegateAllFindings(
+    projectId: string,
+    payload?: { mode?: BacklogDrainMode; maxConcurrency?: number },
+  ) {
+    return apiFetch<{
+      drainState: BacklogDrainStateItem;
+      startedRun: ProjectOptimizationRunItem | null;
+      startedRuns: ProjectOptimizationRunItem[];
+      eligibleCount: number;
+      poisonedCount: number;
+      alreadyRunning: boolean;
+      message: string;
+    }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/findings/delegate-all`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+  pauseDelegateAllFindings(projectId: string) {
+    return apiFetch<{
+      drainState: BacklogDrainStateItem;
+    }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/findings/pause-delegate`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   },
   triggerProjectOptimizationRun(

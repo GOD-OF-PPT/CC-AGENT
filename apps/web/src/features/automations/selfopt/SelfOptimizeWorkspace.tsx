@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Badge, Banner, Button, StudioSelect } from '../../../components/ui/primitives';
 import type {
+  BacklogDrainMode,
   CcAgentSelfOptimizationStatus,
   FoundationStatus,
   LearningItem,
@@ -96,6 +97,8 @@ export interface SelfOptimizeWorkspaceProps {
   onRepairFindings: (findingIds: string[], auditDimensionSlug?: string | null) => Promise<void>;
   onUpdateFindingStatus: (finding: ProjectOptimizationFindingItem, nextStatus: 'open' | 'dismissed') => Promise<void>;
   onBatchUpdateFindingsStatus: (findingIds: string[], nextStatus: 'open' | 'dismissed') => Promise<boolean>;
+  onDelegateAllFindings: (opts: { mode: BacklogDrainMode; maxConcurrency: number }) => Promise<void>;
+  onPauseDelegateAllFindings: () => Promise<void>;
   onTriggerDimensionScan: (slug: string, title: string, index: number, total: number) => Promise<void>;
   onSandboxToolApproval: (approvalId: string, decision: 'allow_once' | 'deny', runId: string) => void;
   onDisposeRun: (run: ProjectOptimizationRunItem, action: 'merge' | 'discard', note?: string) => void;
@@ -177,9 +180,12 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
   );
   const proposedLearningsCount = projectLearnings.filter((l) => l.status === 'proposed').length;
 
-  const activeRun = optimizationRuns.find(
+  const activeRuns = optimizationRuns.filter(
     (r) => r.status === 'running' || r.status === 'verifying',
   );
+  const activeRun = activeRuns[0];
+  const drainState = selfOptStatus?.projectConfig?.backlogDrainState ?? null;
+  const drainActive = Boolean(drainState?.active);
 
   // Genuine cold-start detection: unprovisioned with zero runs, findings, feature tree, and disabled config
   const isColdStart =
@@ -558,9 +564,22 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
       {hasActiveOptRun && activeRun && subView !== 'overview' && (
         <div className="cc-so-live-strip" data-testid="self-opt-live-strip">
           <div className="cc-so-flex-wrap">
-            <Badge tone="purple">6-Agent 沙箱运行中</Badge>
+            <Badge tone="purple">
+              {activeRuns.length > 1
+                ? `6-Agent 并行沙箱运行中 (${activeRuns.length} 路)`
+                : '6-Agent 沙箱运行中'}
+            </Badge>
+            {drainActive && (
+              <Badge tone="blue">
+                {drainState?.mode === 'parallel'
+                  ? `管家自动清池 · 并行 ${drainState.maxConcurrency} 路`
+                  : '管家自动清池 · 串行'}
+              </Badge>
+            )}
             <strong style={{ fontSize: 12, color: 'var(--ink)' }}>
-              {activeRun.featureNodeTitle || activeRun.auditDimension}
+              {activeRuns.length > 1
+                ? activeRuns.map((r) => r.featureNodeTitle || r.auditDimension).join(' / ')
+                : activeRun.featureNodeTitle || activeRun.auditDimension}
             </strong>
             <code className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
               {activeRun.harness}/{activeRun.model}
@@ -603,6 +622,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
             onClick={() => handleSwitchSubView('explore')}
           >
             <span>功能树与问题池</span>
+            {drainActive && <Badge tone="blue">清池中</Badge>}
             {openFindingsCount > 0 && <Badge tone="purple">待修 {openFindingsCount}</Badge>}
           </button>
           <button
@@ -673,6 +693,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           findingSurfaceFilter={props.findingSurfaceFilter}
           showAllFindings={props.showAllFindings}
           hasActiveOptRun={hasActiveOptRun}
+          activeRunningCount={activeRuns.length}
           hostOffline={hostOffline}
           activeProjectId={activeProjectId}
           busyScopes={busyScopes}
@@ -685,6 +706,8 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           onRepairFindings={props.onRepairFindings}
           onUpdateFindingStatus={props.onUpdateFindingStatus}
           onBatchUpdateFindingsStatus={props.onBatchUpdateFindingsStatus}
+          onDelegateAllFindings={props.onDelegateAllFindings}
+          onPauseDelegateAllFindings={props.onPauseDelegateAllFindings}
           onTriggerDimensionScan={props.onTriggerDimensionScan}
         />
       )}

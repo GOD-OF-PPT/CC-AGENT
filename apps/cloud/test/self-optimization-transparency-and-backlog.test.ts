@@ -6,7 +6,9 @@ import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import {
   canonicalProjectRepoKey,
   classifyOptimizationModuleTags,
+  extractFindingConflictScopes,
   extractStructuredFindingsFromText,
+  normalizeDrainModeAndConcurrency,
   parseGitNumstatOutput,
   parseGitUnifiedDiffOutput,
   stripStructuredFindingsTags,
@@ -1459,4 +1461,424 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       await server.close();
     }
   }, 30_000);
+
+  it('delegates all findings in parallel with strict file/module conflict isolation, chains next batch on settlement, and supports live pause', async () => {
+    // Pure conflict-scope & mode normalization invariants
+    expect(normalizeDrainModeAndConcurrency('serial', 3)).toEqual({ mode: 'serial', maxConcurrency: 1 });
+    expect(normalizeDrainModeAndConcurrency('parallel', 9)).toEqual({ mode: 'parallel', maxConcurrency: 3 });
+    expect(normalizeDrainModeAndConcurrency('parallel', 1)).toEqual({ mode: 'parallel', maxConcurrency: 2 });
+
+    const scopeWebA = extractFindingConflictScopes({
+      filePaths: ['apps/web/src/features/automations/SelfOptTreeAndBacklog.tsx'],
+    });
+    const scopeWebB = extractFindingConflictScopes({
+      filePaths: ['apps/web/src/features/automations/AutomationsUsagePage.tsx'],
+    });
+    const scopeCloud = extractFindingConflictScopes({
+      filePaths: ['apps/cloud/src/hosts/hub.ts'],
+    });
+    expect(scopeWebA.scopes).toEqual(['dir:apps/web/src/features/automations']);
+    expect(scopeWebB.scopes).toEqual(['dir:apps/web/src/features/automations']);
+    expect(scopeCloud.scopes).toEqual(['dir:apps/cloud/src/hosts']);
+
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-parallel-drain-secret-32-ch!!',
+      bootstrapToken: 'test-drain-bootstrap',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T,>(
+      pathname: string,
+      opts: { method?: string; body?: unknown } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = {};
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    let hostWs: WebSocket | null = null;
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'test-drain-bootstrap', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-drain-bootstrap',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'DRAIN-HOST' },
+      });
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'DRAIN-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.36',
+          defaultCloneRoot: '/repos',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+      const deviceToken = exchanged.data.deviceToken;
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'DrainRepo',
+          repoPath: '/repos/drain-repo',
+          defaultBranch: 'main',
+        },
+      });
+      const projectId = projRes.data.id;
+
+      // Configure legacy_single_agent + auto_merge_low_risk for fast deterministic settlement
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'auto_merge_low_risk',
+          pipelineMode: 'legacy_single_agent',
+          verifyCommands: ['pnpm lint:invariants'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+        },
+      });
+
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'DrainRepo',
+        repoPath: '/repos/drain-repo',
+      });
+      // Seed 4 eligible findings + 1 poisoned finding:
+      // - pof_d1 + pof_d3: apps/cloud/src/hosts/{hub,replay}.ts (paired into Run #1, max 2/batch)
+      // - pof_d2: apps/web/src/features/settings/SettingsPage.tsx (DISJOINT -> Run #2 in parallel!)
+      // - pof_d5: apps/cloud/src/hosts/backoff.ts (3rd item in occupied dir:apps/cloud/src/hosts -> MUST queue!)
+      // - pof_d4: apps/cloud/src/auth/login.ts (poisoned attempt_count=3 -> skipped!)
+      await server.dbHandle.executeRaw(
+        `INSERT INTO project_optimization_findings (id, project_id, canonical_repo_key, audit_dimension, surface, severity, fingerprint, title, description, evidence, file_paths_json, disposal_track, status, attempt_count) VALUES
+          ('pof_d1', '${projectId}', '${repoKey}', 'cloud-reliability', 'cloud', 'high', 'fp_d1', 'HostHub 重连队列保护', '描述1', 'hub.ts:10', '["apps/cloud/src/hosts/hub.ts"]', 'auto_fix', 'open', 0),
+          ('pof_d2', '${projectId}', '${repoKey}', 'web-pwa-ux', 'boundary', 'high', 'fp_d2', 'Settings 表单校验补齐', '描述2', 'SettingsPage.tsx:20', '["apps/web/src/features/settings/SettingsPage.tsx"]', 'auto_fix', 'open', 0),
+          ('pof_d3', '${projectId}', '${repoKey}', 'cloud-reliability', 'cloud', 'medium', 'fp_d3', 'HostHub replay 顺序修正', '描述3', 'replay.ts:30', '["apps/cloud/src/hosts/replay.ts"]', 'auto_fix', 'open', 0),
+          ('pof_d5', '${projectId}', '${repoKey}', 'cloud-reliability', 'cloud', 'medium', 'fp_d5', 'HostHub backoff 抖动修正', '描述5', 'backoff.ts:40', '["apps/cloud/src/hosts/backoff.ts"]', 'auto_fix', 'open', 0),
+          ('pof_d4', '${projectId}', '${repoKey}', 'cloud-reliability', 'cloud', 'low', 'fp_d4', '已卡住项', '描述4', 'login.ts:5', '["apps/cloud/src/auth/login.ts"]', 'auto_fix', 'open', 3);`,
+      );
+
+      // 1. Offline host delegation arms durably in `host_offline_waiting`
+      const offlineDel = await apiJson<{
+        drainState: { active: boolean; mode: string; maxConcurrency: number; pausedReason: string | null };
+        startedRuns: unknown[];
+        eligibleCount: number;
+        poisonedCount: number;
+      }>(`/api/learnings/projects/${projectId}/findings/delegate-all`, {
+        method: 'POST',
+        body: { mode: 'parallel', maxConcurrency: 2 },
+      });
+      expect(offlineDel.status).toBe(200);
+      expect(offlineDel.data.eligibleCount).toBe(4);
+      expect(offlineDel.data.poisonedCount).toBe(1);
+      expect(offlineDel.data.drainState.active).toBe(true);
+      expect(offlineDel.data.drainState.mode).toBe('parallel');
+      expect(offlineDel.data.drainState.maxConcurrency).toBe(2);
+      expect(offlineDel.data.drainState.pausedReason).toBe('host_offline_waiting');
+      expect(offlineDel.data.startedRuns).toHaveLength(0);
+
+      // Pause cleanly while offline
+      const pausedRes = await apiJson<{
+        drainState: { active: boolean; pausedReason: string | null };
+      }>(`/api/learnings/projects/${projectId}/findings/pause-delegate`, {
+        method: 'POST',
+        body: {},
+      });
+      expect(pausedRes.status).toBe(200);
+      expect(pausedRes.data.drainState.active).toBe(false);
+      expect(pausedRes.data.drainState.pausedReason).toBe('manual_pause');
+
+      // 2. Connect mock Host WS -> delegate all in Parallel 3-way (only 2 disjoint slots launch, 3rd queues!)
+      let wtCounter = 0;
+      const diffFilesByWorktree = new Map<string, string[]>();
+      const plannedDiffFiles: string[][] = [
+        ['apps/cloud/src/hosts/hub.ts', 'apps/cloud/src/hosts/replay.ts'],
+        ['apps/web/src/features/settings/SettingsPage.tsx'],
+        ['apps/cloud/src/hosts/backoff.ts'],
+      ];
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'DRAIN-HOST',
+                os: 'darwin',
+                arch: 'arm64',
+                version: '0.4.36',
+                capabilities: [
+                  'skills.catalog',
+                  'learning.write',
+                  'learning.write_global',
+                  'session.steer',
+                  'session.release_lock',
+                  'git.worktree.verify',
+                ],
+                clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
+              }),
+            ),
+          );
+        });
+        ws.on('error', reject);
+        ws.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as WSFrame<Record<string, unknown>>;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'session.start' || frame.type === 'session.send') {
+            const p = (frame.payload ?? {}) as { sessionId?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  {
+                    ok: true,
+                    data: { sessionId: p.sessionId ?? 's-drain', started: true },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'session.close') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: true, data: { released: true, releasedCount: 1 } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.create') {
+            wtCounter++;
+            const p = (frame.payload ?? {}) as { taskId?: string; mode?: string };
+            const taskId = String(p.taskId ?? `t-drain-${wtCounter}`);
+            const wtPath = `/tmp/drain-wt-${wtCounter}-${taskId}`;
+            diffFilesByWorktree.set(
+              wtPath,
+              plannedDiffFiles[wtCounter - 1] ?? [`apps/cloud/src/hosts/fix_${wtCounter}.ts`],
+            );
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: wtPath,
+                      branchName: `agent/${taskId}`,
+                      baseBranch: 'main',
+                      baselineSyncStatus: 'branched_from_origin',
+                      mode: p.mode === 'main_dir' ? 'main_dir' : 'worktree',
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.diff') {
+            const p = (frame.payload ?? {}) as { worktreePath?: string };
+            const wtPath = String(p.worktreePath ?? '');
+            const filesList = diffFilesByWorktree.get(wtPath) || ['apps/cloud/src/hosts/hub.ts'];
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      files: filesList.map((file) => ({
+                        path: file,
+                        status: 'modified',
+                        additions: 6,
+                        deletions: 1,
+                        patch: `@@ -1,1 +1,2 @@\n+// fixed ${file}`,
+                      })),
+                      totalAdditions: filesList.length * 6,
+                      totalDeletions: filesList.length,
+                    },
+                  },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.verify') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { ok: true, exitCode: 0, output: 'ok' } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (frame.type === 'git.worktree.finish') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { mergedHead: `sha_drain_${wtCounter}` } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          }
+        });
+      });
+
+      // Delegate all with Parallel 3-way requested -> MUST launch EXACTLY 2 disjoint runs
+      // (pof_d1 in cloud/hosts + pof_d2 in web/settings) and queue pof_d3 because it collides with pof_d1!
+      const startPar = await apiJson<{
+        drainState: { active: boolean; mode: string; maxConcurrency: number; pausedNote: string | null };
+        startedRuns: Array<{ id: string; candidateTaskId: string; sessionId: string }>;
+      }>(`/api/learnings/projects/${projectId}/findings/delegate-all`, {
+        method: 'POST',
+        body: { mode: 'parallel', maxConcurrency: 3 },
+      });
+      expect(startPar.status).toBe(201);
+      expect(startPar.data.startedRuns).toHaveLength(2);
+      expect(startPar.data.drainState.active).toBe(true);
+      expect(startPar.data.drainState.pausedNote).toContain('文件路径重叠');
+
+      // Verify pof_d5 is STILL open (blocked from colliding with Run #1 on dir:apps/cloud/src/hosts!)
+      const midFindings = await apiJson<{
+        items: Array<{ id: string; status: string }>;
+      }>(`/api/learnings/projects/${projectId}/findings`);
+      expect(midFindings.data.items.find((f) => f.id === 'pof_d1')?.status).toBe('in_progress');
+      expect(midFindings.data.items.find((f) => f.id === 'pof_d2')?.status).toBe('in_progress');
+      expect(midFindings.data.items.find((f) => f.id === 'pof_d3')?.status).toBe('in_progress');
+      expect(midFindings.data.items.find((f) => f.id === 'pof_d5')?.status).toBe('open');
+
+      // Settle both parallel runs -> Run #3 (pof_d3) MUST auto-chain cleanly!
+      let seq = 1;
+      for (const r of startPar.data.startedRuns) {
+        hostWs.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId: r.candidateTaskId,
+              sessionId: r.sessionId,
+              seq: seq++,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+      }
+
+      // Wait for Run #3 to auto-launch for pof_d3
+      let run3: { id: string; candidateTaskId: string; sessionId: string; status: string } | undefined;
+      const initialIds = new Set(startPar.data.startedRuns.map((r) => r.id));
+      for (let i = 0; i < 80; i++) {
+        const opt = await apiJson<{
+          runs: Array<{ id: string; candidateTaskId: string; sessionId: string; status: string }>;
+        }>(`/api/learnings/projects/${projectId}/optimizer`);
+        run3 = opt.data.runs.find((r) => !initialIds.has(r.id));
+        if (run3) break;
+        await new Promise((res) => setTimeout(res, 60));
+      }
+      expect(run3).toBeTruthy();
+
+      // Settle Run #3 -> drain MUST auto-complete (`active: false`, `pausedReason: 'completed'`)!
+      hostWs.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId: run3!.candidateTaskId,
+            sessionId: run3!.sessionId,
+            seq: seq++,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+
+      let completedDrain:
+        | { active: boolean; pausedReason: string | null; processedRunsCount: number; resolvedCount: number }
+        | null = null;
+      for (let i = 0; i < 80; i++) {
+        const opt = await apiJson<{
+          config: {
+            backlogDrainState?: {
+              active: boolean;
+              pausedReason: string | null;
+              processedRunsCount: number;
+              resolvedCount: number;
+            } | null;
+          };
+        }>(`/api/learnings/projects/${projectId}/optimizer`);
+        if (opt.data.config.backlogDrainState?.pausedReason === 'completed') {
+          completedDrain = opt.data.config.backlogDrainState;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 60));
+      }
+      expect(completedDrain).toBeTruthy();
+      expect(completedDrain!.active).toBe(false);
+      expect(completedDrain!.processedRunsCount).toBe(3);
+      expect(completedDrain!.resolvedCount).toBe(4);
+    } finally {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.close();
+      }
+      await server.close();
+    }
+  }, 40_000);
 });

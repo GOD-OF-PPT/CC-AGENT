@@ -1784,6 +1784,7 @@ export class LearningAndEvolutionService {
       clearTimeout(timer);
     }
     this.distillTimers.clear();
+    this.projectOptimizer.stop();
   }
 
   async syncResidentAutomationExecutor(task: TaskRow): Promise<void> {
@@ -8262,6 +8263,30 @@ export class LearningAndEvolutionService {
     actor: string,
   ) {
     return this.projectOptimizer.batchUpdateFindingStatus(projectId, findingIds, status, actor);
+  }
+
+  async startProjectBacklogDrain(opts: {
+    projectId: string;
+    mode?: 'serial' | 'parallel' | null;
+    maxConcurrency?: number | null;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }) {
+    return this.projectOptimizer.startBacklogDrain(opts);
+  }
+
+  async pauseProjectBacklogDrain(opts: {
+    projectId: string;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }) {
+    return this.projectOptimizer.pauseBacklogDrain(opts);
+  }
+
+  async resumeActiveBacklogDrainsForHost(hostId: string): Promise<number> {
+    return this.projectOptimizer.resumeActiveBacklogDrainsForHost(hostId);
   }
 
   async startIsolatedOptimizationRun(opts: {

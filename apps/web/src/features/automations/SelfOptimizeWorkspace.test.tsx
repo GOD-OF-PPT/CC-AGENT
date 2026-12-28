@@ -1197,4 +1197,185 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     });
     expect(batchActionSpy).toHaveBeenCalledWith(['lrn_g1'], 'archive');
   });
+
+  it('supports one-click Butler delegation with serial/parallel concurrency selection, live switching, and pause control', async () => {
+    const delegateSpy = vi.spyOn(learningsApi, 'delegateAllFindings').mockResolvedValue({
+      drainState: {
+        active: true,
+        mode: 'parallel',
+        maxConcurrency: 3,
+        startedAt: '2026-12-28T07:40:00Z',
+        startedBy: 'admin',
+        initialEligibleCount: 4,
+        processedRunsCount: 0,
+        resolvedCount: 0,
+        reviewReadyCount: 0,
+        consecutiveFailures: 0,
+        lastRunId: null,
+        lastEventAt: '2026-12-28T07:40:00Z',
+        pausedReason: null,
+        pausedNote: null,
+      },
+      startedRun: null,
+      startedRuns: [],
+      eligibleCount: 4,
+      poisonedCount: 1,
+      alreadyRunning: false,
+      message: '已按并行 3 路委托管家清池',
+    });
+    const pauseSpy = vi.spyOn(learningsApi, 'pauseDelegateAllFindings').mockResolvedValue({
+      drainState: {
+        active: false,
+        mode: 'parallel',
+        maxConcurrency: 2,
+        startedAt: '2026-12-28T07:40:00Z',
+        startedBy: 'admin',
+        initialEligibleCount: 4,
+        processedRunsCount: 2,
+        resolvedCount: 2,
+        reviewReadyCount: 0,
+        consecutiveFailures: 0,
+        lastRunId: 'por_2',
+        lastEventAt: '2026-12-28T07:45:00Z',
+        pausedReason: 'manual_pause',
+        pausedNote: '已手动暂停管家清池',
+      },
+    });
+
+    const baseFindings = [
+      {
+        id: 'pof_del_1',
+        projectId: 'proj_cc',
+        canonicalRepoKey: 'cc-agent',
+        sourceRunId: 'run_d',
+        auditDimension: 'cloud-reliability',
+        surface: 'cloud' as const,
+        severity: 'high' as const,
+        title: '高优待修项',
+        description: '需要委托修复',
+        evidence: 'hub.ts:1',
+        filePaths: ['apps/cloud/src/hosts/hub.ts'],
+        disposalTrack: 'auto_fix' as const,
+        status: 'open' as const,
+        claimedRunId: null,
+        resolvedRunId: null,
+        resolvedCommitSha: null,
+        attemptCount: 0,
+        lastError: null,
+        createdAt: '2026-12-28T05:00:00Z',
+        updatedAt: '2026-12-28T05:00:00Z',
+      },
+    ];
+
+    const idleSo = makeBaseSelfOpt({
+      optimizationFindings: baseFindings,
+      findingsSummary: {
+        total: 5,
+        open: 5,
+        inProgress: 0,
+        resolved: 0,
+        dismissed: 0,
+        openBySurface: { ui_ux: 2, cloud: 3, host: 0, tests: 0, boundary: 0 },
+        openBySeverity: { high: 2, medium: 2, low: 1 },
+        openPoisonedCount: 1,
+      },
+    });
+    const activeDrainSo = makeBaseSelfOpt({
+      projectConfig: {
+        ...makeBaseSelfOpt().projectConfig!,
+        backlogDrainState: {
+          active: true,
+          mode: 'parallel',
+          maxConcurrency: 2,
+          startedAt: '2026-12-28T07:40:00Z',
+          startedBy: 'admin',
+          initialEligibleCount: 4,
+          processedRunsCount: 1,
+          resolvedCount: 2,
+          reviewReadyCount: 1,
+          consecutiveFailures: 0,
+          lastRunId: 'por_1',
+          lastEventAt: '2026-12-28T07:42:00Z',
+          pausedReason: null,
+          pausedNote: null,
+        },
+      },
+      optimizationFindings: baseFindings,
+      findingsSummary: idleSo.findingsSummary,
+    });
+
+    const getSelfOptSpy = vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(idleSo);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: idleSo.project,
+        task: idleSo.task,
+        automation: idleSo.automation,
+        nextAuditDimension: idleSo.nextAuditDimension,
+        learningCounts: idleSo.projectLearningCounts,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const exploreTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    await act(async () => {
+      exploreTab.click();
+    });
+
+    // 1. Idle delegate bar shows eligible count (5 open - 1 poisoned = 4) & mode switcher
+    const delPanel = container.querySelector('[data-testid="findings-delegate-panel"]')!;
+    expect(delPanel).toBeTruthy();
+    const par3Btn = Array.from(delPanel.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('并行 (3路极速)'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      par3Btn.click();
+    });
+
+    // Next refresh after delegate returns activeDrainSo
+    getSelfOptSpy.mockResolvedValue(activeDrainSo);
+    const delegateBtn = Array.from(delPanel.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('一键委托管家处理全部待修 (4)'),
+    ) as HTMLButtonElement;
+    expect(delegateBtn).toBeTruthy();
+    await act(async () => {
+      delegateBtn.click();
+    });
+    expect(delegateSpy).toHaveBeenCalledWith('proj_cc', { mode: 'parallel', maxConcurrency: 3 });
+
+    // 2. Active drain banner renders live progress, live mode switch to 串行 1路, and 暂停委托
+    const drainBanner = container.querySelector('[data-testid="findings-drain-banner"]')!;
+    expect(drainBanner).toBeTruthy();
+    expect(drainBanner.textContent).toContain('管家持续清池调度中');
+    expect(drainBanner.textContent).toContain('并行 0/2 路');
+    expect(drainBanner.textContent).toContain('已调度 1 轮');
+
+    const switchSerialBtn = Array.from(drainBanner.querySelectorAll('button')).find((b) =>
+      b.textContent?.trim() === '串行 1路',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      switchSerialBtn.click();
+    });
+    expect(delegateSpy).toHaveBeenCalledWith('proj_cc', { mode: 'serial', maxConcurrency: 1 });
+
+    const pauseBtn = Array.from(drainBanner.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('暂停委托'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      pauseBtn.click();
+    });
+    expect(pauseSpy).toHaveBeenCalledWith('proj_cc');
+  });
 });

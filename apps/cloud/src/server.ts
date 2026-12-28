@@ -193,6 +193,8 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
         .then(() => learningService.syncGlobalLearningsToHost(hostId))
         .catch(() => {})
         .then(() => learningService.drainQueuedFeedbackReportsForHost(hostId))
+        .catch(() => {})
+        .then(() => learningService.resumeActiveBacklogDrainsForHost(hostId))
         .catch(() => {});
       learningService.scheduleFoundationAutoCycleForHost(hostId, 20_000);
     });

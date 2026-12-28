@@ -27,6 +27,8 @@ import {
   sessions,
   tasks,
   type ApprovalRow,
+  type BacklogDrainMode,
+  type BacklogDrainState,
   type ExecutorFallbackSlot,
   type FeedbackClientContext,
   type FeedbackKind,
@@ -136,6 +138,78 @@ export const PROJECT_OPTIMIZER_ROLE = 'project_optimizer';
 export const PROJECT_DISCOVERY_ROLE = 'project_discovery_scanner';
 export const BROAD_DISCOVERY_DIMENSION = 'global-broad-discovery';
 export const BACKLOG_LOW_WATERMARK = 4;
+export const MAX_PENDING_REVIEW_CARDS_DURING_DRAIN = 6;
+export const MAX_CONSECUTIVE_DRAIN_FAILURES = 4;
+export const MAX_DRAIN_PARALLEL_CONCURRENCY = 3;
+
+function normalizeFindingFilePath(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
+}
+
+/**
+ * Derives module/directory conflict-isolation scope keys for a finding so parallel worktree
+ * sandboxes never edit the same file, feature directory, or backend package concurrently.
+ */
+export function extractFindingConflictScopes(finding: {
+  filePaths?: ReadonlyArray<string>;
+  featureNodeKey?: string | null;
+  surface?: string;
+  auditDimension?: string;
+}): { files: string[]; scopes: string[]; nodeKeys: string[] } {
+  const files: string[] = [];
+  const scopes = new Set<string>();
+  const nodeKeys: string[] = [];
+  if (finding.featureNodeKey && finding.featureNodeKey.trim()) {
+    nodeKeys.push(finding.featureNodeKey.trim().toLowerCase());
+  }
+  const rawFiles = Array.isArray(finding.filePaths) ? finding.filePaths : [];
+  for (const fp of rawFiles) {
+    if (typeof fp !== 'string') continue;
+    const norm = normalizeFindingFilePath(fp);
+    if (!norm) continue;
+    files.push(norm);
+    const parts = norm.split('/').filter(Boolean);
+    if (parts[0] === 'apps' && parts[1] === 'web' && parts[2] === 'src' && parts[3] === 'features' && parts[4]) {
+      scopes.add(`dir:apps/web/src/features/${parts[4]}`);
+    } else if (parts[0] === 'apps' && parts[2] === 'src' && parts[3]) {
+      scopes.add(`dir:${parts[0]}/${parts[1]}/src/${parts[3]}`);
+    } else if (parts[0] === 'host' && parts[1] === 'internal' && parts[2]) {
+      scopes.add(`dir:host/internal/${parts[2]}`);
+    } else if (parts[0] === 'host' && parts[1] === 'cmd' && parts[2]) {
+      scopes.add(`dir:host/cmd/${parts[2]}`);
+    } else if (parts[0] === 'packages' && parts[1]) {
+      scopes.add(`dir:packages/${parts[1]}`);
+    } else if (parts.length >= 2) {
+      scopes.add(`dir:${parts[0]}/${parts[1]}`);
+    } else {
+      scopes.add(`file:${norm}`);
+    }
+  }
+  if (files.length === 0) {
+    const dim = (finding.auditDimension || 'general').trim().toLowerCase();
+    const surf = (finding.surface || 'boundary').trim().toLowerCase();
+    scopes.add(`dim:${surf}:${dim}`);
+  }
+  return { files, scopes: Array.from(scopes), nodeKeys };
+}
+
+export function normalizeDrainModeAndConcurrency(
+  mode?: BacklogDrainMode | null,
+  maxConcurrency?: number | null,
+): { mode: BacklogDrainMode; maxConcurrency: number } {
+  const resolvedMode: BacklogDrainMode = mode === 'parallel' ? 'parallel' : 'serial';
+  if (resolvedMode === 'serial') {
+    return { mode: 'serial', maxConcurrency: 1 };
+  }
+  const rawC =
+    typeof maxConcurrency === 'number' && Number.isFinite(maxConcurrency)
+      ? Math.floor(maxConcurrency)
+      : 2;
+  return {
+    mode: 'parallel',
+    maxConcurrency: Math.max(2, Math.min(MAX_DRAIN_PARALLEL_CONCURRENCY, rawC)),
+  };
+}
 export const BROAD_DISCOVERY_COOLDOWN_MS = 18 * 3_600_000;
 export const MAX_PER_RUN_SPILLOVER_FINDINGS = 6;
 export const MAX_REVIEWER_DEFERRED_FINDINGS = 3;
@@ -263,6 +337,7 @@ export interface ProjectOptimizationConfigView {
   invariants: ProjectInvariantsSpec;
   hotspotSummary: ProjectHotspotSummary;
   failureBlacklistCount: number;
+  backlogDrainState: BacklogDrainState | null;
   rotationCursor: number;
   lastSynthesizedAt: string | null;
   updatedAt: string;
@@ -1430,6 +1505,57 @@ export function sanitizeRoleExecutorsMap(raw: unknown): RoleExecutorOverrides {
   return roleExecutors;
 }
 
+export function parseBacklogDrainState(raw: unknown): BacklogDrainState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const validReasons = new Set([
+    'completed',
+    'manual_pause',
+    'circuit_breaker',
+    'review_backlog_cap',
+    'host_offline_waiting',
+  ]);
+  const pausedReason =
+    typeof r.pausedReason === 'string' && validReasons.has(r.pausedReason)
+      ? (r.pausedReason as BacklogDrainState['pausedReason'])
+      : null;
+  const normExec = normalizeDrainModeAndConcurrency(
+    r.mode === 'parallel' ? 'parallel' : 'serial',
+    typeof r.maxConcurrency === 'number' ? r.maxConcurrency : undefined,
+  );
+  return {
+    active: Boolean(r.active),
+    mode: normExec.mode,
+    maxConcurrency: normExec.maxConcurrency,
+    startedAt: typeof r.startedAt === 'string' ? r.startedAt : null,
+    startedBy: typeof r.startedBy === 'string' ? r.startedBy : null,
+    initialEligibleCount:
+      typeof r.initialEligibleCount === 'number' && Number.isFinite(r.initialEligibleCount)
+        ? Math.max(0, Math.floor(r.initialEligibleCount))
+        : 0,
+    processedRunsCount:
+      typeof r.processedRunsCount === 'number' && Number.isFinite(r.processedRunsCount)
+        ? Math.max(0, Math.floor(r.processedRunsCount))
+        : 0,
+    resolvedCount:
+      typeof r.resolvedCount === 'number' && Number.isFinite(r.resolvedCount)
+        ? Math.max(0, Math.floor(r.resolvedCount))
+        : 0,
+    reviewReadyCount:
+      typeof r.reviewReadyCount === 'number' && Number.isFinite(r.reviewReadyCount)
+        ? Math.max(0, Math.floor(r.reviewReadyCount))
+        : 0,
+    consecutiveFailures:
+      typeof r.consecutiveFailures === 'number' && Number.isFinite(r.consecutiveFailures)
+        ? Math.max(0, Math.floor(r.consecutiveFailures))
+        : 0,
+    lastRunId: typeof r.lastRunId === 'string' ? r.lastRunId : null,
+    lastEventAt: typeof r.lastEventAt === 'string' ? r.lastEventAt : null,
+    pausedReason,
+    pausedNote: typeof r.pausedNote === 'string' ? r.pausedNote : null,
+  };
+}
+
 export class ProjectSelfOptimizationEngine {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -1441,6 +1567,11 @@ export class ProjectSelfOptimizationEngine {
   private readonly activeProjectLocks = new Set<string>();
   private readonly verifyingRunIds = new Set<string>();
   private readonly disposingRunIds = new Set<string>();
+  private readonly drainTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly activeDrainKicks = new Set<string>();
+  private readonly projectMergeLocks = new Map<string, Promise<void>>();
+  private readonly projectDrainStateLocks = new Map<string, Promise<void>>();
+  private stopped = false;
 
   constructor(deps: {
     db: AppDb;
@@ -1463,6 +1594,88 @@ export class ProjectSelfOptimizationEngine {
         this.handleOptimizationReviewApproval(info),
       );
     }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const timer of this.drainTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.drainTimers.clear();
+  }
+
+  /**
+   * Serializes all git merge operations into a project's main branch so concurrent
+   * parallel worktree sandboxes never collide on `.git/index.lock` during merge settlement.
+   */
+  private async withProjectMergeLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.projectMergeLocks.get(projectId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => current);
+    this.projectMergeLocks.set(projectId, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.projectMergeLocks.get(projectId) === chained) {
+        this.projectMergeLocks.delete(projectId);
+      }
+    }
+  }
+
+  private clearDrainTimer(projectId: string): void {
+    const existing = this.drainTimers.get(projectId);
+    if (existing) {
+      clearTimeout(existing);
+      this.drainTimers.delete(projectId);
+    }
+  }
+
+  private scheduleDrainKick(projectId: string, trigger: string, delayMs?: number): void {
+    if (this.stopped) return;
+    this.clearDrainTimer(projectId);
+    const waitMs =
+      typeof delayMs === 'number'
+        ? Math.max(20, delayMs)
+        : process.env.VITEST
+          ? 120
+          : 3_000;
+    const timer = setTimeout(() => {
+      this.drainTimers.delete(projectId);
+      if (this.stopped) return;
+      void this.kickBacklogDrain(projectId, trigger).catch(() => {});
+    }, waitMs);
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      (timer as { unref: () => void }).unref();
+    }
+    this.drainTimers.set(projectId, timer);
+  }
+
+  private async readDrainState(projectId: string): Promise<BacklogDrainState | null> {
+    const [row] = await this.db
+      .select({ backlogDrainStateJson: projectOptimizationConfigs.backlogDrainStateJson })
+      .from(projectOptimizationConfigs)
+      .where(eq(projectOptimizationConfigs.projectId, projectId))
+      .limit(1);
+    return parseBacklogDrainState(row?.backlogDrainStateJson);
+  }
+
+  private async writeDrainState(
+    projectId: string,
+    state: BacklogDrainState | null,
+  ): Promise<BacklogDrainState | null> {
+    await this.db
+      .update(projectOptimizationConfigs)
+      .set({
+        backlogDrainStateJson: (state ? sanitizePgValue(state) : null) as BacklogDrainState | null,
+        updatedAt: new Date(),
+      })
+      .where(eq(projectOptimizationConfigs.projectId, projectId));
+    return state;
   }
 
   private async releaseCandidateSessions(
@@ -1518,6 +1731,7 @@ export class ProjectSelfOptimizationEngine {
       failureBlacklistCount: Array.isArray(row.failureBlacklistJson)
         ? row.failureBlacklistJson.length
         : 0,
+      backlogDrainState: parseBacklogDrainState(row.backlogDrainStateJson),
       rotationCursor: row.rotationCursor ?? 0,
       lastSynthesizedAt:
         row.lastSynthesizedAt instanceof Date
@@ -4369,6 +4583,7 @@ export class ProjectSelfOptimizationEngine {
       message: string;
       context?: FeedbackClientContext | null;
     } | null;
+    maxConcurrentRuns?: number;
     actor: string;
     ip?: string;
     userAgent?: string;
@@ -4398,7 +4613,15 @@ export class ProjectSelfOptimizationEngine {
 
     await this.reconcileStaleRuns(project.id).catch(() => {});
 
-    // Single-flight guard per project
+    const effectiveMaxConcurrent = Math.max(
+      1,
+      Math.min(
+        MAX_DRAIN_PARALLEL_CONCURRENCY,
+        Math.floor(opts.maxConcurrentRuns ?? 1),
+      ),
+    );
+
+    // Launch serialization guard per project (prevents concurrent launch bursts exceeding slot budget)
     if (this.activeProjectLocks.has(project.id)) {
       const [active] = await this.db
         .select()
@@ -4414,7 +4637,7 @@ export class ProjectSelfOptimizationEngine {
       if (active) return serializeProjectOptimizationRun(active);
     }
 
-    const [existingActive] = await this.db
+    const existingActiveRows = await this.db
       .select()
       .from(projectOptimizationRuns)
       .where(
@@ -4424,9 +4647,9 @@ export class ProjectSelfOptimizationEngine {
         ),
       )
       .orderBy(desc(projectOptimizationRuns.createdAt))
-      .limit(1);
-    if (existingActive) {
-      return serializeProjectOptimizationRun(existingActive);
+      .limit(effectiveMaxConcurrent + 1);
+    if (existingActiveRows.length >= effectiveMaxConcurrent) {
+      return serializeProjectOptimizationRun(existingActiveRows[0]!);
     }
 
     this.activeProjectLocks.add(project.id);
@@ -5179,7 +5402,707 @@ export class ProjectSelfOptimizationEngine {
     } finally {
       this.verifyingRunIds.delete(run.id);
       await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
+      await this.handleRunSettledForBacklogDrain(run.projectId, run.id).catch(() => {});
     }
+  }
+
+  async startBacklogDrain(opts: {
+    projectId: string;
+    mode?: BacklogDrainMode | null;
+    maxConcurrency?: number | null;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<{
+    drainState: BacklogDrainState;
+    startedRun: ProjectOptimizationRunView | null;
+    startedRuns: ProjectOptimizationRunView[];
+    eligibleCount: number;
+    poisonedCount: number;
+    alreadyRunning: boolean;
+    message: string;
+  }> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, opts.projectId))
+      .limit(1);
+    if (!project || project.id.startsWith('proj_chat_')) {
+      throw new Error('Target project not found');
+    }
+
+    await this.ensureConfig(project.id, { provisionResident: false });
+    await this.reconcileStaleRuns(project.id).catch(() => {});
+
+    const repoKey = canonicalProjectRepoKey(project);
+    const openRows = await this.db
+      .select()
+      .from(projectOptimizationFindings)
+      .where(
+        and(
+          eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+          eq(projectOptimizationFindings.status, 'open'),
+        ),
+      )
+      .limit(500);
+    const eligibleCount = openRows.filter((r) => (r.attemptCount ?? 0) < 3).length;
+    const poisonedCount = openRows.length - eligibleCount;
+
+    if (eligibleCount === 0) {
+      if (poisonedCount > 0) {
+        throw new Error(
+          `当前剩余 ${poisonedCount} 项均为多次门禁失败卡住项，不再自动认领；请先勾选「批量重新打开」重置或人工审查`,
+        );
+      }
+      throw new Error('当前没有待修复的问题条目');
+    }
+
+    const prevState = await this.readDrainState(project.id);
+    const normExec = normalizeDrainModeAndConcurrency(
+      opts.mode ?? prevState?.mode ?? 'serial',
+      opts.maxConcurrency ?? prevState?.maxConcurrency,
+    );
+    const nowIso = new Date().toISOString();
+    const keepCounters = Boolean(prevState?.active);
+    const initialState: BacklogDrainState = {
+      active: true,
+      mode: normExec.mode,
+      maxConcurrency: normExec.maxConcurrency,
+      startedAt: keepCounters ? (prevState?.startedAt ?? nowIso) : nowIso,
+      startedBy: keepCounters ? (prevState?.startedBy ?? opts.actor) : opts.actor,
+      initialEligibleCount: keepCounters
+        ? Math.max(prevState?.initialEligibleCount ?? eligibleCount, eligibleCount)
+        : eligibleCount,
+      processedRunsCount: keepCounters ? (prevState?.processedRunsCount ?? 0) : 0,
+      resolvedCount: keepCounters ? (prevState?.resolvedCount ?? 0) : 0,
+      reviewReadyCount: keepCounters ? (prevState?.reviewReadyCount ?? 0) : 0,
+      consecutiveFailures: 0,
+      lastRunId: keepCounters ? (prevState?.lastRunId ?? null) : null,
+      lastEventAt: nowIso,
+      pausedReason: null,
+      pausedNote: null,
+    };
+    this.clearDrainTimer(project.id);
+    await this.writeDrainState(project.id, initialState);
+
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'project_optimizer.backlog_drain_started',
+      targetType: 'project',
+      targetId: project.id,
+      detail: {
+        eligibleCount,
+        poisonedCount,
+        mode: normExec.mode,
+        maxConcurrency: normExec.maxConcurrency,
+        switchedLive: keepCounters,
+      },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    }).catch(() => {});
+
+    const kick = await this.kickBacklogDrain(project.id, 'manual_start', {
+      actor: opts.actor,
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    });
+    const finalState = kick.drainState ?? initialState;
+    const modeLabel =
+      finalState.mode === 'parallel'
+        ? `并行 ${finalState.maxConcurrency} 路（跨模块互斥防冲突）`
+        : '串行 1 路稳健模式';
+    let message: string;
+    if (kick.startedRuns.length > 1) {
+      message = `已按${modeLabel}委托管家清池（共 ${eligibleCount} 项），已立即并行启动 ${kick.startedRuns.length} 个隔离沙箱，完成后自动接力`;
+    } else if (kick.startedRuns.length === 1) {
+      message =
+        finalState.mode === 'parallel' && finalState.pausedNote
+          ? `已按${modeLabel}委托管家清池（共 ${eligibleCount} 项），已启动 1 个沙箱（${finalState.pausedNote}）`
+          : `已按${modeLabel}委托管家持续清池（共 ${eligibleCount} 项可自动修复），已立即启动沙箱，完成后自动接力下一批`;
+    } else if (kick.alreadyRunning) {
+      message = `已切换为${modeLabel}持续清池委托（共 ${eligibleCount} 项待修），当前在跑沙箱结束后将自动接力`;
+    } else if (finalState.pausedReason === 'host_offline_waiting') {
+      message = `已按${modeLabel}委托管家持续清池（共 ${eligibleCount} 项待修），当前宿主机离线，重连上线后将自动开始调度`;
+    } else if (finalState.pausedReason === 'review_backlog_cap') {
+      message = finalState.pausedNote || '已开启委托模式，处理任一待确认合入提案后管家将自动继续清池';
+    } else {
+      message = finalState.pausedNote || `已按${modeLabel}开启管家持续清池委托（共 ${eligibleCount} 项待修）`;
+    }
+
+    return {
+      drainState: finalState,
+      startedRun: kick.startedRuns[0] ?? null,
+      startedRuns: kick.startedRuns,
+      eligibleCount,
+      poisonedCount,
+      alreadyRunning: kick.alreadyRunning,
+      message,
+    };
+  }
+
+  async pauseBacklogDrain(opts: {
+    projectId: string;
+    actor: string;
+    ip?: string;
+    userAgent?: string;
+  }): Promise<{ drainState: BacklogDrainState }> {
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, opts.projectId))
+      .limit(1);
+    if (!project) throw new Error('Target project not found');
+    await this.ensureConfig(project.id, { provisionResident: false });
+
+    this.clearDrainTimer(project.id);
+    const prev = await this.readDrainState(project.id);
+    const nowIso = new Date().toISOString();
+    const normExec = normalizeDrainModeAndConcurrency(prev?.mode, prev?.maxConcurrency);
+    const nextState: BacklogDrainState = {
+      active: false,
+      mode: normExec.mode,
+      maxConcurrency: normExec.maxConcurrency,
+      startedAt: prev?.startedAt ?? null,
+      startedBy: prev?.startedBy ?? opts.actor,
+      initialEligibleCount: prev?.initialEligibleCount ?? 0,
+      processedRunsCount: prev?.processedRunsCount ?? 0,
+      resolvedCount: prev?.resolvedCount ?? 0,
+      reviewReadyCount: prev?.reviewReadyCount ?? 0,
+      consecutiveFailures: prev?.consecutiveFailures ?? 0,
+      lastRunId: prev?.lastRunId ?? null,
+      lastEventAt: nowIso,
+      pausedReason: 'manual_pause',
+      pausedNote: '已手动暂停管家清池（若当前有运行中沙箱将自然收尾，结束后不再自动派发下一批）',
+    };
+    await this.writeDrainState(project.id, nextState);
+    await recordAudit(this.db, {
+      actor: opts.actor,
+      action: 'project_optimizer.backlog_drain_paused',
+      targetType: 'project',
+      targetId: project.id,
+      detail: {
+        processedRunsCount: nextState.processedRunsCount,
+        resolvedCount: nextState.resolvedCount,
+      },
+      ip: opts.ip,
+      userAgent: opts.userAgent,
+    }).catch(() => {});
+    return { drainState: nextState };
+  }
+
+  async kickBacklogDrain(
+    projectId: string,
+    _trigger: string,
+    ctx?: { actor?: string; ip?: string; userAgent?: string },
+  ): Promise<{
+    startedRun: ProjectOptimizationRunView | null;
+    startedRuns: ProjectOptimizationRunView[];
+    drainState: BacklogDrainState | null;
+    alreadyRunning: boolean;
+  }> {
+    if (this.stopped || this.activeDrainKicks.has(projectId)) {
+      return {
+        startedRun: null,
+        startedRuns: [],
+        drainState: await this.readDrainState(projectId).catch(() => null),
+        alreadyRunning: false,
+      };
+    }
+    this.activeDrainKicks.add(projectId);
+    try {
+      const state = await this.readDrainState(projectId);
+      if (!state?.active) {
+        return { startedRun: null, startedRuns: [], drainState: state, alreadyRunning: false };
+      }
+
+      const [project] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .limit(1);
+      if (!project) {
+        const stopped = await this.writeDrainState(projectId, {
+          ...state,
+          active: false,
+          pausedReason: 'manual_pause',
+          pausedNote: '目标项目已不存在，自动停止清池委托',
+          lastEventAt: new Date().toISOString(),
+        });
+        return { startedRun: null, startedRuns: [], drainState: stopped, alreadyRunning: false };
+      }
+
+      const normExec = normalizeDrainModeAndConcurrency(state.mode, state.maxConcurrency);
+      const effectiveMax = normExec.maxConcurrency;
+
+      const activeRuns = await this.db
+        .select()
+        .from(projectOptimizationRuns)
+        .where(
+          and(
+            eq(projectOptimizationRuns.projectId, projectId),
+            or(
+              eq(projectOptimizationRuns.status, 'running'),
+              eq(projectOptimizationRuns.status, 'verifying'),
+            ),
+          ),
+        )
+        .limit(MAX_DRAIN_PARALLEL_CONCURRENCY + 2);
+
+      if (activeRuns.length >= effectiveMax || this.activeProjectLocks.has(projectId)) {
+        const clearedState: BacklogDrainState =
+          state.pausedReason !== null
+            ? {
+                ...state,
+                pausedReason: null,
+                pausedNote: null,
+                lastEventAt: new Date().toISOString(),
+              }
+            : state;
+        if (clearedState !== state) {
+          await this.writeDrainState(projectId, clearedState);
+        }
+        return {
+          startedRun: null,
+          startedRuns: [],
+          drainState: clearedState,
+          alreadyRunning: true,
+        };
+      }
+
+      const repoKey = canonicalProjectRepoKey(project);
+      const openRows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(
+          and(
+            eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+            eq(projectOptimizationFindings.status, 'open'),
+          ),
+        )
+        .orderBy(asc(projectOptimizationFindings.createdAt))
+        .limit(500);
+      const eligible = openRows.filter((r) => (r.attemptCount ?? 0) < 3);
+      const poisonedCount = openRows.length - eligible.length;
+
+      if (eligible.length === 0) {
+        if (activeRuns.length > 0) {
+          return { startedRun: null, startedRuns: [], drainState: state, alreadyRunning: true };
+        }
+        const completedState: BacklogDrainState = {
+          ...state,
+          active: false,
+          pausedReason: 'completed',
+          pausedNote:
+            poisonedCount > 0
+              ? `所有可自动修复项已调度完毕（本轮共调度 ${state.processedRunsCount} 轮，剩余 ${poisonedCount} 项多次门禁未过卡住项需人工审查）`
+              : `待修问题池已全部清空（共调度 ${state.processedRunsCount} 轮）`,
+          lastEventAt: new Date().toISOString(),
+        };
+        await this.writeDrainState(projectId, completedState);
+        return { startedRun: null, startedRuns: [], drainState: completedState, alreadyRunning: false };
+      }
+
+      const pendingReviewRows = await this.db
+        .select({ id: projectOptimizationRuns.id })
+        .from(projectOptimizationRuns)
+        .where(
+          and(
+            eq(projectOptimizationRuns.projectId, projectId),
+            eq(projectOptimizationRuns.status, 'review_ready'),
+          ),
+        )
+        .limit(MAX_PENDING_REVIEW_CARDS_DURING_DRAIN + 1);
+      const pendingReviewCount = pendingReviewRows.length;
+      if (pendingReviewCount >= MAX_PENDING_REVIEW_CARDS_DURING_DRAIN) {
+        const cappedState: BacklogDrainState = {
+          ...state,
+          active: true,
+          pausedReason: 'review_backlog_cap',
+          pausedNote: `已有 ${pendingReviewCount} 个待确认合入提案等待审查，请先合入或驳回任一提案，管家将自动继续清池（剩余 ${eligible.length} 项）`,
+          lastEventAt: new Date().toISOString(),
+        };
+        await this.writeDrainState(projectId, cappedState);
+        return { startedRun: null, startedRuns: [], drainState: cappedState, alreadyRunning: false };
+      }
+
+      // Build conflict-isolation sets from all currently running/verifying sandboxes
+      const occupiedFiles = new Set<string>();
+      const occupiedScopes = new Set<string>();
+      const occupiedNodeKeys = new Set<string>();
+      const activeRunIds = activeRuns.map((r) => r.id);
+      for (const r of activeRuns) {
+        if (r.featureNodeKey && r.featureNodeKey.trim()) {
+          occupiedNodeKeys.add(r.featureNodeKey.trim().toLowerCase());
+        }
+      }
+      if (activeRunIds.length > 0) {
+        const inProgressFindings = await this.db
+          .select()
+          .from(projectOptimizationFindings)
+          .where(
+            and(
+              eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+              inArray(projectOptimizationFindings.claimedRunId, activeRunIds),
+            ),
+          )
+          .limit(50);
+        for (const row of inProgressFindings) {
+          const parsedPaths = Array.isArray(row.filePathsJson)
+            ? (row.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+            : [];
+          const conflict = extractFindingConflictScopes({
+            filePaths: parsedPaths,
+            featureNodeKey: row.featureNodeKey,
+            surface: row.surface,
+            auditDimension: row.auditDimension,
+          });
+          for (const f of conflict.files) occupiedFiles.add(f);
+          for (const s of conflict.scopes) occupiedScopes.add(s);
+          for (const n of conflict.nodeKeys) occupiedNodeKeys.add(n);
+        }
+      }
+
+      const isConflictFree = (row: ProjectOptimizationFindingRow): boolean => {
+        if (effectiveMax <= 1 && activeRuns.length === 0) return true;
+        const parsedPaths = Array.isArray(row.filePathsJson)
+          ? (row.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+          : [];
+        const conflict = extractFindingConflictScopes({
+          filePaths: parsedPaths,
+          featureNodeKey: row.featureNodeKey,
+          surface: row.surface,
+          auditDimension: row.auditDimension,
+        });
+        for (const f of conflict.files) {
+          if (occupiedFiles.has(f)) return false;
+        }
+        for (const s of conflict.scopes) {
+          if (occupiedScopes.has(s)) return false;
+        }
+        for (const n of conflict.nodeKeys) {
+          if (occupiedNodeKeys.has(n)) return false;
+        }
+        return true;
+      };
+
+      const markOccupied = (rows: ReadonlyArray<ProjectOptimizationFindingRow>) => {
+        for (const row of rows) {
+          const parsedPaths = Array.isArray(row.filePathsJson)
+            ? (row.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+            : [];
+          const conflict = extractFindingConflictScopes({
+            filePaths: parsedPaths,
+            featureNodeKey: row.featureNodeKey,
+            surface: row.surface,
+            auditDimension: row.auditDimension,
+          });
+          for (const f of conflict.files) occupiedFiles.add(f);
+          for (const s of conflict.scopes) occupiedScopes.add(s);
+          for (const n of conflict.nodeKeys) occupiedNodeKeys.add(n);
+        }
+      };
+
+      const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
+      const pool = [...eligible].sort((a, b) => {
+        const sv = (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9);
+        if (sv !== 0) return sv;
+        if (pendingReviewCount > 0 && a.disposalTrack !== b.disposalTrack) {
+          return a.disposalTrack === 'auto_fix' ? -1 : 1;
+        }
+        const ac = (a.attemptCount ?? 0) - (b.attemptCount ?? 0);
+        if (ac !== 0) return ac;
+        return (a.createdAt?.getTime?.() ?? 0) - (b.createdAt?.getTime?.() ?? 0);
+      });
+
+      const availableSlots = Math.max(0, effectiveMax - activeRuns.length);
+      const remainingReviewHeadroom = Math.max(
+        0,
+        MAX_PENDING_REVIEW_CARDS_DURING_DRAIN - pendingReviewCount,
+      );
+      let launchedUiTrackCount = 0;
+      const usedFindingIds = new Set<string>();
+      const startedRuns: ProjectOptimizationRunView[] = [];
+      let blockedByConflict = false;
+
+      for (let slot = 0; slot < availableSlots; slot++) {
+        const remainingPool = pool.filter((r) => !usedFindingIds.has(r.id));
+        if (remainingPool.length === 0) break;
+
+        const candidates = remainingPool.filter((r) => {
+          if (r.disposalTrack === 'ui_review_card' && launchedUiTrackCount >= remainingReviewHeadroom) {
+            return false;
+          }
+          return isConflictFree(r);
+        });
+        if (candidates.length === 0) {
+          if (activeRuns.length + startedRuns.length > 0) {
+            blockedByConflict = true;
+          }
+          break;
+        }
+
+        const lead = candidates[0]!;
+        const sibling = candidates.slice(1).find(
+          (f) =>
+            f.disposalTrack === lead.disposalTrack &&
+            ((lead.featureNodeKey && f.featureNodeKey === lead.featureNodeKey) ||
+              f.auditDimension === lead.auditDimension),
+        );
+        const batch = sibling ? [lead, sibling] : [lead];
+        const sharedNodeKey =
+          lead.featureNodeKey && batch.every((b) => b.featureNodeKey === lead.featureNodeKey)
+            ? lead.featureNodeKey
+            : null;
+
+        try {
+          const startedRun = await this.startIsolatedOptimizationRun({
+            projectId,
+            findingIds: batch.map((b) => b.id),
+            auditDimensionSlug: lead.auditDimension,
+            ...(sharedNodeKey ? { featureNodeKey: sharedNodeKey } : {}),
+            maxConcurrentRuns: effectiveMax,
+            actor: ctx?.actor || state.startedBy || 'system:backlog_drain',
+            ip: ctx?.ip,
+            userAgent: ctx?.userAgent,
+          });
+          startedRuns.push(startedRun);
+          for (const b of batch) usedFindingIds.add(b.id);
+          if (lead.disposalTrack === 'ui_review_card') launchedUiTrackCount++;
+          markOccupied(batch);
+        } catch (launchErr) {
+          const msg = launchErr instanceof Error ? launchErr.message : String(launchErr);
+          if (/offline|离线/i.test(msg)) {
+            const offlineState: BacklogDrainState = {
+              ...state,
+              active: true,
+              pausedReason: 'host_offline_waiting',
+              pausedNote: `目标宿主机当前离线，上线重连后管家将自动继续清池（剩余 ${eligible.length} 项）`,
+              lastEventAt: new Date().toISOString(),
+            };
+            await this.writeDrainState(projectId, offlineState);
+            return {
+              startedRun: startedRuns[0] ?? null,
+              startedRuns,
+              drainState: offlineState,
+              alreadyRunning: activeRuns.length > 0,
+            };
+          }
+          if (/already.*running|single-flight|运行中/i.test(msg)) {
+            break;
+          }
+          if (startedRuns.length > 0) {
+            break;
+          }
+          const nextFails = state.consecutiveFailures + 1;
+          if (nextFails >= MAX_CONSECUTIVE_DRAIN_FAILURES) {
+            const brokenState: BacklogDrainState = {
+              ...state,
+              active: false,
+              consecutiveFailures: nextFails,
+              pausedReason: 'circuit_breaker',
+              pausedNote: `连续 ${nextFails} 次启动或执行失败（${msg.slice(0, 120)}），已自动熔断暂停以避免空耗额度`,
+              lastEventAt: new Date().toISOString(),
+            };
+            await this.writeDrainState(projectId, brokenState);
+            return { startedRun: null, startedRuns: [], drainState: brokenState, alreadyRunning: false };
+          }
+          const retryState: BacklogDrainState = {
+            ...state,
+            active: true,
+            consecutiveFailures: nextFails,
+            pausedReason: null,
+            pausedNote: `上一轮启动遇阻（${msg.slice(0, 100)}），即将自动重试（${nextFails}/${MAX_CONSECUTIVE_DRAIN_FAILURES}）`,
+            lastEventAt: new Date().toISOString(),
+          };
+          await this.writeDrainState(projectId, retryState);
+          this.scheduleDrainKick(projectId, 'launch_retry', process.env.VITEST ? 200 : 30_000);
+          return { startedRun: null, startedRuns: [], drainState: retryState, alreadyRunning: false };
+        }
+      }
+
+      const totalNowRunning = activeRuns.length + startedRuns.length;
+      const conflictWaitNote =
+        effectiveMax > 1 && blockedByConflict && totalNowRunning < effectiveMax
+          ? `当前 ${totalNowRunning}/${effectiveMax} 路沙箱运行中，其余待修项与在跑模块存在文件路径重叠，已自动串行排队防冲突`
+          : null;
+      const updatedState: BacklogDrainState = {
+        ...state,
+        active: true,
+        pausedReason: null,
+        pausedNote: conflictWaitNote,
+        lastEventAt: new Date().toISOString(),
+      };
+      await this.writeDrainState(projectId, updatedState);
+      return {
+        startedRun: startedRuns[0] ?? null,
+        startedRuns,
+        drainState: updatedState,
+        alreadyRunning: activeRuns.length > 0 && startedRuns.length === 0,
+      };
+    } finally {
+      this.activeDrainKicks.delete(projectId);
+    }
+  }
+
+  private async handleRunSettledForBacklogDrain(projectId: string, runId: string): Promise<void> {
+    if (this.stopped) return;
+    const prev = this.projectDrainStateLocks.get(projectId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => current);
+    this.projectDrainStateLocks.set(projectId, chained);
+    await prev;
+    try {
+      await this.handleRunSettledForBacklogDrainInner(projectId, runId);
+    } finally {
+      release();
+      if (this.projectDrainStateLocks.get(projectId) === chained) {
+        this.projectDrainStateLocks.delete(projectId);
+      }
+    }
+  }
+
+  private async handleRunSettledForBacklogDrainInner(
+    projectId: string,
+    runId: string,
+  ): Promise<void> {
+    if (this.stopped) return;
+    const [runRow] = await this.db
+      .select()
+      .from(projectOptimizationRuns)
+      .where(eq(projectOptimizationRuns.id, runId))
+      .limit(1);
+    if (!runRow) return;
+    if (runRow.status === 'running' || runRow.status === 'verifying') return;
+
+    const state = await this.readDrainState(projectId);
+    if (!state?.active) return;
+    if (state.lastRunId === runRow.id) return;
+
+    const report =
+      runRow.gateReportJson && typeof runRow.gateReportJson === 'object'
+        ? (runRow.gateReportJson as Record<string, unknown>)
+        : {};
+    const resolvedIds = Array.isArray(report.resolvedFindingIds) ? report.resolvedFindingIds : [];
+    const nextProcessed = state.processedRunsCount + 1;
+    const nextResolved = state.resolvedCount + resolvedIds.length;
+    const nextReviewReady = state.reviewReadyCount + (runRow.status === 'review_ready' ? 1 : 0);
+    const nextConsecFailures = runRow.status === 'gate_failed' ? state.consecutiveFailures + 1 : 0;
+    const nowIso = new Date().toISOString();
+
+    if (nextConsecFailures >= MAX_CONSECUTIVE_DRAIN_FAILURES) {
+      await this.writeDrainState(projectId, {
+        ...state,
+        active: false,
+        processedRunsCount: nextProcessed,
+        resolvedCount: nextResolved,
+        reviewReadyCount: nextReviewReady,
+        consecutiveFailures: nextConsecFailures,
+        lastRunId: runRow.id,
+        lastEventAt: nowIso,
+        pausedReason: 'circuit_breaker',
+        pausedNote: `连续 ${nextConsecFailures} 轮沙箱门禁未通过，已自动熔断暂停以避免空耗额度；排查原因后可随时重新委托`,
+      });
+      return;
+    }
+
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, projectId))
+      .limit(1);
+    if (!project) return;
+    const repoKey = canonicalProjectRepoKey(project);
+    const openRows = await this.db
+      .select({ attemptCount: projectOptimizationFindings.attemptCount })
+      .from(projectOptimizationFindings)
+      .where(
+        and(
+          eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+          eq(projectOptimizationFindings.status, 'open'),
+        ),
+      )
+      .limit(500);
+    const remainingEligible = openRows.filter((r) => (r.attemptCount ?? 0) < 3).length;
+    const remainingPoisoned = openRows.length - remainingEligible;
+
+    // In parallel mode, another sibling sandbox may still be running when the last open finding finishes claiming
+    const [otherActiveRun] = await this.db
+      .select({ id: projectOptimizationRuns.id })
+      .from(projectOptimizationRuns)
+      .where(
+        and(
+          eq(projectOptimizationRuns.projectId, projectId),
+          or(
+            eq(projectOptimizationRuns.status, 'running'),
+            eq(projectOptimizationRuns.status, 'verifying'),
+          ),
+        ),
+      )
+      .limit(1);
+
+    if (remainingEligible === 0 && !otherActiveRun) {
+      await this.writeDrainState(projectId, {
+        ...state,
+        active: false,
+        processedRunsCount: nextProcessed,
+        resolvedCount: nextResolved,
+        reviewReadyCount: nextReviewReady,
+        consecutiveFailures: nextConsecFailures,
+        lastRunId: runRow.id,
+        lastEventAt: nowIso,
+        pausedReason: 'completed',
+        pausedNote:
+          remainingPoisoned > 0
+            ? `所有可自动修复项已调度完毕（共调度 ${nextProcessed} 轮，解决 ${nextResolved} 项；剩余 ${remainingPoisoned} 项多次失败卡住项需人工审查）`
+            : `待修问题池已全部清空（共调度 ${nextProcessed} 轮，解决 ${nextResolved} 项）`,
+      });
+      return;
+    }
+
+    await this.writeDrainState(projectId, {
+      ...state,
+      active: true,
+      processedRunsCount: nextProcessed,
+      resolvedCount: nextResolved,
+      reviewReadyCount: nextReviewReady,
+      consecutiveFailures: nextConsecFailures,
+      lastRunId: runRow.id,
+      lastEventAt: nowIso,
+      pausedReason: null,
+      pausedNote: null,
+    });
+    if (remainingEligible > 0) {
+      this.scheduleDrainKick(projectId, 'post_settle');
+    }
+  }
+
+  async resumeActiveBacklogDrainsForHost(hostId: string): Promise<number> {
+    if (this.stopped || !hostId) return 0;
+    const hostProjects = await this.db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(eq(projects.hostId, hostId));
+    if (hostProjects.length === 0) return 0;
+    const projIds = hostProjects.map((p) => p.id);
+    const configs = await this.db
+      .select({
+        projectId: projectOptimizationConfigs.projectId,
+        backlogDrainStateJson: projectOptimizationConfigs.backlogDrainStateJson,
+      })
+      .from(projectOptimizationConfigs)
+      .where(inArray(projectOptimizationConfigs.projectId, projIds));
+    let resumed = 0;
+    for (const row of configs) {
+      const st = parseBacklogDrainState(row.backlogDrainStateJson);
+      if (st?.active) {
+        this.scheduleDrainKick(row.projectId, 'host_online', process.env.VITEST ? 100 : 2_000);
+        resumed++;
+      }
+    }
+    return resumed;
   }
 
   private async advanceMultiAgentPipelineStage(
@@ -5791,11 +6714,13 @@ export class ProjectSelfOptimizationEngine {
         try {
           await this.releaseCandidateSessions(candidateTask, 'optimizer_auto_merge');
           const commitMsg = `chore(self-optimize): verified 6-agent optimization [${featureNode.nodeKey}]`;
-          const finishRes = await this.taskService!.finishTask(
-            candidateTask,
-            'merge',
-            commitMsg,
-            'system:project-optimizer',
+          const finishRes = await this.withProjectMergeLock(run.projectId, () =>
+            this.taskService!.finishTask(
+              candidateTask,
+              'merge',
+              commitMsg,
+              'system:project-optimizer',
+            ),
           );
           const pickSha = (...vals: unknown[]): string | null => {
             for (const v of vals) {
@@ -8916,11 +9841,13 @@ export class ProjectSelfOptimizationEngine {
       try {
         await this.releaseCandidateSessions(candidateTask, 'optimizer_auto_merge');
         const commitMsg = `chore(self-optimize): verified autonomous optimization [${run.auditDimension}]`;
-        const finishRes = await this.taskService!.finishTask(
-          candidateTask,
-          'merge',
-          commitMsg,
-          'system:project-optimizer',
+        const finishRes = await this.withProjectMergeLock(run.projectId, () =>
+          this.taskService!.finishTask(
+            candidateTask,
+            'merge',
+            commitMsg,
+            'system:project-optimizer',
+          ),
         );
         const pickNonEmptySha = (...vals: unknown[]): string | null => {
           for (const v of vals) {
@@ -9772,13 +10699,15 @@ export class ProjectSelfOptimizationEngine {
     if (action === 'merge') {
       try {
         await this.releaseCandidateSessions(candidateTask, 'optimizer_manual_merge');
-        const res = await this.taskService.finishTask(
-          candidateTask,
-          'merge',
-          `chore(self-optimize): apply verified optimization [${run.auditDimension}]`,
-          actor,
-          ip,
-          userAgent,
+        const res = await this.withProjectMergeLock(run.projectId, () =>
+          this.taskService!.finishTask(
+            candidateTask,
+            'merge',
+            `chore(self-optimize): apply verified optimization [${run.auditDimension}]`,
+            actor,
+            ip,
+            userAgent,
+          ),
         );
         const pickNonEmptySha = (...vals: unknown[]): string | null => {
           for (const v of vals) {
@@ -9971,6 +10900,37 @@ export class ProjectSelfOptimizationEngine {
     }
 
     await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
+
+    // If Butler auto-drain is active (e.g. paused on review_backlog_cap), resume automatically after human review disposal
+    const drainStateAfterDispose = await this.readDrainState(run.projectId).catch(() => null);
+    if (drainStateAfterDispose?.active) {
+      if (action === 'merge') {
+        const [latestRunRow] = await this.db
+          .select({ gateReportJson: projectOptimizationRuns.gateReportJson })
+          .from(projectOptimizationRuns)
+          .where(eq(projectOptimizationRuns.id, run.id))
+          .limit(1);
+        const rep =
+          latestRunRow?.gateReportJson && typeof latestRunRow.gateReportJson === 'object'
+            ? (latestRunRow.gateReportJson as Record<string, unknown>)
+            : {};
+        const mergedResolvedCount = Array.isArray(rep.resolvedFindingIds)
+          ? rep.resolvedFindingIds.length
+          : 0;
+        if (mergedResolvedCount > 0) {
+          await this.writeDrainState(run.projectId, {
+            ...drainStateAfterDispose,
+            resolvedCount: drainStateAfterDispose.resolvedCount + mergedResolvedCount,
+            lastEventAt: new Date().toISOString(),
+          }).catch(() => {});
+        }
+      }
+      this.scheduleDrainKick(
+        run.projectId,
+        'post_dispose',
+        process.env.VITEST ? 120 : 1_500,
+      );
+    }
 
     const [updated] = await this.db
       .select()

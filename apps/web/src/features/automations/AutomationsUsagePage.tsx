@@ -9,6 +9,7 @@ import {
   modelsApi,
   usageApi,
   type AutomationItem,
+  type BacklogDrainMode,
   type CcAgentSelfOptimizationStatus,
   type DistillationExecutorSpec,
   type ExecutorFallbackSlot,
@@ -1024,6 +1025,43 @@ export function AutomationsUsagePage({
     } catch (err) {
       setError(formatUiError(err, nextStatus === 'dismissed' ? '批量忽略问题失败' : '批量重新打开问题失败'));
       return false;
+    } finally {
+      patchSelfOptBusy({ findingOp: null });
+    }
+  }
+
+  async function handleDelegateAllFindings(opts: {
+    mode: BacklogDrainMode;
+    maxConcurrency: number;
+  }) {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    patchSelfOptBusy({ findingOp: 'delegate-all' });
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.delegateAllFindings(pid, opts);
+      setNotice(res.message);
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '一键委托管家持续清池失败'));
+    } finally {
+      patchSelfOptBusy({ findingOp: null });
+    }
+  }
+
+  async function handlePauseDelegateAllFindings() {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    patchSelfOptBusy({ findingOp: 'pause-delegate' });
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.pauseDelegateAllFindings(pid);
+      setNotice(res.drainState.pausedNote || '已暂停管家持续清池委托');
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '暂停管家持续清池失败'));
     } finally {
       patchSelfOptBusy({ findingOp: null });
     }
@@ -3687,6 +3725,8 @@ export function AutomationsUsagePage({
             onRepairFindings={handleRepairFindings}
             onUpdateFindingStatus={handleUpdateFindingStatus}
             onBatchUpdateFindingsStatus={handleBatchUpdateFindingsStatus}
+            onDelegateAllFindings={handleDelegateAllFindings}
+            onPauseDelegateAllFindings={handlePauseDelegateAllFindings}
             onTriggerDimensionScan={async (slug, title, index, total) => {
               if (!activeProjectId) return;
               patchSelfOptBusy({ sandboxRun: `dim-scan:${slug}` });
