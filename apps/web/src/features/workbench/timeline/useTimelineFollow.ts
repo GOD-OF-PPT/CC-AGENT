@@ -64,6 +64,7 @@ export function computeNewlyAppendedIds(
 export interface ReadingAnchor {
   blockId: string | null;
   offset: number;
+  bottomOffset: number;
   scrollTop: number;
 }
 
@@ -80,10 +81,15 @@ export function captureReadingAnchor(el: HTMLElement): ReadingAnchor {
   for (const node of nodes) {
     const rect = node.getBoundingClientRect();
     if (rect.height && rect.bottom > top + 4) {
-      return { blockId: node.dataset.blockId ?? null, offset: rect.top - top, scrollTop: el.scrollTop };
+      return {
+        blockId: node.dataset.blockId ?? null,
+        offset: rect.top - top,
+        bottomOffset: rect.bottom - top,
+        scrollTop: el.scrollTop,
+      };
     }
   }
-  return { blockId: null, offset: 0, scrollTop: el.scrollTop };
+  return { blockId: null, offset: 0, bottomOffset: 0, scrollTop: el.scrollTop };
 }
 
 export function restoreReadingAnchor(el: HTMLElement, anchor: ReadingAnchor): boolean {
@@ -95,7 +101,12 @@ export function restoreReadingAnchor(el: HTMLElement, anchor: ReadingAnchor): bo
   if (!node) return false;
   const rect = node.getBoundingClientRect();
   if (!rect.height) return false;
-  const delta = rect.top - el.getBoundingClientRect().top - anchor.offset;
+  // A partially visible answer can shrink into commentary when a gap closes.
+  // Keep its readable end in place, without moving its start below the viewport.
+  const offset = anchor.offset < 0
+    ? Math.min(0, Math.max(anchor.offset, anchor.bottomOffset - rect.height))
+    : anchor.offset;
+  const delta = rect.top - el.getBoundingClientRect().top - offset;
   if (Math.abs(delta) > 0.5) el.scrollTop += delta;
   return true;
 }

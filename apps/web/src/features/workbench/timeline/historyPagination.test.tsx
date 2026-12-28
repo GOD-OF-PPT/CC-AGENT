@@ -3,7 +3,7 @@ import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConversationTimeline, type TimelineBlock } from '../ConversationTimeline';
-import { computeNewlyAppendedIds } from './useTimelineFollow';
+import { captureReadingAnchor, computeNewlyAppendedIds, restoreReadingAnchor } from './useTimelineFollow';
 
 function makePair(turn: number): TimelineBlock[] {
   return [
@@ -47,6 +47,29 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
       computeNewlyAppendedIds(['m-5', 'm-6'], ['m-1', 'm-2', 'm-5', 'm-6', 'm-7', 'm-8']),
     ).toEqual(['m-7', 'm-8']);
     expect(computeNewlyAppendedIds([], ['m-5', 'm-6'])).toEqual([]);
+  });
+
+  it('keeps the end of a visible answer in view when filling a gap shortens it to commentary', () => {
+    const scroll = document.createElement('div');
+    const message = document.createElement('article');
+    message.dataset.blockId = 'hist-m-m2';
+    scroll.append(message);
+    scroll.scrollTop = 294;
+    let height = 374;
+    vi.spyOn(message, 'getBoundingClientRect').mockImplementation(() => {
+      const top = -scroll.scrollTop;
+      return { top, bottom: top + height, height } as DOMRect;
+    });
+
+    const anchor = captureReadingAnchor(scroll);
+    expect(anchor.blockId).toBe('hist-m-m2');
+    height = 346;
+    expect(restoreReadingAnchor(scroll, anchor)).toBe(true);
+    expect(message.getBoundingClientRect().bottom).toBe(80);
+    height = 258;
+    expect(restoreReadingAnchor(scroll, anchor)).toBe(true);
+    expect(message.getBoundingClientRect().bottom).toBe(80);
+    expect(captureReadingAnchor(scroll).blockId).toBe(anchor.blockId);
   });
 
   it('restores the same block and offset across task and external threads, including a pending jump', () => {
