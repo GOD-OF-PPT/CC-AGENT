@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createWSFrame } from '@cc-agent/protocol';
 import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -520,6 +521,119 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     act(() => root.unmount());
   });
 
+  it('S-3.1.3: attributes blockers through cycles in task order and routes each child and approval independently', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const onOpenTask = vi.fn();
+    const onOpenApproval = vi.fn();
+    const tasks = [
+      makeTask({ id: 'parent', parentTaskId: 'leaf', status: 'running', queuedOffline: true }),
+      makeTask({ id: 'middle', parentTaskId: 'parent', status: 'running' }),
+      makeTask({ id: 'leaf', parentTaskId: 'middle', role: 'reviewer', title: '复核', status: 'waiting_approval' }),
+      makeTask({ id: 'archived', parentTaskId: 'parent', lifecycleState: 'settled', status: 'waiting_approval' }),
+      makeTask({ id: 'waiting', parentTaskId: 'parent', role: 'implementer', title: '实施', status: 'waiting_approval' }),
+      makeTask({ id: 'ask', parentTaskId: 'parent', title: '提问', status: 'running' }),
+      makeTask({ id: 'other', parentTaskId: 'missing', status: 'review' }),
+    ];
+    const approvals = [
+      makeApproval({ id: 'a1', taskId: 'leaf', title: '第一单' }),
+      makeApproval({ id: 'a2', taskId: 'leaf', title: '第二单' }),
+      makeApproval({ id: 'a3', taskId: 'ask', category: 'user_question' }),
+      makeApproval({ id: 'a4', taskId: 'archived' }),
+      makeApproval({ id: 'a5', taskId: 'waiting', status: 'denied' }),
+      makeApproval({ id: '', taskId: 'waiting' }),
+    ];
+    const render = (open?: typeof onOpenApproval) => act(() => {
+      root.render(
+        <KanbanBoardPage
+          hosts={[]} projects={[]} tasks={[...tasks]} pendingApprovals={[...approvals]}
+          onOpenTask={onOpenTask} onOpenApproval={open} onOpenNewTask={vi.fn()}
+        />,
+      );
+    });
+    try {
+      render(onOpenApproval);
+      const parent = container.querySelector('article')!;
+      expect(container.querySelector('button button')).toBeNull();
+      expect(parent.textContent).toContain('离线排队');
+      expect(parent.textContent).toContain('阻塞子任务 · 3');
+      const rows = () => Array.from(parent.querySelectorAll<HTMLElement>('.v4-kanban-blocker'));
+      expect(rows()).toHaveLength(2);
+      expect(rows()[0]!.textContent).toContain('审查者复核');
+      expect(rows()[1]!.textContent).toContain('实施者实施');
+      expect(rows()[1]!.querySelectorAll('button')).toHaveLength(1);
+      act(() => {
+        parent.querySelector('button')!.click();
+        rows()[0]!.querySelector('button')!.click();
+        rows()[0]!.querySelectorAll('button')[2]!.click();
+        parent.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!.click();
+      });
+      expect(onOpenTask.mock.calls).toEqual([['parent'], ['leaf']]);
+      expect(onOpenApproval.mock.calls).toEqual([['a2']]);
+      render(onOpenApproval);
+      expect(rows()[2]!.textContent).toContain('回答提问');
+      act(() => rows()[2]!.querySelectorAll('button')[1]!.click());
+      expect(onOpenApproval).toHaveBeenLastCalledWith('a3');
+      render();
+      expect(container.querySelector('.v4-kanban-approval')).toBeNull();
+      expect(rows()).toHaveLength(3);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it('S-3.1.3: shows direct approvals, keeps filtered cross-level blockers attributed, and renders no ghost blocker UI', () => {
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const onOpenTask = vi.fn();
+    const onOpenApproval = vi.fn();
+    const parent = makeTask({ id: 'parent', role: 'orchestrator', title: '总控任务', status: 'running' });
+    const middle = makeTask({ id: 'middle', parentTaskId: 'parent', role: 'implementer', title: '中间实施', status: 'running' });
+    const leaf = makeTask({ id: 'leaf', parentTaskId: 'middle', role: 'reviewer', title: '终审复核', status: 'plan_review' });
+    const rootApproval = makeApproval({ id: 'root-apr', taskId: 'parent', title: '根任务审批' });
+    const render = (tasks: TaskItem[], approvals: ApprovalItem[] = []) => act(() => {
+      root.render(
+        <KanbanBoardPage
+          hosts={[]} projects={[]} tasks={tasks} pendingApprovals={approvals}
+          onOpenTask={onOpenTask} onOpenApproval={onOpenApproval} onOpenNewTask={vi.fn()}
+        />,
+      );
+    });
+    try {
+      render([makeTask({ id: 'solo', status: 'running' })]);
+      expect(container.querySelector('.v4-kanban-blockers')).toBeNull();
+      expect(container.querySelector('.v4-kanban-approval')).toBeNull();
+      expect(container.textContent).not.toContain('阻塞子任务');
+
+      render([parent, middle, leaf], [rootApproval]);
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="按角色筛选"]')!.click());
+      act(() => {
+        const option = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+          .find((button) => button.textContent?.includes('编排者'))!;
+        option.click();
+      });
+      const cards = container.querySelectorAll<HTMLElement>('article.cc-kanban-card');
+      expect(cards).toHaveLength(1);
+      const parentCard = cards[0]!;
+      expect(parentCard.textContent).toContain('阻塞子任务 · 1');
+      const blocker = parentCard.querySelector<HTMLElement>('.v4-kanban-blocker')!;
+      expect(blocker.textContent).toContain('审查者');
+      expect(blocker.textContent).toContain('终审复核');
+      expect(blocker.textContent).toContain('计划待确认');
+      expect(blocker.querySelectorAll('button')).toHaveLength(1);
+
+      const direct = Array.from(parentCard.children).find((el) => el.classList.contains('v4-kanban-approval')) as HTMLButtonElement;
+      expect(direct.getAttribute('aria-label')).toContain('root-apr');
+      act(() => direct.click());
+      expect(onOpenApproval).toHaveBeenCalledWith('root-apr');
+      expect(onOpenTask).not.toHaveBeenCalled();
+      act(() => blocker.querySelector('button')!.click());
+      expect(onOpenTask).toHaveBeenCalledWith('leaf');
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it('WS0: useModalFocus restores trigger focus on close and honors canClose on Escape', () => {
     function Harness() {
       const [open, setOpen] = useState(false);
@@ -898,8 +1012,7 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     }
   });
 
-  it('S-3.2.2: guards plan modal exits and switches while editing or refreshing, including same-tick Escape', async () => {
-    const task = makeTask();
+  async function mockWorkbench(tasks: TaskItem[], approvals: ApprovalItem[] = []) {
     // The terminal probes Canvas support when the workbench modules load in jsdom.
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
     const { App } = await import('../../App');
@@ -915,16 +1028,262 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     });
     vi.spyOn(hostsApi, 'list').mockResolvedValue({ items: [] });
     vi.spyOn(projectsApi, 'list').mockResolvedValue({ items: [] });
-    vi.spyOn(approvalsApi, 'list').mockResolvedValue({ items: [] });
+    vi.spyOn(approvalsApi, 'list').mockResolvedValue({ items: approvals });
     vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [] });
     vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
     vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
     vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
     vi.spyOn(skillsApi, 'list').mockResolvedValue({ items: [] });
-    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [task] });
-    vi.spyOn(tasksApi, 'detail').mockResolvedValue({
-      task, sessions: [], events: [], approvals: [], artifacts: [], comments: [], switches: [], queueItems: [], checkpoints: [],
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: tasks });
+    vi.spyOn(tasksApi, 'detail').mockImplementation(async (id) => ({
+      task: tasks.find((task) => task.id === id)!,
+      sessions: [], events: [], approvals: [], artifacts: [], comments: [], switches: [], queueItems: [], checkpoints: [],
+    }));
+    return App;
+  }
+
+  it.each([320, 375])('S-3.1.3: allows vertical swipes inside an expanded board column at %ipx', async (width) => {
+    const parent = makeTask({ status: 'running' });
+    const children = Array.from({ length: 8 }, (_, i) =>
+      makeTask({ id: `child-${i}`, parentTaskId: parent.id, status: 'waiting_approval' }),
+    );
+    const approvals = children.map((child, i) =>
+      makeApproval({ id: `approval-${i}`, taskId: child.id, title: `审批单 ${i + 1}` }),
+    );
+    const App = await mockWorkbench([parent, ...children], approvals);
+    vi.stubGlobal('innerWidth', width);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(<App />); });
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="任务看板"]')!.click());
+      expect(container.querySelector('[aria-label="筛选看板任务"]')?.getAttribute('aria-expanded')).toBe('false');
+      const list = container.querySelector<HTMLElement>('[data-testid="kanban-col-running"] .v4-kanban-col-list')!;
+      act(() => list.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!.click());
+      const actions = list.querySelectorAll<HTMLButtonElement>('.v4-kanban-approval');
+      expect(actions).toHaveLength(8);
+
+      // jsdom has no layout or native scrolling. Only the inner list has scroll room.
+      Object.defineProperties(list, { clientHeight: { value: 300 }, scrollHeight: { value: 900 } });
+      const touch = (type: string, clientY: number) => {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'touches', { value: [{ clientX: 100, clientY }] });
+        return actions[0]!.dispatchEvent(event);
+      };
+      touch('touchstart', 260);
+      expect(touch('touchmove', 120)).toBe(true);
+      list.scrollTop = list.scrollHeight - list.clientHeight;
+      expect(touch('touchmove', 80)).toBe(false);
+      act(() => actions[7]!.click());
+      expect(container.querySelector('[aria-label="审批弹层"]')?.textContent).toContain(approvals[7]!.title);
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('S-3.1.3: keeps the board open across approval retries and remote receipts, then opens files in the owning task', async () => {
+    const parent = makeTask({ status: 'running' });
+    const child = makeTask({ id: 'child', parentTaskId: parent.id, status: 'waiting_approval' });
+    const first = makeApproval({ id: 'first', taskId: child.id, title: '构建' });
+    const second = makeApproval({ id: 'second', taskId: child.id, title: '发布' });
+    const file = makeApproval({ id: 'file', taskId: child.id, title: '修改文件', filePath: 'src/child.ts' });
+    const App = await mockWorkbench([parent, child], [first, second, file]);
+    const decide = vi.spyOn(approvalsApi, 'decide')
+      .mockRejectedValueOnce(new ApiError(504, 'HTTP 504'))
+      .mockRejectedValueOnce(new ApiError(409, 'Approval already resolved'))
+      .mockResolvedValueOnce({ ok: true, status: 'allowed' });
+    const readFile = vi.spyOn(tasksApi, 'readFile').mockResolvedValue({
+      path: file.filePath!, content: 'file', size: 4, truncated: false,
     });
+    vi.spyOn(tasksApi, 'updateLifecycle').mockResolvedValue(child);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const board = () => container.querySelector<HTMLElement>('[data-testid="kanban-board"]')!;
+    const sheet = () => container.querySelector<HTMLElement>('[aria-label="审批弹层"]')!;
+    const action = (id: string) => board().querySelector<HTMLButtonElement>(`article .v4-kanban-approval[aria-label$=" · ${id}"]`)!;
+    const escape = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    try {
+      await act(async () => { root.render(<App />); });
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="任务看板"]')!.click());
+      const trigger = action('second');
+      act(() => trigger.click());
+      expect(sheet().textContent).toContain('发布');
+      act(() => sheet().querySelector<HTMLButtonElement>('[data-approval-note-toggle]')!.click());
+      act(() => { escape(); });
+      expect(sheet().querySelector('input')).toBeNull();
+      act(() => { escape(); });
+      expect(sheet()).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      act(() => trigger.click());
+      act(() => sheet().querySelector<HTMLButtonElement>('[data-approval-note-toggle]')!.click());
+      const note = sheet().querySelector<HTMLInputElement>('input')!;
+      act(() => editPlanField(note, '等待确认'));
+      const submit = () => sheet().querySelector<HTMLButtonElement>('.v3-approval-note-row button')!.click();
+      await act(async () => submit());
+      expect(note.value).toBe('等待确认');
+      expect(decide).toHaveBeenCalledWith('second', 'deny_with_note', '等待确认');
+      vi.mocked(approvalsApi.list).mockResolvedValue({ items: [
+        first, { ...second, status: 'denied', decisionNote: '已在远端/桌面端处理' }, file,
+      ] });
+      await act(async () => submit());
+      expect(sheet().textContent).toContain('已在远端处理');
+      expect(action('second')).toBeNull();
+      act(() => { escape(); });
+      expect(board().contains(document.activeElement)).toBe(true);
+      act(() => action('first').click());
+      vi.mocked(approvalsApi.list).mockResolvedValue({ items: [file] });
+      await act(async () => sheet().querySelector<HTMLButtonElement>('.v3-approval-actions .cc-btn-primary')!.click());
+      expect(decide).toHaveBeenLastCalledWith('first', 'allow_once', undefined);
+      expect(sheet()).toBeNull();
+      expect(action('first')).toBeNull();
+      act(() => action('file').click());
+      await act(async () => sheet().querySelector<HTMLButtonElement>('.cc-md-file-chip')!.click());
+      expect(board()).toBeNull();
+      expect(sheet()).toBeNull();
+      expect(readFile).toHaveBeenCalledWith(child.id, file.filePath);
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('S-3.1.3: busy-locks a board-launched ApprovalSheet and restores card focus after the decision', async () => {
+    const parent = makeTask({ id: 'parent', status: 'running' });
+    const child = makeTask({ id: 'child', parentTaskId: 'parent', status: 'waiting_approval' });
+    const approval = makeApproval({ id: 'busy-apr', taskId: 'child', title: '构建产物', filePath: 'src/out.ts' });
+    const App = await mockWorkbench([parent, child], [approval]);
+    let resolveDecide!: (res: { ok: true; status: string }) => void;
+    const decide = vi.spyOn(approvalsApi, 'decide').mockImplementation(
+      () => new Promise((resolve) => { resolveDecide = resolve; }),
+    );
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const board = () => container.querySelector<HTMLElement>('[data-testid="kanban-board"]')!;
+    const sheet = () => container.querySelector<HTMLElement>('[aria-label="审批弹层"]')!;
+    try {
+      await act(async () => { root.render(<App />); });
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="任务看板"]')!.click());
+      act(() => board().querySelector<HTMLButtonElement>('.v4-kanban-approval')!.click());
+      expect(sheet().querySelector('button.cc-md-file-chip')).toBeTruthy();
+
+      const allow = sheet().querySelector<HTMLButtonElement>('.v3-approval-actions .cc-btn-primary')!;
+      act(() => allow.click());
+      expect(decide).toHaveBeenCalledTimes(1);
+      expect(decide).toHaveBeenCalledWith('busy-apr', 'allow_once', undefined);
+      expect(sheet().querySelector<HTMLButtonElement>('.v3-modal-close-btn')!.disabled).toBe(true);
+      expect(sheet().querySelector('button.cc-md-file-chip')).toBeNull();
+      expect(sheet().querySelector('.cc-md-file-chip')?.tagName).toBe('SPAN');
+      allow.click();
+      expect(decide).toHaveBeenCalledTimes(1);
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        sheet().click();
+      });
+      expect(sheet()).toBeTruthy();
+
+      vi.mocked(approvalsApi.list).mockResolvedValue({ items: [{ ...approval, status: 'allowed', resolvedAt: NOW_ISO }] });
+      await act(async () => { resolveDecide({ ok: true, status: 'allowed' }); });
+      expect(sheet()).toBeNull();
+      expect(board().querySelector('.v4-kanban-approval')).toBeNull();
+      expect(document.activeElement).toBe(board().querySelector('article .v4-kanban-card-open'));
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('S-3.1.3: closes a board approval sheet with a truthful toast when a conflict refresh drops it', async () => {
+    const parent = makeTask({ id: 'parent', status: 'running' });
+    const child = makeTask({ id: 'child', parentTaskId: 'parent', status: 'waiting_approval' });
+    const approval = makeApproval({ id: 'gone-apr', taskId: 'child', title: '已删除审批' });
+    const App = await mockWorkbench([parent, child], [approval]);
+    vi.spyOn(approvalsApi, 'decide').mockRejectedValueOnce(new ApiError(409, 'Approval not found'));
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const board = () => container.querySelector<HTMLElement>('[data-testid="kanban-board"]')!;
+    const sheet = () => container.querySelector<HTMLElement>('[aria-label="审批弹层"]')!;
+    try {
+      await act(async () => { root.render(<App />); });
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="任务看板"]')!.click());
+      const parentCard = board().querySelector<HTMLElement>('article.cc-kanban-card')!;
+      act(() => parentCard.querySelector<HTMLButtonElement>('.v4-kanban-approval')!.click());
+      expect(sheet().textContent).toContain('已删除审批');
+
+      vi.mocked(approvalsApi.list).mockResolvedValue({ items: [] });
+      await act(async () => sheet().querySelector<HTMLButtonElement>('.v3-approval-actions .cc-btn-primary')!.click());
+      expect(sheet()).toBeNull();
+      expect(board().querySelector('.v4-kanban-approval')).toBeNull();
+      expect(container.querySelector('.v3-toast-host')?.textContent).toContain('审批已从最新列表移除');
+      expect(document.activeElement).toBe(parentCard.querySelector('.v4-kanban-card-open'));
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('S-3.1.3: syncs an open board approval receipt from WS refresh and unwinds Escape layers with focus restoration', async () => {
+    const parent = makeTask({ id: 'parent', status: 'running' });
+    const child = makeTask({ id: 'child', parentTaskId: 'parent', status: 'waiting_approval' });
+    const approval = makeApproval({ id: 'ws-apr', taskId: 'child', title: '部署确认' });
+    const App = await mockWorkbench([parent, child], [approval]);
+    const activeFrameListeners = new Set<Parameters<WsSupervisor['onFrame']>[0]>();
+    const origOnFrame = WsSupervisor.prototype.onFrame;
+    vi.spyOn(WsSupervisor.prototype, 'onFrame').mockImplementation(function (
+      this: WsSupervisor,
+      listener: Parameters<WsSupervisor['onFrame']>[0],
+    ) {
+      activeFrameListeners.add(listener);
+      const unsubscribe = origOnFrame.call(this, listener);
+      return () => {
+        activeFrameListeners.delete(listener);
+        return unsubscribe();
+      };
+    });
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const board = () => container.querySelector<HTMLElement>('[data-testid="kanban-board"]')!;
+    const sheet = () => container.querySelector<HTMLElement>('[aria-label="审批弹层"]')!;
+    try {
+      await act(async () => { root.render(<App />); });
+      const boardTrigger = container.querySelector<HTMLButtonElement>('[aria-label="任务看板"]')!;
+      boardTrigger.focus();
+      act(() => boardTrigger.click());
+      const parentCard = board().querySelector<HTMLElement>('article.cc-kanban-card')!;
+      act(() => parentCard.querySelector<HTMLButtonElement>('.v4-kanban-approval')!.click());
+      expect(sheet().textContent).toContain('部署确认');
+
+      vi.mocked(approvalsApi.list).mockResolvedValue({
+        items: [{ ...approval, status: 'denied', decisionNote: 'approval_resolved_remotely', resolvedAt: NOW_ISO }],
+      });
+      expect(activeFrameListeners.size).toBeGreaterThan(0);
+      act(() => {
+        const frame = createWSFrame('approval.updated', { taskId: child.id });
+        for (const listener of activeFrameListeners) listener(frame);
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 420)); });
+
+      expect(sheet().textContent).toContain('已在远端处理');
+      expect(sheet().querySelector('.v3-approval-actions')).toBeNull();
+      expect(board().querySelector('.v4-kanban-approval')).toBeNull();
+      expect(parentCard.querySelector('.v4-kanban-blocker')?.textContent).toContain('待审批');
+
+      act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+      expect(sheet()).toBeNull();
+      expect(board()).toBeTruthy();
+      expect(document.activeElement).toBe(parentCard.querySelector('.v4-kanban-card-open'));
+
+      act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+      expect(container.querySelector('[data-testid="kanban-board"]')).toBeNull();
+      expect(document.activeElement).toBe(boardTrigger);
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('S-3.2.2: guards plan modal exits and switches while editing or refreshing, including same-tick Escape', async () => {
+    const App = await mockWorkbench([makeTask()]);
     let failRefresh!: (err: Error) => void;
     const load = vi.spyOn(tasksApi, 'getPlan').mockResolvedValue(makePlan());
     const container = document.body.appendChild(document.createElement('div'));
