@@ -309,6 +309,115 @@ func TestFinishWorktreeDiscardRefusesDirtyMainDir(t *testing.T) {
 	}
 }
 
+func TestWorktreeCleanupRefusesLockedRegistrationAndRetries(t *testing.T) {
+	repo := initTempRepo(t)
+	wt, err := CreateWorktree(repo, "locked", "main", "worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := func(action string) (map[string]any, error) {
+		return FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", action, "")
+	}
+	if _, err := runGit(repo, "worktree", "lock", wt.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := finish("guarded_discard"); err == nil || res != nil {
+		t.Fatalf("locked worktree reported success: res=%v err=%v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(wt.WorktreePath, "hello.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "rev-parse", "--verify", wt.BranchName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "worktree", "unlock", wt.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"guarded_discard", "guarded_discard_missing"} {
+		res, err := finish(action)
+		if err != nil || res["cleaned"] != true || res["action"] != "discard" {
+			t.Fatalf("%s: res=%v err=%v", action, res, err)
+		}
+		if _, err := os.Lstat(wt.WorktreePath); !os.IsNotExist(err) {
+			t.Fatalf("worktree still present: %v", err)
+		}
+		if branch, err := runGit(repo, "branch", "--list", wt.BranchName); err != nil || branch != "" {
+			t.Fatalf("branch still present: %q, err=%v", branch, err)
+		}
+	}
+}
+
+func TestWorktreeGuardedDiscardMissingRequiresAbsenceAndCleansStaleRegistration(t *testing.T) {
+	repo := initTempRepo(t)
+	wt, err := CreateWorktree(repo, "missing-retry", "main", "worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_discard_missing", ""); err == nil || res != nil || !strings.Contains(err.Error(), "path still exists after removal") {
+		t.Fatalf("guarded_discard_missing accepted existing directory: res=%v err=%v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(wt.WorktreePath, "hello.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "rev-parse", "--verify", wt.BranchName); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(wt.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_merge", ""); err == nil || res != nil || !strings.Contains(err.Error(), "worktree directory does not exist") {
+		t.Fatalf("guarded_merge accepted missing worktree: res=%v err=%v", res, err)
+	}
+	if _, err := runGit(repo, "rev-parse", "--verify", wt.BranchName); err != nil {
+		t.Fatal(err)
+	}
+	res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_discard", "")
+	if err != nil || res["cleaned"] != true || res["action"] != "discard" {
+		t.Fatalf("missing directory cleanup failed: res=%v err=%v", res, err)
+	}
+	if _, err := os.Lstat(wt.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("worktree path still present: %v", err)
+	}
+	if branch, err := runGit(repo, "branch", "--list", wt.BranchName); err != nil || branch != "" {
+		t.Fatalf("branch still present: %q err=%v", branch, err)
+	}
+	if list, err := runGit(repo, "worktree", "list", "--porcelain"); err != nil || strings.Contains(list, filepath.Base(wt.WorktreePath)) {
+		t.Fatalf("stale worktree registration still present: %q err=%v", list, err)
+	}
+}
+
+func TestWorktreeMergeConflictPreservesMounts(t *testing.T) {
+	repo := initTempRepo(t)
+	wt, err := CreateWorktree(repo, "conflict", "main", "worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureGitExcludes(wt.WorktreePath, []string{"node_modules"}); err != nil {
+		t.Fatal(err)
+	}
+	shared := t.TempDir()
+	link := filepath.Join(wt.WorktreePath, "node_modules")
+	if err := linkSharedDirectoryOS(shared, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-am", "base"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "hello.txt"), []byte("candidate\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_merge", "")
+	if err == nil || res != nil || !strings.Contains(err.Error(), "CONFLICT") {
+		t.Fatalf("expected merge conflict: res=%v err=%v", res, err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		t.Fatalf("candidate mount lost: %v, err=%v", info, err)
+	}
+}
+
 func TestCreateWorktreeSyncRemoteBaselineStates(t *testing.T) {
 	base := t.TempDir()
 	bareOrigin := filepath.Join(base, "origin.git")

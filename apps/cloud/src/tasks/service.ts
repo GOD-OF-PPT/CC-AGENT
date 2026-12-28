@@ -32,26 +32,25 @@ const WINDOWS_DETACH_JUNCTIONS_JS = [
   'const fs = require("fs");',
   'const path = require("path");',
   'const cp = require("child_process");',
-  'function isTracked(p) {',
-  '  try { cp.execFileSync("git", ["ls-files", "--error-unmatch", p], { stdio: "ignore" }); return true; } catch { return false; }',
+  'function isTrackedSymlink(p) {',
+  '  const name = p.split(path.sep).join("/");',
+  '  const entries = cp.execFileSync("git", ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", name]);',
+  '  return entries.toString().split("\\0").some(e => e.startsWith("120000 ") && e.slice(e.indexOf("\\t") + 1) === name);',
   '}',
   'function detach(p) {',
-  '  try { fs.rmdirSync(p); } catch { try { fs.unlinkSync(p); } catch {} }',
-  '  try { if (fs.lstatSync(p).isSymbolicLink()) process.exit(2); } catch {}',
+  '  fs.unlinkSync(p);',
+  '  if (fs.lstatSync(p, { throwIfNoEntry: false })) throw new Error("Still attached: " + p);',
   '}',
-  'function walk(dir, depth, inNm) {',
-  '  if (depth <= 0) return;',
-  '  let entries; try { entries = fs.readdirSync(dir); } catch { return; }',
-  '  for (const name of entries) {',
-  '    if (name === ".git") continue;',
+  'function walk(dir, inNm) {',
+  '  for (const name of fs.readdirSync(dir)) {',
   '    const full = path.join(dir, name);',
   '    const nextNm = inNm || name === "node_modules";',
-  '    let st; try { st = fs.lstatSync(full); } catch { continue; }',
-  '    if (st.isSymbolicLink()) { if (nextNm || !isTracked(full)) detach(full); continue; }',
-  '    if (st.isDirectory()) walk(full, depth - 1, nextNm);',
+  '    const st = fs.lstatSync(full);',
+  '    if (st.isSymbolicLink()) { if (nextNm || !isTrackedSymlink(full)) detach(full); continue; }',
+  '    if (st.isDirectory()) walk(full, nextNm);',
   '  }',
   '}',
-  'walk(".", 8, false);',
+  'try { walk(".", false); } catch (err) { console.error(err.message); process.exitCode = 2; }',
 ].join('\n');
 
 function buildZeroQuoteWindowsDetachVerifyCmd(rawJs: string): string {
@@ -68,10 +67,9 @@ function buildZeroQuoteWindowsDetachVerifyCmd(rawJs: string): string {
  * accepted by `cc-host` `VerifyWorktreeCommand` (v0.4.19–v0.4.29) via Go's
  * `exec.Command("cmd", "/c", trimmed)` without `syscall.EscapeArg` `\"` quote corruption.
  * Detaches untracked `node_modules` and `sharedDirectories` NTFS directory junctions /
- * symlinks inside a worktree WITHOUT traversing into targets or removing git-tracked
- * symlinks, preventing `git worktree remove --force` on `cc-host < 0.4.30` from wiping
- * main-repo `node_modules` or pnpm workspace packages (e.g. `packages/protocol`).
- * Exits with code 2 if any targeted junction remains attached so callers can fail closed.
+ * symlinks inside a worktree without traversing into targets. Only an exact Git
+ * symlink entry outside node_modules is exempt from detachment.
+ * Exits with code 2 on inspection, removal or post-detach verification failure.
  */
 export const WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD =
   buildZeroQuoteWindowsDetachVerifyCmd(WINDOWS_DETACH_JUNCTIONS_JS);
@@ -798,7 +796,12 @@ export class TaskService {
       wireAction = action.startsWith('commit') ? 'commit' : 'merge';
     }
 
-    let preCommitSha = '';
+    const finishTarget = {
+      repoPath: project.repoPath,
+      worktreePath: effectiveWorktreePath,
+      branchName: effectiveBranchName,
+      baseBranch: effectiveBaseBranch,
+    };
     const isRemovingWorktree =
       wireAction === 'merge' ||
       wireAction === 'merge_and_push' ||
@@ -809,6 +812,9 @@ export class TaskService {
       normalizeComparablePath(effectiveWorktreePath) !== normalizeComparablePath(project.repoPath);
 
     if (isRemovingWorktree && isDistinctWorktree) {
+      if (!this.hub.isHostOnline(task.hostId)) {
+        throw new Error('Target host is currently offline');
+      }
       const [hostRow] = await this.db
         .select({ os: hosts.os, version: hosts.version })
         .from(hosts)
@@ -818,66 +824,46 @@ export class TaskService {
         /^[a-zA-Z]:[\\/]/.test(effectiveWorktreePath) ||
         /^win/i.test((hostRow?.os ?? '').trim());
 
-      if (isWindowsTarget && this.hub.isHostOnline(task.hostId)) {
-        const needsStrictPreDetach = isHostVersionBelow(hostRow?.version, '0.4.30');
-        const supportsVerify = this.hub.hasHostCapability(task.hostId, 'git.worktree.verify');
-
-        if (!supportsVerify) {
-          if (needsStrictPreDetach) {
-            throw new Error(
-              'Refusing to remove Windows worktree on cc-host < 0.4.30 without git.worktree.verify capability; please upgrade cc-host to >= 0.4.30 first',
-            );
+      if (isWindowsTarget) {
+        if (isHostVersionBelow(hostRow?.version, '0.4.30')) {
+          throw new Error('Refusing to remove Windows worktree on cc-host < 0.4.30 without safe junction cleanup');
+        }
+        wireAction = `guarded_${wireAction}`;
+        const preDetach = action === 'discard' && this.hub.hasHostCapability(task.hostId, 'git.worktree.verify');
+        if (preDetach) {
+          // Check support before entering the cwd. Older builds may share the current version number.
+          const root = await this.hub.requestHost<{ rootExists: boolean }>(
+            task.hostId,
+            createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
+              ...finishTarget,
+              action: 'guarded_check_root',
+            }),
+          );
+          if (root?.rootExists === false) {
+            wireAction = 'guarded_discard_missing';
+          } else if (root?.rootExists !== true) {
+            throw new Error('Host did not confirm worktree root inspection');
           }
-        } else {
-          // For merges, commit any dirty candidate edits FIRST while `node_modules` junctions
-          // remain mounted (preserving repos with pre-commit hooks and avoiding aborting mid-detach).
-          if (wireAction !== 'discard') {
-            const preCommitRes = await this.hub.requestHost<Record<string, unknown>>(
-              task.hostId,
-              createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
-                repoPath: project.repoPath,
-                worktreePath: effectiveWorktreePath,
-                branchName: effectiveBranchName,
-                baseBranch: effectiveBaseBranch,
-                action: 'commit',
-                commitMessage,
-              }),
-              60_000,
-            );
-            if (typeof preCommitRes?.commitSha === 'string' && preCommitRes.commitSha.trim()) {
-              preCommitSha = preCommitRes.commitSha.trim();
-            }
-          }
-
-          let detachRes: { ok?: boolean; exitCode?: number; output?: string } | null = null;
-          let detachErr: unknown = null;
-          try {
-            detachRes = await this.hub.requestHost<{
-              ok?: boolean;
-              exitCode?: number;
-              output?: string;
-            }>(
-              task.hostId,
-              createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
-                worktreePath: effectiveWorktreePath,
-                command: WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD,
-                safeCommands: ['node -e'],
-                timeoutSeconds: 25,
-              }),
-              35_000,
-            );
-          } catch (err) {
-            detachErr = err;
-          }
-
-          if (needsStrictPreDetach && (detachErr || !detachRes?.ok || detachRes.exitCode !== 0)) {
-            const detail =
-              detachErr instanceof Error
-                ? detachErr.message
-                : `exitCode=${detachRes?.exitCode ?? 'unknown'} ${String(detachRes?.output ?? '').slice(-200)}`.trim();
-            throw new Error(
-              `Refusing to remove Windows worktree on cc-host < 0.4.30 because NTFS junction pre-detach failed (${detail})`,
-            );
+        }
+        if (preDetach && wireAction === 'guarded_discard') {
+          const detachRes = await this.hub.requestHost<{
+            ok?: boolean;
+            exitCode?: number;
+            timedOut?: boolean;
+            output?: string;
+          }>(
+            task.hostId,
+            createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+              worktreePath: effectiveWorktreePath,
+              command: WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD,
+              safeCommands: ['node -e'],
+              timeoutSeconds: 25,
+            }),
+            35_000,
+          );
+          if (detachRes?.ok !== true || detachRes.exitCode !== 0 || detachRes.timedOut) {
+            const detail = `exitCode=${detachRes?.exitCode ?? 'unknown'} ${String(detachRes?.output ?? '').slice(-200)}`.trim();
+            throw new Error(`NTFS junction pre-detach failed (${detail})`);
           }
         }
       }
@@ -886,10 +872,7 @@ export class TaskService {
     const res = await this.hub.requestHost<Record<string, unknown>>(
       task.hostId,
       createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
-        repoPath: project.repoPath,
-        worktreePath: effectiveWorktreePath,
-        branchName: effectiveBranchName,
-        baseBranch: effectiveBaseBranch,
+        ...finishTarget,
         action: wireAction,
         commitMessage,
         ...(hostSupportsPushDeploy && wantsPush ? { push: true } : {}),
@@ -898,8 +881,8 @@ export class TaskService {
       effectiveDeployCmd || action === 'merge_push_deploy' ? 320_000 : 60_000,
     );
 
-    if (preCommitSha && (typeof res.commitSha !== 'string' || !res.commitSha.trim())) {
-      res.commitSha = preCommitSha;
+    if (isRemovingWorktree && isDistinctWorktree && res?.cleaned !== true) {
+      throw new Error('Host did not confirm worktree cleanup (cleaned=true required)');
     }
 
     if (downgradedPushDeploy) {

@@ -521,7 +521,7 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { action: p.action, mergedHead: 'c0ffee1234' } },
+                  { ok: true, data: { action: p.action, mergedHead: 'c0ffee1234', cleaned: true } },
                   { id: frame.id },
                 ),
               ),
