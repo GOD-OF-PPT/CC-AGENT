@@ -32,6 +32,7 @@ import {
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
 import { and, asc, desc, eq, gt, gte, inArray, isNull, ne } from 'drizzle-orm';
+import { expirePendingCliApprovals, settleWaitingApprovalTask } from '../approvals/routes.js';
 import { recordAudit } from '../audit/service.js';
 import type { ModelChannelService } from '../channels/service.js';
 import {
@@ -694,10 +695,14 @@ export class SessionService {
         .catch(() => {});
     }
 
-    await this.db
+    const now = new Date();
+    const released = await this.db
       .update(sessions)
-      .set({ status: 'released', endedAt: new Date() })
-      .where(and(eq(sessions.id, sessionId), eq(sessions.status, 'idle'), isNull(sessions.endedAt)));
+      .set({ status: 'released', endedAt: now })
+      .where(and(eq(sessions.id, sessionId), eq(sessions.status, 'idle'), isNull(sessions.endedAt)))
+      .returning({ id: sessions.id });
+    if (!released.length) return;
+    await this.expireReleasedSessionApprovals(taskId, sessionId, now);
 
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
@@ -807,6 +812,9 @@ export class SessionService {
       .set({ status: 'released', endedAt: now })
       .where(eq(sessions.id, sessionId));
 
+    await expirePendingCliApprovals(
+      this.db, this.hub, { taskId, sessionId }, '已失效（宿主机会话已释放）', now,
+    );
     await this.recordSessionWatermark(taskId, sessionId).catch(() => {});
 
     if (!isSideChannelSessionRole(sessionRole)) {
@@ -821,7 +829,8 @@ export class SessionService {
           currentTask &&
           currentTask.status !== 'plan_review' &&
           currentTask.status !== 'completed' &&
-          currentTask.status !== 'cancelled'
+          currentTask.status !== 'cancelled' &&
+          !(await this.hasPendingBlockingApproval(taskId))
         ) {
           await this.db
             .update(tasks)
@@ -965,7 +974,7 @@ export class SessionService {
    * 1. Closes and stamps endedAt on unended failed/interrupted/completed/released ghost sessions.
    * 2. Closes and releases unended idle Antigravity/Droid ACP sessions.
    * 3. Deduplicates tasks that accidentally accumulated >1 running/starting primary session.
-   * 4. Repairs tasks stuck at status='review'/'failed' that still have a surviving running primary session.
+   * 4. Repairs tasks with a surviving primary session, preserving pending approval gates.
    */
   async reconcileLiveHostSessions(hostId: string): Promise<{
     closedGhosts: number;
@@ -1023,6 +1032,7 @@ export class SessionService {
           .update(sessions)
           .set({ endedAt: now })
           .where(eq(sessions.id, s.id));
+        await this.expireReleasedSessionApprovals(s.taskId, s.id, now);
         closedGhosts += 1;
         continue;
       }
@@ -1033,6 +1043,7 @@ export class SessionService {
           .update(sessions)
           .set({ status: 'released', endedAt: now })
           .where(eq(sessions.id, s.id));
+        await this.expireReleasedSessionApprovals(s.taskId, s.id, now);
         closedIdleAcp += 1;
         continue;
       }
@@ -1056,6 +1067,9 @@ export class SessionService {
           .update(sessions)
           .set({ status: 'interrupted', endedAt: now })
           .where(eq(sessions.id, dup.id));
+        await expirePendingCliApprovals(
+          this.db, this.hub, { sessionId: dup.id }, '已失效（宿主机会话已结束）', now,
+        );
         dedupedRunning += 1;
       }
 
@@ -1064,7 +1078,9 @@ export class SessionService {
         .from(tasks)
         .where(and(eq(tasks.id, taskId), isNull(tasks.archivedAt)))
         .limit(1);
-      if (t && (t.status === 'review' || t.status === 'failed')) {
+      if (t?.status === 'waiting_approval' && list.length > 1) {
+        repairedTasks += await settleWaitingApprovalTask(this.db, this.hub, taskId, 'running', now);
+      } else if (t && (t.status === 'review' || t.status === 'failed')) {
         await this.db
           .update(tasks)
           .set({ status: 'running', updatedAt: now })
@@ -1183,7 +1199,8 @@ export class SessionService {
         );
     }
 
-    const { affectedTaskIds: expiredApprovalTasks } = await this.expirePendingCliApprovals(
+    const { affectedTaskIds: expiredApprovalTasks } = await expirePendingCliApprovals(
+      this.db, this.hub,
       { hostId },
       '已失效（宿主机中断）',
       now,
@@ -1284,7 +1301,8 @@ export class SessionService {
           );
         interruptedOrphans = liveRows.length;
       }
-      const { affectedTaskIds } = await this.expirePendingCliApprovals(
+      const { affectedTaskIds } = await expirePendingCliApprovals(
+        this.db, this.hub,
         { hostId },
         '已失效（宿主机中断）',
         now,
@@ -1492,7 +1510,8 @@ export class SessionService {
               .set({ status: 'failed' })
               .where(eq(sessions.id, s.id));
             s.status = 'failed';
-            await this.expirePendingCliApprovals(
+            await expirePendingCliApprovals(
+              this.db, this.hub,
               { taskId: t.id, sessionId: s.id },
               '已失效（会话异常终止）',
             );
@@ -1504,7 +1523,8 @@ export class SessionService {
       const inspectSessions = primarySessions.length > 0 ? primarySessions : taskSessions;
       const hasLiveSession = inspectSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
       if (!hasLiveSession) {
-        const { expiredCount } = await this.expirePendingCliApprovals(
+        const { expiredCount } = await expirePendingCliApprovals(
+          this.db, this.hub,
           { taskId: t.id },
           opts?.hostProcessRestarted ? '已失效（宿主机中断）' : '已失效（宿主机会话已结束）',
         );
@@ -2057,6 +2077,9 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'failed', endedAt: new Date() })
         .where(eq(sessions.id, sessionId));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId: task.id, sessionId }, '已失效（会话异常终止）',
+      );
       if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role)) {
         const classified = classifySessionError(err);
         await this.db
@@ -2347,7 +2370,7 @@ export class SessionService {
     const latest = await this.getLatestSession(task.id);
     if (!latest) {
       const now = new Date();
-      await this.expirePendingCliApprovals({ taskId: task.id }, '已失效（任务已手动中断）', now);
+      await expirePendingCliApprovals(this.db, this.hub, { taskId: task.id }, '已失效（任务已手动中断）', now);
       if (
         (task.status === 'running' || task.status === 'waiting_approval') &&
         !(await this.hasPendingBlockingApproval(task.id))
@@ -2413,7 +2436,7 @@ export class SessionService {
       .update(sessions)
       .set(closedOnHost ? { status: 'interrupted', endedAt: now } : { status: 'interrupted' })
       .where(eq(sessions.id, latest.id));
-    await this.expirePendingCliApprovals({ taskId: task.id }, '已失效（任务已手动中断）', now);
+    await expirePendingCliApprovals(this.db, this.hub, { taskId: task.id }, '已失效（任务已手动中断）', now);
     const keepWaitingMcpGate =
       task.status === 'waiting_approval' && (await this.hasPendingBlockingApproval(task.id));
     if (!keepWaitingMcpGate) {
@@ -2458,6 +2481,7 @@ export class SessionService {
   }> {
     const latest = await this.getLatestSession(task.id);
     if (!latest || latest.status === 'released' || latest.endedAt != null) {
+      if (latest) await this.expireReleasedSessionApprovals(task.id, latest.id);
       return { ok: true, released: false, alreadyReleased: true, sessionId: latest?.id };
     }
 
@@ -2472,10 +2496,12 @@ export class SessionService {
       if (reason === 'user_requested') {
         throw Object.assign(new Error('宿主机当前离线，无法远程释放本地会话锁。'), { status: 503 });
       }
+      const now = new Date();
       await this.db
         .update(sessions)
-        .set({ status: 'released', endedAt: new Date() })
+        .set({ status: 'released', endedAt: now })
         .where(eq(sessions.id, latest.id));
+      await this.expireReleasedSessionApprovals(task.id, latest.id, now);
       return { ok: true, released: false, sessionId: latest.id };
     }
 
@@ -2511,6 +2537,7 @@ export class SessionService {
       .update(sessions)
       .set({ status: 'released', endedAt: now })
       .where(eq(sessions.id, latest.id));
+    await this.expireReleasedSessionApprovals(task.id, latest.id, now);
 
     const releasedCount = resp.releasedCount ?? (resp.alreadyClosed ? 0 : 1);
     if (releasedCount > 0) {
@@ -2617,7 +2644,11 @@ export class SessionService {
           endedAt: now,
         })
         .where(eq(sessions.id, s.id));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId, sessionId: s.id }, '已失效（宿主机会话已释放）', now,
+      );
     }
+    await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
     if (closedCount > 0) {
       await this.updateHostActiveSessionsHint(hostId, (prev) => Math.max(0, prev - closedCount));
     }
@@ -2700,6 +2731,12 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'released', endedAt: now })
         .where(inArray(sessions.id, releasedSessionIds));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { sessionIds: releasedSessionIds }, '已失效（宿主机会话已释放）', now,
+      );
+      for (const taskId of affectedTaskIds) {
+        await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
+      }
     }
 
     const releasedCount = resp.releasedCount ?? releasedSessionIds.length;
@@ -2990,64 +3027,23 @@ export class SessionService {
           endedAt: now,
         })
         .where(eq(sessions.id, s.id));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId: task.id, sessionId: s.id },
+        opts?.reason === 'executor_switch' ? 'superseded_by_executor_switch' : '已失效（宿主机会话已释放）',
+        now,
+      );
     }
   }
 
-  private async expirePendingCliApprovals(
-    filter: { hostId?: string; taskId?: string; sessionId?: string },
-    decisionNote: string,
-    now = new Date(),
-  ): Promise<{ expiredCount: number; affectedTaskIds: Set<string> }> {
-    const clauses = [eq(approvals.status, 'pending')];
-    if (filter.hostId) clauses.push(eq(approvals.hostId, filter.hostId));
-    if (filter.taskId) clauses.push(eq(approvals.taskId, filter.taskId));
-    if (filter.sessionId) clauses.push(eq(approvals.sessionId, filter.sessionId));
-
-    const pendingRows = await this.db
-      .select({
-        id: approvals.id,
-        taskId: approvals.taskId,
-        sessionId: approvals.sessionId,
-        rpcRequestId: approvals.rpcRequestId,
-      })
-      .from(approvals)
-      .where(and(...clauses));
-
-    const cliRows = pendingRows.filter((r) => !r.rpcRequestId.startsWith('mcp_'));
-    const affectedTaskIds = new Set<string>();
-    let expiredCount = 0;
-
-    for (const row of cliRows) {
-      const claimed = await this.db
-        .update(approvals)
-        .set({
-          status: 'denied',
-          decisionNote,
-          resolvedAt: now,
-        })
-        .where(and(eq(approvals.id, row.id), eq(approvals.status, 'pending')))
-        .returning({ id: approvals.id });
-      if (claimed.length === 0) continue;
-      expiredCount += 1;
-      affectedTaskIds.add(row.taskId);
-      this.hub.broadcastToClients(
-        createWSFrame('approval.updated', {
-          approvalId: row.id,
-          taskId: row.taskId,
-          sessionId: row.sessionId,
-          status: 'denied',
-          decision: 'deny',
-          note: decisionNote,
-          decisionNote,
-        }),
-      );
-    }
-
-    return { expiredCount, affectedTaskIds };
+  private async expireReleasedSessionApprovals(taskId: string, sessionId: string, now = new Date()) {
+    await expirePendingCliApprovals(
+      this.db, this.hub, { taskId, sessionId }, '已失效（宿主机会话已释放）', now,
+    );
+    await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
   }
 
   private async supersedePendingApprovals(taskId: string): Promise<void> {
-    await this.expirePendingCliApprovals({ taskId }, 'superseded_by_executor_switch');
+    await expirePendingCliApprovals(this.db, this.hub, { taskId }, 'superseded_by_executor_switch');
   }
 
   private async recordExecutorMilestoneEvent(
@@ -3907,6 +3903,9 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'interrupted', endedAt: new Date() })
         .where(eq(sessions.id, latest.id));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId: task.id, sessionId: latest.id }, '已失效（会话已中断）',
+      );
       await this.recordSessionWatermark(task.id, latest.id);
     }
 
@@ -6777,7 +6776,8 @@ export class SessionService {
 
     const sessionRole = sessionRow?.role ?? null;
     if (env.sessionId || !isSideChannelSessionRole(sessionRole)) {
-      await this.expirePendingCliApprovals(
+      await expirePendingCliApprovals(
+        this.db, this.hub,
         env.sessionId ? { taskId: env.taskId, sessionId: env.sessionId } : { taskId: env.taskId },
         opts?.reason === 'rate_limit'
           ? '已失效（会话配额耗尽已终止）'
@@ -7207,6 +7207,11 @@ export class SessionService {
         const releaseReason = typeof payload.reason === 'string' ? payload.reason : 'idle_timeout';
         if (env.sessionId) {
           this.clearSessionTimers(env.sessionId);
+          await expirePendingCliApprovals(
+            this.db, this.hub,
+            { taskId: env.taskId, sessionId: env.sessionId },
+            '已失效（宿主机会话已释放）',
+          ).catch(() => {});
         }
 
         const wasInterruptedMidAutonomousTurn =
@@ -7267,13 +7272,6 @@ export class SessionService {
           }
         }
 
-        if (env.taskId && env.sessionId) {
-          await this.expirePendingCliApprovals(
-            { taskId: env.taskId, sessionId: env.sessionId },
-            '已失效（宿主机会话已释放）',
-          ).catch(() => {});
-        }
-
         if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
@@ -7308,7 +7306,8 @@ export class SessionService {
 
       if (env.taskId && statusStr === 'idle') {
         if (env.sessionId) {
-          await this.expirePendingCliApprovals(
+          await expirePendingCliApprovals(
+            this.db, this.hub,
             { taskId: env.taskId, sessionId: env.sessionId },
             '已失效（本轮对话已结束）',
           ).catch(() => {});
