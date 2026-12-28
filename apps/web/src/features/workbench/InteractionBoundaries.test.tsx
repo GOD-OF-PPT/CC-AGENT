@@ -1904,8 +1904,10 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
         findBtn('提交回答')!.click();
       });
 
-      // Loading state invariants: button shows 发送中…, close button disabled, Escape & backdrop click blocked
-      expect(findBtn('发送中…')?.disabled).toBe(true);
+      // Lock immediately, including the sheet, before showing the delayed label.
+      expect(findBtn('提交回答')?.disabled).toBe(true);
+      expect(findBtn('发送中…')).toBeUndefined();
+      expect(secretInput.disabled).toBe(true);
       expect(findBtn('跳过提问')?.disabled).toBe(true);
       const sheetCloseBtn = container.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!;
       expect(sheetCloseBtn.disabled).toBe(true);
@@ -1916,6 +1918,11 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
         backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       });
       expect(onClose).not.toHaveBeenCalled();
+
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(findBtn('发送中…')?.disabled).toBe(true);
 
       // Reject attempt 1 with 504 timeout -> unlocks loading, preserves both step 1 & step 2 secret draft, allows in-place retry
       await act(async () => {
@@ -2328,12 +2335,20 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     ).toBe('dock-secret-token-888');
     expect(container.querySelector('.v3-q-submit-error')?.textContent).toContain('超时');
     expect(container.querySelector('.v3-q-submit-error')?.textContent).not.toContain('关闭并查看最新状态');
+    const dockRetrySubmitBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.v3-q-submit-error button'),
+    ).find((b) => b.textContent?.includes('重试提交'));
+    expect(dockRetrySubmitBtn).toBeTruthy();
 
-    // 409 session_inactive -> offers "关闭并查看最新状态" which collapses tray into pill until parent sync clears pending
+    // 409 session_inactive via one-click in-place retry -> keeps draft, offers only "关闭并查看最新状态", collapses tray into pill
     await act(async () => {
-      dockSubmitBtn().click();
+      dockRetrySubmitBtn!.click();
       await Promise.resolve();
     });
+    expect(
+      container.querySelector<HTMLInputElement>('.v3-docked-question-tray .v3-question-other-input')?.value,
+    ).toBe('dock-secret-token-888');
+    expect(container.querySelector('.v3-q-submit-error')?.textContent).not.toContain('重试提交');
     const dock409CloseBtn = Array.from(
       container.querySelectorAll<HTMLButtonElement>('.v3-q-submit-error button'),
     ).find((b) => b.textContent?.includes('关闭并查看最新状态'));
