@@ -498,7 +498,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     expect(container.querySelector('.v3-queue-tray')).toBeNull();
 
     // 2) Composer with only queued [SUBTASK_EVENT] -> does not render QueueTray and Alt+ArrowUp does not enter edit mode
-    act(() => {
+    const renderComposer = (items: ThreadQueueItem[]) => act(() => {
       root.render(
         <Composer
           composerMode="task"
@@ -526,7 +526,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
           onChangeChips={vi.fn()}
           attachments={[]}
           onChangeAttachments={vi.fn()}
-          queueItems={[qSys]}
+          queueItems={items}
           onDeleteQueueItem={vi.fn(async () => {})}
           onPromoteQueueItem={vi.fn(async () => {})}
           onResumeQueue={onResume}
@@ -545,12 +545,18 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
         />,
       );
     });
+    renderComposer([qSys]);
     expect(container.querySelector('.v3-queue-tray')).toBeNull();
     const textarea = container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input');
     expect(textarea).not.toBeNull();
     act(() => {
       textarea!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true }));
     });
+    expect(container.querySelector('.v3-composer-queue-edit-bar')).toBeNull();
+
+    renderComposer([{ ...qUser, id: 'opt_q_pending' }]);
+    expect(container.querySelector('.v3-queue-tray')?.textContent).toContain('待确认');
+    act(() => textarea!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true })));
     expect(container.querySelector('.v3-composer-queue-edit-bar')).toBeNull();
 
     // 3) Mixed [qUser, qSys] -> QueueTray counts & renders ONLY qUser (1 条), never raw [SUBTASK_EVENT]

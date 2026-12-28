@@ -750,8 +750,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     () => queueItems.filter((it) => !isSystemQueueItem(it) && !it.id.startsWith('opt_q_')),
     [queueItems],
   );
-  const hasVisibleQueueTray =
-    userQueueItems.length > 0 || queueItems.some((it) => it.status === 'paused');
+  const hasVisibleQueueTray = queueItems.some((it) => !isSystemQueueItem(it) || it.status === 'paused');
   const showDockedQueueTray =
     composerMode === 'task' && (hasVisibleQueueTray || undoQueueCount > 0);
   const editingQueueIndex = editingQueueId
