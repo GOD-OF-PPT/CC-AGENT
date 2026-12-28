@@ -56,7 +56,6 @@ import type { GoalEngine } from '../goals/engine.js';
 import type { HostHub } from '../hosts/hub.js';
 import { isAutonomousL5SessionContext } from '../learning/rsiKernel.js';
 import type { LearningAndEvolutionService } from '../learning/service.js';
-import { resolveScopedWorkspaceDirectory } from '../lib/workspaceFilePath.js';
 import { deserializeCatalog, type ModelCatalogService } from '../models/routes.js';
 import type { PushService } from '../push/service.js';
 import { isSideChannelSessionRole, lookupHarnessAnchor, type SessionService } from '../sessions/service.js';
@@ -132,6 +131,15 @@ function requireOwned<T extends { hostId: string }>(hostId: string | undefined, 
     throw new Error(`HOST_BOUNDARY: ${kind} is not owned by the authenticated host`);
   }
   return row;
+}
+
+function assertMcpExecutor(args: { harness?: unknown; model?: unknown }): void {
+  if (args.model != null && (typeof args.model !== 'string' || !args.model.trim())) {
+    throw new Error('MODEL_NOT_FOUND: expected a model ID from list_agents.');
+  }
+  if (args.harness != null && !(HARNESS_KINDS as readonly unknown[]).includes(args.harness)) {
+    throw new Error('RESOURCE_NOT_FOUND: unknown harness. Call list_agents.');
+  }
 }
 
 function publicClis(clis: unknown[]) {
@@ -1319,12 +1327,7 @@ export class McpOrchestrationService {
       await this.assertHostScope(ctx.hostId, toolName, args, ctx, effectiveTaskId);
     }
     if (toolName === 'dispatch' || toolName === 'create_task') {
-      if (args.model != null && typeof args.model !== 'string') {
-        throw new Error('MODEL_NOT_FOUND: expected a model ID from list_agents.');
-      }
-      if (args.harness != null && !(HARNESS_KINDS as readonly unknown[]).includes(args.harness)) {
-        throw new Error('RESOURCE_NOT_FOUND: unknown harness. Call list_agents.');
-      }
+      assertMcpExecutor(args);
     }
     const actor = ctx.actor || 'mcp-orchestrator';
 
@@ -1414,7 +1417,7 @@ export class McpOrchestrationService {
         const rawSteps = Array.isArray(args.steps) ? args.steps : [];
         if (rawSteps.length === 0) throw new Error('submit_plan requires at least one step');
         const requireApproval = args.requireApproval !== false;
-        return this.submitPlan(effectiveTaskId, rawSteps as Partial<PlanStepItem>[], requireApproval, actor);
+        return this.submitPlan(effectiveTaskId, rawSteps as Partial<PlanStepItem>[], requireApproval, actor, { hostId: ctx.hostId });
       }
 
       case 'create_task': {
@@ -1588,6 +1591,9 @@ export class McpOrchestrationService {
         const role = (typeof args.role === 'string' ? args.role : 'implementer') as StandardRole;
         const title = typeof args.title === 'string' ? args.title : `${role} subtask`;
         const goal = typeof args.goal === 'string' ? args.goal : title;
+        if (args.cwd !== undefined && (typeof args.cwd !== 'string' || !args.cwd.trim())) {
+          throw new Error('WORKSPACE_PATH_FORBIDDEN: expected a non-empty workspace directory');
+        }
         const rawMode = typeof args.worktreeMode === 'string' ? args.worktreeMode.trim() : '';
         const worktreeMode: WorktreeMode | undefined =
           rawMode === 'main_dir' || rawMode === 'worktree' ? rawMode : undefined;
@@ -1608,7 +1614,7 @@ export class McpOrchestrationService {
           model: typeof args.model === 'string' ? args.model : undefined,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
           worktreeMode,
-          cwd: typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined,
+          cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
           designArtifactId:
             typeof args.designArtifactId === 'string' ? args.designArtifactId : undefined,
           stepNo: typeof args.stepNo === 'number' ? args.stepNo : undefined,
@@ -3611,14 +3617,17 @@ export class McpOrchestrationService {
     rawSteps: Partial<PlanStepItem>[],
     requireApproval = true,
     actor = 'orchestrator',
+    mcp?: { hostId?: string },
   ): Promise<Record<string, unknown>> {
     const { db } = this.deps;
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (!task) throw new Error('Task not found');
+    const [row] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    const task = requireOwned(mcp?.hostId, row, 'Task');
+    if (mcp && !requireApproval) this.assertHostOnline(task.hostId);
 
     const normalized: PlanStepItem[] = [];
     for (let i = 0; i < rawSteps.length; i++) {
       const s = rawSteps[i] ?? {};
+      if (mcp) assertMcpExecutor(s);
       const role = (STANDARD_ROLES.includes(s.role as StandardRole)
         ? s.role
         : 'implementer') as StandardRole;
@@ -3627,6 +3636,7 @@ export class McpOrchestrationService {
         channelId: s.channelId,
         model: s.model,
         effort: s.effort,
+        mcp: Boolean(mcp),
       });
       normalized.push({
         stepNo: typeof s.stepNo === 'number' && s.stepNo > 0 ? Math.floor(s.stepNo) : i + 1,
@@ -3651,6 +3661,7 @@ export class McpOrchestrationService {
     const initialStatus = requireApproval ? 'pending_review' : 'approved';
 
     const [existing] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1);
+    if (mcp && !requireApproval) this.assertHostOnline(task.hostId);
     if (existing) {
       await db
         .update(taskPlans)
@@ -3721,7 +3732,7 @@ export class McpOrchestrationService {
       };
     }
 
-    const approvedRes = await this.approvePlan(taskId, actor);
+    const approvedRes = await this.approvePlan(taskId, actor, undefined, undefined, mcp);
     return approvedRes;
   }
 
@@ -3786,6 +3797,7 @@ export class McpOrchestrationService {
     actor: string,
     ip?: string,
     userAgent?: string,
+    mcp?: { hostId?: string },
   ): Promise<Record<string, unknown>> {
     const { db } = this.deps;
     const [[task], [plan]] = await Promise.all([
@@ -3811,6 +3823,7 @@ export class McpOrchestrationService {
       if ((step.status ?? 'pending') === 'pending' && step.dependsOn.length === 0) {
         const res = await this.dispatchSubtask({
           parentTaskId: taskId,
+          mcp,
           role: step.role,
           title: step.title,
           goal: step.goal,
@@ -3956,13 +3969,6 @@ export class McpOrchestrationService {
     const [projectRow] = await db.select().from(projects).where(eq(projects.id, parent.projectId)).limit(1);
     const proj = requireOwned(parent.hostId, projectRow, 'Project');
     if (opts.mcp) this.assertHostOnline(proj.hostId);
-    let customCwd = '';
-    if (opts.cwd) {
-      const worktrees = await db.select({ root: tasks.worktreePath }).from(tasks).where(and(
-        eq(tasks.hostId, parent.hostId), eq(tasks.projectId, parent.projectId), eq(tasks.mode, 'worktree'),
-      ));
-      customCwd = resolveScopedWorkspaceDirectory(opts.cwd, proj.repoPath, worktrees.map((tree) => tree.root));
-    }
 
     const resolved = await this.resolveChildExecutor(parent, opts.role, {
       harness: opts.harness,
@@ -3976,12 +3982,13 @@ export class McpOrchestrationService {
     const chosenModel = resolved.model;
     const chosenEffort = resolved.effort;
     const chosenPerm = resolved.permissionLevel;
-    const effectiveMode: WorktreeMode = customCwd ? 'main_dir' : (opts.worktreeMode ?? 'worktree');
+    const effectiveMode: WorktreeMode = opts.cwd !== undefined ? 'main_dir' : (opts.worktreeMode ?? 'worktree');
 
     // Create child task without auto-starting default session so we can attach multimodal design images if needed
     if (opts.mcp) this.assertHostOnline(proj.hostId);
-    let child = await this.deps.taskService.createTask({
+    const child = await this.deps.taskService.createTask({
       projectId: parent.projectId,
+      customCwd: opts.cwd,
       title: opts.title,
       description: opts.goal,
       mode: effectiveMode,
@@ -3998,12 +4005,9 @@ export class McpOrchestrationService {
       actor: opts.actor,
     });
 
-    if (customCwd && child.worktreePath !== customCwd) {
-      await db
-        .update(tasks)
-        .set({ worktreePath: customCwd, updatedAt: new Date() })
-        .where(eq(tasks.id, child.id));
-      child = { ...child, worktreePath: customCwd };
+    if (child.status !== 'queued' && !child.worktreePath?.trim()) {
+      await this.deps.taskService.rollbackRejectedSubtask(child.id);
+      throw new Error('WORKSPACE_PATH_FORBIDDEN: missing worktree directory');
     }
 
     let attachments: AttachmentPayload[] | undefined;
@@ -4070,10 +4074,22 @@ export class McpOrchestrationService {
         permissionLevel: chosenPerm,
         initialPrompt: prompt,
         attachments,
+        // Recording an image preview writes to the workspace. Wait for Host validation.
+        skipInitialUserEvent: Boolean(attachments),
         bridgeMcpNames: inheritedBridge.bridgeMcpNames,
         bridgeSkillSlugs: inheritedBridge.bridgeSkillSlugs,
+      }).catch(async (err: unknown) => {
+        if (err instanceof Error && err.message.includes('WORKSPACE_PATH_FORBIDDEN')) {
+          await this.deps.taskService.rollbackRejectedSubtask(child.id);
+        }
+        throw err;
       });
       sessionId = ses.id;
+      if (attachments) {
+        await this.deps.sessionService['recordUserMessageEvent'](
+          child.hostId, child.id, sessionId, prompt, attachments, { worktreePath: child.worktreePath },
+        );
+      }
     }
 
     const [freshChild] = await db.select().from(tasks).where(eq(tasks.id, child.id)).limit(1);

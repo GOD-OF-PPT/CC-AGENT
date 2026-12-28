@@ -1,12 +1,14 @@
 import {
   createWSFrame,
+  type AttachmentPayload,
   type RuntimeChannelConfig,
   type WSFrame,
 } from '@cc-agent/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { eq, or } from 'drizzle-orm';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { projects, quotaStates, tasks } from '../src/db/schema.js';
+import { artifacts, hostEvents, projects, quotaStates, sessions, taskPlans, tasks } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -41,6 +43,7 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
   let chCodexAltId = '';
   let chFactorySubId = '';
 
+  const artifactWrites: Array<{ worktreePath: string; relPath: string; content: string; afterStart: boolean }> = [];
   const startedSessions: Array<{
     taskId: string;
     sessionId: string;
@@ -48,6 +51,8 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     model: string;
     effort: string;
     initialPrompt: string;
+    worktreePath: string;
+    attachments?: AttachmentPayload[];
     channel?: RuntimeChannelConfig;
   }> = [];
 
@@ -283,6 +288,15 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
             ),
           ),
         );
+      } else if (frame.type === 'git.artifact.write') {
+        const { worktreePath, relPath, content } = frame.payload;
+        artifactWrites.push({
+          worktreePath: String(worktreePath), relPath: String(relPath), content: String(content),
+          afterStart: startedSessions.some((s) => s.worktreePath === worktreePath),
+        });
+        hostWs!.send(JSON.stringify(createWSFrame('git.response', {
+          ok: true, data: { path: `${worktreePath}/.agents/task/${relPath}` },
+        }, { id: frame.id })));
       } else if (frame.type === 'session.start') {
         const p = frame.payload;
         const entry = {
@@ -292,9 +306,17 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
           model: String(p.model ?? ''),
           effort: String(p.effort ?? ''),
           initialPrompt: String(p.initialPrompt ?? ''),
+          worktreePath: String(p.worktreePath),
+          attachments: p.attachments as AttachmentPayload[] | undefined,
           channel: p.channel as RuntimeChannelConfig | undefined,
         };
         startedSessions.push(entry);
+        if (entry.worktreePath.endsWith('/redirected')) {
+          hostWs!.send(JSON.stringify(createWSFrame('session.response', {
+            ok: false, error: 'WORKSPACE_PATH_FORBIDDEN: redirected workspace',
+          }, { id: frame.id })));
+          return;
+        }
         hostWs!.send(
           JSON.stringify(
             createWSFrame(
@@ -621,13 +643,18 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     for (const [name, args, reason] of [
       ['dispatch', { cwd: '/Users/dev/repos/another-project' }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { cwd: '../.ssh' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: '  ' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: null }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { cwd: '/Users/dev/repos/cross-sub-repo/.git' }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { cwd: 'src/.ssh' }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { cwd: '/Users/dev/repos/cross-sub-repo/../cross-sub-repo-evil' }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { cwd: '/Users/dev/repos/.cc-worktrees/unregistered-t-1' }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { cwd: 123 }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { model: 'gemini-4-carbon' }, 'MODEL_NOT_FOUND'],
+      ['dispatch', { model: '   ' }, 'MODEL_NOT_FOUND'],
       ['dispatch', { model: 123 }, 'MODEL_NOT_FOUND'],
       ['dispatch', { harness: 'bogus' }, 'RESOURCE_NOT_FOUND'],
+      ['dispatch', { harness: 42 }, 'RESOURCE_NOT_FOUND'],
       ['dispatch', { channelId: 'native:bogus' }, 'RESOURCE_NOT_FOUND'],
       ['dispatch', { channelId: 'missing-channel' }, 'missing-channel'],
       ['dispatch', { harness: 'antigravity', model: 'gpt-5.4' }, 'MODEL_NOT_FOUND'],
@@ -658,6 +685,261 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     }
     expect(await db.select({ id: tasks.id }).from(tasks)).toEqual(before);
     expect(startedSessions).toHaveLength(starts);
+  });
+
+  it('validates all MCP plan executors before saving a plan or starting any step', async () => {
+    const db = server.dbHandle.db;
+    const starts = startedSessions.length;
+    const valid = { title: 'Review', goal: 'Review', harness: 'antigravity', model: 'claude-opus-5-5-high' };
+    for (const [step, reason] of [
+      [{ model: 'made-up' }, 'MODEL_NOT_FOUND'],
+      [{ model: 123 }, 'MODEL_NOT_FOUND'],
+      [{ harness: 'unknown' }, 'RESOURCE_NOT_FOUND'],
+      [{ harness: 'codex', model: valid.model }, 'MODEL_NOT_FOUND'],
+    ] as const) {
+      const result = await hostMcpCall('tools/call', {
+        name: 'submit_plan', arguments: { steps: [valid, { ...valid, ...step }], requireApproval: false },
+      });
+      expect(result.error?.message).toContain(reason);
+    }
+    expect(await db.select().from(taskPlans).where(eq(taskPlans.taskId, codexTaskId))).toEqual([]);
+    expect(startedSessions).toHaveLength(starts);
+  });
+
+  it('validates approval-required plans and persists cross-subscription plan bindings', async () => {
+    const db = server.dbHandle.db;
+    const parent = 't-plan-parent';
+    await db.insert(tasks).values({
+      id: parent, projectId, hostId, title: 'Plan parent', status: 'running',
+      harness: 'codex', model: 'gpt-5.4', effort: 'high',
+    });
+    const validStep = { title: 'Review', goal: 'Review', harness: 'antigravity', model: 'claude-opus-5-5-high' };
+    const startsBefore = startedSessions.length;
+    for (const [step, reason] of [
+      [{ model: 'made-up' }, 'MODEL_NOT_FOUND'],
+      [{ model: '   ' }, 'MODEL_NOT_FOUND'],
+      [{ model: 123 }, 'MODEL_NOT_FOUND'],
+      [{ harness: 'unknown' }, 'RESOURCE_NOT_FOUND'],
+      [{ harness: 123 }, 'RESOURCE_NOT_FOUND'],
+    ] as const) {
+      const result = await hostMcpCall('tools/call', {
+        name: 'submit_plan', arguments: { steps: [validStep, { ...validStep, ...step }] },
+      }, parent);
+      expect(result.error?.message, JSON.stringify(step)).toContain(reason);
+    }
+    expect(await db.select().from(taskPlans).where(eq(taskPlans.taskId, parent))).toEqual([]);
+    expect(startedSessions).toHaveLength(startsBefore);
+
+    const steps = [
+      { title: 'Native Antigravity', goal: 'Audit', harness: 'antigravity', model: 'claude-opus-5-5-high', effort: 'low' },
+      { title: 'Alt Codex Channel', goal: 'Bench', harness: 'codex', channelId: 'codex-alt', model: 'gpt-5.4-alt' },
+    ];
+    const pending = await hostMcpCall<{
+      structuredContent: { status: string; steps: Array<Record<string, unknown>> };
+    }>('tools/call', {
+      name: 'submit_plan', arguments: { steps, requireApproval: true },
+    }, parent);
+    expect(pending.error).toBeUndefined();
+    expect(pending.result?.structuredContent.status).toBe('pending_review');
+    const [pendingRow] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, parent));
+    expect(pendingRow?.status).toBe('pending_review');
+    expect(pendingRow?.stepsJson).toMatchObject([
+      { harness: 'antigravity', channelId: null, model: 'claude-opus-5-5-high', effort: 'high' },
+      { harness: 'codex', channelId: chCodexAltId, model: 'gpt-5.4-alt' },
+    ]);
+    expect((await db.select().from(tasks).where(eq(tasks.id, parent)))[0]?.status).toBe('plan_review');
+    expect(startedSessions).toHaveLength(startsBefore);
+
+    const approved = await hostMcpCall<{
+      structuredContent: { status: string; dispatchedSubtaskIds: string[] };
+    }>('tools/call', {
+      name: 'submit_plan', arguments: { steps, requireApproval: false },
+    }, parent);
+    expect(approved.error).toBeUndefined();
+    expect(approved.result?.structuredContent.status).toBe('approved');
+    const dispatched = approved.result!.structuredContent.dispatchedSubtaskIds;
+    expect(dispatched).toHaveLength(2);
+    await waitFor(async () => dispatched.every((id) => startedSessions.some((s) => s.taskId === id)));
+    const nativeStart = startedSessions.find((s) => s.taskId === dispatched[0]);
+    const channelStart = startedSessions.find((s) => s.taskId === dispatched[1]);
+    expect(nativeStart).toMatchObject({ harness: 'antigravity', model: 'claude-opus-5-5-high', effort: 'high' });
+    expect(nativeStart?.channel).toBeUndefined();
+    expect(channelStart).toMatchObject({ harness: 'codex', model: 'gpt-5.4-alt' });
+    expect(channelStart?.channel?.channelId).toBe(chCodexAltId);
+    const children = await db.select().from(tasks).where(eq(tasks.parentTaskId, parent));
+    expect(children.map((child) => child.id).sort()).toEqual([...dispatched].sort());
+  });
+
+  it('defers adopted image previews until the host accepts the workspace and rolls back a rejected child', async () => {
+    const db = server.dbHandle.db;
+    const parent = 't-image-parent';
+    const image = {
+      name: 'design.png', mimeType: 'image/png',
+      dataBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=',
+    };
+    await db.insert(tasks).values({ id: parent, projectId, hostId, title: 'Design parent' });
+    await db.insert(artifacts).values({
+      id: 'art-adopted-design', taskId: parent, title: 'Design', kind: 'image', filePath: image.name,
+      mimeType: image.mimeType, metaJson: { status: 'adopted', dataBase64: image.dataBase64 },
+    });
+    const dispatch = (cwd: string) => hostMcpCall<{ structuredContent: { subtaskId: string } }>('tools/call', {
+      name: 'dispatch', arguments: { title: 'Design', goal: 'Test', cwd, model: 'gpt-5.4' },
+    }, parent);
+    const result = await dispatch('redirected');
+    expect(result.error).toMatchObject({ code: -32000, message: expect.stringContaining('WORKSPACE_PATH_FORBIDDEN') });
+    const { taskId, sessionId, worktreePath, attachments } = startedSessions.at(-1)!;
+    expect(attachments).toEqual([image]);
+    expect(artifactWrites.filter((write) => write.worktreePath === worktreePath)).toEqual([]);
+    expect(await db.select().from(tasks).where(eq(tasks.id, taskId))).toEqual([]);
+    expect(await db.select().from(sessions).where(eq(sessions.taskId, taskId))).toEqual([]);
+    expect(await db.select().from(hostEvents).where(or(eq(hostEvents.taskId, taskId), eq(hostEvents.sessionId, sessionId)))).toEqual([]);
+    expect(await db.select().from(tasks).where(eq(tasks.id, parent))).toHaveLength(1);
+
+    const allowed = await dispatch('design-src');
+    expect(allowed.error).toBeUndefined();
+    const accepted = startedSessions.find((s) => s.taskId === allowed.result!.structuredContent.subtaskId)!;
+    expect(accepted.attachments).toEqual([image]);
+    const writes = artifactWrites.filter((write) => write.worktreePath === accepted.worktreePath);
+    expect(writes).toMatchObject([{ content: image.dataBase64, afterStart: true }]);
+    const messages = await db.select().from(hostEvents).where(eq(hostEvents.sessionId, accepted.sessionId));
+    expect(messages.filter((event) => event.eventType === 'message').map((event) => event.payloadJson))
+      .toMatchObject([{
+        role: 'user', text: accepted.initialPrompt,
+        attachments: [{ name: image.name, savedRelPath: `.agents/task/${writes[0]!.relPath}` }],
+      }]);
+  });
+
+  it('keeps concurrent queued directories distinct and rechecks a cancelled worktree before starting', async () => {
+    const db = server.dbHandle.db;
+    const repo = '/Users/dev/repos/queue';
+    const root = '/Users/dev/repos/.cc-worktrees/queue-t-parent';
+    const parent = 't-queue-parent';
+    await db.insert(projects).values({ id: 'prj_queue', hostId, name: 'queue', repoPath: repo, maxConcurrentTasks: 1 });
+    await db.insert(tasks).values({
+      id: parent, projectId: 'prj_queue', hostId, title: 'parent', status: 'running', mode: 'worktree', worktreePath: root,
+    });
+    const dispatch = (cwd: string) => hostMcpCall<{ structuredContent: { subtaskId: string; status: string } }>('tools/call', {
+      name: 'dispatch', arguments: { title: 'Queue', goal: 'Test', cwd, harness: 'codex', model: 'gpt-5.4' },
+    }, parent);
+    const paths = [`${root}/src`, `${repo}/src`, `${repo}/lib`];
+    const queued = await Promise.all(paths.map(dispatch));
+    const ids = queued.map((res) => res.result!.structuredContent.subtaskId);
+    const children = () => db.select().from(tasks).where(eq(tasks.parentTaskId, parent));
+    const before = await children();
+    for (const [i, id] of ids.entries()) {
+      expect(before.find((t) => t.id === id)).toMatchObject({
+        status: 'queued', mode: 'main_dir', worktreePath: paths[i],
+        sourceRefJson: expect.objectContaining({ customCwd: paths[i] }),
+      });
+    }
+    await db.update(projects).set({ maxConcurrentTasks: null }).where(eq(projects.id, 'prj_queue'));
+    expect((await apiJson(`/api/tasks/${parent}/cancel`, { method: 'POST' })).status).toBe(200);
+    await waitFor(async () => {
+      const rows = await children();
+      return rows.every((row) => row.status !== 'queued') && ids.slice(1).every((id) => startedSessions.some((s) => s.taskId === id))
+        ? rows : null;
+    });
+    const afterRows = await children();
+    expect(afterRows.find((t) => t.id === ids[0])?.status).toBe('failed');
+    expect(startedSessions.some((s) => s.taskId === ids[0])).toBe(false);
+    for (const [i, id] of ids.entries()) {
+      if (i > 0) {
+        expect(startedSessions.filter((s) => s.taskId === id).map((s) => s.worktreePath)).toEqual([paths[i]]);
+        expect(afterRows.find((t) => t.id === id)?.worktreePath).toBe(paths[i]);
+      }
+    }
+    expect((await dispatch(root)).error?.message).toContain('WORKSPACE_PATH_FORBIDDEN');
+  });
+
+  it('rejects queued directory drift and preserves a legacy custom directory on dequeue', async () => {
+    const db = server.dbHandle.db;
+    const repo = '/Users/dev/repos/queue-drift';
+    const parent = 't-drift-parent';
+    await db.insert(projects).values({
+      id: 'prj_drift', hostId, name: 'drift', repoPath: repo, maxConcurrentTasks: 1,
+    });
+    await db.insert(tasks).values({
+      id: parent, projectId: 'prj_drift', hostId, title: 'parent', status: 'running',
+      mode: 'worktree', worktreePath: '/Users/dev/repos/.cc-worktrees/drift-t-parent',
+    });
+    const dispatch = (cwd: string) => hostMcpCall<{ structuredContent: { subtaskId: string; status: string } }>('tools/call', {
+      name: 'dispatch', arguments: { title: 'Drift', goal: 'Test', cwd, harness: 'codex', model: 'gpt-5.4' },
+    }, parent);
+    const queued = await dispatch(`${repo}/safe`);
+    expect(queued.error).toBeUndefined();
+    const driftId = queued.result!.structuredContent.subtaskId;
+    const [queuedRow] = await db.select().from(tasks).where(eq(tasks.id, driftId));
+    expect(queuedRow).toMatchObject({
+      status: 'queued', mode: 'main_dir', worktreePath: `${repo}/safe`,
+      sourceRefJson: expect.objectContaining({ customCwd: `${repo}/safe` }),
+    });
+    // Simulate a drifted queued row whose worktreePath was overwritten with the project root.
+    await db.update(tasks).set({ worktreePath: repo }).where(eq(tasks.id, driftId));
+    // Legacy queued subtask whose custom directory was stored only in worktreePath/mode.
+    await db.insert(tasks).values({
+      id: 't-drift-legacy', projectId: 'prj_drift', hostId, parentTaskId: parent,
+      title: 'Legacy', description: 'Legacy queue', status: 'queued', mode: 'main_dir',
+      worktreePath: `${repo}/legacy`, harness: 'codex', model: 'gpt-5.4', effort: 'high', queueOrder: 99,
+    });
+    await db.update(projects).set({ maxConcurrentTasks: null }).where(eq(projects.id, 'prj_drift'));
+    expect((await apiJson(`/api/tasks/${parent}/cancel`, { method: 'POST' })).status).toBe(200);
+    await waitFor(async () => {
+      const [drift] = await db.select().from(tasks).where(eq(tasks.id, driftId));
+      const [legacy] = await db.select().from(tasks).where(eq(tasks.id, 't-drift-legacy'));
+      return drift?.status === 'failed' && legacy && legacy.status !== 'queued' && legacy.status !== 'failed' &&
+        startedSessions.some((s) => s.taskId === 't-drift-legacy') ? { drift, legacy } : null;
+    });
+    const [driftAfter] = await db.select().from(tasks).where(eq(tasks.id, driftId));
+    expect(driftAfter?.status).toBe('failed');
+    expect(startedSessions.some((s) => s.taskId === driftId)).toBe(false);
+    const [legacyAfter] = await db.select().from(tasks).where(eq(tasks.id, 't-drift-legacy'));
+    expect(legacyAfter?.worktreePath).toBe(`${repo}/legacy`);
+    expect(['running', 'review']).toContain(legacyAfter?.status);
+    expect(startedSessions.filter((s) => s.taskId === 't-drift-legacy').map((s) => s.worktreePath)).toEqual([`${repo}/legacy`]);
+  });
+
+  it('filters cancelled worktrees while accepting an active registered worktree before dispatch', async () => {
+    const db = server.dbHandle.db;
+    const repo = '/Users/dev/repos/filter-repo';
+    const activeRoot = '/Users/dev/repos/.cc-worktrees/filter-t-active';
+    const cancelledRoot = '/Users/dev/repos/.cc-worktrees/filter-t-cancelled';
+    await db.insert(projects).values({ id: 'prj_filter', hostId, name: 'filter', repoPath: repo });
+    await db.insert(tasks).values([
+      { id: 't-filter-parent', projectId: 'prj_filter', hostId, title: 'parent', status: 'running', mode: 'main_dir', worktreePath: repo },
+      { id: 't-filter-active', projectId: 'prj_filter', hostId, title: 'active', status: 'completed', mode: 'worktree', worktreePath: activeRoot },
+      { id: 't-filter-cancelled', projectId: 'prj_filter', hostId, title: 'cancelled', status: 'cancelled', mode: 'worktree', worktreePath: cancelledRoot },
+    ]);
+    const dispatch = (cwd: string) => hostMcpCall<{ structuredContent: { subtaskId: string } }>('tools/call', {
+      name: 'dispatch', arguments: { title: 'Filter', goal: 'Test', cwd, harness: 'codex', model: 'gpt-5.4' },
+    }, 't-filter-parent');
+    const allowed = await dispatch(`${activeRoot}/src`);
+    expect(allowed.error).toBeUndefined();
+    const childId = allowed.result!.structuredContent.subtaskId;
+    const started = await waitFor(async () => startedSessions.find((s) => s.taskId === childId));
+    expect(started.worktreePath).toBe(`${activeRoot}/src`);
+    const before = await db.select({ id: tasks.id }).from(tasks);
+    const starts = startedSessions.length;
+    for (const cwd of [cancelledRoot, `${cancelledRoot}/src`]) {
+      const rejected = await dispatch(cwd);
+      expect(rejected.error?.message, cwd).toContain('WORKSPACE_PATH_FORBIDDEN');
+    }
+    expect(await db.select({ id: tasks.id }).from(tasks)).toHaveLength(before.length);
+    expect(startedSessions).toHaveLength(starts);
+  });
+
+  it('returns WORKSPACE_PATH_FORBIDDEN for missing canonical project paths without creating an orphan task', async () => {
+    const db = server.dbHandle.db;
+    await db.insert(projects).values({ id: 'prj_empty_repo', hostId, name: 'empty', repoPath: '  ' });
+    await db.insert(tasks).values({
+      id: 't-empty-parent', projectId: 'prj_empty_repo', hostId, title: 'empty parent',
+      status: 'running', mode: 'main_dir', worktreePath: null,
+    });
+    const before = await db.select({ id: tasks.id }).from(tasks);
+    const result = await hostMcpCall('tools/call', {
+      name: 'dispatch', arguments: { title: 'Empty', goal: 'Test', cwd: 'src', harness: 'codex', model: 'gpt-5.4' },
+    }, 't-empty-parent');
+    expect(result.error?.message).toContain('WORKSPACE_PATH_FORBIDDEN');
+    expect(await db.select({ id: tasks.id }).from(tasks)).toHaveLength(before.length);
   });
 
   it('allows a registered app worktree but rejects the same host’s app-admin worktree before dispatch', async () => {

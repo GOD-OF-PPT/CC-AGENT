@@ -11,16 +11,18 @@ import {
   type WorktreeReadFileCommand,
   type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
-import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, ne, or } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { hostEvents, hosts, projects, tasks, teamTemplates, type ProjectRow, type TaskRow } from '../db/schema.js';
+import { hostEvents, hosts, projects, sessions, tasks, teamTemplates, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import {
   inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
+  resolveScopedWorkspaceDirectory,
   resolveWorkspaceFileTargets,
+  WorkspacePathForbiddenError,
 } from '../lib/workspaceFilePath.js';
 import type { TaskGoalContract } from '../goals/types.js';
 import { readWorkspaceFileWithFallback } from '../skills/routes.js';
@@ -107,6 +109,7 @@ export interface CreateTaskInput {
   description?: string;
   chatOnly?: boolean;
   mode?: WorktreeMode;
+  customCwd?: string;
   baseBranch?: string;
   harness?: HarnessKind;
   channelId?: string | null;
@@ -291,6 +294,26 @@ export class TaskService {
     return created;
   }
 
+  private async resolveCustomCwd(project: ProjectRow, cwd: string): Promise<string> {
+    if (typeof cwd !== 'string' || !cwd.trim() || !project.repoPath?.trim()) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: missing workspace directory');
+    }
+    const worktrees = await this.db.select({ root: tasks.worktreePath }).from(tasks).where(and(
+      eq(tasks.hostId, project.hostId), eq(tasks.projectId, project.id),
+      eq(tasks.mode, 'worktree'), ne(tasks.status, 'cancelled'),
+    ));
+    return resolveScopedWorkspaceDirectory(cwd, project.repoPath, worktrees.map((tree) => tree.root));
+  }
+
+  async rollbackRejectedSubtask(taskId: string): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const sessionIds = tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.taskId, taskId));
+      await tx.delete(hostEvents).where(or(eq(hostEvents.taskId, taskId), inArray(hostEvents.sessionId, sessionIds)));
+      // The task foreign key cascades to sessions and their dependent rows.
+      await tx.delete(tasks).where(eq(tasks.id, taskId));
+    });
+  }
+
   async createTask(input: CreateTaskInput): Promise<TaskRow> {
     const templateRef = input.teamTemplateId?.trim();
     const template = templateRef ? await this.teamService.getTemplate(templateRef) : null;
@@ -317,7 +340,8 @@ export class TaskService {
       !explicitProjectId ||
       project.id.startsWith(SCRATCH_CHAT_PROJECT_PREFIX);
 
-    const mode: WorktreeMode = isFreeChat ? 'main_dir' : (input.mode ?? 'worktree');
+    const customCwd = input.customCwd === undefined ? undefined : await this.resolveCustomCwd(project, input.customCwd);
+    const mode: WorktreeMode = isFreeChat || customCwd ? 'main_dir' : (input.mode ?? 'worktree');
     const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
     const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     const resolvedTitle = deriveDefaultTaskTitle(input.title, input.description, isFreeChat);
@@ -365,6 +389,7 @@ export class TaskService {
         description: input.description ?? '',
         status: 'queued',
         mode,
+        worktreePath: customCwd ?? null,
         baseBranch,
         harness: resolvedHarness,
         channelId: resolvedChannelId,
@@ -384,6 +409,7 @@ export class TaskService {
         source: input.source ?? (isFreeChat ? 'chat' : 'manual'),
         sourceRefJson: {
           ...(input.sourceRefJson ?? {}),
+          ...(customCwd ? { customCwd } : {}),
           ...(isFreeChat ? { freeChat: true } : {}),
           ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),
         },
@@ -446,7 +472,7 @@ export class TaskService {
         });
       } catch (dispatchErr) {
         // Avoid leaving dead ghost rows in `queued` status when immediate dispatch fails
-        await this.db.delete(tasks).where(eq(tasks.id, taskId)).catch(() => {});
+        await this.db.delete(tasks).where(and(eq(tasks.id, taskId), eq(tasks.status, 'queued'))).catch(() => {});
         throw dispatchErr;
       }
     } finally {
@@ -475,7 +501,18 @@ export class TaskService {
     let resolvedMode: WorktreeMode = (task.mode as WorktreeMode) || 'worktree';
     let nextSourceRef: Record<string, unknown> = existingRef;
 
-    if (isFreeChat) {
+    // Older queued subtasks stored their custom directory only in worktreePath.
+    const customCwd = existingRef.customCwd ??
+      (task.parentTaskId && task.mode === 'main_dir' ? task.worktreePath : null);
+    if (customCwd != null) {
+      if (typeof customCwd !== 'string' || !task.worktreePath?.trim() || task.hostId !== project.hostId ||
+          task.projectId !== project.id || normalizeComparablePath(customCwd) !== normalizeComparablePath(task.worktreePath)) {
+        throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: invalid queued workspace');
+      }
+      resolvedWorktreePath = await this.resolveCustomCwd(project, customCwd);
+      resolvedBranchName = null;
+      resolvedMode = 'main_dir';
+    } else if (isFreeChat) {
       resolvedWorktreePath = project.repoPath;
       resolvedBranchName = null;
       resolvedMode = 'main_dir';
@@ -526,10 +563,13 @@ export class TaskService {
       }
     }
 
+    if (typeof resolvedWorktreePath !== 'string' || !resolvedWorktreePath.trim()) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: missing worktree directory');
+    }
     const now = new Date();
     const shouldStart = autoStartSession && Boolean(this.onTaskDispatched) && task.description.trim() !== '';
     const nextStatus = shouldStart ? 'running' : 'review';
-    await this.db
+    const [updated] = await this.db
       .update(tasks)
       .set({
         mode: resolvedMode,
@@ -541,9 +581,10 @@ export class TaskService {
         queuedOffline: false,
         updatedAt: now,
       })
-      .where(eq(tasks.id, task.id));
+      .where(and(eq(tasks.id, task.id), eq(tasks.status, 'queued')))
+      .returning();
 
-    const [updated] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    if (!updated) throw new Error('Task is no longer queued');
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId: updated.id,
@@ -560,6 +601,10 @@ export class TaskService {
           return updated;
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err ?? '启动会话失败');
+          if (updated.parentTaskId && errMsg.includes('WORKSPACE_PATH_FORBIDDEN')) {
+            await this.rollbackRejectedSubtask(updated.id);
+            throw err;
+          }
           const errSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
           await this.db
             .insert(hostEvents)
@@ -602,7 +647,7 @@ export class TaskService {
       if (worktreeOpts?.asyncStart) {
         // Return the running task immediately so the Web UI jumps into the live thread without
         // blocking 2–6s on host CLI boot (while WS streams the user prompt, output, or any error).
-        void runStart();
+        void runStart().catch(() => {});
         return updated;
       }
       return await runStart();
@@ -629,18 +674,19 @@ export class TaskService {
       for (const t of queued) {
         if (!this.hub.isHostOnline(hostId)) break;
         if (this.dispatchingTasks.has(t.id)) continue;
-        const [proj] = await this.db.select().from(projects).where(eq(projects.id, t.projectId)).limit(1);
-        if (!proj) continue;
-        const hasSlot = await this.hasConcurrencyCapacity(hostId, proj.id);
-        if (!hasSlot) continue;
         this.dispatchingTasks.add(t.id);
         try {
-          await this.dispatchTask(t, proj, true);
+          const [proj] = await this.db.select().from(projects).where(eq(projects.id, t.projectId)).limit(1);
+          if (!proj || !(await this.hasConcurrencyCapacity(hostId, proj.id))) continue;
+          const [current] = await this.db.select().from(tasks)
+            .where(and(eq(tasks.id, t.id), eq(tasks.status, 'queued'))).limit(1);
+          if (!current) continue;
+          await this.dispatchTask(current, proj, true);
         } catch (err) {
           await this.db
             .update(tasks)
             .set({ status: 'failed', updatedAt: new Date() })
-            .where(eq(tasks.id, t.id));
+            .where(and(eq(tasks.id, t.id), eq(tasks.status, 'queued')));
           await recordAudit(this.db, {
             actor: 'system',
             action: 'task.dispatch.failed',
