@@ -1286,6 +1286,39 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     }
   });
 
+  it('closes the timeline search on Escape from its controls without dismissing the parent', () => {
+    mockViewport(320, 640, true);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onOpenChange = vi.fn();
+    const onParentKeyDown = vi.fn();
+    act(() => {
+      root.render(
+        <div onKeyDown={onParentKeyDown}>
+          <TimelineFindBar open onOpenChange={onOpenChange} containerRef={{ current: container }} contentVersion={1} />
+        </div>,
+      );
+    });
+    const escape = (target: HTMLElement, options: KeyboardEventInit = {}) => {
+      target.focus();
+      const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, ...options });
+      act(() => { target.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    const input = container.querySelector<HTMLInputElement>('.v3-find-input')!;
+    const close = container.querySelector<HTMLButtonElement>('button[aria-label^="关闭搜索"]')!;
+    expect(escape(input, { isComposing: true })).toBe(false);
+    expect(escape(close, { keyCode: 229 })).toBe(false);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    onParentKeyDown.mockClear();
+    expect(escape(close)).toBe(true);
+    expect(escape(input)).toBe(true);
+    expect(onOpenChange.mock.calls).toEqual([[false], [false]]);
+    expect(onParentKeyDown).not.toHaveBeenCalled();
+    act(() => root.unmount());
+  });
+
   it('blocks TimelineFindBar Cmd/Ctrl+F hijack while a modal dialog is open and preserves 320px/375px 5-tab secondary responsive CSS', () => {
     const onOpenFind = vi.fn();
     const container = document.createElement('div');

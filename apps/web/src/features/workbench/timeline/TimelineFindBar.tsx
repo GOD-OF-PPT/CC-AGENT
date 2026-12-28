@@ -222,7 +222,17 @@ export function TimelineFindBar({
   };
 
   return (
-    <div className="v3-find-bar" role="search" aria-label="会话内搜索">
+    <div
+      className="v3-find-bar"
+      role="search"
+      aria-label="会话内搜索"
+      onKeyDown={(e) => {
+        if (e.key !== 'Escape' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenChange(false);
+      }}
+    >
       <input
         ref={inputRef}
         type="text"
@@ -232,11 +242,7 @@ export function TimelineFindBar({
         placeholder="在当前对话中搜索…"
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            e.stopPropagation();
-            onOpenChange(false);
-          } else if (e.key === 'Enter') {
+          if (e.key === 'Enter') {
             e.preventDefault();
             stepMatch(e.shiftKey ? -1 : 1);
           }
