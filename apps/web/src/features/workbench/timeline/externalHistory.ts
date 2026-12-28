@@ -143,23 +143,26 @@ export function prependExternalHistory(
   if (index < 0) return latest;
   const windows = [...latest.windows];
   const current = windows[index]!;
-  const older = windows[index - 1];
   const messages = alignMessages(windows, page.messages);
-  const combined = {
+  const firstOverlap = windows.findIndex((window, i) => i < index && overlaps(window.messages, messages));
+  const start = firstOverlap < 0 ? index : firstOverlap;
+  const covered = windows.slice(start, index + 1);
+  const first = covered[0]!;
+  const older = covered.slice(0, -1).flatMap((window) => window.messages);
+  const pageIds = new Set(messages.map((message) => message.id));
+  const overlap = older.findIndex((message) => pageIds.has(message.id));
+  const prefix = overlap < 0 ? [] : older.slice(0, overlap);
+  const extendsHead = start === index || (overlap === 0 && first.messages[0]?.id !== messages[0]?.id);
+  const cursors = new Set([...first.cursors, ...page.cursors ?? []]);
+  const nextCursor = extendsHead ? page.nextCursor : first.nextCursor;
+  const combined: ExternalHistoryWindow = {
     ...current,
-    messages: joinMessages(messages, current.messages),
-    nextCursor: page.nextCursor && !page.cursors?.has(page.nextCursor) ? page.nextCursor : null,
-    cursors: page.cursors ?? current.cursors,
-    truncated: current.truncated || page.truncated,
+    key: first.key,
+    messages: joinMessages([...prefix, ...messages], current.messages),
+    nextCursor: nextCursor && !cursors.has(nextCursor) ? nextCursor : null,
+    cursors,
+    truncated: page.truncated || covered.some((window) => window.truncated),
   };
-  if (older && overlaps(older.messages, messages)) {
-    windows.splice(index - 1, 2, {
-      ...older,
-      messages: joinMessages(older.messages, combined.messages),
-      truncated: older.truncated || combined.truncated,
-    });
-  } else {
-    windows[index] = combined;
-  }
+  windows.splice(start, covered.length, combined);
   return withWindows(latest.preview, windows);
 }

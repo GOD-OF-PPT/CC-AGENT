@@ -103,4 +103,25 @@ describe('External history windows', () => {
     expect(late.windows.map(w => w.nextCursor)).toEqual(['older', 'bridge-b']);
     expect(late.preview.messages).toHaveLength(110);
   });
+
+  it.each([0, 5])('joins only the covered gaps when the third page starts at m%i', start => {
+    const range = (from: number, to: number): ExternalPreviewMessage[] =>
+      Array.from({ length: to - from }, (_, index) => ({
+        id: 'm' + (from + index), text: '第 ' + (from + index) + ' 条', role: 'assistant',
+      }));
+    const a = refreshExternalHistory(undefined, response(range(0, 3), 'older'));
+    const b = refreshExternalHistory(a, response(range(6, 9), 'first-gap'));
+    const c = refreshExternalHistory(b, response(range(12, 15), 'second-gap'));
+    const result = prependExternalHistory(c, c.windows[2].key, {
+      messages: range(start, 12), nextCursor: start === 0 ? null : 'still-missing', truncated: false,
+    });
+    const ids = result.preview.messages.map(m => m.id);
+    const expected = [...range(0, 3), ...range(Math.max(start, 3), 15)].map(m => m.id);
+    expect(ids).toEqual(expected);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(result.windows.map(window => window.nextCursor)).toEqual(start === 0 ? ['older'] : ['older', 'still-missing']);
+    expect(result.windows[0].key).toBe(a.windows[0].key);
+    expect(result.preview.nextCursor).toBe('older');
+    expect(result.preview.messages.find(m => m.id === 'm12')).toEqual(c.preview.messages.at(-3));
+  });
 });
