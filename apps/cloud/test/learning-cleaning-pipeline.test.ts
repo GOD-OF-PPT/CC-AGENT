@@ -1,7 +1,9 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { and, eq, inArray } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import { auditLogs, learningEpisodes } from '../src/db/schema.js';
 import {
   buildPersonalAssistantWirePreamble,
   GLOBAL_FOUNDATIONAL_LEARNINGS,
@@ -921,6 +923,18 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         },
       ]);
 
+      const batchIds = Array.from({ length: 6 }, (_, i) => `ep_half_${i}`);
+      const externalId = 'ep_external';
+      await server.dbHandle.db.insert(learningEpisodes).values(
+        [...batchIds, externalId].map((id) => ({
+          id,
+          dedupKey: id,
+          signalType: 'user_correction',
+          signalWeight: 20,
+          userExcerpt: id,
+        })),
+      );
+
       const refineAiRes = await apiJson<{
         triggered: boolean;
         reason: string;
@@ -973,23 +987,72 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(aiDistillStart!.prompt).toContain('(id=lrn_');
       expect(aiDistillStart!.prompt).not.toMatch(/(?:^|[\s(`])\/handoff\b/i);
 
-      // 6a-noop. Zero-Loss No-Op Protection: if the distiller session settles to idle with 0 MCP calls
-      //          (e.g., hijacked or interrupted), pending episodes MUST remain `pending` (NEVER falsely marked `skipped`)!
       const foundationTaskId = aiDistillStart!.taskId!;
       expect(foundationTaskId.startsWith('t-foundation-')).toBe(true);
-      hostWs!.send(
-        JSON.stringify(
-          createWSFrame('host.event', {
-            hostId,
-            taskId: foundationTaskId,
-            sessionId: refineAiRes.data.sessionId!,
-            seq: 5001,
-            eventType: 'status',
-            payload: { status: 'idle', turn: 'completed' },
-          }),
-        ),
+      async function callLearningTool(
+        name: string,
+        args: Record<string, unknown>,
+        sessionId: string,
+        taskId = foundationTaskId,
+      ) {
+        const res = await apiJson<{ result: { structuredContent: { updatedCount?: number } } }>(
+          '/api/mcp/host',
+          {
+            method: 'POST',
+            headers: { ...mcpHeaders, 'x-cc-task-id': taskId, 'x-cc-session-id': sessionId },
+            body: { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name, arguments: args } },
+          },
+        );
+        expect(res.status).toBe(200);
+        return res.data.result.structuredContent;
+      }
+
+      let seq = 5000;
+      async function settleDistiller(sessionId: string, action: string) {
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId: foundationTaskId,
+              sessionId,
+              seq: ++seq,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+        return vi.waitFor(async () => {
+          const [audit] = await server.dbHandle.db
+            .select()
+            .from(auditLogs)
+            .where(and(eq(auditLogs.targetId, sessionId), eq(auditLogs.action, action)));
+          expect(audit).toBeDefined();
+          return audit!.detailJson;
+        });
+      }
+
+      // A different session on the carrier and a different task cannot credit this turn.
+      const firstSession = refineAiRes.data.sessionId!;
+      const proposal = {
+        scope: 'global',
+        kind: 'rule',
+        slug: 'verify-export-columns',
+        title: '导出前核对列名',
+        fixSummary: '核对列名与报表定义',
+        apply: false,
+      };
+      await callLearningTool('record_learning', proposal, firstSession, newTask.data.id);
+      await callLearningTool(
+        'consume_learning_episodes',
+        { action: 'mark', episodeIds: [externalId], status: 'skipped' },
+        'other-session',
       );
-      await new Promise((r) => setTimeout(r, 140));
+      const noop = await settleDistiller(firstSession, 'learning.ai_distill_noop_preserved');
+      expect(noop).toMatchObject({
+        explicitlyTriaged: 0,
+        mcpWriteCount: 0,
+        remainingPending: refineAiRes.data.candidateCount - 1,
+      });
       const pendingAfterNoOp = await apiJson<{
         items: Array<{ id: string; userExcerpt: string; status: string }>;
       }>('/api/learnings/episodes?status=pending');
@@ -1002,6 +1065,52 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(foundationAfterNoOp.data.aiRefinement.running).toBe(false);
       expect(foundationAfterNoOp.data.config.lastRefineStatus).toBe('failed');
       expect(foundationAfterNoOp.data.config.lastRefineNote ?? '').toContain('未调用');
+      expect(foundationAfterNoOp.data.config.lastRefineNote ?? '').toContain(
+        `已处理 0/${refineAiRes.data.candidateCount} 条物料，保留待炼 ${refineAiRes.data.candidateCount - 1} 条`,
+      );
+
+      const half = await apiJson<{ sessionId: string; candidateCount: number }>(
+        '/api/learnings/foundation/refine-ai',
+        { method: 'POST', body: { batchSize: 6, maxBatches: 3 } },
+      );
+      expect(half.data.candidateCount).toBe(6);
+      const mark = (episodeIds: string[], status: string) =>
+        callLearningTool(
+          'consume_learning_episodes',
+          { action: 'mark', episodeIds, status },
+          half.data.sessionId,
+        );
+      await mark(batchIds.slice(0, 2), 'distilled');
+      await mark([batchIds[2]!, batchIds[0]!], 'skipped');
+      await mark([externalId, 'missing-episode'], 'skipped');
+      const completed = await settleDistiller(half.data.sessionId, 'learning.ai_distill_completed');
+      expect(completed).toMatchObject({ explicitlyTriaged: 3, mcpWriteCount: 2, remainingPending: 3 });
+      const rows = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(inArray(learningEpisodes.id, batchIds))
+        .orderBy(learningEpisodes.id);
+      expect(rows.map((row) => row.status)).toEqual([
+        'distilled', 'distilled', 'skipped', 'pending', 'pending', 'pending',
+      ]);
+      expect(rows.slice(3).every((row) => row.distilledAt === null)).toBe(true);
+
+      const nextSession = await vi.waitFor(async () => {
+        const res = await apiJson<{ aiRefinement: { sessionId: string | null } }>('/api/learnings/foundation');
+        expect(res.data.aiRefinement.sessionId).toBeTruthy();
+        return res.data.aiRefinement.sessionId!;
+      });
+      await callLearningTool('record_learning', proposal, nextSession);
+      const recordOnly = await settleDistiller(nextSession, 'learning.ai_distill_completed');
+      expect(recordOnly).toMatchObject({ explicitlyTriaged: 0, mcpWriteCount: 1 });
+      const stopped = await apiJson<{
+        config: { lastRefineStatus: string | null; lastRefineNote: string };
+        aiRefinement: { running: boolean };
+      }>('/api/learnings/foundation');
+      expect(stopped.data.aiRefinement.running).toBe(false);
+      expect(stopped.data.config.lastRefineStatus).toBe('completed');
+      expect(stopped.data.config.lastRefineNote).toContain(`已处理 0/${recordOnly.episodeCount} 条物料`);
+      expect(stopped.data.config.lastRefineNote).toContain(`保留待炼 ${recordOnly.episodeCount} 条`);
 
       // 6a-cron. Cloud-persisted `auto_foundation_default` schedule: toggling autoRefineEnabled provisions it
       //          and manual trigger executes `runScheduledFoundationAutomation` & writes `automation_runs`.
@@ -1450,6 +1559,46 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(finalFound.status).toBe(200);
       expect(finalFound.data.slotBudget.turn1CoreMax).toBe(14);
       expect(finalFound.data.slotBudget.turn1CoreUsed).toBeLessThanOrEqual(14);
+
+      // Empty queue boundary: settle any scheduled in-flight distill session, then verify that
+      // when no pending (or reclaimable distilled) episodes remain, AI semantic distillation
+      // returns deterministic no_pending_episodes without dispatching.
+      const foundationBeforeEmpty = await apiJson<{
+        aiRefinement: { running: boolean; sessionId: string | null };
+      }>('/api/learnings/foundation');
+      expect(foundationBeforeEmpty.status).toBe(200);
+      if (foundationBeforeEmpty.data.aiRefinement.running && foundationBeforeEmpty.data.aiRefinement.sessionId) {
+        await settleDistiller(
+          foundationBeforeEmpty.data.aiRefinement.sessionId,
+          'learning.ai_distill_noop_preserved',
+        );
+      }
+      const allEpisodes = await apiJson<{
+        items: Array<{ id: string; status: string }>;
+      }>('/api/learnings/episodes?limit=200');
+      expect(allEpisodes.status).toBe(200);
+      const activeEpisodeIds = allEpisodes.data.items
+        .filter((ep) => ep.status === 'pending' || ep.status === 'distilled')
+        .map((ep) => ep.id);
+      if (activeEpisodeIds.length > 0) {
+        const cleared = await callLearningTool(
+          'consume_learning_episodes',
+          { action: 'mark', episodeIds: activeEpisodeIds, status: 'skipped' },
+          'empty-boundary-session',
+        );
+        expect(cleared.updatedCount).toBe(activeEpisodeIds.length);
+      }
+      const emptyRefine = await apiJson<{
+        triggered: boolean;
+        reason: string;
+        candidateCount: number;
+      }>('/api/learnings/foundation/refine-ai', { method: 'POST', body: { maxBatches: 1 } });
+      expect(emptyRefine.status).toBe(200);
+      expect(emptyRefine.data).toMatchObject({
+        triggered: false,
+        reason: 'no_pending_episodes',
+        candidateCount: 0,
+      });
     });
   });
 });
