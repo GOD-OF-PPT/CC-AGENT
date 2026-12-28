@@ -159,6 +159,7 @@ import {
   TIMELINE_VIEW_OPTIONS,
   type TimelineViewMode,
 } from './ConversationTimeline';
+import type { TimelinePosition } from './timeline/useTimelineFollow';
 import {
   matchExternalToProject,
   type UnifiedSessionItem,
@@ -178,7 +179,7 @@ const TASK_STATUS_LABEL: Record<string, string> = {
   running: '执行中',
   waiting_approval: '待审批',
   plan_review: '待确认计划',
-  review: '待审阅',
+  review: '待审查',
   completed: '已完成',
   failed: '失败',
   queued: '排队中',
@@ -616,6 +617,7 @@ export function WorkbenchPage({
   const mobileDockScrimRef = useRef<HTMLDivElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const readingPositions = useRef(new Map<string, TimelinePosition>());
   const composerApiRef = useRef<ComposerHandle | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const headerMoreRef = useRef<HTMLDivElement | null>(null);
@@ -653,7 +655,8 @@ export function WorkbenchPage({
   const resumeEffortTouchedRef = useRef(false);
 
   // External session live preview state (LRU cached + request sequence guarded + backward pagination)
-  const [extPreview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
+  const [preview, setExtPreview] = useState<ExternalSessionPreviewResponse | null>(null);
+  const extPreview = selection.kind === 'external' && preview?.item.id === selection.id ? preview : null;
   const [extLoading, setExtLoading] = useState(false);
   const [extError, setExtError] = useState<string | null>(null);
   const [extLoadingMore, setExtLoadingMore] = useState(false);
@@ -840,6 +843,8 @@ export function WorkbenchPage({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        const popover = headerMoreOpen ? headerMoreRef.current : viewFilterRef.current;
+        popover?.querySelector<HTMLButtonElement>('[aria-expanded]')?.focus();
         setHeaderMoreOpen(false);
         setViewFilterOpen(false);
       }
@@ -1175,19 +1180,15 @@ export function WorkbenchPage({
       // If user already scrolled up and loaded older pages while background revalidation was in flight,
       // merge fresh tail without discarding accumulated older messages or cursor.
       const mergedRes =
-        extPagedOlderSeqRef.current === reqSeq &&
-        extPreviewRef.current &&
-        extPreviewRef.current.item.id === extId
+        (extPagedOlderSeqRef.current === reqSeq || cached) && extPreviewRef.current?.item.id === extId
           ? (() => {
               const prev = extPreviewRef.current!;
-              const prevIds = new Set(prev.messages.map((m) => m.id).filter(Boolean));
-              const newlyAppended = res.messages.filter((m) => !m.id || !prevIds.has(m.id));
+              const firstFreshId = res.messages[0]?.id;
+              const overlap = firstFreshId ? prev.messages.findIndex((m) => m.id === firstFreshId) : -1;
+              if (overlap < 0) return res;
               return {
                 ...res,
-                messages:
-                  newlyAppended.length > 0 && prevIds.size > 0
-                    ? [...prev.messages, ...newlyAppended]
-                    : prev.messages,
+                messages: mergePrependExternalMessages(prev.messages.slice(0, overlap), res.messages),
                 hasMore: prev.hasMore,
                 nextCursor: prev.nextCursor,
                 historyTruncatedByHost: prev.historyTruncatedByHost,
@@ -1240,16 +1241,13 @@ export function WorkbenchPage({
         if (extReqSeqRef.current !== activeSeq) return false;
         latestItem = page.item;
         if (page.contextMeta) latestMeta = page.contextMeta;
-        hasMore = Boolean(page.hasMore);
-        cursor = page.nextCursor ?? null;
+        hasMore = Boolean(page.hasMore && page.nextCursor && page.nextCursor !== cursor && page.messages.length);
+        cursor = hasMore ? page.nextCursor ?? null : null;
         truncatedByHost = Boolean(page.historyTruncatedByHost);
         if (page.messages.length > 0) {
           collected = mergePrependExternalMessages(page.messages, collected);
         }
         if (batchHasVisibleItemsForMode(collected, timelineMode)) {
-          break;
-        }
-        if (page.messages.length === 0 && !cursor) {
           break;
         }
       }
@@ -3172,10 +3170,12 @@ export function WorkbenchPage({
       let sawVisible = false;
 
       for (let hop = 0; hop < 3 && hasMore && cursor; hop++) {
-        const page = await tasksApi.history(taskId, { before: cursor, limit: 80 });
+        const response = await tasksApi.history(taskId, { before: cursor, limit: 80 });
         if (taskHistoryReqSeqRef.current !== reqSeq) return false;
-        hasMore = Boolean(page.hasMore);
-        cursor = page.nextCursor ?? null;
+        const count = response.kind === 'events' ? response.events.length : response.messages.length;
+        hasMore = Boolean(response.hasMore && response.nextCursor && response.nextCursor !== cursor && count);
+        cursor = hasMore ? response.nextCursor : null;
+        const page = hasMore ? response : { ...response, hasMore, nextCursor: null };
 
         if (page.kind === 'events') {
           onPrependTaskHistory?.(taskId, page);
@@ -4185,6 +4185,7 @@ export function WorkbenchPage({
     repoLabel?: string;
     branchLabel?: string | null;
     statusTone?: 'accent' | 'amber' | 'green' | 'red' | 'muted';
+    status: string;
     sessionTps?: ModelTpsSnapshot | null;
   }) {
     return (
@@ -4208,8 +4209,9 @@ export function WorkbenchPage({
             {opts.statusTone && opts.statusTone !== 'muted' && (
               <span className={`v4-status-dot tone-${opts.statusTone}`} />
             )}
+            <span className="v5-status-dot-text">{opts.status}</span>
             <V5HarnessBadge harness={opts.harness} size="xs" />
-            {opts.sessionTps && (
+            {opts.sessionTps && (opts.sessionTps.currentTps ?? 0) > 0 && (
               <span
                 className={`v5-mob-tps mono ${
                   opts.sessionTps.phase === 'streaming'
@@ -4219,12 +4221,7 @@ export function WorkbenchPage({
                       : ''
                 }`}
               >
-                TPS{' '}
-                {opts.sessionTps.currentTps && opts.sessionTps.currentTps > 0
-                  ? `${formatTpsNumber(opts.sessionTps.currentTps)} t/s`
-                  : opts.sessionTps.phase !== 'idle'
-                    ? '…'
-                    : '—'}
+                TPS {formatTpsNumber(opts.sessionTps.currentTps)}
               </span>
             )}
             {opts.repoLabel && (
@@ -4429,6 +4426,7 @@ export function WorkbenchPage({
                   repoLabel: activeTaskProject?.name || undefined,
                   branchLabel: activeTask.branchName,
                   sessionTps: resolvedActiveSessionTps,
+                  status: activeTask.lifecycleState === 'settled' ? '已结案' : TASK_STATUS_LABEL[activeTask.status],
                   statusTone:
                     activeTask.status === 'waiting_approval' || activeTask.status === 'plan_review'
                       ? 'amber'
@@ -4576,11 +4574,9 @@ export function WorkbenchPage({
                   aria-label={`状态：${TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}`}
                 >
                   <span className="v4-status-dot" />
-                  {centerWidthBand === 'normal' && (
-                    <span className="v5-status-dot-text">
-                      {TASK_STATUS_LABEL[activeTask.status] ?? activeTask.status}
-                    </span>
-                  )}
+                  <span className="v5-status-dot-text">
+                    {activeTask.lifecycleState === 'settled' ? '已结案' : TASK_STATUS_LABEL[activeTask.status]}
+                  </span>
                 </span>
                 <ModelTpsBadge
                   tps={resolvedActiveSessionTps}
@@ -5128,6 +5124,7 @@ export function WorkbenchPage({
                 blocks={taskTimelineBlocks}
                 viewMode={timelineMode}
                 threadKey={threadDraftKey}
+                positions={readingPositions.current}
                 taskId={activeTask.id}
                 taskMode={activeTask.mode}
                 checkpoints={checkpoints}
@@ -5188,6 +5185,7 @@ export function WorkbenchPage({
                     harness: extItem.harness,
                     repoLabel: activeExternalProject?.name || undefined,
                     sessionTps: externalSessionTps,
+                    status: !extHostOnline ? '离线' : extItem.activeWriting ? '写入中' : '本地历史',
                     statusTone: extItem.activeWriting && extHostOnline ? 'amber' : 'muted',
                   })}
                   {renderMobileAttentionStrip()}
@@ -5290,15 +5288,11 @@ export function WorkbenchPage({
                         <span>{activeExternalProject?.name || extItem.cwd}</span>
                       </button>
                     )}
-                    {extItem.activeWriting && extHostOnline && (
-                      <span
-                        className="v5-status-dot-pill tone-amber"
-                        data-tip="宿主机活跃写入中"
-                        aria-label="宿主机活跃写入中"
-                      >
-                        <span className="v4-status-dot" />
+                    <span className="v5-status-dot-pill">
+                      <span className="v5-status-dot-text">
+                        {!extHostOnline ? '离线' : extItem.activeWriting ? '写入中' : '本地历史'}
                       </span>
-                    )}
+                    </span>
                     <ModelTpsBadge
                       tps={externalSessionTps}
                       alwaysVisible
@@ -5532,9 +5526,10 @@ export function WorkbenchPage({
                 blocks={externalTimelineBlocks}
                 viewMode={timelineMode}
                 threadKey={threadDraftKey}
+                positions={readingPositions.current}
                 harness={selectedExternal.harness}
                 sessionTps={externalSessionTps}
-                loading={extLoading}
+                loading={extLoading || (!extPreview && !extError)}
                 loadingText="正在从宿主机实时解析历史对话记录…"
                 hasMoreHistory={Boolean(extPreview?.hasMore)}
                 loadingMoreHistory={extLoadingMore}

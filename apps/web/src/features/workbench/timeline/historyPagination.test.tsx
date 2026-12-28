@@ -49,6 +49,70 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
     expect(computeNewlyAppendedIds([], ['m-5', 'm-6'])).toEqual([]);
   });
 
+  it('restores the same block and offset across task and external threads, including a pending jump', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const blocks = [...makePair(2), ...makePair(3), ...makePair(4)];
+    const show = (threadKey: string, items: TimelineBlock[], loading = false) => act(() => {
+      root.render(
+        <ConversationTimeline
+          blocks={items}
+          viewMode="showAll"
+          threadKey={threadKey}
+          harness="codex"
+          emptyText="empty"
+          loading={loading}
+        />,
+      );
+    });
+    show('task:a', blocks);
+    const scroll = container.querySelector<HTMLDivElement>('.v3-timeline-scroll')!;
+    const nodes = () => Array.from(scroll.querySelectorAll<HTMLElement>('[data-block-id]'));
+    Object.defineProperties(scroll, {
+      scrollHeight: { get: () => nodes().length * 100 },
+      clientHeight: { get: () => 180 },
+    });
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const top = this === scroll ? 0 : nodes().indexOf(this) * 100 - scroll.scrollTop;
+      return { top, bottom: top + 100, height: 100 } as DOMRect;
+    });
+    const read = (top: number) => act(() => {
+      scroll.scrollTop = top;
+      scroll.dispatchEvent(new Event('scroll'));
+    });
+    const offset = (id: string) => nodes().find((node) => node.dataset.blockId === id)!.getBoundingClientRect().top;
+    const blockId = blocks[2].id;
+    read(237);
+    const start = offset(blockId);
+    expect(start).toBe(-37);
+    show('ext:a', blocks);
+    read(128);
+    show('task:a', [], true);
+    const withOlder = [...makePair(1), ...blocks];
+    show('task:a', withOlder);
+    expect(Math.abs(offset(blockId) - start)).toBeLessThanOrEqual(2);
+    expect(container.querySelector('.v3-unread-marker')).toBeNull();
+    const tail = withOlder.at(-1)!;
+    for (let i = 1; i <= 20; i++) {
+      show('task:a', [...withOlder.slice(0, -1), { ...tail, text: '片段'.repeat(i) } as TimelineBlock]);
+    }
+    expect(container.querySelector('.v3-unread-marker')).toBeNull();
+    show('task:a', [...withOlder, ...makePair(5)]);
+    expect(container.querySelector('.v3-jump-bottom-btn')?.textContent).toContain('1 条新消息');
+    expect(Math.abs(offset(blockId) - start)).toBeLessThanOrEqual(2);
+    vi.useFakeTimers();
+    act(() => container.querySelector<HTMLButtonElement>('.v3-jump-bottom-btn')!.click());
+    show('ext:a', blocks);
+    act(() => vi.advanceTimersByTime(800));
+    expect(scroll.scrollTop).toBe(128);
+    show('task:a', withOlder);
+    expect(container.querySelector('.v3-jump-bottom-btn')).toBeNull();
+    expect(scroll.scrollTop).toBeGreaterThanOrEqual(scroll.scrollHeight - scroll.clientHeight);
+    act(() => root.unmount());
+    vi.useRealTimers();
+  });
+
   it('triggers onLoadMoreHistory on upward scroll/wheel/button, preserves scrollTop anchor without unread false alarm, and still tracks tail appends', async () => {
     let mockScrollHeight = 600;
     const mockClientHeight = 300;

@@ -1742,7 +1742,7 @@ pre,
 
 .cc-session-title {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
@@ -6122,10 +6122,9 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
 
 .v3-jump-bottom-btn {
   position: absolute;
-  right: 22px;
-  left: auto;
+  left: 50%;
   bottom: 12px;
-  transform: none;
+  transform: translateX(-50%);
   z-index: 20;
   padding: 5px 12px;
   border-radius: 999px;
@@ -6134,15 +6133,17 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
   color: var(--ink);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   box-shadow: var(--shadow-floating);
   cursor: pointer;
   white-space: nowrap;
 }
 
-.v3-jump-bottom-btn:hover {
-  background: var(--active);
+@media (hover: hover) {
+  .v3-jump-bottom-btn:hover {
+    background: var(--active);
+  }
 }
 
 .v3-working-status {
@@ -6219,6 +6220,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   right: 18px;
   z-index: 25;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
@@ -6231,7 +6233,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
 
 .v3-find-input {
   width: 180px;
-  min-width: 100px;
+  min-width: 70px;
   height: 24px;
   padding: 0 8px;
   border-radius: var(--radius-sm);
@@ -6248,7 +6250,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
 
 .v3-find-count {
   font-size: 11px;
-  color: var(--quiet);
+  color: var(--dim);
   min-width: 34px;
   text-align: center;
 }
@@ -13344,7 +13346,6 @@ select.cc-input.v4-kanban-select {
 
 @media (max-width: 640px) {
   .v3-jump-bottom-btn {
-    right: 12px;
     bottom: 10px;
   }
   .v3-turn-changes-file-path {
@@ -15524,7 +15525,7 @@ select.cc-input.v4-kanban-select {
   flex-shrink: 0;
 }
 .v5-status-dot-text {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--dim);
   white-space: nowrap;
   line-height: 1;
@@ -18889,7 +18890,7 @@ html[data-kb-open='1'] .cc-ide-composer {
     flex: 1 1 0 !important;
     width: 0 !important;
     min-width: 0 !important;
-    height: 34px !important;
+    height: 44px !important;
   }
 
   .v3-diff-note,
@@ -19652,7 +19653,19 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     padding: 0 8px !important;
   }
 
-  .v3-find-bar .cc-mini-btn,
+  .v3-find-bar .cc-mini-btn {
+    min-width: 44px !important;
+    min-height: 44px !important;
+    padding: 0 6px !important;
+  }
+  .v3-find-bar .v3-find-earlier {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .v3-jump-bottom-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
   .cc-popover-head .cc-mini-btn,
   .v4-quota-info-foot .cc-mini-btn,
   .v4-quota-info-empty-hint .cc-mini-btn {
@@ -20412,7 +20425,7 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   .v5-mob-title-trigger {
     flex: 1;
     min-width: 0;
-    height: 42px;
+    height: 44px;
     padding: 2px 6px;
     border: 0;
     border-radius: 10px;
@@ -20454,11 +20467,22 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   .v5-mob-sub-row {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     width: 100%;
     min-width: 0;
     margin-top: 2px;
     overflow: hidden;
+  }
+  .v5-mob-sub-row .v5-mob-tps {
+    order: 2;
+    max-width: 70px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .v5-mob-sub-row .v5-status-dot-text {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 600;
   }
   .v5-mob-meta {
     display: inline-flex;
@@ -20621,7 +20645,10 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     margin-bottom: 0;
   }
   .v3-sidebar .v3-rail-section {
-    margin-bottom: 2px;
+    margin-bottom: 0;
+  }
+  .v3-sidebar .v3-thread-row {
+    padding-block: 5px;
   }
   .v5-mobile-icon-dock {
     display: grid;
@@ -23894,12 +23921,12 @@ html[data-kb-open='1'] .v3-channel-form-footer {
     touch-action: manipulation;
   }
 
-  /* Lift mobile header right buttons to comfortable 42x42px touch targets */
+  /* Mobile header actions retain a full touch target. */
   .v5-mob-icon-btn {
-    width: 42px !important;
-    height: 42px !important;
-    min-width: 42px !important;
-    min-height: 42px !important;
+    width: 44px !important;
+    height: 44px !important;
+    min-width: 44px !important;
+    min-height: 44px !important;
   }
 
   .v3-sidebar .v4-rail-icon-btn {

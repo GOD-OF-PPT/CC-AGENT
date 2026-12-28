@@ -61,6 +61,45 @@ export function computeNewlyAppendedIds(
   return curIds.filter((id) => !prevSet.has(id));
 }
 
+export interface ReadingAnchor {
+  blockId: string | null;
+  offset: number;
+  scrollTop: number;
+}
+
+export interface TimelinePosition {
+  anchor: ReadingAnchor;
+  unreadCount: number;
+  firstUnreadBlockId: string | null;
+  meaningfulIds: ReadonlyArray<string>;
+}
+
+export function captureReadingAnchor(el: HTMLElement): ReadingAnchor {
+  const top = el.getBoundingClientRect().top;
+  const nodes = el.querySelectorAll<HTMLElement>('[data-block-id]');
+  for (const node of nodes) {
+    const rect = node.getBoundingClientRect();
+    if (rect.height && rect.bottom > top + 4) {
+      return { blockId: node.dataset.blockId ?? null, offset: rect.top - top, scrollTop: el.scrollTop };
+    }
+  }
+  return { blockId: null, offset: 0, scrollTop: el.scrollTop };
+}
+
+export function restoreReadingAnchor(el: HTMLElement, anchor: ReadingAnchor): boolean {
+  if (!anchor.blockId) return false;
+  const node = typeof CSS !== 'undefined' && CSS.escape
+    ? el.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(anchor.blockId)}"]`)
+    : Array.from(el.querySelectorAll<HTMLElement>('[data-block-id]'))
+      .find((candidate) => candidate.dataset.blockId === anchor.blockId);
+  if (!node) return false;
+  const rect = node.getBoundingClientRect();
+  if (!rect.height) return false;
+  const delta = rect.top - el.getBoundingClientRect().top - anchor.offset;
+  if (Math.abs(delta) > 0.5) el.scrollTop += delta;
+  return true;
+}
+
 export function useTimelineFollow(params: {
   scrollRef: RefObject<HTMLDivElement | null>;
   innerRef: RefObject<HTMLDivElement | null>;
@@ -70,6 +109,8 @@ export function useTimelineFollow(params: {
   lastBlockId?: string | null;
   meaningfulIds?: ReadonlyArray<string>;
   suspendFollowRef?: RefObject<boolean>;
+  positions?: Map<string, TimelinePosition>;
+  loading?: boolean;
 }) {
   const {
     scrollRef,
@@ -80,42 +121,63 @@ export function useTimelineFollow(params: {
     lastBlockId = null,
     meaningfulIds,
     suspendFollowRef,
+    loading = false,
   } = params;
+  const localPositions = useRef(new Map<string, TimelinePosition>());
+  const positions = params.positions ?? localPositions.current;
   const [isFollowing, setIsFollowing] = useState(true);
+  const [anchorMissing, setAnchorMissing] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [firstUnreadBlockId, setFirstUnreadBlockId] = useState<string | null>(null);
 
   const followingRef = useRef(true);
-  followingRef.current = isFollowing;
-  const unreadCountRef = useRef(0);
-  unreadCountRef.current = unreadCount;
+  const anchorRef = useRef<ReadingAnchor | null>(null);
+  const restoringRef = useRef(false);
+  const jumpTimerRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
   const prevCountRef = useRef(blockCount);
   const prevFirstBlockIdRef = useRef<string | null>(firstBlockId);
   const prevLastBlockIdRef = useRef<string | null>(lastBlockId);
   const prevMeaningfulIdsRef = useRef<ReadonlyArray<string>>(meaningfulIds ?? []);
-  const prevThreadRef = useRef(threadKey);
   const programmaticJumpUntilRef = useRef<number>(0);
+
+  const cancelPendingScroll = useCallback(() => {
+    if (jumpTimerRef.current !== null) window.clearTimeout(jumpTimerRef.current);
+    jumpTimerRef.current = null;
+    programmaticJumpUntilRef.current = 0;
+  }, []);
 
   const scrollToBottomNow = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
   }, [scrollRef]);
 
   const detachFollow = useCallback(() => {
-    programmaticJumpUntilRef.current = 0;
+    cancelPendingScroll();
+    restoringRef.current = false;
+    if (scrollRef.current) anchorRef.current = captureReadingAnchor(scrollRef.current);
     if (followingRef.current) {
       followingRef.current = false;
       setIsFollowing(false);
     }
-  }, []);
+  }, [cancelPendingScroll, scrollRef]);
 
-  const jumpToBottom = useCallback(() => {
-    setIsFollowing(true);
+  const resumeFollow = useCallback(() => {
+    cancelPendingScroll();
+    anchorRef.current = null;
+    restoringRef.current = false;
     followingRef.current = true;
+    setIsFollowing(true);
+    setAnchorMissing(false);
     setUnreadCount(0);
     setFirstUnreadBlockId(null);
+    positions.delete(threadKey);
+  }, [cancelPendingScroll, positions, threadKey]);
+
+  const jumpToBottom = useCallback(() => {
+    resumeFollow();
     const el = scrollRef.current;
     if (!el) return;
     programmaticJumpUntilRef.current = Date.now() + 750;
@@ -124,101 +186,94 @@ export function useTimelineFollow(params: {
     } else {
       el.scrollTop = el.scrollHeight;
     }
-    window.setTimeout(() => {
+    jumpTimerRef.current = window.setTimeout(() => {
       if (followingRef.current && !suspendFollowRef?.current) {
-        const cur = scrollRef.current;
-        if (cur && !isNearBottom(cur)) {
-          cur.scrollTop = cur.scrollHeight;
-        }
+        if (scrollRef.current === el && !isNearBottom(el)) scrollToBottomNow();
       }
       programmaticJumpUntilRef.current = 0;
+      jumpTimerRef.current = null;
     }, 520);
-  }, [scrollRef, suspendFollowRef]);
+  }, [resumeFollow, scrollRef, scrollToBottomNow, suspendFollowRef]);
 
-  // Reset follow state and snap synchronously to bottom on thread switch
+  const unreadRef = useRef({ count: 0, first: null as string | null });
   useIsomorphicLayoutEffect(() => {
-    prevThreadRef.current = threadKey;
-    prevCountRef.current = blockCount;
-    prevFirstBlockIdRef.current = firstBlockId;
-    prevLastBlockIdRef.current = lastBlockId;
-    prevMeaningfulIdsRef.current = meaningfulIds ?? [];
-    setIsFollowing(true);
-    followingRef.current = true;
-    setUnreadCount(0);
-    setFirstUnreadBlockId(null);
-    scrollToBottomNow();
-    const frame = window.requestAnimationFrame(() => {
-      if (followingRef.current && !suspendFollowRef?.current) {
-        scrollToBottomNow();
+    unreadRef.current = { count: unreadCount, first: firstUnreadBlockId };
+  }, [unreadCount, firstUnreadBlockId]);
+
+  // Keep the previous DOM anchor, not the replacement thread's scrollTop.
+  useIsomorphicLayoutEffect(() => {
+    const saved = positions.get(threadKey);
+    followingRef.current = !saved;
+    restoringRef.current = Boolean(saved);
+    anchorRef.current = saved?.anchor ?? null;
+    setIsFollowing(!saved);
+    setAnchorMissing(false);
+    setUnreadCount(saved?.unreadCount ?? 0);
+    setFirstUnreadBlockId(saved?.firstUnreadBlockId ?? null);
+    prevCountRef.current = 0;
+    prevFirstBlockIdRef.current = null;
+    prevLastBlockIdRef.current = null;
+    prevMeaningfulIdsRef.current = saved?.meaningfulIds ?? [];
+    return () => {
+      cancelPendingScroll();
+      const anchor = anchorRef.current;
+      if (!followingRef.current && anchor) {
+        positions.delete(threadKey);
+        positions.set(threadKey, {
+          anchor,
+          unreadCount: unreadRef.current.count,
+          firstUnreadBlockId: unreadRef.current.first,
+          meaningfulIds: prevMeaningfulIdsRef.current,
+        });
+        if (positions.size > 24) positions.delete(positions.keys().next().value!);
       }
-    });
-    return () => window.cancelAnimationFrame(frame);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadKey, scrollToBottomNow]);
+    };
+  }, [threadKey, positions, cancelPendingScroll]);
 
-  // Track new meaningful blocks arriving at the tail while ignoring prepended historical blocks
   useIsomorphicLayoutEffect(() => {
-    if (prevThreadRef.current !== threadKey) {
-      prevCountRef.current = blockCount;
-      prevFirstBlockIdRef.current = firstBlockId;
-      prevLastBlockIdRef.current = lastBlockId;
-      prevMeaningfulIdsRef.current = meaningfulIds ?? [];
-      return;
-    }
-
+    const el = scrollRef.current;
+    if (!el || loading || blockCount === 0) return;
     const prevCount = prevCountRef.current;
     const prevFirst = prevFirstBlockIdRef.current;
     const prevLast = prevLastBlockIdRef.current;
     const prevMeaningful = prevMeaningfulIdsRef.current;
     const curIds = meaningfulIds ?? [];
+    const wasRestoring = restoringRef.current;
 
     prevCountRef.current = blockCount;
     prevFirstBlockIdRef.current = firstBlockId;
     prevLastBlockIdRef.current = lastBlockId;
     prevMeaningfulIdsRef.current = curIds;
 
-    // Initial async hydration of an opened thread: snap straight to latest message at bottom
-    if (prevCount === 0 && blockCount > 0) {
-      if (followingRef.current && !suspendFollowRef?.current) {
-        scrollToBottomNow();
+    if (wasRestoring && anchorRef.current) {
+      const anchor = anchorRef.current;
+      if (!restoreReadingAnchor(el, anchor)) {
+        el.scrollTop = Math.max(0, Math.min(anchor.scrollTop, el.scrollHeight - el.clientHeight));
+        setAnchorMissing(Boolean(anchor.blockId));
+        anchorRef.current = captureReadingAnchor(el);
+      }
+      lastScrollTopRef.current = el.scrollTop;
+      restoringRef.current = false;
+    }
+
+    const isPurePrepend = prevCount > 0 && blockCount > prevCount &&
+      lastBlockId === prevLast && firstBlockId !== prevFirst;
+    if (isPurePrepend) return;
+
+    const appended = computeNewlyAppendedIds(prevMeaningful, curIds);
+    if (followingRef.current && !suspendFollowRef?.current) {
+      if (prevCount === 0) scrollToBottomNow();
+      if (prevCount === 0 || lastBlockId !== prevLast || appended.length > 0) {
         const frame = window.requestAnimationFrame(() => {
           if (followingRef.current && !suspendFollowRef?.current) scrollToBottomNow();
         });
         return () => window.cancelAnimationFrame(frame);
       }
-      return;
+    } else if (appended.length > 0 && (prevCount > 0 || wasRestoring)) {
+      setUnreadCount((count) => count + appended.length);
+      setFirstUnreadBlockId((id) => id ?? appended[0]!);
     }
-
-    // Pure head prepend (tail block unchanged while earlier blocks were added ahead of prevFirst):
-    // never snap to bottom and never mark historical messages as unread.
-    const isPurePrepend =
-      prevCount > 0 &&
-      blockCount > prevCount &&
-      prevLast !== null &&
-      lastBlockId === prevLast &&
-      firstBlockId !== prevFirst;
-    if (isPurePrepend) {
-      return;
-    }
-
-    const newlyAppendedMeaningful = computeNewlyAppendedIds(prevMeaningful, curIds);
-    const tailAppended =
-      (lastBlockId !== null && lastBlockId !== prevLast && blockCount >= prevCount) ||
-      newlyAppendedMeaningful.length > 0;
-
-    if (tailAppended) {
-      if (followingRef.current && !suspendFollowRef?.current) {
-        const frame = window.requestAnimationFrame(() => {
-          if (followingRef.current && !suspendFollowRef?.current) scrollToBottomNow();
-        });
-        return () => window.cancelAnimationFrame(frame);
-      }
-      if (newlyAppendedMeaningful.length > 0) {
-        setUnreadCount((n) => n + newlyAppendedMeaningful.length);
-        setFirstUnreadBlockId((prev) => prev ?? newlyAppendedMeaningful[0]!);
-      }
-    }
-  }, [blockCount, firstBlockId, lastBlockId, meaningfulIds, threadKey, scrollToBottomNow, suspendFollowRef]);
+  }, [threadKey, loading, blockCount, firstBlockId, lastBlockId, meaningfulIds, scrollRef, scrollToBottomNow, suspendFollowRef]);
 
   // Listen to scroll + upward wheel/touch gestures to immediately detach auto-follow
   useEffect(() => {
@@ -256,7 +311,7 @@ export function useTimelineFollow(params: {
       touchStartY = null;
     };
     const onScroll = () => {
-      if (suspendFollowRef?.current) return;
+      if (suspendFollowRef?.current || restoringRef.current) return;
       const curTop = el.scrollTop;
       const scrolledUp = curTop < lastScrollTopRef.current - 4;
       lastScrollTopRef.current = curTop;
@@ -270,16 +325,14 @@ export function useTimelineFollow(params: {
         // Ignore mid-animation downward frames during programmatic smooth jumpToBottom
         return;
       }
-      if (near !== followingRef.current) {
-        followingRef.current = near;
-        setIsFollowing(near);
-        if (near) {
-          setUnreadCount(0);
-          setFirstUnreadBlockId(null);
+      if (near) {
+        if (!followingRef.current) resumeFollow();
+      } else {
+        anchorRef.current = captureReadingAnchor(el);
+        if (followingRef.current) {
+          followingRef.current = false;
+          setIsFollowing(false);
         }
-      } else if (near && unreadCountRef.current > 0) {
-        setUnreadCount(0);
-        setFirstUnreadBlockId(null);
       }
     };
     lastScrollTopRef.current = el.scrollTop;
@@ -295,21 +348,19 @@ export function useTimelineFollow(params: {
       el.removeEventListener('touchend', onTouchEnd);
       el.removeEventListener('scroll', onScroll);
     };
-  }, [scrollRef, detachFollow, suspendFollowRef]);
+  }, [scrollRef, detachFollow, resumeFollow, suspendFollowRef]);
 
   // Keep pinned to bottom when inner height grows OR outer scroll viewport shrinks (Composer grow / keyboard open)
   useEffect(() => {
     const inner = innerRef.current;
     const scrollEl = scrollRef.current;
     const onViewportResize = () => {
-      if (scrollEl && !followingRef.current && scrollEl.scrollHeight - scrollEl.clientHeight <= 12) {
-        followingRef.current = true;
-        setIsFollowing(true);
-        setUnreadCount(0);
-        setFirstUnreadBlockId(null);
-      }
-      if (followingRef.current && !suspendFollowRef?.current) {
+      if (!scrollEl || restoringRef.current || suspendFollowRef?.current) return;
+      if (followingRef.current) {
         scrollToBottomNow();
+      } else if (anchorRef.current) {
+        restoreReadingAnchor(scrollEl, anchorRef.current);
+        lastScrollTopRef.current = scrollEl.scrollTop;
       }
     };
     window.addEventListener(VISUAL_VIEWPORT_EVENT, onViewportResize);
@@ -329,6 +380,7 @@ export function useTimelineFollow(params: {
     isFollowing,
     unreadCount,
     firstUnreadBlockId,
+    anchorMissing,
     detachFollow,
     jumpToBottom,
   };

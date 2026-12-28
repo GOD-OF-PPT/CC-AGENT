@@ -27,11 +27,17 @@ export function TimelineFindBar({
   onOpenChange,
   containerRef,
   contentVersion,
+  canLoadEarlier,
+  onLoadEarlier,
+  loadingEarlier,
 }: {
   open: boolean;
   onOpenChange: (next: boolean) => void;
   containerRef: RefObject<HTMLDivElement | null>;
   contentVersion: number;
+  canLoadEarlier?: boolean;
+  onLoadEarlier?: () => void;
+  loadingEarlier?: boolean;
 }) {
   const [query, setQuery] = useState('');
   const [matchCount, setMatchCount] = useState(0);
@@ -47,10 +53,11 @@ export function TimelineFindBar({
   useEffect(() => {
     if (!open) return;
     if (isFinePointerDevice()) {
-      window.requestAnimationFrame(() => {
+      const frame = window.requestAnimationFrame(() => {
         inputRef.current?.focus();
         inputRef.current?.select();
       });
+      return () => window.cancelAnimationFrame(frame);
     }
   }, [open]);
 
@@ -261,6 +268,16 @@ export function TimelineFindBar({
             ? '无匹配'
             : '0/0'}
       </span>
+      {query.trim() && !matchCount && canLoadEarlier && (
+        <button
+          type="button"
+          className="cc-mini-btn v3-find-earlier"
+          onClick={onLoadEarlier}
+          disabled={loadingEarlier}
+        >
+          {loadingEarlier ? '加载中…' : '加载更早'}
+        </button>
+      )}
       <button
         type="button"
         className="cc-mini-btn"

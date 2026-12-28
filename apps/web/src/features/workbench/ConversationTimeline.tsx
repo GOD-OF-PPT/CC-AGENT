@@ -86,6 +86,10 @@ import {
 } from './timeline/timelineFormat';
 import { parseFileLineRef, sortEventsChronologically } from './timeline/timelineModel';
 import {
+  captureReadingAnchor,
+  restoreReadingAnchor,
+  type ReadingAnchor,
+  type TimelinePosition,
   isInnerScrollableHandlingGesture,
   useTimelineFollow,
 } from './timeline/useTimelineFollow';
@@ -2824,6 +2828,7 @@ export interface ConversationTimelineProps {
   blocks: TimelineBlock[];
   viewMode: TimelineViewMode;
   threadKey?: string;
+  positions?: Map<string, TimelinePosition>;
   taskId?: string | null;
   taskMode?: WorktreeMode;
   checkpoints?: ThreadCheckpointItem[];
@@ -2962,6 +2967,7 @@ export function ConversationTimeline({
   blocks,
   viewMode,
   threadKey = 'default',
+  positions,
   taskId,
   taskMode,
   checkpoints = [],
@@ -3017,15 +3023,13 @@ export function ConversationTimeline({
   const scrollRef = externalScrollRef ?? internalScrollRef;
   const innerRef = useRef<HTMLDivElement | null>(null);
   const suspendFollowRef = useRef(false);
-  const loadLockRef = useRef(false);
+  const loadLockRef = useRef<object | null>(null);
   const lastLoadDoneAtRef = useRef(0);
   const hasSettledThreadRef = useRef(false);
   const prependSnapshotRef = useRef<{
     threadKey: string;
     prevScrollHeight: number;
-    prevScrollTop: number;
-    anchorBlockId: string | null;
-    anchorTopOffset: number;
+    anchor: ReadingAnchor;
     prevBlockCount: number;
     prevFirstBlockId: string | null;
   } | null>(null);
@@ -3060,11 +3064,13 @@ export function ConversationTimeline({
     [visibleBlocks],
   );
 
-  const { isFollowing, unreadCount, firstUnreadBlockId, detachFollow, jumpToBottom } =
+  const { isFollowing, unreadCount, firstUnreadBlockId, detachFollow, jumpToBottom, anchorMissing } =
     useTimelineFollow({
       scrollRef,
       innerRef,
       threadKey,
+      positions,
+      loading,
       blockCount: visibleBlocks.length,
       firstBlockId,
       lastBlockId,
@@ -3091,13 +3097,21 @@ export function ConversationTimeline({
   );
 
   // Reset pagination locks & mobile tap reveal when switching threads
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     setTappedActionBlockId(null);
+    setPreviewTextAtt(null);
+    setBrokenImgKeys({});
+    setJumpMissNotice(null);
+    if (jumpMissTimerRef.current !== null) window.clearTimeout(jumpMissTimerRef.current);
     hasSettledThreadRef.current = false;
     prependSnapshotRef.current = null;
     suspendFollowRef.current = false;
-    loadLockRef.current = false;
+    loadLockRef.current = null;
     lastLoadDoneAtRef.current = 0;
+    return () => {
+      loadLockRef.current = null;
+      prependSnapshotRef.current = null;
+    };
   }, [threadKey]);
 
   useEffect(() => {
@@ -3117,31 +3131,18 @@ export function ConversationTimeline({
       if (source !== 'button' && Date.now() - lastLoadDoneAtRef.current < 240) {
         return;
       }
-      loadLockRef.current = true;
+      const request = {};
+      loadLockRef.current = request;
       suspendFollowRef.current = true;
       detachFollow();
 
       let capturedSnap: typeof prependSnapshotRef.current = null;
       const el = scrollRef.current;
       if (el) {
-        const containerTop = el.getBoundingClientRect().top;
-        let anchorBlockId: string | null = null;
-        let anchorTopOffset = 0;
-        const nodes = el.querySelectorAll<HTMLElement>('[data-block-id]');
-        for (const node of nodes) {
-          const rect = node.getBoundingClientRect();
-          if (rect.height > 0 && rect.bottom > containerTop + 4) {
-            anchorBlockId = node.dataset.blockId ?? null;
-            anchorTopOffset = rect.top - containerTop;
-            break;
-          }
-        }
         capturedSnap = {
           threadKey,
           prevScrollHeight: el.scrollHeight,
-          prevScrollTop: el.scrollTop,
-          anchorBlockId,
-          anchorTopOffset,
+          anchor: captureReadingAnchor(el),
           prevBlockCount: visibleBlocksRef.current.length,
           prevFirstBlockId: visibleBlocksRef.current[0]?.id ?? null,
         };
@@ -3157,7 +3158,8 @@ export function ConversationTimeline({
       } catch {
         failedOrEmpty = true;
       } finally {
-        loadLockRef.current = false;
+        if (loadLockRef.current !== request) return;
+        loadLockRef.current = null;
         lastLoadDoneAtRef.current = Date.now();
         if (failedOrEmpty) {
           if (prependSnapshotRef.current === capturedSnap) {
@@ -3198,34 +3200,15 @@ export function ConversationTimeline({
     prependSnapshotRef.current = null;
     const el = scrollRef.current;
     if (el) {
-      let restored = false;
-      if (snap.anchorBlockId) {
-        const escaped =
-          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-            ? CSS.escape(snap.anchorBlockId)
-            : snap.anchorBlockId;
-        const anchorEl = el.querySelector<HTMLElement>(`[data-block-id="${escaped}"]`);
-        if (anchorEl) {
-          const rect = anchorEl.getBoundingClientRect();
-          if (rect.height > 0) {
-            const nextOffset = rect.top - el.getBoundingClientRect().top;
-            const delta = nextOffset - snap.anchorTopOffset;
-            if (Math.abs(delta) > 0.5) {
-              el.scrollTop = Math.max(0, el.scrollTop + delta);
-            }
-            restored = true;
-          }
-        }
-      }
-      if (!restored) {
+      if (!restoreReadingAnchor(el, snap.anchor)) {
         const heightDelta = el.scrollHeight - snap.prevScrollHeight;
         if (heightDelta > 0) {
-          el.scrollTop = Math.max(0, snap.prevScrollTop + heightDelta);
+          el.scrollTop = Math.max(0, snap.anchor.scrollTop + heightDelta);
         }
       }
     }
     const frame = window.requestAnimationFrame(() => {
-      suspendFollowRef.current = false;
+      if (!prependSnapshotRef.current) suspendFollowRef.current = false;
     });
     return () => window.cancelAnimationFrame(frame);
   }, [visibleBlocks, threadKey, scrollRef]);
@@ -3445,10 +3428,14 @@ export function ConversationTimeline({
   return (
     <div className="v3-timeline-host">
       <TimelineFindBar
+        key={threadKey}
         open={findOpen}
         onOpenChange={setFindOpen}
         containerRef={innerRef}
         contentVersion={visibleBlocks.length}
+        canLoadEarlier={hasMoreHistory && Boolean(onLoadMoreHistory)}
+        onLoadEarlier={() => void triggerLoadMore('button')}
+        loadingEarlier={loadingMoreHistory}
       />
 
       <div ref={scrollRef} className={`v3-timeline-scroll ${effectiveViewMode === 'zen' ? 'zen' : ''}`}>
@@ -3492,9 +3479,9 @@ export function ConversationTimeline({
               </div>
             ) : null)}
 
-          {jumpMissNotice && (
+          {(jumpMissNotice || anchorMissing) && (
             <div className="v3-history-bar is-muted" role="status" aria-live="polite">
-              <span>{jumpMissNotice}</span>
+              <span>{jumpMissNotice ?? '原消息已不在当前记录中，已定位到最近可读位置。'}</span>
             </div>
           )}
 
