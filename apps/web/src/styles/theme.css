@@ -12357,6 +12357,113 @@ select.cc-input.v4-kanban-select {
   border-style: dashed;
 }
 
+article.cc-kanban-card {
+  min-width: 0;
+  padding: 0;
+  gap: 0;
+  cursor: default;
+}
+
+article.cc-kanban-card button {
+  min-width: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.v4-kanban-card-open {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+}
+
+.v4-kanban-card-open :is(.cc-badge, .cc-harness, .cc-role-avatar) {
+  color: var(--ink);
+}
+
+.v4-kanban-card-open .v4-kanban-card-foot {
+  color: var(--dim);
+}
+
+.v4-kanban-blockers {
+  margin: 0 12px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.v4-kanban-blocker {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-top: 6px;
+  border-left: 2px solid var(--amberline);
+  padding-left: 6px;
+}
+
+.v4-kanban-blockers button,
+article.cc-kanban-card .v4-kanban-approval {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 6px;
+}
+
+article.cc-kanban-card .v4-kanban-approval {
+  background: var(--amberwash);
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+article.cc-kanban-card > .v4-kanban-approval {
+  margin: 0 12px 10px;
+}
+
+.v4-kanban-blockers button strong,
+.v4-kanban-approval strong {
+  flex-shrink: 0;
+}
+
+.v4-kanban-blockers button span,
+.v4-kanban-approval span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v4-kanban-blocker small {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+article.cc-kanban-card button:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .v4-kanban-blockers button:hover,
+  article.cc-kanban-card .v4-kanban-approval:hover {
+    background: var(--active);
+  }
+}
+
+@media (max-width: 768px) {
+  .v4-kanban-blockers button,
+  article.cc-kanban-card .v4-kanban-approval {
+    min-height: 40px;
+  }
+}
+
 .v4-kanban-card-top {
   display: flex;
   align-items: flex-start;
@@ -12371,6 +12478,7 @@ select.cc-input.v4-kanban-select {
   line-height: 1.4;
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
   overflow: hidden;
   text-overflow: ellipsis;
   display: -webkit-box;

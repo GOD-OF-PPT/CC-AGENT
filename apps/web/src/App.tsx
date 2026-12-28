@@ -43,6 +43,7 @@ import {
   type WorkbenchSelection,
 } from './features/workbench/sessionGrouping';
 import { RESIDENT_LIFECYCLE_REASON } from './features/workbench/ThreadSidebar';
+import { isApprovalConflictOrGoneError } from './features/workbench/timeline/StructuredCards';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
 import {
   areQueueItemsEqual,
@@ -245,7 +246,14 @@ export function App() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [authExpiredNotice, setAuthExpiredNotice] = useState(false);
-  const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
+  const [activeApprovalId, setActiveApprovalId] = useState<string | null>(null);
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+  const boardApprovalFallbackRef = useRef<HTMLButtonElement | null>(null);
+  const pendingApprovals = useMemo(() => approvals.filter((a) => a.status === 'pending'), [approvals]);
+  const activeApproval = useMemo(
+    () => approvals.find((a) => a.id === activeApprovalId) ?? null,
+    [approvals, activeApprovalId],
+  );
 
   // Local fallbacks for not-yet-resumed external threads (pin/settle/visited/snooze/custom title)
   const [localPinnedKeys, setLocalPinnedKeys] = useState<string[]>(() => loadJsonArray('cc_pinned_sessions'));
@@ -844,8 +852,10 @@ export function App() {
   }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen, requestCloseSecondaryView]);
 
   const workspaceHasLoadedRef = useRef(false);
+  const approvalRefreshSeqRef = useRef(0);
 
   const refreshWorkspace = useCallback(async () => {
+    const approvalRefreshSeq = ++approvalRefreshSeqRef.current;
     const lifecycleAtStart = new Map(lifecycleChangesRef.current);
     try {
       const [hRes, pRes, tRes, aRes, extRes, mRes, qRes, chRes] = await Promise.all([
@@ -872,7 +882,7 @@ export function App() {
       setHosts(hRes.items);
       setProjects(pRes.items);
       setTasks(mergedTasks);
-      setApprovals(aRes.items);
+      if (approvalRefreshSeq === approvalRefreshSeqRef.current) setApprovals(aRes.items);
       setExternalSessions(mergedExts);
       if (mRes) setModelCatalogs(mRes.items);
       if (qRes) setQuotas(qRes.items);
@@ -1570,7 +1580,7 @@ export function App() {
     if (dl.approvalId && !dl.approvalConsumed && approvals.length > 0) {
       const hit = approvals.find((a) => a.id === dl.approvalId);
       dl.approvalConsumed = true;
-      if (hit) setActiveApproval(hit);
+      if (hit) setActiveApprovalId(hit.id);
       urlDirty = true;
     }
     if (urlDirty && (!dl.approvalId || dl.approvalConsumed)) {
@@ -1590,6 +1600,26 @@ export function App() {
       }
     }
   }, [user, approvals, handleSelectSession, requestSecondaryView]);
+
+  useEffect(() => {
+    if (activeApprovalId && !activeApproval) {
+      setActiveApprovalId(null);
+      showToast('审批已从最新列表移除，请查看会话状态', { tone: 'warning' });
+    }
+  }, [activeApprovalId, activeApproval, showToast]);
+
+  useEffect(() => {
+    if (activeApprovalId || !boardApprovalFallbackRef.current) return;
+    // The sheet restores its trigger unless a refresh removed that action.
+    if (secondaryView === 'board' && document.activeElement === document.body) {
+      const fallback = boardApprovalFallbackRef.current;
+      const target = fallback.isConnected
+        ? fallback
+        : secondaryCardRef.current?.querySelector<HTMLButtonElement>('.v3-modal-close-btn');
+      target?.focus({ preventScroll: true });
+    }
+    boardApprovalFallbackRef.current = null;
+  }, [activeApprovalId, secondaryView]);
 
   // Signal global overlay state so Dharma wooden-fish & HostOfflineNotifications yield to active modals
   const hasGlobalOverlay =
@@ -1624,7 +1654,7 @@ export function App() {
     const d1 = secondaryBackdropRef.current ? attachBackdropTouchLock(secondaryBackdropRef.current) : undefined;
     const d2 = secondaryCardRef.current
       ? attachTouchScrollGuard(secondaryCardRef.current, {
-          verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-kanban-col', '.cc-review-tree'],
+          verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-kanban-col', '.v4-kanban-col-list', '.cc-review-tree'],
           horizontalScrollSelectors: ['.cc-kanban-grid', '.cc-diff-table', '.cc-secondary-tabs', 'pre'],
         })
       : undefined;
@@ -2296,10 +2326,49 @@ export function App() {
     }
   }
 
+  function openBoardApproval(id: string) {
+    const card = document.activeElement?.closest('article');
+    boardApprovalFallbackRef.current = card?.querySelector<HTMLButtonElement>('.v4-kanban-card-open') ?? null;
+    setActiveApprovalId(id);
+  }
+
+  function openApprovalFile(filePath: string, line?: number) {
+    if (!activeApproval || decidingApprovalId === activeApproval.id) return;
+    setActiveApprovalId(null);
+    if (secondaryView === 'board') requestCloseSecondaryView();
+    if (selectedTaskId !== activeApproval.taskId) {
+      handleSelectSession({ kind: 'task', id: activeApproval.taskId });
+    }
+    setWorkspaceCommandReq({ kind: 'open_file', path: filePath, line, seq: Date.now() });
+  }
+
   async function handleDecideApproval(id: string, decision: ApprovalDecisionKind, note?: string) {
-    await approvalsApi.decide(id, decision, note);
+    try {
+      const { status } = await approvalsApi.decide(id, decision, note);
+      if (status === 'allowed' || status === 'denied') {
+        // Keep the confirmed decision even if the workspace refresh fails.
+        setApprovals((prev) =>
+          prev.map((a) => a.id === id && a.status === 'pending' ? { ...a, status } : a),
+        );
+      }
+    } catch (err) {
+      if (isApprovalConflictOrGoneError(err)) {
+        await refreshWorkspace();
+        if (selectedTaskIdRef.current) void refreshTaskDetail(selectedTaskIdRef.current);
+      }
+      throw err;
+    }
     await refreshWorkspace();
-    if (selectedTaskId) await refreshTaskDetail(selectedTaskId);
+    if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+  }
+
+  async function handleSheetDecision(id: string, decision: ApprovalDecisionKind, note?: string) {
+    setDecidingApprovalId(id);
+    try {
+      await handleDecideApproval(id, decision, note);
+    } finally {
+      setDecidingApprovalId(null);
+    }
   }
 
   function toggleTheme() {
@@ -2346,6 +2415,8 @@ export function App() {
       setUser(null);
       setHosts([]);
       setTasks([]);
+      setApprovals([]);
+      setActiveApprovalId(null);
       hasAutoSelectedRef.current = false;
     } catch (err) {
       showToast(`退出登录失败：${formatUiError(err)}`, { tone: 'error' });
@@ -2385,7 +2456,6 @@ export function App() {
     );
   }
 
-  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
   const displayedPlanTask = planTask ?? activeSelectedTask;
 
   return (
@@ -2709,6 +2779,8 @@ export function App() {
                   hosts={hosts}
                   projects={projects}
                   tasks={tasks}
+                  pendingApprovals={pendingApprovals}
+                  onOpenApproval={openBoardApproval}
                   unifiedSessions={unifiedSessions}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
@@ -2993,12 +3065,9 @@ export function App() {
 
       <ApprovalSheet
         approval={activeApproval}
-        onClose={() => setActiveApproval(null)}
-        onDecide={handleDecideApproval}
-        onOpenFilePath={(filePath, line) => {
-          setActiveApproval(null);
-          setWorkspaceCommandReq({ kind: 'open_file', path: filePath, line, seq: Date.now() });
-        }}
+        onClose={() => setActiveApprovalId((id) => id === activeApprovalId ? null : id)}
+        onDecide={handleSheetDecision}
+        onOpenFilePath={decidingApprovalId === activeApprovalId ? undefined : openApprovalFile}
       />
 
       {takeoverConflict && (
