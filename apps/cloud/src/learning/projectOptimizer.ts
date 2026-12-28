@@ -86,6 +86,7 @@ import {
   MAX_TESTER_REWORK_ROUNDS,
   MAX_TOTAL_PIPELINE_REWORK_ROUNDS,
   buildArchitectRolePrompt,
+  buildEpicPipelineContext,
   buildEvolverRolePrompt,
   buildImplementerRolePrompt,
   buildReviewerRolePrompt,
@@ -93,6 +94,7 @@ import {
   buildTesterRolePrompt,
   capPlanAllowedFiles,
   containsAnyMultiAgentTag,
+  createInitialEpicSliceReceipts,
   createInitialPipelineStages,
   extractDiagnosticFailureExcerpt,
   findOutOfScopeTouchedFiles,
@@ -105,9 +107,11 @@ import {
   parseScanReportFromText,
   parseTestVerdictFromText,
   repairUnescapedJsonQuotes,
+  resolveActiveSlicePlanSpec,
   stripMultiAgentTags,
   updatePipelineStage,
   type DeferredOptimizationFindingItem,
+  type EpicSliceExecutionReceipt,
   type EvolverFeedbackArtifact,
   type OptimizationBaselineSyncInfo,
   type OptimizationChangeKind,
@@ -418,6 +422,9 @@ export interface ProjectOptimizationRunView {
   moduleTags: OptimizationModuleTag[];
   resolvedFindingIds: string[];
   discoveredFindingsCount: number;
+  activeEpicSliceIndex?: number | null;
+  totalEpicSlices?: number | null;
+  epicSliceReceipts?: EpicSliceExecutionReceipt[];
   pendingToolApproval: PendingSandboxToolApproval | null;
   mergedCommitSha: string | null;
   createdAt: string;
@@ -1168,6 +1175,22 @@ export function serializeProjectOptimizationRun(
       ? (planSpecObj.changeKind as OptimizationChangeKind)
       : null;
   const microSpecCard = parseFeatureMicroSpecCard(gateReport.activeMicroSpecCard);
+  const epicSliceReceipts = Array.isArray(gateReport.epicSliceReceipts)
+    ? (gateReport.epicSliceReceipts as EpicSliceExecutionReceipt[])
+    : [];
+  const totalEpicSlices =
+    epicSliceReceipts.length >= 2
+      ? epicSliceReceipts.length
+      : Array.isArray(
+            (gateReport.planSpec as { epicSlices?: unknown[] } | undefined)?.epicSlices,
+          ) &&
+          ((gateReport.planSpec as { epicSlices: unknown[] }).epicSlices?.length ?? 0) >= 2
+        ? (gateReport.planSpec as { epicSlices: unknown[] }).epicSlices.length
+        : null;
+  const activeEpicSliceIndex =
+    totalEpicSlices !== null && typeof gateReport.activeEpicSliceIndex === 'number'
+      ? gateReport.activeEpicSliceIndex
+      : null;
 
   return {
     id: row.id,
@@ -1217,6 +1240,9 @@ export function serializeProjectOptimizationRun(
     moduleTags: classifyOptimizationModuleTags(touchedFiles),
     resolvedFindingIds,
     discoveredFindingsCount,
+    ...(activeEpicSliceIndex !== null ? { activeEpicSliceIndex } : {}),
+    ...(totalEpicSlices !== null ? { totalEpicSlices } : {}),
+    ...(epicSliceReceipts.length >= 2 ? { epicSliceReceipts } : {}),
     pendingToolApproval,
     mergedCommitSha: row.mergedCommitSha ?? null,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
@@ -6772,7 +6798,14 @@ export class ProjectSelfOptimizationEngine {
         aiSummary: finalSummaryText,
       });
 
+      const epicReceiptsStage6 = Array.isArray(prevGateReport.epicSliceReceipts)
+        ? (prevGateReport.epicSliceReceipts as EpicSliceExecutionReceipt[])
+        : [];
+      const isEpicMultiSlice =
+        epicReceiptsStage6.length >= 2 || (planSpec?.epicSlices?.length ?? 0) >= 2;
+
       const mustReviewCard =
+        isEpicMultiSlice ||
         planSpec?.changeKind === 'ui_ux' ||
         planSpec?.changeKind === 'arch_consolidation' ||
         (isVisibleUiTrack && cfg.uiDisposalPolicy === 'review_card') ||
@@ -6883,16 +6916,19 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
+      const passedEpicCount = epicReceiptsStage6.filter((r) => r.status === 'passed').length;
       const holdReason =
         baselineSync?.status === 'diverged'
           ? `本地分支与 origin/${candidateTask.baseBranch || 'main'} 存在分叉（领先 ${baselineSync.localAhead} / 落后 ${baselineSync.remoteAhead}），6 角色验证已全绿，安全转为人工确认卡片`
-          : planSpec?.changeKind === 'arch_consolidation'
-            ? '跨模块架构收敛提案已通过 6 角色审核与定向测试，待人工审查 Diff 后确认合入'
-            : planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack
-              ? '显性 UI/交互升级已通过 6 角色审核与定向测试，待人工审查 Diff 后确认合入'
-              : !gate3Passed
-                ? `改动规模超出自动合入预算（${touchedPaths.length} 文件/+${totalAdditions} 行），安全转为人工确认卡片`
-                : '已完成 6 角色协作与四重门禁校验，待人工审查回执与 Diff 后确认合入';
+          : isEpicMultiSlice
+            ? `已完成 ${passedEpicCount || (planSpec?.epicSlices?.length ?? 2)}/${epicReceiptsStage6.length || (planSpec?.epicSlices?.length ?? 2)} 个子功能纵深切片协作与四重门禁校验，汇总生成完整功能验收卡待确认合入`
+            : planSpec?.changeKind === 'arch_consolidation'
+              ? '跨模块架构收敛提案已通过 6 角色审核与定向测试，待人工审查 Diff 后确认合入'
+              : planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack
+                ? '显性 UI/交互升级已通过 6 角色审核与定向测试，待人工审查 Diff 后确认合入'
+                : !gate3Passed
+                  ? `改动规模超出自动合入预算（${touchedPaths.length} 文件/+${totalAdditions} 行），安全转为人工确认卡片`
+                  : '已完成 6 角色协作与四重门禁校验，待人工审查回执与 Diff 后确认合入';
       const pendingApprovalId = await this.createOptimizationReviewApproval({
         run: { ...run, stagesJson: stagesDone },
         candidateTask,
@@ -7168,6 +7204,76 @@ export class ProjectSelfOptimizationEngine {
         diffCounts?.additions ?? fallbackDiffCounts?.additions ?? run.additions ?? 0;
       const persistedDeletions =
         diffCounts?.deletions ?? fallbackDiffCounts?.deletions ?? run.deletions ?? 0;
+
+      // Zero-loss Epic Partial Hold: if >=1 prior sub-feature slice already passed Stage ⑤ Tester + Gate 1/2/4
+      // and a subsequent slice hits a non-sensitive stage failure, NEVER destroy verified prior-slice edits!
+      const priorReceiptsForAbort = Array.isArray(prevGateReport.epicSliceReceipts)
+        ? (prevGateReport.epicSliceReceipts as EpicSliceExecutionReceipt[]).map((r) => ({ ...r }))
+        : [];
+      const curEpicIdxForAbort = Number(prevGateReport.activeEpicSliceIndex ?? 0);
+      const hasPriorVerifiedSlice =
+        verdictCode !== 'SENSITIVE_FILE_BLOCKED' &&
+        curEpicIdxForAbort > 0 &&
+        priorReceiptsForAbort.some((r) => r.status === 'passed');
+      if (hasPriorVerifiedSlice) {
+        if (priorReceiptsForAbort[curEpicIdxForAbort]) {
+          priorReceiptsForAbort[curEpicIdxForAbort] = {
+            ...priorReceiptsForAbort[curEpicIdxForAbort]!,
+            status: 'blocked',
+            blockedReason: reason.slice(0, 220),
+          };
+        }
+        const passedCnt = priorReceiptsForAbort.filter((r) => r.status === 'passed').length;
+        const holdMsg = `已完成前 ${passedCnt}/${priorReceiptsForAbort.length} 个子功能切片验证，子切片 S${curEpicIdxForAbort + 1} 在阶段 ${failedRole} 遇阻（已保留全部已完成代码转为完整验收卡待人工检视）：${reason.slice(0, 140)}`;
+        const holdGateReport = stripEphemeralGateFields({
+          ...prevGateReport,
+          ...extraGatePatch,
+          failedRole,
+          epicPartialHold: true,
+          epicSliceReceipts: priorReceiptsForAbort,
+          gate2Invariants: {
+            passed: false,
+            violations: [`子功能切片 S${curEpicIdxForAbort + 1} 未收口：${reason.slice(0, 160)}`],
+          },
+        });
+        const pendingApprovalId = await this.createOptimizationReviewApproval({
+          run: { ...run, stagesJson: failedStages },
+          candidateTask,
+          touchedPaths: [],
+          totalAdditions: persistedAdditions,
+          totalDeletions: persistedDeletions,
+          gateReport: holdGateReport,
+          aiSummary: holdMsg,
+          holdReason: holdMsg,
+        }).catch(() => null);
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'review_ready',
+          summary: holdMsg,
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'review_ready',
+            pipelineStage: 'settled',
+            disposalPolicy: 'review_card',
+            stagesJson: sanitizePgValue(failedStages) as OptimizationStageRecord[],
+            touchedFilesCount: persistedTouched,
+            additions: persistedAdditions,
+            deletions: persistedDeletions,
+            summary: holdMsg,
+            gateReportJson: sanitizePgValue({
+              ...holdGateReport,
+              ...(pendingApprovalId ? { pendingApprovalId } : {}),
+            }) as Record<string, unknown>,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return;
+      }
+
       await cleanupDiscard();
       await this.releaseClaimedFindings(run.id, reason).catch(() => {});
       await this.updateFeatureNodeOnOutcome({
@@ -7758,8 +7864,12 @@ export class ProjectSelfOptimizationEngine {
           ? prevGateReport.discoveredFindingsCount
           : 0;
       const inSliceCandidates = scanReport?.findings ?? [];
+      const allPlannedAllowedFiles =
+        planSpec.epicSlices && planSpec.epicSlices.length >= 2
+          ? Array.from(new Set(planSpec.epicSlices.flatMap((s) => s.allowedFiles)))
+          : planSpec.allowedFiles;
       if (inSliceCandidates.length > 1) {
-        const normAllowed = planSpec.allowedFiles
+        const normAllowed = allPlannedAllowedFiles
           .map((p) => p.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase())
           .filter(Boolean);
         const overlapsAllowed = (f: ScanReportFinding): boolean => {
@@ -7842,11 +7952,16 @@ export class ProjectSelfOptimizationEngine {
       }
       const totalDiscoveredAfterStage2 = priorDiscoveredStage2 + stage2SpilloverInserted;
 
+      const epicSliceReceiptsInit = createInitialEpicSliceReceipts(planSpec);
+      const isEpicMultiSlicePlan = epicSliceReceiptsInit.length >= 2;
+      const epicContextInit = isEpicMultiSlicePlan
+        ? buildEpicPipelineContext(planSpec, 0, epicSliceReceiptsInit)
+        : null;
       const stagesAfterArch = updatePipelineStage(currentStages, 'architect', {
         status: 'passed',
         round: 0,
-        verdict: planSpec.changeKind,
-        summary: `${planSpec.title}（白名单 ${planSpec.allowedFiles.length} 个路径${activeMicroSpecCard ? ` · 规格卡 ${activeMicroSpecCard.cardId}` : ''}${stage2SpilloverInserted > 0 ? ` · 其余 ${stage2SpilloverInserted} 项已转入待修池` : ''}）`,
+        verdict: isEpicMultiSlicePlan ? `${planSpec.changeKind}:EPIC_${epicSliceReceiptsInit.length}` : planSpec.changeKind,
+        summary: `${planSpec.title}（${isEpicMultiSlicePlan ? `纵深拆分为 ${epicSliceReceiptsInit.length} 个子功能切片 · 首片白名单 ${planSpec.allowedFiles.length} 个路径` : `白名单 ${planSpec.allowedFiles.length} 个路径`}${activeMicroSpecCard ? ` · 规格卡 ${activeMicroSpecCard.cardId}` : ''}${stage2SpilloverInserted > 0 ? ` · 其余 ${stage2SpilloverInserted} 项已转入待修池` : ''}）`,
         artifactJson: sanitizePgValue(planSpec) as unknown as Record<string, unknown>,
         completedAt: now.toISOString(),
         durationMs: computeStageDuration('architect'),
@@ -7865,6 +7980,7 @@ export class ProjectSelfOptimizationEngine {
         reworkRound: 0,
         deferredSameSliceTitles,
         userFeedback: storedUserFeedbackArch,
+        epicContext: epicContextInit,
       });
       await launchNextRole({
         nextRole: 'implementer',
@@ -7873,6 +7989,14 @@ export class ProjectSelfOptimizationEngine {
         stages: stagesAfterArch,
         gatePatch: {
           planSpec,
+          ...(isEpicMultiSlicePlan
+            ? {
+                activeEpicSliceIndex: 0,
+                epicSliceReceipts: epicSliceReceiptsInit,
+                epicSliceBaseHashes: {},
+                epicSliceBaseLineCounts: {},
+              }
+            : {}),
           ...(architectFallbackDegraded ? { architectFallbackDegraded: true } : {}),
           ...(deferredSameSliceTitles.length > 0 ? { deferredSameSliceTitles } : {}),
           ...(activeMicroSpecCard ? { activeMicroSpecCard } : {}),
@@ -7885,7 +8009,9 @@ export class ProjectSelfOptimizationEngine {
             : {}),
         },
         nextReworkRound: 0,
-        summary: `③ 代码修复实施中 [${featureNode.title}]（${planSpec.changeKind} · ${planSpec.title.slice(0, 60)}${stage2SpilloverInserted > 0 ? ` · 其余 ${stage2SpilloverInserted} 项入池` : ''}）`,
+        summary: isEpicMultiSlicePlan
+          ? `③ 子功能切片 [S1/${epicSliceReceiptsInit.length}] 实施中 [${featureNode.title}]（${epicSliceReceiptsInit[0]!.title.slice(0, 52)}${stage2SpilloverInserted > 0 ? ` · 其余 ${stage2SpilloverInserted} 项入池` : ''}）`
+          : `③ 代码修复实施中 [${featureNode.title}]（${planSpec.changeKind} · ${planSpec.title.slice(0, 60)}${stage2SpilloverInserted > 0 ? ` · 其余 ${stage2SpilloverInserted} 项入池` : ''}）`,
       });
       return true;
     }
@@ -7893,6 +8019,43 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 3: ③ Implementer ====================
     if (activeStage === 'implementing') {
       const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const epicSliceReceiptsStage3 = Array.isArray(prevGateReport.epicSliceReceipts)
+        ? (prevGateReport.epicSliceReceipts as EpicSliceExecutionReceipt[])
+        : [];
+      const isEpicStage3 =
+        Boolean(planSpec?.epicSlices && planSpec.epicSlices.length >= 2) &&
+        epicSliceReceiptsStage3.length >= 2;
+      const activeEpicSliceIndex = isEpicStage3
+        ? Math.max(
+            0,
+            Math.min(
+              planSpec!.epicSlices!.length - 1,
+              Number(prevGateReport.activeEpicSliceIndex ?? 0),
+            ),
+          )
+        : 0;
+      const totalEpicSlicesStage3 = isEpicStage3 ? planSpec!.epicSlices!.length : 1;
+      const activeSlicePlanStage3 = planSpec
+        ? resolveActiveSlicePlanSpec(planSpec, activeEpicSliceIndex)
+        : null;
+      const epicContextStage3 = isEpicStage3
+        ? buildEpicPipelineContext(planSpec, activeEpicSliceIndex, epicSliceReceiptsStage3)
+        : null;
+      const epicBaseHashesStage3 =
+        isEpicStage3 &&
+        prevGateReport.epicSliceBaseHashes &&
+        typeof prevGateReport.epicSliceBaseHashes === 'object'
+          ? (prevGateReport.epicSliceBaseHashes as Record<string, string>)
+          : {};
+      const epicBaseLineCountsStage3 =
+        isEpicStage3 &&
+        prevGateReport.epicSliceBaseLineCounts &&
+        typeof prevGateReport.epicSliceBaseLineCounts === 'object'
+          ? (prevGateReport.epicSliceBaseLineCounts as Record<
+              string,
+              { additions: number; deletions: number }
+            >)
+          : {};
       const implReport = parseImplementReportFromText(fullAssistantText);
       const { diffFiles, touchedPaths, totalAdditions, totalDeletions, diffError } =
         await fetchNormalizedDiff();
@@ -8036,15 +8199,6 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
 
-      const coChangeCompanions = cfg.invariants.coChangePairs.flatMap((p) => p.requiredAny);
-      const outOfScopeFiles = planSpec
-        ? findOutOfScopeTouchedFiles(
-            touchedPaths,
-            planSpec.allowedFiles,
-            isTestFilePath,
-            ['CLAUDE.md', 'GEMINI.md', ...coChangeCompanions],
-          )
-        : [];
       const preReviewerFileHashes: Record<string, string> = {};
       for (const df of diffFiles) {
         if (!df.path) continue;
@@ -8054,15 +8208,93 @@ export class ProjectSelfOptimizationEngine {
           .digest('hex')
           .slice(0, 16);
       }
+      const sliceDeltaDiffFilesStage3 =
+        isEpicStage3 && activeEpicSliceIndex > 0
+          ? diffFiles.filter(
+              (df) => Boolean(df.path) && epicBaseHashesStage3[df.path] !== preReviewerFileHashes[df.path],
+            )
+          : diffFiles;
+      const sliceDeltaTouchedPathsStage3 = sliceDeltaDiffFilesStage3
+        .map((df) => df.path)
+        .filter(Boolean);
+
+      if (isEpicStage3 && sliceDeltaTouchedPathsStage3.length === 0 && reworkRound === 0) {
+        if (activeEpicSliceIndex + 1 < totalEpicSlicesStage3 && planSpec) {
+          const nextIdx = activeEpicSliceIndex + 1;
+          const nextReceipts = epicSliceReceiptsStage3.map((r, idx) =>
+            idx === activeEpicSliceIndex
+              ? {
+                  ...r,
+                  status: 'passed' as const,
+                  implementSummary: implReport?.summary || '前序实现已满足本子切片，无需增量改动',
+                  completedAt: now.toISOString(),
+                }
+              : idx === nextIdx
+                ? { ...r, status: 'running' as const }
+                : r,
+          );
+          const nextEpicCtx = buildEpicPipelineContext(planSpec, nextIdx, nextReceipts);
+          const storedFbNext =
+            prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+              ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+              : null;
+          const nextImplPrompt = buildImplementerRolePrompt({
+            projectName: runProject.name,
+            branchName: run.branchName ?? null,
+            featureNode,
+            activeMicroSpecCard,
+            siblingMicroSpecs,
+            planSpec,
+            reworkRound: 0,
+            deferredSameSliceTitles: Array.isArray(prevGateReport.deferredSameSliceTitles)
+              ? (prevGateReport.deferredSameSliceTitles as string[])
+              : [],
+            userFeedback: storedFbNext,
+            epicContext: nextEpicCtx,
+          });
+          await launchNextRole({
+            nextRole: 'implementer',
+            nextStage: 'implementing',
+            prompt: nextImplPrompt,
+            stages: currentStages,
+            gatePatch: {
+              activeEpicSliceIndex: nextIdx,
+              epicSliceReceipts: nextReceipts,
+              lastImplementerAnchor: null,
+            },
+            nextReworkRound: 0,
+            summary: `③ 子功能切片 [S${nextIdx + 1}/${totalEpicSlicesStage3}] 实施中 [${featureNode.title}]（${nextReceipts[nextIdx]!.title.slice(0, 52)}）`,
+          });
+          return true;
+        }
+      }
+
+      const coChangeCompanions = cfg.invariants.coChangePairs.flatMap((p) => p.requiredAny);
+      const outOfScopeFiles = activeSlicePlanStage3
+        ? findOutOfScopeTouchedFiles(
+            sliceDeltaTouchedPathsStage3,
+            activeSlicePlanStage3.allowedFiles,
+            isTestFilePath,
+            ['CLAUDE.md', 'GEMINI.md', ...coChangeCompanions],
+          )
+        : [];
 
       const deferredSameSliceTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
         ? (prevGateReport.deferredSameSliceTitles as unknown[])
             .filter((x): x is string => typeof x === 'string')
             .slice(0, 8)
         : [];
-      const prodDiffFilesForBudget = diffFiles.filter((f) => Boolean(f.path) && !isTestFilePath(f.path));
-      const prodAddsForBudget = prodDiffFilesForBudget.reduce((acc, f) => acc + f.additions, 0);
-      const prodDelsForBudget = prodDiffFilesForBudget.reduce((acc, f) => acc + f.deletions, 0);
+      const prodDiffFilesForBudget = sliceDeltaDiffFilesStage3.filter(
+        (f) => Boolean(f.path) && !isTestFilePath(f.path),
+      );
+      const prodAddsForBudget = prodDiffFilesForBudget.reduce(
+        (acc, f) => acc + Math.max(0, f.additions - (epicBaseLineCountsStage3[f.path]?.additions ?? 0)),
+        0,
+      );
+      const prodDelsForBudget = prodDiffFilesForBudget.reduce(
+        (acc, f) => acc + Math.max(0, f.deletions - (epicBaseLineCountsStage3[f.path]?.deletions ?? 0)),
+        0,
+      );
       const currentDiffBudget = {
         prodNetAdditions: Math.max(0, prodAddsForBudget - prodDelsForBudget),
         maxNetAdditions: cfg.invariants.budget.maxNetAdditions,
@@ -8111,6 +8343,7 @@ export class ProjectSelfOptimizationEngine {
             currentDiffBudget,
             isResumedThread: false,
             userFeedback: storedFbStage3,
+            epicContext: epicContextStage3,
           });
           const resumedSlimPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
@@ -8126,6 +8359,7 @@ export class ProjectSelfOptimizationEngine {
             currentDiffBudget,
             isResumedThread: true,
             userFeedback: storedFbStage3,
+            epicContext: epicContextStage3,
           });
           await launchNextRole({
             nextRole: 'implementer',
@@ -8249,13 +8483,15 @@ export class ProjectSelfOptimizationEngine {
       );
       const isIncrementalTrim = Boolean(priorApprovalContext && deltaSet.size > 0);
       const hasReviewerDeltaOrdering = Boolean(priorReviewerReworkContext && deltaSet.size > 0);
+      const baseScopedDiffFiles =
+        isEpicStage3 && activeEpicSliceIndex > 0 ? sliceDeltaDiffFilesStage3 : diffFiles;
       const orderedDiffFiles =
         isIncrementalTrim || hasReviewerDeltaOrdering
           ? [
-              ...diffFiles.filter((df) => deltaSet.has(df.path)),
-              ...diffFiles.filter((df) => !deltaSet.has(df.path)),
+              ...baseScopedDiffFiles.filter((df) => deltaSet.has(df.path)),
+              ...baseScopedDiffFiles.filter((df) => !deltaSet.has(df.path)),
             ]
-          : diffFiles;
+          : baseScopedDiffFiles;
       const diffStatLines = orderedDiffFiles.map((f) => {
         if (isIncrementalTrim) {
           return deltaSet.has(f.path)
@@ -8270,7 +8506,7 @@ export class ProjectSelfOptimizationEngine {
         return `\`${f.path}\` (+${f.additions}/-${f.deletions})`;
       });
       const filesForDiffExcerpt = isIncrementalTrim
-        ? diffFiles.filter((df) => deltaSet.has(df.path))
+        ? baseScopedDiffFiles.filter((df) => deltaSet.has(df.path))
         : orderedDiffFiles;
       const perFileSliceChars = isIncrementalTrim || hasReviewerDeltaOrdering ? 3600 : 2600;
       let diffExcerpt = '';
@@ -8330,6 +8566,7 @@ export class ProjectSelfOptimizationEngine {
         priorApprovalContext,
         priorReviewerReworkContext,
         userFeedback: storedUserFeedbackRev,
+        epicContext: epicContextStage3,
       });
       await launchNextRole({
         nextRole: 'reviewer',
@@ -8344,7 +8581,7 @@ export class ProjectSelfOptimizationEngine {
           ...(capturedImplementerAnchor ? { lastImplementerAnchor: capturedImplementerAnchor } : {}),
         },
         nextReworkRound: reworkRound,
-        summary: `④ ${priorApprovalContext || priorReviewerReworkContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${touchedPaths.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS}` : ''}）`,
+        summary: `④ ${isEpicStage3 ? `子切片 [S${activeEpicSliceIndex + 1}/${totalEpicSlicesStage3}] ` : ''}${priorApprovalContext || priorReviewerReworkContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${sliceDeltaTouchedPathsStage3.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS}` : ''}）`,
       });
       return true;
     }
@@ -8352,6 +8589,28 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 4: ④ Reviewer ====================
     if (activeStage === 'reviewing') {
       const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const epicSliceReceiptsStage4 = Array.isArray(prevGateReport.epicSliceReceipts)
+        ? (prevGateReport.epicSliceReceipts as EpicSliceExecutionReceipt[])
+        : [];
+      const isEpicStage4 =
+        Boolean(planSpec?.epicSlices && planSpec.epicSlices.length >= 2) &&
+        epicSliceReceiptsStage4.length >= 2;
+      const activeEpicSliceIndexStage4 = isEpicStage4
+        ? Math.max(
+            0,
+            Math.min(
+              planSpec!.epicSlices!.length - 1,
+              Number(prevGateReport.activeEpicSliceIndex ?? 0),
+            ),
+          )
+        : 0;
+      const totalEpicSlicesStage4 = isEpicStage4 ? planSpec!.epicSlices!.length : 1;
+      const activeSlicePlanStage4 = planSpec
+        ? resolveActiveSlicePlanSpec(planSpec, activeEpicSliceIndexStage4)
+        : null;
+      const epicContextStage4 = isEpicStage4
+        ? buildEpicPipelineContext(planSpec, activeEpicSliceIndexStage4, epicSliceReceiptsStage4)
+        : null;
       const deferredSameSliceTitles = Array.isArray(prevGateReport.deferredSameSliceTitles)
         ? (prevGateReport.deferredSameSliceTitles as unknown[])
             .filter((x): x is string => typeof x === 'string')
@@ -8518,8 +8777,9 @@ export class ProjectSelfOptimizationEngine {
           postRevProdDiff.reduce((acc, f) => acc + f.deletions, 0),
       );
       const postReviewBudgetHardExceeded =
-        postRevProdNet > Math.round(cfg.invariants.budget.maxNetAdditions * 1.5) ||
-        postRevProdDiff.length > cfg.invariants.budget.maxTouchedFiles + 4;
+        postRevProdNet >
+          Math.round(cfg.invariants.budget.maxNetAdditions * 1.5 * totalEpicSlicesStage4) ||
+        postRevProdDiff.length > cfg.invariants.budget.maxTouchedFiles * totalEpicSlicesStage4 + 4;
 
       let promotedFromFinalRoundNonBlocker = false;
       let promotedFromOutOfScopeDemand = false;
@@ -8527,10 +8787,15 @@ export class ProjectSelfOptimizationEngine {
         reviewVerdict.verdict === 'REWORK' &&
         outOfScopeFiles.length === 0 &&
         reviewVerdict.scopeOk !== false &&
+        reviewVerdict.coreLoopCompleteOk !== false &&
         !postReviewBudgetHardExceeded &&
-        planSpec &&
-        planSpec.allowedFiles.length > 0 &&
-        isOutOfScopeReviewDemand(reviewVerdict.issues, planSpec.allowedFiles, isTestFilePath)
+        activeSlicePlanStage4 &&
+        activeSlicePlanStage4.allowedFiles.length > 0 &&
+        isOutOfScopeReviewDemand(
+          reviewVerdict.issues,
+          activeSlicePlanStage4.allowedFiles,
+          isTestFilePath,
+        )
       ) {
         promotedFromOutOfScopeDemand = true;
         const existingDeferred = reviewVerdict.deferredFindings ?? [];
@@ -8591,6 +8856,7 @@ export class ProjectSelfOptimizationEngine {
             currentDiffBudget: reworkDiffBudget,
             isResumedThread: false,
             userFeedback: storedFbStage4,
+            epicContext: epicContextStage4,
           });
           const resumedReworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
@@ -8609,6 +8875,7 @@ export class ProjectSelfOptimizationEngine {
             currentDiffBudget: reworkDiffBudget,
             isResumedThread: true,
             userFeedback: storedFbStage4,
+            epicContext: epicContextStage4,
           });
           await launchNextRole({
             nextRole: 'implementer',
@@ -8687,7 +8954,27 @@ export class ProjectSelfOptimizationEngine {
             summary: '审核超返工上限，中止流水线',
           });
           const failMsg = `④ 审核 Agent 连续打回已达返工上限 (${MAX_PIPELINE_REWORK_ROUNDS} 轮)，已诚实中止并回收沙箱：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 140)}`;
-          await appendBlacklist(planSpec?.allowedFiles ?? [], failMsg);
+          await appendBlacklist(activeSlicePlanStage4?.allowedFiles ?? [], failMsg);
+          if (isEpicStage4 && activeEpicSliceIndexStage4 > 0) {
+            await abortPipelineWithStageFailure(
+              'reviewer',
+              'REWORK_LIMIT_REACHED',
+              failMsg,
+              {
+                reviewVerdict,
+                reworkLimitExceeded: true,
+                ...(totalDiscoveredOnAbort > 0
+                  ? { discoveredFindingsCount: totalDiscoveredOnAbort }
+                  : {}),
+              },
+              {
+                touchedFilesCount: postReviewDiff.touchedPaths.length,
+                additions: postReviewDiff.totalAdditions,
+                deletions: postReviewDiff.totalDeletions,
+              },
+            );
+            return true;
+          }
           await this.releaseClaimedFindings(run.id, failMsg).catch(() => {});
           await cleanupDiscard();
           await this.updateFeatureNodeOnOutcome({
@@ -8760,7 +9047,7 @@ export class ProjectSelfOptimizationEngine {
           ...cfg.verifyCommands,
           ...targetedCmds,
           ...microSpecTier1Cmds,
-          ...(planSpec?.targetedTests ?? []),
+          ...(activeSlicePlanStage4?.targetedTests ?? []),
         ]),
       )
         .filter((c) => !isForbiddenPerSliceSlowE2eCommand(c))
@@ -8804,6 +9091,7 @@ export class ProjectSelfOptimizationEngine {
         reworkRound,
         remainingTesterReworkRounds: Math.max(0, MAX_TESTER_REWORK_ROUNDS - testerReworkRound),
         deferredSameSliceTitles,
+        epicContext: epicContextStage4,
       });
       await launchNextRole({
         nextRole: 'tester',
@@ -8837,6 +9125,45 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 5: ⑤ Tester + Cloud Deterministic 4-Gate ====================
     if (activeStage === 'testing') {
       const planSpec = (prevGateReport.planSpec ?? null) as PlanSpecArtifact | null;
+      const epicSliceReceiptsStage5 = Array.isArray(prevGateReport.epicSliceReceipts)
+        ? (prevGateReport.epicSliceReceipts as EpicSliceExecutionReceipt[])
+        : [];
+      const isEpicStage5 =
+        Boolean(planSpec?.epicSlices && planSpec.epicSlices.length >= 2) &&
+        epicSliceReceiptsStage5.length >= 2;
+      const activeEpicSliceIndexStage5 = isEpicStage5
+        ? Math.max(
+            0,
+            Math.min(
+              planSpec!.epicSlices!.length - 1,
+              Number(prevGateReport.activeEpicSliceIndex ?? 0),
+            ),
+          )
+        : 0;
+      const totalEpicSlicesStage5 = isEpicStage5 ? planSpec!.epicSlices!.length : 1;
+      const hasMoreEpicSlices =
+        isEpicStage5 && activeEpicSliceIndexStage5 + 1 < totalEpicSlicesStage5;
+      const activeSlicePlanStage5 = planSpec
+        ? resolveActiveSlicePlanSpec(planSpec, activeEpicSliceIndexStage5)
+        : null;
+      const epicContextStage5 = isEpicStage5
+        ? buildEpicPipelineContext(planSpec, activeEpicSliceIndexStage5, epicSliceReceiptsStage5)
+        : null;
+      const epicBaseHashesStage5 =
+        isEpicStage5 &&
+        prevGateReport.epicSliceBaseHashes &&
+        typeof prevGateReport.epicSliceBaseHashes === 'object'
+          ? (prevGateReport.epicSliceBaseHashes as Record<string, string>)
+          : {};
+      const epicBaseLineCountsStage5 =
+        isEpicStage5 &&
+        prevGateReport.epicSliceBaseLineCounts &&
+        typeof prevGateReport.epicSliceBaseLineCounts === 'object'
+          ? (prevGateReport.epicSliceBaseLineCounts as Record<
+              string,
+              { additions: number; deletions: number }
+            >)
+          : {};
       const parsedTest = parseTestVerdictFromText(fullAssistantText);
       if (!parsedTest) {
         const isEmpty = fullAssistantText.trim().length === 0;
@@ -8931,17 +9258,25 @@ export class ProjectSelfOptimizationEngine {
       // a test-only UI submission; still enforce `needsVisibleUiGuard` if 0 prod files were touched
       // or if `planSpec` promised `ui_ux` / frontend files.
       const planHasBackendOnlyScope = Boolean(
-        planSpec &&
-          planSpec.changeKind !== 'ui_ux' &&
-          planSpec.allowedFiles.length > 0 &&
-          !planSpec.allowedFiles.some(isProductionFrontendUiPath) &&
+        activeSlicePlanStage5 &&
+          (activeSlicePlanStage5.changeKind !== 'ui_ux' || hasMoreEpicSlices) &&
+          activeSlicePlanStage5.allowedFiles.length > 0 &&
+          !activeSlicePlanStage5.allowedFiles.some(isProductionFrontendUiPath) &&
           nonTestProdDiffCount > 0,
       );
+      const laterEpicSliceOwnsFrontend = Boolean(
+        hasMoreEpicSlices &&
+          planSpec?.epicSlices
+            ?.slice(activeEpicSliceIndexStage5 + 1)
+            .some((s) => s.allowedFiles.some(isProductionFrontendUiPath)),
+      );
       const needsVisibleUiGuard =
-        (!nonFrontendSlice &&
+        !laterEpicSliceOwnsFrontend &&
+        ((!nonFrontendSlice &&
           !planHasBackendOnlyScope &&
           (planSpec?.changeKind === 'ui_ux' || isVisibleUiTrack)) ||
-        (planSpec?.changeKind === 'ui_ux' && planSpec.allowedFiles.some(isProductionFrontendUiPath));
+          (planSpec?.changeKind === 'ui_ux' &&
+            Boolean(activeSlicePlanStage5?.allowedFiles.some(isProductionFrontendUiPath))));
       const productionUiFiles = touchedPaths.filter(isProductionFrontendUiPath);
       const appliedDeclarativeLearnings = await this.loadAppliedDeclarativeLearnings(run.projectId);
       const gate2Res = evaluateGate2Invariants({
@@ -8959,8 +9294,11 @@ export class ProjectSelfOptimizationEngine {
       const invariantViolations = gate2Res.violations;
       const gate2Passed = gate2Res.passed;
 
-      const maxFiles = cfg.invariants.budget.maxTouchedFiles;
-      const maxAdds = cfg.invariants.budget.maxNetAdditions;
+      const epicBudgetScale = isEpicStage5
+        ? Math.min(2.8, 1 + (totalEpicSlicesStage5 - 1) * 0.7)
+        : 1;
+      const maxFiles = Math.round(cfg.invariants.budget.maxTouchedFiles * epicBudgetScale);
+      const maxAdds = Math.round(cfg.invariants.budget.maxNetAdditions * epicBudgetScale);
       const netAdditions = Math.max(0, totalAdditions - totalDeletions);
       const prodDiffFiles = diffFiles.filter((f) => Boolean(f.path) && !isTestFilePath(f.path));
       const prodAdditions = prodDiffFiles.reduce((acc, f) => acc + f.additions, 0);
@@ -9249,6 +9587,7 @@ export class ProjectSelfOptimizationEngine {
             },
             isResumedThread: false,
             userFeedback: storedFbStage5,
+            epicContext: epicContextStage5,
           });
           const resumedReworkPrompt = buildImplementerRolePrompt({
             projectName: runProject.name,
@@ -9270,6 +9609,7 @@ export class ProjectSelfOptimizationEngine {
             },
             isResumedThread: true,
             userFeedback: storedFbStage5,
+            epicContext: epicContextStage5,
           });
           await launchNextRole({
             nextRole: 'implementer',
@@ -9292,6 +9632,21 @@ export class ProjectSelfOptimizationEngine {
         }
 
         const failReason = failureIssues[0] || `验证未通过 (${gate4Reason || 'tester_rework'})`;
+        if (isEpicStage5 && activeEpicSliceIndexStage5 > 0) {
+          await appendBlacklist(activeSlicePlanStage5?.allowedFiles ?? [], failReason);
+          await abortPipelineWithStageFailure(
+            'tester',
+            'REWORK_LIMIT_REACHED',
+            `⑤ 测试与门禁拦截（返工已达上限）：${failReason.slice(0, 150)}`,
+            gateReportPatch,
+            {
+              touchedFilesCount: touchedPaths.length,
+              additions: totalAdditions,
+              deletions: totalDeletions,
+            },
+          );
+          return true;
+        }
         let stagesFailed = updatePipelineStage(currentStages, 'tester', {
           status: 'failed',
           round: reworkRound,
@@ -9388,12 +9743,143 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
 
+      // Compute per-slice completion receipt & updated base snapshots for Epic multi-slice runs
+      const postTestAllHashes: Record<string, string> = {};
+      const postTestLineCounts: Record<string, { additions: number; deletions: number }> = {};
+      for (const df of diffFiles) {
+        if (!df.path) continue;
+        postTestAllHashes[df.path] = crypto
+          .createHash('sha256')
+          .update(df.patch)
+          .digest('hex')
+          .slice(0, 16);
+        postTestLineCounts[df.path] = { additions: df.additions, deletions: df.deletions };
+      }
+      let updatedEpicReceiptsStage5: EpicSliceExecutionReceipt[] | undefined;
+      if (isEpicStage5) {
+        const sliceChangedFiles = diffFiles.filter(
+          (df) => Boolean(df.path) && epicBaseHashesStage5[df.path] !== postTestAllHashes[df.path],
+        );
+        const sliceAddDelta = sliceChangedFiles.reduce(
+          (acc, df) => acc + Math.max(0, df.additions - (epicBaseLineCountsStage5[df.path]?.additions ?? 0)),
+          0,
+        );
+        const sliceDelDelta = sliceChangedFiles.reduce(
+          (acc, df) => acc + Math.max(0, df.deletions - (epicBaseLineCountsStage5[df.path]?.deletions ?? 0)),
+          0,
+        );
+        const prevImplObj =
+          prevGateReport.implementReport && typeof prevGateReport.implementReport === 'object'
+            ? (prevGateReport.implementReport as { summary?: string })
+            : null;
+        const prevRevObj =
+          prevGateReport.reviewVerdict && typeof prevGateReport.reviewVerdict === 'object'
+            ? (prevGateReport.reviewVerdict as ReviewVerdictArtifact)
+            : null;
+        updatedEpicReceiptsStage5 = epicSliceReceiptsStage5.map((rec, idx) => {
+          if (idx === activeEpicSliceIndexStage5) {
+            return {
+              ...rec,
+              status: 'passed' as const,
+              touchedFiles: sliceChangedFiles.map((f) => f.path),
+              additions: sliceAddDelta,
+              deletions: sliceDelDelta,
+              implementSummary: prevImplObj?.summary || '',
+              reviewSummary: prevRevObj?.summary || '',
+              coreLoopCompleteOk: prevRevObj?.coreLoopCompleteOk !== false,
+              testSummary: testVerdict.summary,
+              executedCommands: testVerdict.executedCommands,
+              reworkRoundsUsed: reworkRound,
+              completedAt: new Date().toISOString(),
+            };
+          }
+          if (hasMoreEpicSlices && idx === activeEpicSliceIndexStage5 + 1) {
+            return { ...rec, status: 'running' as const };
+          }
+          return rec;
+        });
+        gateReportPatch.epicSliceReceipts = updatedEpicReceiptsStage5;
+      }
+
+      // If more Epic sub-feature slices remain, advance immediately to Slice i+1 in the SAME shared worktree!
+      if (hasMoreEpicSlices && planSpec && updatedEpicReceiptsStage5) {
+        const nextSliceIdx = activeEpicSliceIndexStage5 + 1;
+        const nextSliceMeta = updatedEpicReceiptsStage5[nextSliceIdx]!;
+        let stagesNextSlice = updatePipelineStage(currentStages, 'tester', {
+          status: 'passed',
+          round: reworkRound,
+          verdict: `SLICE_S${activeEpicSliceIndexStage5 + 1}_PASS`,
+          summary: `✓ S${activeEpicSliceIndexStage5 + 1}/${totalEpicSlicesStage5} 通过测试与门禁，推进至 S${nextSliceIdx + 1}（${nextSliceMeta.title.slice(0, 48)}）`,
+          artifactJson: sanitizePgValue(testVerdict) as unknown as Record<string, unknown>,
+          completedAt: new Date().toISOString(),
+          durationMs: computeStageDuration('tester'),
+        });
+        stagesNextSlice = updatePipelineStage(stagesNextSlice, 'reviewer', {
+          status: 'pending',
+          round: 0,
+          verdict: undefined,
+          summary: `等待子功能切片 S${nextSliceIdx + 1}/${totalEpicSlicesStage5} 实施完成`,
+        });
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({ status: 'running' })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        const nextEpicContext = buildEpicPipelineContext(
+          planSpec,
+          nextSliceIdx,
+          updatedEpicReceiptsStage5,
+        );
+        const storedFbNextSlice =
+          prevGateReport.userFeedback && typeof prevGateReport.userFeedback === 'object'
+            ? (prevGateReport.userFeedback as UserFeedbackPipelineContext)
+            : null;
+        const nextSliceImplPrompt = buildImplementerRolePrompt({
+          projectName: runProject.name,
+          branchName: run.branchName ?? null,
+          featureNode,
+          activeMicroSpecCard,
+          siblingMicroSpecs,
+          planSpec,
+          reworkRound: 0,
+          deferredSameSliceTitles: Array.isArray(prevGateReport.deferredSameSliceTitles)
+            ? (prevGateReport.deferredSameSliceTitles as string[])
+            : [],
+          userFeedback: storedFbNextSlice,
+          epicContext: nextEpicContext,
+        });
+        await launchNextRole({
+          nextRole: 'implementer',
+          nextStage: 'implementing',
+          prompt: nextSliceImplPrompt,
+          stages: stagesNextSlice,
+          gatePatch: {
+            ...gateReportPatch,
+            activeEpicSliceIndex: nextSliceIdx,
+            epicSliceReceipts: updatedEpicReceiptsStage5,
+            epicSliceBaseHashes: postTestAllHashes,
+            epicSliceBaseLineCounts: postTestLineCounts,
+            reviewerReworkRound: 0,
+            testerReworkRound: 0,
+            lastImplementerAnchor: null,
+            lastApprovedFileHashes: null,
+            lastReviewedFileHashes: null,
+            lastReworkSource: null,
+            lastReworkIssues: [],
+            stageRetries: {},
+            stageUpstreamRetries: {},
+          },
+          nextReworkRound: 0,
+          summary: `③ 子功能切片 [S${nextSliceIdx + 1}/${totalEpicSlicesStage5}] 实施中 [${featureNode.title}]（${nextSliceMeta.title.slice(0, 52)} · 已完成前 ${nextSliceIdx} 片）`,
+        });
+        return true;
+      }
+
       // Stage 5 PASS + Gate 1–4 PASS -> Launch Stage 6: ⑥ Evolver
       const stagesAfterTest = updatePipelineStage(currentStages, 'tester', {
         status: 'passed',
         round: reworkRound,
         verdict: 'PASS',
-        summary: `${testVerdict.summary}（Gate 4 验证 ${verifyResults.length} 项全绿）`,
+        summary: `${testVerdict.summary}（Gate 4 验证 ${verifyResults.length} 项全绿${isEpicStage5 ? ` · 全 ${totalEpicSlicesStage5} 个子功能切片收口` : ''}）`,
         artifactJson: sanitizePgValue(testVerdict) as unknown as Record<string, unknown>,
         completedAt: new Date().toISOString(),
         durationMs: computeStageDuration('tester'),
@@ -9409,6 +9895,7 @@ export class ProjectSelfOptimizationEngine {
         touchedFiles: touchedPaths,
         totalAdditions,
         totalDeletions,
+        epicSliceReceipts: updatedEpicReceiptsStage5 ?? null,
       });
       try {
         await launchNextRole({

@@ -3590,6 +3590,27 @@ export interface ProjectOptimizationFindingsSummaryItem {
   openPoisonedCount?: number;
 }
 
+export interface EpicSliceExecutionReceiptItem {
+  sliceIndex: number;
+  sliceId: string;
+  title: string;
+  goal: string;
+  status: 'pending' | 'running' | 'passed' | 'blocked';
+  coreLoopChecklist: string[];
+  allowedFiles: string[];
+  touchedFiles: string[];
+  additions: number;
+  deletions: number;
+  implementSummary?: string;
+  reviewSummary?: string;
+  coreLoopCompleteOk?: boolean;
+  testSummary?: string;
+  executedCommands?: string[];
+  reworkRoundsUsed?: number;
+  completedAt?: string;
+  blockedReason?: string;
+}
+
 export interface ProjectOptimizationRunItem {
   id: string;
   projectId: string;
@@ -3624,6 +3645,9 @@ export interface ProjectOptimizationRunItem {
   moduleTags?: OptimizationModuleTag[];
   resolvedFindingIds?: string[];
   discoveredFindingsCount?: number;
+  activeEpicSliceIndex?: number | null;
+  totalEpicSlices?: number | null;
+  epicSliceReceipts?: EpicSliceExecutionReceiptItem[];
   pendingToolApproval?: PendingSandboxToolApprovalItem | null;
   mergedCommitSha: string | null;
   createdAt: string;

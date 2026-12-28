@@ -413,6 +413,13 @@ export function SixRolePipelinePanel({
     stageMap.get('scanner')?.verdict === 'HEALTHY_NOOP';
   const anyStageUsedFallback =
     Boolean(run.usedFallback) || stages.some((s) => Boolean(s.usedFallback));
+  const epicSlices = Array.isArray(run.epicSliceReceipts) && run.epicSliceReceipts.length >= 2
+    ? run.epicSliceReceipts
+    : Array.isArray(run.gateReport?.epicSliceReceipts) &&
+        (run.gateReport!.epicSliceReceipts as unknown[]).length >= 2
+      ? (run.gateReport!.epicSliceReceipts as NonNullable<ProjectOptimizationRunItem['epicSliceReceipts']>)
+      : [];
+  const passedEpicCount = epicSlices.filter((s) => s.status === 'passed').length;
 
   // Resolve current saved 6-role configuration (for honest comparison when showing a historical snapshot)
   const configuredRoleModels = SIX_ROLE_ORDER.map((role) => {
@@ -488,6 +495,11 @@ export function SixRolePipelinePanel({
           {run.microSpecCard && (
             <Badge tone="purple">微规格卡 {run.microSpecCard.cardId}</Badge>
           )}
+          {epicSlices.length >= 2 && (
+            <Badge tone="purple">
+              完整功能拆链 {passedEpicCount}/{epicSlices.length} 子功能
+            </Badge>
+          )}
           {run.changeKind && (
             <Badge tone={run.changeKind === 'ui_ux' || run.changeKind === 'arch_consolidation' ? 'purple' : 'default'}>
               {run.changeKind === 'ui_ux'
@@ -548,6 +560,107 @@ export function SixRolePipelinePanel({
                 <code className="mono">{cfgRole.label || '继承主模型'}</code>
               </span>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Multi-Slice Epic Progress Strip (1 Shared Worktree -> Sequential Deep Sub-Features -> 1 Complete Acceptance Card) */}
+      {epicSlices.length >= 2 && (
+        <div
+          data-testid="six-role-epic-slices-strip"
+          style={{
+            display: 'grid',
+            gap: 6,
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: 'var(--well)',
+            border: '1px solid var(--hair)',
+            minWidth: 0,
+          }}
+        >
+          <div className="cc-so-flex-between">
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+              同沙箱子功能纵深交付链（已完成 {passedEpicCount}/{epicSlices.length} 片 · 汇总生成单张完整验收卡）
+            </span>
+            {typeof run.activeEpicSliceIndex === 'number' && isLiveRun && (
+              <Badge tone="purple">
+                当前切片 S{run.activeEpicSliceIndex + 1}/{epicSlices.length}
+              </Badge>
+            )}
+          </div>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))',
+              gap: 6,
+              minWidth: 0,
+            }}
+          >
+            {epicSlices.map((sl) => {
+              const tone =
+                sl.status === 'passed'
+                  ? 'green'
+                  : sl.status === 'running'
+                    ? 'purple'
+                    : sl.status === 'blocked'
+                      ? 'amber'
+                      : 'default';
+              const statusText =
+                sl.status === 'passed'
+                  ? '✓ 已通过'
+                  : sl.status === 'running'
+                    ? '⚡ 执行中'
+                    : sl.status === 'blocked'
+                      ? '⚠ 遇阻待检视'
+                      : '待接续';
+              return (
+                <div
+                  key={sl.sliceId}
+                  data-testid={`six-role-epic-slice-${sl.sliceId}`}
+                  style={{
+                    display: 'grid',
+                    gap: 4,
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background: 'var(--panel)',
+                    border:
+                      sl.status === 'running'
+                        ? '1px solid var(--accent)'
+                        : '1px solid var(--hair)',
+                    minWidth: 0,
+                  }}
+                >
+                  <div className="cc-so-flex-between">
+                    <div className="cc-so-flex-wrap">
+                      <Badge tone={tone}>{statusText}</Badge>
+                      <code className="mono" style={{ fontSize: 11, fontWeight: 600, color: 'var(--ink)' }}>
+                        {sl.sliceId}
+                      </code>
+                    </div>
+                    {(sl.additions > 0 || sl.deletions > 0) && (
+                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                        <span style={{ color: 'var(--green)' }}>+{sl.additions}</span>/
+                        <span style={{ color: 'var(--red)' }}>-{sl.deletions}</span>
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="cc-so-wrap"
+                    style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text)', lineHeight: 1.4 }}
+                  >
+                    {sl.title}
+                  </div>
+                  {sl.coreLoopChecklist.length > 0 && (
+                    <div
+                      className="cc-so-wrap"
+                      style={{ fontSize: 11, color: 'var(--quiet)', lineHeight: 1.35 }}
+                    >
+                      主闭环：{sl.coreLoopChecklist.slice(0, 2).join('；')}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

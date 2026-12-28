@@ -10,9 +10,10 @@ Persist high-signal lessons into the **Global Personal Assistant Foundation** (i
 
 ## 1. Clean, Correlate & Identify What to Learn
 
-1. Strip system wakeups/noise and redact secrets; correlate recent user corrections, mid-turn steers, checkpoint rewinds, and failed attempts into a causal arc (`Problem -> Attempt -> User Correction -> Resolution`).
-2. Call `cc_agent` MCP `consume_learning_episodes(action: "list")` and `inspect_learning_signals` when broader telemetry or pending correlated episodes exist.
-3. If the interaction revealed no new reusable behavioral guardrail or procedure, explain briefly and exit without noisy edits.
+1. Strip system wakeups/noise and redact secrets; correlate recent user corrections, mid-turn steers, checkpoint rewinds, failed attempts, **and post-delivery basic-functionality follow-up arcs (`shallow_decomposition_followup`: where a 1-sentence/epic request was initially delivered as a shallow overview shell and the user had to repeatedly ask for detail drill-down, edit/cancel, runtime config wiring, or filter/batch)** into a causal arc (`Initial 1-Sentence Epic -> Shallow Overview Attempt -> Follow-up Missing Sub-Features -> Complete Resolution`).
+2. Call `cc_agent` MCP `consume_learning_episodes(action: "list")` and `inspect_learning_signals` (checking `shallowDecompositionSignals` alongside `boundaryOmissionSignals`) when broader telemetry or pending correlated episodes exist.
+3. When distilling a `shallow_decomposition_followup` arc, NEVER emit fragmented one-off bug rules—refine the matching Functional Archetype (`config_policy`, `async_queue_orchestration`, `review_feedback_card`, `list_drilldown_crud`, `cross_host_sync_io`) or `expr-one-sentence-epic-requires-subfeature-tree-before-code` so Turn 1's `1.A` decomposition tree includes those sub-features upfront next time.
+4. If the interaction revealed no new reusable behavioral guardrail or procedure, explain briefly and exit without noisy edits.
 
 ## 2. Check Existing Dual-Tier Memory First (Prefer Update & Condense)
 

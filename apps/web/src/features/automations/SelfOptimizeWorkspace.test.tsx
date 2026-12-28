@@ -1649,4 +1649,197 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
       }),
     );
   });
+
+  it('renders Multi-Slice Complete Feature Acceptance Card with per-slice core-loop checklist, sub-feature Diff filtering, and whole-card merge', async () => {
+    const epicRun = {
+      id: 'run_epic_1',
+      projectId: 'proj_cc',
+      hostId: 'host_mac',
+      candidateTaskId: 't_cand_epic',
+      sessionId: 'ses_epic',
+      auditDimension: 'web-visible-ui-ux',
+      featureNodeKey: 'workspace.streaming-timeline-cards.approval-rpc-receipts',
+      featureNodeTitle: '审批卡片与策略管理',
+      pipelineStage: 'settled' as const,
+      reworkRound: 1,
+      stages: [
+        { role: 'scanner' as const, status: 'passed' as const, round: 0, summary: '发现概览半成品' },
+        { role: 'architect' as const, status: 'passed' as const, round: 0, summary: '拆为 S1+S2 两片纵深交付' },
+        { role: 'implementer' as const, status: 'passed' as const, round: 1, summary: 'S1+S2 全闭环完成' },
+        { role: 'reviewer' as const, status: 'passed' as const, round: 1, summary: '四闭环核验通过' },
+        { role: 'tester' as const, status: 'passed' as const, round: 1, summary: '定向单测全绿' },
+        { role: 'evolver' as const, status: 'passed' as const, round: 1, summary: '汇总完整验收卡' },
+      ],
+      changeKind: 'ui_ux' as const,
+      branchName: 'agent/t-opt-epic1',
+      worktreePath: '/tmp/wt-epic1',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: false,
+      status: 'review_ready',
+      disposalPolicy: 'review_card' as const,
+      touchedFilesCount: 2,
+      additions: 144,
+      deletions: 14,
+      totalEpicSlices: 2,
+      epicSliceReceipts: [
+        {
+          sliceIndex: 0,
+          sliceId: 'S1',
+          title: '后端策略持久化校验与全消费点接通',
+          goal: '打通接口与审批执行器消费',
+          status: 'passed' as const,
+          coreLoopChecklist: [
+            '策略保存校验与默认值回显',
+            '审批执行器 100% 真实消费新策略并区分历史快照',
+          ],
+          allowedFiles: ['apps/cloud/src/approvals/routes.ts'],
+          touchedFiles: ['apps/cloud/src/approvals/routes.ts'],
+          additions: 48,
+          deletions: 8,
+          coreLoopCompleteOk: true,
+          reworkRoundsUsed: 0,
+        },
+        {
+          sliceIndex: 1,
+          sliceId: 'S2',
+          title: '前端详情钻取、编辑重配与撤回交互',
+          goal: '补齐详情抽屉、编辑保存与撤回',
+          status: 'passed' as const,
+          coreLoopChecklist: [
+            '点击卡片钻取完整策略与历史快照详情',
+            '支持编辑保存、一键撤回及顶部审批计数联动',
+          ],
+          allowedFiles: ['apps/web/src/features/approvals/ApprovalSheet.tsx'],
+          touchedFiles: ['apps/web/src/features/approvals/ApprovalSheet.tsx'],
+          additions: 96,
+          deletions: 6,
+          coreLoopCompleteOk: true,
+          reworkRoundsUsed: 1,
+        },
+      ],
+      gateReport: {
+        aiSummary: '已通过 S1 后端消费 + S2 前端全生命周期两片纵深交付完整审批策略功能',
+        gate1Diff: {
+          passed: true,
+          touchedFiles: [
+            'apps/cloud/src/approvals/routes.ts',
+            'apps/web/src/features/approvals/ApprovalSheet.tsx',
+          ],
+        },
+        gate2Invariants: { passed: true, violations: [] },
+        gate3Budget: { passed: true },
+        gate4Verifiers: { passed: true, results: [{ command: 'pnpm typecheck', ok: true }] },
+      },
+      summary: '已完成 2/2 个子功能纵深切片协作与四重门禁校验，汇总生成完整功能验收卡待确认合入',
+      mergedCommitSha: null,
+      createdAt: '2026-12-28T10:00:00Z',
+      completedAt: '2026-12-28T10:12:00Z',
+    };
+
+    const so = makeBaseSelfOpt({
+      optimizationRuns: [epicRun],
+    });
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        rotationChain: so.rotationChain,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+    const diffSpy = vi.spyOn(learningsApi, 'getOptimizationRunDiff').mockResolvedValue({
+      runId: 'run_epic_1',
+      projectId: 'proj_cc',
+      branchName: 'agent/t-opt-epic1',
+      status: 'review_ready',
+      source: 'worktree',
+      totalAdditions: 144,
+      totalDeletions: 14,
+      files: [
+        {
+          path: 'apps/cloud/src/approvals/routes.ts',
+          status: 'modified',
+          additions: 48,
+          deletions: 8,
+          patch: '@@ -1,4 +1,12 @@\n+// backend policy consumer',
+        },
+        {
+          path: 'apps/web/src/features/approvals/ApprovalSheet.tsx',
+          status: 'modified',
+          additions: 96,
+          deletions: 6,
+          patch: '@@ -1,4 +1,24 @@\n+// frontend drilldown + edit + revoke',
+        },
+      ],
+    });
+    const disposeSpy = vi.spyOn(learningsApi, 'disposeOptimizationRun').mockResolvedValue({
+      run: { ...epicRun, status: 'merged_manual', mergedCommitSha: 'abc12345' },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const card = container.querySelector('[data-testid="opt-proposal-card-run_epic_1"]')!;
+    expect(card).toBeTruthy();
+    expect(card.textContent).toContain('完整功能验收卡 (2/2 子功能)');
+    const checklist = container.querySelector('[data-testid="epic-completeness-checklist-run_epic_1"]')!;
+    expect(checklist).toBeTruthy();
+    expect(checklist.textContent).toContain('后端策略持久化校验与全消费点接通');
+    expect(checklist.textContent).toContain('前端详情钻取、编辑重配与撤回交互');
+    expect(checklist.textContent).toContain('返工收敛 1 轮');
+    expect(checklist.textContent).toContain('审批执行器 100% 真实消费新策略并区分历史快照');
+
+    // Pipeline panel also renders the 2-slice Epic progress strip
+    const pipelineStrip = container.querySelector('[data-testid="six-role-epic-slices-strip"]')!;
+    expect(pipelineStrip).toBeTruthy();
+    expect(pipelineStrip.textContent).toContain('已完成 2/2 片');
+
+    // Clicking "按此子功能看 Diff" on S2 opens Diff and filters strictly to S2's ApprovalSheet.tsx
+    const s2Card = container.querySelector('[data-testid="epic-slice-card-run_epic_1-S2"]')!;
+    const s2FilterBtn = Array.from(s2Card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('按此子功能看 Diff'),
+    ) as HTMLButtonElement;
+    expect(s2FilterBtn).toBeTruthy();
+    await act(async () => {
+      s2FilterBtn.click();
+    });
+    expect(diffSpy).toHaveBeenCalledWith('run_epic_1');
+    const diffBox = container.querySelector('[data-testid="opt-run-diff-run_epic_1"]')!;
+    expect(diffBox.textContent).toContain('ApprovalSheet.tsx');
+    expect(diffBox.textContent).not.toContain('backend policy consumer');
+
+    // Switching back to "全部文件 (2)" reveals both S1 and S2 files
+    const allFilesBtn = Array.from(
+      diffBox.querySelectorAll('[data-testid="opt-diff-slice-filter-run_epic_1"] button'),
+    ).find((b) => b.textContent?.includes('全部文件 (2)')) as HTMLButtonElement;
+    expect(allFilesBtn).toBeTruthy();
+    await act(async () => {
+      allFilesBtn.click();
+    });
+    expect(diffBox.textContent).toContain('backend policy consumer');
+    expect(diffBox.textContent).toContain('frontend drilldown + edit + revoke');
+
+    // Whole-card 1-click merge disposes the unified Epic run
+    const mergeBtn = Array.from(card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('批准并合入主分支'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      mergeBtn.click();
+    });
+    expect(disposeSpy).toHaveBeenCalledWith('run_epic_1', 'merge', undefined);
+  });
 });

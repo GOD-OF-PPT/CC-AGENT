@@ -3,7 +3,7 @@ import { Badge, Banner, Button } from '../../../components/ui/primitives';
 import { useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import type { ProjectOptimizationRunItem } from '../../../lib/api';
 import { SixRoleMiniBadges } from '../FeatureTreePipelinePanels';
-import type { SelfOptBusyScopes } from './types';
+import { deriveRunEpicSliceReceipts, type SelfOptBusyScopes } from './types';
 
 export interface SelfOptActionInboxProps {
   pendingApprovalRuns: ProjectOptimizationRunItem[];
@@ -15,11 +15,13 @@ export interface SelfOptActionInboxProps {
   highlightedRunId: string | null;
   expandedDiffRunId: string | null;
   loadingDiffRunId: string | null;
+  activeDiffSliceByRunId?: Record<string, string>;
   rejectNoteByRunId: Record<string, string>;
   showRejectNoteRunId: string | null;
   onSetShowRejectNoteRunId: (runId: string | null) => void;
   onChangeRejectNote: (runId: string, value: string) => void;
   onToggleDiff: (runId: string) => void;
+  onFocusDiffSlice?: (runId: string, sliceId: string) => void;
   renderDiffBox: (runId: string) => ReactNode;
   onSandboxToolApproval: (approvalId: string, decision: 'allow_once' | 'deny', runId: string) => void;
   onDisposeRun: (run: ProjectOptimizationRunItem, action: 'merge' | 'discard', note?: string) => void;
@@ -36,11 +38,13 @@ export function SelfOptActionInbox({
   highlightedRunId,
   expandedDiffRunId,
   loadingDiffRunId,
+  activeDiffSliceByRunId,
   rejectNoteByRunId,
   showRejectNoteRunId,
   onSetShowRejectNoteRunId,
   onChangeRejectNote,
   onToggleDiff,
+  onFocusDiffSlice,
   renderDiffBox,
   onSandboxToolApproval,
   onDisposeRun,
@@ -211,6 +215,11 @@ export function SelfOptActionInbox({
               gate2?.passed === false ||
               gate4?.passed === false ||
               run.baselineSync?.status === 'diverged';
+            const epicSlices = deriveRunEpicSliceReceipts(run);
+            const isEpicCard = epicSlices.length >= 2;
+            const passedEpicCount = epicSlices.filter((s) => s.status === 'passed').length;
+            const isEpicPartialHold = Boolean(report.epicPartialHold);
+            const activeSliceFilter = activeDiffSliceByRunId?.[run.id] || 'all';
             const mergeDisabled = anyDisposeBusy || hostOffline;
             const mergeDisabledTip = hostOffline
               ? '宿主机当前离线，暂不可合入主分支（上线后可操作）'
@@ -227,7 +236,13 @@ export function SelfOptActionInbox({
               >
                 <div className="cc-so-flex-between">
                   <div className="cc-so-flex-wrap">
-                    <Badge tone="purple">待确认合入</Badge>
+                    <Badge tone={isEpicPartialHold ? 'amber' : 'purple'}>
+                      {isEpicCard
+                        ? isEpicPartialHold
+                          ? `完整验收卡 · 部分遇阻 (${passedEpicCount}/${epicSlices.length})`
+                          : `完整功能验收卡 (${passedEpicCount}/${epicSlices.length} 子功能)`
+                        : '待确认合入'}
+                    </Badge>
                     <code className="mono" style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 600 }}>
                       {run.branchName || run.id}
                     </code>
@@ -249,6 +264,154 @@ export function SelfOptActionInbox({
                 <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.55 }} className="cc-so-wrap">
                   {aiSummary || run.summary}
                 </div>
+
+                {/* First-Screen Sub-Feature Completeness Checklist for Multi-Slice Complete Acceptance Cards */}
+                {isEpicCard && (
+                  <div
+                    data-testid={`epic-completeness-checklist-${run.id}`}
+                    style={{
+                      display: 'grid',
+                      gap: 6,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--well)',
+                      border: '1px solid var(--hair)',
+                      minWidth: 0,
+                    }}
+                  >
+                    <div className="cc-so-flex-between">
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                        子功能纵深完备度核对清单（已完成 {passedEpicCount}/{epicSlices.length} 个子功能主业务闭环）
+                      </span>
+                      {isDiffOpen && activeSliceFilter !== 'all' && onFocusDiffSlice && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => onFocusDiffSlice(run.id, 'all')}
+                        >
+                          显示全部文件 Diff
+                        </Button>
+                      )}
+                    </div>
+                    <div className="cc-so-stack" style={{ gap: 6 }}>
+                      {epicSlices.map((sl) => {
+                        const isSliceFocused = isDiffOpen && activeSliceFilter === sl.sliceId;
+                        const sliceFiles =
+                          sl.touchedFiles && sl.touchedFiles.length > 0
+                            ? sl.touchedFiles
+                            : sl.allowedFiles;
+                        const statusTone =
+                          sl.status === 'passed'
+                            ? 'green'
+                            : sl.status === 'blocked'
+                              ? 'amber'
+                              : 'default';
+                        const statusLabel =
+                          sl.status === 'passed'
+                            ? '✓ 闭环已验'
+                            : sl.status === 'blocked'
+                              ? '⚠ 遇阻待检视'
+                              : '待执行';
+                        return (
+                          <div
+                            key={sl.sliceId}
+                            data-testid={`epic-slice-card-${run.id}-${sl.sliceId}`}
+                            style={{
+                              display: 'grid',
+                              gap: 4,
+                              padding: '7px 9px',
+                              borderRadius: 6,
+                              background: 'var(--panel)',
+                              border: isSliceFocused
+                                ? '1px solid var(--accent)'
+                                : '1px solid var(--hair)',
+                              minWidth: 0,
+                            }}
+                          >
+                            <div className="cc-so-flex-between">
+                              <div className="cc-so-flex-wrap">
+                                <Badge tone={statusTone}>{statusLabel}</Badge>
+                                <code className="mono" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                                  {sl.sliceId}
+                                </code>
+                                <strong style={{ fontSize: 12, color: 'var(--ink)' }} className="cc-so-wrap">
+                                  {sl.title}
+                                </strong>
+                                {(sl.reworkRoundsUsed ?? 0) > 0 && (
+                                  <Badge tone="default">返工收敛 {sl.reworkRoundsUsed} 轮</Badge>
+                                )}
+                              </div>
+                              <div className="cc-so-flex-wrap">
+                                <span className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                                  {sliceFiles.length} 文件 ·{' '}
+                                  <span style={{ color: 'var(--green)' }}>+{sl.additions}</span>/
+                                  <span style={{ color: 'var(--red)' }}>-{sl.deletions}</span>
+                                </span>
+                                {onFocusDiffSlice && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant={isSliceFocused ? 'primary' : 'ghost'}
+                                    onClick={() =>
+                                      onFocusDiffSlice(
+                                        run.id,
+                                        isSliceFocused ? 'all' : sl.sliceId,
+                                      )
+                                    }
+                                  >
+                                    {isSliceFocused ? '查看中 · 切回全部' : '按此子功能看 Diff'}
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                            {sl.coreLoopChecklist.length > 0 && (
+                              <div className="cc-so-stack" style={{ gap: 2, paddingLeft: 2 }}>
+                                {sl.coreLoopChecklist.map((item, cIdx) => (
+                                  <div
+                                    key={cIdx}
+                                    className="cc-so-wrap"
+                                    style={{ fontSize: 11.5, color: 'var(--text)', lineHeight: 1.4 }}
+                                  >
+                                    <span
+                                      style={{
+                                        color:
+                                          sl.status === 'passed' && sl.coreLoopCompleteOk !== false
+                                            ? 'var(--green)'
+                                            : 'var(--quiet)',
+                                        marginRight: 5,
+                                      }}
+                                    >
+                                      {sl.status === 'passed' && sl.coreLoopCompleteOk !== false ? '✓' : '•'}
+                                    </span>
+                                    {item}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {sl.status === 'blocked' && sl.blockedReason && (
+                              <div
+                                className="cc-so-wrap"
+                                style={{ fontSize: 11.5, color: 'var(--amber, var(--red))' }}
+                              >
+                                遇阻说明：{sl.blockedReason}
+                              </div>
+                            )}
+                            {sliceFiles.length > 0 && (
+                              <div className="cc-so-flex-wrap">
+                                {sliceFiles.slice(0, 5).map((fp) => (
+                                  <code key={fp} className="mono cc-so-code-chip">
+                                    {fp}
+                                  </code>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {lastMergeError?.message && (
                   <Banner tone="amber">

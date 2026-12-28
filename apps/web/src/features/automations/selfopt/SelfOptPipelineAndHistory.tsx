@@ -8,6 +8,7 @@ import type {
 import { SixRoleMiniBadges, SixRolePipelinePanel } from '../FeatureTreePipelinePanels';
 import {
   deriveRunAiSummaryFallback,
+  deriveRunEpicSliceReceipts,
   deriveRunModuleTagsFallback,
   deriveRunTouchedFilesFallback,
   formatDateTimeSafe,
@@ -249,6 +250,7 @@ export function SelfOptPipelineAndHistory({
             {(showAllOptRuns ? filteredOptRuns : filteredOptRuns.slice(0, 6)).map((run) => {
               const badgeMeta = formatOptRunStatus(run.status, run.runKind);
               const modTags = deriveRunModuleTagsFallback(run);
+              const epicSlices = deriveRunEpicSliceReceipts(run);
               const touchedFiles = deriveRunTouchedFilesFallback(run);
               const aiSummaryText = deriveRunAiSummaryFallback(run);
               const canViewDiff =
@@ -282,6 +284,11 @@ export function SelfOptPipelineAndHistory({
                   <div className="cc-so-flex-between">
                     <div className="cc-so-flex-wrap">
                       <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
+                      {epicSlices.length >= 2 && (
+                        <Badge tone="purple">
+                          完整功能卡 {epicSlices.filter((s) => s.status === 'passed').length}/{epicSlices.length} 片
+                        </Badge>
+                      )}
                       {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
                       <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                         {run.auditDimension} · {run.harness}/{run.model}

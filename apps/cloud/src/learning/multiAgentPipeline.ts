@@ -13,13 +13,18 @@ import {
   type SiblingMicroSpecSummary,
 } from './featureTree.js';
 import { isSafeRegexPattern } from './gateInvariants.js';
-import { neutralizeEmbeddedSlashCommands, redactLearningSecrets } from './persona.js';
+import {
+  FUNCTIONAL_ARCHETYPE_BASELINES,
+  neutralizeEmbeddedSlashCommands,
+  redactLearningSecrets,
+} from './persona.js';
 
 export const MAX_PIPELINE_REWORK_ROUNDS = 2;
 export const MAX_TESTER_REWORK_ROUNDS = 1;
 export const MAX_TOTAL_PIPELINE_REWORK_ROUNDS =
   MAX_PIPELINE_REWORK_ROUNDS + MAX_TESTER_REWORK_ROUNDS;
 export const MAX_PLAN_ALLOWED_PROD_FILES = 3;
+export const MAX_EPIC_SLICES = 4;
 
 export type OptimizationChangeKind =
   | 'ui_ux'
@@ -44,6 +49,7 @@ export interface ScanReportFinding {
   title: string;
   severity: 'high' | 'medium' | 'low';
   surface: 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary';
+  gapKind?: 'core_loop_incomplete' | 'bug_boundary' | 'ui_ux' | 'arch_hotspot' | 'test_gap';
   filePaths: string[];
   evidence: string;
   description: string;
@@ -56,6 +62,54 @@ export interface ScanReportArtifact {
   findings: ScanReportFinding[];
 }
 
+export interface EpicSliceSpec {
+  sliceId: string;
+  title: string;
+  goal: string;
+  allowedFiles: string[];
+  coreLoopChecklist: string[];
+  targetedTests: string[];
+}
+
+export interface EpicSliceExecutionReceipt {
+  sliceIndex: number;
+  sliceId: string;
+  title: string;
+  goal: string;
+  status: 'pending' | 'running' | 'passed' | 'blocked';
+  coreLoopChecklist: string[];
+  allowedFiles: string[];
+  touchedFiles: string[];
+  additions: number;
+  deletions: number;
+  implementSummary?: string;
+  reviewSummary?: string;
+  coreLoopCompleteOk?: boolean;
+  testSummary?: string;
+  executedCommands?: string[];
+  reworkRoundsUsed?: number;
+  completedAt?: string;
+  blockedReason?: string;
+}
+
+export interface EpicSlicePromptContext {
+  sliceIndex: number;
+  totalSlices: number;
+  sliceId: string;
+  sliceTitle: string;
+  epicTitle: string;
+  completedSlices: Array<{
+    sliceId: string;
+    title: string;
+    summary: string;
+    touchedFiles: string[];
+  }>;
+  upcomingSlices: Array<{
+    sliceId: string;
+    title: string;
+  }>;
+}
+
 export interface PlanSpecArtifact {
   changeKind: OptimizationChangeKind;
   title: string;
@@ -65,6 +119,8 @@ export interface PlanSpecArtifact {
   nonGoals: string[];
   sevenStateContract: string;
   targetedTests: string[];
+  coreLoopChecklist?: string[];
+  epicSlices?: EpicSliceSpec[];
   selectedFindingIndices?: number[];
   microSpecCardId?: string | null;
   zeroStubAudit?: string;
@@ -92,6 +148,7 @@ export interface ReviewVerdictArtifact {
   summary: string;
   scopeOk: boolean;
   antiBandAidOk: boolean;
+  coreLoopCompleteOk?: boolean;
   hasDeterministicBlocker?: boolean;
   issues: string[];
   deferredFindings?: DeferredOptimizationFindingItem[];
@@ -300,8 +357,10 @@ function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>
       );
     case 'PLAN_SPEC_JSON':
       return (
-        Array.isArray(obj.allowedFiles) &&
-        (typeof obj.changeKind === 'string' || typeof obj.rootCause === 'string')
+        (Array.isArray(obj.allowedFiles) || Array.isArray(obj.epicSlices)) &&
+        (typeof obj.changeKind === 'string' ||
+          typeof obj.rootCause === 'string' ||
+          typeof obj.title === 'string')
       );
     case 'MICRO_SPEC_BATCH_JSON':
       return Array.isArray(obj.cards);
@@ -582,12 +641,23 @@ export function parseScanReportFromText(raw: string): ScanReportArtifact | null 
       if (!title) continue;
       const sevRaw = String(rec.severity ?? 'medium').toLowerCase();
       const surfRaw = String(rec.surface ?? 'boundary').toLowerCase();
+      const gapRaw = String(rec.gapKind ?? '').trim().toLowerCase();
+      const gapKind = (
+        [
+          'core_loop_incomplete',
+          'bug_boundary',
+          'ui_ux',
+          'arch_hotspot',
+          'test_gap',
+        ] as const
+      ).find((k) => k === gapRaw);
       findings.push({
         title,
         severity: sevRaw === 'high' || sevRaw === 'low' ? sevRaw : 'medium',
         surface: (['ui_ux', 'cloud', 'host', 'tests', 'boundary'].includes(surfRaw)
           ? surfRaw
           : 'boundary') as ScanReportFinding['surface'],
+        ...(gapKind ? { gapKind } : {}),
         filePaths: cleanRelFileList(rec.filePaths, 8),
         evidence: neutralizeEmbeddedSlashCommands(String(rec.evidence ?? '').trim()).slice(0, 320),
         description: neutralizeEmbeddedSlashCommands(String(rec.description ?? '').trim()).slice(
@@ -779,7 +849,7 @@ export function parsePlanSpecFromText(
     }
   }
   const rawAllowedFiles = cleanRelFileList(obj.allowedFiles, 20);
-  const allowedFiles = capPlanAllowedFiles(rawAllowedFiles, {
+  let allowedFiles = capPlanAllowedFiles(rawAllowedFiles, {
     fallbackNode: fallbackNode ?? null,
     scanFindings: scanFindings ?? null,
     selectedFindingIndices,
@@ -788,9 +858,70 @@ export function parsePlanSpecFromText(
   const sevenStateContract = neutralizeEmbeddedSlashCommands(
     String(obj.sevenStateContract ?? '').trim(),
   ).slice(0, 480);
-  const targetedTests = cleanStringList(obj.targetedTests, 8, 240).filter(
+  let targetedTests = cleanStringList(obj.targetedTests, 8, 240).filter(
     (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
   );
+  let coreLoopChecklist = cleanStringList(obj.coreLoopChecklist, 6, 220);
+
+  const parsedEpicSlices: EpicSliceSpec[] = [];
+  if (Array.isArray(obj.epicSlices)) {
+    for (let i = 0; i < obj.epicSlices.length && parsedEpicSlices.length < MAX_EPIC_SLICES; i++) {
+      const item = obj.epicSlices[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const sliceTitle = neutralizeEmbeddedSlashCommands(
+        String(rec.title ?? rec.subFeatureTitle ?? '').trim(),
+      ).slice(0, 180);
+      const sliceAllowed = capPlanAllowedFiles(cleanRelFileList(rec.allowedFiles, 16), {
+        fallbackNode: fallbackNode ?? null,
+        scanFindings: scanFindings ?? null,
+        selectedFindingIndices,
+      });
+      if (!sliceTitle || sliceAllowed.length === 0) continue;
+      const rawId = neutralizeEmbeddedSlashCommands(String(rec.sliceId ?? '').trim()).slice(0, 16);
+      const sliceId = /^S\d+$/i.test(rawId) ? rawId.toUpperCase() : `S${parsedEpicSlices.length + 1}`;
+      const sliceGoal = neutralizeEmbeddedSlashCommands(
+        String(rec.goal ?? rec.rootCause ?? sliceTitle).trim(),
+      ).slice(0, 400);
+      const sliceChecklist = cleanStringList(rec.coreLoopChecklist, 6, 220);
+      const sliceTests = cleanStringList(rec.targetedTests, 6, 240).filter(
+        (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
+      );
+      parsedEpicSlices.push({
+        sliceId,
+        title: sliceTitle,
+        goal: sliceGoal || sliceTitle,
+        allowedFiles: sliceAllowed,
+        coreLoopChecklist:
+          sliceChecklist.length > 0
+            ? sliceChecklist
+            : coreLoopChecklist.length > 0
+              ? coreLoopChecklist
+              : [`完成「${sliceTitle}」的核心生命周期、运行时消费与交互反馈闭环（禁只写只读概览壳）`],
+        targetedTests: sliceTests,
+      });
+    }
+  }
+
+  // If Architect emitted only 1 slice in `epicSlices`, collapse cleanly to single-slice fast path;
+  // if >= 2 ordered slices exist, bind top-level `allowedFiles` / `targetedTests` to Slice 1 for bootstrap compatibility.
+  let epicSlices: EpicSliceSpec[] | undefined;
+  if (parsedEpicSlices.length === 1) {
+    const only = parsedEpicSlices[0]!;
+    if (allowedFiles.length === 0) allowedFiles = only.allowedFiles;
+    if (coreLoopChecklist.length === 0) coreLoopChecklist = only.coreLoopChecklist;
+    if (targetedTests.length === 0) targetedTests = only.targetedTests;
+  } else if (parsedEpicSlices.length >= 2) {
+    epicSlices = parsedEpicSlices.map((s, idx) => ({ ...s, sliceId: `S${idx + 1}` }));
+    allowedFiles = epicSlices[0]!.allowedFiles;
+    if (targetedTests.length === 0) {
+      targetedTests = epicSlices[0]!.targetedTests;
+    }
+    if (coreLoopChecklist.length === 0) {
+      coreLoopChecklist = epicSlices[0]!.coreLoopChecklist;
+    }
+  }
+
   const microSpecCardId =
     typeof obj.microSpecCardId === 'string' && obj.microSpecCardId.trim()
       ? neutralizeEmbeddedSlashCommands(obj.microSpecCardId.trim()).slice(0, 32)
@@ -813,10 +944,93 @@ export function parsePlanSpecFromText(
     nonGoals,
     sevenStateContract,
     targetedTests,
+    ...(coreLoopChecklist.length > 0 ? { coreLoopChecklist } : {}),
+    ...(epicSlices ? { epicSlices } : {}),
     ...(selectedFindingIndices.length > 0 ? { selectedFindingIndices } : {}),
     ...(microSpecCardId ? { microSpecCardId } : {}),
     ...(zeroStubAudit ? { zeroStubAudit } : {}),
     ...(siblingGuardCheck ? { siblingGuardCheck } : {}),
+  };
+}
+
+/**
+ * Projects an Epic multi-slice `PlanSpecArtifact` onto a single active slice (`0 .. K-1`)
+ * so Stages ③ / ④ / ⑤ operate strictly on that sub-feature's `allowedFiles`, `goal`,
+ * `coreLoopChecklist`, and `targetedTests` while preserving full `K=1` compatibility.
+ */
+export function resolveActiveSlicePlanSpec(
+  planSpec: PlanSpecArtifact,
+  sliceIndex = 0,
+): PlanSpecArtifact {
+  const slices = planSpec.epicSlices;
+  if (!Array.isArray(slices) || slices.length < 2) {
+    return planSpec;
+  }
+  const safeIdx = Math.max(0, Math.min(slices.length - 1, sliceIndex));
+  const active = slices[safeIdx]!;
+  return {
+    ...planSpec,
+    title: `[${active.sliceId}/${slices.length}] ${active.title}`,
+    rootCause: active.goal || planSpec.rootCause,
+    allowedFiles: active.allowedFiles,
+    coreLoopChecklist: active.coreLoopChecklist,
+    targetedTests:
+      active.targetedTests.length > 0 ? active.targetedTests : planSpec.targetedTests,
+  };
+}
+
+export function createInitialEpicSliceReceipts(
+  planSpec: PlanSpecArtifact | null | undefined,
+): EpicSliceExecutionReceipt[] {
+  const slices = planSpec?.epicSlices;
+  if (!Array.isArray(slices) || slices.length < 2) return [];
+  return slices.map((s, idx) => ({
+    sliceIndex: idx,
+    sliceId: s.sliceId || `S${idx + 1}`,
+    title: s.title,
+    goal: s.goal,
+    status: idx === 0 ? 'running' : 'pending',
+    coreLoopChecklist: [...s.coreLoopChecklist],
+    allowedFiles: [...s.allowedFiles],
+    touchedFiles: [],
+    additions: 0,
+    deletions: 0,
+  }));
+}
+
+export function buildEpicPipelineContext(
+  planSpec: PlanSpecArtifact | null | undefined,
+  sliceIndex = 0,
+  receipts?: ReadonlyArray<EpicSliceExecutionReceipt> | null,
+): EpicSlicePromptContext | null {
+  const slices = planSpec?.epicSlices;
+  if (!planSpec || !Array.isArray(slices) || slices.length < 2) return null;
+  const safeIdx = Math.max(0, Math.min(slices.length - 1, sliceIndex));
+  const active = slices[safeIdx]!;
+  const receiptByIdx = new Map((receipts ?? []).map((r) => [r.sliceIndex, r]));
+  const completedSlices: EpicSlicePromptContext['completedSlices'] = [];
+  for (let i = 0; i < safeIdx; i++) {
+    const sl = slices[i]!;
+    const rec = receiptByIdx.get(i);
+    completedSlices.push({
+      sliceId: sl.sliceId || `S${i + 1}`,
+      title: sl.title,
+      summary: rec?.implementSummary || rec?.reviewSummary || sl.goal,
+      touchedFiles: rec?.touchedFiles?.length ? rec.touchedFiles : sl.allowedFiles,
+    });
+  }
+  const upcomingSlices = slices.slice(safeIdx + 1).map((sl, offset) => ({
+    sliceId: sl.sliceId || `S${safeIdx + 2 + offset}`,
+    title: sl.title,
+  }));
+  return {
+    sliceIndex: safeIdx,
+    totalSlices: slices.length,
+    sliceId: active.sliceId || `S${safeIdx + 1}`,
+    sliceTitle: active.title,
+    epicTitle: planSpec.title,
+    completedSlices,
+    upcomingSlices,
   };
 }
 
@@ -965,18 +1179,32 @@ export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact |
   if (!obj) return null;
   const rawVerdict = String(obj.verdict ?? '').trim().toUpperCase();
   const issues = cleanStringList(obj.issues, 10, 320);
+  const coreLoopCompleteOk =
+    typeof obj.coreLoopCompleteOk === 'boolean' ? obj.coreLoopCompleteOk : undefined;
   const verdict: 'PASS' | 'REWORK' =
-    rawVerdict === 'REWORK' || (rawVerdict !== 'PASS' && issues.length > 0) ? 'REWORK' : 'PASS';
+    rawVerdict === 'REWORK' ||
+    coreLoopCompleteOk === false ||
+    (rawVerdict !== 'PASS' && issues.length > 0)
+      ? 'REWORK'
+      : 'PASS';
   const hasDeterministicBlocker =
-    typeof obj.hasDeterministicBlocker === 'boolean' ? obj.hasDeterministicBlocker : undefined;
+    typeof obj.hasDeterministicBlocker === 'boolean'
+      ? obj.hasDeterministicBlocker
+      : coreLoopCompleteOk === false
+        ? true
+        : undefined;
   const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
   return {
     verdict,
     summary: neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 500),
     scopeOk: obj.scopeOk !== false,
     antiBandAidOk: obj.antiBandAidOk !== false,
+    ...(coreLoopCompleteOk !== undefined ? { coreLoopCompleteOk } : {}),
     ...(hasDeterministicBlocker !== undefined ? { hasDeterministicBlocker } : {}),
-    issues,
+    issues:
+      coreLoopCompleteOk === false && issues.length === 0
+        ? ['子功能主业务闭环未写完整（coreLoopCompleteOk=false），请补齐契约声明的完整生命周期与运行时消费，禁止只交概览壳子']
+        : issues,
     ...(deferredFindings.length > 0 ? { deferredFindings } : {}),
   };
 }
@@ -1414,9 +1642,12 @@ export function buildScannerRolePrompt(opts: {
     opts.featureNode.consecPatchCount >= 2
       ? `4. **架构收敛警告**：该节点近期已连续打过 ${opts.featureNode.consecPatchCount} 次局部补丁！禁止再提琐碎布尔锁或局部防御小补丁；若问题仍根源于多源状态竞争，必须输出 \`"verdict": "NEEDS_ARCH_CONSOLIDATION"\` 请求阶段 ② 做状态减法重构，否则直接输出 \`"HEALTHY_NOOP"\`。`
       : '4. 若前端属于本节点或同模块邻卡职责（`webPaths` 非空），请优先审视肉眼可感知的交互闭环、状态可观测性、空态/错误态恢复、Zero-Stub 真闭环与 320px/375px 移动端及 6 主题一致性。',
-    '5. 严禁修改任何文件；请在回复末尾必须输出严格合法的 `<SCAN_REPORT_JSON>` 代码块：',
+    '5. **核心任务真用动线走查（JTBD / 反「概览型缝合怪」专项审计）**：除检查报错与异常边界外，必须模拟用户在该模块完成核心业务任务的端到端动线，对照五类功能原型（' +
+      FUNCTIONAL_ARCHETYPE_BASELINES.map((a) => `${a.label}：${a.mandatoryLoops[0]} + ${a.mandatoryLoops[1]}`).join('；') +
+      '）重点排查存量代码是否停留在「概览型半成品壳子」：(a) 只有摘要/列表展示，缺失详情钻取、编辑修改、取消/删除或筛选批量；(b) UI 暴露了配置/开关/策略，但后端调度或执行路径只读了一半或未区分实时配置与历史快照；(c) 触发动作后缺失实时分片进度、中止或下一步操作去向。凡发现此类基本功能未写完整的残缺项，在 finding 中标注 `"gapKind": "core_loop_incomplete"`。',
+    '6. 严禁修改任何文件；请在回复末尾必须输出严格合法的 `<SCAN_REPORT_JSON>` 代码块：',
     '<SCAN_REPORT_JSON>',
-    '{"verdict":"HEALTHY_NOOP | NEEDS_OPTIMIZATION | NEEDS_ARCH_CONSOLIDATION","healthScore":0-100,"summary":"简明中文结论","findings":[{"title":"问题标题","severity":"high|medium|low","surface":"ui_ux|cloud|host|tests|boundary","filePaths":["相对路径"],"evidence":"具体文件名/函数/行号实证","description":"根因与对用户的实际影响"}]}',
+    '{"verdict":"HEALTHY_NOOP | NEEDS_OPTIMIZATION | NEEDS_ARCH_CONSOLIDATION","healthScore":0-100,"summary":"简明中文结论","findings":[{"title":"问题标题","severity":"high|medium|low","surface":"ui_ux|cloud|host|tests|boundary","gapKind":"core_loop_incomplete|bug_boundary|ui_ux|arch_hotspot|test_gap","filePaths":["相对路径"],"evidence":"具体文件名/函数/行号实证","description":"根因与对用户的实际影响"}]}',
     '</SCAN_REPORT_JSON>',
   ].join('\n');
 }
@@ -1454,20 +1685,22 @@ export function buildArchitectRolePrompt(opts: {
     ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
     '### 阶段 ② 方案 Agent 职责与反微补丁守则（隔离沙箱只读设计，严禁改文件）',
     '1. 你可以自由使用 `read_file` 或只读检索命令确认函数签名与调用点，但**严禁修改、新建或删除任何文件**（Cloud 将执行确定性零变更校验）。',
-    '2. **单次仅收敛 1 个最高优根因主题（严禁把扫描发现的 2–3 个独立子特性一次性打包塞进同一轮实现！）**：基于阶段 ① 的真实诊断（上方 `scanReport.findings` 按 `0 .. N-1` 索引编号）与本轮微规格卡，精选**1 个最高价值、高内聚的根因改动切片**，在 `<PLAN_SPEC_JSON>` 中用 `"selectedFindingIndices": [0]` 明确标注本轮覆盖的 `findings` 下标，并将 `allowedFiles` 生产代码文件严格收敛到 **1–3 个具体源码文件**（硬上限 **<= 3 个生产文件**，严禁写裸目录前缀如 `foo/`，严禁单轮同时横跨 `host/` + `apps/cloud/` + `apps/web/` 三层；目标生产代码净增 `<= 300` 行，使阶段 ③ 能在 5–12 分钟内高质量交付）；**未被 `selectedFindingIndices` 选中的其余同切片问题将由 Cloud 在本阶段结束后立即自动去重入池，放心保持克制绝不丢单！**',
+    '2. **双轨深度方案机制（严禁做出横向摊大饼的「概览型缝合怪」！）**：',
+    '   - **轨道 A — 单切片原子修复（默认，用于独立 Bug / 单点边界缺陷）**：精选 `scanReport.findings` 中 **1 个最高优根因主题**（用 `"selectedFindingIndices": [0]` 标注），将 `allowedFiles` 收敛到 **1–3 个具体生产源码文件**（单轮不跨 `host + cloud + web` 三层，目标净增 `<= 300` 行），并在 `coreLoopChecklist` 中列明本切片必须写透的 2–4 条主业务闭环动作；未选中的独立问题由 Cloud 自动去重入池。',
+    '   - **轨道 B — 同沙箱有序子功能拆链 `epicSlices`（2–4 片，专用于用户主动提交的一句话大需求/大反馈，或扫描发现 `gapKind="core_loop_incomplete"` 的概览型半成品补全）**：当完整解决该诉求包含 **2–4 个紧耦合子功能**（或需打通 `后端协议/存储消费 → 前端列表/详情钻取/编辑取消 → 跨视图状态同步` 全链路）时，**绝对禁止把多个子功能硬塞进单轮写出 30% 浅层概览壳子，也禁止把核心配套动作砍掉留出半成品**！请在 `<PLAN_SPEC_JSON>` 中输出 `"epicSlices": [{"sliceId":"S1","title":"子功能1","goal":"具体职责","allowedFiles":["1-3个生产文件"],"coreLoopChecklist":["生命周期/运行时真消费/操作动线闭环项"],"targetedTests":["定向快测"]}, ...]`（最多 4 片，每片各自严守 1–3 个具体生产文件高专注度）。Cloud 将在**同一个隔离 Worktree** 内按 `S1 → S2 → ...` 顺序逐片执行 `③ 实现 ⇄ ④ 盲审 ⇄ ⑤ 快测` 把每一片 100% 写深写透，全部跑完后汇总为**唯一一张完整功能验收卡**！',
     mustConsolidate
       ? '3. **强制架构收敛模式**：当前节点已触发架构收敛阈值，必须将 `changeKind` 设为 `"arch_consolidation"`，做状态单一真相源归并/减法，严禁再叠加散装锁或局部补丁。'
       : '3. 准确分类 `changeKind`：修改生产前端界面/交互升级用 `"ui_ux"`，跨多模块架构收敛用 `"arch_consolidation"`，确定性后端/适配/边界缺陷用 `"bug_boundary"`，纯补齐测试覆盖用 `"test_gap"`。',
-    '4. 在 `antiBandAidCheck` 中写明为何本方案是根因修复；在 `sevenStateContract` 中锁定本次覆盖的七态边界；在 `zeroStubAudit` 中确认无假按钮/死入口；在 `siblingGuardCheck` 中明确如何避免破坏同模块邻卡不变量。',
+    '4. 在 `antiBandAidCheck` 中写明为何本方案是根因收敛与纵深闭环（非概览缝合）；在 `coreLoopChecklist`（及每个 `epicSlices[i].coreLoopChecklist`）中锁定主业务四闭环具体动作（对象增改查删/钻取、配置→运行时全消费点、触发→进度/取消→回执去向、关联视图联动）；在 `sevenStateContract` / `zeroStubAudit` / `siblingGuardCheck` 中锁定边界。',
     '5. 在 `targetedTests` 中仅给出 **Tier-1 `<10s` 模块级定向单测 / Fake-Timer 组件测试命令**（严禁要求运行全仓慢速 Playwright/浏览器 E2E）；注：测试文件与 `apps/web/src/styles/theme.css`（前端方案）会被 Cloud 自动放行。',
     ...(shouldRefineSynthesizedSpec
       ? [
           '6. **第三方/待精炼微规格卡落库**：当前节点微规格卡为自动推导初版，请在 `<PLAN_SPEC_JSON>` 之后顺带输出 `<MICRO_SPEC_BATCH_JSON>{"cards":[...]}</MICRO_SPEC_BATCH_JSON>`，结合真实源码把 `thresholdsAndErrors`、`sevenStateMatrix`、`zeroStubControls`、`tier1VerifyCommands` 细化为精确契约（Cloud 将持久化供后续邻卡复用）。',
         ]
       : []),
-    '7. 请在回复末尾必须输出严格合法的 `<PLAN_SPEC_JSON>`：',
+    '7. 请在回复末尾必须输出严格合法的 `<PLAN_SPEC_JSON>`（单切片可省略 `epicSlices`；多子功能完整需求请填写 `epicSlices`）：',
     '<PLAN_SPEC_JSON>',
-    `{"changeKind":"ui_ux | arch_consolidation | bug_boundary | test_gap","selectedFindingIndices":[0],"microSpecCardId":"${activeCard?.cardId || ''}","title":"方案标题","rootCause":"根因分析","antiBandAidCheck":"反微补丁论证","allowedFiles":["apps/..."],"nonGoals":["本轮明确不改动项"],"sevenStateContract":"涉及七态边界说明","zeroStubAudit":"控件端到端闭环核验（纯后端写 N/A）","siblingGuardCheck":"同模块邻卡护栏兼容说明","targetedTests":["pnpm --filter ..."]}`,
+    `{"changeKind":"ui_ux | arch_consolidation | bug_boundary | test_gap","selectedFindingIndices":[0],"microSpecCardId":"${activeCard?.cardId || ''}","title":"方案总标题","rootCause":"根因或完整需求目标","antiBandAidCheck":"反微补丁与反概览缝合论证","allowedFiles":["apps/..."],"coreLoopChecklist":["必须100%写透的主业务闭环动作1","动作2"],"nonGoals":["本轮明确不改动项"],"sevenStateContract":"涉及七态边界说明","zeroStubAudit":"控件端到端闭环核验（纯后端写 N/A）","siblingGuardCheck":"同模块邻卡护栏兼容说明","targetedTests":["pnpm --filter ..."],"epicSlices":[{"sliceId":"S1","title":"可选(2-4片时启用)：子功能切片1标题","goal":"子功能1完整职责","allowedFiles":["apps/..."],"coreLoopChecklist":["子功能1基本动作闭环"],"targetedTests":["pnpm --filter ..."]}]}`,
     '</PLAN_SPEC_JSON>',
   ].join('\n');
 }
@@ -1491,8 +1724,43 @@ export function buildImplementerRolePrompt(opts: {
   } | null;
   isResumedThread?: boolean;
   userFeedback?: UserFeedbackPipelineContext | null;
+  epicContext?: EpicSlicePromptContext | null;
 }): string {
   const isRework = opts.reworkRound > 0;
+  const activePlan = opts.epicContext
+    ? resolveActiveSlicePlanSpec(opts.planSpec, opts.epicContext.sliceIndex)
+    : opts.planSpec;
+  const epicBlock = opts.epicContext
+    ? [
+        `### 同沙箱多切片纵深交付进度（Epic 总目标：${neutralizeEmbeddedSlashCommands(opts.epicContext.epicTitle)} · 当前切片 \`${opts.epicContext.sliceId}\` [${opts.epicContext.sliceIndex + 1}/${opts.epicContext.totalSlices}]）`,
+        `- **当前子功能切片**：**${neutralizeEmbeddedSlashCommands(opts.epicContext.sliceTitle)}**`,
+        ...(opts.epicContext.completedSlices.length > 0
+          ? [
+              '- **本沙箱内已完成并通过盲审/快测的前序子切片（严禁回退、覆盖或破坏前序切片成果！）**：',
+              ...opts.epicContext.completedSlices.map(
+                (cs) =>
+                  `  - ✓ \`${cs.sliceId}\` ${neutralizeEmbeddedSlashCommands(cs.title)}（文件：${cs.touchedFiles.map((f) => `\`${f}\``).join(', ')}）— ${neutralizeEmbeddedSlashCommands(cs.summary).slice(0, 140)}`,
+              ),
+            ]
+          : []),
+        ...(opts.epicContext.upcomingSlices.length > 0
+          ? [
+              `- **后续将由流水线自动接续的子切片（本轮无需提前越界实现）**：${opts.epicContext.upcomingSlices.map((us) => `\`${us.sliceId}\` ${neutralizeEmbeddedSlashCommands(us.title)}`).join(' → ')}`,
+            ]
+          : []),
+        '',
+      ]
+    : [];
+  const coreLoopBlock =
+    activePlan.coreLoopChecklist && activePlan.coreLoopChecklist.length > 0
+      ? [
+          '### 本切片必须 100% 写深写透的主业务闭环清单（严禁交出只读概览壳子！）',
+          ...activePlan.coreLoopChecklist.map(
+            (item, idx) => `  ${idx + 1}. ${neutralizeEmbeddedSlashCommands(item)}`,
+          ),
+          '',
+        ]
+      : [];
   const microSpecBlock = formatMicroSpecContextMarkdown(
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
@@ -1523,11 +1791,13 @@ export function buildImplementerRolePrompt(opts: {
       '你正在复用上轮同一隔离分支的热上下文线程（无需重新通读全仓与无关规范），请直接围绕下方返工清单做精准微创修复并快速自测收口。',
       '',
       `### 白名单与边界提醒`,
-      `- 生产代码白名单（\`allowedFiles\`）：${opts.planSpec.allowedFiles.map((f) => `\`${f}\``).join(', ') || '（沿用上轮契约）'}`,
-      ...(opts.planSpec.nonGoals.length > 0
-        ? [`- 严禁触碰（\`nonGoals\`）：${opts.planSpec.nonGoals.map((g) => neutralizeEmbeddedSlashCommands(g)).join('；')}`]
+      `- 生产代码白名单（\`allowedFiles\`）：${activePlan.allowedFiles.map((f) => `\`${f}\``).join(', ') || '（沿用上轮契约）'}`,
+      ...(activePlan.nonGoals.length > 0
+        ? [`- 严禁触碰（\`nonGoals\`）：${activePlan.nonGoals.map((g) => neutralizeEmbeddedSlashCommands(g)).join('；')}`]
         : []),
       '',
+      ...epicBlock,
+      ...coreLoopBlock,
       ...(deferredTitles.length > 0
         ? [
             '### 本切片已分流至待修池的独立问题（本轮严禁顺手合并修改）',
@@ -1557,11 +1827,22 @@ export function buildImplementerRolePrompt(opts: {
     `【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer${isRework ? ` · 第 ${opts.reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS} 轮返工` : ''}) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `隔离分支：\`${opts.branchName || 'worktree'}\` · 功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
     '',
+    ...epicBlock,
     '### 阶段 ② 方案 Agent 批准的改动契约（严格遵守 `allowedFiles` 与 `nonGoals`）',
     '```json',
-    neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
+    neutralizeEmbeddedSlashCommands(
+      JSON.stringify(
+        {
+          ...activePlan,
+          epicSlices: undefined,
+        },
+        null,
+        2,
+      ),
+    ),
     '```',
     '',
+    ...coreLoopBlock,
     ...(userFeedbackBlock ? [userFeedbackBlock, ''] : []),
     ...(deferredTitles.length > 0
       ? [
@@ -1626,7 +1907,28 @@ export function buildReviewerRolePrompt(opts: {
     deltaChangedFiles: string[];
   } | null;
   userFeedback?: UserFeedbackPipelineContext | null;
+  epicContext?: EpicSlicePromptContext | null;
 }): string {
+  const activePlan = opts.epicContext
+    ? resolveActiveSlicePlanSpec(opts.planSpec, opts.epicContext.sliceIndex)
+    : opts.planSpec;
+  const epicReviewerBlock = opts.epicContext
+    ? [
+        `### 同沙箱多切片分步盲审上下文（Epic：${neutralizeEmbeddedSlashCommands(opts.epicContext.epicTitle)} · 当前验收切片 \`${opts.epicContext.sliceId}\` [${opts.epicContext.sliceIndex + 1}/${opts.epicContext.totalSlices}]）`,
+        `- 当前仅聚焦盲审子功能切片 **\`${opts.epicContext.sliceId}\`：${neutralizeEmbeddedSlashCommands(opts.epicContext.sliceTitle)}**（下方文件统计与 Diff 已限定为本切片相对前序切片基线的增量变更）。`,
+        ...(opts.epicContext.completedSlices.length > 0
+          ? [
+              `- 前序已通过验收切片（非本轮越界）：${opts.epicContext.completedSlices.map((cs) => `\`${cs.sliceId}\` ${neutralizeEmbeddedSlashCommands(cs.title)}`).join('；')}`,
+            ]
+          : []),
+        ...(opts.epicContext.upcomingSlices.length > 0
+          ? [
+              `- 后续计划切片（留待后续切片实施，严禁要求本切片提前跨界实现）：${opts.epicContext.upcomingSlices.map((us) => `\`${us.sliceId}\` ${neutralizeEmbeddedSlashCommands(us.title)}`).join(' → ')}`,
+            ]
+          : []),
+        '',
+      ]
+    : [];
   const microSpecBlock = formatMicroSpecContextMarkdown(
     opts.activeMicroSpecCard ?? opts.featureNode.microSpec,
     opts.siblingMicroSpecs,
@@ -1704,9 +2006,19 @@ export function buildReviewerRolePrompt(opts: {
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 当前总返工轮次：${opts.reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS}`,
     '你与阶段 ③ 修复 Agent 上下文完全隔离，仅依据下方「方案契约 + 微规格卡与邻卡护栏 + 真实 Git Diff」做独立双轴盲审。',
     '',
+    ...epicReviewerBlock,
     '### 批准的方案契约 (`<PLAN_SPEC_JSON>`)',
     '```json',
-    neutralizeEmbeddedSlashCommands(JSON.stringify(opts.planSpec, null, 2)),
+    neutralizeEmbeddedSlashCommands(
+      JSON.stringify(
+        {
+          ...activePlan,
+          epicSlices: undefined,
+        },
+        null,
+        2,
+      ),
+    ),
     '```',
     '',
     ...(userFeedbackBlock ? [userFeedbackBlock, ''] : []),
@@ -1737,7 +2049,7 @@ export function buildReviewerRolePrompt(opts: {
     '',
     '### 阶段 ④ 审核 Agent 四轴红线检查（隔离沙箱纯静态只读盲审，严禁改文件/跑测试）',
     '0. **纯静态盲审红线（严禁跑测试/编译！）**：本隔离 Worktree 采用 `skipSetupScript: true` 创建（未安装局部 `apps/web/node_modules`），你是**纯静态代码/Diff 盲审角色**，仅允许使用 `read_file` 或只读检索命令（`git diff` / `rg` / `Select-String`）核实上下文，**严禁执行 `vitest` / `tsc` / `pnpm test` / `pnpm typecheck` / `go test` 等测试或编译命令**（全部动态测试与类型检查均由阶段 ⑤ 测试 Agent 与 Gate 4 负责），且**严禁修改、新建或删除任何文件**（Cloud 将在阶段结束时对比全文件补丁 SHA-256 哈希，任何改动都会导致本轮直接中止）。注意：测试文件与前端方案配套的 `apps/web/src/styles/theme.css` 属于白名单合法配套，不判越界。',
-    '1. **契约与范围轴**：改动是否严格解决 `planSpec.rootCause`、遵守 `allowedFiles` 与 `nonGoals`？如为 `ui_ux` 方案，是否包含真实可见的前端生产组件改进（而非仅交测试文件）？',
+    '1. **契约、范围与子功能四闭环完备度轴（`coreLoopCompleteOk` · 严防概览型缝合怪）**：改动是否严格解决 `rootCause`、遵守 `allowedFiles` 与 `nonGoals`？若契约含 `coreLoopChecklist`，必须逐条核验该子功能的**主业务闭环（生命周期增改查删/钻取、配置→后端全消费点真实接通、触发→进度/取消→回执下一步动线）是否 100% 真实写透**！凡只画了只读概览壳子、配置只存库未消费、或漏掉 `coreLoopChecklist` 声明的基本操作，必须设 `"coreLoopCompleteOk": false`、`"hasDeterministicBlocker": true`、`"verdict": "REWORK"` 并在 `issues` 指明缺失的基本动作。如为 `ui_ux` 方案，必须包含真实可见的前端生产组件改进（禁仅交测试文件）。',
     '2. **微规格卡七态 / Zero-Stub / 邻卡护栏轴（严格限定在 `planSpec` 触及范围内）**：仅针对 `planSpec` 本次改动实际触及的入口与状态流核查七态边界与 Zero-Stub（是否存在未接线的假按钮/Stub、是否破坏同模块邻卡不变量）；**严禁要求本轮顺手实现本切片微规格卡中其他未触及子功能或上方已分流至待修池的独立问题**！',
     '3. **反微补丁与生命周期缺陷轴**：是否真正完成根因收敛而非叠加散装锁？重点审查 React `useEffect` 依赖数组（避免把 loading 状态放进依赖并同步 `setLoading(true)` 导致 cleanup 自取消、避免遗漏派生状态导致监听旧闭包泄漏）、异步竞态与内存/事件监听清理。',
     '4. **安全与边界轴**：是否违反 `AGENTS.md` 红线（Cloud 禁 `node:fs`、JSONB 需 `pgSafeJson`、IME 229、6 主题语义变量、320px/375px 移动端可达性、跨平台路径）？',
@@ -1747,7 +2059,7 @@ export function buildReviewerRolePrompt(opts: {
     '   - 若主方案扎实闭合，但你额外发现值得跟进的**次级并发边界、极端双失败场景或体验打磨建议**，请**不要因此判 `REWORK` 拖垮本轮**——直接判 `"verdict": "PASS"`、设 `"hasDeterministicBlocker": false`，并把这些次级发现填入 `"deferredFindings"`（最多 3 条，须附真实 `filePaths`），由云端自动沉淀进「待优化问题池」排期！',
     '   在回复末尾必须输出：',
     '<REVIEW_VERDICT_JSON>',
-    '{"verdict":"PASS | REWORK","scopeOk":true,"antiBandAidOk":true,"hasDeterministicBlocker":false,"summary":"审核结论摘要","issues":["仅当 REWORK 时填写 1-4 条确定性阻断问题与修改要求"],"deferredFindings":[{"title":"可选：次级边界问题标题","description":"具体场景与建议","evidence":"file.ts:123","filePaths":["真实相对路径"],"surface":"ui_ux|cloud|host|tests|boundary","severity":"medium"}]}',
+    '{"verdict":"PASS | REWORK","scopeOk":true,"antiBandAidOk":true,"coreLoopCompleteOk":true,"hasDeterministicBlocker":false,"summary":"审核结论摘要","issues":["仅当 REWORK 时填写 1-4 条确定性阻断问题与修改要求"],"deferredFindings":[{"title":"可选：次级边界问题标题","description":"具体场景与建议","evidence":"file.ts:123","filePaths":["真实相对路径"],"surface":"ui_ux|cloud|host|tests|boundary","severity":"medium"}]}',
     '</REVIEW_VERDICT_JSON>',
   ].join('\n');
 }
@@ -1763,11 +2075,16 @@ export function buildTesterRolePrompt(opts: {
   reworkRound: number;
   remainingTesterReworkRounds?: number;
   deferredSameSliceTitles?: ReadonlyArray<string>;
+  epicContext?: EpicSlicePromptContext | null;
 }): string {
+  const activePlan = opts.epicContext
+    ? resolveActiveSlicePlanSpec(opts.planSpec, opts.epicContext.sliceIndex)
+    : opts.planSpec;
   const activeCard = opts.activeMicroSpecCard ?? opts.featureNode.microSpec ?? null;
   const safeCommands = Array.from(
     new Set([
       ...opts.recommendedTestCommands,
+      ...(activePlan.targetedTests ?? []),
       ...(activeCard?.tier1VerifyCommands ?? []),
     ]),
   )
@@ -1794,17 +2111,27 @@ export function buildTesterRolePrompt(opts: {
   return [
     `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · Tier-1 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}（剩余独立测试返工预算：${remainingTesterBudget}/${MAX_TESTER_REWORK_ROUNDS}）`,
-    '',
-    '### 方案契约与本次触及文件（严格验收边界 · 严禁越界造红灯）',
-    `- 改动类型：\`${opts.planSpec.changeKind}\` — ${neutralizeEmbeddedSlashCommands(opts.planSpec.title)}`,
-    `- 本轮目标根因（\`rootCause\`）：${neutralizeEmbeddedSlashCommands(opts.planSpec.rootCause || opts.planSpec.title)}`,
-    `- 生产代码白名单（\`allowedFiles\` · 本轮唯一允许修复的生产文件）：${opts.planSpec.allowedFiles.length > 0 ? opts.planSpec.allowedFiles.map((f) => `\`${f}\``).join(', ') : '（以本次已改动生产文件为准）'}`,
-    ...(opts.planSpec.nonGoals.length > 0
+    ...(opts.epicContext
       ? [
-          `- 本轮明确排除项（\`nonGoals\` · 严禁为其编写失败红灯单测或借此触发 REWORK）：${opts.planSpec.nonGoals.map((g) => neutralizeEmbeddedSlashCommands(g)).join('；')}`,
+          `同沙箱多切片进度：当前测试切片 \`${opts.epicContext.sliceId}\` [${opts.epicContext.sliceIndex + 1}/${opts.epicContext.totalSlices}] — ${neutralizeEmbeddedSlashCommands(opts.epicContext.sliceTitle)}`,
         ]
       : []),
-    `- 七态边界：${neutralizeEmbeddedSlashCommands(opts.planSpec.sevenStateContract || '覆盖正常、空态、错误与边界路径')}`,
+    '',
+    '### 方案契约与本次触及文件（严格验收边界 · 严禁越界造红灯）',
+    `- 改动类型：\`${activePlan.changeKind}\` — ${neutralizeEmbeddedSlashCommands(activePlan.title)}`,
+    `- 本轮目标根因（\`rootCause\`）：${neutralizeEmbeddedSlashCommands(activePlan.rootCause || activePlan.title)}`,
+    `- 生产代码白名单（\`allowedFiles\` · 本轮唯一允许修复的生产文件）：${activePlan.allowedFiles.length > 0 ? activePlan.allowedFiles.map((f) => `\`${f}\``).join(', ') : '（以本次已改动生产文件为准）'}`,
+    ...(activePlan.coreLoopChecklist && activePlan.coreLoopChecklist.length > 0
+      ? [
+          `- 本切片必测主业务闭环（\`coreLoopChecklist\`）：${activePlan.coreLoopChecklist.map((c) => neutralizeEmbeddedSlashCommands(c)).join('；')}`,
+        ]
+      : []),
+    ...(activePlan.nonGoals.length > 0
+      ? [
+          `- 本轮明确排除项（\`nonGoals\` · 严禁为其编写失败红灯单测或借此触发 REWORK）：${activePlan.nonGoals.map((g) => neutralizeEmbeddedSlashCommands(g)).join('；')}`,
+        ]
+      : []),
+    `- 七态边界：${neutralizeEmbeddedSlashCommands(activePlan.sevenStateContract || '覆盖正常、空态、错误与边界路径')}`,
     `- 已改动文件：${opts.touchedFiles.map((f) => `\`${f}\``).join(', ')}`,
     '',
     ...(deferredTitles.length > 0
@@ -1843,7 +2170,18 @@ export function buildEvolverRolePrompt(opts: {
   touchedFiles: string[];
   totalAdditions: number;
   totalDeletions: number;
+  epicSliceReceipts?: ReadonlyArray<EpicSliceExecutionReceipt> | null;
 }): string {
+  const epicSummaryLines =
+    opts.epicSliceReceipts && opts.epicSliceReceipts.length >= 2
+      ? [
+          `- 同沙箱多切片纵深完成清单（共 ${opts.epicSliceReceipts.length} 个子功能切片，将合并生成一张完整功能验收卡）：`,
+          ...opts.epicSliceReceipts.map(
+            (r) =>
+              `  - \`${r.sliceId}\` [${r.status}] ${neutralizeEmbeddedSlashCommands(r.title)}（+${r.additions}/-${r.deletions} · 文件：${r.touchedFiles.join(', ') || r.allowedFiles.join(', ')}）`,
+          ),
+        ]
+      : [];
   return [
     `【6 角色多 Agent 自优化 · 阶段 ⑥ 反馈 Agent (Evolver · 轻量单轮总结沉淀) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)}`,
@@ -1852,6 +2190,7 @@ export function buildEvolverRolePrompt(opts: {
     '### 上游 5 角色结构化产物（无需再调用工具扫描全仓，直接基于下方材料一轮作答）',
     `- ① 扫描结论：${neutralizeEmbeddedSlashCommands(opts.scanReport?.summary || '已完成诊断')}`,
     `- ② 方案目标：${neutralizeEmbeddedSlashCommands(opts.planSpec?.title || '')}（类型：${opts.planSpec?.changeKind || 'bug_boundary'}，根因：${neutralizeEmbeddedSlashCommands(opts.planSpec?.rootCause || '')}）`,
+    ...epicSummaryLines,
     `- ④ 审核结论：${opts.reviewVerdict?.verdict || 'PASS'} — ${neutralizeEmbeddedSlashCommands(opts.reviewVerdict?.summary || '通过')}`,
     `- ⑤ 测试结论：${opts.testVerdict?.verdict || 'PASS'} — ${neutralizeEmbeddedSlashCommands(opts.testVerdict?.summary || '定向测试与四重门禁全绿')}`,
     `- 触及文件：${opts.touchedFiles.slice(0, 12).join(', ')}`,

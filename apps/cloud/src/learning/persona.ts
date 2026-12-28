@@ -41,6 +41,81 @@ export const GLOBAL_SCOPE_KEY = '__global__';
 export const PERSONAL_ASSISTANT_PREAMBLE_MARKER = '[CC-AGENT PERSONAL ASSISTANT PROFILE';
 const MAX_PREAMBLE_CHARS = 3200;
 
+export interface FunctionalArchetypeBaseline {
+  id:
+    | 'config_policy'
+    | 'async_queue_orchestration'
+    | 'review_feedback_card'
+    | 'list_drilldown_crud'
+    | 'cross_host_sync_io';
+  label: string;
+  triggerKeywords: readonly string[];
+  mandatoryLoops: readonly string[];
+}
+
+/**
+ * Single Source of Truth for the 5 high-frequency functional archetypes.
+ * Used across System 1 Turn-1 decomposition rules and System 2 Scanner/Architect/Reviewer prompts
+ * so one-sentence requests never degrade into overview-only shells missing basic actions.
+ */
+export const FUNCTIONAL_ARCHETYPE_BASELINES: ReadonlyArray<FunctionalArchetypeBaseline> = [
+  {
+    id: 'config_policy',
+    label: '配置与策略管理类',
+    triggerKeywords: ['配置', '策略', '设置', '开关', '轮转', '阈值', 'config', 'policy', 'setting'],
+    mandatoryLoops: [
+      '表单校验与推荐默认值回显',
+      '后端全部运行时/调度消费分支 100% 真实读取生效（禁只存库不消费）',
+      '明确区分新发起任务生效 vs 历史运行快照只读展示',
+      '支持修改、重置默认或停用/删除',
+    ],
+  },
+  {
+    id: 'async_queue_orchestration',
+    label: '异步队列与自动代办编排类',
+    triggerKeywords: ['队列', '代办', '管家', '定时', '批处理', '流水线', 'queue', 'drain', 'pipeline'],
+    mandatoryLoops: [
+      '队列总览与当前活跃项/分片实时进度可见',
+      '运行中随时支持暂停、取消或安全中止且不损毁已完成成果',
+      '单条失败记录真实根因并提供重试或跳过入口',
+      '执行完成后提供真实产出回执与一键跳转目标详情',
+    ],
+  },
+  {
+    id: 'review_feedback_card',
+    label: '审批、验收与问题反馈卡片类',
+    triggerKeywords: ['审批', '验收卡', '反馈', '待办卡', '工单', 'review', 'approval', 'feedback'],
+    mandatoryLoops: [
+      '首屏结构化展示核心问题/子功能完备度核对清单（禁只给笼统口号摘要）',
+      '支持展开真实证据（Unified Diff / 截图 / 分片测试回执）并按子模块筛选',
+      '支持一键采纳合入、附说明打回/驳回（落库防重复并反哺闭环）及安全丢弃',
+      '处置后同步刷新关联待修池、反馈单与顶部计数状态',
+    ],
+  },
+  {
+    id: 'list_drilldown_crud',
+    label: '列表管理与详情钻取类',
+    triggerKeywords: ['列表', '管理', '看板', '记录', '历史', '中心', 'list', 'dashboard', 'history'],
+    mandatoryLoops: [
+      '非只读概览壳：必含条目详情钻取（查看完整上下文而非仅列表标题）',
+      '写操作闭环：新建/触发、编辑调整、二次确认删除/归档或状态切换',
+      '多条目可用性：按关键状态筛选/搜索定位与批量高频处置',
+      '空态明确下一步引导、错误态局部可重试',
+    ],
+  },
+  {
+    id: 'cross_host_sync_io',
+    label: '跨端同步、导入导出与迁移类',
+    triggerKeywords: ['同步', '导入', '导出', '迁移', '备份', '升级', 'sync', 'import', 'export'],
+    mandatoryLoops: [
+      '幂等合并与增量保护（重跑不覆盖无关配置或脏工作区并发改动）',
+      '输入格式/体积/版本前置校验与清晰错误定位',
+      '部分成功/部分失败的逐项明细回执',
+      '一键回滚或安全恢复原状路径',
+    ],
+  },
+];
+
 const SECRET_PATTERNS: ReadonlyArray<{ re: RegExp; replacement: string }> = [
   // API keys / vendor tokens
   { re: /\b(?:sk|fk|pk|rk|ak)-[A-Za-z0-9_-]{12,}\b/g, replacement: '[REDACTED_API_KEY]' },
@@ -159,6 +234,35 @@ export const GLOBAL_FOUNDATIONAL_LEARNINGS: ReadonlyArray<GlobalFoundationalLear
     scope: 'global',
     category: 'expression_defect',
     kind: 'rule',
+    slug: 'expr-one-sentence-epic-requires-subfeature-tree-before-code',
+    title: '一句话/大需求隐含子功能纵深拆解树与四闭环逐片深写',
+    targetPath: '.agents/rules/expr-one-sentence-epic-requires-subfeature-tree-before-code.md',
+    problemSummary:
+      '用户用一句话或高层描述提完整需求时，AI 常在单轮把 4–7 个子功能横向平铺成各只有 30% 基本能力的“概览型缝合怪”（只画摘要卡、漏掉详情钻取/编辑撤回/运行时全消费点）。',
+    rootCause:
+      '单轮注意力与代码预算有限，跳过子功能拆解直接一锅端编码必然挤压每个子功能的主业务纵深；且错把外围异常边界当成核心功能完备度。',
+    fixSummary:
+      '凡含>=2个独立子功能的一句话/大需求(1.A)：首轮禁写浅层代码，先输出S1..Sn子功能树+每片主业务四闭环(全生命周期/运行时全消费/操作回执去向/视图联动)拍板；确认后按片顺序逐个100%写透。',
+    contentMarkdown: [
+      '# 人类表达缺陷转译：一句话/大需求 -> 先拆子功能纵深树拍板 (1.A)，再逐片把基本功能写透',
+      '',
+      '- **识别阈值（L0 vs L1）**：',
+      '  - **L0 单点直通**：局部 Bug 修复、明确文案/CSS 微调、单接口小改或例行部署，零停顿直接执行。',
+      '  - **L1 强制先拆树（`1.A` 模式）**：凡一句话新功能、完整业务模块、或展开后含 `>= 2` 个独立子功能且未给出细化规格时，**首轮严禁直接输出平铺概览式业务代码**！',
+      '- **首轮必交「子功能纵深拆解树」**：按依赖拆出 `S1 → S2 → ... → Sn`，为**每个子功能**列明主业务四闭环（而非只列窄屏/IME 套话）：',
+      '  1. **对象生命周期**：除创建/列表外，明确详情钻取内容、编辑/重配、取消/删除/归档、筛选或批量操作；',
+      '  2. **配置→运行时真消费**：每个 UI 配置/参数对应后端哪些全部消费分支，新任务与历史快照如何区分；',
+      '  3. **主操作动线**：触发 → 实时进度/中途可停 → 真实证据回执 → 不满意时的下一步入口；',
+      '  4. **跨视图状态联动**：关联列表、主工作台、计数徽章的同步刷新；并附上明确不做项（`Non-Goals`）与带 `(推荐)` 的分叉默认项。',
+      '- **拍板后连续分片深写**：用户确认后无需每片再停顿询问，但内部必须按 `S1 → Sn` 顺序**每次专注 1 个子功能把四闭环 100% 写透并过定向快测**，严禁单轮平铺半成品壳子；全部子功能骨肉写完后再统一收口六维防御边界。',
+    ].join('\n'),
+    baseConfidence: 97,
+    injectionTier: 'turn1_core',
+  },
+  {
+    scope: 'global',
+    category: 'expression_defect',
+    kind: 'rule',
     slug: 'expr-terse-ui-critique-means-holistic-sweep',
     title: '简短局部体验反馈指代同源根因与全站双端举一反三',
     targetPath: '.agents/rules/expr-terse-ui-critique-means-holistic-sweep.md',
@@ -184,16 +288,16 @@ export const GLOBAL_FOUNDATIONAL_LEARNINGS: ReadonlyArray<GlobalFoundationalLear
     title: '直觉式顶层目标表达隐含零多余配置与解耦闭环契约',
     targetPath: '.agents/rules/expr-high-level-goal-omits-defensive-boundaries.md',
     problemSummary:
-      '提出新需求或架构想法时，人类表达往往聚焦顶层愿景（如「内化到底层」「自动注入不需要再选」「这是两套系统」），默认省略了旧状态迁移、异常兜底与模块边界。',
+      '提出新需求或架构想法时，人类表达往往聚焦顶层愿景（如「内化到底层」「自动注入不需要再选」「这是两套系统」），默认省略了子功能完整动作、旧状态迁移、异常兜底与模块边界。',
     rootCause:
-      '自然语言沟通天然压缩前提条件；AI 若机械照字面实现，容易做出需要反复手选配置、系统职责耦合或缺乏兜底容错的“缝合怪”。',
+      '自然语言沟通天然压缩前提条件；AI 若机械照字面一轮平铺实现，容易做出子功能残缺、需要反复手选配置、系统职责耦合或缺乏兜底容错的“概览型缝合怪”。',
     fixSummary:
-      '遇到高层直觉式目标描述时，自动补全隐含工程契约：默认零多余手选配置、系统职责分层解耦、旧库/旧状态平滑自愈迁移、异常或配额耗尽自动兜底；仅在真实架构分叉时给出带推荐项的极简确认。',
+      '高层目标先按五类功能原型补齐隐含子功能与零多余配置/分层解耦/旧状态平滑迁移契约；多子功能需求走1.A先列拆解树拍板，再逐片写透主闭环与异常兜底。',
     contentMarkdown: [
-      '# Human Expression Translation: High-Level Vision -> Zero-Friction Decoupled Contract',
+      '# Human Expression Translation: High-Level Vision -> Deep Sub-Features & Zero-Friction Contract',
       '',
-      '- When the user states a concise architectural or UX goal without spelling out edge cases, automatically infer the implicit engineering contract: zero redundant manual pickers, clean layered decoupling, idempotent migration of legacy data, and graceful offline/quota fallback.',
-      '- Surface <= 5 concise bullets with recommended defaults ONLY when a genuine product fork exists; never build a literal incomplete "stitch-monster" first draft.',
+      '- When the user states a concise architectural or UX goal, infer the complete engineering contract: zero redundant manual pickers, clean layered decoupling, full runtime consumption of every exposed setting, idempotent migration of legacy data, and graceful offline/quota fallback.',
+      '- If the goal spans `>= 2` sub-features, NEVER dump a single-turn overview "stitch-monster": present the `S1..Sn` sub-feature tree + per-slice 4-loop core actions (with recommended defaults) for 1-turn approval (`1.A`), then implement each sub-feature to 100% functional depth sequentially.',
     ].join('\n'),
     baseConfidence: 94,
   },
@@ -224,28 +328,26 @@ export const GLOBAL_FOUNDATIONAL_LEARNINGS: ReadonlyArray<GlobalFoundationalLear
     category: 'defect_guardrail',
     kind: 'rule',
     slug: 'guardrail-anti-stitch-monster-preflight',
-    title: '防「缝合怪」前置五维边界纠偏护栏',
+    title: '防「概览型缝合怪」子功能纵深拆解与五维前置护栏',
     targetPath: '.agents/rules/guardrail-anti-stitch-monster-preflight.md',
     problemSummary:
-      '高层直觉式快速下发新功能需求时，常在首轮省略移动端降级、异常失败态、多机落盘归属、权限审核、七态完整度与零假控件约束，导致 V1 交付后进入多轮修补。',
+      '一句话大需求未拆解就直接一轮平铺写代码，导致每个子功能都只写出概览卡片而缺失详情钻取、编辑撤回、配置全链路生效等基本可用性，再叠加零散边界补丁沦为概览型缝合怪。',
     rootCause:
-      '快速推进产品想法时容易聚焦主路径 Happy Path，AI 若直接盲目开写会把隐含边界做成零散补丁或渲染未闭环的死按钮。',
+      '混淆了“外围异常防御边界”与“核心业务纵深拆解”，单轮强行交付全貌导致每个子功能注意力与代码预算严重稀释。',
     fixSummary:
-      '小改动直行；新项目/新模块开工前用≤5行补齐多机归属、320/375px降级、失败重试、回退与存储上限，并执行七态完备与零假控件(未闭环入口隐藏不渲染)约束。',
+      '小修直行；含>=2子功能需求必走1.A先对齐S1..Sn拆解树与五类原型四闭环(全生命周期/运行时真消费/操作动线/联动)+五维边界，确认后逐片100%写透并守卫七态零假控件。',
     contentMarkdown: [
-      '# Proactive Guardrail: Anti-Stitch-Monster 5-Boundary, 7-State & Zero-Stub Pre-Flight',
+      '# Proactive Guardrail: Anti-Overview-Stitch-Monster Sub-Feature Tree (1.A), 5 Archetypes & 7-State Pre-Flight',
       '',
-      '- Stay completely silent and execute directly on small bug fixes, explicit copy/CSS tweaks, or routine deploys.',
-      '- ONLY when starting a new project, new major feature, or broad UI overhaul with underspecified boundaries, pause briefly before coding and surface at most 5 concise bullets with recommended defaults:',
-      '  1. Target host / account / environment ownership (when multiple machines or pools exist)',
-      '  2. Mobile (`320px`/`375px`) & touch/IME degradation behavior',
-      '  3. Failure / offline / rate-limit / empty-state recovery UX',
-      '  4. Undo, rollback, or return-trip switch behavior',
-      '  5. Long-term memory, disk, or pagination bounds',
-      '- **Zero-Stub DOM Iron Law**: Never render unclosed placeholder buttons, fake tabs, or `"Coming soon"` no-ops in production views—hide future-slice controls completely until end-to-end wired.',
-      '- **7-State UI Coverage**: Cover `Empty`, `Loading`, `Ready`, `Optimistic/Streaming` (`0-150ms` silent lock / `150ms-5s` inline stage / `>5s` escape hatch + zero-loss draft restore), `Offline-Queued`, `Error-Recoverable`, and `Guarded/Disabled` where applicable.',
+      '- **L0 Direct Execution**: Stay silent and execute directly on small bug fixes, explicit copy/CSS tweaks, single-endpoint fixes, or routine deploys.',
+      '- **L1 Mandatory Sub-Feature Tree Before Code (`1.A` for `>= 2` Sub-Features / 1-Sentence Epics)**: Pause before writing business code and present a compact `S1 → Sn` Sub-Feature Breakdown Tree + explicit `Non-Goals` + recommended defaults:',
+      '  - **4-Loop Basic Functionality per Sub-Feature**: (1) Full object lifecycle (create + list + detail drill-down + edit + cancel/delete + filter/batch), (2) UI config -> 100% backend runtime consumer wiring (distinguishing live config vs historical snapshots), (3) Trigger -> live progress/cancel -> concrete receipt -> next-step action, (4) Cross-view state sync.',
+      '  - **5 Functional Archetype Baselines**: Auto-expand mandatory basic actions for ① Config/Policy, ② Async Queue/Auto-Drain, ③ Review/Feedback Cards, ④ List/Drill-down CRUD, and ⑤ Cross-Host Sync/Import-Export.',
+      '  - **5-Boundary Check**: Target host/account ownership, `320px`/`375px` touch/IME parity, failure/quota recovery, undo/return-trip, and pagination/disk bounds.',
+      '- **Sequential Full-Depth Delivery**: Once approved, execute `S1 → Sn` sequentially without re-pausing—finishing 100% of each slice’s 4-loop core actions + `<10s` Tier-1 tests before starting the next slice. Never dump shallow overview shells.',
+      '- **Zero-Stub DOM & 7-State UI**: Never render unclosed placeholder buttons/tabs; cover `Empty / Loading / Ready / Optimistic-Streaming / Offline-Queued / Error-Recoverable / Guarded` cleanly.',
     ].join('\n'),
-    baseConfidence: 94,
+    baseConfidence: 96,
     injectionTier: 'turn1_core',
   },
   {
@@ -340,30 +442,34 @@ export const GLOBAL_FOUNDATIONAL_LEARNINGS: ReadonlyArray<GlobalFoundationalLear
     contentMarkdown: [
       '---',
       'name: personal-preflight-coach',
-      'description: Run personal pre-flight scenarios, Non-Goals pairing, benchmark checks, and 5-boundary audits. Use when starting a new project or major feature.',
-      'argument-hint: "准备启动什么新项目、新功能或大改版？（选填）"',
+      'description: Run 1.A sub-feature decomposition trees, 5-archetype completeness checks, Non-Goals, and 5-boundary audits. Use when starting a project or multi-part feature.',
+      'argument-hint: "准备启动什么新项目、一句话大需求或大改版？（选填）"',
       '---',
       '',
-      '# Personal Pre-Flight Coach (Anti-Stitch-Monster)',
+      '# Personal Pre-Flight Coach (Anti-Overview-Stitch-Monster & 1.A Decomposition)',
       '',
-      'Use this playbook before coding any new project, major feature, or UI/architecture overhaul.',
+      'Use this playbook before coding any new project, one-sentence epic, major feature (`>= 2` sub-features), or UI/architecture overhaul.',
       '',
-      '## 1. Scenario, Non-Goals & Benchmark Alignment',
-      '1. Enumerate the 3–5 core end-to-end user scenarios (`UC`: happy path + return-trip/recovery path) paired with explicit Non-Goals (`B`: what is strictly out of scope to block scope creep).',
-      '2. Compare edge-case UX against mature benchmarks (Codex Desktop, T3Code, Orca, Linear) before inventing custom patterns.',
+      '## 1. Sub-Feature Depth Tree (`1.A`) & 5 Archetype Completeness (Before Writing Code)',
+      '1. **Never Dump Single-Turn Overview Shells**: Decompose the request into ordered vertical slices (`S1 → S2 → ... → Sn`), paired with explicit Non-Goals (`B`) and mature benchmark alignment (Codex Desktop, T3Code, Orca, Linear).',
+      '2. **4-Loop Core Completeness per Sub-Feature**:',
+      '   - **Lifecycle**: Create + List + Detail drill-down + Edit/Reconfigure + Cancel/Delete/Archive + Filter/Batch.',
+      '   - **Config -> Runtime Truth**: Every UI option wired 100% to DB and all backend runtime consumers (separating live settings from historical snapshots).',
+      '   - **Action Closure**: Trigger -> live progress & cancel -> concrete evidence receipt -> next-step recovery/navigation.',
+      '   - **Cross-View Sync**: Sibling panels, badges, and counters update coherently.',
+      '3. **5 Functional Archetypes Check**: Verify mandatory actions for Config/Policy, Async Queue/Auto-Drain, Review/Feedback Cards, List/Drill-down CRUD, and Cross-Host Sync/IO.',
       '',
       '## 2. 5-Boundary Blind-Spot Check (Keep Concise <= 5 Bullets)',
       '1. **Target Ownership**: Which host, environment, or account owns state when multiple machines/subscriptions exist?',
       '2. **Dual-Viewport**: How does this degrade cleanly at `375px` and `320px` touch viewports without text clutter?',
       '3. **Failure & Quota Bounds**: What happens on offline, 5xx, rate-limit, empty state, or malformed data? Provide retry buttons.',
-      '4. **Additive Preservation & Zero-Stub**: Inventory existing controls/themes so redesigns never accidentally delete high-frequency buttons, and hide unimplemented future controls instead of rendering dead stubs.',
+      '4. **Additive Preservation & Zero-Stub**: Inventory existing controls/themes additively and hide unimplemented future controls completely.',
       '5. **Resource & Growth Limits**: Enforce pagination, retention/TTL, and low-RAM build/deploy hygiene (`<512MB` VPS safe).',
       '',
-      '## 3. Execution Discipline',
-      '- Propose recommended defaults so the user can approve in 1 turn.',
-      '- For multi-slice builds, follow `micro-spec-and-tiered-verification` (batch 7-state micro-specs per milestone, verify each slice via `<10s` targeted tests + review, batch full browser E2E at milestone checkpoints).',
-      '- For visual overhauls, present 2–3 layout/aesthetic options before full coding.',
-      '- Check `git status -sb` before editing; isolate unrelated slices cleanly.',
+      '## 3. Execution Discipline (`1.A` Approval -> Sequential Slice-by-Slice Depth)',
+      '- Present the `S1..Sn` tree + 4-loop actions + recommended defaults so the user approves in 1 turn.',
+      '- After approval, execute `S1 → Sn` sequentially without pausing between slices—completing 100% of each sub-feature’s core actions + `<10s` Tier-1 tests before moving to the next slice.',
+      '- Check `git status -sb` before editing; preserve unrelated concurrent dirty files.',
     ].join('\n'),
     baseConfidence: 95,
     injectionTier: 'on_demand_skill',
@@ -627,11 +733,11 @@ export function buildPersonalAssistantWirePreamble(
   const expressionDefects = activeGlobal
     .filter((it) => it.category === 'expression_defect')
     .sort(sortBySignal)
-    .slice(0, 4);
+    .slice(0, 5);
   const guardrails = activeGlobal
     .filter((it) => it.category === 'defect_guardrail')
     .sort(sortBySignal)
-    .slice(0, 4);
+    .slice(0, 5);
   const skills = activeGlobal
     .filter((it) => it.category === 'portable_skill' || it.kind === 'skill')
     .sort(sortBySignal)
@@ -677,7 +783,7 @@ export function buildPersonalAssistantWirePreamble(
     lines.push(
       '',
       '## Tiered Proactive Blind-Spot Guardrails (分级主动纠偏)',
-      '- Execute small fixes directly; on new features/redesigns/dirty-tree deploys check the 6-Boundary Gate: (1) quota/failure rotation & auto-return, (2) disconnect/restart self-heal, (3) empty/concurrent/zero-loss idempotency, (4) IME/JSONB/slash-hijack safety, (5) 1280px & 320/375px parity, (6) honest receipt & revert.',
+      '- L0 small fixes: execute directly. L1 (`>=2` sub-features / 1-sentence epic): output `S1..Sn` Sub-Feature Tree + 4-Loop Core Actions (lifecycle/runtime-truth/action-receipt/view-sync) for 1.A approval BEFORE coding, then implement slice-by-slice to 100% depth (never 1-turn overview shells) + check 6-Boundary Gate: (1) quota/failure rotation & auto-return, (2) disconnect/restart self-heal, (3) empty/concurrent/zero-loss idempotency, (4) IME/JSONB/slash-hijack safety, (5) 1280px & 320/375px parity, (6) honest receipt & revert.',
     );
     for (const gr of guardrails) {
       const summary = neutralizeEmbeddedSlashCommands(gr.fixSummary || gr.title)

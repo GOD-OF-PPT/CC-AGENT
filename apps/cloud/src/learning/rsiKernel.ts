@@ -432,7 +432,7 @@ export function compileStageAwareAssistantPreamble(
     '## Tiered Proactive Blind-Spot Guardrails (分级主动纠偏)',
     guardPick.core,
     100,
-    '- Execute small fixes directly; on new features/redesigns/dirty-tree deploys check the 6-Boundary Gate: (1) quota/failure rotation & auto-return, (2) disconnect/restart self-heal, (3) empty/concurrent/zero-loss idempotency, (4) IME/JSONB/slash-hijack safety, (5) 1280px & 320/375px parity, (6) honest receipt & revert.',
+    '- L0 small fixes: execute directly. L1 (`>=2` sub-features / 1-sentence epic): output `S1..Sn` Sub-Feature Tree + 4-Loop Core Actions for 1.A approval BEFORE coding, then build slice-by-slice to 100% depth + 6-Boundary Gate: (1) quota/failure rotation & auto-return, (2) disconnect/restart self-heal, (3) empty/concurrent/zero-loss idempotency, (4) IME/JSONB/slash-hijack safety, (5) 1280px & 320/375px parity, (6) honest receipt & revert.',
   );
 
   // Enforce Level 1 core character budget before adding dynamic domain-triggered items

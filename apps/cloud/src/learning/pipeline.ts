@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import {
+  FUNCTIONAL_ARCHETYPE_BASELINES,
   redactLearningSecrets,
+  type FunctionalArchetypeBaseline,
   type LearningCategory,
   type LearningEvidenceItem,
   type LearningScope,
@@ -15,6 +17,7 @@ export type EpisodeSignalType =
   | 'review_rejection'
   | 'executor_override'
   | 'workflow_preference'
+  | 'shallow_decomposition_followup'
   | 'correlated_arc';
 
 export type EpisodeSourceKind =
@@ -66,6 +69,8 @@ export interface CleanedDialogueTurn {
   isAestheticCritique: boolean;
   isWorkflowDirective: boolean;
   isFrustrationOrAbort: boolean;
+  isFunctionalGapFollowup: boolean;
+  matchedArchetypeIds?: Array<FunctionalArchetypeBaseline['id']>;
   signalTypeOverride?: EpisodeSignalType;
   slashCommands: string[];
   referencedFiles: string[];
@@ -157,6 +162,29 @@ const WORKFLOW_DIRECTIVE_RE =
 
 const FRUSTRATION_ABORT_RE =
   /(?:算了你别弄了|总是搞错|简直粗制滥造|你真的认真做了|简直|非常难用|完全不方便|完全不对|排版全乱了|乱七八糟|缝合怪|停止向总控发任务)/i;
+
+/**
+ * Detects post-delivery usability critiques & follow-up requests filling in basic sub-feature loops
+ * that were omitted when an initial 1-sentence/epic requirement was dumped as an overview stitch-monster
+ * (missing detail drill-down, edit/delete/cancel, runtime config consumption, or batch/filter actions).
+ */
+export const SHALLOW_DECOMPOSITION_FOLLOWUP_RE =
+  /(?:概览型.*缝合怪|没有进行细致拆分|需求没有.*拆分|基本功能没有.*完整|基本功能.*没写|只做了.*(?:概览|展示|壳子|一半)|半成品|只能看(?:不能|没法)|看不了详情|没有详情|点不进去|改不了|删不了|取消不了|不能(?:修改|编辑|删除|取消|撤回|筛选|搜索|批量|钻取)|没法(?:修改|编辑|删除|取消|撤回|看详情|批量)|配置?(?:了|完|好)?.*(?:没生效|不起作用|没按这个走|后端没读)|还要补(?:上|齐).*(?:详情|编辑|修改|删除|取消|批量|筛选)|漏了.*(?:详情|编辑|修改|删除|取消|批量|运行时生效))/i;
+
+const CONSTRUCTIVE_CORE_LOOP_ADDON_RE =
+  /^(?:再|顺便|另外|还需要|这里还要|还要|请再|帮我再)?(?:补上|加上|补齐|增加|支持一下|做一下).{0,18}(?:详情|编辑|修改|删除|取消|撤回|暂停|重试|批量|筛选|搜索|回滚|生效)/i;
+
+export function inferMatchedArchetypeIds(text: string): Array<FunctionalArchetypeBaseline['id']> {
+  if (!text) return [];
+  const low = text.toLowerCase();
+  const out: Array<FunctionalArchetypeBaseline['id']> = [];
+  for (const arch of FUNCTIONAL_ARCHETYPE_BASELINES) {
+    if (arch.triggerKeywords.some((kw) => low.includes(kw.toLowerCase()))) {
+      out.push(arch.id);
+    }
+  }
+  return out;
+}
 
 const FILE_REF_RE =
   /(?:[\w.-]+\/)+[\w.-]+\.(?:ts|tsx|js|jsx|mjs|go|css|md|json|yaml|yml|toml|sh|sql)\b/g;
@@ -327,6 +355,14 @@ export function cleanDialogueTurns(rawTurns: ReadonlyArray<RawDialogueTurn>): {
       raw.role === 'user' && !isAckOrDeploy && WORKFLOW_DIRECTIVE_RE.test(humanIntentText);
     const isFrustrationOrAbort =
       raw.role === 'user' && FRUSTRATION_ABORT_RE.test(humanIntentText);
+    const isFunctionalGapFollowup =
+      raw.role === 'user' &&
+      !isAckOrDeploy &&
+      (raw.signalTypeOverride === 'shallow_decomposition_followup' ||
+        SHALLOW_DECOMPOSITION_FOLLOWUP_RE.test(humanIntentText) ||
+        CONSTRUCTIVE_CORE_LOOP_ADDON_RE.test(humanIntentText));
+    const matchedArchetypeIds =
+      raw.role === 'user' ? inferMatchedArchetypeIds(humanIntentText) : [];
 
     turns.push({
       index: i,
@@ -340,13 +376,15 @@ export function cleanDialogueTurns(rawTurns: ReadonlyArray<RawDialogueTurn>): {
       harness: raw.harness ?? '',
       model: raw.model ?? '',
       humanIntentText,
-      ...(logDigest ? { logDigest } : {}),
+      ...(logDigest ? { logDigest: logDigest } : {}),
       hadSecret,
       isAckOrDeploy,
       isCorrection,
       isAestheticCritique,
       isWorkflowDirective,
       isFrustrationOrAbort,
+      isFunctionalGapFollowup,
+      ...(matchedArchetypeIds.length > 0 ? { matchedArchetypeIds } : {}),
       signalTypeOverride: raw.signalTypeOverride,
       slashCommands: Array.from(new Set(slashCommands)),
       referencedFiles,
@@ -405,6 +443,15 @@ const CLUSTER_RULES: ReadonlyArray<ClusterRuleDef> = [
     ],
   },
   // Global Human Expression Defects & Implicit Intent Translation
+  {
+    scope: 'global',
+    category: 'expression_defect',
+    slug: 'expr-one-sentence-epic-requires-subfeature-tree-before-code',
+    patterns: [
+      SHALLOW_DECOMPOSITION_FOLLOWUP_RE,
+      /(?:一句话需求|大需求.*拆分|完整需求.*拆分|概览型|子功能.*可用性|基本功能.*完整|先拆.*子功能)/i,
+    ],
+  },
   {
     scope: 'global',
     category: 'expression_defect',
@@ -771,6 +818,7 @@ export function correlateInteractionArcs(
       hadSecret: boolean;
       maxWeight: number;
       extraWeight: number;
+      functionalGapCount: number;
       signalType: EpisodeSignalType;
       firstTurn: CleanedDialogueTurn;
       lastTurn: CleanedDialogueTurn;
@@ -781,6 +829,10 @@ export function correlateInteractionArcs(
     const flushCurrent = () => {
       if (!current) return;
       const interventionCount = current.interventions.length;
+      const isShallowDecompArc =
+        current.signalType === 'shallow_decomposition_followup' ||
+        current.functionalGapCount >= 2 ||
+        (current.functionalGapCount >= 1 && SHALLOW_DECOMPOSITION_FOLLOWUP_RE.test([current.initialGoal, ...current.interventions].join(' ')));
       const combinedText = [
         current.initialGoal,
         ...current.interventions,
@@ -796,10 +848,21 @@ export function correlateInteractionArcs(
       const isCcAgent = isCcAgentProjectName(projName);
 
       const clusters = classifyArcClusters(combinedText, current.hadSecret, isCcAgent);
+      if (
+        isShallowDecompArc &&
+        !clusters.some((c) => c.slug === 'expr-one-sentence-epic-requires-subfeature-tree-before-code')
+      ) {
+        clusters.unshift({
+          scope: 'global',
+          category: 'expression_defect',
+          slug: 'expr-one-sentence-epic-requires-subfeature-tree-before-code',
+        });
+      }
       const totalWeight = Math.min(
         10,
         current.maxWeight +
           current.extraWeight +
+          (isShallowDecompArc ? 2 : 0) +
           (interventionCount >= 3 ? 2 : interventionCount >= 2 ? 1 : 0) +
           (current.hadSecret ? 2 : 0),
       );
@@ -858,8 +921,9 @@ export function correlateInteractionArcs(
         categoryHint: primary.category,
         clusterKey: primary.slug,
         secondaryClusters: clusters.slice(1),
-        signalType:
-          interventionCount >= 2 && current.signalType === 'user_correction'
+        signalType: isShallowDecompArc
+          ? 'shallow_decomposition_followup'
+          : interventionCount >= 2 && current.signalType === 'user_correction'
             ? 'correlated_arc'
             : current.signalType,
         signalWeight: totalWeight,
@@ -909,43 +973,61 @@ export function correlateInteractionArcs(
           ? 5
           : turn.signalTypeOverride === 'mid_turn_steer' ||
               turn.signalTypeOverride === 'interrupt_redirect' ||
-              turn.signalTypeOverride === 'review_rejection'
+              turn.signalTypeOverride === 'review_rejection' ||
+              turn.signalTypeOverride === 'shallow_decomposition_followup'
             ? 4
             : turn.isFrustrationOrAbort
               ? 4
-              : turn.isCorrection || turn.isAestheticCritique
+              : turn.isFunctionalGapFollowup
                 ? 3
-                : turn.isWorkflowDirective || turn.signalTypeOverride === 'executor_override'
-                  ? 2
-                  : 1;
+                : turn.isCorrection || turn.isAestheticCritique
+                  ? 3
+                  : turn.isWorkflowDirective || turn.signalTypeOverride === 'executor_override'
+                    ? 2
+                    : 1;
 
       const turnSignalType: EpisodeSignalType =
         turn.signalTypeOverride ??
-        (turn.isCorrection || turn.isAestheticCritique || turn.isFrustrationOrAbort
-          ? 'user_correction'
-          : turn.isWorkflowDirective
-            ? 'workflow_preference'
-            : 'user_correction');
+        (turn.isFunctionalGapFollowup && SHALLOW_DECOMPOSITION_FOLLOWUP_RE.test(turn.humanIntentText)
+          ? 'shallow_decomposition_followup'
+          : turn.isCorrection || turn.isAestheticCritique || turn.isFrustrationOrAbort
+            ? 'user_correction'
+            : turn.isWorkflowDirective
+              ? 'workflow_preference'
+              : 'user_correction');
 
-      // Decide whether this user turn continues the current causal arc (follow-up correction within <= 6 turns)
+      // Decide whether this user turn continues the current causal arc (follow-up correction or core-loop patch within <= 10 turns)
       const continuesArc =
         current !== null &&
-        current.interventions.length < 5 &&
-        turn.index - current.lastTurn.index <= 8 &&
+        current.interventions.length < 6 &&
+        turn.index - current.lastTurn.index <= 10 &&
         (turn.isCorrection ||
           turn.isAestheticCritique ||
           turn.isFrustrationOrAbort ||
+          turn.isFunctionalGapFollowup ||
           Boolean(turn.signalTypeOverride));
 
       if (continuesArc && current) {
         current.interventions.push(turn.humanIntentText.slice(0, 220));
         current.maxWeight = Math.max(current.maxWeight, turnWeight);
+        if (turn.isFunctionalGapFollowup) {
+          current.functionalGapCount += 1;
+          if (
+            current.functionalGapCount >= 2 ||
+            SHALLOW_DECOMPOSITION_FOLLOWUP_RE.test(turn.humanIntentText)
+          ) {
+            current.signalType = 'shallow_decomposition_followup';
+          }
+        }
         if (turn.signalTypeOverride) current.signalType = turn.signalTypeOverride;
         if (turn.hadSecret) current.hadSecret = true;
         for (const f of turn.referencedFiles) current.touchedFiles.add(f);
         current.lastTurn = turn;
       } else {
         flushCurrent();
+        const directShallowCritique =
+          turn.signalTypeOverride === 'shallow_decomposition_followup' ||
+          SHALLOW_DECOMPOSITION_FOLLOWUP_RE.test(turn.humanIntentText);
         current = {
           initialGoal: turn.humanIntentText.slice(0, 260),
           agentAttempt: '',
@@ -956,6 +1038,7 @@ export function correlateInteractionArcs(
           hadSecret: turn.hadSecret,
           maxWeight: turnWeight,
           extraWeight: 0,
+          functionalGapCount: directShallowCritique ? 1 : 0,
           signalType: turnSignalType,
           firstTurn: turn,
           lastTurn: turn,

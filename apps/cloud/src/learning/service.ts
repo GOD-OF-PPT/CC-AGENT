@@ -158,8 +158,10 @@ import {
 } from './persona.js';
 import {
   distillCorrelatedArcs,
+  inferMatchedArchetypeIds,
   isSystemWakeupOrProbeNoise,
   runDialogueCleaningAndDistillation,
+  SHALLOW_DECOMPOSITION_FOLLOWUP_RE,
   type CleaningPipelineStats,
   type ClusterDistillationUpdate,
   type CorrelatedLearningArc,
@@ -691,6 +693,12 @@ export interface LearningSignalsSummary {
   boundaryOmissionSignals: Array<{
     taskId: string | null;
     excerpt: string;
+    createdAt: string;
+  }>;
+  shallowDecompositionSignals?: Array<{
+    taskId: string | null;
+    excerpt: string;
+    archetypeIds: string[];
     createdAt: string;
   }>;
   acceptanceRejections: Array<{
@@ -4925,7 +4933,9 @@ export class LearningAndEvolutionService {
       '## 严格执行纪律（防 SkillFlow 碎片化）',
       '1. **REVISE / MERGE 严格优先于 CREATE**：先对照下方「已有记忆清单」。若某批物料反映的是既有记忆的新实证、补充边界或同类表达，**必须复用原 `slug` 修订（系统会自动保留版本树快照支持回滚）**，严禁制造碎片化重复规则（全局首轮常驻槽位严格受限，超额会自动降级为按需挂载）。',
       '2. **高信噪比抽象**：将多条相似物料归纳为 **1～4 条**高复用、可执行的新规则或技能（严禁为单次具体业务的临时修复单独建规则）。',
-      '3. **重点专项训练 — 识别功能细节遗漏与边界漏洞模式**：针对「第一轮只做了单点正常路径，后续轮次用户追问指出缺失兜底、轮转、断连、空态、并发、窄屏或状态回执」的多轮因果弧，提炼可复用的边界查漏规律写入 `expression_defect` 或 `defect_guardrail`。',
+      '3. **重点专项训练 — 识别两类系统性根因模式（严禁拆成零散单点小补丁）**：',
+      '   - **模式 A（首轮拆解不足导致概览型缝合怪 · `shallow_decomposition_followup`）**：针对「用户首轮提了一句话/大需求，AI 单轮平铺交出浅层概览壳子，随后用户连续多轮追补“看不到详情 / 改不了 / 取消不了 / 配了后端没真生效 / 缺筛选批量”」的因果弧，必须将其归纳为**对应业务原型（配置策略 / 异步队列代办 / 审批反馈卡 / 列表钻取 / 跨端同步）的首轮必拆子功能与主业务四闭环规则**（优先 `REVISE` 更新 `expr-one-sentence-epic-requires-subfeature-tree-before-code` 或 `guardrail-anti-stitch-monster-preflight`，或沉淀可复用原型技能）。',
+      '   - **模式 B（功能细节遗漏与异常边界漏洞）**：针对「第一轮只做了单点正常路径，后续轮次追问指出缺失兜底、轮转、断连、空态、并发、窄屏或状态回执」的因果弧，提炼可复用的边界查漏规律写入 `expression_defect` 或 `defect_guardrail`。',
       '4. **底座记忆分类标准（重点洗炼个人经验与人类表达缺陷）**：',
       '   - `scope: "global", category: "persona_style", kind: "rule"`：跨项目个人开发风格、代码/视觉工艺、资源观与交付习惯。',
       '   - `scope: "global", category: "expression_defect", kind: "rule"`：**人类表达缺陷与隐含意图转译**（识别「用户口语简写/局部截图反馈/单点功能诉求/极简动作词」与「真实完整工程与边界意图」之间的鸿沟，教助手首轮自动补全）。',
@@ -6648,6 +6658,9 @@ export class LearningAndEvolutionService {
     const errorEvents: LearningSignalsSummary['errorEvents'] = [];
     const userCorrectionSignals: LearningSignalsSummary['userCorrectionSignals'] = [];
     const boundaryOmissionSignals: LearningSignalsSummary['boundaryOmissionSignals'] = [];
+    const shallowDecompositionSignals: NonNullable<
+      LearningSignalsSummary['shallowDecompositionSignals']
+    > = [];
 
     for (const ev of recentEvents) {
       const ts = ev.createdAt instanceof Date ? ev.createdAt.toISOString() : String(ev.createdAt);
@@ -6690,6 +6703,21 @@ export class LearningAndEvolutionService {
               ?.trim();
             text = body || '';
             isResidentFeedback = Boolean(text);
+          }
+          if (
+            text &&
+            !isSystemWakeupOrProbeNoise(text) &&
+            SHALLOW_DECOMPOSITION_FOLLOWUP_RE.test(text) &&
+            shallowDecompositionSignals.length < limit
+          ) {
+            const { text: redacted } = redactLearningSecrets(text);
+            const cleanedExcerpt = redacted.replace(/\s+/g, ' ').slice(0, 220);
+            shallowDecompositionSignals.push({
+              taskId: ev.taskId ?? null,
+              excerpt: cleanedExcerpt,
+              archetypeIds: inferMatchedArchetypeIds(cleanedExcerpt),
+              createdAt: ts,
+            });
           }
           if (
             text &&
@@ -6764,9 +6792,22 @@ export class LearningAndEvolutionService {
     ]);
 
     for (const ep of episodeRes.items) {
-      if (boundaryOmissionSignals.length >= limit) break;
+      const cleanEp = ep.userExcerpt.replace(/\s+/g, ' ').slice(0, 220);
+      if (
+        shallowDecompositionSignals.length < limit &&
+        (ep.signalType === 'shallow_decomposition_followup' ||
+          SHALLOW_DECOMPOSITION_FOLLOWUP_RE.test(ep.userExcerpt)) &&
+        !shallowDecompositionSignals.some((s) => s.excerpt === cleanEp)
+      ) {
+        shallowDecompositionSignals.push({
+          taskId: ep.taskId ?? null,
+          excerpt: cleanEp,
+          archetypeIds: inferMatchedArchetypeIds(cleanEp),
+          createdAt: ep.createdAt,
+        });
+      }
+      if (boundaryOmissionSignals.length >= limit) continue;
       if (BOUNDARY_OMISSION_SIGNAL_RE.test(ep.userExcerpt)) {
-        const cleanEp = ep.userExcerpt.replace(/\s+/g, ' ').slice(0, 220);
         if (!boundaryOmissionSignals.some((b) => b.excerpt === cleanEp)) {
           boundaryOmissionSignals.push({
             taskId: ep.taskId ?? null,
@@ -6813,6 +6854,7 @@ export class LearningAndEvolutionService {
       failedTasks,
       userCorrectionSignals,
       boundaryOmissionSignals,
+      shallowDecompositionSignals,
       acceptanceRejections,
       learningCounts,
       projectLearningCounts,
@@ -9100,7 +9142,15 @@ export class LearningAndEvolutionService {
     addPaths(gate1Obj?.touchedFiles);
     addPaths(gateObj.diffSnapshot);
     addPaths(implObj?.touchedFiles);
+    const epicReceiptsRaw = Array.isArray(gateObj.epicSliceReceipts)
+      ? (gateObj.epicSliceReceipts as Array<{ touchedFiles?: unknown; status?: string }>)
+      : [];
+    for (const rec of epicReceiptsRaw) {
+      addPaths(rec?.touchedFiles);
+    }
     const touchedFiles = Array.from(touchedSet).slice(0, 24);
+    const isEpicFbRun = epicReceiptsRaw.length >= 2;
+    const passedEpicFbCount = epicReceiptsRaw.filter((r) => r?.status === 'passed').length;
 
     let mappedStatus: FeedbackStatus;
     let resolutionSummary = '';
@@ -9117,9 +9167,15 @@ export class LearningAndEvolutionService {
       case 'review_ready':
         mappedStatus = 'review_ready';
         resolutionSummary = bestSummary
-          ? `已完成修复并通过门禁检验，等待确认合入：${bestSummary}`
-          : '已完成修复并通过门禁检验，请查看 Diff 后一键确认合入';
-        deliveryNote = '已生成待确认合入提案，可在下方查看 Diff 并一键合入或驳回';
+          ? isEpicFbRun
+            ? `已完成 ${passedEpicFbCount}/${epicReceiptsRaw.length} 个子功能纵深切片并生成完整功能验收卡，等待确认合入：${bestSummary}`
+            : `已完成修复并通过门禁检验，等待确认合入：${bestSummary}`
+          : isEpicFbRun
+            ? `已完成 ${passedEpicFbCount}/${epicReceiptsRaw.length} 个子功能纵深切片，请查看完整功能验收卡与 Diff 后一键合入`
+            : '已完成修复并通过门禁检验，请查看 Diff 后一键确认合入';
+        deliveryNote = isEpicFbRun
+          ? `已汇总生成完整功能验收卡（含 ${epicReceiptsRaw.length} 个子功能完备度清单与全量 Diff），可一键整套合入或驳回`
+          : '已生成待确认合入提案，可在下方查看 Diff 并一键合入或驳回';
         break;
       case 'auto_merged':
         mappedStatus = 'completed';

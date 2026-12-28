@@ -1,4 +1,5 @@
 import type {
+  EpicSliceExecutionReceiptItem,
   OptimizationFindingSurface,
   OptimizationModuleTag,
   ProjectOptimizationRunItem,
@@ -196,6 +197,46 @@ export function deriveRunAiSummaryFallback(run: ProjectOptimizationRunItem): str
   if (typeof run.aiSummary === 'string' && run.aiSummary.trim()) return run.aiSummary.trim();
   const raw = typeof run.gateReport?.aiSummary === 'string' ? run.gateReport.aiSummary.trim() : '';
   return raw || null;
+}
+
+export function deriveRunEpicSliceReceipts(
+  run: ProjectOptimizationRunItem | null | undefined,
+): EpicSliceExecutionReceiptItem[] {
+  if (!run) return [];
+  if (Array.isArray(run.epicSliceReceipts) && run.epicSliceReceipts.length >= 2) {
+    return run.epicSliceReceipts;
+  }
+  const fromGate = run.gateReport?.epicSliceReceipts;
+  if (Array.isArray(fromGate) && fromGate.length >= 2) {
+    return fromGate as EpicSliceExecutionReceiptItem[];
+  }
+  return [];
+}
+
+export function doesDiffFileMatchEpicSlice(
+  filePath: string,
+  slice: EpicSliceExecutionReceiptItem,
+): boolean {
+  const norm = filePath.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
+  if (!norm) return false;
+  const candidates =
+    slice.touchedFiles && slice.touchedFiles.length > 0
+      ? slice.touchedFiles
+      : slice.allowedFiles ?? [];
+  for (const raw of candidates) {
+    const c = raw.replace(/\\/g, '/').replace(/^\.\//, '').trim().toLowerCase();
+    if (!c) continue;
+    if (c.endsWith('/')) {
+      if (norm.startsWith(c)) return true;
+    } else if (norm === c || norm.startsWith(`${c}/`)) {
+      return true;
+    }
+    const baseNoExt = c.replace(/\.[a-z0-9]+$/i, '');
+    if (baseNoExt.length >= 4 && norm.startsWith(`${baseNoExt}.test.`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function formatDateTimeSafe(iso: string | null | undefined): string {

@@ -39,6 +39,8 @@ import { FoundationLearningsList } from './selfopt/FoundationLearningsList';
 import { SelfOptimizeWorkspace } from './selfopt/SelfOptimizeWorkspace';
 import {
   EMPTY_SELF_OPT_BUSY,
+  deriveRunEpicSliceReceipts,
+  doesDiffFileMatchEpicSlice,
   formatDateTimeSafe,
   getRotationSlotQuotaPoolKey,
   inspectRotationSlotConflict,
@@ -527,6 +529,7 @@ export function AutomationsUsagePage({
   const [residentStatus, setResidentStatus] = useState<ResidentEvolutionStatus | null>(null);
   const [selectedOptProjectId, setSelectedOptProjectId] = useState<string>('');
   const [expandedDiffRunId, setExpandedDiffRunId] = useState<string | null>(null);
+  const [diffSliceFilterByRunId, setDiffSliceFilterByRunId] = useState<Record<string, string>>({});
   const [runDiffsById, setRunDiffsById] = useState<Record<string, ProjectOptimizationRunDiffResponse>>({});
   const [loadingDiffRunId, setLoadingDiffRunId] = useState<string | null>(null);
   const [diffErrorByRunId, setDiffErrorByRunId] = useState<Record<string, string>>({});
@@ -828,6 +831,15 @@ export function AutomationsUsagePage({
     }
   }
 
+  function focusOptimizationRunDiffSlice(runId: string, sliceId: string) {
+    setDiffSliceFilterByRunId((prev) => ({ ...prev, [runId]: sliceId }));
+    if (expandedDiffRunId !== runId) {
+      void toggleOptimizationRunDiff(runId, true);
+    } else if (!runDiffsById[runId] && loadingDiffRunId !== runId) {
+      void toggleOptimizationRunDiff(runId, true);
+    }
+  }
+
   async function handleSandboxToolApproval(
     approvalId: string,
     decision: 'allow_once' | 'deny',
@@ -1118,6 +1130,17 @@ export function AutomationsUsagePage({
   function renderOptimizationDiffBox(runId: string) {
     const diffData = runDiffsById[runId];
     const diffErr = diffErrorByRunId[runId];
+    const matchedRun = optimizationRuns.find((r) => r.id === runId) ?? null;
+    const epicSlices = deriveRunEpicSliceReceipts(matchedRun);
+    const activeSliceId = diffSliceFilterByRunId[runId] || 'all';
+    const activeSliceObj =
+      epicSlices.length >= 2 && activeSliceId !== 'all'
+        ? epicSlices.find((s) => s.sliceId === activeSliceId) ?? null
+        : null;
+    const visibleDiffFiles =
+      diffData && activeSliceObj
+        ? diffData.files.filter((f) => doesDiffFileMatchEpicSlice(f.path, activeSliceObj))
+        : diffData?.files ?? [];
     const sourceLabel =
       diffData?.source === 'worktree'
         ? '实时沙箱 Worktree'
@@ -1181,7 +1204,62 @@ export function AutomationsUsagePage({
                 </span>
               </div>
             )}
-            {diffData.files.map((file) => (
+            {epicSlices.length >= 2 && (
+              <div
+                data-testid={`opt-diff-slice-filter-${runId}`}
+                className="cc-so-flex-wrap"
+                style={{ paddingBottom: 2 }}
+              >
+                <span style={{ fontSize: 11, color: 'var(--quiet)' }}>按子功能筛选：</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={activeSliceId === 'all' ? 'primary' : 'ghost'}
+                  onClick={() =>
+                    setDiffSliceFilterByRunId((prev) => ({ ...prev, [runId]: 'all' }))
+                  }
+                >
+                  全部文件 ({diffData.files.length})
+                </Button>
+                {epicSlices.map((sl) => {
+                  const count = diffData.files.filter((f) =>
+                    doesDiffFileMatchEpicSlice(f.path, sl),
+                  ).length;
+                  return (
+                    <Button
+                      key={sl.sliceId}
+                      type="button"
+                      size="sm"
+                      variant={activeSliceId === sl.sliceId ? 'primary' : 'ghost'}
+                      onClick={() =>
+                        setDiffSliceFilterByRunId((prev) => ({
+                          ...prev,
+                          [runId]: sl.sliceId,
+                        }))
+                      }
+                    >
+                      {sl.sliceId} · {sl.title.slice(0, 18)} ({count})
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+            {visibleDiffFiles.length === 0 ? (
+              <div className="cc-so-flex-between" style={{ fontSize: 12, color: 'var(--dim)' }}>
+                <span>该子功能切片暂无匹配的独立差异文件。</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setDiffSliceFilterByRunId((prev) => ({ ...prev, [runId]: 'all' }))
+                  }
+                >
+                  显示全部文件
+                </Button>
+              </div>
+            ) : (
+              visibleDiffFiles.map((file) => (
               <div
                 key={file.path}
                 style={{
@@ -1260,7 +1338,8 @@ export function AutomationsUsagePage({
                     })}
                 </pre>
               </div>
-            ))}
+              ))
+            )}
           </>
         )}
       </div>
@@ -3574,6 +3653,7 @@ export function AutomationsUsagePage({
             selfOptFilter={selfOptFilter}
             expandedDiffRunId={expandedDiffRunId}
             loadingDiffRunId={loadingDiffRunId}
+            activeDiffSliceByRunId={diffSliceFilterByRunId}
             rejectNoteByRunId={rejectNoteByRunId}
             showRejectNoteRunId={showRejectNoteRunId}
             showHistoryRejectNoteRunId={showHistoryRejectNoteRunId}
@@ -3796,6 +3876,7 @@ export function AutomationsUsagePage({
             }
             onDisposeRun={(run, action, note) => void handleDisposeOptimizationRun(run, action, note)}
             onToggleDiff={(runId) => void toggleOptimizationRunDiff(runId)}
+            onFocusDiffSlice={(runId, sliceId) => focusOptimizationRunDiffSlice(runId, sliceId)}
             onSetShowRejectNoteRunId={setShowRejectNoteRunId}
             onSetShowHistoryRejectNoteRunId={setShowHistoryRejectNoteRunId}
             onChangeRejectNote={(runId, val) =>

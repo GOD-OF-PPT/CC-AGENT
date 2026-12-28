@@ -4,12 +4,18 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { CC_AGENT_BUILTIN_L3_ATOMIC_SLICES } from '../src/learning/featureTree.js';
 import {
+  MAX_EPIC_SLICES,
   MAX_PLAN_ALLOWED_PROD_FILES,
   MAX_TESTER_REWORK_ROUNDS,
+  buildArchitectRolePrompt,
+  buildEpicPipelineContext,
   buildImplementerRolePrompt,
+  buildReviewerRolePrompt,
+  buildScannerRolePrompt,
   buildTesterRolePrompt,
   capPlanAllowedFiles,
   containsAnyMultiAgentTag,
+  createInitialEpicSliceReceipts,
   createInitialPipelineStages,
   parseEvolverFeedbackFromText,
   parsePlanSpecFromText,
@@ -17,6 +23,7 @@ import {
   parseScanReportFromText,
   parseTestVerdictFromText,
   repairUnclosedTrailingDelimiters,
+  resolveActiveSlicePlanSpec,
   updatePipelineStage,
 } from '../src/learning/multiAgentPipeline.js';
 import { serializeProjectOptimizationRun } from '../src/learning/projectOptimizer.js';
@@ -274,6 +281,135 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
       expect(parsed?.lessonDeclarativeCheck).toBeUndefined();
       expect(parsed?.lessonDeclarativeCheckRejectedReason).toBeTruthy();
     }
+
+    // O-7b: S3 Epic multi-slice PLAN_SPEC_JSON parsing, active slice projection, JTBD scanner prompt, and coreLoopCompleteOk reviewer gate
+    expect(MAX_EPIC_SLICES).toBe(4);
+    const scannerJtbdPrompt = buildScannerRolePrompt({
+      projectName: 'CC-AGENT',
+      branchName: 'agent/t-opt-jtbd',
+      featureNode: fakeNodeView,
+      auditDimensionTitle: '显性界面呈现与交互体验升级',
+      auditDimensionIndex: 1,
+      totalDimensions: 6,
+      disposalPolicy: 'review_card',
+      claimedLines: [],
+      foundationBrief: '',
+      digestMd: '',
+      hotspotLines: [],
+      blacklistEntries: [],
+    });
+    expect(scannerJtbdPrompt).toContain('核心任务真用动线走查');
+    expect(scannerJtbdPrompt).toContain('core_loop_incomplete');
+
+    const archDualTrackPrompt = buildArchitectRolePrompt({
+      projectName: 'CC-AGENT',
+      featureNode: fakeNodeView,
+      scanReport: {
+        verdict: 'NEEDS_OPTIMIZATION',
+        healthScore: 68,
+        summary: '策略配置只有只读卡片无编辑与后端消费',
+        findings: [
+          {
+            title: '策略配置半成品',
+            severity: 'high',
+            surface: 'ui_ux',
+            gapKind: 'core_loop_incomplete',
+            filePaths: ['apps/web/src/features/automations/AutomationsUsagePage.tsx'],
+            evidence: 'AutomationsUsagePage.tsx:120',
+            description: '仅展示概览无编辑/取消',
+          },
+        ],
+      },
+      claimedLines: [],
+      foundationBrief: '',
+    });
+    expect(archDualTrackPrompt).toContain('epicSlices');
+    expect(archDualTrackPrompt).toContain('coreLoopChecklist');
+
+    const epicPlan = parsePlanSpecFromText(
+      `<PLAN_SPEC_JSON>${JSON.stringify({
+        changeKind: 'ui_ux',
+        title: '策略配置与运行时全链路闭环',
+        rootCause: '原界面仅展示概览无编辑取消，且后端未读取新字段',
+        antiBandAidCheck: '分两片纵深打通后端消费与前端全生命周期交互',
+        nonGoals: ['不新增第三方通知集成'],
+        sevenStateContract: '覆盖空态、加载、乐观保存与回滚',
+        epicSlices: [
+          {
+            sliceId: 'S1',
+            title: '协议与后端配置读写及调度全消费点接通',
+            goal: '打通 API 保存校验与调度器实时消费',
+            allowedFiles: ['packages/protocol/src/index.ts', 'apps/cloud/src/learning/routes.ts'],
+            coreLoopChecklist: ['保存校验与默认值回显', '调度器真实消费新配置并区分历史快照'],
+            targetedTests: ['pnpm --filter @cc-agent/cloud exec vitest run test/routes.test.ts'],
+          },
+          {
+            sliceId: 'S2',
+            title: '前端详情钻取、编辑重配与取消回执交互',
+            goal: '补齐列表钻取详情、编辑保存、停用/重置及跨面板同步',
+            allowedFiles: ['apps/web/src/features/automations/AutomationsUsagePage.tsx'],
+            coreLoopChecklist: ['支持详情钻取与行内编辑重置', '保存后顶部徽章同步刷新'],
+            targetedTests: ['pnpm --filter @cc-agent/web exec vitest run AutomationsUsagePage.test.tsx'],
+          },
+        ],
+      })}</PLAN_SPEC_JSON>`,
+    );
+    expect(epicPlan).toBeTruthy();
+    expect(epicPlan?.epicSlices).toHaveLength(2);
+    expect(epicPlan?.allowedFiles).toEqual([
+      'packages/protocol/src/index.ts',
+      'apps/cloud/src/learning/routes.ts',
+    ]);
+    const receiptsInit = createInitialEpicSliceReceipts(epicPlan);
+    expect(receiptsInit).toHaveLength(2);
+    expect(receiptsInit[0]?.status).toBe('running');
+    expect(receiptsInit[1]?.status).toBe('pending');
+
+    const slice2Plan = resolveActiveSlicePlanSpec(epicPlan!, 1);
+    expect(slice2Plan.title).toContain('[S2/2]');
+    expect(slice2Plan.allowedFiles).toEqual([
+      'apps/web/src/features/automations/AutomationsUsagePage.tsx',
+    ]);
+    const epicCtx2 = buildEpicPipelineContext(epicPlan, 1, [
+      {
+        ...receiptsInit[0]!,
+        status: 'passed',
+        touchedFiles: ['apps/cloud/src/learning/routes.ts'],
+        implementSummary: '已打通 API 与调度消费',
+      },
+      receiptsInit[1]!,
+    ]);
+    expect(epicCtx2?.completedSlices).toHaveLength(1);
+    const revPromptSlice2 = buildReviewerRolePrompt({
+      projectName: 'CC-AGENT',
+      featureNode: fakeNodeView,
+      planSpec: epicPlan!,
+      diffStatLines: ['`apps/web/src/features/automations/AutomationsUsagePage.tsx` (+85/-12)'],
+      diffExcerpt: '+ edit handler',
+      outOfScopeFiles: [],
+      reworkRound: 0,
+      epicContext: epicCtx2,
+    });
+    expect(revPromptSlice2).toContain('coreLoopCompleteOk');
+    expect(revPromptSlice2).toContain('S2');
+    expect(revPromptSlice2).toContain('AutomationsUsagePage.tsx');
+    expect(revPromptSlice2).not.toContain('packages/protocol/src/index.ts');
+
+    // coreLoopCompleteOk: false deterministically forces REWORK even if LLM wrote verdict: PASS
+    const shallowOverviewReview = parseReviewVerdictFromText(
+      `<REVIEW_VERDICT_JSON>${JSON.stringify({
+        verdict: 'PASS',
+        scopeOk: true,
+        antiBandAidOk: true,
+        coreLoopCompleteOk: false,
+        summary: '仅实现了只读卡片，未实现编辑与重置动作',
+        issues: [],
+      })}</REVIEW_VERDICT_JSON>`,
+    );
+    expect(shallowOverviewReview?.verdict).toBe('REWORK');
+    expect(shallowOverviewReview?.coreLoopCompleteOk).toBe(false);
+    expect(shallowOverviewReview?.hasDeterministicBlocker).toBe(true);
+    expect(shallowOverviewReview?.issues.length).toBeGreaterThanOrEqual(1);
 
     // O-3: serializeProjectOptimizationRun strips ephemeral lastStagePromptFull even on active running runs
     const serializedRunning = serializeProjectOptimizationRun({
@@ -1332,6 +1468,197 @@ describe('Optimizer v2 Hardening (O-1 through O-7)', () => {
       expect(runFDone.gateReport?.uiVisibilityCheck).toMatchObject({
         required: false,
         passed: true,
+      });
+
+      // ==================== Scenario G: Multi-Slice Epic (S1 Backend -> S2 Frontend + coreLoopCompleteOk Rework) -> Single Complete Acceptance Card ====================
+      mockDiffFiles = [];
+      let slice2ReviewerPrompt = '';
+      scriptQueue = [
+        // ① Scanner detects overview-only half-baked feature (`core_loop_incomplete`)
+        {
+          text:
+            '<SCAN_REPORT_JSON>' +
+            JSON.stringify({
+              verdict: 'NEEDS_OPTIMIZATION',
+              healthScore: 62,
+              summary: '审批策略仅有只读概览卡，缺后端实时消费、详情钻取与编辑撤回闭环',
+              findings: [
+                {
+                  title: '审批策略仅展示概览无编辑撤回且后端未消费',
+                  severity: 'high',
+                  surface: 'ui_ux',
+                  gapKind: 'core_loop_incomplete',
+                  filePaths: [
+                    'apps/cloud/src/approvals/routes.ts',
+                    'apps/web/src/features/approvals/ApprovalSheet.tsx',
+                  ],
+                  evidence: 'ApprovalSheet.tsx:88',
+                  description: '用户只能看到静态标签，无法查看详情、编辑或撤回策略',
+                },
+              ],
+            }) +
+            '</SCAN_REPORT_JSON>',
+        },
+        // ② Architect decomposes into S1 (Backend runtime truth) -> S2 (Frontend full lifecycle UI)
+        {
+          text:
+            '<PLAN_SPEC_JSON>' +
+            JSON.stringify({
+              changeKind: 'ui_ux',
+              selectedFindingIndices: [0],
+              title: '审批策略后端消费与前端全生命周期闭环',
+              rootCause: '原实现单轮摊大饼仅做了概览壳子，缺后端消费与前端编辑撤回',
+              antiBandAidCheck: '同沙箱分两片按依赖逐片 100% 写深主业务四闭环',
+              allowedFiles: ['apps/cloud/src/approvals/routes.ts'],
+              nonGoals: ['不新增外部 Webhook 推送'],
+              sevenStateContract: '覆盖空态、加载、乐观编辑与撤回回滚',
+              targetedTests: [],
+              epicSlices: [
+                {
+                  sliceId: 'S1',
+                  title: '后端策略持久化校验与审批路由全消费点接通',
+                  goal: '补齐策略编辑/撤回接口并在审批判定链路 100% 真实消费',
+                  allowedFiles: ['apps/cloud/src/approvals/routes.ts'],
+                  coreLoopChecklist: [
+                    '策略保存校验与默认值回显',
+                    '审批执行器真实消费新策略并区分历史审批快照',
+                  ],
+                  targetedTests: [],
+                },
+                {
+                  sliceId: 'S2',
+                  title: '前端详情钻取、编辑重配与撤回回执完整交互',
+                  goal: '补齐详情抽屉、编辑保存、撤回确认与跨面板徽章同步',
+                  allowedFiles: ['apps/web/src/features/approvals/ApprovalSheet.tsx'],
+                  coreLoopChecklist: [
+                    '点击卡片钻取完整策略与历史快照详情',
+                    '支持编辑保存、一键撤回及顶部审批计数联动刷新',
+                  ],
+                  targetedTests: [],
+                },
+              ],
+            }) +
+            '</PLAN_SPEC_JSON>',
+        },
+        // S1 ③ Implementer (backend only — must NOT be blocked by ui_ux visible-UI guard because S2 owns frontend!)
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/approvals/routes.ts',
+              status: 'modified',
+              additions: 48,
+              deletions: 8,
+              patch: '@@ -80,8 +80,48 @@\n+// full backend policy CRUD + runtime consumer',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"已完成策略 CRUD 与运行时消费","touchedFiles":["apps/cloud/src/approvals/routes.ts"],"selfTestNotes":"cloud unit green"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // S1 ④ Reviewer PASS
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"coreLoopCompleteOk":true,"hasDeterministicBlocker":false,"summary":"S1 后端消费闭环完整","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        // S1 ⑤ Tester PASS -> pipeline automatically advances to S2 ③ Implementer in SAME worktree!
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"S1 路由与消费单测全绿","executedCommands":["vitest"],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        // S2 ③ Implementer Round 0 (writes overview-only card first, keeping S1 file intact in worktree!)
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/approvals/routes.ts',
+              status: 'modified',
+              additions: 48,
+              deletions: 8,
+              patch: '@@ -80,8 +80,48 @@\n+// full backend policy CRUD + runtime consumer',
+            },
+            {
+              path: 'apps/web/src/features/approvals/ApprovalSheet.tsx',
+              status: 'modified',
+              additions: 32,
+              deletions: 4,
+              patch: '@@ -40,4 +40,32 @@\n+// read-only summary card only',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"初版前端卡片","touchedFiles":["apps/web/src/features/approvals/ApprovalSheet.tsx"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // S2 ④ Reviewer Round 0 catches incomplete core loop (`coreLoopCompleteOk: false`) and verify S1 file was NOT falsely flagged out-of-scope!
+        {
+          onStart: (p) => {
+            slice2ReviewerPrompt = String(p.initialPrompt ?? '');
+          },
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"REWORK","scopeOk":true,"antiBandAidOk":true,"coreLoopCompleteOk":false,"hasDeterministicBlocker":true,"summary":"S2 仅渲染了只读概览，缺少编辑与撤回按钮闭环","issues":["补齐策略编辑保存与撤回动作及顶部计数联动"]}</REVIEW_VERDICT_JSON>',
+        },
+        // S2 ③ Implementer Round 1 completes full 4-loop depth
+        {
+          setDiff: [
+            {
+              path: 'apps/cloud/src/approvals/routes.ts',
+              status: 'modified',
+              additions: 48,
+              deletions: 8,
+              patch: '@@ -80,8 +80,48 @@\n+// full backend policy CRUD + runtime consumer',
+            },
+            {
+              path: 'apps/web/src/features/approvals/ApprovalSheet.tsx',
+              status: 'modified',
+              additions: 96,
+              deletions: 6,
+              patch: '@@ -40,6 +40,96 @@\n+// full detail drill-down + edit + revoke + badge sync',
+            },
+          ],
+          text: '<IMPLEMENT_REPORT_JSON>{"summary":"已补齐详情钻取、编辑保存、撤回与徽章同步","touchedFiles":["apps/web/src/features/approvals/ApprovalSheet.tsx"],"selfTestNotes":"component tests green"}</IMPLEMENT_REPORT_JSON>',
+        },
+        // S2 ④ Reviewer Round 1 PASS
+        {
+          text: '<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"coreLoopCompleteOk":true,"hasDeterministicBlocker":false,"summary":"S2 前端四闭环完整实现","issues":[]}</REVIEW_VERDICT_JSON>',
+        },
+        // S2 ⑤ Tester PASS -> all 2 slices done -> launches ⑥ Evolver!
+        {
+          text: '<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"S2 组件交互单测全绿","executedCommands":["vitest"],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>',
+        },
+        // ⑥ Evolver summarizes complete 2-slice Epic
+        {
+          text: '<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":96,"summary":"已通过 S1 后端消费 + S2 前端全生命周期两片纵深交付完整审批策略功能","lessonTitle":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>',
+        },
+      ];
+      const runGStart = await apiJson<{ run: { id: string } }>(
+        `/api/learnings/projects/${projectId}/feature-tree/run`,
+        {
+          method: 'POST',
+          body: { nodeKey: 'workspace.streaming-timeline-cards.approval-rpc-receipts' },
+        },
+      );
+      expect(runGStart.status).toBe(201);
+      const runGDone = await waitForRun(runGStart.data.run.id);
+      expect(runGDone.status).toBe('review_ready');
+      expect(runGDone.summary).toContain('完整功能验收卡');
+      expect(slice2ReviewerPrompt).not.toContain('存在超出 allowedFiles 白名单的生产文件');
+      expect(slice2ReviewerPrompt).toContain('ApprovalSheet.tsx');
+      const runGDetailed = runGDone as unknown as {
+        totalEpicSlices?: number;
+        epicSliceReceipts?: Array<{
+          sliceId: string;
+          status: string;
+          touchedFiles: string[];
+          coreLoopCompleteOk?: boolean;
+          reworkRoundsUsed?: number;
+        }>;
+      };
+      expect(runGDetailed.totalEpicSlices).toBe(2);
+      expect(runGDetailed.epicSliceReceipts).toHaveLength(2);
+      expect(runGDetailed.epicSliceReceipts?.[0]).toMatchObject({
+        sliceId: 'S1',
+        status: 'passed',
+        touchedFiles: ['apps/cloud/src/approvals/routes.ts'],
+        coreLoopCompleteOk: true,
+        reworkRoundsUsed: 0,
+      });
+      expect(runGDetailed.epicSliceReceipts?.[1]).toMatchObject({
+        sliceId: 'S2',
+        status: 'passed',
+        touchedFiles: ['apps/web/src/features/approvals/ApprovalSheet.tsx'],
+        coreLoopCompleteOk: true,
+        reworkRoundsUsed: 1,
       });
     } finally {
       hostWs?.close();

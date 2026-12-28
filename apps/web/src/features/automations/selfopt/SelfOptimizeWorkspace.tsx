@@ -62,6 +62,7 @@ export interface SelfOptimizeWorkspaceProps {
   selfOptFilter: 'all' | 'proposed' | 'project_rule' | 'project_skill';
   expandedDiffRunId: string | null;
   loadingDiffRunId: string | null;
+  activeDiffSliceByRunId?: Record<string, string>;
   rejectNoteByRunId: Record<string, string>;
   showRejectNoteRunId: string | null;
   showHistoryRejectNoteRunId: string | null;
@@ -103,6 +104,7 @@ export interface SelfOptimizeWorkspaceProps {
   onSandboxToolApproval: (approvalId: string, decision: 'allow_once' | 'deny', runId: string) => void;
   onDisposeRun: (run: ProjectOptimizationRunItem, action: 'merge' | 'discard', note?: string) => void;
   onToggleDiff: (runId: string) => void;
+  onFocusDiffSlice?: (runId: string, sliceId: string) => void;
   onSetShowRejectNoteRunId: (runId: string | null) => void;
   onSetShowHistoryRejectNoteRunId: (runId: string | null) => void;
   onChangeRejectNote: (runId: string, value: string) => void;
@@ -549,11 +551,13 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
         highlightedRunId={highlightedRunId}
         expandedDiffRunId={props.expandedDiffRunId}
         loadingDiffRunId={props.loadingDiffRunId}
+        activeDiffSliceByRunId={props.activeDiffSliceByRunId}
         rejectNoteByRunId={props.rejectNoteByRunId}
         showRejectNoteRunId={props.showRejectNoteRunId}
         onSetShowRejectNoteRunId={props.onSetShowRejectNoteRunId}
         onChangeRejectNote={props.onChangeRejectNote}
         onToggleDiff={props.onToggleDiff}
+        onFocusDiffSlice={props.onFocusDiffSlice}
         renderDiffBox={props.renderDiffBox}
         onSandboxToolApproval={props.onSandboxToolApproval}
         onDisposeRun={props.onDisposeRun}

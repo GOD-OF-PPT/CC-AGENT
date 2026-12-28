@@ -4,6 +4,7 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import {
   buildPersonalAssistantWirePreamble,
+  FUNCTIONAL_ARCHETYPE_BASELINES,
   GLOBAL_FOUNDATIONAL_LEARNINGS,
   neutralizeEmbeddedSlashCommands,
   PERSONAL_ASSISTANT_PREAMBLE_MARKER,
@@ -12,6 +13,7 @@ import {
 import {
   cleanDialogueTurns,
   correlateInteractionArcs,
+  inferMatchedArchetypeIds,
   isSystemWakeupOrProbeNoise,
   runDialogueCleaningAndDistillation,
 } from '../src/learning/pipeline.js';
@@ -229,6 +231,80 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
     expect(red.text).not.toContain('eyJhbGci');
     expect(red.text).not.toContain('AB12-CD34');
     expect(red.text).not.toContain('abcdef1234567890');
+  });
+
+  it('correlates multi-turn shallow-decomposition usability follow-ups into one 1.A archetype learning arc', () => {
+    expect(FUNCTIONAL_ARCHETYPE_BASELINES).toHaveLength(5);
+    for (const arch of FUNCTIONAL_ARCHETYPE_BASELINES) {
+      expect(arch.mandatoryLoops.length).toBeGreaterThanOrEqual(4);
+    }
+    expect(inferMatchedArchetypeIds('加一个管家代办队列与轮转策略配置')).toEqual(
+      expect.arrayContaining(['config_policy', 'async_queue_orchestration']),
+    );
+
+    const shallowEpicTurns = [
+      {
+        role: 'user' as const,
+        text: '做一个管家自动代办和策略配置中心',
+        taskId: 't_shallow_epic_1',
+        projectName: 'AcmeConsole',
+        timestamp: '2026-12-28T08:00:00Z',
+      },
+      {
+        role: 'assistant' as const,
+        text: '已完成自动代办概览卡片与策略列表展示。',
+        taskId: 't_shallow_epic_1',
+        projectName: 'AcmeConsole',
+        timestamp: '2026-12-28T08:02:00Z',
+      },
+      {
+        role: 'user' as const,
+        text: '这里只能看不能改，也看不了详情，完全是个概览型半成品',
+        taskId: 't_shallow_epic_1',
+        projectName: 'AcmeConsole',
+        timestamp: '2026-12-28T08:05:00Z',
+      },
+      {
+        role: 'assistant' as const,
+        text: '已补充详情弹窗。',
+        taskId: 't_shallow_epic_1',
+        projectName: 'AcmeConsole',
+        timestamp: '2026-12-28T08:07:00Z',
+      },
+      {
+        role: 'user' as const,
+        text: '策略配置保存了后端没生效，还要补上取消和批量处理功能',
+        taskId: 't_shallow_epic_1',
+        projectName: 'AcmeConsole',
+        timestamp: '2026-12-28T08:10:00Z',
+      },
+    ];
+
+    const distilled = runDialogueCleaningAndDistillation(shallowEpicTurns, {
+      sourceKind: 'live_session',
+    });
+    expect(distilled.arcs).toHaveLength(1);
+    const arc = distilled.arcs[0]!;
+    expect(arc.signalType).toBe('shallow_decomposition_followup');
+    expect(arc.iterationDepth).toBe(2);
+    expect(arc.signalWeight).toBeGreaterThanOrEqual(5);
+    expect(arc.initialGoal).toContain('管家自动代办');
+    expect(arc.clusterKey).toBe('expr-one-sentence-epic-requires-subfeature-tree-before-code');
+    expect(
+      distilled.clusterUpdates.some(
+        (u) =>
+          u.scope === 'global' &&
+          u.slug === 'expr-one-sentence-epic-requires-subfeature-tree-before-code',
+      ),
+    ).toBe(true);
+
+    const preamble = buildPersonalAssistantWirePreamble(
+      GLOBAL_FOUNDATIONAL_LEARNINGS.map((g) => ({ ...g, status: 'applied', hitCount: 3 })),
+      { projectName: 'AcmeConsole' },
+    );
+    expect(preamble).toContain('1.A');
+    expect(preamble).toContain('一句话/大需求隐含子功能纵深拆解树');
+    expect(preamble.length).toBeLessThanOrEqual(3200);
   });
 
   it('captures frequent-E2E latency critiques and compiles 7-state micro-spec + tiered verification into Turn-1 preamble', () => {
