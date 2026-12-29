@@ -8,6 +8,9 @@ import { eq } from 'drizzle-orm';
 import {
   DEFAULT_MEGA_BATCH_FINDINGS,
   MAX_MEGA_BATCH_FINDINGS,
+  MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS,
+  MAX_MEGA_BATCH_TOTAL_REWORK_ROUNDS,
+  MAX_TESTER_REWORK_ROUNDS,
   buildMegaBatchFindingsManifestMarkdown,
   createInitialMegaBatchShardReceipts,
   parsePlanSpecFromText,
@@ -1174,6 +1177,428 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       for (const f of mtItems) {
         expect(f.status).toBe('open');
         expect(f.attemptCount).toBe(0);
+      }
+    } finally {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.close();
+      }
+      await server.close();
+    }
+  }, 45_000);
+
+  it('rescues ALL simultaneously interrupted shards in one reconcile tick, grants 3 Mega-Batch tester rework rounds, and preserves the worktree as a review_ready megaBatchPartialHold card on exhaustion', async () => {
+    expect(MAX_TESTER_REWORK_ROUNDS).toBe(1);
+    expect(MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS).toBe(3);
+    expect(MAX_MEGA_BATCH_TOTAL_REWORK_ROUNDS).toBe(5);
+
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'mega-zeroloss-secret-32chars-ok!',
+      bootstrapToken: 'mega-zeroloss-bootstrap',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let hostWs: WebSocket | null = null;
+    try {
+      let cookie = '';
+      let csrf = '';
+      const apiJson = async <T = Record<string, unknown>>(
+        path: string,
+        opts: { method?: string; body?: unknown } = {},
+      ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+        const res = await fetch(`${server.url}${path}`, {
+          method: opts.method ?? 'GET',
+          headers: {
+            ...(cookie ? { cookie } : {}),
+            ...(csrf && opts.method && !['GET', 'HEAD'].includes(opts.method)
+              ? { 'x-csrf-token': csrf }
+              : {}),
+            ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          },
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+        const text = await res.text();
+        return {
+          status: res.status,
+          data: (text ? JSON.parse(text) : {}) as T,
+          setCookie: res.headers.get('set-cookie'),
+        };
+      };
+
+      const boot = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'mega-zeroloss-bootstrap', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'mega-zeroloss-bootstrap',
+          userId: boot.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: boot.data.totpSecret,
+          totpCode: generateTotpCode(boot.data.totpSecret),
+        },
+      });
+      const cookieMatch = (comp.setCookie ?? '').match(/cc_session=[^;]+/);
+      cookie = cookieMatch ? cookieMatch[0] : '';
+      csrf = comp.data.csrfToken;
+
+      const pairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'MEGA-ZEROLOSS-HOST' },
+      });
+      const pair = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pairCode.data.code,
+          name: 'MEGA-ZEROLOSS-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.37',
+          defaultCloneRoot: '/repos',
+        },
+      });
+      const { hostId, deviceToken } = pair.data;
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'ZeroLossRepo', repoPath: '/repos/zero-loss', defaultBranch: 'main' },
+      });
+      const projectId = projRes.data.id;
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'ZeroLossRepo',
+        repoPath: '/repos/zero-loss',
+      });
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm lint:invariants'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
+        },
+      });
+
+      const startedSessions: Array<{ taskId: string; sessionId: string }> = [];
+      let discardedWorktreeCount = 0;
+      let worktreeHasEdits = false;
+      let evSeq = 1;
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { Authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('error', reject);
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'MEGA-ZEROLOSS-HOST',
+                version: '0.4.37',
+                os: 'darwin',
+                arch: 'arm64',
+                capabilities: [
+                  'skills.catalog',
+                  'learning.write',
+                  'learning.write_global',
+                  'session.steer',
+                  'session.release_lock',
+                  'git.worktree.verify',
+                ],
+                clis: [
+                  { kind: 'codex', installed: true, credentialPresent: true },
+                  { kind: 'claude', installed: true, credentialPresent: true },
+                ],
+              }),
+            ),
+          );
+        });
+        ws.on('message', (raw) => {
+          const f = JSON.parse(String(raw)) as WSFrame<Record<string, unknown>>;
+          if (f.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (f.type === 'git.worktree.create') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: '/tmp/mega-zeroloss-wt-1',
+                      branchName: 'evo/mega-zeroloss-1',
+                      baseBranch: 'main',
+                      baselineSyncStatus: 'synced',
+                      mode: 'worktree',
+                    },
+                  },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.artifact.write') {
+            const p = (f.payload ?? {}) as { relPath?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { path: `.agents/task/${p.relPath}` } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.finish') {
+            const p = (f.payload ?? {}) as { action?: string };
+            if (p.action === 'discard') discardedWorktreeCount++;
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { ok: true } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.read_file') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { exists: true, content: 'export const ok = 1;\n' } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.diff') {
+            const files = worktreeHasEdits
+              ? [
+                  { path: 'apps/cloud/src/alpha.ts', status: 'modified', additions: 15, deletions: 4, patch: '+export const a = 1;' },
+                  { path: 'apps/cloud/src/beta.ts', status: 'modified', additions: 10, deletions: 2, patch: '+export const b = 2;' },
+                ]
+              : [];
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      files,
+                      totalAdditions: files.reduce((a, x) => a + x.additions, 0),
+                      totalDeletions: files.reduce((a, x) => a + x.deletions, 0),
+                    },
+                  },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.verify') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { ok: true, exitCode: 0, output: 'ok' } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'session.start' || f.type === 'session.send') {
+            const p = (f.payload ?? {}) as { taskId?: string; sessionId?: string };
+            if (f.type === 'session.start' && p.sessionId) {
+              startedSessions.push({ taskId: String(p.taskId ?? ''), sessionId: String(p.sessionId) });
+            }
+            ws.send(
+              JSON.stringify(
+                createWSFrame('session.response', { ok: true, data: { sessionId: p.sessionId ?? 's', started: true } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'session.close') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('session.response', { ok: true, data: { released: true, releasedCount: 1 } }, { id: f.id }),
+              ),
+            );
+          }
+        });
+      });
+
+      for (let i = 1; i <= 6; i++) {
+        const file = i <= 3 ? 'apps/cloud/src/alpha.ts' : 'apps/cloud/src/beta.ts';
+        await server.dbHandle.executeRaw(
+          `INSERT INTO project_optimization_findings
+             (id, project_id, canonical_repo_key, fingerprint, audit_dimension, surface, disposal_track, severity, title, description, evidence, file_paths_json, status, attempt_count)
+           VALUES
+             ('pof_zl_${i}', '${projectId}', '${repoKey}', 'fp_zl_${i}', 'security', 'cloud', 'auto_fix', 'high', 'ZeroLoss 边界项 #${i}', '描述 #${i}', '${file}:${i}', '["${file}"]'::jsonb, 'open', 0);`,
+        );
+      }
+
+      const emitAssistantAndIdle = (taskId: string, sessionId: string, text: string) => {
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId,
+              sessionId,
+              seq: evSeq++,
+              eventType: 'message',
+              payload: { role: 'assistant', text },
+            }),
+          ),
+        );
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId,
+              sessionId,
+              seq: evSeq++,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+      };
+
+      const waitForSessions = async (n: number) => {
+        for (let i = 0; i < 100; i++) {
+          if (startedSessions.length >= n) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      };
+
+      const startRes = await apiJson<{
+        startedRuns: Array<{ id: string; candidateTaskId: string }>;
+      }>(`/api/learnings/projects/${projectId}/findings/delegate-all`, {
+        method: 'POST',
+        body: { mode: 'serial', maxConcurrency: 1 },
+      });
+      expect(startRes.status).toBe(201);
+      const run1 = startRes.data.startedRuns[0]!;
+      await waitForSessions(1);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[0]!.sessionId,
+        `<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":65,"summary":"6项需修","alreadyFixedFindingIds":[],"findings":[{"title":"alpha & beta","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/alpha.ts","apps/cloud/src/beta.ts"],"evidence":"alpha.ts:1","description":"6项"}]}</SCAN_REPORT_JSON>`,
+      );
+      await waitForSessions(2);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[1]!.sessionId,
+        `<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"2分片零丢弃验证","rootCause":"批量修","antiBandAidCheck":"互斥","allowedFiles":["apps/cloud/src/alpha.ts","apps/cloud/src/beta.ts"],"nonGoals":[],"sevenStateContract":"全覆盖","targetedTests":["pnpm lint:invariants"],"megaShards":[{"shardId":"W1","title":"Alpha","goal":"修1-3","findingIds":["pof_zl_1","pof_zl_2","pof_zl_3"],"allowedFiles":["apps/cloud/src/alpha.ts"],"targetedTests":[]},{"shardId":"W2","title":"Beta","goal":"修4-6","findingIds":["pof_zl_4","pof_zl_5","pof_zl_6"],"allowedFiles":["apps/cloud/src/beta.ts"],"targetedTests":[]}]}</PLAN_SPEC_JSON>`,
+      );
+      await waitForSessions(4);
+      const w1Ses = startedSessions[2]!;
+      const w2Ses = startedSessions[3]!;
+      for (let i = 0; i < 40; i++) {
+        const chk = await apiJson<{
+          runs: Array<{ id: string; pipelineStage: string; megaBatchShards?: Array<{ status: string }> }>;
+        }>(`/api/learnings/projects/${projectId}/optimizer`);
+        const r = chk.data.runs.find((x) => x.id === run1.id);
+        if (r?.pipelineStage === 'implementing' && (r.megaBatchShards?.filter((s) => s.status === 'running').length ?? 0) === 2) break;
+        await new Promise((res) => setTimeout(res, 40));
+      }
+
+      // 1. Mark BOTH W1 and W2 interrupted simultaneously -> ONE single GET /optimizer MUST rescue BOTH!
+      await server.dbHandle.executeRaw(
+        `UPDATE sessions SET status = 'interrupted' WHERE id IN ('${w1Ses.sessionId}', '${w2Ses.sessionId}');`,
+      );
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`);
+      await waitForSessions(6);
+      expect(startedSessions.length).toBeGreaterThanOrEqual(6);
+
+      // 2. Settle retried W1 + W2 -> enters Stage ④ Reviewer
+      worktreeHasEdits = true;
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[4]!.sessionId,
+        `<IMPLEMENT_REPORT_JSON>{"summary":"W1完成","touchedFiles":["apps/cloud/src/alpha.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>`,
+      );
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[5]!.sessionId,
+        `<IMPLEMENT_REPORT_JSON>{"summary":"W2完成","touchedFiles":["apps/cloud/src/beta.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>`,
+      );
+
+      // 3. Run through Reviewer PASS -> Tester REWORK x3 (rounds 1, 2, 3 MUST all loop back to Implementer!)
+      //    and then 4th Tester REWORK MUST convert to `review_ready` (`megaBatchPartialHold: true`) with 0 worktree discards!
+      let nextExpectedSessionIdx = 6;
+      for (let testerAttempt = 1; testerAttempt <= 4; testerAttempt++) {
+        await waitForSessions(nextExpectedSessionIdx + 1);
+        const revSes = startedSessions[nextExpectedSessionIdx++]!;
+        emitAssistantAndIdle(
+          run1.candidateTaskId,
+          revSes.sessionId,
+          `<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"coreLoopCompleteOk":true,"hasDeterministicBlocker":false,"summary":"盲审通过","issues":[]}</REVIEW_VERDICT_JSON>`,
+        );
+        await waitForSessions(nextExpectedSessionIdx + 1);
+        const testSes = startedSessions[nextExpectedSessionIdx++]!;
+        emitAssistantAndIdle(
+          run1.candidateTaskId,
+          testSes.sessionId,
+          `<TEST_VERDICT_JSON>{"verdict":"REWORK","summary":"基线单测失败 #${testerAttempt}","executedCommands":["pnpm test"],"addedTests":[],"issues":["baseline test assertion #${testerAttempt} failed"]}</TEST_VERDICT_JSON>`,
+        );
+        if (testerAttempt <= 3) {
+          // Mega-Batch MUST grant 3 dedicated Tester rework rounds!
+          await waitForSessions(nextExpectedSessionIdx + 1);
+          const implReworkSes = startedSessions[nextExpectedSessionIdx++]!;
+          emitAssistantAndIdle(
+            run1.candidateTaskId,
+            implReworkSes.sessionId,
+            `<IMPLEMENT_REPORT_JSON>{"summary":"返工 #${testerAttempt} 修复","touchedFiles":["apps/cloud/src/alpha.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>`,
+          );
+        }
+      }
+
+      // 4. Verify ZERO-LOSS Mega-Batch Partial Hold (`status: 'review_ready'`, 0 discards, approval card created!)
+      let heldRun:
+        | {
+            id: string;
+            status: string;
+            disposalPolicy: string;
+            gateReport: Record<string, unknown>;
+          }
+        | undefined;
+      for (let i = 0; i < 60; i++) {
+        const res = await apiJson<{
+          runs: Array<{
+            id: string;
+            status: string;
+            disposalPolicy: string;
+            gateReport: Record<string, unknown>;
+          }>;
+        }>(`/api/learnings/projects/${projectId}/optimizer`);
+        heldRun = res.data.runs.find((r) => r.id === run1.id);
+        if (heldRun && heldRun.status !== 'running' && heldRun.status !== 'verifying') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(discardedWorktreeCount).toBe(0);
+      expect(heldRun?.status).toBe('review_ready');
+      expect(heldRun?.disposalPolicy).toBe('review_card');
+      expect(heldRun?.gateReport?.megaBatchPartialHold).toBe(true);
+      expect(typeof heldRun?.gateReport?.pendingApprovalId).toBe('string');
+
+      // Claimed findings remain `in_progress` tied to the preserved review_ready worktree (NOT dropped back to open)
+      const findingsRes = await apiJson<{
+        items: Array<{ id: string; status: string }>;
+      }>(`/api/learnings/projects/${projectId}/findings?limit=20`);
+      const zlItems = findingsRes.data.items.filter((f) => f.id.startsWith('pof_zl_'));
+      expect(zlItems).toHaveLength(6);
+      for (const f of zlItems) {
+        expect(f.status).toBe('in_progress');
       }
     } finally {
       if (hostWs && hostWs.readyState === WebSocket.OPEN) {

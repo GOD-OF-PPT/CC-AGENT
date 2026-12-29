@@ -23,6 +23,9 @@ export const MAX_PIPELINE_REWORK_ROUNDS = 2;
 export const MAX_TESTER_REWORK_ROUNDS = 1;
 export const MAX_TOTAL_PIPELINE_REWORK_ROUNDS =
   MAX_PIPELINE_REWORK_ROUNDS + MAX_TESTER_REWORK_ROUNDS;
+export const MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS = 3;
+export const MAX_MEGA_BATCH_TOTAL_REWORK_ROUNDS =
+  MAX_PIPELINE_REWORK_ROUNDS + MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS;
 export const MAX_PLAN_ALLOWED_PROD_FILES = 3;
 export const MAX_EPIC_SLICES = 4;
 export const DEFAULT_MEGA_BATCH_FINDINGS = 50;
@@ -2718,10 +2721,13 @@ export function buildTesterRolePrompt(opts: {
     .map((t) => neutralizeEmbeddedSlashCommands(t.trim()).slice(0, 140))
     .filter(Boolean)
     .slice(0, 8);
+  const effectiveMaxTesterRounds = opts.megaBatch?.enabled
+    ? MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS
+    : MAX_TESTER_REWORK_ROUNDS;
   const remainingTesterBudget =
     typeof opts.remainingTesterReworkRounds === 'number'
       ? Math.max(0, opts.remainingTesterReworkRounds)
-      : MAX_TESTER_REWORK_ROUNDS;
+      : effectiveMaxTesterRounds;
   const testerBudgetGuard =
     remainingTesterBudget === 0
       ? [
@@ -2733,7 +2739,7 @@ export function buildTesterRolePrompt(opts: {
       : [];
   return [
     `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · Tier-1 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
-    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}（剩余独立测试返工预算：${remainingTesterBudget}/${MAX_TESTER_REWORK_ROUNDS}）`,
+    `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}（剩余独立测试返工预算：${remainingTesterBudget}/${effectiveMaxTesterRounds}）`,
     ...(opts.megaBatch?.enabled
       ? [
           `单 Worktree 大问题统一测试模式：合并 **${opts.megaBatch.findingCount}** 项待修问题（清单 \`${opts.megaBatch.manifestPath}\` · 已完成 ${opts.megaShardReceipts?.filter((s) => s.status === 'passed').length ?? 0}/${opts.megaShardReceipts?.length ?? 0} 个并行修复分片），请一次性运行覆盖受影响模块的定向单测与类型检查。`,
