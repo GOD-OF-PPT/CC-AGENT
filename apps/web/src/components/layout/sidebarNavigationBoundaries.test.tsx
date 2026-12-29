@@ -757,6 +757,56 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       return { container, root, props };
     }
 
+    it('distinguishes same-named projects even when their sessions are collapsed', () => {
+      localStorage.setItem('cc_sidebar_mode_v1', 'project');
+      const { container, props } = renderSidebar({
+        hosts: [makeHost({ name: 'Studio' }), makeHost({ id: 'h2', name: 'Build' })],
+        unifiedSessions: [
+          makeSession(),
+          makeSession({ key: 'task:t2', id: 't2', projectId: 'p2', hostId: 'h2' }),
+        ],
+      });
+      const groups = container.querySelectorAll('.session-project');
+      expect(groups).toHaveLength(2);
+      for (const group of groups) {
+        act(() => group.querySelector<HTMLButtonElement>('.v3-rail-section-head')!.click());
+      }
+      expect([...groups].map((g) => g.querySelector('.session-project-host')?.textContent).sort())
+        .toEqual(['Build', 'Studio']);
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="在 CC-AGENT · Build 新建会话"]')!.click());
+      expect(props.onOpenNewTask).toHaveBeenCalledExactlyOnceWith('p2');
+    });
+
+    it('gives project groups ownership of the byline and keeps their actions scoped', () => {
+      localStorage.setItem('cc_sidebar_mode_v1', 'project');
+      const current = makeSession();
+      const history = makeSession({
+        key: 'external:local', kind: 'external', id: 'local', title: '本地回放',
+      });
+      const settled = makeSession({
+        key: 'task:closed', id: 'closed', title: '结案记录', lifecycleState: 'settled',
+      });
+      const { container, props } = renderSidebar({
+        unifiedSessions: [current, history, settled],
+        selection: { kind: 'task', id: current.id },
+      });
+      const group = container.querySelector('.session-project[aria-label="CC-AGENT"]')!;
+      expect(group.hasAttribute('data-current')).toBe(true);
+      const heading = group.querySelector<HTMLButtonElement>('.v3-rail-section-head')!;
+      expect(heading.querySelector('.v3-rail-section-count')?.textContent).toContain('2');
+      expect(group.querySelector('.v3-thread-row[aria-label*="本地回放"] .session-source')?.textContent).toBe('本地历史');
+      expect(group.querySelector('.v3-thread-sub')?.textContent).not.toContain('CC-AGENT');
+      act(() => container.querySelector<HTMLButtonElement>('.sec-settled .v3-rail-section-head')!.click());
+      expect(container.querySelector('.v3-thread-row[aria-label*="结案记录"] .v3-thread-project')?.textContent)
+        .toBe('CC-AGENT');
+
+      act(() => heading.click());
+      expect(heading.getAttribute('aria-expanded')).toBe('false');
+      expect(group.querySelector('.v3-thread-row')).toBeNull();
+      act(() => group.querySelector<HTMLButtonElement>('.v4-project-add-btn')!.click());
+      expect(props.onOpenNewTask).toHaveBeenCalledExactlyOnceWith('p1');
+    });
+
     it('keeps loading, retry, cached rows and genuine empty results separate', async () => {
       let finish!: () => void;
       const onRetrySessions = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));

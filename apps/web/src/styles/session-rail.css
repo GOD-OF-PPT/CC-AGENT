@@ -4,6 +4,7 @@
   --session-paper: color-mix(in srgb, var(--rail) 54%, var(--bg));
   container: rail / inline-size;
   --session-hit: 30px;
+  --project-head-hit: max(36px, var(--session-hit));
   -webkit-font-smoothing: auto;
   padding: 0 !important;
   gap: 0;
@@ -199,7 +200,7 @@
 .session-rail .session-filters button { min-height: var(--session-hit); }
 .session-rail .session-filters .v3-inbox-triage-bar { display: flex; gap: 4px; }
 
-/* One list surface, plain section counts and a single selected sheet. */
+/* The lifecycle list uses plain section counts and a single selected sheet. */
 .session-rail .v3-sidebar-scroll {
   padding: 0 9px 8px;
   margin: 0;
@@ -244,6 +245,136 @@
   font: 480 11.5px/1.2 var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
+/* Only project groups have a folder and an indented list. Keep the shared
+   history bucket on the lifecycle scale. Mobile uses the shell's static bars. */
+.session-rail .v3-sidebar-scroll:has(> .session-project) {
+  scroll-padding-top: calc(var(--project-head-hit) + 6px);
+}
+.session-rail .session-project {
+  --project-tint: color-mix(in srgb, var(--ink) 5%, var(--session-paper));
+  --project-indent: 11px;
+  margin-inline: -3px;
+}
+.session-rail .session-project[data-current] {
+  --project-tint: color-mix(in srgb, var(--accent) 12%, var(--session-paper));
+}
+.session-rail .session-project + .v3-rail-section { margin-block-start: 12px; }
+.session-rail .session-project + .session-project:has(.v3-rail-section-head[aria-expanded=false]) {
+  margin-block-start: 6px;
+}
+.session-rail .v3-rail-section.session-project .v3-rail-section-bar {
+  min-height: var(--project-head-hit);
+  gap: 0;
+  border-radius: 8px;
+  background: var(--project-tint);
+}
+.session-rail .session-project .v3-rail-section-head {
+  gap: 6px;
+  min-width: 0;
+  padding: 0 4px 0 7px;
+  min-height: var(--project-head-hit);
+  color: var(--ink);
+  font: 650 16px/20px var(--font-sans);
+  letter-spacing: normal;
+  text-align: start;
+  border-radius: 8px;
+}
+.session-rail .session-project .v3-rail-section-head::before { content: none; }
+.session-rail .session-project .v3-rail-section-head .v3-chev-svg {
+  display: block;
+  flex: none;
+  color: var(--dim);
+}
+.session-rail .session-project-folder {
+  display: block;
+  flex: none;
+  color: color-mix(in srgb, var(--accent) 78%, var(--ink));
+}
+.session-rail .session-project-name {
+  flex: 1;
+  min-width: 0;
+}
+.session-rail .session-project-name bdi {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.session-rail .session-project-host {
+  font: 500 12px/16px var(--font-sans);
+  color: var(--ink);
+}
+.session-rail .session-project .v3-rail-section-count {
+  flex: none;
+  min-width: 23px;
+  padding: 3px 6px;
+  background: color-mix(in srgb, var(--raised) 80%, transparent);
+  color: var(--ink);
+  text-align: center;
+  font-weight: 555;
+  border-radius: 12px;
+  line-height: 14px;
+}
+.session-rail .session-project .v3-rail-section-head .v3-spinner {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--accent);
+}
+.session-rail .session-project .v4-project-add-btn {
+  display: inline-grid;
+  place-items: center;
+  margin: 0;
+  padding: 0;
+  flex: none;
+  width: var(--project-head-hit);
+  height: var(--project-head-hit);
+  border-radius: 7px;
+  color: var(--ink);
+  background: transparent;
+}
+.session-rail .session-project .v4-project-add-btn:hover { background: var(--well); }
+.session-rail .session-project .v4-project-add-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -3px;
+}
+.session-rail .session-project > .v3-thread-node {
+  position: relative;
+  margin-inline-start: var(--project-indent);
+}
+.session-rail .session-project > .v3-thread-node::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 calc(6px - var(--project-indent));
+  width: 1px;
+  background: color-mix(in srgb, var(--dim) 27%, transparent);
+  pointer-events: none;
+}
+.session-rail .session-project > .v3-thread-node:last-child::before {
+  bottom: 8px;
+}
+:root[data-theme] .session-rail .v3-rail-section.session-project .v3-thread-row {
+  padding-inline: 7px 8px;
+  column-gap: 6px;
+}
+.session-rail .session-project :is(.cc-proj-empty-cta,.v4-sidebar-more-btn) {
+  margin-inline: var(--project-indent) 0;
+  width: calc(100% - var(--project-indent));
+  text-align: start;
+}
+/* Trade internal spacing for the tree guide before taking width from the title. */
+@container rail (max-width: 295px) {
+  .session-rail .session-project { --project-indent: 9px; }
+  :root[data-theme] .session-rail .v3-rail-section.session-project .v3-thread-row {
+    column-gap: 4px;
+    padding-inline-start: 4px;
+  }
+}
+@container rail (max-width: 245px) {
+  .session-rail .session-project .v3-rail-section-head { gap: 3px; padding-inline: 4px 2px; font-size: 15px; }
+  .session-rail .session-project .session-project-folder { width: 16px; }
+}
+
 /* A · title first. The two text lines share a left edge; only actionable states
    reserve room for a label. The leading glyph and accessible name always remain. */
 :root[data-theme] .session-rail .v3-rail-section .v3-thread-row {

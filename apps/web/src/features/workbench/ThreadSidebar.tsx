@@ -641,13 +641,15 @@ export function ThreadSidebar({
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const projectHosts = useMemo(() => {
     const byName = new Map<string, Set<string>>();
-    for (const item of unifiedSessions) {
-      const ids = byName.get(item.projectLabel) ?? new Set<string>();
-      ids.add(item.hostId);
-      byName.set(item.projectLabel, ids);
+    function addHost(name: string, hostId: string) {
+      const ids = byName.get(name) ?? new Set<string>();
+      ids.add(hostId);
+      byName.set(name, ids);
     }
+    for (const p of projects) addHost(p.name, p.hostId);
+    for (const item of unifiedSessions) addHost(item.projectLabel, item.hostId);
     return byName;
-  }, [unifiedSessions]);
+  }, [projects, unifiedSessions]);
 
   const baseFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -722,7 +724,7 @@ export function ThreadSidebar({
   const projectGroups = useMemo(() => {
     const map = new Map<
       string,
-      { groupId: string; projectId: string | null; name: string; repoPath?: string; rows: UnifiedSessionItem[] }
+      { groupId: string; projectId: string | null; hostId?: string; name: string; repoPath?: string; rows: UnifiedSessionItem[] }
     >();
     const q = query.trim().toLowerCase();
 
@@ -731,6 +733,7 @@ export function ThreadSidebar({
       map.set(p.id, {
         groupId: p.id,
         projectId: p.id,
+        hostId: p.hostId,
         name: p.name,
         repoPath: p.repoPath,
         rows: [],
@@ -745,6 +748,7 @@ export function ThreadSidebar({
         grp = {
           groupId: gid,
           projectId: item.projectId,
+          hostId: item.projectId ? item.hostId : undefined,
           name: item.projectLabel,
           repoPath: item.external?.cwd ?? undefined,
           rows: [],
@@ -1008,9 +1012,17 @@ export function ThreadSidebar({
     const identity = sessionIdentity(item);
     // Lead with the varying part so truncation cannot hide which host owns a same-named project.
     const multipleHosts = (projectHosts.get(item.projectLabel)?.size ?? 0) > 1;
-    const projectLabel = multipleHosts
-      ? `${activeHosts.find((host) => host.id === item.hostId)?.name ?? item.hostId} · ${item.projectLabel}`
-      : item.projectLabel;
+    const hostName = multipleHosts
+      ? activeHosts.find((host) => host.id === item.hostId)?.name ?? item.hostId
+      : null;
+    const projectLabel = hostName ? `${hostName} · ${item.projectLabel}` : item.projectLabel;
+    // The project heading owns the shared label. The mixed history section
+    // and lifecycle view still need the complete identity on each row.
+    const groupedByProject = mode === 'project' && !isSettled;
+    const hasSource = Boolean(item.task?.branchName || item.kind === 'external');
+    const contextLabel = groupedByProject
+      ? hostName ?? (hasSource ? null : item.harness.toUpperCase())
+      : projectLabel;
     const isRunningRow = state === 'running';
     const isAttentionRow = !isSettled && (isInboxAttentionSession(item) || Boolean(wtProg?.requiresApproval));
     const isIdleRow = !isRunningRow && !isAttentionRow && !selected;
@@ -1179,12 +1191,14 @@ export function ThreadSidebar({
             <span className="session-harness">
               <HarnessBadge harness={item.harness} size="xs" />
             </span>
-            <span className={`v3-thread-project${multipleHosts ? ' has-host' : ''}`} title={projectLabel}>
-              <bdi dir="auto">{projectLabel}</bdi>
-            </span>
-            {(item.task?.branchName || item.kind === 'external') && (
+            {contextLabel && (
+              <span className={`v3-thread-project${multipleHosts ? ' has-host' : ''}`} title={projectLabel}>
+                <bdi dir="auto">{contextLabel}</bdi>
+              </span>
+            )}
+            {hasSource && (
               <>
-                <span aria-hidden="true">·</span>
+                {contextLabel && <span aria-hidden="true">·</span>}
                 <span className="session-source">
                   {item.task?.branchName ? (
                     <>
@@ -2028,11 +2042,22 @@ export function ThreadSidebar({
             const key = `p:${grp.groupId}`;
             const isClosed = Boolean(collapsedSections[key]);
             const nested = nestChildSessions(grp.rows);
+            const isCurrent = grp.rows.some(isSelected);
+            const host = grp.hostId && (projectHosts.get(grp.name)?.size ?? 0) > 1
+              ? activeHosts.find((h) => h.id === grp.hostId)?.name ?? grp.hostId
+              : null;
+            const groupLabel = host ? `${grp.name} · ${host}` : grp.name;
             const runningCount = grp.rows.filter(
               (r) => r.status === 'running' || Boolean(r.activeWriting),
             ).length;
             return (
-              <div key={key} className="v3-rail-section">
+              <div
+                key={key}
+                className="v3-rail-section session-project"
+                role="group"
+                aria-label={groupLabel}
+                data-current={isCurrent || undefined}
+              >
                 <div className="v3-rail-section-bar">
                   <button
                     type="button"
@@ -2043,26 +2068,31 @@ export function ThreadSidebar({
                       toggleSection(key);
                       if (grp.projectId) onFocusProject?.(grp.projectId);
                     }}
-                    title={grp.repoPath || grp.name}
+                    title={grp.repoPath ? `${groupLabel} · ${grp.repoPath}` : groupLabel}
                   >
-                    <ChevronRightIcon size={11} className={`v3-chev-svg ${!isClosed ? 'open' : ''}`} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {grp.name}
+                    <ChevronRightIcon size={12} className={`v3-chev-svg ${!isClosed ? 'open' : ''}`} />
+                    <FolderIcon size={18} className="session-project-folder" />
+                    <span className="session-project-name">
+                      <bdi dir="auto">{grp.name}</bdi>
+                      {host && <bdi className="session-project-host" dir="auto">{host}</bdi>}
                     </span>
                     {runningCount > 0 && (
                       <span
                         className="v3-spinner"
-                        style={{ width: 10, height: 10 }}
+                        role="img"
+                        aria-label={`${runningCount} 个会话运行中`}
                         title={`${runningCount} 个会话运行中`}
                       />
                     )}
-                    <span className="v3-rail-section-count">{grp.rows.length}</span>
+                    <span className="v3-rail-section-count">
+                      {grp.rows.length}<span className="cc-sr-only"> 个会话</span>
+                    </span>
                   </button>
                   <button
                     type="button"
                     className="v3-thread-action-btn v4-project-add-btn"
-                    title={`在 ${grp.name} 新建会话`}
-                    aria-label={`在 ${grp.name} 新建会话`}
+                    title={`在 ${groupLabel} 新建会话`}
+                    aria-label={`在 ${groupLabel} 新建会话`}
                     onClick={() => {
                       if (onOpenNewTask) {
                         onOpenNewTask(grp.projectId);
@@ -2072,7 +2102,7 @@ export function ThreadSidebar({
                       onCloseMobileDrawer?.();
                     }}
                   >
-                    <PlusIcon size={12} />
+                    <PlusIcon size={16} />
                   </button>
                 </div>
                 {!isClosed &&
