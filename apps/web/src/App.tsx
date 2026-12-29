@@ -97,6 +97,7 @@ import {
   type ThemePreset,
 } from './lib/theme';
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
+import { getLocalPermissionLabel } from './lib/localPermissions';
 import { useLiveModelTps } from './lib/useLiveModelTps';
 import { formatUiError } from './lib/uiError';
 import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from './lib/useModalFocus';
@@ -2561,6 +2562,39 @@ export function App() {
     if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
   }
 
+  async function handleAllowAndUpgradeFullAuto(ap: ApprovalItem) {
+    const prevPerm =
+      tasks.find((t) => t.id === ap.taskId)?.permissionLevel ?? 'auto_in_worktree';
+    // Step 1: Switch session permission to `full_auto` FIRST so `session.set_permission` lands on Host
+    // before the currently paused command resumes—and if this fails, the approval remains pending (no 409 on retry).
+    await tasksApi.updateSettings(ap.taskId, { permissionLevel: 'full_auto' });
+    try {
+      await approvalsApi.decide(ap.id, 'allow_once');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        await refreshWorkspace();
+        if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+        return;
+      }
+      // Roll back `permissionLevel` if `decide` failed (e.g. 503 host offline / 504 timeout)
+      // so the pending approval card remains honest and retryable in-place.
+      if (prevPerm !== 'full_auto') {
+        await tasksApi
+          .updateSettings(ap.taskId, { permissionLevel: prevPerm })
+          .catch(() => {});
+      }
+      await refreshWorkspace();
+      if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+      throw error;
+    }
+    showToast(
+      `已允许本次操作，并将当前会话切换为「${getLocalPermissionLabel('full_auto')}」模式`,
+      { tone: 'success' },
+    );
+    await refreshWorkspace();
+    if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+  }
+
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);
@@ -2714,6 +2748,10 @@ export function App() {
         onLogout={handleLogout}
       >
         <WorkbenchPage
+          user={user}
+          onUserUpdated={setUser}
+          onOpenPermissionSettings={() => openSettingsModal('hosts')}
+          onAllowAndUpgradeFullAuto={handleAllowAndUpgradeFullAuto}
           selection={selection}
           detail={taskDetail}
           detailLoading={detailLoading}
@@ -2863,6 +2901,11 @@ export function App() {
         onRefreshHosts={refreshWorkspace}
         onRefreshModels={handleRefreshModels}
         onRefreshChannels={handleRefreshChannels}
+        onProjectUpdated={(updated) =>
+          setProjects((prev) =>
+            prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)),
+          )
+        }
         onUserUpdated={setUser}
         onToggleTheme={toggleTheme}
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
@@ -3221,6 +3264,7 @@ export function App() {
 
       <NewTaskModal
         open={newTaskOpen}
+        user={user}
         hosts={hosts}
         projects={projects}
         modelCatalogs={modelCatalogs}
@@ -3317,6 +3361,12 @@ export function App() {
         approval={activeApproval}
         onClose={() => setActiveApproval(null)}
         onDecide={handleDecideApproval}
+        onAllowAndUpgradeFullAuto={handleAllowAndUpgradeFullAuto}
+        canUpgradeToFullAuto={
+          activeApproval
+            ? tasks.find((t) => t.id === activeApproval.taskId)?.permissionLevel !== 'full_auto'
+            : false
+        }
         onOpenFilePath={(filePath, line) => {
           setActiveApproval(null);
           setWorkspaceCommandReq({ kind: 'open_file', path: filePath, line, seq: Date.now() });

@@ -114,6 +114,115 @@ type SessionModels struct {
 	Available      []string
 }
 
+// SessionModes captures the ACP `modes` object (`currentModeId` + `availableModes`)
+// returned in `session/new`, `session/load`, `session/resume`, or `current_mode_update` updates.
+type SessionModes struct {
+	CurrentModeID string
+	Available     []string
+}
+
+// ParseSessionModes extracts `modes.currentModeId` and `modes.availableModes`
+// from an ACP session initialization or update payload.
+func ParseSessionModes(raw json.RawMessage) SessionModes {
+	if len(raw) == 0 {
+		return SessionModes{}
+	}
+	var env struct {
+		Modes *struct {
+			CurrentModeID  string `json:"currentModeId"`
+			AvailableModes []struct {
+				ID     string `json:"id"`
+				ModeID string `json:"modeId"`
+			} `json:"availableModes"`
+		} `json:"modes"`
+		Update *struct {
+			CurrentModeID string `json:"currentModeId"`
+		} `json:"update"`
+	}
+	if json.Unmarshal(raw, &env) != nil {
+		return SessionModes{}
+	}
+	if env.Modes == nil {
+		if env.Update != nil && strings.TrimSpace(env.Update.CurrentModeID) != "" {
+			return SessionModes{CurrentModeID: strings.TrimSpace(env.Update.CurrentModeID)}
+		}
+		return SessionModes{}
+	}
+	out := SessionModes{
+		CurrentModeID: strings.TrimSpace(env.Modes.CurrentModeID),
+	}
+	seen := make(map[string]bool, len(env.Modes.AvailableModes))
+	for _, m := range env.Modes.AvailableModes {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			id = strings.TrimSpace(m.ModeID)
+		}
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out.Available = append(out.Available, id)
+	}
+	return out
+}
+
+func modeCandidateOrder(permLevel protocol.PermissionLevel, collaborationMode string) []string {
+	if strings.EqualFold(strings.TrimSpace(collaborationMode), "plan") {
+		return []string{"plan", "spec"}
+	}
+	switch permLevel {
+	case protocol.PermissionLevelReadOnly:
+		// Never hijack read_only sessions into ACP "plan"/"spec" mode unless collaborationMode=="plan":
+		// Antigravity's internal plan-mode sandbox blocks audited cc_agent/* MCP tools before
+		// consulting cc-host's Layer 0.75 policy. Falling back to "default"/"normal" delegates tool
+		// permissions to cc-host policy.Evaluate (allows cc_agent/* + read-only, denies writes).
+		return []string{"read-only", "readonly", "default", "normal"}
+	case protocol.PermissionLevelApproveWrites:
+		return []string{"default", "normal", "manual"}
+	case protocol.PermissionLevelAutoInWorktree:
+		return []string{"auto", "auto-medium", "accept-edits", "workspace-write", "auto-low"}
+	case protocol.PermissionLevelFullAuto:
+		return []string{"bypassPermissions", "danger-full-access", "full-auto", "yolo", "auto-high", "auto", "accept-edits"}
+	default:
+		return nil
+	}
+}
+
+// HasModeConfigOption reports whether `options` advertises a `mode` configOption.
+func HasModeConfigOption(options []ConfigOption) bool {
+	for i := range options {
+		if options[i].ID == "mode" || options[i].Category == "mode" {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchAvailableMode resolves `(permLevel, collaborationMode)` against an ACP server's
+// `modes.availableModes` list for `session/set_mode`.
+func MatchAvailableMode(
+	sm SessionModes,
+	permLevel protocol.PermissionLevel,
+	collaborationMode string,
+) (modeID string, alreadyCurrent bool, matched bool) {
+	if len(sm.Available) == 0 {
+		return "", false, false
+	}
+	tryOrder := modeCandidateOrder(permLevel, collaborationMode)
+	for _, cand := range tryOrder {
+		for _, avail := range sm.Available {
+			if strings.EqualFold(strings.TrimSpace(avail), cand) {
+				return avail, sm.CurrentModeID != "" && strings.EqualFold(avail, sm.CurrentModeID), true
+			}
+		}
+	}
+	return "", false, false
+}
+
 // ParseSessionModels extracts `models.currentModelId` and `models.availableModels`
 // from an ACP `session/new`, `session/load`, or `session/resume` result payload.
 func ParseSessionModels(raw json.RawMessage) SessionModels {
@@ -433,7 +542,8 @@ func MatchEffortConfigOption(options []ConfigOption, requested string) (configID
 }
 
 // MatchModeConfigOption finds the `mode` config option (e.g. Antigravity's `default` / `accept-edits` /
-// `auto` / `plan`) and maps CC-AGENT's `(permissionLevel, collaborationMode)` to an advertised value.
+// `auto` / `plan` or Factory Droid's `autonomy_level`: `normal` / `spec` / `auto-low` / `auto-medium` / `auto-high`)
+// and maps CC-AGENT's `(permissionLevel, collaborationMode)` to an advertised value.
 func MatchModeConfigOption(
 	options []ConfigOption,
 	permLevel protocol.PermissionLevel,
@@ -456,26 +566,9 @@ func MatchModeConfigOption(
 		entries = append(entries, g.Options...)
 	}
 
-	var tryOrder []string
-	if strings.EqualFold(strings.TrimSpace(collaborationMode), "plan") {
-		tryOrder = []string{"plan"}
-	} else {
-		switch permLevel {
-		case protocol.PermissionLevelReadOnly:
-			// Never hijack read_only sessions into ACP "plan" mode unless collaborationMode=="plan":
-			// Antigravity's internal plan-mode sandbox blocks audited cc_agent/* MCP tools before
-			// consulting cc-host's Layer 0.75 policy. Falling back to "default" delegates tool
-			// permissions to cc-host policy.Evaluate (allows cc_agent/* + read-only, denies writes).
-			tryOrder = []string{"read-only", "default"}
-		case protocol.PermissionLevelApproveWrites:
-			tryOrder = []string{"default"}
-		case protocol.PermissionLevelAutoInWorktree:
-			tryOrder = []string{"auto", "accept-edits"}
-		case protocol.PermissionLevelFullAuto:
-			tryOrder = []string{"auto", "accept-edits"}
-		default:
-			return target.ID, "", target.CurrentValue, false
-		}
+	tryOrder := modeCandidateOrder(permLevel, collaborationMode)
+	if len(tryOrder) == 0 {
+		return target.ID, "", target.CurrentValue, false
 	}
 
 	for _, cand := range tryOrder {

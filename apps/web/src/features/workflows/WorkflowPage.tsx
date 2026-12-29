@@ -189,19 +189,19 @@ function serializeWorkflowDraft(name: string, desc: string, draftSteps: Workflow
 }
 
 const WORKFLOW_PERMISSION_LABELS: Record<string, string> = {
-  read_only: '只读独立会话',
-  approve_writes: '写操作需审批',
+  read_only: '只读',
+  approve_writes: '请求审查',
   approve_each: '逐项审批',
-  auto_in_worktree: 'Worktree 自动',
-  full_auto: '全自动',
+  auto_in_worktree: '自动',
+  full_auto: '极速',
 };
 
 const WORKFLOW_PERMISSION_OPTIONS: StudioSelectOption[] = [
-  { value: 'read_only', label: '只读独立会话' },
-  { value: 'auto_in_worktree', label: 'Worktree 自动' },
-  { value: 'approve_writes', label: '写操作需审批' },
+  { value: 'approve_writes', label: '请求审查' },
+  { value: 'auto_in_worktree', label: '自动' },
+  { value: 'full_auto', label: '极速' },
+  { value: 'read_only', label: '只读' },
   { value: 'approve_each', label: '逐项审批' },
-  { value: 'full_auto', label: '全自动' },
 ];
 
 const WORKFLOW_RUN_STATUS_LABELS: Record<string, string> = {

@@ -4831,7 +4831,21 @@ export class SessionService {
     }
 
     const latest = await this.getLatestSession(task.id);
-    if (!latest) return { forwarded: false };
+    const prevPerm = (latest?.permissionLevel ?? task.permissionLevel) as PermissionLevel;
+    const permChanged = Boolean(patch.permissionLevel && patch.permissionLevel !== prevPerm);
+    if (!latest) {
+      if (permChanged && patch.permissionLevel) {
+        await this.recordExecutorMilestoneEvent(task.hostId, task.id, null, {
+          kind: 'permission_updated',
+          from: prevPerm,
+          to: patch.permissionLevel,
+          fromPermissionLevel: prevPerm,
+          permissionLevel: patch.permissionLevel,
+          forwarded: false,
+        }).catch(() => {});
+      }
+      return { forwarded: false };
+    }
 
     const sesUpd: Record<string, unknown> = {};
     if (patch.model) sesUpd.model = patch.model;
@@ -4843,8 +4857,20 @@ export class SessionService {
 
     const isLive =
       this.hub.isHostOnline(task.hostId) &&
-      (latest.status === 'running' || latest.status === 'idle' || latest.status === 'starting');
-    if (!isLive) return { forwarded: false };
+      (latest.status === 'running' || latest.status === 'idle' || latest.status === 'starting' || latest.status === 'waiting_approval');
+    if (!isLive) {
+      if (permChanged && patch.permissionLevel) {
+        await this.recordExecutorMilestoneEvent(task.hostId, task.id, latest.id, {
+          kind: 'permission_updated',
+          from: prevPerm,
+          to: patch.permissionLevel,
+          fromPermissionLevel: prevPerm,
+          permissionLevel: patch.permissionLevel,
+          forwarded: false,
+        }).catch(() => {});
+      }
+      return { forwarded: false };
+    }
 
     let forwarded = false;
     if (patch.model || patch.effort) {
@@ -4877,6 +4903,7 @@ export class SessionService {
       }
     }
     if (patch.permissionLevel) {
+      let permForwarded = false;
       try {
         await this.hub.requestHost(
           task.hostId,
@@ -4888,8 +4915,19 @@ export class SessionService {
           5_000,
         );
         forwarded = true;
+        permForwarded = true;
       } catch {
         // Ignore on legacy host or exited process
+      }
+      if (permChanged) {
+        await this.recordExecutorMilestoneEvent(task.hostId, task.id, latest.id, {
+          kind: 'permission_updated',
+          from: prevPerm,
+          to: patch.permissionLevel,
+          fromPermissionLevel: prevPerm,
+          permissionLevel: patch.permissionLevel,
+          forwarded: permForwarded,
+        }).catch(() => {});
       }
     }
     return { forwarded };

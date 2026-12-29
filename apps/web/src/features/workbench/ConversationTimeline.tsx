@@ -51,8 +51,9 @@ import {
   type ModelTpsSnapshot,
 } from '../../lib/modelTps';
 import { useCopyFeedback } from '../../lib/shortcuts';
+import { getLocalPermissionLabel } from '../../lib/localPermissions';
 import { formatUiError } from '../../lib/uiError';
-import { ApprovalCard } from '../approvals/ApprovalSheet';
+import { ApprovalCard, type ApprovalItem } from '../approvals/ApprovalSheet';
 import { AssistantMessageActions, UserMessageActions } from './timeline/MessageActions';
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
 import { SelectionToolbar } from './timeline/SelectionToolbar';
@@ -1152,6 +1153,35 @@ export function buildTimelineBlocks(params: {
         raw.push({
           type: 'divider',
           id: `sw-ms-${ev.id}`,
+          label,
+          timestamp: ev.createdAt,
+        });
+      } else if (ev.eventType === 'status' && p.kind === 'permission_updated') {
+        const rawFrom =
+          typeof p.from === 'string' && p.from
+            ? p.from
+            : typeof p.fromPermissionLevel === 'string' && p.fromPermissionLevel
+              ? p.fromPermissionLevel
+              : '';
+        const rawTo =
+          typeof p.to === 'string' && p.to
+            ? p.to
+            : typeof p.permissionLevel === 'string' && p.permissionLevel
+              ? p.permissionLevel
+              : '';
+        const fromLvl = rawFrom ? getLocalPermissionLabel(rawFrom) : null;
+        const toLvl = rawTo ? getLocalPermissionLabel(rawTo) : null;
+        const label =
+          typeof p.text === 'string' && p.text.trim()
+            ? p.text.trim()
+            : fromLvl && toLvl
+              ? `本地权限已切换：${fromLvl} → ${toLvl}`
+              : toLvl
+                ? `本地权限已切换为：${toLvl}`
+                : '本地权限档位已更新';
+        raw.push({
+          type: 'divider',
+          id: `perm-${ev.id}`,
           label,
           timestamp: ev.createdAt,
         });
@@ -2888,6 +2918,8 @@ export interface ConversationTimelineProps {
   onLoadHistoryGap?: (key: string) => Promise<boolean>;
   onRefreshHistory?: () => void;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onAllowAndUpgradeFullAuto?: (approval: ApprovalItem) => Promise<void>;
+  canUpgradeToFullAuto?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
   onSelectThread?: (taskId: string) => void;
   onOpenTurnDiff?: (turnSeq: number) => void;
@@ -3037,6 +3069,8 @@ export function ConversationTimeline({
   onLoadHistoryGap,
   onRefreshHistory,
   onDecideApproval,
+  onAllowAndUpgradeFullAuto,
+  canUpgradeToFullAuto = true,
   onOpenFilePath,
   onSelectThread,
   onOpenTurnDiff,
@@ -3771,7 +3805,12 @@ export function ConversationTimeline({
                   return (
                     <div data-block-id={block.id}>
                       {onDecideApproval ? (
-                        <ApprovalCard approval={ap} onDecide={onDecideApproval} />
+                        <ApprovalCard
+                          approval={ap}
+                          onDecide={onDecideApproval}
+                          onAllowAndUpgradeFullAuto={onAllowAndUpgradeFullAuto}
+                          canUpgradeToFullAuto={canUpgradeToFullAuto}
+                        />
                       ) : (
                         <div className="cc-banner cc-banner-amber" role="status">
                           待审批高危操作（只读视图）：{ap.title}

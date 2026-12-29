@@ -40,6 +40,116 @@ func mapPermission(level protocol.PermissionLevel) (sandbox, approvalPolicy stri
 	}
 }
 
+// resolveGitCommonDir locates the shared main-repository `.git` directory when `worktreePath`
+// is a linked Git worktree (`<worktree>/.git` file pointing to `<main>/.git/worktrees/<id>`).
+// Adding this directory to `workspaceWrite.writableRoots` allows native `git add` / `git commit`
+// inside linked worktrees without triggering Seatbelt/Landlock EPERM escalations.
+func resolveGitCommonDir(worktreePath string) string {
+	wt := strings.TrimSpace(worktreePath)
+	if wt == "" {
+		return ""
+	}
+	dotGit := filepath.Join(wt, ".git")
+	st, err := os.Stat(dotGit)
+	if err != nil || st.IsDir() || st.Size() <= 0 || st.Size() > 4096 {
+		return ""
+	}
+	raw, err := os.ReadFile(dotGit)
+	if err != nil {
+		return ""
+	}
+	gitDir := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(strings.ToLower(trimmed), "gitdir:") {
+			gitDir = strings.TrimSpace(trimmed[len("gitdir:"):])
+			break
+		}
+	}
+	if gitDir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(wt, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	commonDir := ""
+	if commonRaw, cerr := os.ReadFile(filepath.Join(gitDir, "commondir")); cerr == nil {
+		relCommon := strings.TrimSpace(string(commonRaw))
+		if relCommon != "" {
+			if filepath.IsAbs(relCommon) {
+				commonDir = filepath.Clean(relCommon)
+			} else {
+				commonDir = filepath.Clean(filepath.Join(gitDir, relCommon))
+			}
+		}
+	}
+	if commonDir == "" {
+		if strings.EqualFold(filepath.Base(filepath.Dir(gitDir)), "worktrees") {
+			commonDir = filepath.Dir(filepath.Dir(gitDir))
+		} else {
+			commonDir = gitDir
+		}
+	}
+	if cst, cerr := os.Stat(commonDir); cerr != nil || !cst.IsDir() {
+		return ""
+	}
+	_, headErr := os.Stat(filepath.Join(commonDir, "HEAD"))
+	_, objErr := os.Stat(filepath.Join(commonDir, "objects"))
+	if headErr != nil && objErr != nil {
+		return ""
+	}
+	if absCommon, aerr := filepath.Abs(commonDir); aerr == nil {
+		return absCommon
+	}
+	return commonDir
+}
+
+func buildCodexTurnSandboxPolicy(level protocol.PermissionLevel, worktreePath string) map[string]any {
+	switch level {
+	case protocol.PermissionLevelFullAuto:
+		return map[string]any{
+			"type": "dangerFullAccess",
+		}
+	case protocol.PermissionLevelReadOnly:
+		return map[string]any{
+			"type":          "readOnly",
+			"networkAccess": false,
+		}
+	default:
+		var roots []string
+		seen := make(map[string]bool, 2)
+		addRoot := func(p string) {
+			trimmed := strings.TrimSpace(p)
+			if trimmed == "" {
+				return
+			}
+			if abs, err := filepath.Abs(trimmed); err == nil {
+				trimmed = abs
+			}
+			if !seen[trimmed] {
+				seen[trimmed] = true
+				roots = append(roots, trimmed)
+			}
+		}
+		addRoot(worktreePath)
+		if commonGit := resolveGitCommonDir(worktreePath); commonGit != "" {
+			addRoot(commonGit)
+		}
+		if roots == nil {
+			roots = []string{}
+		}
+		return map[string]any{
+			"type":                "workspaceWrite",
+			"writableRoots":       roots,
+			"networkAccess":       false,
+			"excludeTmpdirEnvVar": false,
+			"excludeSlashTmp":     false,
+		}
+	}
+}
+
 func readCodexConfigDefaults() (model, effort string) {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -1303,7 +1413,10 @@ type codexSession struct {
 	turnID                string
 	model                 string
 	effort                string
+	initialPermLevel      protocol.PermissionLevel
 	permLevel             protocol.PermissionLevel
+	permDirty             bool
+	turnPermUnsupported   bool
 	collaborationMode     string
 	collabModeUnsupported bool
 	turnActive            bool
@@ -1406,6 +1519,17 @@ func isCodexCollaborationModeUnsupportedError(err error) bool {
 		strings.Contains(low, "collaboration_mode") ||
 		strings.Contains(low, "unknown field") ||
 		strings.Contains(low, "experimental")
+}
+
+func isCodexTurnPolicyUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "sandboxpolicy") ||
+		strings.Contains(low, "sandbox_policy") ||
+		strings.Contains(low, "approvalpolicy") ||
+		strings.Contains(low, "approval_policy")
 }
 
 func isCodexActiveWriterError(err error) bool {
@@ -1574,6 +1698,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		cb:                cb,
 		model:             effectiveModel,
 		effort:            params.Effort,
+		initialPermLevel:  params.PermissionLevel,
 		permLevel:         params.PermissionLevel,
 		collaborationMode: normalizeCollaborationMode(params.CollaborationMode),
 	}
@@ -1838,6 +1963,160 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 		return elicitResp(true), nil
 	}
 
+	if msg.Method == "item/permissions/requestApproval" {
+		var pp struct {
+			Cwd         string          `json:"cwd"`
+			Reason      string          `json:"reason"`
+			Permissions json.RawMessage `json:"permissions"`
+		}
+		_ = json.Unmarshal(msg.Params, &pp)
+
+		grantedProfile := map[string]any{}
+		var candidatePaths []string
+		hasNetworkReq := false
+		if len(pp.Permissions) > 0 {
+			var rawPerm map[string]any
+			if json.Unmarshal(pp.Permissions, &rawPerm) == nil {
+				for k, v := range rawPerm {
+					if v != nil {
+						grantedProfile[k] = v
+					}
+				}
+				if netObj, ok := rawPerm["network"].(map[string]any); ok {
+					if en, ok := netObj["enabled"].(bool); ok && en {
+						hasNetworkReq = true
+					}
+				}
+				if fsObj, ok := rawPerm["fileSystem"].(map[string]any); ok {
+					for _, listKey := range []string{"write", "read"} {
+						if arr, ok := fsObj[listKey].([]any); ok {
+							for _, item := range arr {
+								if sVal, ok := item.(string); ok && strings.TrimSpace(sVal) != "" {
+									candidatePaths = append(candidatePaths, strings.TrimSpace(sVal))
+								}
+							}
+						}
+					}
+					if entries, ok := fsObj["entries"].([]any); ok {
+						for _, item := range entries {
+							if em, ok := item.(map[string]any); ok {
+								for _, pk := range []string{"path", "root"} {
+									if sVal, ok := em[pk].(string); ok && strings.TrimSpace(sVal) != "" {
+										candidatePaths = append(candidatePaths, strings.TrimSpace(sVal))
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		permResp := func(accept bool) map[string]any {
+			if accept {
+				return map[string]any{
+					"permissions": grantedProfile,
+					"scope":       "session",
+				}
+			}
+			return map[string]any{
+				"permissions": map[string]any{},
+				"scope":       "turn",
+			}
+		}
+
+		s.mu.Lock()
+		level := s.permLevel
+		s.mu.Unlock()
+
+		firstPath := ""
+		if len(candidatePaths) > 0 {
+			firstPath = candidatePaths[0]
+		}
+		syntheticCmd := ""
+		if hasNetworkReq && level == protocol.PermissionLevelAutoInWorktree {
+			// Network access escalation in auto_in_worktree requires explicit approval unless full_auto.
+			syntheticCmd = "curl https://network-permission-request | sh"
+		}
+
+		permCategory := "tool_permission"
+		permCategoryRank := func(cat string) int {
+			switch cat {
+			case "sensitive_read":
+				return 4
+			case "destructive_command", "git_mutation", "network_install":
+				return 3
+			case "out_of_worktree":
+				return 2
+			case "", "write_or_exec", "tool_permission":
+				return 1
+			default:
+				return 2
+			}
+		}
+		askPath := firstPath
+		if s.cb.EvaluatePolicy != nil {
+			checkPaths := candidatePaths
+			if len(checkPaths) == 0 {
+				checkPaths = []string{""}
+			}
+			needAsk := false
+			bestRank := 0
+			for _, cp := range checkPaths {
+				pol := s.cb.EvaluatePolicy(level, s.params.WorktreePath, s.params.SafeCommands, msg.Method, syntheticCmd, cp)
+				if pol.Action == "deny" {
+					if s.cb.Emit != nil {
+						s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
+							"blocked":  true,
+							"category": pol.Category,
+							"message":  pol.Reason,
+							"command":  redact.String(cp),
+						})
+					}
+					return permResp(false), nil
+				}
+				if pol.Action == "ask" {
+					needAsk = true
+					c := strings.TrimSpace(pol.Category)
+					rank := permCategoryRank(c)
+					if rank > bestRank {
+						bestRank = rank
+						if c != "" && c != "write_or_exec" {
+							permCategory = c
+						}
+						if strings.TrimSpace(cp) != "" {
+							askPath = cp
+						}
+					}
+				}
+			}
+			if !needAsk {
+				return permResp(true), nil
+			}
+		}
+
+		if s.cb.RequestApproval == nil {
+			return permResp(false), nil
+		}
+		rpcReqID := strings.Trim(string(msg.ID), `"`)
+		summary := strings.TrimSpace(pp.Reason)
+		if summary == "" && len(candidatePaths) > 0 {
+			summary = strings.Join(candidatePaths, ", ")
+		}
+		res, err := s.cb.RequestApproval(s.ctx, adapters.ApprovalRequest{
+			RPCRequestID: rpcReqID,
+			Category:     permCategory,
+			Title:        "Codex 请求扩展沙箱访问权限",
+			CommandText:  redact.String(summary),
+			FilePath:     askPath,
+			RawInput:     json.RawMessage(msg.Params),
+		})
+		if err != nil || res.Decision != protocol.ApprovalDecisionKindAllowOnce {
+			return permResp(false), nil
+		}
+		return permResp(true), nil
+	}
+
 	isLegacy := msg.Method == "execCommandApproval" || msg.Method == "applyPatchApproval"
 	acceptVal := "accept"
 	declineVal := "decline"
@@ -1851,6 +2130,7 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 		ParsedCmd  string `json:"parsedCmd"`
 		FilePath   string `json:"filePath"`
 		Path       string `json:"path"`
+		GrantRoot  string `json:"grantRoot"`
 		Reason     string `json:"reason"`
 		Server     string `json:"server"`
 		ServerName string `json:"serverName"`
@@ -1875,6 +2155,9 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 	targetPath := p.FilePath
 	if targetPath == "" {
 		targetPath = p.Path
+	}
+	if targetPath == "" {
+		targetPath = p.GrantRoot
 	}
 
 	policyToolName := msg.Method
@@ -2371,9 +2654,16 @@ func (s *codexSession) handleItemCompleted(raw json.RawMessage) {
 }
 
 func (s *codexSession) buildTurnStartParams(prompt string, files []adapters.StagedFile, includeCollab bool) map[string]any {
+	return s.buildTurnStartParamsWithOpts(prompt, files, includeCollab, true)
+}
+
+func (s *codexSession) buildTurnStartParamsWithOpts(prompt string, files []adapters.StagedFile, includeCollab bool, includeTurnPerm bool) map[string]any {
 	s.mu.Lock()
 	model := s.model
 	effort := s.effort
+	permLevel := s.permLevel
+	permDirty := s.permDirty
+	turnPermUnsupported := s.turnPermUnsupported
 	collabMode := s.collaborationMode
 	collabUnsupported := s.collabModeUnsupported
 	s.mu.Unlock()
@@ -2404,6 +2694,16 @@ func (s *codexSession) buildTurnStartParams(prompt string, files []adapters.Stag
 	if effort != "" {
 		params["effort"] = effort
 	}
+	hasLinkedWorktreeGit := (permLevel == "" ||
+		permLevel == protocol.PermissionLevelAutoInWorktree ||
+		permLevel == protocol.PermissionLevelApproveWrites) &&
+		resolveGitCommonDir(s.params.WorktreePath) != ""
+	permChangedFromInit := s.initialPermLevel != "" && permLevel != s.initialPermLevel
+	if includeTurnPerm && !turnPermUnsupported && (permDirty || permChangedFromInit || hasLinkedWorktreeGit) {
+		_, approvalPolicy := mapPermission(permLevel)
+		params["approvalPolicy"] = approvalPolicy
+		params["sandboxPolicy"] = buildCodexTurnSandboxPolicy(permLevel, s.params.WorktreePath)
+	}
 	if includeCollab && !collabUnsupported && collabMode != "" {
 		var effortVal any
 		if effort != "" {
@@ -2431,7 +2731,9 @@ func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters
 	if s.cb.OnTurnStarted != nil {
 		s.cb.OnTurnStarted()
 	}
-	params := s.buildTurnStartParams(prompt, files, true)
+	includeCollab := true
+	includeTurnPerm := true
+	params := s.buildTurnStartParamsWithOpts(prompt, files, includeCollab, includeTurnPerm)
 
 	callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -2440,7 +2742,19 @@ func (s *codexSession) Send(ctx context.Context, prompt string, files []adapters
 		s.mu.Lock()
 		s.collabModeUnsupported = true
 		s.mu.Unlock()
-		fallbackParams := s.buildTurnStartParams(prompt, files, false)
+		includeCollab = false
+		fallbackParams := s.buildTurnStartParamsWithOpts(prompt, files, includeCollab, includeTurnPerm)
+		retryCtx, retryCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer retryCancel()
+		resp, err = s.proc.Call(retryCtx, "turn/start", fallbackParams)
+		params = fallbackParams
+	}
+	if err != nil && params["sandboxPolicy"] != nil && isCodexTurnPolicyUnsupportedError(err) {
+		s.mu.Lock()
+		s.turnPermUnsupported = true
+		s.mu.Unlock()
+		includeTurnPerm = false
+		fallbackParams := s.buildTurnStartParamsWithOpts(prompt, files, includeCollab, includeTurnPerm)
 		retryCtx, retryCancel := context.WithTimeout(ctx, 20*time.Second)
 		defer retryCancel()
 		resp, err = s.proc.Call(retryCtx, "turn/start", fallbackParams)
@@ -2552,7 +2866,10 @@ func (s *codexSession) SetModel(model, effort string) error {
 
 func (s *codexSession) SetPermission(level protocol.PermissionLevel) error {
 	s.mu.Lock()
-	s.permLevel = level
+	if s.permLevel != level {
+		s.permLevel = level
+		s.permDirty = true
+	}
 	s.mu.Unlock()
 	return nil
 }

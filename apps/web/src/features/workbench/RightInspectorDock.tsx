@@ -385,10 +385,10 @@ export interface RightInspectorDockProps {
 }
 
 const INSPECTOR_PERMISSION_LABELS: Record<string, string> = {
-  read_only: '只读模式',
-  approve_writes: '写操作需审批',
-  auto_in_worktree: 'Worktree 自动',
-  full_auto: '全自动',
+  read_only: '只读',
+  approve_writes: '请求审查',
+  auto_in_worktree: '自动',
+  full_auto: '极速',
 };
 
 const INSPECTOR_MODE_LABELS: Record<string, string> = {

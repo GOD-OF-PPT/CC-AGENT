@@ -248,6 +248,19 @@ rl.on('line', (line) => {
 		t.Fatalf("timed out waiting for second turn")
 	}
 
+	// Switch permission mid-session -> PrepareReloadWithPerm reloads DSH with DSH_PERMISSION_MODE=workspace-write
+	if err := handle.SetPermission(protocol.PermissionLevelAutoInWorktree); err != nil {
+		t.Fatalf("SetPermission failed: %v", err)
+	}
+	if err := handle.Send(ctx, "turn three after perm switch", nil); err != nil {
+		t.Fatalf("third Send after SetPermission failed: %v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for third turn")
+	}
+
 	if err := handle.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
@@ -281,6 +294,7 @@ rl.on('line', (line) => {
 	for _, want := range []string{
 		`"--profile","acp"`,
 		`"permMode":"read-only"`,
+		`"permMode":"workspace-write"`,
 		`"permMode":"danger-full-access"`,
 		`"method":"session/set_config_option"`,
 		`"configId":"model"`,

@@ -1,5 +1,10 @@
-import type { HarnessKind } from '@cc-agent/protocol';
+import type { HarnessKind, PermissionLevel } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  getLocalPermissionLabel,
+  LOCAL_PERMISSION_MENU_ORDER,
+  LOCAL_PERMISSION_META,
+} from '../../lib/localPermissions';
 import {
   BrainIcon,
   CheckIcon,
@@ -72,6 +77,7 @@ export interface SettingsModalProps {
   onRefreshHosts: () => Promise<void>;
   onRefreshModels: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
   onRefreshChannels?: () => Promise<void> | void;
+  onProjectUpdated?: (project: ProjectItem) => void;
   onUserUpdated: (user: AuthUser) => void;
   onToggleTheme: () => void;
   onSelectThemePreset?: (preset: ThemePreset) => void;
@@ -125,6 +131,7 @@ export function SettingsModal({
   onRefreshHosts,
   onRefreshModels,
   onRefreshChannels,
+  onProjectUpdated,
   onUserUpdated,
   onToggleTheme,
   onSelectThemePreset,
@@ -141,6 +148,8 @@ export function SettingsModal({
   const [wtApprovingProjId, setWtApprovingProjId] = useState<string | null>(null);
   const [wtReloadSeq, setWtReloadSeq] = useState(0);
   const [wtMsg, setWtMsg] = useState<{ tone: 'green' | 'error'; text: string } | null>(null);
+  const [projPermSavingId, setProjPermSavingId] = useState<string | null>(null);
+  const [projPermMsg, setProjPermMsg] = useState<{ tone: 'green' | 'error'; text: string } | null>(null);
   const [wtAdvancedOpen, setWtAdvancedOpen] = useState(false);
   const [pwaGuideOpen, setPwaGuideOpen] = useState(false);
   const [modelsSubTab, setModelsSubTab] = useState<ModelsSubTab>(() =>
@@ -241,6 +250,8 @@ export function SettingsModal({
       wtInspectSeqRef.current += 1;
       wtApproveSeqRef.current += 1;
       setWtMsg(null);
+      setProjPermMsg(null);
+      setProjPermSavingId(null);
       setWtApprovingProjId(null);
       wtApproveInFlightRef.current = null;
       setWtBusy(false);
@@ -645,14 +656,21 @@ export function SettingsModal({
                       <span className="cc-settings-disclosure-copy">
                         <strong>高级：项目 Worktree 配置与 Setup 哈希门禁</strong>
                         <span>
-                          自动检测 cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude，脚本变更 1 字节需重新审批
+                          支持按项目覆盖默认本地权限，自动检测 cc-agent.yaml / orca.yaml / t3.json / .worktreeinclude（脚本变更 1 字节需重新审批）
                         </span>
                       </span>
                       {hasPendingWorktreeApproval ? (
                         <span className="cc-settings-nav-badge is-warn">待审批</span>
-                      ) : (
-                        <span className="v3-origin-tag mono">{realProjects.length} 项目</span>
-                      )}
+                      ) : (() => {
+                        const curWtProj = realProjects.find((p) => p.id === wtProjId);
+                        return curWtProj?.defaultPermissionLevel ? (
+                          <span className="v3-origin-tag mono">
+                            项目默认：{getLocalPermissionLabel(curWtProj.defaultPermissionLevel)}
+                          </span>
+                        ) : (
+                          <span className="v3-origin-tag mono">{realProjects.length} 项目</span>
+                        );
+                      })()}
                     </button>
 
                     {wtAdvancedOpen && (
@@ -680,6 +698,7 @@ export function SettingsModal({
                               setWtConfig(null);
                               setWtError(null);
                               setWtMsg(null);
+                              setProjPermMsg(null);
                               setWtBusy(false);
                               setWtApprovingProjId(null);
                             }}
@@ -688,6 +707,87 @@ export function SettingsModal({
                             options={realProjects.map((p) => ({ value: p.id, label: p.name }))}
                           />
                         </div>
+                        {wtProjId && (() => {
+                          const selectedWtProj = realProjects.find((p) => p.id === wtProjId) ?? null;
+                          const globalPermLabel = getLocalPermissionLabel(
+                            user.preferences?.defaultPermissionLevel,
+                          );
+                          return (
+                            <div className="v3-settings-row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                              <div style={{ minWidth: 0, flex: '1 1 220px' }}>
+                                <div style={{ fontWeight: 500, color: 'var(--ink)' }}>
+                                  项目默认本地权限
+                                </div>
+                                <div style={{ fontSize: 12, color: 'var(--quiet)', marginTop: 2 }}>
+                                  覆盖该项目新建会话的默认本地权限；未单独设置时跟随全局设置（当前全局：{globalPermLabel}）。
+                                </div>
+                                {projPermMsg && (
+                                  <div
+                                    role={projPermMsg.tone === 'error' ? 'alert' : 'status'}
+                                    style={{
+                                      fontSize: 11.5,
+                                      marginTop: 4,
+                                      color: projPermMsg.tone === 'error' ? 'var(--red)' : 'var(--green)',
+                                    }}
+                                  >
+                                    {projPermMsg.text}
+                                  </div>
+                                )}
+                              </div>
+                              <StudioSelect
+                                variant="inline"
+                                style={{ maxWidth: 220 }}
+                                disabled={!selectedWtProj || projPermSavingId === wtProjId}
+                                value={selectedWtProj?.defaultPermissionLevel ?? ''}
+                                ariaLabel="设置项目默认本地权限"
+                                options={[
+                                  {
+                                    value: '',
+                                    label: `跟随全局设置（${globalPermLabel}）`,
+                                  },
+                                  ...LOCAL_PERMISSION_MENU_ORDER.map((lvl) => ({
+                                    value: lvl,
+                                    label: LOCAL_PERMISSION_META[lvl].label,
+                                  })),
+                                ]}
+                                onChange={async (val) => {
+                                  if (!selectedWtProj || projPermSavingId === wtProjId) return;
+                                  const nextPerm = val ? (val as PermissionLevel) : null;
+                                  if ((selectedWtProj.defaultPermissionLevel ?? null) === nextPerm) return;
+                                  const reqProjId = selectedWtProj.id;
+                                  setProjPermSavingId(reqProjId);
+                                  setProjPermMsg(null);
+                                  try {
+                                    await projectsApi.update(reqProjId, {
+                                      defaultPermissionLevel: nextPerm,
+                                    });
+                                    const nextProject: ProjectItem = {
+                                      ...selectedWtProj,
+                                      defaultPermissionLevel: nextPerm,
+                                    };
+                                    onProjectUpdated?.(nextProject);
+                                    if (!mountedRef.current || wtProjIdRef.current !== reqProjId) return;
+                                    const msgText = nextPerm
+                                      ? `已将项目「${nextProject.name}」默认本地权限设为「${getLocalPermissionLabel(nextPerm)}」`
+                                      : `项目「${nextProject.name}」已恢复跟随全局默认本地权限（${globalPermLabel}）`;
+                                    setProjPermMsg({ tone: 'green', text: msgText });
+                                    onToast?.(msgText);
+                                  } catch (err) {
+                                    if (!mountedRef.current || wtProjIdRef.current !== reqProjId) return;
+                                    setProjPermMsg({
+                                      tone: 'error',
+                                      text: formatUiError(err, '更新项目默认本地权限失败'),
+                                    });
+                                  } finally {
+                                    if (mountedRef.current) {
+                                      setProjPermSavingId((cur) => (cur === reqProjId ? null : cur));
+                                    }
+                                  }
+                                }}
+                              />
+                            </div>
+                          );
+                        })()}
                         {wtProjId && (
                           <div className="v3-settings-row" style={{ alignItems: 'flex-start' }}>
                             {wtBusy ? (

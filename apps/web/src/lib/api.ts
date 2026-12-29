@@ -38,6 +38,7 @@ export type GitBranchListItem = GitBranchItem;
 export interface UserPreferences {
   theme: 'dark' | 'light';
   themePreset?: ThemePreset;
+  defaultPermissionLevel?: PermissionLevel;
   defaultCloneRootWindows: string;
   defaultCloneRootMac: string;
   dndEnabled: boolean;
@@ -456,6 +457,7 @@ export interface ProjectItem {
   repoPath: string;
   githubRepo?: string | null;
   defaultBranch: string;
+  defaultPermissionLevel?: PermissionLevel | null;
   safeCommands: string[];
   deployCommand?: string | null;
   maxConcurrentTasks?: number | null;
@@ -994,10 +996,34 @@ export const projectsApi = {
   rawFileUrl(id: string, filePath: string) {
     return `/api/projects/${encodeURIComponent(id)}/file-raw?path=${encodeURIComponent(filePath)}`;
   },
-  create(payload: { hostId: string; name: string; repoPath: string; defaultBranch?: string; safeCommands?: string[] }) {
+  create(payload: {
+    hostId: string;
+    name: string;
+    repoPath: string;
+    defaultBranch?: string;
+    defaultPermissionLevel?: PermissionLevel | null;
+    safeCommands?: string[];
+  }) {
     return apiFetch<ProjectItem & { alreadyExisted?: boolean }>('/api/projects', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+  update(
+    id: string,
+    patch: {
+      name?: string;
+      githubRepo?: string | null;
+      defaultBranch?: string;
+      defaultPermissionLevel?: PermissionLevel | null;
+      safeCommands?: string[];
+      deployCommand?: string | null;
+      maxConcurrentTasks?: number | null;
+    },
+  ) {
+    return apiFetch<{ ok: true; id: string }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
     });
   },
   delete(id: string) {
@@ -2035,6 +2061,7 @@ export interface ExternalContextMeta {
   shell?: string;
   detectedModel?: string;
   detectedEffort?: string;
+  detectedPermissionLevel?: PermissionLevel;
 }
 
 export interface ExternalPreviewMessage {
@@ -2062,6 +2089,7 @@ export interface ExternalSessionItem {
   snippet?: string | null;
   detectedModel?: string | null;
   detectedEffort?: string | null;
+  detectedPermissionLevel?: PermissionLevel | null;
   syncedAt: string;
 }
 

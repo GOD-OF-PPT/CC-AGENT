@@ -1,3 +1,4 @@
+import type { PermissionLevel } from '@cc-agent/protocol';
 import { startRegistration } from '@simplewebauthn/browser';
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
@@ -33,12 +34,17 @@ import {
   HarnessBadge,
   StatePanel,
   StatusDot,
+  StudioSelect,
 } from '../../components/ui/primitives';
+import {
+  getLocalPermissionMeta,
+  LOCAL_PERMISSION_MENU_ORDER,
+} from '../../lib/localPermissions';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 
-const LATEST_HOST_VERSION = '0.4.36';
+const LATEST_HOST_VERSION = '0.4.37';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   if (isWindowsOs(h.os)) {
@@ -130,6 +136,9 @@ export function SettingsPage({
   const [securityLoadedOnce, setSecurityLoadedOnce] = useState(false);
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const resolvedUserDefaultPerm: PermissionLevel =
+    user.preferences.defaultPermissionLevel ?? 'auto_in_worktree';
+  const [defaultPerm, setDefaultPerm] = useState<PermissionLevel>(resolvedUserDefaultPerm);
   const [winClone, setWinClone] = useState(user.preferences.defaultCloneRootWindows);
   const [macClone, setMacClone] = useState(user.preferences.defaultCloneRootMac);
   const [dndEnabled, setDndEnabled] = useState(user.preferences.dndEnabled);
@@ -174,6 +183,7 @@ export function SettingsPage({
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const prevHostIdsRef = useRef<Set<string>>(new Set(hosts.map((h) => h.id)));
   const lastSyncedPrefsRef = useRef({
+    defaultPerm: resolvedUserDefaultPerm,
     winClone: user.preferences.defaultCloneRootWindows,
     macClone: user.preferences.defaultCloneRootMac,
     dndEnabled: user.preferences.dndEnabled,
@@ -229,6 +239,7 @@ export function SettingsPage({
   }
 
   const isPrefsDirty =
+    defaultPerm !== resolvedUserDefaultPerm ||
     winClone !== user.preferences.defaultCloneRootWindows ||
     macClone !== user.preferences.defaultCloneRootMac ||
     dndEnabled !== user.preferences.dndEnabled ||
@@ -244,12 +255,14 @@ export function SettingsPage({
   useEffect(() => {
     const prev = lastSyncedPrefsRef.current;
     const wasClean =
+      defaultPerm === prev.defaultPerm &&
       winClone === prev.winClone &&
       macClone === prev.macClone &&
       dndEnabled === prev.dndEnabled &&
       dndStart === prev.dndStart &&
       dndEnd === prev.dndEnd;
     if (wasClean) {
+      setDefaultPerm(resolvedUserDefaultPerm);
       setWinClone(user.preferences.defaultCloneRootWindows);
       setMacClone(user.preferences.defaultCloneRootMac);
       setDndEnabled(user.preferences.dndEnabled);
@@ -257,6 +270,7 @@ export function SettingsPage({
       setDndEnd(user.preferences.dndEnd);
     }
     lastSyncedPrefsRef.current = {
+      defaultPerm: resolvedUserDefaultPerm,
       winClone: user.preferences.defaultCloneRootWindows,
       macClone: user.preferences.defaultCloneRootMac,
       dndEnabled: user.preferences.dndEnabled,
@@ -264,6 +278,7 @@ export function SettingsPage({
       dndEnd: user.preferences.dndEnd,
     };
   }, [
+    resolvedUserDefaultPerm,
     user.preferences.defaultCloneRootWindows,
     user.preferences.defaultCloneRootMac,
     user.preferences.dndEnabled,
@@ -586,6 +601,7 @@ export function SettingsPage({
     setPrefsSaving(true);
     try {
       const res = await authApi.updatePreferences({
+        defaultPermissionLevel: defaultPerm,
         defaultCloneRootWindows: trimmedWin,
         defaultCloneRootMac: trimmedMac,
         dndEnabled,
@@ -594,7 +610,7 @@ export function SettingsPage({
       });
       if (!mountedRef.current) return;
       onUserUpdated({ ...user, preferences: res.preferences });
-      const msg = '默认目录与免打扰设置已保存';
+      const msg = '默认本地权限、目录与免打扰设置已保存';
       setNotice(msg);
       onToast?.(msg);
       void loadSecurityData();
@@ -1080,8 +1096,8 @@ export function SettingsPage({
         </Card>
 
         <Card
-          title="默认 Clone 目录与通知免打扰"
-          subtitle="GitHub 托管克隆默认根目录、Web Push 实时推送与静默时段"
+          title="默认本地权限、Clone 目录与通知免打扰"
+          subtitle="新建与接管会话默认权限档位、GitHub 托管克隆默认根目录与静默时段"
           action={isPrefsDirty ? <Badge tone="amber">有未保存更改</Badge> : undefined}
         >
           <form
@@ -1090,6 +1106,21 @@ export function SettingsPage({
             onSubmit={handleSavePreferences}
             style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 12 }}
           >
+            <div className="cc-field">
+              <span className="cc-label">默认本地权限（所有 Harness 新建与接管默认档位）</span>
+              <StudioSelect
+                ariaLabel="默认本地权限"
+                value={defaultPerm}
+                onChange={(val) => setDefaultPerm(val as PermissionLevel)}
+                options={LOCAL_PERMISSION_MENU_ORDER.map((lvl) => ({
+                  value: lvl,
+                  label: getLocalPermissionMeta(lvl).settingOptionLabel,
+                }))}
+              />
+              <FieldHint tone={defaultPerm === 'full_auto' ? 'warn' : undefined}>
+                {getLocalPermissionMeta(defaultPerm).description}
+              </FieldHint>
+            </div>
             <label className="cc-field">
               <span className="cc-label">Windows 默认 Clone 根目录</span>
               <input
@@ -1193,6 +1224,7 @@ export function SettingsPage({
                   variant="ghost"
                   disabled={prefsSaving}
                   onClick={() => {
+                    setDefaultPerm(resolvedUserDefaultPerm);
                     setWinClone(user.preferences.defaultCloneRootWindows);
                     setMacClone(user.preferences.defaultCloneRootMac);
                     setDndEnabled(user.preferences.dndEnabled);

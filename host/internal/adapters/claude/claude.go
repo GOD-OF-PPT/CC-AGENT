@@ -29,12 +29,23 @@ func New() *Adapter { return &Adapter{} }
 func (a *Adapter) Kind() protocol.HarnessKind { return protocol.HarnessKindClaude }
 
 func mapPermissionMode(level protocol.PermissionLevel) string {
+	return mapPermissionModeForEUID(level, os.Geteuid())
+}
+
+// mapPermissionModeForEUID maps CC-AGENT's canonical PermissionLevel to Claude Code CLI's
+// `--permission-mode` flag. When running as root (`euid == 0` on Linux Docker/VPS), Claude CLI
+// rejects `bypassPermissions` at startup; falling back to `"default"` routes tool prompts over
+// `--permission-prompt-tool stdio`, where `handleControlRequest` auto-allows `full_auto` in <1ms.
+func mapPermissionModeForEUID(level protocol.PermissionLevel, euid int) string {
 	switch level {
 	case protocol.PermissionLevelReadOnly:
 		return "plan"
 	case protocol.PermissionLevelApproveWrites:
 		return "default"
 	case protocol.PermissionLevelFullAuto:
+		if euid == 0 {
+			return "default"
+		}
 		return "bypassPermissions"
 	default:
 		// Under auto_in_worktree we let Host policy decide via stdio control_request

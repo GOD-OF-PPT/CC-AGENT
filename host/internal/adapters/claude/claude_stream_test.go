@@ -447,3 +447,20 @@ func TestClaudeRateLimitResultReasonAndApprovalCategoryPropagation(t *testing.T)
 		t.Fatalf("expected ApprovalRequest.Category=sensitive_read, got %q", gotCategory)
 	}
 }
+
+func TestMapPermissionModeForEUIDRootSafety(t *testing.T) {
+	if got := mapPermissionModeForEUID(protocol.PermissionLevelFullAuto, 1000); got != "bypassPermissions" {
+		t.Fatalf("non-root full_auto should use bypassPermissions, got %q", got)
+	}
+	// Root container/VPS (euid == 0): Claude CLI crashes if passed bypassPermissions; must fall back to "default"
+	// so `--permission-prompt-tool stdio` auto-allows full_auto in <1ms without process exit.
+	if got := mapPermissionModeForEUID(protocol.PermissionLevelFullAuto, 0); got != "default" {
+		t.Fatalf("root (euid=0) full_auto must fall back to default, got %q", got)
+	}
+	if got := mapPermissionModeForEUID(protocol.PermissionLevelReadOnly, 0); got != "plan" {
+		t.Fatalf("read_only should map to plan, got %q", got)
+	}
+	if got := mapPermissionModeForEUID(protocol.PermissionLevelAutoInWorktree, 1000); got != "default" {
+		t.Fatalf("auto_in_worktree should map to default, got %q", got)
+	}
+}

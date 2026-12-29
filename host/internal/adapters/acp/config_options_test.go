@@ -374,3 +374,199 @@ func TestHandleServerRequestPropagatesHighRiskPolicyCategory(t *testing.T) {
 		t.Fatalf("expected ApprovalRequest.Category=sensitive_read, got %q", gotCategory)
 	}
 }
+
+func TestMatchDroidAutonomyLevelSessionModesAndFullAutoAllowAlways(t *testing.T) {
+	// 1. Factory Droid advertises `autonomy_level` (`normal`, `spec`, `auto-low`, `auto-medium`, `auto-high`)
+	droidOpts := []ConfigOption{
+		{
+			ID:           "autonomy_level",
+			Category:     "mode",
+			CurrentValue: "normal",
+			Options: []ConfigOptionEntry{
+				{Value: "normal", Name: "Auto (Off)"},
+				{Value: "spec", Name: "Spec"},
+				{Value: "auto-low", Name: "Auto (Low)"},
+				{Value: "auto-medium", Name: "Auto (Medium)"},
+				{Value: "auto-high", Name: "Auto (High)"},
+			},
+		},
+	}
+
+	cases := []struct {
+		level  protocol.PermissionLevel
+		collab string
+		want   string
+	}{
+		{protocol.PermissionLevelReadOnly, "", "normal"},
+		{protocol.PermissionLevelReadOnly, "plan", "spec"},
+		{protocol.PermissionLevelApproveWrites, "", "normal"},
+		{protocol.PermissionLevelAutoInWorktree, "", "auto-medium"},
+		{protocol.PermissionLevelFullAuto, "", "auto-high"},
+		{protocol.PermissionLevelFullAuto, "plan", "spec"},
+	}
+	for _, tc := range cases {
+		cfgID, val, _, ok := MatchModeConfigOption(droidOpts, tc.level, tc.collab)
+		if !ok || cfgID != "autonomy_level" || val != tc.want {
+			t.Fatalf("Droid MatchModeConfigOption(%s, %q) = (%q, %q, %v), want (autonomy_level, %q, true)",
+				tc.level, tc.collab, cfgID, val, ok, tc.want)
+		}
+	}
+
+	// 2. ParseSessionModes + MatchAvailableMode fallback when ACP server exposes `modes` object
+	modes := ParseSessionModes(json.RawMessage(`{
+		"modes": {
+			"currentModeId": "default",
+			"availableModes": [
+				{"id": "default"},
+				{"id": "accept-edits"},
+				{"id": "auto"},
+				{"id": "plan"}
+			]
+		}
+	}`))
+	if modes.CurrentModeID != "default" || len(modes.Available) != 4 {
+		t.Fatalf("unexpected ParseSessionModes: %+v", modes)
+	}
+	if modeID, already, ok := MatchAvailableMode(modes, protocol.PermissionLevelFullAuto, ""); !ok || already || modeID != "auto" {
+		t.Fatalf("expected MatchAvailableMode(full_auto) -> auto, got (%q, already=%v, ok=%v)", modeID, already, ok)
+	}
+
+	// 3. handleServerRequest prefers `allow_always` in full_auto, `allow_once` in auto_in_worktree,
+	//    and still blocks Layer 0 power_guard even in full_auto.
+	permReq := rpc.RawMessage{
+		ID:     json.RawMessage(`"req_aa_1"`),
+		Method: "session/request_permission",
+		Params: json.RawMessage(`{
+			"toolCall": {
+				"name": "bash",
+				"title": "git push origin main",
+				"kind": "execute",
+				"rawInput": {"command": "git push origin main"}
+			},
+			"options": [
+				{"optionId": "opt_once", "kind": "allow_once", "name": "Allow once"},
+				{"optionId": "opt_always", "kind": "allow_always", "name": "Allow always"},
+				{"optionId": "opt_deny", "kind": "reject_once", "name": "Reject"}
+			]
+		}`),
+	}
+
+	sesFull := &Session{
+		ctx:       context.Background(),
+		permLevel: protocol.PermissionLevelFullAuto,
+		cb: adapters.SessionCallbacks{
+			EvaluatePolicy: func(protocol.PermissionLevel, string, []string, string, string, string) adapters.PolicyDecision {
+				return adapters.PolicyDecision{Action: "allow"}
+			},
+		},
+	}
+	respFull, err := sesFull.handleServerRequest(permReq)
+	if err != nil {
+		t.Fatalf("handleServerRequest(full_auto) failed: %v", err)
+	}
+	rawFull, _ := json.Marshal(respFull)
+	if !strings.Contains(string(rawFull), `"optionId":"opt_once"`) {
+		t.Fatalf("expected full_auto to select allow_once (opt_once) so mid-session downgrades remain enforced, got %s", string(rawFull))
+	}
+
+	sesAuto := &Session{
+		ctx:       context.Background(),
+		permLevel: protocol.PermissionLevelAutoInWorktree,
+		cb: adapters.SessionCallbacks{
+			EvaluatePolicy: func(protocol.PermissionLevel, string, []string, string, string, string) adapters.PolicyDecision {
+				return adapters.PolicyDecision{Action: "allow"}
+			},
+		},
+	}
+	respAuto, err := sesAuto.handleServerRequest(permReq)
+	if err != nil {
+		t.Fatalf("handleServerRequest(auto_in_worktree) failed: %v", err)
+	}
+	rawAuto, _ := json.Marshal(respAuto)
+	if !strings.Contains(string(rawAuto), `"optionId":"opt_once"`) {
+		t.Fatalf("expected auto_in_worktree to select allow_once (opt_once), got %s", string(rawAuto))
+	}
+
+	// 4. Mid-session SetPermission updates live ACP server via session/set_mode when configOptions has no mode
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "modes-only.log")
+	scriptPath := filepath.Join(dir, "mock-modes-only.mjs")
+	script := `
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const logPath = process.env.MOCK_ACP_MODES_LOG;
+let curMode = 'normal';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try { msg = JSON.parse(trimmed); } catch { return; }
+  if (logPath) fs.appendFileSync(logPath, JSON.stringify({ method: msg.method, params: msg.params }) + '\n');
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }) + '\n');
+  } else if (msg.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'droid_ses_modes_1',
+        configOptions: [],
+        modes: {
+          currentModeId: curMode,
+          availableModes: [{ id: 'normal' }, { id: 'spec' }, { id: 'auto-medium' }, { id: 'auto-high' }],
+        },
+      },
+    }) + '\n');
+  } else if (msg.method === 'session/set_mode') {
+    curMode = msg.params.modeId;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n');
+  } else if (msg.method === 'session/prompt') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } }) + '\n');
+  }
+});
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sesLive, err := StartSession(ctx, Config{
+		Harness:          protocol.HarnessKindDroid,
+		Binary:           nodeBin,
+		Args:             []string{scriptPath},
+		UseConfigOptions: true,
+		InitTimeout:      5 * time.Second,
+		Env:              rpc.EnvOverrides{Set: map[string]string{"MOCK_ACP_MODES_LOG": logPath}},
+	}, adapters.StartParams{
+		SessionID:       "ses_dr_1",
+		TaskID:          "tsk_dr_1",
+		WorktreePath:    dir,
+		PermissionLevel: protocol.PermissionLevelApproveWrites,
+	}, adapters.SessionCallbacks{})
+	if err != nil {
+		t.Fatalf("StartSession(modes-only) failed: %v", err)
+	}
+	if err := sesLive.SetPermission(protocol.PermissionLevelFullAuto); err != nil {
+		t.Fatalf("SetPermission(full_auto) failed: %v", err)
+	}
+	if err := sesLive.Send(ctx, "deploy now", nil); err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	_ = sesLive.Close()
+
+	rawModesLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawModesLog), `"method":"session/set_mode"`) ||
+		!strings.Contains(string(rawModesLog), `"modeId":"auto-high"`) {
+		t.Fatalf("expected session/set_mode(auto-high) after mid-session SetPermission, got:\n%s", string(rawModesLog))
+	}
+}

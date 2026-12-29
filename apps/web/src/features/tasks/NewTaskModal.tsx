@@ -21,6 +21,7 @@ import {
   isScratchChatProject,
   tasksApi,
   teamsApi,
+  type AuthUser,
   type GithubIssueItem,
   type GithubPRCommentItem,
   type GithubPRItem,
@@ -39,12 +40,17 @@ import {
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import { Banner, Button, FieldHint, StudioSelect } from '../../components/ui/primitives';
+import {
+  getLocalPermissionLabel,
+  resolveEffectivePermissionDefault,
+} from '../../lib/localPermissions';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { useModalFocus } from '../../lib/useModalFocus';
 
 interface NewTaskModalProps {
   open: boolean;
+  user?: AuthUser | null;
   hosts: HostItem[];
   projects: ProjectItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
@@ -72,6 +78,7 @@ const BUILTIN_HARNESS_TARGETS: Array<{ kind: HarnessKind; label: string }> = [
 
 export function NewTaskModal({
   open,
+  user = null,
   hosts,
   projects,
   modelCatalogs = [],
@@ -116,6 +123,7 @@ export function NewTaskModal({
   const [effort, setEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [mode, setMode] = useState<WorktreeMode>('worktree');
   const [permissionLevel, setPermissionLevel] = useState<PermissionLevel>('auto_in_worktree');
+  const permTouchedRef = useRef(false);
   const [watchdogEnabled, setWatchdogEnabled] = useState(false);
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -223,6 +231,7 @@ export function NewTaskModal({
     setDispatchMode('single');
     setAdvancedOpen(false);
     setWatchdogEnabled(false);
+    permTouchedRef.current = false;
     setDraftNotice(
       title.trim() || description.trim() ? '已保留您上次未提交的标题/目标草稿' : null,
     );
@@ -261,6 +270,18 @@ export function NewTaskModal({
     // Default to free-chat ('') unless a concrete project was explicitly requested
     setProjectId('');
   }, [open, defaultHostId, defaultProjectId, projects, activeHosts, modelCatalogs, modelChannels, harness, channelId, title, description]);
+
+  useEffect(() => {
+    if (!open || permTouchedRef.current) return;
+    const targetProj = projectId
+      ? projects.find((p) => p.id === projectId && !isScratchChatProject(p)) ?? null
+      : null;
+    const inherited = resolveEffectivePermissionDefault({
+      projectDefault: targetProj?.defaultPermissionLevel,
+      userDefault: user?.preferences?.defaultPermissionLevel,
+    });
+    setPermissionLevel(inherited.level);
+  }, [open, projectId, projects, user?.preferences?.defaultPermissionLevel]);
 
   // Receive newly created project from standalone AddProjectModal when opened from here
   useEffect(() => {
@@ -988,7 +1009,7 @@ export function NewTaskModal({
                 <span className="cc-nt-advanced-pills mono">
                   {sourceMode === 'manual' && dispatchMode === 'team' ? '5 角色团队' : '单执行器'}
                   {!isFreeChat ? ` · ${mode === 'worktree' ? 'Worktree' : '主目录'}` : ''}
-                  {` · ${permissionLevel === 'auto_in_worktree' ? '自动权限' : permissionLevel === 'read_only' ? '只读' : permissionLevel === 'full_auto' ? '全放开' : '写审批'}`}
+                  {` · ${getLocalPermissionLabel(permissionLevel)}`}
                   {watchdogEnabled ? ' · 24h 守护' : ''}
                 </span>
               </summary>
@@ -1366,21 +1387,24 @@ export function NewTaskModal({
                         </div>
                       )}
                       <div className="cc-field">
-                        <span className="cc-label">权限档位</span>
+                        <span className="cc-label">本地权限</span>
                         <StudioSelect
                           ariaLabel="选择权限档位"
                           value={permissionLevel}
-                          onChange={(val) => setPermissionLevel(val as PermissionLevel)}
+                          onChange={(val) => {
+                            permTouchedRef.current = true;
+                            setPermissionLevel(val as PermissionLevel);
+                          }}
                           options={[
-                            { value: 'read_only', label: '只读模式' },
-                            { value: 'approve_writes', label: '写操作需审批' },
-                            { value: 'auto_in_worktree', label: 'worktree 内自动（默认）' },
-                            { value: 'full_auto', label: '完全放开（仍拦截关机）' },
+                            { value: 'approve_writes', label: '请求审查（敏感操作前先询问）' },
+                            { value: 'auto_in_worktree', label: '自动（工作区内自动运行）' },
+                            { value: 'full_auto', label: '极速（无限制运行所有命令；仍拦截关机）' },
+                            { value: 'read_only', label: '只读（仅检索与只读命令）' },
                           ]}
                         />
                         {permissionLevel === 'full_auto' && (
                           <FieldHint tone="warn">
-                            完全放开模式将跳过大部分写入与命令审批，请确保目标仓库有 Git 备份。
+                            极速模式将无限制自动运行提交、推送与部署命令（仍硬拦截关机/重启），请确保目标仓库有 Git 备份。
                           </FieldHint>
                         )}
                       </div>

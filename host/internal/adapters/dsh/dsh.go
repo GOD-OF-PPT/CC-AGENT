@@ -98,12 +98,10 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		return nil, fmt.Errorf("dsh binary not found: %w", err)
 	}
 
-	permMode := dshPermissionMode(params.PermissionLevel)
-
-	buildLaunch := func(nextModel, _ string, ch *protocol.RuntimeChannelConfig) (string, []string, rpc.EnvOverrides, func(), error) {
+	buildLaunch := func(nextModel, _ string, nextPerm protocol.PermissionLevel, ch *protocol.RuntimeChannelConfig) (string, []string, rpc.EnvOverrides, func(), error) {
 		env := rpc.EnvOverrides{
 			Set: map[string]string{
-				"DSH_PERMISSION_MODE": permMode,
+				"DSH_PERMISSION_MODE": dshPermissionMode(nextPerm),
 			},
 		}
 		if ch != nil {
@@ -137,7 +135,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		return trimmed, args, env, cleanup, nil
 	}
 
-	effModel, args, env, cleanup, prepErr := buildLaunch(params.Model, params.Effort, params.Channel)
+	effModel, args, env, cleanup, prepErr := buildLaunch(params.Model, params.Effort, params.PermissionLevel, params.Channel)
 	if prepErr != nil {
 		return nil, prepErr
 	}
@@ -150,7 +148,7 @@ func (a *Adapter) StartSession(ctx context.Context, params adapters.StartParams,
 		OnClose:                cleanup,
 		InitTimeout:            30 * time.Second,
 		Model:                  effModel,
-		PrepareReload:          buildLaunch,
+		PrepareReloadWithPerm:  buildLaunch,
 		UseSessionResume:       true,
 		UseConfigOptions:       true,
 		SyncMCPConnect:         true,

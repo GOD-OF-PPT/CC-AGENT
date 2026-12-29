@@ -3,6 +3,7 @@ import { hasActiveConfirmArm } from '../components/ui/ConfirmArm';
 
 export const CHILD_DISMISSIBLE_POPOVER_SELECTOR = [
   '.cc-studio-select-menu',
+  '.cc-local-perm-popover',
   '.v4-quota-info-popover',
   '.v3-branch-popover',
   '.v3-ctx-ring-popover',

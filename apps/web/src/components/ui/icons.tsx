@@ -45,6 +45,7 @@ import { Lightning } from '@phosphor-icons/react/dist/csr/Lightning';
 import { List } from '@phosphor-icons/react/dist/csr/List';
 import { ListChecks } from '@phosphor-icons/react/dist/csr/ListChecks';
 import { ListPlus } from '@phosphor-icons/react/dist/csr/ListPlus';
+import { Lock } from '@phosphor-icons/react/dist/csr/Lock';
 import { LockOpen } from '@phosphor-icons/react/dist/csr/LockOpen';
 import { MagnifyingGlass } from '@phosphor-icons/react/dist/csr/MagnifyingGlass';
 import { Microphone } from '@phosphor-icons/react/dist/csr/Microphone';
@@ -192,6 +193,7 @@ export const WorkflowIcon = makePhosphor(TreeStructure, 'duotone');
 export const SlidersIcon = makePhosphor(SlidersHorizontal, 'duotone');
 export const ContrastIcon = makePhosphor(Swatches, 'duotone');
 export const InfoIcon = makePhosphor(Info, 'duotone');
+export const LockIcon = makePhosphor(Lock, 'duotone');
 export const UnlockIcon = makePhosphor(LockOpen, 'duotone');
 
 /* ── Unified Cross-Device Icon-First Glyphs ── */

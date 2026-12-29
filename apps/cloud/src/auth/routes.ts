@@ -3,6 +3,7 @@ import type {
   AuthenticationResponseJSON,
   RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import { PERMISSION_LEVELS, type PermissionLevel } from '@cc-agent/protocol';
 import { and, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
@@ -51,6 +52,7 @@ export interface AuthRouterOptions {
 const DEFAULT_PREFERENCES = {
   theme: 'light',
   themePreset: 'song_zen',
+  defaultPermissionLevel: 'auto_in_worktree' as PermissionLevel,
   defaultCloneRootWindows: 'E:/githome',
   defaultCloneRootMac: '/Users/gordon/githome',
   dndEnabled: false,
@@ -89,6 +91,7 @@ const passkeyVerifySchema = z.object({
 const preferencesPatchSchema = z.object({
   theme: z.enum(['dark', 'light']).optional(),
   themePreset: z.enum(['classic', 'song_zen', 'monochrome']).optional(),
+  defaultPermissionLevel: z.enum(PERMISSION_LEVELS).optional(),
   defaultCloneRootWindows: z.string().min(1).max(260).optional(),
   defaultCloneRootMac: z.string().min(1).max(260).optional(),
   dndEnabled: z.boolean().optional(),

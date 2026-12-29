@@ -1,9 +1,11 @@
-import type {
-  CanonicalToolEventPayload,
-  QuotaSnapshotItem,
-  ToolQuestionAnswerItem,
-  ToolQuestionItem,
-  ToolQuestionOption,
+import {
+  isPermissionLevel,
+  type CanonicalToolEventPayload,
+  type PermissionLevel,
+  type QuotaSnapshotItem,
+  type ToolQuestionAnswerItem,
+  type ToolQuestionItem,
+  type ToolQuestionOption,
 } from '@cc-agent/protocol';
 
 export const TRANSCRIPT_PARSER_VERSION = 9;
@@ -29,9 +31,92 @@ export interface ExternalContextMeta {
   shell?: string;
   detectedModel?: string;
   detectedEffort?: string;
+  detectedPermissionLevel?: PermissionLevel;
   isSubagent?: boolean;
   parentThreadId?: string;
   agentNickname?: string;
+}
+
+export function inferCodexPermissionLevel(payload: Record<string, unknown>): PermissionLevel | undefined {
+  const rawSandbox = payload.sandbox_policy ?? payload.sandboxPolicy ?? payload.sandbox;
+  let sandboxType = '';
+  if (typeof rawSandbox === 'string') {
+    sandboxType = rawSandbox.trim().toLowerCase();
+  } else if (rawSandbox && typeof rawSandbox === 'object' && !Array.isArray(rawSandbox)) {
+    const obj = rawSandbox as Record<string, unknown>;
+    if (typeof obj.type === 'string') sandboxType = obj.type.trim().toLowerCase();
+    else if (typeof obj.mode === 'string') sandboxType = obj.mode.trim().toLowerCase();
+  }
+  const rawApproval = payload.approval_policy ?? payload.approvalPolicy;
+  const approvalPolicy =
+    typeof rawApproval === 'string' ? rawApproval.trim().toLowerCase() : '';
+
+  if (
+    sandboxType === 'danger-full-access' ||
+    sandboxType === 'dangerfullaccess' ||
+    sandboxType === 'danger_full_access'
+  ) {
+    return approvalPolicy === 'untrusted' ? 'approve_writes' : 'full_auto';
+  }
+  if (sandboxType === 'read-only' || sandboxType === 'readonly' || sandboxType === 'read_only') {
+    return 'read_only';
+  }
+  if (approvalPolicy === 'untrusted' || approvalPolicy === 'unless-trusted') {
+    return 'approve_writes';
+  }
+  if (
+    sandboxType === 'workspace-write' ||
+    sandboxType === 'workspacewrite' ||
+    sandboxType === 'workspace_write' ||
+    approvalPolicy === 'on-request' ||
+    approvalPolicy === 'on_request' ||
+    approvalPolicy === 'never'
+  ) {
+    return sandboxType === '' && approvalPolicy === 'never' ? 'full_auto' : 'auto_in_worktree';
+  }
+  return undefined;
+}
+
+export function inferClaudePermissionLevel(rawMode: unknown): PermissionLevel | undefined {
+  if (typeof rawMode !== 'string') return undefined;
+  const mode = rawMode.trim().toLowerCase();
+  if (!mode) return undefined;
+  if (mode === 'bypasspermissions' || mode === 'bypass_permissions' || mode === 'dangerously-skip-permissions') {
+    return 'full_auto';
+  }
+  if (mode === 'plan' || mode === 'read-only' || mode === 'readonly') {
+    return 'read_only';
+  }
+  if (mode === 'manual' || mode === 'approve_writes') {
+    return 'approve_writes';
+  }
+  if (mode === 'auto' || mode === 'acceptedits' || mode === 'accept_edits' || mode === 'dontask') {
+    return 'auto_in_worktree';
+  }
+  return undefined;
+}
+
+export function inferDroidPermissionLevel(
+  rawMode: unknown,
+  skipPermissionsUnsafe?: unknown,
+): PermissionLevel | undefined {
+  if (skipPermissionsUnsafe === true) return 'full_auto';
+  if (typeof rawMode !== 'string') return undefined;
+  const mode = rawMode.trim().toLowerCase();
+  if (!mode) return undefined;
+  if (mode === 'auto-high' || mode === 'high' || mode === 'skip-permissions-unsafe' || mode === 'full_auto') {
+    return 'full_auto';
+  }
+  if (mode === 'auto-medium' || mode === 'medium' || mode === 'auto-low' || mode === 'low' || mode === 'auto') {
+    return 'auto_in_worktree';
+  }
+  if (mode === 'spec' || mode === 'read-only' || mode === 'readonly' || mode === 'read_only') {
+    return 'read_only';
+  }
+  if (mode === 'normal' || mode === 'off' || mode === 'default') {
+    return 'approve_writes';
+  }
+  return undefined;
 }
 
 /**
@@ -52,6 +137,9 @@ export function mergeExternalContextMeta(
   }
   if (typeof next.detectedEffort === 'string' && next.detectedEffort.trim()) {
     out.detectedEffort = next.detectedEffort.trim();
+  }
+  if (next.detectedPermissionLevel && isPermissionLevel(next.detectedPermissionLevel)) {
+    out.detectedPermissionLevel = next.detectedPermissionLevel;
   }
   if (next.isSubagent) out.isSubagent = true;
   if (typeof next.parentThreadId === 'string' && next.parentThreadId.trim()) {
@@ -2546,7 +2634,23 @@ export function parseExternalTranscript(
         const cand = cleanTitleCandidate(obj.title);
         if (cand) inferredTitle = cand;
       }
+      const settingsObj =
+        obj.settings && typeof obj.settings === 'object'
+          ? (obj.settings as Record<string, unknown>)
+          : null;
+      const droidPerm = inferDroidPermissionLevel(
+        obj.autonomyMode ?? obj.autonomyLevel ?? settingsObj?.autonomyMode ?? settingsObj?.autonomyLevel,
+        obj.skipPermissionsUnsafe ?? settingsObj?.skipPermissionsUnsafe,
+      );
+      if (droidPerm) {
+        contextMeta.detectedPermissionLevel = droidPerm;
+      }
       return;
+    }
+
+    const claudePerm = inferClaudePermissionLevel(obj.permissionMode ?? obj.permission_mode);
+    if (claudePerm) {
+      contextMeta.detectedPermissionLevel = claudePerm;
     }
 
     // Codex session_meta & turn_context metadata extraction
@@ -2556,12 +2660,20 @@ export function parseExternalTranscript(
       if (typeof payload.model === 'string' && payload.model.trim()) {
         contextMeta.detectedModel = payload.model.trim();
       }
+      const codexPerm = inferCodexPermissionLevel(payload);
+      if (codexPerm) {
+        contextMeta.detectedPermissionLevel = codexPerm;
+      }
       applyCodexSessionMetaSubagent(payload, contextMeta);
       return;
     }
     if (type === 'turn_context' && obj.payload && typeof obj.payload === 'object') {
       const payload = obj.payload as Record<string, unknown>;
       if (typeof payload.cwd === 'string') setCwd(payload.cwd);
+      const codexPerm = inferCodexPermissionLevel(payload);
+      if (codexPerm) {
+        contextMeta.detectedPermissionLevel = codexPerm;
+      }
       const collabSettings =
         payload.collaboration_mode &&
         typeof payload.collaboration_mode === 'object' &&

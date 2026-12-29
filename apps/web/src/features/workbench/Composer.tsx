@@ -55,6 +55,11 @@ import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from '../../lib/use
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import {
+  LOCAL_PERMISSION_META,
+  orderSupportedPermissionLevels,
+} from '../../lib/localPermissions';
+import { LocalPermissionPicker } from './composer/LocalPermissionPicker';
+import {
   DockedQuestionTray,
   type DockedQuestionDescriptor,
 } from './composer/DockedQuestionTray';
@@ -218,10 +223,10 @@ const HARNESS_DISPLAY: Record<HarnessKind, string> = {
 };
 
 const PERM_LABELS: Record<PermissionLevel, string> = {
-  auto_in_worktree: 'Worktree 自动',
-  approve_writes: '写操作需审批',
-  read_only: '只读模式',
-  full_auto: '完全放开',
+  approve_writes: LOCAL_PERMISSION_META.approve_writes.label,
+  auto_in_worktree: LOCAL_PERMISSION_META.auto_in_worktree.label,
+  full_auto: LOCAL_PERMISSION_META.full_auto.label,
+  read_only: LOCAL_PERMISSION_META.read_only.label,
 };
 
 interface WorkbenchSlashAction {
@@ -489,6 +494,11 @@ export interface ComposerProps {
   currentModel: string;
   currentEffort: string;
   currentPerm: PermissionLevel;
+  defaultSettingPerm?: PermissionLevel;
+  defaultSettingSource?: 'settings' | 'project';
+  userGlobalDefaultPerm?: PermissionLevel;
+  onSaveGlobalDefaultPerm?: (nextPerm: PermissionLevel) => Promise<void>;
+  onOpenPermissionSettings?: () => void;
   draftMode: WorktreeMode;
   draftBaseBranch?: string;
   onChangeDraftBaseBranch?: (branch: string) => void;
@@ -614,6 +624,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     currentModel,
     currentEffort,
     currentPerm,
+    defaultSettingPerm = 'auto_in_worktree',
+    defaultSettingSource = 'settings',
+    userGlobalDefaultPerm = 'auto_in_worktree',
+    onSaveGlobalDefaultPerm,
+    onOpenPermissionSettings,
     draftMode,
     draftBaseBranch = '',
     onChangeDraftBaseBranch,
@@ -1548,7 +1563,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const caps = cli?.capabilities?.permissionModes;
     const base: PermissionLevel[] =
       Array.isArray(caps) && caps.length > 0 ? [...caps] : [...PERMISSION_LEVELS];
-    return base.includes(currentPerm) ? base : [currentPerm, ...base];
+    return orderSupportedPermissionLevels(base, currentPerm);
   }, [activeHost, effectiveHarness, currentPerm]);
 
   function syncPromptAndCaret(
@@ -2255,16 +2270,24 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     );
   }
 
+  const activeTaskRole = activeTask?.role as string | null | undefined;
+  const isReadOnlyRoleLocked = Boolean(
+    composerMode === 'task' &&
+      (activeTaskRole === 'supervisor' || activeTaskRole === 'learning_distiller'),
+  );
+
   function cyclePermissionInternal() {
-    if (supportedPermModes.length <= 1) return;
+    if (isReadOnlyRoleLocked || supportedPermModes.length <= 1) return;
     const curIdx = supportedPermModes.indexOf(currentPerm);
     const nextPerm = supportedPermModes[(curIdx + 1) % supportedPermModes.length]!;
     onChangePerm(nextPerm);
-    onNotice(
-      isMobileTouch
-        ? `权限档位已切换：${PERM_LABELS[nextPerm] ?? nextPerm}`
-        : `权限档位已切换：${PERM_LABELS[nextPerm] ?? nextPerm} (${formatShortcutForOs('⌘⇧A')})`,
-    );
+    if (composerMode !== 'task') {
+      onNotice(
+        isMobileTouch
+          ? `本地权限已切换：${PERM_LABELS[nextPerm] ?? nextPerm}`
+          : `本地权限已切换：${PERM_LABELS[nextPerm] ?? nextPerm} (${formatShortcutForOs('⌘⇧A')})`,
+      );
+    }
   }
 
   const imperativeHandlersRef = useRef({
@@ -3227,18 +3250,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const secondaryControls = (
     <>
-      {/* Capability-Driven Permission Selector (Effort lives inside ModelPicker) */}
-      <StudioSelect
-        variant="inline"
-        value={currentPerm}
-        ariaLabel="切换权限档位"
-        onChange={(val) => onChangePerm(val as PermissionLevel)}
-        options={supportedPermModes.map((perm) => ({
-          value: perm,
-          label: PERM_LABELS[perm] ?? perm,
-        }))}
-      />
-
       {composerMode === 'new' && Boolean(activeProjectId) && (
         <StudioSelect
           variant="inline"
@@ -4704,6 +4715,43 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               }}
             />
 
+            {(() => {
+              const effBarW =
+                barWidth > 0
+                  ? barWidth
+                  : typeof window !== 'undefined'
+                    ? Math.max(280, window.innerWidth - 28)
+                    : 724;
+              const hasMobileRunningDraft = Boolean(
+                isMobileTouch &&
+                  activeTask?.status === 'running' &&
+                  (Boolean(prompt.trim()) || attachments.length > 0 || chips.length > 0) &&
+                  effBarW < 420,
+              );
+              const hideInlineMobilePerm = Boolean(
+                isMobileTouch && (isDictating || hasMobileRunningDraft),
+              );
+              if (hideInlineMobilePerm) return null;
+              return (
+                <LocalPermissionPicker
+                  value={currentPerm}
+                  supportedModes={supportedPermModes}
+                  defaultSettingLevel={defaultSettingPerm}
+                  defaultSettingSource={defaultSettingSource}
+                  userGlobalDefault={userGlobalDefaultPerm}
+                  compact={isNarrowBar || isMobileTouch}
+                  ultraCompact={effBarW < 380}
+                  disabled={isReadOnlyRoleLocked}
+                  disabledReason={
+                    isReadOnlyRoleLocked ? '只读监督/蒸馏角色固定使用只读权限' : undefined
+                  }
+                  onChange={onChangePerm}
+                  onSaveGlobalDefault={onSaveGlobalDefaultPerm}
+                  onOpenSettings={onOpenPermissionSettings}
+                />
+              );
+            })()}
+
             {!(isNarrowBar || isMobileTouch) && secondaryControls}
           </div>
 
@@ -5572,6 +5620,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <StudioSelect
                         variant="inline"
                         className="v5-deck-select"
+                        disabled={isReadOnlyRoleLocked}
                         value={currentPerm}
                         ariaLabel="切换权限档位"
                         onChange={(val) => onChangePerm(val as PermissionLevel)}
@@ -5580,7 +5629,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           label: PERM_LABELS[perm] ?? perm,
                         }))}
                       />
-                      <span className="v5-deck-sub">权限</span>
+                      <span className="v5-deck-sub">本地权限</span>
                     </span>
                   </span>
                 </div>

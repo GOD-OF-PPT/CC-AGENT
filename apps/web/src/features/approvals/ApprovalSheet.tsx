@@ -1,7 +1,7 @@
 import type { ApprovalDecisionKind, HarnessKind } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { CheckIcon, ChevronRightIcon, CloseIcon, CopyIcon, FileTextIcon, ShieldIcon } from '../../components/ui/icons';
+import { CheckIcon, ChevronRightIcon, CloseIcon, CopyIcon, FileTextIcon, ShieldAlertIcon, ShieldIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, FieldHint, HarnessBadge } from '../../components/ui/primitives';
 import {
   acquireModelSheetBodyLock,
@@ -42,6 +42,9 @@ export interface ApprovalItem {
 interface ApprovalCardProps {
   approval: ApprovalItem;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  /** Optional 1-click allow + upgrade session permission to `full_auto` (`极速`) */
+  onAllowAndUpgradeFullAuto?: (approval: ApprovalItem) => Promise<void>;
+  canUpgradeToFullAuto?: boolean;
   onOpenFilePath?: (filePath: string, line?: number) => void;
   /** Enable Y / N / E / Cmd+Enter keyboard acceleration (enabled inside ApprovalSheet) */
   enableKeyboardShortcuts?: boolean;
@@ -64,6 +67,8 @@ function formatApprovalAge(iso: string | null | undefined): { label: string; isS
 export function ApprovalCard({
   approval,
   onDecide,
+  onAllowAndUpgradeFullAuto,
+  canUpgradeToFullAuto = true,
   onOpenFilePath,
   enableKeyboardShortcuts = false,
   onDismiss,
@@ -73,7 +78,7 @@ export function ApprovalCard({
   const [showRawJson, setShowRawJson] = useState(false);
   const [note, setNote] = useState('');
   const [emptyNoteHint, setEmptyNoteHint] = useState(false);
-  const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | null>(null);
+  const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | 'allow_upgrade' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [alreadyResolvedHint, setAlreadyResolvedHint] = useState(false);
   const decidingRef = useRef<string | null>(null);
@@ -151,6 +156,38 @@ export function ApprovalCard({
           isConflictOrGone
             ? '该审批可能已在其他端处理或已失效，请关闭后查看最新状态。'
             : '审批操作提交失败，请检查网络连接',
+        ),
+      );
+    } finally {
+      if (decidingRef.current === approval.id) {
+        decidingRef.current = null;
+        setActiveDecision(null);
+      }
+    }
+  }
+
+  async function actAllowAndUpgrade() {
+    if (!onAllowAndUpgradeFullAuto || busy || decidingRef.current === approval.id) return;
+    decidingRef.current = approval.id;
+    setActiveDecision('allow_upgrade');
+    setError(null);
+    setAlreadyResolvedHint(false);
+    setEmptyNoteHint(false);
+    try {
+      await onAllowAndUpgradeFullAuto(approval);
+      if (decidingRef.current !== approval.id) return;
+      setShowNote(false);
+      setNote('');
+    } catch (err) {
+      if (decidingRef.current !== approval.id) return;
+      const isConflictOrGone = isApprovalConflictOrGoneError(err);
+      setAlreadyResolvedHint(isConflictOrGone);
+      setError(
+        formatUiError(
+          err,
+          isConflictOrGone
+            ? '该审批可能已在其他端处理或已失效，请关闭后查看最新状态。'
+            : '允许并切换极速模式失败，请检查网络连接后重试',
         ),
       );
     } finally {
@@ -416,18 +453,37 @@ export function ApprovalCard({
                 {showKeycaps && !showNote && <span className="v3-kbd">E</span>}
               </Button>
             </div>
-            <Button
-              type="button"
-              variant="primary"
-              size="sm"
-              loading={activeDecision === 'allow_once'}
-              loadingLabel={isOptimizationMergeReview ? '合入中…' : '允许中…'}
-              disabled={busy}
-              onClick={() => void act('allow_once')}
-            >
-              {isOptimizationMergeReview ? '批准合入' : '允许本次'}
-              {showKeycaps && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
-            </Button>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              {!isOptimizationMergeReview &&
+                !hasQuestions &&
+                Boolean(onAllowAndUpgradeFullAuto) &&
+                canUpgradeToFullAuto && (
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="sm"
+                    loading={activeDecision === 'allow_upgrade'}
+                    loadingLabel="切极速中…"
+                    disabled={busy}
+                    data-tip="允许本次并将当前会话切换为「极速」模式，后续提交/推送/发布命令不再重复询问"
+                    onClick={() => void actAllowAndUpgrade()}
+                  >
+                    <ShieldAlertIcon size={13} /> 允许并切为极速
+                  </Button>
+                )}
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                loading={activeDecision === 'allow_once'}
+                loadingLabel={isOptimizationMergeReview ? '合入中…' : '允许中…'}
+                disabled={busy}
+                onClick={() => void act('allow_once')}
+              >
+                {isOptimizationMergeReview ? '批准合入' : '允许本次'}
+                {showKeycaps && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
+              </Button>
+            </div>
           </div>
           {showNote && (
             <>
@@ -510,11 +566,15 @@ export function ApprovalSheet({
   approval,
   onClose,
   onDecide,
+  onAllowAndUpgradeFullAuto,
+  canUpgradeToFullAuto = true,
   onOpenFilePath,
 }: {
   approval: ApprovalItem | null;
   onClose: () => void;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onAllowAndUpgradeFullAuto?: (approval: ApprovalItem) => Promise<void>;
+  canUpgradeToFullAuto?: boolean;
   onOpenFilePath?: (filePath: string, line?: number) => void;
 }) {
   const backdropRef = useRef<HTMLDivElement | null>(null);
@@ -615,6 +675,15 @@ export function ApprovalSheet({
               if (!cardBusy) onClose();
             }}
             onOpenFilePath={onOpenFilePath}
+            canUpgradeToFullAuto={canUpgradeToFullAuto}
+            onAllowAndUpgradeFullAuto={
+              onAllowAndUpgradeFullAuto
+                ? async (ap) => {
+                    await onAllowAndUpgradeFullAuto(ap);
+                    onClose();
+                  }
+                : undefined
+            }
             onDecide={async (id, d, n) => {
               await onDecide(id, d, n);
               onClose();

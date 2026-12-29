@@ -16,6 +16,7 @@ import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import { hostEvents, hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
+import { resolveInheritedPermissionLevel } from '../lib/defaultPermission.js';
 import {
   inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
@@ -333,8 +334,14 @@ export class TaskService {
     let resolvedChannelId: string | null = input.channelId?.trim() ? input.channelId.trim() : null;
     let resolvedModel = input.model ?? 'gpt-6.2-sol';
     let resolvedEffort = input.effort ?? 'xhigh';
-    let resolvedPermission: PermissionLevel = input.permissionLevel ?? 'auto_in_worktree';
     const effectiveRole = input.role ?? (input.teamTemplateId ? 'orchestrator' : null);
+    const isForcedReadOnlyRole =
+      effectiveRole === 'supervisor' || effectiveRole === 'learning_distiller';
+    const inheritedPermission = await resolveInheritedPermissionLevel(this.db, {
+      projectDefault: project.defaultPermissionLevel,
+    });
+    let resolvedPermission: PermissionLevel =
+      input.permissionLevel ?? (isForcedReadOnlyRole ? 'read_only' : inheritedPermission);
 
     if (input.teamTemplateId && !input.harness && !resolvedChannelId && this.teamService && effectiveRole) {
       const resolved = await this.teamService.resolveRoleExecutor(
@@ -346,7 +353,11 @@ export class TaskService {
       resolvedChannelId = resolved.channelId ?? null;
       resolvedModel = input.model ?? resolved.model;
       resolvedEffort = input.effort ?? resolved.effort;
-      resolvedPermission = input.permissionLevel ?? resolved.permissionLevel;
+      resolvedPermission =
+        input.permissionLevel ??
+        (isForcedReadOnlyRole || resolved.permissionLevel === 'read_only'
+          ? 'read_only'
+          : inheritedPermission);
     }
 
     if (resolvedChannelId && hostOnline && !this.hub.hasHostCapability(project.hostId, 'channels.custom')) {

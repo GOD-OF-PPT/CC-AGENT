@@ -28,9 +28,10 @@ type Config struct {
 	InitTimeout           time.Duration
 	Model                 string
 	ModelNormalizer       func(model, effort string) string
-	ArgsForModel          func(model string) []string
-	PrepareReload         func(model, effort string, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
-	UseSessionResume      bool
+	ArgsForModel           func(model string) []string
+	PrepareReload          func(model, effort string, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
+	PrepareReloadWithPerm  func(model, effort string, permLevel protocol.PermissionLevel, ch *protocol.RuntimeChannelConfig) (effectiveModel string, args []string, env rpc.EnvOverrides, cleanup func(), err error)
+	UseSessionResume       bool
 	UseConfigOptions      bool
 	SyncMCPConnect        bool
 	CloseSessionOnTeardown bool
@@ -54,6 +55,7 @@ type Session struct {
 	configDirty      bool
 	configOptions    []ConfigOption
 	sessionModels    SessionModels
+	sessionModes     SessionModes
 	supportsImage    bool
 	mcpReadyCh       chan struct{}
 	mcpReadyPath     string
@@ -319,6 +321,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	mcpAttached := len(mcpServers) > 0
 	var sessionConfigOptions []ConfigOption
 	var sessionModels SessionModels
+	var sessionModes SessionModes
 
 	resumeMethod := "session/load"
 	if cfg.UseSessionResume {
@@ -362,6 +365,7 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		if len(resp.Result) > 0 {
 			sessionConfigOptions = ParseConfigOptions(resp.Result)
 			sessionModels = ParseSessionModels(resp.Result)
+			sessionModes = ParseSessionModes(resp.Result)
 		}
 		if len(sessionConfigOptions) == 0 {
 			sessionConfigOptions = getStreamedOpts()
@@ -403,8 +407,10 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		s.acpSessionID = out.SessionID
 		sessionConfigOptions = ParseConfigOptions(resp.Result)
 		sessionModels = ParseSessionModels(resp.Result)
+		sessionModes = ParseSessionModes(resp.Result)
 	}
 	s.sessionModels = sessionModels
+	s.sessionModes = sessionModes
 
 	if cfg.UseConfigOptions || len(sessionConfigOptions) > 0 {
 		updatedOpts, modelMatched, optErr := applyACPConfigOptions(
@@ -468,6 +474,11 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 		}
 		if appliedID != "" {
 			s.sessionModels.CurrentModelID = appliedID
+		}
+	}
+	if _, _, _, modeOptMatched := MatchModeConfigOption(s.configOptions, s.permLevel, s.collaborationMode); !modeOptMatched && len(s.sessionModes.Available) > 0 {
+		if appliedMode := applyACPSessionMode(initCtx, proc, s.acpSessionID, s.permLevel, s.collaborationMode, s.sessionModes); appliedMode != "" {
+			s.sessionModes.CurrentModeID = appliedMode
 		}
 	}
 
@@ -592,8 +603,14 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 		cmdText = p.ToolCall.Title
 	}
 
+	s.mu.Lock()
+	level := s.permLevel
+	s.mu.Unlock()
+
 	pickOption := func(allow bool) map[string]any {
 		chosen := ""
+		// Always select per-call `allow_once` rather than `allow_always` so mid-session downgrades
+		// (e.g. `full_auto` -> `approve_writes` / `read_only`) never leave persistent ACP server grants behind.
 		for _, o := range p.Options {
 			lowID := strings.ToLower(o.OptionID + " " + o.Kind + " " + o.Name)
 			if allow && (o.Kind == "allow_once" || strings.Contains(lowID, "allow")) {
@@ -619,10 +636,6 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 			},
 		}
 	}
-
-	s.mu.Lock()
-	level := s.permLevel
-	s.mu.Unlock()
 
 	policyTool := strings.TrimSpace(p.ToolCall.Kind)
 	titleTrim := strings.TrimSpace(p.ToolCall.Title)
@@ -802,6 +815,12 @@ func (s *Session) handleUpdate(msg rpc.RawMessage) {
 			s.configOptions = opts
 			s.mu.Unlock()
 		}
+	case "current_mode_update":
+		if modes := ParseSessionModes(msg.Params); modes.CurrentModeID != "" {
+			s.mu.Lock()
+			s.sessionModes.CurrentModeID = modes.CurrentModeID
+			s.mu.Unlock()
+		}
 	}
 }
 
@@ -812,7 +831,18 @@ func (s *Session) reloadForModelLocked() error {
 	args := s.cfg.Args
 	env := s.cfg.Env
 	var nextCleanup func()
-	if s.cfg.PrepareReload != nil {
+	if s.cfg.PrepareReloadWithPerm != nil {
+		effM, prepArgs, prepEnv, prepCleanup, prepErr := s.cfg.PrepareReloadWithPerm(s.model, s.effort, s.permLevel, s.params.Channel)
+		if prepErr != nil {
+			return prepErr
+		}
+		if effM != "" {
+			s.model = effM
+		}
+		args = prepArgs
+		env = prepEnv
+		nextCleanup = prepCleanup
+	} else if s.cfg.PrepareReload != nil {
 		effM, prepArgs, prepEnv, prepCleanup, prepErr := s.cfg.PrepareReload(s.model, s.effort, s.params.Channel)
 		if prepErr != nil {
 			return prepErr
@@ -914,9 +944,11 @@ func (s *Session) reloadForModelLocked() error {
 	}
 	var reloadedConfigOpts []ConfigOption
 	var reloadedModels SessionModels
+	var reloadedModes SessionModes
 	if len(loadResp.Result) > 0 {
 		reloadedConfigOpts = ParseConfigOptions(loadResp.Result)
 		reloadedModels = ParseSessionModels(loadResp.Result)
+		reloadedModes = ParseSessionModes(loadResp.Result)
 	}
 	if len(reloadedConfigOpts) == 0 {
 		reloadedConfigOpts = getReloadStreamedOpts()
@@ -977,7 +1009,13 @@ func (s *Session) reloadForModelLocked() error {
 			reloadedModels.CurrentModelID = appliedID
 		}
 	}
+	if _, _, _, modeOptMatched := MatchModeConfigOption(s.configOptions, s.permLevel, s.collaborationMode); !modeOptMatched && len(reloadedModes.Available) > 0 {
+		if appliedMode := applyACPSessionMode(initCtx, nextProc, s.acpSessionID, s.permLevel, s.collaborationMode, reloadedModes); appliedMode != "" {
+			reloadedModes.CurrentModeID = appliedMode
+		}
+	}
 	s.sessionModels = reloadedModels
+	s.sessionModes = reloadedModes
 	s.supportsImage = nextSupportsImage
 	s.configDirty = false
 	nextProc.SetLineHandler(s.handleUpdate)
@@ -1028,9 +1066,10 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 	proc := s.proc
 	readyCh := s.mcpReadyCh
 	supportsImage := s.supportsImage
-	needConfigApply := s.configDirty && (len(s.configOptions) > 0 || len(s.sessionModels.Available) > 0)
+	needConfigApply := s.configDirty && (len(s.configOptions) > 0 || len(s.sessionModels.Available) > 0 || len(s.sessionModes.Available) > 0)
 	curOpts := s.configOptions
 	curModels := s.sessionModels
+	curModes := s.sessionModes
 	curModel := s.model
 	curEffort := s.effort
 	curPerm := s.permLevel
@@ -1056,6 +1095,12 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 		if optErr == nil && !modelMatched && strings.TrimSpace(curModel) != "" {
 			appliedModelID, optErr = applyACPSessionModel(cfgCtx, proc, s.cfg.Harness, s.acpSessionID, curModel, curEffort, curModels, strictChannel)
 		}
+		var appliedModeID string
+		if optErr == nil {
+			if _, _, _, modeOptMatched := MatchModeConfigOption(updatedOpts, curPerm, curCollab); !modeOptMatched && len(curModes.Available) > 0 {
+				appliedModeID = applyACPSessionMode(cfgCtx, proc, s.acpSessionID, curPerm, curCollab, curModes)
+			}
+		}
 		cfgCancel()
 		if optErr != nil {
 			return optErr
@@ -1064,6 +1109,9 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 		s.configOptions = updatedOpts
 		if appliedModelID != "" {
 			s.sessionModels.CurrentModelID = appliedModelID
+		}
+		if appliedModeID != "" {
+			s.sessionModes.CurrentModeID = appliedModeID
 		}
 		s.configDirty = false
 		s.mu.Unlock()
@@ -1425,6 +1473,34 @@ func applyACPSessionModel(
 	return "", fmt.Errorf("%s acp session/set_model (%s): %w", harness, m, err)
 }
 
+func applyACPSessionMode(
+	ctx context.Context,
+	proc *rpc.Process,
+	sessionID string,
+	permLevel protocol.PermissionLevel,
+	collaborationMode string,
+	sessionModes SessionModes,
+) string {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" || len(sessionModes.Available) == 0 {
+		return ""
+	}
+	modeID, alreadyCurrent, ok := MatchAvailableMode(sessionModes, permLevel, collaborationMode)
+	if !ok || modeID == "" {
+		return ""
+	}
+	if alreadyCurrent {
+		return modeID
+	}
+	if _, err := proc.Call(ctx, "session/set_mode", map[string]any{
+		"sessionId": sid,
+		"modeId":    modeID,
+	}); err != nil {
+		return ""
+	}
+	return modeID
+}
+
 func (s *Session) SetModel(model, effort string) error {
 	return s.SetModelWithChannel(model, effort, s.params.Channel)
 }
@@ -1470,7 +1546,7 @@ func (s *Session) SetModelWithChannel(model, effort string, ch *protocol.Runtime
 		if s.acpSessionID != "" {
 			if canLiveApply {
 				s.configDirty = true
-			} else if s.cfg.PrepareReload != nil {
+			} else if s.cfg.PrepareReload != nil || s.cfg.PrepareReloadWithPerm != nil {
 				s.reloadOnNextTurn = true
 			}
 		}
@@ -1483,8 +1559,12 @@ func (s *Session) SetPermission(level protocol.PermissionLevel) error {
 	s.mu.Lock()
 	changed := level != s.permLevel
 	s.permLevel = level
-	if changed && s.acpSessionID != "" && len(s.configOptions) > 0 {
-		s.configDirty = true
+	if changed && s.acpSessionID != "" {
+		if HasModeConfigOption(s.configOptions) || len(s.sessionModes.Available) > 0 {
+			s.configDirty = true
+		} else if s.cfg.PrepareReloadWithPerm != nil {
+			s.reloadOnNextTurn = true
+		}
 	}
 	s.mu.Unlock()
 	return nil
@@ -1495,7 +1575,7 @@ func (s *Session) SetCollaborationMode(mode string) {
 	next := strings.TrimSpace(mode)
 	changed := next != s.collaborationMode
 	s.collaborationMode = next
-	if changed && s.acpSessionID != "" && len(s.configOptions) > 0 {
+	if changed && s.acpSessionID != "" && (HasModeConfigOption(s.configOptions) || len(s.sessionModes.Available) > 0) {
 		s.configDirty = true
 	}
 	s.mu.Unlock()

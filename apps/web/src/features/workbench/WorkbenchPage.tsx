@@ -71,12 +71,14 @@ import {
   type ThemePreset,
 } from '../../lib/theme';
 import {
+  authApi,
   externalApi,
   formatHostOsShort,
   isScratchChatProject,
   projectsApi,
   tasksApi,
   teamsApi,
+  type AuthUser,
   type ComposerChipItem,
   type ExternalPreviewMessage,
   type ExternalSessionItem,
@@ -112,6 +114,11 @@ import {
   type ModelTpsSnapshot,
 } from '../../lib/modelTps';
 import { useLiveModelTps } from '../../lib/useLiveModelTps';
+import {
+  getLocalPermissionLabel,
+  resolveEffectivePermissionDefault,
+} from '../../lib/localPermissions';
+import type { ApprovalItem } from '../approvals/ApprovalSheet';
 import {
   buildGoalConfigFromDraft,
   DEFAULT_DRAFT_GOAL_STATE,
@@ -493,6 +500,10 @@ export type WorkspaceCommandRequest =
   | { kind: 'seed_new_prompt'; prompt: string; seq: number };
 
 interface WorkbenchPageProps {
+  user?: AuthUser | null;
+  onUserUpdated?: (user: AuthUser) => void;
+  onOpenPermissionSettings?: () => void;
+  onAllowAndUpgradeFullAuto?: (approval: ApprovalItem) => Promise<void>;
   selection: WorkbenchSelection;
   detail: TaskDetailResponse | null;
   detailLoading?: boolean;
@@ -563,6 +574,10 @@ interface WorkbenchPageProps {
 }
 
 export function WorkbenchPage({
+  user = null,
+  onUserUpdated,
+  onOpenPermissionSettings,
+  onAllowAndUpgradeFullAuto,
   selection,
   detail,
   detailLoading = false,
@@ -778,6 +793,12 @@ export function WorkbenchPage({
   const [draftMode, setDraftMode] = useState<WorktreeMode>('worktree');
   const [draftBaseBranch, setDraftBaseBranch] = useState('');
   const [draftPerm, setDraftPerm] = useState<PermissionLevel>('auto_in_worktree');
+  const draftPermTouchedRef = useRef(false);
+  const [optimisticTaskPerm, setOptimisticTaskPerm] = useState<{
+    taskId: string;
+    level: PermissionLevel;
+  } | null>(null);
+  const permPatchInFlightRef = useRef(false);
   const [parallelChoices, setParallelChoices] = useState<ParallelModelChoice[]>([]);
 
   const [resumeModel, setResumeModel] = useState(EMERGENCY_BASELINES.codex.model);
@@ -785,6 +806,7 @@ export function WorkbenchPage({
   const [resumePerm, setResumePerm] = useState<PermissionLevel>('auto_in_worktree');
   const resumeModelTouchedRef = useRef(false);
   const resumeEffortTouchedRef = useRef(false);
+  const resumePermTouchedRef = useRef(false);
 
   // External session live preview state (LRU cached + request sequence guarded + backward pagination)
   const [preview, setExtPreview] = useState<ExternalHistory | null>(null);
@@ -1129,9 +1151,10 @@ export function WorkbenchPage({
     }
   }, [selection, selectableProjects]);
 
-  // Reset draftBaseBranch when selected new-session project changes
+  // Reset draftBaseBranch & untouched draftPerm override when selected new-session project changes
   useEffect(() => {
     setDraftBaseBranch('');
+    draftPermTouchedRef.current = false;
   }, [draftProjectId]);
 
   // Sync external resume model/effort defaults from detected transcript metadata first,
@@ -1139,6 +1162,7 @@ export function WorkbenchPage({
   useEffect(() => {
     resumeModelTouchedRef.current = false;
     resumeEffortTouchedRef.current = false;
+    resumePermTouchedRef.current = false;
     if (selectedExternal) {
       const resolved = resolveHarnessModels(
         modelCatalogs,
@@ -1774,6 +1798,65 @@ export function WorkbenchPage({
     ? (selectableProjects.find((p) => p.id === draftProjectId) ?? null)
     : null;
 
+  const effectiveContextPermDefault = useMemo(() => {
+    const projectDefault =
+      composerMode === 'task'
+        ? activeTaskProject?.defaultPermissionLevel
+        : composerMode === 'external'
+          ? activeExternalProject?.defaultPermissionLevel
+          : draftProject?.defaultPermissionLevel;
+    const externalDetected =
+      composerMode === 'external'
+        ? (extPreview?.contextMeta?.detectedPermissionLevel ??
+          extPreview?.item?.detectedPermissionLevel ??
+          selectedExternal?.detectedPermissionLevel)
+        : null;
+    return resolveEffectivePermissionDefault({
+      projectDefault,
+      userDefault: user?.preferences?.defaultPermissionLevel,
+      externalDetected,
+    });
+  }, [
+    composerMode,
+    activeTaskProject?.defaultPermissionLevel,
+    activeExternalProject?.defaultPermissionLevel,
+    draftProject?.defaultPermissionLevel,
+    user?.preferences?.defaultPermissionLevel,
+    extPreview?.item?.detectedPermissionLevel,
+    selectedExternal?.detectedPermissionLevel,
+  ]);
+
+  useEffect(() => {
+    if (composerMode !== 'new' || draftPermTouchedRef.current) return;
+    setDraftPerm(effectiveContextPermDefault.level);
+  }, [composerMode, draftProject?.id, effectiveContextPermDefault.level]);
+
+  useEffect(() => {
+    if (composerMode !== 'external' || resumePermTouchedRef.current) return;
+    setResumePerm(effectiveContextPermDefault.level);
+  }, [composerMode, selectedExternal?.id, effectiveContextPermDefault.level]);
+
+  const handleSaveGlobalDefaultPerm = useCallback(
+    async (nextPerm: PermissionLevel) => {
+      const res = await authApi.updatePreferences({ defaultPermissionLevel: nextPerm });
+      if (user && onUserUpdated) {
+        onUserUpdated({
+          ...user,
+          preferences: {
+            ...user.preferences,
+            ...(res.preferences ?? {}),
+            defaultPermissionLevel: nextPerm,
+          },
+        });
+      }
+      if (!draftPermTouchedRef.current && !draftProject?.defaultPermissionLevel) {
+        setDraftPerm(nextPerm);
+      }
+      showTransientNotice(`已将全局默认本地权限设为「${getLocalPermissionLabel(nextPerm)}」`);
+    },
+    [user, onUserUpdated, draftProject?.defaultPermissionLevel, showTransientNotice],
+  );
+
   const inspectorTarget: InspectorTarget = useMemo(() => {
     if (selection.kind === 'task' && activeTask) {
       return { kind: 'task', task: activeTask, detail: matchedDetail, project: activeTaskProject };
@@ -1964,19 +2047,34 @@ export function WorkbenchPage({
     permissionLevel?: PermissionLevel;
   }) {
     if (!activeTask) return;
+    if (patch.permissionLevel && permPatchInFlightRef.current) return;
+    const taskId = activeTask.id;
     setError(null);
+    if (patch.permissionLevel) {
+      permPatchInFlightRef.current = true;
+      setOptimisticTaskPerm({ taskId, level: patch.permissionLevel });
+    }
     try {
-      await tasksApi.updateSettings(activeTask.id, patch);
+      await tasksApi.updateSettings(taskId, patch);
       const label = patch.model
         ? `模型已切换为 ${patch.model}`
         : patch.effort
           ? `推理强度已切换为 ${patch.effort}`
-          : `权限档位已更新为 ${patch.permissionLevel}`;
+          : `本地权限已切换为：${getLocalPermissionLabel(patch.permissionLevel)}`;
       showTransientNotice(label);
       await onRefreshDetail();
       await onRefreshWorkspace();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '更新会话配置失败');
+      if (patch.permissionLevel) {
+        setOptimisticTaskPerm((cur) => (cur?.taskId === taskId ? null : cur));
+      }
+      setError(
+        formatUiError(err, patch.permissionLevel ? '更新本地权限失败' : '更新会话配置失败'),
+      );
+    } finally {
+      if (patch.permissionLevel) {
+        permPatchInFlightRef.current = false;
+      }
     }
   }
 
@@ -4357,9 +4455,22 @@ export function WorkbenchPage({
         ? (stagedExternalSwitch?.targetEffort || resumeEffort)
         : draftEffort;
 
+  useEffect(() => {
+    if (!optimisticTaskPerm) return;
+    if (!activeTask || activeTask.id !== optimisticTaskPerm.taskId) {
+      setOptimisticTaskPerm(null);
+      return;
+    }
+    if (activeTask.permissionLevel === optimisticTaskPerm.level) {
+      setOptimisticTaskPerm(null);
+    }
+  }, [activeTask?.id, activeTask?.permissionLevel, optimisticTaskPerm]);
+
   const currentPerm: PermissionLevel =
     composerMode === 'task' && activeTask
-      ? activeTask.permissionLevel
+      ? optimisticTaskPerm && optimisticTaskPerm.taskId === activeTask.id
+        ? optimisticTaskPerm.level
+        : activeTask.permissionLevel
       : composerMode === 'external'
         ? resumePerm
         : draftPerm;
@@ -5651,6 +5762,8 @@ export function WorkbenchPage({
                 ws={ws}
                 emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
                 onDecideApproval={onDecideApproval}
+                onAllowAndUpgradeFullAuto={onAllowAndUpgradeFullAuto}
+                canUpgradeToFullAuto={activeTask.permissionLevel !== 'full_auto'}
                 onOpenFilePath={handleOpenFileFromChat}
                 onSelectThread={(tid) => onSelectSession({ kind: 'task', id: tid })}
                 onOpenTurnDiff={(turnSeq) => {
@@ -6687,6 +6800,13 @@ export function WorkbenchPage({
           currentModel={currentModel}
           currentEffort={currentEffort}
           currentPerm={currentPerm}
+          defaultSettingPerm={effectiveContextPermDefault.settingLevel}
+          defaultSettingSource={effectiveContextPermDefault.settingSource}
+          userGlobalDefaultPerm={user?.preferences?.defaultPermissionLevel ?? 'auto_in_worktree'}
+          onSaveGlobalDefaultPerm={
+            user && onUserUpdated ? handleSaveGlobalDefaultPerm : undefined
+          }
+          onOpenPermissionSettings={onOpenPermissionSettings}
           draftMode={draftMode}
           draftBaseBranch={draftBaseBranch}
           onChangeDraftBaseBranch={setDraftBaseBranch}
@@ -6765,8 +6885,10 @@ export function WorkbenchPage({
             if (composerMode === 'task') {
               void handleLiveTaskSettingPatch({ permissionLevel: nextPerm });
             } else if (composerMode === 'external') {
+              resumePermTouchedRef.current = true;
               setResumePerm(nextPerm);
             } else {
+              draftPermTouchedRef.current = true;
               setDraftPerm(nextPerm);
             }
           }}

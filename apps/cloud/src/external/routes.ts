@@ -65,6 +65,7 @@ import {
   lookupHarnessAnchor,
   type SessionService,
 } from '../sessions/service.js';
+import { resolveInheritedPermissionLevel } from '../lib/defaultPermission.js';
 import {
   buildRawImageResponse,
   inferHostUserHomeDir,
@@ -78,6 +79,7 @@ import { readWorkspaceFileWithFallback } from '../skills/routes.js';
 import {
   codexRateLimitsToQuotaSnapshot,
   extractTranscriptHeadMeta,
+  inferDroidPermissionLevel,
   inspectTranscriptLiveState,
   isBinaryNonTextTranscriptPath,
   isEmptyAntigravityProbeSession,
@@ -638,7 +640,13 @@ function latestMessageTimestamp(messages: ExternalPreviewMessage[]): Date | null
 
 function applyDroidSettingsMeta(rawJson: string, contextMeta: ExternalContextMeta): void {
   try {
-    const parsed = JSON.parse(rawJson) as { model?: unknown; reasoningEffort?: unknown };
+    const parsed = JSON.parse(rawJson) as {
+      model?: unknown;
+      reasoningEffort?: unknown;
+      autonomyMode?: unknown;
+      autonomyLevel?: unknown;
+      skipPermissionsUnsafe?: unknown;
+    };
     if (
       !contextMeta.detectedModel &&
       typeof parsed.model === 'string' &&
@@ -653,6 +661,15 @@ function applyDroidSettingsMeta(rawJson: string, contextMeta: ExternalContextMet
       parsed.reasoningEffort.trim()
     ) {
       contextMeta.detectedEffort = parsed.reasoningEffort.trim();
+    }
+    if (!contextMeta.detectedPermissionLevel) {
+      const perm = inferDroidPermissionLevel(
+        parsed.autonomyMode ?? parsed.autonomyLevel,
+        parsed.skipPermissionsUnsafe,
+      );
+      if (perm) {
+        contextMeta.detectedPermissionLevel = perm;
+      }
     }
   } catch {
     // ignore malformed settings sidecar
@@ -2266,7 +2283,10 @@ export class ExternalSessionService {
         if (probeState && probeState.cooldownUntilMs > nowMs) {
           continue;
         }
-        const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
+        const isStaleParser =
+          Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION ||
+          (summary.permProbed !== true &&
+            (ext.harness === 'codex' || ext.harness === 'claude' || ext.harness === 'droid'));
         const prevSize = typeof summary.lastFileSize === 'number' ? summary.lastFileSize : -1;
         const lastProbedUpdatedMs =
           typeof summary.lastProbedUpdatedMs === 'number' ? summary.lastProbedUpdatedMs : 0;
@@ -2388,7 +2408,10 @@ export class ExternalSessionService {
         const summary = (ext.summaryJson ?? {}) as Record<string, unknown>;
         const needsTitle = isGenericExternalTitle(ext.title);
         const needsCwd = !ext.cwd;
-        const isStaleParser = Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION;
+        const isStaleParser =
+          Number(summary.parserVersion ?? 0) < TRANSCRIPT_PARSER_VERSION ||
+          (summary.permProbed !== true &&
+            (ext.harness === 'codex' || ext.harness === 'claude' || ext.harness === 'droid'));
         const prevSize = typeof summary.lastFileSize === 'number' ? summary.lastFileSize : -1;
         const lastProbedUpdatedMs =
           typeof summary.lastProbedUpdatedMs === 'number' ? summary.lastProbedUpdatedMs : 0;
@@ -2556,6 +2579,7 @@ export class ExternalSessionService {
               ...(wantFull
                 ? {
                     parserVersion: TRANSCRIPT_PARSER_VERSION,
+                    permProbed: true,
                     contextMeta: mergeExternalContextMeta(
                       summary.contextMeta as ExternalContextMeta | undefined,
                       parsed.contextMeta,
@@ -2945,6 +2969,7 @@ export class ExternalSessionService {
       snippet: string | null;
       detectedModel: string | null;
       detectedEffort: string | null;
+      detectedPermissionLevel: PermissionLevel | null;
       syncedAt: string;
     };
     projectId: string | null;
@@ -3016,6 +3041,7 @@ export class ExternalSessionService {
         typeof contextMeta.detectedEffort === 'string' && contextMeta.detectedEffort.trim()
           ? contextMeta.detectedEffort.trim()
           : null,
+      detectedPermissionLevel: contextMeta.detectedPermissionLevel ?? null,
       syncedAt: ext.syncedAt instanceof Date ? ext.syncedAt.toISOString() : String(ext.syncedAt),
     });
 
@@ -4208,6 +4234,7 @@ export class ExternalSessionService {
         : {};
     let detectedModel = summaryMeta.detectedModel?.trim() || '';
     let detectedEffort = summaryMeta.detectedEffort?.trim() || '';
+    let detectedPermissionLevel: PermissionLevel | undefined = summaryMeta.detectedPermissionLevel;
     let importedMessages: ExternalPreviewMessage[] = Array.isArray(extSummary.lastMessages)
       ? sanitizeCachedMessages(extSummary.lastMessages as ExternalPreviewMessage[]).messages
       : [];
@@ -4232,6 +4259,9 @@ export class ExternalSessionService {
       }
       if (readRes?.parsed.contextMeta.detectedEffort) {
         detectedEffort = readRes.parsed.contextMeta.detectedEffort.trim();
+      }
+      if (readRes?.parsed.contextMeta.detectedPermissionLevel) {
+        detectedPermissionLevel = readRes.parsed.contextMeta.detectedPermissionLevel;
       }
     }
 
@@ -4296,7 +4326,12 @@ export class ExternalSessionService {
     }
     const chosenEffort =
       opts.effort?.trim() || (isCrossHarness ? '' : detectedEffort) || catalogDefaultEffort || defaults.effort;
-    const chosenPermission: PermissionLevel = opts.permissionLevel ?? 'auto_in_worktree';
+    const chosenPermission: PermissionLevel =
+      opts.permissionLevel ??
+      (await resolveInheritedPermissionLevel(this.db, {
+        projectDefault: project.defaultPermissionLevel,
+        externalDetected: isCrossHarness ? null : (detectedPermissionLevel ?? null),
+      }));
 
     const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     const followUpPrompt = opts.initialPrompt?.trim() || '';
@@ -4797,6 +4832,7 @@ export function createExternalSessionRoutes(
             typeof ctxMeta?.detectedEffort === 'string' && ctxMeta.detectedEffort.trim()
               ? ctxMeta.detectedEffort.trim()
               : null,
+          detectedPermissionLevel: ctxMeta?.detectedPermissionLevel ?? null,
           syncedAt: r.syncedAt instanceof Date ? r.syncedAt.toISOString() : String(r.syncedAt),
         };
       }),

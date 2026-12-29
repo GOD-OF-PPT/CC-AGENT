@@ -121,6 +121,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     repo_path TEXT NOT NULL,
     github_repo TEXT,
     default_branch TEXT NOT NULL DEFAULT 'main',
+    default_permission_level TEXT,
     safe_commands_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );`,
@@ -917,6 +918,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_feedback_reports_created ON feedback_reports(created_at DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_feedback_reports_status_created ON feedback_reports(status, created_at DESC);`,
   `CREATE INDEX IF NOT EXISTS idx_feedback_reports_opt_run ON feedback_reports(optimization_run_id);`,
+  `ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_permission_level TEXT;`,
 ];
 
 const PG_SAFE_QUERY_PATCHED = Symbol.for('cc-agent.pgSafeQueryPatched');

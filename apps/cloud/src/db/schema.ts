@@ -153,6 +153,7 @@ export const projects = pgTable(
     repoPath: text('repo_path').notNull(),
     githubRepo: text('github_repo'),
     defaultBranch: text('default_branch').notNull().default('main'),
+    defaultPermissionLevel: text('default_permission_level'),
     safeCommandsJson: jsonb('safe_commands_json').$type<string[]>().notNull().default([]),
     deployCommand: text('deploy_command'),
     maxConcurrentTasks: integer('max_concurrent_tasks'),

@@ -1,9 +1,12 @@
 import crypto from 'node:crypto';
 import {
   createWSFrame,
+  isPermissionLevel,
+  PERMISSION_LEVELS,
   type GitBranchesListCommand,
   type GitBranchesListResult,
   type GitBranchItem,
+  type PermissionLevel,
   type WorktreeApproveSetupCommand,
   type WorktreeConfigInspection,
   type WorktreeFilesCommand,
@@ -39,6 +42,7 @@ const createProjectSchema = z.object({
   repoPath: z.string().min(1).max(512),
   githubRepo: z.string().max(200).optional(),
   defaultBranch: z.string().min(1).max(120).default('main'),
+  defaultPermissionLevel: z.enum(PERMISSION_LEVELS).nullable().optional(),
   safeCommands: z.array(z.string().min(1).max(200)).default([]),
   deployCommand: z.string().max(1000).nullable().optional(),
   maxConcurrentTasks: z.number().int().min(1).max(100).nullable().optional(),
@@ -48,6 +52,7 @@ const patchProjectSchema = z.object({
   name: z.string().min(1).max(120).optional(),
   githubRepo: z.string().max(200).nullable().optional(),
   defaultBranch: z.string().min(1).max(120).optional(),
+  defaultPermissionLevel: z.enum(PERMISSION_LEVELS).nullable().optional(),
   safeCommands: z.array(z.string().min(1).max(200)).optional(),
   deployCommand: z.string().max(1000).nullable().optional(),
   maxConcurrentTasks: z.number().int().min(1).max(100).nullable().optional(),
@@ -76,6 +81,9 @@ export function createProjectRoutes(
         repoPath: p.repoPath,
         githubRepo: p.githubRepo,
         defaultBranch: p.defaultBranch,
+        defaultPermissionLevel: isPermissionLevel(p.defaultPermissionLevel)
+          ? (p.defaultPermissionLevel as PermissionLevel)
+          : null,
         safeCommands: p.safeCommandsJson,
         deployCommand: p.deployCommand ?? null,
         maxConcurrentTasks: p.maxConcurrentTasks ?? null,
@@ -135,6 +143,9 @@ export function createProjectRoutes(
           repoPath: dup.repoPath,
           githubRepo: dup.githubRepo,
           defaultBranch: dup.defaultBranch,
+          defaultPermissionLevel: isPermissionLevel(dup.defaultPermissionLevel)
+            ? (dup.defaultPermissionLevel as PermissionLevel)
+            : null,
           safeCommands: dup.safeCommandsJson,
           maxConcurrentTasks: dup.maxConcurrentTasks ?? null,
           createdAt: dup.createdAt instanceof Date ? dup.createdAt.toISOString() : String(dup.createdAt),
@@ -152,6 +163,7 @@ export function createProjectRoutes(
       repoPath: parsed.data.repoPath,
       githubRepo: parsed.data.githubRepo ?? null,
       defaultBranch: parsed.data.defaultBranch,
+      defaultPermissionLevel: parsed.data.defaultPermissionLevel ?? null,
       safeCommandsJson: parsed.data.safeCommands,
       deployCommand: parsed.data.deployCommand?.trim() || null,
       maxConcurrentTasks: parsed.data.maxConcurrentTasks ?? null,
@@ -177,6 +189,7 @@ export function createProjectRoutes(
         repoPath: parsed.data.repoPath,
         githubRepo: parsed.data.githubRepo ?? null,
         defaultBranch: parsed.data.defaultBranch,
+        defaultPermissionLevel: parsed.data.defaultPermissionLevel ?? null,
         safeCommands: parsed.data.safeCommands,
         maxConcurrentTasks: parsed.data.maxConcurrentTasks ?? null,
       },
@@ -201,6 +214,9 @@ export function createProjectRoutes(
     if (parsed.data.name !== undefined) updates.name = parsed.data.name;
     if (parsed.data.githubRepo !== undefined) updates.githubRepo = parsed.data.githubRepo;
     if (parsed.data.defaultBranch !== undefined) updates.defaultBranch = parsed.data.defaultBranch;
+    if (parsed.data.defaultPermissionLevel !== undefined) {
+      updates.defaultPermissionLevel = parsed.data.defaultPermissionLevel;
+    }
     if (parsed.data.safeCommands !== undefined) updates.safeCommandsJson = parsed.data.safeCommands;
     if (parsed.data.deployCommand !== undefined) {
       updates.deployCommand = parsed.data.deployCommand?.trim() || null;
