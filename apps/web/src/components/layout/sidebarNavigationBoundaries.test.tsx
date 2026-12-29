@@ -949,6 +949,33 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(details).toContain('已合并 2 次重试');
     });
 
+    it.each([false, true])('identifies the owner of a same-titled restart and invokes only that task (touch: %s)', async (touch) => {
+      mockViewport(touch ? 320 : 1280, touch ? 640 : 800, touch);
+      const unifiedSessions = [
+        makeSession({ title: '合并前检查', status: 'failed', projectLabel: 'Atlas Web' }),
+        makeSession({ key: 'task:t2', id: 't2', title: '合并前检查', status: 'failed', projectId: 'p2', projectLabel: 'Relay CLI' }),
+      ];
+      const onRestartThread = vi.fn();
+      const { container, props } = renderSidebar({
+        unifiedSessions, onRestartThread, hosts: [makeHost({ name: 'Build 02' })],
+      });
+      const row = container.querySelector<HTMLElement>('.v3-thread-row[aria-label*="Relay CLI"]')!;
+      const trigger = row.querySelector<HTMLButtonElement>(touch ? '.v3-thread-touch-more-btn' : '.v3-restart-chip')!;
+      expect(trigger.getAttribute('aria-label')).toContain('Relay CLI');
+      if (touch) {
+        act(() => trigger.click());
+        expect(document.body.querySelector('.v3-thread-action-sheet-sub')?.textContent).toContain('Relay CLI');
+      }
+      const action = touch
+        ? document.body.querySelector<HTMLButtonElement>('.v3-thread-action-sheet-row[aria-label^="重启并恢复会话"]')!
+        : trigger;
+      expect(action.getAttribute('aria-label')).toBe('重启并恢复会话「合并前检查」 · Relay CLI · Build 02');
+      await act(async () => action.click());
+      expect(onRestartThread).toHaveBeenCalledTimes(1);
+      expect(onRestartThread).toHaveBeenCalledWith(unifiedSessions[1]);
+      expect(props.onSelectSession).not.toHaveBeenCalled();
+    });
+
     it('does not hijack Enter/Space on nested row buttons to onSelectSession and guards IME 229/isComposing on row keydown', () => {
       mockViewport(1440, 900, false);
       const onSelectSession = vi.fn();

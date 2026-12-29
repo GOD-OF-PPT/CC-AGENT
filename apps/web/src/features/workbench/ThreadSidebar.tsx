@@ -965,15 +965,19 @@ export function ThreadSidebar({
     }
   }
 
-  function rowDetails(item: UnifiedSessionItem) {
+  function sessionIdentity(item: UnifiedSessionItem) {
     const host = activeHosts.find((h) => h.id === item.hostId);
+    return [item.projectLabel, item.task?.branchName, host?.name ?? item.hostId].filter(Boolean).join(' · ');
+  }
+
+  function rowDetails(item: UnifiedSessionItem) {
     const roleLabels: Record<string, string> = {
       orchestrator: '编排', implementer: '实现', reviewer: '审查',
       planner: '规划', debugger: '排障', evolver: '自进化',
     };
     const tps = item.kind === 'task' ? sessionTpsByTaskId?.[item.id]?.currentTps : undefined;
     return [
-      item.projectLabel, item.task?.branchName, host?.name ?? item.hostId, item.harness.toUpperCase(),
+      sessionIdentity(item), item.harness.toUpperCase(),
       item.kind === 'external' ? item.subtitle : item.originKind === 'external_resumed' ? '已接管' : '托管',
       item.external?.cwd, item.isResident ? '常驻自进化' : null,
       item.role && !(item.isResident && item.role === 'evolver') ? roleLabels[item.role] ?? item.role : null,
@@ -1001,6 +1005,7 @@ export function ThreadSidebar({
     const state = sessionState(item, isSnoozed);
     const { label: status, icon, tone } = sessionStates[state];
     const compactStatus = state === 'completed' || state === 'external' || state === 'settled';
+    const identity = sessionIdentity(item);
     // Lead with the varying part so truncation cannot hide which host owns a same-named project.
     const multipleHosts = (projectHosts.get(item.projectLabel)?.size ?? 0) > 1;
     const projectLabel = multipleHosts
@@ -1149,7 +1154,7 @@ export function ThreadSidebar({
                 type="button"
                 className="v3-thread-touch-more-btn"
                 aria-haspopup="dialog"
-                aria-label={`会话详情与操作 · ${item.title} · ${formatFullTimestamp(item.updatedAt)}`}
+                aria-label={`会话详情与操作 · ${item.title} · ${identity} · ${formatFullTimestamp(item.updatedAt)}`}
                 title="会话详情与操作"
                 onTouchStart={(e) => {
                   e.stopPropagation();
@@ -1226,7 +1231,7 @@ export function ThreadSidebar({
                   type="button"
                   className="v3-restart-chip"
                   disabled={restartingKey === item.key}
-                  aria-label={`重启并恢复会话「${item.title}」`}
+                  aria-label={`重启并恢复会话「${item.title}」 · ${identity}`}
                   onTouchStart={(e) => {
                     e.stopPropagation();
                     cancelRowLongPress();
@@ -1244,7 +1249,7 @@ export function ThreadSidebar({
               <button
                 type="button"
                 className="v3-thread-action-btn"
-                aria-label={`会话详情「${item.title}」`}
+                aria-label={`会话详情「${item.title}」 · ${identity}`}
                 title="查看会话详情"
                 onClick={(event) => {
                   event.stopPropagation();
@@ -2466,6 +2471,7 @@ export function ThreadSidebar({
                       type="button"
                       className="v3-thread-action-sheet-row"
                       disabled={restartingKey === actionSheetItem.key}
+                      aria-label={`重启并恢复会话「${actionSheetItem.title}」 · ${sessionIdentity(actionSheetItem)}`}
                       onClick={() => {
                         const target = actionSheetItem;
                         setActionSheetItem(null);

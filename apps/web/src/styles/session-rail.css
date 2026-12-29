@@ -548,12 +548,19 @@
   .session-rail .session-dock button:hover,
   .session-rail .cc-sidebar-cta-row > button:hover,
   .session-rail .v3-rail-section-head:hover { background: var(--well); color: var(--ink); }
-  /* Keep the status clear of the action strip. The strip replaces only the
-     identity at the bottom; it never changes the card's measured height. */
-  .session-rail .v3-thread-row:is(:hover,:focus-within,.has-open-actions) .v3-thread-sub > :not(.v3-thread-status) {
+  /* A restart acts on the current task. Keep its project, branch and status
+     in view, with the action strip below the byline only during interaction. */
+  .session-rail .v3-thread-row:has(.v3-restart-chip) .v3-thread-actions {
+    grid-column: 2;
+    flex-wrap: wrap;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+  }
+  .session-rail .v3-thread-row:not(:has(.v3-restart-chip)):is(:hover,:focus-within,.has-open-actions) .v3-thread-sub > :not(.v3-thread-status) {
     visibility: hidden;
   }
-  .session-rail .v3-thread-row:is(:hover,:focus-within,.has-open-actions) .v3-thread-actions {
+  .session-rail .v3-thread-row:not(:has(.v3-restart-chip)):is(:hover,:focus-within,.has-open-actions) .v3-thread-actions {
     position: absolute;
     bottom: 5px;
     left: 32px;
@@ -566,6 +573,7 @@
     visibility: visible;
   }
   .session-rail .v3-thread-row:focus-visible:not(:hover) .v3-thread-actions {
+    position: absolute;
     opacity: 0;
     pointer-events: none;
   }
