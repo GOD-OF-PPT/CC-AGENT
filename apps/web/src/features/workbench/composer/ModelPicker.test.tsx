@@ -133,11 +133,23 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
     const tabLabels = railTabs.map((b) => b.querySelector('.v3-model-rail-name')?.textContent?.trim());
     expect(tabLabels).toEqual(['Codex', 'Claude', 'Droid', 'Antigravity', 'DSH']);
 
-    // Switch rail to Claude and pick Claude Opus 4.6
-    const claudeTab = railTabs.find((b) => b.textContent?.includes('Claude'))!;
-    act(() => {
-      claudeTab.click();
-    });
+    const tablist = container.querySelector('[role="tablist"]')!;
+    expect(tablist.getAttribute('aria-orientation')).toBe('horizontal');
+    const press = (target: HTMLElement, key: string, isComposing = false) => {
+      act(() => {
+        target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, isComposing }));
+      });
+    };
+    const search = container.querySelector('input')!;
+    press(search, 'Enter', true);
+    press(railTabs[0]!, 'ArrowRight', true);
+    expect(railTabs[0]!.getAttribute('aria-selected')).toBe('true');
+    press(railTabs[0]!, 'ArrowRight');
+    expect(document.activeElement).toBe(railTabs[1]);
+    expect(railTabs[1]!.getAttribute('aria-selected')).toBe('true');
+    expect(onSelectModel).not.toHaveBeenCalled();
+
+    // Browsing a tab only changes the displayed catalog. Picking a row commits the change.
     const rows = Array.from(container.querySelectorAll('.v3-model-row')) as HTMLButtonElement[];
     expect(rows.some((r) => r.textContent?.includes('Claude Opus 4.6'))).toBe(true);
 
@@ -254,7 +266,21 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
     act(() => {
       codexPills.find((p) => p.textContent?.trim() === 'XHigh')!.click();
     });
-    expect(onChangeEffort).toHaveBeenCalledWith('xhigh');
+    const group = container.querySelector('[role="radiogroup"]')!;
+    const current = group.querySelector<HTMLButtonElement>('[aria-checked="true"]')!;
+    expect(current.textContent).toBe('XHigh');
+    expect(current.tabIndex).toBe(0);
+    act(() => {
+      current.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(codexPills[0]);
+    expect(onChangeEffort).toHaveBeenLastCalledWith('low');
+    expect(onSelectModel).not.toHaveBeenCalled();
+    act(() => {
+      codexPills[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(current);
+    expect(onChangeEffort).toHaveBeenLastCalledWith('xhigh');
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
 
     // 2. Switch rail to Droid, pick Max effort, then click GPT-6.2 Sol -> passes 'max'

@@ -70,7 +70,10 @@ function isElementVisible(el: HTMLElement): boolean {
 }
 
 function getVisibleFocusables(root: HTMLElement): HTMLElement[] {
-  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isElementVisible);
+  // Native buttons can also be programmatic-only stops in a roving tab or radio group.
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.tabIndex >= 0 && isElementVisible(el),
+  );
 }
 
 function getEffectiveOverlayZIndex(el: HTMLElement): number {

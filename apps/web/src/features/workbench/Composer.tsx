@@ -39,12 +39,13 @@ import {
   MicIcon,
   PaperclipIcon,
   PlanChecksIcon,
-  PlusIcon,
+  MoreHorizontalIcon,
   QueueAddIcon,
   RefreshIcon,
   SignalBarsIcon,
   SlashBoxIcon,
   StopSquareIcon,
+  TargetIcon,
   TerminalIcon,
   ZapIcon,
 } from '../../components/ui/icons';
@@ -3266,10 +3267,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const [dockedQuestionCollapsed, setDockedQuestionCollapsed] = useState(false);
 
+  const hasDraftContent = Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0);
+  const showRunningActions =
+    isRunning && !editingQueueId && !pendingCrossHarness && !shellMode && (hasDraftContent || isComposing);
   const isCompactBar = barWidth < 680;
   const isNarrowBar = barWidth < 560;
-  const hideInlineTriggerIcons =
-    isNarrowBar || isCompactBar || isRunning || (composerMode === 'new' && Boolean(activeProjectId));
+  const showShortcutStrip = !isMobileTouch && !isNarrowBar;
+  const useToolsForModes =
+    isMobileTouch || isNarrowBar || showRunningActions ||
+    (composerMode === 'new' && Boolean(activeProjectId) && barWidth < 712);
   const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
@@ -3278,6 +3284,29 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     (draftMode === 'worktree' || isMultiParallel) &&
     Boolean(onChangeDraftBaseBranch);
   const harnessLabel = HARNESS_DISPLAY[effectiveHarness] ?? effectiveHarness;
+
+  const attachControl = (
+    <>
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.yaml,.yml,.css,.html,.xml,.sql,.sh,.zsh,.bash,.ps1,.toml,.ini,.log,.csv,.diff,.patch,.pdf"
+        multiple
+        style={{ display: 'none' }}
+        onChange={handleAttachFile}
+      />
+      <button
+        type="button"
+        className="cc-mini-btn v5-icon-pill-btn cc-add-attachment"
+        data-tip="上传截图或文件"
+        data-kbd={formatShortcutForOs('⌘V')}
+        aria-label="添加附件"
+        onClick={() => fileInputRef.current?.click()}
+      >
+        <PaperclipIcon size={16} />
+      </button>
+    </>
+  );
 
   const secondaryControls = (
     <>
@@ -3313,7 +3342,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           data-tip={planMode ? '计划模式已开启（点击关闭）' : '开启计划模式（先规划后改）'}
           onClick={onTogglePlanMode}
         >
-          <PlanChecksIcon size={13} />
+          <PlanChecksIcon size={15} />
           {!isCompactBar && <span>计划</span>}
         </button>
       )}
@@ -3332,7 +3361,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
         onClick={handleGoalToolbarPillClick}
       >
-        <span aria-hidden="true" style={{ fontSize: 11, lineHeight: 1 }}>🎯</span>
+        <TargetIcon size={16} />
         {!isCompactBar && (
           <span>
             {activeTaskGoal
@@ -4675,23 +4704,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         })()}
       />
 
-      {/* Stratified Bottom Control Bar: Cluster A (Execution Context) | Cluster B (Tools) + Primary CTA */}
+      {/* Keep the model and permission controls together, even when actions wrap. */}
       <div
         ref={composerBarRef}
-        className={`cc-composer-bar ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
+        className={`cc-composer-bar${isMobileTouch ? ' is-touch' : ''}${barWidth < 326 ? ' is-mini' : ''} ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
           editingQueueId ? ' is-editing-queue-bar' : ''
         }${
-          composerMode === 'task' &&
-          isRunning &&
-          !editingQueueId &&
-          !pendingCrossHarness &&
-          !shellMode &&
-          Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0 || isComposing)
-            ? ' is-running-draft-bar'
-            : ''
+          showRunningActions ? ' is-running-draft-bar' : ''
         }${isDictating ? ' is-dictating-bar' : ''}`}
       >
         <div className="cc-composer-left">
+          {!isMobileTouch && attachControl}
           <div className="cc-composer-exec-group">
             <ModelPicker
               open={modelPickerOpen}
@@ -4753,22 +4776,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             />
 
             {(() => {
-              const effBarW =
-                barWidth > 0
-                  ? barWidth
-                  : typeof window !== 'undefined'
-                    ? Math.max(280, window.innerWidth - 28)
-                    : 724;
-              const hasMobileRunningDraft = Boolean(
-                isMobileTouch &&
-                  activeTask?.status === 'running' &&
-                  (Boolean(prompt.trim()) || attachments.length > 0 || chips.length > 0) &&
-                  effBarW < 420,
-              );
-              const hideInlineMobilePerm = Boolean(
-                isMobileTouch && (isDictating || hasMobileRunningDraft),
-              );
-              if (hideInlineMobilePerm) return null;
+              if (isMobileTouch && isDictating) return null;
               return (
                 <LocalPermissionPicker
                   value={currentPerm}
@@ -4777,7 +4785,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   defaultSettingSource={defaultSettingSource}
                   userGlobalDefault={userGlobalDefaultPerm}
                   compact={isNarrowBar || isMobileTouch}
-                  ultraCompact={effBarW < 380}
+                  ultraCompact={!isMobileTouch && barWidth < 380}
                   disabled={isReadOnlyRoleLocked}
                   disabledReason={
                     isReadOnlyRoleLocked ? '只读监督/蒸馏角色固定使用只读权限' : undefined
@@ -4789,31 +4797,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               );
             })()}
 
-            {!(isNarrowBar || isMobileTouch) && secondaryControls}
+            {!useToolsForModes && <span className="cc-composer-sep" aria-hidden="true" />}
+            {!useToolsForModes && secondaryControls}
           </div>
 
-          {!isMobileTouch && <span className="cc-composer-sep" aria-hidden="true" />}
-
           <div className="cc-composer-tools-group">
-            {/* File Attach (always directly accessible) */}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.yaml,.yml,.css,.html,.xml,.sql,.sh,.zsh,.bash,.ps1,.toml,.ini,.log,.csv,.diff,.patch,.pdf"
-              multiple
-              style={{ display: 'none' }}
-              onChange={handleAttachFile}
-            />
-            <button
-              type="button"
-              className="cc-mini-btn v5-icon-pill-btn"
-              data-tip="上传截图或文件"
-              data-kbd={formatShortcutForOs('⌘V')}
-              aria-label="添加附件"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <PaperclipIcon size={13} />
-            </button>
+            {isMobileTouch && attachControl}
 
             {isMobileTouch && !(isRunning && Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0)) && (
               <button
@@ -4828,33 +4817,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   else setQuickPickerMode('slash');
                 }}
               >
-                <SlashBoxIcon size={14} />
+                <SlashBoxIcon size={16} />
               </button>
-            )}
-
-            {!isMobileTouch && !hideInlineTriggerIcons && (
-              <>
-                <button
-                  type="button"
-                  className="cc-mini-btn v5-icon-pill-btn"
-                  aria-label="引用目录、文件与会话"
-                  data-tip="引用文件 / 目录 / 会话"
-                  data-kbd="@"
-                  onClick={() => insertTriggerAtCaret('@')}
-                >
-                  <AtSignIcon size={13} />
-                </button>
-                <button
-                  type="button"
-                  className="cc-mini-btn v5-icon-pill-btn"
-                  aria-label="打开斜杠技能命令"
-                  data-tip="技能与斜杠命令"
-                  data-kbd="/"
-                  onClick={() => insertTriggerAtCaret('/')}
-                >
-                  <SlashBoxIcon size={13} />
-                </button>
-              </>
             )}
 
             {/* Active State Inline Indicators (never buried when active — visible on BOTH PC and Mobile!) */}
@@ -4897,7 +4861,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               <button
                 ref={overflowTriggerRef}
                 type="button"
-                className={`cc-mini-btn ${isMobileTouch ? 'v5-icon-pill-btn' : ''} cc-composer-tools-trigger v3-overflow-trigger ${overflowOpen ? 'active' : ''} ${shellMode || isDictating || (isNarrowBar && planMode) ? 'has-badge' : ''}`}
+                className={`cc-mini-btn ${isMobileTouch ? 'v5-icon-pill-btn' : ''} cc-composer-tools-trigger v3-overflow-trigger ${overflowOpen ? 'active' : ''} ${shellMode || isDictating || (useToolsForModes && (planMode || isGoalModeHighlighted)) ? 'has-badge' : ''}`}
                 aria-haspopup="dialog"
                 aria-expanded={overflowOpen}
                 aria-label="更多发送选项"
@@ -4909,7 +4873,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   else setOverflowOpen(true);
                 }}
               >
-                <PlusIcon size={13} />
+                <MoreHorizontalIcon size={16} />
                 {!isMobileTouch && !isCompactBar && <span>工具</span>}
               </button>
               {overflowOpen && !isMobileTouch && (
@@ -4928,7 +4892,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   role="dialog"
                   aria-label="更多发送选项"
                 >
-                  {isNarrowBar && (
+                  {useToolsForModes && (
                     <div className="cc-tools-menu-section">
                       <div className="cc-tools-menu-label">执行参数</div>
                       <div className="v3-overflow-grid">{secondaryControls}</div>
@@ -4955,7 +4919,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
                   <div className="cc-tools-menu-section">
                     <div className="cc-tools-menu-label">插入与辅助工具</div>
-                    {hideInlineTriggerIcons && (
+                    {!showShortcutStrip && (
                       <>
                         <button
                           type="button"
@@ -4974,7 +4938,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           onClick={() => insertTriggerAtCaret('/')}
                         >
                           <span className="cc-tools-menu-item-left">
-                            <SlashBoxIcon size={14} />
+                            <SlashBoxIcon size={16} />
                             <span>斜杠命令与工作台动作</span>
                           </span>
                           <span className="v3-kbd">/</span>
@@ -4987,7 +4951,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       onClick={() => openGoalEditorInternal()}
                     >
                       <span className="cc-tools-menu-item-left">
-                        <span aria-hidden="true" style={{ fontSize: 13 }}>🎯</span>
+                        <TargetIcon size={13} />
                         <span>{activeTaskGoal ? '配置目标契约与验收清单' : '开启目标模式 (Goal Mode)'}</span>
                       </span>
                       <span className="cc-tools-menu-item-right">
@@ -5109,7 +5073,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           )}
 
           {(() => {
-            const hasDraftContent = Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0);
             const showStopOnly =
               isRunning && !pendingCrossHarness && !hasDraftContent && !isComposing;
 
@@ -5180,52 +5143,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               const steerSubmitting = localSubmittingMode === 'steer';
               return (
                 <>
-                  <button
-                    type="button"
-                    className={`v5-composer-icon-cta danger ${showStopOnly || isWaitingApproval ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
-                    disabled={interrupting}
-                    aria-busy={interrupting ? 'true' : undefined}
-                    aria-label={
-                      interrupting
-                        ? '正在中断运行'
-                        : interruptConfirm.armed
-                          ? '确认中断当前运行'
-                          : '中断当前运行'
-                    }
-                    data-tip={
-                      interrupting
-                        ? '正在中断运行…'
-                        : interruptConfirm.armed
-                          ? '再次点击确认中断'
-                          : isWaitingApproval
-                            ? '中断等待审批的会话'
-                            : '中断运行'
-                    }
-                    onClick={() => {
-                      const runStop = async () => {
-                        setInterrupting(true);
-                        try {
-                          await onInterrupt();
-                        } catch (err) {
-                          onError(formatUiError(err, '中断任务失败，请检查网络或宿主机状态'));
-                        } finally {
-                          setInterrupting(false);
-                        }
-                      };
-                      if (!isFinePointerDevice()) {
-                        interruptConfirm.trigger(runStop);
-                      } else {
-                        void runStop();
-                      }
-                    }}
-                  >
-                    {interrupting ? (
-                      <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
-                    ) : (
-                      <StopSquareIcon size={12} />
-                    )}
-                    {interruptConfirm.armed && !interrupting && <span className="v5-arm-micro">确认?</span>}
-                  </button>
+                  {isMobileTouch && isRunning && !showStopOnly && !isWaitingApproval && hasDraftContent && (
+                    <span className="cc-run-label">运行中</span>
+                  )}
                   {isRunning && !showStopOnly && (() => {
                     const slashBlocksSteer = isNonSteerableSlashPrompt(prompt);
                     return (
@@ -5295,6 +5215,52 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     </>
                     );
                   })()}
+                  <button
+                    type="button"
+                    className={`v5-composer-icon-cta danger ${showStopOnly || isWaitingApproval ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
+                    disabled={interrupting}
+                    aria-busy={interrupting ? 'true' : undefined}
+                    aria-label={
+                      interrupting
+                        ? '正在中断运行'
+                        : interruptConfirm.armed
+                          ? '确认中断当前运行'
+                          : '中断当前运行'
+                    }
+                    data-tip={
+                      interrupting
+                        ? '正在中断运行…'
+                        : interruptConfirm.armed
+                          ? '再次点击确认中断'
+                          : isWaitingApproval
+                            ? '中断等待审批的会话'
+                            : '中断运行'
+                    }
+                    onClick={() => {
+                      const runStop = async () => {
+                        setInterrupting(true);
+                        try {
+                          await onInterrupt();
+                        } catch (err) {
+                          onError(formatUiError(err, '中断任务失败，请检查网络或宿主机状态'));
+                        } finally {
+                          setInterrupting(false);
+                        }
+                      };
+                      if (!isFinePointerDevice()) {
+                        interruptConfirm.trigger(runStop);
+                      } else {
+                        void runStop();
+                      }
+                    }}
+                  >
+                    {interrupting ? (
+                      <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
+                    ) : (
+                      <StopSquareIcon size={12} />
+                    )}
+                    {interruptConfirm.armed && !interrupting && <span className="v5-arm-micro">确认?</span>}
+                  </button>
                 </>
               );
             }
@@ -5369,7 +5335,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       {parallelChoices.length}↑
                     </span>
                   ) : (
-                    <ArrowUpIcon size={16} />
+                    <ArrowUpIcon size={19} />
                   )}
                 </button>
               </>
@@ -5434,17 +5400,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
 
       {/* Subtle Desktop Trigger & Shortcut Hint Strip below Composer Pod */}
-      {!isMobileTouch && !isNarrowBar && (
+      {showShortcutStrip && (
         <div className="cc-composer-hint-strip" aria-label="输入快捷提示">
           <div className="cc-composer-hint-triggers">
-            <button type="button" onClick={() => insertTriggerAtCaret('@')}>
+            <button type="button" aria-label="引用目录、文件与会话" onClick={() => insertTriggerAtCaret('@')}>
               @ 引用
             </button>
-            <button type="button" onClick={() => insertTriggerAtCaret('/')}>
+            <button type="button" aria-label="打开斜杠技能命令" onClick={() => insertTriggerAtCaret('/')}>
               / 命令
             </button>
             <button type="button" onClick={() => insertTriggerAtCaret('$')}>
-              $ Skill
+              $ 技能
             </button>
             {onRunShellCommand && (
               <button
@@ -5470,7 +5436,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   : `⏎ 排队 · ${formatShortcutForOs('⌘⏎')} ${steerVerb}${userQueueItems.length > 0 ? ` · ${formatShortcutForOs('⌘⇧⏎')} 发队首` : ''}`
                 : composerMode === 'new'
                   ? `⏎ 启动 · ${formatShortcutForOs('⌘⏎')} 后台并发`
-                  : '⏎ 发送 · ⇧⏎ 换行 · Esc×2 重编'}
+                  : (
+                  <>
+                    <kbd>↵</kbd> 发送 · <kbd>⇧ ↵</kbd> 换行 · <kbd>Esc ×2</kbd> 重编
+                  </>
+                )}
           </span>
         </div>
       )}
@@ -5577,7 +5547,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   className={`v5-cc-tile compact ${isGoalModeHighlighted ? 'accent' : ''}`}
                   onClick={() => openGoalEditorInternal()}
                 >
-                  <span aria-hidden="true" style={{ fontSize: 15 }}>🎯</span>
+                  <TargetIcon size={15} />
                   <span>{activeTaskGoal ? '目标清单' : '目标模式'}</span>
                 </button>
                 <button

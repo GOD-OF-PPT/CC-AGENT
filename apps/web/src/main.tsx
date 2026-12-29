@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles/theme.css';
 import './styles/dharma-light.css';
 import './styles/session-rail.css';
+import './styles/composer.css';
 import { App } from './App';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { initPwaInstallPrompt } from './features/pwa/installPrompt';

@@ -392,6 +392,31 @@ describe('Round 18 — Composer Popovers (ContextUsageRing, ModelTpsBadge, BaseB
     vi.useRealTimers();
   });
 
+  it('wraps Tab at the checked effort even when later radio buttons have negative tabIndex', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mountedRoots.push(root);
+    act(() => {
+      root.render(
+        <HostModalHarness open onClose={vi.fn()}>
+          <button type="button">关闭</button>
+          <div role="radiogroup" aria-label="推理强度">
+            <button type="button" role="radio" aria-checked="true" tabIndex={0}>High</button>
+            <button type="button" role="radio" aria-checked="false" tabIndex={-1}>Ultra</button>
+          </div>
+        </HostModalHarness>,
+      );
+    });
+    const first = container.querySelector('button')!;
+    const current = container.querySelector<HTMLButtonElement>('[aria-checked="true"]')!;
+    current.focus();
+    current.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(first);
+    first.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(current);
+  });
+
   describe('1. ContextUsageRing.tsx Boundaries', () => {
     const BASE_USAGE: ContextUsageSummary = {
       usedTokens: 90_000,
