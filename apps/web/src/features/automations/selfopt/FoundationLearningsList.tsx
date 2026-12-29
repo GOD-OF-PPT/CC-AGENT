@@ -131,9 +131,38 @@ export function FoundationLearningsList({
     [selectedItems],
   );
   const selectedAllIds = useMemo(() => selectedItems.map((l) => l.id), [selectedItems]);
+  const visibleIdSet = useMemo(
+    () => new Set(visibleLearnings.map((l) => l.id)),
+    [visibleLearnings],
+  );
+  const hiddenSelectedCount = useMemo(
+    () => selectedAllIds.filter((id) => !visibleIdSet.has(id)).length,
+    [selectedAllIds, visibleIdSet],
+  );
   const allVisibleSelected =
     visibleLearnings.length > 0 && visibleLearnings.every((l) => selectedIds.has(l.id));
   const anyBusy = Boolean(busyKey);
+
+  // Auto-disarm stale batchArchiveConfirm when selection empties, list empties, or busy
+  useEffect(() => {
+    if (
+      batchArchiveConfirm.armed &&
+      (selectedAllIds.length === 0 || visibleLearnings.length === 0 || anyBusy)
+    ) {
+      batchArchiveConfirm.disarm();
+    }
+  }, [
+    batchArchiveConfirm.armed,
+    batchArchiveConfirm.disarm,
+    selectedAllIds.length,
+    visibleLearnings.length,
+    anyBusy,
+  ]);
+
+  // Disarm pending batch archive confirmation on filter switch
+  useEffect(() => {
+    batchArchiveConfirm.disarm();
+  }, [filter, batchArchiveConfirm.disarm]);
 
   function toggleSelectOne(id: string) {
     batchArchiveConfirm.disarm();
@@ -169,21 +198,23 @@ export function FoundationLearningsList({
   }
 
   async function handleBatch(ids: string[], action: 'apply' | 'archive') {
+    if (anyBusy) return;
     if (ids.length === 0) return;
     const ok = await onBatchAction(ids, action);
     if (ok) clearSelection();
   }
 
   return (
-    <div className="cc-so-stack">
+    <div className="cc-so-root cc-so-stack">
       <div className="cc-so-flex-between">
         <span style={{ fontSize: 12, color: 'var(--dim)' }}>
           全局个人助手基座自动注入所有项目首轮会话；L5 后台洗炼与跨项目晋升默认进入待审批，人工确认后生效并同步至宿主机 <code className="mono">~/.agents/</code>
         </span>
-        <div className="v3-segmented" role="group" aria-label="筛选底座记忆分类" style={{ flexWrap: 'wrap' }}>
+        <div className="v3-segmented cc-so-subtabs" role="group" aria-label="筛选底座记忆分类" style={{ flexWrap: 'wrap' }}>
           <button
             type="button"
             className={filter === 'all' ? 'active' : ''}
+            aria-pressed={filter === 'all'}
             onClick={() => onChangeFilter('all')}
           >
             全部底座
@@ -191,6 +222,7 @@ export function FoundationLearningsList({
           <button
             type="button"
             className={filter === 'proposed' ? 'active' : ''}
+            aria-pressed={filter === 'proposed'}
             onClick={() => onChangeFilter('proposed')}
           >
             待审批 ({globalProposedCount})
@@ -198,6 +230,7 @@ export function FoundationLearningsList({
           <button
             type="button"
             className={filter === 'persona_style' ? 'active' : ''}
+            aria-pressed={filter === 'persona_style'}
             onClick={() => onChangeFilter('persona_style')}
           >
             个人风格
@@ -205,6 +238,7 @@ export function FoundationLearningsList({
           <button
             type="button"
             className={filter === 'expression_defect' ? 'active' : ''}
+            aria-pressed={filter === 'expression_defect'}
             onClick={() => onChangeFilter('expression_defect')}
           >
             表达缺陷转译
@@ -212,6 +246,7 @@ export function FoundationLearningsList({
           <button
             type="button"
             className={filter === 'defect_guardrail' ? 'active' : ''}
+            aria-pressed={filter === 'defect_guardrail'}
             onClick={() => onChangeFilter('defect_guardrail')}
           >
             工程盲区护栏
@@ -219,6 +254,7 @@ export function FoundationLearningsList({
           <button
             type="button"
             className={filter === 'portable_skill' ? 'active' : ''}
+            aria-pressed={filter === 'portable_skill'}
             onClick={() => onChangeFilter('portable_skill')}
           >
             跨项目技能
@@ -251,10 +287,10 @@ export function FoundationLearningsList({
 
       {visibleLearnings.length > 0 && (
         <div
-          className={`cc-so-batch-bar${selectedIds.size > 0 ? ' is-active' : ''}`}
+          className={`cc-so-batch-bar${selectedAllIds.length > 0 ? ' is-active' : ''}`}
           data-testid="foundation-learnings-batch-bar"
         >
-          <div className="cc-so-flex-wrap">
+          <div className="cc-so-batch-select-strip">
             <label className="cc-so-check-label">
               <input
                 type="checkbox"
@@ -299,7 +335,7 @@ export function FoundationLearningsList({
                 选高置信度 ≥85% ({visibleHighConfProposedIds.length})
               </Button>
             )}
-            {selectedIds.size > 0 && (
+            {selectedAllIds.length > 0 && (
               <Button
                 type="button"
                 size="sm"
@@ -311,10 +347,11 @@ export function FoundationLearningsList({
             )}
           </div>
 
-          {selectedIds.size > 0 && (
-            <div className="cc-so-flex-wrap">
+          {selectedAllIds.length > 0 && (
+            <div className="cc-so-batch-actions">
               <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-                已选 {selectedIds.size} 条
+                已选 {selectedAllIds.length} 条
+                {hiddenSelectedCount > 0 ? `（含其他筛选 ${hiddenSelectedCount} 条）` : ''}
               </span>
               {selectedProposedIds.length > 0 && (
                 <Button
@@ -357,15 +394,29 @@ export function FoundationLearningsList({
       )}
 
       {visibleLearnings.length === 0 ? (
-        <StatePanel
-          variant="empty"
-          title={filter === 'proposed' ? '当前没有待审批的底座提案' : '暂无匹配底座记忆'}
-          description={
-            filter === 'proposed'
-              ? '所有 L5 底座自进化提案均已审批或归档。'
-              : '点击上方「运行历史清洗洗炼」或「AI 模型洗炼」，即可持续沉淀个人风格与人类表达转译规则。'
-          }
-        />
+        globalActiveLearnings.length > 0 && filter !== 'all' ? (
+          <StatePanel
+            variant="filtered-empty"
+            title={filter === 'proposed' ? '当前没有待审批的底座提案' : '当前分类下暂无匹配底座记忆'}
+            description={
+              filter === 'proposed'
+                ? '所有 L5 底座自进化提案均已审批或归档，可切换查看全部底座记忆。'
+                : '可切换查看全部底座以检视其他分类的记忆沉淀。'
+            }
+            actionLabel="查看全部底座"
+            onAction={() => onChangeFilter('all')}
+          />
+        ) : (
+          <StatePanel
+            variant="empty"
+            title={filter === 'proposed' ? '当前没有待审批的底座提案' : '暂无匹配底座记忆'}
+            description={
+              filter === 'proposed'
+                ? '所有 L5 底座自进化提案均已审批或归档。'
+                : '点击上方「运行历史清洗洗炼」或「AI 模型洗炼」，即可持续沉淀个人风格与人类表达转译规则。'
+            }
+          />
+        )
       ) : (
         <div className="cc-so-stack" style={{ gap: 8 }}>
           {visibleLearnings.map((item) => {
@@ -382,17 +433,21 @@ export function FoundationLearningsList({
                 {/* Row 1: Checkbox + Title + Status + Actions */}
                 <div className="cc-so-triage-card-head">
                   <div className="cc-so-triage-title-wrap">
-                    <input
-                      type="checkbox"
-                      className="cc-so-checkbox"
-                      aria-label={`选择底座记忆 ${item.title}`}
-                      checked={checked}
-                      onChange={() => toggleSelectOne(item.id)}
-                    />
-                    <strong className="cc-so-triage-title cc-so-wrap">{item.title}</strong>
-                    <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
-                      {item.status === 'applied' ? '已生效' : '待确认'}
-                    </Badge>
+                    <label className="cc-so-check-hit">
+                      <input
+                        type="checkbox"
+                        className="cc-so-checkbox"
+                        aria-label={`选择底座记忆 ${item.title}`}
+                        checked={checked}
+                        onChange={() => toggleSelectOne(item.id)}
+                      />
+                    </label>
+                    <div className="cc-so-flex-wrap" style={{ flex: '1 1 0%', minWidth: 0 }}>
+                      <strong className="cc-so-triage-title cc-so-wrap">{item.title}</strong>
+                      <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
+                        {item.status === 'applied' ? '已生效' : '待确认'}
+                      </Badge>
+                    </div>
                   </div>
                   <div className="cc-so-flex-wrap" style={{ flexShrink: 0 }}>
                     {item.status === 'proposed' && (
@@ -484,10 +539,12 @@ export function FoundationLearningsList({
                       {item.evidence.map((ev, idx) => (
                         <div
                           key={`${ev.arcId}_${idx}`}
+                          className="cc-so-wrap"
                           style={{
                             padding: '6px 8px',
                             borderRadius: 6,
-                            background: 'var(--panel)',
+                            background: 'var(--raised)',
+                            border: '1px solid var(--hair)',
                             fontSize: 11.5,
                           }}
                         >
@@ -513,9 +570,11 @@ export function FoundationLearningsList({
                         margin: '6px 0 0',
                         padding: 8,
                         borderRadius: 6,
-                        background: 'var(--panel)',
+                        background: 'var(--raised)',
+                        border: '1px solid var(--hair)',
                         overflowX: 'auto',
                         whiteSpace: 'pre-wrap',
+                        overflowWrap: 'anywhere',
                         fontSize: 11,
                       }}
                     >

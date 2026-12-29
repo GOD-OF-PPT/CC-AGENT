@@ -54,7 +54,7 @@ function clearLoadingTimer(): void {
 }
 
 function emitChange(): void {
-  const canInstall = !installed && deferredPrompt !== null;
+  const canInstall = !installed && !installing && deferredPrompt !== null;
   if (
     snapshot.canInstall === canInstall &&
     snapshot.installing === installing &&
@@ -114,13 +114,19 @@ export function initPwaInstallPrompt(): () => void {
 }
 
 export function disposePwaInstallPrompt(): void {
+  const wasInstalling = installing || showInstalling;
   clearLoadingTimer();
   activeRequestId = null;
+  installing = false;
+  showInstalling = false;
   if (listening && typeof window !== 'undefined') {
     window.removeEventListener('beforeinstallprompt', onBeforeInstall);
     window.removeEventListener('appinstalled', onAppInstalled);
   }
   listening = false;
+  if (wasInstalling) {
+    emitChange();
+  }
 }
 
 export function subscribePwaInstallPrompt(listener: Listener): () => void {

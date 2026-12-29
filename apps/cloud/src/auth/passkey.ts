@@ -79,17 +79,18 @@ export async function consumeChallenge(
   challengeId: string,
   expectedPurpose: string,
 ): Promise<{ challenge: string; userId: string | null } | null> {
-  const rows = await db
-    .select()
-    .from(webauthnChallenges)
+  // Single atomic DELETE ... RETURNING prevents concurrent replay of a one-time challenge
+  const deleted = await db
+    .delete(webauthnChallenges)
     .where(and(eq(webauthnChallenges.id, challengeId), eq(webauthnChallenges.purpose, expectedPurpose)))
-    .limit(1);
+    .returning({
+      challenge: webauthnChallenges.challenge,
+      userId: webauthnChallenges.userId,
+      expiresAt: webauthnChallenges.expiresAt,
+    });
 
-  if (rows.length === 0) return null;
-  const row = rows[0];
-  await db.delete(webauthnChallenges).where(eq(webauthnChallenges.id, challengeId));
-
-  if (row.expiresAt.getTime() <= Date.now()) {
+  const row = deleted[0];
+  if (!row || row.expiresAt.getTime() <= Date.now()) {
     return null;
   }
   return { challenge: row.challenge, userId: row.userId };

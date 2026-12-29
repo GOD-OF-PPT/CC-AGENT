@@ -8,7 +8,7 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { threadQueueItems } from '../src/db/schema.js';
+import { sessionMessages, tasks, threadQueueItems } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -575,5 +575,444 @@ describe('Subtask Live Mid-Turn Delivery & User Queue Isolation', () => {
     expect(promoteRes.data.steered).toBe(false);
     expect(promoteRes.data.items).toHaveLength(0);
     expect(receivedSteers.slice(steersBefore)).toHaveLength(0);
+  });
+
+  it('delivers sub-agent send_session_message ([CROSS_SESSION_MESSAGE]) live mid-turn via session.steer on a running Codex main session and marks session_messages delivered', async () => {
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Codex 主会话实时接收子 Agent 跨会话消息',
+        description: '主会话运行中实时接收子 Agent 的 send_session_message',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        autoStart: true,
+      },
+    });
+    const parentId = parent.data.id;
+    const parentSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    sendHostEvent(parentId, parentSesId, 'status', {
+      status: 'ready',
+      harness: 'codex',
+      externalThreadId: 'ext_codex_parent_cross_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const disp = await apiJson<{
+      result?: { structuredContent?: { subtaskId: string; sessionId: string } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId },
+      body: {
+        jsonrpc: '2.0',
+        id: 300,
+        method: 'tools/call',
+        params: {
+          name: 'dispatch',
+          arguments: {
+            role: 'designer',
+            title: '子任务设计者',
+            goal: '完成设计并通过 send_session_message 回传选稿结论',
+            worktreeMode: 'main_dir',
+          },
+        },
+      },
+    });
+    const childId = disp.data.result!.structuredContent!.subtaskId;
+    const childSesId = disp.data.result!.structuredContent!.sessionId;
+
+    const steersBefore = receivedSteers.length;
+    const crossRes = await apiJson<{
+      result?: {
+        structuredContent?: {
+          ok: boolean;
+          messageId: string;
+          delivery: string;
+          sessionId?: string;
+        };
+      };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': childId, 'x-cc-session-id': childSesId },
+      body: {
+        jsonrpc: '2.0',
+        id: 301,
+        method: 'tools/call',
+        params: {
+          name: 'send_session_message',
+          arguments: {
+            targetTaskId: parentId,
+            message: 'S1 设计已完成，用户选定 A「均衡阅读」，请推进实施。',
+          },
+        },
+      },
+    });
+    expect(crossRes.status).toBe(200);
+    const out = crossRes.data.result?.structuredContent;
+    expect(out?.ok).toBe(true);
+    expect(out?.delivery).toBe('steered');
+    expect(out?.sessionId).toBe(parentSesId);
+
+    const newSteers = receivedSteers.slice(steersBefore).filter((s) => s.sessionId === parentSesId);
+    expect(newSteers).toHaveLength(1);
+    expect(newSteers[0]!.prompt).toContain('[CROSS_SESSION_MESSAGE');
+    expect(newSteers[0]!.prompt).toContain(childId);
+    expect(newSteers[0]!.prompt).toContain('S1 设计已完成');
+
+    // session_messages row must immediately reflect delivered status (never stuck in queued)
+    const [msgRow] = await server.dbHandle.db
+      .select()
+      .from(sessionMessages)
+      .where(eq(sessionMessages.id, out!.messageId));
+    expect(msgRow?.deliveryStatus).toBe('delivered');
+    expect(msgRow?.toSessionId).toBe(parentSesId);
+
+    // Zero stuck queue rows in DB
+    const dbQueued = await server.dbHandle.db
+      .select()
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, parentId), eq(threadQueueItems.status, 'queued')));
+    expect(dbQueued).toHaveLength(0);
+  });
+
+  it('piggybacks queued [CROSS_SESSION_MESSAGE] on parent MCP calls (including read_task_context and post_note) for non-steer harnesses and marks session_messages delivered', async () => {
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Antigravity 主会话跨会话消息 MCP 捎带接收',
+        description: '非 Steer 引擎在运行中调用 MCP 时即时接收排队的跨会话消息',
+        mode: 'worktree',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        autoStart: true,
+      },
+    });
+    const parentId = parent.data.id;
+    const parentSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    sendHostEvent(parentId, parentSesId, 'status', {
+      status: 'ready',
+      harness: 'antigravity',
+      externalThreadId: 'ext_ag_parent_cross_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const disp = await apiJson<{
+      result?: { structuredContent?: { subtaskId: string; sessionId: string } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId },
+      body: {
+        jsonrpc: '2.0',
+        id: 310,
+        method: 'tools/call',
+        params: {
+          name: 'dispatch',
+          arguments: {
+            role: 'implementer',
+            title: '实施子会话',
+            goal: '汇报阻塞进展',
+            worktreeMode: 'main_dir',
+          },
+        },
+      },
+    });
+    const childId = disp.data.result!.structuredContent!.subtaskId;
+
+    const crossRes = await apiJson<{
+      result?: { structuredContent?: { ok: boolean; messageId: string; delivery: string } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': childId },
+      body: {
+        jsonrpc: '2.0',
+        id: 311,
+        method: 'tools/call',
+        params: {
+          name: 'send_session_message',
+          arguments: {
+            targetTaskId: parentId,
+            message: '实施子会话交回待选稿状态，请主会话知悉。',
+          },
+        },
+      },
+    });
+    expect(crossRes.status).toBe(200);
+    const msgId = crossRes.data.result!.structuredContent!.messageId;
+    expect(crossRes.data.result!.structuredContent!.delivery).toBe('queued');
+
+    // Parent calls post_note mid-turn -> receives pending [CROSS_SESSION_MESSAGE] piggybacked & marks session_messages delivered
+    const noteCall = await apiJson<{
+      result?: { structuredContent?: { pendingSubtaskEvents?: string[] } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId, 'x-cc-session-id': parentSesId },
+      body: {
+        jsonrpc: '2.0',
+        id: 312,
+        method: 'tools/call',
+        params: {
+          name: 'post_note',
+          arguments: {
+            summary: '主控巡检子任务进度',
+          },
+        },
+      },
+    });
+    expect(noteCall.status).toBe(200);
+    const piggybacked = noteCall.data.result?.structuredContent?.pendingSubtaskEvents ?? [];
+    expect(piggybacked.length).toBe(1);
+    expect(piggybacked[0]).toContain('[CROSS_SESSION_MESSAGE');
+    expect(piggybacked[0]).toContain('实施子会话交回待选稿状态');
+
+    const [msgRow] = await server.dbHandle.db
+      .select()
+      .from(sessionMessages)
+      .where(eq(sessionMessages.id, msgId));
+    expect(msgRow?.deliveryStatus).toBe('delivered');
+    expect(msgRow?.toSessionId).toBe(parentSesId);
+  });
+
+  it('steers send_task_message live mid-turn on Codex without clobbering same-harness child role model, and flushes multiple approval-held messages upon ask_human approval', async () => {
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Codex 总控同引擎不同模型子任务发信测试',
+        description: '总控 gpt-5.4 向子任务 gpt-5.4-mini 发送补充核对点',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        autoStart: true,
+      },
+    });
+    const parentId = parent.data.id;
+    const parentSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    sendHostEvent(parentId, parentSesId, 'status', {
+      status: 'ready',
+      harness: 'codex',
+      externalThreadId: 'ext_codex_parent_stm_1',
+    });
+
+    const child = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        parentTaskId: parentId,
+        role: 'designer',
+        title: '梳理场景并对比两套双端设计',
+        description: '输出设计样稿',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-5.4-mini',
+        autoStart: true,
+      },
+    });
+    const childId = child.data.id;
+    const childSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+    sendHostEvent(childId, childSesId, 'status', {
+      status: 'ready',
+      harness: 'codex',
+      externalThreadId: 'ext_codex_child_stm_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1. Live running Codex child with no blocking approval -> send_task_message steers immediately and preserves child model!
+    const steersBeforeLive = receivedSteers.length;
+    const liveSend = await apiJson<{
+      result?: {
+        structuredContent?: {
+          ok: boolean;
+          steered?: boolean;
+          queued?: boolean;
+          model: string;
+        };
+      };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': parentId },
+      body: {
+        jsonrpc: '2.0',
+        id: 320,
+        method: 'tools/call',
+        params: {
+          name: 'send_task_message',
+          arguments: {
+            targetTaskId: childId,
+            prompt: '补充基线核对点，沿用已确认计划。',
+          },
+        },
+      },
+    });
+    expect(liveSend.status).toBe(200);
+    expect(liveSend.data.result?.structuredContent?.ok).toBe(true);
+    expect(liveSend.data.result?.structuredContent?.steered).toBe(true);
+    expect(liveSend.data.result?.structuredContent?.queued).not.toBe(true);
+    expect(liveSend.data.result?.structuredContent?.model).toBe('gpt-5.4-mini');
+
+    const [childAfterLive] = await server.dbHandle.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.id, childId));
+    expect(childAfterLive?.model).toBe('gpt-5.4-mini');
+
+    const liveSteers = receivedSteers
+      .slice(steersBeforeLive)
+      .filter((s) => s.sessionId === childSesId);
+    expect(liveSteers).toHaveLength(1);
+    expect(liveSteers[0]!.prompt).toContain('补充基线核对点');
+
+    // 2. Child enters ask_human gate and settles turn -> two send_task_message calls queue behind approval without polluting user QueueTray, then BOTH flush as soon as user approves!
+    const askRes = await apiJson<{
+      result?: { structuredContent?: { approvalId: string } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': childId, 'x-cc-session-id': childSesId },
+      body: {
+        jsonrpc: '2.0',
+        id: 321,
+        method: 'tools/call',
+        params: {
+          name: 'ask_human',
+          arguments: {
+            question: '选择 A 均衡阅读还是 B 紧凑浏览？',
+          },
+        },
+      },
+    });
+    const approvalId = askRes.data.result!.structuredContent!.approvalId;
+    sendHostEvent(childId, childSesId, 'status', { status: 'idle', turn: 'completed' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    for (const [idx, text] of [
+      '审批后补充点 ①：核对收件箱状态区分',
+      '审批后补充点 ②：持续推进并在收到真实选择后更新交付',
+    ].entries()) {
+      const qSend = await apiJson<{
+        result?: { structuredContent?: { ok: boolean; queued?: boolean } };
+      }>('/api/mcp', {
+        method: 'POST',
+        headers: { 'x-cc-task-id': parentId },
+        body: {
+          jsonrpc: '2.0',
+          id: 322 + idx,
+          method: 'tools/call',
+          params: {
+            name: 'send_task_message',
+            arguments: {
+              targetTaskId: childId,
+              prompt: text,
+            },
+          },
+        },
+      });
+      expect(qSend.status).toBe(200);
+      expect(qSend.data.result?.structuredContent?.queued).toBe(true);
+    }
+
+    // Internal agent send_task_message rows must NOT pollute the human QueueTray endpoint
+    const userQueueWhileHeld = await apiJson<{ items: ThreadQueueItemPayload[] }>(
+      `/api/threads/${childId}/queue`,
+    );
+    expect(userQueueWhileHeld.data.items).toHaveLength(0);
+
+    // User approves ask_human -> child resumes AND flushes both held agent follow-ups without leaving #2 stuck!
+    const decideRes = await apiJson<{ ok: boolean }>(`/api/approvals/${approvalId}/decide`, {
+      method: 'POST',
+      body: { decision: 'allow_once' },
+    });
+    expect(decideRes.status).toBe(200);
+
+    await vi.waitFor(
+      async () => {
+        const remaining = await server.dbHandle.db
+          .select()
+          .from(threadQueueItems)
+          .where(and(eq(threadQueueItems.taskId, childId), eq(threadQueueItems.status, 'queued')));
+        expect(remaining).toHaveLength(0);
+      },
+      { timeout: 3_000, interval: 25 },
+    );
+  });
+
+  it('auto-drains queued messages when a running session settles directly via status="released"', async () => {
+    const target = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '直接 released 释放锁后的排队排空验证',
+        description: '验证从 running 直接收到 status=released 时不会遗留孤儿排队消息',
+        mode: 'worktree',
+        harness: 'antigravity',
+        model: 'gemini-4-neon',
+        autoStart: true,
+      },
+    });
+    const targetId = target.data.id;
+    const firstSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
+
+    sendHostEvent(targetId, firstSesId, 'status', {
+      status: 'ready',
+      harness: 'antigravity',
+      externalThreadId: 'ext_ag_direct_release_1',
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const sender = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: '发送方子会话',
+        description: '发跨会话通知',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-5.4',
+        autoStart: false,
+      },
+    });
+
+    const crossRes = await apiJson<{
+      result?: { structuredContent?: { ok: boolean; delivery: string; messageId: string } };
+    }>('/api/mcp', {
+      method: 'POST',
+      headers: { 'x-cc-task-id': sender.data.id },
+      body: {
+        jsonrpc: '2.0',
+        id: 330,
+        method: 'tools/call',
+        params: {
+          name: 'send_session_message',
+          arguments: {
+            targetTaskId: targetId,
+            message: '子会话已完成检查，请在释放后立即唤醒主会话。',
+          },
+        },
+      },
+    });
+    expect(crossRes.data.result?.structuredContent?.delivery).toBe('queued');
+
+    const startsBeforeRelease = receivedStarts.length;
+    // Host emits status="released" directly without a prior status="idle"
+    sendHostEvent(targetId, firstSesId, 'status', {
+      status: 'released',
+      reason: 'process_exit',
+      harness: 'antigravity',
+      externalThreadId: 'ext_ag_direct_release_1',
+    });
+
+    await vi.waitFor(
+      () => {
+        const resumed = receivedStarts
+          .slice(startsBeforeRelease)
+          .filter((s) => s.taskId === targetId);
+        expect(resumed).toHaveLength(1);
+        expect(resumed[0]!.initialPrompt).toContain('[CROSS_SESSION_MESSAGE');
+        expect(resumed[0]!.initialPrompt).toContain('子会话已完成检查');
+      },
+      { timeout: 3_000, interval: 25 },
+    );
   });
 });

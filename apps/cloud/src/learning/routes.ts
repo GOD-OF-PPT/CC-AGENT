@@ -121,14 +121,14 @@ const startOptimizeRunSchema = z.object({
   domainKey: z.string().max(80).nullable().optional(),
   pipelineMode: z.enum(['multi_agent_6role', 'legacy_single_agent']).nullable().optional(),
   customFocus: z.string().max(2000).nullable().optional(),
-  findingIds: z.array(z.string().min(1).max(80)).max(4).optional(),
+  findingIds: z.array(z.string().min(1).max(80)).max(50).optional(),
 });
 
 const startFeatureTreeRunSchema = z.object({
   nodeKey: z.string().max(120).nullable().optional(),
   domainKey: z.string().max(80).nullable().optional(),
   customFocus: z.string().max(2000).nullable().optional(),
-  findingIds: z.array(z.string().min(1).max(80)).max(4).optional(),
+  findingIds: z.array(z.string().min(1).max(80)).max(50).optional(),
 });
 
 const startBroadDiscoverySchema = z.object({
@@ -147,6 +147,7 @@ const batchOptimizationFindingStatusSchema = z.object({
 const delegateBacklogDrainSchema = z.object({
   mode: z.enum(['serial', 'parallel']).optional(),
   maxConcurrency: z.number().int().min(1).max(3).optional(),
+  batchSize: z.number().int().min(1).max(50).optional(),
 });
 
 const batchLearningActionSchema = z.object({
@@ -157,6 +158,10 @@ const batchLearningActionSchema = z.object({
 const disposeOptimizationRunSchema = z.object({
   action: z.enum(['merge', 'discard']),
   note: z.string().max(1000).optional(),
+});
+
+const batchDiscardPendingReviewsSchema = z.object({
+  note: z.string().max(500).optional(),
 });
 
 const patchLearningSchema = z.object({
@@ -995,6 +1000,44 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
     }
   });
 
+  router.post('/projects/:projectId/findings/dedupe', async (c) => {
+    const auth = c.get('auth');
+    const projectId = c.req.param('projectId');
+    try {
+      const res = await service.dedupeProjectFindings(projectId, auth.user.username);
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
+  router.post('/projects/:projectId/optimization-runs/batch-discard-reviews', async (c) => {
+    const auth = c.get('auth');
+    const projectId = c.req.param('projectId');
+    const parsed = batchDiscardPendingReviewsSchema.safeParse(
+      await c.req.json().catch(() => ({})),
+    );
+    if (!parsed.success) {
+      return c.json(
+        { error: 'Invalid batch discard payload', details: parsed.error.flatten() },
+        400,
+      );
+    }
+    try {
+      const res = await service.batchDiscardProjectPendingReviewRuns(projectId, {
+        actor: auth.user.username,
+        note: parsed.data.note,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json(res);
+    } catch (err) {
+      const msg = (err as Error).message;
+      return c.json({ error: msg }, msg.includes('not found') ? 404 : 400);
+    }
+  });
+
   router.post('/projects/:projectId/findings/delegate-all', async (c) => {
     const auth = c.get('auth');
     const projectId = c.req.param('projectId');
@@ -1010,6 +1053,7 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
         projectId,
         mode: parsed.data.mode ?? null,
         maxConcurrency: parsed.data.maxConcurrency ?? null,
+        batchSize: parsed.data.batchSize ?? null,
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),

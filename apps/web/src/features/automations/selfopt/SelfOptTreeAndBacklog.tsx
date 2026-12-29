@@ -54,12 +54,13 @@ export interface SelfOptTreeAndBacklogProps {
   onRepairFindings: (findingIds: string[], auditDimensionSlug?: string | null) => Promise<void>;
   onUpdateFindingStatus: (finding: ProjectOptimizationFindingItem, nextStatus: 'open' | 'dismissed') => Promise<void>;
   onBatchUpdateFindingsStatus?: (findingIds: string[], nextStatus: 'open' | 'dismissed') => Promise<boolean>;
+  onDedupeFindings?: () => Promise<void>;
   onDelegateAllFindings?: (opts: { mode: BacklogDrainMode; maxConcurrency: number }) => Promise<void>;
   onPauseDelegateAllFindings?: () => Promise<void>;
   onTriggerDimensionScan: (slug: string, title: string, index: number, total: number) => Promise<void>;
 }
 
-const MAX_SANDBOX_BATCH_FINDINGS = 4;
+const MAX_SANDBOX_BATCH_FINDINGS = 50;
 
 export function SelfOptTreeAndBacklog({
   selfOptStatus,
@@ -82,6 +83,7 @@ export function SelfOptTreeAndBacklog({
   onRepairFindings,
   onUpdateFindingStatus,
   onBatchUpdateFindingsStatus,
+  onDedupeFindings,
   onDelegateAllFindings,
   onPauseDelegateAllFindings,
   onTriggerDimensionScan,
@@ -89,8 +91,10 @@ export function SelfOptTreeAndBacklog({
   const [nodeFilterKey, setNodeFilterKey] = useState<string | null>(null);
   const [severityFilter, setSeverityFilter] = useState<FindingSeverityFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const backlogRef = useRef<HTMLDivElement | null>(null);
+  const dedupeInFlightRef = useRef(false);
   const batchDismissConfirm = useConfirmArm(3500);
 
   const findingsSummary = selfOptStatus?.findingsSummary ?? null;
@@ -113,6 +117,7 @@ export function SelfOptTreeAndBacklog({
     setNodeFilterKey(null);
     setSeverityFilter('all');
     setSearchQuery('');
+    setSearchFocused(false);
     batchDismissConfirm.disarm();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProjectId]);
@@ -264,20 +269,22 @@ export function SelfOptTreeAndBacklog({
   const isBatchBusy = busyScopes.findingOp === 'batch:dismissed' || busyScopes.findingOp === 'batch:open';
   const anyFindingBusy = Boolean(busyScopes.findingOp);
 
-  // Next auto-batch preview (transparent, never a blind black box)
+  // Next auto-batch preview (transparent 50-finding single-worktree Mega-Batch)
+  const drainBatchSize = Math.max(
+    1,
+    Math.min(MAX_SANDBOX_BATCH_FINDINGS, drainState?.batchSize ?? MAX_SANDBOX_BATCH_FINDINGS),
+  );
+  const plannedDrainRounds = Math.max(1, Math.ceil(Math.max(1, eligibleOpenCount) / drainBatchSize));
   const nextAutoBatch = useMemo(() => {
     const eligible = openPoolAll.filter((f) => f.attemptCount < 3);
-    const lead = eligible[0] ?? openPoolAll[0];
-    if (!lead) return [];
-    return (eligible.length > 0 ? eligible : openPoolAll)
-      .filter((f) => f.disposalTrack === lead.disposalTrack)
-      .slice(0, 2);
-  }, [openPoolAll]);
+    const pool = eligible.length > 0 ? eligible : openPoolAll;
+    return pool.slice(0, drainBatchSize);
+  }, [openPoolAll, drainBatchSize]);
 
   const nextAutoBatchTip = sandboxBlocked
     ? sandboxBlockedTip
     : nextAutoBatch.length > 0
-      ? `将按优先级认领：${nextAutoBatch.map((f) => f.title).join('；')}`
+      ? `将合并认领前 ${nextAutoBatch.length} 项（最多 ${drainBatchSize} 项/批）：${nextAutoBatch.slice(0, 3).map((f) => f.title).join('；')}${nextAutoBatch.length > 3 ? ` 等共 ${nextAutoBatch.length} 项` : ''}`
       : undefined;
 
   function toggleSelectOne(id: string) {
@@ -333,11 +340,26 @@ export function SelfOptTreeAndBacklog({
 
   const selectedOpenCount = selectedOpenItems.length;
   const selectedDismissedCount = selectedDismissedItems.length;
+
+  useEffect(() => {
+    if (
+      batchDismissConfirm.armed &&
+      (selectedOpenCount === 0 || selectableFiltered.length === 0 || anyFindingBusy)
+    ) {
+      batchDismissConfirm.disarm();
+    }
+  }, [
+    batchDismissConfirm.armed,
+    batchDismissConfirm.disarm,
+    selectedOpenCount,
+    selectableFiltered.length,
+    anyFindingBusy,
+  ]);
   const batchRepairOverLimit = selectedOpenCount > MAX_SANDBOX_BATCH_FINDINGS;
-  const batchRepairTip = sandboxBlocked
-    ? sandboxBlockedTip
-    : batchRepairOverLimit
-      ? `单次沙箱最多认领 ${MAX_SANDBOX_BATCH_FINDINGS} 项，当前已选 ${selectedOpenCount} 项，请精简勾选`
+  const batchRepairTip = batchRepairOverLimit
+    ? `单次沙箱最多认领 ${MAX_SANDBOX_BATCH_FINDINGS} 项，当前已选 ${selectedOpenCount} 项，请精简勾选`
+    : sandboxBlocked
+      ? sandboxBlockedTip
       : undefined;
 
   const featureTreeBlock =
@@ -399,6 +421,27 @@ export function SelfOptTreeAndBacklog({
               全仓深度扫描入池
             </Button>
           )}
+          {onDedupeFindings && openTotal > 1 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid="findings-dedupe-btn"
+              data-tip="全量扫描问题池（突破 200 条上限），自动合并重复待修项并清理近 30 天已解决或已忽略同类项"
+              loading={busyScopes.findingOp === 'dedupe'}
+              loadingLabel="去重压缩中…"
+              disabled={anyFindingBusy || !activeProjectId}
+              onClick={() => {
+                if (dedupeInFlightRef.current) return;
+                dedupeInFlightRef.current = true;
+                Promise.resolve(onDedupeFindings()).finally(() => {
+                  dedupeInFlightRef.current = false;
+                });
+              }}
+            >
+              去重压缩问题池
+            </Button>
+          )}
           {openTotal > 0 && (
             <Button
               type="button"
@@ -446,15 +489,19 @@ export function SelfOptTreeAndBacklog({
                   }
                 >
                   {drainState.pausedReason === 'review_backlog_cap'
-                    ? '待确认提案满 6 项 · 自动等待审查'
+                    ? '待确认提案达上限 (3 项) · 自动等待审查'
                     : drainState.pausedReason === 'host_offline_waiting'
                       ? '宿主机离线 · 上线后自动继续'
                       : '管家持续清池调度中'}
                 </Badge>
                 <Badge tone="blue">
                   {drainState.mode === 'parallel'
-                    ? `并行 ${effectiveRunningCount}/${drainState.maxConcurrency} 路（跨模块互斥）`
-                    : '串行 1 路（稳健）'}
+                    ? `并行 ${effectiveRunningCount}/${drainState.maxConcurrency} 路（单 Worktree 文件互斥）`
+                    : '串行 1 路（单 Worktree 稳健）'}
+                </Badge>
+                <Badge tone="default">
+                  第 {drainState.currentBatchIndex ?? drainState.processedRunsCount + 1}/
+                  {drainState.totalPlannedBatches ?? plannedDrainRounds} 轮 · 每批最多 {drainBatchSize} 项
                 </Badge>
                 <span style={{ fontSize: 12, color: 'var(--ink)' }}>
                   剩余可自动修 <strong>{eligibleOpenCount}</strong> 项 · 已调度{' '}
@@ -480,6 +527,7 @@ export function SelfOptTreeAndBacklog({
                         key={opt.key}
                         type="button"
                         className={activeOpt ? 'active' : ''}
+                        aria-pressed={activeOpt}
                         disabled={anyFindingBusy || activeOpt}
                         onClick={() => {
                           setDelegatePreset(opt.key);
@@ -510,8 +558,8 @@ export function SelfOptTreeAndBacklog({
               {drainState.pausedNote
                 ? drainState.pausedNote
                 : drainState.mode === 'parallel'
-                  ? '管家正在并行调度跨模块独立 Worktree 沙箱：同文件/同模块自动串行排队防冲突，主分支合入严格加锁；每轮结束后自动接力下一批，你可随时离开页面。'
-                  : '管家正在串行逐批调度隔离沙箱：每轮通过四重门禁后自动接力下一批，零合入冲突风险，你可随时离开页面。'}
+                  ? `单 Worktree 串行轮巡（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色）：同沙箱内并行 ${drainState.maxConcurrency} 路按文件互斥修复，共享文件自动波次排队，本轮完成后自动串行接力下一轮，你可随时离开页面。`
+                  : `单 Worktree 串行轮巡（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色）：同沙箱内串行 1 路稳健修复，零跨 Worktree 合入冲突，本轮完成后自动串行接力下一轮，你可随时离开页面。`}
             </div>
           </div>
         ) : (
@@ -539,12 +587,13 @@ export function SelfOptTreeAndBacklog({
                 <div className="cc-so-delegate-row">
                   <div className="cc-so-flex-wrap">
                     <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
-                      调度方式：
+                      同沙箱并发：
                     </span>
                     <div className="v3-segmented" role="group" aria-label="选择管家调度并发模式">
                       <button
                         type="button"
                         className={delegatePreset === 'serial_1' ? 'active' : ''}
+                        aria-pressed={delegatePreset === 'serial_1'}
                         onClick={() => setDelegatePreset('serial_1')}
                       >
                         串行 (1路稳健)
@@ -552,6 +601,7 @@ export function SelfOptTreeAndBacklog({
                       <button
                         type="button"
                         className={delegatePreset === 'parallel_2' ? 'active' : ''}
+                        aria-pressed={delegatePreset === 'parallel_2'}
                         onClick={() => setDelegatePreset('parallel_2')}
                       >
                         并行 (2路加速)
@@ -559,11 +609,15 @@ export function SelfOptTreeAndBacklog({
                       <button
                         type="button"
                         className={delegatePreset === 'parallel_3' ? 'active' : ''}
+                        aria-pressed={delegatePreset === 'parallel_3'}
                         onClick={() => setDelegatePreset('parallel_3')}
                       >
                         并行 (3路极速)
                       </button>
                     </div>
+                    <Badge tone="blue">
+                      分 {plannedDrainRounds} 轮串行 · 每轮 {drainBatchSize} 项
+                    </Badge>
                   </div>
                   <Button
                     type="button"
@@ -584,8 +638,8 @@ export function SelfOptTreeAndBacklog({
                 </div>
                 <div className="cc-so-delegate-hint">
                   {delegatePreset === 'serial_1'
-                    ? '串行 1 路：每次运行 1 个隔离 Worktree，零文件冲突风险、最省资源与并发额度；完成后自动接力下一批直至清池。'
-                    : `并行 ${delegatePreset === 'parallel_3' ? 3 : 2} 路：同时运行最多 ${delegatePreset === 'parallel_3' ? 3 : 2} 个独立 Worktree 提速清池，按文件路径/模块自动互斥防冲突（同模块自动排队），主分支合入串行加锁；待确认提案满 6 项或连续 4 轮失败自动暂停保护。`}
+                    ? `单 Worktree 串行分 ${plannedDrainRounds} 轮（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色），同沙箱内串行 1 路稳健修复，零合入冲突；每轮结束后自动串行接力下一轮。`
+                    : `单 Worktree 串行分 ${plannedDrainRounds} 轮（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色），同沙箱内并行 ${delegatePreset === 'parallel_3' ? 3 : 2} 路按文件互斥提速修复（同文件自动波次排队防覆盖），每轮统一盲审测试并收口，结束后自动串行接力下一轮。`}
                 </div>
               </div>
             )}
@@ -603,6 +657,7 @@ export function SelfOptTreeAndBacklog({
             <button
               type="button"
               className={`cc-so-stat-chip${severityFilter === 'high' ? ' active' : ''}`}
+              aria-pressed={severityFilter === 'high'}
               onClick={() => {
                 onChangeFindingStatusFilter('open');
                 setSeverityFilter((prev) => (prev === 'high' ? 'all' : 'high'));
@@ -614,6 +669,7 @@ export function SelfOptTreeAndBacklog({
             <button
               type="button"
               className={`cc-so-stat-chip${severityFilter === 'medium' ? ' active' : ''}`}
+              aria-pressed={severityFilter === 'medium'}
               onClick={() => {
                 onChangeFindingStatusFilter('open');
                 setSeverityFilter((prev) => (prev === 'medium' ? 'all' : 'medium'));
@@ -625,6 +681,7 @@ export function SelfOptTreeAndBacklog({
             <button
               type="button"
               className={`cc-so-stat-chip${severityFilter === 'low' ? ' active' : ''}`}
+              aria-pressed={severityFilter === 'low'}
               onClick={() => {
                 onChangeFindingStatusFilter('open');
                 setSeverityFilter((prev) => (prev === 'low' ? 'all' : 'low'));
@@ -637,6 +694,7 @@ export function SelfOptTreeAndBacklog({
               <button
                 type="button"
                 className={`cc-so-stat-chip is-warn${severityFilter === 'poisoned' ? ' active' : ''}`}
+                aria-pressed={severityFilter === 'poisoned'}
                 onClick={() => {
                   onChangeFindingStatusFilter('open');
                   setSeverityFilter((prev) => (prev === 'poisoned' ? 'all' : 'poisoned'));
@@ -650,7 +708,7 @@ export function SelfOptTreeAndBacklog({
             )}
           </div>
           <div className="cc-so-triage-guide">
-            定时巡检会自动逐批消化正常待修项；你只需<strong>批量忽略</strong>无需处理的条目、人工处理<strong>卡住项</strong>，或勾选 <strong>1–4 项</strong>重点立即送入沙箱修复。
+            管家清池按<strong>单 Worktree 串行分轮、每批合并最多 {MAX_SANDBOX_BATCH_FINDINGS} 项</strong>执行 1 次 6 角色并在沙箱内并行修复；你也可<strong>批量忽略</strong>无需处理的条目、人工处理<strong>卡住项</strong>，或手动勾选 <strong>1–{MAX_SANDBOX_BATCH_FINDINGS} 项</strong>立即合并送入沙箱。
             {findingsSummary && findingsSummary.total > optimizationFindings.length && (
               <span style={{ color: 'var(--quiet)' }}>
                 {' '}（当前已加载 {optimizationFindings.length}/{findingsSummary.total} 条，按状态与高优排序）
@@ -694,12 +752,13 @@ export function SelfOptTreeAndBacklog({
                 type="button"
                 size="sm"
                 variant={findingStatusFilter === st.key ? 'primary' : 'ghost'}
+                aria-pressed={findingStatusFilter === st.key}
                 onClick={() => onChangeFindingStatusFilter(st.key)}
               >
                 {st.label}
               </Button>
             ))}
-            <span style={{ color: 'var(--hair)' }}>|</span>
+            <span className="cc-so-filter-sep" aria-hidden="true" />
             {(
               [
                 { key: 'all', label: '全维度' },
@@ -715,6 +774,7 @@ export function SelfOptTreeAndBacklog({
                 type="button"
                 size="sm"
                 variant={findingSurfaceFilter === sf.key ? 'primary' : 'ghost'}
+                aria-pressed={findingSurfaceFilter === sf.key}
                 onClick={() => onChangeFindingSurfaceFilter(sf.key)}
               >
                 {sf.label}
@@ -727,8 +787,11 @@ export function SelfOptTreeAndBacklog({
               type="search"
               className="cc-input cc-so-tree-search"
               aria-label="搜索问题池条目"
+              data-escape-trap={searchFocused && Boolean(searchQuery) ? 'true' : undefined}
               placeholder="搜索问题标题、原因或文件路径…"
               value={searchQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -754,6 +817,7 @@ export function SelfOptTreeAndBacklog({
                   type="button"
                   size="sm"
                   variant={severityFilter === sev.key ? 'primary' : 'ghost'}
+                  aria-pressed={severityFilter === sev.key}
                   onClick={() => setSeverityFilter(sev.key)}
                 >
                   {sev.label}
@@ -785,7 +849,7 @@ export function SelfOptTreeAndBacklog({
           className={`cc-so-batch-bar${selectedIds.size > 0 ? ' is-active' : ''}`}
           data-testid="findings-batch-bar"
         >
-          <div className="cc-so-flex-wrap">
+          <div className="cc-so-batch-select-strip">
             <label className="cc-so-check-label">
               <input
                 type="checkbox"
@@ -800,6 +864,23 @@ export function SelfOptTreeAndBacklog({
                   : `全选当前筛选 (${selectableFiltered.length})`}
               </span>
             </label>
+            {selectableFiltered.filter((f) => f.status === 'open' && f.attemptCount < 3).length > 1 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  selectSpecificIds(
+                    selectableFiltered
+                      .filter((f) => f.status === 'open' && f.attemptCount < 3)
+                      .slice(0, MAX_SANDBOX_BATCH_FINDINGS)
+                      .map((f) => f.id),
+                  )
+                }
+              >
+                选前 {Math.min(MAX_SANDBOX_BATCH_FINDINGS, selectableFiltered.filter((f) => f.status === 'open' && f.attemptCount < 3).length)} 项合并修
+              </Button>
+            )}
             {lowSelectableIds.length > 0 && (
               <Button
                 type="button"
@@ -833,7 +914,7 @@ export function SelfOptTreeAndBacklog({
           </div>
 
           {selectedIds.size > 0 && (
-            <div className="cc-so-flex-wrap">
+            <div className="cc-so-batch-actions">
               <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
                 已选 {selectedIds.size} 项
                 {hiddenSelectedCount > 0 ? `（含折叠 ${hiddenSelectedCount} 项）` : ''}
@@ -932,13 +1013,15 @@ export function SelfOptTreeAndBacklog({
                 <div className="cc-so-triage-card-head">
                   <div className="cc-so-triage-title-wrap">
                     {selectable && (
-                      <input
-                        type="checkbox"
-                        className="cc-so-checkbox"
-                        aria-label={`选择问题 ${finding.title}`}
-                        checked={checked}
-                        onChange={() => toggleSelectOne(finding.id)}
-                      />
+                      <label className="cc-so-check-hit">
+                        <input
+                          type="checkbox"
+                          className="cc-so-checkbox"
+                          aria-label={`选择问题 ${finding.title}`}
+                          checked={checked}
+                          onChange={() => toggleSelectOne(finding.id)}
+                        />
+                      </label>
                     )}
                     <div className="cc-so-triage-title cc-so-wrap">
                       {finding.title}
@@ -1046,6 +1129,7 @@ export function SelfOptTreeAndBacklog({
                 type="button"
                 size="sm"
                 variant="ghost"
+                aria-expanded={showAllFindings}
                 onClick={onToggleShowAllFindings}
               >
                 {showAllFindings ? '收起问题列表' : `展开全部 (${filteredFindings.length})`}
@@ -1089,8 +1173,10 @@ export function SelfOptTreeAndBacklog({
                 style={{
                   padding: '8px 10px',
                   borderRadius: 6,
-                  background: dim.isNext ? 'var(--well)' : 'var(--panel)',
-                  border: dim.isNext ? '1px solid var(--accent, var(--ink))' : '1px solid var(--hair)',
+                  background: dim.isNext
+                    ? 'color-mix(in srgb, var(--accent) 8%, var(--raised))'
+                    : 'var(--well)',
+                  border: dim.isNext ? '1px solid var(--accent)' : '1px solid var(--hair)',
                   display: 'grid',
                   gridTemplateColumns: 'minmax(0, 1fr)',
                   gap: 4,

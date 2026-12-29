@@ -28,15 +28,27 @@ export function WorkingStatusRow({
   liveTps?: ModelTpsSnapshot | null;
 }) {
   const timerRef = useRef<HTMLSpanElement | null>(null);
-  const mountStartRef = useRef<number>(Date.now());
+  const prevRunningRef = useRef<boolean>(false);
+  const fallbackStartRef = useRef<number>(Date.now());
+
+  if (isRunning && !prevRunningRef.current) {
+    fallbackStartRef.current = Date.now();
+  }
+  prevRunningRef.current = isRunning;
+
+  const parsed = turnStartedAt ? Date.parse(turnStartedAt) : Number.NaN;
+  const baseMs = Number.isFinite(parsed) ? parsed : fallbackStartRef.current;
+  const initialElapsed = formatMMSS(Math.max(0, (Date.now() - baseMs) / 1000));
 
   useEffect(() => {
     if (!isRunning) return;
     const parsedStart = turnStartedAt ? Date.parse(turnStartedAt) : Number.NaN;
-    const baseMs = Number.isFinite(parsedStart) ? parsedStart : mountStartRef.current;
+    const effectiveBaseMs = Number.isFinite(parsedStart) ? parsedStart : fallbackStartRef.current;
     const update = () => {
       if (timerRef.current) {
-        timerRef.current.textContent = formatMMSS((Date.now() - baseMs) / 1000);
+        timerRef.current.textContent = formatMMSS(
+          Math.max(0, (Date.now() - effectiveBaseMs) / 1000),
+        );
       }
     };
     update();
@@ -50,12 +62,14 @@ export function WorkingStatusRow({
   const headline = extractReasoningHeadline(latestReasoningText);
 
   return (
-    <div className="v3-working-status" role="status" aria-atomic="false">
+    <div className="v3-working-status">
       <span className="v3-spinner" aria-hidden="true" />
       <span
         className="v3-working-headline"
+        role="status"
         aria-live="polite"
-        title={fullText.length > headline.length ? fullText.slice(0, 400) : headline}
+        aria-atomic="true"
+        title={fullText.length > headline.length ? fullText.slice(0, 400) : undefined}
       >
         {headline}
       </span>
@@ -84,9 +98,10 @@ export function WorkingStatusRow({
             }`
           : 'TPS 等待首字…'}
       </span>
-      <span ref={timerRef} className="v3-working-timer mono" aria-live="off" aria-label="已耗时">
-        00:00
-      </span>
+      <time className="v3-working-timer mono">
+        <span className="cc-sr-only">已耗时 </span>
+        <span ref={timerRef}>{initialElapsed}</span>
+      </time>
     </div>
   );
 }

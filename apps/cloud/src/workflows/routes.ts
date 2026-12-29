@@ -8,9 +8,15 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { stepRuns, tasks, workflowRuns, workflows } from '../db/schema.js';
-import { validateWorkflowSteps, type WorkflowEngine, type WorkflowStepDef } from './engine.js';
+import {
+  getBuiltinWorkflowTemplateSteps,
+  validateWorkflowSteps,
+  type WorkflowEngine,
+  type WorkflowStepDef,
+} from './engine.js';
 
 const stepFallbackSchema = z.object({
+  hostId: z.string().max(80).nullable().optional(),
   harness: z.enum(HARNESS_KINDS),
   channelId: z.string().max(80).nullable().optional(),
   model: z.string().min(1).max(120),
@@ -20,6 +26,7 @@ const stepFallbackSchema = z.object({
 const stepDefSchema = z.object({
   name: z.string().min(1).max(80),
   role: z.string().max(60).optional(),
+  hostId: z.string().max(80).nullable().optional(),
   harness: z.enum(HARNESS_KINDS),
   channelId: z.string().max(80).nullable().optional(),
   model: z.string().max(120).default(''),
@@ -31,6 +38,11 @@ const stepDefSchema = z.object({
   loopBackToStep: z.number().int().min(0).optional(),
   maxLoops: z.number().int().min(1).max(50).nullable().optional(),
   fallbacks: z.array(stepFallbackSchema).max(6).optional(),
+  pinnedExecutor: z.boolean().optional(),
+});
+
+const saveWorkflowStepsSchema = z.object({
+  steps: z.array(stepDefSchema).min(1).max(12),
 });
 
 const createWorkflowSchema = z.object({
@@ -104,13 +116,17 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
     }
     const id = `wf_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date();
+    const persistedSteps = parsed.data.steps.map((s) => ({
+      ...s,
+      pinnedExecutor: s.pinnedExecutor ?? true,
+    }));
     try {
       await db.insert(workflows).values({
         id,
         slug: parsed.data.slug,
         name: parsed.data.name,
         description: parsed.data.description,
-        stepsJson: parsed.data.steps,
+        stepsJson: persistedSteps,
         isBuiltin: false,
         createdAt: now,
         updatedAt: now,
@@ -154,7 +170,12 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (parsed.data.name !== undefined) updates.name = parsed.data.name;
     if (parsed.data.description !== undefined) updates.description = parsed.data.description;
-    if (parsed.data.steps !== undefined) updates.stepsJson = parsed.data.steps;
+    if (parsed.data.steps !== undefined) {
+      updates.stepsJson = parsed.data.steps.map((s) => ({
+        ...s,
+        pinnedExecutor: s.pinnedExecutor ?? true,
+      }));
+    }
     await db.update(workflows).set(updates).where(eq(workflows.id, id));
     await recordAudit(db, {
       actor: auth.user.username,
@@ -162,6 +183,75 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
       targetType: 'workflow',
       targetId: id,
       detail: { name: parsed.data.name, stepsCount: parsed.data.steps?.length },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+    const [updated] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    return c.json(formatWorkflowRow(updated));
+  });
+
+  router.put('/:id/steps', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    await engine.seedBuiltins();
+    const parsed = saveWorkflowStepsSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid workflow steps payload', details: parsed.error.flatten() }, 400);
+    }
+    const [existing] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Workflow not found' }, 404);
+    }
+    const topoErr = validateWorkflowSteps(parsed.data.steps as WorkflowStepDef[]);
+    if (topoErr) {
+      return c.json({ error: topoErr }, 400);
+    }
+    const pinnedSteps: WorkflowStepDef[] = parsed.data.steps.map((s) => ({
+      ...(s as WorkflowStepDef),
+      fallbacks: Array.isArray(s.fallbacks) ? s.fallbacks.map((f) => ({ ...f })) : [],
+      pinnedExecutor: true,
+    }));
+    await db
+      .update(workflows)
+      .set({ stepsJson: pinnedSteps, updatedAt: new Date() })
+      .where(eq(workflows.id, id));
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'workflow.steps_saved',
+      targetType: 'workflow',
+      targetId: id,
+      detail: { isBuiltin: existing.isBuiltin, stepsCount: pinnedSteps.length },
+      ip: getClientIp(c),
+      userAgent: c.req.header('user-agent'),
+    });
+    const [updated] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    return c.json(formatWorkflowRow(updated));
+  });
+
+  router.delete('/:id/steps', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    await engine.seedBuiltins();
+    const [existing] = await db.select().from(workflows).where(eq(workflows.id, id)).limit(1);
+    if (!existing) {
+      return c.json({ error: 'Workflow not found' }, 404);
+    }
+    const builtinDefaults = existing.isBuiltin ? getBuiltinWorkflowTemplateSteps(id) : null;
+    const restoredSteps: WorkflowStepDef[] = builtinDefaults
+      ? builtinDefaults
+      : ((existing.stepsJson ?? []) as WorkflowStepDef[]).map(({ pinnedExecutor: _pin, ...rest }) => ({
+          ...rest,
+        }));
+    await db
+      .update(workflows)
+      .set({ stepsJson: restoredSteps, updatedAt: new Date() })
+      .where(eq(workflows.id, id));
+    await recordAudit(db, {
+      actor: auth.user.username,
+      action: 'workflow.steps_reset',
+      targetType: 'workflow',
+      targetId: id,
+      detail: { isBuiltin: existing.isBuiltin, stepsCount: restoredSteps.length },
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });

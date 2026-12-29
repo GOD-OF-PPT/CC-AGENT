@@ -134,5 +134,12 @@ describe('timelineFormat helpers (P0/P1)', () => {
     expect(upstream503.kind).toBe('general');
     expect(upstream503.headline).toContain('503 - Tunnel Unavailable');
     expect(upstream503.detail).toContain('rpc error for session/prompt');
+
+    const deprecated400 = classifyTimelineError(
+      'rpc error for session/prompt: {"code":-32603,"message":"Internal error: Agent error","data":"400 {\\"detail\\":\\"DeepSeek V4.1 Flash is deprecated and no longer available. Switch to an available model to continue.\\",\\"status\\":400}"}',
+    );
+    expect(deprecated400.kind).toBe('invalid_model');
+    expect(deprecated400.headline).toContain('已停用或不可用');
+    expect(deprecated400.headline).toContain('DeepSeek V4.1 Flash is deprecated');
   });
 });

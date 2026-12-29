@@ -1,9 +1,20 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
+import { consumeChallenge } from '../src/auth/passkey.js';
 import { sha256Hex } from '../src/auth/session.js';
 import { patchPgQueryable, wrapPgPoolForSafeParams } from '../src/db/index.js';
-import { authSessions, approvals, hostEvents, hosts, projects, tasks, users } from '../src/db/schema.js';
+import {
+  authSessions,
+  approvals,
+  hostEvents,
+  hosts,
+  pairingCodes,
+  projects,
+  tasks,
+  users,
+  webauthnChallenges,
+} from '../src/db/schema.js';
 import {
   sanitizePgJsonEscapeString,
   sanitizePgQueryParams,
@@ -659,5 +670,135 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
     hostWsA2.close();
     hostWsB.close();
     clientWs.close();
+  });
+
+  it('enforces atomic single-use pairing code & WebAuthn challenge claims, bounds /api/hosts/:id/events pagination, and isolates sendToClient errors', async () => {
+    const server = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'atomic-claim-boundary-secret-32-chars!!',
+      bootstrapToken: 'atomic-claim-bootstrap',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+    runningServers.push(server);
+
+    // 1. Concurrent redemption of one single-use pairing code must mint strictly ONE host
+    await server.dbHandle.db.insert(pairingCodes).values({
+      id: 'prc_race_1',
+      code: 'ABCD-2345',
+      labelHint: 'RACE-HOST',
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const pairBody = JSON.stringify({
+      code: 'ABCD-2345',
+      name: 'RACE-HOST',
+      os: 'darwin',
+      arch: 'arm64',
+      version: '0.4.36',
+    });
+    const [pairA, pairB] = await Promise.all([
+      fetch(`${server.url}/api/hosts/pair`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: pairBody,
+      }),
+      fetch(`${server.url}/api/hosts/pair`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: pairBody,
+      }),
+    ]);
+    const pairStatuses = [pairA.status, pairB.status].sort((a, b) => a - b);
+    expect(pairStatuses).toEqual([201, 401]);
+    const allHosts = await server.dbHandle.db.select().from(hosts);
+    expect(allHosts).toHaveLength(1);
+    const pairedHostId = allHosts[0]!.id;
+
+    // 2. Concurrent consumeChallenge must allow strictly ONE consumer to receive the challenge
+    await server.dbHandle.db.insert(webauthnChallenges).values({
+      id: 'chg_race_1',
+      challenge: 'secret-challenge-value',
+      purpose: 'login',
+      userId: 'usr_1',
+      expiresAt: new Date(Date.now() + 60_000),
+    });
+    const [chA, chB] = await Promise.all([
+      consumeChallenge(server.dbHandle.db, 'chg_race_1', 'login'),
+      consumeChallenge(server.dbHandle.db, 'chg_race_1', 'login'),
+    ]);
+    const winners = [chA, chB].filter((x) => x !== null);
+    expect(winners).toHaveLength(1);
+    expect(winners[0]?.challenge).toBe('secret-challenge-value');
+
+    // 3. GET /api/hosts/:id/events supports bounded limit & afterSeq cursor without unbounded scan
+    await server.dbHandle.db.insert(users).values({
+      id: 'usr_events_1',
+      username: 'owner',
+      displayName: 'Owner',
+    });
+    const sessTok = 'tok_events_page_test';
+    await server.dbHandle.db.insert(authSessions).values({
+      id: sha256Hex(sessTok),
+      userId: 'usr_events_1',
+      csrfToken: 'csrf_events_test',
+      expiresAt: new Date(Date.now() + 3_600_000),
+    });
+    await server.dbHandle.db.insert(hostEvents).values(
+      [1, 2, 3, 4, 5].map((seq) => ({
+        id: `hev_page_${seq}`,
+        hostId: pairedHostId,
+        seq,
+        eventType: 'status',
+        payloadJson: { status: 'idle', seq },
+      })),
+    );
+    const page1Res = await fetch(`${server.url}/api/hosts/${pairedHostId}/events?limit=2`, {
+      headers: { cookie: `cc_session=${sessTok}` },
+    });
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      items: Array<{ seq: number }>;
+      hasMore: boolean;
+      nextAfterSeq: number | null;
+    };
+    expect(page1.items.map((i) => i.seq)).toEqual([1, 2]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextAfterSeq).toBe(2);
+
+    const page2Res = await fetch(
+      `${server.url}/api/hosts/${pairedHostId}/events?limit=10&afterSeq=${page1.nextAfterSeq}`,
+      { headers: { cookie: `cc_session=${sessTok}` } },
+    );
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      items: Array<{ seq: number }>;
+      hasMore: boolean;
+      nextAfterSeq: number | null;
+    };
+    expect(page2.items.map((i) => i.seq)).toEqual([3, 4, 5]);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.nextAfterSeq).toBe(5);
+
+    // 4. sendToClient catches synchronous ws.send errors and returns false cleanly
+    const clientsMap = (
+      server.hub as unknown as { clients: Map<string, { ws: { readyState: number; send: () => void } }> }
+    ).clients;
+    clientsMap.set('cli_throw_direct', {
+      ws: {
+        readyState: WebSocket.OPEN,
+        send: () => {
+          throw new Error('simulated EPIPE on direct client send');
+        },
+      },
+    });
+    expect(
+      server.hub.sendToClient('cli_throw_direct', {
+        type: 'cloud.ack',
+        ts: new Date().toISOString(),
+        payload: { ackSeq: 0 },
+      }),
+    ).toBe(false);
+    clientsMap.delete('cli_throw_direct');
   });
 });

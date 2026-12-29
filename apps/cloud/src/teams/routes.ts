@@ -21,6 +21,7 @@ export const STANDARD_ROLES = [
 export type StandardRole = (typeof STANDARD_ROLES)[number];
 
 export interface RoleFallbackTarget {
+  hostId?: string | null;
   harness: HarnessKind;
   channelId?: string | null;
   model: string;
@@ -30,6 +31,7 @@ export interface RoleFallbackTarget {
 export interface RoleBinding {
   role: StandardRole;
   label: string;
+  hostId?: string | null;
   harness: HarnessKind;
   channelId?: string | null;
   model: string;
@@ -175,6 +177,7 @@ export type FallbackResolverFn = (
 ) => Promise<{ harness: HarnessKind; channelId?: string | null; model: string; effort: string; via: string } | null>;
 
 const roleFallbackSchema = z.object({
+  hostId: z.string().max(80).nullable().optional(),
   harness: z.enum(HARNESS_KINDS),
   channelId: z.string().max(80).nullable().optional(),
   model: z.string().min(1).max(120),
@@ -184,6 +187,7 @@ const roleFallbackSchema = z.object({
 const roleBindingSchema = z.object({
   role: z.enum(STANDARD_ROLES),
   label: z.string().min(1).max(40),
+  hostId: z.string().max(80).nullable().optional(),
   harness: z.enum(HARNESS_KINDS),
   channelId: z.string().max(80).nullable().optional(),
   model: z.string().min(1).max(120),

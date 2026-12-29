@@ -185,9 +185,14 @@ export function ConfirmModal({
   busyRef.current = busy;
   const descId = useId();
 
-  useBackDismiss(open, () => {
-    if (!busyRef.current) onCancelRef.current();
-  }, 'confirm-modal');
+  useBackDismiss(
+    open,
+    () => {
+      if (busyRef.current) return false;
+      onCancelRef.current();
+    },
+    'confirm-modal',
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -205,6 +210,7 @@ export function ConfirmModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         e.preventDefault();
         e.stopPropagation();
         if (!busyRef.current) onCancelRef.current();
@@ -313,10 +319,11 @@ export function ConfirmModal({
             type="button"
             size="sm"
             variant={danger ? 'danger' : 'primary'}
-            disabled={busy}
+            loading={busy}
+            loadingLabel="处理中…"
             onClick={() => void onConfirm()}
           >
-            {busy ? '处理中…' : confirmLabel}
+            {confirmLabel}
           </Button>
         </div>
       </div>

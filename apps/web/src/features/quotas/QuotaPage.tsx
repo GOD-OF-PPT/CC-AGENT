@@ -8,7 +8,7 @@ import {
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
 } from '../../lib/api';
-import { useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { RefreshIcon, ZapIcon } from '../../components/ui/icons';
 import {
   Badge,
@@ -23,6 +23,7 @@ import {
 } from '../../components/ui/primitives';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
 import { formatUiError } from '../../lib/uiError';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import {
   EFFORT_LABELS,
   EMERGENCY_BASELINES,
@@ -31,6 +32,45 @@ import {
 } from '../../lib/modelCatalog';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import { CodexQuotaInfoButton } from './CodexQuotaInfoPopover';
+
+const STANDALONE_HIGHER_OVERLAY_SELECTOR =
+  '[aria-modal="true"], .v3-modal-backdrop, .v3-shortcuts-backdrop, .v3-jump-backdrop, .v3-approval-sheet-backdrop, .v3-confirm-modal-backdrop, .v3-takeover-backdrop';
+
+function isInlineAddBoxTopmost(el: HTMLElement | null): boolean {
+  if (!el || typeof document === 'undefined') return false;
+  const ownLayer = el.closest('.v3-settings-backdrop, .v3-modal-backdrop, [aria-modal="true"]');
+  if (ownLayer) {
+    if (!isTopmostModalContainer(el)) return false;
+    const foreignModals = Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).filter(
+      (node) => {
+        if (node === ownLayer || node.contains(el) || el.contains(node)) return false;
+        const st = window.getComputedStyle(node);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      },
+    );
+    if (foreignModals.length > 0) {
+      const ownZ = Number.parseInt(window.getComputedStyle(ownLayer).zIndex, 10) || 0;
+      const hasHigher = foreignModals.some((m) => {
+        const z = Number.parseInt(window.getComputedStyle(m).zIndex, 10) || 0;
+        if (z > ownZ) return true;
+        if (z === ownZ) {
+          return Boolean(ownLayer.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        return false;
+      });
+      if (hasHigher) return false;
+    }
+    return true;
+  }
+  const openOverlays = Array.from(
+    document.querySelectorAll<HTMLElement>(STANDALONE_HIGHER_OVERLAY_SELECTOR),
+  ).filter((node) => {
+    if (node.contains(el) || el.contains(node)) return false;
+    const st = window.getComputedStyle(node);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  });
+  return openOverlays.length === 0;
+}
 
 function formatQuotaSampleTime(iso: string, nowMs: number): { text: string; isStale: boolean } {
   const d = new Date(iso);
@@ -83,11 +123,17 @@ export function QuotaPage({
   const [clearingId, setClearingId] = useState<string | null>(null);
   const [initialLoading, setInitialLoading] = useState(() => !liveQuotas);
   const [loadFailed, setLoadFailed] = useState(false);
+  const [groupsLoading, setGroupsLoading] = useState(true);
+  const [groupsError, setGroupsError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [awaitingReport, setAwaitingReport] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [warnNotice, setWarnNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const addBoxRef = useRef<HTMLDivElement | null>(null);
+  const addTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastAddSlugRef = useRef<string | null>(null);
+  const restoreAddTriggerFocusRef = useRef(false);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const shouldScrollErrorRef = useRef(false);
   const itemsRef = useRef<QuotaStateItem[]>(liveQuotas ?? []);
@@ -140,6 +186,42 @@ export function QuotaPage({
     }
   }, [liveQuotas]);
 
+  useEffect(() => {
+    if (addingSlug !== null) return;
+    if (!restoreAddTriggerFocusRef.current) return;
+    restoreAddTriggerFocusRef.current = false;
+    const trigger = addTriggerRef.current;
+    lastAddSlugRef.current = null;
+    if (trigger && trigger.isConnected && !trigger.disabled) {
+      trigger.focus();
+    }
+  }, [addingSlug]);
+
+  useEffect(() => {
+    if (!addingSlug) return;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      if (
+        document.querySelector(
+          '.cc-studio-select-menu, .cc-disabled-touch-tip, .v4-quota-info-popover',
+        )
+      ) {
+        return;
+      }
+      if (!isInlineAddBoxTopmost(addBoxRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (savingGroupSlug === addingSlug) return;
+      restoreAddTriggerFocusRef.current = true;
+      setAddingSlug(null);
+      setAddInlineError(null);
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [addingSlug, savingGroupSlug]);
+
   function snapshotQuotaTimestamps(list: QuotaStateItem[]): string {
     return list
       .map((q) => {
@@ -155,8 +237,12 @@ export function QuotaPage({
 
   async function load(opts?: { silentScroll?: boolean; initial?: boolean }): Promise<QuotaStateItem[] | null> {
     if (opts?.initial) {
-      setInitialLoading(true);
+      if (liveQuotas === undefined && itemsRef.current.length === 0) {
+        setInitialLoading(true);
+      }
       setLoadFailed(false);
+      setGroupsLoading(true);
+      setGroupsError(null);
     }
     try {
       const res = await quotasApi.get();
@@ -164,20 +250,24 @@ export function QuotaPage({
       itemsRef.current = res.items;
       setGroups(res.groups);
       setError(null);
+      setGroupsError(null);
       setLoadFailed(false);
       return res.items;
     } catch (err) {
+      const errMsg = formatUiError(err, '加载额度失败');
       if (!opts?.silentScroll) {
         shouldScrollErrorRef.current = true;
       }
       if (opts?.initial) {
         setLoadFailed(true);
       }
-      setError(formatUiError(err, '加载额度失败'));
+      setGroupsError(errMsg);
+      setError(errMsg);
       return null;
     } finally {
       if (opts?.initial) {
         setInitialLoading(false);
+        setGroupsLoading(false);
       }
     }
   }
@@ -342,6 +432,7 @@ export function QuotaPage({
       `已向「${group.name}」添加成员`,
     );
     if (ok) {
+      restoreAddTriggerFocusRef.current = true;
       setAddingSlug(null);
       setAddInlineError(null);
     } else {
@@ -354,10 +445,17 @@ export function QuotaPage({
       return (
         <div style={{ marginTop: 6 }}>
           <button
+            ref={(el) => {
+              if (el && lastAddSlugRef.current === group.slug) {
+                addTriggerRef.current = el;
+              }
+            }}
             type="button"
             className="cc-mini-btn"
             disabled={savingGroupSlug === group.slug}
-            onClick={() => {
+            onClick={(e) => {
+              lastAddSlugRef.current = group.slug;
+              addTriggerRef.current = e.currentTarget;
               setAddingSlug(group.slug);
               setAddInlineError(null);
               handleSelectAddTarget(enabledChannels[0] ? `channel:${enabledChannels[0].id}` : 'builtin:codex');
@@ -383,6 +481,8 @@ export function QuotaPage({
 
     return (
       <div
+        ref={addBoxRef}
+        data-escape-trap="true"
         style={{
           marginTop: 8,
           padding: 10,
@@ -413,6 +513,7 @@ export function QuotaPage({
 
           <input
             className="cc-input mono"
+            aria-label={`为「${group.name}」输入或选择模型 ID`}
             list={`quota-models-${group.slug}`}
             value={addModel}
             onChange={(e) => {
@@ -429,11 +530,6 @@ export function QuotaPage({
               if (e.key === 'Enter') {
                 e.preventDefault();
                 void handleAddMember(group);
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                setAddingSlug(null);
-                setAddInlineError(null);
               }
             }}
             placeholder="输入或选择模型 ID"
@@ -464,7 +560,9 @@ export function QuotaPage({
             type="button"
             size="sm"
             variant="ghost"
+            disabled={savingGroupSlug === group.slug}
             onClick={() => {
+              restoreAddTriggerFocusRef.current = true;
               setAddingSlug(null);
               setAddInlineError(null);
             }}
@@ -530,7 +628,21 @@ export function QuotaPage({
 
       {error && (
         <div ref={errorBannerRef}>
-          <Banner tone="error" onDismiss={() => setError(null)}>
+          <Banner
+            tone="error"
+            onDismiss={() => setError(null)}
+            action={
+              items.length > 0 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void load({ initial: groups.length === 0 })}
+                >
+                  重试
+                </Button>
+              ) : undefined
+            }
+          >
             {error}
           </Banner>
         </div>
@@ -637,9 +749,17 @@ export function QuotaPage({
                             }}
                           >
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
                                 <HarnessBadge kind={q.harness} />
-                                <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+                                <span
+                                  style={{
+                                    fontSize: 12.5,
+                                    fontWeight: 500,
+                                    color: 'var(--ink)',
+                                    minWidth: 0,
+                                    overflowWrap: 'anywhere',
+                                  }}
+                                >
                                   {q.modelKey.startsWith('channel:')
                                     ? `自定义渠道 · ${channelById.get(q.modelKey.slice('channel:'.length))?.name ?? q.modelKey.slice('channel:'.length)}`
                                     : disp.displayTargetLabel}
@@ -752,7 +872,13 @@ export function QuotaPage({
                                     />
                                   )}
                                 </div>
-                                {disp.weeklyResetText && <span>重置 {disp.weeklyResetText}</span>}
+                                {disp.weeklyResetText && (
+                                  <span>
+                                    {disp.weeklyResetText === '即将重置'
+                                      ? '即将重置'
+                                      : `${disp.weeklyResetText} 后重置`}
+                                  </span>
+                                )}
                               </div>
                             )}
                             <div className="cc-quota-meta-line">
@@ -791,6 +917,32 @@ export function QuotaPage({
         </div>
 
         <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, alignContent: 'start', minWidth: 0 }}>
+          {groupsLoading && groups.length === 0 ? (
+            <StatePanel
+              variant="loading"
+              compact
+              title="正在加载等价模型组与备选链…"
+              description="同步跨引擎等价切换组与默认限流兜底顺序…"
+            />
+          ) : groupsError && groups.length === 0 ? (
+            <StatePanel
+              variant="error"
+              compact
+              title="加载等价模型组失败"
+              description={groupsError}
+              actionLabel="重试加载"
+              onAction={() => void load({ initial: true })}
+            />
+          ) : groups.length === 0 ? (
+            <StatePanel
+              variant="empty"
+              compact
+              title="暂无跨引擎等价模型组"
+              description="尚未同步到等价模型组与默认备选链，可点击重新加载获取云端默认策略。"
+              actionLabel="重新加载"
+              onAction={() => void load({ initial: true })}
+            />
+          ) : null}
           {equivGroups.map((group) => (
             <Card
               key={group.slug}
@@ -842,6 +994,7 @@ export function QuotaPage({
                           <Button
                             type="button"
                             size="sm"
+                            className={`cc-quota-member-act-btn${rmArmed ? ' is-armed' : ''}`}
                             variant={rmArmed ? 'danger' : 'ghost'}
                             disabled={savingGroupSlug === group.slug}
                             aria-label={rmArmed ? `确认移除 ${m.model}` : `移除 ${m.model}`}
@@ -951,6 +1104,7 @@ export function QuotaPage({
                         <Button
                           type="button"
                           size="sm"
+                          className="cc-quota-member-act-btn"
                           variant="ghost"
                           aria-label={`上移 ${m.model}`}
                           disabled={i === 0 || savingGroupSlug === 'default-fallback'}
@@ -961,6 +1115,7 @@ export function QuotaPage({
                         <Button
                           type="button"
                           size="sm"
+                          className="cc-quota-member-act-btn"
                           variant="ghost"
                           aria-label={`下移 ${m.model}`}
                           disabled={i === fallbackGroup.members.length - 1 || savingGroupSlug === 'default-fallback'}
@@ -972,6 +1127,7 @@ export function QuotaPage({
                           <Button
                             type="button"
                             size="sm"
+                            className={`cc-quota-member-act-btn${rmArmed ? ' is-armed' : ''}`}
                             variant={rmArmed ? 'danger' : 'ghost'}
                             disabled={savingGroupSlug === 'default-fallback'}
                             aria-label={rmArmed ? `确认移除备选 ${m.model}` : `移除备选 ${m.model}`}

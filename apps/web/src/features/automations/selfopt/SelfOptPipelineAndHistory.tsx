@@ -1,10 +1,11 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { Badge, Banner, Button } from '../../../components/ui/primitives';
-import { useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import type {
   CcAgentSelfOptimizationStatus,
   ProjectOptimizationRunItem,
 } from '../../../lib/api';
+import { hasVisibleChildPopover, isTopmostModalContainer } from '../../../lib/useModalFocus';
 import { SixRoleMiniBadges, SixRolePipelinePanel } from '../FeatureTreePipelinePanels';
 import {
   deriveRunAiSummaryFallback,
@@ -82,23 +83,11 @@ export function SelfOptPipelineAndHistory({
   onOpenTask,
   onOpenConfig,
 }: SelfOptPipelineAndHistoryProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const historyRejectInputRef = useRef<HTMLInputElement | null>(null);
+  const prevHistoryRejectRunIdRef = useRef<string | null>(null);
   const discardConfirm = useKeyedConfirmArm(3500);
   const forceMergeConfirm = useKeyedConfirmArm(4000);
-
-  // Capture Escape whenever history inline reject box is open (even if focus blurred)
-  useEffect(() => {
-    if (!showHistoryRejectNoteRunId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onSetShowHistoryRejectNoteRunId(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [showHistoryRejectNoteRunId, onSetShowHistoryRejectNoteRunId]);
 
   const filteredOptRuns = optimizationRuns.filter((r) => {
     if (optRunFilter === 'ui_ux') {
@@ -112,6 +101,95 @@ export function SelfOptPipelineAndHistory({
     }
     return true;
   });
+
+  const visibleOptRuns = showAllOptRuns ? filteredOptRuns : filteredOptRuns.slice(0, 6);
+  const anyDisposeBusy = Boolean(busyScopes.disposeRun);
+  const activeHistoryRejectBoxVisible = Boolean(
+    showHistoryRejectNoteRunId &&
+      visibleOptRuns.some(
+        (r) => r.status === 'review_ready' && r.id === showHistoryRejectNoteRunId,
+      ),
+  );
+
+  function restoreHistoryRejectTriggerFocus(closingId: string) {
+    window.requestAnimationFrame(() => {
+      const triggers = rootRef.current?.querySelectorAll<HTMLButtonElement>(
+        'button[data-history-reject-trigger]',
+      );
+      if (!triggers) return;
+      for (const btn of triggers) {
+        if (btn.dataset.historyRejectTrigger === closingId) {
+          btn.focus();
+          break;
+        }
+      }
+    });
+  }
+
+  // Capture Escape ONLY when the inline history reject box is actively visible & topmost
+  useEffect(() => {
+    if (!activeHistoryRejectBoxVisible || !showHistoryRejectNoteRunId) return;
+    const closingId = showHistoryRejectNoteRunId;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (anyDisposeBusy) return;
+      if (hasActiveConfirmArm()) return;
+      if (hasVisibleChildPopover({ container: rootRef.current })) return;
+      if (!isTopmostModalContainer(rootRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onSetShowHistoryRejectNoteRunId(null);
+      restoreHistoryRejectTriggerFocus(closingId);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    activeHistoryRejectBoxVisible,
+    showHistoryRejectNoteRunId,
+    anyDisposeBusy,
+    onSetShowHistoryRejectNoteRunId,
+  ]);
+
+  // One-shot auto-focus on history reject input when opening a new reject note box
+  useEffect(() => {
+    if (!activeHistoryRejectBoxVisible || !showHistoryRejectNoteRunId) {
+      prevHistoryRejectRunIdRef.current = null;
+      return;
+    }
+    if (prevHistoryRejectRunIdRef.current === showHistoryRejectNoteRunId) return;
+    prevHistoryRejectRunIdRef.current = showHistoryRejectNoteRunId;
+    historyRejectInputRef.current?.focus();
+  }, [activeHistoryRejectBoxVisible, showHistoryRejectNoteRunId]);
+
+  // Auto-disarm stale confirmation timers when busy, offline, or when armed run leaves visible review_ready runs
+  useEffect(() => {
+    if (anyDisposeBusy) {
+      if (discardConfirm.armedKey !== null) discardConfirm.disarm();
+      if (forceMergeConfirm.armedKey !== null) forceMergeConfirm.disarm();
+      return;
+    }
+    const visibleReviewIds = new Set(
+      visibleOptRuns.filter((r) => r.status === 'review_ready').map((r) => r.id),
+    );
+    if (discardConfirm.armedKey !== null) {
+      const armedRunId = discardConfirm.armedKey.replace(/^hist:/, '');
+      if (!visibleReviewIds.has(armedRunId)) discardConfirm.disarm();
+    }
+    if (forceMergeConfirm.armedKey !== null) {
+      const armedRunId = forceMergeConfirm.armedKey.replace(/^hmerge:/, '');
+      if (hostOffline || !visibleReviewIds.has(armedRunId)) forceMergeConfirm.disarm();
+    }
+  }, [
+    anyDisposeBusy,
+    hostOffline,
+    visibleOptRuns,
+    discardConfirm.armedKey,
+    discardConfirm.disarm,
+    forceMergeConfirm.armedKey,
+    forceMergeConfirm.disarm,
+  ]);
 
   const sixRoleRun =
     optimizationRuns.find(
@@ -129,7 +207,7 @@ export function SelfOptPipelineAndHistory({
     pendingReviewRuns.length > 0;
 
   return (
-    <div className="cc-so-stack">
+    <div ref={rootRef} className="cc-so-stack">
       {/* Compact 4-stage lifecycle progress bar (integrated above 6-Role Pipeline) */}
       {showConfirmStrip && (() => {
         const stageIdx =
@@ -216,7 +294,7 @@ export function SelfOptPipelineAndHistory({
             隔离沙箱演化与四重门禁记录 ({filteredOptRuns.length}/{optimizationRuns.length})
           </span>
           {optimizationRuns.length > 0 && (
-            <div className="cc-so-flex-wrap">
+            <div className="cc-so-flex-wrap" role="group" aria-label="筛选沙箱执行记录">
               {(
                 [
                   { key: 'all', label: '全部记录' },
@@ -230,6 +308,7 @@ export function SelfOptPipelineAndHistory({
                   type="button"
                   size="sm"
                   variant={optRunFilter === rf.key ? 'primary' : 'ghost'}
+                  aria-pressed={optRunFilter === rf.key}
                   onClick={() => onChangeOptRunFilter(rf.key)}
                 >
                   {rf.label}
@@ -240,14 +319,26 @@ export function SelfOptPipelineAndHistory({
         </div>
 
         {filteredOptRuns.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--dim)', padding: '6px 2px' }}>
-            {optimizationRuns.length === 0
-              ? '当前项目暂无隔离沙箱执行记录，点击顶部「一键启动巡检」即可开始首轮 6 角色隔离审计。'
-              : '当前筛选条件下暂无匹配的沙箱记录。'}
+          <div className="cc-so-flex-between" style={{ fontSize: 12, color: 'var(--dim)', padding: '6px 2px' }}>
+            <span>
+              {optimizationRuns.length === 0
+                ? '当前项目暂无隔离沙箱执行记录，点击顶部「一键启动巡检」即可开始首轮 6 角色隔离审计。'
+                : '当前筛选条件下暂无匹配的沙箱记录。'}
+            </span>
+            {optimizationRuns.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => onChangeOptRunFilter('all')}
+              >
+                重置筛选
+              </Button>
+            )}
           </div>
         ) : (
           <div className="cc-so-stack" style={{ gap: 6 }}>
-            {(showAllOptRuns ? filteredOptRuns : filteredOptRuns.slice(0, 6)).map((run) => {
+            {visibleOptRuns.map((run) => {
               const badgeMeta = formatOptRunStatus(run.status, run.runKind);
               const modTags = deriveRunModuleTagsFallback(run);
               const epicSlices = deriveRunEpicSliceReceipts(run);
@@ -261,14 +352,18 @@ export function SelfOptPipelineAndHistory({
                   run.status === 'review_ready');
               const isDiffOpen = expandedDiffRunId === run.id;
               const pendingApproval = run.pendingToolApproval ?? null;
-              const anyDisposeBusy = Boolean(busyScopes.disposeRun);
               const isDisposeBusy = busyScopes.disposeRun === run.id;
               const gate2 = (run.gateReport?.gate2Invariants ?? null) as {
                 passed?: boolean;
                 violations?: string[];
               } | null;
+              const gate4 = (run.gateReport?.gate4Verifiers ?? null) as {
+                passed?: boolean;
+              } | null;
               const hasRiskWarning =
-                gate2?.passed === false || run.baselineSync?.status === 'diverged';
+                gate2?.passed === false ||
+                gate4?.passed === false ||
+                run.baselineSync?.status === 'diverged';
 
               return (
                 <div
@@ -328,6 +423,7 @@ export function SelfOptPipelineAndHistory({
                           type="button"
                           size="sm"
                           variant="ghost"
+                          aria-expanded={isDiffOpen}
                           loading={loadingDiffRunId === run.id}
                           loadingLabel="加载 Diff…"
                           onClick={() => onToggleDiff(run.id)}
@@ -361,12 +457,16 @@ export function SelfOptPipelineAndHistory({
                           <Button
                             type="button"
                             size="sm"
-                            variant="ghost"
+                            variant={
+                              hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
+                                ? 'danger'
+                                : 'ghost'
+                            }
                             data-tip={
                               hostOffline
                                 ? '宿主机当前离线，暂不可合入主分支'
                                 : hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
-                                  ? '含门禁告警或分叉，4 秒内再次点击确认合入'
+                                  ? '含门禁告警或分叉，4 秒内再次点击确认合入，按 Esc 取消'
                                   : undefined
                             }
                             loading={isDisposeBusy}
@@ -390,6 +490,8 @@ export function SelfOptPipelineAndHistory({
                             type="button"
                             size="sm"
                             variant="ghost"
+                            data-history-reject-trigger={run.id}
+                            aria-expanded={showHistoryRejectNoteRunId === run.id}
                             disabled={anyDisposeBusy}
                             onClick={() =>
                               onSetShowHistoryRejectNoteRunId(
@@ -443,26 +545,37 @@ export function SelfOptPipelineAndHistory({
                   )}
 
                   {run.status === 'review_ready' && showHistoryRejectNoteRunId === run.id && (
-                    <div className="cc-so-reject-row" data-escape-trap="true">
+                    <div
+                      className="cc-so-reject-row"
+                      data-escape-trap="true"
+                      data-testid={`opt-history-reject-box-${run.id}`}
+                    >
                       <input
+                        ref={historyRejectInputRef}
                         className="cc-input"
                         aria-label="驳回沙箱运行原因"
                         value={rejectNoteByRunId[run.id] ?? ''}
                         onChange={(e) => onChangeRejectNote(run.id, e.target.value)}
                         placeholder="填写驳回原因（记录至防重复黑名单并反哺记忆，按 Esc 收起）…"
                         onKeyDown={(e) => {
+                          if (e.defaultPrevented) return;
                           if (e.nativeEvent.isComposing || e.keyCode === 229) {
                             if (e.key === 'Enter') e.preventDefault();
                             return;
                           }
                           if (e.key === 'Escape') {
+                            if (anyDisposeBusy) return;
+                            if (hasActiveConfirmArm()) return;
+                            if (hasVisibleChildPopover({ container: rootRef.current })) return;
+                            if (!isTopmostModalContainer(rootRef.current)) return;
                             e.preventDefault();
                             e.stopPropagation();
                             onSetShowHistoryRejectNoteRunId(null);
+                            restoreHistoryRejectTriggerFocus(run.id);
                             return;
                           }
                           const noteText = (rejectNoteByRunId[run.id] ?? '').trim();
-                          if (e.key === 'Enter' && !e.shiftKey && noteText) {
+                          if (e.key === 'Enter' && !e.shiftKey && !anyDisposeBusy && noteText) {
                             e.preventDefault();
                             onDisposeRun(run, 'discard', noteText);
                           }
@@ -541,6 +654,7 @@ export function SelfOptPipelineAndHistory({
                   type="button"
                   size="sm"
                   variant="ghost"
+                  aria-expanded={showAllOptRuns}
                   onClick={onToggleShowAllOptRuns}
                 >
                   {showAllOptRuns
@@ -683,7 +797,9 @@ export function SelfOptPipelineAndHistory({
                         >
                           {formatRunStatus(run.status)}
                         </Badge>
-                        <span style={{ color: 'var(--text)' }}>{run.note || run.id}</span>
+                        <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
+                          {run.note || run.id}
+                        </span>
                       </div>
                       <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                         {formatDateTimeSafe(run.triggeredAt)}

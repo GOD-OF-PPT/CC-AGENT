@@ -4,11 +4,16 @@ import { createPortal } from 'react-dom';
 import { tasksApi, type TaskDetailResponse } from '../../lib/api';
 import { formatUiError } from '../../lib/uiError';
 import { useCopyFeedback } from '../../lib/shortcuts';
-import { useModalFocus } from '../../lib/useModalFocus';
+import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
 import { getHarnessMeta } from '../../components/ui/IconFirst';
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, DownloadIcon, RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, FieldHint, StatePanel, StudioSelect } from '../../components/ui/primitives';
-import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
+import {
+  acquireModelSheetBodyLock,
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  useBackDismiss,
+} from '../../lib/mobileTouch';
 
 interface DesignGalleryViewProps {
   taskId: string;
@@ -36,36 +41,78 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
   const busy = activeAction !== null;
   const previewIdx = previewId ? imageArtifacts.findIndex((a) => a.id === previewId) : -1;
   const previewArt = previewIdx >= 0 ? imageArtifacts[previewIdx]! : null;
+  const previewOpen = Boolean(previewArt);
   const previewBackdropRef = useRef<HTMLDivElement | null>(null);
   const previewCardRef = useRef<HTMLDivElement | null>(null);
+  const taskIdRef = useRef(taskId);
+  taskIdRef.current = taskId;
+  const actionBusyRef = useRef(false);
+  const actionSeqRef = useRef(0);
 
   useEffect(() => {
     setGeneratingPending(false);
   }, [imageArtifacts.length, taskId]);
 
   useEffect(() => {
+    actionSeqRef.current += 1;
+    actionBusyRef.current = false;
+    setActiveAction(null);
     setNotice(null);
     setError(null);
     setPreviewId(null);
     setImgErrors({});
-  }, [taskId]);
+    promptCopy.reset();
+  }, [taskId, promptCopy.reset]);
 
-  useBackDismiss(Boolean(previewArt), () => {
-    if (!busy) setPreviewId(null);
-  }, 'design-gallery-preview');
+  useBackDismiss(
+    previewOpen,
+    () => {
+      if (busy || actionBusyRef.current) return false;
+      setPreviewId(null);
+      return true;
+    },
+    'design-gallery-preview',
+  );
 
   useModalFocus({
-    open: Boolean(previewArt),
+    open: previewOpen,
     containerRef: previewCardRef,
     onClose: () => setPreviewId(null),
     canClose: !busy,
   });
 
   useEffect(() => {
+    if (!previewOpen) return;
+    const cleanups: Array<() => void> = [acquireModelSheetBodyLock()];
+    if (previewBackdropRef.current) {
+      cleanups.push(attachBackdropTouchLock(previewBackdropRef.current));
+    }
+    if (previewCardRef.current) {
+      cleanups.push(
+        attachTouchScrollGuard(previewCardRef.current, {
+          verticalScrollSelectors: ['.v3-design-preview-body'],
+        }),
+      );
+    }
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [previewOpen]);
+
+  useEffect(() => {
     if (!previewArt) return;
     const onArrowNav = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.target instanceof Element && e.target.closest('input, textarea, select')) return;
+      if (busy || actionBusyRef.current) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (!isTopmostModalContainer(previewCardRef.current)) return;
+      if (document.querySelector('.cc-feedback-backdrop, .cc-studio-select-menu')) return;
+      if (
+        e.target instanceof Element &&
+        e.target.closest('input, textarea, select, [contenteditable="true"], [role="listbox"], [role="menu"]')
+      ) {
+        return;
+      }
       if (imageArtifacts.length <= 1) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
@@ -78,91 +125,128 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
       }
     };
     window.addEventListener('keydown', onArrowNav);
-    const detach = previewBackdropRef.current
-      ? attachBackdropTouchLock(previewBackdropRef.current)
-      : undefined;
-    const detachGuard = previewCardRef.current
-      ? attachTouchScrollGuard(previewCardRef.current, { verticalScrollSelectors: ['.v3-design-preview-body'] })
-      : undefined;
     return () => {
       window.removeEventListener('keydown', onArrowNav);
-      detach?.();
-      detachGuard?.();
     };
-  }, [previewArt, previewIdx, imageArtifacts]);
+  }, [previewArt, previewIdx, imageArtifacts, busy]);
 
   async function handleManualRefresh() {
+    if (actionBusyRef.current) return;
+    const reqTaskId = taskId;
+    const seq = ++actionSeqRef.current;
+    actionBusyRef.current = true;
     setActiveAction('refresh');
     setError(null);
     try {
       await onRefresh();
     } catch (err) {
-      setError(formatUiError(err, '刷新设计稿列表失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '刷新设计稿列表失败'));
+      }
     } finally {
-      setActiveAction(null);
+      if (actionSeqRef.current === seq) {
+        actionBusyRef.current = false;
+        setActiveAction(null);
+      }
     }
   }
 
   async function handleGenerate(overridePrompt?: string) {
     const p = (overridePrompt ?? prompt).trim();
-    if (!p) return;
+    if (!p || actionBusyRef.current) return;
+    const reqTaskId = taskId;
+    const seq = ++actionSeqRef.current;
+    actionBusyRef.current = true;
     setActiveAction('generate');
     setError(null);
     setNotice(null);
     try {
-      await tasksApi.generateImage(taskId, { prompt: p, size: '1024x1024', n: 1 });
+      await tasksApi.generateImage(reqTaskId, { prompt: p, size: '1024x1024', n: 1 });
+      if (taskIdRef.current !== reqTaskId) return;
       if (!overridePrompt) setPrompt('');
       setGeneratingPending(true);
       setNotice('已调度 Codex 内置生图能力（零外部 API Key），生成后将自动展示在设计候选网格');
       try {
         await onRefresh();
       } catch {
-        // Generation already queued; avoid masking success with refresh error
+        if (taskIdRef.current === reqTaskId) {
+          setNotice('已调度 Codex 内置生图能力（零外部 API Key），刷新列表失败，请稍后手动刷新');
+        }
       }
     } catch (err) {
-      setError(formatUiError(err, '发起生图失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '发起生图失败'));
+      }
     } finally {
-      setActiveAction(null);
+      if (actionSeqRef.current === seq) {
+        actionBusyRef.current = false;
+        setActiveAction(null);
+      }
     }
   }
 
   async function handleAdopt(artifactId: string) {
+    if (actionBusyRef.current) return;
+    const reqTaskId = taskId;
+    const seq = ++actionSeqRef.current;
+    actionBusyRef.current = true;
     setActiveAction('adopt');
     setError(null);
     setNotice(null);
     try {
-      await tasksApi.adoptArtifact(taskId, artifactId);
+      await tasksApi.adoptArtifact(reqTaskId, artifactId);
+      if (taskIdRef.current !== reqTaskId) return;
       setNotice('已标记采用该设计稿');
       try {
         await onRefresh();
       } catch {
-        setNotice('已标记采用该设计稿，但刷新列表失败，请稍后手动刷新');
+        if (taskIdRef.current === reqTaskId) {
+          setNotice('已标记采用该设计稿，但刷新列表失败，请稍后手动刷新');
+        }
       }
     } catch (err) {
-      setError(formatUiError(err, '标记采用失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '标记采用失败'));
+      }
     } finally {
-      setActiveAction(null);
+      if (actionSeqRef.current === seq) {
+        actionBusyRef.current = false;
+        setActiveAction(null);
+      }
     }
   }
 
   async function handleImplement(artifactId: string) {
+    if (actionBusyRef.current) return;
+    const reqTaskId = taskId;
+    const targetHarness = implHarness;
+    const seq = ++actionSeqRef.current;
+    actionBusyRef.current = true;
     setActiveAction('implement');
     setError(null);
     setNotice(null);
     try {
-      await tasksApi.implementArtifact(taskId, artifactId, { targetHarness: implHarness });
-      const label = getHarnessMeta(implHarness).label;
+      await tasksApi.implementArtifact(reqTaskId, artifactId, { targetHarness });
+      if (taskIdRef.current !== reqTaskId) return;
+      const label = getHarnessMeta(targetHarness).label;
       setNotice(`已通过多模态协议将设计稿派发给 ${label} 实施`);
       setPreviewId(null);
       try {
         await onRefresh();
       } catch {
-        // Dispatch already succeeded
+        if (taskIdRef.current === reqTaskId) {
+          setNotice(`已通过多模态协议将设计稿派发给 ${label} 实施，但刷新列表失败，请稍后手动刷新`);
+        }
       }
     } catch (err) {
-      setError(formatUiError(err, '派发实施失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '派发实施失败'));
+      }
     } finally {
-      setActiveAction(null);
+      if (actionSeqRef.current === seq) {
+        actionBusyRef.current = false;
+        setActiveAction(null);
+      }
     }
   }
 
@@ -204,17 +288,21 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
           </div>
         </div>
         <form
+          className="v3-design-prompt-form"
           onSubmit={(e) => {
             e.preventDefault();
             void handleGenerate();
           }}
-          style={{ display: 'flex', gap: 6, minWidth: 0, alignItems: 'center' }}
         >
           <input
-            className="cc-input"
+            className="cc-input v3-design-prompt-input"
             aria-label="设计稿提示词"
-            style={{ minHeight: 32, height: 32, flex: 1, minWidth: 0, fontSize: 11.5 }}
             value={prompt}
+            onKeyDown={(e) => {
+              if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                e.preventDefault();
+              }
+            }}
             onChange={(e) => setPrompt(e.target.value)}
             placeholder="描述 UI 设计稿（暗色 8px 栅格…）"
           />
@@ -303,7 +391,7 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                 key={art.id}
                 type="button"
                 onClick={() => setPreviewId(art.id)}
-                className="cc-card"
+                className="cc-card v3-design-card"
                 data-tip={snippet ? snippet.slice(0, 120) : art.title}
                 style={{
                   padding: 6,
@@ -471,13 +559,13 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                 </div>
 
                 <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 6 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div className="v3-design-meta-head">
                     <strong style={{ fontSize: 12, color: 'var(--ink)' }}>提示词与来源</strong>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                       {previewPromptText && (
                         <button
                           type="button"
-                          className="cc-mini-btn"
+                          className={`cc-mini-btn ${promptCopy.state === 'ok' ? 'is-ok' : promptCopy.state === 'fail' ? 'is-fail' : ''}`}
                           onClick={() => void promptCopy.copy(previewPromptText)}
                         >
                           <CopyIcon size={11} />{' '}
@@ -508,8 +596,8 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                 </div>
               </div>
 
-              <div style={{ padding: '10px 14px max(12px, env(safe-area-inset-bottom, 12px))', borderTop: '1px solid var(--hair)', display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0, background: 'var(--surface)' }}>
-                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', flex: '1 1 180px', minWidth: 0 }}>
+              <div className="v3-design-preview-foot">
+                <div className="v3-design-preview-impl">
                   <StudioSelect
                     variant="inline"
                     ariaLabel="选择实施引擎"
@@ -535,7 +623,7 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                     派发实施
                   </Button>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div className="v3-design-preview-primary">
                   <Button
                     type="button"
                     size="sm"

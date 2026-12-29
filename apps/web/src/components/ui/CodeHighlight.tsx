@@ -20,6 +20,7 @@ import { useMemo } from 'react';
 
 const MAX_HIGHLIGHT_CHARS = 200_000;
 const MAX_HIGHLIGHT_LINES = 2000;
+export const MAX_SINGLE_LINE_CHARS = 10_000;
 
 let registered = false;
 
@@ -45,19 +46,23 @@ function ensureLanguagesRegistered() {
   hljs.registerLanguage('dockerfile', dockerfile);
   hljs.registerLanguage('ini', ini);
 
-  hljs.registerAliases(['ts', 'tsx'], { languageName: 'typescript' });
+  hljs.registerAliases(['ts', 'tsx', 'mts', 'cts'], { languageName: 'typescript' });
   hljs.registerAliases(['js', 'jsx', 'mjs', 'cjs'], { languageName: 'javascript' });
-  hljs.registerAliases(['sh', 'zsh', 'shell'], { languageName: 'bash' });
+  hljs.registerAliases(['jsonc', 'json5'], { languageName: 'json' });
+  hljs.registerAliases(['sh', 'zsh', 'shell', 'fish', 'console'], { languageName: 'bash' });
   hljs.registerAliases(['py'], { languageName: 'python' });
   hljs.registerAliases(['golang'], { languageName: 'go' });
   hljs.registerAliases(['rs'], { languageName: 'rust' });
   hljs.registerAliases(['yml'], { languageName: 'yaml' });
+  hljs.registerAliases(['scss', 'less'], { languageName: 'css' });
   hljs.registerAliases(['html', 'htm', 'vue', 'svg'], { languageName: 'xml' });
-  hljs.registerAliases(['md'], { languageName: 'markdown' });
+  hljs.registerAliases(['md', 'mdx'], { languageName: 'markdown' });
   hljs.registerAliases(['patch'], { languageName: 'diff' });
   hljs.registerAliases(['ps1', 'pwsh'], { languageName: 'powershell' });
   hljs.registerAliases(['docker'], { languageName: 'dockerfile' });
-  hljs.registerAliases(['toml', 'cfg', 'conf'], { languageName: 'ini' });
+  hljs.registerAliases(['toml', 'cfg', 'conf', 'env', 'dotenv', 'properties'], {
+    languageName: 'ini',
+  });
 }
 
 export function getHighlightSkipReason(
@@ -68,10 +73,16 @@ export function getHighlightSkipReason(
   if (!cleanLang || !code) return null;
   if (code.length > MAX_HIGHLIGHT_CHARS) return 'oversized';
   let lines = 1;
+  let lineLen = 0;
   for (let i = 0; i < code.length; i++) {
-    if (code.charCodeAt(i) === 10) {
+    const ch = code.charCodeAt(i);
+    if (ch === 10) {
       lines++;
       if (lines > MAX_HIGHLIGHT_LINES) return 'oversized';
+      lineLen = 0;
+    } else if (ch !== 13) {
+      lineLen++;
+      if (lineLen > MAX_SINGLE_LINE_CHARS) return 'oversized';
     }
   }
   ensureLanguagesRegistered();

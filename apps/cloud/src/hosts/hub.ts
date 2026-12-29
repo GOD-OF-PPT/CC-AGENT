@@ -452,8 +452,12 @@ export class HostHub {
     if (!client || client.ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    client.ws.send(JSON.stringify(frame));
-    return true;
+    try {
+      client.ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   broadcastToClients(frame: WSFrame): void {
@@ -792,8 +796,13 @@ export class HostHub {
           replayFromSeq: lastAckSeq + 1,
           serverTime: now.toISOString(),
         };
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        try {
           ws.send(JSON.stringify(createWSFrame('cloud.welcome', welcome)));
+        } catch {
+          return;
         }
 
         this.broadcastToClients(
@@ -883,7 +892,13 @@ export class HostHub {
           }
         }
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(createWSFrame<McpToolResultPayload>('mcp.response', resPayload, { id: frame.id })));
+          try {
+            ws.send(
+              JSON.stringify(createWSFrame<McpToolResultPayload>('mcp.response', resPayload, { id: frame.id })),
+            );
+          } catch {
+            // ignore closed socket
+          }
         }
         return;
       }

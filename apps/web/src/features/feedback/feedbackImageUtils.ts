@@ -76,12 +76,16 @@ async function compressImageIfNeeded(
   }
   try {
     const bitmap = await createImageBitmap(file);
+    let canvas: HTMLCanvasElement | null = null;
     try {
       const { width, height } = bitmap;
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        return null;
+      }
       const scale = Math.min(1, COMPRESS_MAX_EDGE / Math.max(width, height, 1));
       const targetW = Math.max(1, Math.round(width * scale));
       const targetH = Math.max(1, Math.round(height * scale));
-      const canvas = document.createElement('canvas');
+      canvas = document.createElement('canvas');
       canvas.width = targetW;
       canvas.height = targetH;
       const ctx = canvas.getContext('2d');
@@ -103,6 +107,10 @@ async function compressImageIfNeeded(
       }
       return null;
     } finally {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
       bitmap.close?.();
     }
   } catch {
@@ -137,16 +145,21 @@ export async function processFeedbackImageFiles(
     let dataBase64 = '';
     let sizeBytes = 0;
 
-    const compressed = await compressImageIfNeeded(file, mimeType);
-    if (compressed) {
-      finalMime = compressed.mimeType;
-      dataBase64 = compressed.dataBase64;
-      sizeBytes = compressed.sizeBytes;
-    } else {
-      const buf = await file.arrayBuffer();
-      const u8 = new Uint8Array(buf);
-      sizeBytes = u8.byteLength;
-      dataBase64 = bytesToBase64(u8);
+    try {
+      const compressed = await compressImageIfNeeded(file, mimeType);
+      if (compressed) {
+        finalMime = compressed.mimeType;
+        dataBase64 = compressed.dataBase64;
+        sizeBytes = compressed.sizeBytes;
+      } else {
+        const buf = await file.arrayBuffer();
+        const u8 = new Uint8Array(buf);
+        sizeBytes = u8.byteLength;
+        dataBase64 = bytesToBase64(u8);
+      }
+    } catch {
+      errors.push(`「${file.name || '图片'}」读取失败，可能文件已损坏或尚未从云端下载`);
+      continue;
     }
 
     if (sizeBytes <= 0) {
@@ -207,6 +220,8 @@ export async function captureDisplayScreenshot(opts?: {
   }
 
   let stream: MediaStream | null = null;
+  let video: HTMLVideoElement | null = null;
+  let canvas: HTMLCanvasElement | null = null;
   try {
     const constraints: MediaStreamConstraints & { preferCurrentTab?: boolean } = {
       video: {
@@ -230,27 +245,73 @@ export async function captureDisplayScreenshot(opts?: {
       }
     });
 
-    const video = document.createElement('video');
-    video.srcObject = stream;
+    video = document.createElement('video');
     video.muted = true;
     video.playsInline = true;
+    const activeVideo = video;
     await new Promise<void>((resolve, reject) => {
-      const timer = window.setTimeout(() => reject(new Error('截屏画面加载超时')), 5000);
-      video.onloadedmetadata = () => {
-        window.clearTimeout(timer);
-        void video.play().then(() => resolve(), () => resolve());
+      let settled = false;
+      const cleanupHandlers = () => {
+        activeVideo.onloadedmetadata = null;
+        activeVideo.onerror = null;
       };
-      video.onerror = () => {
+      const finishReady = () => {
+        if (settled) return;
+        settled = true;
         window.clearTimeout(timer);
+        cleanupHandlers();
+        try {
+          const playRes = activeVideo.play?.();
+          if (playRes && typeof playRes.then === 'function') {
+            void playRes.then(
+              () => resolve(),
+              () => resolve(),
+            );
+          } else {
+            resolve();
+          }
+        } catch {
+          resolve();
+        }
+      };
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupHandlers();
+        reject(new Error('截屏画面加载超时'));
+      }, 5000);
+      activeVideo.onloadedmetadata = finishReady;
+      activeVideo.onerror = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        cleanupHandlers();
         reject(new Error('截屏视频流读取失败'));
       };
+      try {
+        activeVideo.srcObject = stream;
+      } catch (assignErr) {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          cleanupHandlers();
+          reject(assignErr);
+        }
+        return;
+      }
+      if (activeVideo.readyState >= 1) {
+        finishReady();
+      }
     });
     await new Promise<void>((resolve) => setTimeout(resolve, 120));
 
-    const vw = video.videoWidth || window.innerWidth || 1280;
-    const vh = video.videoHeight || window.innerHeight || 720;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!Number.isFinite(vw) || !Number.isFinite(vh) || vw <= 0 || vh <= 0) {
+      throw new Error('未能捕获有效屏幕画面（画面尺寸为空），请重试或改用粘贴截图');
+    }
     const scale = Math.min(1, COMPRESS_MAX_EDGE / Math.max(vw, vh, 1));
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(vw * scale));
     canvas.height = Math.max(1, Math.round(vh * scale));
     const ctx = canvas.getContext('2d');
@@ -301,6 +362,24 @@ export async function captureDisplayScreenshot(opts?: {
     }
     throw err;
   } finally {
+    if (video) {
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
+      try {
+        video.srcObject = null;
+      } catch {
+        // ignore
+      }
+    }
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
     if (stream) {
       for (const track of stream.getTracks()) {
         try {

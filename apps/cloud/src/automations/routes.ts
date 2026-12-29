@@ -76,6 +76,18 @@ export function formatBacklogDrainAutomationPrompt(
   return `${baseText} [drain:${normMode}:${normConcurrency}]`;
 }
 
+function withBacklogDrainFields<T extends typeof automations.$inferSelect>(
+  item: T,
+): T & { drainMode?: BacklogDrainScheduleMode; maxConcurrency?: number } {
+  if (item.mode !== 'backlog_drain') return item;
+  const spec = parseBacklogDrainAutomationSpec(item.prompt);
+  return {
+    ...item,
+    drainMode: spec.mode,
+    maxConcurrency: spec.maxConcurrency,
+  };
+}
+
 const DEFAULT_WATCHDOG_PROMPT =
   '【云端防停守护续跑】检测到当前任务已停在待复核/空闲状态。请立即从中断处继续调用工具推进执行，每完成一批验证即提交并推送。任务全量完成前严禁仅输出过渡文字结束回合，也不要在正文中提及或拼出完成标记词；仅在全部闭环后另起单独一行输出 `[WATCHDOG_DONE]`。';
 
@@ -517,7 +529,14 @@ export class AutomationScheduler {
   private async settleDueRunAtOnNonCountedStatus(
     auto: typeof automations.$inferSelect,
     now: Date,
-    status: 'skipped_missing_target' | 'skipped_terminal' | 'skipped_offline' | 'skipped_empty' | 'failed',
+    status:
+      | 'skipped_missing_target'
+      | 'skipped_terminal'
+      | 'skipped_offline'
+      | 'skipped_empty'
+      | 'skipped_busy'
+      | 'skipped_waiting_human'
+      | 'failed',
   ): Promise<void> {
     const runAtMs = parseRunAtMs(auto.runAt);
     if (runAtMs === null || now.getTime() < runAtMs) return;
@@ -531,6 +550,14 @@ export class AutomationScheduler {
       await this.db
         .update(automations)
         .set(isOneShot ? { enabled: false, runAt: null, lastRunAt: now } : { runAt: null, lastRunAt: now })
+        .where(eq(automations.id, auto.id));
+      return;
+    }
+
+    if (status === 'skipped_busy' || status === 'skipped_waiting_human') {
+      await this.db
+        .update(automations)
+        .set({ runAt: new Date(now.getTime() + 60_000), lastRunAt: now })
         .where(eq(automations.id, auto.id));
       return;
     }
@@ -964,11 +991,13 @@ export class AutomationScheduler {
 
   async listSchedules(filter?: { targetTaskId?: string; projectId?: string }) {
     const all = await this.db.select().from(automations).orderBy(desc(automations.createdAt));
-    const items = all.filter((a) => {
-      if (filter?.targetTaskId && a.targetTaskId !== filter.targetTaskId) return false;
-      if (filter?.projectId && a.projectId !== filter.projectId) return false;
-      return true;
-    });
+    const items = all
+      .filter((a) => {
+        if (filter?.targetTaskId && a.targetTaskId !== filter.targetTaskId) return false;
+        if (filter?.projectId && a.projectId !== filter.projectId) return false;
+        return true;
+      })
+      .map(withBacklogDrainFields);
     const runs = await this.db
       .select()
       .from(automationRuns)
@@ -1644,7 +1673,17 @@ export class AutomationScheduler {
         );
         optimizationRunId = woke.optimizationRunId;
         disposalPolicy = woke.disposalPolicy;
-        if (woke.optimizationRunId) {
+        if (woke.skippedReason) {
+          status =
+            woke.skippedReason === 'review_backlog_cap'
+              ? 'skipped_waiting_human'
+              : 'skipped_busy';
+          note =
+            woke.skippedNote ||
+            (woke.skippedReason === 'review_backlog_cap'
+              ? '待确认自优化提案已达上限，暂缓定时自动巡检'
+              : '管家清池运行中，定时巡检已合并调度');
+        } else if (woke.optimizationRunId) {
           note = `Started isolated optimization run ${woke.optimizationRunId} (${woke.disposalPolicy === 'review_card' ? '门禁通过后待人工确认' : '门禁全绿自动合入'})`;
         } else if (woke.executor.usedFallback && woke.executor.fallbackReason) {
           note = `Woke existing task ${targetTask.id} (${woke.executor.fallbackReason})`;
@@ -1702,8 +1741,13 @@ export class AutomationScheduler {
     }
 
     const runId = await this.recordRunAndTouch(auto.id, now, status, targetTask.id, note, true);
-    if (status === 'failed') {
-      await this.settleDueRunAtOnNonCountedStatus(auto, now, 'failed');
+    if (
+      status === 'failed' ||
+      status === 'skipped_offline' ||
+      status === 'skipped_waiting_human' ||
+      status === 'skipped_busy'
+    ) {
+      await this.settleDueRunAtOnNonCountedStatus(auto, now, status);
     } else {
       await this.finalizeExecutionAccounting(auto, now, status);
     }
@@ -1788,10 +1832,19 @@ export class AutomationScheduler {
               userAgent,
             });
             taskId = drained.startedRun?.candidateTaskId ?? null;
-            status =
-              !hostOnline || drained.drainState.pausedReason === 'host_offline_waiting'
-                ? 'queued_offline'
-                : 'dispatched';
+            if (!hostOnline || drained.drainState.pausedReason === 'host_offline_waiting') {
+              status = 'queued_offline';
+            } else if (!drained.startedRun && drained.alreadyRunning) {
+              status = 'skipped_busy';
+            } else if (!drained.startedRun && drained.drainState.pausedReason === 'review_backlog_cap') {
+              status = 'skipped_waiting_human';
+            } else if (!drained.startedRun && drained.drainState.pausedReason === 'completed') {
+              status = 'skipped_empty';
+            } else if (!drained.startedRun && drained.drainState.pausedReason === 'circuit_breaker') {
+              status = 'failed';
+            } else {
+              status = 'dispatched';
+            }
             note = drained.message;
           } catch (drainErr) {
             const errMsg = (drainErr as Error).message || String(drainErr);
@@ -1859,7 +1912,12 @@ export class AutomationScheduler {
         triggeredAt: now,
       });
       await this.db.update(automations).set({ lastRunAt: now }).where(eq(automations.id, auto.id));
-      if (status === 'failed' || status === 'skipped_empty') {
+      if (
+        status === 'failed' ||
+        status === 'skipped_empty' ||
+        status === 'skipped_busy' ||
+        status === 'skipped_waiting_human'
+      ) {
         await this.settleDueRunAtOnNonCountedStatus(auto, now, status);
       } else {
         await this.finalizeExecutionAccounting(auto, now, status);
@@ -1887,15 +1945,7 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
 
   router.get('/', async (c) => {
     const rawItems = await db.select().from(automations).orderBy(desc(automations.createdAt));
-    const items = rawItems.map((item) => {
-      if (item.mode !== 'backlog_drain') return item;
-      const spec = parseBacklogDrainAutomationSpec(item.prompt);
-      return {
-        ...item,
-        drainMode: spec.mode,
-        maxConcurrency: spec.maxConcurrency,
-      };
-    });
+    const items = rawItems.map(withBacklogDrainFields);
     const runs = await db.select().from(automationRuns).orderBy(desc(automationRuns.triggeredAt)).limit(50);
     return c.json({ items, recentRuns: runs });
   });
@@ -1913,7 +1963,7 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),
       });
-      return c.json(created, 201);
+      return c.json(withBacklogDrainFields(created), 201);
     } catch (err) {
       const msg = (err as Error).message;
       const status = msg.includes('not found') ? 404 : 400;
@@ -1931,6 +1981,9 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
     if (!existing) return c.json({ error: 'Automation not found' }, 404);
 
     const nextMode = parsed.data.mode ?? existing.mode;
+    if (nextMode === 'backlog_drain' && existing.projectId.startsWith('proj_chat_')) {
+      return c.json({ error: 'backlog_drain requires a code repository project' }, 400);
+    }
     const nextCron = (parsed.data.cronExpr ?? existing.cronExpr).trim();
     if (nextMode === 'watchdog_task' && !isValidFiveFieldCronExpr(nextCron)) {
       return c.json({ error: 'watchdog_task cronExpr must be a valid 5-field cron expression' }, 400);
@@ -2037,7 +2090,9 @@ export function createAutomationRoutes(db: AppDb, scheduler: AutomationScheduler
       ...(parsed.data.workflowId !== undefined ? { workflowId: nextWorkflowId } : {}),
       ...(parsed.data.targetTaskId !== undefined || nextMode === 'watchdog_task' || nextMode === 'wake_task'
         ? { targetTaskId: nextTargetTaskId }
-        : {}),
+        : nextMode === 'backlog_drain' && existing.targetTaskId !== null
+          ? { targetTaskId: null }
+          : {}),
       ...(resolvedTargetTask
         ? { projectId: resolvedTargetTask.projectId, hostId: resolvedTargetTask.hostId }
         : {}),

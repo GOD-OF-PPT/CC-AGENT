@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -8,6 +9,12 @@ import {
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
+import {
+  ConfirmModal,
+  hasActiveConfirmArm,
+  useConfirmArm,
+  useKeyedConfirmArm,
+} from '../../components/ui/ConfirmArm';
 import {
   BugIcon,
   CameraIcon,
@@ -33,6 +40,7 @@ import {
   type ProjectOptimizationRunDiffResponse,
 } from '../../lib/api';
 import {
+  acquireModelSheetBodyLock,
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
@@ -40,7 +48,11 @@ import {
 } from '../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
-import { useModalFocus } from '../../lib/useModalFocus';
+import {
+  hasVisibleChildPopover,
+  isTopmostModalContainer,
+  useModalFocus,
+} from '../../lib/useModalFocus';
 import {
   canCaptureDisplayScreenshot,
   captureDisplayScreenshot,
@@ -267,6 +279,7 @@ export function FeedbackModal({
   onOpenTask,
   onToast,
 }: FeedbackModalProps) {
+  const idPrefix = useId();
   const [activeTab, setActiveTab] = useState<'submit' | 'history'>(initialTab);
   const [draft, setDraft] = useState<StoredFeedbackDraft>(() => loadDraft());
   const [screenshots, setScreenshots] = useState<LocalFeedbackScreenshot[]>([]);
@@ -277,41 +290,203 @@ export function FeedbackModal({
   const [formNotice, setFormNotice] = useState<string | null>(null);
 
   const [historyFilter, setHistoryFilter] = useState<'all' | 'active' | 'review' | 'done'>('all');
-  const [busyFeedbackId, setBusyFeedbackId] = useState<string | null>(null);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [expandedDiffRunId, setExpandedDiffRunId] = useState<string | null>(null);
   const [diffByRunId, setDiffByRunId] = useState<Record<string, ProjectOptimizationRunDiffResponse>>(
     {},
   );
-  const [loadingDiffRunId, setLoadingDiffRunId] = useState<string | null>(null);
+  const [loadingDiffRunIds, setLoadingDiffRunIds] = useState<Record<string, boolean>>({});
   const [diffErrorByRunId, setDiffErrorByRunId] = useState<Record<string, string>>({});
   const [rejectingId, setRejectingId] = useState<string | null>(null);
-  const [rejectNote, setRejectNote] = useState('');
+  const [rejectNotesById, setRejectNotesById] = useState<Record<string, string>>({});
   const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
   const [lightboxImgError, setLightboxImgError] = useState(false);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const [brokenAttachmentIds, setBrokenAttachmentIds] = useState<Record<string, boolean>>({});
   const [refreshingList, setRefreshingList] = useState(false);
+
+  const mergeConfirm = useKeyedConfirmArm(4000);
+  const clearDraftConfirm = useConfirmArm(3500);
+  const { armedKey: mergeArmedKey, disarm: disarmMerge } = mergeConfirm;
+  const { armed: clearDraftArmed, disarm: disarmClearDraft } = clearDraftConfirm;
 
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
+  const lightboxBackdropRef = useRef<HTMLDivElement | null>(null);
   const lightboxCardRef = useRef<HTMLDivElement | null>(null);
+  const lightboxTriggerRef = useRef<HTMLElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const rejectInputRef = useRef<HTMLInputElement | null>(null);
+  const prevRejectingIdRef = useRef<string | null>(null);
+  const submitTabRef = useRef<HTMLButtonElement | null>(null);
+  const historyTabRef = useRef<HTMLButtonElement | null>(null);
+  const kindRadioRefs = useRef<Record<FeedbackKind, HTMLButtonElement | null>>({
+    bug: null,
+    optimization: null,
+  });
+  const modeRadioRefs = useRef<Record<FeedbackExecutionMode, HTMLButtonElement | null>>({
+    self_optimize_pipeline: null,
+    resident_session: null,
+  });
+
   const screenshotsRef = useRef<LocalFeedbackScreenshot[]>(screenshots);
   screenshotsRef.current = screenshots;
+
+  const submitInFlightRef = useRef(false);
+  const captureInFlightRef = useRef(false);
+  const actionInFlightRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const openGenRef = useRef(0);
+  const draftEpochRef = useRef(0);
+  const loadingDiffRunIdsRef = useRef<Record<string, boolean>>({});
+
+  const isSubmitFormLocked = submitting || capturingScreen;
+  const isModalBusy = isSubmitFormLocked || Boolean(busyActionKey);
+  const hasDraftContent = draft.message.trim().length > 0 || screenshots.length > 0;
+  const hasUnsavedRejectNote = useMemo(
+    () => Object.values(rejectNotesById).some((v) => v.trim().length > 0),
+    [rejectNotesById],
+  );
+
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const isModalBusyRef = useRef(isModalBusy);
+  isModalBusyRef.current = isModalBusy;
+  const discardConfirmOpenRef = useRef(discardConfirmOpen);
+  discardConfirmOpenRef.current = discardConfirmOpen;
+  const hasUnsavedRejectNoteRef = useRef(hasUnsavedRejectNote);
+  hasUnsavedRejectNoteRef.current = hasUnsavedRejectNote;
+  const rejectingIdRef = useRef(rejectingId);
+  rejectingIdRef.current = rejectingId;
+  const busyActionKeyRef = useRef(busyActionKey);
+  busyActionKeyRef.current = busyActionKey;
+  const lightboxRef = useRef(lightbox);
+  lightboxRef.current = lightbox;
+  const mergeArmedRef = useRef(mergeArmedKey !== null);
+  mergeArmedRef.current = mergeArmedKey !== null;
+  const clearDraftArmedRef = useRef(clearDraftArmed);
+  clearDraftArmedRef.current = clearDraftArmed;
+
+  const filteredFeedbacks = useMemo(() => {
+    if (historyFilter === 'active') {
+      return feedbacks.filter((f) => f.status === 'running' || f.status === 'queued');
+    }
+    if (historyFilter === 'review') {
+      return feedbacks.filter((f) => f.status === 'review_ready');
+    }
+    if (historyFilter === 'done') {
+      return feedbacks.filter(
+        (f) => f.status === 'completed' || f.status === 'failed' || f.status === 'discarded',
+      );
+    }
+    return feedbacks;
+  }, [feedbacks, historyFilter]);
 
   const supportsScreenCapture = useMemo(() => canCaptureDisplayScreenshot(), []);
   const submitShortcutLabel = useMemo(() => formatShortcutForOs('⌘⏎'), []);
   const pasteShortcutLabel = useMemo(() => formatShortcutForOs('⌘V'), []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const openLightbox = useCallback(
+    (url: string, title: string, triggerEl?: HTMLElement | null) => {
+      lightboxTriggerRef.current =
+        triggerEl ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      setLightboxImgError(false);
+      setLightbox({ url, title });
+    },
+    [],
+  );
+
+  const closeLightbox = useCallback((restoreFocus = true) => {
+    const trigger = lightboxTriggerRef.current;
+    lightboxTriggerRef.current = null;
+    setLightbox(null);
+    setLightboxImgError(false);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => {
+        const target = trigger && trigger.isConnected ? trigger : cardRef.current;
+        if (target && target.isConnected) {
+          target.focus();
+        }
+      });
+    }
+  }, []);
+
+  const closeRejectBox = useCallback((restoreFocus = false) => {
+    const closingId = rejectingIdRef.current;
+    if (!closingId) return;
+    if (busyActionKeyRef.current === `${closingId}:discard`) return;
+    setRejectingId(null);
+    if (restoreFocus) {
+      window.requestAnimationFrame(() => {
+        const trigger = Array.from(
+          cardRef.current?.querySelectorAll<HTMLButtonElement>(
+            'button[data-feedback-reject-trigger]',
+          ) ?? [],
+        ).find((el) => el.getAttribute('data-feedback-reject-trigger') === closingId);
+        if (trigger && trigger.isConnected && !trigger.disabled) {
+          trigger.focus();
+        }
+      });
+    }
+  }, []);
+
+  const closeCleanly = useCallback(() => {
+    draftEpochRef.current += 1;
+    screenshotsRef.current = [];
+    setScreenshots([]);
+    setRejectNotesById({});
+    setRejectingId(null);
+    lightboxTriggerRef.current = null;
+    setLightbox(null);
+    setLightboxImgError(false);
+    setDiscardConfirmOpen(false);
+    disarmMerge();
+    disarmClearDraft();
+    onClose();
+  }, [disarmMerge, disarmClearDraft, onClose]);
+
+  const handleClearDraft = useCallback(() => {
+    draftEpochRef.current += 1;
+    setDraft((prev) => ({ ...prev, message: '' }));
+    screenshotsRef.current = [];
+    setScreenshots([]);
+    setFormError(null);
+    setFormNotice(null);
+  }, []);
+
+  const requestClose = useCallback(() => {
+    if (isModalBusyRef.current || discardConfirmOpenRef.current) return;
+    if (screenshotsRef.current.length > 0 || hasUnsavedRejectNoteRef.current) {
+      setDiscardConfirmOpen(true);
+      return;
+    }
+    closeCleanly();
+  }, [closeCleanly]);
+
   // Sync tab when reopened and clean stale transient sub-states on close
   useEffect(() => {
+    openGenRef.current += 1;
     if (!open) {
       setRejectingId(null);
-      setRejectNote('');
+      setRejectNotesById({});
+      lightboxTriggerRef.current = null;
       setLightbox(null);
       setLightboxImgError(false);
+      setDiscardConfirmOpen(false);
+      setDragOver(false);
       setBrokenAttachmentIds({});
+      disarmMerge();
+      disarmClearDraft();
       return;
     }
     setActiveTab(initialTab);
@@ -320,7 +495,57 @@ export function FeedbackModal({
     }
     setFormError(null);
     setFormNotice(null);
-  }, [open, initialTab, highlightFeedbackId]);
+    setDiscardConfirmOpen(false);
+  }, [open, initialTab, highlightFeedbackId, disarmMerge, disarmClearDraft]);
+
+  // Auto-disarm two-step ConfirmArm guards when context changes or target leaves view
+  useEffect(() => {
+    disarmMerge();
+  }, [historyFilter, disarmMerge]);
+
+  useEffect(() => {
+    if (!mergeArmedKey) return;
+    if (!open || activeTab !== 'history' || Boolean(busyActionKey)) {
+      disarmMerge();
+      return;
+    }
+    const target = filteredFeedbacks.find((f) => f.id === mergeArmedKey);
+    if (!target || target.status !== 'review_ready') {
+      disarmMerge();
+    }
+  }, [open, activeTab, busyActionKey, filteredFeedbacks, mergeArmedKey, disarmMerge]);
+
+  useEffect(() => {
+    if (!clearDraftArmed) return;
+    if (!open || activeTab !== 'submit' || isSubmitFormLocked || !hasDraftContent) {
+      disarmClearDraft();
+    }
+  }, [open, activeTab, isSubmitFormLocked, hasDraftContent, clearDraftArmed, disarmClearDraft]);
+
+  // Auto-clear rejectingId on close, tab switch, filter change, or status transition
+  // (keep rejectNotesById draft text intact so unsaved notes are not silently lost)
+  useEffect(() => {
+    if (!rejectingId) return;
+    if (
+      !open ||
+      activeTab !== 'history' ||
+      !filteredFeedbacks.some((f) => f.id === rejectingId && f.status === 'review_ready')
+    ) {
+      setRejectingId(null);
+    }
+  }, [open, activeTab, filteredFeedbacks, rejectingId]);
+
+  // One-shot focus onto reject input only when transitioning into rejectingId
+  useEffect(() => {
+    if (rejectingId && rejectingId !== prevRejectingIdRef.current) {
+      const raf = window.requestAnimationFrame(() => {
+        rejectInputRef.current?.focus();
+      });
+      prevRejectingIdRef.current = rejectingId;
+      return () => window.cancelAnimationFrame(raf);
+    }
+    prevRejectingIdRef.current = rejectingId;
+  }, [rejectingId]);
 
   // Reset modal inner scroll offset when switching tabs (PWA hierarchy invariant)
   useEffect(() => {
@@ -346,7 +571,13 @@ export function FeedbackModal({
     saveDraft(draft);
   }, [draft]);
 
-  // Lock background touch scrolling and isolate inner scroll body
+  // Acquire ref-counted body sheet lock while FeedbackModal is open
+  useEffect(() => {
+    if (!open) return;
+    return acquireModelSheetBodyLock();
+  }, [open]);
+
+  // Lock background touch scrolling and isolate inner scroll bodies (including diff patch scroll)
   useEffect(() => {
     if (!open) return;
     const detachBackdrop = backdropRef.current
@@ -354,7 +585,8 @@ export function FeedbackModal({
       : undefined;
     const detachCard = cardRef.current
       ? attachTouchScrollGuard(cardRef.current, {
-          verticalScrollSelectors: ['.v3-modal-scroll-body'],
+          verticalScrollSelectors: ['.cc-feedback-diff-patch', '.v3-modal-scroll-body'],
+          horizontalScrollSelectors: ['.cc-feedback-diff-patch'],
         })
       : undefined;
     return () => {
@@ -363,70 +595,149 @@ export function FeedbackModal({
     };
   }, [open]);
 
+  // Lock Lightbox backdrop and card touch scroll when open
+  useEffect(() => {
+    if (!open || !lightbox) return;
+    const detachBackdrop = lightboxBackdropRef.current
+      ? attachBackdropTouchLock(lightboxBackdropRef.current)
+      : undefined;
+    const detachCard = lightboxCardRef.current
+      ? attachTouchScrollGuard(lightboxCardRef.current)
+      : undefined;
+    return () => {
+      detachBackdrop?.();
+      detachCard?.();
+    };
+  }, [open, lightbox]);
+
   // Capture Escape inside Lightbox or Reject-note inline editor without closing parent FeedbackModal
   useEffect(() => {
     if (!open || (!lightbox && !rejectingId)) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (discardConfirmOpenRef.current) return;
+      if (hasActiveConfirmArm()) return;
+
+      if (lightbox) {
+        if (!isTopmostModalContainer(lightboxCardRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
-        if (lightbox) {
-          setLightbox(null);
-        } else if (rejectingId) {
-          setRejectingId(null);
-          setRejectNote('');
-        }
+        closeLightbox(true);
+        return;
+      }
+
+      if (
+        rejectingId &&
+        activeTab === 'history' &&
+        Boolean(cardRef.current?.querySelector('.cc-feedback-reject-box[data-escape-trap="true"]'))
+      ) {
+        if (!isTopmostModalContainer(cardRef.current)) return;
+        if (hasVisibleChildPopover({ container: cardRef.current })) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (busyActionKeyRef.current === `${rejectingId}:discard`) return;
+        closeRejectBox(true);
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, lightbox, rejectingId]);
+  }, [open, activeTab, lightbox, rejectingId, closeLightbox, closeRejectBox]);
 
-  const isModalBusy = submitting || capturingScreen;
-  const canDismissModalOnEscape = !isModalBusy && !lightbox && !rejectingId;
+  // Single stable LIFO back-gesture dismissal handler
+  useBackDismiss(
+    open,
+    () => {
+      if (discardConfirmOpenRef.current) {
+        return false;
+      }
+      if (lightboxRef.current) {
+        closeLightbox(true);
+        return false;
+      }
+      if (isModalBusyRef.current) {
+        return false;
+      }
+      if (mergeArmedRef.current || clearDraftArmedRef.current) {
+        disarmMerge();
+        disarmClearDraft();
+        return false;
+      }
+      if (
+        rejectingIdRef.current &&
+        activeTabRef.current === 'history' &&
+        Boolean(cardRef.current?.querySelector('.cc-feedback-reject-box[data-escape-trap="true"]'))
+      ) {
+        if (busyActionKeyRef.current === `${rejectingIdRef.current}:discard`) {
+          return false;
+        }
+        closeRejectBox(true);
+        return false;
+      }
+      if (screenshotsRef.current.length > 0 || hasUnsavedRejectNoteRef.current) {
+        setDiscardConfirmOpen(true);
+        return false;
+      }
+      closeCleanly();
+      return true;
+    },
+    'feedback-modal',
+  );
 
-  useBackDismiss(open && !isModalBusy, onClose, 'feedback-modal');
-  useBackDismiss(
-    open && Boolean(rejectingId),
-    () => {
-      setRejectingId(null);
-      setRejectNote('');
-    },
-    'feedback-reject-box',
+  // Pin initialFocusSelector at mount so viewport resizes across 860px never tear down useModalFocus
+  const [stableInitialFocusSelector] = useState<string>(() =>
+    isFinePointerDevice() ? '.cc-feedback-textarea' : '.v3-modal-close-btn',
   );
-  useBackDismiss(
-    open && Boolean(lightbox),
-    () => {
-      setLightbox(null);
-      setLightboxImgError(false);
-    },
-    'feedback-lightbox',
-  );
-  // Keep initialFocusSelector stable across tab switches so useModalFocus never tears down mid-modal
-  const stableInitialFocusSelector = isFinePointerDevice() ? '.cc-feedback-textarea' : undefined;
   useModalFocus({
     open,
     containerRef: cardRef,
-    onClose,
-    canClose: canDismissModalOnEscape,
+    onClose: requestClose,
+    canClose: !isModalBusy && !discardConfirmOpen,
     initialFocusSelector: stableInitialFocusSelector,
   });
   useModalFocus({
     open: open && Boolean(lightbox),
     containerRef: lightboxCardRef,
-    onClose: () => {
-      setLightbox(null);
-      setLightboxImgError(false);
-    },
+    onClose: () => closeLightbox(true),
     handleEscape: false,
+    restoreFocus: false,
   });
 
+  const handleRefreshList = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      if (!opts?.silent) {
+        setRefreshingList(true);
+        setBrokenAttachmentIds({});
+      }
+      try {
+        await onRefreshList();
+      } catch (err) {
+        if (!opts?.silent && mountedRef.current) {
+          onToast(formatUiError(err, '刷新反馈列表失败，请重试'), { tone: 'error' });
+        }
+      } finally {
+        refreshInFlightRef.current = false;
+        if (mountedRef.current && !opts?.silent) {
+          setRefreshingList(false);
+        }
+      }
+    },
+    [onRefreshList, onToast],
+  );
+
   const handleAddFiles = useCallback(async (files: FileList | File[]) => {
+    if (submitInFlightRef.current || captureInFlightRef.current) return;
     const list = Array.from(files);
     if (list.length === 0) return;
+    const gen = openGenRef.current;
+    const draftEpoch = draftEpochRef.current;
     setFormError(null);
     const { added, errors } = await processFeedbackImageFiles(list, screenshotsRef.current);
+    if (!mountedRef.current || openGenRef.current !== gen || draftEpochRef.current !== draftEpoch) {
+      return;
+    }
     if (added.length > 0) {
       setScreenshots((prev) => {
         const next = [...prev, ...added].slice(0, MAX_FEEDBACK_SCREENSHOTS);
@@ -435,12 +746,17 @@ export function FeedbackModal({
       });
     }
     if (errors.length > 0) {
-      setFormError(errors[0] ?? '部分截图未能添加');
+      setFormError(
+        errors.length === 1
+          ? (errors[0] ?? '部分截图未能添加')
+          : `${errors[0]}（另有 ${errors.length - 1} 张未通过）`,
+      );
     }
   }, []);
 
   const handlePaste = useCallback(
     (e: ReactClipboardEvent<HTMLElement>) => {
+      if (activeTab !== 'submit' || isSubmitFormLocked) return;
       const items = e.clipboardData?.items;
       if (!items || items.length === 0) return;
       const imageFiles: File[] = [];
@@ -457,7 +773,7 @@ export function FeedbackModal({
         void handleAddFiles(imageFiles);
       }
     },
-    [handleAddFiles],
+    [activeTab, isSubmitFormLocked, handleAddFiles],
   );
 
   const handleDrop = useCallback(
@@ -465,43 +781,65 @@ export function FeedbackModal({
       e.preventDefault();
       e.stopPropagation();
       setDragOver(false);
+      if (activeTab !== 'submit' || isSubmitFormLocked) return;
       if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
         void handleAddFiles(e.dataTransfer.files);
       }
     },
-    [handleAddFiles],
+    [activeTab, isSubmitFormLocked, handleAddFiles],
   );
 
   const handleCaptureScreen = async () => {
-    if (capturingScreen || submitting) return;
-    if (screenshots.length >= MAX_FEEDBACK_SCREENSHOTS) {
+    if (captureInFlightRef.current || submitInFlightRef.current || capturingScreen || submitting) {
+      return;
+    }
+    if (screenshotsRef.current.length >= MAX_FEEDBACK_SCREENSHOTS) {
       setFormError(`已达 ${MAX_FEEDBACK_SCREENSHOTS} 张截图上限，请先移除已有截图`);
       return;
     }
+    const gen = openGenRef.current;
+    const draftEpoch = draftEpochRef.current;
+    captureInFlightRef.current = true;
     setFormError(null);
     setCapturingScreen(true);
     try {
-      const existingBytes = screenshots.reduce((sum, s) => sum + s.sizeBytes, 0);
+      const existingBytes = screenshotsRef.current.reduce((sum, s) => sum + s.sizeBytes, 0);
       const shot = await captureDisplayScreenshot({ existingBytes });
+      if (!mountedRef.current || openGenRef.current !== gen || draftEpochRef.current !== draftEpoch) {
+        return;
+      }
       if (shot) {
-        setScreenshots((prev) => [...prev, shot].slice(0, MAX_FEEDBACK_SCREENSHOTS));
+        setScreenshots((prev) => {
+          const next = [...prev, shot].slice(0, MAX_FEEDBACK_SCREENSHOTS);
+          screenshotsRef.current = next;
+          return next;
+        });
         setFormNotice(`已截取当前画面（${formatFeedbackBytes(shot.sizeBytes)}）`);
       }
     } catch (err) {
+      if (!mountedRef.current || openGenRef.current !== gen || draftEpochRef.current !== draftEpoch) {
+        return;
+      }
       setFormError(formatUiError(err, '截取当前画面失败，请尝试粘贴或上传系统截图'));
     } finally {
-      setCapturingScreen(false);
+      captureInFlightRef.current = false;
+      if (mountedRef.current) {
+        setCapturingScreen(false);
+      }
     }
   };
 
   const handleSubmit = async () => {
+    if (submitInFlightRef.current || captureInFlightRef.current || submitting || capturingScreen) {
+      return;
+    }
     const trimmed = draft.message.trim();
     if (!trimmed) {
       setFormError('请填写遇到的问题或期望优化的点');
       textareaRef.current?.focus();
       return;
     }
-    if (submitting) return;
+    submitInFlightRef.current = true;
     setSubmitting(true);
     setFormError(null);
     setFormNotice(null);
@@ -510,7 +848,7 @@ export function FeedbackModal({
         message: trimmed,
         kind: draft.kind,
         executionMode: draft.executionMode,
-        attachments: screenshots.map((s) => ({
+        attachments: screenshotsRef.current.map((s) => ({
           name: s.name,
           mimeType: s.mimeType,
           dataBase64: s.dataBase64,
@@ -518,14 +856,18 @@ export function FeedbackModal({
         context: draft.includeContext ? contextSnapshot : null,
         fromTaskId: contextSnapshot.activeTaskId ?? null,
       });
+      if (!mountedRef.current) return;
       onFeedbackChanged(res.feedback);
+      draftEpochRef.current += 1;
       setDraft({
         kind: draft.kind,
         executionMode: draft.executionMode,
         message: '',
         includeContext: draft.includeContext,
       });
+      screenshotsRef.current = [];
       setScreenshots([]);
+      disarmClearDraft();
       setActiveTab('history');
       onToast(
         res.delivery === 'queued'
@@ -535,41 +877,122 @@ export function FeedbackModal({
             : '反馈已启动 CC-AGENT 6 角色隔离自优化流水线，完成后将主动通知您',
         { tone: 'success' },
       );
-      void onRefreshList().catch(() => {});
+      void handleRefreshList({ silent: true });
     } catch (err) {
+      if (!mountedRef.current) return;
       setFormError(formatUiError(err, '提交反馈失败，您的文字与截图已保留，请重试'));
     } finally {
-      setSubmitting(false);
+      submitInFlightRef.current = false;
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
   const handleTextareaKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || isSubmitFormLocked) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       void handleSubmit();
     }
   };
 
+  const handleTabsKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    let nextTab: 'submit' | 'history' | null = null;
+    if (e.key === 'Home') {
+      nextTab = 'submit';
+    } else if (e.key === 'End') {
+      nextTab = 'history';
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      nextTab = activeTab === 'submit' ? 'history' : 'submit';
+    }
+    if (!nextTab) return;
+    e.preventDefault();
+    setActiveTab(nextTab);
+    if (nextTab === 'history') {
+      void handleRefreshList({ silent: true });
+    }
+    (nextTab === 'submit' ? submitTabRef : historyTabRef).current?.focus();
+  };
+
+  const handleKindRadioKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || isSubmitFormLocked) return;
+    let nextKind: FeedbackKind | null = null;
+    if (e.key === 'Home') {
+      nextKind = 'bug';
+    } else if (e.key === 'End') {
+      nextKind = 'optimization';
+    } else if (
+      e.key === 'ArrowLeft' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowRight' ||
+      e.key === 'ArrowDown'
+    ) {
+      nextKind = draft.kind === 'bug' ? 'optimization' : 'bug';
+    }
+    if (!nextKind) return;
+    e.preventDefault();
+    setDraft((prev) => ({ ...prev, kind: nextKind }));
+    kindRadioRefs.current[nextKind]?.focus();
+  };
+
+  const handleModeRadioKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || isSubmitFormLocked) return;
+    let nextMode: FeedbackExecutionMode | null = null;
+    if (e.key === 'Home') {
+      nextMode = 'self_optimize_pipeline';
+    } else if (e.key === 'End') {
+      nextMode = 'resident_session';
+    } else if (
+      e.key === 'ArrowLeft' ||
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowRight' ||
+      e.key === 'ArrowDown'
+    ) {
+      nextMode =
+        draft.executionMode === 'self_optimize_pipeline'
+          ? 'resident_session'
+          : 'self_optimize_pipeline';
+    }
+    if (!nextMode) return;
+    e.preventDefault();
+    setDraft((prev) => ({ ...prev, executionMode: nextMode }));
+    modeRadioRefs.current[nextMode]?.focus();
+  };
+
   const fetchDiffForRun = async (runId: string, opts?: { force?: boolean }) => {
-    if (loadingDiffRunId === runId) return;
+    if (loadingDiffRunIdsRef.current[runId]) return;
     if (!opts?.force && diffByRunId[runId]) return;
-    setLoadingDiffRunId(runId);
+    loadingDiffRunIdsRef.current = { ...loadingDiffRunIdsRef.current, [runId]: true };
+    setLoadingDiffRunIds((prev) => ({ ...prev, [runId]: true }));
     setDiffErrorByRunId((prev) => {
+      if (!(runId in prev)) return prev;
       const next = { ...prev };
       delete next[runId];
       return next;
     });
     try {
       const diff = await learningsApi.getOptimizationRunDiff(runId);
+      if (!mountedRef.current) return;
       setDiffByRunId((prev) => ({ ...prev, [runId]: diff }));
     } catch (err) {
+      if (!mountedRef.current) return;
       setDiffErrorByRunId((prev) => ({
         ...prev,
         [runId]: formatUiError(err, '加载变更 Diff 失败'),
       }));
     } finally {
-      setLoadingDiffRunId(null);
+      const nextRef = { ...loadingDiffRunIdsRef.current };
+      delete nextRef[runId];
+      loadingDiffRunIdsRef.current = nextRef;
+      if (mountedRef.current) {
+        setLoadingDiffRunIds((prev) => {
+          const next = { ...prev };
+          delete next[runId];
+          return next;
+        });
+      }
     }
   };
 
@@ -587,30 +1010,43 @@ export function FeedbackModal({
     action: 'merge' | 'discard',
     note?: string,
   ) => {
-    if (busyFeedbackId) return;
-    setBusyFeedbackId(item.id);
+    if (actionInFlightRef.current || busyActionKey) return;
+    const key = `${item.id}:${action}`;
+    actionInFlightRef.current = true;
+    setBusyActionKey(key);
     try {
       const res = await learningsApi.disposeFeedback(item.id, {
         action,
         ...(note?.trim() ? { note: note.trim() } : {}),
       });
+      if (!mountedRef.current) return;
       onFeedbackChanged(res.feedback);
-      setRejectingId(null);
-      setRejectNote('');
+      setRejectingId((prev) => (prev === item.id ? null : prev));
+      setRejectNotesById((prev) => {
+        if (!(item.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      disarmMerge();
       onToast(
         action === 'merge'
           ? '已批准并将自优化修复合入主分支'
           : '已驳回该自优化提案并清理隔离沙箱',
         { tone: action === 'merge' ? 'success' : 'info' },
       );
-      void onRefreshList().catch(() => {});
+      void handleRefreshList({ silent: true });
     } catch (err) {
+      if (!mountedRef.current) return;
       onToast(
         formatUiError(err, action === 'merge' ? '合入自优化提案失败' : '驳回提案失败'),
         { tone: 'error' },
       );
     } finally {
-      setBusyFeedbackId(null);
+      actionInFlightRef.current = false;
+      if (mountedRef.current) {
+        setBusyActionKey(null);
+      }
     }
   };
 
@@ -618,13 +1054,19 @@ export function FeedbackModal({
     item: FeedbackReportItem,
     executionMode?: FeedbackExecutionMode,
   ) => {
-    if (busyFeedbackId) return;
-    setBusyFeedbackId(item.id);
+    if (actionInFlightRef.current || busyActionKey) return;
+    const key =
+      executionMode === 'resident_session'
+        ? `${item.id}:retry_resident`
+        : `${item.id}:retry_pipeline`;
+    actionInFlightRef.current = true;
+    setBusyActionKey(key);
     try {
       const res = await learningsApi.retryFeedback(
         item.id,
         executionMode ? { executionMode } : undefined,
       );
+      if (!mountedRef.current) return;
       onFeedbackChanged(res.feedback);
       onToast(
         res.delivery === 'queued'
@@ -634,34 +1076,27 @@ export function FeedbackModal({
             : '已重新启动 CC-AGENT 6 角色自优化流水线',
         { tone: 'success' },
       );
-      void onRefreshList().catch(() => {});
+      void handleRefreshList({ silent: true });
     } catch (err) {
+      if (!mountedRef.current) return;
       onToast(formatUiError(err, '重新发起自优化失败'), { tone: 'error' });
     } finally {
-      setBusyFeedbackId(null);
+      actionInFlightRef.current = false;
+      if (mountedRef.current) {
+        setBusyActionKey(null);
+      }
     }
   };
-
-  const filteredFeedbacks = useMemo(() => {
-    if (historyFilter === 'active') {
-      return feedbacks.filter((f) => f.status === 'running' || f.status === 'queued');
-    }
-    if (historyFilter === 'review') {
-      return feedbacks.filter((f) => f.status === 'review_ready');
-    }
-    if (historyFilter === 'done') {
-      return feedbacks.filter(
-        (f) => f.status === 'completed' || f.status === 'failed' || f.status === 'discarded',
-      );
-    }
-    return feedbacks;
-  }, [feedbacks, historyFilter]);
 
   if (!open) return null;
 
   const contextPreviewText = formatContextPreview(contextSnapshot);
   const reviewCount = summary?.reviewReady ?? 0;
   const activeCount = (summary?.running ?? 0) + (summary?.queued ?? 0);
+  const submitTabId = `${idPrefix}-tab-submit`;
+  const historyTabId = `${idPrefix}-tab-history`;
+  const submitPanelId = `${idPrefix}-panel-submit`;
+  const historyPanelId = `${idPrefix}-panel-history`;
 
   return (
     <div
@@ -672,16 +1107,17 @@ export function FeedbackModal({
       className={`v3-modal-backdrop cc-feedback-backdrop${capturingScreen ? ' is-capturing' : ''}`}
       data-testid="feedback-modal-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !isModalBusy) onClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div
         ref={cardRef}
-        className={`v3-modal-card cc-feedback-modal-card${dragOver ? ' is-drag-over' : ''}`}
+        tabIndex={-1}
+        className={`v3-modal-card cc-feedback-modal-card${dragOver && !isSubmitFormLocked ? ' is-drag-over' : ''}`}
         data-testid="feedback-modal-card"
         onPaste={handlePaste}
         onDragOver={(e) => {
-          if (activeTab !== 'submit') return;
+          if (activeTab !== 'submit' || isSubmitFormLocked) return;
           e.preventDefault();
           setDragOver(true);
         }}
@@ -708,30 +1144,43 @@ export function FeedbackModal({
             className="v3-modal-close-btn"
             aria-label="关闭反馈弹窗"
             disabled={isModalBusy}
-            onClick={onClose}
+            onClick={requestClose}
           >
             <CloseIcon size={15} />
           </button>
         </div>
 
-        <div className="cc-feedback-tabs" role="tablist" aria-label="反馈功能页签">
+        <div
+          className="cc-feedback-tabs"
+          role="tablist"
+          aria-label="反馈功能页签"
+          onKeyDown={handleTabsKeyDown}
+        >
           <button
+            ref={submitTabRef}
+            id={submitTabId}
             type="button"
             role="tab"
+            tabIndex={activeTab === 'submit' ? 0 : -1}
             aria-selected={activeTab === 'submit'}
+            aria-controls={submitPanelId}
             className={`cc-feedback-tab${activeTab === 'submit' ? ' active' : ''}`}
             onClick={() => setActiveTab('submit')}
           >
             提交反馈
           </button>
           <button
+            ref={historyTabRef}
+            id={historyTabId}
             type="button"
             role="tab"
+            tabIndex={activeTab === 'history' ? 0 : -1}
             aria-selected={activeTab === 'history'}
+            aria-controls={historyPanelId}
             className={`cc-feedback-tab${activeTab === 'history' ? ' active' : ''}`}
             onClick={() => {
               setActiveTab('history');
-              void onRefreshList().catch(() => {});
+              void handleRefreshList({ silent: true });
             }}
           >
             优化进度与回执
@@ -749,7 +1198,13 @@ export function FeedbackModal({
 
         <div ref={scrollBodyRef} className="v3-modal-scroll-body cc-feedback-body">
           {activeTab === 'submit' ? (
-            <div className="cc-feedback-form" data-testid="feedback-submit-panel">
+            <div
+              className="cc-feedback-form"
+              role="tabpanel"
+              id={submitPanelId}
+              aria-labelledby={submitTabId}
+              data-testid="feedback-submit-panel"
+            >
               {formError && (
                 <Banner tone="error" onDismiss={() => setFormError(null)}>
                   {formError}
@@ -764,24 +1219,45 @@ export function FeedbackModal({
               {/* Kind Selector */}
               <div className="cc-feedback-section">
                 <span className="cc-feedback-label">反馈类型</span>
-                <div className="cc-feedback-kind-group" role="radiogroup" aria-label="反馈类型">
+                <div
+                  className="cc-feedback-kind-group"
+                  role="radiogroup"
+                  aria-label="反馈类型"
+                  onKeyDown={handleKindRadioKeyDown}
+                >
                   <button
+                    ref={(el) => {
+                      kindRadioRefs.current.bug = el;
+                    }}
                     type="button"
                     role="radio"
+                    tabIndex={draft.kind === 'bug' ? 0 : -1}
                     aria-checked={draft.kind === 'bug'}
+                    disabled={isSubmitFormLocked}
                     className={`cc-feedback-kind-btn${draft.kind === 'bug' ? ' active' : ''}`}
-                    onClick={() => setDraft((prev) => ({ ...prev, kind: 'bug' }))}
+                    onClick={() => {
+                      if (isSubmitFormLocked) return;
+                      setDraft((prev) => ({ ...prev, kind: 'bug' }));
+                    }}
                   >
                     <BugIcon size={15} />
                     <span>问题修复</span>
                     <small>报错、样式错位、卡死或交互异常</small>
                   </button>
                   <button
+                    ref={(el) => {
+                      kindRadioRefs.current.optimization = el;
+                    }}
                     type="button"
                     role="radio"
+                    tabIndex={draft.kind === 'optimization' ? 0 : -1}
                     aria-checked={draft.kind === 'optimization'}
+                    disabled={isSubmitFormLocked}
                     className={`cc-feedback-kind-btn${draft.kind === 'optimization' ? ' active' : ''}`}
-                    onClick={() => setDraft((prev) => ({ ...prev, kind: 'optimization' }))}
+                    onClick={() => {
+                      if (isSubmitFormLocked) return;
+                      setDraft((prev) => ({ ...prev, kind: 'optimization' }));
+                    }}
                   >
                     <SparkleIcon size={15} />
                     <span>体验优化</span>
@@ -797,19 +1273,19 @@ export function FeedbackModal({
                     详细描述
                   </label>
                   <div className="cc-feedback-label-meta">
-                    {(draft.message.trim().length > 0 || screenshots.length > 0) && (
+                    {hasDraftContent && (
                       <button
                         type="button"
-                        className="cc-feedback-clear-link"
-                        disabled={submitting}
-                        onClick={() => {
-                          setDraft((prev) => ({ ...prev, message: '' }));
-                          setScreenshots([]);
-                          setFormError(null);
-                          setFormNotice(null);
-                        }}
+                        className={`cc-feedback-clear-link${clearDraftConfirm.armed ? ' is-armed' : ''}`}
+                        disabled={isSubmitFormLocked}
+                        data-tip={
+                          clearDraftConfirm.armed
+                            ? '再次点击将清空当前文字草稿与已选截图，按 Esc 取消'
+                            : undefined
+                        }
+                        onClick={() => clearDraftConfirm.trigger(handleClearDraft)}
                       >
-                        清空草稿
+                        {clearDraftConfirm.armed ? '确认清空？' : '清空草稿'}
                       </button>
                     )}
                     <span className="cc-feedback-char-count">
@@ -824,17 +1300,18 @@ export function FeedbackModal({
                   rows={5}
                   maxLength={MAX_MESSAGE_CHARS}
                   value={draft.message}
-                  disabled={submitting}
+                  disabled={isSubmitFormLocked}
                   onChange={(e) => setDraft((prev) => ({ ...prev, message: e.target.value }))}
                   onKeyDown={handleTextareaKeyDown}
                   placeholder={
                     draft.kind === 'bug'
-                      ? `描述遇到的问题与复现步骤，支持直接 ${pasteShortcutLabel} 粘贴截图…`
-                      : `描述希望优化的体验点或理想交互，支持直接 ${pasteShortcutLabel} 粘贴截图…`
+                      ? '描述遇到的问题与复现步骤，可附带截图帮助定位…'
+                      : '描述希望优化的体验点或理想交互，可附带截图说明…'
                   }
                 />
                 <FieldHint>
-                  按 {submitShortcutLabel} 快捷提交；草稿会自动暂存，支持直接粘贴或拖入截图。
+                  <span className="v3-kbd-only">按 {submitShortcutLabel} 快捷提交；</span>
+                  草稿会自动暂存，支持选图、粘贴或拖入截图。
                 </FieldHint>
               </div>
 
@@ -850,11 +1327,12 @@ export function FeedbackModal({
                       type="file"
                       accept="image/png,image/jpeg,image/webp,image/gif"
                       multiple
+                      disabled={isSubmitFormLocked}
                       className="sr-only"
                       tabIndex={-1}
                       aria-label="选择截图图片文件"
                       onChange={(e) => {
-                        if (e.target.files) {
+                        if (!isSubmitFormLocked && e.target.files) {
                           void handleAddFiles(e.target.files);
                         }
                         e.target.value = '';
@@ -864,7 +1342,7 @@ export function FeedbackModal({
                       type="button"
                       size="sm"
                       variant="ghost"
-                      disabled={submitting || screenshots.length >= MAX_FEEDBACK_SCREENSHOTS}
+                      disabled={isSubmitFormLocked || screenshots.length >= MAX_FEEDBACK_SCREENSHOTS}
                       onClick={() => fileInputRef.current?.click()}
                     >
                       <UploadIcon size={14} />
@@ -877,7 +1355,9 @@ export function FeedbackModal({
                         variant="ghost"
                         loading={capturingScreen}
                         loadingLabel="截取中…"
-                        disabled={submitting || screenshots.length >= MAX_FEEDBACK_SCREENSHOTS}
+                        disabled={
+                          isSubmitFormLocked || screenshots.length >= MAX_FEEDBACK_SCREENSHOTS
+                        }
                         onClick={() => void handleCaptureScreen()}
                       >
                         <CameraIcon size={14} />
@@ -889,13 +1369,19 @@ export function FeedbackModal({
 
                 {screenshots.length === 0 ? (
                   <div
-                    className={`cc-feedback-dropzone${dragOver ? ' is-drag-over' : ''}`}
+                    className={`cc-feedback-dropzone${dragOver && !isSubmitFormLocked ? ' is-drag-over' : ''}${isSubmitFormLocked ? ' is-disabled' : ''}`}
                     role="button"
-                    tabIndex={0}
+                    tabIndex={isSubmitFormLocked ? -1 : 0}
+                    aria-disabled={isSubmitFormLocked || undefined}
                     aria-label="点击选择截图、拖拽图片或直接粘贴截图"
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() => {
+                      if (isSubmitFormLocked) return;
+                      fileInputRef.current?.click();
+                    }}
                     onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.nativeEvent.isComposing || e.keyCode === 229 || isSubmitFormLocked) {
+                        return;
+                      }
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         fileInputRef.current?.click();
@@ -903,7 +1389,10 @@ export function FeedbackModal({
                     }}
                   >
                     <span>
-                      点击选图、拖拽图片到此，或按 <kbd>{pasteShortcutLabel}</kbd> 直接粘贴截图
+                      点击选图或拖拽图片到此
+                      <span className="v3-kbd-only">
+                        ，或按 <kbd>{pasteShortcutLabel}</kbd> 直接粘贴截图
+                      </span>
                     </span>
                     <small>PNG / JPEG / WebP / GIF · 单图最大 4 MB（大图自动压缩）</small>
                   </div>
@@ -915,10 +1404,7 @@ export function FeedbackModal({
                           type="button"
                           className="cc-feedback-thumb-preview"
                           aria-label={`放大预览截图 ${shot.name}`}
-                          onClick={() => {
-                            setLightboxImgError(false);
-                            setLightbox({ url: shot.previewUrl, title: shot.name });
-                          }}
+                          onClick={(e) => openLightbox(shot.previewUrl, shot.name, e.currentTarget)}
                         >
                           <img src={shot.previewUrl} alt={shot.name} />
                         </button>
@@ -932,9 +1418,13 @@ export function FeedbackModal({
                           type="button"
                           className="cc-feedback-thumb-remove"
                           aria-label={`移除截图 ${shot.name}`}
-                          disabled={submitting}
+                          disabled={isSubmitFormLocked}
                           onClick={() =>
-                            setScreenshots((prev) => prev.filter((item) => item.id !== shot.id))
+                            setScreenshots((prev) => {
+                              const next = prev.filter((item) => item.id !== shot.id);
+                              screenshotsRef.current = next;
+                              return next;
+                            })
                           }
                         >
                           <TrashIcon size={13} />
@@ -948,17 +1438,28 @@ export function FeedbackModal({
               {/* Execution Mode & Auto Context */}
               <div className="cc-feedback-section">
                 <span className="cc-feedback-label">CC-AGENT 自优化执行方式</span>
-                <div className="cc-feedback-mode-grid" role="radiogroup" aria-label="执行方式">
+                <div
+                  className="cc-feedback-mode-grid"
+                  role="radiogroup"
+                  aria-label="执行方式"
+                  onKeyDown={handleModeRadioKeyDown}
+                >
                   <button
+                    ref={(el) => {
+                      modeRadioRefs.current.self_optimize_pipeline = el;
+                    }}
                     type="button"
                     role="radio"
+                    tabIndex={draft.executionMode === 'self_optimize_pipeline' ? 0 : -1}
                     aria-checked={draft.executionMode === 'self_optimize_pipeline'}
+                    disabled={isSubmitFormLocked}
                     className={`cc-feedback-mode-btn${
                       draft.executionMode === 'self_optimize_pipeline' ? ' active' : ''
                     }`}
-                    onClick={() =>
-                      setDraft((prev) => ({ ...prev, executionMode: 'self_optimize_pipeline' }))
-                    }
+                    onClick={() => {
+                      if (isSubmitFormLocked) return;
+                      setDraft((prev) => ({ ...prev, executionMode: 'self_optimize_pipeline' }));
+                    }}
                   >
                     <strong>6 角色隔离自优化流水线（推荐）</strong>
                     <small>
@@ -966,15 +1467,21 @@ export function FeedbackModal({
                     </small>
                   </button>
                   <button
+                    ref={(el) => {
+                      modeRadioRefs.current.resident_session = el;
+                    }}
                     type="button"
                     role="radio"
+                    tabIndex={draft.executionMode === 'resident_session' ? 0 : -1}
                     aria-checked={draft.executionMode === 'resident_session'}
+                    disabled={isSubmitFormLocked}
                     className={`cc-feedback-mode-btn${
                       draft.executionMode === 'resident_session' ? ' active' : ''
                     }`}
-                    onClick={() =>
-                      setDraft((prev) => ({ ...prev, executionMode: 'resident_session' }))
-                    }
+                    onClick={() => {
+                      if (isSubmitFormLocked) return;
+                      setDraft((prev) => ({ ...prev, executionMode: 'resident_session' }));
+                    }}
                   >
                     <strong>常驻自优化管家会话</strong>
                     <small>直接投递至常驻自进化对话，可随时插话实时交互跟进</small>
@@ -983,11 +1490,13 @@ export function FeedbackModal({
               </div>
 
               {contextPreviewText && (
-                <label className="cc-feedback-context-toggle">
+                <label
+                  className={`cc-feedback-context-toggle${isSubmitFormLocked ? ' is-disabled' : ''}`}
+                >
                   <input
                     type="checkbox"
                     checked={draft.includeContext}
-                    disabled={submitting}
+                    disabled={isSubmitFormLocked}
                     onChange={(e) =>
                       setDraft((prev) => ({ ...prev, includeContext: e.target.checked }))
                     }
@@ -1000,7 +1509,7 @@ export function FeedbackModal({
               )}
 
               <div className="cc-feedback-submit-bar">
-                <Button type="button" variant="ghost" disabled={submitting} onClick={onClose}>
+                <Button type="button" variant="ghost" disabled={isModalBusy} onClick={requestClose}>
                   取消
                 </Button>
                 <Button
@@ -1008,7 +1517,7 @@ export function FeedbackModal({
                   variant="primary"
                   loading={submitting}
                   loadingLabel="正在启动自优化…"
-                  disabled={!draft.message.trim() || submitting}
+                  disabled={!draft.message.trim() || isSubmitFormLocked}
                   data-testid="feedback-submit-btn"
                   onClick={() => void handleSubmit()}
                 >
@@ -1017,7 +1526,13 @@ export function FeedbackModal({
               </div>
             </div>
           ) : (
-            <div className="cc-feedback-history" data-testid="feedback-history-panel">
+            <div
+              className="cc-feedback-history"
+              role="tabpanel"
+              id={historyPanelId}
+              aria-labelledby={historyTabId}
+              data-testid="feedback-history-panel"
+            >
               <div className="cc-feedback-history-toolbar">
                 <div className="cc-feedback-filter-pills" role="group" aria-label="按状态筛选反馈">
                   {(
@@ -1038,6 +1553,7 @@ export function FeedbackModal({
                     <button
                       key={pill.key}
                       type="button"
+                      aria-pressed={historyFilter === pill.key}
                       className={`cc-feedback-filter-pill${
                         historyFilter === pill.key ? ' active' : ''
                       }`}
@@ -1052,8 +1568,9 @@ export function FeedbackModal({
                     type="button"
                     size="sm"
                     variant="ghost"
+                    disabled={isModalBusy}
                     onClick={() => {
-                      onClose();
+                      closeCleanly();
                       onOpenSelfOptimizeConsole();
                     }}
                   >
@@ -1065,21 +1582,33 @@ export function FeedbackModal({
                     variant="ghost"
                     loading={refreshingList}
                     loadingLabel="刷新中…"
-                    onClick={async () => {
-                      setRefreshingList(true);
-                      setBrokenAttachmentIds({});
-                      try {
-                        await onRefreshList();
-                      } finally {
-                        setRefreshingList(false);
-                      }
-                    }}
+                    onClick={() => void handleRefreshList()}
                   >
                     <RefreshIcon size={13} />
                     刷新
                   </Button>
                 </div>
               </div>
+
+              {listError && feedbacks.length > 0 && (
+                <Banner
+                  tone="error"
+                  action={
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      loading={refreshingList}
+                      loadingLabel="重试中…"
+                      onClick={() => void handleRefreshList()}
+                    >
+                      重试
+                    </Button>
+                  }
+                >
+                  刷新反馈列表失败：{listError}
+                </Banner>
+              )}
 
               {loadingList && feedbacks.length === 0 ? (
                 <StatePanel variant="loading" title="正在加载反馈与自优化记录…" compact />
@@ -1089,7 +1618,7 @@ export function FeedbackModal({
                   title="加载反馈记录失败"
                   description={listError}
                   actionLabel="重试加载"
-                  onAction={() => void onRefreshList()}
+                  onAction={() => void handleRefreshList()}
                   compact
                 />
               ) : filteredFeedbacks.length === 0 ? (
@@ -1115,18 +1644,28 @@ export function FeedbackModal({
                   {filteredFeedbacks.map((item) => {
                     const statusMeta = formatFeedbackStatusMeta(item.status);
                     const isHighlighted = highlightFeedbackId === item.id;
-                    const isItemBusy = busyFeedbackId === item.id;
+                    const isMergeArmed = mergeConfirm.armedKey === item.id;
+                    const isMerging = busyActionKey === `${item.id}:merge`;
+                    const isDiscarding = busyActionKey === `${item.id}:discard`;
+                    const isRetryingPipeline = busyActionKey === `${item.id}:retry_pipeline`;
+                    const isRetryingResident = busyActionKey === `${item.id}:retry_resident`;
                     const runDiff = item.optimizationRunId
                       ? diffByRunId[item.optimizationRunId]
                       : undefined;
                     const diffOpen =
                       Boolean(item.optimizationRunId) &&
                       expandedDiffRunId === item.optimizationRunId;
+                    const diffDrawerId = `${idPrefix}-diff-${item.id}`;
+                    const rejectBoxId = `${idPrefix}-reject-${item.id}`;
                     const diffErr = item.optimizationRunId
                       ? diffErrorByRunId[item.optimizationRunId]
                       : undefined;
+                    const isDiffLoading = Boolean(
+                      item.optimizationRunId && loadingDiffRunIds[item.optimizationRunId],
+                    );
                     const stageByRole = new Map(item.stages.map((s) => [s.role, s]));
                     const ctxSummary = formatContextPreview(item.context);
+                    const currentRejectNote = rejectNotesById[item.id] ?? '';
 
                     return (
                       <article
@@ -1172,10 +1711,7 @@ export function FeedbackModal({
                                   type="button"
                                   className="cc-feedback-mini-thumb"
                                   aria-label={`查看截图 ${att.name}`}
-                                  onClick={() => {
-                                    setLightboxImgError(false);
-                                    setLightbox({ url: att.dataUrl, title: att.name });
-                                  }}
+                                  onClick={(e) => openLightbox(att.dataUrl, att.name, e.currentTarget)}
                                 >
                                   <img
                                     src={att.dataUrl}
@@ -1215,8 +1751,9 @@ export function FeedbackModal({
                               <div className="cc-feedback-stage-strip" aria-label="6 角色流水线阶段进度">
                                 {normalizedStages.map((st) => {
                                   const dur = formatStageDuration(st.rec?.durationMs);
+                                  const statusText = formatStageStatusText(st.stStatus);
                                   const tipParts = [
-                                    `${st.short} · ${formatStageStatusText(st.stStatus)}`,
+                                    `${st.short} · ${statusText}`,
                                     st.rec?.model ? st.rec.model : '',
                                     dur ? `耗时 ${dur}` : '',
                                     st.rec?.summary ? st.rec.summary.slice(0, 120) : '',
@@ -1231,6 +1768,7 @@ export function FeedbackModal({
                                         {formatStageGlyph(st.stStatus)}
                                       </span>
                                       <span>{st.short}</span>
+                                      <span className="sr-only">（{statusText}）</span>
                                     </span>
                                   );
                                 })}
@@ -1317,6 +1855,8 @@ export function FeedbackModal({
                                 type="button"
                                 size="sm"
                                 variant="ghost"
+                                aria-expanded={diffOpen}
+                                aria-controls={diffOpen ? diffDrawerId : undefined}
                                 onClick={() => void handleToggleDiff(item.optimizationRunId!)}
                               >
                                 <DiffIcon size={14} />
@@ -1329,22 +1869,34 @@ export function FeedbackModal({
                               <Button
                                 type="button"
                                 size="sm"
-                                variant="primary"
-                                loading={isItemBusy}
+                                variant={isMergeArmed ? 'danger' : 'primary'}
+                                loading={isMerging}
                                 loadingLabel="合入中…"
-                                disabled={Boolean(busyFeedbackId)}
-                                onClick={() => void handleDispose(item, 'merge')}
+                                disabled={Boolean(busyActionKey)}
+                                data-tip={
+                                  isMergeArmed
+                                    ? '再次点击将立即把该自优化分支合入主分支，按 Esc 取消'
+                                    : undefined
+                                }
+                                onClick={() =>
+                                  mergeConfirm.trigger(item.id, () => {
+                                    void handleDispose(item, 'merge');
+                                  })
+                                }
                               >
-                                批准并合入主分支
+                                {isMergeArmed ? '确认合入主分支？' : '批准并合入主分支'}
                               </Button>
                               <Button
                                 type="button"
                                 size="sm"
                                 variant="danger"
-                                disabled={Boolean(busyFeedbackId)}
+                                disabled={Boolean(busyActionKey)}
+                                data-feedback-reject-trigger={item.id}
+                                aria-expanded={rejectingId === item.id}
+                                aria-controls={rejectingId === item.id ? rejectBoxId : undefined}
                                 onClick={() => {
+                                  disarmMerge();
                                   setRejectingId(rejectingId === item.id ? null : item.id);
-                                  setRejectNote('');
                                 }}
                               >
                                 驳回
@@ -1359,9 +1911,9 @@ export function FeedbackModal({
                               type="button"
                               size="sm"
                               variant="default"
-                              loading={isItemBusy}
+                              loading={isRetryingPipeline}
                               loadingLabel="启动中…"
-                              disabled={Boolean(busyFeedbackId)}
+                              disabled={Boolean(busyActionKey)}
                               onClick={() => void handleRetry(item, 'self_optimize_pipeline')}
                             >
                               {item.status === 'queued' ? '立即尝试启动' : '重新发起自优化'}
@@ -1373,7 +1925,9 @@ export function FeedbackModal({
                               type="button"
                               size="sm"
                               variant="ghost"
-                              disabled={Boolean(busyFeedbackId)}
+                              loading={isRetryingResident}
+                              loadingLabel="转交中…"
+                              disabled={Boolean(busyActionKey)}
                               onClick={() => void handleRetry(item, 'resident_session')}
                             >
                               转交管家会话
@@ -1385,8 +1939,9 @@ export function FeedbackModal({
                               type="button"
                               size="sm"
                               variant="ghost"
+                              disabled={isModalBusy}
                               onClick={() => {
-                                onClose();
+                                closeCleanly();
                                 onOpenTask(item.residentTaskId!);
                               }}
                             >
@@ -1397,19 +1952,30 @@ export function FeedbackModal({
 
                         {/* Inline Reject Note Form */}
                         {rejectingId === item.id && (
-                          <div className="cc-feedback-reject-box">
+                          <div
+                            id={rejectBoxId}
+                            className="cc-feedback-reject-box"
+                            data-escape-trap="true"
+                          >
                             <input
+                              ref={rejectInputRef}
                               type="text"
                               className="cc-input"
-                              value={rejectNote}
+                              value={currentRejectNote}
+                              disabled={Boolean(busyActionKey)}
                               placeholder="可选：填写驳回原因（将沉淀为后续自优化防复发信号）"
                               aria-label="驳回自优化提案原因"
-                              onChange={(e) => setRejectNote(e.target.value)}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setRejectNotesById((prev) => ({ ...prev, [item.id]: val }));
+                              }}
                               onKeyDown={(e) => {
                                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                 if (e.key === 'Enter') {
                                   e.preventDefault();
-                                  void handleDispose(item, 'discard', rejectNote);
+                                  if (!actionInFlightRef.current && !busyActionKey) {
+                                    void handleDispose(item, 'discard', currentRejectNote);
+                                  }
                                 }
                               }}
                             />
@@ -1418,10 +1984,8 @@ export function FeedbackModal({
                                 type="button"
                                 size="sm"
                                 variant="ghost"
-                                onClick={() => {
-                                  setRejectingId(null);
-                                  setRejectNote('');
-                                }}
+                                disabled={isDiscarding}
+                                onClick={() => closeRejectBox(true)}
                               >
                                 取消
                               </Button>
@@ -1429,9 +1993,10 @@ export function FeedbackModal({
                                 type="button"
                                 size="sm"
                                 variant="danger"
-                                loading={isItemBusy}
+                                loading={isDiscarding}
                                 loadingLabel="驳回中…"
-                                onClick={() => void handleDispose(item, 'discard', rejectNote)}
+                                disabled={Boolean(busyActionKey)}
+                                onClick={() => void handleDispose(item, 'discard', currentRejectNote)}
                               >
                                 确认驳回
                               </Button>
@@ -1441,8 +2006,8 @@ export function FeedbackModal({
 
                         {/* Inline Unified Diff Viewer */}
                         {diffOpen && item.optimizationRunId && (
-                          <div className="cc-feedback-diff-drawer">
-                            {loadingDiffRunId === item.optimizationRunId ? (
+                          <div id={diffDrawerId} className="cc-feedback-diff-drawer">
+                            {isDiffLoading ? (
                               <StatePanel variant="loading" title="正在加载变更 Diff…" compact />
                             ) : diffErr ? (
                               <StatePanel
@@ -1496,8 +2061,9 @@ export function FeedbackModal({
                                           <button
                                             type="button"
                                             className="cc-feedback-diff-console-link"
+                                            disabled={isModalBusy}
                                             onClick={() => {
-                                              onClose();
+                                              closeCleanly();
                                               onOpenSelfOptimizeConsole();
                                             }}
                                           >
@@ -1529,12 +2095,13 @@ export function FeedbackModal({
       {/* In-modal Screenshot Lightbox (consumes Escape without closing FeedbackModal) */}
       {lightbox && (
         <div
+          ref={lightboxBackdropRef}
           className="cc-feedback-lightbox"
           role="dialog"
           aria-modal="true"
           aria-label={`截图放大预览：${lightbox.title}`}
           data-testid="feedback-lightbox"
-          onClick={() => setLightbox(null)}
+          onClick={() => closeLightbox(true)}
         >
           <div
             ref={lightboxCardRef}
@@ -1547,7 +2114,7 @@ export function FeedbackModal({
                 type="button"
                 className="v3-modal-close-btn"
                 aria-label="关闭截图预览"
-                onClick={() => setLightbox(null)}
+                onClick={() => closeLightbox(true)}
               >
                 <CloseIcon size={15} />
               </button>
@@ -1569,6 +2136,23 @@ export function FeedbackModal({
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={open && discardConfirmOpen}
+        title="放弃未保存内容并关闭？"
+        description={
+          screenshots.length > 0 && hasUnsavedRejectNote
+            ? `关闭后将丢失已附加的 ${screenshots.length} 张截图与尚未提交的驳回原因（文字草稿仍会自动保留）。`
+            : screenshots.length > 0
+              ? `关闭后将丢失已附加的 ${screenshots.length} 张截图（文字草稿仍会自动保留）。`
+              : '关闭后将丢失尚未提交的驳回原因。'
+        }
+        confirmLabel="确认放弃并关闭"
+        cancelLabel="继续编辑"
+        danger={true}
+        onCancel={() => setDiscardConfirmOpen(false)}
+        onConfirm={closeCleanly}
+      />
     </div>
   );
 }

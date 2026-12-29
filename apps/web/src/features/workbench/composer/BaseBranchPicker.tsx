@@ -1,11 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
 import { CloseIcon, RefreshIcon } from '../../../components/ui/icons';
 import { FieldHint } from '../../../components/ui/primitives';
 import { projectsApi, type GitBranchListItem } from '../../../lib/api';
-import { formatUiError } from '../../../lib/uiError';
-
-const INVALID_GIT_REF_RE = /[\s~^:?*[\]\\]|\.\.|\/\/|@\{|^[.-]|[./]$|\.lock$/;
 import {
   acquireModelSheetBodyLock,
   attachBackdropTouchLock,
@@ -15,6 +13,10 @@ import {
   useBackDismiss,
   useIsMobileTouch,
 } from '../../../lib/mobileTouch';
+import { formatUiError } from '../../../lib/uiError';
+import { isTopmostModalContainer, useModalFocus } from '../../../lib/useModalFocus';
+
+const INVALID_GIT_REF_RE = /[\s~^:?*[\]\\]|\.\.|\/\/|@\{|^[.-]|[./]$|\.lock$/;
 
 export interface BaseBranchPickerProps {
   projectId: string | null;
@@ -23,7 +25,11 @@ export interface BaseBranchPickerProps {
 }
 
 export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPickerProps) {
+  const popoverId = useId();
+  const listboxId = useId();
+  const invalidHintId = useId();
   const [open, setOpen] = useState(false);
+  const [trackedProjectId, setTrackedProjectId] = useState<string | null>(projectId);
   const [branches, setBranches] = useState<GitBranchListItem[]>([]);
   const [source, setSource] = useState<'live' | 'fallback' | null>(null);
   const [loading, setLoading] = useState(false);
@@ -32,8 +38,8 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [desktopPos, setDesktopPos] = useState<{
     left: number;
-    top?: number;
-    bottom?: number;
+    top: number;
+    openBelow: boolean;
     maxHeight: number;
   } | null>(null);
   const isMobileSheet = useIsMobileTouch(860);
@@ -43,23 +49,95 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const loadSeqRef = useRef(0);
+  const lastProjectIdRef = useRef<string | null>(projectId);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const backdropSwallowCleanupRef = useRef<(() => void) | null>(null);
+
+  if (trackedProjectId !== projectId) {
+    setTrackedProjectId(projectId);
+    setBranches([]);
+    setSource(null);
+    setQuery('');
+    setLoadError(null);
+    setHighlightIdx(0);
+    if (!projectId) {
+      setOpen(false);
+    }
+  }
 
   const closePicker = useCallback((restoreFocus = false) => {
     setOpen(false);
     if (restoreFocus) {
-      window.requestAnimationFrame(() => triggerRef.current?.focus());
+      triggerRef.current?.focus();
     }
   }, []);
+
+  const armBackdropClickSwallow = useCallback((armedBackdrop: Element) => {
+    backdropSwallowCleanupRef.current?.();
+    let timer: number | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      document.removeEventListener('click', onClickCapture, true);
+      if (backdropSwallowCleanupRef.current === cleanup) {
+        backdropSwallowCleanupRef.current = null;
+      }
+    };
+    const onClickCapture = (clickEv: MouseEvent) => {
+      cleanup();
+      if (clickEv.target === armedBackdrop) {
+        clickEv.preventDefault();
+        clickEv.stopPropagation();
+      }
+    };
+    document.addEventListener('click', onClickCapture, true);
+    timer = window.setTimeout(cleanup, 400);
+    backdropSwallowCleanupRef.current = cleanup;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      backdropSwallowCleanupRef.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!projectId && open) {
+      setOpen(false);
+    }
+  }, [projectId, open]);
+
+  useModalFocus({
+    open: open && isMobileSheet,
+    containerRef: popoverRef,
+    handleEscape: false,
+    trapTab: true,
+    restoreFocus: true,
+    initialFocusSelector: '.v3-model-sheet-close',
+  });
 
   useBackDismiss(open && isMobileSheet, () => closePicker(false), 'base-branch-sheet');
 
   const loadBranches = useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    const projectChanged = lastProjectIdRef.current !== projectId;
+    lastProjectIdRef.current = projectId;
     if (!projectId) {
+      setOpen(false);
       setBranches([]);
       setSource(null);
       setLoadError(null);
+      setQuery('');
+      setLoading(false);
       return;
+    }
+    if (projectChanged) {
+      setBranches([]);
+      setSource(null);
+      setQuery('');
     }
     setLoading(true);
     setLoadError(null);
@@ -68,10 +146,15 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
       if (seq !== loadSeqRef.current) return;
       setBranches(Array.isArray(res.branches) ? res.branches : []);
       setSource(res.source ?? 'fallback');
+      setLoadError(null);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
-      setBranches([]);
-      setSource('fallback');
+      if (projectChanged) {
+        setBranches([]);
+        setSource('fallback');
+      } else {
+        setSource((prev) => prev ?? 'fallback');
+      }
       setLoadError(formatUiError(err, '读取分支列表失败'));
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
@@ -80,6 +163,9 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
 
   useEffect(() => {
     void loadBranches();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadBranches]);
 
   const defaultBranch = useMemo(
@@ -105,6 +191,9 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
     !branches.some((b) => b.name.toLowerCase() === trimmedQuery.toLowerCase());
 
   const totalOptions = filtered.length + (canUseCustomBranch ? 1 : 0);
+  const safeHighlightIdx = totalOptions > 0 ? Math.min(highlightIdx, totalOptions - 1) : -1;
+  const activeOptionId =
+    !isMobileSheet && safeHighlightIdx >= 0 ? `${listboxId}-opt-${safeHighlightIdx}` : undefined;
 
   useEffect(() => {
     if (!open) return;
@@ -115,7 +204,7 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
     if (!open || isMobileSheet || !popoverRef.current) return;
     const activeRow = popoverRef.current.querySelector<HTMLElement>('.v3-model-row.focused');
     activeRow?.scrollIntoView?.({ block: 'nearest' });
-  }, [open, isMobileSheet, highlightIdx]);
+  }, [open, isMobileSheet, safeHighlightIdx]);
 
   // Compute viewport-clamped fixed desktop position so `.cc-center-pane { overflow: hidden }` never clips it
   useLayoutEffect(() => {
@@ -123,37 +212,74 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
       setDesktopPos(null);
       return;
     }
-    const update = () => {
+    const update = (e?: Event) => {
+      if (
+        e?.type === 'scroll' &&
+        popoverRef.current &&
+        e.target instanceof Node &&
+        popoverRef.current.contains(e.target)
+      ) {
+        return;
+      }
       const el = triggerRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
       const vv = window.visualViewport;
-      const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
-      const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
-      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+      const vw =
+        vv && typeof vv.width === 'number' && Number.isFinite(vv.width) && vv.width > 0
+          ? Math.round(vv.width)
+          : window.innerWidth || 1280;
+      const vh =
+        vv && typeof vv.height === 'number' && Number.isFinite(vv.height) && vv.height > 0
+          ? Math.round(vv.height)
+          : window.innerHeight || 800;
+      const offsetLeft =
+        vv && typeof vv.offsetLeft === 'number' && Number.isFinite(vv.offsetLeft)
+          ? Math.round(vv.offsetLeft)
+          : 0;
+      const offsetTop =
+        vv && typeof vv.offsetTop === 'number' && Number.isFinite(vv.offsetTop)
+          ? Math.round(vv.offsetTop)
+          : 0;
       const margin = 10;
-      const popW = Math.min(288, vw - margin * 2);
-      const left = Math.max(margin, Math.min(rect.left, vw - popW - margin));
+      const popW = Math.min(288, Math.max(120, vw - margin * 2));
+      const left = Math.max(
+        offsetLeft + margin,
+        Math.min(offsetLeft + vw - popW - margin, rect.left),
+      );
       const spaceAbove = Math.max(0, rect.top - (offsetTop + margin) - 6);
       const spaceBelow = Math.max(0, offsetTop + vh - margin - rect.bottom - 6);
       const openBelow = spaceAbove < 200 && spaceBelow > spaceAbove;
-      const maxHeight = Math.min(340, Math.max(140, Math.floor(openBelow ? spaceBelow : spaceAbove)));
-      if (openBelow) {
-        setDesktopPos({ left, top: rect.bottom + 6, maxHeight });
-      } else {
-        setDesktopPos({ left, bottom: (window.innerHeight || vh) - rect.top + 6, maxHeight });
-      }
+      const maxHeight = Math.min(
+        340,
+        Math.max(120, Math.min(vh - margin * 2, Math.floor(openBelow ? spaceBelow : spaceAbove))),
+      );
+      const popRect = popoverRef.current?.getBoundingClientRect();
+      const rawH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : maxHeight;
+      const popH = Math.min(maxHeight, rawH);
+      const top = openBelow
+        ? Math.max(offsetTop + margin, Math.min(offsetTop + vh - margin - popH, rect.bottom + 6))
+        : Math.min(offsetTop + vh - margin, Math.max(offsetTop + margin + popH, rect.top - 6));
+      setDesktopPos({ left, top, openBelow, maxHeight });
     };
     update();
+    const raf = window.requestAnimationFrame(() => update());
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && popoverRef.current) {
+      ro = new ResizeObserver(() => update());
+      ro.observe(popoverRef.current);
+    }
     window.addEventListener('resize', update);
     window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
     window.addEventListener('scroll', update, true);
     return () => {
+      window.cancelAnimationFrame(raf);
+      ro?.disconnect();
       window.removeEventListener('resize', update);
       window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [open, isMobileSheet]);
+  }, [open, isMobileSheet, filtered.length, invalidCustomBranch, Boolean(loadError)]);
 
   useEffect(() => {
     if (!open) return;
@@ -178,17 +304,37 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
       if (wrapRef.current?.contains(target) || popoverRef.current?.contains(target)) {
         return;
       }
+      if (target instanceof Element && target.matches('.v3-modal-backdrop')) {
+        armBackdropClickSwallow(target);
+      }
       closePicker(false);
     };
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closePicker(!isMobileSheet);
+      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented || hasActiveConfirmArm()) return;
+      const anchor = isMobileSheet
+        ? popoverRef.current
+        : (triggerRef.current ?? popoverRef.current);
+      if (!isTopmostModalContainer(anchor)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (queryRef.current.length > 0) {
+        setQuery('');
+        setHighlightIdx(0);
+        if (
+          (!isMobileSheet && isFinePointerDevice()) ||
+          document.activeElement === searchRef.current
+        ) {
+          searchRef.current?.focus();
+        }
+        return;
       }
+      closePicker(!isMobileSheet);
     };
-    document.addEventListener('pointerdown', onPointerDown, true);
+    if (!isMobileSheet) {
+      document.addEventListener('pointerdown', onPointerDown, true);
+    }
     window.addEventListener('keydown', onKeyCapture, true);
     const detachPopover = popoverRef.current
       ? attachTouchScrollGuard(popoverRef.current, {
@@ -201,13 +347,15 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
     const releaseSheetLock = isMobileSheet ? acquireModelSheetBodyLock() : undefined;
     return () => {
       if (focusTimer !== null) window.clearTimeout(focusTimer);
-      document.removeEventListener('pointerdown', onPointerDown, true);
+      if (!isMobileSheet) {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+      }
       window.removeEventListener('keydown', onKeyCapture, true);
       detachPopover?.();
       detachBackdrop?.();
       releaseSheetLock?.();
     };
-  }, [open, isMobileSheet, closePicker]);
+  }, [open, isMobileSheet, closePicker, armBackdropClickSwallow]);
 
   if (!projectId) return null;
 
@@ -230,11 +378,21 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
         e.preventDefault();
         setHighlightIdx((prev) => (prev - 1 + totalOptions) % totalOptions);
       }
-    } else if (e.key === 'Enter') {
+    } else if (e.key === 'Home') {
       if (totalOptions > 0) {
         e.preventDefault();
-        if (highlightIdx < filtered.length) {
-          commitBranch(filtered[highlightIdx]!.name);
+        setHighlightIdx(0);
+      }
+    } else if (e.key === 'End') {
+      if (totalOptions > 0) {
+        e.preventDefault();
+        setHighlightIdx(Math.max(0, totalOptions - 1));
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (totalOptions > 0 && safeHighlightIdx >= 0) {
+        if (safeHighlightIdx < filtered.length) {
+          commitBranch(filtered[safeHighlightIdx]!.name);
         } else if (canUseCustomBranch) {
           commitBranch(trimmedQuery);
         }
@@ -242,26 +400,31 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
     }
   };
 
+  const showInlineErrorBanner = Boolean(loadError && (branches.length > 0 || totalOptions > 0));
+
   const popoverContent = open ? (
     <div
       ref={popoverRef}
+      id={popoverId}
+      tabIndex={-1}
       className={`v3-branch-popover ${isMobileSheet ? 'is-mobile-sheet' : 'is-fixed-portal'}`}
       role="dialog"
       aria-modal={isMobileSheet || undefined}
       aria-label="选择基础分支"
       style={
-        !isMobileSheet && desktopPos
-          ? {
-              position: 'fixed',
-              left: desktopPos.left,
-              right: 'auto',
-              ...(desktopPos.top !== undefined ? { top: desktopPos.top, bottom: 'auto' } : {}),
-              ...(desktopPos.bottom !== undefined ? { bottom: desktopPos.bottom, top: 'auto' } : {}),
-              maxHeight: desktopPos.maxHeight,
-            }
-          : !isMobileSheet
-            ? { position: 'fixed', visibility: 'hidden' }
-            : undefined
+        isMobileSheet
+          ? { zIndex: 125 }
+          : desktopPos
+            ? {
+                position: 'fixed',
+                left: desktopPos.left,
+                right: 'auto',
+                top: desktopPos.top,
+                bottom: 'auto',
+                maxHeight: desktopPos.maxHeight,
+                transform: desktopPos.openBelow ? undefined : 'translateY(-100%)',
+              }
+            : { position: 'fixed', visibility: 'hidden' }
       }
     >
       {isMobileSheet && (
@@ -284,6 +447,13 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
         <input
           ref={searchRef}
           type="text"
+          role="combobox"
+          aria-expanded={open}
+          aria-controls={listboxId}
+          aria-autocomplete="list"
+          aria-activedescendant={activeOptionId}
+          aria-invalid={invalidCustomBranch || undefined}
+          aria-describedby={invalidCustomBranch ? invalidHintId : undefined}
           className="v3-model-search-input"
           value={query}
           placeholder="筛选或输入分支名…"
@@ -318,34 +488,71 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
       </div>
 
       {invalidCustomBranch && (
-        <div style={{ padding: '4px 10px 0' }}>
+        <div id={invalidHintId} className="v3-branch-invalid-hint">
           <FieldHint tone="error">分支名不能包含空格、.. 或 ~ ^ : ? * [ \ 等非法 Git 字符</FieldHint>
         </div>
       )}
 
-      <div className="v3-branch-list" role="listbox" aria-label="分支列表">
-        {loadError && filtered.length === 0 ? (
-          <div className="v3-model-empty">
+      {showInlineErrorBanner && loadError && (
+        <div className="v3-branch-error-banner" role="alert">
+          <span className="v3-branch-error-text">{loadError}</span>
+          <button
+            type="button"
+            className="cc-mini-btn v3-branch-retry-btn"
+            disabled={loading}
+            onClick={() => void loadBranches()}
+          >
+            重试
+          </button>
+        </div>
+      )}
+
+      <div className="v3-branch-list" id={listboxId} role="listbox" aria-label="分支列表">
+        {loadError && !showInlineErrorBanner ? (
+          <div className="v3-model-empty" role="alert">
             <div>{loadError}</div>
             <button
               type="button"
-              className="cc-mini-btn"
-              style={{ marginTop: 6 }}
+              className="cc-mini-btn v3-branch-retry-btn"
+              disabled={loading}
               onClick={() => void loadBranches()}
             >
               重试读取
             </button>
           </div>
         ) : totalOptions === 0 ? (
-          <div className="v3-model-empty">{loading ? '读取分支中…' : '无匹配分支'}</div>
+          <div className="v3-model-empty">
+            <div>{loading ? '读取分支中…' : '无匹配分支'}</div>
+            {trimmedQuery.length > 0 ? (
+              <button
+                type="button"
+                className="cc-mini-btn v3-branch-retry-btn"
+                onClick={() => {
+                  setQuery('');
+                  searchRef.current?.focus();
+                }}
+              >
+                清空筛选
+              </button>
+            ) : branches.length === 0 && !loading ? (
+              <button
+                type="button"
+                className="cc-mini-btn v3-branch-retry-btn"
+                onClick={() => void loadBranches()}
+              >
+                刷新重试
+              </button>
+            ) : null}
+          </div>
         ) : (
           <>
             {filtered.map((b, idx) => {
               const isSelected = displayBranch === b.name;
-              const isFocused = !isMobileSheet && idx === highlightIdx;
+              const isFocused = !isMobileSheet && idx === safeHighlightIdx;
               return (
                 <button
                   key={b.name}
+                  id={`${listboxId}-opt-${idx}`}
                   type="button"
                   role="option"
                   aria-selected={isSelected}
@@ -367,11 +574,12 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
             })}
             {canUseCustomBranch && (
               <button
+                id={`${listboxId}-opt-${filtered.length}`}
                 type="button"
                 role="option"
                 aria-selected={displayBranch === trimmedQuery}
                 title={trimmedQuery}
-                className={`v3-model-row ${!isMobileSheet && highlightIdx === filtered.length ? 'focused' : ''}`}
+                className={`v3-model-row ${!isMobileSheet && safeHighlightIdx === filtered.length ? 'focused' : ''}`}
                 onMouseEnter={() => {
                   if (!isMobileSheet) setHighlightIdx(filtered.length);
                 }}
@@ -402,6 +610,7 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
         className={`cc-inline-select v3-branch-trigger mono${loadError ? ' is-warning' : ''}`}
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
         aria-label="选择 Worktree 基础分支"
         title={
           loadError
@@ -414,9 +623,7 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
         {loading && source === null ? (
           <span className="v3-branch-src-tag">加载中…</span>
         ) : loadError ? (
-          <span className="v3-branch-src-tag fallback" style={{ color: 'var(--amber)' }}>
-            读取失败
-          </span>
+          <span className="v3-branch-src-tag is-error">读取失败</span>
         ) : isCustomSelection ? (
           <span className="v3-branch-src-tag">自定义</span>
         ) : source ? (
@@ -435,7 +642,10 @@ export function BaseBranchPicker({ projectId, value, onChange }: BaseBranchPicke
                     ref={backdropRef}
                     className="v3-model-sheet-backdrop is-child-sheet"
                     aria-hidden="true"
-                    onClick={() => closePicker(false)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closePicker(false);
+                    }}
                   />
                 )}
                 {popoverContent}

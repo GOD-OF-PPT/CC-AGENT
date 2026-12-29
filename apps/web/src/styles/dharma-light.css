@@ -469,9 +469,11 @@
   color: var(--ink);
 }
 
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip:hover {
-  background: var(--bluewash);
-  color: var(--harness-co-fg);
+@media (hover: hover) {
+  :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-md-file-chip:hover {
+    background: var(--bluewash);
+    color: var(--harness-co-fg);
+  }
 }
 
 :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-history-bar.is-done::before,

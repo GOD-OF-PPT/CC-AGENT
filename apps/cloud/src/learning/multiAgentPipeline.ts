@@ -25,6 +25,12 @@ export const MAX_TOTAL_PIPELINE_REWORK_ROUNDS =
   MAX_PIPELINE_REWORK_ROUNDS + MAX_TESTER_REWORK_ROUNDS;
 export const MAX_PLAN_ALLOWED_PROD_FILES = 3;
 export const MAX_EPIC_SLICES = 4;
+export const DEFAULT_MEGA_BATCH_FINDINGS = 50;
+export const MAX_MEGA_BATCH_FINDINGS = 50;
+export const MAX_MEGA_BATCH_SHARDS = 12;
+export const MAX_MEGA_SHARD_PROD_FILES = 8;
+export const MAX_MEGA_BATCH_PROD_FILES = 60;
+export const MEGA_BATCH_MANIFEST_REL_PATH = '.agents/task/mega-batch-findings.md';
 
 export type OptimizationChangeKind =
   | 'ui_ux'
@@ -60,6 +66,59 @@ export interface ScanReportArtifact {
   healthScore: number;
   summary: string;
   findings: ScanReportFinding[];
+  alreadyFixedFindingIds?: string[];
+}
+
+export interface MegaBatchContext {
+  enabled: true;
+  findingCount: number;
+  inWorktreeConcurrency: number;
+  batchSize: number;
+  batchIndex?: number;
+  totalPlannedBatches?: number;
+  manifestPath: string;
+}
+
+export interface MegaBatchShardSpec {
+  shardId: string;
+  title: string;
+  goal: string;
+  findingIds: string[];
+  allowedFiles: string[];
+  targetedTests: string[];
+}
+
+export interface MegaBatchShardReceipt {
+  shardIndex: number;
+  shardId: string;
+  title: string;
+  goal: string;
+  findingIds: string[];
+  allowedFiles: string[];
+  targetedTests: string[];
+  status: 'pending' | 'running' | 'passed' | 'failed';
+  workerSlot?: number;
+  sessionId?: string | null;
+  harness?: string | null;
+  model?: string | null;
+  touchedFiles: string[];
+  summary?: string;
+  error?: string | null;
+  retryCount?: number;
+  startedAt?: string | null;
+  completedAt?: string | null;
+}
+
+export interface MegaBatchFindingInput {
+  id: string;
+  severity: string;
+  surface: string;
+  auditDimension?: string;
+  featureNodeKey?: string | null;
+  title: string;
+  description: string;
+  evidence?: string | null;
+  filePaths: string[];
 }
 
 export interface EpicSliceSpec {
@@ -121,6 +180,8 @@ export interface PlanSpecArtifact {
   targetedTests: string[];
   coreLoopChecklist?: string[];
   epicSlices?: EpicSliceSpec[];
+  megaShards?: MegaBatchShardSpec[];
+  megaBatchFindingCount?: number;
   selectedFindingIndices?: number[];
   microSpecCardId?: string | null;
   zeroStubAudit?: string;
@@ -151,6 +212,8 @@ export interface ReviewVerdictArtifact {
   coreLoopCompleteOk?: boolean;
   hasDeterministicBlocker?: boolean;
   issues: string[];
+  resolvedFindingIds?: string[];
+  alreadyFixedFindingIds?: string[];
   deferredFindings?: DeferredOptimizationFindingItem[];
 }
 
@@ -179,6 +242,8 @@ export interface EvolverFeedbackArtifact {
   lessonRuleMarkdown?: string | null;
   lessonDeclarativeCheck?: EvolverDeclarativeCheckSpec | null;
   lessonDeclarativeCheckRejectedReason?: string | null;
+  resolvedFindingIds?: string[];
+  alreadyFixedFindingIds?: string[];
   deferredFindings?: DeferredOptimizationFindingItem[];
 }
 
@@ -357,7 +422,9 @@ function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>
       );
     case 'PLAN_SPEC_JSON':
       return (
-        (Array.isArray(obj.allowedFiles) || Array.isArray(obj.epicSlices)) &&
+        (Array.isArray(obj.allowedFiles) ||
+          Array.isArray(obj.epicSlices) ||
+          Array.isArray(obj.megaShards)) &&
         (typeof obj.changeKind === 'string' ||
           typeof obj.rootCause === 'string' ||
           typeof obj.title === 'string')
@@ -667,11 +734,13 @@ export function parseScanReportFromText(raw: string): ScanReportArtifact | null 
       });
     }
   }
+  const alreadyFixedFindingIds = cleanStringList(obj.alreadyFixedFindingIds, MAX_MEGA_BATCH_FINDINGS, 80);
   return {
     verdict,
     healthScore,
     summary: summary || (verdict === 'HEALTHY_NOOP' ? '该功能节点端到端主链路健康，无需修改' : '发现可优化项'),
     findings,
+    ...(alreadyFixedFindingIds.length > 0 ? { alreadyFixedFindingIds } : {}),
   };
 }
 
@@ -699,10 +768,11 @@ export function capPlanAllowedFiles(
     scanFindings?: ReadonlyArray<Pick<ScanReportFinding, 'filePaths'>> | null;
     selectedFindingIndices?: ReadonlyArray<number>;
     maxProdFiles?: number;
+    allowCrossLayer?: boolean;
   },
 ): string[] {
   const maxProd = opts?.maxProdFiles ?? MAX_PLAN_ALLOWED_PROD_FILES;
-  const normalizedRaw = cleanRelFileList(rawFiles, 20);
+  const normalizedRaw = cleanRelFileList(rawFiles, Math.max(20, maxProd + 16));
   const rawTestAllowed = normalizedRaw.filter((p) => isLikelyTestRelPath(p));
   if (maxProd <= 0) {
     return rawTestAllowed.slice(0, 6);
@@ -782,13 +852,13 @@ export function capPlanAllowedFiles(
   }
   const orderedProd = [...inNodeSlice, ...outsideNodeSlice];
 
-  // Enforce <= 2 distinct runtime layers among (`web`, `cloud`, `host`)
+  // Enforce <= 2 distinct runtime layers among (`web`, `cloud`, `host`) unless Mega-Batch cross-layer is explicitly enabled
   const keptLayers = new Set<'web' | 'cloud' | 'host'>();
   const layerBounded: string[] = [];
   for (const p of orderedProd) {
     if (layerBounded.length >= maxProd) break;
     const layer = classifyRepoLayer(p);
-    if (layer !== 'other') {
+    if (!opts?.allowCrossLayer && layer !== 'other') {
       if (!keptLayers.has(layer) && keptLayers.size >= 2) {
         continue;
       }
@@ -797,7 +867,384 @@ export function capPlanAllowedFiles(
     layerBounded.push(p);
   }
 
-  return [...layerBounded, ...rawTestAllowed.slice(0, 6)];
+  return [...layerBounded, ...rawTestAllowed.slice(0, opts?.allowCrossLayer ? 20 : 6)];
+}
+
+function normalizeShardRelPath(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').trim().toLowerCase();
+}
+
+/**
+ * Returns true if two file/directory path lists overlap (exact file match or directory prefix overlap).
+ * Used to guarantee concurrent in-worktree Implementer workers NEVER edit the same file simultaneously.
+ */
+export function shardsShareAnyFile(
+  filesA: ReadonlyArray<string>,
+  filesB: ReadonlyArray<string>,
+): boolean {
+  const normA = filesA.map(normalizeShardRelPath).filter(Boolean);
+  const normB = filesB.map(normalizeShardRelPath).filter(Boolean);
+  if (normA.length === 0 || normB.length === 0) return true;
+  for (const a of normA) {
+    for (const b of normB) {
+      if (
+        a === b ||
+        (a.endsWith('/') && b.startsWith(a)) ||
+        (b.endsWith('/') && a.startsWith(b)) ||
+        b.startsWith(`${a}/`) ||
+        a.startsWith(`${b}/`)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function createInitialMegaBatchShardReceipts(
+  shards: ReadonlyArray<MegaBatchShardSpec>,
+): MegaBatchShardReceipt[] {
+  return shards.map((s, idx) => ({
+    shardIndex: idx,
+    shardId: s.shardId || `W${idx + 1}`,
+    title: s.title,
+    goal: s.goal,
+    findingIds: [...s.findingIds],
+    allowedFiles: [...s.allowedFiles],
+    targetedTests: [...s.targetedTests],
+    status: 'pending',
+    touchedFiles: [],
+    retryCount: 0,
+  }));
+}
+
+/**
+ * Deterministic file-disjoint wave scheduler for parallel Implementer workers inside ONE shared git worktree.
+ * Guarantees no two concurrently running workers ever touch overlapping files, while keeping up to
+ * `maxConcurrency` disjoint shards busy in parallel.
+ */
+export function pickNextRunnableMegaShards(
+  shards: ReadonlyArray<MegaBatchShardReceipt>,
+  maxConcurrency: number,
+): MegaBatchShardReceipt[] {
+  const cap = Math.max(1, Math.floor(Number.isFinite(maxConcurrency) ? maxConcurrency : 1));
+  const running = shards.filter((s) => s.status === 'running');
+  const freeSlots = Math.max(0, cap - running.length);
+  if (freeSlots === 0) return [];
+
+  const lockedFiles: string[] = [];
+  let exclusiveRunning = false;
+  for (const r of running) {
+    if (r.allowedFiles.length === 0) {
+      exclusiveRunning = true;
+    } else {
+      lockedFiles.push(...r.allowedFiles);
+    }
+  }
+  if (exclusiveRunning) return [];
+
+  const picked: MegaBatchShardReceipt[] = [];
+  for (const cand of shards) {
+    if (cand.status !== 'pending') continue;
+    if (picked.length >= freeSlots) break;
+    if (cand.allowedFiles.length === 0) {
+      // Unscoped shard runs exclusively when no other worker is running or picked in this wave
+      if (running.length === 0 && picked.length === 0) {
+        picked.push(cand);
+        break;
+      }
+      continue;
+    }
+    if (lockedFiles.length > 0 && shardsShareAnyFile(cand.allowedFiles, lockedFiles)) {
+      continue;
+    }
+    picked.push(cand);
+    lockedFiles.push(...cand.allowedFiles);
+  }
+  return picked;
+}
+
+/**
+ * Deterministically partitions up to 50 findings into <= `maxShards` guaranteed file-disjoint work shards
+ * using Union-Find connected components on exact normalized file paths (so findings sharing a file like
+ * `theme.css` always coalesce into the same shard and never race inside the shared worktree).
+ */
+export function synthesizeDeterministicMegaShardsFromFindings(
+  findings: ReadonlyArray<MegaBatchFindingInput>,
+  maxShards = MAX_MEGA_BATCH_SHARDS,
+): MegaBatchShardSpec[] {
+  if (findings.length === 0) return [];
+  const cap = Math.max(1, Math.min(MAX_MEGA_BATCH_SHARDS, Math.floor(maxShards)));
+
+  // Build Union-Find over findings based on shared normalized files (or module key when filePaths empty)
+  const parent = findings.map((_, i) => i);
+  const findRoot = (x: number): number => {
+    let cur = x;
+    while (parent[cur] !== cur) {
+      parent[cur] = parent[parent[cur]!]!;
+      cur = parent[cur]!;
+    }
+    return cur;
+  };
+  const union = (a: number, b: number) => {
+    const ra = findRoot(a);
+    const rb = findRoot(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const ownerByFile = new Map<string, number>();
+  const ownerByFallbackKey = new Map<string, number>();
+  const normFilesPerFinding: string[][] = findings.map((f) =>
+    cleanRelFileList(f.filePaths, 12).filter((p) => !isLikelyTestRelPath(p)),
+  );
+
+  for (let i = 0; i < findings.length; i++) {
+    const files = normFilesPerFinding[i]!;
+    if (files.length > 0) {
+      for (const fp of files) {
+        const key = normalizeShardRelPath(fp);
+        const prev = ownerByFile.get(key);
+        if (prev !== undefined) {
+          union(prev, i);
+        } else {
+          ownerByFile.set(key, i);
+        }
+      }
+    } else {
+      const fallbackKey = (
+        findings[i]!.featureNodeKey?.trim() ||
+        findings[i]!.auditDimension?.trim() ||
+        findings[i]!.surface ||
+        'general'
+      ).toLowerCase();
+      const prev = ownerByFallbackKey.get(fallbackKey);
+      if (prev !== undefined) {
+        union(prev, i);
+      } else {
+        ownerByFallbackKey.set(fallbackKey, i);
+      }
+    }
+  }
+
+  // Group connected components
+  const groupsMap = new Map<number, number[]>();
+  for (let i = 0; i < findings.length; i++) {
+    const r = findRoot(i);
+    const list = groupsMap.get(r) ?? [];
+    list.push(i);
+    groupsMap.set(r, list);
+  }
+
+  interface GroupBucket {
+    indices: number[];
+    files: string[];
+    moduleHint: string;
+  }
+
+  const deriveModuleHint = (indices: number[], files: string[]): string => {
+    if (files.length > 0) {
+      const parts = files[0]!.split('/').filter(Boolean);
+      if (parts[0] === 'apps' && parts[1] === 'web' && parts[2] === 'src' && parts[3] === 'features' && parts[4]) {
+        return `web/features/${parts[4]}`;
+      }
+      if (parts[0] === 'apps' && parts[2] === 'src' && parts[3]) {
+        return `${parts[1]}/${parts[3]}`;
+      }
+      if (parts[0] === 'host' && parts[1] && parts[2]) {
+        return `host/${parts[2]}`;
+      }
+      return parts.slice(0, 2).join('/');
+    }
+    const first = findings[indices[0]!]!;
+    return first.featureNodeKey || first.auditDimension || first.surface || 'core';
+  };
+
+  const buckets: GroupBucket[] = Array.from(groupsMap.values()).map((indices) => {
+    const fileSet = new Set<string>();
+    for (const idx of indices) {
+      for (const fp of normFilesPerFinding[idx]!) fileSet.add(fp);
+    }
+    const files = Array.from(fileSet);
+    return {
+      indices,
+      files,
+      moduleHint: deriveModuleHint(indices, files),
+    };
+  });
+
+  // Sort larger / higher-severity groups first so core groups remain intact
+  const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
+  const bucketRank = (b: GroupBucket) => {
+    let best = 9;
+    for (const idx of b.indices) {
+      best = Math.min(best, sevRank[findings[idx]!.severity] ?? 9);
+    }
+    return best;
+  };
+  buckets.sort((a, b) => {
+    const sr = bucketRank(a) - bucketRank(b);
+    if (sr !== 0) return sr;
+    return b.indices.length - a.indices.length;
+  });
+
+  // If component count exceeds `cap`, merge smallest same-module or tail buckets together
+  while (buckets.length > cap) {
+    const tail = buckets.pop()!;
+    let targetIdx = -1;
+    // Prefer merging into another bucket with the same moduleHint and smallest size
+    let bestSize = Infinity;
+    for (let i = 0; i < buckets.length; i++) {
+      if (buckets[i]!.moduleHint === tail.moduleHint && buckets[i]!.indices.length < bestSize) {
+        bestSize = buckets[i]!.indices.length;
+        targetIdx = i;
+      }
+    }
+    if (targetIdx < 0) {
+      // Otherwise merge into the overall smallest bucket to keep parallel workers balanced
+      bestSize = Infinity;
+      for (let i = 0; i < buckets.length; i++) {
+        if (buckets[i]!.indices.length < bestSize) {
+          bestSize = buckets[i]!.indices.length;
+          targetIdx = i;
+        }
+      }
+    }
+    const dst = buckets[targetIdx >= 0 ? targetIdx : buckets.length - 1]!;
+    dst.indices.push(...tail.indices);
+    const mergedFiles = new Set([...dst.files, ...tail.files]);
+    dst.files = Array.from(mergedFiles);
+  }
+
+  return buckets.map((b, idx) => {
+    const items = b.indices.map((i) => findings[i]!);
+    const leadTitle = neutralizeEmbeddedSlashCommands(items[0]!.title).slice(0, 72);
+    const title =
+      items.length === 1
+        ? leadTitle
+        : `${b.moduleHint}（合并 ${items.length} 项：${leadTitle} 等）`.slice(0, 140);
+    const goal = items
+      .slice(0, 5)
+      .map((it, k) => `${k + 1}. [${it.id}] ${neutralizeEmbeddedSlashCommands(it.title).slice(0, 80)}`)
+      .join('；')
+      .slice(0, 380);
+    return {
+      shardId: `W${idx + 1}`,
+      title,
+      goal: items.length > 5 ? `${goal} 等共 ${items.length} 项` : goal,
+      findingIds: items.map((it) => it.id),
+      allowedFiles: b.files.slice(0, MAX_MEGA_SHARD_PROD_FILES * 2),
+      targetedTests: [],
+    };
+  });
+}
+
+/**
+ * Generates the git-excluded `.agents/task/mega-batch-findings.md` manifest staged inside the
+ * single isolated worktree so all 6 roles can inspect up to 50 findings without prompt truncation.
+ */
+export function buildMegaBatchFindingsManifestMarkdown(
+  findings: ReadonlyArray<MegaBatchFindingInput>,
+  meta: {
+    projectName: string;
+    runId: string;
+    batchIndex?: number;
+    totalPlannedBatches?: number;
+    inWorktreeConcurrency: number;
+  },
+): string {
+  const headerRound =
+    meta.batchIndex && meta.totalPlannedBatches
+      ? `第 ${meta.batchIndex}/${meta.totalPlannedBatches} 轮串行大批次`
+      : '单沙箱大问题批次';
+  const lines: string[] = [
+    `# CC-AGENT 单 Worktree 大问题合并修复清单（${neutralizeEmbeddedSlashCommands(meta.projectName)}）`,
+    '',
+    `- Run ID: \`${meta.runId}\``,
+    `- 调度形态：${headerRound} · 共合并 **${findings.length}** 项待修问题 · 同 Worktree 内并行上限 **${meta.inWorktreeConcurrency}** 路（文件互斥）`,
+    '- 协作规则：阶段 ① 核查去重与已修复项；阶段 ② 按文件无重叠切分为并行分片；阶段 ③ 同 Worktree 内多路并行修复各自文件；阶段 ④⑤⑥ 统一盲审、测试与回写。',
+    '',
+    '## 问题明细列表',
+    '',
+  ];
+  for (let i = 0; i < findings.length; i++) {
+    const f = findings[i]!;
+    const filesStr =
+      f.filePaths.length > 0 ? f.filePaths.map((p) => `\`${p}\``).join(', ') : '（待定位）';
+    lines.push(
+      `### #${i + 1} \`${f.id}\` [${f.severity.toUpperCase()} · ${f.surface}${f.featureNodeKey ? ` · ${f.featureNodeKey}` : ''}] ${neutralizeEmbeddedSlashCommands(f.title)}`,
+    );
+    lines.push(`- **目标文件**：${filesStr}`);
+    if (f.description?.trim()) {
+      lines.push(`- **问题描述**：${neutralizeEmbeddedSlashCommands(f.description.trim()).slice(0, 420)}`);
+    }
+    if (f.evidence?.trim()) {
+      lines.push(`- **源码实证**：${neutralizeEmbeddedSlashCommands(f.evidence.trim()).slice(0, 260)}`);
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+export function buildMegaBatchWorkerImplementerPrompt(opts: {
+  projectName: string;
+  branchName: string | null;
+  megaBatch: MegaBatchContext;
+  shard: MegaBatchShardReceipt;
+  totalShards: number;
+  shardFindings: ReadonlyArray<MegaBatchFindingInput>;
+  siblingLockedFiles: ReadonlyArray<string>;
+  planSpec: PlanSpecArtifact;
+  reworkIssues?: string[];
+}): string {
+  const safeProj = neutralizeEmbeddedSlashCommands(opts.projectName);
+  const shardLines = opts.shardFindings.map((f, idx) =>
+    [
+      `  ${idx + 1}. \`${f.id}\` [${f.severity.toUpperCase()} · ${f.surface}] **${neutralizeEmbeddedSlashCommands(f.title)}**`,
+      `     - 文件：${f.filePaths.map((p) => `\`${p}\``).join(', ') || '（按白名单定位）'}`,
+      `     - 详情：${neutralizeEmbeddedSlashCommands(f.description || '').slice(0, 300)}`,
+      ...(f.evidence ? [`     - 实证：${neutralizeEmbeddedSlashCommands(f.evidence).slice(0, 200)}`] : []),
+    ].join('\n'),
+  );
+  return [
+    `【6 角色大问题并行修复 · 阶段 ③ 并行子 Worker \`${opts.shard.shardId}\` (${opts.shard.shardIndex + 1}/${opts.totalShards}) · ${safeProj}】`,
+    `共享隔离分支：\`${opts.branchName || 'worktree'}\` · 总批次规模：${opts.megaBatch.findingCount} 项（清单路径：\`${opts.megaBatch.manifestPath}\`）`,
+    `当前子分片职责：**${neutralizeEmbeddedSlashCommands(opts.shard.title)}**`,
+    `分片目标：${neutralizeEmbeddedSlashCommands(opts.shard.goal)}`,
+    '',
+    '### ⚠ 同 Worktree 并行文件隔离硬红线（严禁越界写冲突！）',
+    `- **本分片独占允许修改的生产文件白名单（仅可改这些文件及对应 \`*.test.*\` 单测）**：${opts.shard.allowedFiles.length > 0 ? opts.shard.allowedFiles.map((f) => `\`${f}\``).join(', ') : '（请严格限定在本分片问题对应的文件内）'}`,
+    ...(opts.siblingLockedFiles.length > 0
+      ? [
+          `- **同沙箱并行兄弟 Worker 正在编辑的文件（严禁触碰、严禁执行 \`git checkout\` / \`git reset\` / 格式化全仓！）**：${opts.siblingLockedFiles.slice(0, 24).map((f) => `\`${f}\``).join(', ')}`,
+        ]
+      : []),
+    '- 你与其他并行 Worker 共享同一个 git worktree，但文件集合完全互斥；只需高质完成本分片认领的问题并跑本分片相关定向快测即可，阶段 ④⑤⑥ 会统一对整批大问题做一次全局盲审、全量定向测试与总结。',
+    '',
+    `### 本分片负责修复的问题清单（共 ${opts.shardFindings.length} 项，完整 50 项上下文见 \`${opts.megaBatch.manifestPath}\`）`,
+    ...shardLines,
+    '',
+    ...(opts.reworkIssues && opts.reworkIssues.length > 0
+      ? [
+          '### 重试/修复提示',
+          ...opts.reworkIssues.map((iss, i) => `  ${i + 1}. ${neutralizeEmbeddedSlashCommands(iss)}`),
+          '',
+        ]
+      : []),
+    ...(opts.shard.targetedTests.length > 0
+      ? [
+          '### 建议本分片定向快测命令',
+          ...opts.shard.targetedTests.map((c) => `  - \`${c}\``),
+          '',
+        ]
+      : []),
+    '### 收口输出要求',
+    '1. 逐项彻底根因修复本分片清单中的全部真实问题（若核实某项在当前代码已修复，请在 summary 中注明 ID，无需无意义改动）。',
+    '2. 严守 `AGENTS.md` 硬不变量，严禁执行 `git reset --hard` / `git checkout --` 覆盖同沙箱其他 Worker 改动，严禁写入密钥字面量或触发 `／handoff`。',
+    '3. 完成后在回复末尾必须输出严格合法的 `<IMPLEMENT_REPORT_JSON>`：',
+    '<IMPLEMENT_REPORT_JSON>',
+    '{"summary":"简明中文摘要（注明已修复及已确认无需修改的问题 ID）","touchedFiles":["本分片实际改动的文件相对路径"],"selfTestNotes":"定向自测命令与结果"}',
+    '</IMPLEMENT_REPORT_JSON>',
+  ].join('\n');
 }
 
 export function parsePlanSpecFromText(
@@ -810,9 +1257,11 @@ export function parsePlanSpecFromText(
         Partial<Pick<ProjectFeatureNodeView, 'microSpec'>>)
     | null,
   scanFindings?: ReadonlyArray<Pick<ScanReportFinding, 'filePaths'>> | null,
+  parseOpts?: { isMegaBatch?: boolean; claimedFindingCount?: number } | null,
 ): PlanSpecArtifact | null {
   const obj = extractTaggedJsonObject(raw, 'PLAN_SPEC_JSON');
   if (!obj) return null;
+  const isMegaBatch = Boolean(parseOpts?.isMegaBatch || Array.isArray(obj.megaShards));
   const nonFrontendFallback = isNonFrontendFeatureSlice(
     fallbackNode ?? null,
     fallbackNode?.microSpec ?? null,
@@ -840,28 +1289,89 @@ export function parsePlanSpecFromText(
   const selectedFindingIndices: number[] = [];
   if (Array.isArray(obj.selectedFindingIndices)) {
     const seenIdx = new Set<number>();
+    const maxIndices = isMegaBatch ? MAX_MEGA_BATCH_FINDINGS : 8;
+    const maxIndexVal = isMegaBatch ? MAX_MEGA_BATCH_FINDINGS : 16;
     for (const item of obj.selectedFindingIndices) {
       const idx = typeof item === 'number' ? item : Number(item);
-      if (!Number.isInteger(idx) || idx < 0 || idx >= 16 || seenIdx.has(idx)) continue;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= maxIndexVal || seenIdx.has(idx)) continue;
       seenIdx.add(idx);
       selectedFindingIndices.push(idx);
-      if (selectedFindingIndices.length >= 8) break;
+      if (selectedFindingIndices.length >= maxIndices) break;
     }
   }
-  const rawAllowedFiles = cleanRelFileList(obj.allowedFiles, 20);
+  const rawAllowedFiles = cleanRelFileList(
+    obj.allowedFiles,
+    isMegaBatch ? MAX_MEGA_BATCH_PROD_FILES + 20 : 20,
+  );
   let allowedFiles = capPlanAllowedFiles(rawAllowedFiles, {
     fallbackNode: fallbackNode ?? null,
     scanFindings: scanFindings ?? null,
     selectedFindingIndices,
+    maxProdFiles: isMegaBatch ? MAX_MEGA_BATCH_PROD_FILES : MAX_PLAN_ALLOWED_PROD_FILES,
+    allowCrossLayer: isMegaBatch,
   });
   const nonGoals = cleanStringList(obj.nonGoals, 8, 220);
   const sevenStateContract = neutralizeEmbeddedSlashCommands(
     String(obj.sevenStateContract ?? '').trim(),
   ).slice(0, 480);
-  let targetedTests = cleanStringList(obj.targetedTests, 8, 240).filter(
+  let targetedTests = cleanStringList(obj.targetedTests, isMegaBatch ? 16 : 8, 240).filter(
     (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
   );
   let coreLoopChecklist = cleanStringList(obj.coreLoopChecklist, 6, 220);
+
+  const parsedMegaShards: MegaBatchShardSpec[] = [];
+  if (isMegaBatch && Array.isArray(obj.megaShards)) {
+    for (let i = 0; i < obj.megaShards.length && parsedMegaShards.length < MAX_MEGA_BATCH_SHARDS; i++) {
+      const item = obj.megaShards[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const shardTitle = neutralizeEmbeddedSlashCommands(
+        String(rec.title ?? rec.name ?? '').trim(),
+      ).slice(0, 180);
+      const shardAllowed = capPlanAllowedFiles(
+        cleanRelFileList(rec.allowedFiles, MAX_MEGA_SHARD_PROD_FILES + 8),
+        {
+          fallbackNode: fallbackNode ?? null,
+          scanFindings: scanFindings ?? null,
+          maxProdFiles: MAX_MEGA_SHARD_PROD_FILES,
+          allowCrossLayer: true,
+        },
+      );
+      const shardFindingIds = cleanStringList(rec.findingIds, MAX_MEGA_BATCH_FINDINGS, 80);
+      if (!shardTitle && shardAllowed.length === 0 && shardFindingIds.length === 0) continue;
+      const rawShardId = neutralizeEmbeddedSlashCommands(String(rec.shardId ?? '').trim()).slice(0, 16);
+      const shardId = /^W\d+$/i.test(rawShardId)
+        ? rawShardId.toUpperCase()
+        : `W${parsedMegaShards.length + 1}`;
+      const shardGoal = neutralizeEmbeddedSlashCommands(
+        String(rec.goal ?? rec.summary ?? shardTitle).trim(),
+      ).slice(0, 400);
+      const shardTests = cleanStringList(rec.targetedTests, 6, 240).filter(
+        (cmd) => !isForbiddenPerSliceSlowE2eCommand(cmd),
+      );
+      parsedMegaShards.push({
+        shardId,
+        title: shardTitle || `并行分片 ${shardId}`,
+        goal: shardGoal || shardTitle || `修复分片 ${shardId} 认领问题`,
+        findingIds: shardFindingIds,
+        allowedFiles: shardAllowed,
+        targetedTests: shardTests,
+      });
+    }
+  }
+  const megaShards =
+    parsedMegaShards.length > 0
+      ? parsedMegaShards.map((s, idx) => ({ ...s, shardId: `W${idx + 1}` }))
+      : undefined;
+  if (megaShards) {
+    const unionAllowed = Array.from(
+      new Set([...allowedFiles, ...megaShards.flatMap((s) => s.allowedFiles)]),
+    );
+    allowedFiles = unionAllowed.slice(0, MAX_MEGA_BATCH_PROD_FILES + 20);
+    if (targetedTests.length === 0) {
+      targetedTests = Array.from(new Set(megaShards.flatMap((s) => s.targetedTests))).slice(0, 16);
+    }
+  }
 
   const parsedEpicSlices: EpicSliceSpec[] = [];
   if (Array.isArray(obj.epicSlices)) {
@@ -945,7 +1455,11 @@ export function parsePlanSpecFromText(
     sevenStateContract,
     targetedTests,
     ...(coreLoopChecklist.length > 0 ? { coreLoopChecklist } : {}),
-    ...(epicSlices ? { epicSlices } : {}),
+    ...(epicSlices && !megaShards ? { epicSlices } : {}),
+    ...(megaShards ? { megaShards } : {}),
+    ...(parseOpts?.claimedFindingCount && parseOpts.claimedFindingCount > 0
+      ? { megaBatchFindingCount: parseOpts.claimedFindingCount }
+      : {}),
     ...(selectedFindingIndices.length > 0 ? { selectedFindingIndices } : {}),
     ...(microSpecCardId ? { microSpecCardId } : {}),
     ...(zeroStubAudit ? { zeroStubAudit } : {}),
@@ -1194,6 +1708,12 @@ export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact |
         ? true
         : undefined;
   const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
+  const resolvedFindingIds = cleanStringList(obj.resolvedFindingIds, MAX_MEGA_BATCH_FINDINGS, 80);
+  const alreadyFixedFindingIds = cleanStringList(
+    obj.alreadyFixedFindingIds,
+    MAX_MEGA_BATCH_FINDINGS,
+    80,
+  );
   return {
     verdict,
     summary: neutralizeEmbeddedSlashCommands(String(obj.summary ?? '').trim()).slice(0, 500),
@@ -1205,6 +1725,8 @@ export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact |
       coreLoopCompleteOk === false && issues.length === 0
         ? ['子功能主业务闭环未写完整（coreLoopCompleteOk=false），请补齐契约声明的完整生命周期与运行时消费，禁止只交概览壳子']
         : issues,
+    ...(resolvedFindingIds.length > 0 ? { resolvedFindingIds } : {}),
+    ...(alreadyFixedFindingIds.length > 0 ? { alreadyFixedFindingIds } : {}),
     ...(deferredFindings.length > 0 ? { deferredFindings } : {}),
   };
 }
@@ -1318,6 +1840,12 @@ export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifa
     obj.lessonDeclarativeCheck ?? obj.declarativeCheckJson,
   );
   const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
+  const resolvedFindingIds = cleanStringList(obj.resolvedFindingIds, MAX_MEGA_BATCH_FINDINGS, 80);
+  const alreadyFixedFindingIds = cleanStringList(
+    obj.alreadyFixedFindingIds,
+    MAX_MEGA_BATCH_FINDINGS,
+    80,
+  );
   return {
     nodeHealthScore,
     summary,
@@ -1329,6 +1857,8 @@ export function parseEvolverFeedbackFromText(raw: string): EvolverFeedbackArtifa
     ...(declParsed.rejectedReason
       ? { lessonDeclarativeCheckRejectedReason: declParsed.rejectedReason }
       : {}),
+    ...(resolvedFindingIds.length > 0 ? { resolvedFindingIds } : {}),
+    ...(alreadyFixedFindingIds.length > 0 ? { alreadyFixedFindingIds } : {}),
     deferredFindings,
   };
 }
@@ -1545,6 +2075,7 @@ export function buildScannerRolePrompt(opts: {
   blacklistEntries: unknown[];
   customFocus?: string | null;
   userFeedback?: UserFeedbackPipelineContext | null;
+  megaBatch?: MegaBatchContext | null;
 }): string {
   const safeProject = neutralizeEmbeddedSlashCommands(opts.projectName);
   const safeNodeTitle = neutralizeEmbeddedSlashCommands(opts.featureNode.title);
@@ -1586,6 +2117,33 @@ export function buildScannerRolePrompt(opts: {
     opts.siblingMicroSpecs,
   );
   const userFeedbackBlock = formatUserFeedbackContextMarkdown(opts.userFeedback);
+
+  if (opts.megaBatch?.enabled) {
+    const mb = opts.megaBatch;
+    const roundLabel =
+      mb.batchIndex && mb.totalPlannedBatches
+        ? `第 ${mb.batchIndex}/${mb.totalPlannedBatches} 轮串行大批次`
+        : '单沙箱大问题批次';
+    return [
+      `【6 角色大问题并行修复 · 阶段 ① 扫描与去重核验 Agent (Scanner · 只读) · ${safeProject}】`,
+      `隔离分支：\`${opts.branchName || 'worktree'}\` · ${roundLabel} · 本批共合并 **${mb.findingCount}** 项待修问题 · 同 Worktree 内并行上限 **${mb.inWorktreeConcurrency}** 路`,
+      `完整问题清单已落盘至隔离工作区：\`${mb.manifestPath}\`（git-excluded，严禁修改）。`,
+      '',
+      ...(opts.claimedLines.length > 0
+        ? ['### 本轮合并认领问题索引（完整明细请直接 `read_file` 阅读 `' + mb.manifestPath + '`）', ...opts.claimedLines, '']
+        : []),
+      ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
+      '### 阶段 ① 大批次扫描 Agent 职责（只读核验去重，严禁改文件！）',
+      `1. 请优先 \`read_file\` 读取 \`${mb.manifestPath}\`，对照当前 HEAD 源码快速核验这 **${mb.findingCount}** 项待修问题，**严禁修改、新建或删除任何文件**，也**严禁浪费时间全仓另扫新问题**！`,
+      '2. 识别哪些问题已在当前分支修复或已过时，将它们的精确 ID 列入 `alreadyFixedFindingIds`（Cloud 将直接关闭已修复项避免重复返工）。',
+      '3. 将仍需本轮修复的真实问题按模块/文件聚类汇总在 `findings`（可归纳为 1–10 个高密度模块集群，并保留准确 `filePaths`），供阶段 ② Architect 切分为文件互斥的并行分片。',
+      '4. 若全部条目均已修复无需任何改动，输出 `"verdict": "HEALTHY_NOOP"` 并把所有已修复 ID 填入 `alreadyFixedFindingIds`；否则输出 `"verdict": "NEEDS_OPTIMIZATION"`。',
+      '5. 在回复末尾必须输出严格合法的 `<SCAN_REPORT_JSON>`：',
+      '<SCAN_REPORT_JSON>',
+      '{"verdict":"NEEDS_OPTIMIZATION | HEALTHY_NOOP","healthScore":0-100,"summary":"简明中文大问题核验总结","alreadyFixedFindingIds":["已修复的问题ID"],"findings":[{"title":"模块聚类/核心缺陷标题","severity":"high|medium|low","surface":"ui_ux|cloud|host|tests|boundary","filePaths":["真实相对路径"],"evidence":"文件与行号实证","description":"涉及的问题ID与根因说明"}]}',
+      '</SCAN_REPORT_JSON>',
+    ].join('\n');
+  }
 
   return [
     `【6 角色多 Agent 自优化 · 阶段 ① 扫描 Agent (Scanner · L2 整批只读联扫) · ${safeProject}】`,
@@ -1661,7 +2219,35 @@ export function buildArchitectRolePrompt(opts: {
   claimedLines: string[];
   foundationBrief: string;
   userFeedback?: UserFeedbackPipelineContext | null;
+  megaBatch?: MegaBatchContext | null;
 }): string {
+  if (opts.megaBatch?.enabled) {
+    const mb = opts.megaBatch;
+    return [
+      `【6 角色大问题并行修复 · 阶段 ② 并行分片方案 Agent (Architect · 只读设计) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
+      `本批合并问题数：**${mb.findingCount}** 项 · 完整清单：\`${mb.manifestPath}\` · 同 Worktree 内并行子 Worker 上限：**${mb.inWorktreeConcurrency}** 路`,
+      '',
+      '### 阶段 ① 扫描与核验结论',
+      '```json',
+      neutralizeEmbeddedSlashCommands(JSON.stringify(opts.scanReport, null, 2)),
+      '```',
+      '',
+      ...(opts.claimedLines.length > 0 ? ['### 本批认领问题索引', ...opts.claimedLines, ''] : []),
+      ...(opts.foundationBrief ? [opts.foundationBrief, ''] : []),
+      '### 阶段 ② 大批次并行分片铁律（单 Worktree 文件互斥切分，严禁改文件！）',
+      `1. 请结合 \`${mb.manifestPath}\` 与阶段 ① 核验结论，把全部仍需修复的问题（剔除 \`alreadyFixedFindingIds\`）切分为 **1–${MAX_MEGA_BATCH_SHARDS} 个并行工作分片 \`megaShards\`**（\`W1\`..\`Wk\`）。`,
+      '2. **核心文件互斥原则（决定并行提速与零覆盖冲突！）**：',
+      '   - 凡是**会修改同一个文件**（例如多个问题共同修改 `apps/web/src/styles/theme.css` 或同一个 `.tsx`/`.ts` 文件）的问题，**必须归入同一个分片**；',
+      '   - 不同分片之间的 `allowedFiles` 尽量**完全无重叠**，这样 Cloud 会在同一个 git worktree 内同时并行派发最多 ' +
+        `${mb.inWorktreeConcurrency}` +
+        ' 个 Worker 子会话同时修复各自文件（若偶有重叠文件，Cloud 也会自动波次排队防冲突）；',
+      `   - 每个分片 \`allowedFiles\` 严控具体生产文件相对路径（每片最多 ${MAX_MEGA_SHARD_PROD_FILES} 个生产文件），\`findingIds\` 填入该分片认领的精确问题 ID 列表，力求覆盖本批全部可修问题！`,
+      '3. 在回复末尾必须输出严格合法的 `<PLAN_SPEC_JSON>`（务必包含 `megaShards` 与聚合后的 `allowedFiles` / `targetedTests`）：',
+      '<PLAN_SPEC_JSON>',
+      '{"changeKind":"bug_boundary | ui_ux | arch_consolidation","title":"大问题批次修复总方案标题","rootCause":"本批核心根因与模块聚类说明","antiBandAidCheck":"单 Worktree 分片并修与统一盲审测试策略","allowedFiles":["汇总全部生产文件路径"],"nonGoals":["本批明确不触碰项"],"sevenStateContract":"涉及七态与回退边界说明","targetedTests":["pnpm --filter ..."],"megaShards":[{"shardId":"W1","title":"分片1标题","goal":"该分片负责修复的问题根因与要点","findingIds":["pof_1","pof_2"],"allowedFiles":["apps/..."],"targetedTests":["pnpm --filter ..."]}]}',
+      '</PLAN_SPEC_JSON>',
+    ].join('\n');
+  }
   const mustConsolidate =
     opts.scanReport.verdict === 'NEEDS_ARCH_CONSOLIDATION' ||
     opts.featureNode.consecPatchCount >= 3;
@@ -1725,6 +2311,8 @@ export function buildImplementerRolePrompt(opts: {
   isResumedThread?: boolean;
   userFeedback?: UserFeedbackPipelineContext | null;
   epicContext?: EpicSlicePromptContext | null;
+  megaBatch?: MegaBatchContext | null;
+  megaShardReceipts?: ReadonlyArray<MegaBatchShardReceipt> | null;
 }): string {
   const isRework = opts.reworkRound > 0;
   const activePlan = opts.epicContext
@@ -1734,7 +2322,11 @@ export function buildImplementerRolePrompt(opts: {
     ? [
         `### 同沙箱多切片纵深交付进度（Epic 总目标：${neutralizeEmbeddedSlashCommands(opts.epicContext.epicTitle)} · 当前切片 \`${opts.epicContext.sliceId}\` [${opts.epicContext.sliceIndex + 1}/${opts.epicContext.totalSlices}]）`,
         `- **当前子功能切片**：**${neutralizeEmbeddedSlashCommands(opts.epicContext.sliceTitle)}**`,
-        ...(opts.epicContext.completedSlices.length > 0
+        ...(opts.megaBatch?.enabled
+      ? [
+          `单 Worktree 大问题统一测试模式：合并 **${opts.megaBatch.findingCount}** 项待修问题（清单 \`${opts.megaBatch.manifestPath}\` · 已完成 ${opts.megaShardReceipts?.filter((s) => s.status === 'passed').length ?? 0}/${opts.megaShardReceipts?.length ?? 0} 个并行修复分片），请一次性运行覆盖受影响模块的定向单测与类型检查。`,
+        ]
+      : opts.epicContext.completedSlices.length > 0
           ? [
               '- **本沙箱内已完成并通过盲审/快测的前序子切片（严禁回退、覆盖或破坏前序切片成果！）**：',
               ...opts.epicContext.completedSlices.map(
@@ -1743,7 +2335,11 @@ export function buildImplementerRolePrompt(opts: {
               ),
             ]
           : []),
-        ...(opts.epicContext.upcomingSlices.length > 0
+        ...(opts.megaBatch?.enabled
+      ? [
+          `单 Worktree 大问题统一测试模式：合并 **${opts.megaBatch.findingCount}** 项待修问题（清单 \`${opts.megaBatch.manifestPath}\` · 已完成 ${opts.megaShardReceipts?.filter((s) => s.status === 'passed').length ?? 0}/${opts.megaShardReceipts?.length ?? 0} 个并行修复分片），请一次性运行覆盖受影响模块的定向单测与类型检查。`,
+        ]
+      : opts.epicContext.upcomingSlices.length > 0
           ? [
               `- **后续将由流水线自动接续的子切片（本轮无需提前越界实现）**：${opts.epicContext.upcomingSlices.map((us) => `\`${us.sliceId}\` ${neutralizeEmbeddedSlashCommands(us.title)}`).join(' → ')}`,
             ]
@@ -1908,20 +2504,45 @@ export function buildReviewerRolePrompt(opts: {
   } | null;
   userFeedback?: UserFeedbackPipelineContext | null;
   epicContext?: EpicSlicePromptContext | null;
+  megaBatch?: MegaBatchContext | null;
+  megaShardReceipts?: ReadonlyArray<MegaBatchShardReceipt> | null;
 }): string {
   const activePlan = opts.epicContext
     ? resolveActiveSlicePlanSpec(opts.planSpec, opts.epicContext.sliceIndex)
     : opts.planSpec;
-  const epicReviewerBlock = opts.epicContext
+  const epicReviewerBlock = opts.megaBatch?.enabled
+    ? [
+        `### 单 Worktree 大问题批次统一盲审上下文（合并 **${opts.megaBatch.findingCount}** 项 · 完整清单：\`${opts.megaBatch.manifestPath}\`）`,
+        ...(opts.megaShardReceipts && opts.megaShardReceipts.length > 0
+          ? [
+              `- 阶段 ③ 同 Worktree 并行子 Worker 执行回执（共 ${opts.megaShardReceipts.length} 个分片）：`,
+              ...opts.megaShardReceipts.map(
+                (sh) =>
+                  `  - \`${sh.shardId}\` [${sh.status}] ${neutralizeEmbeddedSlashCommands(sh.title)}（认领 ${sh.findingIds.length} 项 · 改动 ${sh.touchedFiles.length} 文件）${sh.summary ? ` — ${neutralizeEmbeddedSlashCommands(sh.summary).slice(0, 120)}` : ''}`,
+              ),
+            ]
+          : []),
+        '- 请一次性对整批大问题的合并 Diff 做全局盲审（核验无跨分片互相覆盖、无引入回归、遵守 `AGENTS.md` 红线），并可在 `resolvedFindingIds` / `alreadyFixedFindingIds` 中列出已确认解决或无需修改的问题 ID。',
+        '',
+      ]
+    : opts.epicContext
     ? [
         `### 同沙箱多切片分步盲审上下文（Epic：${neutralizeEmbeddedSlashCommands(opts.epicContext.epicTitle)} · 当前验收切片 \`${opts.epicContext.sliceId}\` [${opts.epicContext.sliceIndex + 1}/${opts.epicContext.totalSlices}]）`,
         `- 当前仅聚焦盲审子功能切片 **\`${opts.epicContext.sliceId}\`：${neutralizeEmbeddedSlashCommands(opts.epicContext.sliceTitle)}**（下方文件统计与 Diff 已限定为本切片相对前序切片基线的增量变更）。`,
-        ...(opts.epicContext.completedSlices.length > 0
+        ...(opts.megaBatch?.enabled
+      ? [
+          `单 Worktree 大问题统一测试模式：合并 **${opts.megaBatch.findingCount}** 项待修问题（清单 \`${opts.megaBatch.manifestPath}\` · 已完成 ${opts.megaShardReceipts?.filter((s) => s.status === 'passed').length ?? 0}/${opts.megaShardReceipts?.length ?? 0} 个并行修复分片），请一次性运行覆盖受影响模块的定向单测与类型检查。`,
+        ]
+      : opts.epicContext.completedSlices.length > 0
           ? [
               `- 前序已通过验收切片（非本轮越界）：${opts.epicContext.completedSlices.map((cs) => `\`${cs.sliceId}\` ${neutralizeEmbeddedSlashCommands(cs.title)}`).join('；')}`,
             ]
           : []),
-        ...(opts.epicContext.upcomingSlices.length > 0
+        ...(opts.megaBatch?.enabled
+      ? [
+          `单 Worktree 大问题统一测试模式：合并 **${opts.megaBatch.findingCount}** 项待修问题（清单 \`${opts.megaBatch.manifestPath}\` · 已完成 ${opts.megaShardReceipts?.filter((s) => s.status === 'passed').length ?? 0}/${opts.megaShardReceipts?.length ?? 0} 个并行修复分片），请一次性运行覆盖受影响模块的定向单测与类型检查。`,
+        ]
+      : opts.epicContext.upcomingSlices.length > 0
           ? [
               `- 后续计划切片（留待后续切片实施，严禁要求本切片提前跨界实现）：${opts.epicContext.upcomingSlices.map((us) => `\`${us.sliceId}\` ${neutralizeEmbeddedSlashCommands(us.title)}`).join(' → ')}`,
             ]
@@ -2076,6 +2697,8 @@ export function buildTesterRolePrompt(opts: {
   remainingTesterReworkRounds?: number;
   deferredSameSliceTitles?: ReadonlyArray<string>;
   epicContext?: EpicSlicePromptContext | null;
+  megaBatch?: MegaBatchContext | null;
+  megaShardReceipts?: ReadonlyArray<MegaBatchShardReceipt> | null;
 }): string {
   const activePlan = opts.epicContext
     ? resolveActiveSlicePlanSpec(opts.planSpec, opts.epicContext.sliceIndex)
@@ -2111,7 +2734,11 @@ export function buildTesterRolePrompt(opts: {
   return [
     `【6 角色多 Agent 自优化 · 阶段 ⑤ 测试 Agent (Tester · Tier-1 定向快测内环) · ${neutralizeEmbeddedSlashCommands(opts.projectName)}】`,
     `功能节点：\`${opts.featureNode.nodeKey}\` — ${neutralizeEmbeddedSlashCommands(opts.featureNode.title)} · 返工轮次：${opts.reworkRound}（剩余独立测试返工预算：${remainingTesterBudget}/${MAX_TESTER_REWORK_ROUNDS}）`,
-    ...(opts.epicContext
+    ...(opts.megaBatch?.enabled
+      ? [
+          `单 Worktree 大问题统一测试模式：合并 **${opts.megaBatch.findingCount}** 项待修问题（清单 \`${opts.megaBatch.manifestPath}\` · 已完成 ${opts.megaShardReceipts?.filter((s) => s.status === 'passed').length ?? 0}/${opts.megaShardReceipts?.length ?? 0} 个并行修复分片），请一次性运行覆盖受影响模块的定向单测与类型检查。`,
+        ]
+      : opts.epicContext
       ? [
           `同沙箱多切片进度：当前测试切片 \`${opts.epicContext.sliceId}\` [${opts.epicContext.sliceIndex + 1}/${opts.epicContext.totalSlices}] — ${neutralizeEmbeddedSlashCommands(opts.epicContext.sliceTitle)}`,
         ]
@@ -2171,7 +2798,19 @@ export function buildEvolverRolePrompt(opts: {
   totalAdditions: number;
   totalDeletions: number;
   epicSliceReceipts?: ReadonlyArray<EpicSliceExecutionReceipt> | null;
+  megaBatch?: MegaBatchContext | null;
+  megaShardReceipts?: ReadonlyArray<MegaBatchShardReceipt> | null;
 }): string {
+  const megaSummaryLines =
+    opts.megaBatch?.enabled && opts.megaShardReceipts && opts.megaShardReceipts.length > 0
+      ? [
+          `- 单 Worktree 大问题批次（合并 **${opts.megaBatch.findingCount}** 项 · 同沙箱并行 ${opts.megaBatch.inWorktreeConcurrency} 路 · 共 ${opts.megaShardReceipts.length} 个分片）：`,
+          ...opts.megaShardReceipts.map(
+            (sh) =>
+              `  - \`${sh.shardId}\` [${sh.status}] ${neutralizeEmbeddedSlashCommands(sh.title)}（${sh.findingIds.length} 项 · 文件：${sh.touchedFiles.slice(0, 4).join(', ') || sh.allowedFiles.slice(0, 4).join(', ')}）`,
+          ),
+        ]
+      : [];
   const epicSummaryLines =
     opts.epicSliceReceipts && opts.epicSliceReceipts.length >= 2
       ? [
@@ -2190,6 +2829,7 @@ export function buildEvolverRolePrompt(opts: {
     '### 上游 5 角色结构化产物（无需再调用工具扫描全仓，直接基于下方材料一轮作答）',
     `- ① 扫描结论：${neutralizeEmbeddedSlashCommands(opts.scanReport?.summary || '已完成诊断')}`,
     `- ② 方案目标：${neutralizeEmbeddedSlashCommands(opts.planSpec?.title || '')}（类型：${opts.planSpec?.changeKind || 'bug_boundary'}，根因：${neutralizeEmbeddedSlashCommands(opts.planSpec?.rootCause || '')}）`,
+    ...megaSummaryLines,
     ...epicSummaryLines,
     `- ④ 审核结论：${opts.reviewVerdict?.verdict || 'PASS'} — ${neutralizeEmbeddedSlashCommands(opts.reviewVerdict?.summary || '通过')}`,
     `- ⑤ 测试结论：${opts.testVerdict?.verdict || 'PASS'} — ${neutralizeEmbeddedSlashCommands(opts.testVerdict?.summary || '定向测试与四重门禁全绿')}`,

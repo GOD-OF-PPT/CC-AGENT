@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, type HarnessKind, type WorktreeFilesCommand } from '@cc-agent/protocol';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -99,7 +99,31 @@ export function createPublicHostPairRoute(db: AppDb): Hono {
     const tokenHash = sha256Hex(deviceToken);
     const now = new Date();
 
-    await db.update(pairingCodes).set({ usedAt: now }).where(eq(pairingCodes.id, pc.id));
+    // Atomic single-use claim prevents concurrent requests from minting two hosts from one code
+    const claimed = await db
+      .update(pairingCodes)
+      .set({ usedAt: now })
+      .where(
+        and(
+          eq(pairingCodes.id, pc.id),
+          isNull(pairingCodes.usedAt),
+          gt(pairingCodes.expiresAt, now),
+        ),
+      )
+      .returning({ id: pairingCodes.id });
+    if (claimed.length === 0) {
+      await recordAudit(db, {
+        actor: 'host-pairing',
+        action: 'host.pair.rejected',
+        targetType: 'pairing_code',
+        targetId: pc.id,
+        detail: { reason: 'already_used_concurrent' },
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      });
+      return c.json({ error: 'Pairing code expired or already used' }, 401);
+    }
+
     await db.insert(hosts).values({
       id: hostId,
       name: pc.labelHint?.trim() || parsed.data.name,
@@ -570,14 +594,29 @@ export function createHostRoutes(
 
   router.get('/:id/events', async (c) => {
     const hostId = c.req.param('id');
+    const rawLimit = Number(c.req.query('limit') ?? 200);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(1000, Math.floor(rawLimit))) : 200;
+    const rawAfterSeq = c.req.query('afterSeq');
+    const parsedAfterSeq = rawAfterSeq !== undefined ? Number(rawAfterSeq) : Number.NaN;
+    const hasAfterSeq = Number.isFinite(parsedAfterSeq) && parsedAfterSeq >= 0;
+
     const rows = await db
       .select()
       .from(hostEvents)
-      .where(eq(hostEvents.hostId, hostId))
-      .orderBy(asc(hostEvents.seq));
+      .where(
+        hasAfterSeq
+          ? and(eq(hostEvents.hostId, hostId), gt(hostEvents.seq, Math.floor(parsedAfterSeq)))
+          : eq(hostEvents.hostId, hostId),
+      )
+      .orderBy(asc(hostEvents.seq))
+      .limit(limit + 1);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
 
     return c.json({
-      items: rows.map((r) => ({
+      items: pageRows.map((r) => ({
         id: r.id,
         hostId: r.hostId,
         seq: Number(r.seq),
@@ -587,6 +626,8 @@ export function createHostRoutes(
         payload: r.payloadJson,
         createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
       })),
+      hasMore,
+      nextAfterSeq: lastRow ? Number(lastRow.seq) : null,
     });
   });
 

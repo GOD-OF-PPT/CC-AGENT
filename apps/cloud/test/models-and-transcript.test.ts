@@ -633,7 +633,13 @@ model = "gpt-5.6-luna"
 
       const hostRow = await waitFor(async () => {
         const res = await apiJson<{ items: Array<{ id: string; name: string; version: string; online: boolean; capabilities?: string[] }> }>('/api/hosts');
-        return res.data.items.find((h) => h.name === 'v02-Mock-Host' && h.online);
+        return res.data.items.find(
+          (h) =>
+            h.name === 'v02-Mock-Host' &&
+            h.online &&
+            Array.isArray(h.capabilities) &&
+            h.capabilities.length > 0,
+        );
       }, 12_000);
       expect(hostRow.version).toBe(expectedHostVersion);
       expect(hostRow.capabilities).toContain('models.catalog');

@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
+import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
+import { isFinePointerDevice } from '../../../lib/mobileTouch';
+import { hasVisibleChildPopover, isTopmostModalContainer } from '../../../lib/useModalFocus';
 
 export interface MessageRailItem {
   id: string;
@@ -9,6 +12,13 @@ export interface MessageRailItem {
 }
 
 const MAX_RAIL_TICKS = 36;
+
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, '\\$&');
+}
 
 function cleanRailPreview(raw: string): string {
   return raw
@@ -50,10 +60,61 @@ export function MessageRail({
   onJumpToBlock: (blockId: string) => void;
 }) {
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [rovingId, setRovingId] = useState<string | null>(null);
   const [hovered, setHovered] = useState<{ item: MessageRailItem; topPx: number } | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
+  const tooltipId = useId();
 
   const ticks = useMemo(() => selectRailTicks(items, activeId), [items, activeId]);
+
+  const effectiveRovingId = useMemo(() => {
+    if (rovingId && ticks.some((t) => t.id === rovingId)) return rovingId;
+    if (activeId && ticks.some((t) => t.id === activeId)) return activeId;
+    return ticks[0]?.id ?? null;
+  }, [rovingId, activeId, ticks]);
+
+  // Reconcile stale activeId/rovingId/hovered across thread switches, rewinds, and live streaming updates
+  useEffect(() => {
+    if (items.length < 2) {
+      setHovered(null);
+      setActiveId(null);
+      setRovingId(null);
+      return;
+    }
+    const byId = new Map(items.map((it) => [it.id, it]));
+    setActiveId((prev) => (prev && byId.has(prev) ? prev : null));
+    setRovingId((prev) => (prev && byId.has(prev) ? prev : null));
+    setHovered((prev) => {
+      if (!prev) return null;
+      const fresh = byId.get(prev.item.id);
+      return fresh ? (fresh === prev.item ? prev : { ...prev, item: fresh }) : null;
+    });
+  }, [items]);
+
+  // WCAG 1.4.13 Escape-dismissible hover/focus preview tooltip (without moving focus)
+  const hasHovered = hovered !== null;
+  useEffect(() => {
+    if (!hasHovered) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      if (
+        hasVisibleChildPopover({
+          exclude: navRef.current,
+          extraSelector: '.v3-rewind-confirm-pop',
+        })
+      ) {
+        return;
+      }
+      if (!isTopmostModalContainer(navRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setHovered(null);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [hasHovered]);
 
   useEffect(() => {
     const root = scrollRef.current;
@@ -82,7 +143,7 @@ export function MessageRail({
     );
 
     for (const it of items) {
-      const el = root.querySelector<HTMLElement>(`[data-block-id="${CSS.escape(it.id)}"]`);
+      const el = root.querySelector<HTMLElement>(`[data-block-id="${escapeAttrValue(it.id)}"]`);
       if (el) io.observe(el);
     }
 
@@ -122,19 +183,23 @@ export function MessageRail({
           <button
             key={item.id}
             type="button"
+            tabIndex={item.id === effectiveRovingId ? 0 : -1}
             className={`v3-msg-rail-tick ${isLit ? 'active' : ''}`}
             aria-label={ariaLabel}
             aria-current={activeId === item.id ? 'location' : undefined}
+            aria-describedby={hovered?.item.id === item.id ? tooltipId : undefined}
             onPointerEnter={(e) => {
               if (e.pointerType === 'mouse') showPreview(item, e.currentTarget);
             }}
             onFocus={(e) => {
-              if (typeof window === 'undefined' || window.matchMedia?.('(hover: hover) and (pointer: fine)').matches) {
+              setRovingId(item.id);
+              if (isFinePointerDevice()) {
                 showPreview(item, e.currentTarget);
               }
             }}
             onBlur={() => setHovered(null)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
                 e.preventDefault();
                 const btns = navRef.current?.querySelectorAll<HTMLButtonElement>('.v3-msg-rail-tick');
@@ -147,6 +212,8 @@ export function MessageRail({
                       : e.key === 'ArrowDown'
                         ? Math.min(btns.length - 1, tickIdx + 1)
                         : Math.max(0, tickIdx - 1);
+                const nextItem = ticks[nextIdx];
+                if (nextItem) setRovingId(nextItem.id);
                 btns[nextIdx]?.focus();
               }
             }}
@@ -157,6 +224,7 @@ export function MessageRail({
 
       {hovered && (
         <div
+          id={tooltipId}
           className="v3-rail-hover-card"
           style={{ top: hovered.topPx }}
           role="tooltip"

@@ -198,7 +198,13 @@ describe('Backward History Pagination (External Byte-Range, Managed Tasks & Resu
         const res = await apiJson<{
           items: Array<{ id: string; name: string; online: boolean; capabilities?: string[] }>;
         }>('/api/hosts');
-        return res.data.items.find((h) => h.name === 'Hist-Host' && h.online);
+        return res.data.items.find(
+          (h) =>
+            h.name === 'Hist-Host' &&
+            h.online &&
+            Array.isArray(h.capabilities) &&
+            h.capabilities.length > 0,
+        );
       }, 15_000);
       liveHostId = hostRow.id;
       expect(hostRow.capabilities).toContain('external.read_range');

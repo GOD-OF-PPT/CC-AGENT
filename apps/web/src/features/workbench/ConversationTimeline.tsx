@@ -64,6 +64,7 @@ import {
   TodoCard,
   TurnRollupCard,
   type ErrorQuickFallbackOption,
+  type FailedSessionContext,
 } from './timeline/StructuredCards';
 
 export { classifyApprovalResolution };
@@ -164,6 +165,7 @@ export type TimelineBlock =
       id: string;
       text: string;
       timestamp?: string;
+      failedSession?: FailedSessionContext | null;
     }
   | {
       type: 'divider';
@@ -430,12 +432,23 @@ function coalesceBlocks(raw: RawTimelineEntry[]): TimelineBlock[] {
   return out;
 }
 
+const STANDARD_ROLE_LABELS: Record<string, string> = {
+  orchestrator: '编排者',
+  designer: '设计者',
+  implementer: '实施者',
+  reviewer: '审查者',
+  supervisor: '监督者',
+};
+
 /**
  * Normalizes imported/external preview messages + live task events into semantic blocks.
  */
 export function buildTimelineBlocks(params: {
   importedHistory?: ExternalPreviewMessage[];
   liveEvents?: TaskDetailResponse['events'];
+  sessions?: TaskDetailResponse['sessions'];
+  activeTaskRole?: string | null;
+  channelNameById?: ReadonlyMap<string, string>;
   approvals?: TaskDetailResponse['approvals'];
   switches?: TaskDetailResponse['switches'];
   checkpoints?: ThreadCheckpointItem[];
@@ -446,6 +459,7 @@ export function buildTimelineBlocks(params: {
   const raw: RawTimelineEntry[] = [];
   const exactUsageTokensByUserId = new Map<string, number>();
   const streamDecodeByUserId = new Map<string, { decodeTokens: number; decodeMs: number }>();
+  const sessionById = new Map((params.sessions ?? []).map((s) => [s.id, s]));
 
   const appendExternal = (msgs: ExternalPreviewMessage[], prefix: string) => {
     const extToolIndexByCallId = new Map<string, number>();
@@ -1171,7 +1185,30 @@ export function buildTimelineBlocks(params: {
                   ? `${nestedMsg} (${extraDetails})`
                   : nestedMsg
                 : JSON.stringify(p);
-        raw.push({ type: 'error', id: ev.id, text: errMsg, timestamp: ev.createdAt });
+        const sess = ev.sessionId ? sessionById.get(ev.sessionId) ?? null : null;
+        const sessRole = sess?.role ?? null;
+        const failedSession: FailedSessionContext | null = sess
+          ? {
+              sessionId: sess.id,
+              role: sessRole,
+              roleLabel: sessRole ? (STANDARD_ROLE_LABELS[sessRole] ?? sessRole) : null,
+              harness: sess.harness,
+              channelId: sess.channelId ?? null,
+              channelName: sess.channelId ? (params.channelNameById?.get(sess.channelId) ?? null) : null,
+              model: sess.model,
+              effort: sess.effort || 'high',
+              isAuxiliaryRole: Boolean(
+                sessRole === 'supervisor' && (params.activeTaskRole ?? null) !== 'supervisor',
+              ),
+            }
+          : null;
+        raw.push({
+          type: 'error',
+          id: ev.id,
+          text: errMsg,
+          timestamp: ev.createdAt,
+          ...(failedSession ? { failedSession } : {}),
+        });
       }
     }
   }
@@ -2856,9 +2893,17 @@ export interface ConversationTimelineProps {
   ) => Promise<void>;
   onForkFromEvent?: (eventId: string) => Promise<void>;
   onSendDirect?: (text: string) => Promise<void>;
-  onRetryLastTurn?: () => Promise<void>;
-  onRequestModelSwitch?: () => void;
+  onRetryLastTurn?: (failedBlock?: Extract<TimelineBlock, { type: 'error' }>) => Promise<void>;
+  onRequestModelSwitch?: (
+    failedBlock?: Extract<TimelineBlock, { type: 'error' }>,
+    anchorEl?: HTMLButtonElement | null,
+  ) => void;
   quickFallback?: ErrorQuickFallbackOption | null;
+  resolveQuickFallback?: (
+    failedBlock: Extract<TimelineBlock, { type: 'error' }>,
+  ) => ErrorQuickFallbackOption | null;
+  switchingErrorBlockId?: string | null;
+  recoveryStatusByBlockId?: Readonly<Record<string, string>>;
   onRunCommandInTerminal?: (command: string) => void;
   onJumpToBlock?: (blockId: string) => void;
   activeDockedQuestionBlockId?: string | null;
@@ -2993,6 +3038,9 @@ export function ConversationTimeline({
   onRetryLastTurn,
   onRequestModelSwitch,
   quickFallback,
+  resolveQuickFallback,
+  switchingErrorBlockId = null,
+  recoveryStatusByBlockId,
   onRunCommandInTerminal,
   onJumpToBlock,
   activeDockedQuestionBlockId = null,
@@ -3603,13 +3651,23 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'error') {
+                const resolvedFb = resolveQuickFallback
+                  ? resolveQuickFallback(block)
+                  : quickFallback;
                 return (
                   <div data-block-id={block.id}>
                     <ErrorRecoveryCard
                       text={block.text}
-                      onRetry={onRetryLastTurn}
-                      onSwitchModel={onRequestModelSwitch}
-                      quickFallback={quickFallback}
+                      failedSession={block.failedSession ?? null}
+                      isSwitchingModel={switchingErrorBlockId === block.id}
+                      switchingStatusText={recoveryStatusByBlockId?.[block.id] ?? null}
+                      onRetry={onRetryLastTurn ? () => onRetryLastTurn(block) : undefined}
+                      onSwitchModel={
+                        onRequestModelSwitch
+                          ? (anchorEl) => onRequestModelSwitch(block, anchorEl)
+                          : undefined
+                      }
+                      quickFallback={resolvedFb}
                     />
                   </div>
                 );

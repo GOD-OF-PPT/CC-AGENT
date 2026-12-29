@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useId,
   useLayoutEffect,
@@ -228,6 +229,30 @@ export function StatePanel({
   );
 }
 
+function findFixedContainingBlock(el: HTMLElement | null): HTMLElement | null {
+  if (!el || typeof window === 'undefined') return null;
+  let cur = el.parentElement;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const cs = window.getComputedStyle(cur);
+    const hasTransform = Boolean(cs.transform && cs.transform !== 'none');
+    const hasFilter = Boolean(cs.filter && cs.filter !== 'none');
+    const hasPerspective = Boolean(cs.perspective && cs.perspective !== 'none');
+    const backdrop =
+      (cs as CSSStyleDeclaration & { backdropFilter?: string; webkitBackdropFilter?: string })
+        .backdropFilter ||
+      (cs as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter ||
+      '';
+    const hasBackdrop = Boolean(backdrop && backdrop !== 'none');
+    const contain = cs.contain || '';
+    const hasContain = /\b(paint|layout|strict|content)\b/.test(contain);
+    if (hasTransform || hasFilter || hasPerspective || hasBackdrop || hasContain) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
 /**
  * Wraps a potentially disabled control so desktop hover (`data-tip`) AND touch tap
  * can still reveal *why* the control is unavailable (native `<button disabled>` suppresses pointer events).
@@ -244,10 +269,20 @@ export function DisabledHint({
   className?: string;
 }) {
   const [touchVisible, setTouchVisible] = useState(false);
+  const [tipPos, setTipPos] = useState<{ left: number; top: number; maxWidth?: number } | null>(null);
+  const wrapRef = useRef<HTMLSpanElement | null>(null);
+  const tipRef = useRef<HTMLSpanElement | null>(null);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!disabled) setTouchVisible(false);
+    if (!disabled) {
+      setTouchVisible(false);
+      setTipPos(null);
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    }
   }, [disabled]);
 
   useEffect(
@@ -257,12 +292,167 @@ export function DisabledHint({
     [],
   );
 
+  const dismissTip = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    setTouchVisible(false);
+  };
+
+  const computeTipPosition = (scrollEvent?: Event) => {
+    const wrap = wrapRef.current;
+    const tip = tipRef.current;
+    if (!wrap || !tip || !reason || typeof window === 'undefined') return;
+    const wRect = wrap.getBoundingClientRect();
+    // Safe jsdom zero-rect fallback when layout engine is absent
+    if (wRect.width === 0 && wRect.height === 0 && wRect.top === 0 && wRect.left === 0) {
+      setTipPos(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+    const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+    const offsetLeft = vv ? Math.round(vv.offsetLeft) : 0;
+    const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+    const margin = 8;
+    const gap = 6;
+
+    const vvMinLeft = offsetLeft + margin;
+    const vvMaxRight = offsetLeft + vw - margin;
+    const vvMinTop = offsetTop + margin;
+    const vvMaxBottom = offsetTop + vh - margin;
+
+    const cbEl = findFixedContainingBlock(wrap);
+    const cbRect = cbEl ? cbEl.getBoundingClientRect() : null;
+    const hasMeasuredCb = Boolean(cbRect && (cbRect.width > 0 || cbRect.height > 0));
+
+    const minLeft = Math.ceil(hasMeasuredCb ? Math.max(vvMinLeft, cbRect!.left + margin) : vvMinLeft);
+    const maxRight = Math.max(
+      minLeft,
+      Math.floor(hasMeasuredCb ? Math.min(vvMaxRight, cbRect!.right - margin) : vvMaxRight),
+    );
+    const minTop = Math.ceil(hasMeasuredCb ? Math.max(vvMinTop, cbRect!.top + margin) : vvMinTop);
+    const maxBottom = Math.max(
+      minTop,
+      Math.floor(hasMeasuredCb ? Math.min(vvMaxBottom, cbRect!.bottom - margin) : vvMaxBottom),
+    );
+
+    // Dismiss tooltip cleanly if scrolling moves the anchor completely outside visible bounds
+    if (scrollEvent) {
+      if (
+        wRect.bottom < minTop ||
+        wRect.top > maxBottom ||
+        wRect.right < minLeft ||
+        wRect.left > maxRight
+      ) {
+        dismissTip();
+        return;
+      }
+      const scrollTarget = scrollEvent.target instanceof HTMLElement ? scrollEvent.target : null;
+      if (scrollTarget && scrollTarget.contains(wrap)) {
+        const sr = scrollTarget.getBoundingClientRect();
+        if (
+          (sr.width > 0 || sr.height > 0) &&
+          (wRect.bottom < sr.top || wRect.top > sr.bottom || wRect.right < sr.left || wRect.left > sr.right)
+        ) {
+          dismissTip();
+          return;
+        }
+      }
+    }
+
+    const availWidth = Math.max(0, maxRight - minLeft);
+    const maxTipW = Math.floor(Math.max(120, Math.min(260, availWidth)));
+    const tRect = tip.getBoundingClientRect();
+    const tipW =
+      tRect.width > 0
+        ? Math.min(Math.ceil(tRect.width), maxTipW)
+        : Math.min(maxTipW, Math.max(120, reason.length * 11 + 18));
+    const tipH = tRect.height > 0 ? Math.ceil(tRect.height) : 32;
+
+    const maxLeft = Math.max(minLeft, Math.floor(maxRight - tipW));
+    const centeredLeft = wRect.left + wRect.width / 2 - tipW / 2;
+    const clampedLeft = Math.floor(Math.max(minLeft, Math.min(centeredLeft, maxLeft)));
+
+    const maxTop = Math.max(minTop, Math.floor(maxBottom - tipH));
+    const preferAbove = wRect.top - gap - tipH;
+    const preferBelow = wRect.bottom + gap;
+    const rawTop =
+      preferAbove >= minTop
+        ? preferAbove
+        : preferBelow + tipH <= maxBottom
+          ? preferBelow
+          : preferBelow <= maxTop
+            ? preferBelow
+            : Math.max(minTop, Math.min(preferAbove, maxTop));
+    const clampedTop = Math.floor(Math.max(minTop, Math.min(rawTop, maxTop)));
+
+    const cbOffsetLeft = cbRect ? Math.round(cbRect.left) : 0;
+    const cbOffsetTop = cbRect ? Math.round(cbRect.top) : 0;
+    const nextLeft = clampedLeft - cbOffsetLeft;
+    const nextTop = clampedTop - cbOffsetTop;
+    const nextMaxWidth = hasMeasuredCb || maxTipW < 260 ? maxTipW : undefined;
+
+    setTipPos((prev) =>
+      prev &&
+      Math.abs(prev.left - nextLeft) < 0.5 &&
+      Math.abs(prev.top - nextTop) < 0.5 &&
+      prev.maxWidth === nextMaxWidth
+        ? prev
+        : { left: nextLeft, top: nextTop, maxWidth: nextMaxWidth },
+    );
+  };
+
+  useLayoutEffect(() => {
+    if (!touchVisible || !reason || typeof window === 'undefined') {
+      setTipPos(null);
+      return;
+    }
+    computeTipPosition();
+    const onScroll = (e: Event) => computeTipPosition(e);
+    const onResize = () => computeTipPosition();
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && wrapRef.current?.contains(target)) return;
+      dismissTip();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dismissTip();
+      }
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, onResize);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, onResize);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [touchVisible, reason]);
+
+  const hasTipPos = Boolean(tipPos);
+  useLayoutEffect(() => {
+    if (!touchVisible || !hasTipPos || !reason) return;
+    computeTipPosition();
+  }, [touchVisible, hasTipPos, reason]);
+
   if (!disabled || !reason) {
     return <>{children}</>;
   }
 
   return (
     <span
+      ref={wrapRef}
       className={`cc-disabled-hint-wrap${className ? ` ${className}` : ''}`}
       data-tip={reason}
       onClick={(e) => {
@@ -278,7 +468,22 @@ export function DisabledHint({
     >
       {children}
       {touchVisible && (
-        <span className="cc-disabled-touch-tip" role="status" aria-live="polite">
+        <span
+          ref={tipRef}
+          className={`cc-disabled-touch-tip${tipPos ? ' is-fixed-clamped' : ''}`}
+          role="status"
+          aria-live="polite"
+          data-escape-trap="true"
+          style={
+            tipPos
+              ? {
+                  left: tipPos.left,
+                  top: tipPos.top,
+                  ...(tipPos.maxWidth !== undefined ? { maxWidth: tipPos.maxWidth } : {}),
+                }
+              : undefined
+          }
+        >
           {reason}
         </span>
       )}
@@ -424,31 +629,74 @@ export function StudioSelect({
     const vv = window.visualViewport;
     const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
     const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+    const offsetLeft = vv ? Math.round(vv.offsetLeft) : 0;
     const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
     const margin = 8;
     const availW = Math.max(120, vw - margin * 2);
     const minWidth = Math.min(availW, Math.max(rect.width, isSearchEnabled ? 220 : 168));
     const maxWidth = Math.min(availW, Math.max(minWidth, isSearchEnabled ? 440 : 340));
     const estimatedW = isSearchEnabled ? maxWidth : minWidth;
-    const measuredW = menuRef.current ? Math.min(maxWidth, Math.max(minWidth, Math.ceil(menuRef.current.getBoundingClientRect().width))) : estimatedW;
-    const left = Math.max(margin, Math.min(rect.left, vw - measuredW - margin));
+    const measuredW = menuRef.current
+      ? Math.min(maxWidth, Math.max(minWidth, Math.ceil(menuRef.current.getBoundingClientRect().width)))
+      : estimatedW;
+    const minLeft = offsetLeft + margin;
+    const maxLeft = Math.max(minLeft, offsetLeft + vw - measuredW - margin);
+    const left = Math.max(minLeft, Math.min(rect.left, maxLeft));
+
     const visibleTop = offsetTop + margin;
     const visibleBottom = offsetTop + vh - margin;
-    const spaceBelow = Math.max(0, visibleBottom - rect.bottom - 4);
-    const spaceAbove = Math.max(0, rect.top - visibleTop - 4);
+    const fullVisualH = Math.max(0, visibleBottom - visibleTop);
+    const capH = isSearchEnabled ? 360 : 280;
+    const anchorTopDown = Math.max(visibleTop, rect.bottom + 4);
+    const anchorBottomUp = Math.min(visibleBottom, rect.top - 4);
+    const spaceBelow = Math.floor(Math.max(0, visibleBottom - anchorTopDown));
+    const spaceAbove = Math.floor(Math.max(0, anchorBottomUp - visibleTop));
     const openUp = spaceBelow < (isSearchEnabled ? 220 : 180) && spaceAbove > spaceBelow;
-    const rawAvail = Math.floor(openUp ? spaceAbove : spaceBelow);
-    const maxHeight = Math.min(isSearchEnabled ? 360 : 280, Math.max(isSearchEnabled ? 140 : 48, rawAvail));
-    const nextPos: {
+    const rawAvail = openUp ? spaceAbove : spaceBelow;
+    const minUsableH = isSearchEnabled ? 96 : 48;
+
+    let nextPos: {
       left: number;
       minWidth: number;
       maxWidth: number;
       top?: number;
       bottom?: number;
       maxHeight: number;
-    } = openUp
-      ? { left, minWidth, maxWidth, bottom: (window.innerHeight || vh) - rect.top + 4, maxHeight }
-      : { left, minWidth, maxWidth, top: rect.bottom + 4, maxHeight };
+    };
+
+    if (rawAvail >= minUsableH) {
+      const maxHeight = Math.min(capH, rawAvail);
+      if (openUp) {
+        const layoutH = window.innerHeight || offsetTop + vh;
+        nextPos = {
+          left,
+          minWidth,
+          maxWidth,
+          bottom: Math.max(0, layoutH - anchorBottomUp),
+          maxHeight,
+        };
+      } else {
+        nextPos = {
+          left,
+          minWidth,
+          maxWidth,
+          top: anchorTopDown,
+          maxHeight,
+        };
+      }
+    } else {
+      // Both above and below are cramped (e.g. tight mobile virtual keyboard): stay strictly inside visualViewport bounds
+      const maxHeight = Math.min(capH, fullVisualH);
+      const top = Math.max(visibleTop, Math.min(rect.bottom + 4, visibleBottom - maxHeight));
+      nextPos = {
+        left,
+        minWidth,
+        maxWidth,
+        top,
+        maxHeight,
+      };
+    }
+
     setMenuPos((prev) => {
       if (
         prev &&
@@ -495,25 +743,53 @@ export function StudioSelect({
     setHighlightIdx(activeIdx >= 0 ? activeIdx : (enabledIndices[0] ?? -1));
   }, [open]);
 
-  // Re-clamp menu horizontal position once actual menu width is rendered
+  // Re-clamp menu horizontal & vertical bounds inside visualViewport once actual menu size is rendered
   const hasMenuPos = Boolean(menuPos);
   useLayoutEffect(() => {
     if (!open || !hasMenuPos || !menuRef.current || !triggerRef.current || typeof window === 'undefined') return;
     const vv = window.visualViewport;
     const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
+    const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
+    const offsetLeft = vv ? Math.round(vv.offsetLeft) : 0;
+    const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
     const margin = 8;
     const maxAllowedW = Math.max(120, vw - margin * 2);
+    const maxAllowedH = Math.max(0, vh - margin * 2);
     const mRect = menuRef.current.getBoundingClientRect();
     const tRect = triggerRef.current.getBoundingClientRect();
-    if (mRect.width > 0) {
-      const effectiveW = Math.min(Math.ceil(mRect.width), maxAllowedW);
-      const clampedLeft = Math.max(margin, Math.min(tRect.left, vw - effectiveW - margin));
-      setMenuPos((prev) =>
-        prev && (Math.abs(prev.left - clampedLeft) > 1 || prev.maxWidth > maxAllowedW)
-          ? { ...prev, left: clampedLeft, maxWidth: Math.min(prev.maxWidth, maxAllowedW) }
-          : prev,
-      );
-    }
+    setMenuPos((prev) => {
+      if (!prev) return prev;
+      let nextLeft = prev.left;
+      const nextMaxW = Math.min(prev.maxWidth, maxAllowedW);
+      if (mRect.width > 0) {
+        const effectiveW = Math.min(Math.ceil(mRect.width), maxAllowedW);
+        const minLeft = offsetLeft + margin;
+        const maxLeft = Math.max(minLeft, offsetLeft + vw - effectiveW - margin);
+        nextLeft = Math.max(minLeft, Math.min(tRect.left, maxLeft));
+      }
+      const nextMaxH = Math.min(prev.maxHeight, maxAllowedH);
+      let nextTop = prev.top;
+      if (nextTop !== undefined) {
+        const minTop = offsetTop + margin;
+        const maxTop = Math.max(minTop, offsetTop + vh - nextMaxH - margin);
+        nextTop = Math.max(minTop, Math.min(nextTop, maxTop));
+      }
+      if (
+        Math.abs(prev.left - nextLeft) <= 1 &&
+        prev.maxWidth === nextMaxW &&
+        prev.maxHeight === nextMaxH &&
+        prev.top === nextTop
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        left: nextLeft,
+        maxWidth: nextMaxW,
+        maxHeight: nextMaxH,
+        ...(nextTop !== undefined ? { top: nextTop } : {}),
+      };
+    });
   }, [open, hasMenuPos, visibleOptions.length, searchQuery]);
 
   // Re-clamp highlightIdx whenever dynamic or filtered options change while menu is open
@@ -754,7 +1030,7 @@ export function StudioSelect({
         const isSelected = opt.value === value;
         const isHighlighted = idx === highlightIdx;
         return (
-          <div key={`${opt.group ?? ''}:${opt.value}:${idx}`}>
+          <Fragment key={`${opt.group ?? ''}:${opt.value}:${idx}`}>
             {showGroupHeader && (
               <div className="cc-studio-select-group" role="presentation">
                 {opt.group}
@@ -769,15 +1045,15 @@ export function StudioSelect({
               disabled={opt.disabled}
               className={`cc-studio-select-opt ${isSelected ? 'selected' : ''} ${isHighlighted ? 'highlighted' : ''} ${opt.mono || mono ? 'mono' : ''}`}
               onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => {
-                if (!opt.disabled) setHighlightIdx(idx);
+              onPointerEnter={(e) => {
+                if (e.pointerType === 'mouse' && !opt.disabled) setHighlightIdx(idx);
               }}
               onClick={() => commitOption(opt)}
             >
               <span className="cc-studio-select-opt-label">{opt.label}</span>
               {isSelected && <CheckIcon size={12} className="cc-studio-select-opt-check" />}
             </button>
-          </div>
+          </Fragment>
         );
       })
     );
@@ -786,9 +1062,9 @@ export function StudioSelect({
     open && menuPos ? (
       <div
         ref={menuRef}
-        id={listboxId}
-        role="listbox"
-        aria-label={ariaLabel}
+        id={isSearchEnabled ? undefined : listboxId}
+        role={isSearchEnabled ? undefined : 'listbox'}
+        aria-label={isSearchEnabled ? undefined : ariaLabel}
         className={`cc-studio-select-menu${isSearchEnabled ? ' is-searchable' : ''}`}
         style={{
           left: menuPos.left,
@@ -806,6 +1082,11 @@ export function StudioSelect({
               <input
                 ref={searchInputRef}
                 type="text"
+                role="combobox"
+                aria-expanded={open}
+                aria-autocomplete="list"
+                aria-controls={listboxId}
+                aria-activedescendant={activeDescId}
                 className="cc-studio-select-search-input"
                 value={searchQuery}
                 placeholder={searchPlaceholder}
@@ -834,7 +1115,9 @@ export function StudioSelect({
                 {searchQuery.trim() ? `${visibleOptions.length}/${options.length}` : `${options.length}`}
               </span>
             </div>
-            <div className="cc-studio-select-list">{renderedOptions}</div>
+            <div id={listboxId} role="listbox" aria-label={ariaLabel} className="cc-studio-select-list">
+              {renderedOptions}
+            </div>
           </>
         ) : (
           renderedOptions

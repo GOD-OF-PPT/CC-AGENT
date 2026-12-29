@@ -136,6 +136,8 @@ function formatClock(iso: string | null | undefined): string {
   return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
+const MAX_DESKTOP_HOST_NOTIFICATIONS = 3;
+
 interface HostOfflineNotificationsProps {
   notifications: readonly HostNotificationItem[];
   onDismiss: (item: HostNotificationItem) => void;
@@ -161,11 +163,12 @@ export function HostOfflineNotifications({
         className="v3-host-notify-stack is-compact-banner"
         role="region"
         aria-label="远端主机状态通知"
-        aria-live="assertive"
       >
         <div
           className={`v3-host-notify-card v3-host-notify-compact ${isOffline ? 'is-offline' : 'is-recovered'}`}
           role={isOffline ? 'alert' : 'status'}
+          aria-live={isOffline ? 'assertive' : 'polite'}
+          aria-atomic="true"
           data-host-notify-kind={isOffline ? 'offline' : 'recovered'}
         >
           <div className="v3-host-notify-icon" aria-hidden="true">
@@ -180,18 +183,26 @@ export function HostOfflineNotifications({
                 onOpenHostSettings();
               }}
             >
-              <strong className="v5-notify-compact-title">远端主机已掉线</strong>
-              <span className="v5-notify-compact-host mono">
-                {offlineItems.length > 1
-                  ? `${offlineItems.length} 台 · ${primary.hostName}…`
-                  : primary.hostName}
+              <span className="v5-notify-compact-copy">
+                <strong className="v5-notify-compact-title">远端主机已掉线</strong>
+                <span className="v5-notify-compact-host mono">
+                  {offlineItems.length > 1
+                    ? `${offlineItems.length} 台 · ${primary.hostName}…`
+                    : primary.hostName}
+                </span>
               </span>
-              <ChevronRightIcon size={12} className="v5-notify-compact-chev" />
+              <ChevronRightIcon size={12} className="v5-notify-compact-chev" aria-hidden="true" />
             </button>
           ) : (
             <div className="v5-notify-compact-body is-static">
-              <strong className="v5-notify-compact-title">远端主机已恢复</strong>
-              <span className="v5-notify-compact-host mono">{primary.hostName}</span>
+              <span className="v5-notify-compact-copy">
+                <strong className="v5-notify-compact-title">远端主机已恢复</strong>
+                <span className="v5-notify-compact-host mono">
+                  {notifications.length > 1
+                    ? `${notifications.length} 台 · ${primary.hostName}…`
+                    : primary.hostName}
+                </span>
+              </span>
             </div>
           )}
           <button
@@ -210,14 +221,24 @@ export function HostOfflineNotifications({
     );
   }
 
+  const prioritized =
+    notifications.length > MAX_DESKTOP_HOST_NOTIFICATIONS
+      ? [
+          ...notifications.filter((n) => n.kind === 'offline'),
+          ...notifications.filter((n) => n.kind !== 'offline'),
+        ]
+      : notifications;
+  const visibleItems = prioritized.slice(0, MAX_DESKTOP_HOST_NOTIFICATIONS);
+  const hiddenItems = prioritized.slice(MAX_DESKTOP_HOST_NOTIFICATIONS);
+  const hiddenOfflineCount = hiddenItems.filter((n) => n.kind === 'offline').length;
+
   return (
     <div
       className="v3-host-notify-stack"
       role="region"
       aria-label="远端主机状态通知"
-      aria-live="assertive"
     >
-      {notifications.map((item) => {
+      {visibleItems.map((item) => {
         const isOffline = item.kind === 'offline';
         const timeStr = formatClock(item.detectedAt);
         return (
@@ -225,6 +246,8 @@ export function HostOfflineNotifications({
             key={item.id}
             className={`v3-host-notify-card ${isOffline ? 'is-offline' : 'is-recovered'}`}
             role={isOffline ? 'alert' : 'status'}
+            aria-live={isOffline ? 'assertive' : 'polite'}
+            aria-atomic="true"
             data-host-notify-kind={item.kind}
           >
             <div className="v3-host-notify-icon" aria-hidden="true">
@@ -268,6 +291,37 @@ export function HostOfflineNotifications({
           </div>
         );
       })}
+      {hiddenItems.length > 0 && (
+        <div
+          className="v3-host-notify-overflow"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          <span className="v3-host-notify-overflow-text">
+            还有 {hiddenItems.length} 条主机通知
+            {hiddenOfflineCount > 0 ? `（含 ${hiddenOfflineCount} 条离线）` : ''}
+          </span>
+          <div className="v3-host-notify-overflow-actions">
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={onOpenHostSettings}
+            >
+              查看全部
+            </button>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => {
+                for (const item of notifications) onDismiss(item);
+              }}
+            >
+              全部关闭
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

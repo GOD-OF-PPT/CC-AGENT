@@ -5,12 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   tasksApi,
   teamsApi,
+  usageApi,
   workflowsApi,
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
   type QuotaStateItem,
+  type RoleBindingItem,
   type StoredHarnessCatalogItem,
+  type SubscriptionQuotaDashboardResponse,
   type TaskItem,
 } from '../../lib/api';
 import { inferModelEffortLadder, resolveChannelModels } from '../../lib/modelCatalog';
@@ -190,6 +193,9 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
       ],
     });
     vi.spyOn(workflowsApi, 'listRuns').mockResolvedValue({ items: [] });
+    vi.spyOn(usageApi, 'subscriptions').mockResolvedValue({
+      items: [],
+    } as unknown as SubscriptionQuotaDashboardResponse);
     vi.spyOn(teamsApi, 'list').mockResolvedValue({
       items: [
         {
@@ -1162,5 +1168,960 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
       window.removeEventListener('keydown', onWinKey);
       act(() => root.unmount());
     }
+  });
+
+  it('persists per-step model orchestration edits (including same-role step divergence, cleared empty fallbacks, and advanced prompt) across unmount/remount, and supports syncing to active team & dirty scenario guard', async () => {
+    let storedPirfSteps = [
+      { name: '规划', role: 'orchestrator', harness: 'claude' as const, model: 'opus', effort: 'high', permissionLevel: 'read_only' as const, promptTemplate: '{{task_goal}}', outputArtifact: 'plan.md' },
+      { name: '实现', role: 'implementer', harness: 'codex' as const, model: 'gpt-5.4', effort: 'xhigh', permissionLevel: 'auto_in_worktree' as const, promptTemplate: '{{plan}}' },
+      { name: '审查', role: 'reviewer', harness: 'claude' as const, model: 'opus', effort: 'high', permissionLevel: 'read_only' as const, promptTemplate: '{{diff_summary}}', outputArtifact: 'review.md', reviewGate: true },
+      { name: '修复', role: 'implementer', harness: 'codex' as const, model: 'gpt-5.4', effort: 'xhigh', permissionLevel: 'auto_in_worktree' as const, promptTemplate: '{{review}}', loopBackToStep: 2, maxLoops: 3 },
+    ];
+    const factoryPirfSteps = storedPirfSteps.map((s) => ({ ...s }));
+
+    vi.spyOn(workflowsApi, 'list').mockImplementation(async () => ({
+      items: [
+        {
+          id: 'wf_builtin_pirf',
+          slug: 'builtin-plan-impl-review-fix',
+          name: '规划 → 实现 → 审查 → 修复（循环）',
+          description: '标准多 Agent 流水线',
+          isBuiltin: true,
+          updatedAt: NOW_ISO,
+          steps: storedPirfSteps.map((s) => ({ ...s })),
+        },
+        {
+          id: 'wf_builtin_audit',
+          slug: 'builtin-readonly-code-audit',
+          name: '只读代码审查（架构规范 + 边界安全）',
+          description: '纯只读双模型代码审计',
+          isBuiltin: true,
+          updatedAt: NOW_ISO,
+          steps: [
+            { name: '架构审查', role: 'reviewer', harness: 'claude', model: 'opus', effort: 'high', permissionLevel: 'read_only', promptTemplate: '{{task_goal}}', outputArtifact: 'plan.md' },
+            { name: '边界终审', role: 'orchestrator', harness: 'codex', model: 'gpt-5.4', effort: 'high', permissionLevel: 'read_only', promptTemplate: '{{plan}}', outputArtifact: 'review.md' },
+          ],
+        },
+      ],
+    }));
+
+    vi.spyOn(teamsApi, 'list').mockResolvedValue({
+      items: [
+        {
+          id: 'tpl_default_coding_team',
+          slug: 'default-coding-team',
+          name: '默认编码团队',
+          description: '5 角色模板',
+          isDefault: true,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+          roles: [
+            {
+              role: 'orchestrator',
+              label: '编排者',
+              harness: 'claude',
+              channelId: null,
+              model: 'opus',
+              effort: 'high',
+              permissionLevel: 'auto_in_worktree',
+              fallbacks: [{ harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' }],
+            },
+            {
+              role: 'implementer',
+              label: '实施者',
+              harness: 'claude',
+              channelId: 'ch_deepseek',
+              model: 'deepseek-reasoner',
+              effort: 'high',
+              permissionLevel: 'auto_in_worktree',
+              fallbacks: [{ harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' }],
+            },
+            {
+              role: 'reviewer',
+              label: '审查者',
+              harness: 'codex',
+              channelId: null,
+              model: 'gpt-5.4',
+              effort: 'high',
+              permissionLevel: 'read_only',
+              fallbacks: [],
+            },
+          ],
+        },
+      ],
+    });
+
+    const saveStepsSpy = vi
+      .spyOn(workflowsApi as unknown as { saveSteps: (id: string, body: { steps: typeof storedPirfSteps }) => Promise<unknown> }, 'saveSteps')
+      .mockImplementation(async (_id, body) => {
+        storedPirfSteps = body.steps.map((s) => ({ ...s, pinnedExecutor: true }));
+        return {
+          id: 'wf_builtin_pirf',
+          slug: 'builtin-plan-impl-review-fix',
+          name: '规划 → 实现 → 审查 → 修复（循环）',
+          description: '标准多 Agent 流水线',
+          isBuiltin: true,
+          updatedAt: NOW_ISO,
+          steps: storedPirfSteps,
+        };
+      });
+
+    const resetStepsSpy = vi
+      .spyOn(workflowsApi as unknown as { resetSteps: (id: string) => Promise<unknown> }, 'resetSteps')
+      .mockImplementation(async () => {
+        storedPirfSteps = factoryPirfSteps.map((s) => ({ ...s }));
+        return {
+          id: 'wf_builtin_pirf',
+          slug: 'builtin-plan-impl-review-fix',
+          name: '规划 → 实现 → 审查 → 修复（循环）',
+          description: '标准多 Agent 流水线',
+          isBuiltin: true,
+          updatedAt: NOW_ISO,
+          steps: storedPirfSteps,
+        };
+      });
+
+    const onDirtyChange = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[MOCK_PROJECT]}
+          hosts={[MOCK_HOST]}
+          modelCatalogs={MOCK_CATALOGS}
+          modelChannels={[MOCK_CHANNEL]}
+          onOpenTask={vi.fn()}
+          {...({ onDirtyChange } as Record<string, unknown>)}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Change Step 1 (规划) model opus -> sonnet, clear its inherited fallback chain (#1 codex / gpt-5.4), and customize Prompt
+    const step1ModelTrigger = container.querySelector('button[aria-label="步骤 1 规划 模型"]') as HTMLButtonElement;
+    await act(async () => {
+      step1ModelTrigger.click();
+    });
+    const sonnetOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('sonnet'),
+    ) as HTMLElement;
+    await act(async () => {
+      sonnetOpt.click();
+    });
+
+    const step0Card = container.querySelector('[data-testid="workflow-step-0"]')!;
+    const removeFbBtn = step0Card.querySelector('button[aria-label="移除步骤备选 gpt-5.4"]') as HTMLButtonElement;
+    expect(removeFbBtn).toBeTruthy();
+    await act(async () => {
+      removeFbBtn.click();
+    });
+    expect(step0Card.textContent).not.toContain('#1 codex / gpt-5.4');
+
+    const advBtn = Array.from(step0Card.querySelectorAll('button')).find((b) => b.textContent === '高级') as HTMLButtonElement;
+    await act(async () => {
+      advBtn.click();
+    });
+    const promptArea = step0Card.querySelector('textarea[aria-label="步骤 1 规划 Prompt 模板"]') as HTMLTextAreaElement;
+    await act(async () => {
+      setTextareaValue(promptArea, '自定义规划提示词：{{task_goal}}');
+    });
+
+    // 2. Diverge Step 4 (修复, role=implementer) to built-in Codex / gpt-5.3-codex while Step 2 (实现, role=implementer) stays on DeepSeek 中转
+    const step4SrcTrigger = container.querySelector('button[aria-label="步骤 4 修复 执行器或渠道"]') as HTMLButtonElement;
+    await act(async () => {
+      step4SrcTrigger.click();
+    });
+    const codexSrcOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('Codex'),
+    ) as HTMLElement;
+    await act(async () => {
+      codexSrcOpt.click();
+    });
+    const step4ModelTrigger = container.querySelector('button[aria-label="步骤 4 修复 模型"]') as HTMLButtonElement;
+    await act(async () => {
+      step4ModelTrigger.click();
+    });
+    const codex53Opt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('gpt-5.3-codex'),
+    ) as HTMLElement;
+    await act(async () => {
+      codex53Opt.click();
+    });
+
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    // 3. Clicking another scenario card while dirty opens inline switch guard instead of losing edits
+    const auditScenarioTab = Array.from(container.querySelectorAll('button.cc-wf-scenario-card')).find((b) =>
+      b.textContent?.includes('只读代码审查'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      auditScenarioTab.click();
+    });
+    expect(container.querySelector('[data-testid="workflow-scenario-switch-confirm"]')).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-testid="workflow-scenario-switch-confirm"]')).toBeNull();
+
+    // 4. Click 保存步骤编排 directly on Card 2 ("2. 步骤模型编排")
+    const saveOrchBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存步骤编排'),
+    ) as HTMLButtonElement;
+    expect(saveOrchBtn).toBeTruthy();
+    await act(async () => {
+      saveOrchBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(saveStepsSpy).toHaveBeenCalledWith(
+      'wf_builtin_pirf',
+      expect.objectContaining({
+        steps: expect.arrayContaining([
+          expect.objectContaining({
+            name: '规划',
+            model: 'sonnet',
+            fallbacks: [],
+            promptTemplate: '自定义规划提示词：{{task_goal}}',
+          }),
+          expect.objectContaining({
+            name: '实现',
+            channelId: 'ch_deepseek',
+            model: 'deepseek-reasoner',
+          }),
+          expect.objectContaining({
+            name: '修复',
+            harness: 'codex',
+            channelId: null,
+            model: 'gpt-5.3-codex',
+          }),
+        ]),
+      }),
+    );
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    // 5. Unmount & remount <WorkflowPage /> (simulating closing 工作流 TAB and reopening) -> all saved per-step edits survive intact!
+    act(() => root.unmount());
+    container.innerHTML = '';
+    root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[MOCK_PROJECT]}
+          hosts={[MOCK_HOST]}
+          modelCatalogs={MOCK_CATALOGS}
+          modelChannels={[MOCK_CHANNEL]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const remountStep0 = container.querySelector('[data-testid="workflow-step-0"]')!;
+    const remountStep1 = container.querySelector('[data-testid="workflow-step-1"]')!;
+    const remountStep3 = container.querySelector('[data-testid="workflow-step-3"]')!;
+    expect(remountStep0.textContent).toContain('sonnet');
+    expect(remountStep0.textContent).not.toContain('#1 codex / gpt-5.4');
+    expect(remountStep1.textContent).toContain('DeepSeek 中转');
+    expect(remountStep3.textContent).toContain('gpt-5.3-codex');
+
+    // 6. Click 恢复模板默认 -> calls resetSteps and re-inherits 默认编码团队
+    const resetDefaultBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('恢复模板默认'),
+    ) as HTMLButtonElement;
+    expect(resetDefaultBtn).toBeTruthy();
+    await act(async () => {
+      resetDefaultBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(resetStepsSpy).toHaveBeenCalledWith('wf_builtin_pirf');
+    expect(container.querySelector('[data-testid="workflow-step-0"]')!.textContent).toContain('opus');
+    expect(container.querySelector('[data-testid="workflow-step-3"]')!.textContent).toContain('DeepSeek 中转');
+
+    act(() => root.unmount());
+  });
+
+  it('enumerates per-host native subscriptions (Windows + macOS), cross-host Factory Droid subscription accounts, and custom channels matching 订阅额度, with 1-click sibling project switch', async () => {
+    const winHost: HostItem = {
+      ...MOCK_HOST,
+      id: 'hst_win',
+      name: 'DESKTOP-Q6CO5U9',
+      os: 'windows',
+      capabilities: ['channels.custom', 'channels.bridge', 'channels.probe', 'channels.factory_subscription', 'mcp.inject'],
+      clis: [
+        { kind: 'claude', installed: true, version: '2.1.0' },
+        { kind: 'codex', installed: true, version: '0.162.1' },
+        { kind: 'droid', installed: true, version: '1.42.0' },
+        { kind: 'antigravity', installed: true, version: '1.6.4' },
+      ],
+    };
+    const macHost: HostItem = {
+      ...MOCK_HOST,
+      id: 'hst_mac',
+      name: 'MAC-DEV',
+      os: 'darwin',
+      capabilities: ['channels.custom', 'channels.bridge', 'channels.probe', 'channels.factory_subscription', 'mcp.inject'],
+      clis: [
+        { kind: 'claude', installed: true, version: '2.1.0' },
+        { kind: 'codex', installed: true, version: '0.171.0' },
+        { kind: 'droid', installed: true, version: '0.228.0' },
+        { kind: 'antigravity', installed: true, version: '1.6.4' },
+        { kind: 'dsh', installed: false, version: '' },
+      ],
+    };
+    const winProject: ProjectItem = {
+      ...MOCK_PROJECT,
+      id: 'prj_cc_win',
+      hostId: 'hst_win',
+      name: 'cc-agent',
+      repoPath: 'E:/githome/cc-agent',
+    };
+    const macProject: ProjectItem = {
+      ...MOCK_PROJECT,
+      id: 'prj_cc_mac',
+      hostId: 'hst_mac',
+      name: 'CC-AGENT',
+      repoPath: '/Users/gordon/githome/CC-AGENT',
+    };
+    const droidSubHugo: ModelChannelItem = {
+      ...MOCK_CHANNEL,
+      id: 'ch_droid_hugo',
+      slug: 'droid-hugo',
+      name: 'Droid 订阅账号 hugo',
+      wireProtocol: 'factory_subscription',
+      carrierHarness: 'droid',
+      models: [{ id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', isDefault: true }],
+    };
+    const droidSubQq: ModelChannelItem = {
+      ...MOCK_CHANNEL,
+      id: 'ch_droid_qq',
+      slug: 'droid-qq',
+      name: 'Droid 订阅账号 qq',
+      wireProtocol: 'factory_subscription',
+      carrierHarness: 'droid',
+      models: [{ id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', isDefault: true }],
+    };
+    const hubChannel: ModelChannelItem = {
+      ...MOCK_CHANNEL,
+      id: 'ch_hub',
+      slug: 'hub',
+      name: 'hub',
+      wireProtocol: 'auto',
+      carrierHarness: 'codex',
+      models: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', isDefault: true }],
+    };
+    const multiHostCatalogs: StoredHarnessCatalogItem[] = [
+      ...MOCK_CATALOGS,
+      {
+        hostId: 'hst_win',
+        harness: 'antigravity',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [{ id: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', efforts: ['medium', 'high'], defaultEffort: 'high', isDefault: true }],
+        defaultModel: 'gemini-4-carbon',
+        defaultEffort: 'high',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+      {
+        hostId: 'hst_mac',
+        harness: 'antigravity',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [{ id: 'gemini-4-neon', displayName: 'Gemini 4 Neon', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high', isDefault: true }],
+        defaultModel: 'gemini-4-neon',
+        defaultEffort: 'high',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+      {
+        hostId: 'hst_mac',
+        harness: 'codex',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high', isDefault: true }],
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'high',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+    ];
+    const multiHostQuotas: QuotaStateItem[] = [
+      { id: 'q_win_codex', hostId: 'hst_win', harness: 'codex', modelKey: 'codex-account', usedPercent: 38, status: 'normal', resetAt: null, source: 'local_transcript', detail: { planType: 'prolite' }, updatedAt: NOW_ISO },
+      { id: 'q_mac_codex', hostId: 'hst_mac', harness: 'codex', modelKey: 'codex-account', usedPercent: 3, status: 'normal', resetAt: null, source: 'active_push', detail: { planType: 'prolite' }, updatedAt: NOW_ISO },
+      { id: 'q_win_ag_gem', hostId: 'hst_win', harness: 'antigravity', modelKey: 'gemini-models', usedPercent: 85, status: 'warning', resetAt: null, source: 'active_rpc', detail: {}, updatedAt: NOW_ISO },
+      { id: 'q_mac_ag_gem', hostId: 'hst_mac', harness: 'antigravity', modelKey: 'gemini-models', usedPercent: 20, status: 'normal', resetAt: null, source: 'active_rpc', detail: {}, updatedAt: NOW_ISO },
+      { id: 'q_droid_hugo', hostId: 'hst_win', harness: 'droid', modelKey: 'channel:ch_droid_hugo', usedPercent: 28, status: 'normal', resetAt: null, source: 'active_rpc', detail: {}, updatedAt: NOW_ISO },
+      { id: 'q_droid_qq', hostId: 'hst_win', harness: 'droid', modelKey: 'channel:ch_droid_qq', usedPercent: 75, status: 'normal', resetAt: null, source: 'active_rpc', detail: {}, updatedAt: NOW_ISO },
+    ];
+
+    vi.spyOn(usageApi, 'subscriptions').mockResolvedValue({
+      items: [
+        {
+          key: 'host:hst_win::native::codex',
+          scopeKey: 'host:hst_win::codex',
+          harness: 'codex',
+          channelId: null,
+          hostId: 'hst_win',
+          hostName: 'DESKTOP-Q6CO5U9',
+          title: 'OpenAI Codex',
+          planId: 'codex_prolite',
+          planLabel: 'ChatGPT Pro Lite ($100/月)',
+          planSource: 'telemetry_detected',
+          window5h: { supported: false, usedPercent: null, remainingPercent: null, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 38, remainingPercent: 62, status: 'normal' },
+          pools: [],
+        },
+        {
+          key: 'host:hst_mac::native::codex',
+          scopeKey: 'host:hst_mac::codex',
+          harness: 'codex',
+          channelId: null,
+          hostId: 'hst_mac',
+          hostName: 'MAC-DEV',
+          title: 'OpenAI Codex',
+          planId: 'codex_prolite',
+          planLabel: 'ChatGPT Pro Lite ($100/月)',
+          planSource: 'telemetry_detected',
+          window5h: { supported: false, usedPercent: null, remainingPercent: null, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 3, remainingPercent: 97, status: 'normal' },
+          pools: [],
+        },
+        {
+          key: 'host:hst_mac::native::antigravity',
+          scopeKey: 'host:hst_mac::antigravity',
+          harness: 'antigravity',
+          channelId: null,
+          hostId: 'hst_mac',
+          hostName: 'MAC-DEV',
+          title: 'Google Antigravity',
+          planId: 'agy_ultra',
+          planLabel: 'Google AI Ultra ($199.99/月)',
+          planSource: 'user_configured',
+          window5h: { supported: true, usedPercent: 20, remainingPercent: 80, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 20, remainingPercent: 80, status: 'normal' },
+          pools: [],
+        },
+        {
+          key: 'channel:ch_droid_hugo',
+          scopeKey: 'channel:ch_droid_hugo',
+          harness: 'droid',
+          channelId: 'ch_droid_hugo',
+          hostId: null,
+          hostName: null,
+          title: 'Factory Droid · Droid 订阅账号 hugo',
+          planId: 'droid_auto',
+          planLabel: '官方遥测直显',
+          planSource: 'unconfigured',
+          window5h: { supported: false, usedPercent: null, remainingPercent: null, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 28, remainingPercent: 72, status: 'normal' },
+          pools: [],
+        },
+      ],
+    } as unknown as SubscriptionQuotaDashboardResponse);
+
+    const saveStepsSpy = vi.spyOn(workflowsApi, 'saveSteps').mockImplementation(async (_id, body) => ({
+      id: 'wf_builtin_pirf',
+      slug: 'builtin-plan-impl-review-fix',
+      name: '规划 → 实现 → 审查 → 修复（循环）',
+      description: '标准多 Agent 流水线',
+      isBuiltin: true,
+      updatedAt: NOW_ISO,
+      steps: body.steps,
+    }));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[winProject, macProject]}
+          hosts={[winHost, macHost]}
+          quotas={multiHostQuotas}
+          modelCatalogs={multiHostCatalogs}
+          modelChannels={[droidSubHugo, droidSubQq, hubChannel]}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Open Step 1 subscription selector and verify full multi-host + shared Droid + custom channel groups
+    const step1SrcBtn = container.querySelector(
+      'button[aria-label="步骤 1 规划 执行器或渠道"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      step1SrcBtn.click();
+    });
+
+    const menuText = document.body.querySelector('.cc-studio-select-menu')?.textContent ?? '';
+    expect(menuText).toContain('本机原生订阅 · DESKTOP-Q6CO5U9 (Windows)');
+    expect(menuText).toContain('本机原生订阅 · MAC-DEV (macOS)');
+    expect(menuText).toContain('跨主机共享订阅渠道');
+    expect(menuText).toContain('自定义模型渠道');
+
+    const optLabels = Array.from(document.body.querySelectorAll('[role="option"]')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+    expect(optLabels.some((t) => t.includes('OpenAI Codex · DESKTOP-Q6CO5U9') && t.includes('62%'))).toBe(true);
+    expect(optLabels.some((t) => t.includes('OpenAI Codex · MAC-DEV') && t.includes('97%'))).toBe(true);
+    expect(optLabels.some((t) => t.includes('Google Antigravity · MAC-DEV'))).toBe(true);
+    expect(optLabels.some((t) => t.includes('Factory Droid · Droid 订阅账号 hugo'))).toBe(true);
+    expect(optLabels.some((t) => t.includes('Factory Droid · Droid 订阅账号 qq'))).toBe(true);
+    expect(optLabels.some((t) => t.includes('hub (codex)'))).toBe(true);
+    // Installed native Factory Droid on Windows/Mac remains selectable alongside cross-host shared Droid accounts
+    expect(optLabels.some((t) => t.startsWith('Factory Droid · DESKTOP-Q6CO5U9'))).toBe(true);
+    expect(optLabels.some((t) => t.startsWith('Factory Droid · MAC-DEV'))).toBe(true);
+
+    // Pick Google Antigravity · MAC-DEV on Step 1 -> loads MAC-DEV's gemini-4-neon & shows 1-click sibling project switch
+    const macAgOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+      (el) => el.textContent?.includes('Google Antigravity · MAC-DEV'),
+    ) as HTMLElement;
+    expect(macAgOpt).toBeTruthy();
+    await act(async () => {
+      macAgOpt.click();
+    });
+
+    const step0Card = container.querySelector('[data-testid="workflow-step-0"]')!;
+    expect(step0Card.textContent).toContain('gemini-4-neon');
+    expect(step0Card.textContent).toContain('MAC-DEV');
+
+    // Switch Step 2 (实现) to cross-host shared Droid 订阅账号 hugo
+    const step2SrcBtn = container.querySelector(
+      'button[aria-label="步骤 2 实现 执行器或渠道"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      step2SrcBtn.click();
+    });
+    const hugoOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find(
+      (el) => el.textContent?.includes('Factory Droid · Droid 订阅账号 hugo'),
+    ) as HTMLElement;
+    expect(hugoOpt).toBeTruthy();
+    await act(async () => {
+      hugoOpt.click();
+    });
+
+    // Save orchestration preserves hostId='hst_mac' on Step 1 and channelId='ch_droid_hugo' on Step 2
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存步骤编排'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+    });
+    expect(saveStepsSpy).toHaveBeenCalledWith(
+      'wf_builtin_pirf',
+      expect.objectContaining({
+        steps: expect.arrayContaining([
+          expect.objectContaining({
+            name: '规划',
+            hostId: 'hst_mac',
+            harness: 'antigravity',
+            model: 'gemini-4-neon',
+          }),
+          expect.objectContaining({
+            name: '实现',
+            channelId: 'ch_droid_hugo',
+            harness: 'droid',
+            model: 'claude-opus-5-5',
+          }),
+        ]),
+      }),
+    );
+
+    // 1-click sibling project switch aligns targetProject to MAC-DEV (CC-AGENT) and clears cross-host mismatch
+    const switchProjBtn = Array.from(step0Card.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('切换项目至 MAC-DEV（CC-AGENT）'),
+    ) as HTMLButtonElement;
+    expect(switchProjBtn).toBeTruthy();
+    await act(async () => {
+      switchProjBtn.click();
+    });
+    expect(step0Card.textContent).not.toContain('当前目标项目位于');
+
+    act(() => root.unmount());
+  });
+
+  it('persists 5-role subscription & model edits in 总控沟通会话 (orchestrator tab) even when Postgres JSONB reorders response keys, and enumerates full multi-host + native/shared Droid subscriptions', async () => {
+    const winHost: HostItem = {
+      ...MOCK_HOST,
+      id: 'hst_win',
+      name: 'DESKTOP-Q6CO5U9',
+      os: 'windows',
+      capabilities: ['channels.custom', 'channels.bridge', 'channels.probe', 'channels.factory_subscription', 'mcp.inject'],
+      clis: [
+        { kind: 'claude', installed: true, version: '2.1.0' },
+        { kind: 'codex', installed: true, version: '0.162.1' },
+        { kind: 'droid', installed: true, version: '1.42.0' },
+        { kind: 'antigravity', installed: true, version: '1.6.4' },
+      ],
+    };
+    const macHost: HostItem = {
+      ...MOCK_HOST,
+      id: 'hst_mac',
+      name: 'MAC-DEV',
+      os: 'darwin',
+      capabilities: ['channels.custom', 'channels.bridge', 'channels.probe', 'channels.factory_subscription', 'mcp.inject'],
+      clis: [
+        { kind: 'claude', installed: true, version: '2.1.0' },
+        { kind: 'codex', installed: true, version: '0.171.0' },
+        { kind: 'droid', installed: true, version: '0.228.0' },
+        { kind: 'antigravity', installed: true, version: '1.6.4' },
+      ],
+    };
+    const winProject: ProjectItem = {
+      ...MOCK_PROJECT,
+      id: 'prj_cc_win',
+      hostId: 'hst_win',
+      name: 'cc-agent',
+      repoPath: 'E:/githome/cc-agent',
+    };
+    const macProject: ProjectItem = {
+      ...MOCK_PROJECT,
+      id: 'prj_cc_mac',
+      hostId: 'hst_mac',
+      name: 'CC-AGENT',
+      repoPath: '/Users/gordon/githome/CC-AGENT',
+    };
+    const droidSubHugo: ModelChannelItem = {
+      ...MOCK_CHANNEL,
+      id: 'ch_droid_hugo',
+      slug: 'droid-hugo',
+      name: 'Droid 订阅账号 hugo',
+      wireProtocol: 'factory_subscription',
+      carrierHarness: 'droid',
+      models: [{ id: 'claude-opus-5-5', displayName: 'Claude Opus 5.5', isDefault: true }],
+    };
+    const droidSubQq: ModelChannelItem = {
+      ...MOCK_CHANNEL,
+      id: 'ch_droid_qq',
+      slug: 'droid-qq',
+      name: 'Droid 订阅账号 qq',
+      wireProtocol: 'factory_subscription',
+      carrierHarness: 'droid',
+      models: [{ id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6', isDefault: true }],
+    };
+    const hubChannel: ModelChannelItem = {
+      ...MOCK_CHANNEL,
+      id: 'ch_hub',
+      slug: 'hub',
+      name: 'hub',
+      wireProtocol: 'auto',
+      carrierHarness: 'codex',
+      models: [{ id: 'gpt-5.4', displayName: 'GPT-5.4', isDefault: true }],
+    };
+    const multiHostCatalogs: StoredHarnessCatalogItem[] = [
+      ...MOCK_CATALOGS,
+      {
+        hostId: 'hst_mac',
+        harness: 'antigravity',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [{ id: 'gemini-4-neon', displayName: 'Gemini 4 Neon', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high', isDefault: true }],
+        defaultModel: 'gemini-4-neon',
+        defaultEffort: 'high',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+      {
+        hostId: 'hst_mac',
+        harness: 'droid',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [{ id: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6', efforts: ['medium', 'high'], defaultEffort: 'high', isDefault: true }],
+        defaultModel: 'claude-sonnet-4-6',
+        defaultEffort: 'high',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+    ];
+
+    // Simulate PostgreSQL JSONB key ordering (keys sorted by length: role/hostId/label/model/effort/harness/channelId/fallbacks/permissionLevel)
+    const toPgJsonbRoleOrder = (r: RoleBindingItem): RoleBindingItem => ({
+      role: r.role,
+      label: r.label,
+      model: r.model,
+      effort: r.effort,
+      hostId: r.hostId ?? null,
+      harness: r.harness,
+      channelId: r.channelId ?? null,
+      fallbacks: (r.fallbacks ?? []).map((f) => ({
+        model: f.model,
+        effort: f.effort ?? 'high',
+        hostId: f.hostId ?? undefined,
+        harness: f.harness,
+        channelId: f.channelId ?? null,
+      })),
+      permissionLevel: r.permissionLevel,
+    });
+
+    let storedRoles = [
+      toPgJsonbRoleOrder({ role: 'orchestrator', label: '编排者', harness: 'claude', channelId: null, model: 'opus', effort: 'high', permissionLevel: 'auto_in_worktree', fallbacks: [] }),
+      toPgJsonbRoleOrder({ role: 'designer', label: '设计者', harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high', permissionLevel: 'auto_in_worktree', fallbacks: [] }),
+      toPgJsonbRoleOrder({ role: 'implementer', label: '实施者', harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'xhigh', permissionLevel: 'auto_in_worktree', fallbacks: [] }),
+      toPgJsonbRoleOrder({ role: 'reviewer', label: '审查者', harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high', permissionLevel: 'read_only', fallbacks: [] }),
+      toPgJsonbRoleOrder({ role: 'supervisor', label: '监督者', harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high', permissionLevel: 'read_only', fallbacks: [] }),
+    ];
+
+    vi.spyOn(teamsApi, 'list').mockImplementation(async () => ({
+      items: [
+        {
+          id: 'tpl_default_coding_team',
+          slug: 'default-coding-team',
+          name: '默认编码团队',
+          description: '5 角色标准协同团队',
+          isDefault: true,
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+          roles: storedRoles.map((r) => toPgJsonbRoleOrder(r)),
+        },
+      ],
+    }));
+
+    const updateTeamSpy = vi.spyOn(teamsApi, 'update').mockImplementation(async (_id, body) => {
+      if (body.roles) {
+        storedRoles = body.roles.map((r) => toPgJsonbRoleOrder(r));
+      }
+      return {
+        id: 'tpl_default_coding_team',
+        slug: 'default-coding-team',
+        name: '默认编码团队',
+        description: '5 角色标准协同团队',
+        isDefault: true,
+        createdAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+        roles: storedRoles.map((r) => toPgJsonbRoleOrder(r)),
+      };
+    });
+
+    vi.spyOn(usageApi, 'subscriptions').mockResolvedValue({
+      items: [
+        {
+          key: 'host:hst_win::native::codex',
+          scopeKey: 'host:hst_win::codex',
+          harness: 'codex',
+          channelId: null,
+          hostId: 'hst_win',
+          hostName: 'DESKTOP-Q6CO5U9',
+          title: 'OpenAI Codex',
+          planId: 'codex_prolite',
+          planLabel: 'ChatGPT Pro Lite ($100/月)',
+          planSource: 'telemetry_detected',
+          window5h: { supported: false, usedPercent: null, remainingPercent: null, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 38, remainingPercent: 62, status: 'normal' },
+          pools: [],
+        },
+        {
+          key: 'host:hst_mac::native::antigravity',
+          scopeKey: 'host:hst_mac::antigravity',
+          harness: 'antigravity',
+          channelId: null,
+          hostId: 'hst_mac',
+          hostName: 'MAC-DEV',
+          title: 'Google Antigravity',
+          planId: 'agy_ultra',
+          planLabel: 'Google AI Ultra ($199.99/月)',
+          planSource: 'user_configured',
+          window5h: { supported: true, usedPercent: 20, remainingPercent: 80, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 20, remainingPercent: 80, status: 'normal' },
+          pools: [],
+        },
+      ],
+    } as unknown as SubscriptionQuotaDashboardResponse);
+
+    const onDirtyChange = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[winProject, macProject]}
+          hosts={[winHost, macHost]}
+          modelCatalogs={multiHostCatalogs}
+          modelChannels={[droidSubHugo, droidSubQq, hubChannel]}
+          onDirtyChange={onDirtyChange}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Switch to 总控沟通会话（5 角色先聊再派单）
+    const orchTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('总控沟通会话'),
+    ) as HTMLButtonElement;
+    expect(orchTab).toBeTruthy();
+    await act(async () => {
+      orchTab.click();
+    });
+
+    // Card 2 starts clean with disabled 保存 5 角色配置 button
+    const findCard2SaveBtn = () =>
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('保存 5 角色配置'),
+      ) as HTMLButtonElement;
+    expect(findCard2SaveBtn()).toBeTruthy();
+    expect(findCard2SaveBtn().disabled).toBe(true);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    // Open 实施者 subscription selector -> verify multi-host native + native Droid + shared Droid + custom channels
+    const implSrcBtn = container.querySelector(
+      'button[aria-label="总控角色 实施者 执行器或渠道"]',
+    ) as HTMLButtonElement;
+    expect(implSrcBtn).toBeTruthy();
+    await act(async () => {
+      implSrcBtn.click();
+    });
+    const implOptLabels = Array.from(document.body.querySelectorAll('[role="option"]')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+    expect(implOptLabels.some((t) => t.includes('OpenAI Codex · DESKTOP-Q6CO5U9'))).toBe(true);
+    expect(implOptLabels.some((t) => t.includes('Google Antigravity · MAC-DEV'))).toBe(true);
+    expect(implOptLabels.some((t) => t.includes('Factory Droid · DESKTOP-Q6CO5U9'))).toBe(true);
+    expect(implOptLabels.some((t) => t.includes('Factory Droid · MAC-DEV'))).toBe(true);
+    expect(implOptLabels.some((t) => t.includes('Factory Droid · Droid 订阅账号 hugo'))).toBe(true);
+    expect(implOptLabels.some((t) => t.includes('Factory Droid · Droid 订阅账号 qq'))).toBe(true);
+    expect(implOptLabels.some((t) => t.includes('hub (codex)'))).toBe(true);
+
+    // Select Factory Droid · Droid 订阅账号 hugo for 实施者
+    const hugoOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('Factory Droid · Droid 订阅账号 hugo'),
+    ) as HTMLElement;
+    await act(async () => {
+      hugoOpt.click();
+    });
+
+    // Select Google Antigravity · MAC-DEV for 编排者
+    const orchSrcBtn = container.querySelector(
+      'button[aria-label="总控角色 编排者 执行器或渠道"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      orchSrcBtn.click();
+    });
+    const macAgOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('Google Antigravity · MAC-DEV'),
+    ) as HTMLElement;
+    await act(async () => {
+      macAgOpt.click();
+    });
+
+    // Dirty state activates and Card 2 save button enables
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(container.textContent).toContain('未保存修改');
+    expect(findCard2SaveBtn().disabled).toBe(false);
+
+    // Click 保存 5 角色配置 on Card 2 -> saves via teamsApi.update and immediately clears dirty state despite PG JSONB key order!
+    await act(async () => {
+      findCard2SaveBtn().click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(updateTeamSpy).toHaveBeenCalledTimes(1);
+    expect(updateTeamSpy).toHaveBeenCalledWith(
+      'tpl_default_coding_team',
+      expect.objectContaining({
+        roles: expect.arrayContaining([
+          expect.objectContaining({
+            role: 'orchestrator',
+            hostId: 'hst_mac',
+            harness: 'antigravity',
+            channelId: null,
+            model: 'gemini-4-neon',
+          }),
+          expect.objectContaining({
+            role: 'implementer',
+            harness: 'droid',
+            channelId: 'ch_droid_hugo',
+            model: 'claude-opus-5-5',
+          }),
+        ]),
+      }),
+    );
+
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(container.textContent).not.toContain('未保存修改');
+    expect(container.textContent).not.toContain('已微调分工');
+    expect(container.textContent).toContain('已保存');
+    expect(findCard2SaveBtn().disabled).toBe(true);
+
+    // Also verify Ctrl+S / Cmd+S keyboard shortcut saves role edits in 总控沟通会话
+    const revSrcBtn = container.querySelector(
+      'button[aria-label="总控角色 审查者 执行器或渠道"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      revSrcBtn.click();
+    });
+    const macDroidOpt = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('Factory Droid · MAC-DEV'),
+    ) as HTMLElement;
+    expect(macDroidOpt).toBeTruthy();
+    await act(async () => {
+      macDroidOpt.click();
+    });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(updateTeamSpy).toHaveBeenCalledTimes(2);
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    // Unmount and remount -> switch back to 总控沟通会话 and verify saved 5-role config persists cleanly!
+    act(() => root.unmount());
+    root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[winProject, macProject]}
+          hosts={[winHost, macHost]}
+          modelCatalogs={multiHostCatalogs}
+          modelChannels={[droidSubHugo, droidSubQq, hubChannel]}
+          onDirtyChange={onDirtyChange}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orchTabAfter = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('总控沟通会话'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      orchTabAfter.click();
+    });
+
+    const orchCardAfter = container.querySelector('[data-testid="orchestrator-role-card-orchestrator"]')!;
+    const implCardAfter = container.querySelector('[data-testid="orchestrator-role-card-implementer"]')!;
+    const revCardAfter = container.querySelector('[data-testid="orchestrator-role-card-reviewer"]')!;
+    expect(orchCardAfter.textContent).toContain('gemini-4-neon');
+    expect(orchCardAfter.textContent).toContain('MAC-DEV');
+    expect(implCardAfter.textContent).toContain('Droid 订阅账号 hugo');
+    expect(implCardAfter.textContent).toContain('claude-opus-5-5');
+    expect(revCardAfter.textContent).toContain('claude-sonnet-4-6');
+    expect(revCardAfter.textContent).toContain('MAC-DEV');
+    expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+    act(() => root.unmount());
   });
 });

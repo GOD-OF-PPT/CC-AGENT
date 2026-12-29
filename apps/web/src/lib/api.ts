@@ -561,6 +561,7 @@ export interface TaskHandoffOverview {
 export type StandardRole = 'orchestrator' | 'designer' | 'implementer' | 'reviewer' | 'supervisor';
 
 export interface ExecutorFallbackItem {
+  hostId?: string | null;
   harness: HarnessKind;
   channelId?: string | null;
   model: string;
@@ -570,6 +571,7 @@ export interface ExecutorFallbackItem {
 export interface RoleBindingItem {
   role: StandardRole;
   label: string;
+  hostId?: string | null;
   harness: HarnessKind;
   channelId?: string | null;
   model: string;
@@ -2294,6 +2296,7 @@ export const githubApi = {
 export interface WorkflowStepDef {
   name: string;
   role?: string;
+  hostId?: string | null;
   harness: HarnessKind;
   channelId?: string | null;
   model: string;
@@ -2305,6 +2308,7 @@ export interface WorkflowStepDef {
   loopBackToStep?: number;
   maxLoops?: number | null;
   fallbacks?: ExecutorFallbackItem[];
+  pinnedExecutor?: boolean;
 }
 
 export interface WorkflowItem {
@@ -2365,6 +2369,17 @@ export const workflowsApi = {
     return apiFetch<WorkflowItem>(`/api/workflows/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    });
+  },
+  saveSteps(id: string, payload: { steps: WorkflowStepDef[] }) {
+    return apiFetch<WorkflowItem>(`/api/workflows/${encodeURIComponent(id)}/steps`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  resetSteps(id: string) {
+    return apiFetch<WorkflowItem>(`/api/workflows/${encodeURIComponent(id)}/steps`, {
+      method: 'DELETE',
     });
   },
   delete(id: string) {
@@ -3486,6 +3501,9 @@ export interface BacklogDrainStateItem {
   active: boolean;
   mode: BacklogDrainMode;
   maxConcurrency: number;
+  batchSize?: number;
+  totalPlannedBatches?: number;
+  currentBatchIndex?: number;
   startedAt: string | null;
   startedBy: string | null;
   initialEligibleCount: number;
@@ -3617,6 +3635,37 @@ export interface EpicSliceExecutionReceiptItem {
   blockedReason?: string;
 }
 
+export interface MegaBatchContextItem {
+  enabled: true;
+  findingCount: number;
+  inWorktreeConcurrency: number;
+  batchSize: number;
+  batchIndex?: number;
+  totalPlannedBatches?: number;
+  manifestPath: string;
+}
+
+export interface MegaBatchShardReceiptItem {
+  shardIndex: number;
+  shardId: string;
+  title: string;
+  goal: string;
+  findingIds: string[];
+  allowedFiles: string[];
+  targetedTests: string[];
+  status: 'pending' | 'running' | 'passed' | 'failed';
+  workerSlot?: number;
+  sessionId?: string | null;
+  harness?: string | null;
+  model?: string | null;
+  touchedFiles: string[];
+  summary?: string;
+  error?: string | null;
+  retryCount?: number;
+  startedAt?: string | null;
+  completedAt?: string | null;
+}
+
 export interface ProjectOptimizationRunItem {
   id: string;
   projectId: string;
@@ -3654,6 +3703,8 @@ export interface ProjectOptimizationRunItem {
   activeEpicSliceIndex?: number | null;
   totalEpicSlices?: number | null;
   epicSliceReceipts?: EpicSliceExecutionReceiptItem[];
+  megaBatch?: MegaBatchContextItem | null;
+  megaBatchShards?: MegaBatchShardReceiptItem[];
   pendingToolApproval?: PendingSandboxToolApprovalItem | null;
   mergedCommitSha: string | null;
   createdAt: string;
@@ -4604,9 +4655,40 @@ export const learningsApi = {
       body: JSON.stringify({ findingIds, status }),
     });
   },
+  dedupeOptimizationFindings(projectId: string) {
+    return apiFetch<{
+      scannedOpenCount: number;
+      deduplicatedCount: number;
+      remainingOpenCount: number;
+      mergedIntoExistingActiveOrResolved: number;
+      mergedOpenDuplicates: number;
+      summary: ProjectOptimizationFindingsSummaryItem;
+      message: string;
+    }>(`/api/learnings/projects/${encodeURIComponent(projectId)}/findings/dedupe`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+      timeoutMs: 60_000,
+    });
+  },
+  batchDiscardPendingReviewRuns(projectId: string, note?: string) {
+    return apiFetch<{
+      discardedCount: number;
+      failedCount: number;
+      discardedRunIds: string[];
+      failed: Array<{ runId: string; error: string }>;
+      message: string;
+    }>(
+      `/api/learnings/projects/${encodeURIComponent(projectId)}/optimization-runs/batch-discard-reviews`,
+      {
+        method: 'POST',
+        body: JSON.stringify(note?.trim() ? { note: note.trim() } : {}),
+        timeoutMs: 120_000,
+      },
+    );
+  },
   delegateAllFindings(
     projectId: string,
-    payload?: { mode?: BacklogDrainMode; maxConcurrency?: number },
+    payload?: { mode?: BacklogDrainMode; maxConcurrency?: number; batchSize?: number },
   ) {
     return apiFetch<{
       drainState: BacklogDrainStateItem;

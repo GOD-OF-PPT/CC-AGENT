@@ -14,12 +14,18 @@ import {
 } from '../../components/ui/icons';
 import { ConfirmModal } from '../../components/ui/ConfirmArm';
 import { ErrorBoundary } from '../../components/ui/ErrorBoundary';
-import { Button, StudioSelect } from '../../components/ui/primitives';
-import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
+import { Banner, Button, DisabledHint, StudioSelect } from '../../components/ui/primitives';
+import {
+  acquireModelSheetBodyLock,
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  useBackDismiss,
+  useIsMobileTouch,
+} from '../../lib/mobileTouch';
 import { resolveQuotaDisplay } from '../../lib/quotaDisplay';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
-import { isTopmostModalContainer } from '../../lib/useModalFocus';
+import { useModalFocus } from '../../lib/useModalFocus';
 import {
   getThemePresetDefinition,
   THEME_PRESETS,
@@ -132,7 +138,7 @@ export function SettingsModal({
   const [wtConfig, setWtConfig] = useState<WorktreeConfigInspectionItem | null>(null);
   const [wtBusy, setWtBusy] = useState(false);
   const [wtError, setWtError] = useState<string | null>(null);
-  const [wtApproving, setWtApproving] = useState(false);
+  const [wtApprovingProjId, setWtApprovingProjId] = useState<string | null>(null);
   const [wtReloadSeq, setWtReloadSeq] = useState(0);
   const [wtMsg, setWtMsg] = useState<{ tone: 'green' | 'error'; text: string } | null>(null);
   const [wtAdvancedOpen, setWtAdvancedOpen] = useState(false);
@@ -142,6 +148,7 @@ export function SettingsModal({
   );
   const [expandedCatalogKeys, setExpandedCatalogKeys] = useState<Record<string, boolean>>({});
   const [refreshingCatalogKey, setRefreshingCatalogKey] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [pageDirty, setPageDirty] = useState(false);
   const [channelDirty, setChannelDirty] = useState(false);
   const [pendingLeaveAction, setPendingLeaveAction] = useState<(() => void) | null>(null);
@@ -153,7 +160,49 @@ export function SettingsModal({
   const themeGridRef = useRef<HTMLDivElement | null>(null);
   const wtProjIdRef = useRef(wtProjId);
   wtProjIdRef.current = wtProjId;
+  const wtApproveInFlightRef = useRef<string | null>(null);
+  const wtApproveSeqRef = useRef(0);
+  const wtInspectSeqRef = useRef(0);
+  const refreshModelsInFlightRef = useRef(false);
+  const refreshModelsSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const runRefreshModels = useCallback(
+    async (key: string, hostId?: string | null, harness?: HarnessKind) => {
+      if (refreshModelsInFlightRef.current) return;
+      const reqSeq = ++refreshModelsSeqRef.current;
+      refreshModelsInFlightRef.current = true;
+      setCatalogError(null);
+      setRefreshingCatalogKey(key);
+      try {
+        if (hostId === undefined && harness === undefined) {
+          await onRefreshModels();
+        } else {
+          await onRefreshModels(hostId, harness);
+        }
+      } catch (err) {
+        if (mountedRef.current && refreshModelsSeqRef.current === reqSeq) {
+          setCatalogError(formatUiError(err, '刷新宿主机模型目录失败，请确认宿主机在线后重试'));
+        }
+      } finally {
+        if (refreshModelsSeqRef.current === reqSeq) {
+          refreshModelsInFlightRef.current = false;
+          if (mountedRef.current) {
+            setRefreshingCatalogKey((cur) => (cur === key ? null : cur));
+          }
+        }
+      }
+    },
+    [onRefreshModels],
+  );
 
   const activePrimaryMenu: PrimarySettingsMenu = tab === 'quotas' ? 'models' : tab;
   const hasUnsavedChanges = pageDirty || channelDirty;
@@ -173,14 +222,32 @@ export function SettingsModal({
     requestActionWithDirtyGuard(onClose);
   }, [requestActionWithDirtyGuard, onClose]);
 
-  useBackDismiss(open, requestClose, 'settings-modal');
+  const handleBackDismiss = useCallback(() => {
+    if (hasUnsavedChanges) {
+      requestClose();
+      return false;
+    }
+    onClose();
+    return true;
+  }, [hasUnsavedChanges, requestClose, onClose]);
+
+  useBackDismiss(open, handleBackDismiss, 'settings-modal');
 
   // Reset subtab & ephemeral state when reopening modal or changing deep-link tab
   useEffect(() => {
     const prevOpen = wasOpenRef.current;
     wasOpenRef.current = open;
     if (!open) {
+      wtInspectSeqRef.current += 1;
+      wtApproveSeqRef.current += 1;
       setWtMsg(null);
+      setWtApprovingProjId(null);
+      wtApproveInFlightRef.current = null;
+      setWtBusy(false);
+      refreshModelsSeqRef.current += 1;
+      setCatalogError(null);
+      setRefreshingCatalogKey(null);
+      refreshModelsInFlightRef.current = false;
       setPageDirty(false);
       setChannelDirty(false);
       setPendingLeaveAction(null);
@@ -191,6 +258,12 @@ export function SettingsModal({
       else if (tab === 'models') setModelsSubTab('channels');
     }
   }, [open, tab]);
+
+  // Ref-counted mobile body scroll lock while SettingsModal is open
+  useEffect(() => {
+    if (!open) return;
+    return acquireModelSheetBodyLock();
+  }, [open]);
 
   useEffect(() => {
     if (tab === 'quotas') {
@@ -219,9 +292,13 @@ export function SettingsModal({
           verticalScrollSelectors: [
             '.v3-channel-discovered-chips',
             '.v3-channel-probe-error',
+            '.cc-code-block',
+            '.v3-settings-nav',
             '.v3-settings-content',
           ],
-          horizontalScrollSelectors: isMobileTouch ? [] : ['.v3-settings-nav', '.cc-settings-subtabs'],
+          horizontalScrollSelectors: isMobileTouch
+            ? ['.cc-code-block', '.cc-settings-subtabs']
+            : ['.cc-code-block', '.v3-settings-nav', '.cc-settings-subtabs'],
         }),
       );
     }
@@ -230,73 +307,21 @@ export function SettingsModal({
     };
   }, [open, isMobileTouch]);
 
-  // Focus management (capture opener, initial focus inside card, Tab trap yielding to nested modals, restore on close)
-  // + IME-guarded Escape ownership
-  const requestCloseRef = useRef(requestClose);
-  requestCloseRef.current = requestClose;
+  // Unified accessible modal focus & capture-phase Escape lifecycle (yields to nested forms/modals/popovers)
+  const handleModalEscape = useCallback(() => {
+    if (cardRef.current?.querySelector('.v3-channel-form-card')) return;
+    requestClose();
+  }, [requestClose]);
 
-  useEffect(() => {
-    if (!open) return;
-    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusRaf = window.requestAnimationFrame(() => {
-      const activeNav = cardRef.current?.querySelector<HTMLElement>('.cc-settings-nav-item.active');
-      if (activeNav) activeNav.focus();
-      else cardRef.current?.focus();
-    });
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      // Yield to any higher-priority nested modal/popover (JumpPalette, ShortcutsHelp, ConfirmModal, QuotaInfoPopover, StudioSelect)
-      const hasHigherOverlay = Boolean(
-        document.querySelector(
-          '.v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v4-quota-info-popover, .cc-studio-select-menu, .v3-jump-backdrop, .v3-shortcuts-backdrop',
-        ),
-      );
-      if (hasHigherOverlay) return;
-      if (cardRef.current && !isTopmostModalContainer(cardRef.current)) return;
-
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        requestCloseRef.current();
-        return;
-      }
-
-      if (e.key === 'Tab' && cardRef.current) {
-        const focusables = Array.from(
-          cardRef.current.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        ).filter((el) => el.offsetParent !== null || el.getClientRects().length > 0);
-        if (focusables.length === 0) {
-          e.preventDefault();
-          cardRef.current.focus();
-          return;
-        }
-        const first = focusables[0]!;
-        const last = focusables[focusables.length - 1]!;
-        const active = document.activeElement;
-        if (!active || !cardRef.current.contains(active)) {
-          e.preventDefault();
-          (e.shiftKey ? last : first).focus();
-        } else if (e.shiftKey && active === first) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && active === last) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.cancelAnimationFrame(focusRaf);
-      window.removeEventListener('keydown', onKey);
-      if (prevFocused && prevFocused.isConnected) {
-        prevFocused.focus();
-      }
-    };
-  }, [open]);
+  useModalFocus({
+    open,
+    containerRef: cardRef,
+    onClose: handleModalEscape,
+    initialFocusSelector: '.cc-settings-nav-item.active',
+    trapTab: true,
+    handleEscape: true,
+    restoreFocus: true,
+  });
 
   const realProjects = useMemo(
     () => projects.filter((p) => !isScratchChatProject(p)),
@@ -308,36 +333,55 @@ export function SettingsModal({
   );
 
   useEffect(() => {
-    if (!open || activePrimaryMenu !== 'hosts') return;
+    if (!open || activePrimaryMenu !== 'hosts') {
+      wtInspectSeqRef.current += 1;
+      setWtBusy(false);
+      return;
+    }
     const pid = wtProjId && realProjects.some((p) => p.id === wtProjId) ? wtProjId : (realProjects[0]?.id ?? '');
     if (pid !== wtProjId) {
+      wtInspectSeqRef.current += 1;
+      wtApproveSeqRef.current += 1;
+      wtApproveInFlightRef.current = null;
       setWtProjId(pid);
+      setWtConfig(null);
+      setWtError(null);
+      setWtMsg(null);
+      setWtBusy(false);
+      setWtApprovingProjId(null);
       return;
     }
     if (!pid) {
+      wtInspectSeqRef.current += 1;
       setWtConfig(null);
       setWtError(null);
+      setWtMsg(null);
+      setWtBusy(false);
       return;
     }
-    let cancelled = false;
+    const reqSeq = ++wtInspectSeqRef.current;
     setWtBusy(true);
     setWtError(null);
     projectsApi
       .inspectWorktreeConfig(pid)
       .then((res) => {
-        if (!cancelled) setWtConfig(res);
+        if (mountedRef.current && wtInspectSeqRef.current === reqSeq) {
+          setWtConfig(res);
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (mountedRef.current && wtInspectSeqRef.current === reqSeq) {
           setWtConfig(null);
-          setWtError(err instanceof Error ? err.message : '探测 Worktree 配置失败（请确认宿主机在线）');
+          setWtError(formatUiError(err, '探测 Worktree 配置失败（请确认宿主机在线）'));
         }
       })
       .finally(() => {
-        if (!cancelled) setWtBusy(false);
+        if (mountedRef.current && wtInspectSeqRef.current === reqSeq) {
+          setWtBusy(false);
+        }
       });
     return () => {
-      cancelled = true;
+      wtInspectSeqRef.current += 1;
     };
   }, [open, activePrimaryMenu, wtProjId, realProjectIdsKey, wtReloadSeq]);
 
@@ -423,13 +467,23 @@ export function SettingsModal({
     e: React.KeyboardEvent<HTMLElement>,
     container: HTMLElement | null,
     selector: string,
-    orientation: 'vertical' | 'horizontal',
+    orientation: 'vertical' | 'horizontal' | 'both',
     activateOnFocus = true,
   ) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    const prevKey = orientation === 'vertical' ? 'ArrowUp' : 'ArrowLeft';
-    const nextKey = orientation === 'vertical' ? 'ArrowDown' : 'ArrowRight';
-    if (e.key !== prevKey && e.key !== nextKey && e.key !== 'Home' && e.key !== 'End') return;
+    const isPrev =
+      orientation === 'vertical'
+        ? e.key === 'ArrowUp'
+        : orientation === 'horizontal'
+          ? e.key === 'ArrowLeft'
+          : e.key === 'ArrowUp' || e.key === 'ArrowLeft';
+    const isNext =
+      orientation === 'vertical'
+        ? e.key === 'ArrowDown'
+        : orientation === 'horizontal'
+          ? e.key === 'ArrowRight'
+          : e.key === 'ArrowDown' || e.key === 'ArrowRight';
+    if (!isPrev && !isNext && e.key !== 'Home' && e.key !== 'End') return;
     const buttons = container ? Array.from(container.querySelectorAll<HTMLButtonElement>(selector)) : [];
     if (buttons.length === 0) return;
     const curIdx = buttons.indexOf(document.activeElement as HTMLButtonElement);
@@ -440,7 +494,7 @@ export function SettingsModal({
         ? 0
         : e.key === 'End'
           ? buttons.length - 1
-          : (curIdx + (e.key === nextKey ? 1 : -1) + buttons.length) % buttons.length;
+          : (curIdx + (isNext ? 1 : -1) + buttons.length) % buttons.length;
     buttons[nextIdx]?.focus();
     if (activateOnFocus) {
       buttons[nextIdx]?.click();
@@ -453,7 +507,7 @@ export function SettingsModal({
       role="dialog"
       aria-modal="true"
       aria-label="设置与宿主机控制"
-      className="v3-modal-backdrop"
+      className="v3-modal-backdrop v3-settings-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) requestClose();
       }}
@@ -482,7 +536,7 @@ export function SettingsModal({
                 e,
                 navRef.current,
                 '.cc-settings-nav-item',
-                isMobileTouch ? 'horizontal' : 'vertical',
+                'both',
                 !hasUnsavedChanges,
               )
             }
@@ -581,6 +635,7 @@ export function SettingsModal({
                       type="button"
                       className="cc-settings-disclosure-head"
                       aria-expanded={wtAdvancedOpen}
+                      aria-controls="cc-settings-worktree-panel"
                       onClick={() => setWtAdvancedOpen((v) => !v)}
                     >
                       <ChevronRightIcon
@@ -601,7 +656,7 @@ export function SettingsModal({
                     </button>
 
                     {wtAdvancedOpen && (
-                      <div className="v3-settings-group" style={{ marginTop: 8 }}>
+                      <div id="cc-settings-worktree-panel" className="v3-settings-group" style={{ marginTop: 8 }}>
                         <div className="v3-settings-row">
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div style={{ fontWeight: 500, color: 'var(--ink)' }}>
@@ -617,8 +672,16 @@ export function SettingsModal({
                             disabled={realProjects.length === 0}
                             value={wtProjId}
                             onChange={(val) => {
+                              if (val === wtProjId) return;
+                              wtInspectSeqRef.current += 1;
+                              wtApproveSeqRef.current += 1;
+                              wtApproveInFlightRef.current = null;
                               setWtProjId(val);
+                              setWtConfig(null);
+                              setWtError(null);
                               setWtMsg(null);
+                              setWtBusy(false);
+                              setWtApprovingProjId(null);
                             }}
                             ariaLabel="选择要检查配置的项目"
                             placeholder="暂无已登记项目"
@@ -692,11 +755,9 @@ export function SettingsModal({
                                       }}
                                     >
                                       <span
-                                        className="mono"
-                                        style={{
-                                          fontSize: 10.5,
-                                          color: wtConfig.setupApproved ? 'var(--green)' : 'var(--amber)',
-                                        }}
+                                        className={`mono cc-wt-setup-status ${
+                                          wtConfig.setupApproved ? 'is-approved' : 'is-pending'
+                                        }`}
                                       >
                                         SHA-256 {(wtConfig.setupHash || '').slice(0, 14)}… ·{' '}
                                         {wtConfig.setupApproved ? '已批准' : '待人工批准'}
@@ -706,37 +767,61 @@ export function SettingsModal({
                                           type="button"
                                           size="sm"
                                           variant="primary"
-                                          disabled={wtApproving}
+                                          disabled={wtApprovingProjId === wtProjId}
                                           onClick={async () => {
                                             const reqProjId = wtProjId;
                                             const reqHash = wtConfig.setupHash!;
-                                            setWtApproving(true);
+                                            if (wtApproveInFlightRef.current === reqProjId) return;
+                                            const approveSeq = ++wtApproveSeqRef.current;
+                                            wtApproveInFlightRef.current = reqProjId;
+                                            setWtApprovingProjId(reqProjId);
                                             setWtMsg(null);
                                             try {
                                               const updated = await projectsApi.approveWorktreeSetup(
                                                 reqProjId,
                                                 reqHash,
                                               );
-                                              if (wtProjIdRef.current !== reqProjId) return;
+                                              if (
+                                                !mountedRef.current ||
+                                                wtProjIdRef.current !== reqProjId ||
+                                                wtApproveSeqRef.current !== approveSeq
+                                              ) {
+                                                return;
+                                              }
+                                              wtInspectSeqRef.current += 1;
+                                              setWtBusy(false);
+                                              setWtError(null);
                                               setWtConfig(updated);
                                               const okText =
                                                 '已记录该 SHA-256 哈希审批，后续新建 Worktree 将自动执行';
                                               setWtMsg({ tone: 'green', text: okText });
                                               onToast?.('已批准该 Worktree Setup 脚本哈希');
                                             } catch (err) {
-                                              if (wtProjIdRef.current !== reqProjId) return;
+                                              if (
+                                                !mountedRef.current ||
+                                                wtProjIdRef.current !== reqProjId ||
+                                                wtApproveSeqRef.current !== approveSeq
+                                              ) {
+                                                return;
+                                              }
                                               setWtMsg({
                                                 tone: 'error',
                                                 text: formatUiError(err, '审批失败'),
                                               });
                                             } finally {
-                                              if (wtProjIdRef.current === reqProjId) {
-                                                setWtApproving(false);
+                                              if (
+                                                wtApproveSeqRef.current === approveSeq &&
+                                                wtApproveInFlightRef.current === reqProjId
+                                              ) {
+                                                wtApproveInFlightRef.current = null;
+                                              }
+                                              if (mountedRef.current && wtApproveSeqRef.current === approveSeq) {
+                                                setWtApprovingProjId((cur) => (cur === reqProjId ? null : cur));
                                               }
                                             }
                                           }}
                                         >
-                                          {wtApproving ? '审批中…' : '批准此脚本哈希'}
+                                          {wtApprovingProjId === wtProjId ? '审批中…' : '批准此脚本哈希'}
                                         </Button>
                                       )}
                                     </div>
@@ -888,30 +973,38 @@ export function SettingsModal({
                   )}
 
                   {modelsSubTab === 'catalogs' && (
-                    <div id="cc-models-panel-catalogs" role="tabpanel" aria-labelledby="cc-models-tab-catalogs" style={{ display: 'grid', gap: 10 }}>
+                    <div
+                      id="cc-models-panel-catalogs"
+                      role="tabpanel"
+                      aria-labelledby="cc-models-tab-catalogs"
+                      style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 10 }}
+                    >
                       <div className="cc-embedded-action-bar">
                         <span style={{ fontSize: 12, color: 'var(--dim)' }}>
                           {onlineHostCount === 0
                             ? '当前无在线宿主机，重连后可刷新实时模型目录'
                             : `来自各在线宿主机的实时可用模型目录（共 ${modelCatalogs.length} 条快照）`}
                         </span>
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={modelsRefreshing || refreshingCatalogKey !== null || onlineHostCount === 0}
-                          onClick={async () => {
-                            setRefreshingCatalogKey('all');
-                            try {
-                              await onRefreshModels();
-                            } finally {
-                              setRefreshingCatalogKey(null);
-                            }
-                          }}
+                        <DisabledHint
+                          disabled={onlineHostCount === 0}
+                          reason="当前无在线宿主机，重连后可刷新实时模型目录"
                         >
-                          <RefreshIcon size={12} className={modelsRefreshing || refreshingCatalogKey === 'all' ? 'v3-spin-icon' : ''} />{' '}
-                          {modelsRefreshing || refreshingCatalogKey === 'all' ? '刷新中…' : '刷新全部主机模型'}
-                        </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={modelsRefreshing || refreshingCatalogKey !== null || onlineHostCount === 0}
+                            onClick={() => void runRefreshModels('all')}
+                          >
+                            <RefreshIcon size={12} className={modelsRefreshing || refreshingCatalogKey === 'all' ? 'v3-spin-icon' : ''} />{' '}
+                            {modelsRefreshing || refreshingCatalogKey === 'all' ? '刷新中…' : '刷新全部主机模型'}
+                          </Button>
+                        </DisabledHint>
                       </div>
+                      {catalogError && (
+                        <Banner tone="error" onDismiss={() => setCatalogError(null)}>
+                          {catalogError}
+                        </Banner>
+                      )}
                       <div className="v3-settings-group">
                         {modelCatalogs.length === 0 ? (
                           <div className="v3-settings-row" style={{ color: 'var(--quiet)', fontSize: 12.5 }}>
@@ -927,6 +1020,7 @@ export function SettingsModal({
                             const remainingCount = cat.models.length - visibleModels.length;
                             const updatedTime = formatCatalogUpdatedAt(cat.updatedAt);
                             const rowRefreshing = refreshingCatalogKey === key || refreshingCatalogKey === 'all';
+                            const hostOffline = Boolean(hostObj && !hostObj.online);
                             return (
                               <div key={key} className="v3-settings-row cc-catalog-row">
                                 <div style={{ minWidth: 0, flex: 1 }}>
@@ -944,23 +1038,21 @@ export function SettingsModal({
                                         </span>
                                       )}
                                     </div>
-                                    <button
-                                      type="button"
-                                      className="cc-mini-btn"
-                                      disabled={rowRefreshing || modelsRefreshing || (hostObj ? !hostObj.online : false)}
-                                      title={`单独刷新 ${hostName} 的 ${cat.harness} 模型目录`}
-                                      onClick={async () => {
-                                        setRefreshingCatalogKey(key);
-                                        try {
-                                          await onRefreshModels(cat.hostId, cat.harness);
-                                        } finally {
-                                          setRefreshingCatalogKey((cur) => (cur === key ? null : cur));
-                                        }
-                                      }}
+                                    <DisabledHint
+                                      disabled={hostOffline}
+                                      reason={`宿主机「${hostName}」当前离线，上线后可刷新 ${cat.harness} 模型目录`}
                                     >
-                                      <RefreshIcon size={11} className={rowRefreshing ? 'v3-spin-icon' : ''} />{' '}
-                                      {rowRefreshing ? '刷新中…' : '刷新'}
-                                    </button>
+                                      <button
+                                        type="button"
+                                        className="cc-mini-btn"
+                                        disabled={rowRefreshing || refreshingCatalogKey !== null || modelsRefreshing || hostOffline}
+                                        title={hostOffline ? undefined : `单独刷新 ${hostName} 的 ${cat.harness} 模型目录`}
+                                        onClick={() => void runRefreshModels(key, cat.hostId, cat.harness)}
+                                      >
+                                        <RefreshIcon size={11} className={rowRefreshing ? 'v3-spin-icon' : ''} />{' '}
+                                        {rowRefreshing ? '刷新中…' : '刷新'}
+                                      </button>
+                                    </DisabledHint>
                                   </div>
                                   {cat.models.length > 0 ? (
                                     <div className="cc-catalog-model-pills">
@@ -1047,11 +1139,11 @@ export function SettingsModal({
                             role="radiogroup"
                             aria-label="选择视觉主题风格"
                             onKeyDown={(e) =>
-                              handleRovingNavKeyDown(e, themeGridRef.current, '.v6-theme-card', 'horizontal')
+                              handleRovingNavKeyDown(e, themeGridRef.current, '.v6-theme-card', 'both')
                             }
                           >
                             {THEME_PRESETS.map((preset) => {
-                              const isActive = preset.id === themePreset;
+                              const isActive = preset.id === activePresetDef.id;
                               return (
                                 <button
                                   key={preset.id}
@@ -1163,6 +1255,7 @@ export function SettingsModal({
                           type="button"
                           className="cc-settings-disclosure-head"
                           aria-expanded={pwaGuideOpen}
+                          aria-controls="cc-settings-pwa-panel"
                           onClick={() => setPwaGuideOpen((v) => !v)}
                         >
                           <ChevronRightIcon
@@ -1179,7 +1272,7 @@ export function SettingsModal({
                           </span>
                         </button>
                         {pwaGuideOpen && (
-                          <div style={{ marginTop: 8 }}>
+                          <div id="cc-settings-pwa-panel" style={{ marginTop: 8 }}>
                             <AddToHomeScreenGuide />
                           </div>
                         )}

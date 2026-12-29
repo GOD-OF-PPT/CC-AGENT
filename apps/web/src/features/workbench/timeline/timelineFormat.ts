@@ -286,12 +286,31 @@ export function classifyTimelineError(rawText: string): ClassifiedTimelineError 
     };
   }
 
+  const isDeprecatedOrMissingModel =
+    lower.includes('is deprecated') ||
+    lower.includes('no longer available') ||
+    lower.includes('switch to an available model') ||
+    lower.includes('model_not_found') ||
+    lower.includes('does not exist or you do not have access');
   if (
+    isDeprecatedOrMissingModel ||
     lower.includes('invalid model') ||
     lower.includes('available built-in models') ||
     lower.includes('model not found') ||
     lower.includes('unsupported model')
   ) {
+    if (isDeprecatedOrMissingModel) {
+      const unescaped = cleaned.replace(/\\"/g, '"');
+      const detailMatch = unescaped.match(/"detail"\s*:\s*"([^"]+)"/);
+      const shortDetail = detailMatch?.[1]?.trim();
+      return {
+        headline: shortDetail
+          ? `当前所选模型已停用或不可用（${shortDetail}），请切换可用模型后重试`
+          : '当前所选模型已停用或不可用，请切换可用模型后重试',
+        detail: cleaned,
+        kind: 'invalid_model',
+      };
+    }
     return {
       headline: '当前所选模型不被宿主机 CLI 支持，请切换可用模型后重试',
       detail: cleaned,

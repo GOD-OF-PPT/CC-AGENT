@@ -1,8 +1,14 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { HarnessKind } from '@cc-agent/protocol';
 import { AlertCircleIcon, ArrowRightIcon, CheckIcon, CloseIcon } from '../../components/ui/icons';
+import { Button } from '../../components/ui/primitives';
 import type { SwitchPreflightResponse, SwitchRecommendedAlternativeItem } from '../../lib/api';
-import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
+import {
+  acquireModelSheetBodyLock,
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  useBackDismiss,
+} from '../../lib/mobileTouch';
 import { useModalFocus } from '../../lib/useModalFocus';
 
 const HARNESS_DISPLAY_LABELS: Record<HarnessKind, string> = {
@@ -26,6 +32,7 @@ export interface StagedSwitchBannerProps {
   busy?: boolean;
   resuming?: boolean;
   resumeError?: string | null;
+  onClearError?: () => void;
   onResumeNow: () => void;
   onForceFreshResume?: () => void;
   onCancel?: () => void;
@@ -43,6 +50,7 @@ export function StagedSwitchBanner({
   busy,
   resuming,
   resumeError,
+  onClearError,
   onResumeNow,
   onForceFreshResume,
   onCancel,
@@ -54,10 +62,42 @@ export function StagedSwitchBanner({
   const isActionDisabled = Boolean(busy || resuming);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const showResumeError = Boolean(!resuming && resumeError && dismissedError !== resumeError);
+  const resumeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const focusRafRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!resumeError) setDismissedError(null);
-  }, [resumeError]);
+    if (!resumeError || resuming) setDismissedError(null);
+  }, [resumeError, resuming]);
+
+  useEffect(() => {
+    return () => {
+      if (focusRafRef.current !== null) {
+        window.cancelAnimationFrame(focusRafRef.current);
+        focusRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleDismissError = () => {
+    if (resumeError) {
+      setDismissedError(resumeError);
+    }
+    onClearError?.();
+    if (focusRafRef.current !== null) {
+      window.cancelAnimationFrame(focusRafRef.current);
+    }
+    focusRafRef.current = window.requestAnimationFrame(() => {
+      focusRafRef.current = null;
+      const preferred =
+        resumeBtnRef.current && !resumeBtnRef.current.disabled
+          ? resumeBtnRef.current
+          : cancelBtnRef.current && !cancelBtnRef.current.disabled
+            ? cancelBtnRef.current
+            : (resumeBtnRef.current ?? cancelBtnRef.current);
+      preferred?.focus();
+    });
+  };
 
   const standbyTitle = wasPausedFromRunning
     ? `已暂停 ${fromLabel} 并携带 Handoff 切至 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''} 待命`
@@ -75,7 +115,7 @@ export function StagedSwitchBanner({
       aria-busy={resuming ? true : undefined}
     >
       <div className="cc-staged-switch-meta">
-        <div role="status" aria-live="polite" style={{ display: 'contents' }}>
+        <div className="cc-staged-switch-status" role="status" aria-live="polite">
           <span className="cc-staged-switch-title">
             {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <CheckIcon size={12} />}
             {resuming
@@ -103,30 +143,14 @@ export function StagedSwitchBanner({
           </span>
         )}
         {showResumeError && resumeError && (
-          <div
-            className="cc-staged-switch-error"
-            role="alert"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              marginTop: '4px',
-              padding: '4px 8px',
-              borderRadius: '8px',
-              fontSize: '12px',
-              color: 'var(--red)',
-              background: 'var(--redwash)',
-              border: '1px solid color-mix(in srgb, var(--red) 32%, transparent)',
-            }}
-          >
+          <div className="cc-staged-switch-error" role="alert">
             <AlertCircleIcon size={12} />
-            <span>切换启动失败：{resumeError}</span>
+            <span className="cc-staged-switch-error-text">切换启动失败：{resumeError}</span>
             <button
               type="button"
-              className="cc-mini-btn"
+              className="cc-mini-btn cc-staged-switch-error-close"
               aria-label="忽略此错误提示"
-              style={{ padding: '0 4px', minHeight: 20, marginLeft: 2 }}
-              onClick={() => setDismissedError(resumeError)}
+              onClick={handleDismissError}
             >
               <CloseIcon size={10} />
             </button>
@@ -139,12 +163,12 @@ export function StagedSwitchBanner({
           {resuming ? '请稍候，无需重复点击' : '输入新任务回车即继续，或'}
         </span>
         <button
+          ref={resumeBtnRef}
           type="button"
-          className="cc-mini-btn"
+          className="cc-mini-btn cc-staged-switch-primary-btn"
           disabled={isActionDisabled}
           aria-busy={resuming ? true : undefined}
           onClick={onResumeNow}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
         >
           {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <ArrowRightIcon size={11} />}
           <span>
@@ -168,6 +192,7 @@ export function StagedSwitchBanner({
         )}
         {onCancel && (
           <button
+            ref={cancelBtnRef}
             type="button"
             className="cc-mini-btn"
             disabled={isActionDisabled}
@@ -216,10 +241,9 @@ export function PreparedHandoffBanner({
       <div className="cc-staged-switch-actions">
         <button
           type="button"
-          className="cc-mini-btn"
+          className="cc-mini-btn cc-staged-switch-primary-btn"
           disabled={Boolean(busy)}
           onClick={onOpenSwitcher}
-          style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
         >
           <ArrowRightIcon size={11} />
           <span>切换引擎接力</span>
@@ -233,9 +257,9 @@ export interface SwitchPreflightModalProps {
   preflight: SwitchPreflightResponse;
   actionLabel: string;
   busy?: boolean;
-  onConfirmProceed: () => void;
-  onForkToWorktree?: () => void;
-  onSelectAlternative: (alt: SwitchRecommendedAlternativeItem) => void;
+  onConfirmProceed: () => void | Promise<unknown>;
+  onForkToWorktree?: () => void | Promise<unknown>;
+  onSelectAlternative: (alt: SwitchRecommendedAlternativeItem) => void | Promise<unknown>;
   onClose: () => void;
 }
 
@@ -248,6 +272,7 @@ export function SwitchPreflightModal({
   onSelectAlternative,
   onClose,
 }: SwitchPreflightModalProps) {
+  const titleId = useId();
   const targetLabel = HARNESS_DISPLAY_LABELS[preflight.targetHarness] ?? preflight.targetHarness;
   const directoryConflicts = preflight.warnings.filter((w) => w.kind === 'directory_occupied');
   const capabilityWarnings = preflight.warnings.filter((w) => w.kind !== 'directory_occupied');
@@ -255,19 +280,118 @@ export function SwitchPreflightModal({
   const effectiveActionLabel = hasDirectoryConflict ? '中断占用会话并继续' : actionLabel;
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const actionSeqRef = useRef(0);
+  const actionInFlightRef = useRef(false);
+  const syncTickLockRef = useRef(false);
+  const mountedRef = useRef(true);
+  const busyPropRef = useRef(Boolean(busy));
+  busyPropRef.current = Boolean(busy);
+  const [pendingAction, setPendingAction] = useState<'confirm' | 'fork' | 'alt' | null>(null);
+  const [syncLockSeq, setSyncLockSeq] = useState(0);
 
-  useBackDismiss(true, () => {
-    if (!busy) onClose();
-  }, 'switch-preflight-modal');
+  const effectiveBusy = Boolean(busy || pendingAction !== null);
+  const busyRef = useRef(effectiveBusy);
+  busyRef.current = effectiveBusy;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      actionSeqRef.current += 1;
+      actionInFlightRef.current = false;
+      syncTickLockRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    actionSeqRef.current += 1;
+    actionInFlightRef.current = false;
+    syncTickLockRef.current = false;
+    setPendingAction(null);
+  }, [preflight]);
+
+  useEffect(() => {
+    if (!busy) {
+      actionSeqRef.current += 1;
+      actionInFlightRef.current = false;
+      syncTickLockRef.current = false;
+      setPendingAction(null);
+    }
+  }, [busy]);
+
+  useEffect(() => {
+    if (syncTickLockRef.current) {
+      syncTickLockRef.current = false;
+      actionInFlightRef.current = false;
+    }
+  }, [syncLockSeq]);
+
+  const runGuardedAction = useCallback(
+    (kind: 'confirm' | 'fork' | 'alt', fn?: () => void | Promise<unknown>) => {
+      if (!fn || busyRef.current || actionInFlightRef.current) return;
+      const seq = ++actionSeqRef.current;
+      actionInFlightRef.current = true;
+      let result: void | Promise<unknown>;
+      try {
+        result = fn();
+      } catch (err) {
+        if (actionSeqRef.current === seq) {
+          actionInFlightRef.current = false;
+          syncTickLockRef.current = false;
+          busyRef.current = busyPropRef.current;
+          if (mountedRef.current) setPendingAction(null);
+        }
+        throw err;
+      }
+      if (
+        result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        typeof (result as PromiseLike<unknown>).then === 'function'
+      ) {
+        syncTickLockRef.current = false;
+        busyRef.current = true;
+        if (mountedRef.current) setPendingAction(kind);
+        const unlock = () => {
+          if (actionSeqRef.current !== seq) return;
+          actionInFlightRef.current = false;
+          busyRef.current = busyPropRef.current;
+          if (mountedRef.current) setPendingAction(null);
+        };
+        Promise.resolve(result).then(unlock, unlock);
+      } else {
+        syncTickLockRef.current = true;
+        if (mountedRef.current) setSyncLockSeq((n) => n + 1);
+        queueMicrotask(() => {
+          if (actionSeqRef.current === seq && syncTickLockRef.current) {
+            syncTickLockRef.current = false;
+            actionInFlightRef.current = false;
+          }
+        });
+      }
+    },
+    [],
+  );
+
+  useBackDismiss(
+    Boolean(preflight),
+    () => {
+      if (busyRef.current) return false;
+      onClose();
+      return true;
+    },
+    'switch-preflight-modal',
+  );
 
   useModalFocus({
-    open: true,
+    open: Boolean(preflight),
     containerRef: cardRef,
-    canClose: !busy,
+    canClose: !effectiveBusy,
+    initialFocusSelector: '.v3-switch-preflight-foot button:not([disabled])',
     onClose,
   });
 
   useEffect(() => {
+    const releaseBodyLock = acquireModelSheetBodyLock();
     const d1 = backdropRef.current ? attachBackdropTouchLock(backdropRef.current) : undefined;
     const d2 = cardRef.current
       ? attachTouchScrollGuard(cardRef.current, { verticalScrollSelectors: ['.v3-switch-preflight-body'] })
@@ -275,6 +399,7 @@ export function SwitchPreflightModal({
     return () => {
       d1?.();
       d2?.();
+      releaseBodyLock();
     };
   }, []);
 
@@ -284,57 +409,37 @@ export function SwitchPreflightModal({
       className="v3-modal-backdrop v3-switch-preflight-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="跨平台切换能力预检"
+      aria-labelledby={titleId}
+      aria-busy={effectiveBusy ? true : undefined}
       style={{ zIndex: 136 }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
+        if (e.target === e.currentTarget && !effectiveBusy) onClose();
       }}
     >
-      <div
-        ref={cardRef}
-        tabIndex={-1}
-        className="v3-modal-card v3-switch-preflight-card"
-        style={{
-          width: '100%',
-          maxWidth: '500px',
-          maxHeight: 'calc(var(--vvh, 100dvh) - 32px)',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-        }}
-      >
+      <div ref={cardRef} tabIndex={-1} className="v3-modal-card v3-switch-preflight-card">
         <div className="v3-modal-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '14px', minWidth: 0 }}>
+          <h2 id={titleId} className="v3-switch-preflight-title">
             <AlertCircleIcon size={16} />
             <span>切换至 {targetLabel} 前的环境预检</span>
-          </div>
+          </h2>
           <button
             type="button"
             className="v3-modal-close-btn"
             aria-label="关闭"
             title="关闭"
-            disabled={busy}
+            disabled={effectiveBusy}
             onClick={onClose}
           >
             <CloseIcon size={15} />
           </button>
         </div>
 
-        <div className="v3-switch-preflight-body" style={{ padding: '14px 16px', overflowY: 'auto', flex: '1 1 auto', minHeight: 0 }}>
+        <div className="v3-switch-preflight-body">
           {(preflight.autoBridgeMcps.length > 0 ||
             preflight.autoBridgeSkills.length > 0 ||
             preflight.ruleFilesToAnchor.length > 0) && (
-            <div
-              style={{
-                padding: '8px 10px',
-                borderRadius: '8px',
-                background: 'var(--greenwash)',
-                border: '1px solid color-mix(in srgb, var(--green) 26%, transparent)',
-                marginBottom: '10px',
-                fontSize: '12px',
-              }}
-            >
-              <div style={{ fontWeight: 600, marginBottom: '4px' }}>以下能力已自动准备随会话零污染桥接：</div>
+            <div className="v3-switch-preflight-box is-bridge">
+              <div className="v3-switch-preflight-box-title">以下能力已自动准备随会话零污染桥接：</div>
               {preflight.autoBridgeMcps.length > 0 && (
                 <div>• MCP Server：{preflight.autoBridgeMcps.join('、')}</div>
               )}
@@ -348,22 +453,11 @@ export function SwitchPreflightModal({
           )}
 
           {directoryConflicts.length > 0 && (
-            <div
-              role="alert"
-              style={{
-                padding: '10px',
-                borderRadius: '8px',
-                background: 'var(--redwash)',
-                border: '1px solid var(--redline)',
-                color: 'var(--red)',
-                marginBottom: '12px',
-                fontSize: '12px',
-              }}
-            >
-              <div style={{ fontWeight: 600, marginBottom: '6px' }}>
+            <div className="v3-switch-preflight-box is-conflict" role="alert">
+              <div className="v3-switch-preflight-box-title">
                 工作目录写入冲突（继续将中断占用会话，建议分叉到独立 Worktree）：
               </div>
-              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+              <ul className="v3-switch-preflight-list">
                 {directoryConflicts.map((w, i) => (
                   <li key={`dir-${w.name}-${i}`}>
                     {w.name ? <strong>{w.name}：</strong> : null}
@@ -375,20 +469,11 @@ export function SwitchPreflightModal({
           )}
 
           {capabilityWarnings.length > 0 && (
-            <div
-              style={{
-                padding: '10px',
-                borderRadius: '8px',
-                background: 'var(--amberwash)',
-                border: '1px solid var(--amberline)',
-                marginBottom: '12px',
-                fontSize: '12px',
-              }}
-            >
-              <div style={{ fontWeight: 600, marginBottom: '6px' }}>
+            <div className="v3-switch-preflight-box is-warn">
+              <div className="v3-switch-preflight-box-title">
                 发现 {capabilityWarnings.length} 项无法自动迁移的环境差异：
               </div>
-              <ul style={{ margin: 0, paddingLeft: '18px', display: 'grid', gap: '4px' }}>
+              <ul className="v3-switch-preflight-list">
                 {capabilityWarnings.map((w, i) => (
                   <li key={`${w.kind}-${w.name}-${i}`}>{w.message}</li>
                 ))}
@@ -397,9 +482,9 @@ export function SwitchPreflightModal({
           )}
 
           {preflight.recommendedAlternatives.some((a) => a.compatible && a.harness !== preflight.targetHarness) && (
-            <div style={{ marginBottom: '4px', fontSize: '12px' }}>
-              <div style={{ opacity: 0.78, marginBottom: '6px' }}>同宿主机完全兼容的替代引擎：</div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+            <div className="v3-switch-preflight-alts-section">
+              <div className="v3-switch-preflight-alts-label">同宿主机完全兼容的替代引擎：</div>
+              <div className="v3-switch-preflight-alts">
                 {preflight.recommendedAlternatives
                   .filter((a) => a.compatible && a.harness !== preflight.targetHarness)
                   .slice(0, 3)
@@ -408,8 +493,8 @@ export function SwitchPreflightModal({
                       key={alt.harness}
                       type="button"
                       className="cc-mini-btn"
-                      disabled={busy}
-                      onClick={() => onSelectAlternative(alt)}
+                      disabled={effectiveBusy}
+                      onClick={() => runGuardedAction('alt', () => onSelectAlternative(alt))}
                     >
                       改选 {HARNESS_DISPLAY_LABELS[alt.harness] ?? alt.harness}
                       {alt.remainingPercent !== null ? ` (剩余 ${alt.remainingPercent}%)` : ''}
@@ -420,42 +505,34 @@ export function SwitchPreflightModal({
           )}
         </div>
 
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            justifyContent: 'flex-end',
-            gap: '8px',
-            padding: '12px 16px max(12px, env(safe-area-inset-bottom, 12px))',
-            borderTop: '1px solid var(--hair)',
-            flexShrink: 0,
-            background: 'var(--surface)',
-          }}
-        >
-          <button type="button" className="cc-mini-btn" disabled={busy} onClick={onClose}>
+        <div className="v3-switch-preflight-foot">
+          <Button type="button" size="sm" variant="ghost" disabled={effectiveBusy} onClick={onClose}>
             取消
-          </button>
+          </Button>
           {hasDirectoryConflict && onForkToWorktree && (
-            <button
+            <Button
               type="button"
-              className="cc-mini-btn"
-              disabled={busy}
-              onClick={onForkToWorktree}
+              size="sm"
+              variant="default"
+              disabled={effectiveBusy}
+              loading={pendingAction === 'fork'}
+              loadingLabel="分叉处理中…"
+              onClick={() => runGuardedAction('fork', onForkToWorktree)}
             >
               分叉到独立 Worktree 继续
-            </button>
+            </Button>
           )}
-          <button
+          <Button
             type="button"
-            className="cc-mini-btn v3-error-primary-btn"
-            disabled={busy}
-            aria-busy={busy ? true : undefined}
-            onClick={onConfirmProceed}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+            size="sm"
+            variant={hasDirectoryConflict ? 'danger' : 'primary'}
+            disabled={effectiveBusy}
+            loading={Boolean(busy || pendingAction === 'confirm')}
+            loadingLabel="切换处理中…"
+            onClick={() => runGuardedAction('confirm', onConfirmProceed)}
           >
-            {busy && <span className="v3-spinner" aria-hidden="true" />}
-            <span>{busy ? '切换处理中…' : effectiveActionLabel}</span>
-          </button>
+            {effectiveActionLabel}
+          </Button>
         </div>
       </div>
     </div>
