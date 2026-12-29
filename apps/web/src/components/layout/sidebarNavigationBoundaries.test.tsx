@@ -757,6 +757,35 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       return { container, root, props };
     }
 
+    it('keeps loading, retry, cached rows and genuine empty results separate', async () => {
+      let finish!: () => void;
+      const onRetrySessions = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+      const { container, root, props } = renderSidebar({
+        sessionsReady: false,
+        unifiedSessions: [],
+        onRetrySessions,
+      });
+      const render = (changes: Partial<typeof props>) => act(() => {
+        root.render(<ThreadSidebar {...props} {...changes} />);
+      });
+      const list = container.querySelector('.v3-sidebar-scroll')!;
+      expect(list.textContent).toContain('正在加载会话');
+      expect(list.textContent).not.toContain('暂无会话');
+      render({ sessionsError: '连接超时' });
+      expect(list.querySelector('[role="alert"]')?.textContent).toContain('连接超时');
+      const retry = list.querySelector('button')!;
+      act(() => retry.click());
+      expect(list.querySelector('[role="status"]')?.textContent).toContain('正在加载会话');
+      expect(list.querySelector('button')).toBeNull();
+      await act(async () => { finish(); });
+      expect(onRetrySessions).toHaveBeenCalledTimes(1);
+      render({ sessionsReady: true });
+      expect(list.textContent).toContain('暂无会话');
+      render({ sessionsError: '网络异常', unifiedSessions: [makeSession()] });
+      expect(list.querySelector('.v3-thread-row')).toBeTruthy();
+      expect(list.querySelector('[role="alert"]')).toBeNull();
+    });
+
     it('counts and rotates only through pending sessions matching the host, search and engine', () => {
       const first = makeSession({ id: 'first', key: 'task:first', title: '合并', status: 'waiting_approval' });
       const last = makeSession({ id: 'last', key: 'task:last', title: '合并', status: 'failed' });
@@ -1084,7 +1113,7 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(document.activeElement).toBe(row);
     });
 
-    it('enforces mobile drawer touch boundaries (aside touchmove >10px cancels 480ms long-press, left-swipe closes drawer unless started on input, visible 项目 CTA, offline Sync DisabledHint)', () => {
+    it('enforces mobile drawer touch boundaries (aside touchmove >10px cancels 480ms long-press, left-swipe closes drawer unless started on input, visible 新建项目 CTA, offline Sync DisabledHint)', () => {
       vi.useFakeTimers();
       mockViewport(375, 812, true);
       const onCloseMobileDrawer = vi.fn();
@@ -1099,9 +1128,9 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       const aside = container.querySelector<HTMLElement>('aside.v3-sidebar')!;
       expect(aside).toBeTruthy();
 
-      // Mobile Add Project CTA renders visible compact "项目" label
+      // The drawer uses the full A label at both phone widths
       const addProjLabel = container.querySelector('.v4-sidebar-add-proj-btn .cc-sidebar-sec-label');
-      expect(addProjLabel?.textContent).toBe('项目');
+      expect(addProjLabel?.textContent).toBe('新建项目');
 
       // Mobile Sync button inside filter fold wraps offline state in <DisabledHint>
       const filterBtn = container.querySelector<HTMLButtonElement>('.v5-filter-toggle-btn')!;

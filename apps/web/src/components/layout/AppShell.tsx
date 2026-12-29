@@ -45,7 +45,6 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ClockIcon,
-  CloseIcon,
   CommandIcon,
   ContrastIcon,
   FolderIcon,
@@ -75,10 +74,13 @@ function loadSavedSidebarWidth(): number {
   } catch {
     // ignore
   }
-  return 268;
+  return typeof window === 'undefined' ? 268 : Math.round(Math.max(220, Math.min(window.innerWidth * 0.22, 290)));
 }
 
 interface AppShellProps {
+  sessionsReady?: boolean;
+  sessionsError?: string | null;
+  onRetrySessions?: () => Promise<void>;
   user: AuthUser;
   theme: 'dark' | 'light';
   themePreset?: ThemePreset;
@@ -129,6 +131,9 @@ export function checkMobileDrawerMode() {
 }
 
 export function AppShell({
+  sessionsReady,
+  sessionsError,
+  onRetrySessions,
   user,
   theme,
   themePreset = 'song_zen',
@@ -924,48 +929,12 @@ export function AppShell({
   const topQuotas = selectHostQuotaOverviewRows(quotas, currentHost?.id, nowMs).slice(0, 4);
   const warningQuotas = topQuotas.filter((q) => q.warning || q.exhausted);
 
-  const shortHostName = (() => {
-    if (!currentHost?.name) return '未配对';
-    const raw = currentHost.name.trim();
-    const cleaned = raw.replace(/^DESKTOP-/i, '').replace(/^LAPTOP-/i, '');
-    return cleaned.length > 8 ? `${cleaned.slice(0, 7)}…` : cleaned || raw;
-  })();
-
   const userInitial = (user.displayName || user.username || 'U').slice(0, 1).toUpperCase();
   const themePresetDef = getThemePresetDefinition(themePreset);
 
   const sidebarHeaderSlot = (
-    <div className="v4-rail-header v5-rail-header-compact">
+    <div className="session-header">
       <div className="v4-brand-row">
-        <button
-          type="button"
-          className="v4-brand-btn"
-          onClick={() => {
-            onSelectSession({ kind: 'new', projectId: null });
-            closeMobileSidebarIfOpen();
-          }}
-          data-tip="CC-AGENT 主工作台"
-          aria-label="CC-AGENT 主工作台"
-        >
-          <span className="v4-brand-mark" data-brand-emblem="ru-kiln-lotus-seal">
-            <img
-              src="/icons/icon-192.v2.png"
-              alt=""
-              width={28}
-              height={28}
-              className="v4-brand-mark-img"
-              draggable={false}
-            />
-          </span>
-          <span className="v4-brand-title-wrap">
-            <span className="v4-brand-title">CC-AGENT</span>
-            {isDharmaLightTheme(theme, themePreset) && (
-              <span className="dharma-brand-subtitle">
-                {themePreset === 'song_zen' ? '宋韵禅院 · 素笺' : '敦煌金泥 · 写经'}
-              </span>
-            )}
-          </span>
-        </button>
         <div className="v4-brand-actions">
           <div ref={hostMenuRef} className="v3-header-popover-wrap v5-host-inline-wrap">
             <button
@@ -988,19 +957,13 @@ export function AppShell({
                   ? '连接中断 · 点击立即重连'
                   : `${currentHost?.name ?? '未配对主机'} · ${hostStatusLabel}`
               }
-              aria-label={`宿主机状态：${currentHost?.name ?? '未配对主机'} ${hostStatusLabel}`}
+              aria-label={`会话 · 宿主机状态：${currentHost?.name ?? '未配对主机'} ${hostStatusLabel}`}
             >
-              <span
-                className={`cc-dot ${
-                  isDegraded ? 'red' : currentHost?.online ? 'online' : 'offline'
-                }`}
-              />
-              {isMobileViewport && <ServerIcon size={11} className="v5-host-chip-ic" />}
-              <span className="v5-host-chip-name">{shortHostName}</span>
-              {!isMobileViewport && currentHost?.online && wsSnapshot.rttMs !== null && !isDegraded && (
-                <span className="v5-host-chip-rtt mono">{wsSnapshot.rttMs}ms</span>
+              <span>会话</span>
+              {isDegraded && <small>断线 · 重连</small>}
+              {(isDegraded || !currentHost?.online || warningQuotas.length > 0) && (
+                <span className={`cc-dot ${isDegraded || !currentHost?.online ? 'red' : 'warn'}`} />
               )}
-              <ChevronDownIcon size={10} />
             </button>
 
             {hostMenuOpen && (
@@ -1168,13 +1131,13 @@ export function AppShell({
           <button
             ref={closeDrawerBtnRef}
             type="button"
-            className="v4-rail-icon-btn"
+            className="v4-rail-icon-btn session-collapse"
             onClick={toggleSidebar}
             data-tip={isMobileViewport ? '关闭抽屉' : '收起左侧会话轨'}
             data-kbd={isMobileViewport ? undefined : formatShortcutForOs('⌘B')}
             aria-label="收起左侧会话轨"
           >
-            {isMobileViewport ? <CloseIcon size={15} /> : <SidebarIcon size={14} />}
+            {isMobileViewport ? '收起' : <SidebarIcon size={14} />}
           </button>
         </div>
       </div>
@@ -1207,7 +1170,11 @@ export function AppShell({
           data-tip={`视觉风格：${themePresetDef.name}`}
           aria-label="切换视觉主题风格"
         >
-          <ContrastIcon size={iconSize} />
+          {microLabel ? (
+            <span className="session-glyph" aria-hidden="true">◐</span>
+          ) : (
+            <ContrastIcon size={iconSize} />
+          )}
           {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
         </button>
         {activeSurface &&
@@ -1291,8 +1258,109 @@ export function AppShell({
       </div>
     );
 
+  const sidebarToolsSlot = (
+    <div className="session-tools" role="group" aria-label="工作台工具">
+      <button
+        type="button"
+        className="v4-brand-btn"
+        onClick={() => {
+          onSelectSession({ kind: 'new', projectId: null });
+          closeMobileSidebarIfOpen();
+        }}
+        data-tip="CC-AGENT 主工作台"
+        aria-label="CC-AGENT 主工作台"
+      >
+        <span className="v4-brand-mark" data-brand-emblem="ru-kiln-lotus-seal">
+          <img
+            src="/icons/icon-192.v2.png"
+            alt=""
+            width={28}
+            height={28}
+            className="v4-brand-mark-img"
+            draggable={false}
+          />
+        </span>
+        <span className="v4-brand-title-wrap">
+          <span className="v4-brand-title">CC-AGENT</span>
+          {isDharmaLightTheme(theme, themePreset) && (
+            <span className="dharma-brand-subtitle">
+              {themePreset === 'song_zen' ? '宋韵禅院 · 素笺' : '敦煌金泥 · 写经'}
+            </span>
+          )}
+        </span>
+      </button>
+      <button
+        type="button"
+        className={`cc-rail-sub-board-btn ${warningQuotas.length > 0 ? 'is-warn' : ''}`}
+        onClick={() => onOpenSecondaryView('subscriptions')}
+        data-tip="打开 5h / 周订阅额度与 TPS 吞吐看板"
+        aria-label="订阅额度看板"
+      >
+        <span className="cc-rail-sub-board-left">
+          <ZapIcon size={12} />
+          <span>订阅额度看板</span>
+        </span>
+        <span className="cc-rail-sub-board-pill mono">
+          {topQuotas[0] && topQuotas[0].effectiveRemainingPct !== null
+            ? `${topQuotas[0].overviewLabel} 余 ${topQuotas[0].effectiveRemainingPct}%`
+            : '5h · 周 · TPS'}
+        </span>
+      </button>
+      <button
+        type="button"
+        className="cc-rail-view-btn"
+        onClick={() => onOpenSecondaryView('usage')}
+        data-tip="Token 多维用量统计"
+        aria-label="Token 用量统计"
+      >
+        <ActivityIcon size={13} />
+        <span>用量</span>
+      </button>
+      <div className="v5-rail-foot-group">
+        {onOpenShortcutsHelp && (
+          <button
+            type="button"
+            className="v4-rail-icon-btn"
+            onClick={onOpenShortcutsHelp}
+            data-tip="快捷键与触发器"
+            data-kbd={formatShortcutForOs('⌘/')}
+            aria-label="快捷键速查表"
+          >
+            <CommandIcon size={14} />
+          </button>
+        )}
+        <button
+          type="button"
+          className="v4-rail-icon-btn"
+          onClick={onToggleTheme}
+          data-tip={
+            theme === 'dark'
+              ? `切换${themePresetDef.lightLabel}`
+              : `切换${themePresetDef.darkLabel}`
+          }
+          aria-label={
+            theme === 'dark'
+              ? `切换${themePresetDef.lightLabel}`
+              : `切换${themePresetDef.darkLabel}`
+          }
+        >
+          {theme === 'dark' ? <SunIcon size={14} /> : <MoonIcon size={14} />}
+        </button>
+        <button
+          type="button"
+          className="v5-user-avatar-btn"
+          onClick={() => setLogoutConfirmOpen(true)}
+          data-tip={`${user.displayName || user.username} · 点击退出登录`}
+          aria-label="退出登录"
+        >
+          {userInitial}
+        </button>
+      </div>
+    </div>
+  );
+
   const sidebarFooterSlot = (
-    <div className="v4-rail-footer v5-icon-footer">
+    <div className="session-nav">
       {warningQuotas.length > 0 && (
         <button
           type="button"
@@ -1314,178 +1382,46 @@ export function AppShell({
         </button>
       )}
 
-      {isMobileViewport ? (
-        /* Mobile 5-Item Labeled Dock: Kanban · Workflow · Automations · Theme · Settings (exact 5 children) */
-        <div className="v5-mobile-icon-dock" role="toolbar" aria-label="快捷导航">
+      <div
+        className={`session-dock ${isMobileViewport ? 'v5-mobile-icon-dock' : 'v5-desktop-rail-footer cc-rail-views-grid'}`}
+        role="toolbar"
+        aria-label={isMobileViewport ? '快捷导航' : '工作台工具栏'}
+      >
+        {([
+          { id: 'board', glyph: '▦', label: '看板', name: '任务看板' },
+          { id: 'workflows', glyph: '⑂', label: '工作流', name: '多步骤工作流' },
+          { id: 'automations', glyph: '◷', label: '自动化', name: '定时自动化与用量' },
+        ] as const).map(({ id, glyph, label, name }) => (
           <button
+            key={id}
             type="button"
-            className="v5-dock-icon-btn"
+            className={isMobileViewport ? 'v5-dock-icon-btn' : 'cc-rail-view-btn'}
             onClick={() => {
               closeMobileSidebarIfOpen();
-              onOpenSecondaryView('board');
+              onOpenSecondaryView(id);
             }}
-            aria-label="任务看板"
+            aria-label={name}
           >
-            <KanbanIcon size={17} />
-            <span className="cc-dock-micro-label">看板</span>
+            <span className="session-glyph" aria-hidden="true">{glyph}</span>
+            <span className="cc-dock-micro-label">{label}</span>
           </button>
-          <button
-            type="button"
-            className="v5-dock-icon-btn"
-            onClick={() => {
-              closeMobileSidebarIfOpen();
-              onOpenSecondaryView('workflows');
-            }}
-            aria-label="多步骤工作流"
-          >
-            <WorkflowIcon size={17} />
-            <span className="cc-dock-micro-label">工作流</span>
-          </button>
-          <button
-            type="button"
-            className="v5-dock-icon-btn"
-            onClick={() => {
-              closeMobileSidebarIfOpen();
-              onOpenSecondaryView('automations');
-            }}
-            aria-label="定时自动化与用量"
-          >
-            <ClockIcon size={17} />
-            <span className="cc-dock-micro-label">自动化</span>
-          </button>
-          {renderThemePickerTrigger(17, 'v5-dock-icon-btn', '风格')}
-          <button
-            type="button"
-            className="v5-dock-icon-btn"
-            onClick={() => {
-              closeMobileSidebarIfOpen();
-              onOpenSettings('hosts');
-            }}
-            aria-label="设置"
-          >
-            <SettingsIcon size={17} />
-            <span className="cc-dock-micro-label">设置</span>
-          </button>
-        </div>
-      ) : (
-        /* Desktop 2-Tier Rail Footer: Subscription Quota Strip + Secondary Workspaces Row + System Controls Row */
-        <div className="v5-desktop-rail-footer cc-layered-rail-footer" role="toolbar" aria-label="工作台工具栏">
-          <button
-            type="button"
-            className={`cc-rail-sub-board-btn ${warningQuotas.length > 0 ? 'is-warn' : ''}`}
-            onClick={() => onOpenSecondaryView('subscriptions')}
-            data-tip="打开 5h / 周订阅额度与 TPS 吞吐看板"
-            aria-label="订阅额度看板"
-          >
-            <span className="cc-rail-sub-board-left">
-              <ZapIcon size={12} />
-              <span>订阅额度看板</span>
-            </span>
-            <span className="cc-rail-sub-board-pill mono">
-              {topQuotas[0] && topQuotas[0].effectiveRemainingPct !== null
-                ? `${topQuotas[0].overviewLabel} 余 ${topQuotas[0].effectiveRemainingPct}%`
-                : '5h · 周 · TPS'}
-            </span>
-          </button>
-          <div className="cc-rail-views-grid">
-            <button
-              type="button"
-              className="cc-rail-view-btn"
-              onClick={() => onOpenSecondaryView('board')}
-              data-tip="任务看板"
-              aria-label="任务看板"
-            >
-              <KanbanIcon size={13} />
-              <span>看板</span>
-            </button>
-            <button
-              type="button"
-              className="cc-rail-view-btn"
-              onClick={() => onOpenSecondaryView('workflows')}
-              data-tip="工作流"
-              aria-label="工作流"
-            >
-              <WorkflowIcon size={13} />
-              <span>工作流</span>
-            </button>
-            <button
-              type="button"
-              className="cc-rail-view-btn"
-              onClick={() => onOpenSecondaryView('automations')}
-              data-tip="定时自动化"
-              aria-label="自动化与用量"
-            >
-              <ClockIcon size={13} />
-              <span>自动化</span>
-            </button>
-            <button
-              type="button"
-              className="cc-rail-view-btn"
-              onClick={() => onOpenSecondaryView('usage')}
-              data-tip="Token 多维用量统计"
-              aria-label="Token 用量统计"
-            >
-              <ActivityIcon size={13} />
-              <span>用量</span>
-            </button>
-          </div>
-          <div className="cc-rail-sys-bar">
-            <button
-              type="button"
-              className="cc-rail-settings-btn"
-              onClick={() => onOpenSettings('hosts')}
-              data-tip="打开设置"
-              data-kbd={formatShortcutForOs('⌘,')}
-              aria-label="设置"
-            >
-              <SettingsIcon size={13} />
-              <span>设置</span>
-              <span className="v3-kbd">{formatShortcutForOs('⌘,')}</span>
-            </button>
-            <div className="v5-rail-foot-group">
-              {onOpenShortcutsHelp && (
-                <button
-                  type="button"
-                  className="v4-rail-icon-btn"
-                  onClick={onOpenShortcutsHelp}
-                  data-tip="快捷键与触发器"
-                  data-kbd={formatShortcutForOs('⌘/')}
-                  aria-label="快捷键速查表"
-                >
-                  <CommandIcon size={14} />
-                </button>
-              )}
-              {renderThemePickerTrigger(14, '', undefined, isMobileViewport || !sidebarCollapsed)}
-              <button
-                type="button"
-                className="v4-rail-icon-btn"
-                onClick={onToggleTheme}
-                data-tip={
-                  theme === 'dark'
-                    ? `切换${themePresetDef.lightLabel}`
-                    : `切换${themePresetDef.darkLabel}`
-                }
-                aria-label={
-                  theme === 'dark'
-                    ? `切换${themePresetDef.lightLabel}`
-                    : `切换${themePresetDef.darkLabel}`
-                }
-              >
-                {theme === 'dark' ? <SunIcon size={14} /> : <MoonIcon size={14} />}
-              </button>
-              <button
-                type="button"
-                className="v5-user-avatar-btn"
-                onClick={() => setLogoutConfirmOpen(true)}
-                data-tip={`${user.displayName || user.username} · 点击退出登录`}
-                aria-label="退出登录"
-              >
-                {userInitial}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+        ))}
+        {renderThemePickerTrigger(17, 'v5-dock-icon-btn', '风格', isMobileViewport || !sidebarCollapsed)}
+        <button
+          type="button"
+          className={isMobileViewport ? 'v5-dock-icon-btn' : 'cc-rail-settings-btn'}
+          onClick={() => {
+            closeMobileSidebarIfOpen();
+            onOpenSettings('hosts');
+          }}
+          data-kbd={formatShortcutForOs('⌘,')}
+          aria-label="设置"
+        >
+          <span className="session-glyph" aria-hidden="true">⚙</span>
+          <span className="cc-dock-micro-label">设置</span>
+          {!isMobileViewport && <span className="v3-kbd">{formatShortcutForOs('⌘,')}</span>}
+        </button>
+      </div>
     </div>
   );
 
@@ -1737,6 +1673,9 @@ export function AppShell({
           />
         )}
         <ThreadSidebar
+          sessionsReady={sessionsReady}
+          sessionsError={sessionsError}
+          onRetrySessions={onRetrySessions}
           collapsed={sidebarCollapsed}
           width={isMobileViewport ? undefined : sidebarWidth}
           onWidthChange={isMobileViewport ? undefined : handleSidebarWidthChange}
@@ -1744,6 +1683,7 @@ export function AppShell({
             if (!sidebarCollapsed) toggleSidebar();
           }}
           headerSlot={sidebarHeaderSlot}
+          toolsSlot={sidebarToolsSlot}
           footerSlot={sidebarFooterSlot}
           hosts={hosts}
           currentHost={currentHost}
