@@ -15264,9 +15264,9 @@ select.cc-input.v4-kanban-select {
   --accent-solid: #b88232;
   --accent-soft: rgba(212, 155, 75, 0.14);
   --accent-border: rgba(212, 155, 75, 0.34);
-  --primary: #b88232;
-  --primary-hover: #ca923e;
-  --on-primary: var(--rail);
+  --primary: #c48e3b;
+  --primary-hover: #d6a04a;
+  --on-primary: #14100a;
   --blue: #d49b4b;
   --bluewash: rgba(212, 155, 75, 0.12);
   --blueborder: rgba(212, 155, 75, 0.30);
