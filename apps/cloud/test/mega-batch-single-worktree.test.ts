@@ -722,6 +722,14 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
     expect(mega8Conc3.stageHardMs).toBe(120 * 60_000);
     expect(mega8Conc3.totalSoftMs).toBeGreaterThanOrEqual(240 * 60_000);
     expect(mega8Conc3.totalHardMs).toBeGreaterThanOrEqual(360 * 60_000);
+    const megaRework2 = computePipelineTimeouts({
+      isMultiAgent: true,
+      isMegaBatch: true,
+      shardCount: 9,
+      inWorktreeConcurrency: 3,
+      reworkRound: 2,
+    });
+    expect(megaRework2.totalHardMs).toBe(495 * 60_000);
 
     // 2. End-to-end Mega-Batch reconcileStaleRuns test
     const server: RunningCloudServer = await startCloudServer({
