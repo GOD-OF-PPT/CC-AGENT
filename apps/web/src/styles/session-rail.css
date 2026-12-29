@@ -563,7 +563,7 @@
   .session-rail .v3-thread-row:not(:has(.v3-restart-chip)):is(:hover,:focus-within,.has-open-actions) .v3-thread-actions {
     position: absolute;
     bottom: 5px;
-    left: 32px;
+    left: var(--session-actions-left, 32px);
     max-width: calc(100% - 39px);
     padding: 0;
     gap: 2px;
@@ -578,7 +578,8 @@
     pointer-events: none;
   }
   @container rail (max-width: 245px) {
-    .session-rail .v3-thread-row:is(:hover,:focus-within,.has-open-actions) .v3-thread-actions { left: 9px; }
+    /* Leave room for 计划待确认 even at the 220px resize limit. */
+    .session-rail .v3-thread-actions { --session-actions-left: 9px; }
   }
 }
 @media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
