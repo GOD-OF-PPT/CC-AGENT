@@ -1,6 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import {
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -21,16 +22,13 @@ import {
   CommandIcon,
   CopyIcon,
   EditPenIcon,
-  FilterFunnelIcon,
   FolderIcon,
   LayersIcon,
   MoreHorizontalIcon,
-  NewChatIcon,
   PinIcon,
   PlusIcon,
   RefreshIcon,
   ReplyIcon,
-  SearchIcon,
   ShieldAlertIcon,
 } from '../../components/ui/icons';
 import { HarnessBadge, HarnessGlyph } from '../../components/ui/IconFirst';
@@ -48,7 +46,6 @@ import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { useModalFocus } from '../../lib/useModalFocus';
 import {
-  isScratchChatProject,
   projectsApi,
   type HostItem,
   type ProjectItem,
@@ -70,6 +67,9 @@ import {
 } from './sessionGrouping';
 
 export interface ThreadSidebarProps {
+  sessionsReady?: boolean;
+  sessionsError?: string | null;
+  onRetrySessions?: () => Promise<void>;
   collapsed: boolean;
   width?: number;
   onWidthChange?: (nextWidth: number) => void;
@@ -100,7 +100,80 @@ export interface ThreadSidebarProps {
   onOpenJumpPalette?: () => void;
   onCloseMobileDrawer?: () => void;
   headerSlot?: ReactNode;
+  toolsSlot?: ReactNode;
   footerSlot?: ReactNode;
+}
+
+// Resolve the lifecycle override once so the marker, byline and accessible name agree.
+const sessionStates = {
+  waiting_approval: { label: '待审批', icon: 'approval', tone: 'ask' },
+  plan_review: { label: '计划待确认', icon: 'approval', tone: 'ask' },
+  review: { label: '待审查', icon: 'review', tone: 'live' },
+  running: { label: '运行中', icon: 'running', tone: 'live' },
+  failed: { label: '失败', icon: 'failure', tone: 'alert' },
+  queued: { label: '排队中', icon: 'pending', tone: 'soft' },
+  offline: { label: '离线排队', icon: 'pending', tone: 'ask' },
+  cancelled: { label: '已取消', icon: 'cancelled', tone: 'soft' },
+  snoozed: { label: '已延后', icon: 'pending', tone: 'soft' },
+  completed: { label: '已完成', icon: 'ok', tone: 'soft' },
+  settled: { label: '已结案', icon: 'settled', tone: 'soft' },
+  external: { label: '本地续聊', icon: 'local', tone: 'soft' },
+} as const;
+
+function sessionState(item: UnifiedSessionItem, snoozed: boolean) {
+  if (item.lifecycleState === 'settled') return 'settled';
+  switch (item.status) {
+    case 'waiting_approval':
+    case 'plan_review':
+    case 'review':
+    case 'failed':
+    case 'cancelled':
+      return item.status;
+  }
+  if (snoozed) return 'snoozed';
+  if (item.status === 'running' || item.activeWriting) return 'running';
+  if (item.task?.queuedOffline) return 'offline';
+  return item.status;
+}
+
+const sessionGlyphs = {
+  ok: <path d="m4 12 5 5L20 6" />,
+  review: <><path d="M2 12q10-16 20 0-10 16-20 0z" /><circle cx="12" cy="12" r="3" /></>,
+  approval: <path d="M12 2 20 5v6c0 5-5 9-8 11-4-2-8-6-8-11V5Z M12 7v5m0 3v.2" />,
+  failure: <><circle cx="12" cy="12" r="9" /><path d="M12 7.5v5m0 3v.1" /></>,
+  pending: <><circle cx="12" cy="12" r="8.5" /><path d="M12 7v5l3 2" /></>,
+  running: (
+    <>
+      <circle cx="12" cy="12" r="8.4" opacity=".22" />
+      <path strokeWidth="2.5" d="M12 3.6a8.4 8.4 0 1 1-7.5 12" />
+    </>
+  ),
+  branch: (
+    <>
+      <path d="M6 3v12m12-7c0 6-12 3-12 8" />
+      <circle cx="6" cy="18" r="3" />
+      <circle cx="18" cy="5" r="3" />
+    </>
+  ),
+  local: <><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8m-4-4v4" /></>,
+  cancelled: <><circle cx="12" cy="12" r="8.5" /><path d="M6 6l12 12" /></>,
+  settled: <path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6" />,
+};
+
+function SessionGlyph({ name }: { name: keyof typeof sessionGlyphs }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {sessionGlyphs[name]}
+    </svg>
+  );
 }
 
 const SIDEBAR_MODE_STORAGE_KEY = 'cc_sidebar_mode_v1';
@@ -133,6 +206,9 @@ function nextMorning9AmMs(): number {
 }
 
 export function ThreadSidebar({
+  sessionsReady = true,
+  sessionsError,
+  onRetrySessions,
   collapsed,
   width,
   onWidthChange,
@@ -163,6 +239,7 @@ export function ThreadSidebar({
   onOpenJumpPalette,
   onCloseMobileDrawer,
   headerSlot,
+  toolsSlot,
   footerSlot,
 }: ThreadSidebarProps) {
   const [mode, setModeState] = useState<'lifecycle' | 'project'>(loadSavedSidebarMode);
@@ -187,8 +264,23 @@ export function ThreadSidebar({
   const snoozeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const onCloseMobileDrawerRef = useRef(onCloseMobileDrawer);
   onCloseMobileDrawerRef.current = onCloseMobileDrawer;
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [desktopFiltersOpen, setDesktopFiltersOpen] = useState(false);
+  const [retrying, setRetrying] = useState(false);
+  const [showFilterRows, setShowFilterRows] = useState(false);
+  const filterTriggerRef = useRef<HTMLButtonElement>(null);
+  const controlsId = useId();
+  function switchGrouping(next: 'project' | 'lifecycle') {
+    setMode(next);
+    closeFilters();
+  }
+
+  function closeFilters() {
+    setShowFilterRows(false);
+    filterTriggerRef.current?.focus({ preventScroll: true });
+  }
+  useBackDismiss(showFilterRows && !collapsed, closeFilters, 'session-filters');
+  useEffect(() => {
+    if (collapsed) setShowFilterRows(false);
+  }, [collapsed]);
   const drawerSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({
     settled: true,
@@ -549,20 +641,22 @@ export function ThreadSidebar({
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const projectHosts = useMemo(() => {
     const byName = new Map<string, Set<string>>();
-    for (const item of unifiedSessions) {
-      const ids = byName.get(item.projectLabel) ?? new Set<string>();
-      ids.add(item.hostId);
-      byName.set(item.projectLabel, ids);
+    function addHost(name: string, hostId: string) {
+      const ids = byName.get(name) ?? new Set<string>();
+      ids.add(hostId);
+      byName.set(name, ids);
     }
+    for (const p of projects) addHost(p.name, p.hostId);
+    for (const item of unifiedSessions) addHost(item.projectLabel, item.hostId);
     return byName;
-  }, [unifiedSessions]);
+  }, [projects, unifiedSessions]);
 
   const baseFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return unifiedSessions.filter((item) => {
       if (hostFilterId && item.hostId !== hostFilterId) return false;
       if (!q) return true;
-      const hay = `${item.title} ${item.projectLabel} ${item.subtitle} ${item.harness} ${item.external?.cwd ?? ''}`.toLowerCase();
+      const hay = `${item.title} ${item.task?.branchName ?? ''} ${item.projectLabel} ${item.subtitle} ${item.harness} ${item.external?.cwd ?? ''}`.toLowerCase();
       return hay.includes(q);
     });
   }, [unifiedSessions, hostFilterId, query]);
@@ -630,7 +724,7 @@ export function ThreadSidebar({
   const projectGroups = useMemo(() => {
     const map = new Map<
       string,
-      { groupId: string; projectId: string | null; name: string; repoPath?: string; rows: UnifiedSessionItem[] }
+      { groupId: string; projectId: string | null; hostId?: string; name: string; repoPath?: string; rows: UnifiedSessionItem[] }
     >();
     const q = query.trim().toLowerCase();
 
@@ -639,6 +733,7 @@ export function ThreadSidebar({
       map.set(p.id, {
         groupId: p.id,
         projectId: p.id,
+        hostId: p.hostId,
         name: p.name,
         repoPath: p.repoPath,
         rows: [],
@@ -653,6 +748,7 @@ export function ThreadSidebar({
         grp = {
           groupId: gid,
           projectId: item.projectId,
+          hostId: item.projectId ? item.hostId : undefined,
           name: item.projectLabel,
           repoPath: item.external?.cwd ?? undefined,
           rows: [],
@@ -746,6 +842,7 @@ export function ThreadSidebar({
   }
 
   function handleSelect(item: UnifiedSessionItem) {
+    if (isMobileTouch) setShowFilterRows(false);
     onSelectSession(item.kind === 'task' ? { kind: 'task', id: item.id } : { kind: 'external', id: item.id });
     onCloseMobileDrawer?.();
   }
@@ -872,31 +969,19 @@ export function ThreadSidebar({
     }
   }
 
-  function rowStatus(item: UnifiedSessionItem) {
-    if (item.lifecycleState === 'settled') return '已结案';
-    if (item.status === 'waiting_approval') return '待审批';
-    if (item.status === 'plan_review') return '计划待确认';
-    if (item.status === 'review') return '待审查';
-    if (item.status === 'failed') return '失败';
-    if (item.status === 'cancelled') return '已取消';
-    if (item.snoozedUntil === INDEFINITE_SNOOZE || (item.snoozedUntil ?? 0) > nowMs) return '已延后';
-    if (item.status === 'running' || item.activeWriting) return '运行中';
-    if (item.task?.queuedOffline) return '离线排队';
-    if (item.status === 'queued') return '排队中';
-    if (item.status === 'completed') return '已完成';
-    if (item.kind === 'external') return '本地历史';
-    return null;
+  function sessionIdentity(item: UnifiedSessionItem) {
+    const host = activeHosts.find((h) => h.id === item.hostId);
+    return [item.projectLabel, item.task?.branchName, host?.name ?? item.hostId].filter(Boolean).join(' · ');
   }
 
   function rowDetails(item: UnifiedSessionItem) {
-    const host = activeHosts.find((h) => h.id === item.hostId);
     const roleLabels: Record<string, string> = {
       orchestrator: '编排', implementer: '实现', reviewer: '审查',
       planner: '规划', debugger: '排障', evolver: '自进化',
     };
     const tps = item.kind === 'task' ? sessionTpsByTaskId?.[item.id]?.currentTps : undefined;
     return [
-      item.projectLabel, item.task?.branchName, host?.name ?? item.hostId, item.harness.toUpperCase(),
+      sessionIdentity(item), item.harness.toUpperCase(),
       item.kind === 'external' ? item.subtitle : item.originKind === 'external_resumed' ? '已接管' : '托管',
       item.external?.cwd, item.isResident ? '常驻自进化' : null,
       item.role && !(item.isResident && item.role === 'evolver') ? roleLabels[item.role] ?? item.role : null,
@@ -921,11 +1006,24 @@ export function ThreadSidebar({
       !isSettled && item.kind === 'task' && (item.status === 'failed' || item.status === 'cancelled');
     const isRenaming = renamingKey === item.key;
     const isDragTarget = dragOverKey === item.key;
-    const status = rowStatus(item);
-    const projectLabel = (projectHosts.get(item.projectLabel)?.size ?? 0) > 1
-      ? `${item.projectLabel} · ${activeHosts.find((host) => host.id === item.hostId)?.name ?? item.hostId}`
-      : item.projectLabel;
-    const isRunningRow = status === '运行中';
+    const state = sessionState(item, isSnoozed);
+    const { label: status, icon, tone } = sessionStates[state];
+    const compactStatus = state === 'completed' || state === 'external' || state === 'settled';
+    const identity = sessionIdentity(item);
+    // Lead with the varying part so truncation cannot hide which host owns a same-named project.
+    const multipleHosts = (projectHosts.get(item.projectLabel)?.size ?? 0) > 1;
+    const hostName = multipleHosts
+      ? activeHosts.find((host) => host.id === item.hostId)?.name ?? item.hostId
+      : null;
+    const projectLabel = hostName ? `${hostName} · ${item.projectLabel}` : item.projectLabel;
+    // The project heading owns the shared label. The mixed history section
+    // and lifecycle view still need the complete identity on each row.
+    const groupedByProject = mode === 'project' && !isSettled;
+    const hasSource = Boolean(item.task?.branchName || item.kind === 'external');
+    const contextLabel = groupedByProject
+      ? hostName ?? (hasSource ? null : item.harness.toUpperCase())
+      : projectLabel;
+    const isRunningRow = state === 'running';
     const isAttentionRow = !isSettled && (isInboxAttentionSession(item) || Boolean(wtProg?.requiresApproval));
     const isIdleRow = !isRunningRow && !isAttentionRow && !selected;
     const rowTps = item.kind === 'task' ? sessionTpsByTaskId?.[item.id] : undefined;
@@ -937,6 +1035,7 @@ export function ThreadSidebar({
         key={item.key}
         role="button"
         tabIndex={0}
+        data-tone={tone}
         aria-current={selected ? 'true' : undefined}
         aria-label={[item.title, status, item.unread && '未读', projectLabel, item.task?.branchName, item.harness].filter(Boolean).join(' · ')}
         draggable={isFinePointerDevice() && !isRenaming && mode === 'lifecycle'}
@@ -1028,7 +1127,10 @@ export function ThreadSidebar({
         }}
         title={isDragTarget ? `松手将文件附加到「${item.title}」` : undefined}
       >
-        {item.unread && <span className="v3-thread-unread" aria-hidden="true" />}
+        <span className="session-mark" aria-hidden="true">
+          <SessionGlyph name={icon} />
+          {item.unread && <span className="v3-thread-unread" />}
+        </span>
         <div className="v3-thread-body">
           <div className="v3-thread-top">
             {isRenaming ? (
@@ -1055,52 +1157,71 @@ export function ThreadSidebar({
                 }}
               />
             ) : (
-              <span className="v3-thread-title" title={item.title}>{item.title}</span>
-            )}
-            {status && (
-              <span className={`v3-thread-status ${item.status === 'failed' && !isSettled ? 'is-failed' : ''}`}>
-                {isRunningRow && <span className="v3-spinner" aria-hidden="true" />}
-                {status}
+              <span className="v3-thread-title" title={item.title}>
+                {item.title}
               </span>
+            )}
+            {isMobileTouch && !isRenaming ? (
+              <button
+                type="button"
+                className="v3-thread-touch-more-btn"
+                aria-haspopup="dialog"
+                aria-label={`会话详情与操作 · ${item.title} · ${identity} · ${formatFullTimestamp(item.updatedAt)}`}
+                title="会话详情与操作"
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  cancelRowLongPress();
+                }}
+                onTouchEnd={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActionSheetItem(item);
+                }}
+              >
+                <time dateTime={item.updatedAt}>{formatShortTime(item.updatedAt) || '更多'}</time>
+              </button>
+            ) : (
+              <time className="v3-thread-time" dateTime={item.updatedAt} title={formatFullTimestamp(item.updatedAt)}>
+                {formatShortTime(item.updatedAt)}
+              </time>
             )}
           </div>
           {item.isResident && <span className="v3-thread-resident">常驻自进化</span>}
           <div className="v3-thread-sub">
-            <HarnessBadge harness={item.harness} size="xs" />
-            <span className="v3-thread-project" title={projectLabel}><bdi dir="auto">{projectLabel}</bdi></span>
-            {item.task?.branchName && (
-              <span className="v3-thread-branch" title={item.task.branchName}>
-                <bdi dir="ltr">{item.task.branchName}</bdi>
+            <span className="session-harness">
+              <HarnessBadge harness={item.harness} size="xs" />
+            </span>
+            {contextLabel && (
+              <span className={`v3-thread-project${multipleHosts ? ' has-host' : ''}`} title={projectLabel}>
+                <bdi dir="auto">{contextLabel}</bdi>
               </span>
+            )}
+            {hasSource && (
+              <>
+                {contextLabel && <span aria-hidden="true">·</span>}
+                <span className="session-source">
+                  {item.task?.branchName ? (
+                    <>
+                      <SessionGlyph name="branch" />
+                      <span className="v3-thread-branch" title={item.task.branchName}>
+                        <bdi dir="ltr">{item.task.branchName}</bdi>
+                      </span>
+                    </>
+                  ) : '本地历史'}
+                </span>
+              </>
             )}
             {showRowTps && (
               <span className={`v3-thread-tps mono ${rowTps?.phase === 'streaming' ? 'is-streaming' : ''}`}>
                 TPS {formatTpsNumber(currentTps)}
               </span>
             )}
-            <span className="v3-thread-time" title={formatFullTimestamp(item.updatedAt)}>
-              {formatShortTime(item.updatedAt)}
+            <span
+              data-status={state}
+              className={`v3-thread-status${compactStatus ? ' cc-sr-only' : ''}`}
+            >
+              {status}
             </span>
-            {showRestart && onRestartThread && (
-              <button
-                type="button"
-                className="v3-restart-chip"
-                disabled={restartingKey === item.key}
-                aria-label={`重启并恢复会话「${item.title}」`}
-                onTouchStart={(e) => {
-                  e.stopPropagation();
-                  cancelRowLongPress();
-                }}
-                onTouchEnd={(e) => e.stopPropagation()}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  runRestartThread(item);
-                }}
-              >
-                {restartingKey === item.key ? '重启中…' : '重启'}
-              </button>
-            )}
           </div>
           {showWtProgress && wtProg && (
             <div className="v3-wt-progress">
@@ -1118,192 +1239,195 @@ export function ThreadSidebar({
         </div>
         {!isRenaming && (
           <>
-            <button
-              type="button"
-              className="v3-thread-touch-more-btn"
-              aria-label={`操作会话「${item.title}」`}
-              title="会话详情与操作"
-              onTouchStart={(e) => {
-                e.stopPropagation();
-                cancelRowLongPress();
-              }}
-              onTouchEnd={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                setActionSheetItem(item);
-              }}
-            >
-              <MoreHorizontalIcon size={15} />
-            </button>
             <div className={`v3-thread-actions ${snoozeMenuKey === item.key ? 'open' : ''}`}>
-            <button
-              type="button"
-              className="v3-thread-action-btn"
-              aria-label={`会话详情「${item.title}」`}
-              title="查看会话详情"
-              onClick={(event) => {
-                event.stopPropagation();
-                setActionSheetItem(item);
-              }}
-            >
-              <MoreHorizontalIcon size={14} />
-            </button>
-            {onRenameSession && (
+              {showRestart && onRestartThread && (
+                <button
+                  type="button"
+                  className="v3-restart-chip"
+                  disabled={restartingKey === item.key}
+                  aria-label={`重启并恢复会话「${item.title}」 · ${identity}`}
+                  onTouchStart={(e) => {
+                    e.stopPropagation();
+                    cancelRowLongPress();
+                  }}
+                  onTouchEnd={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    runRestartThread(item);
+                  }}
+                >
+                  {restartingKey === item.key ? '重启中…' : '重启'}
+                </button>
+              )}
               <button
                 type="button"
                 className="v3-thread-action-btn"
-                title="重命名 (双击或 F2)"
-                aria-label={`重命名会话「${item.title}」`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  startRename(item);
+                aria-label={`会话详情「${item.title}」 · ${identity}`}
+                title="查看会话详情"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setActionSheetItem(item);
                 }}
               >
-                <EditPenIcon size={11} />
+                <MoreHorizontalIcon size={14} />
               </button>
-            )}
-            <button
-              type="button"
-              className="v3-thread-action-btn"
-              title={item.pinned ? '取消置顶' : '置顶会话'}
-              aria-label={item.pinned ? `取消置顶会话「${item.title}」` : `置顶会话「${item.title}」`}
-              aria-pressed={item.pinned}
-              onClick={(e) => {
-                e.stopPropagation();
-                onTogglePin(item);
-              }}
-            >
-              <PinIcon size={11} filled={item.pinned} />
-            </button>
-            {onSnoozeSession && !isSettled && (
-              <div
-                className="v3-snooze-wrap"
-                onPointerDown={(e) => e.stopPropagation()}
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={(e) => e.stopPropagation()}
-              >
+              {onRenameSession && (
                 <button
                   type="button"
-                  className={`v3-thread-action-btn ${isSnoozed ? 'active' : ''}`}
-                  title={isSnoozed ? '管理延后提醒' : '延后提醒 Snooze（遇审批/报错自动唤醒）'}
-                  aria-label={isSnoozed ? `管理延后提醒「${item.title}」` : `延后提醒「${item.title}」`}
-                  aria-haspopup="menu"
-                  aria-expanded={snoozeMenuKey === item.key}
+                  className="v3-thread-action-btn"
+                  title="重命名 (双击或 F2)"
+                  aria-label={`重命名会话「${item.title}」`}
                   onClick={(e) => {
-                    if (snoozeMenuKey === item.key) {
-                      setSnoozeMenuKey(null);
-                      setSnoozeMenuPos(null);
-                      return;
-                    }
-                    snoozeTriggerRef.current = e.currentTarget;
-                    setCtxMenu(null);
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const menuW = 148;
-                    const menuH = isSnoozed ? 148 : 114;
-                    const openUp = window.innerHeight - rect.bottom < menuH + 12;
-                    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.right - menuW));
-                    const top = openUp ? Math.max(8, rect.top - menuH - 4) : rect.bottom + 4;
-                    setSnoozeMenuPos({ left, top, openUp });
-                    setSnoozeMenuKey(item.key);
+                    e.stopPropagation();
+                    startRename(item);
                   }}
                 >
-                  <ClockIcon size={11} />
+                  <EditPenIcon size={11} />
                 </button>
-                {snoozeMenuKey === item.key &&
-                  snoozeMenuPos &&
-                  typeof document !== 'undefined' &&
-                  createPortal(
-                    <div
-                      ref={snoozeMenuRef}
-                      className="v3-snooze-menu is-portaled"
-                      role="menu"
-                      aria-label="延后提醒选项"
-                      style={{
-                        position: 'fixed',
-                        left: snoozeMenuPos.left,
-                        top: snoozeMenuPos.top,
-                        right: 'auto',
-                        zIndex: 230,
-                      }}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) =>
-                        handlePopupMenuKeyDown(
-                          e,
-                          snoozeMenuRef.current,
-                          () => {
-                            setSnoozeMenuKey(null);
-                            setSnoozeMenuPos(null);
-                          },
-                          snoozeTriggerRef.current,
-                        )
+              )}
+              <button
+                type="button"
+                className="v3-thread-action-btn"
+                title={item.pinned ? '取消置顶' : '置顶会话'}
+                aria-label={item.pinned ? `取消置顶会话「${item.title}」` : `置顶会话「${item.title}」`}
+                aria-pressed={item.pinned}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTogglePin(item);
+                }}
+              >
+                <PinIcon size={11} filled={item.pinned} />
+              </button>
+              {onSnoozeSession && !isSettled && (
+                <div
+                  className="v3-snooze-wrap"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    className={`v3-thread-action-btn ${isSnoozed ? 'active' : ''}`}
+                    title={isSnoozed ? '管理延后提醒' : '延后提醒 Snooze（遇审批/报错自动唤醒）'}
+                    aria-label={isSnoozed ? `管理延后提醒「${item.title}」` : `延后提醒「${item.title}」`}
+                    aria-haspopup="menu"
+                    aria-expanded={snoozeMenuKey === item.key}
+                    onClick={(e) => {
+                      if (snoozeMenuKey === item.key) {
+                        setSnoozeMenuKey(null);
+                        setSnoozeMenuPos(null);
+                        return;
                       }
-                    >
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          onSnoozeSession(item, Date.now() + 60 * 60 * 1000);
-                          setSnoozeMenuKey(null);
-                          setSnoozeMenuPos(null);
+                      snoozeTriggerRef.current = e.currentTarget;
+                      setCtxMenu(null);
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const menuW = 148;
+                      const menuH = isSnoozed ? 148 : 114;
+                      const openUp = window.innerHeight - rect.bottom < menuH + 12;
+                      const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.right - menuW));
+                      const top = openUp ? Math.max(8, rect.top - menuH - 4) : rect.bottom + 4;
+                      setSnoozeMenuPos({ left, top, openUp });
+                      setSnoozeMenuKey(item.key);
+                    }}
+                  >
+                    <ClockIcon size={11} />
+                  </button>
+                  {snoozeMenuKey === item.key &&
+                    snoozeMenuPos &&
+                    typeof document !== 'undefined' &&
+                    createPortal(
+                      <div
+                        ref={snoozeMenuRef}
+                        className="v3-snooze-menu is-portaled"
+                        role="menu"
+                        aria-label="延后提醒选项"
+                        style={{
+                          position: 'fixed',
+                          left: snoozeMenuPos.left,
+                          top: snoozeMenuPos.top,
+                          right: 'auto',
+                          zIndex: 230,
                         }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) =>
+                          handlePopupMenuKeyDown(
+                            e,
+                            snoozeMenuRef.current,
+                            () => {
+                              setSnoozeMenuKey(null);
+                              setSnoozeMenuPos(null);
+                            },
+                            snoozeTriggerRef.current,
+                          )
+                        }
                       >
-                        延后 1 小时
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          onSnoozeSession(item, nextMorning9AmMs());
-                          setSnoozeMenuKey(null);
-                          setSnoozeMenuPos(null);
-                        }}
-                      >
-                        明天 09:00
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          onSnoozeSession(item, 0);
-                          setSnoozeMenuKey(null);
-                          setSnoozeMenuPos(null);
-                        }}
-                      >
-                        无限期延后
-                      </button>
-                      {isSnoozed && (
                         <button
                           type="button"
                           role="menuitem"
                           onClick={() => {
-                            onSnoozeSession(item, null);
+                            onSnoozeSession(item, Date.now() + 60 * 60 * 1000);
                             setSnoozeMenuKey(null);
                             setSnoozeMenuPos(null);
                           }}
                         >
-                          取消延后
+                          延后 1 小时
                         </button>
-                      )}
-                    </div>,
-                    document.body,
-                  )}
-              </div>
-            )}
-            <button
-              type="button"
-              className="v3-thread-action-btn"
-              title={isSettled ? '恢复到活跃' : `结案 Settle (5s 可 ${formatShortcutForOs('⌘Z')} 撤销)`}
-              aria-label={isSettled ? `恢复会话「${item.title}」到活跃` : `结案会话「${item.title}」`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleSettle(item);
-              }}
-            >
-              {isSettled ? <ReplyIcon size={11} /> : <CheckIcon size={11} />}
-            </button>
-          </div>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onSnoozeSession(item, nextMorning9AmMs());
+                            setSnoozeMenuKey(null);
+                            setSnoozeMenuPos(null);
+                          }}
+                        >
+                          明天 09:00
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onSnoozeSession(item, 0);
+                            setSnoozeMenuKey(null);
+                            setSnoozeMenuPos(null);
+                          }}
+                        >
+                          无限期延后
+                        </button>
+                        {isSnoozed && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              onSnoozeSession(item, null);
+                              setSnoozeMenuKey(null);
+                              setSnoozeMenuPos(null);
+                            }}
+                          >
+                            取消延后
+                          </button>
+                        )}
+                      </div>,
+                      document.body,
+                    )}
+                </div>
+              )}
+              <button
+                type="button"
+                className="v3-thread-action-btn"
+                title={isSettled ? '恢复到活跃' : `结案 Settle (5s 可 ${formatShortcutForOs('⌘Z')} 撤销)`}
+                aria-label={isSettled ? `恢复会话「${item.title}」到活跃` : `结案会话「${item.title}」`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSettle(item);
+                }}
+              >
+                {isSettled ? <ReplyIcon size={11} /> : <CheckIcon size={11} />}
+              </button>
+            </div>
           </>
         )}
       </div>
@@ -1340,28 +1464,39 @@ export function ThreadSidebar({
     );
   }
 
+  const completedInActive = showFilterRows && mode === 'lifecycle'
+    ? lifecycleGroups.find((section) => section.key === 'active')?.rows.filter((row) => row.status === 'completed') ?? []
+    : [];
   const hasHostOrHarnessFilter = harnessFilter !== null || Boolean(hostFilterId);
-  const hasActiveFilter = hasHostOrHarnessFilter || mode === 'project' || inboxOnly;
   const hasClearableFilter =
     hasHostOrHarnessFilter || inboxOnly || query.trim().length > 0;
-  const realProjectCount = useMemo(
-    () => projects.filter((p) => !isScratchChatProject(p)).length,
-    [projects],
-  );
-  const showFilterRows = isMobileTouch ? mobileFiltersOpen : desktopFiltersOpen;
   function resetFilters() {
     setHarnessFilter(null);
     setInboxOnly(false);
     setQuery('');
     onChangeHostFilter?.(null);
   }
+  const awaitingWorkspace = !sessionsReady && unifiedSessions.length === 0;
+  const loadingSessions = awaitingWorkspace && (!sessionsError || retrying);
+  async function retrySessions() {
+    if (retrying || !onRetrySessions) return;
+    setRetrying(true);
+    try {
+      await onRetrySessions();
+    } catch (err) {
+      flashSidebarFeedback(formatUiError(err, '加载会话失败，请重试'), 'error');
+    } finally {
+      setRetrying(false);
+    }
+  }
+
   const viewCount = hasClearableFilter ? (
     <button type="button" className="cc-sidebar-filter-reset" onClick={resetFilters}>
       重置筛选
     </button>
   ) : (
-    <span className="cc-sidebar-view-count mono">
-      {mode === 'project' ? `${realProjectCount} 项目` : `${harnessCounts.total} 会话`}
+    <span className="cc-sidebar-view-count" aria-live="polite">
+      {awaitingWorkspace ? (loadingSessions ? '加载中…' : '加载失败') : `${filtered.length} 个会话`}
     </span>
   );
 
@@ -1369,13 +1504,23 @@ export function ThreadSidebar({
     <aside
       ref={sidebarAsideRef}
       data-workspace-area="sidebar"
-      className={`v3-sidebar ${collapsed ? 'collapsed' : ''}`}
+      className={`v3-sidebar session-rail ${collapsed ? 'collapsed' : ''}`}
       style={!collapsed && width ? { width } : undefined}
       aria-label="会话列表"
     >
-      {headerSlot && <div className="v4-sidebar-header-slot">{headerSlot}</div>}
-      <div className="v3-sidebar-controls v5-sidebar-controls">
-        {/* Tier 1: Primary Creation Row (always prominent & reachable) */}
+      {headerSlot && <div className="session-cap">{headerSlot}</div>}
+      <div
+        className="v3-sidebar-controls session-controls"
+        data-escape-trap={showFilterRows || undefined}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === 'Escape' && showFilterRows && !event.defaultPrevented) {
+            event.preventDefault();
+            event.stopPropagation();
+            closeFilters();
+          }
+        }}
+      >
         <div className="cc-sidebar-cta-row">
           {onOpenNewTask && (
             <button
@@ -1385,7 +1530,7 @@ export function ThreadSidebar({
               aria-label="新建会话"
               onClick={() => onOpenNewTask()}
             >
-              <NewChatIcon size={14} />
+              <span aria-hidden="true">＋ </span>
               <span>新建会话</span>
             </button>
           )}
@@ -1396,15 +1541,12 @@ export function ThreadSidebar({
             aria-label="新建项目"
             onClick={triggerAddProject}
           >
-            <FolderIcon size={14} />
-            <span className="cc-sidebar-sec-label">{isMobileTouch ? '项目' : '新建项目'}</span>
+            <span className="cc-sidebar-sec-label">新建项目</span>
           </button>
         </div>
 
-        {/* Tier 2a: Full-Width Search Row + Single Context Trigger */}
         <div className="v5-sidebar-search-row">
           <div className="v3-search-box" style={{ flex: 1 }}>
-            <SearchIcon size={12} style={{ color: 'var(--quiet)', flexShrink: 0 }} />
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -1416,7 +1558,7 @@ export function ThreadSidebar({
                   setQuery('');
                 }
               }}
-              placeholder={isMobileTouch ? '搜索会话或项目…' : '搜索会话、项目或分支…'}
+              placeholder="搜索会话、项目或分支"
               aria-label="筛选会话、项目或分支"
             />
             {query.trim().length > 0 && (
@@ -1446,114 +1588,21 @@ export function ThreadSidebar({
               </button>
             )}
           </div>
-
-          {isMobileTouch ? (
-            <button
-              type="button"
-              className={`v4-rail-icon-btn v5-filter-toggle-btn ${mobileFiltersOpen || hasActiveFilter ? 'active' : ''}`}
-              aria-expanded={mobileFiltersOpen}
-              aria-label={mobileFiltersOpen ? '收起筛选与分组' : '展开筛选与分组'}
-              onClick={() => setMobileFiltersOpen((v) => !v)}
-            >
-              <FilterFunnelIcon size={15} />
-              {hasActiveFilter && <span className="v5-filter-dot" aria-hidden="true" />}
-            </button>
-          ) : (
-            onDiscoverProjects && (
-              <DisabledHint
-                disabled={!currentHost?.online}
-                reason={!currentHost?.online ? '当前宿主机离线，上线后可同步项目与本地历史' : undefined}
-              >
-                <button
-                  type="button"
-                  className="v4-rail-icon-btn v4-sidebar-sync-btn"
-                  disabled={syncing || !currentHost?.online}
-                  onClick={onDiscoverProjects}
-                  data-tip={syncing ? '正在同步…' : '同步宿主机项目与本地历史'}
-                  aria-label="同步宿主机项目与本地历史"
-                >
-                  <RefreshIcon size={13} className={syncing ? 'v5-spin' : undefined} />
-                </button>
-              </DisabledHint>
-            )
-          )}
         </div>
-
-        {/* Tier 2b: Desktop View Switch & Filter Status */}
-        {!isMobileTouch && (
-          <div className="cc-sidebar-view-row">
-            <div className="v3-segmented cc-sidebar-mode-seg" role="tablist" aria-label="分组视图">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'lifecycle'}
-                aria-label="生命周期收件箱视图"
-                data-tip="按状态分组"
-                className={mode === 'lifecycle' ? 'active' : ''}
-                onClick={() => setMode('lifecycle')}
-              >
-                <ActivityIcon size={12} />
-                <span>按状态</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'project'}
-                aria-label="按项目仓库分组"
-                data-tip="按项目仓库分组"
-                className={mode === 'project' ? 'active' : ''}
-                onClick={() => setMode('project')}
-              >
-                <FolderIcon size={12} />
-                <span>按项目</span>
-              </button>
-            </div>
-            <div className="cc-sidebar-view-right">
-              {viewCount}
-              <button
-                type="button"
-                className={`v4-rail-icon-btn cc-desktop-filter-toggle ${showFilterRows || hasHostOrHarnessFilter ? 'active' : ''}`}
-                aria-expanded={showFilterRows}
-                aria-label={showFilterRows ? '收起主机与引擎筛选' : '按主机或引擎筛选'}
-                data-tip={showFilterRows ? '收起主机与引擎筛选' : '按主机 / 引擎筛选'}
-                onClick={() => setDesktopFiltersOpen((v) => !v)}
-              >
-                <FilterFunnelIcon size={12} />
-                {hasHostOrHarnessFilter && <span className="v5-filter-dot" aria-hidden="true" />}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {showFilterRows && activeHosts.length > 1 && onChangeHostFilter && (
-          <div className="v3-sidebar-host-filter" role="group" aria-label="按宿主机筛选">
-            <span className="cc-filter-strip-label">主机</span>
-            <button
-              type="button"
-              className={`v3-host-filter-chip ${!hostFilterId ? 'active' : ''}`}
-              aria-pressed={!hostFilterId}
-              onClick={() => onChangeHostFilter(null)}
-            >
-              全部
-            </button>
-            {activeHosts.map((h) => (
-              <button
-                key={h.id}
-                type="button"
-                className={`v3-host-filter-chip ${hostFilterId === h.id ? 'active' : ''}`}
-                aria-pressed={hostFilterId === h.id}
-                data-tip={`${h.name} (${h.online ? '在线' : '离线'})`}
-                onClick={() => onChangeHostFilter(hostFilterId === h.id ? null : h.id)}
-              >
-                <span className={`cc-dot ${h.online ? 'cc-dot-online' : 'cc-dot-offline'}`} style={{ flexShrink: 0 }} />
-                <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {h.name}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-
+        <div className="session-modes">
+          <button
+            ref={filterTriggerRef}
+            type="button"
+            className={isMobileTouch ? 'v5-filter-toggle-btn' : 'cc-desktop-filter-toggle'}
+            aria-expanded={showFilterRows}
+            aria-controls={controlsId}
+            aria-label={`${mode === 'lifecycle' ? '生命周期' : '按项目'} · ${showFilterRows ? '收起' : '展开'}筛选与分组`}
+            onClick={() => setShowFilterRows((open) => !open)}
+          >
+            {mode === 'lifecycle' ? '生命周期' : '按项目'} <span aria-hidden="true">▾</span>
+          </button>
+          {viewCount}
+        </div>
         {showAddProj && (
           <form
             onSubmit={handleQuickAddProject}
@@ -1614,82 +1663,30 @@ export function ThreadSidebar({
           </form>
         )}
 
-        {showFilterRows && (
-          <div
-            className="v4-harness-filter v5-harness-icon-grid"
-            role="group"
-            aria-label="按 Harness 筛选会话"
-          >
-            <button
-              type="button"
-              className={`v4-harness-chip v5-h-icon-chip ${harnessFilter === null ? 'active' : ''}`}
-              aria-pressed={harnessFilter === null}
-              data-tip={`全部会话（${harnessCounts.total}）`}
-              aria-label={`全部会话（${harnessCounts.total}）`}
-              onClick={() => setHarnessFilter(null)}
-            >
-              <LayersIcon size={12} />
-              <span className="v4-harness-count mono">
-                {formatSessionCountBadge(harnessCounts.total)}
-              </span>
-            </button>
-            {SIDEBAR_HARNESS_OPTIONS.filter((opt) => {
-              const count = harnessCounts.byHarness[opt.harness] ?? 0;
-              if (count > 0 || harnessFilter === opt.harness) return true;
-              const installedSet = new Set(
-                activeHosts.flatMap((h) => (h.clis ?? []).filter((c) => c.installed).map((c) => c.kind)),
-              );
-              if (installedSet.size > 0) return installedSet.has(opt.harness);
-              return opt.alwaysShow;
-            }).map((opt) => {
-              const rawCount = harnessCounts.byHarness[opt.harness] ?? 0;
-              const isActive = harnessFilter === opt.harness;
-              return (
-                <button
-                  key={opt.harness}
-                  type="button"
-                  className={`v4-harness-chip v5-h-icon-chip h-${opt.cls} ${isActive ? 'active' : ''} ${rawCount === 0 && !isActive ? 'is-zero' : ''}`}
-                  aria-pressed={isActive}
-                  data-tip={`${opt.label}（${rawCount}）`}
-                  aria-label={`${opt.label}（${rawCount}）`}
-                  onClick={() => setHarnessFilter((cur) => (cur === opt.harness ? null : opt.harness))}
-                >
-                  <HarnessGlyph harness={opt.harness} size={12} />
-                  <span className="v4-harness-count mono">{formatSessionCountBadge(rawCount)}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Mobile expanded filter fold: Mode toggle + Sync (deduplicated from Tier 1 Add Project) */}
-        {isMobileTouch && mobileFiltersOpen && (
-          <div className="v3-seg-row v5-mobile-filter-fold">
-            <div className="v3-segmented" role="tablist" aria-label="分组视图">
+        <div id={controlsId} className="session-filters" hidden={!showFilterRows} aria-label="筛选、分组与工作台工具" role="region">
+          <div className={`v3-seg-row ${isMobileTouch ? 'v5-mobile-filter-fold' : ''}`}>
+            <div className="v3-segmented cc-sidebar-mode-seg" role="group" aria-label="分组视图">
               <button
                 type="button"
-                role="tab"
-                aria-selected={mode === 'lifecycle'}
+                aria-pressed={mode === 'lifecycle'}
                 className={mode === 'lifecycle' ? 'active' : ''}
                 aria-label="生命周期视图"
-                onClick={() => setMode('lifecycle')}
+                onClick={() => switchGrouping('lifecycle')}
               >
                 <ActivityIcon size={13} />
                 <span>按状态</span>
               </button>
               <button
                 type="button"
-                role="tab"
-                aria-selected={mode === 'project'}
+                aria-pressed={mode === 'project'}
                 className={mode === 'project' ? 'active' : ''}
-                aria-label="按项目分组"
-                onClick={() => setMode('project')}
+                aria-label="按项目仓库分组"
+                onClick={() => switchGrouping('project')}
               >
                 <FolderIcon size={13} />
                 <span>按项目</span>
               </button>
             </div>
-            {viewCount}
             {onDiscoverProjects && (
               <DisabledHint
                 disabled={!currentHost?.online}
@@ -1707,35 +1704,129 @@ export function ThreadSidebar({
               </DisabledHint>
             )}
           </div>
-        )}
-
-        {/* Codex Desktop / T3 Code Agent Inbox Triage Bar */}
-        {(inboxItems.length > 0 || inboxOnly) && (
-          <div className="v3-inbox-triage-bar" role="region" aria-label="待处理收件箱分拣">
-            <button
-              type="button"
-              className={`v3-inbox-triage-pill ${inboxOnly ? 'active' : ''}`}
-              aria-pressed={inboxOnly}
-              onClick={() => setInboxOnly((v) => !v)}
-            >
-              <ShieldAlertIcon size={13} />
-              <span>{isMobileTouch ? '待处理' : '待处理收件箱'} ({formatSessionCountBadge(inboxItems.length)})</span>
-            </button>
-            {nextInboxItem && (
+          {(inboxItems.length > 0 || inboxOnly) && (
+            <div className="v3-inbox-triage-bar" role="region" aria-label="待处理收件箱分拣">
               <button
                 type="button"
-                className={`v3-inbox-next-btn ${isMobileTouch ? 'is-icon-only' : ''}`}
-                data-tip={`下一条 · ${nextInboxItem.title}`}
-                aria-label="跳转到下一条待处理会话"
-                onClick={() => handleSelect(nextInboxItem)}
+                className={`v3-inbox-triage-pill ${inboxOnly ? 'active' : ''}`}
+                aria-pressed={inboxOnly}
+                onClick={() => setInboxOnly((v) => !v)}
               >
-                {!isMobileTouch && <span>下一条</span>}
-                <ArrowRightIcon size={isMobileTouch ? 14 : 11} />
+                <ShieldAlertIcon size={13} />
+                <span>{isMobileTouch ? '待处理' : '待处理收件箱'} ({formatSessionCountBadge(inboxItems.length)})</span>
               </button>
-            )}
-          </div>
-        )}
+              {nextInboxItem && (
+                <button
+                  type="button"
+                  className={`v3-inbox-next-btn ${isMobileTouch ? 'is-icon-only' : ''}`}
+                  data-tip={`下一条 · ${nextInboxItem.title}`}
+                  aria-label="跳转到下一条待处理会话"
+                  onClick={() => handleSelect(nextInboxItem)}
+                >
+                  {!isMobileTouch && <span>下一条</span>}
+                  <ArrowRightIcon size={isMobileTouch ? 14 : 11} />
+                </button>
+              )}
+            </div>
+          )}
 
+          {showFilterRows && activeHosts.length > 1 && onChangeHostFilter && (
+            <div className="v3-sidebar-host-filter" role="group" aria-label="按宿主机筛选">
+              <span className="cc-filter-strip-label">主机</span>
+              <button
+                type="button"
+                className={`v3-host-filter-chip ${!hostFilterId ? 'active' : ''}`}
+                aria-pressed={!hostFilterId}
+                onClick={() => onChangeHostFilter(null)}
+              >
+                全部
+              </button>
+              {activeHosts.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  className={`v3-host-filter-chip ${hostFilterId === h.id ? 'active' : ''}`}
+                  aria-pressed={hostFilterId === h.id}
+                  data-tip={`${h.name} (${h.online ? '在线' : '离线'})`}
+                  onClick={() => onChangeHostFilter(hostFilterId === h.id ? null : h.id)}
+                >
+                  <span className={`cc-dot ${h.online ? 'cc-dot-online' : 'cc-dot-offline'}`} style={{ flexShrink: 0 }} />
+                  <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {h.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {showFilterRows && (
+            <div
+              className="v4-harness-filter v5-harness-icon-grid"
+              role="group"
+              aria-label="按 Harness 筛选会话"
+            >
+              <button
+                type="button"
+                className={`v4-harness-chip v5-h-icon-chip ${harnessFilter === null ? 'active' : ''}`}
+                aria-pressed={harnessFilter === null}
+                data-tip={`全部会话（${harnessCounts.total}）`}
+                aria-label={`全部会话（${harnessCounts.total}）`}
+                onClick={() => setHarnessFilter(null)}
+              >
+                <LayersIcon size={12} />
+                <span className="v4-harness-count mono">
+                  {formatSessionCountBadge(harnessCounts.total)}
+                </span>
+              </button>
+              {SIDEBAR_HARNESS_OPTIONS.filter((opt) => {
+                const count = harnessCounts.byHarness[opt.harness] ?? 0;
+                if (count > 0 || harnessFilter === opt.harness) return true;
+                const installedSet = new Set(
+                  activeHosts.flatMap((h) => (h.clis ?? []).filter((c) => c.installed).map((c) => c.kind)),
+                );
+                if (installedSet.size > 0) return installedSet.has(opt.harness);
+                return opt.alwaysShow;
+              }).map((opt) => {
+                const rawCount = harnessCounts.byHarness[opt.harness] ?? 0;
+                const isActive = harnessFilter === opt.harness;
+                return (
+                  <button
+                    key={opt.harness}
+                    type="button"
+                    className={`v4-harness-chip v5-h-icon-chip h-${opt.cls} ${isActive ? 'active' : ''} ${rawCount === 0 && !isActive ? 'is-zero' : ''}`}
+                    aria-pressed={isActive}
+                    data-tip={`${opt.label}（${rawCount}）`}
+                    aria-label={`${opt.label}（${rawCount}）`}
+                    onClick={() => setHarnessFilter((cur) => (cur === opt.harness ? null : opt.harness))}
+                  >
+                    <HarnessGlyph harness={opt.harness} size={12} />
+                    <span className="v4-harness-count mono">{formatSessionCountBadge(rawCount)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {completedInActive.length > 0 && onBatchSettleCompleted && (
+            <button
+              type="button"
+              className={`v3-rail-batch-btn ${batchSettleConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
+              title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ${formatShortcutForOs('⌘Z')} 撤销）`}
+              onClick={() => {
+                if (!isFinePointerDevice()) {
+                  batchSettleConfirm.trigger(() => onBatchSettleCompleted(completedInActive));
+                } else {
+                  onBatchSettleCompleted(completedInActive);
+                }
+              }}
+            >
+              {batchSettleConfirm.armed
+                ? `确认清理 (${completedInActive.length})？`
+                : '清理已完成'}
+            </button>
+          )}
+          {toolsSlot}
+        </div>
         {sidebarFeedback && (
           <div
             role={sidebarFeedback.tone === 'error' ? 'alert' : 'status'}
@@ -1751,8 +1842,6 @@ export function ThreadSidebar({
             {sidebarFeedback.text}
           </div>
         )}
-
-        {/* Desktop subtle project-register bar removed: Tier 1 + Tier 2b handle project creation & view count */}
       </div>
 
       <div
@@ -1830,9 +1919,16 @@ export function ThreadSidebar({
             )}
           </div>
         )}
-        {mode === 'lifecycle' ? (
+        {awaitingWorkspace ? (
+          <div className="session-load" role={loadingSessions ? 'status' : 'alert'}>
+            {loadingSessions ? '正在加载会话…' : sessionsError}
+            {!loadingSessions && onRetrySessions && (
+              <button type="button" onClick={retrySessions}>重新加载会话</button>
+            )}
+          </div>
+        ) : mode === 'lifecycle' ? (
           lifecycleGroups.length === 0 ? (
-            <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
+            <div className="session-load" role="status">
               <span>
                 {unifiedSessions.length === 0
                   ? '暂无会话。选择「新建会话」开始对话，或同步宿主机历史。'
@@ -1856,10 +1952,6 @@ export function ThreadSidebar({
             lifecycleGroups.map((sec) => {
               const isClosed = Boolean(collapsedSections[sec.key]);
               const nested = nestChildSessions(sec.rows);
-              const completedInActive =
-                sec.key === 'active'
-                  ? sec.rows.filter((r) => r.status === 'completed')
-                  : [];
               const droppableShelf: 'pinned' | 'active' | 'settled' | null =
                 sec.key === 'pinned' || sec.key === 'active' || sec.key === 'settled' ? sec.key : null;
 
@@ -1893,24 +1985,6 @@ export function ThreadSidebar({
                       <span>{sec.label}</span>
                       <span className="v3-rail-section-count">{sec.rows.length}</span>
                     </button>
-                    {completedInActive.length > 0 && onBatchSettleCompleted && (
-                      <button
-                        type="button"
-                        className={`v3-rail-batch-btn ${batchSettleConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-                        title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ${formatShortcutForOs('⌘Z')} 撤销）`}
-                        onClick={() => {
-                          if (!isFinePointerDevice()) {
-                            batchSettleConfirm.trigger(() => onBatchSettleCompleted(completedInActive));
-                          } else {
-                            onBatchSettleCompleted(completedInActive);
-                          }
-                        }}
-                      >
-                        {batchSettleConfirm.armed
-                          ? `确认清理 (${completedInActive.length})？`
-                          : '清理已完成'}
-                      </button>
-                    )}
                   </div>
                   {!isClosed && (() => {
                     const baseLimit = sectionVisibleLimit[`lc:${sec.key}`] ?? 60;
@@ -1944,7 +2018,7 @@ export function ThreadSidebar({
             })
           )
         ) : projectGroups.length === 0 && settledInProjectMode.length === 0 ? (
-          <div style={{ padding: '16px 8px', color: 'var(--quiet)', fontSize: 12, display: 'grid', gap: 8 }}>
+          <div className="session-load" role="status">
             <span>
               {hasClearableFilter
                 ? '当前筛选条件下暂无匹配项目会话。'
@@ -1968,11 +2042,22 @@ export function ThreadSidebar({
             const key = `p:${grp.groupId}`;
             const isClosed = Boolean(collapsedSections[key]);
             const nested = nestChildSessions(grp.rows);
+            const isCurrent = grp.rows.some(isSelected);
+            const host = grp.hostId && (projectHosts.get(grp.name)?.size ?? 0) > 1
+              ? activeHosts.find((h) => h.id === grp.hostId)?.name ?? grp.hostId
+              : null;
+            const groupLabel = host ? `${grp.name} · ${host}` : grp.name;
             const runningCount = grp.rows.filter(
               (r) => r.status === 'running' || Boolean(r.activeWriting),
             ).length;
             return (
-              <div key={key} className="v3-rail-section">
+              <div
+                key={key}
+                className="v3-rail-section session-project"
+                role="group"
+                aria-label={groupLabel}
+                data-current={isCurrent || undefined}
+              >
                 <div className="v3-rail-section-bar">
                   <button
                     type="button"
@@ -1983,26 +2068,31 @@ export function ThreadSidebar({
                       toggleSection(key);
                       if (grp.projectId) onFocusProject?.(grp.projectId);
                     }}
-                    title={grp.repoPath || grp.name}
+                    title={grp.repoPath ? `${groupLabel} · ${grp.repoPath}` : groupLabel}
                   >
-                    <ChevronRightIcon size={11} className={`v3-chev-svg ${!isClosed ? 'open' : ''}`} />
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {grp.name}
+                    <ChevronRightIcon size={12} className={`v3-chev-svg ${!isClosed ? 'open' : ''}`} />
+                    <FolderIcon size={18} className="session-project-folder" />
+                    <span className="session-project-name">
+                      <bdi dir="auto">{grp.name}</bdi>
+                      {host && <bdi className="session-project-host" dir="auto">{host}</bdi>}
                     </span>
                     {runningCount > 0 && (
                       <span
                         className="v3-spinner"
-                        style={{ width: 10, height: 10 }}
+                        role="img"
+                        aria-label={`${runningCount} 个会话运行中`}
                         title={`${runningCount} 个会话运行中`}
                       />
                     )}
-                    <span className="v3-rail-section-count">{grp.rows.length}</span>
+                    <span className="v3-rail-section-count">
+                      {grp.rows.length}<span className="cc-sr-only"> 个会话</span>
+                    </span>
                   </button>
                   <button
                     type="button"
                     className="v3-thread-action-btn v4-project-add-btn"
-                    title={`在 ${grp.name} 新建会话`}
-                    aria-label={`在 ${grp.name} 新建会话`}
+                    title={`在 ${groupLabel} 新建会话`}
+                    aria-label={`在 ${groupLabel} 新建会话`}
                     onClick={() => {
                       if (onOpenNewTask) {
                         onOpenNewTask(grp.projectId);
@@ -2012,7 +2102,7 @@ export function ThreadSidebar({
                       onCloseMobileDrawer?.();
                     }}
                   >
-                    <PlusIcon size={12} />
+                    <PlusIcon size={16} />
                   </button>
                 </div>
                 {!isClosed &&
@@ -2130,7 +2220,7 @@ export function ThreadSidebar({
         </button>
       )}
 
-      {footerSlot && <div className="v4-sidebar-footer-slot">{footerSlot}</div>}
+      {footerSlot && <div className="session-footer">{footerSlot}</div>}
 
       {!collapsed && onWidthChange && (
         <div
@@ -2411,6 +2501,7 @@ export function ThreadSidebar({
                       type="button"
                       className="v3-thread-action-sheet-row"
                       disabled={restartingKey === actionSheetItem.key}
+                      aria-label={`重启并恢复会话「${actionSheetItem.title}」 · ${sessionIdentity(actionSheetItem)}`}
                       onClick={() => {
                         const target = actionSheetItem;
                         setActionSheetItem(null);

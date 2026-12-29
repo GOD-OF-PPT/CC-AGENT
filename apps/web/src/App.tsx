@@ -254,7 +254,9 @@ export function App() {
   const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  // Keep the last usable list on refresh. Only the first snapshot owns the loading / retry UI.
+  const [workspaceInit, setWorkspaceInit] = useState<'loading' | 'ready' | { error: string }>('loading');
+  const workspaceError = typeof workspaceInit === 'object' ? workspaceInit.error : null;
   const [authExpiredNotice, setAuthExpiredNotice] = useState(false);
   const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
 
@@ -876,8 +878,6 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen, requestCloseSecondaryView]);
 
-  const workspaceHasLoadedRef = useRef(false);
-
   const refreshWorkspace = useCallback(async () => {
     try {
       const [hRes, pRes, tRes, aRes, extRes, mRes, qRes, chRes] = await Promise.all([
@@ -890,8 +890,7 @@ export function App() {
         quotasApi.get().catch(() => null),
         modelChannelsApi.list().catch(() => null),
       ]);
-      workspaceHasLoadedRef.current = true;
-      setWorkspaceError(null);
+      setWorkspaceInit('ready');
       setAuthExpiredNotice(false);
       const mergedTasks =
         pendingTaskLifecycleRef.current.size > 0
@@ -940,9 +939,8 @@ export function App() {
       }
     } catch (err) {
       // Never tear down healthy WS on transient HTTP error, but surface initial load failure clearly
-      if (!workspaceHasLoadedRef.current) {
-        setWorkspaceError(formatUiError(err, '工作区初始化数据加载失败，请检查网络后重试'));
-      }
+      const error = formatUiError(err, '工作区初始化数据加载失败，请检查网络后重试');
+      setWorkspaceInit((prev) => prev === 'ready' ? prev : { error });
     }
   }, [updateSelection]);
 
@@ -2635,6 +2633,7 @@ export function App() {
       setShortcutsHelpOpen(false);
       setAuthExpiredNotice(false);
       setUser(null);
+      setWorkspaceInit('loading');
       setHosts([]);
       setTasks([]);
       hasAutoSelectedRef.current = false;
@@ -2681,6 +2680,9 @@ export function App() {
   return (
     <>
       <AppShell
+        sessionsReady={workspaceInit === 'ready'}
+        sessionsError={workspaceError}
+        onRetrySessions={refreshWorkspace}
         user={user}
         theme={theme}
         themePreset={themePreset}

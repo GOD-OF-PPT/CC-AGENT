@@ -757,6 +757,85 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       return { container, root, props };
     }
 
+    it('distinguishes same-named projects even when their sessions are collapsed', () => {
+      localStorage.setItem('cc_sidebar_mode_v1', 'project');
+      const { container, props } = renderSidebar({
+        hosts: [makeHost({ name: 'Studio' }), makeHost({ id: 'h2', name: 'Build' })],
+        unifiedSessions: [
+          makeSession(),
+          makeSession({ key: 'task:t2', id: 't2', projectId: 'p2', hostId: 'h2' }),
+        ],
+      });
+      const groups = container.querySelectorAll('.session-project');
+      expect(groups).toHaveLength(2);
+      for (const group of groups) {
+        act(() => group.querySelector<HTMLButtonElement>('.v3-rail-section-head')!.click());
+      }
+      expect([...groups].map((g) => g.querySelector('.session-project-host')?.textContent).sort())
+        .toEqual(['Build', 'Studio']);
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="在 CC-AGENT · Build 新建会话"]')!.click());
+      expect(props.onOpenNewTask).toHaveBeenCalledExactlyOnceWith('p2');
+    });
+
+    it('gives project groups ownership of the byline and keeps their actions scoped', () => {
+      localStorage.setItem('cc_sidebar_mode_v1', 'project');
+      const current = makeSession();
+      const history = makeSession({
+        key: 'external:local', kind: 'external', id: 'local', title: '本地回放',
+      });
+      const settled = makeSession({
+        key: 'task:closed', id: 'closed', title: '结案记录', lifecycleState: 'settled',
+      });
+      const { container, props } = renderSidebar({
+        unifiedSessions: [current, history, settled],
+        selection: { kind: 'task', id: current.id },
+      });
+      const group = container.querySelector('.session-project[aria-label="CC-AGENT"]')!;
+      expect(group.hasAttribute('data-current')).toBe(true);
+      const heading = group.querySelector<HTMLButtonElement>('.v3-rail-section-head')!;
+      expect(heading.querySelector('.v3-rail-section-count')?.textContent).toContain('2');
+      expect(group.querySelector('.v3-thread-row[aria-label*="本地回放"] .session-source')?.textContent).toBe('本地历史');
+      expect(group.querySelector('.v3-thread-sub')?.textContent).not.toContain('CC-AGENT');
+      act(() => container.querySelector<HTMLButtonElement>('.sec-settled .v3-rail-section-head')!.click());
+      expect(container.querySelector('.v3-thread-row[aria-label*="结案记录"] .v3-thread-project')?.textContent)
+        .toBe('CC-AGENT');
+
+      act(() => heading.click());
+      expect(heading.getAttribute('aria-expanded')).toBe('false');
+      expect(group.querySelector('.v3-thread-row')).toBeNull();
+      act(() => group.querySelector<HTMLButtonElement>('.v4-project-add-btn')!.click());
+      expect(props.onOpenNewTask).toHaveBeenCalledExactlyOnceWith('p1');
+    });
+
+    it('keeps loading, retry, cached rows and genuine empty results separate', async () => {
+      let finish!: () => void;
+      const onRetrySessions = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+      const { container, root, props } = renderSidebar({
+        sessionsReady: false,
+        unifiedSessions: [],
+        onRetrySessions,
+      });
+      const render = (changes: Partial<typeof props>) => act(() => {
+        root.render(<ThreadSidebar {...props} {...changes} />);
+      });
+      const list = container.querySelector('.v3-sidebar-scroll')!;
+      expect(list.textContent).toContain('正在加载会话');
+      expect(list.textContent).not.toContain('暂无会话');
+      render({ sessionsError: '连接超时' });
+      expect(list.querySelector('[role="alert"]')?.textContent).toContain('连接超时');
+      const retry = list.querySelector('button')!;
+      act(() => retry.click());
+      expect(list.querySelector('[role="status"]')?.textContent).toContain('正在加载会话');
+      expect(list.querySelector('button')).toBeNull();
+      await act(async () => { finish(); });
+      expect(onRetrySessions).toHaveBeenCalledTimes(1);
+      render({ sessionsReady: true });
+      expect(list.textContent).toContain('暂无会话');
+      render({ sessionsError: '网络异常', unifiedSessions: [makeSession()] });
+      expect(list.querySelector('.v3-thread-row')).toBeTruthy();
+      expect(list.querySelector('[role="alert"]')).toBeNull();
+    });
+
     it('counts and rotates only through pending sessions matching the host, search and engine', () => {
       const first = makeSession({ id: 'first', key: 'task:first', title: '合并', status: 'waiting_approval' });
       const last = makeSession({ id: 'last', key: 'task:last', title: '合并', status: 'failed' });
@@ -848,6 +927,49 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(count()).toContain('(3)');
     });
 
+    it('updates the leading mark and spoken state together for a live session', () => {
+      const session = makeSession();
+      const { root, props, container } = renderSidebar({ unifiedSessions: [session] });
+      function update(changes: Partial<UnifiedSessionItem>, expected: string, label: string) {
+        const item = { ...session, ...changes };
+        act(() => root.render(<ThreadSidebar {...props} unifiedSessions={[item]} />));
+        const row = container.querySelector('.v3-thread-row')!;
+        expect(row.getAttribute('aria-label')).toContain(label);
+        expect(row.querySelector('.v3-thread-status')?.getAttribute('data-status')).toBe(expected);
+        expect(row.querySelectorAll('.session-mark svg')).toHaveLength(1);
+      }
+      update({ status: 'queued' }, 'queued', '排队中');
+      update({ status: 'plan_review', activeWriting: true }, 'plan_review', '计划待确认');
+      update({ status: 'completed', activeWriting: true }, 'running', '运行中');
+      update({ status: 'cancelled', activeWriting: true }, 'cancelled', '已取消');
+      update({ kind: 'external', status: 'external' }, 'external', '本地续聊');
+    });
+
+    it('keeps the byline stable for duplicate titles and announces quiet completion on touch', () => {
+      mockViewport(320, 640, true);
+      const sessions = [
+        makeSession({ title: '合并前检查', status: 'completed', projectLabel: 'Atlas' }),
+        makeSession({ id: 't2', key: 'task:t2', title: '合并前检查', status: 'waiting_approval', projectLabel: 'Relay' }),
+      ];
+      const { container, props } = renderSidebar({ unifiedSessions: sessions });
+      const done = container.querySelector('.v3-thread-row[aria-label*="已完成"]')!;
+      const pending = container.querySelector('.v3-thread-row[aria-label*="待审批"]')!;
+
+      expect(done.querySelector('.session-mark svg')?.getAttribute('aria-hidden')).toBe('true');
+      expect(done.querySelector('.v3-thread-top .v3-thread-status')).toBeNull();
+      expect(done.querySelector('.v3-thread-sub .v3-thread-project')?.textContent).toBe('Atlas');
+      expect(done.querySelector('.session-source')).toBeNull();
+      expect(done.querySelector('.v3-thread-status')?.classList.contains('cc-sr-only')).toBe(true);
+      expect(pending.querySelector('.v3-thread-status')?.classList.contains('cc-sr-only')).toBe(false);
+      expect(pending.querySelector('.v3-thread-sub .v3-thread-project')?.textContent).toBe('Relay');
+
+      const time = done.querySelector<HTMLButtonElement>('.v3-thread-top .v3-thread-touch-more-btn')!;
+      expect(time.querySelector('time')?.getAttribute('datetime')).toBe(sessions[0]!.updatedAt);
+      act(() => time.click());
+      expect(props.onSelectSession).not.toHaveBeenCalled();
+      expect(document.body.querySelector('.v3-thread-action-sheet-title')?.textContent).toBe('合并前检查');
+    });
+
     it('retains selected, unread and failed signals with a long branch and complete details on touch', () => {
       mockViewport(320, 640, true);
       const item = makeSession({
@@ -875,6 +997,33 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(details).toContain('实现');
       expect(details).toContain('父任务 验收');
       expect(details).toContain('已合并 2 次重试');
+    });
+
+    it.each([false, true])('identifies the owner of a same-titled restart and invokes only that task (touch: %s)', async (touch) => {
+      mockViewport(touch ? 320 : 1280, touch ? 640 : 800, touch);
+      const unifiedSessions = [
+        makeSession({ title: '合并前检查', status: 'failed', projectLabel: 'Atlas Web' }),
+        makeSession({ key: 'task:t2', id: 't2', title: '合并前检查', status: 'failed', projectId: 'p2', projectLabel: 'Relay CLI' }),
+      ];
+      const onRestartThread = vi.fn();
+      const { container, props } = renderSidebar({
+        unifiedSessions, onRestartThread, hosts: [makeHost({ name: 'Build 02' })],
+      });
+      const row = container.querySelector<HTMLElement>('.v3-thread-row[aria-label*="Relay CLI"]')!;
+      const trigger = row.querySelector<HTMLButtonElement>(touch ? '.v3-thread-touch-more-btn' : '.v3-restart-chip')!;
+      expect(trigger.getAttribute('aria-label')).toContain('Relay CLI');
+      if (touch) {
+        act(() => trigger.click());
+        expect(document.body.querySelector('.v3-thread-action-sheet-sub')?.textContent).toContain('Relay CLI');
+      }
+      const action = touch
+        ? document.body.querySelector<HTMLButtonElement>('.v3-thread-action-sheet-row[aria-label^="重启并恢复会话"]')!
+        : trigger;
+      expect(action.getAttribute('aria-label')).toBe('重启并恢复会话「合并前检查」 · Relay CLI · Build 02');
+      await act(async () => action.click());
+      expect(onRestartThread).toHaveBeenCalledTimes(1);
+      expect(onRestartThread).toHaveBeenCalledWith(unifiedSessions[1]);
+      expect(props.onSelectSession).not.toHaveBeenCalled();
     });
 
     it('does not hijack Enter/Space on nested row buttons to onSelectSession and guards IME 229/isComposing on row keydown', () => {
@@ -1084,7 +1233,7 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(document.activeElement).toBe(row);
     });
 
-    it('enforces mobile drawer touch boundaries (aside touchmove >10px cancels 480ms long-press, left-swipe closes drawer unless started on input, visible 项目 CTA, offline Sync DisabledHint)', () => {
+    it('enforces mobile drawer touch boundaries (aside touchmove >10px cancels 480ms long-press, left-swipe closes drawer unless started on input, visible 新建项目 CTA, offline Sync DisabledHint)', () => {
       vi.useFakeTimers();
       mockViewport(375, 812, true);
       const onCloseMobileDrawer = vi.fn();
@@ -1099,9 +1248,9 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       const aside = container.querySelector<HTMLElement>('aside.v3-sidebar')!;
       expect(aside).toBeTruthy();
 
-      // Mobile Add Project CTA renders visible compact "项目" label
+      // The drawer uses the full A label at both phone widths
       const addProjLabel = container.querySelector('.v4-sidebar-add-proj-btn .cc-sidebar-sec-label');
-      expect(addProjLabel?.textContent).toBe('项目');
+      expect(addProjLabel?.textContent).toBe('新建项目');
 
       // Mobile Sync button inside filter fold wraps offline state in <DisabledHint>
       const filterBtn = container.querySelector<HTMLButtonElement>('.v5-filter-toggle-btn')!;

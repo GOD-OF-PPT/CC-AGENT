@@ -87,6 +87,8 @@ import {
   MAX_MEGA_BATCH_FINDINGS,
   MAX_MEGA_BATCH_PROD_FILES,
   MAX_MEGA_BATCH_SHARDS,
+  MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS,
+  MAX_MEGA_BATCH_TOTAL_REWORK_ROUNDS,
   MAX_PIPELINE_REWORK_ROUNDS,
   MAX_PLAN_ALLOWED_PROD_FILES,
   MAX_TESTER_REWORK_ROUNDS,
@@ -2490,7 +2492,7 @@ export class ProjectSelfOptimizationEngine {
             .from(sessions)
             .where(inArray(sessions.id, workerSesIds));
           const workerRowById = new Map(workerSesRows.map((r) => [r.id, r]));
-          const settledWorker = workerSesRows.find(
+          const settledWorkers = workerSesRows.filter(
             (r) =>
               r.status === 'idle' ||
               r.status === 'released' ||
@@ -2500,19 +2502,27 @@ export class ProjectSelfOptimizationEngine {
               r.status === 'cancelled' ||
               r.status === 'stopped',
           );
-          if (settledWorker) {
-            const okSettle =
-              settledWorker.status === 'idle' ||
-              settledWorker.status === 'released' ||
-              settledWorker.status === 'completed';
+          if (settledWorkers.length > 0) {
             this.verifyingRunIds.delete(candidateRun.id);
             ownsLock = false;
-            void this.handleProjectOptimizerTurnSettled({
-              taskId: run.candidateTaskId,
-              sessionId: settledWorker.id,
-              status: okSettle ? 'idle' : 'failed',
-            }).catch(() => {});
-            reconciled++;
+            const taskIdForSettle = run.candidateTaskId;
+            // Drain ALL settled/interrupted parallel workers in a single reconcile tick
+            // (serialized cleanly via runTurnQueues inside handleProjectOptimizerTurnSettled)
+            // so a host reconnect interrupting 2-3 shards rescues every shard immediately.
+            void (async () => {
+              for (const sw of settledWorkers) {
+                const okSettle =
+                  sw.status === 'idle' ||
+                  sw.status === 'released' ||
+                  sw.status === 'completed';
+                await this.handleProjectOptimizerTurnSettled({
+                  taskId: taskIdForSettle,
+                  sessionId: sw.id,
+                  status: okSettle ? 'idle' : 'failed',
+                }).catch(() => {});
+              }
+            })();
+            reconciled += settledWorkers.length;
             continue;
           }
           // Per-worker activity-aware check inside the shared Mega-Batch worktree:
@@ -8315,7 +8325,12 @@ export class ProjectSelfOptimizationEngine {
       verdictCode: string,
       reason: string,
       extraGatePatch: Record<string, unknown> = {},
-      diffCounts?: { touchedFilesCount: number; additions: number; deletions: number } | null,
+      diffCounts?: {
+        touchedFilesCount: number;
+        additions: number;
+        deletions: number;
+        touchedPaths?: string[];
+      } | null,
     ) => {
       let failedStages = updatePipelineStage(currentStages, failedRole, {
         status: 'failed',
@@ -8385,6 +8400,75 @@ export class ProjectSelfOptimizationEngine {
           run: { ...run, stagesJson: failedStages },
           candidateTask,
           touchedPaths: [],
+          totalAdditions: persistedAdditions,
+          totalDeletions: persistedDeletions,
+          gateReport: holdGateReport,
+          aiSummary: holdMsg,
+          holdReason: holdMsg,
+        }).catch(() => null);
+        await this.updateFeatureNodeOnOutcome({
+          projectId: run.projectId,
+          nodeKey: run.featureNodeKey,
+          runId: run.id,
+          outcome: 'review_ready',
+          summary: holdMsg,
+        }).catch(() => {});
+        await this.db
+          .update(projectOptimizationRuns)
+          .set({
+            status: 'review_ready',
+            pipelineStage: 'settled',
+            disposalPolicy: 'review_card',
+            stagesJson: sanitizePgValue(failedStages) as OptimizationStageRecord[],
+            touchedFilesCount: persistedTouched,
+            additions: persistedAdditions,
+            deletions: persistedDeletions,
+            summary: holdMsg,
+            gateReportJson: sanitizePgValue({
+              ...holdGateReport,
+              ...(pendingApprovalId ? { pendingApprovalId } : {}),
+            }) as Record<string, unknown>,
+            completedAt: new Date(),
+          })
+          .where(eq(projectOptimizationRuns.id, run.id));
+        return;
+      }
+
+      // Zero-loss Mega-Batch Partial Hold: when a Single-Worktree 50-finding Mega-Batch has already
+      // completed >=1 parallel shard and hits a non-sensitive stage failure (e.g. Reviewer/Tester
+      // REWORK_LIMIT_REACHED on 1 stubborn baseline assertion), NEVER destroy hours of verified
+      // multi-shard code via `cleanupDiscard()`! Preserve the worktree branch as a `review_ready`
+      // proposal card so the owner can inspect, patch the single remaining blocker, and merge safely.
+      const megaShardsForAbort = Array.isArray(prevGateReport.megaBatchShards)
+        ? (prevGateReport.megaBatchShards as MegaBatchShardReceipt[])
+        : [];
+      const passedMegaShardsCount = megaShardsForAbort.filter((s) => s.status === 'passed').length;
+      const hasPriorVerifiedMegaBatch =
+        verdictCode !== 'SENSITIVE_FILE_BLOCKED' &&
+        Boolean(megaBatchCtx?.enabled) &&
+        passedMegaShardsCount > 0 &&
+        (failedRole === 'reviewer' || failedRole === 'tester' || failedRole === 'evolver');
+      if (hasPriorVerifiedMegaBatch) {
+        const heldTouchedPaths =
+          Array.isArray(diffCounts?.touchedPaths) && diffCounts.touchedPaths.length > 0
+            ? diffCounts.touchedPaths
+            : Array.from(new Set(megaShardsForAbort.flatMap((s) => s.touchedFiles ?? [])));
+        const holdMsg = `已完成 ${passedMegaShardsCount}/${megaShardsForAbort.length} 个大合并并行修复分片（共 ${megaBatchCtx!.findingCount} 项，${persistedTouched} 文件），但在阶段 ${failedRole} 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：${reason.slice(0, 140)}`;
+        const holdGateReport = stripEphemeralGateFields({
+          ...prevGateReport,
+          ...extraGatePatch,
+          failedRole,
+          megaBatchPartialHold: true,
+          megaBatchShards: megaShardsForAbort,
+          gate2Invariants: {
+            passed: false,
+            violations: [`大合并阶段 ${failedRole} 遇阻待人工补平：${reason.slice(0, 160)}`],
+          },
+        });
+        const pendingApprovalId = await this.createOptimizationReviewApproval({
+          run: { ...run, stagesJson: failedStages },
+          candidateTask,
+          touchedPaths: heldTouchedPaths,
           totalAdditions: persistedAdditions,
           totalDeletions: persistedDeletions,
           gateReport: holdGateReport,
@@ -9987,7 +10071,7 @@ export class ProjectSelfOptimizationEngine {
           ...(capturedImplementerAnchor ? { lastImplementerAnchor: capturedImplementerAnchor } : {}),
         },
         nextReworkRound: reworkRound,
-        summary: `④ ${isEpicStage3 ? `子切片 [S${activeEpicSliceIndex + 1}/${totalEpicSlicesStage3}] ` : ''}${priorApprovalContext || priorReviewerReworkContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${sliceDeltaTouchedPathsStage3.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${MAX_TOTAL_PIPELINE_REWORK_ROUNDS}` : ''}）`,
+        summary: `④ ${isEpicStage3 ? `子切片 [S${activeEpicSliceIndex + 1}/${totalEpicSlicesStage3}] ` : ''}${priorApprovalContext || priorReviewerReworkContext ? '增量盲审复核中' : '独立双轴盲审中'} [${featureNode.title}]（${sliceDeltaTouchedPathsStage3.length} 文件，+${totalAdditions}/-${totalDeletions}${reworkRound > 0 ? ` · 返工轮 ${reworkRound}/${megaBatchCtx?.enabled ? MAX_MEGA_BATCH_TOTAL_REWORK_ROUNDS : MAX_TOTAL_PIPELINE_REWORK_ROUNDS}` : ''}）`,
       });
       return true;
     }
@@ -10362,9 +10446,14 @@ export class ProjectSelfOptimizationEngine {
             round: reworkRound,
             summary: '审核超返工上限，中止流水线',
           });
-          const failMsg = `④ 审核 Agent 连续打回已达返工上限 (${MAX_PIPELINE_REWORK_ROUNDS} 轮)，已诚实中止并回收沙箱：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 140)}`;
-          await appendBlacklist(activeSlicePlanStage4?.allowedFiles ?? [], failMsg);
-          if (isEpicStage4 && activeEpicSliceIndexStage4 > 0) {
+          const failMsg = `④ 审核 Agent 连续打回已达返工上限 (${MAX_PIPELINE_REWORK_ROUNDS} 轮)，已诚实中止：${(reviewVerdict.issues[0] || reviewVerdict.summary).slice(0, 140)}`;
+          const shouldMegaHoldStage4 =
+            Boolean(megaBatchCtx?.enabled) &&
+            megaBatchShardsState.some((s) => s.status === 'passed');
+          if (!shouldMegaHoldStage4) {
+            await appendBlacklist(activeSlicePlanStage4?.allowedFiles ?? [], failMsg);
+          }
+          if ((isEpicStage4 && activeEpicSliceIndexStage4 > 0) || shouldMegaHoldStage4) {
             await abortPipelineWithStageFailure(
               'reviewer',
               'REWORK_LIMIT_REACHED',
@@ -10380,6 +10469,7 @@ export class ProjectSelfOptimizationEngine {
                 touchedFilesCount: postReviewDiff.touchedPaths.length,
                 additions: postReviewDiff.totalAdditions,
                 deletions: postReviewDiff.totalDeletions,
+                touchedPaths: postReviewDiff.touchedPaths,
               },
             );
             return true;
@@ -10498,7 +10588,11 @@ export class ProjectSelfOptimizationEngine {
         touchedFiles: touchedPaths,
         recommendedTestCommands,
         reworkRound,
-        remainingTesterReworkRounds: Math.max(0, MAX_TESTER_REWORK_ROUNDS - testerReworkRound),
+        remainingTesterReworkRounds: Math.max(
+          0,
+          (megaBatchCtx?.enabled ? MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS : MAX_TESTER_REWORK_ROUNDS) -
+            testerReworkRound,
+        ),
         deferredSameSliceTitles,
         epicContext: epicContextStage4,
         megaBatch: megaBatchCtx,
@@ -10769,10 +10863,14 @@ export class ProjectSelfOptimizationEngine {
               slotKey: string;
             })
           : null;
-      // Decoupled Tester rework budget (O-6): ⑤ Tester always retains its own dedicated 1-round
-      // repair budget even if ④ Reviewer already exhausted 2/2 review rework rounds!
+      // Decoupled Tester rework budget (O-6): ⑤ Tester retains its own dedicated repair budget
+      // (1 round for normal slices; 3 rounds for 50-finding Single-Worktree Mega-Batches)
+      // even if ④ Reviewer already exhausted 2/2 review rework rounds!
+      const effectiveMaxTesterReworkRounds = megaBatchCtx?.enabled
+        ? MAX_MEGA_BATCH_TESTER_REWORK_ROUNDS
+        : MAX_TESTER_REWORK_ROUNDS;
       const canTesterRework =
-        testerReworkRound < MAX_TESTER_REWORK_ROUNDS && Boolean(planSpec);
+        testerReworkRound < effectiveMaxTesterReworkRounds && Boolean(planSpec);
 
       // Valve 1: Bank secondary deferredFindings surfaced by ⑤ Tester ONLY when not suppressed & Tester passed
       const stage5SpillGate = await this.shouldSuppressSpilloverFindings(
@@ -11069,14 +11167,19 @@ export class ProjectSelfOptimizationEngine {
               testerReworkRound: nextTesterRound,
             },
             nextReworkRound: nextRound,
-            summary: `③ 测试/门禁打回返工（独立测试修复 ${nextTesterRound}/${MAX_TESTER_REWORK_ROUNDS} · 总第 ${nextRound} 轮）：${(failureIssues[0] || '定向测试失败').slice(0, 100)}`,
+            summary: `③ 测试/门禁打回返工（独立测试修复 ${nextTesterRound}/${effectiveMaxTesterReworkRounds} · 总第 ${nextRound} 轮）：${(failureIssues[0] || '定向测试失败').slice(0, 100)}`,
           });
           return true;
         }
 
         const failReason = failureIssues[0] || `验证未通过 (${gate4Reason || 'tester_rework'})`;
-        if (isEpicStage5 && activeEpicSliceIndexStage5 > 0) {
-          await appendBlacklist(activeSlicePlanStage5?.allowedFiles ?? [], failReason);
+        const shouldMegaHoldStage5 =
+          Boolean(megaBatchCtx?.enabled) &&
+          megaBatchShardsState.some((s) => s.status === 'passed');
+        if ((isEpicStage5 && activeEpicSliceIndexStage5 > 0) || shouldMegaHoldStage5) {
+          if (!shouldMegaHoldStage5) {
+            await appendBlacklist(activeSlicePlanStage5?.allowedFiles ?? [], failReason);
+          }
           await abortPipelineWithStageFailure(
             'tester',
             'REWORK_LIMIT_REACHED',
@@ -11086,6 +11189,7 @@ export class ProjectSelfOptimizationEngine {
               touchedFilesCount: touchedPaths.length,
               additions: totalAdditions,
               deletions: totalDeletions,
+              touchedPaths,
             },
           );
           return true;

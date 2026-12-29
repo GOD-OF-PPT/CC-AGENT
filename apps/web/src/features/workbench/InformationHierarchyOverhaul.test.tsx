@@ -241,7 +241,7 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     localStorage.clear();
   });
 
-  it('renders 3-tier Sidebar controls, reset filter affordance, 2-tier desktop footer, and labeled 5-item mobile dock', () => {
+  it('renders 3-tier Sidebar controls, reset filter affordance, five-slot desktop footer, and labeled 5-item mobile dock', () => {
     mockViewport(1440, false);
     const onOpenNewTask = vi.fn();
     const onOpenAddProject = vi.fn();
@@ -295,9 +295,12 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(onOpenAddProject).toHaveBeenCalledWith('h_mac');
 
     // Tier 2 view switch & count / reset
+    const panel = container.querySelector<HTMLElement>('.session-filters')!;
+    expect(panel.hidden).toBe(true);
+    expect(container.querySelector('.session-modes button')?.textContent).toContain('生命周期');
     expect(container.querySelector('.cc-sidebar-mode-seg')?.textContent).toContain('按状态');
     expect(container.querySelector('.cc-sidebar-mode-seg')?.textContent).toContain('按项目');
-    expect(container.querySelector('.cc-sidebar-view-count')?.textContent).toContain('2 会话');
+    expect(container.querySelector('.cc-sidebar-view-count')?.textContent).toContain('2 个会话');
 
     // Desktop filter rows stay collapsed by default to maximize task list height; funnel button opens them
     expect(container.querySelector('.v5-h-icon-chip')).toBeNull();
@@ -306,6 +309,16 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     act(() => {
       filterToggleBtn.click();
     });
+
+    expect(panel.hidden).toBe(false);
+    expect(document.getElementById(filterToggleBtn.getAttribute('aria-controls')!)).toBe(panel);
+    expect(filterToggleBtn.getAttribute('aria-expanded')).toBe('true');
+    act(() => {
+      panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(panel.hidden).toBe(true);
+    expect(document.activeElement).toBe(filterToggleBtn);
+    act(() => filterToggleBtn.click());
 
     // Applying a harness filter surfaces one-click 重置筛选 button
     const claudeChip = container.querySelector('.v5-h-icon-chip.h-claude, .v5-h-icon-chip.h-cl') as HTMLButtonElement;
@@ -320,7 +333,7 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     });
     expect(container.querySelector('.cc-sidebar-filter-reset')).toBeNull();
 
-    // 2-tier desktop footer
+    // five-slot desktop footer
     expect(container.querySelector('.cc-rail-views-grid')?.textContent).toContain('看板');
     expect(container.querySelector('.cc-rail-views-grid')?.textContent).toContain('工作流');
     expect(container.querySelector('.cc-rail-views-grid')?.textContent).toContain('自动化');
