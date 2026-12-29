@@ -334,7 +334,6 @@
   color: var(--ink);
   background: transparent;
 }
-.session-rail .session-project .v4-project-add-btn:hover { background: var(--well); }
 .session-rail .session-project .v4-project-add-btn:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -3px;
@@ -678,7 +677,14 @@
   .session-rail .v3-thread-row:hover:not(.selected),
   .session-rail .session-dock button:hover,
   .session-rail .cc-sidebar-cta-row > button:hover,
-  .session-rail .v3-rail-section-head:hover { background: var(--well); color: var(--ink); }
+  .session-rail .v3-rail-section:not(.session-project) .v3-rail-section-head:hover { background: var(--well); color: var(--ink); }
+  /* One project surface, with separate disclosure and create actions. */
+  .session-rail .session-project .v3-rail-section-bar:hover:not(.is-drop-target) {
+    background: color-mix(in srgb, var(--ink) 5%, var(--project-tint));
+  }
+  .session-rail .session-project .v4-project-add-btn:hover {
+    color: color-mix(in srgb, var(--accent) 78%, var(--ink));
+  }
   /* A restart acts on the current task. Keep its project, branch and status
      in view, with the action strip below the byline only during interaction. */
   .session-rail .v3-thread-row:has(.v3-restart-chip) .v3-thread-actions {
