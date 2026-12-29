@@ -35,6 +35,7 @@ import {
   PlayIcon,
   PlusIcon,
   RefreshIcon,
+  ServerIcon,
   SlidersIcon,
   StopSquareIcon,
   WorkflowIcon,
@@ -293,7 +294,7 @@ function parseWorkflowSourceValue(
   }
   return {
     kind: 'native',
-    hostId: fallbackHostId,
+    hostId: null,
     harness: (raw.replace(/^builtin:/, '') || 'claude') as HarnessKind,
   };
 }
@@ -394,13 +395,33 @@ interface StepQuotaState {
 }
 
 interface StepReadinessIssue {
-  severity: 'error' | 'warn';
+  severity: 'error' | 'warn' | 'info';
   kind: 'config' | 'quota';
   message: string;
   fixable: boolean;
+  canFollowHost?: boolean;
   recommendedFallback?: RecommendedFallbackTarget | null;
   canEnableAutoSwitch?: boolean;
   switchProjectTarget?: { projectId: string; projectName: string; hostName: string } | null;
+}
+
+function findCrossHostSwitchProjectTarget(
+  explicitHostId: string,
+  stepHostName: string,
+  selectedProject?: ProjectItem | null,
+  realProjects?: readonly ProjectItem[],
+): { projectId: string; projectName: string; hostName: string } | null {
+  const list = realProjects ?? [];
+  const curSlug = selectedProject ? canonicalRepoSlugForWorkflow(selectedProject) : '';
+  const siblingProj =
+    (curSlug
+      ? list.find((p) => p.hostId === explicitHostId && canonicalRepoSlugForWorkflow(p) === curSlug)
+      : undefined) ??
+    list.find((p) => p.hostId === explicitHostId) ??
+    null;
+  return siblingProj
+    ? { projectId: siblingProj.id, projectName: siblingProj.name, hostName: stepHostName }
+    : null;
 }
 
 function isHarnessInstalledOnHost(host: HostItem | null, harness: string): boolean {
@@ -428,11 +449,15 @@ function getStepConfigIssue(
   channelById: Map<string, ModelChannelItem>,
   hostCtx?: {
     hostById?: Map<string, HostItem>;
+    hosts?: readonly HostItem[];
+    templateOnly?: boolean;
     checkCrossHostProject?: boolean;
     selectedProject?: ProjectItem | null;
     realProjects?: readonly ProjectItem[];
   },
 ): StepReadinessIssue | null {
+  const activeHosts = hostCtx?.hosts ?? [];
+  const multiHostTemplate = Boolean(hostCtx?.templateOnly && activeHosts.length > 1);
   const cid = step.channelId?.trim() ? step.channelId.trim() : null;
   if (cid) {
     const ch = channelById.get(cid);
@@ -446,6 +471,7 @@ function getStepConfigIssue(
       return { severity: 'error', kind: 'config', message: `渠道「${ch.name}」未配置 API Key`, fixable: true };
     }
     if (
+      !multiHostTemplate &&
       targetHost?.online &&
       Array.isArray(targetHost.capabilities) &&
       !targetHost.capabilities.includes('channels.custom')
@@ -457,7 +483,17 @@ function getStepConfigIssue(
         fixable: true,
       };
     }
-    if (!isHarnessInstalledOnHost(targetHost, ch.carrierHarness)) {
+    if (multiHostTemplate) {
+      const anyInstalled = activeHosts.some((h) => isHarnessInstalledOnHost(h, ch.carrierHarness));
+      if (!anyInstalled) {
+        return {
+          severity: 'error',
+          kind: 'config',
+          message: `所有已配对宿主机均未安装承载 CLI (${ch.carrierHarness.toUpperCase()})`,
+          fixable: true,
+        };
+      }
+    } else if (!isHarnessInstalledOnHost(targetHost, ch.carrierHarness)) {
       return {
         severity: 'error',
         kind: 'config',
@@ -471,7 +507,22 @@ function getStepConfigIssue(
     return null;
   }
 
+  const explicitHostId = step.hostId?.trim() || null;
   const effectiveHost = resolveStepEffectiveHost(step, targetHost, hostCtx?.hostById);
+
+  if (multiHostTemplate && !explicitHostId) {
+    const anyInstalled = activeHosts.some((h) => isHarnessInstalledOnHost(h, step.harness));
+    if (!anyInstalled) {
+      return {
+        severity: 'error',
+        kind: 'config',
+        message: `所有已配对宿主机均未安装 ${step.harness.toUpperCase()} CLI`,
+        fixable: true,
+      };
+    }
+    return null;
+  }
+
   if (!isHarnessInstalledOnHost(effectiveHost, step.harness)) {
     return {
       severity: 'error',
@@ -481,7 +532,6 @@ function getStepConfigIssue(
     };
   }
 
-  const explicitHostId = step.hostId?.trim() || null;
   if (
     hostCtx?.checkCrossHostProject &&
     explicitHostId &&
@@ -489,27 +539,23 @@ function getStepConfigIssue(
     explicitHostId !== targetHost.id
   ) {
     const stepHostName = effectiveHost?.name ?? explicitHostId;
-    const realProjects = hostCtx.realProjects ?? [];
-    const curSlug = hostCtx.selectedProject ? canonicalRepoSlugForWorkflow(hostCtx.selectedProject) : '';
-    const siblingProj =
-      (curSlug
-        ? realProjects.find(
-            (p) => p.hostId === explicitHostId && canonicalRepoSlugForWorkflow(p) === curSlug,
-          )
-        : undefined) ??
-      realProjects.find((p) => p.hostId === explicitHostId) ??
-      null;
-    return {
-      severity: 'error',
-      kind: 'config',
-      message: siblingProj
-        ? `该本机订阅驻留于宿主机「${stepHostName}」，当前目标项目位于「${targetHost.name}」`
-        : `该本机订阅驻留于宿主机「${stepHostName}」（尚未登记同名项目），请切换目标项目至该主机或改用跨主机共享订阅渠道`,
-      fixable: true,
-      switchProjectTarget: siblingProj
-        ? { projectId: siblingProj.id, projectName: siblingProj.name, hostName: stepHostName }
-        : null,
-    };
+    const switchTarget = findCrossHostSwitchProjectTarget(
+      explicitHostId,
+      stepHostName,
+      hostCtx.selectedProject,
+      hostCtx.realProjects,
+    );
+    if (!isHarnessInstalledOnHost(targetHost, step.harness)) {
+      return {
+        severity: 'error',
+        kind: 'config',
+        message: switchTarget
+          ? `当前运行项目宿主机「${targetHost.name}」未安装 ${step.harness.toUpperCase()} CLI（所选订阅驻留于「${stepHostName}」）`
+          : `当前运行项目宿主机「${targetHost.name}」未安装 ${step.harness.toUpperCase()} CLI（所选「${stepHostName}」尚未登记项目）`,
+        fixable: true,
+        switchProjectTarget: switchTarget,
+      };
+    }
   }
   return null;
 }
@@ -828,6 +874,8 @@ function getStepReadinessIssue(
     enabledChannels?: ModelChannelItem[];
     rolesDraft?: RoleBindingItem[];
     hostById?: Map<string, HostItem>;
+    hosts?: readonly HostItem[];
+    templateOnly?: boolean;
     checkCrossHostProject?: boolean;
     selectedProject?: ProjectItem | null;
     realProjects?: readonly ProjectItem[];
@@ -835,18 +883,88 @@ function getStepReadinessIssue(
 ): StepReadinessIssue | null {
   const cfgIssue = getStepConfigIssue(step, targetHost, channelById, {
     hostById: opts?.hostById,
+    hosts: opts?.hosts,
+    templateOnly: opts?.templateOnly,
     checkCrossHostProject: opts?.checkCrossHostProject,
     selectedProject: opts?.selectedProject,
     realProjects: opts?.realProjects,
   });
   if (cfgIssue) return cfgIssue;
 
+  const cid = step.channelId?.trim() ? step.channelId.trim() : null;
+  const explicitHostId = !cid && step.hostId?.trim() ? step.hostId.trim() : null;
+  const activeHosts = opts?.hosts ?? [];
+  const multiHostTemplate = Boolean(opts?.templateOnly && activeHosts.length > 1);
+  const stepHost = explicitHostId ? (opts?.hostById?.get(explicitHostId) ?? null) : null;
+  const stepHostName = stepHost?.name ?? explicitHostId ?? '';
+  const isCrossHostInLaunch = Boolean(
+    opts?.checkCrossHostProject && explicitHostId && targetHost && explicitHostId !== targetHost.id,
+  );
+  const switchTarget =
+    isCrossHostInLaunch && explicitHostId
+      ? findCrossHostSwitchProjectTarget(
+          explicitHostId,
+          stepHostName,
+          opts?.selectedProject,
+          opts?.realProjects,
+        )
+      : null;
+
   const quotas = opts?.quotas ?? [];
-  const qState = evaluateStepQuotaState(step, targetHost, quotas, channelById, opts?.hostById);
-  if (!qState.exhausted) return null;
+  // In pure multi-host template library mode with a portable built-in CLI (`hostId == null`),
+  // only warn quota exhaustion if every host that has this CLI installed is exhausted.
+  const evalStepForQuota = isCrossHostInLaunch ? { ...step, hostId: null } : step;
+  const qState =
+    multiHostTemplate && !cid && !explicitHostId
+      ? (() => {
+          const installedHosts = activeHosts.filter((h) => isHarnessInstalledOnHost(h, step.harness));
+          const poolHosts = installedHosts.length > 0 ? installedHosts : activeHosts;
+          const states = poolHosts.map((h) =>
+            evaluateStepQuotaState({ ...step, hostId: null }, h, quotas, channelById, opts?.hostById),
+          );
+          if (states.length > 0 && states.every((st) => st.exhausted)) {
+            return states[0]!;
+          }
+          return {
+            status: 'healthy' as const,
+            exhausted: false,
+            warning: false,
+            autoSwitchAllowed: true,
+            badgeText: null,
+            reason: null,
+            resetText: null,
+          };
+        })()
+      : evaluateStepQuotaState(evalStepForQuota, targetHost, quotas, channelById, opts?.hostById);
+
+  if (!qState.exhausted) {
+    if (isCrossHostInLaunch && targetHost) {
+      const harnessLabel = HARNESS_SUBSCRIPTION_LABELS[step.harness] || step.harness.toUpperCase();
+      return {
+        severity: 'info',
+        kind: 'config',
+        message: switchTarget
+          ? `当前参考了宿主机「${stepHostName}」的本机订阅；若直接在下方「${targetHost.name}」项目启动，将自动使用「${targetHost.name}」本机 ${harnessLabel} 额度（凭证不跨机转发）`
+          : `当前参考了宿主机「${stepHostName}」的本机订阅；在「${targetHost.name}」项目启动时将自动适配为「${targetHost.name}」本机 ${harnessLabel}`,
+        fixable: false,
+        canFollowHost: true,
+        switchProjectTarget: switchTarget,
+      };
+    }
+    if (multiHostTemplate && explicitHostId) {
+      return {
+        severity: 'info',
+        kind: 'config',
+        message: `已指定参考宿主机「${stepHostName}」（在其他宿主机或项目上运行时将自动适配该机同名 CLI）`,
+        fixable: false,
+        canFollowHost: true,
+      };
+    }
+    return null;
+  }
 
   const recommendedFallback = pickRecommendedFallbackForStep(
-    step,
+    evalStepForQuota,
     targetHost,
     opts?.modelCatalogs ?? [],
     opts?.enabledChannels ?? [],
@@ -855,32 +973,42 @@ function getStepReadinessIssue(
     opts?.rolesDraft ?? [],
   );
   const autoSwitch = opts?.autoSwitch ?? false;
+  const crossHostPrefix =
+    isCrossHostInLaunch && targetHost
+      ? `当前运行宿主机「${targetHost.name}」上 `
+      : '';
 
   if (!autoSwitch || !qState.autoSwitchAllowed) {
     return {
       severity: 'error',
       kind: 'quota',
-      message: `${qState.reason}${!qState.autoSwitchAllowed ? '（该渠道已禁止超额自动切换）' : '（当前未开启自动切换）'}`,
+      message: `${crossHostPrefix}${qState.reason}${!qState.autoSwitchAllowed ? '（该渠道已禁止超额自动切换）' : '（当前未开启自动切换）'}`,
       fixable: Boolean(recommendedFallback),
+      canFollowHost: Boolean(explicitHostId),
       recommendedFallback,
       canEnableAutoSwitch: !autoSwitch && qState.autoSwitchAllowed && Boolean(recommendedFallback),
+      switchProjectTarget: switchTarget,
     };
   }
   if (recommendedFallback) {
     return {
       severity: 'warn',
       kind: 'quota',
-      message: `${qState.reason} · 执行到该步将自动降级至：${recommendedFallback.label}`,
+      message: `${crossHostPrefix}${qState.reason} · 执行到该步将自动降级至：${recommendedFallback.label}`,
       fixable: true,
+      canFollowHost: Boolean(explicitHostId),
       recommendedFallback,
+      switchProjectTarget: switchTarget,
     };
   }
   return {
     severity: 'error',
     kind: 'quota',
-    message: `${qState.reason} · 首选与本机所有可用备选渠道额度均已耗尽`,
+    message: `${crossHostPrefix}${qState.reason} · 首选与本机所有可用备选渠道额度均已耗尽`,
     fixable: false,
+    canFollowHost: Boolean(explicitHostId),
     recommendedFallback: null,
+    switchProjectTarget: switchTarget,
   };
 }
 
@@ -1015,6 +1143,7 @@ interface ExecutorModelEffortPickerProps {
   channelById: Map<string, ModelChannelItem>;
   ariaPrefix: string;
   compact?: boolean;
+  templateOnly?: boolean;
   onChange: (patch: {
     hostId?: string | null;
     harness?: HarnessKind;
@@ -1040,6 +1169,7 @@ function ExecutorModelEffortPicker({
   channelById,
   ariaPrefix,
   compact = false,
+  templateOnly = false,
   onChange,
 }: ExecutorModelEffortPickerProps) {
   const [customModelOpen, setCustomModelOpen] = useState(false);
@@ -1048,7 +1178,8 @@ function ExecutorModelEffortPicker({
   const customModelRowRef = useRef<HTMLDivElement | null>(null);
   const restoreModelFocusRef = useRef(false);
 
-  const effectiveHostId = (!channelId && hostId?.trim() ? hostId.trim() : null) ?? targetHost?.id ?? null;
+  const explicitPinnedHostId = !channelId && hostId?.trim() ? hostId.trim() : null;
+  const effectiveHostId = explicitPinnedHostId ?? targetHost?.id ?? null;
   const effectiveHost = useMemo(
     () =>
       effectiveHostId
@@ -1078,6 +1209,7 @@ function ExecutorModelEffortPicker({
 
   const sourceSelectMeta = useMemo<{
     usePerHostNative: boolean;
+    multiHost: boolean;
     options: StudioSelectOption[];
   }>(() => {
     const activeHosts: HostItem[] = [];
@@ -1190,7 +1322,7 @@ function ExecutorModelEffortPicker({
           group: '失效渠道',
         });
       }
-      return { usePerHostNative: false, options: opts };
+      return { usePerHostNative: false, multiHost: false, options: opts };
     }
 
     const hostMap = new Map(activeHosts.map((h) => [h.id, h]));
@@ -1212,6 +1344,77 @@ function ExecutorModelEffortPicker({
     const multiHost = orderedHostIds.length > 1;
     const opts: StudioSelectOption[] = [];
 
+    const formatHostQuotaSuffixForHarness = (hid: string, kind: HarnessKind): string => {
+      const card = nativeCardByKey.get(`${hid}::${kind}`);
+      const hostAgyPools = kind === 'antigravity' ? selectAntigravityPoolQuotas(quotas, hid) : null;
+      let quotaSuffix = '';
+      if (kind === 'antigravity' && hostAgyPools && hostAgyPools.pools.length > 0) {
+        const bothExhausted = hostAgyPools.pools.every((p) => p.exhausted);
+        if (bothExhausted) {
+          quotaSuffix = ' · 已耗尽';
+        } else if (hostAgyPools.gemini?.exhausted) {
+          quotaSuffix = ` · Gemini 已耗尽${hostAgyPools.claudeGpt?.effectiveRemainingPct != null ? ` / C·G ${hostAgyPools.claudeGpt.effectiveRemainingPct}%` : ''}`;
+        } else if (hostAgyPools.claudeGpt?.exhausted) {
+          quotaSuffix = ` · Claude/GPT 已耗尽${hostAgyPools.gemini?.effectiveRemainingPct != null ? ` / Gem ${hostAgyPools.gemini.effectiveRemainingPct}%` : ''}`;
+        } else {
+          const parts: string[] = [];
+          if (hostAgyPools.gemini?.effectiveRemainingPct != null) {
+            parts.push(`Gem ${hostAgyPools.gemini.effectiveRemainingPct}%`);
+          }
+          if (hostAgyPools.claudeGpt?.effectiveRemainingPct != null) {
+            parts.push(`C/G ${hostAgyPools.claudeGpt.effectiveRemainingPct}%`);
+          }
+          if (parts.length > 0) quotaSuffix = ` · ${parts.join(' / ')}`;
+        }
+      } else if (card) {
+        const cardQ = formatSubscriptionCardQuotaSuffix(card);
+        if (cardQ) quotaSuffix = ` · ${cardQ}`;
+      }
+      if (!quotaSuffix) {
+        const qDisp = selectModelAwareHarnessQuota(quotas, kind, undefined, hid);
+        if (qDisp?.exhausted) {
+          quotaSuffix = ` · 已耗尽${qDisp.resetText ? ` (${qDisp.resetText}重置)` : ''}`;
+        } else if (qDisp?.shortBadgeText) {
+          quotaSuffix = ` · ${qDisp.shortBadgeText}`;
+        }
+      }
+      return quotaSuffix;
+    };
+
+    if (multiHost) {
+      for (const kind of HARNESS_SUBSCRIPTION_ORDER) {
+        const isCurrentPortable = !channelId && !explicitPinnedHostId && harness === kind;
+        const anyAvailableAcrossHosts = orderedHostIds.some((hid) => {
+          const hostObj = hostMap.get(hid) ?? null;
+          if (nativeCardByKey.has(`${hid}::${kind}`)) return true;
+          const cliEntry = hostObj?.clis?.find((c) => c.kind.toLowerCase() === kind);
+          if (cliEntry) return cliEntry.installed !== false;
+          const catEntry = modelCatalogs.find((c) => c.hostId === hid && c.harness === kind);
+          if (catEntry) return catEntry.installed !== false;
+          return !hostObj || !Array.isArray(hostObj.clis) || hostObj.clis.length === 0;
+        });
+        if (!anyAvailableAcrossHosts && !isCurrentPortable) continue;
+
+        const title = HARNESS_SUBSCRIPTION_LABELS[kind] || kind;
+        let contextSuffix = '';
+        if (!templateOnly && targetHost) {
+          if (!isHarnessInstalledOnHost(targetHost, kind)) {
+            contextSuffix = `（当前 ${targetHost.name} 未安装）`;
+          } else {
+            const qText = formatHostQuotaSuffixForHarness(targetHost.id, kind).replace(/^\s*·\s*/, '');
+            contextSuffix = qText
+              ? `（当前 ${targetHost.name} · ${qText}）`
+              : `（当前 ${targetHost.name}）`;
+          }
+        }
+        opts.push({
+          value: `builtin:${kind}`,
+          label: `${title} · 自动跟随宿主机${contextSuffix}`,
+          group: '通用内置 CLI（自动跟随运行宿主机）',
+        });
+      }
+    }
+
     for (const hid of orderedHostIds) {
       const hostObj = hostMap.get(hid) ?? null;
       const hostName = hostObj?.name || cardHostNameById.get(hid) || hid;
@@ -1219,13 +1422,13 @@ function ExecutorModelEffortPicker({
       const groupLabel = `本机原生订阅 · ${hostName}${osShort ? ` (${osShort})` : ''}${hostObj && !hostObj.online ? ' · 离线' : ''}`;
       const missingRepoSuffix =
         multiHost &&
+        !templateOnly &&
         hid !== targetHost?.id &&
         projectHostIdsForRepo &&
         projectHostIdsForRepo.size > 0 &&
         !projectHostIdsForRepo.has(hid)
           ? ' · 未登记同名仓'
           : '';
-      const hostAgyPools = selectAntigravityPoolQuotas(quotas, hid);
 
       for (const kind of HARNESS_SUBSCRIPTION_ORDER) {
         const card = nativeCardByKey.get(`${hid}::${kind}`);
@@ -1239,7 +1442,10 @@ function ExecutorModelEffortPicker({
         );
         const cliEntry = hostObj?.clis?.find((c) => c.kind.toLowerCase() === kind);
         const catEntry = modelCatalogs.find((c) => c.hostId === hid && c.harness === kind);
-        const isCurrent = !channelId && effectiveHostId === hid && harness === kind;
+        const isCurrent =
+          !channelId &&
+          harness === kind &&
+          (multiHost ? explicitPinnedHostId === hid : effectiveHostId === hid);
         const hasExplicitCliList = Boolean(hostObj && Array.isArray(hostObj.clis) && hostObj.clis.length > 0);
         const isInstalled = cliEntry
           ? cliEntry.installed !== false
@@ -1253,47 +1459,18 @@ function ExecutorModelEffortPicker({
 
         const title = HARNESS_SUBSCRIPTION_LABELS[kind] || kind;
         const hostPrefix = multiHost || subscriptionCards.length > 0 ? `${title} · ${hostName}` : title;
+        const optionValue = multiHost ? `host:${hid}::builtin:${kind}` : `builtin:${kind}`;
 
         if (hostObj && !isHarnessInstalledOnHost(hostObj, kind)) {
           opts.push({
-            value: `host:${hid}::builtin:${kind}`,
+            value: optionValue,
             label: `${hostPrefix} · 未安装`,
             group: groupLabel,
           });
           continue;
         }
 
-        let quotaSuffix = '';
-        if (kind === 'antigravity' && hostAgyPools.pools.length > 0) {
-          const bothExhausted = hostAgyPools.pools.every((p) => p.exhausted);
-          if (bothExhausted) {
-            quotaSuffix = ' · 已耗尽';
-          } else if (hostAgyPools.gemini?.exhausted) {
-            quotaSuffix = ` · Gemini 已耗尽${hostAgyPools.claudeGpt?.effectiveRemainingPct != null ? ` / C·G ${hostAgyPools.claudeGpt.effectiveRemainingPct}%` : ''}`;
-          } else if (hostAgyPools.claudeGpt?.exhausted) {
-            quotaSuffix = ` · Claude/GPT 已耗尽${hostAgyPools.gemini?.effectiveRemainingPct != null ? ` / Gem ${hostAgyPools.gemini.effectiveRemainingPct}%` : ''}`;
-          } else {
-            const parts: string[] = [];
-            if (hostAgyPools.gemini?.effectiveRemainingPct != null) {
-              parts.push(`Gem ${hostAgyPools.gemini.effectiveRemainingPct}%`);
-            }
-            if (hostAgyPools.claudeGpt?.effectiveRemainingPct != null) {
-              parts.push(`C/G ${hostAgyPools.claudeGpt.effectiveRemainingPct}%`);
-            }
-            if (parts.length > 0) quotaSuffix = ` · ${parts.join(' / ')}`;
-          }
-        } else if (card) {
-          const cardQ = formatSubscriptionCardQuotaSuffix(card);
-          if (cardQ) quotaSuffix = ` · ${cardQ}`;
-        }
-        if (!quotaSuffix) {
-          const qDisp = selectModelAwareHarnessQuota(quotas, kind, undefined, hid);
-          if (qDisp?.exhausted) {
-            quotaSuffix = ` · 已耗尽${qDisp.resetText ? ` (${qDisp.resetText}重置)` : ''}`;
-          } else if (qDisp?.shortBadgeText) {
-            quotaSuffix = ` · ${qDisp.shortBadgeText}`;
-          }
-        }
+        const quotaSuffix = formatHostQuotaSuffixForHarness(hid, kind);
 
         const planTag =
           card &&
@@ -1305,7 +1482,7 @@ function ExecutorModelEffortPicker({
             : '';
 
         opts.push({
-          value: `host:${hid}::builtin:${kind}`,
+          value: optionValue,
           label: `${hostPrefix}${planTag}${quotaSuffix}${missingRepoSuffix}`,
           group: groupLabel,
         });
@@ -1340,27 +1517,29 @@ function ExecutorModelEffortPicker({
 
     const expectedVal = channelId
       ? `channel:${channelId}`
-      : effectiveHostId
-        ? `host:${effectiveHostId}::builtin:${harness}`
+      : multiHost && explicitPinnedHostId
+        ? `host:${explicitPinnedHostId}::builtin:${harness}`
         : `builtin:${harness}`;
     if (!opts.some((o) => o.value === expectedVal)) {
-      const fbHostName = effectiveHostId
-        ? hostMap.get(effectiveHostId)?.name || cardHostNameById.get(effectiveHostId) || effectiveHostId
+      const fbHostName = explicitPinnedHostId
+        ? hostMap.get(explicitPinnedHostId)?.name || cardHostNameById.get(explicitPinnedHostId) || explicitPinnedHostId
         : null;
       opts.unshift({
         value: expectedVal,
         label: channelId
           ? `渠道 ${channelId}`
-          : `${HARNESS_SUBSCRIPTION_LABELS[harness] || harness}${fbHostName ? ` · ${fbHostName}` : ''}`,
+          : `${HARNESS_SUBSCRIPTION_LABELS[harness] || harness}${fbHostName ? ` · ${fbHostName}` : ' · 自动跟随宿主机'}`,
         group: channelId ? '自定义模型渠道' : '当前已选订阅',
       });
     }
 
-    return { usePerHostNative: true, options: opts };
+    return { usePerHostNative: true, multiHost, options: opts };
   }, [
     hosts,
     targetHost,
     effectiveHostId,
+    explicitPinnedHostId,
+    templateOnly,
     subscriptionCards,
     enabledChannels,
     channelId,
@@ -1455,15 +1634,14 @@ function ExecutorModelEffortPicker({
       });
     } else {
       const nextH = parsed.harness;
-      const nextHostId = parsed.hostId ?? targetHost?.id ?? null;
-      const cat = resolveHarnessModels(modelCatalogs, nextHostId, nextH);
+      const nextPinnedHostId = sourceSelectMeta.multiHost ? parsed.hostId : null;
+      const catalogHostId = nextPinnedHostId ?? targetHost?.id ?? null;
+      const cat = resolveHarnessModels(modelCatalogs, catalogHostId, nextH);
       const nextModel = cat.defaultModel;
       const effs = cat.effortsForModel(nextModel);
       const nextEffort = effs.includes(cat.defaultEffort) ? cat.defaultEffort : (effs[0] || 'high');
-      const nextPinnedHostId =
-        nextHostId && targetHost?.id && nextHostId !== targetHost.id ? nextHostId : null;
       onChange({
-        ...(nextPinnedHostId ? { hostId: nextPinnedHostId } : hostId ? { hostId: null } : {}),
+        hostId: nextPinnedHostId,
         harness: nextH,
         channelId: null,
         model: nextModel,
@@ -1527,8 +1705,8 @@ function ExecutorModelEffortPicker({
 
   const currentSourceValue = channelId
     ? `channel:${channelId}`
-    : sourceSelectMeta.usePerHostNative && effectiveHostId
-      ? `host:${effectiveHostId}::builtin:${harness}`
+    : sourceSelectMeta.multiHost && explicitPinnedHostId
+      ? `host:${explicitPinnedHostId}::builtin:${harness}`
       : `builtin:${harness}`;
 
   return (
@@ -1622,6 +1800,7 @@ interface StepFallbackChainEditorProps {
   enabledChannels: ModelChannelItem[];
   channelById: Map<string, ModelChannelItem>;
   ariaPrefix: string;
+  templateOnly?: boolean;
   onChange: (nextFallbacks: ExecutorFallbackItem[]) => void;
   onError?: (msg: string) => void;
 }
@@ -1641,6 +1820,7 @@ function StepFallbackChainEditor({
   enabledChannels,
   channelById,
   ariaPrefix,
+  templateOnly = false,
   onChange,
   onError,
 }: StepFallbackChainEditorProps) {
@@ -1810,16 +1990,31 @@ function StepFallbackChainEditor({
               { hostId: fb.hostId ?? null, harness: fb.harness, channelId: fb.channelId ?? null, model: fb.model },
               targetHost,
               channelById,
-              { hostById: hostByIdMap },
+              { hostById: hostByIdMap, hosts, templateOnly },
             );
             const qState = !cfgIssue
-              ? evaluateStepQuotaState(
-                  { hostId: fb.hostId ?? null, harness: fb.harness, channelId: fb.channelId ?? null, model: fb.model },
-                  targetHost,
-                  quotas,
-                  channelById,
-                  hostByIdMap,
-                )
+              ? templateOnly && hosts.length > 1 && !fb.channelId && !fb.hostId
+                ? (() => {
+                    const installedHosts = hosts.filter((h) => isHarnessInstalledOnHost(h, fb.harness));
+                    const poolHosts = installedHosts.length > 0 ? installedHosts : hosts;
+                    const states = poolHosts.map((h) =>
+                      evaluateStepQuotaState(
+                        { hostId: null, harness: fb.harness, channelId: null, model: fb.model },
+                        h,
+                        quotas,
+                        channelById,
+                        hostByIdMap,
+                      ),
+                    );
+                    return states.length > 0 && states.every((st) => st.exhausted) ? states[0]! : null;
+                  })()
+                : evaluateStepQuotaState(
+                    { hostId: fb.hostId ?? null, harness: fb.harness, channelId: fb.channelId ?? null, model: fb.model },
+                    targetHost,
+                    quotas,
+                    channelById,
+                    hostByIdMap,
+                  )
               : null;
             const statusTag = cfgIssue ? '不可用' : qState?.exhausted ? '已耗尽' : null;
             const fbSourceLabel = fbCh
@@ -1869,6 +2064,7 @@ function StepFallbackChainEditor({
             channelById={channelById}
             ariaPrefix={`${ariaPrefix}新增备选 `}
             compact
+            templateOnly={templateOnly}
             onChange={(patch) =>
               setDraft((prev) => ({
                 ...prev,
@@ -1963,6 +2159,7 @@ export function WorkflowPage({
   const [pendingScenarioWfId, setPendingScenarioWfId] = useState<string | null>(null);
   const [expandedStepIdx, setExpandedStepIdx] = useState<number | null>(null);
   const [projectId, setProjectId] = useState<string>(pickInitialProjectId);
+  const [emptyLaunchHostId, setEmptyLaunchHostId] = useState<string | null>(null);
   const [isolationMode, setIsolationMode] = useState<'worktree' | 'main_dir'>('worktree');
   const [isolationTouched, setIsolationTouched] = useState(false);
   const [maxLoopsChoice, setMaxLoopsChoice] = useState<string>('3');
@@ -2281,6 +2478,22 @@ export function WorkflowPage({
     () => realProjects.find((p) => p.id === projectId) ?? realProjects[0] ?? null,
     [realProjects, projectId],
   );
+  useEffect(() => {
+    if (!emptyLaunchHostId) return;
+    if (!activeHosts.some((h) => h.id === emptyLaunchHostId)) {
+      setEmptyLaunchHostId(null);
+      return;
+    }
+    const newlyAdded = realProjects.find((p) => p.hostId === emptyLaunchHostId);
+    if (newlyAdded) {
+      setEmptyLaunchHostId(null);
+      setProjectId(newlyAdded.id);
+    }
+  }, [emptyLaunchHostId, activeHosts, realProjects]);
+  const emptyLaunchHost = useMemo(
+    () => (emptyLaunchHostId ? (activeHosts.find((h) => h.id === emptyLaunchHostId) ?? null) : null),
+    [emptyLaunchHostId, activeHosts],
+  );
   const projectHostIdsForRepo = useMemo<ReadonlySet<string> | null>(() => {
     if (!selectedProject) return null;
     const slug = canonicalRepoSlugForWorkflow(selectedProject);
@@ -2294,8 +2507,24 @@ export function WorkflowPage({
     return set;
   }, [realProjects, selectedProject]);
   const targetHostId =
-    selectedProject?.hostId ?? hosts.find((h) => h.online && !h.revokedAt)?.id ?? null;
+    emptyLaunchHostId ??
+    selectedProject?.hostId ??
+    hosts.find((h) => h.online && !h.revokedAt)?.id ??
+    null;
   const targetHost = targetHostId ? (hostById.get(targetHostId) ?? null) : null;
+  const sortedProjectOptions = useMemo<StudioSelectOption[]>(() => {
+    const ordered = [...realProjects].sort((a, b) => {
+      const aOnTarget = targetHostId && a.hostId === targetHostId ? 1 : 0;
+      const bOnTarget = targetHostId && b.hostId === targetHostId ? 1 : 0;
+      if (aOnTarget !== bOnTarget) return bOnTarget - aOnTarget;
+      return 0;
+    });
+    return ordered.map((p) => {
+      const h = hostById.get(p.hostId);
+      const statusSuffix = h ? ` · ${h.name} (${h.online ? '在线' : '离线'})` : '';
+      return { value: p.id, label: `${p.name}${statusSuffix}` };
+    });
+  }, [realProjects, targetHostId, hostById]);
   const hostOffline = Boolean(targetHost && !targetHost.online);
   const hostNeedsMcpUpgrade =
     Boolean(targetHost?.online) &&
@@ -2357,6 +2586,7 @@ export function WorkflowPage({
           enabledChannels,
           rolesDraft,
           hostById,
+          hosts: activeHosts,
           checkCrossHostProject: true,
           selectedProject,
           realProjects,
@@ -2372,6 +2602,7 @@ export function WorkflowPage({
       enabledChannels,
       rolesDraft,
       hostById,
+      activeHosts,
       selectedProject,
       realProjects,
     ],
@@ -2383,9 +2614,23 @@ export function WorkflowPage({
         .filter((x): x is { idx: number; step: WorkflowStepDef; issue: StepReadinessIssue } => Boolean(x)),
     [stepIssues, launchSteps],
   );
+  const isLibraryView = activeView === 'library';
   const roleQuotaStates = useMemo(
-    () => rolesDraft.map((rb) => evaluateStepQuotaState(rb, targetHost, quotas, channelById, hostById)),
-    [rolesDraft, targetHost, quotas, channelById, hostById],
+    () =>
+      rolesDraft.map((rb) =>
+        isLibraryView && activeHosts.length > 1 && !rb.channelId && !rb.hostId
+          ? {
+              status: 'healthy' as const,
+              exhausted: false,
+              warning: false,
+              autoSwitchAllowed: true,
+              badgeText: null,
+              reason: null,
+              resetText: null,
+            }
+          : evaluateStepQuotaState(rb, targetHost, quotas, channelById, hostById),
+      ),
+    [rolesDraft, isLibraryView, activeHosts.length, targetHost, quotas, channelById, hostById],
   );
   const checkOrchCrossHost = activeView === 'launch' && launchMode === 'orchestrator';
   const roleIssues = useMemo(
@@ -2398,7 +2643,9 @@ export function WorkflowPage({
           enabledChannels,
           rolesDraft,
           hostById,
-          checkCrossHostProject: checkOrchCrossHost && rb.role === 'orchestrator',
+          hosts: activeHosts,
+          templateOnly: isLibraryView,
+          checkCrossHostProject: checkOrchCrossHost && (rb.role === 'orchestrator' || isHarnessInstalledOnHost(targetHost, rb.harness)),
           selectedProject,
           realProjects,
         }),
@@ -2412,6 +2659,8 @@ export function WorkflowPage({
       modelCatalogs,
       enabledChannels,
       hostById,
+      activeHosts,
+      isLibraryView,
       checkOrchCrossHost,
       selectedProject,
       realProjects,
@@ -2666,11 +2915,31 @@ export function WorkflowPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
+  function handleSelectLaunchHost(nextHostId: string) {
+    setFormError(null);
+    const curSlug = selectedProject ? canonicalRepoSlugForWorkflow(selectedProject) : '';
+    const siblingProj =
+      (curSlug
+        ? realProjects.find(
+            (p) => p.hostId === nextHostId && canonicalRepoSlugForWorkflow(p) === curSlug,
+          )
+        : undefined) ??
+      realProjects.find((p) => p.hostId === nextHostId) ??
+      null;
+    if (siblingProj) {
+      setEmptyLaunchHostId(null);
+      setProjectId(siblingProj.id);
+    } else {
+      setEmptyLaunchHostId(nextHostId);
+    }
+  }
+
   function handleSwitchProjectForCrossHostTarget(target: {
     projectId: string;
     projectName: string;
     hostName: string;
   }) {
+    setEmptyLaunchHostId(null);
     setProjectId(target.projectId);
     setFormError(null);
     setNotice(`已将目标项目切换至宿主机「${target.hostName}」上的「${target.projectName}」`);
@@ -2727,8 +2996,12 @@ export function WorkflowPage({
     setNotice(null);
     setLastStartedTaskId(null);
 
-    if (!selectedProject) {
-      setFormError('暂无已登记项目，请先点击「+ 新建项目」登记目标代码仓');
+    if (!selectedProject || emptyLaunchHost) {
+      setFormError(
+        emptyLaunchHost
+          ? `宿主机「${emptyLaunchHost.name}」尚未登记目标代码仓，请先点击「+ 新建项目」登记仓库`
+          : '暂无已登记项目，请先点击「+ 新建项目」登记目标代码仓',
+      );
       return;
     }
     if (hostOffline && targetHost) {
@@ -2890,8 +3163,12 @@ export function WorkflowPage({
     setNotice(null);
     setLastStartedTaskId(null);
 
-    if (!selectedProject) {
-      setFormError('暂无已登记项目，请先点击「+ 新建项目」登记目标代码仓');
+    if (!selectedProject || emptyLaunchHost) {
+      setFormError(
+        emptyLaunchHost
+          ? `宿主机「${emptyLaunchHost.name}」尚未登记目标代码仓，请先点击「+ 新建项目」登记仓库`
+          : '暂无已登记项目，请先点击「+ 新建项目」登记目标代码仓',
+      );
       return;
     }
     if (hostOffline && targetHost) {
@@ -2984,6 +3261,7 @@ export function WorkflowPage({
   }
 
   function handleRerunFromHistory(run: WorkflowRunItem) {
+    setEmptyLaunchHostId(null);
     if (items.some((w) => w.id === run.workflowId)) {
       selectWorkflowForLaunch(run.workflowId);
     }
@@ -3656,6 +3934,61 @@ export function WorkflowPage({
       ) : activeView === 'launch' ? (
         /* ==================== VIEW 1: LAUNCH STUDIO ==================== */
         <div className="cc-wf-launch-stack">
+          {activeHosts.length > 1 && (
+            <div className="cc-wf-host-context-bar" data-testid="workflow-launch-host-bar">
+              <div className="cc-wf-host-context-main">
+                <span className="cc-wf-host-context-label">
+                  <ServerIcon size={12} />
+                  <span>本次运行落盘</span>
+                </span>
+                <div className="cc-new-harness-pills" role="group" aria-label="选择工作流运行落盘宿主机">
+                  {activeHosts.map((h) => {
+                    const active = targetHostId === h.id;
+                    const osShort = formatHostOsShort(h.os);
+                    return (
+                      <button
+                        key={h.id}
+                        type="button"
+                        className={`cc-new-harness-pill ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        title={`${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}`}
+                        onClick={() => handleSelectLaunchHost(h.id)}
+                      >
+                        <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
+                        <span>{h.name}</span>
+                        {osShort && <span className="cc-new-host-os mono">{osShort}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+                {emptyLaunchHost ? (
+                  <span className="cc-wf-host-context-proj">
+                    <span>该主机尚未登记项目</span>
+                    {onOpenAddProject && (
+                      <button
+                        type="button"
+                        className="cc-mini-btn"
+                        onClick={() => onOpenAddProject(emptyLaunchHost.id)}
+                      >
+                        <PlusIcon size={11} />
+                        <span>在 {emptyLaunchHost.name} 新建项目</span>
+                      </button>
+                    )}
+                  </span>
+                ) : selectedProject ? (
+                  <span className="cc-wf-host-context-proj">
+                    <FolderIcon size={11} />
+                    <span>当前项目：</span>
+                    <strong>{selectedProject.name}</strong>
+                  </span>
+                ) : null}
+              </div>
+              <span className="cc-wf-host-context-note">
+                保存的步骤/角色模型全局通用，跨宿主机与项目自动复用
+              </span>
+            </div>
+          )}
+
           {/* Mode Switcher: Pipeline vs Interactive Orchestrator Chat */}
           <div className="cc-wf-mode-switch" role="tablist" aria-label="选择多 Agent 协作模式">
             <button
@@ -3906,9 +4239,11 @@ export function WorkflowPage({
                               {isOrch && <Badge tone="blue">总控主会话</Badge>}
                               <HarnessBadge kind={rb.harness} />
                               {roleCh && <Badge tone="purple">{roleCh.name}</Badge>}
-                              {!roleCh && roleHost && (activeHosts.length > 1 || Boolean(rb.hostId)) && (
+                              {!roleCh && rb.hostId && roleHost ? (
                                 <Badge tone="blue">{roleHost.name}</Badge>
-                              )}
+                              ) : !roleCh && activeHosts.length > 1 ? (
+                                <Badge tone="default">自动跟随宿主机</Badge>
+                              ) : null}
                               {rQuota?.exhausted ? (
                                 <Badge tone="red">{rQuota.badgeText || '已耗尽'}</Badge>
                               ) : rQuota?.warning ? (
@@ -3949,14 +4284,23 @@ export function WorkflowPage({
 
                           {rIssue && (
                             <div
-                              className={`cc-wf-step-alert${rIssue.severity === 'error' ? ' is-error' : ''}`}
+                              className={`cc-wf-step-alert${
+                                rIssue.severity === 'error'
+                                  ? ' is-error'
+                                  : rIssue.severity === 'info'
+                                    ? ' is-info'
+                                    : ''
+                              }`}
                               role={rIssue.severity === 'error' ? 'alert' : 'status'}
                             >
                               <div className="cc-wf-step-alert-msg">
                                 <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
                                 <span>{rIssue.message}</span>
                               </div>
-                              {(rIssue.fixable || rIssue.canEnableAutoSwitch || rIssue.switchProjectTarget) && (
+                              {(rIssue.fixable ||
+                                rIssue.canFollowHost ||
+                                rIssue.canEnableAutoSwitch ||
+                                rIssue.switchProjectTarget) && (
                                 <div className="cc-wf-step-alert-actions">
                                   {rIssue.switchProjectTarget && (
                                     <button
@@ -3967,6 +4311,15 @@ export function WorkflowPage({
                                       }
                                     >
                                       切换项目至 {rIssue.switchProjectTarget.hostName}（{rIssue.switchProjectTarget.projectName}）
+                                    </button>
+                                  )}
+                                  {rIssue.canFollowHost && (
+                                    <button
+                                      type="button"
+                                      className="cc-mini-btn"
+                                      onClick={() => updateRoleField(origIdx, { hostId: null })}
+                                    >
+                                      改为自动跟随宿主机
                                     </button>
                                   )}
                                   {rIssue.kind === 'quota' && rIssue.recommendedFallback ? (
@@ -3985,7 +4338,7 @@ export function WorkflowPage({
                                       className="cc-mini-btn"
                                       onClick={() => handleAutoFixRole(origIdx)}
                                     >
-                                      {rIssue.switchProjectTarget ? '改为当前项目主机 CLI' : '一键替换为可用 CLI'}
+                                      一键替换为可用 CLI
                                     </button>
                                   ) : null}
                                   {rIssue.canEnableAutoSwitch && (
@@ -4049,17 +4402,18 @@ export function WorkflowPage({
                       </div>
                       <StudioSelect
                         ariaLabel="选择目标项目"
-                        value={selectedProject?.id ?? ''}
+                        value={emptyLaunchHost ? '' : (selectedProject?.id ?? '')}
                         onChange={(pid) => {
+                          setEmptyLaunchHostId(null);
                           setProjectId(pid);
                           setFormError(null);
                         }}
-                        placeholder="暂无已登记项目（请先新建项目）"
-                        options={realProjects.map((p) => {
-                          const h = hostById.get(p.hostId);
-                          const statusSuffix = h ? ` · ${h.name} (${h.online ? '在线' : '离线'})` : '';
-                          return { value: p.id, label: `${p.name}${statusSuffix}` };
-                        })}
+                        placeholder={
+                          emptyLaunchHost
+                            ? `宿主机「${emptyLaunchHost.name}」暂无已登记项目`
+                            : '暂无已登记项目（请先新建项目）'
+                        }
+                        options={sortedProjectOptions}
                       />
                     </div>
 
@@ -4083,7 +4437,7 @@ export function WorkflowPage({
                     </div>
                   </div>
 
-                  {realProjects.length === 0 && (
+                  {realProjects.length === 0 ? (
                     <Banner
                       tone="amber"
                       action={
@@ -4096,7 +4450,20 @@ export function WorkflowPage({
                     >
                       当前尚无已登记的真实项目目录，请先登记至少一个项目后再创建总控编排会话。
                     </Banner>
-                  )}
+                  ) : emptyLaunchHost ? (
+                    <Banner
+                      tone="amber"
+                      action={
+                        onOpenAddProject ? (
+                          <Button type="button" size="sm" variant="primary" onClick={() => onOpenAddProject(emptyLaunchHost.id)}>
+                            + 在 {emptyLaunchHost.name} 新建项目
+                          </Button>
+                        ) : undefined
+                      }
+                    >
+                      宿主机「{emptyLaunchHost.name}」尚未登记代码仓库，请先在该宿主机新建项目，或在上方切换其他已登记项目。
+                    </Banner>
+                  ) : null}
 
                   {hostOffline && targetHost && (
                     <Banner tone="error">
@@ -4185,6 +4552,7 @@ export function WorkflowPage({
                         disabled={
                           runningWf ||
                           realProjects.length === 0 ||
+                          Boolean(emptyLaunchHost) ||
                           hostOffline ||
                           orchestratorIssue?.severity === 'error'
                         }
@@ -4599,9 +4967,11 @@ export function WorkflowPage({
                     <div className="cc-wf-step-badges">
                       <HarnessBadge kind={step.harness} />
                       {effCh && <Badge tone="purple">{effCh.name}</Badge>}
-                      {!effCh && stepHost && (activeHosts.length > 1 || Boolean(step.hostId)) && (
+                      {!effCh && step.hostId && stepHost ? (
                         <Badge tone="blue">{stepHost.name}</Badge>
-                      )}
+                      ) : !effCh && activeHosts.length > 1 ? (
+                        <Badge tone="default">自动跟随宿主机</Badge>
+                      ) : null}
                       {qState?.exhausted ? (
                         <Badge tone="red">{qState.badgeText || '已耗尽'}</Badge>
                       ) : qState?.warning ? (
@@ -4636,14 +5006,23 @@ export function WorkflowPage({
 
                     {issue && (
                       <div
-                        className={`cc-wf-step-alert${issue.severity === 'error' ? ' is-error' : ''}`}
+                        className={`cc-wf-step-alert${
+                          issue.severity === 'error'
+                            ? ' is-error'
+                            : issue.severity === 'info'
+                              ? ' is-info'
+                              : ''
+                        }`}
                         role={issue.severity === 'error' ? 'alert' : 'status'}
                       >
                         <div className="cc-wf-step-alert-msg">
                           <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
                           <span>{issue.message}</span>
                         </div>
-                        {(issue.fixable || issue.canEnableAutoSwitch || issue.switchProjectTarget) && (
+                        {(issue.fixable ||
+                          issue.canFollowHost ||
+                          issue.canEnableAutoSwitch ||
+                          issue.switchProjectTarget) && (
                           <div className="cc-wf-step-alert-actions">
                             {issue.switchProjectTarget && (
                               <button
@@ -4654,6 +5033,15 @@ export function WorkflowPage({
                                 }
                               >
                                 切换项目至 {issue.switchProjectTarget.hostName}（{issue.switchProjectTarget.projectName}）
+                              </button>
+                            )}
+                            {issue.canFollowHost && (
+                              <button
+                                type="button"
+                                className="cc-mini-btn"
+                                onClick={() => updateLaunchStep(idx, { hostId: null })}
+                              >
+                                改为自动跟随宿主机
                               </button>
                             )}
                             {issue.kind === 'quota' && issue.recommendedFallback ? (
@@ -4672,7 +5060,7 @@ export function WorkflowPage({
                                 className="cc-mini-btn"
                                 onClick={() => handleAutoFixStep(idx)}
                               >
-                                {issue.switchProjectTarget ? '改为当前项目主机 CLI' : '一键替换为可用 CLI'}
+                                一键替换为可用 CLI
                               </button>
                             ) : null}
                             {issue.canEnableAutoSwitch && (
@@ -4774,17 +5162,18 @@ export function WorkflowPage({
                   </div>
                   <StudioSelect
                     ariaLabel="选择目标项目"
-                    value={selectedProject?.id ?? ''}
+                    value={emptyLaunchHost ? '' : (selectedProject?.id ?? '')}
                     onChange={(pid) => {
+                      setEmptyLaunchHostId(null);
                       setProjectId(pid);
                       setFormError(null);
                     }}
-                    placeholder="暂无已登记项目（请先新建项目）"
-                    options={realProjects.map((p) => {
-                      const h = hostById.get(p.hostId);
-                      const statusSuffix = h ? ` · ${h.name} (${h.online ? '在线' : '离线'})` : '';
-                      return { value: p.id, label: `${p.name}${statusSuffix}` };
-                    })}
+                    placeholder={
+                      emptyLaunchHost
+                        ? `宿主机「${emptyLaunchHost.name}」暂无已登记项目`
+                        : '暂无已登记项目（请先新建项目）'
+                    }
+                    options={sortedProjectOptions}
                   />
                 </div>
 
@@ -4820,7 +5209,7 @@ export function WorkflowPage({
                 )}
               </div>
 
-              {realProjects.length === 0 && (
+              {realProjects.length === 0 ? (
                 <Banner
                   tone="amber"
                   action={
@@ -4833,7 +5222,20 @@ export function WorkflowPage({
                 >
                   当前尚无已登记的真实项目目录（已自动排除临时自由对话工作区），请先登记至少一个项目后再启动多步工作流。
                 </Banner>
-              )}
+              ) : emptyLaunchHost ? (
+                <Banner
+                  tone="amber"
+                  action={
+                    onOpenAddProject ? (
+                      <Button type="button" size="sm" variant="primary" onClick={() => onOpenAddProject(emptyLaunchHost.id)}>
+                        + 在 {emptyLaunchHost.name} 新建项目
+                      </Button>
+                    ) : undefined
+                  }
+                >
+                  宿主机「{emptyLaunchHost.name}」尚未登记代码仓库，请先在该宿主机新建项目，或在上方切换其他已登记项目。
+                </Banner>
+              ) : null}
 
               {hostOffline && targetHost && (
                 <Banner tone="error">
@@ -4917,7 +5319,13 @@ export function WorkflowPage({
                     size="sm"
                     loading={runningWf}
                     loadingLabel="正在启动…"
-                    disabled={runningWf || realProjects.length === 0 || hostOffline || blockingStepIssues.length > 0}
+                    disabled={
+                      runningWf ||
+                      realProjects.length === 0 ||
+                      Boolean(emptyLaunchHost) ||
+                      hostOffline ||
+                      blockingStepIssues.length > 0
+                    }
                     onClick={() => void handleRunWorkflow()}
                   >
                     <PlayIcon size={12} />
@@ -5299,9 +5707,11 @@ export function WorkflowPage({
                             <strong style={{ fontSize: 13, color: 'var(--ink)' }}>{rb.label || meta.label}</strong>
                             <HarnessBadge kind={rb.harness} />
                             {roleCh && <Badge tone="purple">{roleCh.name}</Badge>}
-                            {!roleCh && roleHost && (activeHosts.length > 1 || Boolean(rb.hostId)) && (
+                            {!roleCh && rb.hostId && roleHost ? (
                               <Badge tone="blue">{roleHost.name}</Badge>
-                            )}
+                            ) : !roleCh && activeHosts.length > 1 ? (
+                              <Badge tone="default">自动跟随宿主机</Badge>
+                            ) : null}
                             {rQuota?.exhausted ? (
                               <Badge tone="red">{rQuota.badgeText || '已耗尽'}</Badge>
                             ) : rQuota?.warning ? (
@@ -5337,20 +5747,36 @@ export function WorkflowPage({
                           channelById={channelById}
                           ariaPrefix={`${rb.label || meta.label} `}
                           compact
+                          templateOnly
                           onChange={(patch) => updateRoleField(idx, patch)}
                         />
 
                         {roleIssue && (
                           <div
-                            className={`cc-wf-step-alert${roleIssue.severity === 'error' ? ' is-error' : ''}`}
+                            className={`cc-wf-step-alert${
+                              roleIssue.severity === 'error'
+                                ? ' is-error'
+                                : roleIssue.severity === 'info'
+                                  ? ' is-info'
+                                  : ''
+                            }`}
                             role={roleIssue.severity === 'error' ? 'alert' : 'status'}
                           >
                             <div className="cc-wf-step-alert-msg">
                               <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
                               <span>{roleIssue.message}</span>
                             </div>
-                            {(roleIssue.fixable || roleIssue.canEnableAutoSwitch) && (
+                            {(roleIssue.fixable || roleIssue.canFollowHost || roleIssue.canEnableAutoSwitch) && (
                               <div className="cc-wf-step-alert-actions">
+                                {roleIssue.canFollowHost && (
+                                  <button
+                                    type="button"
+                                    className="cc-mini-btn"
+                                    onClick={() => updateRoleField(idx, { hostId: null })}
+                                  >
+                                    改为自动跟随宿主机
+                                  </button>
+                                )}
                                 {roleIssue.kind === 'quota' && roleIssue.recommendedFallback ? (
                                   <button
                                     type="button"
@@ -5457,6 +5883,7 @@ export function WorkflowPage({
                                 channelById={channelById}
                                 ariaPrefix={`${rb.label || meta.label} 新增备选 `}
                                 compact
+                                templateOnly
                                 onChange={(patch) =>
                                   setFallbackDraft((prev) => ({
                                     ...prev,
@@ -5717,6 +6144,7 @@ export function WorkflowPage({
                                   channelById={channelById}
                                   ariaPrefix={`模板步骤 ${idx + 1} `}
                                   compact
+                                  templateOnly
                                   onChange={(patch) => updateDraftStep(idx, patch)}
                                 />
                                 <StepFallbackChainEditor
@@ -5733,6 +6161,7 @@ export function WorkflowPage({
                                   enabledChannels={enabledChannels}
                                   channelById={channelById}
                                   ariaPrefix={`模板步骤 ${idx + 1} `}
+                                  templateOnly
                                   onChange={(nextFallbacks) => updateDraftStep(idx, { fallbacks: nextFallbacks })}
                                   onError={(msg) => setError(msg)}
                                 />

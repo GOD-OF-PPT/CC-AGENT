@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
 import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
+import { isDroidCoreModel } from '../channels/factorySubscription.js';
 import { clampEffortForModel } from '../context/preflight.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, modelCatalogs, modelChannels, quotaStates, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
@@ -230,6 +231,23 @@ export function isHarnessInstalledOnHost(clisJson: unknown, harness: string): bo
   ) as { installed?: unknown } | undefined;
   if (!entry) return true;
   return entry.installed !== false;
+}
+
+function isQuotaRowStillExhausted(row: { status: string; resetAt?: Date | string | null }): boolean {
+  if (row.status !== 'exhausted') return false;
+  if (row.resetAt) {
+    const ts = row.resetAt instanceof Date ? row.resetAt.getTime() : Date.parse(String(row.resetAt));
+    if (Number.isFinite(ts) && ts <= Date.now()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isIsoFutureOrUnknown(iso?: string | null): boolean {
+  if (!iso || !iso.trim()) return true;
+  const ts = Date.parse(iso);
+  return !Number.isFinite(ts) || ts > Date.now();
 }
 
 /**
@@ -467,18 +485,72 @@ export class TeamService {
       this.db.select().from(modelChannels),
     ]);
     const channelsById = new Map(allChannels.map((c) => [c.id, c]));
-    const isUnavailable = (harness: string, channelId?: string | null) => {
+    const isUnavailable = (harness: string, channelId?: string | null, candidateModel?: string) => {
       const cid = channelId?.trim() ? channelId.trim() : null;
       if (cid) {
         const ch = channelsById.get(cid);
         if (!ch || !ch.enabled) return true;
         if (!isHarnessInstalledOnHost(hostRow?.clisJson, ch.carrierHarness)) return true;
-        return quotas.some((q) => q.modelKey === `channel:${cid}` && q.status === 'exhausted');
+        const qRows = quotas.filter((q) => q.modelKey === `channel:${cid}`);
+        if (ch.wireProtocol === 'factory_subscription') {
+          const qRow = qRows[0];
+          const fp = (qRow?.detailJson as Record<string, unknown> | null | undefined)?.factoryPools as
+            | {
+                standard?: { exhausted?: boolean; primaryResetAt?: string | null; resetAt?: string | null };
+                core?: { exhausted?: boolean; primaryResetAt?: string | null; resetAt?: string | null };
+              }
+            | undefined;
+          if (fp?.standard && fp?.core) {
+            const isCore = isDroidCoreModel(candidateModel);
+            const pool = isCore ? fp.core : fp.standard;
+            return Boolean(pool.exhausted && isIsoFutureOrUnknown(pool.primaryResetAt ?? pool.resetAt));
+          }
+          return Boolean(qRow && isQuotaRowStillExhausted(qRow));
+        }
+        return qRows.some((q) => isQuotaRowStillExhausted(q));
       }
       if (!isHarnessInstalledOnHost(hostRow?.clisJson, harness)) return true;
-      return quotas.some(
-        (q) => q.harness === harness && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
+      const harnessRows = quotas.filter(
+        (q) => q.harness === harness && !q.modelKey.startsWith('channel:'),
       );
+      if (harnessRows.length === 0) return false;
+      if (harness === 'antigravity') {
+        const lowModel = (candidateModel ?? '').toLowerCase();
+        const targetPool =
+          lowModel.includes('claude') || lowModel.includes('gpt')
+            ? 'claude-gpt-models'
+            : lowModel.includes('gemini')
+              ? 'gemini-models'
+              : '';
+        if (targetPool) {
+          const poolRow = harnessRows.find((q) => q.modelKey === targetPool);
+          if (poolRow) return isQuotaRowStillExhausted(poolRow);
+          const siblingPool = targetPool === 'gemini-models' ? 'claude-gpt-models' : 'gemini-models';
+          return harnessRows
+            .filter((q) => q.modelKey !== siblingPool)
+            .some((q) => isQuotaRowStillExhausted(q));
+        }
+        const hasBothPools =
+          harnessRows.some((q) => q.modelKey === 'gemini-models') &&
+          harnessRows.some((q) => q.modelKey === 'claude-gpt-models');
+        if (hasBothPools) {
+          return harnessRows.every((q) => isQuotaRowStillExhausted(q));
+        }
+        return harnessRows
+          .filter((q) => q.modelKey !== 'gemini-models' && q.modelKey !== 'claude-gpt-models')
+          .some((q) => isQuotaRowStillExhausted(q));
+      }
+      if (harness === 'droid') {
+        const isCore = isDroidCoreModel(candidateModel);
+        const targetPool = isCore ? 'core-models' : 'standard-models';
+        const poolRow = harnessRows.find((q) => q.modelKey === targetPool);
+        if (poolRow) return isQuotaRowStillExhausted(poolRow);
+        const siblingPool = isCore ? 'standard-models' : 'core-models';
+        return harnessRows
+          .filter((q) => q.modelKey !== siblingPool)
+          .some((q) => isQuotaRowStillExhausted(q));
+      }
+      return harnessRows.some((q) => isQuotaRowStillExhausted(q));
     };
 
     const finalize = async (
@@ -522,7 +594,7 @@ export class TeamService {
     const defaultPerm: PermissionLevel =
       binding.permissionLevel ?? (role === 'supervisor' || role === 'reviewer' ? 'read_only' : 'auto_in_worktree');
 
-    if (!isUnavailable(binding.harness, binding.channelId)) {
+    if (!isUnavailable(binding.harness, binding.channelId, binding.model)) {
       return finalize(
         binding.harness,
         binding.channelId ?? null,
@@ -534,7 +606,7 @@ export class TeamService {
     }
 
     for (const fb of binding.fallbacks ?? []) {
-      if (!isUnavailable(fb.harness, fb.channelId)) {
+      if (!isUnavailable(fb.harness, fb.channelId, fb.model)) {
         return finalize(
           fb.harness,
           fb.channelId ?? null,

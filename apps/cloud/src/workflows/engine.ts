@@ -840,8 +840,26 @@ export class WorkflowEngine {
           }
           return { available: true, exhausted: false, autoSwitchAllowed: true, reason: null };
         }
+        const siblingPool = targetPool === 'gemini-models' ? 'claude-gpt-models' : 'gemini-models';
+        if (harnessRows.filter((q) => q.modelKey !== siblingPool).some((q) => isQuotaRowStillExhausted(q))) {
+          return {
+            available: false,
+            exhausted: true,
+            autoSwitchAllowed: true,
+            reason: 'Antigravity 订阅额度已耗尽',
+          };
+        }
+        return { available: true, exhausted: false, autoSwitchAllowed: true, reason: null };
       }
-      if (harnessRows.every((q) => isQuotaRowStillExhausted(q))) {
+      const hasBothPools =
+        harnessRows.some((q) => q.modelKey === 'gemini-models') &&
+        harnessRows.some((q) => q.modelKey === 'claude-gpt-models');
+      if (
+        (hasBothPools && harnessRows.every((q) => isQuotaRowStillExhausted(q))) ||
+        harnessRows
+          .filter((q) => q.modelKey !== 'gemini-models' && q.modelKey !== 'claude-gpt-models')
+          .some((q) => isQuotaRowStillExhausted(q))
+      ) {
         return {
           available: false,
           exhausted: true,
@@ -867,6 +885,16 @@ export class WorkflowEngine {
         }
         return { available: true, exhausted: false, autoSwitchAllowed: true, reason: null };
       }
+      const siblingPool = isCore ? 'standard-models' : 'core-models';
+      if (harnessRows.filter((q) => q.modelKey !== siblingPool).some((q) => isQuotaRowStillExhausted(q))) {
+        return {
+          available: false,
+          exhausted: true,
+          autoSwitchAllowed: true,
+          reason: 'Factory Droid 订阅额度已耗尽',
+        };
+      }
+      return { available: true, exhausted: false, autoSwitchAllowed: true, reason: null };
     }
 
     if (harnessRows.some((q) => isQuotaRowStillExhausted(q))) {

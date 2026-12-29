@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { ContextService } from '../src/context/service.js';
-import { hostEvents, quotaStates, sessions, stepRuns, tasks, workflowRuns } from '../src/db/schema.js';
+import { hostEvents, hosts, quotaStates, sessions, stepRuns, tasks, workflowRuns } from '../src/db/schema.js';
 import { PushService } from '../src/push/service.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { SessionService } from '../src/sessions/service.js';
@@ -1368,5 +1368,137 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     expect(supStart?.harness).toBe('codex');
     // Must NOT pass Droid's externalThreadId UUID into Codex!
     expect(supStart?.resumeThreadId).toBeUndefined();
+  });
+
+  it('isolates Antigravity and Factory Droid dual quota pools and honors expired resetAt in TeamService.resolveRoleExecutor across hosts', async () => {
+    const db = server.dbHandle.db;
+    const teamSvc = new TeamService(db);
+
+    const tplRes = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'multi-pool-isolation-team',
+        name: '双配额池隔离团队',
+        description: '验证 Antigravity Gem/C·G 与 Droid Std/Core 池隔离及过期 resetAt 自愈',
+        roles: [
+          {
+            role: 'orchestrator',
+            label: '编排者',
+            hostId: offlineHostId,
+            harness: 'antigravity',
+            channelId: null,
+            model: 'gemini-4-neon',
+            effort: 'high',
+            permissionLevel: 'auto_in_worktree',
+            fallbacks: [{ harness: 'codex', channelId: null, model: 'gpt-5.3-codex', effort: 'high' }],
+          },
+          {
+            role: 'implementer',
+            label: '实施者',
+            harness: 'droid',
+            channelId: null,
+            model: 'deepseek-v4.1-flash-1214',
+            effort: 'high',
+            permissionLevel: 'auto_in_worktree',
+            fallbacks: [{ harness: 'codex', channelId: null, model: 'gpt-5.3-codex', effort: 'high' }],
+          },
+          {
+            role: 'reviewer',
+            label: '审查者',
+            harness: 'codex',
+            channelId: null,
+            model: 'gpt-5.3-codex',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            fallbacks: [{ harness: 'claude', channelId: null, model: 'opus', effort: 'high' }],
+          },
+        ],
+      },
+    });
+    expect(tplRes.status).toBe(201);
+
+    const [hostBefore] = await db.select().from(hosts).where(eq(hosts.id, onlineHostId)).limit(1);
+    const prevClisJson = hostBefore?.clisJson ?? null;
+    await db
+      .update(hosts)
+      .set({
+        clisJson: [
+          { kind: 'claude', installed: true, version: '2.1.0' },
+          { kind: 'codex', installed: true, version: '0.171.0' },
+          { kind: 'droid', installed: true, version: '1.42.0' },
+          { kind: 'antigravity', installed: true, version: '1.6.4' },
+        ],
+      })
+      .where(eq(hosts.id, onlineHostId));
+
+    await db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+    await db.insert(quotaStates).values([
+      // Antigravity Claude/GPT pool exhausted, Gemini pool still healthy
+      {
+        id: 'quo_agy_cg_exh',
+        hostId: onlineHostId,
+        harness: 'antigravity',
+        modelKey: 'claude-gpt-models',
+        usedPercent: 100,
+        status: 'exhausted',
+        source: 'active_probe',
+        resetAt: new Date(Date.now() + 3600_000),
+      },
+      {
+        id: 'quo_agy_gem_ok',
+        hostId: onlineHostId,
+        harness: 'antigravity',
+        modelKey: 'gemini-models',
+        usedPercent: 25,
+        status: 'normal',
+        source: 'active_probe',
+        resetAt: new Date(Date.now() + 3600_000),
+      },
+      // Droid Standard pool exhausted, Core pool (deepseek-v4.1-flash-1214) still healthy
+      {
+        id: 'quo_droid_std_exh',
+        hostId: onlineHostId,
+        harness: 'droid',
+        modelKey: 'standard-models',
+        usedPercent: 100,
+        status: 'exhausted',
+        source: 'active_probe',
+        resetAt: new Date(Date.now() + 3600_000),
+      },
+      // Codex row marked exhausted, EXCEPT resetAt already passed 5 minutes ago -> recovered!
+      {
+        id: 'quo_codex_expired_exh',
+        hostId: onlineHostId,
+        harness: 'codex',
+        modelKey: 'default',
+        usedPercent: 100,
+        status: 'exhausted',
+        source: 'active_probe',
+        resetAt: new Date(Date.now() - 5 * 60_000),
+      },
+    ]);
+
+    try {
+      // 1. Even though orchestrator role stored hostId=offlineHostId, resolving on onlineHostId runs portable antigravity/gemini-4-neon without being blocked by claude-gpt-models exhaustion
+      const orchExec = await teamSvc.resolveRoleExecutor(onlineHostId, tplRes.data.id, 'orchestrator');
+      expect(orchExec.harness).toBe('antigravity');
+      expect(orchExec.usedFallback).toBe(false);
+      expect(orchExec.via).toBe('role:orchestrator:primary');
+
+      // 2. Droid core model deepseek-v4.1-flash-1214 is NOT blocked by standard-models exhaustion
+      const implExec = await teamSvc.resolveRoleExecutor(onlineHostId, tplRes.data.id, 'implementer');
+      expect(implExec.harness).toBe('droid');
+      expect(implExec.usedFallback).toBe(false);
+      expect(implExec.via).toBe('role:implementer:primary');
+
+      // 3. Expired Codex resetAt is treated as recovered (does not unnecessarily fall back to claude)
+      const revExec = await teamSvc.resolveRoleExecutor(onlineHostId, tplRes.data.id, 'reviewer');
+      expect(revExec.harness).toBe('codex');
+      expect(revExec.usedFallback).toBe(false);
+      expect(revExec.via).toBe('role:reviewer:primary');
+    } finally {
+      await db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+      await db.update(hosts).set({ clisJson: prevClisJson }).where(eq(hosts.id, onlineHostId));
+    }
   });
 });

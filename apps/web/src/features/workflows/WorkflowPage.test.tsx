@@ -2124,4 +2124,377 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
 
     act(() => root.unmount());
   });
+
+  it('decouples portable built-in CLIs from project host, avoids false red error on cross-host native subscription when target host has CLI installed, and guards uninstalled/exhausted/0-project host boundaries', async () => {
+    const macHost: HostItem = {
+      ...MOCK_HOST,
+      id: 'hst_mac',
+      name: 'MAC-DEV',
+      os: 'darwin',
+      capabilities: ['channels.custom', 'channels.bridge', 'channels.probe', 'channels.factory_subscription', 'mcp.inject'],
+      clis: [
+        { kind: 'claude', installed: true, version: '2.1.0' },
+        { kind: 'codex', installed: true, version: '0.171.0' },
+        { kind: 'antigravity', installed: false, version: '' },
+      ],
+    };
+    const winHost: HostItem = {
+      ...MOCK_HOST,
+      id: 'hst_win',
+      name: 'DESKTOP-Q6CO5U9',
+      os: 'windows',
+      capabilities: ['channels.custom', 'channels.bridge', 'channels.probe', 'channels.factory_subscription', 'mcp.inject'],
+      clis: [
+        { kind: 'claude', installed: true, version: '2.1.0' },
+        { kind: 'codex', installed: true, version: '0.162.1' },
+        { kind: 'antigravity', installed: true, version: '1.6.4' },
+      ],
+    };
+    const emptyLinuxHost: HostItem = {
+      ...MOCK_HOST,
+      id: 'hst_linux',
+      name: 'LINUX-BOX',
+      os: 'linux',
+      capabilities: ['channels.custom', 'mcp.inject'],
+      clis: [{ kind: 'codex', installed: true, version: '0.170.0' }],
+    };
+
+    const macProject: ProjectItem = {
+      ...MOCK_PROJECT,
+      id: 'prj_cc_mac',
+      hostId: 'hst_mac',
+      name: 'cc-agent',
+      repoPath: '/Users/gordon/githome/CC-AGENT',
+    };
+    const winProject: ProjectItem = {
+      ...MOCK_PROJECT,
+      id: 'prj_cc_win',
+      hostId: 'hst_win',
+      name: 'cc-agent',
+      repoPath: 'E:/githome/cc-agent',
+    };
+
+    const multiCatalogs: StoredHarnessCatalogItem[] = [
+      ...MOCK_CATALOGS.filter((c) => !(c.hostId === 'hst_win' && c.harness === 'codex')),
+      {
+        hostId: 'hst_mac',
+        harness: 'codex',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [
+          { id: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'xhigh', isDefault: true },
+        ],
+        defaultModel: 'gpt-6.2-sol',
+        defaultEffort: 'xhigh',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+      {
+        hostId: 'hst_win',
+        harness: 'codex',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [
+          { id: 'gpt-6.2-sol', displayName: 'GPT-6.2-Sol', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'xhigh', isDefault: true },
+        ],
+        defaultModel: 'gpt-6.2-sol',
+        defaultEffort: 'xhigh',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+      {
+        hostId: 'hst_win',
+        harness: 'antigravity',
+        installed: true,
+        authenticated: true,
+        source: 'live',
+        models: [
+          { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high', isDefault: true },
+        ],
+        defaultModel: 'gemini-4-neon',
+        defaultEffort: 'high',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+    ];
+
+    vi.spyOn(usageApi, 'subscriptions').mockResolvedValue({
+      items: [
+        {
+          key: 'host:hst_win::native::codex',
+          scopeKey: 'host:hst_win::codex',
+          harness: 'codex',
+          channelId: null,
+          hostId: 'hst_win',
+          hostName: 'DESKTOP-Q6CO5U9',
+          title: 'OpenAI Codex',
+          planId: 'codex_prolite',
+          planLabel: 'ChatGPT Pro Lite ($100/月)',
+          planSource: 'telemetry_detected',
+          window5h: { supported: false, usedPercent: null, remainingPercent: null, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 69, remainingPercent: 31, status: 'normal' },
+          pools: [],
+        },
+        {
+          key: 'host:hst_mac::native::codex',
+          scopeKey: 'host:hst_mac::codex',
+          harness: 'codex',
+          channelId: null,
+          hostId: 'hst_mac',
+          hostName: 'MAC-DEV',
+          title: 'OpenAI Codex',
+          planId: 'codex_prolite',
+          planLabel: 'ChatGPT Pro Lite ($100/月)',
+          planSource: 'telemetry_detected',
+          window5h: { supported: false, usedPercent: null, remainingPercent: null, status: 'normal' },
+          windowWeekly: { supported: true, usedPercent: 10, remainingPercent: 90, status: 'normal' },
+          pools: [],
+        },
+      ],
+    } as unknown as SubscriptionQuotaDashboardResponse);
+
+    const onOpenAddProject = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[macProject, winProject]}
+          hosts={[macHost, winHost, emptyLinuxHost]}
+          modelCatalogs={multiCatalogs}
+          modelChannels={[MOCK_CHANNEL]}
+          defaultProjectId="prj_cc_mac"
+          onOpenAddProject={onOpenAddProject}
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1. Top launch host bar is prominently visible, and default portable steps show 自动跟随宿主机 (not MAC-DEV!)
+    const hostBar = container.querySelector('[data-testid="workflow-launch-host-bar"]')!;
+    expect(hostBar).toBeTruthy();
+    expect(hostBar.textContent).toContain('本次运行落盘');
+    expect(hostBar.textContent).toContain('全局通用');
+
+    const step0Card = container.querySelector('[data-testid="workflow-step-0"]')!;
+    expect(step0Card.textContent).toContain('自动跟随宿主机');
+
+    // 2. Switch Step 1 to OpenAI Codex · DESKTOP-Q6CO5U9 while target project is MAC-DEV (which ALSO has codex installed)
+    const step1SrcBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="步骤 1 规划 执行器或渠道"]',
+    )!;
+    await act(async () => {
+      step1SrcBtn.click();
+    });
+    const menuText = document.body.querySelector('.cc-studio-select-menu')?.textContent ?? '';
+    expect(menuText).toContain('通用内置 CLI（自动跟随运行宿主机）');
+    const winCodexOpt = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+      (el) => el.textContent?.includes('OpenAI Codex · DESKTOP-Q6CO5U9'),
+    )!;
+    await act(async () => {
+      winCodexOpt.click();
+    });
+
+    // Must render non-blocking .is-info status hint (NOT .is-error!) and keep 运行此工作流 enabled!
+    expect(step0Card.querySelector('.cc-wf-step-alert.is-error')).toBeNull();
+    const infoHint = step0Card.querySelector('.cc-wf-step-alert.is-info[role="status"]');
+    expect(infoHint).toBeTruthy();
+    const findRunBtn = () =>
+      Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('运行此工作流'),
+      ) as HTMLButtonElement;
+    expect(findRunBtn().disabled).toBe(false);
+
+    // 3. Clicking 改为自动跟随宿主机 sets hostId=null while preserving codex / gpt-6.2-sol verbatim (never overwriting with claude/opus!)
+    const followHostBtn = Array.from(infoHint!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('改为自动跟随宿主机'),
+    ) as HTMLButtonElement;
+    expect(followHostBtn).toBeTruthy();
+    await act(async () => {
+      followHostBtn.click();
+    });
+    expect(step0Card.querySelector('.cc-wf-step-alert')).toBeNull();
+    expect(step0Card.textContent).toContain('自动跟随宿主机');
+    expect(step0Card.textContent).toMatch(/gpt-6\.2-sol/i);
+    expect(step0Card.textContent).not.toContain('opus');
+
+    // 4. Boundary: Selecting Google Antigravity · DESKTOP-Q6CO5U9 when MAC-DEV lacks antigravity DOES block MAC-DEV launch with .is-error, until switched to Windows
+    await act(async () => {
+      step1SrcBtn.click();
+    });
+    const winAgyOpt = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+      (el) => el.textContent?.includes('Google Antigravity · DESKTOP-Q6CO5U9'),
+    )!;
+    await act(async () => {
+      winAgyOpt.click();
+    });
+    const errAlert = step0Card.querySelector('.cc-wf-step-alert.is-error[role="alert"]');
+    expect(errAlert).toBeTruthy();
+    expect(errAlert?.textContent).toContain('未安装 ANTIGRAVITY CLI');
+    expect(findRunBtn().disabled).toBe(true);
+
+    // Switching target host via top host pill DESKTOP-Q6CO5U9 aligns project to Windows and clears the error!
+    const winHostPill = Array.from(
+      hostBar.querySelectorAll<HTMLButtonElement>('button.cc-new-harness-pill'),
+    ).find((b) => b.textContent?.includes('DESKTOP-Q6CO5U9'))!;
+    await act(async () => {
+      winHostPill.click();
+    });
+    expect(step0Card.querySelector('.cc-wf-step-alert.is-error')).toBeNull();
+    expect(findRunBtn().disabled).toBe(false);
+
+    // 5. Boundary: Clicking 0-project host pill LINUX-BOX guards Run button and offers + 在 LINUX-BOX 新建项目
+    const linuxHostPill = Array.from(
+      hostBar.querySelectorAll<HTMLButtonElement>('button.cc-new-harness-pill'),
+    ).find((b) => b.textContent?.includes('LINUX-BOX'))!;
+    await act(async () => {
+      linuxHostPill.click();
+    });
+    expect(hostBar.textContent).toContain('该主机尚未登记项目');
+    expect(findRunBtn().disabled).toBe(true);
+    const addOnLinuxBtn = Array.from(hostBar.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('在 LINUX-BOX 新建项目'),
+    ) as HTMLButtonElement;
+    expect(addOnLinuxBtn).toBeTruthy();
+    await act(async () => {
+      addOnLinuxBtn.click();
+    });
+    expect(onOpenAddProject).toHaveBeenCalledWith('hst_linux');
+
+    // 6. Boundary: Quota exhausted on MAC-DEV while DESKTOP-Q6CO5U9 has 31% remaining (autoSwitch=false)
+    const exhaustedMacQuotas: QuotaStateItem[] = [
+      {
+        id: 'quo_mac_codex_exh',
+        hostId: 'hst_mac',
+        harness: 'codex',
+        modelKey: 'default',
+        usedPercent: 100,
+        status: 'exhausted',
+        source: 'active_probe',
+        resetAt: '2099-01-01T00:00:00.000Z',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+      {
+        id: 'quo_win_codex_ok',
+        hostId: 'hst_win',
+        harness: 'codex',
+        modelKey: 'default',
+        usedPercent: 69,
+        status: 'normal',
+        source: 'active_probe',
+        resetAt: '2099-01-01T00:00:00.000Z',
+        detail: {},
+        updatedAt: NOW_ISO,
+      },
+    ];
+    await act(async () => {
+      root.render(
+        <WorkflowPage
+          projects={[macProject, winProject]}
+          hosts={[macHost, winHost]}
+          quotas={exhaustedMacQuotas}
+          modelCatalogs={multiCatalogs}
+          modelChannels={[MOCK_CHANNEL]}
+          defaultProjectId="prj_cc_mac"
+          onOpenTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+    // Removing emptyLinuxHost from hosts auto-clears stale emptyLaunchHostId trap!
+    expect(
+      container.querySelector('[data-testid="workflow-launch-host-bar"]')?.textContent,
+    ).not.toContain('该主机尚未登记项目');
+
+    // Switch back to MAC-DEV and turn off autoSwitch, then pick OpenAI Codex · DESKTOP-Q6CO5U9
+    const macHostPill = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('[data-testid="workflow-launch-host-bar"] button.cc-new-harness-pill'),
+    ).find((b) => b.textContent?.includes('MAC-DEV'))!;
+    await act(async () => {
+      macHostPill.click();
+    });
+    const autoSwitchCheckbox = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).find(
+      (inp) => inp.parentElement?.textContent?.includes('限流/故障自动切换执行器'),
+    )!;
+    await act(async () => {
+      autoSwitchCheckbox.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="步骤 1 规划 执行器或渠道"]')!.click();
+    });
+    const winCodexOpt2 = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+      (el) => el.textContent?.includes('OpenAI Codex · DESKTOP-Q6CO5U9'),
+    )!;
+    await act(async () => {
+      winCodexOpt2.click();
+    });
+    const quotaAlertOnMac = container
+      .querySelector('[data-testid="workflow-step-0"]')!
+      .querySelector('.cc-wf-step-alert.is-error[role="alert"]');
+    expect(quotaAlertOnMac).toBeTruthy();
+    expect(quotaAlertOnMac?.textContent).toContain('MAC-DEV');
+    expect(quotaAlertOnMac?.textContent).toContain('切换项目至 DESKTOP-Q6CO5U9（cc-agent）');
+
+    // 7. Team Library view decouples portable roles from target project host
+    const libTab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('团队与流水线库'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      libTab.click();
+    });
+    const libOrchCard = container.querySelector('[data-testid="team-role-card-orchestrator"]')!;
+    expect(libOrchCard.textContent).toContain('自动跟随宿主机');
+    expect(libOrchCard.querySelector('.cc-wf-step-alert.is-error')).toBeNull();
+
+    // 8. Custom Workflow Builder (templateOnly) does NOT falsely mark a portable fallback chip unavailable when installed on at least one host
+    const wfSubtab = Array.from(container.querySelectorAll('button[role="tab"]')).find((b) =>
+      b.textContent?.includes('流水线模板库'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      wfSubtab.click();
+    });
+    const newCustomWfBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('新建自定义流水线'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      newCustomWfBtn.click();
+    });
+    const addBuilderFbBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="模板步骤 1 添加备选模型"]',
+    )!;
+    await act(async () => {
+      addBuilderFbBtn.click();
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="模板步骤 1 新增备选 执行器或渠道"]')!.click();
+    });
+    const portableAgyOpt = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find(
+      (el) => el.textContent?.includes('Google Antigravity · 自动跟随宿主机'),
+    )!;
+    expect(portableAgyOpt).toBeTruthy();
+    await act(async () => {
+      portableAgyOpt.click();
+    });
+    const commitBuilderFbBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('添加到此步备选'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      commitBuilderFbBtn.click();
+    });
+    const builderStep0 = container.querySelector('.cc-wf-builder-step')!;
+    const agyFbChip = Array.from(builderStep0.querySelectorAll('.cc-wf-fallback-chip')).find((el) =>
+      el.textContent?.includes('antigravity'),
+    )!;
+    expect(agyFbChip).toBeTruthy();
+    expect(agyFbChip.classList.contains('is-unavailable')).toBe(false);
+
+    act(() => root.unmount());
+  });
 });
