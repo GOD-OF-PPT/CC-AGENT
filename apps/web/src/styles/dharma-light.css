@@ -45,13 +45,13 @@
   --scroll-thumb-active: rgba(154, 107, 33, 0.56);
 
   /* Burnished Antique Temple Bronze-Gold Primary */
-  --accent: #9a6b21;
-  --accent-solid: #825717;
-  --accent-soft: rgba(154, 107, 33, 0.115);
-  --accent-border: rgba(154, 107, 33, 0.36);
+  --accent: #875b17;
+  --accent-solid: #754d12;
+  --accent-soft: rgba(135, 91, 23, 0.115);
+  --accent-border: rgba(135, 91, 23, 0.36);
 
-  --primary: #9a6b21;
-  --primary-hover: #7d5315;
+  --primary: #875b17;
+  --primary-hover: #734b11;
   --on-primary: #fffefb;
 
   /* Cinnabar Dharma Seal */
@@ -68,8 +68,8 @@
   --dharma-topbar-bg: rgba(252, 249, 242, 0.92);
   --dharma-topbar-border: rgba(132, 94, 38, 0.20);
   --dharma-user-grad: linear-gradient(180deg, rgba(245, 236, 220, 0.95) 0%, rgba(238, 225, 199, 0.95) 100%);
-  --dharma-send-grad: linear-gradient(180deg, #a77424 0%, #895b17 100%);
-  --dharma-send-hover: linear-gradient(180deg, #97671d 0%, #7a5013 100%);
+  --dharma-send-grad: linear-gradient(180deg, #8f611a 0%, #754e12 100%);
+  --dharma-send-hover: linear-gradient(180deg, #7f5515 0%, #65420e 100%);
   --dharma-sutra-ink: #7d5012;
   --dharma-ripple-stroke: #b98224;
   --dharma-ripple-glow: rgba(212, 158, 58, 0.34);
@@ -96,7 +96,7 @@
   --redwash: rgba(168, 55, 42, 0.10);
   --redline: rgba(168, 55, 42, 0.34);
   --purple: #5c406e;
-  --offline: #87755f;
+  --offline: #655542;
 
   --sec-bg: #f6eedb;
   --sec-border: rgba(153, 90, 18, 0.38);
@@ -209,7 +209,7 @@
   --redwash: rgba(164, 59, 46, 0.095);
   --redline: rgba(164, 59, 46, 0.34);
   --purple: #594b6b;
-  --offline: #83857d;
+  --offline: #63665e;
 
   --sec-bg: #f3f1e8;
   --sec-border: rgba(125, 98, 55, 0.34);
@@ -309,8 +309,10 @@
     0 2px 6px rgba(64, 46, 18, 0.20);
 }
 
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-btn-primary:hover:not(:disabled) {
-  background: var(--dharma-send-hover);
+@media (hover: hover) {
+  :root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-btn-primary:hover:not(:disabled) {
+    background: var(--dharma-send-hover);
+  }
 }
 
 /* Ivory Sutra Slip Selected Sidebar Row (牙白经签) */
@@ -623,8 +625,9 @@
 }
 
 .dharma-muyu-root.is-reader-open {
-  z-index: 56;
+  z-index: 98;
   transform: none !important;
+  transition: opacity 200ms ease;
 }
 
 .dharma-muyu-root.is-lifted {
@@ -731,10 +734,12 @@
   transition: background 140ms ease, transform 140ms ease, border-color 140ms ease;
 }
 
-.dharma-chapter-seal:hover {
-  background: rgba(168, 55, 42, 0.13);
-  border-color: var(--dharma-seal);
-  transform: translateY(-1px);
+@media (hover: hover) {
+  .dharma-chapter-seal:hover {
+    background: rgba(168, 55, 42, 0.13);
+    border-color: var(--dharma-seal);
+    transform: translateY(-1px);
+  }
 }
 
 .dharma-sutra-columns {
@@ -886,10 +891,12 @@
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease, transform 120ms ease;
 }
 
-.dharma-muyu-ctrl-btn:hover {
-  border-color: var(--accent);
-  color: var(--ink);
-  transform: translateY(-1px);
+@media (hover: hover) {
+  .dharma-muyu-ctrl-btn:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+    transform: translateY(-1px);
+  }
 }
 
 .dharma-muyu-ctrl-btn.is-on {
@@ -937,8 +944,10 @@
   cursor: grabbing;
 }
 
-.dharma-muyu-stage-btn:hover {
-  filter: drop-shadow(0 5px 12px rgba(74, 52, 24, 0.20));
+@media (hover: hover) {
+  .dharma-muyu-stage-btn:hover {
+    filter: drop-shadow(0 5px 12px rgba(74, 52, 24, 0.20));
+  }
 }
 
 .dharma-muyu-stage-btn:active {
@@ -1078,10 +1087,12 @@
   box-shadow: 0 0 0 2px rgba(168, 55, 42, 0.22);
 }
 
-.dharma-sutra-progress-pill:hover {
-  color: var(--ink);
-  border-color: var(--accent-border);
-  background: var(--raised);
+@media (hover: hover) {
+  .dharma-sutra-progress-pill:hover {
+    color: var(--ink);
+    border-color: var(--accent-border);
+    background: var(--raised);
+  }
 }
 
 /* ==========================================================================
@@ -1117,6 +1128,13 @@
 .dharma-sutra-popover.is-popover-open-down {
   top: calc(100% + 8px);
   bottom: auto;
+}
+
+.dharma-sutra-popover.is-fixed-clamped {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  z-index: 98;
 }
 
 @keyframes dharma-pop-in {
@@ -1166,9 +1184,11 @@
   flex-shrink: 0;
 }
 
-.dharma-sp-close:hover {
-  color: var(--ink);
-  border-color: var(--accent-border);
+@media (hover: hover) {
+  .dharma-sp-close:hover {
+    color: var(--ink);
+    border-color: var(--accent-border);
+  }
 }
 
 .dharma-sp-progress-bar {
@@ -1249,9 +1269,11 @@
   transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
 }
 
-.dharma-sp-ch-btn:hover {
-  border-color: var(--accent);
-  color: var(--ink);
+@media (hover: hover) {
+  .dharma-sp-ch-btn:not(.is-now):hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
 }
 
 .dharma-sp-ch-btn.is-done {
@@ -1297,6 +1319,38 @@
   border: 1px solid var(--accent-border);
 }
 
+.dharma-sp-engine-tag.is-unavailable {
+  background: var(--well);
+  color: var(--dim);
+  border-color: var(--line-strong);
+}
+
+.dharma-sp-engine-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--dharma-font-serif);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--dharma-seal-border);
+  background: var(--dharma-seal-tint);
+  color: var(--dharma-seal);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+@media (hover: hover) {
+  .dharma-sp-engine-btn:hover {
+    background: var(--dharma-seal);
+    border-color: var(--dharma-seal);
+    color: #fff9ee;
+  }
+}
+
 .dharma-sp-voice-pills {
   display: inline-flex;
   flex-wrap: wrap;
@@ -1318,9 +1372,11 @@
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.dharma-sp-voice-btn:hover {
-  border-color: var(--accent);
-  color: var(--ink);
+@media (hover: hover) {
+  .dharma-sp-voice-btn:hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
 }
 
 .dharma-sp-voice-btn.is-selected {
@@ -1350,10 +1406,12 @@
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
-.dharma-sp-chip:hover {
-  background: var(--raised);
-  border-color: var(--accent);
-  color: var(--ink);
+@media (hover: hover) {
+  .dharma-sp-chip:not(.is-armed):hover {
+    background: var(--raised);
+    border-color: var(--accent);
+    color: var(--ink);
+  }
 }
 
 .dharma-sp-chip.is-on,
@@ -1362,6 +1420,48 @@
   border-color: var(--accent-border);
   color: var(--accent-solid);
   font-weight: 500;
+}
+
+.dharma-sp-chip.is-armed {
+  background: var(--dharma-seal);
+  border-color: var(--dharma-seal);
+  color: #fff9ee;
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .dharma-sp-chip.is-armed:hover {
+    background: color-mix(in srgb, var(--dharma-seal) 88%, var(--ink));
+    border-color: var(--dharma-seal);
+    color: #fff9ee;
+  }
+}
+
+.dharma-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Keyboard :focus-visible ring across all interactive Dharma controls & reader dialog */
+.dharma-chapter-seal:focus-visible,
+.dharma-muyu-ctrl-btn:focus-visible,
+.dharma-sutra-progress-pill:focus-visible,
+.dharma-sp-close:focus-visible,
+.dharma-sp-ch-btn:focus-visible,
+.dharma-sp-voice-btn:focus-visible,
+.dharma-sp-chip:focus-visible,
+.dharma-sp-engine-btn:focus-visible,
+.dharma-muyu-pill:focus-visible,
+.dharma-sutra-popover:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Collapsed Serene Pill (收起态「叩鱼诵经」微章) */
@@ -1387,9 +1487,11 @@
   transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
 }
 
-.dharma-muyu-pill:hover {
-  border-color: var(--accent);
-  transform: translateY(-1px);
+@media (hover: hover) {
+  .dharma-muyu-pill:hover {
+    border-color: var(--accent);
+    transform: translateY(-1px);
+  }
 }
 
 .dharma-pill-glyph {
@@ -1397,10 +1499,29 @@
   color: var(--dharma-seal);
 }
 
+/* Hide Feedback FAB cleanly while Sutra Scroll Reader is open & keep expanded monk unobstructed */
+body:has(.dharma-sutra-popover) .cc-feedback-fab,
+html[data-dharma-reader-open='1'] .cc-feedback-fab {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(8px);
+}
+
+body:has(.dharma-muyu-root:not(.is-collapsed)) .cc-feedback-fab.is-dharma-offset {
+  bottom: max(268px, calc(env(safe-area-inset-bottom, 0px) + 268px));
+}
+
+@media (max-width: 1040px) {
+  body:has(.dharma-muyu-root:not(.is-collapsed)) .cc-feedback-fab.is-dharma-offset {
+    bottom: calc(var(--composer-h, 112px) + var(--kb-inset, 0px) + env(safe-area-inset-bottom, 0px) + 176px);
+  }
+}
+
 /* ==========================================================================
-   7. Responsive & iPhone Safari (390x844) Zero-Collision Rules
+   7. Responsive & iPhone Safari (390x844 / 932x430) Zero-Collision Rules
    ========================================================================== */
-@media (max-width: 860px) {
+@media (max-width: 860px), (max-height: 560px) and (pointer: coarse) {
   /* Auto-retreat cleanly when iOS / mobile virtual keyboard opens via composer focus */
   .cc-ide-workspace:has(.cc-composer-input:focus) .dharma-muyu-root {
     opacity: 0;
@@ -1413,7 +1534,7 @@
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 640px), (max-height: 560px) and (pointer: coarse) {
   .dharma-sutra-inner-frame {
     inset: 4px;
   }
@@ -1475,10 +1596,10 @@
     transition: bottom 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  /* Lift sutra chapter seal & verse cleanly above the 30px touch control strip when revealed */
+  /* Lift sutra chapter seal & verse cleanly above the 40px touch control strip when revealed */
   .dharma-muyu-root.is-controls-open .dharma-sutra-plume,
   .dharma-muyu-root.is-lifted.is-controls-open .dharma-sutra-plume {
-    bottom: 116px;
+    bottom: 122px;
   }
 
   .dharma-muyu-root .dharma-incense-smoke,
@@ -1574,12 +1695,34 @@
     left: 0;
     right: auto;
   }
+
+  .dharma-muyu-root.is-popover-align-left .dharma-sutra-plume {
+    left: 0;
+    right: auto;
+    align-items: flex-start;
+  }
+
+  body:has(.dharma-muyu-root:not(.is-collapsed)) .cc-feedback-fab.is-dharma-offset {
+    bottom: min(
+      calc(var(--vvh, 100dvh) - 104px - env(safe-area-inset-top, 0px)),
+      calc(
+        var(--composer-h, var(--dharma-composer-h, 108px)) + var(--kb-inset, 0px) +
+          env(safe-area-inset-bottom, 0px) + 184px
+      )
+    );
+  }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 860px), (max-height: 560px) and (pointer: coarse) {
   :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-shell {
     background-color: var(--bg);
     background-image: none;
+  }
+
+  :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-workspace-card {
+    border-radius: 0;
+    border: 0;
+    box-shadow: none;
   }
 }
 
@@ -1589,8 +1732,8 @@
   .dharma-sutra-popover.is-popover-open-down {
     position: fixed;
     top: auto;
-    left: 12px;
-    right: 12px;
+    left: max(12px, env(safe-area-inset-left, 0px));
+    right: max(12px, env(safe-area-inset-right, 0px));
     bottom: calc(var(--composer-h, var(--dharma-composer-h, 108px)) + 4px);
     width: auto;
     max-width: none;
@@ -1599,14 +1742,52 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     -webkit-overflow-scrolling: touch;
+    z-index: 98;
   }
 }
 
-@media (max-width: 640px) {
-  .dharma-muyu-root.is-popover-align-left .dharma-sutra-plume {
-    left: 0;
-    right: auto;
-    align-items: flex-start;
+@media (max-width: 420px) {
+  .dharma-sp-ch-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+}
+
+@media (max-height: 560px) and (pointer: coarse) {
+  .dharma-buddha-backdrop {
+    padding: 10px 12px 64px;
+  }
+
+  .dharma-buddha-img {
+    height: min(56%, 210px);
+  }
+
+  .dharma-muyu-stage-btn {
+    width: 64px;
+    height: 60px;
+  }
+
+  .dharma-muyu-controls {
+    bottom: 64px;
+  }
+
+  .dharma-muyu-root .dharma-sutra-plume,
+  .dharma-muyu-root.is-lifted .dharma-sutra-plume {
+    bottom: 66px;
+  }
+
+  .dharma-muyu-root.is-controls-open .dharma-sutra-plume,
+  .dharma-muyu-root.is-lifted.is-controls-open .dharma-sutra-plume {
+    bottom: 112px;
+  }
+
+  .dharma-sutra-popover .dharma-sp-passage {
+    max-height: 92px;
+  }
+
+  body:has(.dharma-muyu-root:not(.is-collapsed)) .cc-feedback-fab.is-dharma-offset {
+    right: calc(92px + env(safe-area-inset-right, 0px));
+    bottom: calc(var(--composer-h, 112px) + var(--kb-inset, 0px) + env(safe-area-inset-bottom, 0px) + 12px);
   }
 }
 
@@ -1626,6 +1807,7 @@
   .dharma-sp-ch-btn,
   .dharma-sp-voice-btn,
   .dharma-sp-chip,
+  .dharma-sp-engine-btn,
   .dharma-muyu-ctrl-btn,
   .dharma-muyu-pill {
     touch-action: manipulation;
@@ -1634,14 +1816,14 @@
 
   .dharma-muyu-pill {
     position: relative;
-    width: 32px;
-    height: 32px;
-    min-width: 32px;
-    min-height: 32px;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
     padding: 0;
     border-radius: 999px;
     justify-content: center;
-    font-size: 11.5px;
+    font-size: 12px;
   }
 
   .dharma-muyu-pill-label {
@@ -1651,14 +1833,14 @@
   .dharma-muyu-pill::before {
     content: '';
     position: absolute;
-    inset: -6px 0;
+    inset: -2px;
   }
 
   .dharma-chapter-seal {
     position: relative;
-    min-height: 32px;
-    padding: 4px 10px !important;
-    font-size: 10.5px;
+    min-height: 40px;
+    padding: 6px 12px !important;
+    font-size: 11px;
     display: inline-flex;
     align-items: center;
   }
@@ -1666,43 +1848,56 @@
   .dharma-chapter-seal::before {
     content: '';
     position: absolute;
-    inset: -8px -4px;
+    inset: -2px;
   }
 
-  /* Keep wooden-fish top micro-controls visually proportional to the 76x72px monk while preserving an expanded touch hit area */
+  /* Coarse touch micro-controls: 40x40px buttons + 2px halo = 44x44px target, non-overlapping across 8px gap */
+  .dharma-muyu-controls {
+    gap: 8px;
+  }
+
   .dharma-muyu-ctrl-btn {
     position: relative;
-    width: 30px;
-    height: 30px;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
   }
 
   .dharma-muyu-ctrl-btn::before {
     content: '';
     position: absolute;
-    inset: -6px -4px;
+    inset: -2px;
   }
 
   .dharma-muyu-ctrl-btn svg {
-    width: 13px;
-    height: 13px;
+    width: 15px;
+    height: 15px;
   }
 
   .dharma-sp-close {
-    width: 34px;
-    height: 34px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    font-size: 18px;
   }
 
   .dharma-sp-ch-btn {
-    min-height: 32px;
-    font-size: 11px;
+    min-height: 40px;
+    font-size: 11.5px;
   }
 
   .dharma-sp-chip,
-  .dharma-sp-voice-btn {
-    min-height: 32px;
+  .dharma-sp-voice-btn,
+  .dharma-sp-engine-btn {
+    min-height: 40px;
+    padding-left: 10px;
+    padding-right: 10px;
+    font-size: 11.5px;
   }
 
-  /* Suppress sticky hover lift on touch and add tactile :active feedback */
+  /* Suppress sticky hover lift on touch and add crisp tactile :active feedback */
   .dharma-chapter-seal:hover,
   .dharma-muyu-ctrl-btn:hover,
   .dharma-muyu-pill:hover {
@@ -1713,17 +1908,29 @@
   .dharma-chapter-seal:active,
   .dharma-muyu-ctrl-btn:active,
   .dharma-sp-close:active,
-  .dharma-sp-ch-btn:active,
-  .dharma-sp-chip:active,
-  .dharma-sp-voice-btn:active {
+  .dharma-sp-ch-btn:not(.is-now):active,
+  .dharma-sp-chip:not(.is-armed):active,
+  .dharma-sp-voice-btn:active,
+  .dharma-sp-engine-btn:active {
     background: var(--hover) !important;
-    opacity: 0.88;
+  }
+
+  .dharma-sp-ch-btn.is-now:active {
+    background: color-mix(in srgb, var(--dharma-seal) 86%, var(--ink)) !important;
+    border-color: var(--dharma-seal) !important;
+    color: #fff9ee !important;
+  }
+
+  .dharma-sp-chip.is-armed:active {
+    background: color-mix(in srgb, var(--dharma-seal) 86%, var(--ink)) !important;
+    border-color: var(--dharma-seal) !important;
+    color: #fff9ee !important;
   }
 }
 
-@media (min-width: 641px) and (pointer: coarse) {
+@media (min-width: 641px) and (min-height: 561px) and (pointer: coarse) {
   .dharma-muyu-root.is-controls-open .dharma-sutra-plume {
-    bottom: 148px;
+    bottom: 158px;
   }
 }
 
@@ -1752,10 +1959,33 @@ body.v3-mobile-dock-open .dharma-muyu-root,
 
 /* Reduced Motion Accessibility */
 @media (prefers-reduced-motion: reduce) {
-  .dharma-muyu-stage-btn.is-striking .dharma-muyu-stage-art {
+  .dharma-buddha-backdrop,
+  .dharma-buddha-img,
+  .dharma-muyu-root,
+  .dharma-muyu-stage-btn,
+  .dharma-muyu-stage-art,
+  .dharma-muyu-frame.frame-strike,
+  .dharma-muyu-controls,
+  .dharma-muyu-ctrl-btn,
+  .dharma-sutra-plume,
+  .dharma-chapter-seal,
+  .dharma-sutra-progress-pill,
+  .dharma-sp-progress-fill,
+  .dharma-sp-ch-btn,
+  .dharma-sp-voice-btn,
+  .dharma-sp-chip,
+  .dharma-sp-engine-btn,
+  .dharma-muyu-pill {
+    transition: none !important;
+  }
+
+  .dharma-muyu-stage-btn.is-striking .dharma-muyu-stage-art,
+  .dharma-muyu-stage-btn:active {
     transform: none;
   }
 
+  .dharma-muyu-ctrl-btn.is-pulsing,
+  .dharma-sutra-popover,
   .dharma-ripple-glow,
   .dharma-ripple-ring.r1,
   .dharma-ripple-ring.r2 {
@@ -1770,16 +2000,13 @@ body.v3-mobile-dock-open .dharma-muyu-root,
   @keyframes dharma-vsutra-reduced {
     0% {
       opacity: 0;
-      transform: translate3d(0, -10px, 0);
     }
     18%,
     78% {
       opacity: 0.90;
-      transform: translate3d(0, -14px, 0);
     }
     100% {
       opacity: 0;
-      transform: translate3d(0, -18px, 0);
     }
   }
 }

@@ -217,13 +217,21 @@ function mergeRefreshedTaskDetail(
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('cc_theme') : null;
-    return saved === 'dark' ? 'dark' : DEFAULT_THEME_MODE;
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('cc_theme') : null;
+      return saved === 'dark' ? 'dark' : DEFAULT_THEME_MODE;
+    } catch {
+      return DEFAULT_THEME_MODE;
+    }
   });
   const [themePreset, setThemePreset] = useState<ThemePreset>(() => {
-    const saved =
-      typeof localStorage !== 'undefined' ? localStorage.getItem(THEME_PRESET_STORAGE_KEY) : null;
-    return normalizeThemePreset(saved);
+    try {
+      const saved =
+        typeof localStorage !== 'undefined' ? localStorage.getItem(THEME_PRESET_STORAGE_KEY) : null;
+      return normalizeThemePreset(saved);
+    } catch {
+      return normalizeThemePreset(null);
+    }
   });
   const [loading, setLoading] = useState(true);
   const [bootstrapped, setBootstrapped] = useState(false);

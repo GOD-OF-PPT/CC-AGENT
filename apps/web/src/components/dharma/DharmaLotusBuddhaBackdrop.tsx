@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
 import type { DharmaVariant } from '../../lib/theme';
 
 export interface DharmaLotusBuddhaBackdropProps {
@@ -53,6 +53,11 @@ export const DharmaLotusBuddhaBackdrop = memo(function DharmaLotusBuddhaBackdrop
   emphasized = false,
 }: DharmaLotusBuddhaBackdropProps) {
   const asset = BUDDHA_ASSETS[variant];
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  useEffect(() => {
+    setFailedSrc(null);
+  }, [asset.src]);
+  const imgFailed = failedSrc === asset.src;
 
   return (
     <div
@@ -81,15 +86,19 @@ export const DharmaLotusBuddhaBackdrop = memo(function DharmaLotusBuddhaBackdrop
       {asset.showMandalaRing && <div className="dharma-buddha-mandala-ring" />}
 
       {/* Translucent Paper-Blended Seated Buddha Illustration */}
-      <img
-        className="dharma-buddha-img"
-        src={asset.src}
-        alt=""
-        width={asset.width}
-        height={asset.height}
-        decoding="async"
-        draggable={false}
-      />
+      {!imgFailed && (
+        <img
+          className="dharma-buddha-img"
+          src={asset.src}
+          alt=""
+          width={asset.width}
+          height={asset.height}
+          decoding="async"
+          draggable={false}
+          onLoad={() => setFailedSrc(null)}
+          onError={() => setFailedSrc(asset.src)}
+        />
+      )}
     </div>
   );
 });

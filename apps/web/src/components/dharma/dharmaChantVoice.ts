@@ -2,7 +2,7 @@ import { getDiamondSutraChapterAudio } from './diamondSutraAudioManifest';
 
 export type DharmaVoiceId = 'wenrou' | 'yunyang' | 'yunxi' | 'xiaoxiao';
 export type DharmaChantTempo = 'normal' | 'serene';
-export type DharmaVoiceEngineState = 'idle' | 'studio' | 'neural' | 'web_speech' | 'blocked';
+export type DharmaVoiceEngineState = 'idle' | 'studio' | 'neural' | 'web_speech' | 'blocked' | 'unavailable';
 
 export interface DharmaVoiceOption {
   id: DharmaVoiceId;
@@ -40,6 +40,7 @@ const SILENT_UNLOCK_WAV_DATA_URI =
 
 const MAX_CLIENT_AUDIO_CACHE = 48;
 const NEURAL_COOLDOWN_MS = 45_000;
+const STUDIO_COOLDOWN_MS = 30_000;
 const PLAYBACK_WATCHDOG_MS = 14_000;
 const FETCH_TIMEOUT_MS = 10_000;
 
@@ -57,6 +58,44 @@ export interface StudioChapterPlaybackCallbacks {
   onClauseEnter: (localClauseIndex: number) => void;
   onChapterEnded: () => void;
   onErrorOrFallback: () => void;
+}
+
+function canUseWebSpeech(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    Boolean(window.speechSynthesis) &&
+    typeof window.speechSynthesis.speak === 'function' &&
+    typeof SpeechSynthesisUtterance !== 'undefined'
+  );
+}
+
+function awaitWithSignal<T>(task: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return task;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    task.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(null);
+      },
+    );
+  });
 }
 
 const PREFERRED_ZH_VOICE_NAMES = [
@@ -138,9 +177,12 @@ export class DharmaChantVoicePlayer {
   private audioEl: HTMLAudioElement | null = null;
   private unlocked = false;
   private playToken = 0;
+  private disposeEpoch = 0;
   private activeAbort: AbortController | null = null;
+  private bgAbortControllers = new Set<AbortController>();
   private activeCleanup: (() => void) | null = null;
   private neuralCooldownUntil = 0;
+  private studioCooldownUntil = 0;
   private urlCache = new Map<string, string>();
   private inflightFetches = new Map<string, Promise<string | null>>();
 
@@ -159,27 +201,45 @@ export class DharmaChantVoicePlayer {
    * Call synchronously inside a click/pointer handler so iOS Safari & Chrome unlock audio playback.
    */
   public unlock(): void {
+    this.studioCooldownUntil = 0;
     const el = this.ensureAudioEl();
     if (el && !this.unlocked) {
       this.unlocked = true;
+      const unlockToken = this.playToken;
+      const unlockEpoch = this.disposeEpoch;
       try {
         el.src = SILENT_UNLOCK_WAV_DATA_URI;
         el.volume = 0.01;
         const p = el.play();
         if (p && typeof p.then === 'function') {
           p.then(() => {
-            el.pause();
-            el.currentTime = 0;
-            el.volume = 0.94;
+            if (
+              this.playToken === unlockToken &&
+              this.disposeEpoch === unlockEpoch &&
+              el.src === SILENT_UNLOCK_WAV_DATA_URI
+            ) {
+              el.pause();
+              el.currentTime = 0;
+            }
+            if (this.disposeEpoch === unlockEpoch && el === this.audioEl) {
+              el.volume = 0.94;
+            }
           }).catch(() => {
-            this.unlocked = false;
-            el.volume = 0.94;
+            if (this.disposeEpoch === unlockEpoch && el === this.audioEl) {
+              if (this.playToken === unlockToken) {
+                this.unlocked = false;
+              }
+              el.volume = 0.94;
+            }
           });
         } else {
           el.volume = 0.94;
         }
       } catch {
         this.unlocked = false;
+        if (this.disposeEpoch === unlockEpoch && el === this.audioEl) {
+          el.volume = 0.94;
+        }
       }
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -232,7 +292,29 @@ export class DharmaChantVoicePlayer {
   }
 
   public dispose(): void {
+    this.disposeEpoch += 1;
     this.stop();
+    for (const ctrl of this.bgAbortControllers) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.bgAbortControllers.clear();
+    if (this.audioEl) {
+      try {
+        this.audioEl.pause();
+      } catch {
+        // ignore
+      }
+      try {
+        this.audioEl.removeAttribute?.('src');
+        this.audioEl.load?.();
+      } catch {
+        // ignore
+      }
+    }
     for (const objectUrl of this.urlCache.values()) {
       try {
         URL.revokeObjectURL(objectUrl);
@@ -243,6 +325,9 @@ export class DharmaChantVoicePlayer {
     this.urlCache.clear();
     this.inflightFetches.clear();
     this.audioEl = null;
+    this.unlocked = false;
+    this.neuralCooldownUntil = 0;
+    this.studioCooldownUntil = 0;
   }
 
   private putCachedUrl(key: string, objectUrl: string): void {
@@ -268,9 +353,12 @@ export class DharmaChantVoicePlayer {
   private async fetchAudioBlobUrl(
     cacheKey: string,
     url: string,
-    opts: { signal?: AbortSignal; trackNeuralCooldown?: boolean } = {},
+    opts: { signal?: AbortSignal; trackNeuralCooldown?: boolean; trackStudioCooldown?: boolean } = {},
   ): Promise<string | null> {
     if (typeof fetch === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return null;
+    }
+    if (opts.signal?.aborted) {
       return null;
     }
     const cached = this.urlCache.get(cacheKey);
@@ -281,24 +369,35 @@ export class DharmaChantVoicePlayer {
     if (opts.trackNeuralCooldown && Date.now() < this.neuralCooldownUntil) {
       return null;
     }
+    if (opts.trackStudioCooldown && Date.now() < this.studioCooldownUntil) {
+      return null;
+    }
 
     const existing = this.inflightFetches.get(cacheKey);
-    if (existing) return existing;
+    if (existing) {
+      return awaitWithSignal(existing, opts.signal);
+    }
 
+    const epoch = this.disposeEpoch;
     const task = (async (): Promise<string | null> => {
       const timeoutCtrl = new AbortController();
+      this.bgAbortControllers.add(timeoutCtrl);
       const timer = window.setTimeout(() => timeoutCtrl.abort(), FETCH_TIMEOUT_MS);
-      const onOuterAbort = () => timeoutCtrl.abort();
-      opts.signal?.addEventListener('abort', onOuterAbort, { once: true });
       try {
         const res = await fetch(url, {
           method: 'GET',
           credentials: 'include',
           signal: timeoutCtrl.signal,
         });
+        if (epoch !== this.disposeEpoch) {
+          return null;
+        }
         if (!res.ok) {
           if (opts.trackNeuralCooldown && (res.status >= 500 || res.status === 404 || res.status === 429)) {
             this.neuralCooldownUntil = Date.now() + NEURAL_COOLDOWN_MS;
+          }
+          if (opts.trackStudioCooldown) {
+            this.studioCooldownUntil = Date.now() + STUDIO_COOLDOWN_MS;
           }
           return null;
         }
@@ -307,26 +406,39 @@ export class DharmaChantVoicePlayer {
           if (opts.trackNeuralCooldown) {
             this.neuralCooldownUntil = Date.now() + NEURAL_COOLDOWN_MS;
           }
+          if (opts.trackStudioCooldown) {
+            this.studioCooldownUntil = Date.now() + STUDIO_COOLDOWN_MS;
+          }
           return null;
         }
         const blob = await res.blob();
-        if (!blob || blob.size < 64) {
+        if (epoch !== this.disposeEpoch || !blob || blob.size < 64) {
           return null;
         }
         const objUrl = URL.createObjectURL(blob);
+        if (epoch !== this.disposeEpoch) {
+          try {
+            URL.revokeObjectURL(objUrl);
+          } catch {
+            // ignore
+          }
+          return null;
+        }
         this.putCachedUrl(cacheKey, objUrl);
         return objUrl;
-      } catch (err) {
-        if (
-          opts.trackNeuralCooldown &&
-          !(err instanceof DOMException && err.name === 'AbortError' && opts.signal?.aborted)
-        ) {
-          this.neuralCooldownUntil = Date.now() + NEURAL_COOLDOWN_MS;
+      } catch {
+        if (epoch === this.disposeEpoch) {
+          if (opts.trackNeuralCooldown) {
+            this.neuralCooldownUntil = Date.now() + NEURAL_COOLDOWN_MS;
+          }
+          if (opts.trackStudioCooldown) {
+            this.studioCooldownUntil = Date.now() + STUDIO_COOLDOWN_MS;
+          }
         }
         return null;
       } finally {
         window.clearTimeout(timer);
-        opts.signal?.removeEventListener('abort', onOuterAbort);
+        this.bgAbortControllers.delete(timeoutCtrl);
       }
     })();
 
@@ -336,15 +448,18 @@ export class DharmaChantVoicePlayer {
         this.inflightFetches.delete(cacheKey);
       }
     });
-    return task;
+    return awaitWithSignal(task, opts.signal);
   }
 
   /**
    * Prefetch a MiniMax studio chapter MP3 in the background for zero-gap chapter transitions.
    */
   public prefetchStudioChapter(chapterIndex: number): void {
+    if (Date.now() < this.studioCooldownUntil) return;
     const track = getDiamondSutraChapterAudio(chapterIndex);
-    void this.fetchAudioBlobUrl(`studio:ch${track.chapterIndex}`, track.src);
+    void this.fetchAudioBlobUrl(`studio:ch${track.chapterIndex}`, track.src, {
+      trackStudioCooldown: true,
+    });
   }
 
   /**
@@ -369,6 +484,7 @@ export class DharmaChantVoicePlayer {
 
     const blobUrl = await this.fetchAudioBlobUrl(`studio:ch${track.chapterIndex}`, track.src, {
       signal: abort.signal,
+      trackStudioCooldown: true,
     });
     if (token !== this.playToken) return;
     this.activeAbort = null;
@@ -385,6 +501,7 @@ export class DharmaChantVoicePlayer {
     const startSec = track.clauseStarts[clampedLocalIdx] ?? 0;
     let lastReportedIdx = clampedLocalIdx;
     let pollId: number | null = null;
+    let onLoadedMetadata: (() => void) | null = null;
     let cleaned = false;
 
     const checkProgress = () => {
@@ -417,6 +534,10 @@ export class DharmaChantVoicePlayer {
         window.clearInterval(pollId);
         pollId = null;
       }
+      if (onLoadedMetadata) {
+        el.removeEventListener('loadedmetadata', onLoadedMetadata);
+        onLoadedMetadata = null;
+      }
       el.removeEventListener('timeupdate', checkProgress);
       el.removeEventListener('ended', onEnded);
       el.removeEventListener('error', onError);
@@ -436,25 +557,31 @@ export class DharmaChantVoicePlayer {
       el.volume = 0.94;
       this.setPlaybackTempo(cb.tempo);
 
+      const deferSeekUntilMetadata = () => {
+        onLoadedMetadata = () => {
+          onLoadedMetadata = null;
+          if (!cleaned && token === this.playToken) {
+            try {
+              el.currentTime = startSec;
+            } catch {
+              // ignore
+            }
+          }
+        };
+        el.addEventListener('loadedmetadata', onLoadedMetadata, { once: true });
+      };
+
       const seekToStart = () => {
         if (startSec > 0.05) {
+          if (typeof el.readyState === 'number' && el.readyState < 1) {
+            deferSeekUntilMetadata();
+            return;
+          }
           try {
             el.currentTime = startSec;
           } catch {
             // Some browsers require loadedmetadata before seeking
-            el.addEventListener(
-              'loadedmetadata',
-              () => {
-                if (token === this.playToken) {
-                  try {
-                    el.currentTime = startSec;
-                  } catch {
-                    // ignore
-                  }
-                }
-              },
-              { once: true },
-            );
+            deferSeekUntilMetadata();
           }
         } else {
           try {
@@ -484,6 +611,7 @@ export class DharmaChantVoicePlayer {
             cleanup();
             const name = err instanceof Error ? err.name : '';
             if (name === 'NotAllowedError') {
+              this.unlocked = false;
               cb.onEngineResolved?.('blocked');
             } else {
               cb.onErrorOrFallback();
@@ -526,6 +654,11 @@ export class DharmaChantVoicePlayer {
       const onEnded = () => finish({ engine: 'neural', completed: true, cancelled: false });
       const onError = () => finish({ engine: 'idle', completed: false, cancelled: false });
       const watchdog = window.setTimeout(() => {
+        try {
+          el.pause();
+        } catch {
+          // ignore
+        }
         finish({ engine: 'neural', completed: true, cancelled: false });
       }, PLAYBACK_WATCHDOG_MS);
 
@@ -566,6 +699,7 @@ export class DharmaChantVoicePlayer {
             }
             const name = err instanceof Error ? err.name : '';
             if (name === 'NotAllowedError') {
+              this.unlocked = false;
               finish({ engine: 'blocked', completed: false, cancelled: false });
             } else {
               finish({ engine: 'idle', completed: false, cancelled: false });
@@ -584,12 +718,8 @@ export class DharmaChantVoicePlayer {
     tempo: DharmaChantTempo,
     token: number,
   ): Promise<ChantSpeakResult> {
-    if (
-      typeof window === 'undefined' ||
-      !('speechSynthesis' in window) ||
-      typeof SpeechSynthesisUtterance === 'undefined'
-    ) {
-      return Promise.resolve({ engine: 'idle', completed: false, cancelled: false });
+    if (!canUseWebSpeech()) {
+      return Promise.resolve({ engine: 'unavailable', completed: false, cancelled: false });
     }
 
     return new Promise<ChantSpeakResult>((resolve) => {
@@ -703,9 +833,21 @@ export class DharmaChantVoicePlayer {
     if (token !== this.playToken) {
       return { engine: 'idle', completed: false, cancelled: true };
     }
+    if (!canUseWebSpeech()) {
+      onEngineResolved?.('unavailable');
+      return { engine: 'unavailable', completed: false, cancelled: false };
+    }
     onEngineResolved?.('web_speech');
     const wsRes = await this.playViaWebSpeech(clean, voice, tempo, token);
-    if (wsRes.engine === 'blocked') onEngineResolved?.('blocked');
+    if (wsRes.cancelled) return wsRes;
+    if (wsRes.engine === 'blocked') {
+      onEngineResolved?.('blocked');
+      return wsRes;
+    }
+    if (!wsRes.completed) {
+      onEngineResolved?.('unavailable');
+      return { engine: 'unavailable', completed: false, cancelled: false };
+    }
     return wsRes;
   }
 }
