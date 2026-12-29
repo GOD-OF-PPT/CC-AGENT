@@ -55,8 +55,33 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       'pnpm --filter @cc-agent/protocol run test',
       'pnpm --filter @cc-agent/web exec vitest run src/features/workbench/WebMobilePwaBoundaries.test.tsx',
       'pnpm --filter @cc-agent/cloud exec vitest run test/learn-and-resident-evolution.test.ts',
-      'go -C host test ./...',
+      'go -C host test -timeout 150s ./internal/gitops',
     ]);
+
+    // Multi-package host diffs (>4 Go packages) are chunked into bounded `-timeout 150s` commands
+    // so Windows Gate 4 never hits the 240s/255s `git.worktree.verify` RPC timeout.
+    expect(
+      deriveDiffTargetedTestCommands(
+        ccWinProj,
+        [
+          'host/cmd/cc-host/main.go',
+          'host/cmd/cc-host/mcp.go',
+          'host/internal/adapters/manager.go',
+          'host/internal/gitops/context.go',
+          'host/internal/protocol/generated.go',
+          'host/internal/transport/client.go',
+        ],
+        ['pnpm protocol:check', 'pnpm typecheck'],
+      ),
+    ).toEqual([
+      'go -C host test -timeout 150s ./cmd/cc-host ./internal/adapters ./internal/gitops ./internal/protocol',
+      'go -C host test -timeout 150s ./internal/transport',
+    ]);
+
+    // Root host/go.mod changes still run the full Go suite with explicit `-timeout 180s`
+    expect(
+      deriveDiffTargetedTestCommands(ccWinProj, ['host/go.mod'], ['pnpm typecheck']),
+    ).toEqual(['go -C host test -timeout 180s ./...']);
 
     // When only Cloud/Web src or CSS files changed without a touched test file, map to each module's canonical suite(s)
     const mappedOnly = deriveDiffTargetedTestCommands(

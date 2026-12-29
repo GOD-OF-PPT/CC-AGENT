@@ -1607,4 +1607,413 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       await server.close();
     }
   }, 45_000);
+
+  it('preserves completed Mega-Batch worktree as review_ready (zero discard) when Gate 4 hits a Host RPC INFRA_ERROR', async () => {
+    const server = await startCloudServer({
+      port: 0,
+      dbUrl: 'pglite://memory',
+      bootstrapToken: 'mega-g4-infra-bootstrap',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let hostWs: WebSocket | null = null;
+    try {
+      let cookie = '';
+      let csrf = '';
+      const apiJson = async <T = Record<string, unknown>>(
+        path: string,
+        opts: { method?: string; body?: unknown } = {},
+      ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+        const res = await fetch(`${server.url}${path}`, {
+          method: opts.method ?? 'GET',
+          headers: {
+            ...(cookie ? { cookie } : {}),
+            ...(csrf && opts.method && !['GET', 'HEAD'].includes(opts.method)
+              ? { 'x-csrf-token': csrf }
+              : {}),
+            ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          },
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+        const text = await res.text();
+        return {
+          status: res.status,
+          data: (text ? JSON.parse(text) : {}) as T,
+          setCookie: res.headers.get('set-cookie'),
+        };
+      };
+
+      const boot = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'mega-g4-infra-bootstrap', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'mega-g4-infra-bootstrap',
+          userId: boot.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: boot.data.totpSecret,
+          totpCode: generateTotpCode(boot.data.totpSecret),
+        },
+      });
+      const cookieMatch = (comp.setCookie ?? '').match(/cc_session=[^;]+/);
+      cookie = cookieMatch ? cookieMatch[0] : '';
+      csrf = comp.data.csrfToken;
+
+      const pairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'MEGA-G4-INFRA-HOST' },
+      });
+      const pair = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pairCode.data.code,
+          name: 'MEGA-G4-INFRA-HOST',
+          os: 'win32',
+          arch: 'x64',
+          version: '0.4.37',
+          defaultCloneRoot: 'E:\\githome',
+        },
+      });
+      const { hostId, deviceToken } = pair.data;
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'cc-agent', repoPath: 'E:\\githome\\cc-agent', defaultBranch: 'main' },
+      });
+      const projectId = projRes.data.id;
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'cc-agent',
+        repoPath: 'E:\\githome\\cc-agent',
+      });
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm protocol:check'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
+        },
+      });
+
+      const startedSessions: Array<{ taskId: string; sessionId: string }> = [];
+      const observedVerifyCommands: string[] = [];
+      let discardedWorktreeCount = 0;
+      let worktreeHasEdits = false;
+      let evSeq = 1;
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { Authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('error', reject);
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'MEGA-G4-INFRA-HOST',
+                version: '0.4.37',
+                os: 'win32',
+                arch: 'x64',
+                capabilities: [
+                  'skills.catalog',
+                  'learning.write',
+                  'learning.write_global',
+                  'session.steer',
+                  'session.release_lock',
+                  'git.worktree.verify',
+                ],
+                clis: [
+                  { kind: 'codex', installed: true, credentialPresent: true },
+                  { kind: 'claude', installed: true, credentialPresent: true },
+                ],
+              }),
+            ),
+          );
+        });
+        ws.on('message', (raw) => {
+          const f = JSON.parse(String(raw)) as WSFrame<Record<string, unknown>>;
+          if (f.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (f.type === 'git.worktree.create') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: 'E:\\githome\\.cc-worktrees\\cc-agent-mega-g4',
+                      branchName: 'evo/mega-g4-infra',
+                      baseBranch: 'main',
+                      baselineSyncStatus: 'synced',
+                      mode: 'worktree',
+                    },
+                  },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.artifact.write') {
+            const p = (f.payload ?? {}) as { relPath?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { path: `.agents/task/${p.relPath}` } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.finish') {
+            const p = (f.payload ?? {}) as { action?: string };
+            if (p.action === 'discard') discardedWorktreeCount++;
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { ok: true } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.read_file') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { exists: true, content: 'package gitops\n' } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.diff') {
+            const files = worktreeHasEdits
+              ? [
+                  { path: 'host/internal/gitops/context.go', status: 'modified', additions: 12, deletions: 2, patch: '+// fixed context' },
+                  { path: 'host/internal/transport/client.go', status: 'modified', additions: 8, deletions: 1, patch: '+// fixed client' },
+                ]
+              : [];
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      files,
+                      totalAdditions: files.reduce((a, x) => a + x.additions, 0),
+                      totalDeletions: files.reduce((a, x) => a + x.deletions, 0),
+                    },
+                  },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.verify') {
+            const p = (f.payload ?? {}) as { command?: string };
+            const cmd = String(p.command ?? '');
+            observedVerifyCommands.push(cmd);
+            if (cmd.startsWith('go -C host test')) {
+              // Simulate a Windows Host RPC timeout / crash (`command_error:*`)
+              ws.send(
+                JSON.stringify(
+                  createWSFrame(
+                    'git.response',
+                    { ok: false, error: 'Host RPC git.worktree.verify timed out after 255000ms' },
+                    { id: f.id },
+                  ),
+                ),
+              );
+              return;
+            }
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { ok: true, exitCode: 0, output: 'ok' } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'session.start' || f.type === 'session.send') {
+            const p = (f.payload ?? {}) as { taskId?: string; sessionId?: string };
+            if (f.type === 'session.start' && p.sessionId) {
+              startedSessions.push({ taskId: String(p.taskId ?? ''), sessionId: String(p.sessionId) });
+            }
+            ws.send(
+              JSON.stringify(
+                createWSFrame('session.response', { ok: true, data: { sessionId: p.sessionId ?? 's', started: true } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'session.close') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('session.response', { ok: true, data: { released: true, releasedCount: 1 } }, { id: f.id }),
+              ),
+            );
+          }
+        });
+      });
+
+      for (let i = 1; i <= 4; i++) {
+        const file = i <= 2 ? 'host/internal/gitops/context.go' : 'host/internal/transport/client.go';
+        await server.dbHandle.executeRaw(
+          `INSERT INTO project_optimization_findings
+             (id, project_id, canonical_repo_key, fingerprint, audit_dimension, surface, disposal_track, severity, title, description, evidence, file_paths_json, status, attempt_count)
+           VALUES
+             ('pof_g4i_${i}', '${projectId}', '${repoKey}', 'fp_g4i_${i}', 'host-adapters-safety', 'host', 'auto_fix', 'high', 'Gate4 Infra ZeroLoss #${i}', '描述 #${i}', '${file}:${i}', '["${file}"]'::jsonb, 'open', 0);`,
+        );
+      }
+
+      const emitAssistantAndIdle = (taskId: string, sessionId: string, text: string) => {
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId,
+              sessionId,
+              seq: evSeq++,
+              eventType: 'message',
+              payload: { role: 'assistant', text },
+            }),
+          ),
+        );
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId,
+              sessionId,
+              seq: evSeq++,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+      };
+
+      const waitForSessions = async (n: number) => {
+        for (let i = 0; i < 100; i++) {
+          if (startedSessions.length >= n) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      };
+
+      const startRes = await apiJson<{
+        startedRuns: Array<{ id: string; candidateTaskId: string }>;
+      }>(`/api/learnings/projects/${projectId}/findings/delegate-all`, {
+        method: 'POST',
+        body: { mode: 'serial', maxConcurrency: 1 },
+      });
+      expect(startRes.status).toBe(201);
+      const run1 = startRes.data.startedRuns[0]!;
+
+      await waitForSessions(1);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[0]!.sessionId,
+        `<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":65,"summary":"4项Host需修","alreadyFixedFindingIds":[],"findings":[{"title":"host gitops & transport","severity":"high","surface":"host","filePaths":["host/internal/gitops/context.go","host/internal/transport/client.go"],"evidence":"context.go:1","description":"4项"}]}</SCAN_REPORT_JSON>`,
+      );
+
+      await waitForSessions(2);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[1]!.sessionId,
+        `<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"2分片Host零丢弃验证","rootCause":"批量修","antiBandAidCheck":"互斥","allowedFiles":["host/internal/gitops/context.go","host/internal/transport/client.go"],"nonGoals":[],"sevenStateContract":"全覆盖","targetedTests":["pnpm protocol:check"],"megaShards":[{"shardId":"W1","title":"Gitops","goal":"修1-2","findingIds":["pof_g4i_1","pof_g4i_2"],"allowedFiles":["host/internal/gitops/context.go"],"targetedTests":[]},{"shardId":"W2","title":"Transport","goal":"修3-4","findingIds":["pof_g4i_3","pof_g4i_4"],"allowedFiles":["host/internal/transport/client.go"],"targetedTests":[]}]}</PLAN_SPEC_JSON>`,
+      );
+
+      await waitForSessions(4);
+      worktreeHasEdits = true;
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[2]!.sessionId,
+        `<IMPLEMENT_REPORT_JSON>{"summary":"W1完成","touchedFiles":["host/internal/gitops/context.go"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>`,
+      );
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[3]!.sessionId,
+        `<IMPLEMENT_REPORT_JSON>{"summary":"W2完成","touchedFiles":["host/internal/transport/client.go"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>`,
+      );
+
+      await waitForSessions(5);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[4]!.sessionId,
+        `<REVIEW_VERDICT_JSON>{"verdict":"PASS","scopeOk":true,"antiBandAidOk":true,"coreLoopCompleteOk":true,"hasDeterministicBlocker":false,"summary":"盲审通过","issues":[]}</REVIEW_VERDICT_JSON>`,
+      );
+
+      await waitForSessions(6);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[5]!.sessionId,
+        `<TEST_VERDICT_JSON>{"verdict":"PASS","summary":"定向测试通过","executedCommands":["pnpm protocol:check"],"addedTests":[],"issues":[]}</TEST_VERDICT_JSON>`,
+      );
+
+      let heldRun:
+        | {
+            id: string;
+            status: string;
+            disposalPolicy: string;
+            gateReport: Record<string, unknown>;
+          }
+        | undefined;
+      for (let i = 0; i < 60; i++) {
+        const res = await apiJson<{
+          runs: Array<{
+            id: string;
+            status: string;
+            disposalPolicy: string;
+            gateReport: Record<string, unknown>;
+          }>;
+        }>(`/api/learnings/projects/${projectId}/optimizer`);
+        heldRun = res.data.runs.find((r) => r.id === run1.id);
+        if (heldRun && heldRun.status !== 'running' && heldRun.status !== 'verifying') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+
+      // 1. Gate 4 MUST derive targeted Go sub-packages (NOT monolithic `./...`)
+      expect(observedVerifyCommands).toContain(
+        'go -C host test -timeout 150s ./internal/gitops ./internal/transport',
+      );
+      expect(observedVerifyCommands).not.toContain('go -C host test ./...');
+
+      // 2. Even when Gate 4 hits a Host RPC INFRA_ERROR, Mega-Batch worktree MUST NEVER be discarded!
+      expect(discardedWorktreeCount).toBe(0);
+      expect(heldRun?.status).toBe('review_ready');
+      expect(heldRun?.disposalPolicy).toBe('review_card');
+      expect(heldRun?.gateReport?.megaBatchPartialHold).toBe(true);
+      expect((heldRun?.gateReport?.gate4Verifiers as { infraError?: boolean } | undefined)?.infraError).toBe(true);
+      expect((heldRun?.gateReport?.gate2Invariants as { passed?: boolean } | undefined)?.passed).toBe(true);
+      expect(typeof heldRun?.gateReport?.pendingApprovalId).toBe('string');
+
+      // 3. Claimed findings remain `in_progress` tied to the preserved review_ready worktree
+      const findingsRes = await apiJson<{
+        items: Array<{ id: string; status: string }>;
+      }>(`/api/learnings/projects/${projectId}/findings?limit=20`);
+      const g4Items = findingsRes.data.items.filter((f) => f.id.startsWith('pof_g4i_'));
+      expect(g4Items).toHaveLength(4);
+      for (const f of g4Items) {
+        expect(f.status).toBe('in_progress');
+      }
+    } finally {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.close();
+      }
+      await server.close();
+    }
+  }, 45_000);
 });

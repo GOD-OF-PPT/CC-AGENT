@@ -1743,10 +1743,33 @@ export function deriveDiffTargetedTestCommands(
     }
   }
 
-  if (normalizedPaths.some((p) => p.startsWith('host/'))) {
-    // Single-segment `go -C host test ./...` avoids `cd`/`&&` so cc-host VerifyWorktreeCommand
+  const hostTouched = normalizedPaths.filter((p) => p.startsWith('host/'));
+  if (hostTouched.length > 0) {
+    // Derive exact touched Go sub-packages and cap each `git.worktree.verify` invocation to
+    // at most 4 packages with `-timeout 150s` so large multi-module Mega-Batches on Windows
+    // never exceed the 240s Host verify / 255s RPC deadline while running cold `go test ./...`.
+    // Single-segment `go -C host test ...` avoids `cd`/`&&` so cc-host VerifyWorktreeCommand
     // allowlists and executes it cleanly under both Windows `cmd /c` and POSIX `sh -c`.
-    pushUnique('go -C host test ./...');
+    const touchedGoModuleRoot = hostTouched.some(
+      (p) => p === 'host/go.mod' || p === 'host/go.sum',
+    );
+    const goPackageDirs = new Set<string>();
+    for (const p of hostTouched) {
+      const m = p.match(/^host\/(.+)\/[^/]+\.go$/);
+      if (m && m[1]) {
+        goPackageDirs.add(`./${m[1]}`);
+      }
+    }
+    if (touchedGoModuleRoot || goPackageDirs.size === 0) {
+      pushUnique('go -C host test -timeout 180s ./...');
+    } else {
+      const sortedPkgs = Array.from(goPackageDirs).sort();
+      const MAX_GO_TEST_PACKAGES_PER_CMD = 4;
+      for (let i = 0; i < sortedPkgs.length; i += MAX_GO_TEST_PACKAGES_PER_CMD) {
+        const batch = sortedPkgs.slice(i, i + MAX_GO_TEST_PACKAGES_PER_CMD);
+        pushUnique(`go -C host test -timeout 150s ${batch.join(' ')}`);
+      }
+    }
   }
 
   // Append node-scoped fast targeted test suites when not already covered
@@ -8439,28 +8462,38 @@ export class ProjectSelfOptimizationEngine {
       // REWORK_LIMIT_REACHED on 1 stubborn baseline assertion), NEVER destroy hours of verified
       // multi-shard code via `cleanupDiscard()`! Preserve the worktree branch as a `review_ready`
       // proposal card so the owner can inspect, patch the single remaining blocker, and merge safely.
-      const megaShardsForAbort = Array.isArray(prevGateReport.megaBatchShards)
-        ? (prevGateReport.megaBatchShards as MegaBatchShardReceipt[])
-        : [];
+      const megaShardsForAbort = Array.isArray(extraGatePatch.megaBatchShards)
+        ? (extraGatePatch.megaBatchShards as MegaBatchShardReceipt[])
+        : Array.isArray(prevGateReport.megaBatchShards)
+          ? (prevGateReport.megaBatchShards as MegaBatchShardReceipt[])
+          : [];
       const passedMegaShardsCount = megaShardsForAbort.filter((s) => s.status === 'passed').length;
       const hasPriorVerifiedMegaBatch =
         verdictCode !== 'SENSITIVE_FILE_BLOCKED' &&
         Boolean(megaBatchCtx?.enabled) &&
         passedMegaShardsCount > 0 &&
-        (failedRole === 'reviewer' || failedRole === 'tester' || failedRole === 'evolver');
+        (failedRole === 'implementer' ||
+          failedRole === 'reviewer' ||
+          failedRole === 'tester' ||
+          failedRole === 'evolver');
       if (hasPriorVerifiedMegaBatch) {
         const heldTouchedPaths =
           Array.isArray(diffCounts?.touchedPaths) && diffCounts.touchedPaths.length > 0
             ? diffCounts.touchedPaths
             : Array.from(new Set(megaShardsForAbort.flatMap((s) => s.touchedFiles ?? [])));
         const holdMsg = `已完成 ${passedMegaShardsCount}/${megaShardsForAbort.length} 个大合并并行修复分片（共 ${megaBatchCtx!.findingCount} 项，${persistedTouched} 文件），但在阶段 ${failedRole} 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：${reason.slice(0, 140)}`;
+        const existingGate2 =
+          extraGatePatch.gate2Invariants && typeof extraGatePatch.gate2Invariants === 'object'
+            ? (extraGatePatch.gate2Invariants as Record<string, unknown>)
+            : null;
         const holdGateReport = stripEphemeralGateFields({
           ...prevGateReport,
           ...extraGatePatch,
           failedRole,
           megaBatchPartialHold: true,
+          megaBatchHoldReason: reason.slice(0, 240),
           megaBatchShards: megaShardsForAbort,
-          gate2Invariants: {
+          gate2Invariants: existingGate2 ?? {
             passed: false,
             violations: [`大合并阶段 ${failedRole} 遇阻待人工补平：${reason.slice(0, 160)}`],
           },
@@ -9555,6 +9588,27 @@ export class ProjectSelfOptimizationEngine {
       if (diffError) {
         const missingWorktree =
           /no such file|does not exist|not a git repository|enoent|removed/i.test(diffError);
+        const shouldMegaHoldStage3Diff =
+          !missingWorktree &&
+          ((isEpicStage3 && activeEpicSliceIndex > 0) ||
+            (Boolean(megaBatchCtx?.enabled) &&
+              megaBatchShardsState.some((s) => s.status === 'passed')));
+        if (shouldMegaHoldStage3Diff) {
+          await abortPipelineWithStageFailure(
+            'implementer',
+            'INFRA_ERROR',
+            `阶段 ③ 获取沙箱 Diff 基础设施异常（${diffError.slice(0, 120)}），已零丢弃保留沙箱待人工检视`,
+            {
+              megaBatchShards: megaBatchShardsState,
+              gate1Diff: {
+                passed: false,
+                infraError: true,
+                error: diffError,
+              },
+            },
+          );
+          return true;
+        }
         const errSummary = missingWorktree
           ? `隔离沙箱目录不可用（${diffError.slice(0, 120)}）`
           : `阶段 ③ 获取沙箱 Diff 基础设施异常（${diffError.slice(0, 120)}），已安全回收沙箱并释放问题（不计入失败次数）`;
@@ -10701,7 +10755,27 @@ export class ProjectSelfOptimizationEngine {
 
       const { diffFiles, touchedPaths, totalAdditions, totalDeletions, diffError } =
         await fetchNormalizedDiff();
+      const shouldMegaHoldStage5 =
+        Boolean(megaBatchCtx?.enabled) &&
+        megaBatchShardsState.some((s) => s.status === 'passed');
       if (diffError) {
+        const missingWorktreeStage5 =
+          /no such file|does not exist|not a git repository|enoent|removed/i.test(diffError);
+        if (
+          !missingWorktreeStage5 &&
+          ((isEpicStage5 && activeEpicSliceIndexStage5 > 0) || shouldMegaHoldStage5)
+        ) {
+          await abortPipelineWithStageFailure(
+            'tester',
+            'INFRA_ERROR',
+            `⑤ 测试后获取沙箱 Diff 基础设施异常（${diffError.slice(0, 120)}），已零丢弃保留沙箱待人工检视`,
+            {
+              testVerdict,
+              gate1Diff: { passed: false, infraError: true, error: diffError },
+            },
+          );
+          return true;
+        }
         // Valve 4: Pure diff-fetch infra error at Stage ⑤ -> clean `gate_failed` + release claimed findings (no `review_ready` pollution)
         const infraSummary = `⑤ 测试后获取沙箱 Diff 基础设施异常（${diffError.slice(0, 120)}），已安全回收沙箱并释放问题（不计入失败次数）`;
         const stagesInfraDiff = updatePipelineStage(currentStages, 'tester', {
@@ -11173,9 +11247,6 @@ export class ProjectSelfOptimizationEngine {
         }
 
         const failReason = failureIssues[0] || `验证未通过 (${gate4Reason || 'tester_rework'})`;
-        const shouldMegaHoldStage5 =
-          Boolean(megaBatchCtx?.enabled) &&
-          megaBatchShardsState.some((s) => s.status === 'passed');
         if ((isEpicStage5 && activeEpicSliceIndexStage5 > 0) || shouldMegaHoldStage5) {
           if (!shouldMegaHoldStage5) {
             await appendBlacklist(activeSlicePlanStage5?.allowedFiles ?? [], failReason);
@@ -11241,6 +11312,31 @@ export class ProjectSelfOptimizationEngine {
       }
 
       if (isGate4InfraError) {
+        // Zero-loss protection for multi-shard Mega-Batches / multi-slice Epics:
+        // when >=1 shard/slice already completed and Gate 4 hits a Host RPC / timeout infra error
+        // (`command_error:*`), NEVER call `cleanupDiscard()` and throw away hours of verified work!
+        // Route through `abortPipelineWithStageFailure` to preserve the worktree as `review_ready`.
+        if ((isEpicStage5 && activeEpicSliceIndexStage5 > 0) || shouldMegaHoldStage5) {
+          await abortPipelineWithStageFailure(
+            'tester',
+            'INFRA_ERROR',
+            `验证器执行基础设施异常 (${gate4Reason})，已零丢弃保留大合并 Worktree 待人工检视/复验`,
+            {
+              ...gateReportPatch,
+              gate4Verifiers: {
+                ...(gateReportPatch.gate4Verifiers as Record<string, unknown>),
+                infraError: true,
+              },
+            },
+            {
+              touchedFilesCount: touchedPaths.length,
+              additions: totalAdditions,
+              deletions: totalDeletions,
+              touchedPaths,
+            },
+          );
+          return true;
+        }
         // Valve 4: Pure Gate 4 verifier infrastructure/RPC crash (`command_error:*`) ->
         // cleanly discard worktree, release claimed findings with decremented attemptCount (no poisoning),
         // and settle as `gate_failed` (`infraError: true`) instead of polluting `review_ready`!
