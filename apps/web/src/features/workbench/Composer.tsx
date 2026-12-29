@@ -183,11 +183,26 @@ export interface ThreadStashPayload {
   savedAt: number;
 }
 
+export interface RecoveryModelPickerOverride {
+  harness: HarnessKind;
+  channelId?: string | null;
+  model: string;
+  effort: string;
+  anchorEl?: HTMLElement | null;
+  bannerText?: string | null;
+  onPicked: (
+    nextHarness: HarnessKind,
+    nextModel: string,
+    nextEffort: string,
+    nextChannelId?: string | null,
+  ) => void | Promise<void>;
+}
+
 export interface ComposerHandle {
   focus: () => void;
   ingestPaste: (dataTransfer: DataTransfer | null) => void;
   ingestFiles: (files: File[]) => void;
-  openModelPicker: () => void;
+  openModelPicker: (recoveryOverride?: RecoveryModelPickerOverride | null) => void;
   openGoalEditor: () => void;
   cycleEffort: () => void;
   cyclePermission: () => void;
@@ -759,6 +774,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [recoveryPickerOverride, setRecoveryPickerOverride] =
+    useState<RecoveryModelPickerOverride | null>(null);
   const [goalConfiguratorOpen, setGoalConfiguratorOpen] = useState(false);
   const [localDraftGoal, setLocalDraftGoal] = useState<DraftGoalState>(DEFAULT_DRAFT_GOAL_STATE);
   const effectiveDraftGoal = draftGoalProp ?? localDraftGoal;
@@ -919,6 +936,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setSavingQueueEdit(false);
     setDismissedTriggerKey(null);
     setModelPickerOpen(false);
+    setRecoveryPickerOverride(null);
     setOverflowOpen(false);
     setQuickPickerMode(null);
     setQuickPickerQuery('');
@@ -1941,8 +1959,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     return 'added';
   }
 
-  function openModelPickerInternal() {
-    setModelPickerOpen(true);
+  function openModelPickerInternal(recoveryOverride?: RecoveryModelPickerOverride | null) {
+    if (recoveryOverride) {
+      setRecoveryPickerOverride(recoveryOverride);
+      setModelPickerOpen(true);
+    } else {
+      setRecoveryPickerOverride(null);
+      setModelPickerOpen(true);
+    }
   }
 
   function openGoalEditorInternal(initialText?: string) {
@@ -2275,8 +2299,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           textareaRef.current?.focus();
         }
       },
-      openModelPicker() {
-        imperativeHandlersRef.current.openModelPickerInternal();
+      openModelPicker(recoveryOverride?: RecoveryModelPickerOverride | null) {
+        imperativeHandlersRef.current.openModelPickerInternal(recoveryOverride);
       },
       openGoalEditor() {
         imperativeHandlersRef.current.openGoalEditorInternal();
@@ -3146,6 +3170,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     nextChannelId?: string | null,
   ) {
     const normChannelId = nextChannelId ?? null;
+    if (recoveryPickerOverride) {
+      const override = recoveryPickerOverride;
+      setRecoveryPickerOverride(null);
+      void override.onPicked(nextHarness, nextModel, nextEffort, normChannelId);
+      return;
+    }
     if (composerMode === 'new') {
       if (nextHarness !== currentHarness || normChannelId !== (currentChannelId ?? null)) {
         onChangeDraftHarness(nextHarness, nextModel, nextEffort, normChannelId);
@@ -4617,7 +4647,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <div className="cc-composer-exec-group">
             <ModelPicker
               open={modelPickerOpen}
-              onOpenChange={setModelPickerOpen}
+              onOpenChange={(nextOpen) => {
+                setModelPickerOpen(nextOpen);
+                if (!nextOpen) setRecoveryPickerOverride(null);
+              }}
               composerMode={composerMode}
               activeHost={activeHost}
               modelCatalogs={modelCatalogs}
@@ -4627,16 +4660,43 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               onRefreshModels={onRefreshModels}
               onProbeChannelModels={onProbeChannelModels}
               onOpenChannelSettings={onOpenChannelSettings}
-              effectiveHarness={effectiveHarness}
-              effectiveChannelId={effectiveChannelId}
-              effectiveModel={effectiveModel}
-              effectiveEffort={effectiveEffort}
+              effectiveHarness={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.harness
+                  : effectiveHarness
+              }
+              effectiveChannelId={
+                modelPickerOpen && recoveryPickerOverride
+                  ? (recoveryPickerOverride.channelId ?? null)
+                  : effectiveChannelId
+              }
+              effectiveModel={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.model
+                  : effectiveModel
+              }
+              effectiveEffort={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.effort
+                  : effectiveEffort
+              }
+              anchorEl={modelPickerOpen && recoveryPickerOverride ? (recoveryPickerOverride.anchorEl ?? null) : null}
+              recoveryBannerText={
+                modelPickerOpen && recoveryPickerOverride
+                  ? (recoveryPickerOverride.bannerText ?? null)
+                  : null
+              }
+              disableMultiSelect={Boolean(modelPickerOpen && recoveryPickerOverride)}
               pendingCrossHarness={pendingCrossHarness}
               parallelChoices={parallelChoices}
               onChangeParallelChoices={(next) => onChangeParallelChoices?.(next)}
               onSelectModel={handleModelPickerSelect}
               onChangeEffort={(nextEffort) => {
-                if (pendingCrossHarness) {
+                if (modelPickerOpen && recoveryPickerOverride) {
+                  setRecoveryPickerOverride((prev) =>
+                    prev ? { ...prev, effort: nextEffort } : null,
+                  );
+                } else if (pendingCrossHarness) {
                   setPendingEffort(nextEffort);
                 } else {
                   onChangeEffort(nextEffort);

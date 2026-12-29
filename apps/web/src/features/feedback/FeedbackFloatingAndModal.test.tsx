@@ -440,7 +440,7 @@ describe('FeedbackFloatingButton & FeedbackModal interactions and boundaries', (
     expect(container.querySelector('.cc-feedback-diff-line.is-hunk')).toBeTruthy();
     expect(container.querySelector('.cc-feedback-diff-line.is-add')).toBeTruthy();
 
-    // Approve & merge
+    // Approve & merge uses two-step ConfirmArm guard: arm -> Escape disarm -> re-arm -> confirm
     disposeSpy.mockResolvedValueOnce({
       feedback: { ...reviewItem, status: 'completed', mergedCommitSha: 'abc1234' },
       run: {} as never,
@@ -448,6 +448,25 @@ describe('FeedbackFloatingButton & FeedbackModal interactions and boundaries', (
     const mergeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('批准并合入主分支'),
     ) as HTMLButtonElement;
+    await act(async () => {
+      mergeBtn.click();
+    });
+    expect(mergeBtn.textContent).toContain('确认合入主分支？');
+    expect(disposeSpy).not.toHaveBeenCalled();
+
+    // Escape disarms merge confirmation without closing FeedbackModal
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(mergeBtn.textContent).toContain('批准并合入主分支');
+    expect(onClose).not.toHaveBeenCalled();
+    expect(disposeSpy).not.toHaveBeenCalled();
+
+    // Re-arm and confirm on 2nd click
+    await act(async () => {
+      mergeBtn.click();
+    });
+    expect(mergeBtn.textContent).toContain('确认合入主分支？');
     await act(async () => {
       mergeBtn.click();
       await new Promise((r) => setTimeout(r, 20));

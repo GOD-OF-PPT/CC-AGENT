@@ -1,6 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
 import { CloseIcon } from '../../../components/ui/icons';
 import {
   usageApi,
@@ -8,6 +9,8 @@ import {
   type TaskUsageSummaryResponse,
 } from '../../../lib/api';
 import { attachTouchScrollGuard, VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../../lib/mobileTouch';
+import { formatUiError } from '../../../lib/uiError';
+import { isTopmostModalContainer } from '../../../lib/useModalFocus';
 
 export interface ContextUsageSummary {
   usedTokens: number;
@@ -151,6 +154,7 @@ export function extractLatestContextUsage(
 }
 
 export function formatTokensShort(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
@@ -169,12 +173,17 @@ export function ContextUsageRing({
   onOpenUsageAnalytics?: () => void;
   busy?: boolean;
 }) {
+  const popoverId = useId();
   const [open, setOpen] = useState(false);
   const [taskUsage, setTaskUsage] = useState<TaskUsageSummaryResponse | null>(null);
   const [taskUsageLoading, setTaskUsageLoading] = useState(false);
+  const [taskUsageError, setTaskUsageError] = useState<string | null>(null);
+  const [taskUsageReloadSeq, setTaskUsageReloadSeq] = useState(0);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const taskUsageSeqRef = useRef(0);
+  const backdropSwallowCleanupRef = useRef<(() => void) | null>(null);
   const [popPos, setPopPos] = useState<{
     left: number;
     top: number;
@@ -182,51 +191,136 @@ export function ContextUsageRing({
     maxHeight: number;
   } | null>(null);
 
-  useBackDismiss(open, () => setOpen(false), 'context-usage-popover');
+  const closePopover = useCallback((restoreFocus = false) => {
+    setOpen(false);
+    if (restoreFocus) {
+      triggerRef.current?.focus();
+    }
+  }, []);
+
+  const armBackdropClickSwallow = useCallback((armedBackdrop: Element) => {
+    backdropSwallowCleanupRef.current?.();
+    let timer: number | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      document.removeEventListener('click', onClickCapture, true);
+      if (backdropSwallowCleanupRef.current === cleanup) {
+        backdropSwallowCleanupRef.current = null;
+      }
+    };
+    const onClickCapture = (clickEv: MouseEvent) => {
+      cleanup();
+      if (clickEv.target === armedBackdrop) {
+        clickEv.preventDefault();
+        clickEv.stopPropagation();
+      }
+    };
+    document.addEventListener('click', onClickCapture, true);
+    timer = window.setTimeout(cleanup, 400);
+    backdropSwallowCleanupRef.current = cleanup;
+  }, []);
 
   useEffect(() => {
-    if (!open || !taskId) return;
-    let cancelled = false;
+    return () => {
+      backdropSwallowCleanupRef.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!usage && open) {
+      setOpen(false);
+    }
+  }, [usage, open]);
+
+  useBackDismiss(open, () => closePopover(false), 'context-usage-popover');
+
+  useEffect(() => {
+    taskUsageSeqRef.current += 1;
+    setTaskUsage(null);
+    setTaskUsageError(null);
+    setTaskUsageLoading(false);
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!open || !taskId) {
+      setTaskUsageLoading(false);
+      return;
+    }
+    const seq = ++taskUsageSeqRef.current;
     setTaskUsageLoading(true);
+    setTaskUsageError(null);
     void usageApi
       .taskSummary(taskId)
       .then((res) => {
-        if (!cancelled) setTaskUsage(res);
+        if (taskUsageSeqRef.current === seq) {
+          setTaskUsage(res);
+          setTaskUsageError(null);
+        }
       })
-      .catch(() => {
-        // Non-blocking best-effort enrichment
+      .catch((err) => {
+        if (taskUsageSeqRef.current === seq) {
+          setTaskUsageError(formatUiError(err, '读取本会话累计账单失败'));
+        }
       })
       .finally(() => {
-        if (!cancelled) setTaskUsageLoading(false);
+        if (taskUsageSeqRef.current === seq) {
+          setTaskUsageLoading(false);
+        }
       });
     return () => {
-      cancelled = true;
+      taskUsageSeqRef.current += 1;
     };
-  }, [open, taskId]);
-
-  useEffect(() => {
-    setTaskUsage(null);
-  }, [taskId]);
+  }, [open, taskId, taskUsageReloadSeq]);
 
   useLayoutEffect(() => {
     if (!open || !wrapRef.current || typeof window === 'undefined') {
       setPopPos(null);
       return;
     }
-    const update = () => {
+    const update = (e?: Event) => {
+      if (
+        e?.type === 'scroll' &&
+        popoverRef.current &&
+        e.target instanceof Node &&
+        popoverRef.current.contains(e.target)
+      ) {
+        return;
+      }
       if (!wrapRef.current) return;
       const rect = wrapRef.current.getBoundingClientRect();
       const vv = window.visualViewport;
-      const vw = vv ? Math.round(vv.width) : window.innerWidth || 1280;
-      const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
-      const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
+      const vw =
+        vv && typeof vv.width === 'number' && Number.isFinite(vv.width) && vv.width > 0
+          ? Math.round(vv.width)
+          : window.innerWidth || 1280;
+      const vh =
+        vv && typeof vv.height === 'number' && Number.isFinite(vv.height) && vv.height > 0
+          ? Math.round(vv.height)
+          : window.innerHeight || 800;
+      const offsetLeft =
+        vv && typeof vv.offsetLeft === 'number' && Number.isFinite(vv.offsetLeft)
+          ? Math.round(vv.offsetLeft)
+          : 0;
+      const offsetTop =
+        vv && typeof vv.offsetTop === 'number' && Number.isFinite(vv.offsetTop)
+          ? Math.round(vv.offsetTop)
+          : 0;
       const margin = 10;
       const maxHeight = Math.max(120, vh - margin * 2);
       const popRect = popoverRef.current?.getBoundingClientRect();
-      const popW = Math.min(taskId ? 338 : 248, vw - margin * 2);
+      const popW =
+        popRect && popRect.width > 20
+          ? Math.min(Math.ceil(popRect.width), Math.max(120, vw - margin * 2))
+          : Math.min(taskId ? 338 : 220, Math.max(120, vw - margin * 2));
       const rawH = popRect && popRect.height > 20 ? Math.ceil(popRect.height) : taskId ? 310 : 140;
       const popH = Math.min(maxHeight, rawH);
-      const left = Math.max(margin, Math.min(vw - popW - margin, rect.right - popW));
+      const left = Math.max(
+        offsetLeft + margin,
+        Math.min(offsetLeft + vw - popW - margin, rect.right - popW),
+      );
       const spaceAbove = rect.top - (offsetTop + margin) - 6;
       const spaceBelow = offsetTop + vh - margin - rect.bottom - 6;
       const openBelow = spaceAbove < popH && spaceBelow > spaceAbove;
@@ -236,17 +330,33 @@ export function ContextUsageRing({
       setPopPos({ left, top, openBelow, maxHeight });
     };
     update();
-    const raf = window.requestAnimationFrame(update);
+    const raf = window.requestAnimationFrame(() => update());
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && popoverRef.current) {
+      ro = new ResizeObserver(() => update());
+      ro.observe(popoverRef.current);
+    }
     window.addEventListener('resize', update);
     window.addEventListener(VISUAL_VIEWPORT_EVENT, update);
     window.addEventListener('scroll', update, true);
     return () => {
       window.cancelAnimationFrame(raf);
+      ro?.disconnect();
       window.removeEventListener('resize', update);
       window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [open, usage?.isWarning, Boolean(onCompact), taskId, taskUsage?.totals.turns]);
+  }, [
+    open,
+    usage?.isWarning,
+    usage?.isOverLimit,
+    Boolean(onCompact),
+    taskId,
+    taskUsageLoading,
+    Boolean(taskUsageError),
+    taskUsage?.totals.turns,
+    taskUsage?.totals.totalTokens,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -259,23 +369,27 @@ export function ContextUsageRing({
       }
     });
     const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node;
+      const target = e.target as Node | null;
+      if (!target) return;
       if (
         wrapRef.current &&
         !wrapRef.current.contains(target) &&
         (!popoverRef.current || !popoverRef.current.contains(target))
       ) {
-        setOpen(false);
+        if (target instanceof Element && target.matches('.v3-modal-backdrop')) {
+          armBackdropClickSwallow(target);
+        }
+        closePopover(false);
       }
     };
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
+      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented || hasActiveConfirmArm()) return;
+      if (!isTopmostModalContainer(triggerRef.current ?? popoverRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover(true);
     };
     const detachTouch = popoverRef.current
       ? attachTouchScrollGuard(popoverRef.current, { allowSelfVerticalScroll: true })
@@ -288,30 +402,33 @@ export function ContextUsageRing({
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyCapture, true);
     };
-  }, [open]);
+  }, [open, closePopover, armBackdropClickSwallow]);
 
   if (!usage) return null;
 
   const radius = 6.5;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - Math.max(0.02, usage.percent / 100));
+  const safePct = Number.isFinite(usage.percent) ? Math.max(0, Math.min(100, usage.percent)) : 0;
+  const safeUsedTokens = Number.isFinite(usage.usedTokens) && usage.usedTokens > 0 ? usage.usedTokens : 0;
+  const dashOffset = circumference * (1 - Math.max(0.02, safePct / 100));
   const usedLabel = formatTokensShort(usage.usedTokens);
   const windowLabel = formatTokensShort(usage.windowTokens);
   const pctLabel = usage.isOverLimit
     ? '已超窗'
-    : usage.usedTokens > 0 && usage.percent === 0
+    : safeUsedTokens > 0 && safePct === 0
       ? '<1%'
-      : `${usage.percent}%`;
+      : `${Math.round(safePct)}%`;
 
   return (
     <div ref={wrapRef} className="v3-ctx-ring-wrap">
       <button
         ref={triggerRef}
         type="button"
-        className={`v3-ctx-ring-btn ${usage.isWarning ? 'is-warning' : ''}`}
+        className={`v3-ctx-ring-btn${usage.isWarning ? ' is-warning' : ''}${usage.isOverLimit ? ' is-over' : ''}`}
         aria-label={`上下文占用 ${pctLabel}`}
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
         title={`上下文已用 ${usedLabel} / ${windowLabel}${usage.isEstimatedWindow ? '（估算）' : ''} (${pctLabel})`}
         onClick={() => setOpen((v) => !v)}
       >
@@ -337,7 +454,7 @@ export function ContextUsageRing({
             transform="rotate(-90 9 9)"
           />
         </svg>
-        <span className="mono v3-ctx-ring-pct" style={usage.isOverLimit ? { color: 'var(--red)' } : undefined}>
+        <span className={`mono v3-ctx-ring-pct${usage.isOverLimit ? ' is-over' : ''}`}>
           {pctLabel}
         </span>
       </button>
@@ -347,6 +464,7 @@ export function ContextUsageRing({
         createPortal(
           <div
             ref={popoverRef}
+            id={popoverId}
             tabIndex={-1}
             className={`v3-ctx-ring-popover is-fixed-portal${taskId ? ' is-task-inspector' : ''}`}
             role="dialog"
@@ -366,13 +484,9 @@ export function ContextUsageRing({
               <div className="v3-ctx-ring-title">上下文占用</div>
               <button
                 type="button"
-                className="cc-mini-btn"
+                className="cc-mini-btn v3-ctx-pop-close"
                 aria-label="关闭上下文详情"
-                style={{ padding: '1px 4px', minHeight: 22 }}
-                onClick={() => {
-                  setOpen(false);
-                  window.requestAnimationFrame(() => triggerRef.current?.focus());
-                }}
+                onClick={() => closePopover(true)}
               >
                 <CloseIcon size={11} />
               </button>
@@ -383,16 +497,23 @@ export function ContextUsageRing({
                 已用 {usedLabel} / {windowLabel}
                 {usage.isEstimatedWindow ? '（估算）' : ''} ({pctLabel})
               </div>
-              <div className="v3-ctx-meter-track" aria-hidden="true">
+              <div
+                className="v3-ctx-meter-track"
+                role="progressbar"
+                aria-valuenow={Math.round(safePct)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label="上下文窗口使用率"
+              >
                 <div
                   className={`v3-ctx-meter-fill ${usage.isOverLimit ? 'is-over' : usage.isWarning ? 'is-warning' : ''}`}
-                  style={{ width: `${Math.min(100, Math.max(2, usage.percent))}%` }}
+                  style={{ width: `${Math.min(100, Math.max(2, safePct))}%` }}
                 />
               </div>
             </div>
 
             {usage.isOverLimit ? (
-              <div className="v3-ctx-ring-warn" style={{ color: 'var(--red)' }}>
+              <div className="v3-ctx-ring-warn is-over">
                 已超出模型上下文窗口上限，建议立即执行压缩或分叉新会话。
               </div>
             ) : usage.isWarning ? (
@@ -406,29 +527,49 @@ export function ContextUsageRing({
                   <span style={{ fontWeight: 600, color: 'var(--ink)' }}>本会话累计 Token 账单</span>
                   {taskUsage && (
                     <span className="mono" style={{ color: 'var(--dim)', fontSize: 11 }}>
-                      {taskUsage.totals.turns} 轮 · 缓 {taskUsage.totals.cacheHitRate.toFixed(0)}%
+                      {taskUsage.totals.turns} 轮 · 缓{' '}
+                      {Number.isFinite(taskUsage.totals.cacheHitRate)
+                        ? taskUsage.totals.cacheHitRate.toFixed(0)
+                        : '0'}
+                      %
                     </span>
                   )}
                 </div>
 
-                {taskUsageLoading && !taskUsage ? (
-                  <div style={{ color: 'var(--dim)', fontSize: 11 }}>正在加载本会话累计明细…</div>
-                ) : taskUsage && taskUsage.totals.totalTokens > 0 ? (
+                {taskUsageLoading && !taskUsage && (
+                  <div className="v3-ctx-bill-loading" role="status" aria-live="polite">
+                    正在加载本会话累计明细…
+                  </div>
+                )}
+
+                {taskUsageError && (
+                  <div className="v3-ctx-bill-error" role="alert">
+                    <span className="v3-ctx-bill-error-text">{taskUsageError}</span>
+                    <button
+                      type="button"
+                      className="cc-mini-btn v3-ctx-bill-retry-btn"
+                      disabled={taskUsageLoading}
+                      onClick={() => setTaskUsageReloadSeq((n) => n + 1)}
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+
+                {taskUsage && taskUsage.totals.totalTokens > 0 ? (
                   <>
                     <div className="v3-ctx-bill-hero mono">
                       <strong className="v3-ctx-bill-total">
                         {formatTokensShort(taskUsage.totals.totalTokens)} tok
                       </strong>
                       <span
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          color: taskUsage.totals.actualCostUsd > 0 ? 'var(--blue)' : 'var(--purple)',
-                        }}
+                        className={`v3-ctx-bill-cost ${
+                          taskUsage.totals.actualCostUsd > 0 ? 'is-actual' : 'is-sub'
+                        }`}
                       >
                         {taskUsage.totals.actualCostUsd > 0
-                          ? `实付 $${taskUsage.totals.actualCostUsd.toFixed(4)}`
-                          : `订阅等价 $${taskUsage.totals.subscriptionEquivalentUsd.toFixed(4)}`}
+                          ? `实付 $${(Number.isFinite(taskUsage.totals.actualCostUsd) ? taskUsage.totals.actualCostUsd : 0).toFixed(4)}`
+                          : `订阅等价 $${(Number.isFinite(taskUsage.totals.subscriptionEquivalentUsd) ? taskUsage.totals.subscriptionEquivalentUsd : 0).toFixed(4)}`}
                       </span>
                     </div>
 
@@ -477,58 +618,70 @@ export function ContextUsageRing({
                     {taskUsage.byHarness.length > 0 && (
                       <div className="v3-ctx-relay-list">
                         <div style={{ fontSize: 10.5, fontWeight: 500, color: 'var(--dim)' }}>引擎接力分段</div>
-                        {taskUsage.byHarness.map((h) => (
-                          <div key={`${h.harness}-${h.channelId ?? 'native'}`} className="v3-ctx-relay-item mono">
-                            <div className="v3-ctx-relay-top">
-                              <span style={{ color: 'var(--ink)', fontWeight: 500 }}>
-                                {h.harness}
-                                {h.channelName ? ` · ${h.channelName}` : ''}
-                              </span>
-                              <span style={{ color: 'var(--dim)' }}>
-                                {formatTokensShort(h.totalTokens)} · {h.sharePercent.toFixed(0)}%
-                              </span>
+                        {taskUsage.byHarness.map((h) => {
+                          const sharePct = Number.isFinite(h.sharePercent)
+                            ? Math.max(0, Math.min(100, h.sharePercent))
+                            : 0;
+                          const relayLabel = `${h.harness}${h.channelName ? ` · ${h.channelName}` : ''}`;
+                          return (
+                            <div key={`${h.harness}-${h.channelId ?? 'native'}`} className="v3-ctx-relay-item mono">
+                              <div className="v3-ctx-relay-top">
+                                <span className="v3-ctx-relay-name" title={relayLabel}>
+                                  {relayLabel}
+                                </span>
+                                <span className="v3-ctx-relay-val">
+                                  {formatTokensShort(h.totalTokens)} · {sharePct.toFixed(0)}%
+                                </span>
+                              </div>
+                              <div className="cc-usage-share-track">
+                                <div
+                                  className={`cc-usage-share-fill ${h.billingKind === 'byok_api' ? '' : 'is-purple'}`}
+                                  style={{ width: `${Math.max(3, sharePct)}%` }}
+                                />
+                              </div>
                             </div>
-                            <div className="cc-usage-share-track">
-                              <div
-                                className={`cc-usage-share-fill ${h.billingKind === 'byok_api' ? '' : 'is-purple'}`}
-                                style={{ width: `${Math.max(3, h.sharePercent)}%` }}
-                              />
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
 
                     {taskUsage.turns.length > 1 && (() => {
                       const recent = taskUsage.turns.slice(-12);
-                      const maxT = Math.max(1, ...recent.map((t) => t.totalTokens));
+                      const maxT = Math.max(
+                        1,
+                        ...recent.map((t) => (Number.isFinite(t.totalTokens) && t.totalTokens > 0 ? t.totalTokens : 0)),
+                      );
                       return (
                         <div style={{ display: 'grid', gap: 4 }}>
                           <div style={{ fontSize: 10.5, fontWeight: 500, color: 'var(--dim)' }}>
                             近 {recent.length} 轮消耗曲线
                           </div>
                           <div className="v3-ctx-sparkline" aria-label="单轮 Token 消耗趋势">
-                            {recent.map((t) => (
-                              <div
-                                key={t.id}
-                                title={`#${t.turnIndex} (${t.harness}): ${formatTokensShort(t.totalTokens)} tok`}
-                                style={{
-                                  flex: '1 1 0%',
-                                  height: `${Math.max(12, Math.round((t.totalTokens / maxT) * 100))}%`,
-                                  borderRadius: 2,
-                                  background: t.isEstimated ? 'var(--dim)' : 'var(--blue)',
-                                  opacity: 0.88,
-                                }}
-                              />
-                            ))}
+                            {recent.map((t) => {
+                              const safeTok =
+                                Number.isFinite(t.totalTokens) && t.totalTokens > 0 ? t.totalTokens : 0;
+                              return (
+                                <div
+                                  key={t.id}
+                                  title={`#${t.turnIndex} (${t.harness}): ${formatTokensShort(safeTok)} tok`}
+                                  style={{
+                                    flex: '1 1 0%',
+                                    height: `${Math.max(12, Math.round((safeTok / maxT) * 100))}%`,
+                                    borderRadius: 2,
+                                    background: t.isEstimated ? 'var(--dim)' : 'var(--blue)',
+                                    opacity: 0.88,
+                                  }}
+                                />
+                              );
+                            })}
                           </div>
                         </div>
                       );
                     })()}
                   </>
-                ) : (
-                  <div style={{ color: 'var(--dim)', fontSize: 11 }}>尚无累计账单记录</div>
-                )}
+                ) : !taskUsageLoading && !taskUsageError ? (
+                  <div className="v3-ctx-bill-empty">尚无累计账单记录</div>
+                ) : null}
               </div>
             )}
 
@@ -538,11 +691,10 @@ export function ContextUsageRing({
                   <button
                     type="button"
                     className="cc-mini-btn v3-ctx-compact-btn"
-                    style={{ marginTop: 0 }}
                     disabled={busy}
                     title={busy ? '当前回合运行中，请等待结束或先中断后再压缩' : '压缩当前对话上下文'}
                     onClick={() => {
-                      setOpen(false);
+                      closePopover(false);
                       onCompact();
                     }}
                   >
@@ -554,7 +706,7 @@ export function ContextUsageRing({
                     type="button"
                     className="cc-mini-btn"
                     onClick={() => {
-                      setOpen(false);
+                      closePopover(false);
                       onOpenUsageAnalytics();
                     }}
                   >

@@ -1198,7 +1198,9 @@ export class McpOrchestrationService {
         const callerTaskId =
           ctx.taskId || (await this.resolveCallerTaskId(undefined, ctx).catch(() => null)) || undefined;
         const deliveredEvents = callerTaskId
-          ? await this.drainPendingSubtaskEventsForMcpCaller(callerTaskId, name).catch(() => [])
+          ? await this.drainPendingSubtaskEventsForMcpCaller(callerTaskId, name, ctx.sessionId).catch(
+              () => [],
+            )
           : [];
         const finalOut =
           deliveredEvents.length > 0
@@ -2020,6 +2022,7 @@ export class McpOrchestrationService {
         } else if (!desiredHarness && sendChRef.kind === 'native' && sendChRef.nativeHarness) {
           desiredHarness = sendChRef.nativeHarness;
         }
+        let parentCrossSwitched = false;
         if (
           !desiredHarness &&
           sendChRef.kind === 'omitted' &&
@@ -2028,9 +2031,13 @@ export class McpOrchestrationService {
           parentTask
         ) {
           const sw = await this.isParentCrossHarnessSwitched(parentTask);
+          parentCrossSwitched = sw.switched;
           if (sw.switched && targetTask.harness !== parentTask.harness) {
             desiredHarness = parentTask.harness as HarnessKind;
           }
+        } else if (parentTask && sameHost && sendChRef.kind === 'omitted') {
+          const sw = await this.isParentCrossHarnessSwitched(parentTask);
+          parentCrossSwitched = sw.switched;
         }
         const effectiveHarness = (
           sendChRef.kind === 'channel' && sendChRef.row.wireProtocol === 'factory_subscription'
@@ -2040,6 +2047,7 @@ export class McpOrchestrationService {
         const alignWithParent = Boolean(
           sameHost &&
             parentTask &&
+            (parentCrossSwitched || Boolean(desiredHarness)) &&
             parentTask.harness === effectiveHarness &&
             sendChRef.kind === 'omitted',
         );
@@ -2143,12 +2151,44 @@ export class McpOrchestrationService {
         }
 
         if (await this.deps.sessionService.isTaskActivelyBusy(effectiveTarget.id)) {
+          const latestTargetSes = await this.deps.sessionService.getLatestSession(
+            effectiveTarget.id,
+          );
+          if (
+            latestTargetSes &&
+            latestTargetSes.endedAt == null &&
+            latestTargetSes.status === 'running' &&
+            latestTargetSes.harness === effectiveTarget.harness
+          ) {
+            const steered = await this.deps.sessionService
+              .trySteerSystemEventInPlace(effectiveTarget, latestTargetSes.id, prompt)
+              .catch(() => false);
+            if (steered) {
+              return {
+                ok: true,
+                taskId: effectiveTarget.id,
+                sessionId: latestTargetSes.id,
+                steered: true,
+                queued: false,
+                harness: effectiveTarget.harness,
+                model: effectiveTarget.model,
+                switched: false,
+              };
+            }
+          }
           const queued = await this.deps.sessionService.enqueueMessage(
             effectiveTarget.id,
             prompt,
             undefined,
             undefined,
-            { forceQueued: true },
+            {
+              forceQueued: true,
+              systemEvent: true,
+              meta: {
+                delegatedTaskMessage: true,
+                fromTaskId: effectiveTaskId ?? null,
+              },
+            },
           );
           return {
             ok: true,
@@ -3662,6 +3702,23 @@ export class McpOrchestrationService {
       .set({ stepsJson: normalized, updatedAt: new Date() })
       .where(eq(taskPlans.id, existing.id));
 
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (task?.worktreePath) {
+      const md = [
+        `# 任务执行计划：${task.title}`,
+        '',
+        ...normalized.map(
+          (st) =>
+            `- **${String(st.stepNo).padStart(2, '0')} [${st.role}] ${st.title}** (${st.harness || 'auto'}${st.channelId ? `@${st.channelId}` : ''}/${st.model || 'default'})` +
+            (st.dependsOn.length ? ` · 依赖步骤 ${st.dependsOn.join(', ')}` : '') +
+            `\n  ${st.goal}`,
+        ),
+      ].join('\n');
+      await this.deps.contextService
+        .writeTaskArtifact(task, { relPath: 'plan.md', content: md, kind: 'plan', title: '经理拆解计划' })
+        .catch(() => {});
+    }
+
     await recordAudit(db, {
       actor,
       action: 'plan.updated',
@@ -3708,7 +3765,7 @@ export class McpOrchestrationService {
           title: step.title,
           goal: step.goal,
           harness: step.harness,
-          channelId: step.channelId ?? undefined,
+          channelId: step.channelId,
           model: step.model,
           effort: step.effort,
           designArtifactId: step.designArtifactId,
@@ -4023,41 +4080,37 @@ export class McpOrchestrationService {
       parentSessions.find((s) => isPrimary(s));
 
     if (
-      actor === 'subtask-wakeup' &&
       orchSession &&
+      orchSession.endedAt == null &&
       (orchSession.status === 'running' || orchSession.status === 'starting')
     ) {
-      const [liveEv] = await db
-        .select({ id: hostEvents.id })
-        .from(hostEvents)
-        .where(and(eq(hostEvents.sessionId, orchSession.id), gt(hostEvents.seq, 0)))
-        .limit(1);
-      if (liveEv) {
-        const existingQueued = await db
-          .select()
-          .from(threadQueueItems)
-          .where(
-            and(
-              eq(threadQueueItems.taskId, parentTask.id),
-              inArray(threadQueueItems.status, ['queued', 'paused']),
-            ),
-          )
-          .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
-        const existingSubtaskItem = existingQueued.find((it) =>
-          it.prompt.startsWith('[SUBTASK_EVENT]'),
-        );
-        const combinedEventMessage = existingSubtaskItem
-          ? `${existingSubtaskItem.prompt}\n\n---\n\n${eventMessage}`
-          : eventMessage;
+      const existingQueued = await db
+        .select()
+        .from(threadQueueItems)
+        .where(
+          and(
+            eq(threadQueueItems.taskId, parentTask.id),
+            inArray(threadQueueItems.status, ['queued', 'paused']),
+          ),
+        )
+        .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+      const existingSubtaskItem =
+        actor === 'subtask-wakeup'
+          ? existingQueued.find((it) => it.prompt.startsWith('[SUBTASK_EVENT]'))
+          : undefined;
+      const combinedEventMessage = existingSubtaskItem
+        ? `${existingSubtaskItem.prompt}\n\n---\n\n${eventMessage}`
+        : eventMessage;
+
+      if (orchSession.status === 'running') {
         const steeredLive = await this.deps.sessionService
           .trySteerSystemEventInPlace(parentTask, orchSession.id, combinedEventMessage)
           .catch(() => false);
         if (steeredLive) {
           if (existingSubtaskItem) {
-            await db
-              .update(threadQueueItems)
-              .set({ status: 'dispatched', updatedAt: new Date() })
-              .where(eq(threadQueueItems.id, existingSubtaskItem.id));
+            await this.deps.sessionService
+              .markQueueItemDispatched(parentTask.id, existingSubtaskItem.id)
+              .catch(() => {});
           }
           await recordAudit(db, {
             actor,
@@ -4072,33 +4125,34 @@ export class McpOrchestrationService {
           });
           return { sessionId: orchSession.id };
         }
-        if (existingSubtaskItem) {
-          await this.deps.sessionService.updateQueueItem(parentTask.id, existingSubtaskItem.id, {
-            prompt: combinedEventMessage,
-            status: 'queued',
-          });
-        } else {
-          await this.deps.sessionService.enqueueMessage(
-            parentTask.id,
-            eventMessage,
-            undefined,
-            undefined,
-            { forceQueued: true },
-          );
-        }
-        await recordAudit(db, {
-          actor,
-          action: 'orchestrator.wakeup_queued',
-          targetType: 'task',
-          targetId: parentTask.id,
-          detail: {
-            sessionId: orchSession.id,
-            coalesced: Boolean(existingSubtaskItem),
-            reason: eventMessage.slice(0, 160),
-          },
-        });
-        return { sessionId: orchSession.id };
       }
+
+      if (existingSubtaskItem) {
+        await this.deps.sessionService.updateQueueItem(parentTask.id, existingSubtaskItem.id, {
+          prompt: combinedEventMessage,
+          status: 'queued',
+        });
+      } else {
+        await this.deps.sessionService.enqueueMessage(
+          parentTask.id,
+          eventMessage,
+          undefined,
+          undefined,
+          { forceQueued: true, systemEvent: true },
+        );
+      }
+      await recordAudit(db, {
+        actor,
+        action: 'orchestrator.wakeup_queued',
+        targetType: 'task',
+        targetId: parentTask.id,
+        detail: {
+          sessionId: orchSession.id,
+          coalesced: Boolean(existingSubtaskItem),
+          reason: eventMessage.slice(0, 160),
+        },
+      });
+      return { sessionId: orchSession.id };
     }
 
     if (orchSession && orchSession.externalThreadId) {
@@ -4148,6 +4202,7 @@ export class McpOrchestrationService {
   private async drainPendingSubtaskEventsForMcpCaller(
     callerTaskId: string,
     toolName: string,
+    callerSessionId?: string | null,
   ): Promise<string[]> {
     const piggybackTools = new Set([
       'list_tasks',
@@ -4158,33 +4213,21 @@ export class McpOrchestrationService {
       'dispatch',
       'whoami_task',
       'list_agents',
+      'list_subscriptions',
+      'post_note',
+      'send_task_message',
+      'send_session_message',
+      'list_schedules',
+      'create_schedule',
+      'delete_schedule',
+      'update_goal_progress',
     ]);
     if (!piggybackTools.has(toolName)) return [];
 
-    const { db } = this.deps;
-    const rows = await db
-      .select({
-        id: threadQueueItems.id,
-        prompt: threadQueueItems.prompt,
-      })
-      .from(threadQueueItems)
-      .where(
-        and(
-          eq(threadQueueItems.taskId, callerTaskId),
-          inArray(threadQueueItems.status, ['queued', 'paused']),
-        ),
-      )
-      .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
-
-    const subtaskRows = rows.filter((r) => r.prompt.trimStart().startsWith('[SUBTASK_EVENT]'));
-    if (subtaskRows.length === 0) return [];
-
-    await db
-      .update(threadQueueItems)
-      .set({ status: 'dispatched', updatedAt: new Date() })
-      .where(inArray(threadQueueItems.id, subtaskRows.map((r) => r.id)));
-
-    return subtaskRows.map((r) => r.prompt);
+    return this.deps.sessionService.claimSystemEventsForMcpPiggyback(
+      callerTaskId,
+      callerSessionId,
+    );
   }
 
   private async handleSubtaskTurnSettled(info: {
@@ -4233,7 +4276,7 @@ export class McpOrchestrationService {
               title: st.title,
               goal: st.goal,
               harness: st.harness,
-              channelId: st.channelId ?? undefined,
+              channelId: st.channelId,
               model: st.model,
               effort: st.effort,
               designArtifactId: st.designArtifactId,
@@ -5030,13 +5073,70 @@ export class McpOrchestrationService {
       deliveryStatus: 'queued',
     });
 
+    if (opts.deliveryMode !== 'queue' && hostOnline && targetBusy) {
+      const latestTargetSes = await this.deps.sessionService.getLatestSession(targetTask.id);
+      if (
+        latestTargetSes &&
+        latestTargetSes.endedAt == null &&
+        latestTargetSes.status === 'running' &&
+        latestTargetSes.harness === targetTask.harness
+      ) {
+        const steeredLive = await this.deps.sessionService
+          .trySteerSystemEventInPlace(targetTask, latestTargetSes.id, composedBody, {
+            crossSession: crossMeta,
+          })
+          .catch(() => false);
+        if (steeredLive) {
+          await db
+            .update(sessionMessages)
+            .set({
+              deliveryStatus: 'delivered',
+              toSessionId: latestTargetSes.id,
+              deliveredAt: new Date(),
+            })
+            .where(eq(sessionMessages.id, messageId));
+
+          await recordAudit(db, {
+            actor: opts.actor,
+            action: 'session.cross_message.delivered',
+            targetType: 'task',
+            targetId: targetTask.id,
+            detail: {
+              messageId,
+              fromTaskId: fromTask?.id ?? null,
+              toSessionId: latestTargetSes.id,
+              kind,
+              roundNo,
+              mode: 'steered_live',
+            },
+          });
+
+          return {
+            ok: true,
+            messageId,
+            correlationId,
+            fromTaskId: fromTask?.id ?? null,
+            targetTaskId: targetTask.id,
+            targetTitle: targetTask.title,
+            targetHarness: targetTask.harness,
+            delivery: 'steered',
+            sessionId: latestTargetSes.id,
+          };
+        }
+      }
+    }
+
     if (shouldQueue) {
       const queued = await this.deps.sessionService.enqueueMessage(
         targetTask.id,
         composedBody,
         undefined,
         undefined,
-        { forceQueued: true, crossSession: crossMeta },
+        {
+          forceQueued: true,
+          crossSession: crossMeta,
+          ...(opts.deliveryMode === 'queue' ? { meta: { explicitQueue: true } } : {}),
+        },
       );
       await db
         .update(sessionMessages)
@@ -6538,13 +6638,13 @@ export class McpOrchestrationService {
     };
 
     if (hasOtherBlockingApproval) {
-      await this.deps.sessionService.enqueueMessage(targetTask.id, decisionPrompt, undefined, undefined, { forceQueued: true });
+      await this.deps.sessionService.enqueueMessage(targetTask.id, decisionPrompt, undefined, undefined, { forceQueued: true, systemEvent: true });
     } else if (hasActivePrimaryTurn && latestPrimary) {
       await db.update(tasks).set({ status: 'running', updatedAt: new Date() }).where(and(eq(tasks.id, targetTask.id), eq(tasks.status, 'waiting_approval')));
       this.deps.hub.broadcastToClients(createWSFrame('task.updated', { taskId: targetTask.id, status: 'running' }));
       const steered = await this.deps.sessionService.trySteerSystemEventInPlace(targetTask, latestPrimary.id, decisionPrompt).catch(() => false);
       if (!steered) {
-        await this.deps.sessionService.enqueueMessage(targetTask.id, decisionPrompt, undefined, undefined, { forceQueued: true });
+        await this.deps.sessionService.enqueueMessage(targetTask.id, decisionPrompt, undefined, undefined, { forceQueued: true, systemEvent: true });
       }
     } else {
       if (!this.deps.hub.isHostOnline(targetTask.hostId)) {

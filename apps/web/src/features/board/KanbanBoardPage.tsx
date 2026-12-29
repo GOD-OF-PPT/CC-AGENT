@@ -1,9 +1,60 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { FilterFunnelIcon, PlusIcon } from '../../components/ui/icons';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { hasActiveConfirmArm } from '../../components/ui/ConfirmArm';
+import { CloseIcon, FilterFunnelIcon, PlusIcon, SearchIcon } from '../../components/ui/icons';
 import { Badge, Button, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import { useIsMobileTouch } from '../../lib/mobileTouch';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
 import { formatShortTime, type UnifiedSessionItem } from '../workbench/sessionGrouping';
+
+const STANDALONE_HIGHER_OVERLAY_SELECTOR =
+  '[aria-modal="true"], .v3-modal-backdrop, .v3-shortcuts-backdrop, .v3-jump-backdrop, .v3-approval-sheet-backdrop, .v3-confirm-modal-backdrop, .v3-takeover-backdrop, .v3-switch-preflight-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .cc-feedback-backdrop, .cc-feedback-lightbox, .cc-ap-backdrop, .v4-quota-info-sheet-backdrop, .v5-mobile-control-sheet, .v3-stash-popover.is-mobile-sheet, .v3-mobile-sheet-backdrop, .v3-model-sheet-backdrop';
+
+function hasOpenKanbanChildPopover(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Array.from(
+    document.querySelectorAll<HTMLElement>('.cc-studio-select-menu, .cc-disabled-touch-tip'),
+  ).some((node) => {
+    const st = window.getComputedStyle(node);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  });
+}
+
+function isKanbanLayerTopmost(el: HTMLElement | null): boolean {
+  if (!el || typeof document === 'undefined') return false;
+  const ownLayer = el.closest('.v3-modal-backdrop, [aria-modal="true"]');
+  if (ownLayer) {
+    if (!isTopmostModalContainer(el)) return false;
+    const foreignModals = Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).filter(
+      (node) => {
+        if (node === ownLayer || node.contains(el) || el.contains(node)) return false;
+        const st = window.getComputedStyle(node);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      },
+    );
+    if (foreignModals.length > 0) {
+      const ownZ = Number.parseInt(window.getComputedStyle(ownLayer).zIndex, 10) || 0;
+      const hasHigher = foreignModals.some((m) => {
+        const z = Number.parseInt(window.getComputedStyle(m).zIndex, 10) || 0;
+        if (z > ownZ) return true;
+        if (z === ownZ) {
+          return Boolean(ownLayer.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        return false;
+      });
+      if (hasHigher) return false;
+    }
+    return true;
+  }
+  const openOverlays = Array.from(
+    document.querySelectorAll<HTMLElement>(STANDALONE_HIGHER_OVERLAY_SELECTOR),
+  ).filter((node) => {
+    if (node.contains(el) || el.contains(node)) return false;
+    const st = window.getComputedStyle(node);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  });
+  return openOverlays.length === 0;
+}
 
 interface KanbanBoardPageProps {
   hosts: HostItem[];
@@ -86,18 +137,35 @@ export function KanbanBoardPage({
   const [projectFilter, setProjectFilter] = useState('');
   const [hostFilter, setHostFilter] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
   const [hideEmptyCols, setHideEmptyCols] = useState(true);
   const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [expandedExtCols, setExpandedExtCols] = useState<Record<string, boolean>>({});
   const [highlightedColKey, setHighlightedColKey] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
-  const hasActiveFilter = Boolean(projectFilter || hostFilter || roleFilter || includeLocalExternal);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const filterToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const hasActiveFilter = Boolean(
+    projectFilter || hostFilter || roleFilter || includeLocalExternal || normalizedSearch,
+  );
   const activeFilterCount =
     (projectFilter ? 1 : 0) +
     (hostFilter ? 1 : 0) +
     (roleFilter ? 1 : 0) +
-    (includeLocalExternal ? 1 : 0);
+    (includeLocalExternal ? 1 : 0) +
+    (normalizedSearch ? 1 : 0);
+
+  function resetAllFilters() {
+    setProjectFilter('');
+    setHostFilter('');
+    setRoleFilter('');
+    setIncludeLocalExternal(false);
+    setSearchQuery('');
+  }
 
   useEffect(() => {
     return () => {
@@ -105,35 +173,41 @@ export function KanbanBoardPage({
     };
   }, []);
 
-  const filteredTasks = useMemo(() => {
-    return tasks.filter((t) => {
-      if (t.lifecycleState === 'settled') return false;
-      if (projectFilter && t.projectId !== projectFilter) return false;
-      if (hostFilter && t.hostId !== hostFilter) return false;
-      if (roleFilter && t.role !== roleFilter) return false;
-      return true;
-    });
-  }, [tasks, projectFilter, hostFilter, roleFilter]);
-
-  const externalOnlyItems = useMemo(() => {
-    return unifiedSessions.filter((u) => {
-      if (u.kind !== 'external') return false;
-      if (u.lifecycleState === 'settled') return false;
-      if (projectFilter && u.projectId !== projectFilter) return false;
-      if (hostFilter && u.hostId !== hostFilter) return false;
-      return true;
-    });
-  }, [unifiedSessions, projectFilter, hostFilter]);
-
-  const subtaskCountByParent = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const t of tasks) {
-      if (t.parentTaskId) {
-        map.set(t.parentTaskId, (map.get(t.parentTaskId) ?? 0) + 1);
-      }
+  useEffect(() => {
+    if (isMobileTouch && !mobileFiltersOpen) {
+      setSearchFocused(false);
     }
-    return map;
-  }, [tasks]);
+  }, [isMobileTouch, mobileFiltersOpen]);
+
+  useEffect(() => {
+    const shouldIntercept =
+      (isMobileTouch && mobileFiltersOpen) || (searchFocused && Boolean(searchQuery));
+    if (!shouldIntercept) return;
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (hasActiveConfirmArm()) return;
+      if (hasOpenKanbanChildPopover()) return;
+      if (!isKanbanLayerTopmost(shellRef.current)) return;
+
+      const isSearchActive = searchFocused || document.activeElement === searchInputRef.current;
+      if (isSearchActive && searchQuery) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSearchQuery('');
+        return;
+      }
+      if (isMobileTouch && mobileFiltersOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSearchFocused(false);
+        setMobileFiltersOpen(false);
+        filterToggleBtnRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [isMobileTouch, mobileFiltersOpen, searchFocused, searchQuery]);
 
   const projectNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -146,6 +220,50 @@ export function KanbanBoardPage({
     for (const h of hosts) map.set(h.id, h.name);
     return map;
   }, [hosts]);
+
+  const filteredTasks = useMemo(() => {
+    return tasks.filter((t) => {
+      if (t.lifecycleState === 'settled') return false;
+      if (projectFilter && t.projectId !== projectFilter) return false;
+      if (hostFilter && t.hostId !== hostFilter) return false;
+      if (roleFilter && t.role !== roleFilter) return false;
+      if (normalizedSearch) {
+        const projName = projectNameById.get(t.projectId) ?? t.projectId ?? '';
+        const hostName = hostNameById.get(t.hostId) ?? t.hostId ?? '';
+        const haystack = [t.title, projName, hostName, t.harness, t.branchName ?? '']
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(normalizedSearch)) return false;
+      }
+      return true;
+    });
+  }, [tasks, projectFilter, hostFilter, roleFilter, normalizedSearch, projectNameById, hostNameById]);
+
+  const externalOnlyItems = useMemo(() => {
+    return unifiedSessions.filter((u) => {
+      if (u.kind !== 'external') return false;
+      if (u.lifecycleState === 'settled') return false;
+      if (projectFilter && u.projectId !== projectFilter) return false;
+      if (hostFilter && u.hostId !== hostFilter) return false;
+      if (normalizedSearch) {
+        const haystack = [u.title, u.projectLabel ?? '', u.subtitle ?? '', u.harness]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(normalizedSearch)) return false;
+      }
+      return true;
+    });
+  }, [unifiedSessions, projectFilter, hostFilter, normalizedSearch]);
+
+  const subtaskCountByParent = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of tasks) {
+      if (t.parentTaskId) {
+        map.set(t.parentTaskId, (map.get(t.parentTaskId) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [tasks]);
 
   const columnsWithItems = useMemo(() => {
     return KANBAN_COLUMNS.map((col) => {
@@ -178,7 +296,7 @@ export function KanbanBoardPage({
 
   function jumpToColumn(colKey: string) {
     const el = document.querySelector(`[data-testid="kanban-col-${colKey}"]`);
-    el?.scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+    el?.scrollIntoView?.({ behavior: 'smooth', inline: 'start', block: 'nearest' });
     setHighlightedColKey(colKey);
     if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
     highlightTimerRef.current = window.setTimeout(() => {
@@ -187,8 +305,67 @@ export function KanbanBoardPage({
     }, 1200);
   }
 
+  function handleGridKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    if (
+      e.key !== 'ArrowDown' &&
+      e.key !== 'ArrowUp' &&
+      e.key !== 'Home' &&
+      e.key !== 'End' &&
+      e.key !== 'ArrowLeft' &&
+      e.key !== 'ArrowRight'
+    ) {
+      return;
+    }
+    const targetEl = e.target instanceof HTMLElement ? e.target : null;
+    const card = targetEl?.closest<HTMLButtonElement>('.cc-kanban-card');
+    if (!card) return;
+    const col = card.closest<HTMLElement>('.cc-kanban-col');
+    if (!col) return;
+
+    const colCards = Array.from(col.querySelectorAll<HTMLButtonElement>('.cc-kanban-card:not([disabled])'));
+    const cardIdx = colCards.indexOf(card);
+    if (cardIdx < 0) return;
+
+    let nextCard: HTMLButtonElement | null = null;
+    if (e.key === 'ArrowDown') {
+      nextCard = colCards[Math.min(cardIdx + 1, colCards.length - 1)] ?? null;
+    } else if (e.key === 'ArrowUp') {
+      nextCard = colCards[Math.max(cardIdx - 1, 0)] ?? null;
+    } else if (e.key === 'Home') {
+      nextCard = colCards[0] ?? null;
+    } else if (e.key === 'End') {
+      nextCard = colCards[colCards.length - 1] ?? null;
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const nonEmptyCols = Array.from(
+        e.currentTarget.querySelectorAll<HTMLElement>('.cc-kanban-col'),
+      ).filter((c) => c.querySelector('.cc-kanban-card:not([disabled])') !== null);
+      const colIdx = nonEmptyCols.indexOf(col);
+      if (colIdx >= 0) {
+        const nextColIdx =
+          e.key === 'ArrowRight'
+            ? Math.min(colIdx + 1, nonEmptyCols.length - 1)
+            : Math.max(colIdx - 1, 0);
+        const targetCol = nonEmptyCols[nextColIdx];
+        if (targetCol && targetCol !== col) {
+          const targetCards = Array.from(
+            targetCol.querySelectorAll<HTMLButtonElement>('.cc-kanban-card:not([disabled])'),
+          );
+          nextCard = targetCards[Math.min(cardIdx, targetCards.length - 1)] ?? null;
+        }
+      }
+    }
+
+    e.preventDefault();
+    if (nextCard && nextCard !== card) {
+      nextCard.focus();
+      nextCard.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
   return (
-    <div className="v4-kanban-shell">
+    <div ref={shellRef} className="v4-kanban-shell">
       <div className="v4-kanban-topbar">
         <div className="v4-kanban-head-row">
           <div className="v4-kanban-heading">
@@ -202,6 +379,7 @@ export function KanbanBoardPage({
           {isMobileTouch && (
             <div className="v4-kanban-mob-actions">
               <button
+                ref={filterToggleBtnRef}
                 type="button"
                 className={`v5-mob-icon-btn cc-kanban-filter-toggle ${mobileFiltersOpen || activeFilterCount > 0 ? 'active' : ''}`}
                 aria-expanded={mobileFiltersOpen}
@@ -225,7 +403,56 @@ export function KanbanBoardPage({
           )}
         </div>
         {(!isMobileTouch || mobileFiltersOpen) && (
-          <div className="v4-kanban-filters">
+          <div
+            className="v4-kanban-filters"
+            data-escape-trap={isMobileTouch && mobileFiltersOpen ? 'true' : undefined}
+          >
+            <div className="v4-kanban-search-wrap">
+              <SearchIcon size={13} className="v4-kanban-search-icon" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="cc-input v4-kanban-search-input"
+                aria-label="按关键字搜索看板任务"
+                placeholder="搜索任务 / 项目 / 主机 / 分支…"
+                value={searchQuery}
+                data-escape-trap={searchFocused && Boolean(searchQuery) ? 'true' : undefined}
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setSearchFocused(false)}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Escape') {
+                    if (
+                      !e.defaultPrevented &&
+                      searchQuery &&
+                      !hasActiveConfirmArm() &&
+                      !hasOpenKanbanChildPopover() &&
+                      isKanbanLayerTopmost(shellRef.current)
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setSearchQuery('');
+                    }
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                  }
+                }}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="v4-kanban-search-clear"
+                  aria-label="清空看板搜索"
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              )}
+            </div>
             <StudioSelect
               ariaLabel="按项目筛选"
               className="v4-kanban-select"
@@ -287,16 +514,11 @@ export function KanbanBoardPage({
             >
               隐藏空列{hideEmptyCols && hiddenColCount > 0 ? ` (${hiddenColCount})` : ''}
             </button>
-            {(projectFilter || hostFilter || roleFilter || includeLocalExternal) && (
+            {hasActiveFilter && (
               <button
                 type="button"
                 className="v4-kanban-filter-chip"
-                onClick={() => {
-                  setProjectFilter('');
-                  setHostFilter('');
-                  setRoleFilter('');
-                  setIncludeLocalExternal(false);
-                }}
+                onClick={resetAllFilters}
               >
                 重置筛选
               </button>
@@ -329,6 +551,7 @@ export function KanbanBoardPage({
       <div
         className={`cc-kanban-grid ${visibleColumns.length > 0 && visibleColumns.length <= 3 ? 'is-compact-lanes' : ''}`}
         data-testid="kanban-board"
+        onKeyDown={handleGridKeyDown}
       >
         {hideEmptyCols && visibleColumns.length === 0 ? (
           <div className="v4-kanban-all-empty">
@@ -342,12 +565,7 @@ export function KanbanBoardPage({
                 <button
                   type="button"
                   className="v4-kanban-filter-chip active"
-                  onClick={() => {
-                    setProjectFilter('');
-                    setHostFilter('');
-                    setRoleFilter('');
-                    setIncludeLocalExternal(false);
-                  }}
+                  onClick={resetAllFilters}
                 >
                   重置筛选
                 </button>

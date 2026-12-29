@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   usageApi,
   type HostItem,
@@ -10,6 +10,8 @@ import {
   type UsageAnalyticsSeriesPoint,
 } from '../../lib/api';
 import { formatUiError } from '../../lib/uiError';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, isTopmostModalContainer } from '../../lib/useModalFocus';
+import { hasActiveConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import {
   Badge,
   Banner,
@@ -57,24 +59,53 @@ const ROLE_LABELS: Record<string, string> = {
   reviewer: '验收审查员',
 };
 
+const TOKEN_KIND_COLORS = {
+  cacheRead: 'var(--chart-s1)',
+  uncachedInput: 'var(--chart-s2)',
+  cacheWrite: 'var(--chart-s3)',
+  output: 'var(--chart-s4)',
+} as const;
+
 const HARNESS_COLORS: Record<string, string> = {
-  codex: 'var(--blue)',
-  claude: 'var(--purple)',
-  droid: 'var(--green)',
-  antigravity: 'var(--amber)',
-  dsh: '#14b8a6',
-  pty: 'var(--dim)',
+  codex: 'var(--chart-s2)',
+  claude: 'var(--chart-s4)',
+  droid: 'var(--chart-s1)',
+  antigravity: 'var(--chart-s3)',
+  dsh: 'var(--chart-s5)',
+  pty: 'var(--chart-s7)',
 };
 
 const ORCH_COLORS: Record<string, string> = {
-  manual: 'var(--blue)',
-  goal: 'var(--purple)',
-  automation: 'var(--amber)',
-  watchdog: '#f97316',
-  workflow: 'var(--green)',
-  team: '#06b6d4',
-  external_takeover: 'var(--dim)',
+  manual: 'var(--chart-s2)',
+  goal: 'var(--chart-s4)',
+  automation: 'var(--chart-s3)',
+  watchdog: 'var(--chart-s6)',
+  workflow: 'var(--chart-s1)',
+  team: 'var(--chart-s5)',
+  external_takeover: 'var(--chart-s7)',
 };
+
+const BREAKDOWN_TAB_ORDER: readonly BreakdownTab[] = [
+  'harness_channel',
+  'model_effort',
+  'project_host',
+  'orchestration_role',
+  'top_tasks',
+];
+
+function renderDualTrackCost(actualCostUsd: number, subscriptionEquivalentUsd: number) {
+  const hasActual = actualCostUsd > 0;
+  const hasSub = subscriptionEquivalentUsd > 0;
+  if (!hasActual && !hasSub) {
+    return <span className="cc-usage-cost-zero">$0.00</span>;
+  }
+  return (
+    <>
+      {hasActual && <span className="cc-usage-cost-byok">实付 {fmtUsd(actualCostUsd)}</span>}
+      {hasSub && <span className="cc-usage-cost-sub">等价 {fmtUsd(subscriptionEquivalentUsd)}</span>}
+    </>
+  );
+}
 
 function fmtCompactTokens(n: number): string {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
@@ -175,14 +206,29 @@ export function UsageAnalyticsPage({
 
   const [data, setData] = useState<UsageAnalyticsResponse | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
+  const [filtering, setFiltering] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const analyticsSeqRef = useRef(0);
+  const pricingSeqRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const pricingBusyRef = useRef(false);
+  const pricingPanelRef = useRef<HTMLDivElement | null>(null);
+  const pricingToggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const tabRefs = useRef<Partial<Record<BreakdownTab, HTMLButtonElement | null>>>({});
+  const tabsBaseId = useId();
+  const deletePricingConfirm = useKeyedConfirmArm(3500);
 
   // Pricing override panel state
   const [pricingOpen, setPricingOpen] = useState(false);
   const [pricingCatalog, setPricingCatalog] = useState<ModelPricingCatalogResponse | null>(null);
   const [pricingBusy, setPricingBusy] = useState(false);
-  const [pricingNotice, setPricingNotice] = useState<{ tone: 'green' | 'error'; text: string } | null>(null);
+  const [pricingNotice, setPricingNotice] = useState<{
+    tone: 'green' | 'error';
+    text: string;
+    retryable?: boolean;
+  } | null>(null);
   const [pricingPattern, setPricingPattern] = useState('');
   const [pricingDisplayName, setPricingDisplayName] = useState('');
   const [pricingInput, setPricingInput] = useState('');
@@ -195,14 +241,31 @@ export function UsageAnalyticsPage({
     period === 'custom' && customFrom && customTo && customFrom > customTo,
   );
 
+  useEffect(() => {
+    return () => {
+      analyticsSeqRef.current += 1;
+      pricingSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    setHoveredBucket(null);
+  }, [period, customFrom, customTo, granularity, projectId, hostId, harness, billingFilter, orchestrationSource]);
+
   const fetchAnalytics = useCallback(
     async (isManual = false) => {
+      const seq = ++analyticsSeqRef.current;
       if (period === 'custom' && (!customFrom || (customTo && customFrom > customTo))) {
         setInitialLoading(false);
-        if (isManual) setRefreshing(false);
+        setFiltering(false);
+        setRefreshing(false);
         return;
       }
-      if (isManual) setRefreshing(true);
+      if (isManual) {
+        setRefreshing(true);
+      } else if (hasLoadedRef.current) {
+        setFiltering(true);
+      }
       setError(null);
       try {
         const tzOffsetMinutes = new Date().getTimezoneOffset();
@@ -230,12 +293,18 @@ export function UsageAnalyticsPage({
                 : {}),
           ...(orchestrationSource ? { orchestrationSource } : {}),
         });
+        if (seq !== analyticsSeqRef.current) return;
+        hasLoadedRef.current = true;
         setData(res);
       } catch (err) {
+        if (seq !== analyticsSeqRef.current) return;
         setError(formatUiError(err, '加载 Token 多维用量统计失败'));
       } finally {
-        setInitialLoading(false);
-        if (isManual) setRefreshing(false);
+        if (seq === analyticsSeqRef.current) {
+          setInitialLoading(false);
+          setFiltering(false);
+          setRefreshing(false);
+        }
       }
     },
     [period, customFrom, customTo, granularity, projectId, hostId, harness, billingFilter, orchestrationSource],
@@ -245,15 +314,30 @@ export function UsageAnalyticsPage({
     void fetchAnalytics(false);
   }, [fetchAnalytics]);
 
-  const loadPricing = useCallback(async () => {
-    setPricingBusy(true);
+  const loadPricing = useCallback(async (opts?: { manageBusy?: boolean }) => {
+    const manageBusy = opts?.manageBusy ?? true;
+    const seq = ++pricingSeqRef.current;
+    if (manageBusy) {
+      pricingBusyRef.current = true;
+      setPricingBusy(true);
+      setPricingNotice((prev) => (prev?.retryable ? null : prev));
+    }
     try {
       const cat = await usageApi.pricing();
+      if (seq !== pricingSeqRef.current) return;
       setPricingCatalog(cat);
     } catch (err) {
-      setError(formatUiError(err, '加载单价配置失败'));
+      if (seq !== pricingSeqRef.current) return;
+      setPricingNotice({
+        tone: 'error',
+        text: formatUiError(err, '加载单价配置失败'),
+        retryable: true,
+      });
     } finally {
-      setPricingBusy(false);
+      if (manageBusy && seq === pricingSeqRef.current) {
+        pricingBusyRef.current = false;
+        setPricingBusy(false);
+      }
     }
   }, []);
 
@@ -263,7 +347,84 @@ export function UsageAnalyticsPage({
     }
   }, [pricingOpen, pricingCatalog, loadPricing]);
 
+  useEffect(() => {
+    if (!pricingOpen) {
+      deletePricingConfirm.disarm();
+    }
+  }, [pricingOpen, deletePricingConfirm.disarm]);
+
+  const restorePricingTriggerFocus = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      if (pricingToggleBtnRef.current?.isConnected) {
+        pricingToggleBtnRef.current.focus();
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!pricingOpen) return;
+    const isVisibleEl = (el: HTMLElement | null): boolean => {
+      if (!el || !el.isConnected) return false;
+      let cur: HTMLElement | null = el;
+      while (cur) {
+        if (cur.hidden) return false;
+        const st = window.getComputedStyle(cur);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        cur = cur.parentElement;
+      }
+      return true;
+    };
+    const isPricingPanelTopmost = (panel: HTMLElement | null): boolean => {
+      if (!panel || !isVisibleEl(panel) || typeof document === 'undefined') return false;
+      const ownLayer = panel.closest<HTMLElement>('.v3-modal-backdrop, [aria-modal="true"]');
+      if (ownLayer) {
+        if (!isTopmostModalContainer(panel)) return false;
+        const ownZ = Number.parseInt(window.getComputedStyle(ownLayer).zIndex, 10) || 0;
+        const hasHigherForeign = Array.from(
+          document.querySelectorAll<HTMLElement>('[aria-modal="true"], .cc-feedback-backdrop'),
+        ).some((el) => {
+          if (el === ownLayer || el === panel || el.contains(panel) || panel.contains(el)) return false;
+          if (!isVisibleEl(el)) return false;
+          const elZ = Number.parseInt(window.getComputedStyle(el).zIndex, 10) || 0;
+          if (elZ > ownZ) return true;
+          if (elZ === ownZ) {
+            return Boolean(ownLayer.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+          }
+          return false;
+        });
+        return !hasHigherForeign;
+      }
+      if (!isTopmostModalContainer(panel)) return false;
+      const hasAnyHigherModal = Array.from(
+        document.querySelectorAll<HTMLElement>('[aria-modal="true"], .cc-feedback-backdrop'),
+      ).some((el) => {
+        if (el === panel || el.contains(panel) || panel.contains(el)) return false;
+        return isVisibleEl(el);
+      });
+      return !hasAnyHigherModal;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      const panel = pricingPanelRef.current;
+      if (!isPricingPanelTopmost(panel)) return;
+      const hasVisibleChildPopover = Array.from(
+        document.querySelectorAll<HTMLElement>(CHILD_DISMISSIBLE_POPOVER_SELECTOR),
+      ).some((pop) => isVisibleEl(pop));
+      if (hasVisibleChildPopover) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (pricingBusyRef.current) return;
+      deletePricingConfirm.disarm();
+      setPricingOpen(false);
+      restorePricingTriggerFocus();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pricingOpen, deletePricingConfirm.disarm, restorePricingTriggerFocus]);
+
   async function handleSavePricingOverride() {
+    if (pricingBusyRef.current) return;
     const pat = pricingPattern.trim();
     const inRaw = pricingInput.trim();
     const outRaw = pricingOutput.trim();
@@ -290,6 +451,7 @@ export function UsageAnalyticsPage({
       });
       return;
     }
+    pricingBusyRef.current = true;
     setPricingBusy(true);
     setPricingNotice(null);
     try {
@@ -308,23 +470,27 @@ export function UsageAnalyticsPage({
       setPricingCacheRead('');
       setPricingOutput('');
       setPricingNotice({ tone: 'green', text: `已保存「${pat}」自定义单价并刷新统计` });
-      await Promise.all([loadPricing(), fetchAnalytics(false)]);
+      await Promise.all([loadPricing({ manageBusy: false }), fetchAnalytics(false)]);
     } catch (err) {
       setPricingNotice({ tone: 'error', text: formatUiError(err, '保存自定义单价失败') });
     } finally {
+      pricingBusyRef.current = false;
       setPricingBusy(false);
     }
   }
 
   async function handleDeletePricingOverride(id: string) {
+    if (pricingBusyRef.current) return;
+    pricingBusyRef.current = true;
     setPricingBusy(true);
     try {
       await usageApi.deletePricing(id);
       setPricingNotice({ tone: 'green', text: '已删除自定义单价覆盖' });
-      await Promise.all([loadPricing(), fetchAnalytics(false)]);
+      await Promise.all([loadPricing({ manageBusy: false }), fetchAnalytics(false)]);
     } catch (err) {
       setPricingNotice({ tone: 'error', text: formatUiError(err, '删除失败') });
     } finally {
+      pricingBusyRef.current = false;
       setPricingBusy(false);
     }
   }
@@ -436,7 +602,7 @@ export function UsageAnalyticsPage({
             key: k,
             label: k,
             value: v,
-            color: HARNESS_COLORS[k] ?? 'var(--dim)',
+            color: HARNESS_COLORS[k] ?? 'var(--chart-s7)',
           }));
       }
       if (stackMode === 'orchestration') {
@@ -447,18 +613,63 @@ export function UsageAnalyticsPage({
             key: k,
             label: ORCHESTRATION_LABELS[k] ?? k,
             value: v,
-            color: ORCH_COLORS[k] ?? 'var(--dim)',
+            color: ORCH_COLORS[k] ?? 'var(--chart-s7)',
           }));
       }
       return [
-        { key: 'cacheRead', label: '缓存命中', value: pt.cacheReadTokens, color: 'var(--green)' },
-        { key: 'uncachedInput', label: '未缓存输入', value: pt.uncachedInputTokens, color: 'var(--blue)' },
-        { key: 'cacheWrite', label: '缓存写入', value: pt.cacheWriteTokens, color: 'var(--amber)' },
-        { key: 'output', label: '输出(含推理)', value: pt.outputTokens, color: 'var(--purple)' },
+        { key: 'cacheRead', label: '缓存命中', value: pt.cacheReadTokens, color: TOKEN_KIND_COLORS.cacheRead },
+        { key: 'uncachedInput', label: '未缓存输入', value: pt.uncachedInputTokens, color: TOKEN_KIND_COLORS.uncachedInput },
+        { key: 'cacheWrite', label: '缓存写入', value: pt.cacheWriteTokens, color: TOKEN_KIND_COLORS.cacheWrite },
+        { key: 'output', label: '输出(含推理)', value: pt.outputTokens, color: TOKEN_KIND_COLORS.output },
       ].filter((seg) => seg.value > 0);
     },
     [stackMode],
   );
+
+  const activeStackLegend = useMemo(() => {
+    if (!data || stackMode === 'token_kind') return [];
+    const sums = new Map<string, number>();
+    for (const pt of data.series) {
+      const map = stackMode === 'harness' ? pt.byHarness : pt.byOrchestration;
+      for (const [k, v] of Object.entries(map)) {
+        if (v > 0) {
+          sums.set(k, (sums.get(k) ?? 0) + v);
+        }
+      }
+    }
+    return Array.from(sums.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, value]) => ({
+        key: k,
+        label: stackMode === 'harness' ? k : (ORCHESTRATION_LABELS[k] ?? k),
+        value,
+        color:
+          stackMode === 'harness'
+            ? (HARNESS_COLORS[k] ?? 'var(--chart-s7)')
+            : (ORCH_COLORS[k] ?? 'var(--chart-s7)'),
+      }));
+  }, [data, stackMode]);
+
+  const handleBreakdownTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, current: BreakdownTab) => {
+    const idx = BREAKDOWN_TAB_ORDER.indexOf(current);
+    if (idx < 0) return;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') {
+      nextIdx = (idx + 1) % BREAKDOWN_TAB_ORDER.length;
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (idx - 1 + BREAKDOWN_TAB_ORDER.length) % BREAKDOWN_TAB_ORDER.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = BREAKDOWN_TAB_ORDER.length - 1;
+    }
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const nextKey = BREAKDOWN_TAB_ORDER[nextIdx]!;
+      setActiveTab(nextKey);
+      tabRefs.current[nextKey]?.focus();
+    }
+  };
 
   const hasCustomDateFilter = period === 'custom';
   const hasActiveFilters = Boolean(
@@ -485,15 +696,20 @@ export function UsageAnalyticsPage({
                   <span>5h / 周订阅额度</span>
                 </Button>
               )}
-              <Button
+              <button
+                ref={pricingToggleBtnRef}
                 type="button"
-                size="sm"
-                onClick={() => setPricingOpen((v) => !v)}
+                className="cc-btn cc-btn-sm"
+                disabled={pricingOpen && pricingBusy}
+                onClick={() => {
+                  if (pricingOpen && pricingBusyRef.current) return;
+                  setPricingOpen((v) => !v);
+                }}
                 aria-expanded={pricingOpen}
               >
                 <SlidersIcon size={13} />
                 <span>单价配置</span>
-              </Button>
+              </button>
               <Button type="button" size="sm" disabled={!data} onClick={handleExportCsv}>
                 <DownloadIcon size={13} />
                 <span>导出 CSV</span>
@@ -710,17 +926,29 @@ export function UsageAnalyticsPage({
             </Button>
           )}
 
+          {filtering && (
+            <span className="cc-usage-filtering-pill" role="status" aria-live="polite">
+              <span className="cc-btn-spinner" aria-hidden="true" />
+              <span>更新筛选中…</span>
+            </span>
+          )}
+
           {embedded && (
             <div className="cc-usage-actions" style={{ marginLeft: 'auto' }}>
-              <Button
+              <button
+                ref={pricingToggleBtnRef}
                 type="button"
-                size="sm"
+                className="cc-btn cc-btn-sm"
+                disabled={pricingOpen && pricingBusy}
                 aria-expanded={pricingOpen}
-                onClick={() => setPricingOpen((v) => !v)}
+                onClick={() => {
+                  if (pricingOpen && pricingBusyRef.current) return;
+                  setPricingOpen((v) => !v);
+                }}
               >
                 <SlidersIcon size={12} />
                 <span>单价</span>
-              </Button>
+              </button>
               <Button type="button" size="sm" disabled={!data} onClick={handleExportCsv}>
                 <span>CSV</span>
               </Button>
@@ -757,164 +985,196 @@ export function UsageAnalyticsPage({
 
       {/* Custom Model Pricing Overrides Panel */}
       {pricingOpen && (
-        <Card
-          title="模型单价与订阅折算配置 ($ USD / 1M Tokens)"
-          subtitle="自定义规则优先于渠道与内置公开参考价，保存后立即重算全部历史与当前统计"
-          action={
-            <button
-              type="button"
-              className="cc-mini-btn"
-              aria-label="关闭单价配置"
-              onClick={() => setPricingOpen(false)}
-            >
-              <CloseIcon size={12} />
-            </button>
-          }
+        <div
+          ref={pricingPanelRef}
+          className="cc-usage-pricing-panel"
+          data-escape-trap={pricingOpen ? 'true' : undefined}
         >
-          {pricingNotice && (
-            <Banner tone={pricingNotice.tone} onDismiss={() => setPricingNotice(null)}>
-              {pricingNotice.text}
-            </Banner>
-          )}
-          <form
-            className="cc-usage-pricing-grid"
-            noValidate
-            onKeyDown={(e) => {
-              if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
-                e.preventDefault();
-              }
-            }}
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleSavePricingOverride();
-            }}
+          <Card
+            title="模型单价与订阅折算配置 ($ USD / 1M Tokens)"
+            subtitle="自定义规则优先于渠道与内置公开参考价，保存后立即重算全部历史与当前统计"
+            action={
+              <button
+                type="button"
+                className="cc-mini-btn"
+                aria-label="关闭单价配置"
+                disabled={pricingBusy}
+                onClick={() => {
+                  if (pricingBusyRef.current) return;
+                  deletePricingConfirm.disarm();
+                  setPricingOpen(false);
+                  restorePricingTriggerFocus();
+                }}
+              >
+                <CloseIcon size={12} />
+              </button>
+            }
           >
-            <label className="cc-usage-pricing-field">
-              模型 ID / 前缀 *
-              <input
-                className="cc-input"
-                placeholder="如 gpt-6.2-sol"
-                value={pricingPattern}
-                onChange={(e) => setPricingPattern(e.target.value)}
-              />
-            </label>
-            <label className="cc-usage-pricing-field">
-              显示名
-              <input
-                className="cc-input"
-                placeholder="选填"
-                value={pricingDisplayName}
-                onChange={(e) => setPricingDisplayName(e.target.value)}
-              />
-            </label>
-            <label className="cc-usage-pricing-field">
-              输入 ($/1M) *
-              <input
-                className="cc-input mono"
-                type="number"
-                min="0"
-                step="any"
-                placeholder="2.5"
-                value={pricingInput}
-                onChange={(e) => setPricingInput(e.target.value)}
-              />
-            </label>
-            <label className="cc-usage-pricing-field">
-              缓存写 ($/1M)
-              <input
-                className="cc-input mono"
-                type="number"
-                min="0"
-                step="any"
-                placeholder="默认 1.25x"
-                value={pricingCacheWrite}
-                onChange={(e) => setPricingCacheWrite(e.target.value)}
-              />
-            </label>
-            <label className="cc-usage-pricing-field">
-              缓存读 ($/1M)
-              <input
-                className="cc-input mono"
-                type="number"
-                min="0"
-                step="any"
-                placeholder="默认 0.1x"
-                value={pricingCacheRead}
-                onChange={(e) => setPricingCacheRead(e.target.value)}
-              />
-            </label>
-            <label className="cc-usage-pricing-field">
-              输出 ($/1M) *
-              <input
-                className="cc-input mono"
-                type="number"
-                min="0"
-                step="any"
-                placeholder="10.0"
-                value={pricingOutput}
-                onChange={(e) => setPricingOutput(e.target.value)}
-              />
-            </label>
-            <Button
-              type="submit"
-              size="sm"
-              variant="primary"
-              loading={pricingBusy}
+            {pricingNotice && (
+              <Banner
+                tone={pricingNotice.tone}
+                onDismiss={() => setPricingNotice(null)}
+                action={
+                  pricingNotice.retryable ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={pricingBusy}
+                      onClick={() => void loadPricing()}
+                    >
+                      重试
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {pricingNotice.text}
+              </Banner>
+            )}
+            <form
+              className="cc-usage-pricing-grid"
+              noValidate
+              onKeyDown={(e) => {
+                if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                  e.preventDefault();
+                }
+              }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSavePricingOverride();
+              }}
             >
-              保存单价
-            </Button>
-          </form>
+              <label className="cc-usage-pricing-field">
+                模型 ID / 前缀 *
+                <input
+                  className="cc-input"
+                  placeholder="如 gpt-6.2-sol"
+                  value={pricingPattern}
+                  onChange={(e) => setPricingPattern(e.target.value)}
+                />
+              </label>
+              <label className="cc-usage-pricing-field">
+                显示名
+                <input
+                  className="cc-input"
+                  placeholder="选填"
+                  value={pricingDisplayName}
+                  onChange={(e) => setPricingDisplayName(e.target.value)}
+                />
+              </label>
+              <label className="cc-usage-pricing-field">
+                输入 ($/1M) *
+                <input
+                  className="cc-input mono"
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="2.5"
+                  value={pricingInput}
+                  onChange={(e) => setPricingInput(e.target.value)}
+                />
+              </label>
+              <label className="cc-usage-pricing-field">
+                缓存写 ($/1M)
+                <input
+                  className="cc-input mono"
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="默认 1.25x"
+                  value={pricingCacheWrite}
+                  onChange={(e) => setPricingCacheWrite(e.target.value)}
+                />
+              </label>
+              <label className="cc-usage-pricing-field">
+                缓存读 ($/1M)
+                <input
+                  className="cc-input mono"
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="默认 0.1x"
+                  value={pricingCacheRead}
+                  onChange={(e) => setPricingCacheRead(e.target.value)}
+                />
+              </label>
+              <label className="cc-usage-pricing-field">
+                输出 ($/1M) *
+                <input
+                  className="cc-input mono"
+                  type="number"
+                  min="0"
+                  step="any"
+                  placeholder="10.0"
+                  value={pricingOutput}
+                  onChange={(e) => setPricingOutput(e.target.value)}
+                />
+              </label>
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                loading={pricingBusy}
+              >
+                保存单价
+              </Button>
+            </form>
 
-          {pricingCatalog && pricingCatalog.overrides.length > 0 && (
-            <div style={{ display: 'grid', gap: 6, marginTop: 10 }}>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dim)' }}>已生效的自定义覆盖</div>
-              {pricingCatalog.overrides.map((ov) => (
-                <div key={ov.id} className="cc-usage-pricing-row">
-                  <div>
-                    <strong className="mono">{ov.modelPattern}</strong>
-                    {ov.displayName && ov.displayName !== ov.modelPattern && (
-                      <span style={{ color: 'var(--dim)', marginLeft: 6 }}>({ov.displayName})</span>
-                    )}
-                  </div>
-                  <div className="mono" style={{ color: 'var(--dim)' }}>
-                    In ${ov.inputPricePer1M} · CW ${ov.cacheWritePricePer1M} · CR ${ov.cacheReadPricePer1M} · Out ${ov.outputPricePer1M}
-                  </div>
-                  <button
-                    type="button"
-                    className="cc-mini-btn"
-                    disabled={pricingBusy}
-                    onClick={() => void handleDeletePricingOverride(ov.id)}
-                  >
-                    删除
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {pricingCatalog && (
-            <details style={{ marginTop: 10 }}>
-              <summary style={{ fontSize: 11.5, color: 'var(--dim)', cursor: 'pointer' }}>
-                查看内置公开 API 参考价表 ({pricingCatalog.publicPresets.length} 组主流模型)
-              </summary>
-              <div style={{ display: 'grid', gap: 4, marginTop: 6, fontSize: 11.5 }}>
-                {pricingCatalog.publicPresets.map((p) => (
-                  <div key={p.pattern} className="cc-usage-pricing-row">
-                    <span>
-                      <strong>{p.displayName}</strong>{' '}
-                      <span className="mono" style={{ color: 'var(--dim)' }}>
-                        ({p.pattern})
-                      </span>
-                    </span>
-                    <span className="mono" style={{ color: 'var(--dim)' }}>
-                      In ${p.inputPricePer1M} / CW ${p.cacheWritePricePer1M} / CR ${p.cacheReadPricePer1M} / Out ${p.outputPricePer1M}
-                    </span>
-                  </div>
-                ))}
+            {pricingCatalog && pricingCatalog.overrides.length > 0 && (
+              <div style={{ display: 'grid', gap: 6, marginTop: 10 }}>
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--dim)' }}>已生效的自定义覆盖</div>
+                {pricingCatalog.overrides.map((ov) => {
+                  const isArmed = deletePricingConfirm.armedKey === ov.id;
+                  return (
+                    <div key={ov.id} className="cc-usage-pricing-row">
+                      <div>
+                        <strong className="mono">{ov.modelPattern}</strong>
+                        {ov.displayName && ov.displayName !== ov.modelPattern && (
+                          <span style={{ color: 'var(--dim)', marginLeft: 6 }}>({ov.displayName})</span>
+                        )}
+                      </div>
+                      <div className="mono" style={{ color: 'var(--dim)' }}>
+                        In ${ov.inputPricePer1M} · CW ${ov.cacheWritePricePer1M} · CR ${ov.cacheReadPricePer1M} · Out ${ov.outputPricePer1M}
+                      </div>
+                      <button
+                        type="button"
+                        className={`cc-mini-btn${isArmed ? ' cc-usage-danger-armed' : ''}`}
+                        disabled={pricingBusy}
+                        onClick={() =>
+                          deletePricingConfirm.trigger(ov.id, () => void handleDeletePricingOverride(ov.id))
+                        }
+                      >
+                        {isArmed ? '确认删除？' : '删除'}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
-            </details>
-          )}
-        </Card>
+            )}
+
+            {pricingCatalog && (
+              <details style={{ marginTop: 10 }}>
+                <summary style={{ fontSize: 11.5, color: 'var(--dim)', cursor: 'pointer' }}>
+                  查看内置公开 API 参考价表 ({pricingCatalog.publicPresets.length} 组主流模型)
+                </summary>
+                <div style={{ display: 'grid', gap: 4, marginTop: 6, fontSize: 11.5 }}>
+                  {pricingCatalog.publicPresets.map((p) => (
+                    <div key={p.pattern} className="cc-usage-pricing-row">
+                      <span>
+                        <strong>{p.displayName}</strong>{' '}
+                        <span className="mono" style={{ color: 'var(--dim)' }}>
+                          ({p.pattern})
+                        </span>
+                      </span>
+                      <span className="mono" style={{ color: 'var(--dim)' }}>
+                        In ${p.inputPricePer1M} / CW ${p.cacheWritePricePer1M} / CR ${p.cacheReadPricePer1M} / Out ${p.outputPricePer1M}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
+          </Card>
+        </div>
       )}
 
       {initialLoading && !data ? (
@@ -928,7 +1188,7 @@ export function UsageAnalyticsPage({
           onAction={() => void fetchAnalytics(true)}
         />
       ) : (
-        <>
+        <div className={`cc-usage-content${filtering ? ' is-filtering' : ''}`} aria-busy={filtering || undefined}>
           {/* 4-Card Balanced KPI Grid (Zero Orphan Card on Desktop & Tablet) */}
           <div className="cc-usage-kpi-grid" aria-label="核心用量指标">
             <div className="cc-usage-kpi-card">
@@ -1013,6 +1273,7 @@ export function UsageAnalyticsPage({
                 <div className="v3-segmented" role="group" aria-label="图表堆叠方式">
                   <button
                     type="button"
+                    aria-pressed={stackMode === 'token_kind'}
                     className={stackMode === 'token_kind' ? 'active' : ''}
                     onClick={() => setStackMode('token_kind')}
                   >
@@ -1020,6 +1281,7 @@ export function UsageAnalyticsPage({
                   </button>
                   <button
                     type="button"
+                    aria-pressed={stackMode === 'harness'}
                     className={stackMode === 'harness' ? 'active' : ''}
                     onClick={() => setStackMode('harness')}
                   >
@@ -1027,6 +1289,7 @@ export function UsageAnalyticsPage({
                   </button>
                   <button
                     type="button"
+                    aria-pressed={stackMode === 'orchestration'}
                     className={stackMode === 'orchestration' ? 'active' : ''}
                     onClick={() => setStackMode('orchestration')}
                   >
@@ -1040,10 +1303,10 @@ export function UsageAnalyticsPage({
               <div className="cc-usage-prop-wrap">
                 <div className="cc-usage-prop-track" aria-label="Token 五维占比条">
                   {[
-                    { k: 'cr', v: data.totals.cacheReadTokens, c: 'var(--green)' },
-                    { k: 'ui', v: data.totals.uncachedInputTokens, c: 'var(--blue)' },
-                    { k: 'cw', v: data.totals.cacheWriteTokens, c: 'var(--amber)' },
-                    { k: 'out', v: data.totals.outputTokens, c: 'var(--purple)' },
+                    { k: 'cr', v: data.totals.cacheReadTokens, c: TOKEN_KIND_COLORS.cacheRead },
+                    { k: 'ui', v: data.totals.uncachedInputTokens, c: TOKEN_KIND_COLORS.uncachedInput },
+                    { k: 'cw', v: data.totals.cacheWriteTokens, c: TOKEN_KIND_COLORS.cacheWrite },
+                    { k: 'out', v: data.totals.outputTokens, c: TOKEN_KIND_COLORS.output },
                   ].map((seg) =>
                     seg.v > 0 ? (
                       <div
@@ -1058,19 +1321,19 @@ export function UsageAnalyticsPage({
                 </div>
                 <div className="cc-usage-legend mono">
                   <span className="cc-usage-legend-item">
-                    <i className="cc-usage-swatch" style={{ background: 'var(--green)' }} />
+                    <i className="cc-usage-swatch" style={{ background: TOKEN_KIND_COLORS.cacheRead }} />
                     缓存命中 {fmtCompactTokens(data.totals.cacheReadTokens)}
                   </span>
                   <span className="cc-usage-legend-item">
-                    <i className="cc-usage-swatch" style={{ background: 'var(--blue)' }} />
+                    <i className="cc-usage-swatch" style={{ background: TOKEN_KIND_COLORS.uncachedInput }} />
                     未缓存输入 {fmtCompactTokens(data.totals.uncachedInputTokens)}
                   </span>
                   <span className="cc-usage-legend-item">
-                    <i className="cc-usage-swatch" style={{ background: 'var(--amber)' }} />
+                    <i className="cc-usage-swatch" style={{ background: TOKEN_KIND_COLORS.cacheWrite }} />
                     缓存写入 {fmtCompactTokens(data.totals.cacheWriteTokens)}
                   </span>
                   <span className="cc-usage-legend-item">
-                    <i className="cc-usage-swatch" style={{ background: 'var(--purple)' }} />
+                    <i className="cc-usage-swatch" style={{ background: TOKEN_KIND_COLORS.output }} />
                     总输出 {fmtCompactTokens(data.totals.outputTokens)}
                     {data.totals.reasoningTokens > 0
                       ? `（含推理 ${fmtCompactTokens(data.totals.reasoningTokens)}）`
@@ -1082,8 +1345,19 @@ export function UsageAnalyticsPage({
 
             {data.series.length > 0 ? (
               <div style={{ display: 'grid', gap: 9 }}>
+                {stackMode !== 'token_kind' && activeStackLegend.length > 0 && (
+                  <div className="cc-usage-legend cc-usage-stack-legend mono" aria-label="堆叠序列图例">
+                    {activeStackLegend.map((item) => (
+                      <span key={item.key} className="cc-usage-legend-item">
+                        <i className="cc-usage-swatch" style={{ background: item.color }} />
+                        {item.label} {fmtCompactTokens(item.value)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
                 <div
-                  role="img"
+                  role="group"
                   aria-label="Token 消耗时间趋势图"
                   className={`cc-usage-bars-stage ${data.series.length > 24 ? 'is-dense' : ''}`}
                 >
@@ -1095,9 +1369,11 @@ export function UsageAnalyticsPage({
                       <button
                         key={pt.bucket}
                         type="button"
+                        aria-pressed={isFocused}
+                        aria-label={`${pt.label}，总计 ${pt.totalTokens.toLocaleString()} tokens，${pt.turns} 轮`}
+                        onClick={() => setHoveredBucket(pt.bucket)}
                         onMouseEnter={() => setHoveredBucket(pt.bucket)}
                         onFocus={() => setHoveredBucket(pt.bucket)}
-                        title={`${pt.label} · 总计 ${pt.totalTokens.toLocaleString()} tok · ${pt.turns} 轮`}
                         className={`cc-usage-bar-col ${isFocused ? 'is-focused' : hoveredBucket ? 'is-dimmed' : ''}`}
                       >
                         <div className="cc-usage-bar-stack" style={{ height: `${barHeightPct}%` }}>
@@ -1118,7 +1394,7 @@ export function UsageAnalyticsPage({
                 </div>
 
                 {activePoint && (
-                  <div className="cc-usage-bucket-bar mono">
+                  <div className="cc-usage-bucket-bar mono" aria-live="polite">
                     <strong style={{ color: 'var(--ink)' }}>{activePoint.label}</strong>
                     <div className="cc-usage-bucket-chips">
                       <span>总计 {fmtCompactTokens(activePoint.totalTokens)}</span>
@@ -1160,11 +1436,18 @@ export function UsageAnalyticsPage({
                 ).map(([tabKey, tabLabel, count]) => (
                   <button
                     key={tabKey}
+                    ref={(el) => {
+                      tabRefs.current[tabKey] = el;
+                    }}
+                    id={`${tabsBaseId}-tab-${tabKey}`}
                     type="button"
                     role="tab"
+                    tabIndex={activeTab === tabKey ? 0 : -1}
                     aria-selected={activeTab === tabKey}
+                    aria-controls={`${tabsBaseId}-panel-${tabKey}`}
                     className={`cc-usage-dim-tab ${activeTab === tabKey ? 'active' : ''}`}
                     onClick={() => setActiveTab(tabKey)}
+                    onKeyDown={(e) => handleBreakdownTabKeyDown(e, tabKey)}
                   >
                     <span>{tabLabel}</span>
                     {count !== null && <span className="cc-usage-dim-tab-count mono">{count}</span>}
@@ -1172,6 +1455,13 @@ export function UsageAnalyticsPage({
                 ))}
               </div>
             </div>
+
+            <div
+              role="tabpanel"
+              id={`${tabsBaseId}-panel-${activeTab}`}
+              aria-labelledby={`${tabsBaseId}-tab-${activeTab}`}
+              className="cc-usage-tabpanel"
+            >
 
             {activeTab === 'harness_channel' && (
               <div className="cc-usage-section-stack">
@@ -1265,13 +1555,13 @@ export function UsageAnalyticsPage({
 
                             <div className="cc-usage-cost-stack mono">
                               {isZero ? (
-                                <span style={{ color: 'var(--quiet)' }}>$0.00</span>
+                                <span className="cc-usage-cost-zero">$0.00</span>
                               ) : row.billingKind === 'byok_api' ? (
-                                <span style={{ color: 'var(--blue)', fontWeight: 600 }}>
+                                <span className="cc-usage-cost-byok">
                                   实付 {fmtUsd(row.actualCostUsd)}
                                 </span>
                               ) : (
-                                <span style={{ color: 'var(--purple)', fontWeight: 600 }}>
+                                <span className="cc-usage-cost-sub">
                                   等价 {fmtUsd(row.subscriptionEquivalentUsd)}
                                 </span>
                               )}
@@ -1326,7 +1616,7 @@ export function UsageAnalyticsPage({
                                       className="cc-usage-share-fill"
                                       style={{
                                         width: `${Math.max(2, share)}%`,
-                                        background: HARNESS_COLORS[row.harness] ?? 'var(--blue)',
+                                        background: HARNESS_COLORS[row.harness] ?? 'var(--chart-s2)',
                                       }}
                                     />
                                   </div>
@@ -1347,17 +1637,7 @@ export function UsageAnalyticsPage({
                               )}
                             </div>
                             <div className="cc-usage-cost-stack mono">
-                              {row.actualCostUsd > 0 && (
-                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
-                              )}
-                              {row.subscriptionEquivalentUsd > 0 && (
-                                <span style={{ color: 'var(--purple)' }}>
-                                  等价 {fmtUsd(row.subscriptionEquivalentUsd)}
-                                </span>
-                              )}
-                              {row.actualCostUsd <= 0 && row.subscriptionEquivalentUsd <= 0 && (
-                                <span style={{ color: 'var(--quiet)' }}>$0.00</span>
-                              )}
+                              {renderDualTrackCost(row.actualCostUsd, row.subscriptionEquivalentUsd)}
                             </div>
                             <span
                               className="cc-usage-cell-right mono"
@@ -1419,11 +1699,7 @@ export function UsageAnalyticsPage({
                             {row.reasoningTokens > 0 && <span>思 {row.reasoningSharePercent.toFixed(0)}%</span>}
                           </div>
                           <div className="cc-usage-cost-stack mono">
-                            {row.actualCostUsd > 0 ? (
-                              <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
-                            ) : (
-                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
-                            )}
+                            {renderDualTrackCost(row.actualCostUsd, row.subscriptionEquivalentUsd)}
                           </div>
                         </div>
                       );
@@ -1476,10 +1752,7 @@ export function UsageAnalyticsPage({
                               <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
                             </div>
                             <div className="cc-usage-cost-stack mono">
-                              {row.actualCostUsd > 0 && (
-                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
-                              )}
-                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                              {renderDualTrackCost(row.actualCostUsd, row.subscriptionEquivalentUsd)}
                             </div>
                           </div>
                         );
@@ -1528,10 +1801,7 @@ export function UsageAnalyticsPage({
                               <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
                             </div>
                             <div className="cc-usage-cost-stack mono">
-                              {row.actualCostUsd > 0 && (
-                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
-                              )}
-                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                              {renderDualTrackCost(row.actualCostUsd, row.subscriptionEquivalentUsd)}
                             </div>
                           </div>
                         );
@@ -1567,7 +1837,7 @@ export function UsageAnalyticsPage({
                             <div className="cc-usage-ident-main">
                               <i
                                 className="cc-usage-swatch"
-                                style={{ background: ORCH_COLORS[row.source] ?? 'var(--dim)' }}
+                                style={{ background: ORCH_COLORS[row.source] ?? 'var(--chart-s7)' }}
                               />
                               <span className="cc-usage-ident-name">
                                 {ORCHESTRATION_LABELS[row.source] ?? row.source}
@@ -1586,7 +1856,7 @@ export function UsageAnalyticsPage({
                                   className="cc-usage-share-fill"
                                   style={{
                                     width: `${Math.max(2, share)}%`,
-                                    background: ORCH_COLORS[row.source] ?? 'var(--blue)',
+                                    background: ORCH_COLORS[row.source] ?? 'var(--chart-s2)',
                                   }}
                                 />
                               </div>
@@ -1596,10 +1866,7 @@ export function UsageAnalyticsPage({
                               <span>Out {fmtCompactTokens(row.outputTokens)}</span>
                             </div>
                             <div className="cc-usage-cost-stack mono">
-                              {row.actualCostUsd > 0 && (
-                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
-                              )}
-                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                              {renderDualTrackCost(row.actualCostUsd, row.subscriptionEquivalentUsd)}
                             </div>
                           </div>
                         );
@@ -1646,10 +1913,7 @@ export function UsageAnalyticsPage({
                               <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(1)}%</span>
                             </div>
                             <div className="cc-usage-cost-stack mono">
-                              {row.actualCostUsd > 0 && (
-                                <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
-                              )}
-                              <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
+                              {renderDualTrackCost(row.actualCostUsd, row.subscriptionEquivalentUsd)}
                             </div>
                           </div>
                         );
@@ -1700,11 +1964,7 @@ export function UsageAnalyticsPage({
                           <span style={{ color: 'var(--green)' }}>缓 {row.cacheHitRate.toFixed(0)}%</span>
                         </div>
                         <div className="cc-usage-cost-stack mono">
-                          {row.actualCostUsd > 0 ? (
-                            <span style={{ color: 'var(--blue)' }}>实付 {fmtUsd(row.actualCostUsd)}</span>
-                          ) : (
-                            <span style={{ color: 'var(--purple)' }}>等价 {fmtUsd(row.subscriptionEquivalentUsd)}</span>
-                          )}
+                          {renderDualTrackCost(row.actualCostUsd, row.subscriptionEquivalentUsd)}
                         </div>
                         <div className="cc-usage-cell-right">
                           <Button type="button" size="sm" onClick={() => onOpenTask(row.taskId)}>
@@ -1719,8 +1979,9 @@ export function UsageAnalyticsPage({
                 )}
               </div>
             )}
+            </div>
           </Card>
-        </>
+        </div>
       )}
     </div>
   );

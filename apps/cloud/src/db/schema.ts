@@ -1156,6 +1156,12 @@ export interface BacklogDrainState {
   active: boolean;
   mode: BacklogDrainMode;
   maxConcurrency: number;
+  /** Number of findings merged into 1 single-worktree Mega-Batch round (default 50). */
+  batchSize?: number;
+  /** Planned serial round count computed at launch/tick (e.g. ceil(238 / 50) = 5). */
+  totalPlannedBatches?: number;
+  /** 1-based serial round index currently running or most recently launched. */
+  currentBatchIndex?: number;
   startedAt: string | null;
   startedBy: string | null;
   initialEligibleCount: number;

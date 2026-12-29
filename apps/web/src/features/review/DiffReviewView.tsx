@@ -1,5 +1,5 @@
 import type { GitDiffFile } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState, type TouchEvent as ReactTouchEvent } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type TouchEvent as ReactTouchEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { tasksApi, type DiffCommentItem, type TaskItem } from '../../lib/api';
 import { CheckIcon, CloseIcon, RefreshIcon, SearchIcon } from '../../components/ui/icons';
@@ -7,6 +7,7 @@ import { Badge, Banner, Button, Card, FieldHint, StatePanel } from '../../compon
 import { ConfirmModal, useConfirmArm } from '../../components/ui/ConfirmArm';
 import { isNoiseDiffFile, normalizeLineRange } from '../workbench/RightInspectorDock';
 import {
+  acquireModelSheetBodyLock,
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
@@ -15,9 +16,51 @@ import {
 } from '../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
-import { useModalFocus } from '../../lib/useModalFocus';
+import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
 
 const MAX_DIFF_LINES_INITIAL = 1500;
+
+const DIFF_OVERLAY_LAYER_SELECTOR = [
+  '.v3-modal-backdrop',
+  '.v3-approval-sheet-backdrop',
+  '.v3-confirm-modal-backdrop',
+  '.v3-takeover-backdrop',
+  '.v3-switch-preflight-backdrop',
+  '.cc-ap-backdrop',
+  '.v3-jump-backdrop',
+  '.v3-shortcuts-backdrop',
+  '.v3-text-modal-backdrop',
+  '.cc-lightbox-backdrop',
+  '.cc-feedback-lightbox',
+  '.cc-feedback-backdrop',
+  '.v4-quota-info-sheet-backdrop',
+  '.v5-mobile-control-sheet',
+  '.v3-stash-popover.is-mobile-sheet',
+  '.v3-mobile-sheet-backdrop',
+  '.v3-model-sheet-backdrop',
+].join(', ');
+
+function isVisibleOverlayElement(el: Element): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.getAttribute('aria-hidden') === 'true') return false;
+  const style = window.getComputedStyle(el);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+function isBlockedByHigherOverlay(rootEl: HTMLElement | null): boolean {
+  if (!rootEl || typeof document === 'undefined' || typeof window === 'undefined') return false;
+  const feedbackBackdrops = Array.from(document.querySelectorAll('.cc-feedback-backdrop')).filter(
+    isVisibleOverlayElement,
+  );
+  if (feedbackBackdrops.some((el) => !el.contains(rootEl))) return true;
+  const ownLayer = rootEl.closest(DIFF_OVERLAY_LAYER_SELECTOR);
+  const visibleLayers = Array.from(document.querySelectorAll(DIFF_OVERLAY_LAYER_SELECTOR)).filter(
+    isVisibleOverlayElement,
+  );
+  if (visibleLayers.length === 0) return false;
+  if (!ownLayer) return true;
+  return !isTopmostModalContainer(rootEl);
+}
 
 type SplitDiffPair = {
   left: GitDiffFile['lines'][number] | null;
@@ -112,8 +155,13 @@ export function DiffReviewView({
     fromCompactTree: boolean;
   } | null>(null);
   const loadSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
+  const busyRef = useRef(false);
+  const taskIdRef = useRef(task.id);
+  taskIdRef.current = task.id;
   const hasLoadedOnceRef = useRef(false);
   hasLoadedOnceRef.current = hasLoadedOnce;
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const mergeConfirm = useConfirmArm(3500);
   const prCloseConfirm = useConfirmArm(3500);
   const draftCancelConfirm = useConfirmArm(3000);
@@ -141,17 +189,22 @@ export function DiffReviewView({
 
   const isPrDirty = prDraftOpen && `${prTitle}\n${prBody}` !== prInitialSnapshot;
 
-  function requestClosePrModal() {
-    if (busy) return;
+  function requestClosePrModal(): boolean {
+    if (busy || busyRef.current) return false;
     if (isPrDirty) {
-      prCloseConfirm.trigger(() => {
-        setPrDraftOpen(false);
-        setPrError(null);
-      });
-      return;
+      if (!prCloseConfirm.armed) {
+        prCloseConfirm.arm();
+        return false;
+      }
+      prCloseConfirm.disarm();
+      setPrDraftOpen(false);
+      setPrError(null);
+      return true;
     }
+    prCloseConfirm.disarm();
     setPrDraftOpen(false);
     setPrError(null);
+    return true;
   }
 
   useBackDismiss(prDraftOpen, requestClosePrModal, 'diff-pr-modal');
@@ -162,12 +215,13 @@ export function DiffReviewView({
     onClose: requestClosePrModal,
   });
 
-  function cancelPendingFileSwitch() {
-    if (busy) return;
+  function cancelPendingFileSwitch(): boolean {
+    if (busy || busyRef.current) return false;
     setPendingFileSwitch(null);
     window.requestAnimationFrame(() => {
       draftTextareaRef.current?.focus();
     });
+    return true;
   }
 
   useBackDismiss(pendingFileSwitch !== null, cancelPendingFileSwitch, 'diff-draft-guard-modal');
@@ -180,7 +234,7 @@ export function DiffReviewView({
 
   useEffect(() => {
     if (pendingFileSwitch === null) return;
-    const cleanups: Array<() => void> = [];
+    const cleanups: Array<() => void> = [acquireModelSheetBodyLock()];
     if (draftGuardBackdropRef.current) {
       cleanups.push(attachBackdropTouchLock(draftGuardBackdropRef.current));
     }
@@ -191,20 +245,10 @@ export function DiffReviewView({
         }),
       );
     }
-    const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!busy) cancelPendingFileSwitch();
-      }
-    };
-    window.addEventListener('keydown', onKeyCapture, true);
     return () => {
-      window.removeEventListener('keydown', onKeyCapture, true);
       for (const fn of cleanups) fn();
     };
-  }, [pendingFileSwitch !== null, busy]);
+  }, [pendingFileSwitch !== null]);
 
   useEffect(() => {
     if ((error || notice) && bannerAnchorRef.current) {
@@ -214,10 +258,14 @@ export function DiffReviewView({
 
   useEffect(() => {
     if (!prDraftOpen) return;
-    const cleanups: Array<() => void> = [];
+    const cleanups: Array<() => void> = [acquireModelSheetBodyLock()];
     if (prBackdropRef.current) cleanups.push(attachBackdropTouchLock(prBackdropRef.current));
     if (prCardRef.current) {
-      cleanups.push(attachTouchScrollGuard(prCardRef.current, { allowSelfVerticalScroll: true }));
+      cleanups.push(
+        attachTouchScrollGuard(prCardRef.current, {
+          verticalScrollSelectors: ['.v3-pr-modal-body'],
+        }),
+      );
     }
     return () => {
       for (const fn of cleanups) fn();
@@ -268,6 +316,9 @@ export function DiffReviewView({
   }
 
   useEffect(() => {
+    actionSeqRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
     setFiles([]);
     setTotals({ add: 0, del: 0 });
     setHasLoadedOnce(false);
@@ -283,6 +334,14 @@ export function DiffReviewView({
     setSelectedIdx(0);
     setPendingFileSwitch(null);
     setTreeOpen(false);
+    setPrDraftOpen(false);
+    setPrTitle('');
+    setPrBody('');
+    setPrInitialSnapshot('');
+    setPrError(null);
+    setDiscardModalOpen(false);
+    mergeConfirm.disarm();
+    prCloseConfirm.disarm();
     clearDraftState();
     void loadDiff();
   }, [task.id]);
@@ -385,6 +444,7 @@ export function DiffReviewView({
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (prDraftOpen || discardModalOpen || pendingFileSwitch !== null) return;
+      if (isBlockedByHigherOverlay(rootRef.current)) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         if (isCompactTree) setTreeOpen(true);
@@ -395,8 +455,17 @@ export function DiffReviewView({
         return;
       }
       if (e.altKey && !e.metaKey && !e.ctrlKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
-        const tag = document.activeElement?.tagName;
-        if (tag === 'TEXTAREA' || tag === 'INPUT') return;
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          (active.tagName === 'TEXTAREA' ||
+            active.tagName === 'INPUT' ||
+            active.tagName === 'SELECT' ||
+            active.isContentEditable ||
+            Boolean(active.closest('[contenteditable="true"]')))
+        ) {
+          return;
+        }
         if (filteredFiles.length <= 1) return;
         e.preventDefault();
         const nextIdx =
@@ -461,12 +530,15 @@ export function DiffReviewView({
   }, [files, comments]);
 
   async function handleSaveComment(): Promise<boolean> {
-    if (!draftLine || !draftText.trim()) return false;
+    if (!draftLine || !draftText.trim() || busyRef.current) return false;
+    const reqTaskId = task.id;
+    const seq = ++actionSeqRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await tasksApi.addComment(task.id, {
+      await tasksApi.addComment(reqTaskId, {
         filePath: draftLine.filePath,
         lineNumber: draftLine.lineNumber,
         ...(draftLine.endLine && draftLine.endLine > draftLine.lineNumber
@@ -475,24 +547,32 @@ export function DiffReviewView({
         side: draftLine.side,
         body: draftText.trim(),
       });
+      if (taskIdRef.current !== reqTaskId) return false;
       clearDraftState();
       setNotice('已保存行内批注，可继续添加或点击底部「发回批注」打包提交');
       try {
         await onRefresh();
       } catch {
-        setNotice('已保存行内批注，但刷新批注列表失败，请稍后点击刷新');
+        if (taskIdRef.current === reqTaskId) {
+          setNotice('已保存行内批注，但刷新批注列表失败，请稍后点击刷新');
+        }
       }
       return true;
     } catch (err) {
-      setError(formatUiError(err, '添加批注失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '添加批注失败'));
+      }
       return false;
     } finally {
-      setBusy(false);
+      if (actionSeqRef.current === seq) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
   function commitPendingSwitch(discard: boolean) {
-    if (!pendingFileSwitch || busy) return;
+    if (!pendingFileSwitch || busy || busyRef.current) return;
     const target = pendingFileSwitch;
     setPendingFileSwitch(null);
     if (discard) clearDraftState();
@@ -501,7 +581,7 @@ export function DiffReviewView({
   }
 
   async function saveDraftAndSwitchFile() {
-    if (!pendingFileSwitch || busy) return;
+    if (!pendingFileSwitch || busy || busyRef.current) return;
     const target = pendingFileSwitch;
     const ok = await handleSaveComment();
     setPendingFileSwitch(null);
@@ -511,83 +591,152 @@ export function DiffReviewView({
   }
 
   async function handleSendComments() {
+    if (busyRef.current) return;
+    const reqTaskId = task.id;
+    const harness = task.harness;
+    const seq = ++actionSeqRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await tasksApi.sendComments(task.id);
-      setNotice(`已打包 ${res.sentCount} 条行内评论发回 ${task.harness} 继续修改`);
-      await onRefresh();
+      const res = await tasksApi.sendComments(reqTaskId);
+      if (taskIdRef.current !== reqTaskId) return;
+      setNotice(`已打包 ${res.sentCount} 条行内评论发回 ${harness} 继续修改`);
+      try {
+        await onRefresh();
+      } catch {
+        if (taskIdRef.current === reqTaskId) {
+          setNotice(`已打包 ${res.sentCount} 条行内评论发回 ${harness}，但刷新详情失败，请稍后点击刷新`);
+        }
+      }
     } catch (err) {
-      setError(formatUiError(err, '发送批注失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '发送批注失败'));
+      }
     } finally {
-      setBusy(false);
+      if (actionSeqRef.current === seq) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
   async function handleOpenPrDraft() {
+    if (busyRef.current) return;
+    const reqTaskId = task.id;
+    const seq = ++actionSeqRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setPrError(null);
     try {
-      const draft = await tasksApi.draftPr(task.id);
+      const draft = await tasksApi.draftPr(reqTaskId);
+      if (taskIdRef.current !== reqTaskId) return;
       setPrTitle(draft.title);
       setPrBody(draft.body);
       setPrInitialSnapshot(`${draft.title}\n${draft.body}`);
       prCloseConfirm.disarm();
       setPrDraftOpen(true);
     } catch (err) {
-      setError(formatUiError(err, '生成 PR 草稿失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '生成 PR 草稿失败'));
+      }
     } finally {
-      setBusy(false);
+      if (actionSeqRef.current === seq) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
   async function handleCreatePr() {
-    if (!prTitle.trim()) return;
+    if (!prTitle.trim() || busyRef.current) return;
+    const reqTaskId = task.id;
+    const seq = ++actionSeqRef.current;
+    busyRef.current = true;
     setBusy(true);
     setPrError(null);
     setNotice(null);
     try {
-      const res = await tasksApi.createPr(task.id, {
+      const res = await tasksApi.createPr(reqTaskId, {
         title: prTitle.trim(),
         body: prBody,
       });
+      if (taskIdRef.current !== reqTaskId) return;
       setPrDraftOpen(false);
       setNotice(`已推送分支并创建 PR #${res.number}：${res.url}`);
-      await onRefresh();
+      try {
+        await onRefresh();
+      } catch {
+        if (taskIdRef.current === reqTaskId) {
+          setNotice(`已推送分支并创建 PR #${res.number}：${res.url}（刷新状态失败，请稍后刷新）`);
+        }
+      }
     } catch (err) {
-      setPrError(formatUiError(err, '推送并创建 PR 失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setPrError(formatUiError(err, '推送并创建 PR 失败'));
+      }
     } finally {
-      setBusy(false);
+      if (actionSeqRef.current === seq) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
   async function handleFinish(action: 'merge' | 'discard' | 'commit') {
+    if (busyRef.current) return;
+    const reqTaskId = task.id;
+    const branchName = task.branchName;
+    const baseBranch = task.baseBranch;
+    const seq = ++actionSeqRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await tasksApi.finish(task.id, action);
-      setNotice(
+      await tasksApi.finish(reqTaskId, action);
+      if (taskIdRef.current !== reqTaskId) return;
+      const baseMsg =
         action === 'merge'
-          ? `已合并 ${task.branchName} 到 ${task.baseBranch} 并清理 worktree`
+          ? `已合并 ${branchName} 到 ${baseBranch} 并清理 worktree`
           : action === 'discard'
             ? '已丢弃变更并清理 worktree'
-            : '已提交 worktree 变更',
-      );
+            : '已提交 worktree 变更';
+      setNotice(baseMsg);
       if (action === 'discard') {
         setFiles([]);
         setTotals({ add: 0, del: 0 });
-        await onRefresh();
+        try {
+          await onRefresh();
+        } catch {
+          if (taskIdRef.current === reqTaskId) {
+            setNotice(`${baseMsg}，但刷新任务列表失败，请稍后刷新`);
+          }
+        }
       } else {
-        await onRefresh();
+        let refreshFailed = false;
+        try {
+          await onRefresh();
+        } catch {
+          refreshFailed = true;
+        }
+        if (taskIdRef.current !== reqTaskId) return;
         await loadDiff();
+        if (refreshFailed && taskIdRef.current === reqTaskId) {
+          setNotice(`${baseMsg}，但刷新任务详情失败，请稍后刷新`);
+        }
       }
     } catch (err) {
-      setError(formatUiError(err, '收尾操作失败'));
+      if (taskIdRef.current === reqTaskId) {
+        setError(formatUiError(err, '收尾操作失败'));
+      }
     } finally {
-      setBusy(false);
+      if (actionSeqRef.current === seq) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   }
 
@@ -766,7 +915,7 @@ export function DiffReviewView({
     pendingFileSwitch !== null ? (filteredFiles[pendingFileSwitch.idx] ?? null) : null;
 
   return (
-    <div className="cc-diff-review-root" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, minWidth: 0 }}>
+    <div ref={rootRef} className="cc-diff-review-root" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, minWidth: 0 }}>
       <div className="cc-diff-review-head">
         <div className="cc-diff-review-title-col">
           <div className="cc-diff-review-title-row">
@@ -811,10 +960,11 @@ export function DiffReviewView({
             </button>
           )}
           {!isNarrowSplit && (
-            <div className="cc-segment cc-diff-mode-seg">
+            <div className="cc-segment cc-diff-mode-seg" role="group" aria-label="Diff 展示模式">
               <button
                 type="button"
                 className={effectiveMode === 'unified' ? 'active' : ''}
+                aria-pressed={effectiveMode === 'unified'}
                 onClick={() => setMode('unified')}
               >
                 统一
@@ -822,6 +972,7 @@ export function DiffReviewView({
               <button
                 type="button"
                 className={effectiveMode === 'split' ? 'active' : ''}
+                aria-pressed={effectiveMode === 'split'}
                 onClick={() => setMode('split')}
               >
                 分栏
@@ -980,7 +1131,7 @@ export function DiffReviewView({
                     <button
                       type="button"
                       className="cc-mini-btn"
-                      title="上一文件 (⌥↑)"
+                      title={`上一文件 (${formatShortcutForOs('⌥↑')})`}
                       onClick={() =>
                         requestSelectFile((selectedIdx - 1 + filteredFiles.length) % filteredFiles.length)
                       }
@@ -990,7 +1141,7 @@ export function DiffReviewView({
                     <button
                       type="button"
                       className="cc-mini-btn"
-                      title="下一文件 (⌥↓)"
+                      title={`下一文件 (${formatShortcutForOs('⌥↓')})`}
                       onClick={() => requestSelectFile((selectedIdx + 1) % filteredFiles.length)}
                     >
                       ↓ 下一
@@ -1061,6 +1212,7 @@ export function DiffReviewView({
                   <button
                     type="button"
                     className={`v3-diff-viewed-btn ${viewedFiles[activeFile.path] ? 'active' : ''}`}
+                    aria-pressed={Boolean(viewedFiles[activeFile.path])}
                     onClick={() => {
                       const nextVal = !viewedFiles[activeFile.path];
                       setViewedFiles((prev) => ({ ...prev, [activeFile.path]: nextVal }));
@@ -1174,6 +1326,24 @@ export function DiffReviewView({
                       rightLine && rightLine.newLine > 0
                         ? commentsByAnchorKey.get(`${activeFile.path}::new::${rightLine.newLine}`) ?? []
                         : [];
+                    const leftInSelectedRange = Boolean(
+                      leftLine &&
+                        leftLine.oldLine > 0 &&
+                        draftLine &&
+                        draftLine.filePath === activeFile.path &&
+                        draftLine.side === 'old' &&
+                        leftLine.oldLine >= draftLine.lineNumber &&
+                        leftLine.oldLine <= (anchorEnd ?? draftLine.lineNumber),
+                    );
+                    const rightInSelectedRange = Boolean(
+                      rightLine &&
+                        rightLine.newLine > 0 &&
+                        draftLine &&
+                        draftLine.filePath === activeFile.path &&
+                        draftLine.side === 'new' &&
+                        rightLine.newLine >= draftLine.lineNumber &&
+                        rightLine.newLine <= (anchorEnd ?? draftLine.lineNumber),
+                    );
                     const isLeftDraft = Boolean(
                       leftLine &&
                         draftLine &&
@@ -1193,8 +1363,15 @@ export function DiffReviewView({
                         <div className="cc-diff-split-cell">
                           {leftLine ? (
                             <div
-                              className={`cc-diff-row ${leftLine.kind}`}
+                              className={`cc-diff-row ${leftLine.kind} ${leftInSelectedRange ? 'v3-diff-row-selected' : ''}`}
                               onClick={(e) => handleRowClickComment(e, activeFile.path, leftLine.oldLine, 'old')}
+                              onTouchStart={(e) => leftLine.oldLine > 0 && startLongPress(e, activeFile.path, leftLine.oldLine, 'old')}
+                              onTouchMove={handleLongPressMove}
+                              onTouchEnd={cancelLongPress}
+                              onTouchCancel={cancelLongPress}
+                              onContextMenu={(e) => {
+                                if (!isFinePointerDevice()) e.preventDefault();
+                              }}
                             >
                               <span className="cc-diff-ln">{leftLine.oldLine || ''}</span>
                               <span className="cc-diff-sig">{leftLine.kind === 'del' ? '−' : ' '}</span>
@@ -1235,8 +1412,15 @@ export function DiffReviewView({
                         <div className="cc-diff-split-cell">
                           {rightLine ? (
                             <div
-                              className={`cc-diff-row ${rightLine.kind}`}
+                              className={`cc-diff-row ${rightLine.kind} ${rightInSelectedRange ? 'v3-diff-row-selected' : ''}`}
                               onClick={(e) => handleRowClickComment(e, activeFile.path, rightLine.newLine, 'new')}
+                              onTouchStart={(e) => rightLine.newLine > 0 && startLongPress(e, activeFile.path, rightLine.newLine, 'new')}
+                              onTouchMove={handleLongPressMove}
+                              onTouchEnd={cancelLongPress}
+                              onTouchCancel={cancelLongPress}
+                              onContextMenu={(e) => {
+                                if (!isFinePointerDevice()) e.preventDefault();
+                              }}
                             >
                               <span className="cc-diff-ln">{rightLine.newLine || ''}</span>
                               <span className="cc-diff-sig">{rightLine.kind === 'add' ? '+' : ' '}</span>
@@ -1300,7 +1484,7 @@ export function DiffReviewView({
                         anchorEnd === lineNum,
                     );
                     return (
-                      <div key={i}>
+                      <Fragment key={i}>
                         <div
                           className={`cc-diff-row ${line.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
                           onClick={(e) => handleRowClickComment(e, activeFile.path, lineNum, side)}
@@ -1354,7 +1538,7 @@ export function DiffReviewView({
                             <p style={{ margin: '4px 0 0', color: 'var(--text)' }}>{cm.body}</p>
                           </div>
                         ))}
-                      </div>
+                      </Fragment>
                     );
                   })
                 )}
@@ -1561,7 +1745,7 @@ export function DiffReviewView({
           role="dialog"
           aria-modal="true"
           aria-label="创建 GitHub Pull Request"
-          className="v3-modal-backdrop"
+          className="v3-modal-backdrop v3-pr-modal-backdrop"
           style={{ zIndex: 130 }}
           onClick={(e) => {
             if (e.target === e.currentTarget && !busy) requestClosePrModal();
@@ -1586,61 +1770,74 @@ export function DiffReviewView({
                 <CloseIcon size={15} />
               </button>
             </div>
-            <div className="v3-pr-modal-body">
-              {prError && (
-                <Banner tone="error" onDismiss={() => setPrError(null)}>
-                  {prError}
-                </Banner>
-              )}
-              <label className="cc-field">
-                <span className="cc-label">PR 标题</span>
-                <input
-                  className="cc-input"
-                  value={prTitle}
+            <form
+              noValidate
+              className="v3-pr-modal-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreatePr();
+              }}
+            >
+              <div className="v3-pr-modal-body">
+                {prError && (
+                  <Banner tone="error" onDismiss={() => setPrError(null)}>
+                    {prError}
+                  </Banner>
+                )}
+                <label className="cc-field">
+                  <span className="cc-label">PR 标题</span>
+                  <input
+                    className="cc-input"
+                    value={prTitle}
+                    disabled={busy}
+                    onKeyDown={(e) => {
+                      if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                        e.preventDefault();
+                      }
+                    }}
+                    onChange={(e) => {
+                      setPrTitle(e.target.value);
+                      if (prCloseConfirm.armed) prCloseConfirm.disarm();
+                    }}
+                  />
+                  {!prTitle.trim() && <FieldHint tone="error">请填写 PR 标题后再创建</FieldHint>}
+                </label>
+                <label className="cc-field">
+                  <span className="cc-label">PR 描述（已依据任务目标与实际 Diff 自动草拟，可编辑）</span>
+                  <textarea
+                    className="cc-input mono"
+                    disabled={busy}
+                    style={{ minHeight: 160, padding: 10, resize: 'vertical' }}
+                    value={prBody}
+                    onChange={(e) => {
+                      setPrBody(e.target.value);
+                      if (prCloseConfirm.armed) prCloseConfirm.disarm();
+                    }}
+                  />
+                </label>
+              </div>
+              <div className="v3-pr-modal-foot">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={prCloseConfirm.armed ? 'danger' : 'ghost'}
                   disabled={busy}
-                  onChange={(e) => {
-                    setPrTitle(e.target.value);
-                    if (prCloseConfirm.armed) prCloseConfirm.disarm();
-                  }}
-                />
-                {!prTitle.trim() && <FieldHint tone="error">请填写 PR 标题后再创建</FieldHint>}
-              </label>
-              <label className="cc-field">
-                <span className="cc-label">PR 描述（已依据任务目标与实际 Diff 自动草拟，可编辑）</span>
-                <textarea
-                  className="cc-input mono"
-                  disabled={busy}
-                  style={{ minHeight: 160, padding: 10, resize: 'vertical' }}
-                  value={prBody}
-                  onChange={(e) => {
-                    setPrBody(e.target.value);
-                    if (prCloseConfirm.armed) prCloseConfirm.disarm();
-                  }}
-                />
-              </label>
-            </div>
-            <div className="v3-pr-modal-foot">
-              <Button
-                type="button"
-                size="sm"
-                variant={prCloseConfirm.armed ? 'danger' : 'ghost'}
-                disabled={busy}
-                onClick={requestClosePrModal}
-              >
-                {prCloseConfirm.armed ? '确认放弃修改？' : '取消'}
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                size="sm"
-                loading={busy}
-                loadingLabel="正在推送并创建…"
-                disabled={busy || !prTitle.trim()}
-                onClick={() => void handleCreatePr()}
-              >
-                确认创建 PR
-              </Button>
-            </div>
+                  onClick={requestClosePrModal}
+                >
+                  {prCloseConfirm.armed ? '确认放弃修改？' : '取消'}
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  loading={busy}
+                  loadingLabel="正在推送并创建…"
+                  disabled={busy || !prTitle.trim()}
+                >
+                  确认创建 PR
+                </Button>
+              </div>
+            </form>
           </div>
         </div>
       )}

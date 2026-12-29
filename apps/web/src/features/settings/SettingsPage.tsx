@@ -1,5 +1,5 @@
 import { startRegistration } from '@simplewebauthn/browser';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   authApi,
   buildHostResumeCommand,
@@ -23,7 +23,17 @@ import {
   StopSquareIcon,
   UnlockIcon,
 } from '../../components/ui/icons';
-import { Badge, Banner, Button, Card, FieldHint, HarnessBadge, StatusDot } from '../../components/ui/primitives';
+import {
+  Badge,
+  Banner,
+  Button,
+  Card,
+  DisabledHint,
+  FieldHint,
+  HarnessBadge,
+  StatePanel,
+  StatusDot,
+} from '../../components/ui/primitives';
 import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
@@ -63,17 +73,6 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
     outputArray[i] = rawData.charCodeAt(i);
   }
   return outputArray;
-}
-
-function formatWebAuthnError(err: unknown): string {
-  if (err && typeof err === 'object' && 'name' in err) {
-    const name = String((err as { name?: unknown }).name || '');
-    if (name === 'NotAllowedError') return '已取消 Passkey 生物识别授权，或操作超时';
-    if (name === 'InvalidStateError') return '当前设备已绑定过此 Passkey，无需重复绑定';
-    if (name === 'SecurityError') return 'Passkey 仅支持在受信任的 HTTPS 域名或 localhost 环境下绑定';
-    if (name === 'NotSupportedError') return '当前浏览器或设备不支持 Passkey 认证';
-  }
-  return err instanceof Error ? err.message : '添加 Passkey 失败';
 }
 
 function isHostVersionBelow(current: string, target: string): boolean {
@@ -127,6 +126,8 @@ export function SettingsPage({
   const [auditVisibleCount, setAuditVisibleCount] = useState(8);
   const [expandedAuditIds, setExpandedAuditIds] = useState<Record<string, boolean>>({});
   const [securityLoading, setSecurityLoading] = useState(false);
+  const [securityError, setSecurityError] = useState<string | null>(null);
+  const [securityLoadedOnce, setSecurityLoadedOnce] = useState(false);
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [winClone, setWinClone] = useState(user.preferences.defaultCloneRootWindows);
@@ -145,14 +146,30 @@ export function SettingsPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [refreshingHosts, setRefreshingHosts] = useState(false);
+  const [pairingBusy, setPairingBusy] = useState(false);
+  const [busyHostActionKeys, setBusyHostActionKeys] = useState<Record<string, boolean>>({});
+  const [deletingPasskeyIds, setDeletingPasskeyIds] = useState<Record<string, boolean>>({});
   const [seenNowMs, setSeenNowMs] = useState(() => Date.now());
   const [logoutBusy, setLogoutBusy] = useState(false);
   const [stopTarget, setStopTarget] = useState<HostItem | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<HostItem | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [auditQuery, setAuditQuery] = useState('');
+  const [auditSearchFocused, setAuditSearchFocused] = useState(false);
   const passkeyDeleteConfirm = useKeyedConfirmArm(3500);
+  const mountedRef = useRef(true);
+  const refreshingHostsRef = useRef(false);
+  const pairingBusyRef = useRef(false);
+  const busyHostActionKeysRef = useRef(new Set<string>());
+  const deletingPasskeyIdsRef = useRef(new Set<string>());
+  const prefsSavingRef = useRef(false);
+  const pushBusyRef = useRef(false);
+  const passkeyBusyRef = useRef(false);
+  const logoutBusyRef = useRef(false);
+  const auditLoadingMoreRef = useRef(false);
+  const securityReqSeqRef = useRef(0);
+  const auditSearchInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const prevHostIdsRef = useRef<Set<string>>(new Set(hosts.map((h) => h.id)));
@@ -163,6 +180,53 @@ export function SettingsPage({
     dndStart: user.preferences.dndStart,
     dndEnd: user.preferences.dndEnd,
   });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  function setHostActionBusy(key: string, busy: boolean) {
+    if (busy) {
+      busyHostActionKeysRef.current.add(key);
+    } else {
+      busyHostActionKeysRef.current.delete(key);
+    }
+    if (mountedRef.current) {
+      setBusyHostActionKeys((prev) => {
+        if (busy) return prev[key] ? prev : { ...prev, [key]: true };
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  }
+
+  function setPasskeyDeleting(id: string, busy: boolean) {
+    if (busy) {
+      deletingPasskeyIdsRef.current.add(id);
+    } else {
+      deletingPasskeyIdsRef.current.delete(id);
+    }
+    if (mountedRef.current) {
+      setDeletingPasskeyIds((prev) => {
+        if (busy) return prev[id] ? prev : { ...prev, [id]: true };
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  }
+
+  function guardImeFormEnter(e: ReactKeyboardEvent<HTMLFormElement>) {
+    if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+      e.preventDefault();
+    }
+  }
 
   const isPrefsDirty =
     winClone !== user.preferences.defaultCloneRootWindows ||
@@ -230,13 +294,22 @@ export function SettingsPage({
     return () => window.clearInterval(id);
   }, []);
 
-  // 1s live countdown while pairing code is active
+  // 1s live countdown while pairing code is active (stops automatically on expiry)
   useEffect(() => {
-    if (!pairingCode) return;
-    setPairingNowMs(Date.now());
-    const id = window.setInterval(() => setPairingNowMs(Date.now()), 1000);
+    if (!pairingCode || pairingExpired) return;
+    const expiresAtMs = Date.parse(pairingCode.expiresAt);
+    const now = Date.now();
+    setPairingNowMs(now);
+    if (Number.isNaN(expiresAtMs) || expiresAtMs <= now) return;
+    const id = window.setInterval(() => {
+      const tickNow = Date.now();
+      setPairingNowMs(tickNow);
+      if (expiresAtMs <= tickNow) {
+        window.clearInterval(id);
+      }
+    }, 1000);
     return () => window.clearInterval(id);
-  }, [pairingCode]);
+  }, [pairingCode, pairingExpired]);
 
   // Auto-detect newly paired host appearing while pairingCode is displayed
   useEffect(() => {
@@ -274,44 +347,74 @@ export function SettingsPage({
 
   async function loadSecurityData() {
     if (section === 'hosts') return;
+    const reqSeq = ++securityReqSeqRef.current;
     setSecurityLoading(true);
+    setSecurityError(null);
     setError(null);
     try {
       const [credsRes, auditRes] = await Promise.all([
         authApi.listCredentials(),
         authApi.listAuditLogs(40, 0),
       ]);
+      if (!mountedRef.current || securityReqSeqRef.current !== reqSeq) return;
       setCredentials(credsRes.items);
       setAuditLogs(auditRes.items);
       setAuditHasMore(auditRes.items.length >= 40);
+      setSecurityLoadedOnce(true);
+      setSecurityError(null);
     } catch (err) {
-      setError(formatUiError(err, '加载安全数据失败'));
+      if (!mountedRef.current || securityReqSeqRef.current !== reqSeq) return;
+      const msg = formatUiError(err, '加载安全数据失败');
+      setSecurityError(msg);
+      setError(msg);
     } finally {
-      setSecurityLoading(false);
+      if (mountedRef.current && securityReqSeqRef.current === reqSeq) {
+        setSecurityLoading(false);
+      }
     }
   }
 
   async function handleRefreshHostsClick() {
-    if (busyKey === 'refresh-hosts') return;
-    setBusyKey('refresh-hosts');
+    if (refreshingHostsRef.current) return;
+    refreshingHostsRef.current = true;
+    setRefreshingHosts(true);
     setError(null);
     try {
       await onRefreshHosts();
+      if (!mountedRef.current) return;
       setNotice('宿主机列表已刷新');
       onToast?.('宿主机列表已刷新');
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '刷新宿主机列表失败'));
     } finally {
-      setBusyKey((cur) => (cur === 'refresh-hosts' ? null : cur));
+      refreshingHostsRef.current = false;
+      if (mountedRef.current) {
+        setRefreshingHosts(false);
+      }
     }
   }
 
+  async function handleStandaloneRefresh() {
+    await Promise.all([
+      handleRefreshHostsClick().catch((err) => {
+        if (mountedRef.current) {
+          setError(formatUiError(err, '刷新宿主机列表失败'));
+        }
+      }),
+      loadSecurityData(),
+    ]);
+  }
+
   async function loadMoreAuditLogs() {
-    if (auditLoadingMore || !auditHasMore) return;
+    if (auditLoadingMoreRef.current || !auditHasMore) return;
+    const baseSeq = securityReqSeqRef.current;
+    auditLoadingMoreRef.current = true;
     setAuditLoadingMore(true);
     setError(null);
     try {
       const res = await authApi.listAuditLogs(40, auditLogs.length);
+      if (!mountedRef.current || securityReqSeqRef.current !== baseSeq) return;
       if (res.items.length === 0) {
         setAuditHasMore(false);
       } else {
@@ -327,24 +430,39 @@ export function SettingsPage({
         setAuditHasMore(res.items.length >= 40);
       }
     } catch (err) {
+      if (!mountedRef.current || securityReqSeqRef.current !== baseSeq) return;
       setError(formatUiError(err, '加载更早审计日志失败'));
     } finally {
-      setAuditLoadingMore(false);
+      auditLoadingMoreRef.current = false;
+      if (mountedRef.current) {
+        setAuditLoadingMore(false);
+      }
     }
   }
 
   useEffect(() => {
-    if (section === 'hosts') return;
+    if (section === 'hosts') {
+      securityReqSeqRef.current += 1;
+      setSecurityLoading(false);
+      return;
+    }
     void loadSecurityData();
+    return () => {
+      securityReqSeqRef.current += 1;
+    };
   }, [section]);
 
   async function handleGeneratePairingCode(e?: FormEvent) {
     e?.preventDefault();
+    if (pairingBusyRef.current) return;
+    pairingBusyRef.current = true;
     setError(null);
     setNotice(null);
-    setBusyKey('pair');
+    setPairingBusy(true);
     try {
       const res = await hostsApi.createPairingCode(labelHint.trim() || undefined);
+      if (!mountedRef.current) return;
+      setPairingNowMs(Date.now());
       setPairingCode(res);
       setPairingOpen(true);
       setLabelHint('');
@@ -353,21 +471,29 @@ export function SettingsPage({
       onToast?.(msg);
       void loadSecurityData();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '生成配对码失败'));
     } finally {
-      setBusyKey((cur) => (cur === 'pair' ? null : cur));
+      pairingBusyRef.current = false;
+      if (mountedRef.current) {
+        setPairingBusy(false);
+      }
     }
   }
 
   async function handleStopHost(host: HostItem) {
     const k = `stop:${host.id}`;
+    if (busyHostActionKeysRef.current.has(k) || busyHostActionKeysRef.current.has(`revoke:${host.id}`)) {
+      return;
+    }
     setError(null);
     setNotice(null);
-    setBusyKey(k);
+    setHostActionBusy(k, true);
     try {
       const res = await hostsApi.stop(host.id);
       await onRefreshHosts();
       await loadSecurityData();
+      if (!mountedRef.current) return;
       const resumeCmd = buildHostResumeCommand(host);
       const msg = res.rpcAcked
         ? `已显式停止主机「${host.name}」的 cc-host 守护进程（配对凭证保留，随时可执行 ${resumeCmd} 恢复）`
@@ -375,39 +501,53 @@ export function SettingsPage({
       setNotice(msg);
       onToast?.(`已停止主机「${host.name}」连接`);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '停止主机连接失败'));
     } finally {
-      setBusyKey((cur) => (cur === k ? null : cur));
+      setHostActionBusy(k, false);
     }
   }
 
   async function handleRevokeHost(host: HostItem) {
     const k = `revoke:${host.id}`;
+    if (busyHostActionKeysRef.current.has(k) || busyHostActionKeysRef.current.has(`stop:${host.id}`)) {
+      return;
+    }
     setError(null);
     setNotice(null);
-    setBusyKey(k);
+    setHostActionBusy(k, true);
     try {
       await hostsApi.revoke(host.id);
       await onRefreshHosts();
       await loadSecurityData();
+      if (!mountedRef.current) return;
       const msg = `已立即吊销主机「${host.name}」的设备令牌并断开连接`;
       setNotice(msg);
       onToast?.(msg);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '吊销主机失败'));
     } finally {
-      setBusyKey((cur) => (cur === k ? null : cur));
+      setHostActionBusy(k, false);
     }
   }
 
   async function handleReleaseIdleSessions(host: HostItem) {
     const k = `release:${host.id}`;
+    if (
+      busyHostActionKeysRef.current.has(k) ||
+      busyHostActionKeysRef.current.has(`stop:${host.id}`) ||
+      busyHostActionKeysRef.current.has(`revoke:${host.id}`)
+    ) {
+      return;
+    }
     setError(null);
     setNotice(null);
-    setBusyKey(k);
+    setHostActionBusy(k, true);
     try {
       const res = await hostsApi.releaseIdleSessions(host.id);
       await onRefreshHosts();
+      if (!mountedRef.current) return;
       const msg =
         res.releasedCount > 0
           ? `已释放主机「${host.name}」上 ${res.releasedCount} 个空闲会话锁${
@@ -419,14 +559,16 @@ export function SettingsPage({
       setNotice(msg);
       onToast?.(msg);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '释放空闲会话锁失败'));
     } finally {
-      setBusyKey((cur) => (cur === k ? null : cur));
+      setHostActionBusy(k, false);
     }
   }
 
   async function handleSavePreferences(e: FormEvent) {
     e.preventDefault();
+    if (prefsSavingRef.current) return;
     setError(null);
     setNotice(null);
     const trimmedWin = winClone.trim();
@@ -440,6 +582,7 @@ export function SettingsPage({
       setError('请填写有效的免打扰时间（格式 HH:MM，例如 23:00）');
       return;
     }
+    prefsSavingRef.current = true;
     setPrefsSaving(true);
     try {
       const res = await authApi.updatePreferences({
@@ -449,27 +592,35 @@ export function SettingsPage({
         dndStart,
         dndEnd,
       });
+      if (!mountedRef.current) return;
       onUserUpdated({ ...user, preferences: res.preferences });
       const msg = '默认目录与免打扰设置已保存';
       setNotice(msg);
       onToast?.(msg);
       void loadSecurityData();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '保存偏好设置失败'));
     } finally {
-      setPrefsSaving(false);
+      prefsSavingRef.current = false;
+      if (mountedRef.current) {
+        setPrefsSaving(false);
+      }
     }
   }
 
   async function handleSubscribePush() {
+    if (pushBusyRef.current) return;
     if (typeof window === 'undefined' || !('Notification' in window) || !('serviceWorker' in navigator)) {
       setError('当前浏览器不支持 Web Push 通知');
       return;
     }
+    pushBusyRef.current = true;
     setPushBusy(true);
     setError(null);
     try {
       const perm = await Notification.requestPermission();
+      if (!mountedRef.current) return;
       setPushState(perm as 'default' | 'granted' | 'denied');
       if (perm === 'denied') {
         setError('浏览器已拒绝通知权限，请在地址栏站点权限中手动改为「允许」后刷新重试');
@@ -480,11 +631,13 @@ export function SettingsPage({
         return;
       }
       const reg = await navigator.serviceWorker.ready;
+      if (!mountedRef.current) return;
       if (!reg.pushManager) {
         setNotice('浏览器通知权限已开启（当前环境不支持 PushManager 后台推送）');
         return;
       }
       const { publicKey } = await pushApi.vapidPublicKey();
+      if (!mountedRef.current) return;
       const existing = await reg.pushManager.getSubscription();
       const sub =
         existing ??
@@ -499,22 +652,29 @@ export function SettingsPage({
           keys: { p256dh: subJson.keys.p256dh, auth: subJson.keys.auth },
         });
       }
+      if (!mountedRef.current) return;
       const msg = '浏览器实时审批推送通知已开启并同步至服务器';
       setNotice(msg);
       onToast?.(msg);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '开启 Web Push 推送失败'));
     } finally {
-      setPushBusy(false);
+      pushBusyRef.current = false;
+      if (mountedRef.current) {
+        setPushBusy(false);
+      }
     }
   }
 
   async function handleAddPasskey(e?: FormEvent) {
     e?.preventDefault();
+    if (passkeyBusyRef.current) return;
     if (typeof window === 'undefined' || typeof window.PublicKeyCredential === 'undefined') {
       setError('当前浏览器或环境不支持 Passkey（需在 HTTPS / localhost 下的现代浏览器中绑定）');
       return;
     }
+    passkeyBusyRef.current = true;
     setError(null);
     setNotice(null);
     setPasskeyBusy(true);
@@ -523,37 +683,70 @@ export function SettingsPage({
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const reg = await startRegistration({ optionsJSON: options as any });
       await authApi.addPasskeyVerify(challengeId, reg, passkeyLabel.trim() || undefined);
+      if (!mountedRef.current) return;
       setPasskeyLabel('');
       const msg = '新设备 Passkey 绑定成功';
       setNotice(msg);
       onToast?.(msg);
       await loadSecurityData();
     } catch (err) {
-      setError(formatWebAuthnUiError(err) || formatWebAuthnError(err));
+      if (!mountedRef.current) return;
+      setError(formatWebAuthnUiError(err, '添加 Passkey 失败'));
     } finally {
-      setPasskeyBusy(false);
+      passkeyBusyRef.current = false;
+      if (mountedRef.current) {
+        setPasskeyBusy(false);
+      }
     }
   }
 
   async function handleDeletePasskey(id: string) {
-    const k = `del-pk:${id}`;
+    if (deletingPasskeyIdsRef.current.has(id) || passkeyBusyRef.current) return;
     setError(null);
     setNotice(null);
-    setBusyKey(k);
+    setPasskeyDeleting(id, true);
     try {
       await authApi.deletePasskey(id);
+      if (!mountedRef.current) return;
       const msg = 'Passkey 已移除';
       setNotice(msg);
       onToast?.(msg);
       await loadSecurityData();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatUiError(err, '移除 Passkey 失败'));
     } finally {
-      setBusyKey((cur) => (cur === k ? null : cur));
+      setPasskeyDeleting(id, false);
     }
   }
 
   const loginFactorCount = credentials.filter((c) => c.kind === 'passkey' || c.kind === 'totp').length;
+  const anyPasskeyDeleting = Object.keys(deletingPasskeyIds).length > 0;
+
+  // Auto-disarm Passkey delete confirmation when context changes or credential disappears
+  useEffect(() => {
+    if (!passkeyDeleteConfirm.armedKey) return;
+    const armedStillExists = credentials.some(
+      (c) => c.id === passkeyDeleteConfirm.armedKey && c.kind === 'passkey',
+    );
+    if (
+      section === 'hosts' ||
+      passkeyBusy ||
+      anyPasskeyDeleting ||
+      loginFactorCount <= 1 ||
+      !armedStillExists
+    ) {
+      passkeyDeleteConfirm.disarm();
+    }
+  }, [
+    passkeyDeleteConfirm.armedKey,
+    passkeyDeleteConfirm.disarm,
+    section,
+    passkeyBusy,
+    anyPasskeyDeleting,
+    loginFactorCount,
+    credentials,
+  ]);
   const showHostsSection = section === 'all' || section === 'hosts';
   const showSecuritySection = section === 'all' || section === 'security';
   const localTz =
@@ -592,12 +785,11 @@ export function SettingsPage({
           <Button
             type="button"
             size="sm"
-            onClick={() => {
-              void onRefreshHosts();
-              void loadSecurityData();
-            }}
+            disabled={refreshingHosts || securityLoading}
+            onClick={() => void handleStandaloneRefresh()}
           >
-            <RefreshIcon size={14} /> 刷新
+            <RefreshIcon size={14} className={refreshingHosts || securityLoading ? 'v3-spin-icon' : ''} />{' '}
+            {refreshingHosts || securityLoading ? '刷新中…' : '刷新'}
           </Button>
         </div>
       )}
@@ -627,11 +819,11 @@ export function SettingsPage({
                 type="button"
                 size="sm"
                 variant="ghost"
-                disabled={busyKey === 'refresh-hosts'}
+                disabled={refreshingHosts}
                 onClick={() => void handleRefreshHostsClick()}
               >
-                <RefreshIcon size={12} className={busyKey === 'refresh-hosts' ? 'v3-spin-icon' : ''} />{' '}
-                {busyKey === 'refresh-hosts' ? '刷新中…' : '刷新'}
+                <RefreshIcon size={12} className={refreshingHosts ? 'v3-spin-icon' : ''} />{' '}
+                {refreshingHosts ? '刷新中…' : '刷新'}
               </Button>
               {hosts.length > 0 && (
                 <Button
@@ -729,12 +921,16 @@ export function SettingsPage({
                           type="button"
                           size="sm"
                           variant="ghost"
-                          disabled={busyKey === `release:${h.id}` || busyKey === `stop:${h.id}` || busyKey === `revoke:${h.id}`}
+                          disabled={Boolean(
+                            busyHostActionKeys[`release:${h.id}`] ||
+                              busyHostActionKeys[`stop:${h.id}`] ||
+                              busyHostActionKeys[`revoke:${h.id}`],
+                          )}
                           title="释放该宿主机上全部空闲会话的写入锁（运行中的会话不受影响）"
                           onClick={() => void handleReleaseIdleSessions(h)}
                         >
                           <UnlockIcon size={12} />{' '}
-                          {busyKey === `release:${h.id}` ? '释放中…' : `释放空闲锁 (${h.metrics?.activeSessions})`}
+                          {busyHostActionKeys[`release:${h.id}`] ? '释放中…' : `释放空闲锁 (${h.metrics?.activeSessions})`}
                         </Button>
                       )}
                       {h.online && (
@@ -742,7 +938,7 @@ export function SettingsPage({
                           type="button"
                           size="sm"
                           variant="ghost"
-                          disabled={busyKey === `stop:${h.id}` || busyKey === `revoke:${h.id}`}
+                          disabled={Boolean(busyHostActionKeys[`stop:${h.id}`] || busyHostActionKeys[`revoke:${h.id}`])}
                           title="显式停止宿主机 cc-host 守护进程以释放资源（保留配对凭证，不触发掉线告警）"
                           onClick={() => setStopTarget(h)}
                         >
@@ -777,7 +973,7 @@ export function SettingsPage({
                         variant="danger"
                         size="sm"
                         style={{ marginLeft: 'auto' }}
-                        disabled={busyKey === `revoke:${h.id}` || busyKey === `stop:${h.id}`}
+                        disabled={Boolean(busyHostActionKeys[`revoke:${h.id}`] || busyHostActionKeys[`stop:${h.id}`])}
                         onClick={() => setRevokeTarget(h)}
                       >
                         吊销令牌
@@ -801,7 +997,13 @@ export function SettingsPage({
               <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)', marginBottom: 8 }}>
                 配对新宿主机
               </div>
-              <form onSubmit={handleGeneratePairingCode} className="cc-inline-form-row" style={{ marginBottom: pairingCode ? 12 : 0 }}>
+              <form
+                noValidate
+                onKeyDown={guardImeFormEnter}
+                onSubmit={handleGeneratePairingCode}
+                className="cc-inline-form-row"
+                style={{ marginBottom: pairingCode ? 12 : 0 }}
+              >
                 <input
                   className="cc-input"
                   aria-label="主机别名"
@@ -809,18 +1011,18 @@ export function SettingsPage({
                   onChange={(e) => setLabelHint(e.target.value)}
                   placeholder="主机别名（如 Win11-PC / Mac-Dev）"
                 />
-                <Button type="submit" variant="primary" loading={busyKey === 'pair'} loadingLabel="生成中…" disabled={busyKey === 'pair'}>
+                <Button type="submit" variant="primary" loading={pairingBusy} loadingLabel="生成中…" disabled={pairingBusy}>
                   生成配对码
                 </Button>
               </form>
 
               {pairingCode && (
-                <div style={{ display: 'grid', gap: 8 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 8 }}>
                   {pairingExpired ? (
                     <Banner tone="error">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                         <span>配对码已过期，请重新生成新配对码。</span>
-                        <Button type="button" size="sm" variant="primary" disabled={busyKey === 'pair'} onClick={() => void handleGeneratePairingCode()}>
+                        <Button type="button" size="sm" variant="primary" disabled={pairingBusy} onClick={() => void handleGeneratePairingCode()}>
                           重新生成
                         </Button>
                       </div>
@@ -882,7 +1084,12 @@ export function SettingsPage({
           subtitle="GitHub 托管克隆默认根目录、Web Push 实时推送与静默时段"
           action={isPrefsDirty ? <Badge tone="amber">有未保存更改</Badge> : undefined}
         >
-          <form onSubmit={handleSavePreferences} style={{ display: 'grid', gap: 12 }}>
+          <form
+            noValidate
+            onKeyDown={guardImeFormEnter}
+            onSubmit={handleSavePreferences}
+            style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 12 }}
+          >
             <label className="cc-field">
               <span className="cc-label">Windows 默认 Clone 根目录</span>
               <input
@@ -931,7 +1138,6 @@ export function SettingsPage({
             <label
               htmlFor="dnd-toggle"
               className="cc-settings-toggle-row"
-              style={{ display: 'flex', alignItems: 'center', gap: 10, minHeight: 38, cursor: 'pointer' }}
             >
               <input
                 id="dnd-toggle"
@@ -943,7 +1149,7 @@ export function SettingsPage({
                 启用夜间免打扰（DND，仅普通通知静默，审批请求保持可见）
               </span>
             </label>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(130px, 100%), 1fr))', gap: 10 }}>
               <label className="cc-field">
                 <span className="cc-label">开始时间</span>
                 <input
@@ -1010,7 +1216,13 @@ export function SettingsPage({
           title="Passkey 与认证凭证"
           subtitle="支持在 iPhone / MacBook / Windows 等多设备分别绑定 Passkey"
         >
-          <form onSubmit={handleAddPasskey} className="cc-inline-form-row" style={{ marginBottom: 12 }}>
+          <form
+            noValidate
+            onKeyDown={guardImeFormEnter}
+            onSubmit={handleAddPasskey}
+            className="cc-inline-form-row"
+            style={{ marginBottom: 12 }}
+          >
             <input
               className="cc-input"
               aria-label="新设备名称"
@@ -1023,13 +1235,25 @@ export function SettingsPage({
             </Button>
           </form>
 
-          <div style={{ display: 'grid', gap: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 8 }}>
             {securityLoading && credentials.length === 0 ? (
               <div style={{ color: 'var(--dim)', fontSize: 12 }}>正在加载认证凭证…</div>
+            ) : securityError && !securityLoadedOnce && credentials.length === 0 ? (
+              <StatePanel
+                compact
+                variant="error"
+                title="加载认证凭证失败"
+                description={securityError}
+                actionLabel="重试加载"
+                onAction={() => void loadSecurityData()}
+              />
             ) : credentials.length === 0 ? (
               <div style={{ color: 'var(--dim)', fontSize: 12 }}>暂无已绑定的认证凭证。</div>
             ) : null}
-            {credentials.map((cr) => (
+            {credentials.map((cr) => {
+              const isLastLoginFactor = loginFactorCount <= 1;
+              const isDeleting = Boolean(deletingPasskeyIds[cr.id]);
+              return (
               <div
                 key={cr.id}
                 style={{
@@ -1057,23 +1281,29 @@ export function SettingsPage({
                   </div>
                 </div>
                 {cr.kind === 'passkey' && (
-                  <Button
-                    type="button"
-                    variant="danger"
-                    size="sm"
-                    disabled={busyKey === `del-pk:${cr.id}` || loginFactorCount <= 1}
-                    title={loginFactorCount <= 1 ? '至少保留一种登录凭证（Passkey 或 TOTP）' : '移除此设备 Passkey'}
-                    onClick={() => passkeyDeleteConfirm.trigger(cr.id, () => handleDeletePasskey(cr.id))}
+                  <DisabledHint
+                    disabled={isLastLoginFactor}
+                    reason="至少保留一种登录凭证（Passkey 或 TOTP）"
                   >
-                    {busyKey === `del-pk:${cr.id}`
-                      ? '移除中…'
-                      : passkeyDeleteConfirm.armedKey === cr.id
-                        ? '确认移除？'
-                        : '移除'}
-                  </Button>
+                    <Button
+                      type="button"
+                      variant="danger"
+                      size="sm"
+                      disabled={isDeleting || isLastLoginFactor || passkeyBusy}
+                      title={isLastLoginFactor ? undefined : '移除此设备 Passkey'}
+                      onClick={() => passkeyDeleteConfirm.trigger(cr.id, () => handleDeletePasskey(cr.id))}
+                    >
+                      {isDeleting
+                        ? '移除中…'
+                        : passkeyDeleteConfirm.armedKey === cr.id
+                          ? '确认移除？'
+                          : '移除'}
+                    </Button>
+                  </DisabledHint>
                 )}
               </div>
-            ))}
+              );
+            })}
             {credentials.some((c) => c.kind === 'passkey') && loginFactorCount <= 1 && (
               <FieldHint>
                 至少需保留一种登录凭证（Passkey 或 TOTP），绑定新凭证后才可移除当前 Passkey。
@@ -1098,14 +1328,27 @@ export function SettingsPage({
           }
         >
           {auditLogs.length > 0 && (
-            <div style={{ display: 'grid', gap: 4, marginBottom: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 4, marginBottom: 10 }}>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                 <input
+                  ref={auditSearchInputRef}
                   className="cc-input"
                   style={{ flex: 1, minWidth: 0 }}
                   aria-label="筛选审计日志"
                   placeholder="筛选操作、目标、详情或 IP…"
                   value={auditQuery}
+                  data-escape-trap={auditSearchFocused && Boolean(auditQuery) ? 'true' : undefined}
+                  onFocus={() => setAuditSearchFocused(true)}
+                  onBlur={() => setAuditSearchFocused(false)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Escape' && auditQuery) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setAuditQuery('');
+                      setAuditVisibleCount(8);
+                    }
+                  }}
                   onChange={(e) => {
                     setAuditQuery(e.target.value);
                     setAuditVisibleCount(8);
@@ -1114,11 +1357,12 @@ export function SettingsPage({
                 {auditQuery && (
                   <button
                     type="button"
-                    className="cc-mini-btn"
+                    className="cc-mini-btn cc-audit-clear-btn"
                     aria-label="清空审计日志筛选"
                     onClick={() => {
                       setAuditQuery('');
                       setAuditVisibleCount(8);
+                      auditSearchInputRef.current?.focus();
                     }}
                   >
                     <CloseIcon size={11} />
@@ -1137,13 +1381,33 @@ export function SettingsPage({
               )}
             </div>
           )}
-          <div style={{ display: 'grid', gap: 6 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 6 }}>
             {securityLoading && auditLogs.length === 0 ? (
               <div style={{ color: 'var(--dim)', fontSize: 12 }}>正在加载审计记录…</div>
+            ) : securityError && !securityLoadedOnce && auditLogs.length === 0 ? (
+              <StatePanel
+                compact
+                variant="error"
+                title="加载审计日志失败"
+                description={securityError}
+                actionLabel="重试加载"
+                onAction={() => void loadSecurityData()}
+              />
+            ) : auditLogs.length === 0 ? (
+              <div style={{ color: 'var(--dim)', fontSize: 12 }}>暂无审计记录。</div>
             ) : filteredAuditLogs.length === 0 ? (
-              <div style={{ color: 'var(--dim)', fontSize: 12 }}>
-                {auditLogs.length === 0 ? '暂无审计记录。' : '未找到匹配的审计记录。'}
-              </div>
+              <StatePanel
+                compact
+                variant="filtered-empty"
+                title="未找到匹配的审计记录"
+                description={`当前筛选「${auditQuery.trim()}」未命中已加载的 ${auditLogs.length} 条记录。`}
+                actionLabel="清空筛选"
+                onAction={() => {
+                  setAuditQuery('');
+                  setAuditVisibleCount(8);
+                  auditSearchInputRef.current?.focus();
+                }}
+              />
             ) : (
               <>
                 {filteredAuditLogs.slice(0, auditVisibleCount).map((log) => {
@@ -1183,8 +1447,7 @@ export function SettingsPage({
                         {hasDetail && (
                           <button
                             type="button"
-                            className="cc-mini-btn"
-                            style={{ padding: '1px 6px', minHeight: 22, fontSize: 11 }}
+                            className="cc-mini-btn cc-audit-action-btn"
                             aria-expanded={isDetailOpen}
                             onClick={() =>
                               setExpandedAuditIds((prev) => ({ ...prev, [log.id]: !prev[log.id] }))
@@ -1195,12 +1458,11 @@ export function SettingsPage({
                         )}
                       </div>
                       {hasDetail && isDetailOpen && (
-                        <div style={{ marginTop: 6, display: 'grid', gap: 4 }}>
+                        <div style={{ marginTop: 6, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 4 }}>
                           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                             <button
                               type="button"
-                              className="cc-mini-btn"
-                              style={{ padding: '1px 6px', minHeight: 22, fontSize: 11 }}
+                              className="cc-mini-btn cc-audit-action-btn"
                               onClick={async () => {
                                 const json = JSON.stringify(log.detail, null, 2);
                                 const ok = await copyTextToClipboard(json);
@@ -1290,16 +1552,21 @@ export function SettingsPage({
             if (!logoutBusy) setLogoutConfirmOpen(false);
           }}
           onConfirm={async () => {
+            if (logoutBusyRef.current) return;
+            logoutBusyRef.current = true;
             setLogoutBusy(true);
             setError(null);
             try {
               await onLogout();
-              setLogoutConfirmOpen(false);
+              if (mountedRef.current) setLogoutConfirmOpen(false);
             } catch (err) {
-              setLogoutConfirmOpen(false);
-              setError(err instanceof Error ? err.message : '退出登录失败，请稍后重试');
+              if (mountedRef.current) {
+                setLogoutConfirmOpen(false);
+                setError(formatUiError(err, '退出登录失败，请稍后重试'));
+              }
             } finally {
-              setLogoutBusy(false);
+              logoutBusyRef.current = false;
+              if (mountedRef.current) setLogoutBusy(false);
             }
           }}
         />
@@ -1320,9 +1587,9 @@ export function SettingsPage({
             : undefined
         }
         confirmLabel="确认停止连接"
-        busy={Boolean(stopTarget && busyKey === `stop:${stopTarget.id}`)}
+        busy={Boolean(stopTarget && busyHostActionKeys[`stop:${stopTarget.id}`])}
         onCancel={() => {
-          if (!(stopTarget && busyKey === `stop:${stopTarget.id}`)) setStopTarget(null);
+          if (!(stopTarget && busyHostActionKeys[`stop:${stopTarget.id}`])) setStopTarget(null);
         }}
         onConfirm={async () => {
           const target = stopTarget;
@@ -1330,7 +1597,7 @@ export function SettingsPage({
           try {
             await handleStopHost(target);
           } finally {
-            setStopTarget(null);
+            if (mountedRef.current) setStopTarget(null);
           }
         }}
       />
@@ -1345,9 +1612,9 @@ export function SettingsPage({
         warning="吊销后无法通过远程恢复连接，必须在该宿主机本机重新运行 cc-host pair 完成配对。"
         confirmLabel="确认吊销令牌"
         danger
-        busy={Boolean(revokeTarget && busyKey === `revoke:${revokeTarget.id}`)}
+        busy={Boolean(revokeTarget && busyHostActionKeys[`revoke:${revokeTarget.id}`])}
         onCancel={() => {
-          if (!(revokeTarget && busyKey === `revoke:${revokeTarget.id}`)) setRevokeTarget(null);
+          if (!(revokeTarget && busyHostActionKeys[`revoke:${revokeTarget.id}`])) setRevokeTarget(null);
         }}
         onConfirm={async () => {
           const target = revokeTarget;
@@ -1355,7 +1622,7 @@ export function SettingsPage({
           try {
             await handleRevokeHost(target);
           } finally {
-            setRevokeTarget(null);
+            if (mountedRef.current) setRevokeTarget(null);
           }
         }}
       />

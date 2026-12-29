@@ -714,14 +714,14 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       expect(ensured.data.automation.name).toBe(RESIDENT_GLOBAL_SCAN_NAME);
       expect(ensured.data.automation.cronExpr).toBe(RESIDENT_DEFAULT_CRON);
       expect(ensured.data.automation.enabled).toBe(true);
-      // 16 Global Personal Foundation (incl. 4 expression_defect + 4 defect_guardrail + 5 portable_skill) + 12 CC-AGENT Project Foundation = 28 applied
-      expect(ensured.data.learningCounts.applied).toBe(28);
+      // 17 Global Personal Foundation (incl. 5 expression_defect + 4 defect_guardrail + 5 portable_skill) + 12 CC-AGENT Project Foundation = 29 applied
+      expect(ensured.data.learningCounts.applied).toBe(29);
       expect(ensured.data.globalCounts).toEqual({
         personaStyle: 3,
-        expressionDefect: 4,
+        expressionDefect: 5,
         defectGuardrail: 4,
         portableSkill: 5,
-        total: 16,
+        total: 17,
       });
 
       // Idempotency: re-ensuring must not duplicate foundational learning items
@@ -732,8 +732,8 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         body: {},
       });
       expect(reEnsured.status).toBe(200);
-      expect(reEnsured.data.learningCounts.applied).toBe(28);
-      expect(reEnsured.data.learningCounts.total).toBe(28);
+      expect(reEnsured.data.learningCounts.applied).toBe(29);
+      expect(reEnsured.data.learningCounts.total).toBe(29);
 
       const residentTaskId = ensured.data.task.id;
 

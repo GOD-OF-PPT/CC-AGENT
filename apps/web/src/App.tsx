@@ -325,8 +325,14 @@ export function App() {
   );
   const [diffHasUnsavedDraft, setDiffHasUnsavedDraft] = useState(false);
   const [confirmDiscardDiffCloseOpen, setConfirmDiscardDiffCloseOpen] = useState(false);
+  const [planHasUnsavedDraft, setPlanHasUnsavedDraft] = useState(false);
+  const [confirmDiscardPlanCloseOpen, setConfirmDiscardPlanCloseOpen] = useState(false);
   const [automationsHasUnsavedDraft, setAutomationsHasUnsavedDraft] = useState(false);
   const [pendingAutomationsLeaveTarget, setPendingAutomationsLeaveTarget] = useState<
+    SecondaryModalView | '__close__' | null
+  >(null);
+  const [workflowsHasUnsavedDraft, setWorkflowsHasUnsavedDraft] = useState(false);
+  const [pendingWorkflowsLeaveTarget, setPendingWorkflowsLeaveTarget] = useState<
     SecondaryModalView | '__close__' | null
   >(null);
   const secondaryBackdropRef = useRef<HTMLDivElement | null>(null);
@@ -714,12 +720,26 @@ export function App() {
       setConfirmDiscardDiffCloseOpen(true);
       return;
     }
+    if (secondaryView === 'plan' && planHasUnsavedDraft) {
+      setConfirmDiscardPlanCloseOpen(true);
+      return;
+    }
     if (secondaryView === 'automations' && automationsHasUnsavedDraft) {
       setPendingAutomationsLeaveTarget('__close__');
       return;
     }
+    if (secondaryView === 'workflows' && workflowsHasUnsavedDraft) {
+      setPendingWorkflowsLeaveTarget('__close__');
+      return;
+    }
     setSecondaryView(null);
-  }, [secondaryView, diffHasUnsavedDraft, automationsHasUnsavedDraft]);
+  }, [
+    secondaryView,
+    diffHasUnsavedDraft,
+    planHasUnsavedDraft,
+    automationsHasUnsavedDraft,
+    workflowsHasUnsavedDraft,
+  ]);
 
   const requestSwitchSecondaryView = useCallback(
     (next: SecondaryModalView) => {
@@ -727,9 +747,13 @@ export function App() {
         setPendingAutomationsLeaveTarget(next);
         return;
       }
+      if (secondaryView === 'workflows' && next !== 'workflows' && workflowsHasUnsavedDraft) {
+        setPendingWorkflowsLeaveTarget(next);
+        return;
+      }
       setSecondaryView(next);
     },
-    [secondaryView, automationsHasUnsavedDraft],
+    [secondaryView, automationsHasUnsavedDraft, workflowsHasUnsavedDraft],
   );
 
   useEffect(() => {
@@ -740,6 +764,10 @@ export function App() {
     if (secondaryView !== 'automations') {
       setAutomationsHasUnsavedDraft(false);
       setPendingAutomationsLeaveTarget(null);
+    }
+    if (secondaryView !== 'workflows') {
+      setWorkflowsHasUnsavedDraft(false);
+      setPendingWorkflowsLeaveTarget(null);
     }
     if (secondaryView) {
       const scrollBody = secondaryCardRef.current?.querySelector<HTMLElement>('.v3-secondary-modal-body');
@@ -3003,15 +3031,18 @@ export function App() {
                   modelsRefreshing={modelsRefreshing}
                   onRefreshModels={handleRefreshModels}
                   defaultProjectId={activePaletteProjectId}
+                  onDirtyChange={setWorkflowsHasUnsavedDraft}
                   onOpenAddProject={(hid) => openAddProjectModal(hid ?? selectedHostId, false)}
                   onWorkflowStarted={(taskId, autoJump) => {
                     void refreshWorkspace();
                     if (autoJump) {
+                      setWorkflowsHasUnsavedDraft(false);
                       handleSelectSession({ kind: 'task', id: taskId });
                       setSecondaryView(null);
                     }
                   }}
                   onOpenTask={(tid) => {
+                    setWorkflowsHasUnsavedDraft(false);
                     handleSelectSession({ kind: 'task', id: tid });
                     setSecondaryView(null);
                   }}
@@ -3035,7 +3066,13 @@ export function App() {
               ) : secondaryView === 'plan' && taskDetail ? (
                 <PlanApprovalPage
                   task={taskDetail.task}
+                  hosts={hosts}
+                  quotas={quotas}
+                  modelCatalogs={modelCatalogs}
+                  modelChannels={modelChannels}
+                  onDirtyChange={setPlanHasUnsavedDraft}
                   onOpenSubtask={(subId) => {
+                    setPlanHasUnsavedDraft(false);
                     handleSelectSession({ kind: 'task', id: subId });
                     setSecondaryView(null);
                   }}
@@ -3095,6 +3132,21 @@ export function App() {
       />
 
       <ConfirmModal
+        open={confirmDiscardPlanCloseOpen}
+        title="放弃未保存的经理执行计划修改？"
+        description="您在「经理执行计划」中调整了步骤订阅、模型或退回意见但尚未保存，关闭视图将丢弃这些未保存修改。"
+        confirmLabel="放弃修改并关闭"
+        cancelLabel="继续编辑"
+        danger
+        onCancel={() => setConfirmDiscardPlanCloseOpen(false)}
+        onConfirm={() => {
+          setConfirmDiscardPlanCloseOpen(false);
+          setPlanHasUnsavedDraft(false);
+          setSecondaryView(null);
+        }}
+      />
+
+      <ConfirmModal
         open={pendingAutomationsLeaveTarget !== null}
         title="放弃未保存的自优化草稿？"
         description="您在「CC-AGENT 自优化」中有尚未保存的 6 角色模型配置或驳回说明/反馈草稿，离开当前视图将会丢弃这些修改。"
@@ -3106,6 +3158,22 @@ export function App() {
           const target = pendingAutomationsLeaveTarget;
           setPendingAutomationsLeaveTarget(null);
           setAutomationsHasUnsavedDraft(false);
+          setSecondaryView(target === '__close__' ? null : target);
+        }}
+      />
+
+      <ConfirmModal
+        open={pendingWorkflowsLeaveTarget !== null}
+        title="放弃未保存的工作流编排修改？"
+        description="您在「工作流」中有尚未保存的步骤模型编排、团队角色或自定义流水线草稿，离开当前视图将会丢弃这些修改。"
+        confirmLabel="放弃修改并离开"
+        cancelLabel="继续编辑"
+        danger
+        onCancel={() => setPendingWorkflowsLeaveTarget(null)}
+        onConfirm={() => {
+          const target = pendingWorkflowsLeaveTarget;
+          setPendingWorkflowsLeaveTarget(null);
+          setWorkflowsHasUnsavedDraft(false);
           setSecondaryView(target === '__close__' ? null : target);
         }}
       />

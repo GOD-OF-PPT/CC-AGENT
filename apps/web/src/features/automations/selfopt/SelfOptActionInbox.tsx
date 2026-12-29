@@ -1,9 +1,82 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { Badge, Banner, Button } from '../../../components/ui/primitives';
-import { useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import type { ProjectOptimizationRunItem } from '../../../lib/api';
+import {
+  CHILD_DISMISSIBLE_POPOVER_SELECTOR,
+  isTopmostModalContainer,
+} from '../../../lib/useModalFocus';
 import { SixRoleMiniBadges } from '../FeatureTreePipelinePanels';
 import { deriveRunEpicSliceReceipts, type SelfOptBusyScopes } from './types';
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+  const style = window.getComputedStyle(el);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+const MODAL_BACKDROP_SELECTOR =
+  '.v3-modal-backdrop, .v3-secondary-modal-backdrop, .cc-feedback-backdrop';
+
+const ACTION_INBOX_CHILD_POPOVER_SELECTOR = `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .cc-so-split-menu`;
+
+function parseComputedZIndex(node: HTMLElement | null): number | null {
+  if (!node) return null;
+  const parsed = Number.parseInt(window.getComputedStyle(node).zIndex, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function getComputedZIndex(node: HTMLElement): number {
+  const backdrop = node.closest<HTMLElement>(MODAL_BACKDROP_SELECTOR);
+  const backdropZ = parseComputedZIndex(backdrop);
+  if (backdropZ !== null) return backdropZ;
+  const selfZ = parseComputedZIndex(node);
+  if (selfZ !== null) return selfZ;
+  let cur: HTMLElement | null = node.parentElement;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const style = window.getComputedStyle(cur);
+    if (style.position !== 'static') {
+      const parsed = Number.parseInt(style.zIndex, 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    cur = cur.parentElement;
+  }
+  return 0;
+}
+
+function isContainerTopmostInteractive(el: HTMLElement | null): boolean {
+  if (!el || typeof document === 'undefined') return false;
+  if (!isTopmostModalContainer(el)) return false;
+  const ownDialog = el.closest<HTMLElement>('[role="dialog"][aria-modal="true"]');
+  const ownZ = ownDialog ? getComputedZIndex(ownDialog) : 0;
+  const dialogs = document.querySelectorAll<HTMLElement>(
+    '[role="dialog"][aria-modal="true"], .cc-feedback-backdrop',
+  );
+  for (const dialog of dialogs) {
+    if (dialog === ownDialog || dialog === el || dialog.contains(el)) continue;
+    if (!isElementVisible(dialog)) continue;
+    if (!ownDialog) return false;
+    const dialogZ = getComputedZIndex(dialog);
+    if (dialogZ > ownZ) return false;
+    if (
+      dialogZ === ownZ &&
+      Boolean(ownDialog.compareDocumentPosition(dialog) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasVisibleChildPopover(): boolean {
+  if (typeof document === 'undefined') return false;
+  const popovers = document.querySelectorAll<HTMLElement>(ACTION_INBOX_CHILD_POPOVER_SELECTOR);
+  for (const pop of popovers) {
+    if (isElementVisible(pop)) return true;
+  }
+  return false;
+}
 
 export interface SelfOptActionInboxProps {
   pendingApprovalRuns: ProjectOptimizationRunItem[];
@@ -25,6 +98,7 @@ export interface SelfOptActionInboxProps {
   renderDiffBox: (runId: string) => ReactNode;
   onSandboxToolApproval: (approvalId: string, decision: 'allow_once' | 'deny', runId: string) => void;
   onDisposeRun: (run: ProjectOptimizationRunItem, action: 'merge' | 'discard', note?: string) => void;
+  onBatchDiscardPendingReviews?: () => Promise<void>;
   onOpenTask: (taskId: string) => void;
 }
 
@@ -48,31 +122,105 @@ export function SelfOptActionInbox({
   renderDiffBox,
   onSandboxToolApproval,
   onDisposeRun,
+  onBatchDiscardPendingReviews,
   onOpenTask,
 }: SelfOptActionInboxProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const rejectInputRef = useRef<HTMLInputElement | null>(null);
+  const prevRejectRunIdRef = useRef<string | null>(null);
+  const batchDiscardInFlightRef = useRef(false);
   const discardConfirm = useKeyedConfirmArm(3500);
   const forceMergeConfirm = useKeyedConfirmArm(4000);
+  const batchDiscardConfirm = useConfirmArm(4000);
 
-  // Capture Escape whenever inline reject note box is open — even if focus moved outside the input!
-  useEffect(() => {
-    if (!showRejectNoteRunId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onSetShowRejectNoteRunId(null);
+  const anyDisposeBusy = Boolean(busyScopes.disposeRun);
+  const activeRejectBoxVisible =
+    !compactReviewSummary &&
+    Boolean(showRejectNoteRunId && pendingReviewRuns.some((r) => r.id === showRejectNoteRunId));
+
+  function restoreRejectTriggerFocus(closingId: string) {
+    window.requestAnimationFrame(() => {
+      const triggers = rootRef.current?.querySelectorAll<HTMLButtonElement>('button[data-reject-trigger]');
+      if (!triggers) return;
+      for (const btn of triggers) {
+        if (btn.dataset.rejectTrigger === closingId) {
+          btn.focus();
+          break;
+        }
       }
+    });
+  }
+
+  // Capture Escape ONLY when the inline reject note box is actively visible & topmost
+  useEffect(() => {
+    if (!activeRejectBoxVisible || !showRejectNoteRunId) return;
+    const closingId = showRejectNoteRunId;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (anyDisposeBusy) return;
+      if (hasActiveConfirmArm()) return;
+      if (hasVisibleChildPopover()) return;
+      if (!isContainerTopmostInteractive(rootRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onSetShowRejectNoteRunId(null);
+      restoreRejectTriggerFocus(closingId);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [showRejectNoteRunId, onSetShowRejectNoteRunId]);
+  }, [activeRejectBoxVisible, showRejectNoteRunId, anyDisposeBusy, onSetShowRejectNoteRunId]);
+
+  // One-shot auto-focus on reject input when opening a new reject note box (never steal focus on re-render)
+  useEffect(() => {
+    if (!activeRejectBoxVisible || !showRejectNoteRunId) {
+      prevRejectRunIdRef.current = null;
+      return;
+    }
+    if (prevRejectRunIdRef.current === showRejectNoteRunId) return;
+    prevRejectRunIdRef.current = showRejectNoteRunId;
+    rejectInputRef.current?.focus();
+  }, [activeRejectBoxVisible, showRejectNoteRunId]);
+
+  // Disarm stale confirmation timers when switching to compact strip, busy disposing, going offline, or when run leaves queue
+  useEffect(() => {
+    if (compactReviewSummary || anyDisposeBusy) {
+      if (discardConfirm.armedKey !== null) discardConfirm.disarm();
+      if (forceMergeConfirm.armedKey !== null) forceMergeConfirm.disarm();
+      if (batchDiscardConfirm.armed) batchDiscardConfirm.disarm();
+      return;
+    }
+    if (pendingReviewRuns.length < 2 && batchDiscardConfirm.armed) {
+      batchDiscardConfirm.disarm();
+    }
+    const runIds = new Set(pendingReviewRuns.map((r) => r.id));
+    if (discardConfirm.armedKey !== null) {
+      const armedRunId = discardConfirm.armedKey.replace(/^queue:/, '');
+      if (!runIds.has(armedRunId)) discardConfirm.disarm();
+    }
+    if (forceMergeConfirm.armedKey !== null) {
+      const armedRunId = forceMergeConfirm.armedKey.replace(/^merge:/, '');
+      if (hostOffline || !runIds.has(armedRunId)) forceMergeConfirm.disarm();
+    }
+  }, [
+    compactReviewSummary,
+    anyDisposeBusy,
+    hostOffline,
+    pendingReviewRuns,
+    discardConfirm.armedKey,
+    discardConfirm.disarm,
+    forceMergeConfirm.armedKey,
+    forceMergeConfirm.disarm,
+    batchDiscardConfirm.armed,
+    batchDiscardConfirm.disarm,
+  ]);
 
   const totalActionCount = pendingApprovalRuns.length + pendingReviewRuns.length;
   if (totalActionCount === 0) return null;
 
   return (
-    <div className="cc-so-inbox" data-testid="optimization-action-inbox">
+    <div ref={rootRef} className="cc-so-inbox" data-testid="optimization-action-inbox">
       {/* Priority 1: Elevated Blocking Sandbox Tool Approvals */}
       {pendingApprovalRuns.map((run) => {
         const pendingApproval = run.pendingToolApproval!;
@@ -144,14 +292,8 @@ export function SelfOptActionInbox({
       {/* Priority 2: Pending Human Review Merge Proposals (full cards in overview, compact 1-line strip in secondary sub-views) */}
       {pendingReviewRuns.length > 0 && compactReviewSummary && (
         <div
-          className="cc-so-flex-between"
+          className="cc-so-compact-review-strip"
           data-testid="optimization-review-compact-strip"
-          style={{
-            padding: '6px 10px',
-            borderRadius: 8,
-            background: 'var(--panel)',
-            border: '1px solid var(--accent)',
-          }}
         >
           <div className="cc-so-flex-wrap">
             <Badge tone="purple">待确认合入 {pendingReviewRuns.length}</Badge>
@@ -176,9 +318,40 @@ export function SelfOptActionInbox({
               </strong>
               <Badge tone="purple">门禁已通过 · 等待确认</Badge>
             </div>
-            <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-              审查代码 Diff 与四重门禁后确认合入或驳回（与顶部全局审批中心实时同步）
-            </span>
+            <div className="cc-so-flex-wrap">
+              <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                审查代码 Diff 与四重门禁后确认合入或驳回（与顶部全局审批中心实时同步）
+              </span>
+              {onBatchDiscardPendingReviews && pendingReviewRuns.length >= 2 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={batchDiscardConfirm.armed ? 'danger' : 'ghost'}
+                  data-testid="batch-discard-pending-reviews-btn"
+                  data-tip={
+                    batchDiscardConfirm.armed
+                      ? '4 秒内再次点击确认清空全部待确认提案并回收沙箱（关联问题自动释放回待修池），按 Esc 取消'
+                      : '一键清空历史积压的待确认提案并回收隔离沙箱，不会污染黑名单或忽略关联问题'
+                  }
+                  loading={busyScopes.disposeRun === 'batch-discard'}
+                  loadingLabel="清空中…"
+                  disabled={anyDisposeBusy}
+                  onClick={() =>
+                    batchDiscardConfirm.trigger(() => {
+                      if (batchDiscardInFlightRef.current) return;
+                      batchDiscardInFlightRef.current = true;
+                      Promise.resolve(onBatchDiscardPendingReviews()).finally(() => {
+                        batchDiscardInFlightRef.current = false;
+                      });
+                    })
+                  }
+                >
+                  {batchDiscardConfirm.armed
+                    ? `确认清空全部 ${pendingReviewRuns.length} 项提案？`
+                    : `一键清空待确认提案 (${pendingReviewRuns.length})`}
+                </Button>
+              )}
+            </div>
           </div>
 
           {pendingReviewRuns.map((run) => {
@@ -210,7 +383,6 @@ export function SelfOptActionInbox({
             const isRejectNoteOpen = showRejectNoteRunId === run.id;
             const rejectNoteVal = rejectNoteByRunId[run.id] ?? '';
             const isDisposeBusy = busyScopes.disposeRun === run.id;
-            const anyDisposeBusy = Boolean(busyScopes.disposeRun);
             const hasRiskWarning =
               gate2?.passed === false ||
               gate4?.passed === false ||
@@ -317,17 +489,9 @@ export function SelfOptActionInbox({
                           <div
                             key={sl.sliceId}
                             data-testid={`epic-slice-card-${run.id}-${sl.sliceId}`}
-                            style={{
-                              display: 'grid',
-                              gap: 4,
-                              padding: '7px 9px',
-                              borderRadius: 6,
-                              background: 'var(--panel)',
-                              border: isSliceFocused
-                                ? '1px solid var(--accent)'
-                                : '1px solid var(--hair)',
-                              minWidth: 0,
-                            }}
+                            className={`cc-so-epic-slice-card${isSliceFocused ? ' is-focused' : ''}${
+                              sl.status === 'blocked' ? ' is-blocked' : ''
+                            }`}
                           >
                             <div className="cc-so-flex-between">
                               <div className="cc-so-flex-wrap">
@@ -353,6 +517,7 @@ export function SelfOptActionInbox({
                                     type="button"
                                     size="sm"
                                     variant={isSliceFocused ? 'primary' : 'ghost'}
+                                    aria-pressed={isSliceFocused}
                                     onClick={() =>
                                       onFocusDiffSlice(
                                         run.id,
@@ -505,6 +670,7 @@ export function SelfOptActionInbox({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-expanded={isDiffOpen}
                       loading={loadingDiffRunId === run.id}
                       loadingLabel="加载 Diff…"
                       onClick={() => onToggleDiff(run.id)}
@@ -527,6 +693,8 @@ export function SelfOptActionInbox({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      data-reject-trigger={run.id}
+                      aria-expanded={isRejectNoteOpen}
                       disabled={anyDisposeBusy}
                       onClick={() =>
                         onSetShowRejectNoteRunId(isRejectNoteOpen ? null : run.id)
@@ -594,23 +762,30 @@ export function SelfOptActionInbox({
                     data-testid={`opt-reject-box-${run.id}`}
                   >
                     <input
+                      ref={rejectInputRef}
                       className="cc-input"
                       aria-label="驳回优化提案原因"
                       value={rejectNoteVal}
                       onChange={(e) => onChangeRejectNote(run.id, e.target.value)}
                       placeholder="填写驳回原因（将记录到防重复黑名单并反哺自进化记忆，按 Esc 收起）…"
                       onKeyDown={(e) => {
+                        if (e.defaultPrevented) return;
                         if (e.nativeEvent.isComposing || e.keyCode === 229) {
                           if (e.key === 'Enter') e.preventDefault();
                           return;
                         }
                         if (e.key === 'Escape') {
+                          if (anyDisposeBusy) return;
+                          if (hasActiveConfirmArm()) return;
+                          if (hasVisibleChildPopover()) return;
+                          if (!isContainerTopmostInteractive(rootRef.current)) return;
                           e.preventDefault();
                           e.stopPropagation();
                           onSetShowRejectNoteRunId(null);
+                          restoreRejectTriggerFocus(run.id);
                           return;
                         }
-                        if (e.key === 'Enter' && !e.shiftKey && rejectNoteVal.trim()) {
+                        if (e.key === 'Enter' && !e.shiftKey && !anyDisposeBusy && rejectNoteVal.trim()) {
                           e.preventDefault();
                           onDisposeRun(run, 'discard', rejectNoteVal);
                         }

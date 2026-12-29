@@ -16,6 +16,8 @@ import {
 import { formatTpsNumber, type ModelTpsSnapshot } from '../../lib/modelTps';
 import { formatQuotaCountdown } from '../../lib/quotaDisplay';
 import { formatUiError } from '../../lib/uiError';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
+import { hasActiveConfirmArm } from '../../components/ui/ConfirmArm';
 import {
   ActivityIcon,
   ClockIcon,
@@ -51,8 +53,55 @@ const HARNESS_COLORS: Record<string, string> = {
   codex: 'var(--blue)',
   antigravity: 'var(--amber)',
   droid: 'var(--green)',
-  dsh: '#14b8a6',
+  dsh: 'var(--harness-ds-fg)',
 };
+
+function calcRemainingPctSafe(usedPct: number): number {
+  if (!Number.isFinite(usedPct)) return 100;
+  if (usedPct <= 0) return 100;
+  if (usedPct >= 100) return 0;
+  const roundedUsed = Math.min(99, Math.max(1, Math.round(usedPct)));
+  return 100 - roundedUsed;
+}
+
+const STANDALONE_HIGHER_OVERLAY_SELECTOR =
+  '[aria-modal="true"], .v3-modal-backdrop, .v3-shortcuts-backdrop, .v3-jump-backdrop, .v3-approval-sheet-backdrop, .v3-confirm-modal-backdrop, .v3-takeover-backdrop';
+
+function isCustomEditorTopmost(el: HTMLElement | null): boolean {
+  if (!el || typeof document === 'undefined') return false;
+  const ownLayer = el.closest('.v3-settings-backdrop, .v3-modal-backdrop, [aria-modal="true"]');
+  if (ownLayer) {
+    if (!isTopmostModalContainer(el)) return false;
+    const foreignModals = Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).filter(
+      (node) => {
+        if (node === ownLayer || node.contains(el) || el.contains(node)) return false;
+        const st = window.getComputedStyle(node);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      },
+    );
+    if (foreignModals.length > 0) {
+      const ownZ = Number.parseInt(window.getComputedStyle(ownLayer).zIndex, 10) || 0;
+      const hasHigher = foreignModals.some((m) => {
+        const z = Number.parseInt(window.getComputedStyle(m).zIndex, 10) || 0;
+        if (z > ownZ) return true;
+        if (z === ownZ) {
+          return Boolean(ownLayer.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        return false;
+      });
+      if (hasHigher) return false;
+    }
+    return true;
+  }
+  const openOverlays = Array.from(
+    document.querySelectorAll<HTMLElement>(STANDALONE_HIGHER_OVERLAY_SELECTOR),
+  ).filter((node) => {
+    if (node.contains(el) || el.contains(node)) return false;
+    const st = window.getComputedStyle(node);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  });
+  return openOverlays.length === 0;
+}
 
 const SOURCE_LABELS: Record<SubscriptionWindowGauge['source'], string> = {
   official_telemetry: '官方实时遥测',
@@ -147,6 +196,7 @@ export function SubscriptionQuotaDashboard({
   const [data, setData] = useState<SubscriptionQuotaDashboardResponse | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [filtering, setFiltering] = useState(false);
   const [syncingQuotas, setSyncingQuotas] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -155,25 +205,49 @@ export function SubscriptionQuotaDashboard({
   const [customEditingKey, setCustomEditingKey] = useState<string | null>(null);
   const [custom5hUsdInput, setCustom5hUsdInput] = useState('');
   const [customWeeklyUsdInput, setCustomWeeklyUsdInput] = useState('');
+  const [customInlineError, setCustomInlineError] = useState<string | null>(null);
   const [hovered5hBucket, setHovered5hBucket] = useState<string | null>(null);
   const [hovered7dBucket, setHovered7dBucket] = useState<string | null>(null);
 
+  const customEditorRef = useRef<HTMLDivElement | null>(null);
+  const savingScopeRef = useRef<string | null>(null);
+  const prevHostFilterRef = useRef(hostFilter);
   const pollTimerRef = useRef<number | null>(null);
   const fetchSeqRef = useRef(0);
+
+  const closeCustomEditorAndRestoreFocus = useCallback(() => {
+    const planTrigger = customEditorRef.current
+      ?.closest('.cc-sub-card')
+      ?.querySelector<HTMLButtonElement>('.cc-sub-plan-picker .cc-sub-plan-select');
+    setCustomEditingKey(null);
+    setCustomInlineError(null);
+    if (planTrigger && planTrigger.isConnected && !planTrigger.disabled) {
+      planTrigger.focus();
+    }
+  }, []);
 
   useEffect(() => {
     if (!customEditingKey) return;
     const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setCustomEditingKey(null);
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      if (
+        document.querySelector(
+          '.cc-studio-select-menu, .cc-disabled-touch-tip, .v4-quota-info-popover',
+        )
+      ) {
+        return;
       }
+      if (!isCustomEditorTopmost(customEditorRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (savingScopeKey !== null || savingScopeRef.current !== null) return;
+      closeCustomEditorAndRestoreFocus();
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [customEditingKey]);
+  }, [customEditingKey, savingScopeKey, closeCustomEditorAndRestoreFocus]);
 
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const quotaRefreshSig = useMemo(
@@ -219,9 +293,10 @@ export function SubscriptionQuotaDashboard({
   }, [sessionTpsByTaskId]);
 
   const fetchDashboard = useCallback(
-    async (isManual = false) => {
+    async (mode: 'initial' | 'manual' | 'filter' | 'silent' = 'silent') => {
       const reqSeq = ++fetchSeqRef.current;
-      if (isManual) setRefreshing(true);
+      if (mode === 'manual') setRefreshing(true);
+      if (mode === 'filter') setFiltering(true);
       setError(null);
       try {
         const res = await usageApi.subscriptions({
@@ -236,7 +311,8 @@ export function SubscriptionQuotaDashboard({
       } finally {
         if (reqSeq === fetchSeqRef.current) {
           setInitialLoading(false);
-          if (isManual) setRefreshing(false);
+          setRefreshing(false);
+          setFiltering(false);
         }
       }
     },
@@ -244,15 +320,20 @@ export function SubscriptionQuotaDashboard({
   );
 
   useEffect(() => {
-    void fetchDashboard(false);
-  }, [fetchDashboard]);
+    if (prevHostFilterRef.current !== hostFilter) {
+      prevHostFilterRef.current = hostFilter;
+      void fetchDashboard('filter');
+      return;
+    }
+    void fetchDashboard('initial');
+  }, [fetchDashboard, hostFilter]);
 
   // React to live WS `quota.report` updates
   const prevSigRef = useRef<string>(quotaRefreshSig);
   useEffect(() => {
     if (quotaRefreshSig !== prevSigRef.current) {
       prevSigRef.current = quotaRefreshSig;
-      void fetchDashboard(false);
+      void fetchDashboard('silent');
     }
   }, [quotaRefreshSig, fetchDashboard]);
 
@@ -271,14 +352,14 @@ export function SubscriptionQuotaDashboard({
     setNotice(null);
     try {
       const res = await quotasApi.refresh();
-      await fetchDashboard(true);
+      await fetchDashboard('manual');
       if (res.polledHosts > 0) {
         const msg = `已向 ${res.polledHosts} 台在线宿主机触发实时额度采集，正在同步各模型池最新 5h / 周额度…`;
         setNotice(msg);
         onToast?.(msg);
         if (pollTimerRef.current !== null) window.clearTimeout(pollTimerRef.current);
         pollTimerRef.current = window.setTimeout(() => {
-          void fetchDashboard(false);
+          void fetchDashboard('silent');
         }, 3500);
       } else {
         setNotice('已刷新云端订阅额度与历史 TPS 统计（当前无在线宿主机执行主动探活）');
@@ -291,7 +372,9 @@ export function SubscriptionQuotaDashboard({
   }
 
   async function handleSelectPlan(item: SubscriptionQuotaCardItem, nextPlanId: string) {
+    if (savingScopeKey !== null || savingScopeRef.current !== null) return;
     if (nextPlanId === 'custom') {
+      setCustomInlineError(null);
       setCustomEditingKey(item.key);
       setCustom5hUsdInput(
         item.custom5hCostUsd !== null
@@ -317,6 +400,8 @@ export function SubscriptionQuotaDashboard({
     }
 
     setCustomEditingKey((cur) => (cur === item.key ? null : cur));
+    setCustomInlineError(null);
+    savingScopeRef.current = item.scopeKey;
     setSavingScopeKey(item.scopeKey);
     setError(null);
     try {
@@ -329,7 +414,7 @@ export function SubscriptionQuotaDashboard({
         custom5hCostUsd: null,
         customWeeklyCostUsd: null,
       });
-      await fetchDashboard(false);
+      await fetchDashboard('silent');
       const chosen = item.availablePlans.find((p) => p.id === nextPlanId);
       const targetLabel = item.hostName ? `${item.title} (${item.hostName})` : item.title;
       const msg = `已将「${targetLabel}」切换为 ${chosen?.shortLabel ?? nextPlanId} 并重算额度`;
@@ -338,11 +423,13 @@ export function SubscriptionQuotaDashboard({
     } catch (err) {
       setError(formatUiError(err, '保存订阅档位失败'));
     } finally {
+      savingScopeRef.current = null;
       setSavingScopeKey(null);
     }
   }
 
   async function handleSaveCustomBudget(item: SubscriptionQuotaCardItem) {
+    if (savingScopeKey !== null || savingScopeRef.current !== null) return;
     const v5h = custom5hUsdInput.trim() === '' ? null : Number(custom5hUsdInput);
     const vWk = customWeeklyUsdInput.trim() === '' ? null : Number(customWeeklyUsdInput);
     if (
@@ -350,10 +437,12 @@ export function SubscriptionQuotaDashboard({
       (vWk !== null && (!Number.isFinite(vWk) || vWk <= 0)) ||
       (v5h === null && vWk === null)
     ) {
-      setError('请至少填写大于 0 的 5h 或 7天周 USD 等价预算上限');
+      setCustomInlineError('请至少填写大于 0 的 5h 或 7天周 USD 等价预算上限');
       return;
     }
+    savingScopeRef.current = item.scopeKey;
     setSavingScopeKey(item.scopeKey);
+    setCustomInlineError(null);
     setError(null);
     try {
       await usageApi.upsertSubscriptionPlan({
@@ -366,14 +455,16 @@ export function SubscriptionQuotaDashboard({
         customWeeklyCostUsd: vWk && vWk > 0 ? vWk : null,
       });
       setCustomEditingKey(null);
-      await fetchDashboard(false);
+      setCustomInlineError(null);
+      await fetchDashboard('silent');
       const targetLabel = item.hostName ? `${item.title} (${item.hostName})` : item.title;
       const msg = `已保存「${targetLabel}」自定义 5h / 周额度预算`;
       setNotice(msg);
       onToast?.(msg);
     } catch (err) {
-      setError(formatUiError(err, '保存自定义预算失败'));
+      setCustomInlineError(formatUiError(err, '保存自定义预算失败'));
     } finally {
+      savingScopeRef.current = null;
       setSavingScopeKey(null);
     }
   }
@@ -528,7 +619,7 @@ export function SubscriptionQuotaDashboard({
           aria-label={`${label}剩余额度`}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-valuenow={remPct ?? undefined}
+          aria-valuenow={gauge.status === 'exhausted' ? 0 : (remPct ?? undefined)}
         >
           <div
             className="cc-sub-progress-fill"
@@ -843,7 +934,11 @@ export function SubscriptionQuotaDashboard({
     onHover: (k: string | null) => void,
     ariaLabel: string,
   ) => (
-    <div className="cc-sub-chart-bars" role="img" aria-label={ariaLabel}>
+    <div
+      className={`cc-sub-chart-bars${buckets.length > 10 ? ' is-dense' : ''}`}
+      role="group"
+      aria-label={ariaLabel}
+    >
       {buckets.map((b) => {
         const hPct = b.totalTokens > 0 ? Math.max(5, Math.round((b.totalTokens / maxVal) * 100)) : 0;
         const segments = Object.entries(b.byHarness)
@@ -900,7 +995,7 @@ export function SubscriptionQuotaDashboard({
           {activeHosts.length > 0 && (
             <StudioSelect
               ariaLabel="按宿主机筛选订阅额度"
-              className="v4-kanban-select cc-sub-host-select"
+              className="cc-sub-host-select"
               value={hostFilter}
               onChange={setHostFilter}
               options={[
@@ -911,6 +1006,12 @@ export function SubscriptionQuotaDashboard({
                 })),
               ]}
             />
+          )}
+          {filtering && (
+            <span className="cc-sub-filter-loading mono" role="status" aria-live="polite">
+              <span className="cc-btn-spinner" aria-hidden="true" />
+              切换主机中…
+            </span>
           )}
           {onOpenUsageAnalytics && (
             <Button type="button" size="sm" onClick={onOpenUsageAnalytics}>
@@ -943,7 +1044,7 @@ export function SubscriptionQuotaDashboard({
           tone="error"
           onDismiss={() => setError(null)}
           action={
-            <Button type="button" size="sm" onClick={() => void fetchDashboard(true)}>
+            <Button type="button" size="sm" onClick={() => void fetchDashboard('manual')}>
               重试
             </Button>
           }
@@ -965,10 +1066,13 @@ export function SubscriptionQuotaDashboard({
           title="订阅额度看板加载失败"
           description={error || '无法连接服务端拉取订阅额度数据，请重试。'}
           actionLabel="重新加载"
-          onAction={() => void fetchDashboard(true)}
+          onAction={() => void fetchDashboard('manual')}
         />
       ) : (
-        <>
+        <div
+          className={`cc-sub-content${filtering ? ' is-filtering' : ''}`}
+          aria-busy={filtering || undefined}
+        >
           {/* 4-Card Executive Summary KPI Strip */}
           <div className="cc-sub-kpi-grid" aria-label="订阅额度核心概览">
             <div className="cc-sub-kpi-card">
@@ -986,9 +1090,11 @@ export function SubscriptionQuotaDashboard({
                   <>
                     最紧：{data.summary.tightest5h.title} 余{' '}
                     <strong>{data.summary.tightest5h.remainingPercent}%</strong>
-                    {data.summary.tightest5h.resetAt
-                      ? ` · ${formatQuotaCountdown(data.summary.tightest5h.resetAt, nowMs)}`
-                      : ''}
+                    {(() => {
+                      const cd = formatQuotaCountdown(data.summary.tightest5h.resetAt, nowMs);
+                      if (!cd) return null;
+                      return cd === '即将重置' ? ' · 即将重置' : ` · ${cd} 后重置`;
+                    })()}
                   </>
                 ) : (
                   '当前无 5h 窗口受限订阅'
@@ -1086,13 +1192,17 @@ export function SubscriptionQuotaDashboard({
                     : '全部充裕'}
               </strong>
               <div className="cc-sub-kpi-sub mono">
-                {data.summary.earliestProjectedExhaustion ? (
-                  <>
-                    预警：{data.summary.earliestProjectedExhaustion.title}{' '}
-                    {data.summary.earliestProjectedExhaustion.window === '5h' ? '5h' : '周'}额度约{' '}
-                    {formatQuotaCountdown(data.summary.earliestProjectedExhaustion.at, nowMs)} 触顶
-                  </>
-                ) : (
+                {data.summary.earliestProjectedExhaustion ? (() => {
+                  const cd = formatQuotaCountdown(data.summary.earliestProjectedExhaustion.at, nowMs);
+                  const suffix = !cd || cd === '即将重置' ? '即将触顶' : `约 ${cd} 后触顶`;
+                  return (
+                    <>
+                      预警：{data.summary.earliestProjectedExhaustion.title}{' '}
+                      {data.summary.earliestProjectedExhaustion.window === '5h' ? '5h' : '周'}额度
+                      {suffix}
+                    </>
+                  );
+                })() : (
                   '按当前燃尽速度均可在重置前平稳运行'
                 )}
               </div>
@@ -1264,8 +1374,8 @@ export function SubscriptionQuotaDashboard({
                       <div className="cc-sub-plan-picker">
                         <StudioSelect
                           ariaLabel={`选择 ${item.hostName ? `${item.title} (${item.hostName})` : item.title} 订阅档位`}
-                          className="v4-kanban-select cc-sub-plan-select"
-                          disabled={isSaving}
+                          className="cc-sub-plan-select"
+                          disabled={savingScopeKey !== null}
                           value={isEditingCustom ? 'custom' : item.planId}
                           onChange={(nextVal) => void handleSelectPlan(item, nextVal)}
                           options={item.availablePlans.map((p) => ({
@@ -1277,6 +1387,7 @@ export function SubscriptionQuotaDashboard({
                           <Button
                             type="button"
                             size="sm"
+                            disabled={savingScopeKey !== null}
                             onClick={() => void handleSelectPlan(item, 'custom')}
                           >
                             <SlidersIcon size={12} />
@@ -1292,10 +1403,13 @@ export function SubscriptionQuotaDashboard({
                     {/* Inline Custom 5h / Weekly Budget Editor */}
                     {isEditingCustom && (
                       <div
+                        ref={customEditorRef}
+                        data-escape-trap="true"
                         className="cc-sub-custom-editor"
                         onKeyDown={(e) => {
                           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                           if (e.key === 'Enter') {
+                            if (e.target instanceof HTMLButtonElement) return;
                             e.preventDefault();
                             e.stopPropagation();
                             void handleSaveCustomBudget(item);
@@ -1310,8 +1424,13 @@ export function SubscriptionQuotaDashboard({
                             min="0"
                             className="cc-input mono"
                             placeholder="如 90"
+                            disabled={isSaving}
+                            aria-invalid={Boolean(customInlineError) || undefined}
                             value={custom5hUsdInput}
-                            onChange={(e) => setCustom5hUsdInput(e.target.value)}
+                            onChange={(e) => {
+                              setCustom5hUsdInput(e.target.value);
+                              if (customInlineError) setCustomInlineError(null);
+                            }}
                           />
                         </label>
                         <label className="cc-sub-custom-field">
@@ -1322,8 +1441,13 @@ export function SubscriptionQuotaDashboard({
                             min="0"
                             className="cc-input mono"
                             placeholder="如 625"
+                            disabled={isSaving}
+                            aria-invalid={Boolean(customInlineError) || undefined}
                             value={customWeeklyUsdInput}
-                            onChange={(e) => setCustomWeeklyUsdInput(e.target.value)}
+                            onChange={(e) => {
+                              setCustomWeeklyUsdInput(e.target.value);
+                              if (customInlineError) setCustomInlineError(null);
+                            }}
                           />
                         </label>
                         <div className="cc-sub-custom-actions">
@@ -1331,7 +1455,8 @@ export function SubscriptionQuotaDashboard({
                             type="button"
                             size="sm"
                             variant="ghost"
-                            onClick={() => setCustomEditingKey(null)}
+                            disabled={isSaving}
+                            onClick={closeCustomEditorAndRestoreFocus}
                           >
                             取消
                           </Button>
@@ -1339,12 +1464,18 @@ export function SubscriptionQuotaDashboard({
                             type="button"
                             size="sm"
                             variant="primary"
+                            disabled={savingScopeKey !== null && !isSaving}
                             loading={isSaving}
                             onClick={() => void handleSaveCustomBudget(item)}
                           >
                             保存自定义额度
                           </Button>
                         </div>
+                        {customInlineError && (
+                          <div className="cc-sub-custom-error" role="alert">
+                            {customInlineError}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1367,12 +1498,12 @@ export function SubscriptionQuotaDashboard({
                                 <span className="cc-sub-pool-name">{pool.label}</span>
                                 {pool.fiveHourUsedPct !== null && (
                                   <span className="cc-sub-pool-val">
-                                    5h 余 {Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%
+                                    5h 余 {calcRemainingPctSafe(pool.fiveHourUsedPct)}%
                                   </span>
                                 )}
                                 {pool.weeklyUsedPct !== null && (
                                   <span className="cc-sub-pool-val">
-                                    周余 {Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%
+                                    周余 {calcRemainingPctSafe(pool.weeklyUsedPct)}%
                                   </span>
                                 )}
                                 {typeof pool.equivalentCostUsd7d === 'number' &&
@@ -1463,7 +1594,7 @@ export function SubscriptionQuotaDashboard({
               </div>
             </div>
           </details>
-        </>
+        </div>
       )}
     </div>
   );

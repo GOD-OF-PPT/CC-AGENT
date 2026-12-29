@@ -135,8 +135,8 @@ export function AddToHomeScreenGuide() {
         title={env.isIOS ? 'iOS / iPadOS 3 步安装指南' : '手机 / 桌面安装指南'}
         subtitle={env.isIOS ? '对齐 iOS 16.4+ Safari Web Push 要求' : '支持 Chrome、Edge、Android 与 iOS Safari'}
       >
-        <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gap: 12, color: 'var(--text)' }}>
-          <li>
+        <ol style={{ margin: 0, paddingLeft: 20, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, color: 'var(--text)' }}>
+          <li style={{ minWidth: 0 }}>
             <strong style={{ color: 'var(--ink)' }}>
               {env.isIOS ? '用系统 Safari 打开控制台地址' : '在支持 PWA 的浏览器中打开控制台地址'}
             </strong>
@@ -144,7 +144,13 @@ export function AddToHomeScreenGuide() {
               <div className="cc-code-block" style={{ flex: '1 1 180px', minWidth: 0, overflowWrap: 'anywhere' }}>
                 {currentUrl}
               </div>
-              <Button type="button" size="sm" onClick={() => void copyUrl.copy(currentUrl)}>
+              <Button
+                type="button"
+                size="sm"
+                className={copyUrl.state === 'ok' ? 'is-ok' : copyUrl.state === 'fail' ? 'is-fail' : undefined}
+                disabled={!currentUrl}
+                onClick={() => void copyUrl.copy(currentUrl)}
+              >
                 {copyUrl.state === 'ok' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}{' '}
                 {copyUrl.state === 'ok' ? '已复制' : copyUrl.state === 'fail' ? '复制失败' : '复制'}
               </Button>
@@ -153,7 +159,7 @@ export function AddToHomeScreenGuide() {
               <FieldHint tone="error">剪贴板写入被拒绝，请长按或手动选中上方网址后复制。</FieldHint>
             )}
           </li>
-          <li>
+          <li style={{ minWidth: 0 }}>
             <strong style={{ color: 'var(--ink)' }}>
               {env.isIOS
                 ? '点击底部「分享」按钮，选择「添加到主屏幕」'
@@ -162,10 +168,10 @@ export function AddToHomeScreenGuide() {
                   : '点击地址栏右侧「安装」图标（或菜单 → 安装 CC-AGENT）'}
             </strong>
             <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }}>
-              确认应用名称为 <code>CC-AGENT</code> 并确认安装即可生成独立桌面图标。
+              确认应用名称为 <code className="cc-inline-code">CC-AGENT</code> 并确认安装即可生成独立桌面图标。
             </div>
           </li>
-          <li>
+          <li style={{ minWidth: 0 }}>
             <strong style={{ color: 'var(--ink)' }}>从桌面图标启动，并在「安全与审计」绑定设备 Passkey</strong>
             <div style={{ fontSize: 12, color: 'var(--dim)', marginTop: 3 }}>
               独立模式下支持全屏手势审批与 Web Push 实时推送通知。

@@ -7853,6 +7853,8 @@ export class LearningAndEvolutionService {
     executor: ResolvedDistillationExecutor;
     optimizationRunId?: string;
     disposalPolicy?: ProjectDisposalPolicy;
+    skippedReason?: 'drain_active' | 'review_backlog_cap';
+    skippedNote?: string;
   }> {
     // Route BOTH manual (`立即全局扫描优化`) and periodic (`system:cron`) global scans through
     // the isolated worktree + 4-Gate sandbox whenever an enabled project_optimization_configs
@@ -7873,6 +7875,33 @@ export class LearningAndEvolutionService {
         (optCfg.executionMode === 'isolated_worktree' || optCfg.disposalPolicy === 'review_card')
       ) {
         const isScheduledSystemWake = actor.startsWith('system:');
+        if (isScheduledSystemWake) {
+          const gate = await this.projectOptimizer
+            .checkAutoCronLaunchGate(residentTask.projectId)
+            .catch(() => ({ allow: true as const, pendingReviewCount: 0 }));
+          if (!gate.allow) {
+            if (gate.reason === 'drain_active') {
+              void this.projectOptimizer
+                .kickBacklogDrain(residentTask.projectId, 'cron_watchdog', { actor, ip, userAgent })
+                .catch(() => {});
+            }
+            const primaryFallback = this.extractEffectiveResidentExecutor(residentTask);
+            return {
+              sessionId: '',
+              skippedReason: gate.reason,
+              skippedNote: gate.note,
+              executor: {
+                harness: primaryFallback.harness,
+                channelId: primaryFallback.channelId ?? null,
+                channelName: null,
+                model: primaryFallback.model,
+                effort: primaryFallback.effort || 'high',
+                usedFallback: false,
+                fallbackReason: null,
+              },
+            };
+          }
+        }
         const run =
           isScheduledSystemWake &&
           (await this.projectOptimizer.shouldAutoRunBroadDiscovery(residentTask.projectId).catch(() => false))
@@ -8354,10 +8383,22 @@ export class LearningAndEvolutionService {
     return this.projectOptimizer.batchUpdateFindingStatus(projectId, findingIds, status, actor);
   }
 
+  async dedupeProjectFindings(projectId: string, actor: string) {
+    return this.projectOptimizer.dedupeFindings(projectId, actor);
+  }
+
+  async batchDiscardProjectPendingReviewRuns(
+    projectId: string,
+    opts: { actor: string; note?: string; ip?: string; userAgent?: string },
+  ) {
+    return this.projectOptimizer.batchDiscardPendingReviewRuns(projectId, opts);
+  }
+
   async startProjectBacklogDrain(opts: {
     projectId: string;
     mode?: 'serial' | 'parallel' | null;
     maxConcurrency?: number | null;
+    batchSize?: number | null;
     actor: string;
     ip?: string;
     userAgent?: string;

@@ -1,5 +1,13 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import './self-optimize.css';
 import {
   approvalsApi,
@@ -515,6 +523,21 @@ export function AutomationsUsagePage({
   const [refreshing, setRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [activeTab, setActiveTab] = useState<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'>(initialTab);
+  const sectionTabIdPrefix = useId();
+  const sectionTabRefs = useRef<
+    Partial<
+      Record<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize', HTMLButtonElement | null>
+    >
+  >({});
+  const visibleSectionTabs = useMemo<
+    Array<'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize'>
+  >(
+    () =>
+      embeddedInSecondaryModal
+        ? ['schedules', 'evolution', 'self_optimize']
+        : ['schedules', 'subscriptions', 'usage', 'evolution', 'self_optimize'],
+    [embeddedInSecondaryModal],
+  );
   const [selfOptSubView, setSelfOptSubView] = useState<SelfOptSubView>('overview');
   const [roleDraftDirty, setRoleDraftDirty] = useState(false);
   const [pollErrorCount, setPollErrorCount] = useState(0);
@@ -589,6 +612,16 @@ export function AutomationsUsagePage({
   const [selfOptFilter, setSelfOptFilter] = useState<'all' | 'proposed' | 'project_rule' | 'project_skill'>('all');
   const [evolutionBusy, setEvolutionBusy] = useState<string | null>(null);
   const optPrimarySavingRef = useRef(false);
+  const createSubmittingRef = useRef(false);
+  const anyLearningOpBusy = Boolean(evolutionBusy) || Boolean(selfOptBusy.learningOp);
+  const effectiveSelfOptBusy = useMemo<SelfOptBusyScopes>(
+    () => ({
+      ...selfOptBusy,
+      learningOp:
+        selfOptBusy.learningOp ?? (evolutionBusy ? `evolution:${evolutionBusy}` : null),
+    }),
+    [selfOptBusy, evolutionBusy],
+  );
   const isInlineExecSaveBusy =
     evolutionBusy === 'update-optimizer-primary' ||
     evolutionBusy === 'update-optimizer-chain' ||
@@ -623,6 +656,52 @@ export function AutomationsUsagePage({
   const [formError, setFormError] = useState<string | null>(null);
   const deleteConfirm = useKeyedConfirmArm(3500);
   const archiveConfirm = useKeyedConfirmArm(3500);
+
+  // Auto-disarm stale ConfirmArm timers when leaving tab/subview, starting busy op, or target disappears
+  useEffect(() => {
+    if (deleteConfirm.armedKey === null) return;
+    if (
+      activeTab !== 'schedules' ||
+      busyKey !== null ||
+      !autos.some((a) => a.id === deleteConfirm.armedKey)
+    ) {
+      deleteConfirm.disarm();
+    }
+  }, [activeTab, busyKey, autos, deleteConfirm.armedKey, deleteConfirm.disarm]);
+
+  useEffect(() => {
+    archiveConfirm.disarm();
+  }, [
+    activeTab,
+    selfOptSubView,
+    foundationFilter,
+    selfOptFilter,
+    selectedOptProjectId,
+    archiveConfirm.disarm,
+  ]);
+
+  useEffect(() => {
+    if (archiveConfirm.armedKey === null) return;
+    const matchesActiveScope = (l: LearningItem): boolean =>
+      activeTab === 'evolution'
+        ? l.scope === 'global'
+        : activeTab === 'self_optimize' && selfOptSubView === 'learnings' && l.scope !== 'global';
+    if (
+      anyLearningOpBusy ||
+      !learnings.some(
+        (l) => l.status !== 'archived' && matchesActiveScope(l) && l.id === archiveConfirm.armedKey,
+      )
+    ) {
+      archiveConfirm.disarm();
+    }
+  }, [
+    activeTab,
+    selfOptSubView,
+    anyLearningOpBusy,
+    learnings,
+    archiveConfirm.armedKey,
+    archiveConfirm.disarm,
+  ]);
 
   // Report unsaved self-optimization drafts upward so App.tsx protects modal close / view switch
   const hasUnsavedSelfOptDraft = useMemo(() => {
@@ -1102,6 +1181,23 @@ export function AutomationsUsagePage({
     }
   }
 
+  async function handleDedupeFindings() {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    patchSelfOptBusy({ findingOp: 'dedupe' });
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.dedupeOptimizationFindings(pid);
+      setNotice(res.message);
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '去重压缩问题池失败'));
+    } finally {
+      patchSelfOptBusy({ findingOp: null });
+    }
+  }
+
   async function handleBatchLearningAction(
     ids: string[],
     action: 'apply' | 'archive',
@@ -1229,6 +1325,8 @@ export function AutomationsUsagePage({
               <div
                 data-testid={`opt-diff-slice-filter-${runId}`}
                 className="cc-so-flex-wrap"
+                role="group"
+                aria-label="按子功能筛选 Diff"
                 style={{ paddingBottom: 2 }}
               >
                 <span style={{ fontSize: 11, color: 'var(--quiet)' }}>按子功能筛选：</span>
@@ -1236,6 +1334,7 @@ export function AutomationsUsagePage({
                   type="button"
                   size="sm"
                   variant={activeSliceId === 'all' ? 'primary' : 'ghost'}
+                  aria-pressed={activeSliceId === 'all'}
                   onClick={() =>
                     setDiffSliceFilterByRunId((prev) => ({ ...prev, [runId]: 'all' }))
                   }
@@ -1252,6 +1351,7 @@ export function AutomationsUsagePage({
                       type="button"
                       size="sm"
                       variant={activeSliceId === sl.sliceId ? 'primary' : 'ghost'}
+                      aria-pressed={activeSliceId === sl.sliceId}
                       onClick={() =>
                         setDiffSliceFilterByRunId((prev) => ({
                           ...prev,
@@ -1288,7 +1388,7 @@ export function AutomationsUsagePage({
                   gap: 4,
                   borderRadius: 6,
                   border: '1px solid var(--hair)',
-                  background: 'var(--panel)',
+                  background: 'var(--raised)',
                   minWidth: 0,
                   overflow: 'hidden',
                 }}
@@ -1406,6 +1506,27 @@ export function AutomationsUsagePage({
     }
   }
 
+  async function handleBatchDiscardPendingReviews() {
+    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    if (!pid) return;
+    patchSelfOptBusy({ disposeRun: 'batch-discard' });
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await learningsApi.batchDiscardPendingReviewRuns(pid);
+      setNotice(res.message);
+      setExpandedDiffRunId(null);
+      setShowRejectNoteRunId(null);
+      setShowHistoryRejectNoteRunId(null);
+      setRejectNoteByRunId({});
+      await refresh(false, pid);
+    } catch (err) {
+      setError(formatUiError(err, '批量清空待确认提案失败'));
+    } finally {
+      patchSelfOptBusy({ disposeRun: null });
+    }
+  }
+
   async function loadLearningRevisions(learningId: string, force = false) {
     if (loadingRevisionsRef.current.has(learningId)) {
       return;
@@ -1453,8 +1574,9 @@ export function AutomationsUsagePage({
         data-tip={isArmed ? '3.5 秒内再次点击确认归档，按 Esc 取消' : undefined}
         loading={evolutionBusy === `archive:${item.id}`}
         loadingLabel="归档中…"
-        disabled={Boolean(evolutionBusy)}
-        onClick={() =>
+        disabled={anyLearningOpBusy}
+        onClick={() => {
+          if (anyLearningOpBusy) return;
           archiveConfirm.trigger(item.id, async () => {
             setEvolutionBusy(`archive:${item.id}`);
             setError(null);
@@ -1468,8 +1590,8 @@ export function AutomationsUsagePage({
             } finally {
               setEvolutionBusy(null);
             }
-          })
-        }
+          });
+        }}
       >
         {isArmed ? '确认归档？' : '归档'}
       </Button>
@@ -1521,7 +1643,7 @@ export function AutomationsUsagePage({
                   gap: 6,
                   padding: '5px 8px',
                   borderRadius: 6,
-                  background: 'var(--panel)',
+                  background: 'var(--raised)',
                   border: '1px solid var(--hair)',
                 }}
               >
@@ -1541,8 +1663,9 @@ export function AutomationsUsagePage({
                     variant="ghost"
                     loading={evolutionBusy === `rollback:${rev.id}`}
                     loadingLabel="回滚中…"
-                    disabled={Boolean(evolutionBusy)}
+                    disabled={anyLearningOpBusy}
                     onClick={async () => {
+                      if (anyLearningOpBusy) return;
                       setEvolutionBusy(`rollback:${rev.id}`);
                       setError(null);
                       setNotice(null);
@@ -1746,6 +1869,7 @@ export function AutomationsUsagePage({
   }, [projects, projectId]);
 
   async function handleCreate() {
+    if (createSubmittingRef.current) return;
     const isExistingTaskMode = mode === 'watchdog_task' || mode === 'wake_task';
     const isBacklogDrainMode = mode === 'backlog_drain';
     const pid = isBacklogDrainMode
@@ -1782,6 +1906,7 @@ export function AutomationsUsagePage({
       setFormError('暂无已登记项目，请先在侧栏新建项目后再创建定时任务');
       return;
     }
+    createSubmittingRef.current = true;
     setBusyKey('create');
     try {
       const selectedCh = channelId ? channelById.get(channelId) : undefined;
@@ -1840,6 +1965,7 @@ export function AutomationsUsagePage({
     } catch (err) {
       setFormError(formatUiError(err, '创建定时任务失败'));
     } finally {
+      createSubmittingRef.current = false;
       setBusyKey(null);
     }
   }
@@ -2066,6 +2192,7 @@ export function AutomationsUsagePage({
               type="button"
               size="sm"
               variant="ghost"
+              aria-pressed={autoPoolEnabled}
               disabled={busy}
               onClick={() => persistFallbacks(fallbacks, !autoPoolEnabled)}
             >
@@ -2205,7 +2332,7 @@ export function AutomationsUsagePage({
                     gap: 6,
                     padding: '7px 9px',
                     borderRadius: 6,
-                    background: 'var(--panel)',
+                    background: 'var(--raised)',
                     border: isDupPrimary
                       ? '1px solid var(--amber, var(--accent))'
                       : slotHealth?.isActiveCandidate
@@ -2286,8 +2413,9 @@ export function AutomationsUsagePage({
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 135px), 1fr))',
                       gap: 6,
+                      minWidth: 0,
                     }}
                   >
                     <StudioSelect
@@ -2380,95 +2508,170 @@ export function AutomationsUsagePage({
 
   const visibleRuns = showAllRuns ? runs : runs.slice(0, 12);
 
+  const handleSectionTabKeyDown = (
+    e: ReactKeyboardEvent<HTMLButtonElement>,
+    current: 'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize',
+  ) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const idx = visibleSectionTabs.indexOf(current);
+    if (idx === -1) return;
+    let next: 'schedules' | 'subscriptions' | 'usage' | 'evolution' | 'self_optimize' | null = null;
+    if (e.key === 'ArrowRight') {
+      next = visibleSectionTabs[(idx + 1) % visibleSectionTabs.length]!;
+    } else if (e.key === 'ArrowLeft') {
+      next = visibleSectionTabs[(idx - 1 + visibleSectionTabs.length) % visibleSectionTabs.length]!;
+    } else if (e.key === 'Home') {
+      next = visibleSectionTabs[0]!;
+    } else if (e.key === 'End') {
+      next = visibleSectionTabs[visibleSectionTabs.length - 1]!;
+    }
+    if (!next) return;
+    e.preventDefault();
+    handleSelectSectionTab(next);
+    sectionTabRefs.current[next]?.focus();
+  };
+
+  const guardImeEnterKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      if (e.key === 'Enter') e.preventDefault();
+    }
+  };
+
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 14 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-        <div style={{ minWidth: 0, flex: '1 1 220px' }}>
-          <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>
-            {embeddedInSecondaryModal ? '定时自动化与自优化' : '定时自动化与用量统计'}
-          </h1>
-          <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
-            {embeddedInSecondaryModal
-              ? '云端 Cron 与倒计时调度 · 个人自进化记忆底座 · 隔离沙箱多 Agent 自优化'
-              : '标准 5 段 Cron 与单次倒计时云端调度 · 多平台 Token 与限流趋势统计'}
-          </p>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div
-            className="v3-segmented cc-auto-section-tabs"
-            role="tablist"
-            aria-label="自动化与用量分区"
-            style={{ flexWrap: 'wrap', maxWidth: '100%' }}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'schedules'}
-              className={activeTab === 'schedules' ? 'active' : ''}
-              onClick={() => handleSelectSectionTab('schedules')}
-            >
-              定时任务 ({autos.length})
-            </button>
-            {!embeddedInSecondaryModal && (
-              <>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'subscriptions'}
-                  className={activeTab === 'subscriptions' ? 'active' : ''}
-                  onClick={() => handleSelectSectionTab('subscriptions')}
-                >
-                  订阅额度
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'usage'}
-                  className={activeTab === 'usage' ? 'active' : ''}
-                  onClick={() => handleSelectSectionTab('usage')}
-                >
-                  用量统计
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'evolution'}
-              className={activeTab === 'evolution' ? 'active' : ''}
-              onClick={() => handleSelectSectionTab('evolution')}
-            >
-              自进化记忆 ({learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'self_optimize'}
-              className={activeTab === 'self_optimize' ? 'active' : ''}
-              onClick={() => handleSelectSectionTab('self_optimize')}
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-            >
-              <span>
-                CC-AGENT 自优化 ({learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})
-              </span>
-              {pendingApprovalRuns.length > 0 && (
-                <Badge tone="amber">待审批 {pendingApprovalRuns.length}</Badge>
-              )}
-              {pendingReviewRuns.length > 0 && (
-                <Badge tone="purple">待确认 {pendingReviewRuns.length}</Badge>
-              )}
-            </button>
+      <div className="cc-so-root">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+          <div style={{ minWidth: 0, flex: '1 1 220px' }}>
+            <h1 style={{ margin: 0, fontSize: 18, color: 'var(--ink)' }}>
+              {embeddedInSecondaryModal ? '定时自动化与自优化' : '定时自动化与用量统计'}
+            </h1>
+            <p style={{ margin: '4px 0 0', fontSize: 12.5, color: 'var(--dim)' }}>
+              {embeddedInSecondaryModal
+                ? '云端 Cron 与倒计时调度 · 个人自进化记忆底座 · 隔离沙箱多 Agent 自优化'
+                : '标准 5 段 Cron 与单次倒计时云端调度 · 多平台 Token 与限流趋势统计'}
+            </p>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            loading={refreshing}
-            loadingLabel="刷新中…"
-            disabled={refreshing || initialLoading}
-            onClick={() => void refresh(true)}
-          >
-            刷新数据
-          </Button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+            <div className="cc-so-subtabs" style={{ minWidth: 0 }}>
+              <div
+                className="v3-segmented cc-auto-section-tabs"
+                role="tablist"
+                aria-label="自动化与用量分区"
+                style={{ flexWrap: 'wrap', maxWidth: '100%' }}
+              >
+              <button
+                ref={(el) => {
+                  sectionTabRefs.current.schedules = el;
+                }}
+                id={`${sectionTabIdPrefix}-tab-schedules`}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'schedules'}
+                aria-controls={`${sectionTabIdPrefix}-panel-schedules`}
+                tabIndex={activeTab === 'schedules' ? 0 : -1}
+                className={activeTab === 'schedules' ? 'active' : ''}
+                onKeyDown={(e) => handleSectionTabKeyDown(e, 'schedules')}
+                onClick={() => handleSelectSectionTab('schedules')}
+              >
+                定时任务 ({autos.length})
+              </button>
+              {!embeddedInSecondaryModal && (
+                <>
+                  <button
+                    ref={(el) => {
+                      sectionTabRefs.current.subscriptions = el;
+                    }}
+                    id={`${sectionTabIdPrefix}-tab-subscriptions`}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'subscriptions'}
+                    aria-controls={`${sectionTabIdPrefix}-panel-subscriptions`}
+                    tabIndex={activeTab === 'subscriptions' ? 0 : -1}
+                    className={activeTab === 'subscriptions' ? 'active' : ''}
+                    onKeyDown={(e) => handleSectionTabKeyDown(e, 'subscriptions')}
+                    onClick={() => handleSelectSectionTab('subscriptions')}
+                  >
+                    订阅额度
+                  </button>
+                  <button
+                    ref={(el) => {
+                      sectionTabRefs.current.usage = el;
+                    }}
+                    id={`${sectionTabIdPrefix}-tab-usage`}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'usage'}
+                    aria-controls={`${sectionTabIdPrefix}-panel-usage`}
+                    tabIndex={activeTab === 'usage' ? 0 : -1}
+                    className={activeTab === 'usage' ? 'active' : ''}
+                    onKeyDown={(e) => handleSectionTabKeyDown(e, 'usage')}
+                    onClick={() => handleSelectSectionTab('usage')}
+                  >
+                    用量统计
+                  </button>
+                </>
+              )}
+              <button
+                ref={(el) => {
+                  sectionTabRefs.current.evolution = el;
+                }}
+                id={`${sectionTabIdPrefix}-tab-evolution`}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'evolution'}
+                aria-controls={`${sectionTabIdPrefix}-panel-evolution`}
+                tabIndex={activeTab === 'evolution' ? 0 : -1}
+                className={activeTab === 'evolution' ? 'active' : ''}
+                onKeyDown={(e) => handleSectionTabKeyDown(e, 'evolution')}
+                onClick={() => handleSelectSectionTab('evolution')}
+              >
+                自进化记忆 ({learnings.filter((l) => l.status !== 'archived' && l.scope === 'global').length})
+              </button>
+              <button
+                ref={(el) => {
+                  sectionTabRefs.current.self_optimize = el;
+                }}
+                id={`${sectionTabIdPrefix}-tab-self_optimize`}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'self_optimize'}
+                aria-controls={`${sectionTabIdPrefix}-panel-self_optimize`}
+                tabIndex={activeTab === 'self_optimize' ? 0 : -1}
+                className={activeTab === 'self_optimize' ? 'active' : ''}
+                onKeyDown={(e) => handleSectionTabKeyDown(e, 'self_optimize')}
+                onClick={() => handleSelectSectionTab('self_optimize')}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  columnGap: 6,
+                  rowGap: 2,
+                  maxWidth: '100%',
+                }}
+              >
+                <span>
+                  CC-AGENT 自优化 ({learnings.filter((l) => l.status !== 'archived' && l.scope !== 'global').length})
+                </span>
+                {pendingApprovalRuns.length > 0 && (
+                  <Badge tone="amber">待审批 {pendingApprovalRuns.length}</Badge>
+                )}
+                {pendingReviewRuns.length > 0 && (
+                  <Badge tone="purple">待确认 {pendingReviewRuns.length}</Badge>
+                )}
+              </button>
+            </div>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              loading={refreshing}
+              loadingLabel="刷新中…"
+              disabled={refreshing || initialLoading}
+              onClick={() => void refresh(true)}
+            >
+              刷新数据
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -2491,6 +2694,12 @@ export function AutomationsUsagePage({
         </Banner>
       )}
 
+      <div
+        role="tabpanel"
+        id={`${sectionTabIdPrefix}-panel-${activeTab}`}
+        aria-labelledby={`${sectionTabIdPrefix}-tab-${activeTab}`}
+        style={{ minWidth: 0 }}
+      >
       {activeTab === 'subscriptions' && (
         <SubscriptionQuotaDashboard
           embedded
@@ -2514,7 +2723,7 @@ export function AutomationsUsagePage({
       )}
 
       {activeTab === 'evolution' && (
-        <div style={{ display: 'grid', gap: 12 }}>
+        <div className="cc-so-root">
           <Card title="个人自进化记忆底座（经验沉淀 · 人类表达缺陷洗炼 · 专属助手养成）">
             <div style={{ display: 'grid', gap: 10 }}>
               <div
@@ -2544,6 +2753,7 @@ export function AutomationsUsagePage({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-pressed={foundationStatus?.config?.autoRefineEnabled ?? true}
                       disabled={Boolean(evolutionBusy)}
                       onClick={async () => {
                         const nextEnabled = !(foundationStatus?.config?.autoRefineEnabled ?? true);
@@ -2598,7 +2808,7 @@ export function AutomationsUsagePage({
                       )}
                       {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.usedFallback &&
                         (foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.fallbackReason && (
-                          <span style={{ color: 'var(--amber, #d97706)' }}>
+                          <span style={{ color: 'var(--amber)' }}>
                             {(foundationStatus?.aiRefinement?.lastExecutor ?? residentStatus?.aiDistillation?.lastExecutor)?.fallbackReason}
                           </span>
                         )}
@@ -2865,10 +3075,11 @@ export function AutomationsUsagePage({
                         >
                           刷新实时模型
                         </Button>
-                        <div className="v3-segmented" role="group" aria-label="底座洗炼模型生效模式">
+                        <div className="v3-segmented cc-so-subtabs" role="group" aria-label="底座洗炼模型生效模式">
                           <button
                             type="button"
                             className={foundExecMode === 'bind' ? 'active' : ''}
+                            aria-pressed={foundExecMode === 'bind'}
                             onClick={() => setFoundExecMode('bind')}
                           >
                             持久化绑定底座
@@ -2876,6 +3087,7 @@ export function AutomationsUsagePage({
                           <button
                             type="button"
                             className={foundExecMode === 'override' ? 'active' : ''}
+                            aria-pressed={foundExecMode === 'override'}
                             onClick={() => setFoundExecMode('override')}
                           >
                             仅本次临时改选
@@ -2887,8 +3099,9 @@ export function AutomationsUsagePage({
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 150px), 1fr))',
                         gap: 8,
+                        minWidth: 0,
                       }}
                     >
                       {activeHosts.length > 1 && (
@@ -3072,41 +3285,42 @@ export function AutomationsUsagePage({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 120px), 1fr))',
                   gap: 8,
                   paddingTop: 4,
                   borderTop: '1px solid var(--hair)',
+                  minWidth: 0,
                 }}
               >
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
                   <div style={{ fontSize: 11, color: 'var(--dim)' }}>个人风格习惯</div>
                   <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
                     {foundationStatus?.globalCounts?.personaStyle ??
                       learnings.filter((l) => l.status === 'applied' && l.category === 'persona_style').length}
                   </strong>
                 </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
                   <div style={{ fontSize: 11, color: 'var(--dim)' }}>人类表达缺陷转译</div>
                   <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
                     {foundationStatus?.globalCounts?.expressionDefect ??
                       learnings.filter((l) => l.status === 'applied' && l.category === 'expression_defect').length}
                   </strong>
                 </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
                   <div style={{ fontSize: 11, color: 'var(--dim)' }}>工程盲区护栏</div>
                   <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
                     {foundationStatus?.globalCounts?.defectGuardrail ??
                       learnings.filter((l) => l.status === 'applied' && l.category === 'defect_guardrail').length}
                   </strong>
                 </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
                   <div style={{ fontSize: 11, color: 'var(--dim)' }}>跨项目全局技能</div>
                   <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
                     {foundationStatus?.globalCounts?.portableSkill ??
                       learnings.filter((l) => l.status === 'applied' && l.category === 'portable_skill').length}
                   </strong>
                 </div>
-                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--panel)' }}>
+                <div style={{ padding: '6px 8px', borderRadius: 6, background: 'var(--well)', border: '1px solid var(--hair)', minWidth: 0 }}>
                   <div style={{ fontSize: 11, color: 'var(--dim)' }}>清洗关联物料</div>
                   <strong style={{ fontSize: 16, color: 'var(--ink)' }}>
                     {episodeCounts.total || foundationStatus?.episodeCounts?.total || 0}
@@ -3126,7 +3340,7 @@ export function AutomationsUsagePage({
                   gap: 8,
                   padding: '8px 10px',
                   borderRadius: 8,
-                  background: 'var(--panel)',
+                  background: 'var(--well)',
                   border: '1px solid var(--hair)',
                 }}
               >
@@ -3218,9 +3432,10 @@ export function AutomationsUsagePage({
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
                       gap: 6,
                       marginTop: 8,
+                      minWidth: 0,
                     }}
                   >
                     {foundationStatus!.routingPriors!.slice(0, 6).map((rp) => (
@@ -3229,10 +3444,11 @@ export function AutomationsUsagePage({
                         style={{
                           padding: '7px 9px',
                           borderRadius: 6,
-                          background: 'var(--panel)',
+                          background: 'var(--raised)',
                           border: '1px solid var(--hair)',
                           display: 'grid',
                           gap: 3,
+                          minWidth: 0,
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
@@ -3299,7 +3515,9 @@ export function AutomationsUsagePage({
                           >
                             {formatRunStatus(run.status)}
                           </Badge>
-                          <span style={{ color: 'var(--text)' }}>{run.note || run.id}</span>
+                          <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
+                            {run.note || run.id}
+                          </span>
                         </div>
                         <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                           {formatDateTimeSafe(run.triggeredAt)}
@@ -3342,7 +3560,7 @@ export function AutomationsUsagePage({
             <FoundationLearningsList
               learnings={learnings}
               filter={foundationFilter}
-              busyKey={evolutionBusy}
+              busyKey={evolutionBusy ?? (selfOptBusy.learningOp ? `selfopt:${selfOptBusy.learningOp}` : null)}
               onChangeFilter={setFoundationFilter}
               onApplySingle={async (item) => {
                 setEvolutionBusy(`apply:${item.id}`);
@@ -3439,7 +3657,9 @@ export function AutomationsUsagePage({
                           {ep.signalType} · 权重 {ep.signalWeight} · {ep.clusterKey}
                         </code>
                       </div>
-                      <div style={{ color: 'var(--text)' }}>{ep.userExcerpt}</div>
+                      <div className="cc-so-wrap" style={{ color: 'var(--text)' }}>
+                        {ep.userExcerpt}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -3696,7 +3916,7 @@ export function AutomationsUsagePage({
             showHistoryRejectNoteRunId={showHistoryRejectNoteRunId}
             quickFeedback={quickFeedback}
             roleDraftDirty={roleDraftDirty}
-            busyScopes={selfOptBusy}
+            busyScopes={effectiveSelfOptBusy}
             optExecSelectValue={optExecSelectValue}
             optExecOptions={optSubSelect.options}
             optModelValue={displayOptModel || resolvedCat.defaultModel}
@@ -3887,6 +4107,7 @@ export function AutomationsUsagePage({
             onRepairFindings={handleRepairFindings}
             onUpdateFindingStatus={handleUpdateFindingStatus}
             onBatchUpdateFindingsStatus={handleBatchUpdateFindingsStatus}
+            onDedupeFindings={handleDedupeFindings}
             onDelegateAllFindings={handleDelegateAllFindings}
             onPauseDelegateAllFindings={handlePauseDelegateAllFindings}
             onTriggerDimensionScan={async (slug, title, index, total) => {
@@ -3912,6 +4133,7 @@ export function AutomationsUsagePage({
               void handleSandboxToolApproval(approvalId, decision, runId)
             }
             onDisposeRun={(run, action, note) => void handleDisposeOptimizationRun(run, action, note)}
+            onBatchDiscardPendingReviews={handleBatchDiscardPendingReviews}
             onToggleDiff={(runId) => void toggleOptimizationRunDiff(runId)}
             onFocusDiffSlice={(runId, sliceId) => focusOptimizationRunDiffSlice(runId, sliceId)}
             onSetShowRejectNoteRunId={setShowRejectNoteRunId}
@@ -4114,7 +4336,7 @@ export function AutomationsUsagePage({
       })()}
 
       {activeTab === 'schedules' && (
-        <>
+        <div className="cc-so-root">
           <details
             className="cc-card cc-auto-create-details"
             open={createOpen}
@@ -4129,8 +4351,16 @@ export function AutomationsUsagePage({
                 {createOpen ? '收起配置' : '+ 配置'}
               </span>
             </summary>
-            <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
-              <div className="cc-auto-fields-grid">
+            <form
+              noValidate
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (busyKey !== null || !name.trim()) return;
+                void handleCreate();
+              }}
+              style={{ display: 'grid', gap: 12, marginTop: 12 }}
+            >
+              <div className="cc-auto-fields-grid" style={{ alignItems: 'start' }}>
                 <div className="cc-field">
                   <span className="cc-label">自动化模式</span>
                   <StudioSelect
@@ -4237,7 +4467,9 @@ export function AutomationsUsagePage({
                       )}
                       <input
                         className="cc-input mono"
+                        aria-label="目标会话 ID"
                         value={targetTaskId}
+                        onKeyDown={guardImeEnterKeyDown}
                         onChange={(e) => {
                           setTargetTaskId(e.target.value);
                           if (formError) setFormError(null);
@@ -4256,6 +4488,7 @@ export function AutomationsUsagePage({
                   <input
                     className="cc-input"
                     value={name}
+                    onKeyDown={guardImeEnterKeyDown}
                     onChange={(e) => {
                       setName(e.target.value);
                       if (formError) setFormError(null);
@@ -4285,6 +4518,7 @@ export function AutomationsUsagePage({
                       <input
                         className="cc-input mono"
                         value={cronExpr}
+                        onKeyDown={guardImeEnterKeyDown}
                         onChange={(e) => {
                           setCronExpr(e.target.value);
                           if (formError) setFormError(null);
@@ -4296,10 +4530,12 @@ export function AutomationsUsagePage({
                   ) : (
                     <input
                       type="number"
-                      min={1}
-                      step={1}
+                      min={0.1}
+                      step="any"
+                      inputMode="numeric"
                       className="cc-input mono"
                       value={delayMinutes}
+                      onKeyDown={guardImeEnterKeyDown}
                       onChange={(e) => {
                         setDelayMinutes(e.target.value);
                         if (formError) setFormError(null);
@@ -4455,18 +4691,18 @@ export function AutomationsUsagePage({
                   <span />
                 )}
                 <Button
-                  type="button"
+                  type="submit"
                   variant="primary"
                   size="sm"
+                  data-tip={!name.trim() ? '请先填写任务名称后再创建' : undefined}
                   loading={busyKey === 'create'}
                   loadingLabel="创建中…"
                   disabled={busyKey !== null || !name.trim()}
-                  onClick={() => void handleCreate()}
                 >
                   创建定时任务
                 </Button>
               </div>
-            </div>
+            </form>
           </details>
 
           <Card title={`已配置的定时任务 (${autos.length})`}>
@@ -4482,7 +4718,12 @@ export function AutomationsUsagePage({
                 onAction={() => void refresh(true)}
               />
             ) : autos.length === 0 ? (
-              <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>尚未配置定时自动化任务。</div>
+              <StatePanel
+                variant="empty"
+                compact
+                title="尚未配置定时自动化任务"
+                description="可在上方展开配置 Cron 周期任务、防停守护或单次倒计时唤醒。"
+              />
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
                 {autos.map((a) => {
@@ -4681,7 +4922,9 @@ export function AutomationsUsagePage({
                       >
                         {formatRunStatus(r.status)}
                       </Badge>
-                      <span style={{ color: 'var(--text)' }}>{r.note || r.automationId}</span>
+                      <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
+                        {r.note || r.automationId}
+                      </span>
                       <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
                         {formatDateTimeSafe(r.triggeredAt)}
                       </span>
@@ -4702,6 +4945,7 @@ export function AutomationsUsagePage({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-expanded={showAllRuns}
                       onClick={() => setShowAllRuns((v) => !v)}
                     >
                       {showAllRuns ? '收起' : `展开全部 (${runs.length})`}
@@ -4711,8 +4955,9 @@ export function AutomationsUsagePage({
               </div>
             </Card>
           )}
-        </>
+        </div>
       )}
+      </div>
     </div>
   );
 }

@@ -50,16 +50,20 @@ function ToastRow({
   item: ToastItem;
   onDismiss: (id: number) => void;
 }) {
-  const [paused, setPaused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = hovered || focused;
   const remainingRef = useRef(item.durationMs);
   const startedAtRef = useRef<number | null>(null);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
 
   useEffect(() => {
     if (item.sticky || paused) return;
     const ms = Math.max(400, remainingRef.current);
     startedAtRef.current = Date.now();
     const timer = window.setTimeout(() => {
-      onDismiss(item.id);
+      onDismissRef.current(item.id);
     }, ms);
     return () => {
       window.clearTimeout(timer);
@@ -68,7 +72,7 @@ function ToastRow({
         startedAtRef.current = null;
       }
     };
-  }, [item.id, item.sticky, paused, onDismiss]);
+  }, [item.id, item.sticky, paused]);
 
   const isAssertive = item.tone === 'error';
   const undoKeycap = formatShortcutForOs('⌘Z');
@@ -78,10 +82,19 @@ function ToastRow({
       className={`v3-toast tone-${item.tone}`}
       role={isAssertive ? 'alert' : 'status'}
       aria-live={isAssertive ? 'assertive' : 'polite'}
-      onMouseEnter={() => setPaused(true)}
-      onMouseLeave={() => setPaused(false)}
-      onFocus={() => setPaused(true)}
-      onBlur={() => setPaused(false)}
+      aria-atomic="true"
+      onPointerEnter={(e) => {
+        if (e.pointerType === 'mouse') setHovered(true);
+      }}
+      onPointerLeave={() => {
+        setHovered(false);
+      }}
+      onFocusCapture={() => setFocused(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setFocused(false);
+        }
+      }}
     >
       <span className="v3-toast-icon" aria-hidden="true">
         {item.tone === 'error' || item.tone === 'warning' ? (
@@ -93,34 +106,36 @@ function ToastRow({
         )}
       </span>
       <span className="v3-toast-msg">{item.message}</span>
-      {item.undo && (
-        <Button
+      <div className="v3-toast-actions">
+        {item.undo && (
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              const fn = item.undo!;
+              onDismiss(item.id);
+              fn();
+            }}
+          >
+            {item.actionLabel ? (
+              item.actionLabel
+            ) : (
+              <>
+                撤销 <span className="v3-kbd">{undoKeycap}</span>
+              </>
+            )}
+          </Button>
+        )}
+        <button
           type="button"
-          size="sm"
-          onClick={() => {
-            const fn = item.undo!;
-            onDismiss(item.id);
-            fn();
-          }}
+          className="v3-toast-close"
+          aria-label="关闭提示"
+          title="关闭提示"
+          onClick={() => onDismiss(item.id)}
         >
-          {item.actionLabel ? (
-            item.actionLabel
-          ) : (
-            <>
-              撤销 <span className="v3-kbd">{undoKeycap}</span>
-            </>
-          )}
-        </Button>
-      )}
-      <button
-        type="button"
-        className="v3-toast-close"
-        aria-label="关闭提示"
-        title="关闭提示"
-        onClick={() => onDismiss(item.id)}
-      >
-        <CloseIcon size={12} />
-      </button>
+          <CloseIcon size={12} />
+        </button>
+      </div>
     </div>
   );
 }
@@ -132,10 +147,29 @@ export function ToastHost({
   toasts: readonly ToastItem[];
   onDismiss: (id: number) => void;
 }) {
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+  const evictedIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    const liveIds = new Set(toasts.map((item) => item.id));
+    for (const id of Array.from(evictedIdsRef.current)) {
+      if (!liveIds.has(id)) {
+        evictedIdsRef.current.delete(id);
+      }
+    }
+    if (toasts.length <= 3) return;
+    for (const item of toasts.slice(0, -3)) {
+      if (item.sticky || evictedIdsRef.current.has(item.id)) continue;
+      evictedIdsRef.current.add(item.id);
+      onDismissRef.current(item.id);
+    }
+  }, [toasts]);
+
   if (toasts.length === 0) return null;
   const visible = toasts.slice(-3);
   return (
-    <div className="v3-toast-host" aria-label="系统操作提示">
+    <div className="v3-toast-host" role="region" aria-label="系统操作提示">
       {visible.map((item) => (
         <ToastRow key={item.id} item={item} onDismiss={onDismiss} />
       ))}

@@ -1529,6 +1529,11 @@ export function createTaskRoutes(
     const broadcastPatch: Record<string, unknown> = {};
     if (parsed.data.title) broadcastPatch.title = parsed.data.title;
     if (parsed.data.description !== undefined) broadcastPatch.description = updates.description;
+    if (parsed.data.harness) broadcastPatch.harness = parsed.data.harness;
+    if (parsed.data.channelId !== undefined) broadcastPatch.channelId = parsed.data.channelId;
+    if (parsed.data.model) broadcastPatch.model = parsed.data.model;
+    if (parsed.data.effort) broadcastPatch.effort = parsed.data.effort;
+    if (parsed.data.permissionLevel) broadcastPatch.permissionLevel = parsed.data.permissionLevel;
     if (Object.keys(broadcastPatch).length > 0) {
       taskService.notifyTaskUpdated(id, broadcastPatch);
     }

@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
+import { hasActiveConfirmArm } from '../../components/ui/ConfirmArm';
 import { CheckIcon, CloseIcon, CopyIcon, InfoIcon, RefreshIcon } from '../../components/ui/icons';
 import { Badge } from '../../components/ui/primitives';
 import {
+  acquireModelSheetBodyLock,
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   useBackDismiss,
@@ -10,7 +12,11 @@ import {
 } from '../../lib/mobileTouch';
 import { useCopyFeedback } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import type { ResolvedQuotaDisplay } from '../../lib/quotaDisplay';
+
+const POPOVER_HIGHER_OVERLAY_SELECTOR =
+  '.v3-confirm-modal-backdrop, .v3-takeover-backdrop, .v3-approval-sheet-backdrop, .cc-feedback-backdrop, .cc-feedback-lightbox, .cc-lightbox-backdrop, .v3-jump-backdrop, .v3-shortcuts-backdrop';
 
 const RATE_LIMIT_TYPE_LABELS: Record<string, string> = {
   primary_window: '主窗口配额已耗尽',
@@ -200,20 +206,79 @@ export function CodexQuotaInfoButton({
     const focusRaf = window.requestAnimationFrame(() => {
       popoverRef.current?.focus();
     });
+    const isPopoverTopmost = (): boolean => {
+      const el = popoverRef.current;
+      if (!el || typeof document === 'undefined') return false;
+      const isVisible = (node: HTMLElement) => {
+        const st = window.getComputedStyle(node);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      };
+      const higherOverlays = Array.from(
+        document.querySelectorAll<HTMLElement>(POPOVER_HIGHER_OVERLAY_SELECTOR),
+      ).filter((node) => !node.contains(el) && !el.contains(node) && isVisible(node));
+      if (higherOverlays.length > 0) return false;
+      if (isMobile) {
+        return isTopmostModalContainer(el);
+      }
+      const trigger = triggerRef.current;
+      const triggerLayer = trigger?.closest<HTMLElement>(
+        '.v3-settings-backdrop, .v3-modal-backdrop, [aria-modal="true"]',
+      );
+      if (trigger && triggerLayer) {
+        if (!isTopmostModalContainer(trigger)) return false;
+        const foreignModals = Array.from(
+          document.querySelectorAll<HTMLElement>('[aria-modal="true"]'),
+        ).filter(
+          (node) =>
+            node !== triggerLayer &&
+            node !== el &&
+            !triggerLayer.contains(node) &&
+            !node.contains(triggerLayer) &&
+            !el.contains(node) &&
+            isVisible(node),
+        );
+        if (foreignModals.length > 0) {
+          const ownZ = Number.parseInt(window.getComputedStyle(triggerLayer).zIndex, 10) || 0;
+          const hasHigher = foreignModals.some((m) => {
+            const z = Number.parseInt(window.getComputedStyle(m).zIndex, 10) || 0;
+            if (z > ownZ) return true;
+            if (z === ownZ) {
+              return Boolean(
+                triggerLayer.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING,
+              );
+            }
+            return false;
+          });
+          if (hasHigher) return false;
+        }
+        return true;
+      }
+      const anyModals = Array.from(
+        document.querySelectorAll<HTMLElement>('[aria-modal="true"], .v3-modal-backdrop'),
+      ).filter((node) => node !== el && !el.contains(node) && !node.contains(el) && isVisible(node));
+      return anyModals.length === 0;
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || hasActiveConfirmArm() || !isPopoverTopmost()) return;
         e.preventDefault();
         e.stopPropagation();
         closePopover(true);
         return;
       }
       if (e.key === 'Tab' && popoverRef.current) {
+        if (!isPopoverTopmost()) return;
         const focusables = Array.from(
           popoverRef.current.querySelectorAll<HTMLElement>(
             'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
           ),
-        );
+        ).filter((el) => {
+          if (el.getAttribute('aria-hidden') === 'true') return false;
+          if (el.closest('[aria-hidden="true"], [inert]')) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden';
+        });
         if (focusables.length === 0) {
           e.preventDefault();
           popoverRef.current.focus();
@@ -260,10 +325,10 @@ export function CodexQuotaInfoButton({
     };
   }, [open, isMobile]);
 
-  // Mobile sheet touch lock & scroll guard
+  // Mobile sheet body scroll lock, backdrop touch lock & scroll guard
   useEffect(() => {
     if (!open || !isMobile) return;
-    const cleanups: Array<() => void> = [];
+    const cleanups: Array<() => void> = [acquireModelSheetBodyLock()];
     if (backdropRef.current) {
       cleanups.push(attachBackdropTouchLock(backdropRef.current));
     }
@@ -397,9 +462,9 @@ export function CodexQuotaInfoButton({
                         )}
                       </button>
                       <span
+                        className="v4-quota-info-copy-status"
                         aria-live="polite"
                         style={{
-                          fontSize: 10.5,
                           color: emailCopy.state === 'fail' ? 'var(--red)' : 'var(--green)',
                         }}
                       >

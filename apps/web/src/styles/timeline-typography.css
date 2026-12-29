@@ -100,12 +100,20 @@
 
 /* 3. Geometric List Bullets & Baseline-Aligned Tabular Sans Ordered Numbers */
 .cc-md-nested-list {
+  --md-indent-step: 18px;
   gap: 8px;
 }
 
 .cc-md-nested-row {
   gap: 8px;
   line-height: inherit;
+  padding-left: calc(var(--md-indent-level, 0) * var(--md-indent-step, 18px));
+}
+
+@media (max-width: 480px) {
+  .cc-md-nested-list {
+    --md-indent-step: 12px;
+  }
 }
 
 .cc-md-marker.bullet {
@@ -206,6 +214,27 @@
   color: var(--dim);
 }
 
+.cc-md-pre,
+.cc-md-pre code {
+  tab-size: 4;
+  -moz-tab-size: 4;
+}
+
+.cc-md-pre,
+.cc-md-table-wrap {
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.v3-mermaid-svg {
+  overflow-wrap: normal;
+  word-break: normal;
+  letter-spacing: normal;
+  line-height: 1.4;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
 .cc-md-table {
   font-size: 14px;
   line-height: 1.58;
@@ -220,6 +249,33 @@
 .cc-md-table th {
   font-size: 13px;
   font-weight: 600;
+}
+
+.cc-md table tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--ink) 2.5%, transparent);
+}
+
+.cc-md table .is-align-left {
+  text-align: left;
+}
+
+.cc-md table .is-align-center {
+  text-align: center;
+}
+
+.cc-md table .is-align-right {
+  text-align: right;
+}
+
+@media (max-width: 640px) {
+  .cc-md-table th,
+  .cc-md-table td {
+    padding: 7px 9px;
+  }
+
+  .cc-md table td:not(:first-child) {
+    min-width: 96px;
+  }
 }
 
 .cc-md-quote,

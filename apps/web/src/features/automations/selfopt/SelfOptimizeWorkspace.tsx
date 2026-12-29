@@ -1,5 +1,19 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
+import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
 import { Badge, Banner, Button, StudioSelect } from '../../../components/ui/primitives';
+import {
+  CHILD_DISMISSIBLE_POPOVER_SELECTOR,
+  isTopmostModalContainer,
+} from '../../../lib/useModalFocus';
 import type {
   BacklogDrainMode,
   CcAgentSelfOptimizationStatus,
@@ -98,11 +112,13 @@ export interface SelfOptimizeWorkspaceProps {
   onRepairFindings: (findingIds: string[], auditDimensionSlug?: string | null) => Promise<void>;
   onUpdateFindingStatus: (finding: ProjectOptimizationFindingItem, nextStatus: 'open' | 'dismissed') => Promise<void>;
   onBatchUpdateFindingsStatus: (findingIds: string[], nextStatus: 'open' | 'dismissed') => Promise<boolean>;
+  onDedupeFindings?: () => Promise<void>;
   onDelegateAllFindings: (opts: { mode: BacklogDrainMode; maxConcurrency: number }) => Promise<void>;
   onPauseDelegateAllFindings: () => Promise<void>;
   onTriggerDimensionScan: (slug: string, title: string, index: number, total: number) => Promise<void>;
   onSandboxToolApproval: (approvalId: string, decision: 'allow_once' | 'deny', runId: string) => void;
   onDisposeRun: (run: ProjectOptimizationRunItem, action: 'merge' | 'discard', note?: string) => void;
+  onBatchDiscardPendingReviews?: () => Promise<void>;
   onToggleDiff: (runId: string) => void;
   onFocusDiffSlice?: (runId: string, sliceId: string) => void;
   onSetShowRejectNoteRunId: (runId: string | null) => void;
@@ -130,6 +146,76 @@ export interface SelfOptimizeWorkspaceProps {
   onBatchLearningAction: (ids: string[], action: 'apply' | 'archive') => Promise<boolean>;
   onOpenFoundationTab: () => void;
   onOpenTask: (taskId: string) => void;
+}
+
+const SUB_VIEW_ORDER = ['overview', 'explore', 'config', 'learnings'] as const;
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+  if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+  const style = window.getComputedStyle(el);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+const MODAL_BACKDROP_SELECTOR =
+  '.v3-modal-backdrop, .v3-secondary-modal-backdrop, .cc-feedback-backdrop';
+
+function parseComputedZIndex(node: HTMLElement | null): number | null {
+  if (!node) return null;
+  const parsed = Number.parseInt(window.getComputedStyle(node).zIndex, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function getComputedZIndex(node: HTMLElement): number {
+  const backdrop = node.closest<HTMLElement>(MODAL_BACKDROP_SELECTOR);
+  const backdropZ = parseComputedZIndex(backdrop);
+  if (backdropZ !== null) return backdropZ;
+  const selfZ = parseComputedZIndex(node);
+  if (selfZ !== null) return selfZ;
+  let cur: HTMLElement | null = node.parentElement;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const style = window.getComputedStyle(cur);
+    if (style.position !== 'static') {
+      const parsed = Number.parseInt(style.zIndex, 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    cur = cur.parentElement;
+  }
+  return 0;
+}
+
+function isContainerTopmostInteractive(el: HTMLElement | null): boolean {
+  if (!el || typeof document === 'undefined') return false;
+  if (!isTopmostModalContainer(el)) return false;
+  const ownDialog = el.closest<HTMLElement>('[role="dialog"][aria-modal="true"]');
+  const ownZ = ownDialog ? getComputedZIndex(ownDialog) : 0;
+  const dialogs = document.querySelectorAll<HTMLElement>(
+    '[role="dialog"][aria-modal="true"], .cc-feedback-backdrop',
+  );
+  for (const dialog of dialogs) {
+    if (dialog === ownDialog || dialog === el || dialog.contains(el)) continue;
+    if (!isElementVisible(dialog)) continue;
+    if (!ownDialog) return false;
+    const dialogZ = getComputedZIndex(dialog);
+    if (dialogZ > ownZ) return false;
+    if (
+      dialogZ === ownZ &&
+      Boolean(ownDialog.compareDocumentPosition(dialog) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasVisibleChildPopover(excludeEl?: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false;
+  const popovers = document.querySelectorAll<HTMLElement>(CHILD_DISMISSIBLE_POPOVER_SELECTOR);
+  for (const pop of popovers) {
+    if (excludeEl && (pop === excludeEl || excludeEl.contains(pop))) continue;
+    if (isElementVisible(pop)) return true;
+  }
+  return false;
 }
 
 export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
@@ -161,11 +247,20 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
   } = props;
 
   const [splitMenuOpen, setSplitMenuOpen] = useState(false);
+  const [splitMenuStyle, setSplitMenuStyle] = useState<CSSProperties | undefined>(undefined);
   const [bypassOnboarding, setBypassOnboarding] = useState(false);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
   const [pendingProjectSwitchId, setPendingProjectSwitchId] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const splitRef = useRef<HTMLDivElement | null>(null);
+  const splitMenuRef = useRef<HTMLDivElement | null>(null);
+  const splitMenuShiftRef = useRef(0);
+  const pendingMenuFocusRef = useRef<'first' | 'last' | null>(null);
+  const subTabRefs = useRef<Partial<Record<SelfOptSubView, HTMLButtonElement | null>>>({});
+  const highlightTimerRef = useRef<number | null>(null);
+  const focusPipelineTimerRef = useRef<number | null>(null);
+  const tabIdPrefix = useId();
+  const splitMenuId = `${tabIdPrefix}-split-menu`;
 
   const isProvisioned = Boolean(selfOptStatus?.provisioned ?? residentStatus?.provisioned);
   const activeProjectId = selectedOptProjectId || selfOptStatus?.project?.id || null;
@@ -198,29 +293,136 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
     !(selfOptStatus?.featureTree?.domains?.length) &&
     selfOptStatus?.projectConfig?.enabled === false;
 
-  // Close Split CTA dropdown on Escape or outside click
+  function focusSplitCaret() {
+    window.requestAnimationFrame(() => {
+      splitRef.current?.querySelector<HTMLButtonElement>('.cc-so-split-caret')?.focus();
+    });
+  }
+
+  function getEnabledSplitMenuItems(): HTMLButtonElement[] {
+    if (!splitMenuRef.current) return [];
+    return Array.from(
+      splitMenuRef.current.querySelectorAll<HTMLButtonElement>(
+        'button.cc-so-split-item:not(:disabled)',
+      ),
+    );
+  }
+
+  function focusSplitMenuEdge(edge: 'first' | 'last') {
+    const items = getEnabledSplitMenuItems();
+    if (items.length === 0) {
+      splitMenuRef.current?.focus();
+      return;
+    }
+    (edge === 'last' ? items[items.length - 1] : items[0])?.focus();
+  }
+
+  // Close Split CTA dropdown on Escape (topmost & no active confirm/popover) or outside pointerdown
   useEffect(() => {
     if (!splitMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setSplitMenuOpen(false);
-      }
+      if (e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      if (hasVisibleChildPopover(splitMenuRef.current)) return;
+      if (!isContainerTopmostInteractive(rootRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setSplitMenuOpen(false);
+      focusSplitCaret();
     };
-    const onPointerDown = (e: MouseEvent) => {
-      if (splitRef.current && !splitRef.current.contains(e.target as Node)) {
+    const onPointerDown = (e: PointerEvent) => {
+      if (!splitRef.current?.contains(e.target as Node)) {
         setSplitMenuOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('mousedown', onPointerDown, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('mousedown', onPointerDown, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
     };
   }, [splitMenuOpen]);
+
+  // Apply deferred keyboard focus when opening Split CTA via ArrowDown/ArrowUp
+  useEffect(() => {
+    if (!splitMenuOpen || !pendingMenuFocusRef.current) return;
+    const edge = pendingMenuFocusRef.current;
+    pendingMenuFocusRef.current = null;
+    focusSplitMenuEdge(edge);
+  }, [splitMenuOpen]);
+
+  // Clamp Split CTA menu horizontally within 12px viewport margins on >640px screens
+  useLayoutEffect(() => {
+    if (!splitMenuOpen) {
+      splitMenuShiftRef.current = 0;
+      setSplitMenuStyle(undefined);
+      return;
+    }
+    const updatePosition = () => {
+      const menuEl = splitMenuRef.current;
+      if (!menuEl || window.innerWidth <= 640) {
+        splitMenuShiftRef.current = 0;
+        setSplitMenuStyle(undefined);
+        return;
+      }
+      const rect = menuEl.getBoundingClientRect();
+      if (rect.width <= 0) {
+        splitMenuShiftRef.current = 0;
+        setSplitMenuStyle(undefined);
+        return;
+      }
+      const margin = 12;
+      const naturalLeft = rect.left - splitMenuShiftRef.current;
+      const maxLeft = Math.max(margin, window.innerWidth - margin - rect.width);
+      const clampedLeft = Math.min(Math.max(naturalLeft, margin), maxLeft);
+      const nextShift = Math.round(clampedLeft - naturalLeft);
+      if (nextShift === 0) {
+        if (splitMenuShiftRef.current !== 0) {
+          splitMenuShiftRef.current = 0;
+          setSplitMenuStyle(undefined);
+        }
+        return;
+      }
+      if (nextShift !== splitMenuShiftRef.current) {
+        splitMenuShiftRef.current = nextShift;
+        setSplitMenuStyle({ transform: `translateX(${nextShift}px)` });
+      }
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [splitMenuOpen]);
+
+  // Clear pending dirty-draft project switch banner when draft is no longer dirty or project changes externally
+  useEffect(() => {
+    if (!roleDraftDirty) {
+      setPendingProjectSwitchId(null);
+    }
+  }, [roleDraftDirty]);
+
+  useEffect(() => {
+    setPendingProjectSwitchId(null);
+  }, [selectedOptProjectId]);
+
+  // Clear highlight & scroll timers on unmount
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      if (focusPipelineTimerRef.current !== null) {
+        window.clearTimeout(focusPipelineTimerRef.current);
+        focusPipelineTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const sandboxBusy = Boolean(busyScopes.sandboxRun);
   const launchDisabled = sandboxBusy || hasActiveOptRun || hostOffline || !activeProjectId;
@@ -249,6 +451,80 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
     scrollSecondaryModalBodyToTop(rootRef.current);
   }
 
+  function handleSubTabKeyDown(
+    e: ReactKeyboardEvent<HTMLButtonElement>,
+    current: SelfOptSubView,
+  ) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const idx = SUB_VIEW_ORDER.indexOf(current);
+    let next: SelfOptSubView | null = null;
+    if (e.key === 'ArrowRight') {
+      next = SUB_VIEW_ORDER[(idx + 1) % SUB_VIEW_ORDER.length]!;
+    } else if (e.key === 'ArrowLeft') {
+      next = SUB_VIEW_ORDER[(idx - 1 + SUB_VIEW_ORDER.length) % SUB_VIEW_ORDER.length]!;
+    } else if (e.key === 'Home') {
+      next = SUB_VIEW_ORDER[0]!;
+    } else if (e.key === 'End') {
+      next = SUB_VIEW_ORDER[SUB_VIEW_ORDER.length - 1]!;
+    }
+    if (!next) return;
+    e.preventDefault();
+    handleSwitchSubView(next);
+    subTabRefs.current[next]?.focus();
+  }
+
+  function handleSplitCaretKeyDown(e: ReactKeyboardEvent<HTMLButtonElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const edge = e.key === 'ArrowUp' ? 'last' : 'first';
+    if (splitMenuOpen) {
+      focusSplitMenuEdge(edge);
+    } else {
+      pendingMenuFocusRef.current = edge;
+      setSplitMenuOpen(true);
+    }
+  }
+
+  function handleSplitMenuKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Tab') {
+      setSplitMenuOpen(false);
+      return;
+    }
+    if (
+      e.key !== 'ArrowDown' &&
+      e.key !== 'ArrowUp' &&
+      e.key !== 'Home' &&
+      e.key !== 'End'
+    ) {
+      return;
+    }
+    e.preventDefault();
+    const items = getEnabledSplitMenuItems();
+    if (items.length === 0) {
+      splitMenuRef.current?.focus();
+      return;
+    }
+    if (e.key === 'Home') {
+      items[0]?.focus();
+      return;
+    }
+    if (e.key === 'End') {
+      items[items.length - 1]?.focus();
+      return;
+    }
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'ArrowDown') {
+      const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+      items[nextIdx]?.focus();
+    } else {
+      const prevIdx =
+        currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
+      items[prevIdx]?.focus();
+    }
+  }
+
   function handleJumpToProposal(runId: string) {
     setHighlightedRunId(runId);
     const el = document.getElementById(`so-proposal-${runId}`);
@@ -257,7 +533,11 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
     } else {
       scrollSecondaryModalBodyToTop(rootRef.current);
     }
-    window.setTimeout(() => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
       setHighlightedRunId((prev) => (prev === runId ? null : prev));
     }, 2400);
   }
@@ -266,7 +546,11 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
     if (subView !== 'overview') {
       onChangeSubView('overview');
     }
-    window.setTimeout(() => {
+    if (focusPipelineTimerRef.current !== null) {
+      window.clearTimeout(focusPipelineTimerRef.current);
+    }
+    focusPipelineTimerRef.current = window.setTimeout(() => {
+      focusPipelineTimerRef.current = null;
       const el = document.getElementById('so-six-role-anchor');
       el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     }, 40);
@@ -382,6 +666,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
                 loadingLabel="启动中…"
                 disabled={!hasActiveOptRun && launchDisabled}
                 onClick={() => {
+                  if (splitMenuOpen) setSplitMenuOpen(false);
                   if (hasActiveOptRun) {
                     handleFocusLivePipeline();
                   } else {
@@ -399,6 +684,8 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
                 aria-label="展开更多巡检模式"
                 aria-expanded={splitMenuOpen}
                 aria-haspopup="menu"
+                aria-controls={splitMenuOpen ? splitMenuId : undefined}
+                onKeyDown={handleSplitCaretKeyDown}
                 onClick={() => setSplitMenuOpen((v) => !v)}
               >
                 ▾
@@ -406,10 +693,15 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
 
               {splitMenuOpen && (
                 <div
+                  ref={splitMenuRef}
+                  id={splitMenuId}
+                  tabIndex={-1}
+                  style={splitMenuStyle}
                   className="cc-so-split-menu"
                   role="menu"
                   data-escape-trap="true"
                   data-testid="self-opt-split-menu"
+                  onKeyDown={handleSplitMenuKeyDown}
                 >
                   <button
                     type="button"
@@ -561,6 +853,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
         renderDiffBox={props.renderDiffBox}
         onSandboxToolApproval={props.onSandboxToolApproval}
         onDisposeRun={props.onDisposeRun}
+        onBatchDiscardPendingReviews={props.onBatchDiscardPendingReviews}
         onOpenTask={props.onOpenTask}
       />
 
@@ -576,8 +869,16 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
             {drainActive && (
               <Badge tone="blue">
                 {drainState?.mode === 'parallel'
-                  ? `管家自动清池 · 并行 ${drainState.maxConcurrency} 路`
-                  : '管家自动清池 · 串行'}
+                  ? `单沙箱清池 · 内并行 ${drainState.maxConcurrency} 路`
+                  : '单沙箱清池 · 串行'}
+              </Badge>
+            )}
+            {activeRun.megaBatch?.enabled && (
+              <Badge tone="purple">
+                合并 {activeRun.megaBatch.findingCount} 项
+                {activeRun.megaBatch.batchIndex && activeRun.megaBatch.totalPlannedBatches
+                  ? ` · 第 ${activeRun.megaBatch.batchIndex}/${activeRun.megaBatch.totalPlannedBatches} 轮`
+                  : ''}
               </Badge>
             )}
             <strong style={{ fontSize: 12, color: 'var(--ink)' }}>
@@ -609,20 +910,34 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           data-testid="self-opt-subtabs"
         >
           <button
+            ref={(el) => {
+              subTabRefs.current.overview = el;
+            }}
+            id={`${tabIdPrefix}-tab-overview`}
             type="button"
             role="tab"
+            aria-controls={`${tabIdPrefix}-panel-overview`}
             aria-selected={subView === 'overview'}
+            tabIndex={subView === 'overview' ? 0 : -1}
             className={`cc-so-subtab-btn${subView === 'overview' ? ' active' : ''}`}
+            onKeyDown={(e) => handleSubTabKeyDown(e, 'overview')}
             onClick={() => handleSwitchSubView('overview')}
           >
             <span>运行与流水线</span>
             {hasActiveOptRun && <Badge tone="purple">运行中</Badge>}
           </button>
           <button
+            ref={(el) => {
+              subTabRefs.current.explore = el;
+            }}
+            id={`${tabIdPrefix}-tab-explore`}
             type="button"
             role="tab"
+            aria-controls={`${tabIdPrefix}-panel-explore`}
             aria-selected={subView === 'explore'}
+            tabIndex={subView === 'explore' ? 0 : -1}
             className={`cc-so-subtab-btn${subView === 'explore' ? ' active' : ''}`}
+            onKeyDown={(e) => handleSubTabKeyDown(e, 'explore')}
             onClick={() => handleSwitchSubView('explore')}
           >
             <span>功能树与问题池</span>
@@ -630,20 +945,34 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
             {openFindingsCount > 0 && <Badge tone="purple">待修 {openFindingsCount}</Badge>}
           </button>
           <button
+            ref={(el) => {
+              subTabRefs.current.config = el;
+            }}
+            id={`${tabIdPrefix}-tab-config`}
             type="button"
             role="tab"
+            aria-controls={`${tabIdPrefix}-panel-config`}
             aria-selected={subView === 'config'}
+            tabIndex={subView === 'config' ? 0 : -1}
             className={`cc-so-subtab-btn${subView === 'config' ? ' active' : ''}`}
+            onKeyDown={(e) => handleSubTabKeyDown(e, 'config')}
             onClick={() => handleSwitchSubView('config')}
           >
             <span>策略与模型</span>
             {roleDraftDirty && <Badge tone="amber">未保存</Badge>}
           </button>
           <button
+            ref={(el) => {
+              subTabRefs.current.learnings = el;
+            }}
+            id={`${tabIdPrefix}-tab-learnings`}
             type="button"
             role="tab"
+            aria-controls={`${tabIdPrefix}-panel-learnings`}
             aria-selected={subView === 'learnings'}
+            tabIndex={subView === 'learnings' ? 0 : -1}
             className={`cc-so-subtab-btn${subView === 'learnings' ? ' active' : ''}`}
+            onKeyDown={(e) => handleSubTabKeyDown(e, 'learnings')}
             onClick={() => handleSwitchSubView('learnings')}
           >
             <span>规范与技能 ({projectLearnings.length})</span>
@@ -652,6 +981,12 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
         </div>
       </div>
 
+      <div
+        role="tabpanel"
+        id={`${tabIdPrefix}-panel-${subView}`}
+        aria-labelledby={`${tabIdPrefix}-tab-${subView}`}
+        className="cc-so-tabpanel"
+      >
       {/* Sub-View 1: Overview — 6-Role Pipeline + Execution History + Quick Feedback */}
       {subView === 'overview' && (
         <SelfOptPipelineAndHistory
@@ -711,6 +1046,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           onRepairFindings={props.onRepairFindings}
           onUpdateFindingStatus={props.onUpdateFindingStatus}
           onBatchUpdateFindingsStatus={props.onBatchUpdateFindingsStatus}
+          onDedupeFindings={props.onDedupeFindings}
           onDelegateAllFindings={props.onDelegateAllFindings}
           onPauseDelegateAllFindings={props.onPauseDelegateAllFindings}
           onTriggerDimensionScan={props.onTriggerDimensionScan}
@@ -768,6 +1104,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           renderRevisionsSection={props.renderRevisionsSection}
         />
       )}
+      </div>
     </div>
   );
 }

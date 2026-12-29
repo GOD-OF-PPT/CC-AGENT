@@ -310,6 +310,53 @@ describe('Orchestration Gap Closures: Workflow+TeamTemplate+LiveCatalog+CustomCh
             ),
           );
         }, 25);
+      } else if (frame.type === 'session.send') {
+        const p = frame.payload;
+        const entry = {
+          taskId: String(p.taskId),
+          sessionId: String(p.sessionId),
+          harness: 'codex',
+          model: '',
+          permissionLevel: '',
+          initialPrompt: String(p.prompt ?? ''),
+          channel: undefined as RuntimeChannelConfig | undefined,
+        };
+        startedSessions.push(entry);
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame(
+              'session.response',
+              { ok: true, data: { sessionId: entry.sessionId, accepted: true } },
+              { id: frame.id },
+            ),
+          ),
+        );
+        setTimeout(() => {
+          hostWs?.send(
+            JSON.stringify(
+              createWSFrame('host.event', {
+                seq: seq++,
+                sessionId: entry.sessionId,
+                taskId: entry.taskId,
+                eventType: 'message',
+                payload: { role: 'assistant', text: 'Done follow-up' },
+                ts: new Date().toISOString(),
+              }),
+            ),
+          );
+          hostWs?.send(
+            JSON.stringify(
+              createWSFrame('host.event', {
+                seq: seq++,
+                sessionId: entry.sessionId,
+                taskId: entry.taskId,
+                eventType: 'status',
+                payload: { status: 'idle', externalThreadId: `ext_${entry.sessionId}` },
+                ts: new Date().toISOString(),
+              }),
+            ),
+          );
+        }, 25);
       }
     });
 

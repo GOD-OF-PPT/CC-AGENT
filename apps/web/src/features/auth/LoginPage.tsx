@@ -1,6 +1,7 @@
 import { startAuthentication, startRegistration } from '@simplewebauthn/browser';
-import { useState, type FormEvent } from 'react';
+import { useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { authApi, type AuthUser } from '../../lib/api';
+import { isFinePointerDevice } from '../../lib/mobileTouch';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 import { useCopyFeedback } from '../../lib/shortcuts';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
@@ -47,8 +48,29 @@ export function LoginPage({
   const secretCopy = useCopyFeedback(2000);
   const recoveryCopy = useCopyFeedback(2000);
   const stepBackConfirm = useConfirmArm(4000);
+  const inFlightRef = useRef(false);
+  const errorId = useId();
+
+  const passkeyUnavailableReason = useMemo(() => {
+    if (typeof window === 'undefined') return null;
+    if (window.isSecureContext === false) {
+      return '当前访问地址处于非安全上下文（需 HTTPS 或 localhost），Passkey 可能无法调用；可先改用 TOTP 验证码或恢复码继续。';
+    }
+    if (typeof window.PublicKeyCredential === 'undefined') {
+      return '当前浏览器或设备暂不支持 WebAuthn Passkey，可先改用 TOTP 验证码或恢复码继续。';
+    }
+    return null;
+  }, []);
+
+  function handleFormKeyDown(e: KeyboardEvent<HTMLFormElement>) {
+    if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+      e.preventDefault();
+    }
+  }
 
   async function handlePasskeyLogin() {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setError(null);
     setBusy(true);
     try {
@@ -60,17 +82,20 @@ export function LoginPage({
     } catch (err) {
       setError(formatWebAuthnUiError(err, 'Passkey 验证已取消或当前设备不支持'));
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleTotpLogin(e: FormEvent) {
     e.preventDefault();
-    const clean = code.trim();
+    if (inFlightRef.current) return;
+    const clean = code.replace(/\s+/g, '');
     if (!clean) {
       setError('请输入 6 位 TOTP 验证码或 8 位恢复码');
       return;
     }
+    inFlightRef.current = true;
     setError(null);
     setBusy(true);
     try {
@@ -79,17 +104,20 @@ export function LoginPage({
     } catch (err) {
       setError(formatUiError(err, '验证码校验失败'));
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleBootstrapStart(e: FormEvent) {
     e.preventDefault();
+    if (inFlightRef.current) return;
     const cleanToken = bootstrapToken.trim();
     if (!cleanToken) {
       setError('请输入服务端启动日志中的 Bootstrap Token');
       return;
     }
+    inFlightRef.current = true;
     setError(null);
     setBusy(true);
     try {
@@ -106,12 +134,15 @@ export function LoginPage({
     } catch (err) {
       setError(formatUiError(err, '初始化验证失败'));
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }
 
   async function handleBindBootstrapPasskey() {
-    if (!bootstrapData) return;
+    if (!bootstrapData || inFlightRef.current) return;
+    stepBackConfirm.disarm();
+    inFlightRef.current = true;
     setError(null);
     setBindingPasskey(true);
     try {
@@ -121,18 +152,21 @@ export function LoginPage({
     } catch (err) {
       setError(formatWebAuthnUiError(err, 'Passkey 绑定失败（可跳过先用 TOTP 完成初始化）'));
     } finally {
+      inFlightRef.current = false;
       setBindingPasskey(false);
     }
   }
 
   async function handleBootstrapComplete(e: FormEvent) {
     e.preventDefault();
-    if (!bootstrapData) return;
-    const cleanTotp = totpCode.trim();
+    if (!bootstrapData || inFlightRef.current) return;
+    stepBackConfirm.disarm();
+    const cleanTotp = totpCode.replace(/\s+/g, '');
     if (!cleanTotp) {
       setError('请输入验证器中的 6 位 TOTP 动态码');
       return;
     }
+    inFlightRef.current = true;
     setError(null);
     setBusy(true);
     try {
@@ -153,6 +187,7 @@ export function LoginPage({
     } catch (err) {
       setError(formatUiError(err, '完成初始化失败'));
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }
@@ -173,6 +208,7 @@ export function LoginPage({
   }
 
   function handleDownloadRecoveryCodes(codes: string[]) {
+    let anchor: HTMLAnchorElement | null = null;
     try {
       const blob = new Blob(
         [`CC-AGENT 一次性恢复码（请离线妥善保存）\n\n${codes.join('\n')}\n`],
@@ -182,11 +218,20 @@ export function LoginPage({
       const a = document.createElement('a');
       a.href = url;
       a.download = 'cc-agent-recovery-codes.txt';
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      anchor = a;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      setError(null);
       setRecoverySavedAck(true);
     } catch {
       setError('下载恢复码文件失败，请手动复制或截屏保存');
+    } finally {
+      if (anchor && anchor.parentNode) {
+        anchor.parentNode.removeChild(anchor);
+      }
     }
   }
 
@@ -195,14 +240,7 @@ export function LoginPage({
   if (recoveryCodes && pendingUser) {
     return (
       <div className="cc-login-wrap">
-        <div
-          style={{
-            position: 'fixed',
-            top: 'max(14px, env(safe-area-inset-top, 0px))',
-            right: 'max(16px, env(safe-area-inset-right, 0px))',
-            zIndex: 10,
-          }}
-        >
+        <div className="cc-login-theme-corner">
           <ThemeToggle theme={theme} onToggle={onToggleTheme} />
         </div>
         <div className="cc-login-box" style={{ maxWidth: 460 }}>
@@ -225,6 +263,14 @@ export function LoginPage({
             </div>
           </div>
 
+          {error && (
+            <div id={errorId} style={{ marginBottom: 12 }}>
+              <Banner tone="error" onDismiss={() => setError(null)}>
+                {error}
+              </Banner>
+            </div>
+          )}
+
           <div className="cc-recovery-grid">
             {recoveryCodes.map((rc) => (
               <div key={rc} className="cc-recovery-item">
@@ -241,17 +287,7 @@ export function LoginPage({
             </div>
           )}
 
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              marginTop: 12,
-              fontSize: 12.5,
-              color: 'var(--ink)',
-              cursor: 'pointer',
-            }}
-          >
+          <label className="cc-login-ack-label">
             <input
               type="checkbox"
               checked={recoverySavedAck}
@@ -303,14 +339,7 @@ export function LoginPage({
 
   return (
     <div className="cc-login-wrap">
-      <div
-        style={{
-          position: 'fixed',
-          top: 'max(14px, env(safe-area-inset-top, 0px))',
-          right: 'max(16px, env(safe-area-inset-right, 0px))',
-          zIndex: 10,
-        }}
-      >
+      <div className="cc-login-theme-corner">
         <ThemeToggle theme={theme} onToggle={onToggleTheme} />
       </div>
 
@@ -335,7 +364,7 @@ export function LoginPage({
         </div>
 
         {error && (
-          <div style={{ marginBottom: 14 }}>
+          <div id={errorId} style={{ marginBottom: 14 }}>
             <Banner tone="error" onDismiss={() => setError(null)}>
               {error}
             </Banner>
@@ -344,7 +373,12 @@ export function LoginPage({
 
         {!bootstrapped ? (
           !bootstrapData ? (
-            <form onSubmit={handleBootstrapStart} style={{ display: 'grid', gap: 12 }}>
+            <form
+              noValidate
+              onSubmit={handleBootstrapStart}
+              onKeyDown={handleFormKeyDown}
+              style={{ display: 'grid', gap: 12 }}
+            >
               <Banner tone="info">
                 请输入服务端启动日志中的一次性 <code>BOOTSTRAP_TOKEN</code>，完成后将永久关闭注册入口。
               </Banner>
@@ -356,9 +390,14 @@ export function LoginPage({
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  required
+                  aria-required="true"
+                  aria-invalid={Boolean(error) || undefined}
+                  aria-describedby={error ? errorId : undefined}
                   value={bootstrapToken}
-                  onChange={(e) => setBootstrapToken(e.target.value)}
+                  onChange={(e) => {
+                    if (error) setError(null);
+                    setBootstrapToken(e.target.value);
+                  }}
                   placeholder="粘贴服务端初始化令牌"
                 />
               </label>
@@ -396,11 +435,16 @@ export function LoginPage({
               </Button>
             </form>
           ) : (
-            <form onSubmit={handleBootstrapComplete} style={{ display: 'grid', gap: 12 }}>
+            <form
+              noValidate
+              onSubmit={handleBootstrapComplete}
+              onKeyDown={handleFormKeyDown}
+              style={{ display: 'grid', gap: 12 }}
+            >
               <div className="cc-field">
-                <div className="cc-label" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div className="cc-label cc-login-step-head">
                   <span>1. 在验证器（1Password / Apple 密码 / Google Auth）添加 TOTP 密钥</span>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  <div className="cc-login-step-actions">
                     {bootstrapData.otpauthUri && (
                       <a
                         href={bootstrapData.otpauthUri}
@@ -432,6 +476,9 @@ export function LoginPage({
 
               <div className="cc-field">
                 <span className="cc-label">2. （可选）立即绑定当前设备 Passkey</span>
+                {passkeyUnavailableReason && (
+                  <Banner tone="amber">{passkeyUnavailableReason}</Banner>
+                )}
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                   <input
                     className="cc-input"
@@ -465,15 +512,20 @@ export function LoginPage({
                   autoCapitalize="none"
                   autoCorrect="off"
                   spellCheck={false}
-                  required
+                  aria-required="true"
+                  aria-invalid={Boolean(error) || undefined}
+                  aria-describedby={error ? errorId : undefined}
                   value={totpCode}
-                  onChange={(e) => setTotpCode(e.target.value)}
+                  onChange={(e) => {
+                    if (error) setError(null);
+                    setTotpCode(e.target.value);
+                  }}
                   placeholder="000000"
                 />
                 <FieldHint>请输入验证器中正在刷新的 6 位数字</FieldHint>
               </label>
 
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div className="cc-login-step-foot">
                 <Button
                   type="button"
                   variant={stepBackConfirm.armed ? 'danger' : 'ghost'}
@@ -485,10 +537,10 @@ export function LoginPage({
                 <Button
                   type="submit"
                   variant="primary"
-                  style={{ flex: 1 }}
+                  className="cc-login-step-submit"
                   loading={busy}
                   loadingLabel="正在激活…"
-                  disabled={anyBusy || !totpCode.trim()}
+                  disabled={anyBusy || !totpCode.replace(/\s+/g, '')}
                 >
                   完成初始化并锁定注册
                 </Button>
@@ -497,6 +549,9 @@ export function LoginPage({
           )
         ) : mode === 'passkey' ? (
           <div style={{ display: 'grid', gap: 12 }}>
+            {passkeyUnavailableReason && (
+              <Banner tone="amber">{passkeyUnavailableReason}</Banner>
+            )}
             <Button
               type="button"
               variant="primary"
@@ -522,19 +577,29 @@ export function LoginPage({
             </Button>
           </div>
         ) : (
-          <form onSubmit={handleTotpLogin} style={{ display: 'grid', gap: 12 }}>
+          <form
+            noValidate
+            onSubmit={handleTotpLogin}
+            onKeyDown={handleFormKeyDown}
+            style={{ display: 'grid', gap: 12 }}
+          >
             <label className="cc-field">
               <span className="cc-label">6 位 TOTP 动态码或 8 位一次性恢复码</span>
               <input
                 className="cc-input mono"
-                autoFocus
+                autoFocus={isFinePointerDevice()}
                 autoComplete="one-time-code"
                 autoCapitalize="none"
                 autoCorrect="off"
                 spellCheck={false}
-                required
+                aria-required="true"
+                aria-invalid={Boolean(error) || undefined}
+                aria-describedby={error ? errorId : undefined}
                 value={code}
-                onChange={(e) => setCode(e.target.value)}
+                onChange={(e) => {
+                  if (error) setError(null);
+                  setCode(e.target.value);
+                }}
                 placeholder="123456 或 ABCD-EFGH"
               />
               <FieldHint>输入 6 位动态数字，或 8 位恢复码（如 ABCD-EFGH）</FieldHint>
@@ -545,7 +610,7 @@ export function LoginPage({
               block
               loading={busy}
               loadingLabel="验证中…"
-              disabled={busy || !code.trim()}
+              disabled={busy || !code.replace(/\s+/g, '')}
             >
               <ShieldIcon size={15} /> 验证并登录
             </Button>

@@ -961,7 +961,7 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
       expect(modalEscapeSpy).not.toHaveBeenCalled();
       expect(container.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(5);
 
-      // 3. Selecting all 5 disables 批量沙箱修复 (>4 cap) with honest data-tip
+      // 3. Selecting all 5 enables 批量沙箱修复 (5) cleanly under the 50-finding single-worktree Mega-Batch cap
       const selectAllCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="全选当前筛选问题"]')!;
       await act(async () => {
         selectAllCheckbox.click();
@@ -970,8 +970,7 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
       const batchRepairBtn = Array.from(batchBar.querySelectorAll('button')).find((b) =>
         b.textContent?.includes('批量沙箱修复 (5)'),
       ) as HTMLButtonElement;
-      expect(batchRepairBtn.disabled).toBe(true);
-      expect(batchRepairBtn.getAttribute('data-tip')).toContain('最多认领 4 项');
+      expect(batchRepairBtn.disabled).toBe(false);
 
       // 4. Quick-select 选全部低优 (2) -> 2-step ConfirmArm on 批量忽略 (Escape disarms, 2nd click fires batch API)
       const selectLowBtn = Array.from(batchBar.querySelectorAll('button')).find((b) =>
@@ -1841,5 +1840,180 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
       mergeBtn.click();
     });
     expect(disposeSpy).toHaveBeenCalledWith('run_epic_1', 'merge', undefined);
+  });
+
+  it('displays 5-round 50-finding serial Mega-Batch plan for 238 eligible items, enforces >50 manual batch cap, and renders in-worktree parallel shard progress', async () => {
+    const fiftyOneFindings = Array.from({ length: 51 }, (_, idx) => ({
+      id: `pof_mb_${idx + 1}`,
+      projectId: 'proj_cc',
+      canonicalRepoKey: 'cc-agent',
+      sourceRunId: 'run_mb',
+      auditDimension: 'cloud-reliability',
+      surface: 'cloud' as const,
+      severity: 'high' as const,
+      title: `待修问题 #${idx + 1}`,
+      description: `描述 ${idx + 1}`,
+      evidence: `file_${idx + 1}.ts:1`,
+      filePaths: [`apps/cloud/src/file_${idx + 1}.ts`],
+      disposalTrack: 'auto_fix' as const,
+      status: 'open' as const,
+      claimedRunId: null,
+      resolvedRunId: null,
+      resolvedCommitSha: null,
+      attemptCount: 0,
+      lastError: null,
+      createdAt: '2026-12-28T05:00:00Z',
+      updatedAt: '2026-12-28T05:00:00Z',
+    }));
+
+    const megaRun = {
+      id: 'run_mega_1',
+      projectId: 'proj_cc',
+      hostId: 'host_mac',
+      candidateTaskId: 't_mega_1',
+      sessionId: 'ses_w2',
+      auditDimension: 'cloud-reliability',
+      featureNodeKey: 'workspace.composer-queue-drafts',
+      featureNodeTitle: '多模块大问题合并',
+      pipelineStage: 'implementing' as const,
+      reworkRound: 0,
+      stages: [
+        { role: 'scanner' as const, status: 'passed' as const, round: 0, summary: '核验 50 项' },
+        { role: 'architect' as const, status: 'passed' as const, round: 0, summary: '切分为 3 个互斥分片' },
+        { role: 'implementer' as const, status: 'running' as const, round: 0, summary: '并行 2 路修复中' },
+        { role: 'reviewer' as const, status: 'pending' as const, round: 0 },
+        { role: 'tester' as const, status: 'pending' as const, round: 0 },
+        { role: 'evolver' as const, status: 'pending' as const, round: 0 },
+      ],
+      branchName: 'evo/mega-1',
+      worktreePath: '/tmp/mega-wt-1',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: false,
+      status: 'running',
+      disposalPolicy: 'auto_merge_low_risk' as const,
+      touchedFilesCount: 0,
+      additions: 0,
+      deletions: 0,
+      gateReport: {},
+      summary: '③ 单 Worktree 并行修复中',
+      megaBatch: {
+        enabled: true as const,
+        findingCount: 50,
+        inWorktreeConcurrency: 3,
+        batchSize: 50,
+        batchIndex: 1,
+        totalPlannedBatches: 5,
+        manifestPath: '.agents/task/mega-batch-findings.md',
+      },
+      megaBatchShards: [
+        {
+          shardIndex: 0,
+          shardId: 'W1',
+          title: 'Cloud 核心分片',
+          goal: '修复前 20 项',
+          findingIds: ['pof_mb_1', 'pof_mb_2'],
+          allowedFiles: ['apps/cloud/src/a.ts'],
+          targetedTests: [],
+          status: 'passed' as const,
+          workerSlot: 1,
+          touchedFiles: ['apps/cloud/src/a.ts'],
+        },
+        {
+          shardIndex: 1,
+          shardId: 'W2',
+          title: 'Web 样式分片',
+          goal: '修复中 20 项',
+          findingIds: ['pof_mb_3', 'pof_mb_4'],
+          allowedFiles: ['apps/web/src/styles/theme.css'],
+          targetedTests: [],
+          status: 'running' as const,
+          workerSlot: 2,
+          touchedFiles: [],
+        },
+        {
+          shardIndex: 2,
+          shardId: 'W3',
+          title: 'Host 适配分片',
+          goal: '修复后 10 项',
+          findingIds: ['pof_mb_5'],
+          allowedFiles: ['host/internal/acp.go'],
+          targetedTests: [],
+          status: 'pending' as const,
+          touchedFiles: [],
+        },
+      ],
+      mergedCommitSha: null,
+      createdAt: '2026-12-28T07:40:00Z',
+      completedAt: null,
+    };
+
+    const so = makeBaseSelfOpt({
+      optimizationRuns: [megaRun],
+      optimizationFindings: fiftyOneFindings,
+      findingsSummary: {
+        total: 238,
+        open: 238,
+        inProgress: 0,
+        resolved: 0,
+        dismissed: 0,
+        openBySurface: { ui_ux: 80, cloud: 100, host: 30, tests: 10, boundary: 18 },
+        openBySeverity: { high: 120, medium: 80, low: 38 },
+        openPoisonedCount: 0,
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    // 1. Overview pipeline displays Mega-Batch parallel shard progress strip
+    const megaStrip = container.querySelector('[data-testid="six-role-mega-shards-strip"]')!;
+    expect(megaStrip).toBeTruthy();
+    expect(megaStrip.textContent).toContain('合并 50 项');
+    expect(megaStrip.textContent).toContain('已完成 1/3 片');
+    expect(megaStrip.querySelector('[data-testid="six-role-mega-shard-W1"]')?.textContent).toContain('✓ 已完成');
+    expect(megaStrip.querySelector('[data-testid="six-role-mega-shard-W2"]')?.textContent).toContain('⚡ 并行中 #2');
+    expect(megaStrip.querySelector('[data-testid="six-role-mega-shard-W3"]')?.textContent).toContain('待波次');
+
+    // 2. Explore tab shows "分 5 轮串行 · 每轮 50 项" for 238 eligible items and enforces >50 cap
+    const exploreTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    await act(async () => {
+      exploreTab.click();
+    });
+    const delPanel = container.querySelector('[data-testid="findings-delegate-panel"]')!;
+    expect(delPanel.textContent).toContain('分 5 轮串行 · 每轮 50 项');
+
+    const selectAllCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="全选当前筛选问题"]')!;
+    await act(async () => {
+      selectAllCheckbox.click();
+    });
+    const batchBar = container.querySelector('[data-testid="findings-batch-bar"]')!;
+    const repair51Btn = Array.from(batchBar.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('批量沙箱修复 (51)'),
+    ) as HTMLButtonElement;
+    expect(repair51Btn.disabled).toBe(true);
+    expect(repair51Btn.getAttribute('data-tip')).toContain('最多认领 50 项');
   });
 });

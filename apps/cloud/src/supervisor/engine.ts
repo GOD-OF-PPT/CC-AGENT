@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, type HarnessKind } from '@cc-agent/protocol';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -344,8 +344,10 @@ export class SupervisorEngine implements SupervisorToolHandler {
       rootTask.teamTemplateId,
       'supervisor',
     );
-    const chosenModel = (sharedQuota.active && sharedQuota.downgradeModel) || resolved.model;
-    const chosenEffort = (sharedQuota.active && sharedQuota.downgradeEffort) || resolved.effort;
+    let effectiveHarness = resolved.harness;
+    let effectiveChannelId = resolved.channelId ?? null;
+    let chosenModel = (sharedQuota.active && sharedQuota.downgradeModel) || resolved.model;
+    let chosenEffort = (sharedQuota.active && sharedQuota.downgradeEffort) || resolved.effort;
 
     // Look for prior independent Supervisor session on this task for stateless `resume` (FR-ROLE-05, D39)
     const existingSessions = await db
@@ -353,7 +355,71 @@ export class SupervisorEngine implements SupervisorToolHandler {
       .from(sessions)
       .where(eq(sessions.taskId, rootTask.id))
       .orderBy(desc(sessions.startedAt));
-    const prevSup = existingSessions.find((s) => s.role === 'supervisor');
+    const supervisorSessions = existingSessions.filter((s) => s.role === 'supervisor');
+    const prevSup = supervisorSessions[0];
+
+    let prevPrimaryFailed = false;
+    if (
+      prevSup &&
+      prevSup.harness === effectiveHarness &&
+      (prevSup.channelId ?? null) === effectiveChannelId &&
+      prevSup.model === chosenModel
+    ) {
+      if (prevSup.status === 'failed') {
+        prevPrimaryFailed = true;
+      } else {
+        const [prevErrEv] = await db
+          .select({ id: hostEvents.id })
+          .from(hostEvents)
+          .where(and(eq(hostEvents.sessionId, prevSup.id), eq(hostEvents.eventType, 'error')))
+          .limit(1);
+        prevPrimaryFailed = Boolean(prevErrEv);
+      }
+    }
+
+    if (prevPrimaryFailed) {
+      const tpl = await this.deps.teamService
+        .getTemplate(rootTask.teamTemplateId)
+        .catch(() => null);
+      const roles = Array.isArray(tpl?.rolesJson)
+        ? (tpl.rolesJson as Array<{
+            role: string;
+            fallbacks?: Array<{
+              harness: HarnessKind;
+              channelId?: string | null;
+              model: string;
+              effort?: string;
+            }>;
+          }>)
+        : [];
+      const supRole = roles.find((r) => r.role === 'supervisor');
+      for (const fb of supRole?.fallbacks ?? []) {
+        if (!fb.model?.trim()) continue;
+        const fbCid = fb.channelId ?? null;
+        if (
+          fb.harness === effectiveHarness &&
+          fbCid === effectiveChannelId &&
+          fb.model.trim() === chosenModel
+        ) {
+          continue;
+        }
+        effectiveHarness = fb.harness;
+        effectiveChannelId = fbCid;
+        chosenModel = fb.model.trim();
+        chosenEffort = fb.effort || chosenEffort || 'high';
+        break;
+      }
+    }
+
+    // Only reuse externalThreadId when harness & channel match and the thread did not fail on model rejection
+    const resumablePrevSup = supervisorSessions.find(
+      (s) =>
+        s.status !== 'failed' &&
+        Boolean(s.externalThreadId) &&
+        s.harness === effectiveHarness &&
+        ((s.channelId ?? null) === effectiveChannelId || effectiveHarness === 'droid') &&
+        !(s.id === prevSup?.id && prevPrimaryFailed),
+    );
 
     const safeTriggerNote = triggerNote ? neutralizeEmbeddedSlashCommands(triggerNote) : '';
     const prompt =
@@ -362,14 +428,14 @@ export class SupervisorEngine implements SupervisorToolHandler {
       digest.digestMarkdown;
 
     const supSession = await this.deps.sessionService.startSessionForTask(rootTask, proj, {
-      harness: resolved.harness,
-      channelId: resolved.channelId ?? null,
+      harness: effectiveHarness,
+      channelId: effectiveChannelId,
       role: 'supervisor',
       model: chosenModel,
       effort: chosenEffort,
       permissionLevel: 'read_only',
-      resumeThreadId: prevSup?.externalThreadId ?? undefined,
-      parentSessionId: prevSup?.id,
+      resumeThreadId: resumablePrevSup?.externalThreadId ?? undefined,
+      parentSessionId: resumablePrevSup?.id ?? prevSup?.id,
       initialPrompt: prompt,
       preserveTaskStatus: true,
     });
@@ -382,18 +448,18 @@ export class SupervisorEngine implements SupervisorToolHandler {
       detail: {
         reason,
         sessionId: supSession.id,
-        harness: resolved.harness,
+        harness: effectiveHarness,
         model: chosenModel,
         effort: chosenEffort,
         sharedQuotaActive: sharedQuota.active,
-        resumedFromThreadId: prevSup?.externalThreadId ?? null,
+        resumedFromThreadId: resumablePrevSup?.externalThreadId ?? null,
       },
     });
 
     return {
       ok: true,
       sessionId: supSession.id,
-      harness: resolved.harness,
+      harness: effectiveHarness,
       model: chosenModel,
       effort: chosenEffort,
       sharedQuotaProtection: sharedQuota,

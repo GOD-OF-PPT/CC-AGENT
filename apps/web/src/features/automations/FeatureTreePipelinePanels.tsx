@@ -1,5 +1,6 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import { Badge, Banner, Button, StudioSelect } from '../../components/ui/primitives';
 import type {
   ExecutorFallbackSlot,
@@ -218,17 +219,7 @@ function MicroSpecCardBody({
   return (
     <div
       data-testid={`micro-spec-card-${card.cardId}`}
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(0, 1fr)',
-        gap: 6,
-        padding: '8px 10px',
-        borderRadius: 7,
-        background: 'var(--panel)',
-        border: '1px solid var(--hair)',
-        fontSize: 11,
-        minWidth: 0,
-      }}
+      className="cc-so-micro-spec-card"
     >
       <div
         style={{
@@ -396,6 +387,7 @@ export function SixRolePipelinePanel({
     [...stages].reverse().find((s) => s.status === 'passed')?.role ??
     'scanner';
   const [selectedRole, setSelectedRole] = useState<OptimizationAgentRole>(defaultRole);
+  const stepBtnRefs = useRef<Partial<Record<OptimizationAgentRole, HTMLButtonElement | null>>>({});
 
   useEffect(() => {
     setSelectedRole(defaultRole);
@@ -420,6 +412,23 @@ export function SixRolePipelinePanel({
       ? (run.gateReport!.epicSliceReceipts as NonNullable<ProjectOptimizationRunItem['epicSliceReceipts']>)
       : [];
   const passedEpicCount = epicSlices.filter((s) => s.status === 'passed').length;
+  const megaBatch =
+    run.megaBatch?.enabled
+      ? run.megaBatch
+      : run.gateReport?.megaBatch &&
+          typeof run.gateReport.megaBatch === 'object' &&
+          (run.gateReport.megaBatch as { enabled?: unknown }).enabled === true
+        ? (run.gateReport.megaBatch as NonNullable<ProjectOptimizationRunItem['megaBatch']>)
+        : null;
+  const megaShards =
+    Array.isArray(run.megaBatchShards) && run.megaBatchShards.length > 0
+      ? run.megaBatchShards
+      : Array.isArray(run.gateReport?.megaBatchShards) &&
+          (run.gateReport!.megaBatchShards as unknown[]).length > 0
+        ? (run.gateReport!.megaBatchShards as NonNullable<ProjectOptimizationRunItem['megaBatchShards']>)
+        : [];
+  const passedMegaCount = megaShards.filter((s) => s.status === 'passed').length;
+  const runningMegaCount = megaShards.filter((s) => s.status === 'running').length;
 
   // Resolve current saved 6-role configuration (for honest comparison when showing a historical snapshot)
   const configuredRoleModels = SIX_ROLE_ORDER.map((role) => {
@@ -455,16 +464,7 @@ export function SixRolePipelinePanel({
   return (
     <div
       data-testid="optimization-six-role-pipeline"
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(0, 1fr)',
-        gap: 8,
-        padding: '10px 12px',
-        borderRadius: 8,
-        background: 'var(--panel)',
-        border: '1px solid var(--hair)',
-        minWidth: 0,
-      }}
+      className="cc-so-panel"
     >
       <div
         style={{
@@ -494,6 +494,14 @@ export function SixRolePipelinePanel({
           )}
           {run.microSpecCard && (
             <Badge tone="purple">微规格卡 {run.microSpecCard.cardId}</Badge>
+          )}
+          {megaBatch && (
+            <Badge tone="purple">
+              大问题合并 {megaBatch.findingCount} 项
+              {megaBatch.batchIndex && megaBatch.totalPlannedBatches
+                ? ` · 第 ${megaBatch.batchIndex}/${megaBatch.totalPlannedBatches} 轮`
+                : ''}
+            </Badge>
           )}
           {epicSlices.length >= 2 && (
             <Badge tone="purple">
@@ -564,6 +572,108 @@ export function SixRolePipelinePanel({
         </div>
       )}
 
+      {/* Mega-Batch Single-Worktree Parallel Shard Progress Strip (Up to 50 Findings -> 1 Worktree -> 1× 6-Role) */}
+      {megaBatch && megaShards.length > 0 && (
+        <div
+          data-testid="six-role-mega-shards-strip"
+          style={{
+            display: 'grid',
+            gap: 6,
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: 'var(--well)',
+            border: '1px solid var(--hair)',
+            minWidth: 0,
+          }}
+        >
+          <div className="cc-so-flex-between">
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+              单 Worktree 同沙箱并行修复分片（合并 {megaBatch.findingCount} 项 · 并行 {megaBatch.inWorktreeConcurrency} 路 · 已完成 {passedMegaCount}/{megaShards.length} 片）
+            </span>
+            {isLiveRun && runningMegaCount > 0 && (
+              <Badge tone="purple">
+                在跑 {runningMegaCount}/{megaBatch.inWorktreeConcurrency} 路
+              </Badge>
+            )}
+          </div>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
+              gap: 6,
+              minWidth: 0,
+            }}
+          >
+            {megaShards.map((sh) => {
+              const tone =
+                sh.status === 'passed'
+                  ? 'green'
+                  : sh.status === 'running'
+                    ? 'purple'
+                    : sh.status === 'failed'
+                      ? 'amber'
+                      : 'default';
+              const statusText =
+                sh.status === 'passed'
+                  ? '✓ 已完成'
+                  : sh.status === 'running'
+                    ? `⚡ 并行中${sh.workerSlot ? ` #${sh.workerSlot}` : ''}`
+                    : sh.status === 'failed'
+                      ? '⚠ 失败已保留其余'
+                      : '待波次';
+              return (
+                <div
+                  key={sh.shardId}
+                  data-testid={`six-role-mega-shard-${sh.shardId}`}
+                  className={`cc-so-mega-shard-card${
+                    sh.status === 'running'
+                      ? ' is-running'
+                      : sh.status === 'failed'
+                        ? ' is-failed'
+                        : ''
+                  }`}
+                >
+                  <div className="cc-so-flex-between">
+                    <div className="cc-so-flex-wrap">
+                      <Badge tone={tone}>{statusText}</Badge>
+                      <code className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                        {sh.shardId}
+                      </code>
+                    </div>
+                    <span style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                      {sh.findingIds.length} 项
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: 'var(--ink)',
+                      overflowWrap: 'anywhere',
+                    }}
+                  >
+                    {sh.title}
+                  </div>
+                  {sh.allowedFiles.length > 0 && (
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: 10.5,
+                        color: 'var(--quiet)',
+                        overflowWrap: 'anywhere',
+                      }}
+                    >
+                      {sh.allowedFiles.slice(0, 3).join(', ')}
+                      {sh.allowedFiles.length > 3 ? ` +${sh.allowedFiles.length - 3}` : ''}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Multi-Slice Epic Progress Strip (1 Shared Worktree -> Sequential Deep Sub-Features -> 1 Complete Acceptance Card) */}
       {epicSlices.length >= 2 && (
         <div
@@ -617,18 +727,13 @@ export function SixRolePipelinePanel({
                 <div
                   key={sl.sliceId}
                   data-testid={`six-role-epic-slice-${sl.sliceId}`}
-                  style={{
-                    display: 'grid',
-                    gap: 4,
-                    padding: '6px 8px',
-                    borderRadius: 6,
-                    background: 'var(--panel)',
-                    border:
-                      sl.status === 'running'
-                        ? '1px solid var(--accent)'
-                        : '1px solid var(--hair)',
-                    minWidth: 0,
-                  }}
+                  className={`cc-so-epic-slice-card${
+                    sl.status === 'running'
+                      ? ' is-running'
+                      : sl.status === 'blocked'
+                        ? ' is-blocked'
+                        : ''
+                  }`}
                 >
                   <div className="cc-so-flex-between">
                     <div className="cc-so-flex-wrap">
@@ -683,40 +788,44 @@ export function SixRolePipelinePanel({
           return (
             <button
               key={role}
+              ref={(el) => {
+                stepBtnRefs.current[role] = el;
+              }}
               type="button"
               data-testid={`six-role-step-${role}`}
               aria-pressed={isSelected}
+              tabIndex={isSelected ? 0 : -1}
               data-tip={
                 rec?.usedFallback
                   ? rec.fallbackReason || '原选模型配额耗尽或不可用，已按轮转链自动回退'
                   : undefined
               }
+              className={`cc-so-six-role-step${isSelected ? ' is-selected' : ''}${
+                st === 'running'
+                  ? ' is-running'
+                  : st === 'rework'
+                    ? ' is-rework'
+                    : st === 'failed'
+                      ? ' is-failed'
+                      : ''
+              }`}
               onClick={() => setSelectedRole(role)}
               onKeyDown={(e) => {
-                if (e.key === 'ArrowRight') {
-                  e.preventDefault();
-                  const nextRole = SIX_ROLE_ORDER[(roleIdx + 1) % SIX_ROLE_ORDER.length]!;
-                  setSelectedRole(nextRole);
-                } else if (e.key === 'ArrowLeft') {
-                  e.preventDefault();
-                  const prevRole = SIX_ROLE_ORDER[(roleIdx - 1 + SIX_ROLE_ORDER.length) % SIX_ROLE_ORDER.length]!;
-                  setSelectedRole(prevRole);
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                let nextRole: OptimizationAgentRole | null = null;
+                if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                  nextRole = SIX_ROLE_ORDER[(roleIdx + 1) % SIX_ROLE_ORDER.length]!;
+                } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                  nextRole = SIX_ROLE_ORDER[(roleIdx - 1 + SIX_ROLE_ORDER.length) % SIX_ROLE_ORDER.length]!;
+                } else if (e.key === 'Home') {
+                  nextRole = SIX_ROLE_ORDER[0]!;
+                } else if (e.key === 'End') {
+                  nextRole = SIX_ROLE_ORDER[SIX_ROLE_ORDER.length - 1]!;
                 }
-              }}
-              style={{
-                textAlign: 'left',
-                display: 'grid',
-                gap: 3,
-                padding: '7px 8px',
-                borderRadius: 7,
-                background: isSelected ? 'var(--well)' : 'transparent',
-                border: isSelected
-                  ? '1.5px solid var(--accent)'
-                  : st === 'running'
-                    ? '1px solid var(--accent)'
-                    : '1px solid var(--hair)',
-                cursor: 'pointer',
-                minWidth: 0,
+                if (!nextRole) return;
+                e.preventDefault();
+                setSelectedRole(nextRole);
+                stepBtnRefs.current[nextRole]?.focus();
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
@@ -806,7 +915,7 @@ export function SixRolePipelinePanel({
             </span>
           </div>
           {activeRec.usedFallback && (
-            <div className="cc-so-triage-error" style={{ color: 'var(--amber, var(--ink))', borderColor: 'var(--amber, var(--hair))', background: 'var(--panel)' }}>
+            <div className="cc-so-triage-warn">
               回退原因：{activeRec.fallbackReason || '当时配置的主模型/角色模型额度耗尽或启动异常，已按轮转备选链自动切换'}
             </div>
           )}
@@ -829,7 +938,7 @@ export function SixRolePipelinePanel({
                   margin: '6px 0 0',
                   padding: '6px 8px',
                   borderRadius: 5,
-                  background: 'var(--panel)',
+                  background: 'var(--raised)',
                   border: '1px solid var(--hair)',
                   fontSize: 10.5,
                   lineHeight: 1.45,
@@ -877,9 +986,12 @@ export function FeatureTreePanel({
   const [expandedSpecBatches, setExpandedSpecBatches] = useState<Record<string, boolean>>({});
   const [expandedSliceSpecs, setExpandedSliceSpecs] = useState<Record<string, boolean>>({});
   const [treeSearch, setTreeSearch] = useState('');
+  const [treeSearchFocused, setTreeSearchFocused] = useState(false);
   const [treeStatusFilter, setTreeStatusFilter] = useState<
     'all' | 'unscanned' | 'needs_attention' | 'consolidate_arch' | 'healthy_cooldown'
   >('all');
+  const treeSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const lastProjectIdRef = useRef<string>(featureTree.projectId);
   const summary = featureTree.summary;
   const baselineBadge = formatBaselineBadge(latestRun?.baselineSync);
   const hasThreeLevels =
@@ -896,16 +1008,32 @@ export function FeatureTreePanel({
         : undefined;
 
   useEffect(() => {
-    setExpandedDomains((prev) => {
-      if (Object.keys(prev).length > 0) return prev;
+    const getPriorityDomainMap = (): Record<string, boolean> => {
       const priorityDom =
         featureTree.domains.find((d) => d.runningNodes > 0) ??
         featureTree.domains.find((d) => d.consolidateArchNodes > 0) ??
         featureTree.domains.find((d) => d.domainOrder === 1) ??
         featureTree.domains[0];
       return priorityDom ? { [priorityDom.domainKey]: true } : {};
+    };
+
+    if (lastProjectIdRef.current !== featureTree.projectId) {
+      lastProjectIdRef.current = featureTree.projectId;
+      setTreeSearch('');
+      setTreeSearchFocused(false);
+      setTreeStatusFilter('all');
+      setExpandedModules({});
+      setExpandedSpecBatches({});
+      setExpandedSliceSpecs({});
+      setExpandedDomains(getPriorityDomainMap());
+      return;
+    }
+
+    setExpandedDomains((prev) => {
+      if (Object.keys(prev).length > 0) return prev;
+      return getPriorityDomainMap();
     });
-  }, [featureTree.projectId, featureTree.domains.length]);
+  }, [featureTree.projectId, featureTree.domains]);
 
   const filteredDomains = useMemo(() => {
     const q = treeSearch.trim().toLowerCase();
@@ -997,16 +1125,8 @@ export function FeatureTreePanel({
   return (
     <div
       data-testid="optimization-feature-tree"
-      style={{
-        display: 'grid',
-        gridTemplateColumns: 'minmax(0, 1fr)',
-        gap: 10,
-        padding: '10px 12px',
-        borderRadius: 8,
-        background: 'var(--panel)',
-        border: '1px solid var(--hair)',
-        minWidth: 0,
-      }}
+      className="cc-so-panel"
+      style={{ gap: 10 }}
     >
       <div
         style={{
@@ -1063,6 +1183,7 @@ export function FeatureTreePanel({
             type="button"
             size="sm"
             variant="ghost"
+            aria-expanded={allExpanded}
             onClick={toggleAllDomains}
           >
             {allExpanded ? '收起全部域' : '展开全部域'}
@@ -1117,22 +1238,41 @@ export function FeatureTreePanel({
       {/* Search & health status filter toolbar */}
       {featureTree.domains.length > 1 && (
         <div className="cc-so-tree-toolbar">
-          <input
-            className="cc-input cc-so-tree-search"
-            type="text"
-            aria-label="搜索功能树节点、路径或规格卡"
-            value={treeSearch}
-            onChange={(e) => setTreeSearch(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === 'Escape' && treeSearch) {
-                e.preventDefault();
-                e.stopPropagation();
-                setTreeSearch('');
-              }
-            }}
-            placeholder="搜索功能域、模块、路径或微规格卡 ID…"
-          />
+          <div className="cc-so-search-wrap">
+            <input
+              ref={treeSearchInputRef}
+              className="cc-input cc-so-tree-search cc-so-tree-search-input"
+              type="search"
+              aria-label="搜索功能树节点、路径或规格卡"
+              data-escape-trap={treeSearchFocused && Boolean(treeSearch) ? 'true' : undefined}
+              value={treeSearch}
+              onFocus={() => setTreeSearchFocused(true)}
+              onBlur={() => setTreeSearchFocused(false)}
+              onChange={(e) => setTreeSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Escape' && treeSearch) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setTreeSearch('');
+                }
+              }}
+              placeholder="搜索功能域、模块、路径或微规格卡 ID…"
+            />
+            {treeSearch && (
+              <button
+                type="button"
+                className="cc-so-tree-search-clear"
+                aria-label="清空功能树搜索"
+                onClick={() => {
+                  setTreeSearch('');
+                  treeSearchInputRef.current?.focus();
+                }}
+              >
+                ×
+              </button>
+            )}
+          </div>
           <div className="cc-so-flex-wrap">
             {(
               [
@@ -1148,6 +1288,7 @@ export function FeatureTreePanel({
                 type="button"
                 size="sm"
                 variant={treeStatusFilter === st.key ? 'primary' : 'ghost'}
+                aria-pressed={treeStatusFilter === st.key}
                 onClick={() => setTreeStatusFilter(st.key)}
               >
                 {st.label}
@@ -1193,24 +1334,14 @@ export function FeatureTreePanel({
               >
                 <button
                   type="button"
+                  className="cc-so-domain-toggle"
+                  aria-expanded={isOpen}
                   onClick={() =>
                     setExpandedDomains((prev) => ({
                       ...prev,
                       [dom.domainKey]: !prev[dom.domainKey],
                     }))
                   }
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    flexWrap: 'wrap',
-                    background: 'transparent',
-                    border: 'none',
-                    padding: 0,
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    minWidth: 0,
-                  }}
                 >
                   <span style={{ fontSize: 11, color: 'var(--dim)' }}>{isOpen ? '▾' : '▸'}</span>
                   <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{dom.domainTitle}</strong>
@@ -1264,7 +1395,7 @@ export function FeatureTreePanel({
                           gap: 6,
                           padding: '8px 10px',
                           borderRadius: 6,
-                          background: 'var(--panel)',
+                          background: 'var(--raised)',
                           border:
                             node.healthStatus === 'running'
                               ? '1.5px solid var(--accent)'
@@ -1299,8 +1430,7 @@ export function FeatureTreePanel({
                               (onJumpToFindings ? (
                                 <button
                                   type="button"
-                                  className="cc-badge cc-badge-purple"
-                                  style={{ cursor: 'pointer', border: '1px solid var(--accent)' }}
+                                  className="cc-badge cc-badge-purple cc-so-node-jump-btn"
                                   data-tip="点击筛选查看该节点在问题池中的待修条目"
                                   onClick={() => onJumpToFindings(node.nodeKey)}
                                 >
@@ -1316,6 +1446,7 @@ export function FeatureTreePanel({
                                 type="button"
                                 size="sm"
                                 variant="ghost"
+                                aria-expanded={batchOpen}
                                 data-testid={`toggle-micro-spec-batch-${node.nodeKey}`}
                                 onClick={() =>
                                   setExpandedSpecBatches((prev) => ({
@@ -1332,6 +1463,7 @@ export function FeatureTreePanel({
                                 type="button"
                                 size="sm"
                                 variant="ghost"
+                                aria-expanded={slicesOpen}
                                 data-testid={`toggle-sub-slices-${node.nodeKey}`}
                                 onClick={() =>
                                   setExpandedModules((prev) => ({
@@ -1488,6 +1620,7 @@ export function FeatureTreePanel({
                                           type="button"
                                           size="sm"
                                           variant="ghost"
+                                          aria-expanded={sliceSpecOpen}
                                           data-testid={`toggle-slice-spec-${child.nodeKey}`}
                                           onClick={() =>
                                             setExpandedSliceSpecs((prev) => ({
@@ -1758,15 +1891,18 @@ export function RoleExecutorsOverridePanel({
   onSave: (next: RoleExecutorOverrides) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
+  const resetAllConfirm = useConfirmArm(3500);
+  const roleExecutorsKey = JSON.stringify(roleExecutors ?? {});
   const persistedNormalized = useMemo(
     () => normalizeRoleExecutorsMap(roleExecutors, defaultHostId, effectiveCatalogs, channelById),
-    [JSON.stringify(roleExecutors ?? {}), defaultHostId, effectiveCatalogs, channelById],
+    [roleExecutorsKey, defaultHostId, effectiveCatalogs, channelById],
   );
   const [draft, setDraft] = useState<RoleExecutorOverrides>(() => persistedNormalized);
 
   useEffect(() => {
     setDraft(persistedNormalized);
-  }, [JSON.stringify(roleExecutors ?? {}), defaultHostId]);
+    resetAllConfirm.disarm();
+  }, [roleExecutorsKey, defaultHostId, resetAllConfirm.disarm]);
 
   const normalizedDraft = useMemo(
     () => normalizeRoleExecutorsMap(draft, defaultHostId, effectiveCatalogs, channelById),
@@ -1788,6 +1924,12 @@ export function RoleExecutorsOverridePanel({
   }, [isDirty, onDirtyChange]);
 
   const customCount = SIX_ROLE_ORDER.filter((r) => Boolean(draft[r]?.model)).length;
+
+  useEffect(() => {
+    if (!open || customCount === 0 || busy) {
+      resetAllConfirm.disarm();
+    }
+  }, [open, customCount, busy, resetAllConfirm.disarm]);
 
   return (
     <div
@@ -1842,6 +1984,7 @@ export function RoleExecutorsOverridePanel({
             type="button"
             size="sm"
             variant="ghost"
+            aria-expanded={open}
             onClick={() => setOpen((v) => !v)}
           >
             {open ? '收起角色模型配置' : '展开按角色配置'}
@@ -1901,8 +2044,9 @@ export function RoleExecutorsOverridePanel({
                   gap: 6,
                   padding: '8px 10px',
                   borderRadius: 6,
-                  background: 'var(--panel)',
+                  background: 'var(--raised)',
                   border: '1px solid var(--hair)',
+                  minWidth: 0,
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
@@ -1934,8 +2078,9 @@ export function RoleExecutorsOverridePanel({
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 145px), 1fr))',
                     gap: 6,
+                    minWidth: 0,
                   }}
                 >
                   <StudioSelect
@@ -2046,7 +2191,10 @@ export function RoleExecutorsOverridePanel({
                 size="sm"
                 variant="ghost"
                 disabled={busy}
-                onClick={() => setDraft(persistedNormalized)}
+                onClick={() => {
+                  resetAllConfirm.disarm();
+                  setDraft(persistedNormalized);
+                }}
               >
                 放弃未保存修改
               </Button>
@@ -2057,22 +2205,31 @@ export function RoleExecutorsOverridePanel({
             <Button
               type="button"
               size="sm"
-              variant="ghost"
+              variant={resetAllConfirm.armed ? 'danger' : 'ghost'}
+              data-tip={
+                resetAllConfirm.armed
+                  ? '3.5 秒内再次点击确认清空全部角色覆盖，按 Esc 取消'
+                  : undefined
+              }
               disabled={busy || customCount === 0}
-              onClick={() => {
-                const cleared: RoleExecutorOverrides = {
-                  scanner: null,
-                  architect: null,
-                  implementer: null,
-                  reviewer: null,
-                  tester: null,
-                  evolver: null,
-                };
-                setDraft(cleared);
-                void onSave(cleared);
-              }}
+              onClick={() =>
+                resetAllConfirm.trigger(() => {
+                  const cleared: RoleExecutorOverrides = {
+                    scanner: null,
+                    architect: null,
+                    implementer: null,
+                    reviewer: null,
+                    tester: null,
+                    evolver: null,
+                  };
+                  setDraft(cleared);
+                  void onSave(cleared);
+                })
+              }
             >
-              全部恢复默认继承
+              {resetAllConfirm.armed
+                ? `确认清空 ${customCount} 项角色覆盖？`
+                : '全部恢复默认继承'}
             </Button>
             <Button
               type="button"
@@ -2081,7 +2238,10 @@ export function RoleExecutorsOverridePanel({
               loading={busy}
               loadingLabel="保存中…"
               disabled={busy}
-              onClick={() => void onSave(normalizedDraft)}
+              onClick={() => {
+                resetAllConfirm.disarm();
+                void onSave(normalizedDraft);
+              }}
             >
               保存 6 角色模型分配
             </Button>

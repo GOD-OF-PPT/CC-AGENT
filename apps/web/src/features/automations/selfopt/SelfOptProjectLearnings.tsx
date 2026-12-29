@@ -142,10 +142,39 @@ export function SelfOptProjectLearnings({
     [selectedItems],
   );
   const selectedAllIds = useMemo(() => selectedItems.map((l) => l.id), [selectedItems]);
+  const visibleIdSet = useMemo(
+    () => new Set(visibleLearnings.map((l) => l.id)),
+    [visibleLearnings],
+  );
+  const hiddenSelectedCount = useMemo(
+    () => selectedAllIds.filter((id) => !visibleIdSet.has(id)).length,
+    [selectedAllIds, visibleIdSet],
+  );
 
   const allVisibleSelected =
     visibleLearnings.length > 0 && visibleLearnings.every((l) => selectedIds.has(l.id));
   const anyLearningBusy = Boolean(busyScopes.learningOp);
+
+  // Auto-disarm stale batchArchiveConfirm when selection empties, list empties, or busy
+  useEffect(() => {
+    if (
+      batchArchiveConfirm.armed &&
+      (selectedAllIds.length === 0 || visibleLearnings.length === 0 || anyLearningBusy)
+    ) {
+      batchArchiveConfirm.disarm();
+    }
+  }, [
+    batchArchiveConfirm.armed,
+    batchArchiveConfirm.disarm,
+    selectedAllIds.length,
+    visibleLearnings.length,
+    anyLearningBusy,
+  ]);
+
+  // Disarm pending batch archive confirmation on scope or filter switch
+  useEffect(() => {
+    batchArchiveConfirm.disarm();
+  }, [scopeMode, filter, batchArchiveConfirm.disarm]);
 
   function toggleSelectOne(id: string) {
     batchArchiveConfirm.disarm();
@@ -181,6 +210,7 @@ export function SelfOptProjectLearnings({
   }
 
   async function handleBatchAction(ids: string[], action: 'apply' | 'archive') {
+    if (anyLearningBusy) return;
     if (ids.length === 0) return;
     if (onBatchLearningAction) {
       const ok = await onBatchLearningAction(ids, action);
@@ -207,10 +237,11 @@ export function SelfOptProjectLearnings({
           </span>
           <div className="cc-so-flex-wrap">
             {hasOtherProjectLearnings && (
-              <div className="v3-segmented" role="group" aria-label="项目范围切换">
+              <div className="v3-segmented cc-so-subtabs" role="group" aria-label="项目范围切换">
                 <button
                   type="button"
                   className={scopeMode === 'current_project' ? 'active' : ''}
+                  aria-pressed={scopeMode === 'current_project'}
                   onClick={() => setScopeMode('current_project')}
                 >
                   仅当前项目 ({currentProjectLearnings.length})
@@ -218,16 +249,18 @@ export function SelfOptProjectLearnings({
                 <button
                   type="button"
                   className={scopeMode === 'all_projects' ? 'active' : ''}
+                  aria-pressed={scopeMode === 'all_projects'}
                   onClick={() => setScopeMode('all_projects')}
                 >
                   全部项目 ({allProjectLearnings.length})
                 </button>
               </div>
             )}
-            <div className="v3-segmented" role="group" aria-label="筛选 CC-AGENT 项目沉淀" style={{ flexWrap: 'wrap' }}>
+            <div className="v3-segmented cc-so-subtabs" role="group" aria-label="筛选 CC-AGENT 项目沉淀" style={{ flexWrap: 'wrap' }}>
               <button
                 type="button"
                 className={filter === 'all' ? 'active' : ''}
+                aria-pressed={filter === 'all'}
                 onClick={() => onChangeFilter('all')}
               >
                 全部项目沉淀
@@ -235,6 +268,7 @@ export function SelfOptProjectLearnings({
               <button
                 type="button"
                 className={filter === 'proposed' ? 'active' : ''}
+                aria-pressed={filter === 'proposed'}
                 onClick={() => onChangeFilter('proposed')}
               >
                 待审批 ({proposedCount})
@@ -242,6 +276,7 @@ export function SelfOptProjectLearnings({
               <button
                 type="button"
                 className={filter === 'project_rule' ? 'active' : ''}
+                aria-pressed={filter === 'project_rule'}
                 onClick={() => onChangeFilter('project_rule')}
               >
                 架构与交互规范
@@ -249,6 +284,7 @@ export function SelfOptProjectLearnings({
               <button
                 type="button"
                 className={filter === 'project_skill' ? 'active' : ''}
+                aria-pressed={filter === 'project_skill'}
                 onClick={() => onChangeFilter('project_skill')}
               >
                 专属诊断技能
@@ -296,10 +332,10 @@ export function SelfOptProjectLearnings({
         {/* Quick-Select & Batch Action Bar */}
         {visibleLearnings.length > 0 && (
           <div
-            className={`cc-so-batch-bar${selectedIds.size > 0 ? ' is-active' : ''}`}
+            className={`cc-so-batch-bar${selectedAllIds.length > 0 ? ' is-active' : ''}`}
             data-testid="project-learnings-batch-bar"
           >
-            <div className="cc-so-flex-wrap">
+            <div className="cc-so-batch-select-strip">
               <label className="cc-so-check-label">
                 <input
                   type="checkbox"
@@ -344,7 +380,7 @@ export function SelfOptProjectLearnings({
                   选高置信度 ≥85% ({visibleHighConfProposedIds.length})
                 </Button>
               )}
-              {selectedIds.size > 0 && (
+              {selectedAllIds.length > 0 && (
                 <Button
                   type="button"
                   size="sm"
@@ -356,10 +392,11 @@ export function SelfOptProjectLearnings({
               )}
             </div>
 
-            {selectedIds.size > 0 && (
-              <div className="cc-so-flex-wrap">
+            {selectedAllIds.length > 0 && (
+              <div className="cc-so-batch-actions">
                 <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
-                  已选 {selectedIds.size} 条
+                  已选 {selectedAllIds.length} 条
+                  {hiddenSelectedCount > 0 ? `（含其他筛选 ${hiddenSelectedCount} 条）` : ''}
                 </span>
                 {selectedProposedIds.length > 0 && (
                   <Button
@@ -404,15 +441,31 @@ export function SelfOptProjectLearnings({
         )}
 
         {visibleLearnings.length === 0 ? (
-          <StatePanel
-            variant="empty"
-            title={filter === 'proposed' ? '当前没有待审批的项目规范提案' : '暂无项目自优化规范'}
-            description={
-              filter === 'proposed'
-                ? '所有项目规范提案均已审批或归档。'
-                : '启动巡检或向管家提报问题，修复后将自动沉淀至本库。'
-            }
-          />
+          activeLearnings.length > 0 && filter !== 'all' ? (
+            <StatePanel
+              variant="filtered-empty"
+              title={
+                filter === 'proposed' ? '当前没有待审批的项目规范提案' : '当前筛选下暂无匹配的项目沉淀'
+              }
+              description={
+                filter === 'proposed'
+                  ? '所有项目规范提案均已审批或归档，可切换查看全部项目沉淀。'
+                  : '可切换查看全部项目沉淀以检视已生效或待审批条目。'
+              }
+              actionLabel="查看全部项目沉淀"
+              onAction={() => onChangeFilter('all')}
+            />
+          ) : (
+            <StatePanel
+              variant="empty"
+              title={filter === 'proposed' ? '当前没有待审批的项目规范提案' : '暂无项目自优化规范'}
+              description={
+                filter === 'proposed'
+                  ? '所有项目规范提案均已审批或归档。'
+                  : '启动巡检或向管家提报问题，修复后将自动沉淀至本库。'
+              }
+            />
+          )
         ) : (
           <div className="cc-so-stack" style={{ gap: 8 }}>
             {visibleLearnings.map((item) => {
@@ -429,17 +482,21 @@ export function SelfOptProjectLearnings({
                   {/* Row 1: Checkbox + Title + Status + Actions */}
                   <div className="cc-so-triage-card-head">
                     <div className="cc-so-triage-title-wrap">
-                      <input
-                        type="checkbox"
-                        className="cc-so-checkbox"
-                        aria-label={`选择规范 ${item.title}`}
-                        checked={checked}
-                        onChange={() => toggleSelectOne(item.id)}
-                      />
-                      <strong className="cc-so-triage-title cc-so-wrap">{item.title}</strong>
-                      <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
-                        {item.status === 'applied' ? '已生效' : '待确认'}
-                      </Badge>
+                      <label className="cc-so-check-hit">
+                        <input
+                          type="checkbox"
+                          className="cc-so-checkbox"
+                          aria-label={`选择规范 ${item.title}`}
+                          checked={checked}
+                          onChange={() => toggleSelectOne(item.id)}
+                        />
+                      </label>
+                      <div className="cc-so-flex-wrap" style={{ flex: '1 1 0%', minWidth: 0 }}>
+                        <strong className="cc-so-triage-title cc-so-wrap">{item.title}</strong>
+                        <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
+                          {item.status === 'applied' ? '已生效' : '待确认'}
+                        </Badge>
+                      </div>
                     </div>
                     <div className="cc-so-flex-wrap" style={{ flexShrink: 0 }}>
                       {item.status === 'proposed' && (
@@ -524,10 +581,12 @@ export function SelfOptProjectLearnings({
                         {item.evidence.map((ev, idx) => (
                           <div
                             key={`${ev.arcId}_${idx}`}
+                            className="cc-so-wrap"
                             style={{
                               padding: '6px 8px',
                               borderRadius: 6,
-                              background: 'var(--panel)',
+                              background: 'var(--raised)',
+                              border: '1px solid var(--hair)',
                               fontSize: 11.5,
                             }}
                           >
@@ -553,9 +612,11 @@ export function SelfOptProjectLearnings({
                           margin: '6px 0 0',
                           padding: 8,
                           borderRadius: 6,
-                          background: 'var(--panel)',
+                          background: 'var(--raised)',
+                          border: '1px solid var(--hair)',
                           overflowX: 'auto',
                           whiteSpace: 'pre-wrap',
+                          overflowWrap: 'anywhere',
                           fontSize: 11,
                         }}
                       >

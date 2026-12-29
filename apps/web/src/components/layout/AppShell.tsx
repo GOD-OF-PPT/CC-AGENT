@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -30,6 +31,7 @@ import {
   VISUAL_VIEWPORT_EVENT,
 } from '../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../lib/shortcuts';
+import { hasVisibleChildPopover, isTopmostModalContainer } from '../../lib/useModalFocus';
 import { ConfirmModal, hasActiveConfirmArm } from '../ui/ConfirmArm';
 import type { ModelTpsSnapshot } from '../../lib/modelTps';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
@@ -187,12 +189,21 @@ export function AppShell({
     if (typeof window === 'undefined') return;
     const update = () => setIsMobileViewport(checkMobileDrawerMode());
     update();
-    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 860px)') : null;
-    mq?.addEventListener?.('change', update);
+    const widthMq =
+      typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 860px)') : null;
+    const landscapeMq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(max-height: 560px) and (pointer: coarse)')
+        : null;
+    widthMq?.addEventListener?.('change', update);
+    landscapeMq?.addEventListener?.('change', update);
     window.addEventListener('resize', update);
+    window.addEventListener('orientationchange', update);
     return () => {
-      mq?.removeEventListener?.('change', update);
+      widthMq?.removeEventListener?.('change', update);
+      landscapeMq?.removeEventListener?.('change', update);
       window.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', update);
     };
   }, []);
 
@@ -204,6 +215,7 @@ export function AppShell({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hostMenuRef = useRef<HTMLDivElement | null>(null);
   const hostTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const hostPopoverRef = useRef<HTMLDivElement | null>(null);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const themeTriggerRef = useRef<HTMLButtonElement | null>(null);
   const themePopoverRef = useRef<HTMLDivElement | null>(null);
@@ -214,21 +226,64 @@ export function AppShell({
   const mainRef = useRef<HTMLElement | null>(null);
   const expandBtnRef = useRef<HTMLButtonElement | null>(null);
   const wasMobileDrawerOpenRef = useRef(false);
+  const backdropSwallowCleanupRef = useRef<(() => void) | null>(null);
+  const [hostPopoverStyle, setHostPopoverStyle] = useState<CSSProperties | undefined>(undefined);
   const [themePopoverStyle, setThemePopoverStyle] = useState<CSSProperties | null>(null);
+
+  const armBackdropClickSwallow = useCallback((armedBackdrop: Element) => {
+    backdropSwallowCleanupRef.current?.();
+    let timer: number | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      document.removeEventListener('click', onClickCapture, true);
+      if (backdropSwallowCleanupRef.current === cleanup) {
+        backdropSwallowCleanupRef.current = null;
+      }
+    };
+    const onClickCapture = (clickEv: MouseEvent) => {
+      cleanup();
+      if (clickEv.target === armedBackdrop) {
+        clickEv.preventDefault();
+        clickEv.stopPropagation();
+      }
+    };
+    document.addEventListener('click', onClickCapture, true);
+    timer = window.setTimeout(cleanup, 400);
+    backdropSwallowCleanupRef.current = cleanup;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      backdropSwallowCleanupRef.current?.();
+    };
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Global Cmd/Ctrl+B toggles left thread sidebar (works even while focused in Composer textarea, matching T3 Code / Codex Desktop)
+  // Global Cmd/Ctrl+B toggles left thread sidebar when AppShell is topmost and focus is not inside an editable control or terminal
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') {
-        if (document.querySelector('[role="dialog"]')) return;
-        const active = document.activeElement instanceof Element ? document.activeElement : null;
-        if (active?.closest('.xterm, [contenteditable="true"], [contenteditable=""]')) return;
+        if (shellRef.current && !isTopmostModalContainer(shellRef.current)) return;
+        if (document.documentElement.hasAttribute('data-overlay-open')) return;
+        if (document.querySelector('.v3-terminal-shell.is-fullscreen')) return;
+        const active = document.activeElement;
+        if (
+          active instanceof Element &&
+          active.closest(
+            '.xterm, input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+          )
+        ) {
+          return;
+        }
+        if (active instanceof HTMLElement && active.isContentEditable) return;
         e.preventDefault();
         toggleSidebar();
       }
@@ -258,13 +313,15 @@ export function AppShell({
     };
   }, []);
 
-  // Close header/footer popovers on outside click / Escape
+  // Close header/footer popovers on outside click (1-layer scrim swallow) / topmost Escape
   useEffect(() => {
     if (!hostMenuOpen && !themeMenuOpen) return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
+      let closedAny = false;
       if (hostMenuOpen && hostMenuRef.current && target && !hostMenuRef.current.contains(target)) {
         setHostMenuOpen(false);
+        closedAny = true;
       }
       if (
         themeMenuOpen &&
@@ -273,22 +330,42 @@ export function AppShell({
         !themePopoverRef.current?.contains(target)
       ) {
         setThemeMenuOpen(false);
+        closedAny = true;
+      }
+      if (
+        closedAny &&
+        target instanceof Element &&
+        target.matches('.v3-modal-backdrop, .v4-mobile-drawer-scrim')
+      ) {
+        armBackdropClickSwallow(target);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        const wasThemeOpen = themeMenuOpen;
-        const wasHostOpen = hostMenuOpen;
-        setHostMenuOpen(false);
-        setThemeMenuOpen(false);
-        if (wasThemeOpen) {
-          themeTriggerRef.current?.focus();
-        } else if (wasHostOpen) {
-          hostTriggerRef.current?.focus();
-        }
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || hasActiveConfirmArm()) return;
+      if (e.key !== 'Escape') return;
+      const anchorEl = themeMenuOpen
+        ? (themePopoverRef.current ?? themeTriggerRef.current)
+        : (hostPopoverRef.current ?? hostTriggerRef.current ?? hostMenuRef.current);
+      if (anchorEl && !isTopmostModalContainer(anchorEl)) return;
+      if (
+        document.querySelector('.v3-terminal-shell.is-fullscreen') ||
+        hasVisibleChildPopover({
+          exclude: anchorEl,
+          extraSelector: '.v3-snooze-menu, .v3-thread-ctx-menu',
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const wasThemeOpen = themeMenuOpen;
+      const wasHostOpen = hostMenuOpen;
+      setHostMenuOpen(false);
+      setThemeMenuOpen(false);
+      if (wasThemeOpen) {
+        themeTriggerRef.current?.focus();
+      } else if (wasHostOpen) {
+        hostTriggerRef.current?.focus();
       }
     };
     document.addEventListener('pointerdown', onDown, true);
@@ -297,7 +374,129 @@ export function AppShell({
       document.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('keydown', onKey, true);
     };
-  }, [hostMenuOpen, themeMenuOpen]);
+  }, [hostMenuOpen, themeMenuOpen, armBackdropClickSwallow]);
+
+  // Keep hostMenu height clamped inside visualViewport across resize/keyboard/orientation/outer scroll
+  useLayoutEffect(() => {
+    if (!hostMenuOpen || typeof window === 'undefined') {
+      setHostPopoverStyle(undefined);
+      return;
+    }
+    const updatePos = (e?: Event) => {
+      if (
+        e?.type === 'scroll' &&
+        hostPopoverRef.current &&
+        e.target instanceof Node &&
+        hostPopoverRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      const vv = window.visualViewport;
+      const vvTop =
+        vv && typeof vv.offsetTop === 'number' && Number.isFinite(vv.offsetTop) ? vv.offsetTop : 0;
+      const vvHeight =
+        vv && typeof vv.height === 'number' && Number.isFinite(vv.height) && vv.height > 0
+          ? vv.height
+          : window.innerHeight || 800;
+      const rect = hostTriggerRef.current?.getBoundingClientRect();
+      const maxHeight =
+        rect && rect.height > 0
+          ? Math.max(120, Math.min(480, Math.floor(vvTop + vvHeight - rect.bottom - 14)))
+          : Math.max(120, Math.min(480, Math.floor(vvHeight - 84)));
+      setHostPopoverStyle((prev) =>
+        prev && prev.maxHeight === maxHeight ? prev : { maxHeight },
+      );
+    };
+    updatePos();
+    window.addEventListener('resize', updatePos);
+    window.addEventListener(VISUAL_VIEWPORT_EVENT, updatePos);
+    window.addEventListener('orientationchange', updatePos);
+    window.addEventListener('scroll', updatePos, true);
+    return () => {
+      window.removeEventListener('resize', updatePos);
+      window.removeEventListener(VISUAL_VIEWPORT_EVENT, updatePos);
+      window.removeEventListener('orientationchange', updatePos);
+      window.removeEventListener('scroll', updatePos, true);
+    };
+  }, [hostMenuOpen]);
+
+  useEffect(() => {
+    if (!hostMenuOpen) return;
+    const pop = hostPopoverRef.current;
+    const detachGuard = pop
+      ? attachTouchScrollGuard(pop, { allowSelfVerticalScroll: true })
+      : undefined;
+    const raf = window.requestAnimationFrame(() => {
+      const curPop = hostPopoverRef.current;
+      if (!curPop) return;
+      const target =
+        curPop.querySelector<HTMLButtonElement>('.v3-header-popover-row.active:not(:disabled)') ??
+        curPop.querySelector<HTMLButtonElement>('.v3-header-popover-row:not(:disabled)') ??
+        curPop.querySelector<HTMLButtonElement>('button:not(:disabled)') ??
+        curPop;
+      target.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      detachGuard?.();
+    };
+  }, [hostMenuOpen]);
+
+  const handleHostPopoverKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const pop = hostPopoverRef.current;
+    if (!pop) return;
+
+    if (e.key === 'Tab') {
+      const focusables = Array.from(pop.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+      if (focusables.length === 0) {
+        e.preventDefault();
+        setHostMenuOpen(false);
+        hostTriggerRef.current?.focus();
+        return;
+      }
+      const curIdx = focusables.findIndex((el) => el === document.activeElement);
+      const leavingBackward = e.shiftKey && curIdx <= 0;
+      const leavingForward = !e.shiftKey && curIdx === focusables.length - 1;
+      if (leavingBackward || leavingForward) {
+        e.preventDefault();
+        setHostMenuOpen(false);
+        hostTriggerRef.current?.focus();
+      }
+      return;
+    }
+
+    if (
+      e.key !== 'ArrowDown' &&
+      e.key !== 'ArrowUp' &&
+      e.key !== 'Home' &&
+      e.key !== 'End'
+    ) {
+      return;
+    }
+    const rows = Array.from(
+      pop.querySelectorAll<HTMLButtonElement>('.v3-header-popover-row:not(:disabled)'),
+    );
+    if (rows.length === 0) return;
+    e.preventDefault();
+    const curIdx = rows.findIndex((el) => el === document.activeElement);
+    let nextIdx = 0;
+    if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = rows.length - 1;
+    } else if (e.key === 'ArrowDown') {
+      if (curIdx >= 0) {
+        nextIdx = (curIdx + 1) % rows.length;
+      } else {
+        const activeIdx = rows.findIndex((el) => el.classList.contains('active'));
+        nextIdx = activeIdx >= 0 ? activeIdx : 0;
+      }
+    } else {
+      nextIdx = curIdx >= 0 ? (curIdx - 1 + rows.length) % rows.length : rows.length - 1;
+    }
+    rows[nextIdx]?.focus();
+  };
 
   const computeThemePopoverStyle = (): CSSProperties => {
     const margin = 8;
@@ -524,18 +723,81 @@ export function AppShell({
 
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
-      if (
-        e.key === 'Escape' &&
-        !hostMenuOpen &&
-        !themeMenuOpen &&
-        !hasActiveConfirmArm() &&
-        !document.documentElement.hasAttribute('data-overlay-open') &&
-        !document.querySelector(
-          '.v3-mobile-sheet-backdrop, .v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-text-modal-backdrop, .v3-snooze-menu, .v3-thread-ctx-menu, .v4-theme-preset-popover, .v3-terminal-shell.is-fullscreen',
-        )
-      ) {
+      const drawerEl = shellRef.current?.querySelector<HTMLElement>('aside.v3-sidebar') ?? null;
+
+      if (e.key === 'Escape') {
+        if (
+          hostMenuOpen ||
+          themeMenuOpen ||
+          hasActiveConfirmArm() ||
+          document.documentElement.hasAttribute('data-overlay-open')
+        ) {
+          return;
+        }
+        if (!drawerEl || !isTopmostModalContainer(drawerEl)) return;
+        if (
+          hasVisibleChildPopover({
+            container: drawerEl,
+            extraSelector:
+              '.v3-snooze-menu, .v3-thread-ctx-menu, .v4-theme-preset-popover, .v4-rail-popover, .v3-terminal-shell.is-fullscreen',
+          })
+        ) {
+          return;
+        }
+        const active = document.activeElement;
+        if (active instanceof Element && active.closest('[data-escape-trap="true"]')) {
+          return;
+        }
         e.preventDefault();
         toggleSidebar();
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        if (
+          hostMenuOpen ||
+          themeMenuOpen ||
+          !drawerEl ||
+          !isTopmostModalContainer(drawerEl) ||
+          hasVisibleChildPopover({
+            container: drawerEl,
+            extraSelector:
+              '.v3-snooze-menu, .v3-thread-ctx-menu, .v4-theme-preset-popover, .v4-rail-popover, .v3-terminal-shell.is-fullscreen',
+          })
+        ) {
+          return;
+        }
+        const focusables = Array.from(
+          drawerEl.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => {
+          if (!el.isConnected) return false;
+          if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
+          if (el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          let cur: HTMLElement | null = el.parentElement;
+          while (cur && cur !== drawerEl) {
+            if (window.getComputedStyle(cur).display === 'none') return false;
+            cur = cur.parentElement;
+          }
+          return true;
+        });
+        if (focusables.length === 0) return;
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active = document.activeElement;
+        if (!active || !drawerEl.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -742,7 +1004,15 @@ export function AppShell({
             </button>
 
             {hostMenuOpen && (
-              <div className="v3-header-popover v4-rail-popover" role="dialog" aria-label="宿主机状态与切换">
+              <div
+                ref={hostPopoverRef}
+                tabIndex={-1}
+                style={hostPopoverStyle}
+                className="v3-header-popover v4-rail-popover"
+                role="dialog"
+                aria-label="宿主机状态与切换"
+                onKeyDown={handleHostPopoverKeyDown}
+              >
                 <div className="v3-header-popover-head">
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <ServerIcon size={12} /> 宿主机 ({activeHosts.filter((h) => h.online).length}/{activeHosts.length})
@@ -1411,7 +1681,7 @@ export function AppShell({
                 data-tip="设置"
                 data-kbd={formatShortcutForOs('⌘,')}
                 aria-label="设置"
-                onClick={() => onOpenSettings('models')}
+                onClick={() => onOpenSettings('hosts')}
               >
                 <SettingsIcon size={15} />
               </button>

@@ -349,6 +349,19 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             );
             return;
           }
+          if (frame.type === 'git.artifact.write') {
+            const p = (frame.payload ?? {}) as { relPath?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { path: `.agents/task/${p.relPath ?? 'artifact.md'}` } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
           if (frame.type === 'git.worktree.diff') {
             const totalAdditions = mockDiffFiles.reduce((s, f) => s + f.additions, 0);
             const totalDeletions = mockDiffFiles.reduce((s, f) => s + f.deletions, 0);
@@ -1657,9 +1670,8 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       let wtCounter = 0;
       const diffFilesByWorktree = new Map<string, string[]>();
       const plannedDiffFiles: string[][] = [
-        ['apps/cloud/src/hosts/hub.ts', 'apps/cloud/src/hosts/replay.ts'],
-        ['apps/web/src/features/settings/SettingsPage.tsx'],
-        ['apps/cloud/src/hosts/backoff.ts'],
+        ['apps/cloud/src/hosts/hub.ts', 'apps/web/src/features/settings/SettingsPage.tsx'],
+        ['apps/cloud/src/hosts/replay.ts', 'apps/cloud/src/hosts/backoff.ts'],
       ];
       await new Promise<void>((resolve, reject) => {
         const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
@@ -1752,6 +1764,19 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             );
             return;
           }
+          if (frame.type === 'git.artifact.write') {
+            const p = (frame.payload ?? {}) as { relPath?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { path: `.agents/task/${p.relPath ?? 'artifact.md'}` } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
           if (frame.type === 'git.worktree.diff') {
             const p = (frame.payload ?? {}) as { worktreePath?: string };
             const wtPath = String(p.worktreePath ?? '');
@@ -1806,30 +1831,40 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
         });
       });
 
-      // Delegate all with Parallel 3-way requested -> MUST launch EXACTLY 2 disjoint runs
-      // (pof_d1 in cloud/hosts + pof_d2 in web/settings) and queue pof_d3 because it collides with pof_d1!
+      // Delegate all with batchSize=2, Parallel 3-way (in-worktree) -> MUST launch strictly 1 worktree
+      // at a time (serial across rounds: 4 eligible / 2 per batch = 2 serial rounds: Run #1 takes 2, Run #2 chains next 2)!
       const startPar = await apiJson<{
-        drainState: { active: boolean; mode: string; maxConcurrency: number; pausedNote: string | null };
+        drainState: {
+          active: boolean;
+          mode: string;
+          maxConcurrency: number;
+          batchSize?: number;
+          totalPlannedBatches?: number;
+          currentBatchIndex?: number;
+          pausedNote: string | null;
+        };
         startedRuns: Array<{ id: string; candidateTaskId: string; sessionId: string }>;
       }>(`/api/learnings/projects/${projectId}/findings/delegate-all`, {
         method: 'POST',
-        body: { mode: 'parallel', maxConcurrency: 3 },
+        body: { mode: 'parallel', maxConcurrency: 3, batchSize: 2 },
       });
       expect(startPar.status).toBe(201);
-      expect(startPar.data.startedRuns).toHaveLength(2);
+      expect(startPar.data.startedRuns).toHaveLength(1);
       expect(startPar.data.drainState.active).toBe(true);
-      expect(startPar.data.drainState.pausedNote).toContain('文件路径重叠');
+      expect(startPar.data.drainState.batchSize).toBe(2);
+      expect(startPar.data.drainState.totalPlannedBatches).toBe(2);
+      expect(startPar.data.drainState.currentBatchIndex).toBe(1);
 
-      // Verify pof_d5 is STILL open (blocked from colliding with Run #1 on dir:apps/cloud/src/hosts!)
+      // Verify Round #1 claimed top-2 high-priority findings (pof_d1 & pof_d2), while pof_d3 & pof_d5 wait for Round #2!
       const midFindings = await apiJson<{
         items: Array<{ id: string; status: string }>;
       }>(`/api/learnings/projects/${projectId}/findings`);
       expect(midFindings.data.items.find((f) => f.id === 'pof_d1')?.status).toBe('in_progress');
       expect(midFindings.data.items.find((f) => f.id === 'pof_d2')?.status).toBe('in_progress');
-      expect(midFindings.data.items.find((f) => f.id === 'pof_d3')?.status).toBe('in_progress');
+      expect(midFindings.data.items.find((f) => f.id === 'pof_d3')?.status).toBe('open');
       expect(midFindings.data.items.find((f) => f.id === 'pof_d5')?.status).toBe('open');
 
-      // Settle both parallel runs -> Run #3 (pof_d3) MUST auto-chain cleanly!
+      // Settle Round #1 -> Round #2 (pof_d3 & pof_d5) MUST auto-chain serially!
       let seq = 1;
       for (const r of startPar.data.startedRuns) {
         hostWs.send(
@@ -1846,26 +1881,26 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
         );
       }
 
-      // Wait for Run #3 to auto-launch for pof_d3
-      let run3: { id: string; candidateTaskId: string; sessionId: string; status: string } | undefined;
+      // Wait for Round #2 to auto-launch for pof_d3 + pof_d5
+      let run2: { id: string; candidateTaskId: string; sessionId: string; status: string } | undefined;
       const initialIds = new Set(startPar.data.startedRuns.map((r) => r.id));
       for (let i = 0; i < 80; i++) {
         const opt = await apiJson<{
           runs: Array<{ id: string; candidateTaskId: string; sessionId: string; status: string }>;
         }>(`/api/learnings/projects/${projectId}/optimizer`);
-        run3 = opt.data.runs.find((r) => !initialIds.has(r.id));
-        if (run3) break;
+        run2 = opt.data.runs.find((r) => !initialIds.has(r.id));
+        if (run2) break;
         await new Promise((res) => setTimeout(res, 60));
       }
-      expect(run3).toBeTruthy();
+      expect(run2).toBeTruthy();
 
-      // Settle Run #3 -> drain MUST auto-complete (`active: false`, `pausedReason: 'completed'`)!
+      // Settle Round #2 -> drain MUST auto-complete (`active: false`, `pausedReason: 'completed'`)!
       hostWs.send(
         JSON.stringify(
           createWSFrame('host.event', {
             hostId,
-            taskId: run3!.candidateTaskId,
-            sessionId: run3!.sessionId,
+            taskId: run2!.candidateTaskId,
+            sessionId: run2!.sessionId,
             seq: seq++,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
@@ -1895,7 +1930,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       }
       expect(completedDrain).toBeTruthy();
       expect(completedDrain!.active).toBe(false);
-      expect(completedDrain!.processedRunsCount).toBe(3);
+      expect(completedDrain!.processedRunsCount).toBe(2);
       expect(completedDrain!.resolvedCount).toBe(4);
     } finally {
       if (hostWs && hostWs.readyState === WebSocket.OPEN) {
@@ -2082,6 +2117,19 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             );
             return;
           }
+          if (frame.type === 'git.artifact.write') {
+            const p = (frame.payload ?? {}) as { relPath?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { path: `.agents/task/${p.relPath ?? 'artifact.md'}` } },
+                  { id: frame.id },
+                ),
+              ),
+            );
+            return;
+          }
           if (frame.type === 'session.start' || frame.type === 'session.send') {
             ws.send(
               JSON.stringify(
@@ -2159,7 +2207,14 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       expect(optAfter.data.config.backlogDrainState?.active).toBe(true);
       expect(optAfter.data.config.backlogDrainState?.mode).toBe('parallel');
       expect(optAfter.data.config.backlogDrainState?.maxConcurrency).toBe(2);
-      expect(optAfter.data.runs.filter((r) => r.status === 'running')).toHaveLength(2);
+      // Single-Worktree Serial Mega-Batch: merges up to 50 open findings into 1 worktree run
+      // with up to `maxConcurrency` (2) parallel in-worktree workers!
+      expect(optAfter.data.runs.filter((r) => r.status === 'running')).toHaveLength(1);
+      const schedFindings = await apiJson<{ items: Array<{ id: string; status: string }> }>(
+        `/api/learnings/projects/${projectId}/findings`,
+      );
+      expect(schedFindings.data.items.find((f) => f.id === 'pof_sched_1')?.status).toBe('in_progress');
+      expect(schedFindings.data.items.find((f) => f.id === 'pof_sched_2')?.status).toBe('in_progress');
 
       // 3. Disconnect host + pause drain -> trigger queues offline cleanly!
       await apiJson(`/api/learnings/projects/${projectId}/findings/pause-delegate`, {

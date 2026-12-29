@@ -151,7 +151,7 @@ export function useVisualViewport(): void {
 
 interface BackDismissEntry {
   id: number;
-  onClose: () => void;
+  onClose: () => boolean | void;
 }
 
 const PAGE_SENTINEL_EPOCH = `cc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -238,19 +238,34 @@ function handleGlobalPopState() {
     maybeDetachPopListener();
     return;
   }
+  cancelPendingSentinelCleanup();
   if (sentinelDepth > 0) {
     sentinelDepth -= 1;
   }
   sentinelPushed = sentinelDepth > 0 && hasSentinelState();
-  const top = backDismissStack.pop();
+  const top = backDismissStack[backDismissStack.length - 1];
   if (!top) {
     maybeDetachPopListener();
     return;
   }
+  let res: boolean | void;
   try {
-    top.onClose();
+    res = top.onClose();
   } catch {
-    // ignore callback errors
+    res = undefined;
+  }
+  if (res === false) {
+    // Busy overlay absorbed Back: keep entry on stack and re-arm sentinel if still active
+    if (backDismissStack.length > 0) {
+      pushBackSentinel();
+    } else {
+      maybeDetachPopListener();
+    }
+    return;
+  }
+  const idx = backDismissStack.indexOf(top);
+  if (idx >= 0) {
+    backDismissStack.splice(idx, 1);
   }
   if (backDismissStack.length > 0) {
     // Re-arm sentinel so the next Back swipe closes the next stacked overlay
@@ -288,7 +303,11 @@ function maybeDetachPopListener() {
  * Scoped strictly to mobile / coarse-pointer viewports so desktop browsers
  * never have history entries pushed or popped on modal open/close/unmount.
  */
-export function useBackDismiss(open: boolean, onClose: () => void, _label = 'overlay'): void {
+export function useBackDismiss(
+  open: boolean,
+  onClose: () => boolean | void,
+  _label = 'overlay',
+): void {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 

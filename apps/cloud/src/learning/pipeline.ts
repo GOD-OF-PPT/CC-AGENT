@@ -143,7 +143,10 @@ export interface DistillationPipelineResult {
 // ==================== Stage 1: Dialogue Cleaning ====================
 
 const SYSTEM_WAKE_PREFIX_RE =
-  /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_WAKE|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|防技能误触发约束|云端全局定时|云端防停守护)|<SYSTEM_MESSAGE>)/i;
+  /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_WAKE|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|GOAL_CONTINUE|WORKFLOW_[A-Z0-9_]+|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|人工确认回执|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>)/i;
+
+const ORCHESTRATOR_RELAY_HEADER_RE =
+  /^\s*(?:\[[^\]]{0,80}(?:原[^\]]{0,16}(?:任务|工作树|会话)(?:续接|续作|接续|终审|终验|复核|复验|验收)|(?:选稿|设计|实际提交|提交|实施|修复|产物|前置)已(?:确认|就绪|合入)|(?:终验|复验|终审)(?:补查|返工|复核|续作))[^\]]{0,80}\]|【[^】]{0,80}(?:原[^】]{0,16}(?:任务|工作树|会话)(?:续接|续作|接续|终审|终验|复核|复验|验收)|(?:选稿|设计|实际提交|提交|实施|修复|产物|前置)已(?:确认|就绪|合入)|(?:终验|复验|终审)(?:补查|返工|复核|续作))[^】]{0,80}】)/i;
 
 const PROBE_NOISE_RE =
   /(?:HUB_GPT62_VERIFIED_OK|渠道切换前连通性与推理探针|请不要调用任何工具，直接回复一行文本|Read Codex goal objective|(?:不要|请勿|切勿|严禁|禁止|勿)\s*调用\s*[`'"“”‘’]?(?:mcp__[\w-]+__|cc_agent__)?record_learning\b|\bdo\s+not\s+call\s+[`'"]?(?:mcp__[\w-]+__|cc_agent__)?record_learning\b)/i;
@@ -203,7 +206,11 @@ const SLASH_CMD_RE = /(?:^|\s)(\/(?:plan|goal|grill-me|browser|learn|review|hand
 export function isSystemWakeupOrProbeNoise(raw: string): boolean {
   const unwrapped = unwrapXmlTags(raw ?? '');
   if (!unwrapped) return true;
-  return SYSTEM_WAKE_PREFIX_RE.test(unwrapped) || PROBE_NOISE_RE.test(unwrapped);
+  return (
+    SYSTEM_WAKE_PREFIX_RE.test(unwrapped) ||
+    ORCHESTRATOR_RELAY_HEADER_RE.test(unwrapped) ||
+    PROBE_NOISE_RE.test(unwrapped)
+  );
 }
 
 function unwrapXmlTags(raw: string): string {

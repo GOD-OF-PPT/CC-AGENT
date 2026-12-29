@@ -59,6 +59,18 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       '请在当前 Windows 仓库 `E:\\githome\\cc-agent` 仅执行以下同步命令（不要修改任何代码文件，不要调用 `record_learning`）： `git pull --ff-only origin main`',
       '【Windows 宿主机 E:\\githome\\cc-agent 同步与基准测试前检（请勿修改任何源码文件、请勿调用 record_learning）】 请按顺序执行只读检查',
       'Read-only diagnostic check: do not call `cc_agent__record_learning` or edit tracked files.',
+      '[人工确认回执 · ask_human]\n问题：是否推送部署？\n用户已确认：继续',
+      '[终验补查 · 原工作树续作] 编排者已把 5b19c51 合入父任务，新增监督 t-8ca604a4 扩大抽样确认 4 个问题，请在同一工作树上只修复对比度与移动触控：敦煌深色 3.29:1',
+      '[选稿已确认 · 原任务续接] 请按选定方案继续实施并修复阻塞',
+      '[实际提交已就绪 · 原监督任务续接] 已提交 abc1234 请复核旧问题',
+      '[原任务终审] 请核验交付物是否还有失败或报错',
+      '【复验补查 · 原工作树续作】继续排查剩余失败项',
+      '【6 角色多 Agent 自优化 · 阶段 ⑥ 反馈 Agent (Evolver · 轻量单轮总结沉淀) · cc-agent】 功能节点：slot-budget-sync-rollback 返工轮次：2',
+      '【6 角色多 Agent 自优化 · 阶段 ③ 修复 Agent (Implementer · 第 2/3 轮热恢复返工) · cc-agent】 隔离分支：agent/t-opt-17d3aaf2',
+      '【6 角色大问题并行修复 · 阶段 ① 扫描与去重核验 Agent (Scanner · 只读) · cc-agent】',
+      '【全仓深度广度扫描 · 扫修分离问题池入池 · cc-agent】',
+      '[WORKFLOW_REVIEW] 请严格审查以下缺陷修复的边界条件与报错',
+      '[GOAL_CONTINUE · 第 2/25 轮] 请继续推进直至验收闭环',
       '   ',
     ];
     for (const text of wakeups) {
@@ -69,12 +81,40 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       '云端的弹窗在 375px 下被裁切了，请修复',
       'record_learning 写入 SKILL.md 时报错了，请修复',
       '为什么刚才修复完成后没有调用 record_learning 沉淀经验？',
+      '[P0] 终验前请修复移动触控 36px 和敦煌对比度问题',
+      '[Bug] 提交后弹窗没有关闭，且报错了',
+      '请在同一工作树上修复对比度，原任务继续做',
+      '【CC-AGENT 自优化问题反馈】侧边栏按钮在 375px 下溢出，请修复',
+      '【CC-AGENT 自优化体验优化建议】希望支持快捷键切换主题',
       '<USER_REQUEST>待发送队列一直闪烁</USER_REQUEST>',
       '<USER_REQUEST>[系统上下文承接：原会话无法原生恢复]<prior_conversation>历史</prior_conversation><current_user_request>弹窗在 375px 下被裁切了，请修复</current_user_request></USER_REQUEST>',
     ];
     for (const text of genuine) {
       expect(isSystemWakeupOrProbeNoise(text), text).toBe(false);
     }
+
+    // External transcript re-ingestion of orchestrator relay headers (taskId=null) must drop noise with zero arcs
+    const cleanedRelay = cleanDialogueTurns([
+      {
+        role: 'user',
+        text: '[终验补查 · 原工作树续作] 编排者已把 5b19c51 合入父任务，请在同一工作树上只修复对比度与移动触控报错',
+        taskId: null,
+        sessionId: 'ext_relay_1',
+        projectName: 'CC-AGENT',
+      },
+      {
+        role: 'user',
+        text: '[人工确认回执 · ask_human]\n问题：是否修复失败项？\n用户选择：是',
+        taskId: null,
+        sessionId: 'ext_relay_1',
+        projectName: 'CC-AGENT',
+      },
+    ]);
+    expect(cleanedRelay.turns).toHaveLength(0);
+    expect(cleanedRelay.droppedNoiseCount).toBe(2);
+    expect(
+      correlateInteractionArcs(cleanedRelay.turns, { sourceKind: 'external_transcript' }),
+    ).toHaveLength(0);
   });
 
   it('canonicalizes multi-host copies of the same repository into one key so cross-project promotion never self-promotes', () => {

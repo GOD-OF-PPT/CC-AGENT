@@ -1140,8 +1140,16 @@ export class SessionService {
       .where(and(eq(tasks.hostId, hostId), isNull(tasks.archivedAt)));
     for (const ht of hostTaskRows) {
       const unpaused = await this.unpauseSubtaskEventQueueItems(ht.id).catch(() => 0);
-      if (unpaused > 0 && ht.status !== 'running' && ht.status !== 'waiting_approval') {
-        void this.drainNextQueuedItem(ht.id).catch(() => {});
+      if (ht.status === 'running') {
+        void this.flushSteerableSystemQueueItems(ht.id).catch(() => {});
+      } else if (ht.status !== 'waiting_approval') {
+        if (
+          unpaused > 0 ||
+          (ht.status === 'review' &&
+            (await this.hasQueuedSystemWakeupItems(ht.id).catch(() => false)))
+        ) {
+          void this.drainNextQueuedItem(ht.id).catch(() => {});
+        }
       }
     }
 
@@ -2108,6 +2116,9 @@ export class SessionService {
           }),
         );
       }
+      if (prompt && !isSideChannelSessionRole(role)) {
+        void this.flushSteerableSystemQueueItems(task.id, sessionId).catch(() => {});
+      }
     } catch (err) {
       await this.db
         .update(sessions)
@@ -2370,6 +2381,7 @@ export class SessionService {
         ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
       }),
     );
+    void this.flushSteerableSystemQueueItems(task.id, latest.id).catch(() => {});
 
     await recordAudit(this.db, {
       actor,
@@ -3353,7 +3365,12 @@ export class SessionService {
     prompt: string,
     attachments?: AttachmentPayload[],
     chips?: ComposerChipPayload[],
-    opts?: { forceQueued?: boolean; crossSession?: CrossSessionMessageMeta },
+    opts?: {
+      forceQueued?: boolean;
+      crossSession?: CrossSessionMessageMeta;
+      systemEvent?: boolean;
+      meta?: Record<string, unknown>;
+    },
   ): Promise<{
     queued: true;
     item: ThreadQueueItemPayload;
@@ -3381,6 +3398,11 @@ export class SessionService {
         : existingRows.some((it) => !isSystemWakeupQueueRow(it) && it.status === 'paused');
       const id = `tqi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      const metaJson: Record<string, unknown> = {
+        ...(opts?.meta ?? {}),
+        ...(opts?.systemEvent ? { systemEvent: true } : {}),
+        ...(opts?.crossSession ? { crossSession: opts.crossSession } : {}),
+      };
 
       await this.db.insert(threadQueueItems).values({
         id,
@@ -3389,7 +3411,7 @@ export class SessionService {
         prompt: prompt.trim(),
         attachmentsJson: attachments ?? [],
         chipsJson: chips ?? [],
-        metaJson: opts?.crossSession ? { crossSession: opts.crossSession } : {},
+        metaJson,
         status: isPaused ? 'paused' : 'queued',
         createdAt: now,
         updatedAt: now,
@@ -3481,6 +3503,18 @@ export class SessionService {
     });
   }
 
+  private async hasQueuedSystemWakeupItems(taskId: string): Promise<boolean> {
+    const queued = await this.db
+      .select({
+        id: threadQueueItems.id,
+        prompt: threadQueueItems.prompt,
+        metaJson: threadQueueItems.metaJson,
+      })
+      .from(threadQueueItems)
+      .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
+    return queued.some((r) => isSystemWakeupQueueRow(r));
+  }
+
   async deleteQueueItem(
     taskId: string,
     itemId: string,
@@ -3499,6 +3533,30 @@ export class SessionService {
       await this.db
         .update(threadQueueItems)
         .set({ status: 'cancelled', updatedAt: now })
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
+      const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
+      return { items: snapshot.items, queueRevision: snapshot.queueRevision };
+    });
+  }
+
+  async markQueueItemDispatched(
+    taskId: string,
+    itemId: string,
+  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const [existing] = await this.db
+        .select({ id: threadQueueItems.id, status: threadQueueItems.status })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)))
+        .limit(1);
+      if (!existing || existing.status === 'dispatched' || existing.status === 'cancelled') {
+        const snap = await this.readQueueSnapshotLocked(taskId);
+        return { items: snap.items, queueRevision: snap.queueRevision };
+      }
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'dispatched', updatedAt: now })
         .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
       const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
       return { items: snapshot.items, queueRevision: snapshot.queueRevision };
@@ -3739,15 +3797,27 @@ export class SessionService {
     task: TaskRow,
     sessionId: string,
     prompt: string,
+    opts?: { crossSession?: CrossSessionMessageMeta; ignoreBlockingApproval?: boolean },
   ): Promise<boolean> {
     if (!this.hub.isHostOnline(task.hostId)) return false;
+    if (!opts?.ignoreBlockingApproval && (await this.hasPendingBlockingApproval(task.id))) {
+      return false;
+    }
     if (!(await this.harnessSupportsActiveSteer(task.hostId, task.harness))) return false;
     const [ses] = await this.db
-      .select({ id: sessions.id, status: sessions.status, endedAt: sessions.endedAt })
+      .select({
+        id: sessions.id,
+        harness: sessions.harness,
+        status: sessions.status,
+        endedAt: sessions.endedAt,
+      })
       .from(sessions)
       .where(eq(sessions.id, sessionId))
       .limit(1);
-    if (!ses || ses.endedAt != null || (ses.status !== 'running' && ses.status !== 'starting')) {
+    if (!ses || ses.endedAt != null || ses.status !== 'running') {
+      return false;
+    }
+    if (ses.harness && ses.harness !== task.harness) {
       return false;
     }
     try {
@@ -3770,11 +3840,180 @@ export class SessionService {
       await this.recordUserMessageEvent(task.hostId, task.id, sessionId, prompt, undefined, {
         steer: true,
         worktreePath: task.worktreePath,
+        crossSession: opts?.crossSession,
       });
       return true;
     } catch {
       return false;
     }
+  }
+
+  async flushSteerableSystemQueueItems(taskId: string, preferredSessionId?: string): Promise<number> {
+    const [initialTask] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!initialTask || !this.hub.isHostOnline(initialTask.hostId)) return 0;
+    if (await this.hasPendingBlockingApproval(taskId)) return 0;
+    if (!(await this.harnessSupportsActiveSteer(initialTask.hostId, initialTask.harness))) return 0;
+
+    const latest = await this.getLatestSession(taskId);
+    const targetSessionId =
+      preferredSessionId && latest?.id === preferredSessionId ? preferredSessionId : latest?.id;
+    if (
+      !latest ||
+      !targetSessionId ||
+      latest.endedAt != null ||
+      latest.status !== 'running' ||
+      (latest.harness && latest.harness !== initialTask.harness)
+    ) {
+      return 0;
+    }
+
+    let flushed = 0;
+    while (true) {
+      if (await this.hasPendingBlockingApproval(taskId)) break;
+      const claimed = await this.withTaskQueueLock(taskId, async () => {
+        const queuedRows = await this.db
+          .select()
+          .from(threadQueueItems)
+          .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')))
+          .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+        const candidate = queuedRows.find((r) => {
+          if (!isSystemWakeupQueueRow(r)) return false;
+          const meta =
+            r.metaJson && typeof r.metaJson === 'object'
+              ? (r.metaJson as Record<string, unknown>)
+              : null;
+          return meta?.explicitQueue !== true;
+        });
+        if (!candidate) return null;
+
+        const [freshTask] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+        if (!freshTask) return null;
+
+        const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+        await this.db
+          .update(threadQueueItems)
+          .set({ status: 'dispatched', updatedAt: now })
+          .where(eq(threadQueueItems.id, candidate.id));
+        await this.broadcastQueueUpdateLocked(taskId, revision);
+        return { candidate, task: freshTask };
+      });
+      if (!claimed) break;
+
+      const { candidate, task } = claimed;
+      const chips = Array.isArray(candidate.chipsJson)
+        ? (candidate.chipsJson as ComposerChipPayload[])
+        : undefined;
+      const crossSession =
+        candidate.metaJson &&
+        typeof candidate.metaJson === 'object' &&
+        (candidate.metaJson as Record<string, unknown>).crossSession
+          ? ((candidate.metaJson as Record<string, unknown>).crossSession as CrossSessionMessageMeta)
+          : undefined;
+      const composedPrompt = formatPromptWithChips(
+        candidate.prompt,
+        chips,
+        task.harness as HarnessKind,
+      );
+
+      const steered = await this.trySteerSystemEventInPlace(task, targetSessionId, composedPrompt, {
+        crossSession,
+      });
+      if (!steered) {
+        await this.withTaskQueueLock(taskId, async () => {
+          const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+          await this.db
+            .update(threadQueueItems)
+            .set({ status: 'queued', updatedAt: now })
+            .where(and(eq(threadQueueItems.id, candidate.id), eq(threadQueueItems.status, 'dispatched')));
+          await this.broadcastQueueUpdateLocked(taskId, revision);
+        });
+        break;
+      }
+
+      if (crossSession?.messageId) {
+        await this.db
+          .update(sessionMessages)
+          .set({
+            deliveryStatus: 'delivered',
+            toSessionId: targetSessionId,
+            deliveredAt: new Date(),
+          })
+          .where(eq(sessionMessages.id, crossSession.messageId))
+          .catch(() => {});
+      }
+      flushed += 1;
+    }
+    return flushed;
+  }
+
+  async claimSystemEventsForMcpPiggyback(
+    taskId: string,
+    callerSessionId?: string | null,
+  ): Promise<string[]> {
+    const claimed = await this.withTaskQueueLock(taskId, async () => {
+      const rows = await this.db
+        .select()
+        .from(threadQueueItems)
+        .where(
+          and(
+            eq(threadQueueItems.taskId, taskId),
+            inArray(threadQueueItems.status, ['queued', 'paused']),
+          ),
+        )
+        .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
+
+      const eligible = rows.filter((r) => {
+        if (!isSystemWakeupQueueRow(r)) return false;
+        const meta =
+          r.metaJson && typeof r.metaJson === 'object'
+            ? (r.metaJson as Record<string, unknown>)
+            : null;
+        return meta?.explicitQueue !== true;
+      });
+      if (eligible.length === 0) return [];
+
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      await this.db
+        .update(threadQueueItems)
+        .set({ status: 'dispatched', updatedAt: now })
+        .where(
+          inArray(
+            threadQueueItems.id,
+            eligible.map((r) => r.id),
+          ),
+        );
+      await this.broadcastQueueUpdateLocked(taskId, revision);
+      return eligible;
+    });
+    if (claimed.length === 0) return [];
+
+    let resolvedSessionId = callerSessionId ?? null;
+    if (!resolvedSessionId) {
+      const latest = await this.getLatestSession(taskId).catch(() => null);
+      resolvedSessionId = latest?.id ?? null;
+    }
+
+    const crossMsgIds = claimed
+      .map((r) =>
+        r.metaJson && typeof r.metaJson === 'object'
+          ? ((r.metaJson as Record<string, unknown>).crossSession as CrossSessionMessageMeta | undefined)
+              ?.messageId
+          : undefined,
+      )
+      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+    if (crossMsgIds.length > 0) {
+      await this.db
+        .update(sessionMessages)
+        .set({
+          deliveryStatus: 'delivered',
+          toSessionId: resolvedSessionId,
+          deliveredAt: new Date(),
+        })
+        .where(inArray(sessionMessages.id, crossMsgIds))
+        .catch(() => {});
+    }
+
+    return claimed.map((r) => r.prompt);
   }
 
   async steerMessage(
@@ -7302,6 +7541,10 @@ export class SessionService {
         }).catch(() => {});
       }
 
+      if (env.taskId && env.sessionId && statusStr === 'ready' && !isSideChannelSessionRole(sessionRole)) {
+        void this.flushSteerableSystemQueueItems(env.taskId, env.sessionId).catch(() => {});
+      }
+
       if (env.taskId && statusStr === 'released') {
         const priorAct = env.sessionId ? this.lastSessionActivity.get(env.sessionId) : undefined;
         const hadExtendedWatcher = Boolean(
@@ -7380,16 +7623,20 @@ export class SessionService {
         if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
-            const [currentTask] = await this.db
-              .select({ status: tasks.status })
-              .from(tasks)
-              .where(eq(tasks.id, env.taskId))
-              .limit(1);
+            const [currentTaskRows, hasPendingApproval] = await Promise.all([
+              this.db
+                .select({ status: tasks.status })
+                .from(tasks)
+                .where(eq(tasks.id, env.taskId))
+                .limit(1),
+              this.hasPendingBlockingApproval(env.taskId),
+            ]);
+            const currentTask = currentTaskRows[0];
+            const wasRunning = currentTask?.status === 'running';
             const shouldSettleToReview =
               currentTask &&
-              (currentTask.status === 'running' ||
-                (currentTask.status === 'waiting_approval' &&
-                  !(await this.hasPendingBlockingApproval(env.taskId))));
+              (wasRunning ||
+                (currentTask.status === 'waiting_approval' && !hasPendingApproval));
             if (shouldSettleToReview) {
               await this.db
                 .update(tasks)
@@ -7405,6 +7652,23 @@ export class SessionService {
                 releaseReason,
               }),
             );
+            await this.unpauseSubtaskEventQueueItems(env.taskId).catch(() => {});
+            if ((shouldSettleToReview || currentTask?.status === 'review') && !hasPendingApproval) {
+              void this.drainNextQueuedItem(env.taskId).catch(() => {});
+            }
+            if (wasRunning) {
+              for (const listener of this.turnSettledListeners) {
+                void Promise.resolve(
+                  listener({
+                    hostId,
+                    taskId: env.taskId,
+                    sessionId: env.sessionId,
+                    sessionRole,
+                    status: 'idle',
+                  }),
+                ).catch(() => {});
+              }
+            }
           }
         }
       }

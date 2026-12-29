@@ -42,40 +42,70 @@ export type CopyFeedbackState = 'idle' | 'ok' | 'fail';
 export function useCopyFeedback(resetMs = 2000) {
   const [state, setState] = useState<CopyFeedbackState>('idle');
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const copyingRef = useRef(false);
+  const seqRef = useRef(0);
 
-  const reset = useCallback(() => {
+  const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    setState('idle');
   }, []);
+
+  const reset = useCallback(() => {
+    seqRef.current += 1;
+    copyingRef.current = false;
+    clearTimer();
+    if (mountedRef.current) {
+      setState('idle');
+    }
+  }, [clearTimer]);
 
   const copy = useCallback(
     async (text: string): Promise<boolean> => {
-      const ok = await copyTextToClipboard(text);
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
+      if (copyingRef.current) return false;
+      const seq = ++seqRef.current;
+      copyingRef.current = true;
+      clearTimer();
+
+      let ok = false;
+      try {
+        ok = await copyTextToClipboard(text);
+      } catch {
+        ok = false;
+      } finally {
+        if (seqRef.current === seq) {
+          copyingRef.current = false;
+        }
       }
+
+      if (!mountedRef.current || seqRef.current !== seq) {
+        return ok;
+      }
+
       setState(ok ? 'ok' : 'fail');
-      timerRef.current = window.setTimeout(() => {
-        setState('idle');
-        timerRef.current = null;
-      }, ok ? resetMs : Math.max(resetMs, 3200));
+      if (typeof window !== 'undefined') {
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          if (!mountedRef.current || seqRef.current !== seq) return;
+          setState('idle');
+        }, ok ? resetMs : Math.max(resetMs, 3200));
+      }
       return ok;
     },
-    [resetMs],
+    [clearTimer, resetMs],
   );
 
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    },
-    [],
-  );
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seqRef.current += 1;
+      copyingRef.current = false;
+      clearTimer();
+    };
+  }, [clearTimer]);
 
   return { state, copy, reset };
 }

@@ -88,6 +88,9 @@ export interface ModelPickerProps {
   effectiveChannelId?: string | null;
   effectiveModel: string;
   effectiveEffort: string;
+  anchorEl?: HTMLElement | null;
+  recoveryBannerText?: string | null;
+  disableMultiSelect?: boolean;
   pendingCrossHarness: boolean;
   parallelChoices: ParallelModelChoice[];
   onChangeParallelChoices: (next: ParallelModelChoice[]) => void;
@@ -116,6 +119,9 @@ export function ModelPicker({
   effectiveChannelId = null,
   effectiveModel,
   effectiveEffort,
+  anchorEl = null,
+  recoveryBannerText = null,
+  disableMultiSelect = false,
   pendingCrossHarness,
   parallelChoices,
   onChangeParallelChoices,
@@ -245,12 +251,13 @@ export function ModelPicker({
 
   // Compute viewport-clamped desktop fixed coordinates so `.cc-center-pane { overflow: hidden }` never clips popover
   useLayoutEffect(() => {
-    if (!open || isMobileSheet || !triggerRef.current || typeof window === 'undefined') {
+    const targetAnchor = anchorEl ?? triggerRef.current;
+    if (!open || isMobileSheet || !targetAnchor || typeof window === 'undefined') {
       setDesktopPos(null);
       return;
     }
     const update = () => {
-      const el = triggerRef.current;
+      const el = anchorEl ?? triggerRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) return;
@@ -280,7 +287,7 @@ export function ModelPicker({
       window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [open, isMobileSheet]);
+  }, [open, isMobileSheet, anchorEl]);
 
   // Ref-counted lock for background timeline touch gestures while mobile model bottom sheet is open
   useEffect(() => {
@@ -294,7 +301,11 @@ export function ModelPicker({
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
-      if (wrapRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+      if (
+        wrapRef.current?.contains(target) ||
+        popoverRef.current?.contains(target) ||
+        anchorEl?.contains(target)
+      ) {
         return;
       }
       closePicker(false);
@@ -525,7 +536,7 @@ export function ModelPicker({
     const effort = resolveEffortFor(modelId);
 
     // Shift+Click multi-select in `new` mode
-    if (composerMode === 'new' && shiftKey) {
+    if (composerMode === 'new' && shiftKey && !disableMultiSelect) {
       const baseList: ParallelModelChoice[] =
         parallelChoices.length > 0
           ? parallelChoices
@@ -696,7 +707,7 @@ export function ModelPicker({
   const popoverContent = open ? (
     <div
       ref={popoverRef}
-      className={`v3-model-popover ${isMobileSheet ? 'is-mobile-sheet' : ''}`}
+      className={`v3-model-popover ${isMobileSheet ? 'is-mobile-sheet' : ''}${desktopPos ? ' is-fixed-clamped' : ''}`}
       role="dialog"
       aria-modal={isMobileSheet || undefined}
       aria-label="执行器与模型选择器"
@@ -709,6 +720,7 @@ export function ModelPicker({
               right: 'auto',
               width: desktopPos.width,
               maxHeight: desktopPos.maxHeight,
+              zIndex: 130,
               ...(desktopPos.top !== undefined ? { top: desktopPos.top, bottom: 'auto' } : {}),
               ...(desktopPos.bottom !== undefined ? { bottom: desktopPos.bottom, top: 'auto' } : {}),
             }
@@ -729,6 +741,21 @@ export function ModelPicker({
               <CloseIcon size={14} />
             </button>
           </div>
+        </div>
+      )}
+      {recoveryBannerText && (
+        <div
+          className="v3-model-quota-strip"
+          role="status"
+          style={{
+            borderBottom: '1px solid var(--hair)',
+            background: 'color-mix(in srgb, var(--accent) 10%, var(--surface))',
+            color: 'var(--ink)',
+            fontWeight: 600,
+            padding: '7px 12px',
+          }}
+        >
+          <span>{recoveryBannerText}</span>
         </div>
       )}
       <div className="v3-model-popover-body">

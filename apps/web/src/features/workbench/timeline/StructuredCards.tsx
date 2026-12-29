@@ -1,5 +1,5 @@
 import type { GitDiffFile, HarnessKind, ToolQuestionAnswerItem, ToolTodoItem } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlertCircleIcon,
   CheckIcon,
@@ -15,7 +15,7 @@ import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import { Button } from '../../../components/ui/primitives';
 import { ApiError, tasksApi, type ThreadCheckpointItem } from '../../../lib/api';
 import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
-import { useCopyFeedback } from '../../../lib/shortcuts';
+import { formatShortcutForOs, useCopyFeedback } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
 import type { InteractiveQuestionItem } from './structuredTools';
 import { classifyTimelineError } from './timelineFormat';
@@ -616,6 +616,8 @@ export function QuestionCard({
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
   const skipConfirm = useConfirmArm(3500);
+  const disarmSkipConfirm = skipConfirm.disarm;
+  const tabsBaseId = useId();
   const advanceTimerRef = useRef<number | null>(null);
   const freeInputRef = useRef<HTMLInputElement | null>(null);
   const stepperRef = useRef<HTMLDivElement | null>(null);
@@ -630,6 +632,11 @@ export function QuestionCard({
   useEffect(() => {
     if (prevQuestionSetSignatureRef.current === questionSetSignature) return;
     prevQuestionSetSignatureRef.current = questionSetSignature;
+    disarmSkipConfirm();
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
+    }
     setSubmitted(false);
     setLocalSkipped(false);
     setSubmitting(false);
@@ -640,7 +647,7 @@ export function QuestionCard({
     if (!controlledDraft) {
       setInternalDraft(createEmptyQuestionDraft());
     }
-  }, [questionSetSignature, controlledDraft]);
+  }, [questionSetSignature, controlledDraft, disarmSkipConfirm]);
 
   useEffect(() => {
     onBusyChange?.(submitting);
@@ -834,6 +841,7 @@ export function QuestionCard({
   }
 
   function toggleOption(qIdx: number, label: string, multiSelect: boolean) {
+    if (submitting) return;
     let deselected = false;
     updateDraft((prev) => {
       const cur = prev.selectedByIdx[qIdx] ?? [];
@@ -876,6 +884,7 @@ export function QuestionCard({
   }
 
   function applyRecommendedOptions() {
+    if (submitting) return;
     setSubmitError(null);
     setSubmitConflictHint(false);
     updateDraft((prev) => {
@@ -1023,10 +1032,18 @@ export function QuestionCard({
       tabIndex={0}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-        if (e.key === 'Escape' && onRequestCollapse) {
-          e.preventDefault();
-          e.stopPropagation();
-          onRequestCollapse();
+        if (e.key === 'Escape') {
+          if (e.defaultPrevented) return;
+          if (submitting) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+          if (onRequestCollapse) {
+            e.preventDefault();
+            e.stopPropagation();
+            onRequestCollapse();
+          }
           return;
         }
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -1055,6 +1072,18 @@ export function QuestionCard({
           e.preventDefault();
           e.stopPropagation();
           setActiveQ(activeQ + 1);
+          return;
+        }
+        if (isStepped && e.key === 'Home') {
+          e.preventDefault();
+          e.stopPropagation();
+          setActiveQ(0);
+          return;
+        }
+        if (isStepped && e.key === 'End') {
+          e.preventDefault();
+          e.stopPropagation();
+          setActiveQ(questions.length - 1);
           return;
         }
 
@@ -1086,6 +1115,7 @@ export function QuestionCard({
             <button
               type="button"
               className="cc-mini-btn"
+              disabled={submitting}
               onClick={applyRecommendedOptions}
               title={`为 ${recommendedCount} 道含建议项的问题一键填入推荐答案`}
             >
@@ -1093,7 +1123,9 @@ export function QuestionCard({
             </button>
           )}
           <span className="v3-struct-card-meta mono v3-kbd-only">
-            {isStepped ? '1–9 选 · ←/→ 切题 · ⌘⏎ 提交' : '1–9 快选 · ⌘⏎ 提交'}
+            {isStepped
+              ? `1–9 选 · ←/→ 切题 · ${formatShortcutForOs('⌘⏎')} 提交`
+              : `1–9 快选 · ${formatShortcutForOs('⌘⏎')} 提交`}
           </span>
           {headerActions}
         </div>
@@ -1110,11 +1142,34 @@ export function QuestionCard({
             return (
               <button
                 key={qi}
+                id={`${tabsBaseId}-tab-${qi}`}
                 type="button"
                 role="tab"
                 aria-selected={current}
+                aria-controls={`${tabsBaseId}-panel-${qi}`}
+                tabIndex={current ? 0 : -1}
                 className={`v3-q-step-pill ${current ? 'is-current' : ''} ${done ? 'is-done' : ''}`}
                 onClick={() => setActiveQ(qi)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  let nextIdx: number | null = null;
+                  if (e.key === 'ArrowLeft') {
+                    nextIdx = (qi - 1 + questions.length) % questions.length;
+                  } else if (e.key === 'ArrowRight') {
+                    nextIdx = (qi + 1) % questions.length;
+                  } else if (e.key === 'Home') {
+                    nextIdx = 0;
+                  } else if (e.key === 'End') {
+                    nextIdx = questions.length - 1;
+                  }
+                  if (nextIdx === null) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setActiveQ(nextIdx);
+                  stepperRef.current
+                    ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                    [nextIdx]?.focus();
+                }}
               >
                 <span className="v3-q-step-idx mono">{done ? '✓' : qi + 1}</span>
                 <span className="v3-q-step-label">{q.header || `问题 ${qi + 1}`}</span>
@@ -1137,6 +1192,11 @@ export function QuestionCard({
           return (
             <div
               key={qi}
+              id={isStepped && questions.length > 1 ? `${tabsBaseId}-panel-${qi}` : undefined}
+              role={isStepped && questions.length > 1 ? 'tabpanel' : undefined}
+              aria-labelledby={
+                isStepped && questions.length > 1 ? `${tabsBaseId}-tab-${qi}` : undefined
+              }
               className={`v3-question-item ${isCurrent ? 'is-active' : ''}`}
               onClick={() => setActiveQ(qi)}
             >
@@ -1655,15 +1715,33 @@ export interface ErrorQuickFallbackOption {
   onSwitchAndContinue: () => Promise<void>;
 }
 
+export interface FailedSessionContext {
+  sessionId: string;
+  role?: string | null;
+  roleLabel?: string | null;
+  harness: HarnessKind;
+  channelId?: string | null;
+  channelName?: string | null;
+  model: string;
+  effort: string;
+  isAuxiliaryRole?: boolean;
+}
+
 export function ErrorRecoveryCard({
   text,
+  failedSession,
+  switchingStatusText,
+  isSwitchingModel = false,
   onRetry,
   onSwitchModel,
   quickFallback,
 }: {
   text: string;
+  failedSession?: FailedSessionContext | null;
+  switchingStatusText?: string | null;
+  isSwitchingModel?: boolean;
   onRetry?: () => Promise<void>;
-  onSwitchModel?: () => void;
+  onSwitchModel?: (anchorEl: HTMLButtonElement | null) => void;
   quickFallback?: ErrorQuickFallbackOption | null;
 }) {
   const classified = useMemo(() => classifyTimelineError(text), [text]);
@@ -1672,17 +1750,43 @@ export function ErrorRecoveryCard({
   const [retrying, setRetrying] = useState(false);
   const [switchingFallback, setSwitchingFallback] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const switchBtnRef = useRef<HTMLButtonElement | null>(null);
 
-  const showQuickFallback = classified.kind === 'rate_limit' && Boolean(quickFallback);
+  const showQuickFallback =
+    (classified.kind === 'rate_limit' || classified.kind === 'invalid_model') &&
+    Boolean(quickFallback);
   const highlightModelSwitch =
     !showQuickFallback && (classified.kind === 'invalid_model' || classified.kind === 'rate_limit');
+  const busyAny = switchingFallback || retrying || isSwitchingModel;
+  const sourceLabel = failedSession
+    ? `${failedSession.channelName || failedSession.harness}${failedSession.model ? ` / ${failedSession.model}` : ''}`
+    : null;
 
   return (
     <div className="v3-error-card" role="alert">
-      <div className="v3-error-card-head">
+      <div className="v3-error-card-head" style={{ flexWrap: 'wrap', rowGap: 4 }}>
         <span className="v3-error-card-icon" aria-hidden="true">
           <AlertCircleIcon size={15} />
         </span>
+        {failedSession && (
+          <span
+            className="mono"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 11.5,
+              fontWeight: 600,
+              padding: '1px 7px',
+              borderRadius: 999,
+              background: 'color-mix(in srgb, var(--danger, #c94a38) 12%, transparent)',
+              color: 'var(--ink)',
+            }}
+          >
+            {failedSession.roleLabel ? `${failedSession.roleLabel} · ` : ''}
+            {sourceLabel}
+          </span>
+        )}
         <span className="v3-error-card-headline">{classified.headline}</span>
       </div>
 
@@ -1691,8 +1795,8 @@ export function ErrorRecoveryCard({
           <button
             type="button"
             className="cc-mini-btn v3-error-primary-btn"
-            disabled={switchingFallback || retrying}
-            title={`通过 16k Portable Handoff 切换至 ${quickFallback.label} (${quickFallback.model}) 并继续执行`}
+            disabled={busyAny}
+            title={`切换至 ${quickFallback.label} (${quickFallback.model}) 并立即继续执行`}
             onClick={async () => {
               setSwitchingFallback(true);
               setActionError(null);
@@ -1712,19 +1816,29 @@ export function ErrorRecoveryCard({
         )}
         {onSwitchModel && (
           <button
+            ref={switchBtnRef}
             type="button"
             className={`cc-mini-btn ${highlightModelSwitch ? 'v3-error-primary-btn' : ''}`}
-            disabled={switchingFallback}
-            onClick={onSwitchModel}
+            disabled={busyAny}
+            onClick={() => {
+              setActionError(null);
+              onSwitchModel(switchBtnRef.current);
+            }}
           >
-            {showQuickFallback ? '选择其他模型' : '切换模型'}
+            {isSwitchingModel
+              ? '正在切换并重试…'
+              : failedSession?.roleLabel && failedSession.isAuxiliaryRole
+                ? `切换${failedSession.roleLabel}模型`
+                : showQuickFallback
+                  ? '切换其他模型'
+                  : '切换模型'}
           </button>
         )}
         {onRetry && (
           <button
             type="button"
             className={`cc-mini-btn ${!showQuickFallback && !highlightModelSwitch ? 'v3-error-primary-btn' : ''}`}
-            disabled={retrying || switchingFallback}
+            disabled={busyAny}
             onClick={async () => {
               setRetrying(true);
               setActionError(null);
@@ -1738,7 +1852,13 @@ export function ErrorRecoveryCard({
             }}
           >
             <RefreshIcon size={11} />
-            <span>{retrying ? '重试中…' : '重试上一条'}</span>
+            <span>
+              {retrying
+                ? '重试中…'
+                : failedSession?.roleLabel && failedSession.isAuxiliaryRole
+                  ? `重跑${failedSession.roleLabel}`
+                  : '重试上一条'}
+            </span>
           </button>
         )}
         <button
@@ -1773,6 +1893,20 @@ export function ErrorRecoveryCard({
           </button>
         )}
       </div>
+
+      {switchingStatusText && (
+        <div
+          role="status"
+          style={{
+            marginTop: 6,
+            fontSize: 12,
+            color: 'var(--accent)',
+            fontWeight: 500,
+          }}
+        >
+          {switchingStatusText}
+        </div>
+      )}
 
       {actionError && (
         <div className="v3-tool-err-inline" role="alert" style={{ marginTop: 6 }}>

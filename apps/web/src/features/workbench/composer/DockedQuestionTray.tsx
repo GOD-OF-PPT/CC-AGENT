@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronDownIcon, ChevronRightIcon } from '../../../components/ui/icons';
 import { attachTouchScrollGuard, isFinePointerDevice, useBackDismiss } from '../../../lib/mobileTouch';
 import {
@@ -68,8 +68,14 @@ export function DockedQuestionTray({
   const [collapsed, setCollapsedState] = useState<boolean>(
     () => persistedQuestionCollapsed.get(question.key) ?? false,
   );
+  const [cardBusy, setCardBusy] = useState(false);
   const [draftVersion, setDraftVersion] = useState(0);
+  const trayPanelId = useId();
   const trayRef = useRef<HTMLDivElement | null>(null);
+  const collapsedBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFocusTargetRef = useRef<'card' | 'pill' | null>(null);
+  const questionKeyRef = useRef(question.key);
+  questionKeyRef.current = question.key;
 
   const setCollapsed = (next: boolean) => {
     persistedQuestionCollapsed.set(question.key, next);
@@ -90,23 +96,47 @@ export function DockedQuestionTray({
     };
   }, [onCollapsedChange]);
 
-  // Restore stored collapsed state when switching between questions (defaults to expanded for new questions)
+  // Restore stored collapsed state & clear busy/focus intent when switching between questions
   useEffect(() => {
     setCollapsedState(persistedQuestionCollapsed.get(question.key) ?? false);
+    setCardBusy(false);
+    pendingFocusTargetRef.current = null;
   }, [question.key]);
 
-  // Expand & focus when timeline anchor requests focus
+  // Expand & schedule focus when timeline anchor requests focus
   useEffect(() => {
     if (focusSignal <= 0) return;
-    setCollapsed(false);
-    const id = window.setTimeout(() => {
-      trayRef.current?.querySelector<HTMLElement>('.v3-question-card')?.focus();
-    }, 20);
-    return () => window.clearTimeout(id);
+    pendingFocusTargetRef.current = 'card';
+    persistedQuestionCollapsed.set(questionKeyRef.current, false);
+    setCollapsedState(false);
   }, [focusSignal]);
 
-  // Android / mobile back button collapses expanded tray before exiting app
-  useBackDismiss(!collapsed, () => setCollapsed(true), `docked-question-${question.key}`);
+  // Deterministic post-commit focus restoration between collapsed pill and expanded card
+  useEffect(() => {
+    if (collapsed) {
+      if (pendingFocusTargetRef.current === 'pill') {
+        pendingFocusTargetRef.current = null;
+        collapsedBtnRef.current?.focus();
+      }
+      return;
+    }
+    if (pendingFocusTargetRef.current === 'card') {
+      pendingFocusTargetRef.current = null;
+      trayRef.current?.querySelector<HTMLElement>('.v3-question-card')?.focus();
+    }
+  }, [collapsed, focusSignal, question.key]);
+
+  // Android / mobile back button collapses expanded tray before exiting app (blocked while submitting)
+  useBackDismiss(
+    !collapsed,
+    () => {
+      if (cardBusy) return false;
+      pendingFocusTargetRef.current = 'pill';
+      setCollapsed(true);
+      return true;
+    },
+    `docked-question-${question.key}`,
+  );
 
   // Touch scroll isolation inside tray body on mobile WebKit
   useEffect(() => {
@@ -126,24 +156,29 @@ export function DockedQuestionTray({
     return (
       <div className="v3-q-collapsed-pill" role="region" aria-label="已收起的待回答提问">
         <button
+          ref={collapsedBtnRef}
           type="button"
           className="v3-q-collapsed-btn"
+          aria-expanded={false}
+          aria-controls={trayPanelId}
           title={firstClean}
           onClick={() => {
+            pendingFocusTargetRef.current = 'card';
             setCollapsed(false);
-            window.setTimeout(() => {
-              trayRef.current?.querySelector<HTMLElement>('.v3-question-card')?.focus();
-            }, 20);
           }}
         >
           <span className="v3-q-badge-mark" aria-hidden="true">?</span>
-          <span className="v3-q-collapsed-text">
-            待你回答（{question.questions.length} 题
-            {answeredCount > 0 ? ` · 已选 ${answeredCount}/${question.questions.length}` : ''}
-            ）：{firstClean}
+          <span className="v3-q-collapsed-body">
+            <span className="v3-q-collapsed-meta">
+              待你回答 · {question.questions.length} 题
+              {answeredCount > 0 ? ` · 已选 ${answeredCount}/${question.questions.length}` : ''}
+            </span>
+            <span className="v3-q-collapsed-preview">{firstClean}</span>
           </span>
           <span className="v3-q-collapsed-action">
-            展开作答 <ChevronRightIcon size={11} />
+            <span className="v3-q-collapsed-action-full">展开作答</span>
+            <span className="v3-q-collapsed-action-short">展开</span>
+            <ChevronRightIcon size={11} />
           </span>
         </button>
       </div>
@@ -166,6 +201,7 @@ export function DockedQuestionTray({
   return (
     <div
       ref={trayRef}
+      id={trayPanelId}
       className={`v3-docked-question-tray ${question.source === 'approval' ? 'v3-security-surface' : ''}`}
       data-security-surface={question.source === 'approval' ? 'true' : undefined}
       data-docked-question-source={question.source}
@@ -185,7 +221,12 @@ export function DockedQuestionTray({
           setDraftVersion((v) => v + 1);
         }}
         onOpenFilePath={onOpenFilePath}
-        onRequestCollapse={() => setCollapsed(true)}
+        onBusyChange={setCardBusy}
+        onRequestCollapse={() => {
+          if (cardBusy) return;
+          pendingFocusTargetRef.current = 'pill';
+          setCollapsed(true);
+        }}
         headerActions={
           <div className="v3-q-dock-header-btns">
             {onJumpToBlock && (
@@ -201,12 +242,19 @@ export function DockedQuestionTray({
             <button
               type="button"
               className="cc-mini-btn v3-q-collapse-btn"
+              aria-expanded={true}
+              aria-controls={trayPanelId}
+              disabled={cardBusy}
               title={
                 isFinePointerDevice()
                   ? '收起提问卡（保留已选草稿，按 Esc 亦可收起）'
                   : '收起提问卡（保留已选草稿）'
               }
-              onClick={() => setCollapsed(true)}
+              onClick={() => {
+                if (cardBusy) return;
+                pendingFocusTargetRef.current = 'pill';
+                setCollapsed(true);
+              }}
             >
               <ChevronDownIcon size={11} />
               <span>收起</span>

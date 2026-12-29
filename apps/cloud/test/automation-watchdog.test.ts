@@ -1160,4 +1160,183 @@ describe('AutomationScheduler existing-task watchdog & wakeup', () => {
     expect((await dbHandle.db.select().from(automations).where(eq(automations.id, 'auto_wd_due_runat')))[0]?.runAt).toBeNull();
     expect(await scheduler.tick(new Date(tBase.getTime() + 10_000))).toBe(0);
   });
+
+  it('guards backlog_drain single-flight/review-cap/circuit-breaker receipts, PATCH chat-project rejection, and wake_task transient-disconnect runAt settlement', async () => {
+    const startDrainMock = vi.fn();
+    const wakeResidentMock = vi.fn(async () => {
+      throw new Error('宿主机当前离线 (socket_close)');
+    });
+    scheduler.setLearningService({
+      startProjectBacklogDrain: startDrainMock,
+      wakeResidentForScheduledScan: wakeResidentMock,
+    } as unknown as Parameters<AutomationScheduler['setLearningService']>[0]);
+
+    const app = new Hono<AuthEnv>();
+    app.use('*', async (c, next) => {
+      c.set('auth', {
+        user: { id: 'u_test', username: 'tester', displayName: 'Tester', createdAt: new Date() },
+        sessionId: 'sess_test',
+        csrfToken: 'csrf_test',
+      } as AuthEnv['Variables']['auth']);
+      await next();
+    });
+    app.route('/automations', createAutomationRoutes(dbHandle.db, scheduler));
+
+    // 1. POST /automations & listSchedules return drainMode/maxConcurrency parity
+    const tDue = new Date('2026-12-29T00:30:00.000Z');
+    const createRes = await app.request('/automations', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        projectId: PROJECT_ID,
+        name: '单次延迟清池',
+        mode: 'backlog_drain',
+        runAt: tDue.toISOString(),
+        drainMode: 'parallel',
+        maxConcurrency: 3,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createdBody = (await createRes.json()) as {
+      id: string;
+      mode: string;
+      drainMode?: string;
+      maxConcurrency?: number;
+    };
+    expect(createdBody.mode).toBe('backlog_drain');
+    expect(createdBody.drainMode).toBe('parallel');
+    expect(createdBody.maxConcurrency).toBe(3);
+
+    const listed = await scheduler.listSchedules({ projectId: PROJECT_ID });
+    const listedItem = listed.items.find((i) => i.id === createdBody.id);
+    expect(listedItem?.drainMode).toBe('parallel');
+    expect(listedItem?.maxConcurrency).toBe(3);
+
+    // 2. Active drain in-flight -> honest `skipped_busy`, does NOT burn runCount/disable @once, postpones runAt +60s
+    startDrainMock.mockResolvedValueOnce({
+      drainState: { active: true, mode: 'parallel', maxConcurrency: 3, pausedReason: null },
+      startedRun: null,
+      startedRuns: [],
+      eligibleCount: 5,
+      poisonedCount: 0,
+      alreadyRunning: true,
+      message: '当前在跑沙箱结束后将自动串行接力下一批',
+    });
+    const busyTrig = await scheduler.trigger(createdBody.id, 'system:cron', undefined, undefined, tDue);
+    expect(busyTrig.status).toBe('skipped_busy');
+    const [afterBusy] = await dbHandle.db.select().from(automations).where(eq(automations.id, createdBody.id));
+    expect(afterBusy?.enabled).toBe(true);
+    expect(afterBusy?.runCount).toBe(0);
+    expect(afterBusy?.runAt?.getTime()).toBe(tDue.getTime() + 60_000);
+
+    // 3. Pending review cap reached -> honest `skipped_waiting_human`, preserves @once & postpones runAt +60s
+    const tRetry = new Date(tDue.getTime() + 60_000);
+    startDrainMock.mockResolvedValueOnce({
+      drainState: { active: true, mode: 'parallel', maxConcurrency: 3, pausedReason: 'review_backlog_cap' },
+      startedRun: null,
+      startedRuns: [],
+      eligibleCount: 5,
+      poisonedCount: 0,
+      alreadyRunning: false,
+      message: '待确认提案已达上限',
+    });
+    const capTrig = await scheduler.trigger(createdBody.id, 'system:cron', undefined, undefined, tRetry);
+    expect(capTrig.status).toBe('skipped_waiting_human');
+    const [afterCap] = await dbHandle.db.select().from(automations).where(eq(automations.id, createdBody.id));
+    expect(afterCap?.enabled).toBe(true);
+    expect(afterCap?.runCount).toBe(0);
+    expect(afterCap?.runAt?.getTime()).toBe(tRetry.getTime() + 60_000);
+
+    // 4. Circuit breaker -> honest `failed` receipt (not fake `dispatched`)
+    const tFail = new Date(tRetry.getTime() + 60_000);
+    startDrainMock.mockResolvedValueOnce({
+      drainState: { active: false, mode: 'parallel', maxConcurrency: 3, pausedReason: 'circuit_breaker' },
+      startedRun: null,
+      startedRuns: [],
+      eligibleCount: 5,
+      poisonedCount: 0,
+      alreadyRunning: false,
+      message: '连续失败已自动熔断',
+    });
+    const failTrig = await scheduler.trigger(createdBody.id, 'system:cron', undefined, undefined, tFail);
+    expect(failTrig.status).toBe('failed');
+    const [afterFail] = await dbHandle.db.select().from(automations).where(eq(automations.id, createdBody.id));
+    expect(afterFail?.runCount).toBe(0);
+    expect(afterFail?.runAt?.getTime()).toBe(tFail.getTime() + 60_000);
+
+    // 5. PATCH /:id rejects converting a proj_chat_* automation into mode='backlog_drain'
+    await dbHandle.db.insert(projects).values({
+      id: 'proj_chat_guard',
+      hostId: HOST_ID,
+      name: 'Direct Chat',
+      repoPath: '/tmp/chat',
+    });
+    const chatAuto = await scheduler.createSchedule({
+      projectId: 'proj_chat_guard',
+      name: 'chat cron',
+      cronExpr: '0 9 * * *',
+      mode: 'task',
+      prompt: 'daily note',
+      actor: 'tester',
+    });
+    const badPatch = await app.request(`/automations/${chatAuto.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'backlog_drain' }),
+    });
+    expect(badPatch.status).toBe(400);
+
+    // 6. PATCH /:id switching watchdog_task -> backlog_drain clears stale targetTaskId & reconciles watchdogEnabled
+    const wdSync = await scheduler.syncTaskWatchdog(TASK_ID, { enabled: true, actor: 'tester' });
+    const switchPatch = await app.request(`/automations/${wdSync.automationId!}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'backlog_drain', drainMode: 'serial' }),
+    });
+    expect(switchPatch.status).toBe(200);
+    const [switchedAuto] = await dbHandle.db
+      .select()
+      .from(automations)
+      .where(eq(automations.id, wdSync.automationId!));
+    expect(switchedAuto?.mode).toBe('backlog_drain');
+    expect(switchedAuto?.targetTaskId).toBeNull();
+    expect(switchedAuto?.prompt).toContain('[drain:serial:1]');
+    expect((await dbHandle.db.select().from(tasks).where(eq(tasks.id, TASK_ID)))[0]?.watchdogEnabled).toBe(false);
+
+    // 7. Resident wake_task hitting transient disconnect mid-handshake settles due @once runAt (no 10s spin)
+    await dbHandle.db.insert(tasks).values({
+      id: 't-resident-spin',
+      projectId: PROJECT_ID,
+      hostId: HOST_ID,
+      title: 'CC-AGENT 问题反馈与自进化管家',
+      status: 'review',
+      source: 'resident_evolution',
+      harness: 'codex',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+    });
+    const tWakeDue = new Date('2026-12-29T01:00:00.000Z');
+    const onceResidentWake = await scheduler.createSchedule({
+      mode: 'wake_task',
+      targetTaskId: 't-resident-spin',
+      runAt: tWakeDue,
+      offlinePolicy: 'skip',
+      prompt: 'resident scan',
+      actor: 'tester',
+    });
+    const wakeRes = await scheduler.trigger(
+      onceResidentWake.id,
+      'system:cron',
+      undefined,
+      undefined,
+      tWakeDue,
+    );
+    expect(wakeRes.status).toBe('skipped_offline');
+    const [afterWake] = await dbHandle.db
+      .select()
+      .from(automations)
+      .where(eq(automations.id, onceResidentWake.id));
+    expect(afterWake?.enabled).toBe(false);
+    expect(afterWake?.runAt).toBeNull();
+  });
 });

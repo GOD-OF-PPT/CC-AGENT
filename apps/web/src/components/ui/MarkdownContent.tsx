@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import '../../styles/timeline-typography.css';
 import { parseFileLineRef, type ParsedFileLineRef } from '../../features/workbench/timeline/timelineModel';
 import { CodeHighlight, getHighlightSkipReason } from './CodeHighlight';
@@ -36,25 +36,83 @@ function getFileBasename(filePath: string): string {
   return parts[parts.length - 1] || filePath;
 }
 
+export function appendCacheBust(url: string, retryTick: number): string {
+  if (!url || retryTick <= 0 || /^(?:data|blob):/i.test(url)) return url;
+  const hashIdx = url.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  const qIdx = beforeHash.indexOf('?');
+  const base = qIdx >= 0 ? beforeHash.slice(0, qIdx) : beforeHash;
+  const rawQuery = qIdx >= 0 ? beforeHash.slice(qIdx + 1) : '';
+  const keptParams = rawQuery
+    .split('&')
+    .filter((part) => part.length > 0 && part !== '_r' && !part.startsWith('_r='));
+  keptParams.push(`_r=${retryTick}`);
+  return `${base}?${keptParams.join('&')}${hash}`;
+}
+
+interface CodeFenceOpen {
+  indentLen: number;
+  markerChar: '`' | '~';
+  markerLen: number;
+  info: string;
+}
+
+function matchCodeFenceOpen(line: string, minIndent = 0): CodeFenceOpen | null {
+  const m = line.match(/^(\s*)(`{3,}|~{3,})([^\n]*)$/);
+  if (!m) return null;
+  const indentLen = (m[1] ?? '').replace(/\t/g, '  ').length;
+  if (indentLen < minIndent) return null;
+  const marker = m[2]!;
+  const markerChar = marker[0] as '`' | '~';
+  const info = m[3] ?? '';
+  if (markerChar === '`' && info.includes('`')) return null;
+  return {
+    indentLen,
+    markerChar,
+    markerLen: marker.length,
+    info,
+  };
+}
+
+function isCodeFenceClose(
+  line: string,
+  open: Pick<CodeFenceOpen, 'markerChar' | 'markerLen'>,
+): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < open.markerLen) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== open.markerChar) return false;
+  }
+  return true;
+}
+
 function LocalImagePreviewCard({
   src,
   alt,
   filePath,
   onZoomImage,
   onOpenFilePath,
+  onLoadFailed,
 }: {
   src: string;
   alt: string;
   filePath: string;
   onZoomImage?: (src: string, alt?: string, filePath?: string) => void;
   onOpenFilePath?: (filePath: string) => void;
+  onLoadFailed?: () => void;
 }) {
   const [failed, setFailed] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
-  const effectiveSrc = retryTick > 0 ? `${src}${src.includes('?') ? '&' : '?'}_r=${retryTick}` : src;
+  useEffect(() => {
+    setFailed(false);
+    setRetryTick(0);
+  }, [src]);
+  const effectiveSrc = appendCacheBust(src, retryTick);
   const label = alt || getFileBasename(filePath);
 
   if (failed) {
+    if (onLoadFailed) return null;
     return (
       <div className="cc-md-local-img-fallback">
         <ImageIcon size={13} />
@@ -100,7 +158,10 @@ function LocalImagePreviewCard({
         alt={label}
         className="cc-md-local-img"
         loading="lazy"
-        onError={() => setFailed(true)}
+        onError={() => {
+          setFailed(true);
+          onLoadFailed?.();
+        }}
       />
       <span className="cc-md-local-img-caption mono">{getFileBasename(filePath)}</span>
     </button>
@@ -111,24 +172,35 @@ function ExternalMarkdownImage({
   src,
   alt,
   onZoomImage,
+  inLink = false,
 }: {
   src: string;
   alt: string;
   onZoomImage?: (src: string, alt?: string, filePath?: string) => void;
+  inLink?: boolean;
 }) {
   const [failed, setFailed] = useState(false);
   const [retryTick, setRetryTick] = useState(0);
-  const effectiveSrc =
-    retryTick > 0 && !src.startsWith('data:')
-      ? `${src}${src.includes('?') ? '&' : '?'}_r=${retryTick}`
-      : src;
+  useEffect(() => {
+    setFailed(false);
+    setRetryTick(0);
+  }, [src]);
+  const effectiveSrc = appendCacheBust(src, retryTick);
 
   if (failed) {
+    if (inLink) {
+      return (
+        <span className="cc-md-local-img-fallback" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <ImageIcon size={13} />
+          <span>图片加载失败：{alt || '外部图片'}</span>
+        </span>
+      );
+    }
     return (
       <span className="cc-md-local-img-fallback" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
         <ImageIcon size={13} />
-        <span>图片加载失败：{alt || (src.startsWith('data:') ? '内嵌图片' : src)}</span>
-        {!src.startsWith('data:') && (
+        <span>图片加载失败：{alt || (/^(?:data|blob):/i.test(src) ? '内嵌图片' : src)}</span>
+        {!/^(?:data|blob):/i.test(src) && (
           <button
             type="button"
             className="cc-mini-btn"
@@ -141,7 +213,7 @@ function ExternalMarkdownImage({
           </button>
         )}
         {/^https?:\/\//i.test(src) && (
-          <a href={src} target="_blank" rel="noreferrer" className="cc-md-link">
+          <a href={src} target="_blank" rel="noopener noreferrer" className="cc-md-link">
             打开原图 ↗
           </a>
         )}
@@ -149,7 +221,7 @@ function ExternalMarkdownImage({
     );
   }
 
-  if (onZoomImage) {
+  if (!inLink && onZoomImage) {
     return (
       <button
         type="button"
@@ -184,17 +256,23 @@ export function extractReferencedLocalImagesAll(markdown: string): Array<{ path:
     return /^[A-Za-z]:\//.test(slash) ? slash.toLowerCase() : slash;
   };
 
-  let inFence = false;
+  let activeFence: CodeFenceOpen | null = null;
   let inDetails = false;
   const tokenRe =
     /(!\[[^\]]*\]\((?:[^()\s]|\([^()\s]*\))+\)|`[^`\n]+`|\[(?:[^[\]\n]|\[[^[\]\n]*\])+\]\((?:[^()\s]|\([^()\s]*\))+\))/g;
 
   for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
+    if (activeFence) {
+      if (isCodeFenceClose(line, activeFence)) {
+        activeFence = null;
+      }
       continue;
     }
-    if (inFence) continue;
+    const fenceOpen = matchCodeFenceOpen(line);
+    if (fenceOpen) {
+      activeFence = fenceOpen;
+      continue;
+    }
     if (/^\s*<details(?:\s[^>]*)?>\s*$/i.test(line)) {
       inDetails = true;
       continue;
@@ -388,11 +466,12 @@ function renderInline(
   onZoomImage?: (src: string, alt?: string, filePath?: string) => void,
   depth = 0,
   resolveLocalImageUrl?: (filePath: string) => string | null,
+  inLink = false,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   // Tokenize Markdown images, inline code, bold, italic, strikethrough, balanced [label](target) links, and bare URLs
   const tokenRe =
-    /(!\[[^\]]*\]\((?:[^()\s]|\([^()\s]*\))+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*(?!\s)([^*\n]+?)(?<!\s)\*|\[(?:[^[\]\n]|\[[^[\]\n]*\])+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>]+)/g;
+    /(!\[[^\]]*\]\((?:[^()\s]|\([^()\s]*\))+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\*(?!\s)([^*\n]+?)(?<!\s)\*|\[(?:[^[\]\n]|\[[^[\]\n]*\])+\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s<>（）「」【】《》“”‘’。，；：！？、]+)/g;
   let lastIdx = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -414,13 +493,15 @@ function renderInline(
               key={`${keyPrefix}-img-${idx++}`}
               src={src}
               alt={alt}
-              onZoomImage={onZoomImage}
+              onZoomImage={inLink ? undefined : onZoomImage}
+              inLink={inLink}
             />,
           );
         } else {
           const { display, fullPath, openPath, isCodeLabel } = compactLocalLinkLabel(alt || src, src);
-          const resolvedImgUrl = openPath && isImageFilePath(openPath) ? resolveLocalImageUrl?.(openPath) ?? null : null;
-          if (openPath && resolvedImgUrl) {
+          const resolvedImgUrl =
+            !inLink && openPath && isImageFilePath(openPath) ? resolveLocalImageUrl?.(openPath) ?? null : null;
+          if (!inLink && openPath && resolvedImgUrl) {
             nodes.push(
               <LocalImagePreviewCard
                 key={`${keyPrefix}-limg-${idx++}`}
@@ -431,7 +512,7 @@ function renderInline(
                 onOpenFilePath={onOpenFilePath}
               />,
             );
-          } else if (openPath && onOpenFilePath) {
+          } else if (!inLink && openPath && onOpenFilePath) {
             nodes.push(
               <button
                 key={`${keyPrefix}-imgchip-${idx++}`}
@@ -473,8 +554,8 @@ function renderInline(
           </span>,
         );
       } else {
-        const fileCandidate = onOpenFilePath || resolveLocalImageUrl ? extractClickableFileRef(inner) : null;
-        if (fileCandidate && (onOpenFilePath || resolveLocalImageUrl)) {
+        const fileCandidate = !inLink && (onOpenFilePath || resolveLocalImageUrl) ? extractClickableFileRef(inner) : null;
+        if (!inLink && fileCandidate && (onOpenFilePath || resolveLocalImageUrl)) {
           const isImgFile = isImageFilePath(fileCandidate.path);
           const resolvedImgUrl = isImgFile && !fileCandidate.line ? resolveLocalImageUrl?.(fileCandidate.path) ?? null : null;
           if (resolvedImgUrl && onZoomImage) {
@@ -522,21 +603,21 @@ function renderInline(
       const inner = tok.slice(2, -2);
       nodes.push(
         <strong key={`${keyPrefix}-b-${idx++}`} className="cc-md-strong">
-          {depth < 2 ? renderInline(inner, `${keyPrefix}-b-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl) : inner}
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-b-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl, inLink) : inner}
         </strong>,
       );
     } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
       const inner = tok.slice(2, -2);
       nodes.push(
         <del key={`${keyPrefix}-del-${idx++}`} style={{ opacity: 0.72 }}>
-          {depth < 2 ? renderInline(inner, `${keyPrefix}-del-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl) : inner}
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-del-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl, inLink) : inner}
         </del>,
       );
     } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
       const inner = tok.slice(1, -1);
       nodes.push(
         <em key={`${keyPrefix}-em-${idx++}`}>
-          {depth < 2 ? renderInline(inner, `${keyPrefix}-em-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl) : inner}
+          {depth < 2 ? renderInline(inner, `${keyPrefix}-em-${idx}`, onOpenFilePath, onZoomImage, depth + 1, resolveLocalImageUrl, inLink) : inner}
         </em>,
       );
     } else if (tok.startsWith('[')) {
@@ -545,24 +626,36 @@ function renderInline(
         const linkLabel = lm[1];
         const linkTarget = lm[2];
         if (/^https?:\/\//i.test(linkTarget)) {
-          nodes.push(
-            <a
-              key={`${keyPrefix}-la-${idx++}`}
-              href={linkTarget}
-              target="_blank"
-              rel="noreferrer"
-              className="cc-md-link"
-            >
-              {depth < 2 ? renderInline(linkLabel, `${keyPrefix}-la-${idx}`, undefined, onZoomImage, depth + 1) : linkLabel}
-            </a>,
-          );
+          if (inLink) {
+            nodes.push(
+              <Fragment key={`${keyPrefix}-la-${idx++}`}>
+                {depth < 2
+                  ? renderInline(linkLabel, `${keyPrefix}-la-${idx}`, undefined, undefined, depth + 1, undefined, true)
+                  : linkLabel}
+              </Fragment>,
+            );
+          } else {
+            nodes.push(
+              <a
+                key={`${keyPrefix}-la-${idx++}`}
+                href={linkTarget}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="cc-md-link"
+              >
+                {depth < 2
+                  ? renderInline(linkLabel, `${keyPrefix}-la-${idx}`, undefined, undefined, depth + 1, undefined, true)
+                  : linkLabel}
+              </a>,
+            );
+          }
         } else {
           const plainLabel = linkLabel.replace(/^`(.+)`$/, '$1');
           const { display, fullPath, openPath, openLine, isCodeLabel } = compactLocalLinkLabel(plainLabel, linkTarget);
           const isImgFile = isImageFilePath(openPath ?? fullPath);
           const resolvedImgUrl =
-            isImgFile && openPath && !openLine ? resolveLocalImageUrl?.(openPath) ?? null : null;
-          if (openPath && resolvedImgUrl && onZoomImage) {
+            !inLink && isImgFile && openPath && !openLine ? resolveLocalImageUrl?.(openPath) ?? null : null;
+          if (!inLink && openPath && resolvedImgUrl && onZoomImage) {
             nodes.push(
               <button
                 key={`${keyPrefix}-lf-${idx++}`}
@@ -575,7 +668,7 @@ function renderInline(
                 <span>{display}</span>
               </button>,
             );
-          } else if (openPath && onOpenFilePath) {
+          } else if (!inLink && openPath && onOpenFilePath) {
             nodes.push(
               <button
                 key={`${keyPrefix}-lf-${idx++}`}
@@ -602,30 +695,49 @@ function renderInline(
         }
       }
     } else if (/^https?:\/\//.test(tok)) {
-      // Trim trailing sentence punctuation from bare URLs while preserving balanced closing ')'
-      let url = tok;
-      let trailing = '';
-      while (/[.,;:!?。，；：！？]$/.test(url)) {
-        trailing = url.slice(-1) + trailing;
-        url = url.slice(0, -1);
-      }
-      while (url.endsWith(')') && (url.match(/\(/g)?.length ?? 0) < (url.match(/\)/g)?.length ?? 0)) {
-        trailing = ')' + trailing;
-        url = url.slice(0, -1);
-      }
-      nodes.push(
-        <a
-          key={`${keyPrefix}-a-${idx++}`}
-          href={url}
-          target="_blank"
-          rel="noreferrer"
-          className="cc-md-link mono"
-        >
-          {url}
-        </a>,
-      );
-      if (trailing) {
-        nodes.push(<Fragment key={`${keyPrefix}-tr-${idx++}`}>{trailing}</Fragment>);
+      if (inLink) {
+        nodes.push(<Fragment key={`${keyPrefix}-a-${idx++}`}>{tok}</Fragment>);
+      } else {
+        // Trim trailing ASCII sentence punctuation, quotes, and unbalanced closing ')' / ']' from bare URLs
+        let url = tok;
+        let trailing = '';
+        while (url.length > 0) {
+          const last = url[url.length - 1]!;
+          if (/[.,;:!?'"。，；：！？]/.test(last)) {
+            trailing = last + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+          if (last === ')' && (url.match(/\(/g)?.length ?? 0) < (url.match(/\)/g)?.length ?? 0)) {
+            trailing = ')' + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+          if (last === ']' && (url.match(/\[/g)?.length ?? 0) < (url.match(/\]/g)?.length ?? 0)) {
+            trailing = ']' + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+          break;
+        }
+        if (/^https?:\/\/\S/i.test(url)) {
+          nodes.push(
+            <a
+              key={`${keyPrefix}-a-${idx++}`}
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="cc-md-link mono"
+            >
+              {url}
+            </a>,
+          );
+          if (trailing) {
+            nodes.push(<Fragment key={`${keyPrefix}-tr-${idx++}`}>{trailing}</Fragment>);
+          }
+        } else {
+          nodes.push(<Fragment key={`${keyPrefix}-tr-${idx++}`}>{tok}</Fragment>);
+        }
       }
     }
     lastIdx = match.index + tok.length;
@@ -653,12 +765,13 @@ function CodeBlock({
   const [sentToTerm, setSentToTerm] = useState(false);
   const sentTimerRef = useRef<number | null>(null);
   const runMultiConfirm = useConfirmArm(3500);
+  const { disarm: disarmRunMultiConfirm } = runMultiConfirm;
   const codeLines = code.split('\n');
   const isLong = codeLines.length > 48;
   const [folded, setFolded] = useState<boolean | null>(null);
-  const collapsed = isLong && (folded ?? true);
+  const effectiveCollapsed = isLong && (folded ?? true);
   const isDiff = lang.toLowerCase() === 'diff' || lang.toLowerCase() === 'patch';
-  const displayed = collapsed ? codeLines.slice(0, 24) : codeLines;
+  const displayed = effectiveCollapsed ? codeLines.slice(0, 24) : codeLines;
   const displayedText = displayed.join('\n');
   const highlightSkipReason = !isDiff && lang ? getHighlightSkipReason(displayedText, lang) : null;
   const trimmedCmd = code.trim();
@@ -669,6 +782,15 @@ function CodeBlock({
     trimmedCmd.length > 0 &&
     trimmedCmd.length <= 2000 &&
     !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(trimmedCmd);
+
+  useEffect(() => {
+    disarmRunMultiConfirm();
+    setSentToTerm(false);
+    if (sentTimerRef.current !== null) {
+      window.clearTimeout(sentTimerRef.current);
+      sentTimerRef.current = null;
+    }
+  }, [code, disarmRunMultiConfirm]);
 
   useEffect(() => {
     return () => {
@@ -716,9 +838,10 @@ function CodeBlock({
             <button
               type="button"
               className="cc-md-copy"
-              onClick={() => setFolded(!collapsed)}
+              aria-expanded={!effectiveCollapsed}
+              onClick={() => setFolded(!effectiveCollapsed)}
             >
-              {collapsed ? `展开 (${codeLines.length} 行)` : '折叠'}
+              {effectiveCollapsed ? `展开 (${codeLines.length} 行)` : '折叠'}
             </button>
           )}
           <button
@@ -756,8 +879,7 @@ function CodeBlock({
           )}
           <button
             type="button"
-            className={`cc-md-copy${copyFb.state === 'fail' ? ' is-fail' : ''}`}
-            style={copyFb.state === 'fail' ? { color: 'var(--red)' } : undefined}
+            className={`cc-md-copy${copyFb.state === 'ok' ? ' is-ok' : copyFb.state === 'fail' ? ' is-fail' : ''}`}
             title="复制代码"
             onClick={() => void copyFb.copy(code)}
           >
@@ -765,6 +887,9 @@ function CodeBlock({
             <span>{copyFb.state === 'ok' ? '已复制' : copyFb.state === 'fail' ? '复制失败' : '复制'}</span>
           </button>
         </div>
+        <span className="cc-sr-only" role="status" aria-live="polite">
+          {copyFb.state === 'ok' ? '已复制代码' : copyFb.state === 'fail' ? '复制代码失败' : ''}
+        </span>
       </div>
       <pre className={`cc-md-pre mono ${wrapped ? 'is-wrapped' : ''}`}>
         {isDiff ? (
@@ -786,26 +911,26 @@ function CodeBlock({
         ) : (
           <CodeHighlight code={displayedText} lang={lang} />
         )}
-        {collapsed ? (
-          <button
-            type="button"
-            className="cc-md-collapsed-hint"
-            style={{ display: 'block', width: '100%', border: 0, background: 'transparent', cursor: 'pointer', textAlign: 'center' }}
-            onClick={() => setFolded(false)}
-          >
-            … 点击展开其余 {codeLines.length - displayed.length} 行 …
-          </button>
-        ) : isLong ? (
-          <button
-            type="button"
-            className="cc-md-collapsed-hint"
-            style={{ display: 'block', width: '100%', border: 0, background: 'transparent', cursor: 'pointer', textAlign: 'center' }}
-            onClick={() => setFolded(true)}
-          >
-            收起代码块 ({codeLines.length} 行)
-          </button>
-        ) : null}
       </pre>
+      {effectiveCollapsed ? (
+        <button
+          type="button"
+          className="cc-md-collapsed-hint"
+          aria-expanded={false}
+          onClick={() => setFolded(false)}
+        >
+          … 点击展开其余 {codeLines.length - displayed.length} 行 …
+        </button>
+      ) : isLong ? (
+        <button
+          type="button"
+          className="cc-md-collapsed-hint"
+          aria-expanded={true}
+          onClick={() => setFolded(true)}
+        >
+          收起代码块 ({codeLines.length} 行)
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -859,6 +984,20 @@ function isTableSeparator(line: string): boolean {
   return /^\|?[\s:|-]+\|?$/.test(trimmed);
 }
 
+export function parseTableAlignments(
+  separatorLine: string,
+): Array<'left' | 'center' | 'right' | null> {
+  return parseTableRow(separatorLine).map((cell) => {
+    const trimmed = cell.trim();
+    const left = trimmed.startsWith(':');
+    const right = trimmed.endsWith(':');
+    if (left && right && trimmed.length >= 2) return 'center';
+    if (right) return 'right';
+    if (left) return 'left';
+    return null;
+  });
+}
+
 function stripCommonIndent(lines: string[], maxStrip: number): string[] {
   if (maxStrip <= 0) return lines;
   return lines.map((ln) => {
@@ -875,7 +1014,11 @@ export function MarkdownContent({
   onRunCommandInTerminal,
   resolveLocalImageUrl,
 }: MarkdownContentProps) {
+  const [failedGalleryPaths, setFailedGalleryPaths] = useState<Record<string, true>>({});
   const [galleryExpanded, setGalleryExpanded] = useState(false);
+  useEffect(() => {
+    setFailedGalleryPaths((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [text]);
   if (!text) return null;
 
   const lines = text.replace(/\r\n/g, '\n').split('\n');
@@ -918,14 +1061,14 @@ export function MarkdownContent({
       continue;
     }
 
-    // Fenced code block (```lang [title])
-    const fence = line.match(/^(\s*)```([^\n]*)$/);
-    if (fence) {
-      const { lang, title } = parseCodeFenceHeader(fence[2] || '');
-      const baseIndent = (fence[1] || '').replace(/\t/g, '  ').length;
+    // Fenced code block (```/~~~~ lang [title])
+    const fenceOpen = matchCodeFenceOpen(line);
+    if (fenceOpen) {
+      const { lang, title } = parseCodeFenceHeader(fenceOpen.info);
+      const baseIndent = fenceOpen.indentLen;
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
+      while (i < lines.length && !isCodeFenceClose(lines[i]!, fenceOpen)) {
         codeLines.push(lines[i]!);
         i++;
       }
@@ -966,6 +1109,7 @@ export function MarkdownContent({
     // Markdown Table (header | separator | rows)
     if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]!)) {
       const headers = parseTableRow(line);
+      const alignments = parseTableAlignments(lines[i + 1]!);
       i += 2;
       const rows: string[][] = [];
       while (i < lines.length && lines[i]!.trim() && lines[i]!.includes('|')) {
@@ -978,19 +1122,27 @@ export function MarkdownContent({
           <table className="cc-md-table">
             <thead>
               <tr>
-                {headers.map((h, hi) => (
-                  <th key={hi}>{renderInline(h, `${keyBase}-h-${hi}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}</th>
-                ))}
+                {headers.map((h, hi) => {
+                  const align = alignments[hi] ?? null;
+                  return (
+                    <th key={hi} className={align ? `is-align-${align}` : undefined}>
+                      {renderInline(h, `${keyBase}-h-${hi}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody>
               {rows.map((row, ri) => (
                 <tr key={ri}>
-                  {headers.map((_, ci) => (
-                    <td key={ci}>
-                      {renderInline(row[ci] ?? '', `${keyBase}-r-${ri}-${ci}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}
-                    </td>
-                  ))}
+                  {headers.map((_, ci) => {
+                    const align = alignments[ci] ?? null;
+                    return (
+                      <td key={ci} className={align ? `is-align-${align}` : undefined}>
+                        {renderInline(row[ci] ?? '', `${keyBase}-r-${ri}-${ci}`, onOpenFilePath, onZoomImage, 0, resolveLocalImageUrl)}
+                      </td>
+                    );
+                  })}
                 </tr>
               ))}
             </tbody>
@@ -1056,7 +1208,7 @@ export function MarkdownContent({
     // Callout paragraph starting with 生效提示： / 注意： / 警告： / 提示：
     if (/^(?:生效提示|注意|警告|重要提示)[：:]/.test(line.trim())) {
       const calloutLines: string[] = [];
-      while (i < lines.length && lines[i]!.trim() && !/^\s*```/.test(lines[i]!)) {
+      while (i < lines.length && lines[i]!.trim() && !matchCodeFenceOpen(lines[i]!)) {
         calloutLines.push(lines[i]!.trim());
         i++;
       }
@@ -1102,13 +1254,13 @@ export function MarkdownContent({
         }
 
         // Indented fenced code block belonging to previous list item
-        const indentedFence = curLine.match(/^(\s{2,})```([^\n]*)$/);
-        if (listItems.length > 0 && indentedFence) {
-          const { lang, title } = parseCodeFenceHeader(indentedFence[2] || '');
-          const baseIndent = indentedFence[1]!.replace(/\t/g, '  ').length;
+        const indentedFence = listItems.length > 0 ? matchCodeFenceOpen(curLine, 2) : null;
+        if (indentedFence) {
+          const { lang, title } = parseCodeFenceHeader(indentedFence.info);
+          const baseIndent = indentedFence.indentLen;
           const codeLines: string[] = [];
           i++;
-          while (i < lines.length && !/^\s*```\s*$/.test(lines[i]!)) {
+          while (i < lines.length && !isCodeFenceClose(lines[i]!, indentedFence)) {
             codeLines.push(lines[i]!);
             i++;
           }
@@ -1128,7 +1280,7 @@ export function MarkdownContent({
           !curLine.trim() &&
           listItems.length > 0 &&
           i + 1 < lines.length &&
-          (/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+/.test(lines[i + 1]!) || /^\s{2,}```/.test(lines[i + 1]!))
+          (/^(\s*)(?:([-*•◦▪])|(\d+\.))\s+/.test(lines[i + 1]!) || Boolean(matchCodeFenceOpen(lines[i + 1]!, 2)))
         ) {
           i++;
           continue;
@@ -1137,7 +1289,7 @@ export function MarkdownContent({
         if (
           listItems.length > 0 &&
           /^\s{2,}\S/.test(curLine) &&
-          !/^\s*```/.test(curLine) &&
+          !matchCodeFenceOpen(curLine) &&
           !curLine.includes('|')
         ) {
           // Indented continuation line belonging to previous list item
@@ -1154,7 +1306,7 @@ export function MarkdownContent({
             <div
               key={li}
               className="cc-md-nested-row"
-              style={{ paddingLeft: it.indent * 18 }}
+              style={it.indent > 0 ? ({ '--md-indent-level': it.indent } as CSSProperties) : undefined}
             >
               {it.checked !== undefined ? (
                 <span
@@ -1200,7 +1352,7 @@ export function MarkdownContent({
     while (
       i < lines.length &&
       lines[i]!.trim() &&
-      !/^\s*```/.test(lines[i]!) &&
+      !matchCodeFenceOpen(lines[i]!) &&
       !/^\s*<details(?:\s[^>]*)?>\s*$/i.test(lines[i]!) &&
       !/^(#{1,6})\s+/.test(lines[i]!) &&
       !/^\s*(?:[-*•◦▪]|\d+\.)\s+/.test(lines[i]!) &&
@@ -1227,6 +1379,7 @@ export function MarkdownContent({
 
   const allReferencedImages = resolveLocalImageUrl
     ? extractReferencedLocalImagesAll(text)
+        .filter((item) => !failedGalleryPaths[item.path])
         .map((item) => {
           const url = resolveLocalImageUrl(item.path);
           return url ? { ...item, url } : null;
@@ -1249,6 +1402,11 @@ export function MarkdownContent({
               filePath={img.path}
               onZoomImage={onZoomImage}
               onOpenFilePath={onOpenFilePath}
+              onLoadFailed={() =>
+                setFailedGalleryPaths((prev) =>
+                  prev[img.path] ? prev : { ...prev, [img.path]: true },
+                )
+              }
             />
           ))}
           {hiddenGalleryCount > 0 && (

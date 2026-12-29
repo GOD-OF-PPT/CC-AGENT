@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
 import { isFinePointerDevice, useBackDismiss } from '../../../lib/mobileTouch';
+import { formatShortcutForOs } from '../../../lib/shortcuts';
+import { hasVisibleChildPopover, isTopmostModalContainer } from '../../../lib/useModalFocus';
 
 interface HighlightRegistryLike {
   set(name: string, highlight: unknown): void;
@@ -44,22 +47,68 @@ export function TimelineFindBar({
   const [matchCapped, setMatchCapped] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
 
+  const findBarRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const prevFocusedRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const rangesRef = useRef<Range[]>([]);
+  const activeIdxRef = useRef(0);
+  const lastScannedQueryRef = useRef<string | null>(null);
+  const scanTimerRef = useRef<number | null>(null);
+  const scanFrameRef = useRef<number | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
   const lastFallbackBlockRef = useRef<HTMLElement | null>(null);
 
-  useBackDismiss(open, () => onOpenChange(false), 'timeline-find-bar');
+  useBackDismiss(
+    open,
+    () => {
+      onOpenChangeRef.current(false);
+      return true;
+    },
+    'timeline-find-bar',
+  );
 
   useEffect(() => {
-    if (!open) return;
-    if (isFinePointerDevice()) {
-      const frame = window.requestAnimationFrame(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      });
-      return () => window.cancelAnimationFrame(frame);
+    if (open && !wasOpenRef.current) {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && !findBarRef.current?.contains(active)) {
+        prevFocusedRef.current = active;
+      }
+      wasOpenRef.current = true;
+      if (isFinePointerDevice()) {
+        const raf = window.requestAnimationFrame(() => {
+          inputRef.current?.focus();
+          inputRef.current?.select();
+        });
+        return () => window.cancelAnimationFrame(raf);
+      }
+      return;
     }
-  }, [open]);
+    if (!open && wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const prevFocused = prevFocusedRef.current;
+      prevFocusedRef.current = null;
+      if (
+        prevFocused &&
+        prevFocused.isConnected &&
+        isTopmostModalContainer(containerRef.current)
+      ) {
+        prevFocused.focus();
+      }
+    }
+  }, [open, containerRef]);
+
+  const cancelPendingScan = useCallback(() => {
+    if (scanTimerRef.current !== null) {
+      window.clearTimeout(scanTimerRef.current);
+      scanTimerRef.current = null;
+    }
+    if (scanFrameRef.current !== null) {
+      window.cancelAnimationFrame(scanFrameRef.current);
+      scanFrameRef.current = null;
+    }
+  }, []);
 
   const clearVisualHighlights = useCallback(() => {
     const reg = getCssHighlights();
@@ -73,12 +122,12 @@ export function TimelineFindBar({
     }
   }, []);
 
-  // Intercept Cmd+F / Ctrl+F when focus is inside center pane or body (yielding to active modal dialogs)
+  // Intercept Cmd+F / Ctrl+F when focus is inside center pane or body (yielding to active modal overlays & Cmd+Shift+F)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') {
-        if (document.querySelector('[role="dialog"]')) return;
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        if (!isTopmostModalContainer(containerRef.current)) return;
         const active = document.activeElement;
         if (active?.closest('.cc-composer-input') && (active as HTMLTextAreaElement).value?.length > 160) {
           return;
@@ -90,7 +139,7 @@ export function TimelineFindBar({
           Boolean(active.closest('.cc-center-pane'));
         if (!inCenter) return;
         e.preventDefault();
-        onOpenChange(true);
+        onOpenChangeRef.current(true);
         window.requestAnimationFrame(() => {
           inputRef.current?.focus();
           inputRef.current?.select();
@@ -99,10 +148,34 @@ export function TimelineFindBar({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onOpenChange]);
+  }, [containerRef]);
+
+  // Single capture-phase Escape listener while open (prevents double-fire & yields to arms, child popovers, and higher modals)
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      if (
+        hasVisibleChildPopover({
+          exclude: findBarRef.current,
+          extraSelector: '.v3-rewind-confirm-pop, .v3-selection-toolbar, .v3-rail-hover-card',
+        })
+      ) {
+        return;
+      }
+      if (!isTopmostModalContainer(findBarRef.current ?? containerRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onOpenChangeRef.current(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, containerRef]);
 
   const highlightCurrent = useCallback(
-    (idx: number) => {
+    (idx: number, options: { scroll?: boolean } = { scroll: true }) => {
       const ranges = rangesRef.current;
       if (ranges.length === 0) {
         clearVisualHighlights();
@@ -133,51 +206,52 @@ export function TimelineFindBar({
         }
       }
 
-      const targetEl =
-        currentRange.startContainer.nodeType === Node.ELEMENT_NODE
-          ? (currentRange.startContainer as HTMLElement)
-          : currentRange.startContainer.parentElement;
-      targetEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (options.scroll !== false) {
+        const targetEl =
+          currentRange.startContainer.nodeType === Node.ELEMENT_NODE
+            ? (currentRange.startContainer as HTMLElement)
+            : currentRange.startContainer.parentElement;
+        const prefersReducedMotion =
+          typeof window !== 'undefined' &&
+          window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        targetEl?.scrollIntoView({
+          block: 'center',
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      }
     },
     [clearVisualHighlights],
   );
 
-  // Re-scan DOM text nodes whenever query or expanded content changes (debounced 100ms)
-  useEffect(() => {
-    if (!open) {
-      rangesRef.current = [];
-      setMatchCount(0);
-      setMatchCapped(false);
-      setActiveIdx(0);
-      clearVisualHighlights();
-      return;
-    }
+  const runScan = useCallback(
+    (
+      normalizedQuery: string,
+      opts: { scroll: boolean; preserveActiveIdx: boolean; startFromLast?: boolean },
+    ): number => {
+      cancelPendingScan();
+      const root = containerRef.current;
+      if (!root || !normalizedQuery) {
+        rangesRef.current = [];
+        lastScannedQueryRef.current = null;
+        activeIdxRef.current = 0;
+        setMatchCount(0);
+        setMatchCapped(false);
+        setActiveIdx(0);
+        clearVisualHighlights();
+        return 0;
+      }
 
-    const q = query.trim().toLowerCase();
-    if (!q || !containerRef.current) {
-      rangesRef.current = [];
-      setMatchCount(0);
-      setMatchCapped(false);
-      setActiveIdx(0);
-      clearVisualHighlights();
-      return;
-    }
-
-    let frame = 0;
-    const timer = window.setTimeout(() => {
-      frame = window.requestAnimationFrame(() => {
-        const root = containerRef.current;
-        if (!root) return;
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-        const found: Range[] = [];
-        let capped = false;
-        let node = walker.nextNode();
-        while (node) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const found: Range[] = [];
+      let capped = false;
+      let node = walker.nextNode();
+      while (node) {
+        if (!findBarRef.current?.contains(node)) {
           const text = node.textContent ?? '';
           const lower = text.toLowerCase();
           let pos = 0;
           while (pos < lower.length) {
-            const hit = lower.indexOf(q, pos);
+            const hit = lower.indexOf(normalizedQuery, pos);
             if (hit === -1) break;
             if (found.length >= 500) {
               capped = true;
@@ -186,52 +260,105 @@ export function TimelineFindBar({
             try {
               const range = document.createRange();
               range.setStart(node, hit);
-              range.setEnd(node, hit + q.length);
+              range.setEnd(node, hit + normalizedQuery.length);
               found.push(range);
             } catch {
               // ignore invalid range
             }
-            pos = hit + q.length;
+            pos = hit + normalizedQuery.length;
           }
-          if (capped) break;
-          node = walker.nextNode();
         }
-        rangesRef.current = found;
-        setMatchCount(found.length);
-        setMatchCapped(capped);
+        if (capped) break;
+        node = walker.nextNode();
+      }
+
+      rangesRef.current = found;
+      lastScannedQueryRef.current = normalizedQuery;
+      setMatchCount(found.length);
+      setMatchCapped(capped);
+
+      if (found.length === 0) {
+        activeIdxRef.current = 0;
         setActiveIdx(0);
-        highlightCurrent(0);
+        clearVisualHighlights();
+        return 0;
+      }
+
+      const nextIdx = opts.preserveActiveIdx
+        ? Math.min(activeIdxRef.current, found.length - 1)
+        : opts.startFromLast
+          ? found.length - 1
+          : 0;
+      activeIdxRef.current = nextIdx;
+      setActiveIdx(nextIdx);
+      highlightCurrent(nextIdx, { scroll: opts.scroll });
+      return found.length;
+    },
+    [cancelPendingScan, containerRef, clearVisualHighlights, highlightCurrent],
+  );
+
+  // Re-scan DOM text nodes whenever query or expanded content changes (debounced 100ms)
+  useEffect(() => {
+    const q = query.trim().toLowerCase();
+    if (!open || !q || !containerRef.current) {
+      cancelPendingScan();
+      rangesRef.current = [];
+      lastScannedQueryRef.current = null;
+      activeIdxRef.current = 0;
+      setMatchCount(0);
+      setMatchCapped(false);
+      setActiveIdx(0);
+      clearVisualHighlights();
+      return;
+    }
+
+    const isContentOnlyRescan = lastScannedQueryRef.current === q;
+    cancelPendingScan();
+    scanTimerRef.current = window.setTimeout(() => {
+      scanTimerRef.current = null;
+      scanFrameRef.current = window.requestAnimationFrame(() => {
+        scanFrameRef.current = null;
+        runScan(q, {
+          scroll: !isContentOnlyRescan,
+          preserveActiveIdx: isContentOnlyRescan,
+        });
       });
     }, 100);
     return () => {
-      window.clearTimeout(timer);
-      if (frame) window.cancelAnimationFrame(frame);
+      cancelPendingScan();
     };
-  }, [open, query, containerRef, contentVersion, clearVisualHighlights, highlightCurrent]);
+  }, [open, query, containerRef, contentVersion, cancelPendingScan, clearVisualHighlights, runScan]);
 
   // Cleanup on unmount
-  useEffect(() => () => clearVisualHighlights(), [clearVisualHighlights]);
+  useEffect(
+    () => () => {
+      cancelPendingScan();
+      clearVisualHighlights();
+    },
+    [cancelPendingScan, clearVisualHighlights],
+  );
 
   if (!open) return null;
 
   const stepMatch = (delta: number) => {
-    if (matchCount === 0) return;
-    const next = ((activeIdx + delta) % matchCount + matchCount) % matchCount;
+    const total = rangesRef.current.length;
+    if (total === 0) return;
+    const next = ((activeIdxRef.current + delta) % total + total) % total;
+    activeIdxRef.current = next;
     setActiveIdx(next);
-    highlightCurrent(next);
+    highlightCurrent(next, { scroll: true });
   };
+
+  const hasQuery = query.trim().length > 0;
+  const noMatch = hasQuery && matchCount === 0;
 
   return (
     <div
+      ref={findBarRef}
       className="v3-find-bar"
+      data-escape-trap="true"
       role="search"
       aria-label="会话内搜索"
-      onKeyDown={(e) => {
-        if (e.key !== 'Escape' || e.nativeEvent.isComposing || e.keyCode === 229) return;
-        e.preventDefault();
-        e.stopPropagation();
-        onOpenChange(false);
-      }}
     >
       <input
         ref={inputRef}
@@ -240,41 +367,85 @@ export function TimelineFindBar({
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         placeholder="在当前对话中搜索…"
+        aria-label="在当前对话中搜索"
+        enterKeyHint="search"
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === 'Enter') {
             e.preventDefault();
-            stepMatch(e.shiftKey ? -1 : 1);
+            const q = query.trim().toLowerCase();
+            if (!q) return;
+            if (lastScannedQueryRef.current !== q) {
+              runScan(q, {
+                scroll: true,
+                preserveActiveIdx: false,
+                startFromLast: e.shiftKey,
+              });
+            } else {
+              stepMatch(e.shiftKey ? -1 : 1);
+            }
           }
         }}
       />
-      {query.length > 0 && (
-        <button
-          type="button"
-          className="cc-mini-btn"
-          onClick={() => {
-            setQuery('');
-            inputRef.current?.focus();
-          }}
-          title="清空搜索词"
-          aria-label="清空搜索词"
+      <div className="v3-find-controls">
+        <span
+          className={`v3-find-count mono${noMatch ? ' is-no-match' : ''}`}
+          aria-live="polite"
+          title={matchCapped ? '匹配数量超过 500 处，仅高亮前 500 处' : undefined}
         >
-          清空
-        </button>
-      )}
-      <span
-        className="v3-find-count mono"
-        aria-live="polite"
-        style={query.trim() && matchCount === 0 ? { color: 'var(--red)' } : undefined}
-        title={matchCapped ? '匹配数量超过 500 处，仅高亮前 500 处' : undefined}
-      >
-        {matchCount > 0
-          ? `${activeIdx + 1}/${matchCapped ? '500+' : matchCount}`
-          : query.trim()
-            ? '无匹配'
-            : '0/0'}
-      </span>
-      {query.trim() && !matchCount && canLoadEarlier && (
+          {matchCount > 0
+            ? `${activeIdx + 1}/${matchCapped ? '500+' : matchCount}`
+            : hasQuery
+              ? '无匹配'
+              : '0/0'}
+        </span>
+        <div className="v3-find-actions">
+          {query.length > 0 && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => {
+                setQuery('');
+                inputRef.current?.focus();
+              }}
+              title="清空搜索词"
+              aria-label="清空搜索词"
+            >
+              清空
+            </button>
+          )}
+          <button
+            type="button"
+            className="cc-mini-btn"
+            disabled={matchCount === 0}
+            onClick={() => stepMatch(-1)}
+            title={`上一个匹配 (${formatShortcutForOs('⇧⏎')})`}
+            aria-label="上一个匹配"
+          >
+            ↑
+          </button>
+          <button
+            type="button"
+            className="cc-mini-btn"
+            disabled={matchCount === 0}
+            onClick={() => stepMatch(1)}
+            title={`下一个匹配 (${formatShortcutForOs('⏎')})`}
+            aria-label="下一个匹配"
+          >
+            ↓
+          </button>
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={() => onOpenChangeRef.current(false)}
+            title="关闭搜索 (Esc)"
+            aria-label="关闭搜索"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+      {noMatch && canLoadEarlier && onLoadEarlier && (
         <button
           type="button"
           className="cc-mini-btn v3-find-earlier"
@@ -284,35 +455,6 @@ export function TimelineFindBar({
           {loadingEarlier ? '加载中…' : '加载更早'}
         </button>
       )}
-      <button
-        type="button"
-        className="cc-mini-btn"
-        disabled={matchCount === 0}
-        onClick={() => stepMatch(-1)}
-        title="上一个匹配 (Shift+Enter)"
-        aria-label="上一个匹配"
-      >
-        ↑
-      </button>
-      <button
-        type="button"
-        className="cc-mini-btn"
-        disabled={matchCount === 0}
-        onClick={() => stepMatch(1)}
-        title="下一个匹配 (Enter)"
-        aria-label="下一个匹配"
-      >
-        ↓
-      </button>
-      <button
-        type="button"
-        className="cc-mini-btn"
-        onClick={() => onOpenChange(false)}
-        title="关闭搜索 (Esc)"
-        aria-label="关闭搜索"
-      >
-        ×
-      </button>
     </div>
   );
 }

@@ -42,6 +42,7 @@ import {
 export interface WorkflowStepDef {
   name: string;
   role?: string;
+  hostId?: string | null;
   harness: HarnessKind;
   channelId?: string | null;
   model: string;
@@ -53,6 +54,7 @@ export interface WorkflowStepDef {
   loopBackToStep?: number;
   maxLoops?: number | null; // null = unlimited (D34)
   fallbacks?: RoleFallbackTarget[];
+  pinnedExecutor?: boolean;
 }
 
 export interface SharedQuotaDecision {
@@ -426,6 +428,15 @@ const BUILTIN_WORKFLOW_TEMPLATES = [
     isBuiltin: true,
   },
 ] as const;
+
+export function getBuiltinWorkflowTemplateSteps(workflowId: string): WorkflowStepDef[] | null {
+  const hit = BUILTIN_WORKFLOW_TEMPLATES.find((t) => t.id === workflowId);
+  if (!hit) return null;
+  return hit.stepsJson.map((s) => ({
+    ...s,
+    ...(Array.isArray(s.fallbacks) ? { fallbacks: s.fallbacks.map((f) => ({ ...f })) } : {}),
+  }));
+}
 
 interface ActiveStepTracker {
   workflowRunId: string;
@@ -1362,7 +1373,14 @@ export class WorkflowEngine {
     let firstEffort = first.effort;
     let firstPerm: PermissionLevel = first.permissionLevel;
 
-    if (!stepsAuthoritative && first.role && effectiveTeamTemplateId && !firstChannelId && this.teamService) {
+    if (
+      !stepsAuthoritative &&
+      !first.pinnedExecutor &&
+      first.role &&
+      effectiveTeamTemplateId &&
+      !firstChannelId &&
+      this.teamService
+    ) {
       const resolved = await this.teamService.resolveRoleExecutor(
         proj.hostId,
         effectiveTeamTemplateId,
@@ -1689,7 +1707,7 @@ export class WorkflowEngine {
       targetHarness = ch.carrierHarness as HarnessKind;
     } else if (!hasExplicitOverride) {
       const stepsAuthoritative = ref?.stepsAuthoritative === true;
-      if (!stepsAuthoritative && step.role && task.teamTemplateId && this.teamService) {
+      if (!stepsAuthoritative && !step.pinnedExecutor && step.role && task.teamTemplateId && this.teamService) {
         const resolved = await this.teamService.resolveRoleExecutor(task.hostId, task.teamTemplateId, step.role);
         targetHarness = resolved.harness;
         targetChannelId = resolved.channelId ?? null;
@@ -1854,7 +1872,14 @@ export class WorkflowEngine {
     let chosenEffort = overrideExecutor?.effort ?? step.effort;
     let chosenPerm: PermissionLevel = step.permissionLevel;
     if (!overrideExecutor) {
-      if (!stepsAuthoritative && step.role && task.teamTemplateId && !chosenChannelId && this.teamService) {
+      if (
+        !stepsAuthoritative &&
+        !step.pinnedExecutor &&
+        step.role &&
+        task.teamTemplateId &&
+        !chosenChannelId &&
+        this.teamService
+      ) {
         const resolved = await this.teamService.resolveRoleExecutor(task.hostId, task.teamTemplateId, step.role);
         chosenHarness = resolved.harness;
         chosenChannelId = resolved.channelId ?? null;

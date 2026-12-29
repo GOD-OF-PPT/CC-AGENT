@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   CloseIcon,
   CommandIcon,
@@ -102,7 +102,7 @@ export function parsePaletteQueryMode(
 type JumpEntry =
   | { kind: 'thread'; key: string; item: UnifiedSessionItem }
   | { kind: 'file'; key: string; path: string; line?: number }
-  | { kind: 'action'; key: string; label: string; hint: string; run: () => void }
+  | { kind: 'action'; key: string; label: string; hint: string; transfersFocus?: boolean; run: () => void }
   | { kind: 'create'; key: string; prompt: string; run: () => void };
 
 const MODE_ORDER: JumpPaletteMode[] = ['all', 'files', 'commands'];
@@ -149,30 +149,56 @@ export function JumpPaletteModal({
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const prevFocusedRef = useRef<HTMLElement | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
+  const skipRestoreFocusRef = useRef(false);
+  const unifiedSessionsRef = useRef(unifiedSessions);
+  unifiedSessionsRef.current = unifiedSessions;
 
   useBackDismiss(open, onClose, 'jump-palette');
 
   useEffect(() => {
-    if (open) {
-      prevFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      setMode(initialMode);
-      setFrozenThreads(rankThreadsForJumpPalette(unifiedSessions));
-      setQuery('');
-      setFileHits([]);
-      setFileSearchError(null);
-      setSelectedIdx(0);
-      // Avoid surprising Android soft-keyboard popups / detached iOS focus on touch devices
-      if (isFinePointerDevice()) {
-        window.setTimeout(() => inputRef.current?.focus(), 10);
-      }
-      return () => {
-        const opener = prevFocusedRef.current;
-        if (opener && opener.isConnected) {
-          window.requestAnimationFrame(() => opener.focus());
-        }
-      };
-    }
+    if (!open) return;
+    setMode(initialMode);
   }, [open, initialMode]);
+
+  useEffect(() => {
+    if (!open) return;
+    skipRestoreFocusRef.current = false;
+    prevFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setFrozenThreads(rankThreadsForJumpPalette(unifiedSessionsRef.current));
+    setQuery('');
+    setFileHits([]);
+    setFileSearchError(null);
+    setSelectedIdx(0);
+    // Avoid surprising Android soft-keyboard popups / detached iOS focus on touch devices
+    if (isFinePointerDevice()) {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+      }
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        inputRef.current?.focus();
+      }, 10);
+    }
+    return () => {
+      if (focusTimerRef.current !== null) {
+        window.clearTimeout(focusTimerRef.current);
+        focusTimerRef.current = null;
+      }
+      const opener = prevFocusedRef.current;
+      const skipRestore = skipRestoreFocusRef.current;
+      skipRestoreFocusRef.current = false;
+      if (!skipRestore && opener && opener.isConnected) {
+        const remainingDialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]'));
+        const blockedByOtherDialog =
+          remainingDialogs.length > 0 &&
+          !remainingDialogs.some((d) => d.contains(opener) && isTopmostModalContainer(d));
+        if (!blockedByOtherDialog) {
+          opener.focus();
+        }
+      }
+    };
+  }, [open]);
 
   const { effectiveMode, cleanQuery } = useMemo(
     () => parsePaletteQueryMode(query, mode),
@@ -263,31 +289,31 @@ export function JumpPaletteModal({
 
     const allActions: JumpEntry[] = [
       ...(onNewThreadInContext
-        ? [{ kind: 'action' as const, key: 'act:new-ctx', label: '+ 新建会话（独立弹窗）', hint: '⌘⇧O', run: onNewThreadInContext }]
-        : [{ kind: 'action' as const, key: 'act:new', label: '+ 新建会话（独立弹窗）', hint: '新建会话', run: onOpenNewTask }]),
+        ? [{ kind: 'action' as const, key: 'act:new-ctx', label: '+ 新建会话（独立弹窗）', hint: '⌘⇧O', transfersFocus: true, run: onNewThreadInContext }]
+        : [{ kind: 'action' as const, key: 'act:new', label: '+ 新建会话（独立弹窗）', hint: '新建会话', transfersFocus: true, run: onOpenNewTask }]),
       ...(onOpenAddProject
-        ? [{ kind: 'action' as const, key: 'act:new-project', label: '+ 新建项目（浏览目录 / 扫描 / GitHub 克隆）', hint: '新建项目', run: onOpenAddProject }]
+        ? [{ kind: 'action' as const, key: 'act:new-project', label: '+ 新建项目（浏览目录 / 扫描 / GitHub 克隆）', hint: '新建项目', transfersFocus: true, run: onOpenAddProject }]
         : []),
       ...(onOpenFeedbackModal
-        ? [{ kind: 'action' as const, key: 'act:feedback-modal', label: '提交使用反馈与截图 · 启动 CC-AGENT 自优化', hint: '反馈', run: onOpenFeedbackModal }]
+        ? [{ kind: 'action' as const, key: 'act:feedback-modal', label: '提交使用反馈与截图 · 启动 CC-AGENT 自优化', hint: '反馈', transfersFocus: true, run: onOpenFeedbackModal }]
         : []),
       ...(onOpenResidentFeedback
-        ? [{ kind: 'action' as const, key: 'act:resident-feedback', label: '问题反馈 · 打开常驻自进化会话（修复 + /learn）', hint: '/feedback', run: onOpenResidentFeedback }]
+        ? [{ kind: 'action' as const, key: 'act:resident-feedback', label: '问题反馈 · 打开常驻自进化会话（修复 + /learn）', hint: '/feedback', transfersFocus: true, run: onOpenResidentFeedback }]
         : []),
       ...(onToggleSidebar
         ? [{ kind: 'action' as const, key: 'act:sidebar', label: '展开 / 收起左侧会话栏', hint: '⌘B', run: onToggleSidebar }]
         : []),
       ...(onToggleInspector
-        ? [{ kind: 'action' as const, key: 'act:inspector', label: '展开 / 收起右侧检查器面板', hint: '⌘\\', run: onToggleInspector }]
+        ? [{ kind: 'action' as const, key: 'act:inspector', label: '展开 / 收起右侧检查器面板', hint: '⌘\\', transfersFocus: true, run: onToggleInspector }]
         : []),
       ...(onOpenDiffInspector
-        ? [{ kind: 'action' as const, key: 'act:diff', label: '展开右侧代码 Diff 检视', hint: 'Diff', run: onOpenDiffInspector }]
+        ? [{ kind: 'action' as const, key: 'act:diff', label: '展开右侧代码 Diff 检视', hint: 'Diff', transfersFocus: true, run: onOpenDiffInspector }]
         : []),
       ...(onOpenTerminal
-        ? [{ kind: 'action' as const, key: 'act:terminal', label: '展开 / 收起宿主机终端', hint: '⌃J / ⌘⇧J', run: onOpenTerminal }]
+        ? [{ kind: 'action' as const, key: 'act:terminal', label: '展开 / 收起宿主机终端', hint: '⌃J / ⌘⇧J', transfersFocus: true, run: onOpenTerminal }]
         : []),
       ...(onOpenShortcutsHelp
-        ? [{ kind: 'action' as const, key: 'act:shortcuts', label: '打开快捷键与触发器速查表', hint: '⌘/', run: onOpenShortcutsHelp }]
+        ? [{ kind: 'action' as const, key: 'act:shortcuts', label: '打开快捷键与触发器速查表', hint: '⌘/', transfersFocus: true, run: onOpenShortcutsHelp }]
         : []),
       ...(onSetTimelineMode
         ? [
@@ -298,12 +324,12 @@ export function JumpPaletteModal({
       ...(onRefreshModelsAndQuotas
         ? [{ kind: 'action' as const, key: 'act:refresh-mq', label: '刷新宿主机实时模型与配额', hint: '同步', run: onRefreshModelsAndQuotas }]
         : []),
-      { kind: 'action', key: 'act:board', label: '打开 7 列任务看板', hint: '二级视图', run: () => onOpenSecondaryView('board') },
-      { kind: 'action', key: 'act:auto', label: '打开定时自动化与用量', hint: '二级视图', run: () => onOpenSecondaryView('automations') },
-      { kind: 'action', key: 'act:wf', label: '打开多步骤工作流', hint: '二级视图', run: () => onOpenSecondaryView('workflows') },
-      { kind: 'action', key: 'act:subscriptions', label: '打开 5h / 周订阅额度与 TPS 看板', hint: '额度看板', run: () => onOpenSecondaryView('subscriptions') },
-      { kind: 'action', key: 'act:usage', label: '打开 Token 多维用量统计看板', hint: '用量分析', run: () => onOpenSecondaryView('usage') },
-      { kind: 'action', key: 'act:settings', label: '打开设置与宿主机弹窗', hint: '⌘,', run: onOpenSettings },
+      { kind: 'action', key: 'act:board', label: '打开 7 列任务看板', hint: '二级视图', transfersFocus: true, run: () => onOpenSecondaryView('board') },
+      { kind: 'action', key: 'act:auto', label: '打开定时自动化与用量', hint: '二级视图', transfersFocus: true, run: () => onOpenSecondaryView('automations') },
+      { kind: 'action', key: 'act:wf', label: '打开多步骤工作流', hint: '二级视图', transfersFocus: true, run: () => onOpenSecondaryView('workflows') },
+      { kind: 'action', key: 'act:subscriptions', label: '打开 5h / 周订阅额度与 TPS 看板', hint: '额度看板', transfersFocus: true, run: () => onOpenSecondaryView('subscriptions') },
+      { kind: 'action', key: 'act:usage', label: '打开 Token 多维用量统计看板', hint: '用量分析', transfersFocus: true, run: () => onOpenSecondaryView('usage') },
+      { kind: 'action', key: 'act:settings', label: '打开设置与宿主机弹窗', hint: '⌘,', transfersFocus: true, run: onOpenSettings },
       { kind: 'action', key: 'act:theme', label: '切换深色 / 浅色明暗模式', hint: '外观', run: onToggleTheme },
       ...(onToggleThemePreset
         ? [
@@ -346,7 +372,9 @@ export function JumpPaletteModal({
     const matchedActions: JumpEntry[] =
       effectiveMode === 'commands' || effectiveMode === 'all'
         ? allActions.filter(
-            (a) => a.kind === 'action' && (!q || `${a.label} ${a.hint}`.toLowerCase().includes(q)),
+            (a) =>
+              a.kind === 'action' &&
+              (!q || `${a.label} ${a.hint} ${formatShortcutForOs(a.hint)}`.toLowerCase().includes(q)),
           )
         : [];
 
@@ -381,6 +409,8 @@ export function JumpPaletteModal({
     fileHits,
     parsedFileQuery.line,
     onOpenNewTask,
+    onOpenFeedbackModal,
+    onOpenResidentFeedback,
     onOpenAddProject,
     onNewThreadInContext,
     onToggleSidebar,
@@ -412,6 +442,7 @@ export function JumpPaletteModal({
   function executeEntry(entry: JumpEntry | undefined) {
     if (!entry) return;
     if (entry.kind === 'thread') {
+      skipRestoreFocusRef.current = true;
       onSelectSession(
         entry.item.kind === 'task'
           ? { kind: 'task', id: entry.item.id }
@@ -419,13 +450,32 @@ export function JumpPaletteModal({
       );
       onClose();
     } else if (entry.kind === 'file') {
+      skipRestoreFocusRef.current = true;
       onClose();
       onOpenWorkspaceFile?.(entry.path, entry.line);
+    } else if (entry.kind === 'create') {
+      skipRestoreFocusRef.current = true;
+      onClose();
+      entry.run();
     } else {
+      if (entry.transfersFocus) {
+        skipRestoreFocusRef.current = true;
+      }
       onClose();
       entry.run();
     }
   }
+
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const selectedIdxRef = useRef(selectedIdx);
+  selectedIdxRef.current = selectedIdx;
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const executeEntryRef = useRef(executeEntry);
+  executeEntryRef.current = executeEntry;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
@@ -435,7 +485,12 @@ export function JumpPaletteModal({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        if (queryRef.current) {
+          setQuery('');
+          inputRef.current?.focus();
+          return;
+        }
+        onCloseRef.current();
         return;
       }
       if (e.key === 'Tab') {
@@ -449,29 +504,30 @@ export function JumpPaletteModal({
         });
         return;
       }
+      const currentEntries = entriesRef.current;
       if ((e.metaKey || e.ctrlKey) && e.key >= '1' && e.key <= '6') {
         const idx = Number(e.key) - 1;
-        const target = entries[idx];
+        const target = currentEntries[idx];
         if (target) {
           e.preventDefault();
-          executeEntry(target);
+          executeEntryRef.current(target);
         }
         return;
       }
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setSelectedIdx((i) => (entries.length > 0 ? (i + 1) % entries.length : 0));
+        setSelectedIdx((i) => (currentEntries.length > 0 ? (i + 1) % currentEntries.length : 0));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setSelectedIdx((i) => (entries.length > 0 ? (i - 1 + entries.length) % entries.length : 0));
+        setSelectedIdx((i) => (currentEntries.length > 0 ? (i - 1 + currentEntries.length) % currentEntries.length : 0));
       } else if (e.key === 'Enter') {
         e.preventDefault();
-        executeEntry(entries[selectedIdx]);
+        executeEntryRef.current(currentEntries[selectedIdxRef.current]);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, entries, selectedIdx]);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -511,6 +567,7 @@ export function JumpPaletteModal({
           <input
             ref={inputRef}
             role="combobox"
+            aria-label="搜索会话、文件或命令"
             aria-expanded="true"
             aria-autocomplete="list"
             aria-controls="cc-jump-listbox"
@@ -755,7 +812,7 @@ export function JumpPaletteModal({
                       以「{entry.prompt.slice(0, 42)}
                       {entry.prompt.length > 42 ? '…' : ''}」新建会话
                     </span>
-                    <span className="v3-kbd">⏎</span>
+                    <span className="v3-kbd">{formatShortcutForOs('⏎')}</span>
                   </button>
                 );
               } else {
@@ -786,10 +843,14 @@ export function JumpPaletteModal({
                 );
               }
               return (
-                <div key={entry.key}>
-                  {showSectionHead && <div className="v3-jump-section-head">{sectionLabel}</div>}
+                <Fragment key={entry.key}>
+                  {showSectionHead && (
+                    <div className="v3-jump-section-head" role="presentation">
+                      {sectionLabel}
+                    </div>
+                  )}
                   {rowNode}
-                </div>
+                </Fragment>
               );
             })
           )}

@@ -1,20 +1,23 @@
 import { createWSFrame, type PtyOutputEvent } from '@cc-agent/protocol';
 import { FitAddon } from '@xterm/addon-fit';
-import { Terminal } from '@xterm/xterm';
+import { Terminal, type ITheme } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CopyIcon, FolderIcon, PlayIcon, RefreshIcon, TerminalIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, DisabledHint, StatusDot, StudioSelect } from '../../components/ui/primitives';
-import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm } from '../../components/ui/ConfirmArm';
 import type { HostItem } from '../../lib/api';
 import {
+  attachTouchScrollGuard,
   isFinePointerDevice,
   useBackDismiss,
   useIsMobileTouch,
   VISUAL_VIEWPORT_EVENT,
 } from '../../lib/mobileTouch';
-import { useCopyFeedback } from '../../lib/shortcuts';
+import { formatShortcutForOs, useCopyFeedback } from '../../lib/shortcuts';
 import type { ThemePreset } from '../../lib/theme';
+import { formatUiError } from '../../lib/uiError';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR } from '../../lib/useModalFocus';
 import type { CloudWSClient } from '../../lib/ws';
 
 export interface TerminalViewProps {
@@ -58,43 +61,221 @@ function base64ToBytes(b64: string): Uint8Array | null {
   }
 }
 
-function resolveXtermTheme(theme: 'dark' | 'light', themePreset: ThemePreset) {
-  if (themePreset === 'monochrome') {
-    return theme === 'light'
-      ? {
-          background: '#f7f7f8',
-          foreground: '#0a0a0a',
-          cursor: '#0a0a0a',
-          selectionBackground: 'rgba(10, 10, 10, 0.14)',
-        }
-      : {
-          background: '#0a0a0a',
-          foreground: '#e4e4e7',
-          cursor: '#fafafa',
-          selectionBackground: 'rgba(250, 250, 250, 0.18)',
-        };
+const XTERM_THEMES: Record<ThemePreset, Record<'light' | 'dark', ITheme>> = {
+  song_zen: {
+    light: {
+      background: '#efeee6',
+      foreground: '#1a1a17',
+      cursor: '#3a6661',
+      cursorAccent: '#efeee6',
+      selectionBackground: 'rgba(58, 102, 97, 0.22)',
+      selectionInactiveBackground: 'rgba(58, 102, 97, 0.12)',
+      black: '#1a1a17',
+      red: '#a42b22',
+      green: '#245c44',
+      yellow: '#7a520e',
+      blue: '#23536b',
+      magenta: '#6b3872',
+      cyan: '#1f5c59',
+      white: '#54564f',
+      brightBlack: '#52544d',
+      brightRed: '#b82e24',
+      brightGreen: '#1e6b4a',
+      brightYellow: '#8a5a08',
+      brightBlue: '#1f5e7a',
+      brightMagenta: '#7c3f85',
+      brightCyan: '#1b6965',
+      brightWhite: '#363832',
+    },
+    dark: {
+      background: '#0b0d12',
+      foreground: '#dcdad5',
+      cursor: '#6e7bf2',
+      cursorAccent: '#0b0d12',
+      selectionBackground: 'rgba(110, 123, 242, 0.30)',
+      selectionInactiveBackground: 'rgba(110, 123, 242, 0.16)',
+      black: '#232733',
+      red: '#fb7185',
+      green: '#34d399',
+      yellow: '#fbbf24',
+      blue: '#818cf8',
+      magenta: '#c084fc',
+      cyan: '#38bdf8',
+      white: '#dcdad5',
+      brightBlack: '#8e93a1',
+      brightRed: '#fda4af',
+      brightGreen: '#6ee7b7',
+      brightYellow: '#fcd34d',
+      brightBlue: '#a5b4fc',
+      brightMagenta: '#d8b4fe',
+      brightCyan: '#7dd3fc',
+      brightWhite: '#f6f5f2',
+    },
+  },
+  classic: {
+    light: {
+      background: '#efe6d3',
+      foreground: '#1a140e',
+      cursor: '#9a6b21',
+      cursorAccent: '#efe6d3',
+      selectionBackground: 'rgba(154, 107, 33, 0.22)',
+      selectionInactiveBackground: 'rgba(154, 107, 33, 0.12)',
+      black: '#1a140e',
+      red: '#9c2b21',
+      green: '#24583f',
+      yellow: '#7a4b0b',
+      blue: '#214f5e',
+      magenta: '#5e3870',
+      cyan: '#1b5759',
+      white: '#544535',
+      brightBlack: '#594938',
+      brightRed: '#ad3226',
+      brightGreen: '#1e6343',
+      brightYellow: '#87510a',
+      brightBlue: '#1f5a6d',
+      brightMagenta: '#703d85',
+      brightCyan: '#196365',
+      brightWhite: '#362b20',
+    },
+    dark: {
+      background: '#0d0c0a',
+      foreground: '#e5dfd4',
+      cursor: '#d49b4b',
+      cursorAccent: '#0d0c0a',
+      selectionBackground: 'rgba(212, 155, 75, 0.30)',
+      selectionInactiveBackground: 'rgba(212, 155, 75, 0.16)',
+      black: '#26221c',
+      red: '#f87171',
+      green: '#4ade80',
+      yellow: '#e6b45a',
+      blue: '#7aa7c7',
+      magenta: '#d29ce0',
+      cyan: '#56c2bd',
+      white: '#e5dfd4',
+      brightBlack: '#9c9181',
+      brightRed: '#fca5a5',
+      brightGreen: '#86efac',
+      brightYellow: '#f5cc7a',
+      brightBlue: '#9ec4df',
+      brightMagenta: '#e5b8f0',
+      brightCyan: '#7fdad5',
+      brightWhite: '#faf6ec',
+    },
+  },
+  monochrome: {
+    light: {
+      background: '#f7f7f8',
+      foreground: '#0a0a0a',
+      cursor: '#0a0a0a',
+      cursorAccent: '#f7f7f8',
+      selectionBackground: 'rgba(10, 10, 10, 0.16)',
+      selectionInactiveBackground: 'rgba(10, 10, 10, 0.09)',
+      black: '#0a0a0a',
+      red: '#b0183a',
+      green: '#146e36',
+      yellow: '#8a4c08',
+      blue: '#1d4ed8',
+      magenta: '#7e22ce',
+      cyan: '#0e6478',
+      white: '#52525b',
+      brightBlack: '#52525b',
+      brightRed: '#be123c',
+      brightGreen: '#15803d',
+      brightYellow: '#9a5408',
+      brightBlue: '#2563eb',
+      brightMagenta: '#9333ea',
+      brightCyan: '#0d748a',
+      brightWhite: '#262626',
+    },
+    dark: {
+      background: '#0a0a0a',
+      foreground: '#e4e4e7',
+      cursor: '#fafafa',
+      cursorAccent: '#0a0a0a',
+      selectionBackground: 'rgba(250, 250, 250, 0.22)',
+      selectionInactiveBackground: 'rgba(250, 250, 250, 0.12)',
+      black: '#27272a',
+      red: '#fb7185',
+      green: '#4ade80',
+      yellow: '#fbbf24',
+      blue: '#7db4ff',
+      magenta: '#d09bff',
+      cyan: '#38d3e8',
+      white: '#e4e4e7',
+      brightBlack: '#94949f',
+      brightRed: '#fda4af',
+      brightGreen: '#86efac',
+      brightYellow: '#fde047',
+      brightBlue: '#a8ccff',
+      brightMagenta: '#e3c0ff',
+      brightCyan: '#7ee6f5',
+      brightWhite: '#fafafa',
+    },
+  },
+};
+
+export function resolveXtermTheme(theme: 'dark' | 'light', themePreset: ThemePreset): ITheme {
+  const presetPalettes = XTERM_THEMES[themePreset] ?? XTERM_THEMES.song_zen;
+  return presetPalettes[theme === 'light' ? 'light' : 'dark'];
+}
+
+const HIGHER_OVERLAY_SELECTOR = [
+  '[role="dialog"][aria-modal="true"]',
+  '.v3-modal-backdrop',
+  '.v3-confirm-modal-backdrop',
+  '.v3-approval-sheet-backdrop',
+  '.v3-takeover-backdrop',
+  '.v3-switch-preflight-backdrop',
+  '.cc-ap-backdrop',
+  '.v3-jump-backdrop',
+  '.v3-shortcuts-backdrop',
+  '.v3-text-modal-backdrop',
+  '.cc-lightbox-backdrop',
+  '.cc-feedback-backdrop',
+  '.cc-feedback-lightbox',
+  '.v4-quota-info-sheet-backdrop',
+  '.v5-mobile-control-sheet',
+  '.v3-mobile-sheet-backdrop',
+  '.v3-model-sheet-backdrop',
+].join(', ');
+
+function isElementVisible(el: Element | null): boolean {
+  if (!el || !(el instanceof HTMLElement) || !el.isConnected) return false;
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hidden) return false;
+    const style = window.getComputedStyle(cur);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    cur = cur.parentElement;
   }
-  if (theme === 'light') {
-    return themePreset === 'song_zen'
-      ? {
-          background: '#efeee6',
-          foreground: '#1a1a17',
-          cursor: '#3a6661',
-          selectionBackground: 'rgba(58, 102, 97, 0.20)',
-        }
-      : {
-          background: '#eae2cc',
-          foreground: '#1e1915',
-          cursor: '#b83b2b',
-          selectionBackground: 'rgba(184, 59, 43, 0.20)',
-        };
+  return true;
+}
+
+function isTerminalShellVisible(shellEl: HTMLElement | null): boolean {
+  return isElementVisible(shellEl);
+}
+
+function isTerminalFullscreenBlockedByHigherOverlay(shellEl: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false;
+  const overlays = Array.from(document.querySelectorAll<HTMLElement>(HIGHER_OVERLAY_SELECTOR));
+  for (const overlay of overlays) {
+    if (shellEl && (overlay === shellEl || shellEl.contains(overlay) || overlay.contains(shellEl))) {
+      continue;
+    }
+    if (isElementVisible(overlay)) {
+      return true;
+    }
   }
-  return {
-    background: '#0b0d12',
-    foreground: '#dcdad5',
-    cursor: '#6e7bf2',
-    selectionBackground: 'rgba(110, 123, 242, 0.28)',
-  };
+  const active = document.activeElement instanceof Element ? document.activeElement : null;
+  const activeTrap = active?.closest('[data-escape-trap="true"]') ?? null;
+  if (
+    activeTrap &&
+    (!shellEl || (activeTrap !== shellEl && !shellEl.contains(activeTrap) && !activeTrap.contains(shellEl))) &&
+    isElementVisible(activeTrap)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 const MOBILE_KEYS: ReadonlyArray<{ label: string; ariaLabel: string; seq: string }> = [
@@ -144,6 +325,8 @@ export function TerminalView({
   onQuoteSelection,
   compact = false,
 }: TerminalViewProps) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const fullscreenBtnRef = useRef<HTMLButtonElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -164,7 +347,76 @@ export function TerminalView({
   const reopenConfirm = useConfirmArm(3500);
   const copyFeedback = useCopyFeedback(1600);
 
-  useBackDismiss(fullscreen, () => setFullscreen(false), 'terminal-fullscreen');
+  const restoreFullscreenFocus = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      if (fullscreenBtnRef.current?.isConnected) {
+        fullscreenBtnRef.current.focus();
+      }
+    });
+  }, []);
+
+  useBackDismiss(
+    fullscreen,
+    () => {
+      if (
+        !isTerminalShellVisible(shellRef.current) ||
+        isTerminalFullscreenBlockedByHigherOverlay(shellRef.current)
+      ) {
+        return false;
+      }
+      if (reopenConfirm.armed || disconnectConfirm.armed) {
+        reopenConfirm.disarm();
+        disconnectConfirm.disarm();
+        return false;
+      }
+      if (pendingHostSwitchId) {
+        setPendingHostSwitchId(null);
+        return false;
+      }
+      setFullscreen(false);
+      restoreFullscreenFocus();
+      return true;
+    },
+    'terminal-fullscreen',
+  );
+
+  useEffect(() => {
+    if (!fullscreen || !shellRef.current) return;
+    return attachTouchScrollGuard(shellRef.current, {
+      horizontalScrollSelectors: ['.v3-terminal-quick-row', '.v3-terminal-keys-row'],
+      verticalScrollSelectors: ['.xterm-viewport', '.v3-terminal-cmd-preview', '.v3-terminal-empty-overlay'],
+    });
+  }, [fullscreen]);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const shell = shellRef.current;
+    if (!isTerminalShellVisible(shell)) {
+      setFullscreen(false);
+      return;
+    }
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(() => {
+      if (!isTerminalShellVisible(shellRef.current)) {
+        setFullscreen(false);
+      }
+    });
+    let cur: HTMLElement | null = shell;
+    while (cur) {
+      observer.observe(cur, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }
+    return () => observer.disconnect();
+  }, [fullscreen]);
+
+  useEffect(() => {
+    if (ptyState === 'closed' || ptyState === 'disconnected') {
+      setPendingHostSwitchId(null);
+      reopenConfirm.disarm();
+      disconnectConfirm.disarm();
+    }
+  }, [ptyState, reopenConfirm.disarm, disconnectConfirm.disarm]);
 
   const activeHosts = hosts.filter((h) => !h.revokedAt);
   const targetHost = activeHosts.find((h) => h.id === selectedHostId) ?? activeHosts[0] ?? null;
@@ -422,8 +674,20 @@ export function TerminalView({
         }
       });
 
-      const sendResize = () => {
-        if (disposed || !safeFit(fitAddon, containerRef.current) || !term) return;
+      let pendingScrollToBottom = false;
+
+      const isNearBottom = (t: Terminal | null): boolean => {
+        const buf = t?.buffer?.active;
+        return !buf || buf.viewportY >= Math.max(0, buf.baseY - 2);
+      };
+
+      const sendResize = (forceScrollBottom = false) => {
+        if (disposed || !term) return;
+        const wasNearBottom = forceScrollBottom || isNearBottom(term);
+        if (!safeFit(fitAddon, containerRef.current)) return;
+        if (wasNearBottom) {
+          term.scrollToBottom();
+        }
         const curWs = wsRef.current;
         const hostId = openedHostIdRef.current ?? targetHostRef.current?.id ?? null;
         if (curWs && activePtyIdRef.current && hostId) {
@@ -438,25 +702,26 @@ export function TerminalView({
         }
       };
 
-      const debouncedSyncFit = () => {
+      const debouncedSyncFit = (preserveBottom = false) => {
+        if (preserveBottom) {
+          pendingScrollToBottom = true;
+        }
         if (resizeDebounceTimer !== null) window.clearTimeout(resizeDebounceTimer);
         resizeDebounceTimer = window.setTimeout(() => {
           resizeDebounceTimer = null;
-          sendResize();
+          const shouldScroll = pendingScrollToBottom;
+          pendingScrollToBottom = false;
+          sendResize(shouldScroll);
         }, 90);
       };
 
       fitRafId = window.requestAnimationFrame(() => sendResize());
-      resizeObs = new ResizeObserver(debouncedSyncFit);
+      resizeObs = new ResizeObserver(() => debouncedSyncFit(false));
       resizeObs.observe(el);
 
       onVisualViewportChange = () => {
-        const buf = term?.buffer?.active;
-        const nearBottom = !buf || buf.viewportY >= Math.max(0, buf.baseY - 2);
-        debouncedSyncFit();
-        if (nearBottom) {
-          term?.scrollToBottom();
-        }
+        const wasNearBottom = isNearBottom(term);
+        debouncedSyncFit(wasNearBottom);
       };
       window.addEventListener(VISUAL_VIEWPORT_EVENT, onVisualViewportChange);
     });
@@ -472,6 +737,18 @@ export function TerminalView({
       }
       dataDisposable?.dispose();
       resizeObs?.disconnect();
+      const dyingPtyId = activePtyIdRef.current;
+      const dyingHostId = openedHostIdRef.current ?? targetHostRef.current?.id ?? null;
+      if (dyingPtyId && dyingHostId && wsRef.current) {
+        wsRef.current.send(
+          createWSFrame('pty.close', {
+            ptyId: dyingPtyId,
+            hostId: dyingHostId,
+          }),
+        );
+      }
+      activePtyIdRef.current = null;
+      openedHostIdRef.current = null;
       const dyingTerm = term;
       if (termRef.current === dyingTerm) termRef.current = null;
       if (fitRef.current === fitAddon) fitRef.current = null;
@@ -515,7 +792,10 @@ export function TerminalView({
       }
       if (ev.error) {
         termRef.current?.writeln(`\r\n\x1b[31m[PTY error] ${ev.error}\x1b[0m`);
-        setStatusNote({ tone: 'error', text: ev.error });
+        setStatusNote({
+          tone: 'error',
+          text: formatUiError(new Error(ev.error), '远程终端发生异常，请检查宿主机连接后重试'),
+        });
       }
       if (ev.closed) {
         const code = typeof ev.exitCode === 'number' ? ev.exitCode : null;
@@ -537,19 +817,32 @@ export function TerminalView({
   }, [ws, clearConnectTimer]);
 
   useEffect(() => {
+    if (!fullscreen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape' && fullscreen) {
-        const active = document.activeElement instanceof Element ? document.activeElement : null;
-        if (active?.closest('.xterm') && !e.shiftKey) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.key !== 'Escape') return;
+      if (!isTerminalShellVisible(shellRef.current)) return;
+      if (hasActiveConfirmArm()) return;
+      if (isTerminalFullscreenBlockedByHigherOverlay(shellRef.current)) return;
+      const hasVisibleChildPopover = Array.from(
+        document.querySelectorAll<HTMLElement>(CHILD_DISMISSIBLE_POPOVER_SELECTOR),
+      ).some((pop) => isElementVisible(pop));
+      if (hasVisibleChildPopover) return;
+      const active = document.activeElement instanceof Element ? document.activeElement : null;
+      if (active?.closest('.xterm') && !e.shiftKey) return;
+      if (pendingHostSwitchId) {
         e.preventDefault();
         e.stopPropagation();
-        setFullscreen(false);
+        setPendingHostSwitchId(null);
+        return;
       }
+      e.preventDefault();
+      e.stopPropagation();
+      setFullscreen(false);
+      restoreFullscreenFocus();
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [fullscreen]);
+  }, [fullscreen, pendingHostSwitchId, restoreFullscreenFocus]);
 
   const isPtyUsable = ptyState === 'open' || ptyState === 'connecting';
   const cwdDrifted = Boolean(
@@ -598,8 +891,15 @@ export function TerminalView({
 
   async function handlePasteFromClipboard() {
     if (!isPtyUsable) return;
+    if (!window.isSecureContext || typeof navigator.clipboard?.readText !== 'function') {
+      setStatusNote({
+        tone: 'amber',
+        text: '当前页面非安全上下文或浏览器不支持剪贴板读取，请直接使用系统粘贴或长按终端区粘贴。',
+      });
+      return;
+    }
     try {
-      const text = await navigator.clipboard?.readText?.();
+      const text = await navigator.clipboard.readText();
       if (text) {
         sendInputText(text);
       } else {
@@ -649,40 +949,22 @@ export function TerminalView({
               : '已关闭'
             : '未连接';
 
+  const xtermTheme = resolveXtermTheme(theme, themePreset);
+  const fullscreenExitShortcut = formatShortcutForOs('⇧Esc');
+
   return (
     <div
-      className={`v3-terminal-shell ${fullscreen ? 'is-fullscreen' : ''}`}
-      style={
-        fullscreen
-          ? {
-              position: 'fixed',
-              inset: 0,
-              zIndex: 125,
-              background: 'var(--bg)',
-              height: 'var(--vvh, 100dvh)',
-              paddingTop: 'max(14px, env(safe-area-inset-top, 0px))',
-              paddingRight: 'max(14px, env(safe-area-inset-right, 0px))',
-              paddingBottom: 'max(14px, env(safe-area-inset-bottom, 0px))',
-              paddingLeft: 'max(14px, env(safe-area-inset-left, 0px))',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-            }
-          : {
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              height: compact ? '100%' : 'calc(var(--vvh, 100dvh) - 96px)',
-              minHeight: 0,
-            }
-      }
+      ref={shellRef}
+      className={`v3-terminal-shell${compact ? ' is-compact' : ''}${fullscreen ? ' is-fullscreen' : ''}`}
+      data-escape-trap={fullscreen ? 'true' : undefined}
     >
       <div className="v3-terminal-header">
         <div className="v3-terminal-header-left">
           <TerminalIcon size={14} />
           <StudioSelect
             variant="inline"
-            style={{ maxWidth: 165 }}
+            className="v3-terminal-host-select"
+            disabled={activeHosts.length === 0}
             value={targetHost?.id ?? ''}
             onChange={(nextHostId) => {
               if (nextHostId === targetHost?.id) return;
@@ -739,15 +1021,15 @@ export function TerminalView({
               {disconnectConfirm.armed ? '确认断开？' : '断开'}
             </Button>
           )}
-          <Button
+          <button
+            ref={fullscreenBtnRef}
             type="button"
-            size="sm"
-            variant="ghost"
-            data-tip={fullscreen ? '退出全屏（在终端内按 Shift+Esc）' : '全屏终端'}
+            className="cc-btn cc-btn-ghost cc-btn-sm"
+            data-tip={fullscreen ? `退出全屏（在终端内按 ${fullscreenExitShortcut}）` : '全屏终端'}
             onClick={() => setFullscreen((v) => !v)}
           >
             {fullscreen ? '退出全屏' : '全屏'}
-          </Button>
+          </button>
         </div>
       </div>
 
@@ -755,7 +1037,7 @@ export function TerminalView({
         <Banner
           tone="amber"
           action={
-            <div style={{ display: 'inline-flex', gap: 6 }}>
+            <div className="v3-terminal-banner-actions">
               <Button
                 type="button"
                 size="sm"
@@ -788,16 +1070,18 @@ export function TerminalView({
         </span>
         <button
           type="button"
-          className="cc-mini-btn"
+          className={`cc-mini-btn v3-terminal-copy-btn${copyFeedback.state === 'ok' ? ' is-ok' : copyFeedback.state === 'fail' ? ' is-fail' : ''}`}
           aria-label="复制终端输出"
           onClick={() => void handleCopyTerminalOutput()}
         >
-          <CopyIcon size={11} />{' '}
-          {copyFeedback.state === 'ok'
-            ? '已复制'
-            : copyFeedback.state === 'fail'
-              ? '复制失败'
-              : '复制'}
+          <CopyIcon size={11} />
+          <span>
+            {copyFeedback.state === 'ok'
+              ? '已复制'
+              : copyFeedback.state === 'fail'
+                ? '复制失败'
+                : '复制'}
+          </span>
         </button>
         {onQuoteSelection && (
           <button
@@ -909,13 +1193,60 @@ export function TerminalView({
         </Banner>
       )}
 
-      <div
-        ref={containerRef}
-        className="v3-terminal-stage"
-        style={{
-          background: resolveXtermTheme(theme, themePreset).background,
-        }}
-      />
+      <div className="v3-terminal-stage-wrap">
+        <div
+          ref={containerRef}
+          className="v3-terminal-stage"
+          style={{
+            background: xtermTheme.background,
+          }}
+        />
+        {ptyState === 'idle' && (
+          <div className="v3-terminal-empty-overlay" role="status" aria-live="polite">
+            <div className="v3-terminal-empty-card">
+              <div className="v3-terminal-empty-title">
+                <TerminalIcon size={15} />
+                <strong>
+                  {!targetHost
+                    ? '暂无已配对宿主机'
+                    : !wsConnected
+                      ? '云端实时连接未就绪'
+                      : !targetHost.online
+                        ? `宿主机 ${targetHost.name} 当前离线`
+                        : '远程交互终端已就绪'}
+                </strong>
+              </div>
+              <p className="v3-terminal-empty-desc">
+                {!targetHost
+                  ? '请先在「设置 → 宿主机」完成配对后再打开远程终端。'
+                  : !wsConnected
+                    ? '正在等待 WebSocket 实时通道重连，恢复后即可启动远程终端。'
+                    : !targetHost.online
+                      ? '请确认宿主机 cc-host 进程在线后再启动远程终端。'
+                      : '将直接在宿主机真实工作目录中打开交互式 Shell，支持全屏与快捷命令。'}
+              </p>
+              {targetHost && (
+                <div className="v3-terminal-empty-meta mono">
+                  <span>
+                    {targetHost.name} ({targetHost.os}/{targetHost.arch})
+                  </span>
+                  <span>{resolvedCwd || '宿主机默认目录'}</span>
+                </div>
+              )}
+              {!startDisabledReason && (
+                <div className="v3-terminal-empty-actions">
+                  <Button type="button" size="sm" variant="primary" onClick={() => openNewPty()}>
+                    启动远程终端
+                  </Button>
+                </div>
+              )}
+              <div className="v3-terminal-empty-hint">
+                全屏内按 <span className="mono">{fullscreenExitShortcut}</span> 退出全屏，Esc 直接发送给远端 Shell
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Quick project commands + touch control key toolbar */}
       <div className="v3-terminal-footer">
@@ -933,7 +1264,7 @@ export function TerminalView({
           ))}
         </div>
 
-        <div className="v3-terminal-keys-row" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }} aria-label="终端快捷控制键">
+        <div className="v3-terminal-keys-row" aria-label="终端快捷控制键">
           {isTouch &&
             MOBILE_KEYS.map((k) => (
               <Button
@@ -942,7 +1273,9 @@ export function TerminalView({
                 size="sm"
                 aria-label={k.ariaLabel}
                 disabled={!isPtyUsable}
-                onPointerDown={(e) => e.preventDefault()}
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse') e.preventDefault();
+                }}
                 onClick={() => {
                   sendInputText(k.seq);
                   if (isFinePointerDevice()) termRef.current?.focus();
@@ -956,7 +1289,9 @@ export function TerminalView({
               type="button"
               size="sm"
               disabled={!isPtyUsable}
-              onPointerDown={(e) => e.preventDefault()}
+              onPointerDown={(e) => {
+                if (e.pointerType === 'mouse') e.preventDefault();
+              }}
               onClick={() => void handlePasteFromClipboard()}
             >
               粘贴
@@ -965,7 +1300,9 @@ export function TerminalView({
           <Button
             type="button"
             size="sm"
-            onPointerDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => {
+              if (e.pointerType === 'mouse') e.preventDefault();
+            }}
             onClick={() => {
               termRef.current?.clear();
               if (isFinePointerDevice()) termRef.current?.focus();

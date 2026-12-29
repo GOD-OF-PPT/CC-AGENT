@@ -5,6 +5,7 @@ import {
   AlertCircleIcon,
   ArrowUpIcon,
   CheckIcon,
+  CloseIcon,
   CopyIcon,
   GitForkIcon,
   MoreHorizontalIcon,
@@ -12,7 +13,7 @@ import {
   RewindIcon,
 } from '../../../components/ui/icons';
 import type { ComposerChipItem, ThreadCheckpointItem } from '../../../lib/api';
-import { useConfirmArm } from '../../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm } from '../../../components/ui/ConfirmArm';
 import {
   attachTouchScrollGuard,
   isFinePointerDevice,
@@ -21,6 +22,7 @@ import {
 } from '../../../lib/mobileTouch';
 import { useCopyFeedback } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
+import { hasVisibleChildPopover, isTopmostModalContainer } from '../../../lib/useModalFocus';
 import type { DayAwareTime } from './timelineFormat';
 
 export function findPrecedingCheckpoint(
@@ -79,6 +81,10 @@ export function UserMessageActions({
   const [rewindError, setRewindError] = useState<string | null>(null);
   const [busyMode, setBusyMode] = useState<'chat' | 'files' | null>(null);
   const busy = busyMode !== null;
+  const mountedRef = useRef(true);
+  const rewindInFlightRef = useRef(false);
+  const blockIdRef = useRef(blockId);
+  blockIdRef.current = blockId;
   const disabledHintTimerRef = useRef<number | null>(null);
   const rewindWrapRef = useRef<HTMLDivElement | null>(null);
   const rewindTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -90,18 +96,36 @@ export function UserMessageActions({
     maxHeight: number;
   } | null>(null);
 
-  useBackDismiss(confirmOpen, () => {
-    if (!busy) setConfirmOpen(false);
-  }, 'message-rewind-confirm');
+  useBackDismiss(
+    confirmOpen,
+    () => {
+      if (busy || rewindInFlightRef.current) return false;
+      setConfirmOpen(false);
+      return true;
+    },
+    'message-rewind-confirm',
+  );
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       if (disabledHintTimerRef.current !== null) {
         window.clearTimeout(disabledHintTimerRef.current);
+        disabledHintTimerRef.current = null;
       }
-    },
-    [],
-  );
+    };
+  }, []);
+
+  useEffect(() => {
+    setConfirmOpen(false);
+    setDisabledHint(null);
+    setRewindError(null);
+    if (disabledHintTimerRef.current !== null) {
+      window.clearTimeout(disabledHintTimerRef.current);
+      disabledHintTimerRef.current = null;
+    }
+  }, [blockId]);
 
   useLayoutEffect(() => {
     if ((!confirmOpen && !disabledHint) || !rewindWrapRef.current || typeof window === 'undefined') {
@@ -140,7 +164,7 @@ export function UserMessageActions({
       window.removeEventListener(VISUAL_VIEWPORT_EVENT, update);
       window.removeEventListener('scroll', update, true);
     };
-  }, [confirmOpen, disabledHint]);
+  }, [confirmOpen, disabledHint, rewindError]);
 
   useEffect(() => {
     if (!confirmOpen && !disabledHint) return;
@@ -153,16 +177,18 @@ export function UserMessageActions({
           })
         : null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (confirmOpen && !busy) {
-          setConfirmOpen(false);
-          window.requestAnimationFrame(() => rewindTriggerRef.current?.focus());
-        }
-        if (disabledHint) setDisabledHint(null);
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      if (hasVisibleChildPopover({ exclude: rewindPopRef.current })) return;
+      if (!isTopmostModalContainer(rewindPopRef.current ?? rewindWrapRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (confirmOpen && !busy && !rewindInFlightRef.current) {
+        setConfirmOpen(false);
+        window.requestAnimationFrame(() => rewindTriggerRef.current?.focus());
       }
+      if (disabledHint) setDisabledHint(null);
     };
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
@@ -171,7 +197,7 @@ export function UserMessageActions({
         !rewindWrapRef.current.contains(target) &&
         (!rewindPopRef.current || !rewindPopRef.current.contains(target))
       ) {
-        if (confirmOpen && !busy) setConfirmOpen(false);
+        if (confirmOpen && !busy && !rewindInFlightRef.current) setConfirmOpen(false);
         if (disabledHint) setDisabledHint(null);
       }
     };
@@ -190,23 +216,32 @@ export function UserMessageActions({
 
   const targetCp = isTaskMode ? findPrecedingCheckpoint(checkpoints, timestamp) : null;
   const rewindDisabled = isRunning || !targetCp || busy;
-  const rewindTitle = isRunning
-    ? '任务运行中，请先中断后再回退'
-    : !targetCp
-      ? '首条消息或旧版 host 无前置检查点，可改用 Fork'
-      : `回退至检查点 #${targetCp.turnSeq}（${targetCp.label || '快照'}）并填回输入框重编`;
+  const rewindTitle = busy
+    ? '正在回退检查点…'
+    : isRunning
+      ? '任务运行中，请先中断后再回退'
+      : !targetCp
+        ? '首条消息或旧版 host 无前置检查点，可改用 Fork'
+        : `回退至检查点 #${targetCp.turnSeq}（${targetCp.label || '快照'}）并填回输入框重编`;
 
   async function runRewind(restoreFiles: boolean) {
-    if (!targetCp || !onRewindAndEdit || busy) return;
+    if (!targetCp || !onRewindAndEdit || busy || rewindInFlightRef.current) return;
+    rewindInFlightRef.current = true;
+    const capturedBlockId = blockId;
     setBusyMode(restoreFiles ? 'files' : 'chat');
     setRewindError(null);
     try {
       await onRewindAndEdit(targetCp.turnSeq, restoreFiles, { text, chips });
+      if (!mountedRef.current || blockIdRef.current !== capturedBlockId) return;
       setConfirmOpen(false);
     } catch (err) {
+      if (!mountedRef.current || blockIdRef.current !== capturedBlockId) return;
       setRewindError(formatUiError(err, '回退检查点失败，请稍后重试'));
     } finally {
-      setBusyMode(null);
+      rewindInFlightRef.current = false;
+      if (mountedRef.current) {
+        setBusyMode(null);
+      }
     }
   }
 
@@ -215,7 +250,7 @@ export function UserMessageActions({
       {text && (
         <button
           type="button"
-          className={`v3-msg-act-btn v5-icon-act ${copyFeedback.state === 'ok' ? 'is-ok' : copyFeedback.state === 'fail' ? 'is-fail' : ''}`}
+          className={`v3-msg-act-btn v5-icon-act ${copyFeedback.state === 'ok' ? 'is-ok' : copyFeedback.state === 'fail' ? 'is-fail has-arm-label' : ''}`}
           data-tip={
             copyFeedback.state === 'ok'
               ? '已复制'
@@ -268,18 +303,22 @@ export function UserMessageActions({
             type="button"
             className={`v3-msg-act-btn v5-icon-act ${rewindDisabled ? 'is-disabled' : ''}`}
             aria-disabled={rewindDisabled}
+            aria-expanded={confirmOpen}
+            aria-haspopup="dialog"
             data-tip={rewindTitle}
             aria-label="回退重编"
             onClick={(e) => {
               e.stopPropagation();
+              if (busy || rewindInFlightRef.current) return;
               if (rewindDisabled) {
+                setConfirmOpen(false);
                 setDisabledHint(rewindTitle);
                 if (disabledHintTimerRef.current !== null) {
                   window.clearTimeout(disabledHintTimerRef.current);
                 }
                 disabledHintTimerRef.current = window.setTimeout(() => {
-                  setDisabledHint(null);
                   disabledHintTimerRef.current = null;
+                  if (mountedRef.current) setDisabledHint(null);
                 }, 2800);
                 return;
               }
@@ -290,7 +329,8 @@ export function UserMessageActions({
           >
             <RewindIcon size={13} />
           </button>
-          {disabledHint &&
+          {!confirmOpen &&
+            disabledHint &&
             typeof document !== 'undefined' &&
             createPortal(
               <div
@@ -342,7 +382,7 @@ export function UserMessageActions({
                   <div className="v3-rewind-confirm-note">「对话 + 文件」会覆盖该检查点之后工作区中未提交的文件改动</div>
                 )}
                 {rewindError && (
-                  <div className="v3-tool-err-inline" role="alert" style={{ marginTop: 4 }}>
+                  <div className="v3-tool-err-inline v3-rewind-error" role="alert">
                     {rewindError}
                   </div>
                 )}
@@ -417,18 +457,86 @@ export function AssistantMessageActions({
   const [forkError, setForkError] = useState<string | null>(null);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const forkConfirm = useConfirmArm(3500);
+  const mountedRef = useRef(true);
+  const forkInFlightRef = useRef(false);
+  const blockIdRef = useRef(blockId);
+  blockIdRef.current = blockId;
+  const actionsRootRef = useRef<HTMLDivElement | null>(null);
+  const mobileMoreTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const disarmFork = forkConfirm.disarm;
+  useEffect(() => {
+    setMobileMoreOpen(false);
+    setForkError(null);
+    disarmFork();
+  }, [blockId, disarmFork]);
+
+  useEffect(() => {
+    if (!isMobileTouch) {
+      setMobileMoreOpen(false);
+      disarmFork();
+    }
+  }, [isMobileTouch, disarmFork]);
+
+  useEffect(() => {
+    if (!mobileMoreOpen && isMobileTouch) {
+      disarmFork();
+    }
+  }, [mobileMoreOpen, isMobileTouch, disarmFork]);
+
+  useEffect(() => {
+    if (!mobileMoreOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      if (hasActiveConfirmArm()) return;
+      if (
+        hasVisibleChildPopover({
+          exclude: actionsRootRef.current,
+          extraSelector: '.v3-rewind-confirm-pop',
+        })
+      ) {
+        return;
+      }
+      if (!isTopmostModalContainer(actionsRootRef.current)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setMobileMoreOpen(false);
+      window.requestAnimationFrame(() => mobileMoreTriggerRef.current?.focus());
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && actionsRootRef.current?.contains(target)) return;
+      setMobileMoreOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, [mobileMoreOpen]);
 
   const showSecondaryInline = !isMobileTouch || mobileMoreOpen;
+  const keepActionsOpen = Boolean(mobileMoreOpen || forking || forkConfirm.armed || forkError);
 
   return (
     <div
-      className={`v3-msg-actions assistant v5-icon-actions ${isLatest ? 'always-visible' : ''} ${isRevealed ? 'is-revealed' : ''}`}
+      ref={actionsRootRef}
+      className={`v3-msg-actions assistant v5-icon-actions${isLatest ? ' always-visible' : ''}${isRevealed ? ' is-revealed' : ''}${keepActionsOpen ? ' open' : ''}${forkError ? ' has-fork-error' : ''}`}
     >
       <div className="v5-msg-act-group">
         {text && (
           <button
             type="button"
-            className={`v3-msg-act-btn v5-icon-act ${copyFeedback.state === 'ok' ? 'is-ok' : copyFeedback.state === 'fail' ? 'is-fail' : ''}`}
+            className={`v3-msg-act-btn v5-icon-act ${copyFeedback.state === 'ok' ? 'is-ok' : copyFeedback.state === 'fail' ? 'is-fail has-arm-label' : ''}`}
             data-tip={
               copyFeedback.state === 'ok'
                 ? '已复制'
@@ -477,21 +585,29 @@ export function AssistantMessageActions({
         {showSecondaryInline && isTaskMode && onForkFromEvent && (
           <button
             type="button"
-            className={`v3-msg-act-btn v5-icon-act ${forkConfirm.armed ? 'v3-inline-confirm-danger has-arm-label' : ''}`}
+            className={`v3-msg-act-btn v5-icon-act ${forkConfirm.armed ? 'v3-inline-confirm-danger has-arm-label' : forking ? 'has-arm-label' : ''}`}
             disabled={forking}
             data-tip={forking ? '正在分叉新会话…' : '从此条回复分叉新会话'}
             aria-label="从此条回复分叉出独立 Worktree 新会话"
             onClick={(e) => {
               e.stopPropagation();
+              if (forkInFlightRef.current) return;
               const runFork = async () => {
+                if (forkInFlightRef.current) return;
+                forkInFlightRef.current = true;
+                const capturedBlockId = blockId;
                 setForking(true);
                 setForkError(null);
                 try {
-                  await onForkFromEvent(blockId);
+                  await onForkFromEvent(capturedBlockId);
                 } catch (err) {
+                  if (!mountedRef.current || blockIdRef.current !== capturedBlockId) return;
                   setForkError(formatUiError(err, '分叉会话失败，请重试'));
                 } finally {
-                  setForking(false);
+                  forkInFlightRef.current = false;
+                  if (mountedRef.current) {
+                    setForking(false);
+                  }
                 }
               };
               if (!isFinePointerDevice()) {
@@ -525,6 +641,7 @@ export function AssistantMessageActions({
         )}
         {isMobileTouch && (
           <button
+            ref={mobileMoreTriggerRef}
             type="button"
             className={`v3-msg-act-btn v5-icon-act ${mobileMoreOpen ? 'active' : ''}`}
             aria-expanded={mobileMoreOpen}
@@ -539,8 +656,19 @@ export function AssistantMessageActions({
         )}
       </div>
       {forkError && (
-        <span className="v3-tool-err-inline" role="alert" style={{ fontSize: 11 }}>
-          {forkError}
+        <span className="v3-tool-err-inline v3-msg-fork-error" role="alert">
+          <span className="v3-msg-fork-error-text">{forkError}</span>
+          <button
+            type="button"
+            className="v3-msg-fork-error-close"
+            aria-label="关闭分叉错误提示"
+            onClick={(e) => {
+              e.stopPropagation();
+              setForkError(null);
+            }}
+          >
+            <CloseIcon size={11} />
+          </button>
         </span>
       )}
       {(turnDuration || turnTps || dayTime) && (

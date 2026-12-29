@@ -1,5 +1,5 @@
 import type { GitDiffFile, HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { highlightCodeHtml } from '../../components/ui/CodeHighlight';
 import {
   ArrowLeftIcon,
@@ -29,7 +29,8 @@ import { Badge, Banner, Button, HarnessBadge, StatePanel, StatusDot, StudioSelec
 import { EFFORT_LABELS } from '../../lib/modelCatalog';
 import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { CHILD_DISMISSIBLE_POPOVER_SELECTOR } from '../../lib/useModalFocus';
-import { copyTextToClipboard, isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
+import { isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
+import { formatShortcutForOs, useCopyFeedback } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import {
   externalApi,
@@ -285,6 +286,62 @@ export function splitHighlightedHtmlLines(html: string): string[] {
 
 const DEFAULT_DIFF_VISIBLE_LINES = 300;
 
+const DOCK_BLOCKING_OVERLAY_SELECTOR = [
+  '.v3-modal-backdrop',
+  '.v3-approval-sheet-backdrop',
+  '.v3-confirm-modal-backdrop',
+  '.v3-takeover-backdrop',
+  '.v3-switch-preflight-backdrop',
+  '.cc-ap-backdrop',
+  '.v3-jump-backdrop',
+  '.v3-shortcuts-backdrop',
+  '.v3-text-modal-backdrop',
+  '.cc-lightbox-backdrop',
+  '.cc-feedback-lightbox',
+  '.cc-feedback-backdrop',
+  '.v4-quota-info-sheet-backdrop',
+  '.v5-mobile-control-sheet',
+  '.v3-stash-popover.is-mobile-sheet',
+  '.v3-mobile-sheet-backdrop',
+  '.v3-model-sheet-backdrop',
+  '[role="dialog"][aria-modal="true"]',
+].join(', ');
+
+function isDockBlockedByHigherOverlay(ownTrapEl?: HTMLElement | null): boolean {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return false;
+  const overlays = Array.from(document.querySelectorAll<HTMLElement>(DOCK_BLOCKING_OVERLAY_SELECTOR));
+  for (const el of overlays) {
+    if (el.getAttribute('aria-hidden') === 'true') continue;
+    const style = window.getComputedStyle(el);
+    if (style.display !== 'none' && style.visibility !== 'hidden') {
+      return true;
+    }
+  }
+  const active = document.activeElement;
+  const activeTrap = active instanceof Element ? active.closest('[data-escape-trap="true"]') : null;
+  if (activeTrap) {
+    if (!ownTrapEl || (activeTrap !== ownTrapEl && !ownTrapEl.contains(activeTrap))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeSubEntries(items: ProjectFileEntry[], reqSub: string): ProjectFileEntry[] {
+  const cleanSub = reqSub.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const prefix = cleanSub ? `${cleanSub}/` : '';
+  return items.map((item) => {
+    const norm = item.path.replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!prefix) {
+      return norm === item.path ? item : { ...item, path: norm };
+    }
+    if (norm.startsWith(prefix)) {
+      return norm === item.path ? item : { ...item, path: norm };
+    }
+    return { ...item, path: `${prefix}${norm.replace(/^\/+/, '')}` };
+  });
+}
+
 export interface RightInspectorDockProps {
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
@@ -426,6 +483,7 @@ export function RightInspectorDock({
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [fileFilter, setFileFilter] = useState('');
+  const [fileFilterFocused, setFileFilterFocused] = useState(false);
   const [remoteSearchEntries, setRemoteSearchEntries] = useState<ProjectFileEntry[] | null>(null);
   const [remoteSearching, setRemoteSearching] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
@@ -441,7 +499,7 @@ export function RightInspectorDock({
   const [fileError, setFileError] = useState<string | null>(null);
   const [renderMd, setRenderMd] = useState(true);
   const [codeWrap, setCodeWrap] = useState(true);
-  const [copied, setCopied] = useState(false);
+  const fileCopy = useCopyFeedback(1600);
   const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
   const [codeSelectRange, setCodeSelectRange] = useState<{
@@ -451,9 +509,12 @@ export function RightInspectorDock({
   } | null>(null);
   const fileCodePreRef = useRef<HTMLPreElement | null>(null);
   const dirReqSeqRef = useRef(0);
+  const dirLoadedScopeRef = useRef<string | null>(null);
   const fileReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
   const diffActionSeqRef = useRef(0);
+  const artActionSeqRef = useRef(0);
+  const artBusyRef = useRef(false);
   const inFlightDiffScopeRef = useRef<string | null>(null);
   const diffLoadedScopeKeyRef = useRef<string | null>(null);
   const diffFilesRef = useRef<GitDiffFile[]>([]);
@@ -461,6 +522,14 @@ export function RightInspectorDock({
   const pendingCommentIdsRef = useRef<Record<string, boolean>>({});
   const onDiffStatsChangeRef = useRef(onDiffStatsChange);
   onDiffStatsChangeRef.current = onDiffStatsChange;
+
+  const targetKind = target.kind;
+  const targetTaskId = target.kind === 'task' ? target.task.id : null;
+  const targetWorktreePath = target.kind === 'task' ? (target.task.worktreePath ?? '') : '';
+  const targetProjectId = target.project?.id ?? null;
+  const targetProjectRepoPath = target.project?.repoPath ?? '';
+  const targetExtId = target.kind === 'external' ? target.session.id : null;
+  const targetExtCwd = target.kind === 'external' ? (target.session.cwd ?? '') : '';
 
   // Persistent terminal mount flag (keeps live PTY across tab switches)
   const [terminalMounted, setTerminalMounted] = useState(() => activeTab === 'terminal');
@@ -493,12 +562,15 @@ export function RightInspectorDock({
   const [diffActionError, setDiffActionError] = useState<string | null>(null);
   const [hideNoiseFiles, setHideNoiseFiles] = useState(false);
   const [diffFileQuery, setDiffFileQuery] = useState('');
+  const [diffFileQueryFocused, setDiffFileQueryFocused] = useState(false);
   const [viewedFiles, setViewedFiles] = useState<Record<string, boolean>>({});
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [expandedDiffLines, setExpandedDiffLines] = useState<Record<string, boolean>>({});
   const mergeConfirm = useConfirmArm(3500);
+  const draftCancelConfirm = useConfirmArm(3000);
   const deleteNoteConfirm = useKeyedConfirmArm(3500);
   const diffCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const draftBoxRef = useRef<HTMLDivElement | null>(null);
   const [draftRange, setDraftRange] = useState<{
     filePath: string;
     startLine: number;
@@ -521,6 +593,14 @@ export function RightInspectorDock({
   const [rewindOpen, setRewindOpen] = useState(false);
   const [gitMenuOpen, setGitMenuOpen] = useState(false);
   const gitMenuRef = useRef<HTMLDivElement | null>(null);
+  const gitMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const gitMenuPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [gitMenuFixedPos, setGitMenuFixedPos] = useState<{
+    top: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
+  const rewindConfirmRef = useRef<HTMLDivElement | null>(null);
   const [confirmRewindTarget, setConfirmRewindTarget] = useState<ThreadCheckpointItem | null>(null);
   const [rewindRestoreFiles, setRewindRestoreFiles] = useState(false);
 
@@ -590,24 +670,74 @@ export function RightInspectorDock({
   const restoreGitMenuFocusRef = useRef(false);
 
   useEffect(() => {
+    if (hidden || activeTab !== 'files') {
+      setFileFilterFocused(false);
+    }
+  }, [hidden, activeTab]);
+
+  useEffect(() => {
+    if (hidden || activeTab !== 'diff') {
+      setGitMenuOpen(false);
+      setDiffFileQueryFocused(false);
+      mergeConfirm.disarm();
+    }
+  }, [hidden, activeTab, mergeConfirm.disarm]);
+
+  useEffect(() => {
+    if (hidden || activeTab !== 'diff' || !rewindOpen) {
+      if (!diffActionBusyRef.current) {
+        setConfirmRewindTarget(null);
+      }
+    }
+  }, [hidden, activeTab, rewindOpen]);
+
+  useEffect(() => {
     if (!gitMenuOpen) {
       mergeConfirm.disarm();
-      return;
+      setGitMenuFixedPos(null);
     }
+  }, [gitMenuOpen, mergeConfirm.disarm]);
+
+  useBackDismiss(
+    !hidden && activeTab === 'diff' && gitMenuOpen,
+    () => {
+      setGitMenuOpen(false);
+      mergeConfirm.disarm();
+      return true;
+    },
+    'dock-git-menu',
+  );
+
+  useEffect(() => {
+    if (!gitMenuOpen || hidden || activeTab !== 'diff') return;
     restoreGitMenuFocusRef.current = false;
     const prevFocused =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+    const firstEnabledItem = gitMenuPopoverRef.current?.querySelector<HTMLButtonElement>(
+      '[role="menuitem"]:not(:disabled)',
+    );
+    firstEnabledItem?.focus();
+
     const onDown = (e: PointerEvent) => {
       if (gitMenuRef.current && gitMenuRef.current.contains(e.target as Node)) return;
       restoreGitMenuFocusRef.current = false;
       setGitMenuOpen(false);
     };
+    const onFocusIn = (e: FocusEvent) => {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (!targetEl) return;
+      if (targetEl.closest(DOCK_BLOCKING_OVERLAY_SELECTOR)) {
+        restoreGitMenuFocusRef.current = false;
+        setGitMenuOpen(false);
+        mergeConfirm.disarm();
+      }
+    };
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
-        if (hasActiveConfirmArm()) return;
+        if (hasActiveConfirmArm() || isDockBlockedByHigherOverlay(gitMenuRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
         restoreGitMenuFocusRef.current = true;
@@ -615,22 +745,81 @@ export function RightInspectorDock({
       }
     };
     document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('focusin', onFocusIn, true);
     window.addEventListener('keydown', onKeyCapture, true);
     return () => {
       document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('focusin', onFocusIn, true);
       window.removeEventListener('keydown', onKeyCapture, true);
       if (restoreGitMenuFocusRef.current && prevFocused && prevFocused.isConnected) {
         prevFocused.focus();
       }
     };
-  }, [gitMenuOpen, mergeConfirm.disarm]);
+  }, [gitMenuOpen, hidden, activeTab, mergeConfirm.disarm]);
+
+  useLayoutEffect(() => {
+    if (hidden || activeTab !== 'diff' || !gitMenuOpen) return;
+    const computePos = () => {
+      const btn = gitMenuBtnRef.current;
+      const pop = gitMenuPopoverRef.current;
+      if (!btn || !pop) return;
+      const btnRect = btn.getBoundingClientRect();
+      if (btnRect.width === 0 && btnRect.height === 0) {
+        setGitMenuFixedPos(null);
+        return;
+      }
+      const vv = window.visualViewport;
+      const vvLeft = vv?.offsetLeft ?? 0;
+      const vvTop = vv?.offsetTop ?? 0;
+      const vvWidth = vv?.width ?? window.innerWidth;
+      const vvHeight = vv?.height ?? window.innerHeight;
+      const popRect = pop.getBoundingClientRect();
+      const popW = Math.min(Math.max(popRect.width || 184, 176), Math.max(160, vvWidth - 16));
+      const popH = popRect.height || 220;
+      const left = Math.max(vvLeft + 8, Math.min(btnRect.right - popW, vvLeft + vvWidth - popW - 8));
+      const spaceBelow = vvTop + vvHeight - btnRect.bottom - 12;
+      const spaceAbove = btnRect.top - vvTop - 12;
+      if (spaceBelow < popH && spaceAbove > spaceBelow) {
+        const clampedH = Math.max(120, Math.floor(spaceAbove));
+        const top = Math.max(vvTop + 8, btnRect.top - Math.min(popH, clampedH) - 4);
+        setGitMenuFixedPos({ top, left, maxHeight: clampedH });
+      } else {
+        const clampedH = Math.max(120, Math.floor(spaceBelow));
+        setGitMenuFixedPos({ top: btnRect.bottom + 4, left, maxHeight: clampedH });
+      }
+    };
+    computePos();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', computePos);
+    window.addEventListener('scroll', computePos, true);
+    vv?.addEventListener('resize', computePos);
+    vv?.addEventListener('scroll', computePos);
+    return () => {
+      window.removeEventListener('resize', computePos);
+      window.removeEventListener('scroll', computePos, true);
+      vv?.removeEventListener('resize', computePos);
+      vv?.removeEventListener('scroll', computePos);
+    };
+  }, [hidden, activeTab, gitMenuOpen]);
 
   useEffect(() => {
-    if (hidden || activeTab !== 'diff' || !confirmRewindTarget || gitMenuOpen) return;
+    if (!rewindOpen || !confirmRewindTarget || hidden || activeTab !== 'diff') return;
+    const onFocusIn = (e: FocusEvent) => {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      if (!targetEl) return;
+      if (
+        targetEl.closest(DOCK_BLOCKING_OVERLAY_SELECTOR) &&
+        !diffActionBusy &&
+        !diffActionBusyRef.current
+      ) {
+        setConfirmRewindTarget(null);
+      }
+    };
     const onKeyCapture = (e: KeyboardEvent) => {
+      if (gitMenuOpen) return;
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
-        if (hasActiveConfirmArm()) return;
+        if (hasActiveConfirmArm() || isDockBlockedByHigherOverlay(rewindConfirmRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
         if (!diffActionBusy && !diffActionBusyRef.current) {
@@ -638,94 +827,76 @@ export function RightInspectorDock({
         }
       }
     };
+    document.addEventListener('focusin', onFocusIn, true);
     window.addEventListener('keydown', onKeyCapture, true);
-    return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [hidden, activeTab, confirmRewindTarget, gitMenuOpen, diffActionBusy]);
-
-  useEffect(() => {
-    if (
-      hidden ||
-      activeTab !== 'diff' ||
-      !draftRange ||
-      gitMenuOpen ||
-      confirmRewindTarget ||
-      deleteNoteConfirm.armedKey !== null
-    ) {
-      return;
-    }
-    const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        if (hasActiveConfirmArm() || document.querySelector(CHILD_DISMISSIBLE_POPOVER_SELECTOR)) {
-          return;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        if (!diffActionBusy && !diffActionBusyRef.current) {
-          setDraftRange(null);
-          setDraftCommentBody('');
-        }
-      }
+    return () => {
+      document.removeEventListener('focusin', onFocusIn, true);
+      window.removeEventListener('keydown', onKeyCapture, true);
     };
-    window.addEventListener('keydown', onKeyCapture, true);
-    return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [
-    hidden,
-    activeTab,
-    draftRange,
-    gitMenuOpen,
-    confirmRewindTarget,
-    deleteNoteConfirm.armedKey,
-    diffActionBusy,
-  ]);
+  }, [hidden, activeTab, rewindOpen, confirmRewindTarget, gitMenuOpen, diffActionBusy]);
 
   const loadDirectory = useCallback(
     async (nextSubPath: string) => {
       const reqSeq = ++dirReqSeqRef.current;
+      const scopeKey = `${targetKeyRef.current}::${nextSubPath}`;
       setFilesLoading(true);
       setFilesError(null);
       try {
-        if (target.kind === 'task') {
-          if (target.task.worktreePath) {
-            const res = await tasksApi.files(target.task.id);
+        if (targetKind === 'task') {
+          if (targetTaskId && targetWorktreePath) {
+            const res = await tasksApi.files(targetTaskId);
             if (dirReqSeqRef.current !== reqSeq) return;
-            setEntries(Array.isArray(res.items) ? res.items : []);
-            setRootPathLabel(target.task.worktreePath);
-          } else if (target.project) {
-            const res = await projectsApi.files(target.project.id, nextSubPath || undefined);
+            setEntries(normalizeSubEntries(Array.isArray(res.items) ? res.items : [], ''));
+            setRootPathLabel(targetWorktreePath);
+            dirLoadedScopeRef.current = scopeKey;
+          } else if (targetProjectId) {
+            const res = await projectsApi.files(targetProjectId, nextSubPath || undefined);
             if (dirReqSeqRef.current !== reqSeq) return;
-            setEntries(Array.isArray(res.items) ? res.items : []);
-            setRootPathLabel(res.repoPath || target.project.repoPath);
+            setEntries(normalizeSubEntries(Array.isArray(res.items) ? res.items : [], nextSubPath));
+            setRootPathLabel(res.repoPath || targetProjectRepoPath);
+            dirLoadedScopeRef.current = scopeKey;
           } else {
             if (dirReqSeqRef.current !== reqSeq) return;
             setEntries([]);
+            dirLoadedScopeRef.current = scopeKey;
           }
-        } else if (target.kind === 'external') {
-          const res = await externalApi.files(target.session.id, nextSubPath || undefined);
+        } else if (targetKind === 'external' && targetExtId) {
+          const res = await externalApi.files(targetExtId, nextSubPath || undefined);
           if (dirReqSeqRef.current !== reqSeq) return;
-          setEntries(Array.isArray(res.items) ? res.items : []);
-          setRootPathLabel(res.rootPath || target.session.cwd || target.project?.repoPath || '');
-        } else if (target.project) {
-          const res = await projectsApi.files(target.project.id, nextSubPath || undefined);
+          setEntries(normalizeSubEntries(Array.isArray(res.items) ? res.items : [], nextSubPath));
+          setRootPathLabel(res.rootPath || targetExtCwd || targetProjectRepoPath);
+          dirLoadedScopeRef.current = scopeKey;
+        } else if (targetProjectId) {
+          const res = await projectsApi.files(targetProjectId, nextSubPath || undefined);
           if (dirReqSeqRef.current !== reqSeq) return;
-          setEntries(Array.isArray(res.items) ? res.items : []);
-          setRootPathLabel(res.repoPath || target.project.repoPath);
+          setEntries(normalizeSubEntries(Array.isArray(res.items) ? res.items : [], nextSubPath));
+          setRootPathLabel(res.repoPath || targetProjectRepoPath);
+          dirLoadedScopeRef.current = scopeKey;
         } else {
           if (dirReqSeqRef.current !== reqSeq) return;
           setEntries([]);
           setRootPathLabel('');
+          dirLoadedScopeRef.current = scopeKey;
         }
       } catch (err) {
         if (dirReqSeqRef.current !== reqSeq) return;
         setEntries([]);
-        setFilesError(err instanceof Error ? err.message : '无法读取宿主机目录');
+        setFilesError(formatUiError(err, '无法读取宿主机目录'));
       } finally {
         if (dirReqSeqRef.current === reqSeq) {
           setFilesLoading(false);
         }
       }
     },
-    [target],
+    [
+      targetKind,
+      targetTaskId,
+      targetWorktreePath,
+      targetProjectId,
+      targetProjectRepoPath,
+      targetExtId,
+      targetExtCwd,
+    ],
   );
 
   const loadFile = useCallback(
@@ -738,7 +909,7 @@ export function RightInspectorDock({
       setFileContent(null);
       setFileLoading(true);
       setFileError(null);
-      setCopied(false);
+      fileCopy.reset();
 
       const applyLoadedFile = (res: {
         rootPath?: string;
@@ -779,16 +950,16 @@ export function RightInspectorDock({
       };
 
       try {
-        if (target.kind === 'task') {
-          const res = await tasksApi.readFile(target.task.id, relPath);
+        if (targetKind === 'task' && targetTaskId) {
+          const res = await tasksApi.readFile(targetTaskId, relPath);
           if (fileReqSeqRef.current !== reqSeq) return;
           applyLoadedFile(res);
-        } else if (target.kind === 'external') {
-          const res = await externalApi.readFile(target.session.id, relPath);
+        } else if (targetKind === 'external' && targetExtId) {
+          const res = await externalApi.readFile(targetExtId, relPath);
           if (fileReqSeqRef.current !== reqSeq) return;
           applyLoadedFile(res);
-        } else if (target.project) {
-          const res = await projectsApi.readFile(target.project.id, relPath);
+        } else if (targetProjectId) {
+          const res = await projectsApi.readFile(targetProjectId, relPath);
           if (fileReqSeqRef.current !== reqSeq) return;
           applyLoadedFile(res);
         } else {
@@ -797,14 +968,20 @@ export function RightInspectorDock({
       } catch (err) {
         if (fileReqSeqRef.current !== reqSeq) return;
         setFileContent(null);
-        setFileError(err instanceof Error ? err.message : `无法读取文件：${relPath}`);
+        const formatted = formatUiError(err, `读取文件失败：${relPath}`);
+        const rawDetail = err instanceof Error ? err.message.trim() : '';
+        const displayMsg =
+          rawDetail && !formatted.includes(rawDetail) && !/^HTTP \d{3}$/i.test(rawDetail)
+            ? `${formatted}（${rawDetail}）`
+            : formatted;
+        setFileError(displayMsg);
       } finally {
         if (fileReqSeqRef.current === reqSeq) {
           setFileLoading(false);
         }
       }
     },
-    [target],
+    [targetKind, targetTaskId, targetProjectId, targetExtId, fileCopy.reset],
   );
 
   const loadDiffNow = useCallback(
@@ -884,17 +1061,21 @@ export function RightInspectorDock({
     const targetChanged = prevTargetKeyRef.current !== targetKey;
     prevTargetKeyRef.current = targetKey;
     dirReqSeqRef.current++;
+    dirLoadedScopeRef.current = null;
     fileReqSeqRef.current++;
     diffReqSeqRef.current++;
     diffActionSeqRef.current++;
+    artActionSeqRef.current++;
     inFlightDiffScopeRef.current = null;
     diffLoadedScopeKeyRef.current = null;
     diffFilesRef.current = [];
     diffActionBusyRef.current = false;
+    artBusyRef.current = false;
     pendingCommentIdsRef.current = {};
     setSubPath('');
     setEntries([]);
     setSelectedFile(null);
+    setMobileFileView('list');
     setFileRootPathLabel(null);
     setFileContent(null);
     setFileLoading(false);
@@ -902,12 +1083,16 @@ export function RightInspectorDock({
     setFileError(null);
     setFilesError(null);
     setFileFilter('');
+    setFileFilterFocused(false);
+    setRemoteSearching(false);
     setRemoteSearchEntries(null);
     setRemoteSearchError(null);
+    fileCopy.reset();
     setCodeSelectRange(null);
     setDraftRange(null);
     setDraftCommentBody('');
     setDiffFileQuery('');
+    setDiffFileQueryFocused(false);
     setViewedFiles({});
     setCollapsedFiles({});
     setExpandedDiffLines({});
@@ -929,7 +1114,9 @@ export function RightInspectorDock({
     setDiffActionBusy(false);
     setDraftingPr(false);
     setPendingCommentIds({});
+    setGitMenuOpen(false);
     mergeConfirm.disarm();
+    draftCancelConfirm.disarm();
     deleteNoteConfirm.disarm();
     setCommitDrawerOpen(false);
     setCommitMessage('');
@@ -940,8 +1127,11 @@ export function RightInspectorDock({
     setConfirmRewindTarget(null);
     setRulesSyncDiff(null);
     setRulesSyncExpanded(false);
+    setArtBusy(false);
     setArtNotice(null);
     setArtError(null);
+    setLedgerGoalOpen(false);
+    setLedgerGoalDraft('');
     setLedgerNotesOpen(false);
     setLedgerNotesDraft('');
     setLedgerNotesLoadedForTask(null);
@@ -992,12 +1182,19 @@ export function RightInspectorDock({
     onFilesLoaded(paths);
   }, [entries, onFilesLoaded]);
 
-  // Reload directory when switching into 'files' tab if empty
+  // Reload directory when switching into 'files' tab if not yet loaded for current scope
   useEffect(() => {
-    if (activeTab === 'files' && entries.length === 0 && !filesLoading && !filesError) {
+    const scopeKey = `${targetKey}::${subPath}`;
+    if (
+      activeTab === 'files' &&
+      entries.length === 0 &&
+      dirLoadedScopeRef.current !== scopeKey &&
+      !filesLoading &&
+      !filesError
+    ) {
       void loadDirectory(subPath);
     }
-  }, [activeTab, entries.length, filesLoading, filesError, loadDirectory, subPath]);
+  }, [activeTab, entries.length, filesLoading, filesError, loadDirectory, subPath, targetKey]);
 
   // Open file (and optional target line) requested by clicking a file chip inside chat Markdown
   useEffect(() => {
@@ -1050,11 +1247,11 @@ export function RightInspectorDock({
       setRemoteSearching(true);
       try {
         let items: Array<{ path: string }> = [];
-        if (target.kind === 'task') {
-          const res = await tasksApi.searchFiles(target.task.id, q, 60);
+        if (targetKind === 'task' && targetTaskId) {
+          const res = await tasksApi.searchFiles(targetTaskId, q, 60);
           items = res.items ?? [];
-        } else if (target.project) {
-          const res = await projectsApi.searchFiles(target.project.id, q, 60);
+        } else if (targetProjectId) {
+          const res = await projectsApi.searchFiles(targetProjectId, q, 60);
           items = res.items ?? [];
         }
         if (!cancelled && items.length > 0) {
@@ -1076,7 +1273,7 @@ export function RightInspectorDock({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [fileFilter, target]);
+  }, [fileFilter, targetKind, targetTaskId, targetProjectId]);
 
   // Load inline git diff when Diff tab is active on a Task
   useEffect(() => {
@@ -1151,9 +1348,29 @@ export function RightInspectorDock({
   function navigateFolder(next: string) {
     setSubPath(next);
     setFileFilter('');
-    if (target.kind !== 'task') {
+    if (targetKind !== 'task' || !targetWorktreePath) {
       void loadDirectory(next);
     }
+  }
+
+  function requestDiscardDraft(afterDiscard?: () => void): boolean {
+    if (diffActionBusyRef.current || diffActionBusy) return false;
+    if (draftCommentBody.trim().length > 0) {
+      if (!draftCancelConfirm.armed) {
+        draftCancelConfirm.arm();
+        return false;
+      }
+      draftCancelConfirm.disarm();
+      setDraftRange(null);
+      setDraftCommentBody('');
+      afterDiscard?.();
+      return true;
+    }
+    draftCancelConfirm.disarm();
+    setDraftRange(null);
+    setDraftCommentBody('');
+    afterDiscard?.();
+    return true;
   }
 
   function handleDiffLineClick(
@@ -1163,6 +1380,9 @@ export function RightInspectorDock({
     shiftKey: boolean,
   ) {
     if (lineNum <= 0 || diffActionBusyRef.current) return;
+    if (!shiftKey && typeof window !== 'undefined' && window.getSelection()?.toString().trim()) {
+      return;
+    }
     const touchRangeExtend =
       !isFinePointerDevice() &&
       draftRange &&
@@ -1170,6 +1390,9 @@ export function RightInspectorDock({
       !draftRange.endLine &&
       draftRange.startLine !== lineNum;
     if ((shiftKey || touchRangeExtend) && draftRange && draftRange.filePath === filePath) {
+      if (shiftKey && typeof window !== 'undefined') {
+        window.getSelection()?.removeAllRanges();
+      }
       const norm = normalizeLineRange(draftRange.startLine, lineNum);
       setDraftRange({ filePath, startLine: norm.startLine, endLine: norm.endLine, side });
     } else if (
@@ -1180,7 +1403,12 @@ export function RightInspectorDock({
       draftRange.side === side
     ) {
       return;
+    } else if (draftRange && draftCommentBody.trim().length > 0) {
+      requestDiscardDraft(() => {
+        setDraftRange({ filePath, startLine: lineNum, side });
+      });
     } else {
+      draftCancelConfirm.disarm();
       setDraftRange({ filePath, startLine: lineNum, side });
       setDraftCommentBody('');
     }
@@ -1220,6 +1448,7 @@ export function RightInspectorDock({
         body: draftCommentBody.trim(),
       });
       if (activeTaskIdRef.current !== reqTaskId) return;
+      draftCancelConfirm.disarm();
       setDraftRange(null);
       setDraftCommentBody('');
       try {
@@ -1526,13 +1755,145 @@ export function RightInspectorDock({
     });
   }, [diffFiles, hideNoiseFiles, diffFileQuery]);
 
+  const isDraftFileMounted = Boolean(
+    draftRange &&
+      !collapsedFiles[draftRange.filePath] &&
+      visibleDiffFiles.some((f) => f.path === draftRange.filePath),
+  );
+
+  useEffect(() => {
+    if (
+      hidden ||
+      activeTab !== 'diff' ||
+      !draftRange ||
+      !isDraftFileMounted ||
+      gitMenuOpen ||
+      (rewindOpen && confirmRewindTarget) ||
+      deleteNoteConfirm.armedKey !== null
+    ) {
+      return;
+    }
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        if (
+          hasActiveConfirmArm() ||
+          isDockBlockedByHigherOverlay(draftBoxRef.current) ||
+          document.querySelector(CHILD_DISMISSIBLE_POPOVER_SELECTOR)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (!diffActionBusy && !diffActionBusyRef.current) {
+          draftCancelConfirm.disarm();
+          setDraftRange(null);
+          setDraftCommentBody('');
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [
+    hidden,
+    activeTab,
+    draftRange,
+    isDraftFileMounted,
+    gitMenuOpen,
+    rewindOpen,
+    confirmRewindTarget,
+    deleteNoteConfirm.armedKey,
+    diffActionBusy,
+    draftCancelConfirm.disarm,
+  ]);
+
+  // Busy-aware, IME-safe capture Escape dismissal for Diff inline drawers (lower priority than ConfirmArm, gitMenu, confirmRewindTarget, draftRange)
+  useEffect(() => {
+    if (
+      hidden ||
+      activeTab !== 'diff' ||
+      !(commitDrawerOpen || prDrawerOpen || (rewindOpen && !confirmRewindTarget)) ||
+      gitMenuOpen ||
+      (draftRange && isDraftFileMounted) ||
+      deleteNoteConfirm.armedKey !== null
+    ) {
+      return;
+    }
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      if (e.key !== 'Escape') return;
+      if (
+        hasActiveConfirmArm() ||
+        isDockBlockedByHigherOverlay(null) ||
+        document.querySelector(CHILD_DISMISSIBLE_POPOVER_SELECTOR)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (diffActionBusy || diffActionBusyRef.current) return;
+      if (commitDrawerOpen) {
+        setCommitDrawerOpen(false);
+      } else if (prDrawerOpen) {
+        setPrDrawerOpen(false);
+      } else if (rewindOpen) {
+        setRewindOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [
+    hidden,
+    activeTab,
+    commitDrawerOpen,
+    prDrawerOpen,
+    rewindOpen,
+    confirmRewindTarget,
+    gitMenuOpen,
+    draftRange,
+    isDraftFileMounted,
+    deleteNoteConfirm.armedKey,
+    diffActionBusy,
+  ]);
+
+  // Busy-aware, IME-safe capture Escape dismissal for Artifacts inline drawers (ledger notes -> goal objective)
+  useEffect(() => {
+    if (hidden || activeTab !== 'artifacts' || !(ledgerGoalOpen || ledgerNotesOpen)) {
+      return;
+    }
+    const onKeyCapture = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      if (e.key !== 'Escape') return;
+      if (
+        hasActiveConfirmArm() ||
+        isDockBlockedByHigherOverlay(null) ||
+        document.querySelector(CHILD_DISMISSIBLE_POPOVER_SELECTOR)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (artBusy || artBusyRef.current) return;
+      if (ledgerNotesOpen) {
+        setLedgerNotesOpen(false);
+      } else if (ledgerGoalOpen) {
+        setLedgerGoalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyCapture, true);
+    return () => window.removeEventListener('keydown', onKeyCapture, true);
+  }, [hidden, activeTab, ledgerGoalOpen, ledgerNotesOpen, artBusy]);
+
   const viewedDiffCount = useMemo(
     () => diffFiles.filter((f) => Boolean(viewedFiles[f.path])).length,
     [diffFiles, viewedFiles],
   );
 
   const handleCodeLineClick = (lineNum: number, shiftKey: boolean) => {
-    if (!selectedFile || lineNum <= 0) return;
+    if (!onCiteFileRange || !selectedFile || lineNum <= 0) return;
+    if (!shiftKey && typeof window !== 'undefined' && window.getSelection()?.toString().trim()) {
+      return;
+    }
     const touchRangeExtend =
       !isFinePointerDevice() &&
       codeSelectRange &&
@@ -1540,6 +1901,9 @@ export function RightInspectorDock({
       !codeSelectRange.endLine &&
       codeSelectRange.startLine !== lineNum;
     if ((shiftKey || touchRangeExtend) && codeSelectRange && codeSelectRange.filePath === selectedFile) {
+      if (shiftKey && typeof window !== 'undefined') {
+        window.getSelection()?.removeAllRanges();
+      }
       const norm = normalizeLineRange(codeSelectRange.startLine, lineNum);
       setCodeSelectRange({
         filePath: selectedFile,
@@ -1663,6 +2027,62 @@ export function RightInspectorDock({
     [siblingFiles, selectedFile],
   );
 
+  const isNarrowTreeOnly = !isMobileTouch && !dockWide && treeOpen && Boolean(selectedFile);
+  const dockTabOrder: InspectorTab[] = [
+    'diff',
+    'files',
+    'terminal',
+    'artifacts',
+    ...(childTasks.length > 0 ? (['subtasks'] as const) : []),
+    'details',
+  ];
+
+  const handleDockTabListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight' && e.key !== 'Home' && e.key !== 'End') {
+      return;
+    }
+    const idx = dockTabOrder.indexOf(activeTab);
+    if (idx < 0) return;
+    e.preventDefault();
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? dockTabOrder.length - 1
+          : e.key === 'ArrowRight'
+            ? (idx + 1) % dockTabOrder.length
+            : (idx - 1 + dockTabOrder.length) % dockTabOrder.length;
+    const nextTab = dockTabOrder[nextIdx]!;
+    onTabChange(nextTab);
+    const tabs = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    tabs[nextIdx]?.focus();
+  };
+
+  const handleGitMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') {
+      return;
+    }
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const currentIdx = items.findIndex((el) => el === document.activeElement);
+    const nextIdx =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? items.length - 1
+          : e.key === 'ArrowDown'
+            ? (currentIdx + 1) % items.length
+            : currentIdx <= 0
+              ? items.length - 1
+              : currentIdx - 1;
+    items[nextIdx]?.focus();
+  };
+
   return (
     <aside
       className={`cc-dock v5-icon-dock ${hidden ? 'is-hidden' : ''} ${isMobileDrillDetail ? 'is-mobile-detail' : ''}`}
@@ -1683,12 +2103,19 @@ export function RightInspectorDock({
           data-tip="拖拽或方向键调整宽度"
           onPointerDown={startResizeDock}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === 'ArrowLeft') {
               e.preventDefault();
               onChangeDockWidth(Math.min(780, dockWidth + 24));
             } else if (e.key === 'ArrowRight') {
               e.preventDefault();
               onChangeDockWidth(Math.max(300, dockWidth - 24));
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              onChangeDockWidth(300);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              onChangeDockWidth(780);
             }
           }}
         />
@@ -1710,10 +2137,16 @@ export function RightInspectorDock({
             <ArrowLeftIcon size={17} />
           </button>
         )}
-        <div className="cc-dock-tabs v5-dock-icon-tabs" role="tablist" aria-label="检视面板视图">
+        <div
+          className="cc-dock-tabs v5-dock-icon-tabs"
+          role="tablist"
+          aria-label="检视面板视图"
+          onKeyDown={handleDockTabListKeyDown}
+        >
           <button
             type="button"
             role="tab"
+            tabIndex={activeTab === 'diff' ? 0 : -1}
             aria-selected={activeTab === 'diff'}
             aria-label={`代码 Diff${diffFiles.length > 0 ? ` (${diffFiles.length})` : ''}`}
             data-tip={`代码 Diff${unsentComments > 0 ? ` · ${unsentComments} 条批注` : ''}`}
@@ -1729,6 +2162,7 @@ export function RightInspectorDock({
           <button
             type="button"
             role="tab"
+            tabIndex={activeTab === 'files' ? 0 : -1}
             aria-selected={activeTab === 'files'}
             aria-label="文件目录"
             data-tip="文件目录"
@@ -1741,6 +2175,7 @@ export function RightInspectorDock({
           <button
             type="button"
             role="tab"
+            tabIndex={activeTab === 'terminal' ? 0 : -1}
             aria-selected={activeTab === 'terminal'}
             aria-label="宿主机终端"
             data-tip="宿主机终端"
@@ -1753,6 +2188,7 @@ export function RightInspectorDock({
           <button
             type="button"
             role="tab"
+            tabIndex={activeTab === 'artifacts' ? 0 : -1}
             aria-selected={activeTab === 'artifacts'}
             aria-label={`产物画廊${artifactCount > 0 ? ` (${artifactCount})` : ''}`}
             data-tip="产物与工具"
@@ -1767,6 +2203,7 @@ export function RightInspectorDock({
             <button
               type="button"
               role="tab"
+              tabIndex={activeTab === 'subtasks' ? 0 : -1}
               aria-selected={activeTab === 'subtasks'}
               aria-label={`协同子任务 (${childTasks.length})`}
               data-tip={`协同子任务 (${childTasks.length})`}
@@ -1781,6 +2218,7 @@ export function RightInspectorDock({
           <button
             type="button"
             role="tab"
+            tabIndex={activeTab === 'details' ? 0 : -1}
             aria-selected={activeTab === 'details'}
             aria-label="会话详情"
             data-tip="会话详情"
@@ -1838,7 +2276,7 @@ export function RightInspectorDock({
                 className="cc-dock-close"
                 onClick={onCollapse}
                 data-tip="收起右侧面板"
-                data-kbd="⌘\"
+                data-kbd={formatShortcutForOs('⌘\\')}
                 aria-label="收起右侧面板"
               >
                 <CloseIcon size={14} />
@@ -1900,16 +2338,40 @@ export function RightInspectorDock({
           )}
 
           <div
-            className={`cc-dock-files-split ${treeOpen ? '' : 'tree-collapsed'} ${isMobileTouch ? (isMobileDrillDetail ? 'v5-mob-view-detail' : 'v5-mob-view-list') : ''}`}
+            className={`cc-dock-files-split ${treeOpen ? '' : 'tree-collapsed'} ${isNarrowTreeOnly ? 'tree-only' : ''} ${isMobileTouch ? (isMobileDrillDetail ? 'v5-mob-view-detail' : 'v5-mob-view-list') : ''}`}
           >
             {treeOpen && (!isMobileTouch || !isMobileDrillDetail) && (
               <div className="cc-dock-tree">
-                <input
-                  className="cc-input cc-dock-filter"
-                  value={fileFilter}
-                  onChange={(e) => setFileFilter(e.target.value)}
-                  placeholder="全仓模糊搜索文件..."
-                />
+                <div className="cc-dock-filter-wrap">
+                  <input
+                    className="cc-input cc-dock-filter"
+                    aria-label="搜索仓库文件"
+                    value={fileFilter}
+                    data-escape-trap={fileFilterFocused && fileFilter ? 'true' : undefined}
+                    onFocus={() => setFileFilterFocused(true)}
+                    onBlur={() => setFileFilterFocused(false)}
+                    onChange={(e) => setFileFilter(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Escape' && fileFilter) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setFileFilter('');
+                      }
+                    }}
+                    placeholder="全仓模糊搜索文件..."
+                  />
+                  {fileFilter && (
+                    <button
+                      type="button"
+                      className="v4-search-clear-btn cc-dock-filter-clear"
+                      aria-label="清空文件搜索"
+                      onClick={() => setFileFilter('')}
+                    >
+                      <CloseIcon size={10} />
+                    </button>
+                  )}
+                </div>
                 {fileFilter.trim().length >= 2 && (
                   <div className="v3-dock-search-hint" style={remoteSearchError ? { color: 'var(--amber)' } : undefined}>
                     {remoteSearching
@@ -1982,6 +2444,7 @@ export function RightInspectorDock({
                           key={entry.path}
                           type="button"
                           className={`cc-tree-row ${isSel ? 'active' : ''}`}
+                          aria-current={isSel ? 'true' : undefined}
                           title={entry.path}
                           onClick={() => {
                             if (entry.isDir) {
@@ -2108,18 +2571,30 @@ export function RightInspectorDock({
                       {fileContent && !isBinaryImageFile && (
                         <button
                           type="button"
-                          className={`cc-mini-btn v5-icon-pill-btn ${copied ? 'is-ok' : ''}`}
-                          aria-label="复制文件内容"
-                          data-tip={copied ? '已复制' : '复制文件内容'}
-                          onClick={async () => {
-                            const ok = await copyTextToClipboard(fileContent.content);
-                            if (ok) {
-                              setCopied(true);
-                              window.setTimeout(() => setCopied(false), 1400);
-                            }
-                          }}
+                          className={`cc-mini-btn v5-icon-pill-btn ${fileCopy.state === 'ok' ? 'is-ok' : fileCopy.state === 'fail' ? 'is-fail' : ''}`}
+                          aria-label={
+                            fileCopy.state === 'ok'
+                              ? '已复制文件内容'
+                              : fileCopy.state === 'fail'
+                                ? '复制失败'
+                                : '复制文件内容'
+                          }
+                          data-tip={
+                            fileCopy.state === 'ok'
+                              ? '已复制'
+                              : fileCopy.state === 'fail'
+                                ? '复制失败'
+                                : '复制文件内容'
+                          }
+                          onClick={() => void fileCopy.copy(fileContent.content)}
                         >
-                          {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                          {fileCopy.state === 'ok' ? (
+                            <CheckIcon size={13} />
+                          ) : fileCopy.state === 'fail' ? (
+                            <span>复制失败</span>
+                          ) : (
+                            <CopyIcon size={13} />
+                          )}
                         </button>
                       )}
                     </div>
@@ -2407,9 +2882,10 @@ export function RightInspectorDock({
                   </button>
                   <div className="v3-diff-git-menu-wrap" ref={gitMenuRef}>
                     <button
+                      ref={gitMenuBtnRef}
                       type="button"
                       className={`cc-mini-btn ${gitMenuOpen || commitDrawerOpen || prDrawerOpen || rewindOpen ? 'active' : ''}`}
-                      aria-expanded={gitMenuOpen}
+                      aria-expanded={!hidden && activeTab === 'diff' && gitMenuOpen}
                       aria-haspopup="menu"
                       title="Git 提交、PR、合并、检查点与刷新"
                       onClick={() => setGitMenuOpen((v) => !v)}
@@ -2417,8 +2893,22 @@ export function RightInspectorDock({
                       <span>Git</span>
                       <ChevronDownIcon size={11} />
                     </button>
-                    {gitMenuOpen && (
-                      <div className="v3-diff-git-popover" role="menu">
+                    {!hidden && activeTab === 'diff' && gitMenuOpen && (
+                      <div
+                        ref={gitMenuPopoverRef}
+                        className={`v3-diff-git-popover ${gitMenuFixedPos ? 'is-fixed-clamped' : ''}`}
+                        style={
+                          gitMenuFixedPos
+                            ? {
+                                top: gitMenuFixedPos.top,
+                                left: gitMenuFixedPos.left,
+                                maxHeight: gitMenuFixedPos.maxHeight,
+                              }
+                            : undefined
+                        }
+                        role="menu"
+                        onKeyDown={handleGitMenuKeyDown}
+                      >
                         <button
                           type="button"
                           className="v3-session-more-item"
@@ -2548,10 +3038,17 @@ export function RightInspectorDock({
                     </button>
                   </div>
                   <input
-                    className="cc-input"
-                    style={{ minHeight: 30, fontSize: 12 }}
+                    className="cc-input v3-dock-compact-input"
+                    aria-label="Commit 提交说明"
                     value={commitMessage}
                     onChange={(e) => setCommitMessage(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter' && !diffActionBusyRef.current && !diffActionBusy) {
+                        e.preventDefault();
+                        void handleCommitInline();
+                      }
+                    }}
                     placeholder={`feat: ${activeTask.title}（留空则自动生成提交说明）`}
                   />
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
@@ -2592,16 +3089,21 @@ export function RightInspectorDock({
                     </button>
                   </div>
                   <input
-                    className="cc-input"
-                    style={{ minHeight: 30, fontSize: 12 }}
+                    className="cc-input v3-dock-compact-input"
+                    aria-label="PR 标题"
                     value={prTitle}
                     onChange={(e) => setPrTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+                        e.preventDefault();
+                      }
+                    }}
                     placeholder="PR 标题"
                   />
                   <textarea
-                    className="cc-input"
+                    className="cc-input v3-dock-textarea"
+                    aria-label="PR 描述"
                     rows={4}
-                    style={{ fontSize: 12, padding: 8 }}
                     value={prBody}
                     onChange={(e) => setPrBody(e.target.value)}
                     placeholder="PR 描述"
@@ -2702,8 +3204,12 @@ export function RightInspectorDock({
                               </div>
                             </div>
 
-                            {isConfirmTarget && confirmRewindTarget && (
-                              <div className="v3-rewind-confirm v3-security-surface" data-security-surface="true">
+                            {!hidden && activeTab === 'diff' && isConfirmTarget && confirmRewindTarget && (
+                              <div
+                                ref={rewindConfirmRef}
+                                className="v3-rewind-confirm v3-security-surface"
+                                data-security-surface="true"
+                              >
                                 <div style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--ink)' }}>
                                   确认原子回退至检查点 #{confirmRewindTarget.turnSeq}（{confirmRewindTarget.label || '快照'}）
                                 </div>
@@ -2838,7 +3344,18 @@ export function RightInspectorDock({
                     <SearchIcon size={12} style={{ color: 'var(--quiet)', flexShrink: 0 }} />
                     <input
                       value={diffFileQuery}
+                      data-escape-trap={diffFileQueryFocused && diffFileQuery ? 'true' : undefined}
+                      onFocus={() => setDiffFileQueryFocused(true)}
+                      onBlur={() => setDiffFileQueryFocused(false)}
                       onChange={(e) => setDiffFileQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Escape' && diffFileQuery) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDiffFileQuery('');
+                        }
+                      }}
                       placeholder="筛选变更文件…"
                       aria-label="筛选变更文件"
                     />
@@ -2893,14 +3410,38 @@ export function RightInspectorDock({
                   onAction={() => void loadDiffNow()}
                 />
               ) : visibleDiffFiles.length === 0 ? (
-                <div style={{ fontSize: 12.5, color: 'var(--dim)', padding: '12px 4px' }}>
-                  {diffFiles.length > 0 && diffFileQuery.trim()
-                    ? `未找到匹配「${diffFileQuery.trim()}」的变更文件。`
-                    : diffFiles.length > 0 && hideNoiseFiles
-                      ? `当前 ${diffFiles.length} 个改动均为测试/锁文件，点击上方按钮可取消隐藏。`
-                      : diffScope === 'turn'
-                        ? '该检查点本轮无新增文件改动。'
-                        : '当前 worktree 暂无未提交改动。'}
+                <div className="v3-diff-empty-state">
+                  <div>
+                    {diffFiles.length > 0 && diffFileQuery.trim()
+                      ? `未找到匹配「${diffFileQuery.trim()}」的变更文件。`
+                      : diffFiles.length > 0 && hideNoiseFiles
+                        ? `当前 ${diffFiles.length} 个改动均为测试/锁文件，可点击下方按钮显示全部文件。`
+                        : diffScope === 'turn'
+                          ? '该检查点本轮无新增文件改动。'
+                          : '当前 worktree 暂无未提交改动。'}
+                  </div>
+                  {diffFiles.length > 0 && (diffFileQuery.trim() || hideNoiseFiles) && (
+                    <div className="v3-diff-empty-actions">
+                      {diffFileQuery.trim() && (
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => setDiffFileQuery('')}
+                        >
+                          清除筛选
+                        </button>
+                      )}
+                      {hideNoiseFiles && (
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => setHideNoiseFiles(false)}
+                        >
+                          显示全部文件
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               ) : (
                 <>
@@ -2960,9 +3501,16 @@ export function RightInspectorDock({
                           <button
                             type="button"
                             className="v3-diff-file-toggle mono"
-                            onClick={() =>
-                              setCollapsedFiles((prev) => ({ ...prev, [f.path]: !prev[f.path] }))
-                            }
+                            aria-expanded={!isCollapsed}
+                            onClick={() => {
+                              if (!isCollapsed && draftRange?.filePath === f.path) {
+                                requestDiscardDraft(() => {
+                                  setCollapsedFiles((prev) => ({ ...prev, [f.path]: true }));
+                                });
+                                return;
+                              }
+                              setCollapsedFiles((prev) => ({ ...prev, [f.path]: !prev[f.path] }));
+                            }}
                             title={f.path}
                           >
                             <ChevronRightIcon size={12} className={`v3-chev-svg ${!isCollapsed ? 'open' : ''}`} />
@@ -2985,9 +3533,17 @@ export function RightInspectorDock({
                             <button
                               type="button"
                               className={`v3-diff-viewed-btn ${isViewed ? 'active' : ''}`}
+                              aria-pressed={isViewed}
                               title={isViewed ? '取消已阅标记' : '标记已阅并自动折叠此文件'}
                               onClick={() => {
                                 const nextViewed = !isViewed;
+                                if (nextViewed && draftRange?.filePath === f.path) {
+                                  requestDiscardDraft(() => {
+                                    setViewedFiles((prev) => ({ ...prev, [f.path]: true }));
+                                    setCollapsedFiles((prev) => ({ ...prev, [f.path]: true }));
+                                  });
+                                  return;
+                                }
                                 setViewedFiles((prev) => ({ ...prev, [f.path]: nextViewed }));
                                 setCollapsedFiles((prev) => ({ ...prev, [f.path]: nextViewed }));
                               }}
@@ -3018,7 +3574,7 @@ export function RightInspectorDock({
                                   lineNum > 0,
                               );
                               return (
-                                <div key={idx}>
+                                <Fragment key={idx}>
                                   <div
                                     className={`cc-diff-row ${ln.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
                                     style={{ cursor: lineNum > 0 ? 'pointer' : 'default' }}
@@ -3034,6 +3590,19 @@ export function RightInspectorDock({
                                       {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
                                     </span>
                                     <span className="cc-diff-code">{ln.text}</span>
+                                    {lineNum > 0 && (
+                                      <button
+                                        type="button"
+                                        className="cc-diff-cmt-btn v3-dock-diff-cmt-btn"
+                                        aria-label={`在 ${f.path} 第 ${lineNum} 行添加批注`}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          handleDiffLineClick(f.path, lineNum, side, e.shiftKey);
+                                        }}
+                                      >
+                                        +
+                                      </button>
+                                    )}
                                   </div>
                                   {lineNotes.map((note) => {
                                     const rangeTag =
@@ -3138,7 +3707,11 @@ export function RightInspectorDock({
                                     );
                                   })}
                                   {isDraftAnchorEnd && draftRange && (
-                                    <div className="v3-diff-draft-box">
+                                    <div
+                                      ref={draftBoxRef}
+                                      className="v3-diff-draft-box"
+                                      data-escape-trap="true"
+                                    >
                                       <div className="mono" style={{ fontSize: 10.5, color: 'var(--amber)' }}>
                                         {draftRange.endLine && draftRange.endLine > draftRange.startLine
                                           ? `多行批注范围 L${draftRange.startLine}–L${draftRange.endLine}`
@@ -3148,18 +3721,28 @@ export function RightInspectorDock({
                                       </div>
                                       <input
                                         autoFocus={isFinePointerDevice()}
-                                        className="cc-input"
-                                        style={{ minHeight: 32, fontSize: 12 }}
+                                        className="cc-input v3-dock-compact-input"
+                                        aria-label="行内批注内容"
                                         value={draftCommentBody}
-                                        onChange={(e) => setDraftCommentBody(e.target.value)}
+                                        onChange={(e) => {
+                                          setDraftCommentBody(e.target.value);
+                                          if (draftCancelConfirm.armed) draftCancelConfirm.disarm();
+                                        }}
                                         placeholder={isMobileTouch ? '输入审查意见，点击保存批注…' : '输入审查意见（Enter 保存）…'}
                                         onKeyDown={(e) => {
                                           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                           if (e.key === 'Escape') {
-                                            if (deleteNoteConfirm.armedKey !== null || hasActiveConfirmArm()) return;
+                                            if (
+                                              deleteNoteConfirm.armedKey !== null ||
+                                              hasActiveConfirmArm() ||
+                                              isDockBlockedByHigherOverlay(draftBoxRef.current)
+                                            ) {
+                                              return;
+                                            }
                                             e.preventDefault();
                                             e.stopPropagation();
                                             if (!diffActionBusyRef.current && !diffActionBusy) {
+                                              draftCancelConfirm.disarm();
                                               setDraftRange(null);
                                               setDraftCommentBody('');
                                             }
@@ -3178,14 +3761,11 @@ export function RightInspectorDock({
                                         <Button
                                           type="button"
                                           size="sm"
-                                          variant="ghost"
+                                          variant={draftCancelConfirm.armed ? 'danger' : 'ghost'}
                                           disabled={diffActionBusy}
-                                          onClick={() => {
-                                            setDraftRange(null);
-                                            setDraftCommentBody('');
-                                          }}
+                                          onClick={() => requestDiscardDraft()}
                                         >
-                                          取消
+                                          {draftCancelConfirm.armed ? '确认放弃草稿？' : '取消'}
                                         </Button>
                                         <Button
                                           type="button"
@@ -3201,7 +3781,7 @@ export function RightInspectorDock({
                                       </div>
                                     </div>
                                   )}
-                                </div>
+                                </Fragment>
                               );
                             })}
                             {hiddenLineCount > 0 && (
@@ -3289,19 +3869,34 @@ export function RightInspectorDock({
                         variant="default"
                         disabled={artBusy}
                         onClick={async () => {
+                          if (artBusyRef.current) return;
+                          const reqTaskId = activeTask.id;
+                          const seq = ++artActionSeqRef.current;
+                          artBusyRef.current = true;
                           setArtBusy(true);
                           setArtError(null);
                           setArtNotice(null);
                           try {
-                            const res = await tasksApi.refreshLedger(activeTask.id);
-                            setArtNotice(
-                              `已刷新 .agents/task/ledger.md（进度 ${res.completedCount}/${res.completedCount + res.pendingCount}，~${res.estimatedTokens} tokens）`,
-                            );
-                            await onRefreshDetail();
+                            const res = await tasksApi.refreshLedger(reqTaskId);
+                            if (activeTaskIdRef.current !== reqTaskId) return;
+                            const msg = `已刷新 .agents/task/ledger.md（进度 ${res.completedCount}/${res.completedCount + res.pendingCount}，~${res.estimatedTokens} tokens）`;
+                            setArtNotice(msg);
+                            try {
+                              await onRefreshDetail();
+                            } catch {
+                              if (activeTaskIdRef.current === reqTaskId) {
+                                setArtNotice(`${msg}，但刷新详情失败，请稍后刷新`);
+                              }
+                            }
                           } catch (err) {
-                            setArtError(err instanceof Error ? err.message : '刷新任务账本失败');
+                            if (activeTaskIdRef.current === reqTaskId) {
+                              setArtError(formatUiError(err, '刷新任务账本失败'));
+                            }
                           } finally {
-                            setArtBusy(false);
+                            if (artActionSeqRef.current === seq) {
+                              artBusyRef.current = false;
+                              setArtBusy(false);
+                            }
                           }
                         }}
                       >
@@ -3314,7 +3909,11 @@ export function RightInspectorDock({
                           disabled={artBusy}
                           onClick={() => {
                             onTabChange('files');
-                            setMobileFileView('detail');
+                            if (isMobileTouch) {
+                              setMobileFileView('detail');
+                            } else if (!dockWide) {
+                              setTreeOpen(false);
+                            }
                             void loadFile(ledgerArt.filePath || '.agents/task/ledger.md');
                           }}
                         >
@@ -3345,16 +3944,26 @@ export function RightInspectorDock({
                           const nextOpen = !ledgerNotesOpen;
                           setLedgerNotesOpen(nextOpen);
                           if (nextOpen && ledgerNotesLoadedForTask !== activeTask.id) {
+                            if (artBusyRef.current) return;
+                            const reqTaskId = activeTask.id;
+                            const seq = ++artActionSeqRef.current;
+                            artBusyRef.current = true;
                             setArtBusy(true);
                             setArtError(null);
                             try {
-                              const res = await tasksApi.getLedger(activeTask.id);
+                              const res = await tasksApi.getLedger(reqTaskId);
+                              if (activeTaskIdRef.current !== reqTaskId) return;
                               setLedgerNotesDraft(res.preservedNotes ?? '');
-                              setLedgerNotesLoadedForTask(activeTask.id);
+                              setLedgerNotesLoadedForTask(reqTaskId);
                             } catch (err) {
-                              setArtError(err instanceof Error ? err.message : '读取账本备忘失败');
+                              if (activeTaskIdRef.current === reqTaskId) {
+                                setArtError(formatUiError(err, '读取账本备忘失败'));
+                              }
                             } finally {
-                              setArtBusy(false);
+                              if (artActionSeqRef.current === seq) {
+                                artBusyRef.current = false;
+                                setArtBusy(false);
+                              }
                             }
                           }
                         }}
@@ -3388,15 +3997,38 @@ export function RightInspectorDock({
                             variant="ghost"
                             disabled={artBusy}
                             onClick={async () => {
+                              if (artBusyRef.current) return;
+                              const reqTaskId = activeTask.id;
+                              const nextAction = activeTask.goal?.status === 'active' ? 'pause' : 'resume';
+                              const seq = ++artActionSeqRef.current;
+                              artBusyRef.current = true;
                               setArtBusy(true);
+                              setArtError(null);
+                              setArtNotice(null);
                               try {
-                                await tasksApi.updateGoal(activeTask.id, {
-                                  action: activeTask.goal?.status === 'active' ? 'pause' : 'resume',
-                                  reviveNow: activeTask.goal?.status !== 'active',
+                                await tasksApi.updateGoal(reqTaskId, {
+                                  action: nextAction,
+                                  reviveNow: nextAction === 'resume',
                                 });
-                                await onRefreshDetail?.();
+                                if (activeTaskIdRef.current !== reqTaskId) return;
+                                const msg = nextAction === 'pause' ? '已暂停目标自动推进' : '已恢复目标自动推进';
+                                setArtNotice(msg);
+                                try {
+                                  await onRefreshDetail();
+                                } catch {
+                                  if (activeTaskIdRef.current === reqTaskId) {
+                                    setArtNotice(`${msg}，但刷新详情失败，请稍后刷新`);
+                                  }
+                                }
+                              } catch (err) {
+                                if (activeTaskIdRef.current === reqTaskId) {
+                                  setArtError(formatUiError(err, '更新目标状态失败'));
+                                }
                               } finally {
-                                setArtBusy(false);
+                                if (artActionSeqRef.current === seq) {
+                                  artBusyRef.current = false;
+                                  setArtBusy(false);
+                                }
                               }
                             }}
                           >
@@ -3414,9 +4046,9 @@ export function RightInspectorDock({
                     {ledgerGoalOpen && (
                       <div style={{ display: 'grid', gap: 6 }}>
                         <textarea
-                          className="cc-input"
+                          className="cc-input v3-dock-textarea"
+                          aria-label="任务目标与验收标准"
                           rows={3}
-                          style={{ fontSize: 12, padding: 8, resize: 'vertical', minHeight: 64 }}
                           value={ledgerGoalDraft}
                           placeholder="输入任务目标与验收完成标准（保存后自动同步至 ledger.md 与防停守护）…"
                           onChange={(e) => setLedgerGoalDraft(e.target.value)}
@@ -3437,20 +4069,37 @@ export function RightInspectorDock({
                             variant="primary"
                             disabled={artBusy}
                             onClick={async () => {
+                              if (artBusyRef.current) return;
+                              const reqTaskId = activeTask.id;
+                              const seq = ++artActionSeqRef.current;
+                              artBusyRef.current = true;
                               setArtBusy(true);
                               setArtError(null);
                               setArtNotice(null);
                               try {
-                                await tasksApi.updateSettings(activeTask.id, {
+                                await tasksApi.updateSettings(reqTaskId, {
                                   description: ledgerGoalDraft.trim(),
                                 });
+                                if (activeTaskIdRef.current !== reqTaskId) return;
                                 setLedgerGoalOpen(false);
-                                setArtNotice('已更新任务目标并同步刷新 .agents/task/ledger.md');
-                                await onRefreshDetail();
+                                const msg = '已更新任务目标并同步刷新 .agents/task/ledger.md';
+                                setArtNotice(msg);
+                                try {
+                                  await onRefreshDetail();
+                                } catch {
+                                  if (activeTaskIdRef.current === reqTaskId) {
+                                    setArtNotice(`${msg}，但刷新详情失败，请稍后刷新`);
+                                  }
+                                }
                               } catch (err) {
-                                setArtError(err instanceof Error ? err.message : '更新任务目标失败');
+                                if (activeTaskIdRef.current === reqTaskId) {
+                                  setArtError(formatUiError(err, '更新任务目标失败'));
+                                }
                               } finally {
-                                setArtBusy(false);
+                                if (artActionSeqRef.current === seq) {
+                                  artBusyRef.current = false;
+                                  setArtBusy(false);
+                                }
                               }
                             }}
                           >
@@ -3462,9 +4111,9 @@ export function RightInspectorDock({
                     {ledgerNotesOpen && (
                       <div style={{ display: 'grid', gap: 6 }}>
                         <textarea
-                          className="cc-input"
+                          className="cc-input v3-dock-textarea is-tall"
+                          aria-label="账本固定决策与备忘"
                           rows={4}
-                          style={{ fontSize: 12, padding: 8, resize: 'vertical', minHeight: 74 }}
                           value={ledgerNotesDraft}
                           placeholder="输入需要跨引擎长期保留的架构决策、约束或避坑点（自动刷新账本时不会被覆盖）…"
                           onChange={(e) => setLedgerNotesDraft(e.target.value)}
@@ -3485,19 +4134,36 @@ export function RightInspectorDock({
                             variant="primary"
                             disabled={artBusy}
                             onClick={async () => {
+                              if (artBusyRef.current) return;
+                              const reqTaskId = activeTask.id;
+                              const seq = ++artActionSeqRef.current;
+                              artBusyRef.current = true;
                               setArtBusy(true);
                               setArtError(null);
                               setArtNotice(null);
                               try {
-                                await tasksApi.updateLedgerNotes(activeTask.id, ledgerNotesDraft);
-                                setLedgerNotesLoadedForTask(activeTask.id);
+                                await tasksApi.updateLedgerNotes(reqTaskId, ledgerNotesDraft);
+                                if (activeTaskIdRef.current !== reqTaskId) return;
+                                setLedgerNotesLoadedForTask(reqTaskId);
                                 setLedgerNotesOpen(false);
-                                setArtNotice('已写入 .agents/task/ledger.md 保留区（跨引擎切换持续保留）');
-                                await onRefreshDetail();
+                                const msg = '已写入 .agents/task/ledger.md 保留区（跨引擎切换持续保留）';
+                                setArtNotice(msg);
+                                try {
+                                  await onRefreshDetail();
+                                } catch {
+                                  if (activeTaskIdRef.current === reqTaskId) {
+                                    setArtNotice(`${msg}，但刷新详情失败，请稍后刷新`);
+                                  }
+                                }
                               } catch (err) {
-                                setArtError(err instanceof Error ? err.message : '保存账本备忘失败');
+                                if (activeTaskIdRef.current === reqTaskId) {
+                                  setArtError(formatUiError(err, '保存账本备忘失败'));
+                                }
                               } finally {
-                                setArtBusy(false);
+                                if (artActionSeqRef.current === seq) {
+                                  artBusyRef.current = false;
+                                  setArtBusy(false);
+                                }
                               }
                             }}
                           >
@@ -3512,10 +4178,10 @@ export function RightInspectorDock({
               <DesignGalleryView taskId={activeTask.id} artifacts={activeDetail.artifacts} onRefresh={onRefreshDetail} />
               <div style={{ padding: 10, borderRadius: 8, background: 'var(--well)', border: '1px solid var(--hair)', display: 'grid', gap: 8 }}>
                 <strong style={{ fontSize: 12, color: 'var(--ink)' }}>交叉审查与规范同步</strong>
-                <div style={{ display: 'flex', gap: 6 }}>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                   <StudioSelect
                     ariaLabel="选择交叉审查执行器"
-                    style={{ height: 30, flex: 1, fontSize: 12 }}
+                    className="v3-dock-compact-select"
                     value={crossReviewHarness}
                     onChange={(val) => setCrossReviewHarness(val as HarnessKind)}
                     options={[
@@ -3532,17 +4198,35 @@ export function RightInspectorDock({
                     variant="default"
                     disabled={artBusy}
                     onClick={async () => {
+                      if (artBusyRef.current) return;
+                      const reqTaskId = activeTask.id;
+                      const reviewer = crossReviewHarness;
+                      const seq = ++artActionSeqRef.current;
+                      artBusyRef.current = true;
                       setArtBusy(true);
                       setArtError(null);
                       setArtNotice(null);
                       try {
-                        await tasksApi.startCrossReview(activeTask.id, { reviewerHarness: crossReviewHarness });
-                        setArtNotice(`已启动 ${crossReviewHarness} 只读交叉审查，结果将写入 .agents/task/review.md`);
-                        await onRefreshDetail();
+                        await tasksApi.startCrossReview(reqTaskId, { reviewerHarness: reviewer });
+                        if (activeTaskIdRef.current !== reqTaskId) return;
+                        const msg = `已启动 ${reviewer} 只读交叉审查，结果将写入 .agents/task/review.md`;
+                        setArtNotice(msg);
+                        try {
+                          await onRefreshDetail();
+                        } catch {
+                          if (activeTaskIdRef.current === reqTaskId) {
+                            setArtNotice(`${msg}，但刷新详情失败，请稍后刷新`);
+                          }
+                        }
                       } catch (err) {
-                        setArtError(err instanceof Error ? err.message : '启动交叉审查失败');
+                        if (activeTaskIdRef.current === reqTaskId) {
+                          setArtError(formatUiError(err, '启动交叉审查失败'));
+                        }
                       } finally {
-                        setArtBusy(false);
+                        if (artActionSeqRef.current === seq) {
+                          artBusyRef.current = false;
+                          setArtBusy(false);
+                        }
                       }
                     }}
                   >
@@ -3556,16 +4240,34 @@ export function RightInspectorDock({
                       size="sm"
                       disabled={artBusy}
                       onClick={async () => {
+                        if (artBusyRef.current) return;
+                        const reqTaskId = activeTask.id;
+                        const seq = ++artActionSeqRef.current;
+                        artBusyRef.current = true;
                         setArtBusy(true);
                         setArtError(null);
+                        setArtNotice(null);
                         try {
-                          await tasksApi.applyCrossReview(activeTask.id);
-                          setArtNotice('已将 .agents/task/review.md 一键发回原执行器修复');
-                          await onRefreshDetail();
+                          await tasksApi.applyCrossReview(reqTaskId);
+                          if (activeTaskIdRef.current !== reqTaskId) return;
+                          const msg = '已将 .agents/task/review.md 一键发回原执行器修复';
+                          setArtNotice(msg);
+                          try {
+                            await onRefreshDetail();
+                          } catch {
+                            if (activeTaskIdRef.current === reqTaskId) {
+                              setArtNotice(`${msg}，但刷新详情失败，请稍后刷新`);
+                            }
+                          }
                         } catch (err) {
-                          setArtError(err instanceof Error ? err.message : '回传审查意见失败');
+                          if (activeTaskIdRef.current === reqTaskId) {
+                            setArtError(formatUiError(err, '回传审查意见失败'));
+                          }
                         } finally {
-                          setArtBusy(false);
+                          if (artActionSeqRef.current === seq) {
+                            artBusyRef.current = false;
+                            setArtBusy(false);
+                          }
                         }
                       }}
                     >
@@ -3578,15 +4280,26 @@ export function RightInspectorDock({
                     variant="default"
                     disabled={artBusy}
                     onClick={async () => {
+                      if (artBusyRef.current) return;
+                      const reqTaskId = activeTask.id;
+                      const reqProjectId = activeTask.projectId;
+                      const seq = ++artActionSeqRef.current;
+                      artBusyRef.current = true;
                       setArtBusy(true);
                       setArtError(null);
                       try {
-                        const preview = await projectsApi.previewSyncRules(activeTask.projectId);
+                        const preview = await projectsApi.previewSyncRules(reqProjectId);
+                        if (activeTaskIdRef.current !== reqTaskId) return;
                         setRulesSyncDiff({ files: preview.files });
                       } catch (err) {
-                        setArtError(err instanceof Error ? err.message : '无法读取 AGENTS.md 预览同步');
+                        if (activeTaskIdRef.current === reqTaskId) {
+                          setArtError(formatUiError(err, '无法读取 AGENTS.md 预览同步'));
+                        }
                       } finally {
-                        setArtBusy(false);
+                        if (artActionSeqRef.current === seq) {
+                          artBusyRef.current = false;
+                          setArtBusy(false);
+                        }
                       }
                     }}
                   >
@@ -3642,16 +4355,28 @@ export function RightInspectorDock({
                           loadingLabel="写入中…"
                           disabled={artBusy || !hasAnyChange}
                           onClick={async () => {
+                            if (artBusyRef.current) return;
+                            const reqTaskId = activeTask.id;
+                            const reqProjectId = activeTask.projectId;
+                            const seq = ++artActionSeqRef.current;
+                            artBusyRef.current = true;
                             setArtBusy(true);
                             setArtError(null);
+                            setArtNotice(null);
                             try {
-                              await projectsApi.applySyncRules(activeTask.projectId);
+                              await projectsApi.applySyncRules(reqProjectId);
+                              if (activeTaskIdRef.current !== reqTaskId) return;
                               setRulesSyncDiff(null);
                               setArtNotice('已确认并同步 AGENTS.md → CLAUDE.md');
                             } catch (err) {
-                              setArtError(formatUiError(err, '应用同步失败'));
+                              if (activeTaskIdRef.current === reqTaskId) {
+                                setArtError(formatUiError(err, '应用同步失败'));
+                              }
                             } finally {
-                              setArtBusy(false);
+                              if (artActionSeqRef.current === seq) {
+                                artBusyRef.current = false;
+                                setArtBusy(false);
+                              }
                             }
                           }}
                         >
@@ -3747,7 +4472,7 @@ export function RightInspectorDock({
                     <button
                       key={sub.id}
                       type="button"
-                      className="cc-card"
+                      className="cc-card v3-subtask-card-btn"
                       style={{
                         padding: '8px 10px',
                         cursor: 'pointer',

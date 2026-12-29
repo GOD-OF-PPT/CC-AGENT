@@ -1,6 +1,6 @@
 import type { ChannelAuthMode, ChannelHeaderEntry, ChannelWireProtocol } from '@cc-agent/protocol';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
+import { ConfirmModal, hasActiveConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import { CheckIcon, CopyIcon, RefreshIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, FieldHint, HarnessBadge, StudioSelect } from '../../components/ui/primitives';
 import {
@@ -18,6 +18,54 @@ import {
 import { copyTextToClipboard, useBackDismiss } from '../../lib/mobileTouch';
 import { formatQuotaCountdown } from '../../lib/quotaDisplay';
 import { formatUiError } from '../../lib/uiError';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
+
+function calcRemainingPctSafe(usedPct: number): number {
+  if (!Number.isFinite(usedPct)) return 100;
+  if (usedPct <= 0) return 100;
+  if (usedPct >= 100) return 0;
+  const roundedUsed = Math.min(99, Math.max(1, Math.round(usedPct)));
+  return 100 - roundedUsed;
+}
+
+const STANDALONE_HIGHER_OVERLAY_SELECTOR =
+  '[aria-modal="true"], .v3-modal-backdrop, .v3-shortcuts-backdrop, .v3-jump-backdrop, .v3-approval-sheet-backdrop, .v3-confirm-modal-backdrop, .v3-takeover-backdrop';
+
+function isChannelFormTopmost(el: HTMLElement | null): boolean {
+  if (!el || typeof document === 'undefined') return false;
+  const ownLayer = el.closest('.v3-settings-backdrop, .v3-modal-backdrop, [aria-modal="true"]');
+  if (ownLayer) {
+    if (!isTopmostModalContainer(el)) return false;
+    const foreignModals = Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).filter(
+      (node) => {
+        if (node === ownLayer || node.contains(el) || el.contains(node)) return false;
+        const st = window.getComputedStyle(node);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      },
+    );
+    if (foreignModals.length > 0) {
+      const ownZ = Number.parseInt(window.getComputedStyle(ownLayer).zIndex, 10) || 0;
+      const hasHigher = foreignModals.some((m) => {
+        const z = Number.parseInt(window.getComputedStyle(m).zIndex, 10) || 0;
+        if (z > ownZ) return true;
+        if (z === ownZ) {
+          return Boolean(ownLayer.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
+        }
+        return false;
+      });
+      if (hasHigher) return false;
+    }
+    return true;
+  }
+  const openOverlays = Array.from(
+    document.querySelectorAll<HTMLElement>(STANDALONE_HIGHER_OVERLAY_SELECTOR),
+  ).filter((node) => {
+    if (node.contains(el) || el.contains(node)) return false;
+    const st = window.getComputedStyle(node);
+    return st.display !== 'none' && st.visibility !== 'hidden';
+  });
+  return openOverlays.length === 0;
+}
 
 interface HeaderDraftRow extends ChannelHeaderEntry {
   id: string;
@@ -352,6 +400,12 @@ export function ModelChannelsPanel({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const deleteConfirm = useKeyedConfirmArm(3500);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const formCardRef = useRef<HTMLFormElement | null>(null);
+  const savingRef = useRef(false);
+  const lastFormTriggerRef = useRef<HTMLElement | null>(null);
+  const lastOpenerSelectorRef = useRef<string | null>(null);
+  const wasFormOpenRef = useRef(false);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const initialSnapshotRef = useRef<string>('');
@@ -426,19 +480,59 @@ export function ModelChannelsPanel({
     }
   }, [error]);
 
+  useEffect(() => {
+    if (formOpen) {
+      wasFormOpenRef.current = true;
+      return;
+    }
+    if (!wasFormOpenRef.current) return;
+    wasFormOpenRef.current = false;
+    const trigger = lastFormTriggerRef.current;
+    const openerSel = lastOpenerSelectorRef.current;
+    lastFormTriggerRef.current = null;
+    lastOpenerSelectorRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+      return;
+    }
+    if (openerSel && panelRef.current) {
+      const fallback = panelRef.current.querySelector<HTMLElement>(openerSel);
+      if (fallback && fallback.isConnected && !fallback.hasAttribute('disabled')) {
+        fallback.focus();
+        return;
+      }
+    }
+    const defaultBtn = panelRef.current?.querySelector<HTMLButtonElement>(
+      '.v3-channels-head button:not([disabled])',
+    );
+    if (defaultBtn && defaultBtn.isConnected) {
+      defaultBtn.focus();
+    }
+  }, [formOpen]);
+
+  function captureFormOpener(openerSelector: string) {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    lastFormTriggerRef.current =
+      active instanceof HTMLElement && active !== document.body && active !== document.documentElement
+        ? active
+        : null;
+    lastOpenerSelectorRef.current = openerSelector;
+  }
+
   function closeFormImmediately() {
     setDiscardConfirmOpen(false);
     setFormOpen(false);
     resetForm();
   }
 
-  function requestCloseForm() {
-    if (saving) return;
+  function requestCloseForm(): boolean {
+    if (saving || savingRef.current) return false;
     if (isFormDirty) {
       setDiscardConfirmOpen(true);
-      return;
+      return false;
     }
     closeFormImmediately();
+    return true;
   }
 
   useBackDismiss(formOpen, requestCloseForm, 'channel-form');
@@ -446,17 +540,26 @@ export function ModelChannelsPanel({
   useEffect(() => {
     if (!formOpen) return;
     const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key !== 'Escape') return;
-      // Yield to nested ConfirmModal or StudioSelect dropdown
-      if (document.querySelector('.v3-confirm-modal-backdrop, .cc-studio-select-menu')) return;
+      if (hasActiveConfirmArm() || discardConfirmOpen) return;
+      // Yield to nested ConfirmModal, StudioSelect dropdown, or DisabledHint touch tip
+      if (
+        document.querySelector(
+          '.v3-confirm-modal-backdrop, .cc-studio-select-menu, .cc-disabled-touch-tip',
+        )
+      ) {
+        return;
+      }
+      if (!isChannelFormTopmost(formCardRef.current)) return;
       e.preventDefault();
       e.stopPropagation();
+      if (saving || savingRef.current) return;
       requestCloseForm();
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [formOpen, isFormDirty, saving]);
+  }, [formOpen, isFormDirty, saving, discardConfirmOpen]);
 
   function captureSnapshot(fields: {
     name: string;
@@ -536,7 +639,10 @@ export function ModelChannelsPanel({
     setDiscoveredFilter('');
   }
 
-  function openCreateWithPreset(preset?: ChannelPresetTemplate) {
+  function openCreateWithPreset(preset?: ChannelPresetTemplate, openerSelector?: string) {
+    captureFormOpener(
+      openerSelector ?? (preset ? `[data-channel-opener="preset:${preset.id}"]` : '[data-channel-opener="create"]'),
+    );
     resetForm();
     const initName = preset ? preset.name : '';
     const initProto: ChannelWireProtocol = preset ? preset.wireProtocol : 'auto';
@@ -575,6 +681,7 @@ export function ModelChannelsPanel({
   }
 
   function openEditChannel(ch: ModelChannelItem) {
+    captureFormOpener(`[data-channel-opener="edit:${ch.id}"]`);
     resetForm();
     const initModels = (ch.models ?? []).map((m) => ({ ...m }));
     const sm = { ...(ch.slotMapping ?? {}) };
@@ -625,10 +732,13 @@ export function ModelChannelsPanel({
   }
 
   function openCreateFactoryDroidAccount() {
-    openCreateWithPreset({
-      ...FACTORY_DROID_SUBSCRIPTION_PRESET,
-      name: `Droid 订阅账号 ${existingFactorySubCount + 1}`,
-    });
+    openCreateWithPreset(
+      {
+        ...FACTORY_DROID_SUBSCRIPTION_PRESET,
+        name: `Droid 订阅账号 ${existingFactorySubCount + 1}`,
+      },
+      '[data-channel-opener="factory-droid"]',
+    );
   }
 
   function applyPresetToCurrentForm(preset: ChannelPresetTemplate) {
@@ -875,7 +985,7 @@ export function ModelChannelsPanel({
       }
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '渠道探测请求失败');
+      setError(formatUiError(err, '渠道探测请求失败'));
     } finally {
       setProbingIds((prev) => {
         const next = new Set(prev);
@@ -896,7 +1006,7 @@ export function ModelChannelsPanel({
       onToast?.(msg);
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '更新渠道状态失败');
+      setError(formatUiError(err, '更新渠道状态失败'));
     } finally {
       setTogglingIds((prev) => {
         const next = new Set(prev);
@@ -908,6 +1018,7 @@ export function ModelChannelsPanel({
 
   async function handleSaveForm(e: FormEvent) {
     e.preventDefault();
+    if (saving || savingRef.current) return;
     const isFactorySub = wireProtocol === 'factory_subscription';
     const rawUrl = baseUrl.trim() || (isFactorySub ? 'https://api.factory.ai' : '');
     if (!name.trim()) {
@@ -1018,6 +1129,7 @@ export function ModelChannelsPanel({
       }
     }
 
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -1036,8 +1148,9 @@ export function ModelChannelsPanel({
       closeFormImmediately();
       await onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存模型渠道失败');
+      setError(formatUiError(err, '保存模型渠道失败'));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
@@ -1056,13 +1169,13 @@ export function ModelChannelsPanel({
     const tone = pool.exhausted ? 'var(--red)' : pool.warning ? 'var(--amber)' : 'var(--green)';
     const parts: string[] = [];
     if (pool.fiveHourUsedPct !== null) {
-      parts.push(`5h 余 ${Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%`);
+      parts.push(`5h 余 ${calcRemainingPctSafe(pool.fiveHourUsedPct)}%`);
     }
     if (pool.weeklyUsedPct !== null) {
-      parts.push(`周余 ${Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%`);
+      parts.push(`周余 ${calcRemainingPctSafe(pool.weeklyUsedPct)}%`);
     }
     if (pool.monthlyUsedPct !== null) {
-      parts.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
+      parts.push(`月余 ${calcRemainingPctSafe(pool.monthlyUsedPct)}%`);
     }
     const cd = formatQuotaCountdown(pool.primaryResetAt, nowMs);
     const remainFill = pool.exhausted ? 0 : Math.min(100, Math.max(2, pool.effectiveRemainingPct));
@@ -1131,12 +1244,19 @@ export function ModelChannelsPanel({
   }, [channels, listFilter]);
 
   const preventFormSubmitOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter') e.preventDefault();
+    if (e.key === 'Enter' || ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter')) {
+      e.preventDefault();
+    }
+  };
+
+  const preventImeSubmitOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === 'Enter') {
+      e.preventDefault();
+    }
   };
 
   return (
-    <div className="v3-channels-panel">
+    <div ref={panelRef} className="v3-channels-panel">
       <div className="v3-channels-head">
         <div>
           <div className="v3-settings-group-title" style={{ margin: 0 }}>
@@ -1148,10 +1268,22 @@ export function ModelChannelsPanel({
         </div>
         {!formOpen && (
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <Button type="button" size="sm" variant="primary" onClick={() => openCreateWithPreset()}>
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              data-channel-opener="create"
+              onClick={() => openCreateWithPreset()}
+            >
               + 添加自定义渠道
             </Button>
-            <Button type="button" size="sm" variant="default" onClick={openCreateFactoryDroidAccount}>
+            <Button
+              type="button"
+              size="sm"
+              variant="default"
+              data-channel-opener="factory-droid"
+              onClick={openCreateFactoryDroidAccount}
+            >
               + 添加 Droid 订阅账号
             </Button>
           </div>
@@ -1173,12 +1305,18 @@ export function ModelChannelsPanel({
         </Banner>
       )}
 
-      {error && (
+      {!formOpen && error && (
         <div ref={errorBannerRef}>
-          <Banner tone="error">{error}</Banner>
+          <Banner tone="error" onDismiss={() => setError(null)}>
+            {error}
+          </Banner>
         </div>
       )}
-      {notice && <Banner tone="green">{notice}</Banner>}
+      {notice && (
+        <Banner tone="green" onDismiss={() => setNotice(null)}>
+          {notice}
+        </Banner>
+      )}
 
       {!formOpen && channels.length >= 5 && (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -1213,6 +1351,7 @@ export function ModelChannelsPanel({
                 key={p.id}
                 type="button"
                 className="v3-channel-preset-card"
+                data-channel-opener={`preset:${p.id}`}
                 onClick={() => openCreateWithPreset(p)}
               >
                 <span className="v3-channel-preset-title">{p.label}</span>
@@ -1285,6 +1424,7 @@ export function ModelChannelsPanel({
                     <button
                       type="button"
                       className="cc-mini-btn"
+                      data-channel-opener={`edit:${ch.id}`}
                       disabled={deletingId === ch.id}
                       onClick={() => openEditChannel(ch)}
                     >
@@ -1308,7 +1448,7 @@ export function ModelChannelsPanel({
                             }
                             await onChanged();
                           } catch (err) {
-                            setError(err instanceof Error ? err.message : '删除渠道失败');
+                            setError(formatUiError(err, '删除渠道失败'));
                           } finally {
                             setDeletingId((cur) => (cur === ch.id ? null : cur));
                           }
@@ -1325,12 +1465,11 @@ export function ModelChannelsPanel({
                 </div>
 
                 <div className="v3-channel-card-meta mono">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <span>{ch.baseUrl}</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0, maxWidth: '100%' }}>
+                    <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{ch.baseUrl}</span>
                     <button
                       type="button"
-                      className="cc-mini-btn"
-                      style={{ padding: '1px 5px', minHeight: 20, fontSize: 10.5 }}
+                      className="cc-mini-btn v3-channel-url-copy-btn"
                       aria-label={`复制 ${ch.name} Base URL`}
                       title="复制 Base URL"
                       onClick={async () => {
@@ -1459,7 +1598,13 @@ export function ModelChannelsPanel({
 
       {/* Add / Edit Channel Form */}
       {formOpen && (
-        <form className="v3-channel-form-card" noValidate onSubmit={(e) => void handleSaveForm(e)}>
+        <form
+          ref={formCardRef}
+          className="v3-channel-form-card"
+          data-escape-trap="true"
+          noValidate
+          onSubmit={(e) => void handleSaveForm(e)}
+        >
           <div className="v3-channel-form-head">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <strong style={{ fontSize: 13.5, color: 'var(--ink)' }}>
@@ -1471,7 +1616,9 @@ export function ModelChannelsPanel({
               type="button"
               className="cc-mini-btn"
               disabled={saving}
-              onClick={requestCloseForm}
+              onClick={() => {
+                requestCloseForm();
+              }}
             >
               ← 返回渠道列表
             </button>
@@ -1508,6 +1655,7 @@ export function ModelChannelsPanel({
                 className="cc-input"
                 required
                 value={name}
+                onKeyDown={preventImeSubmitOnEnter}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={
                   isFactorySubForm
@@ -1524,6 +1672,7 @@ export function ModelChannelsPanel({
                 className="cc-input mono"
                 required
                 value={baseUrl}
+                onKeyDown={preventImeSubmitOnEnter}
                 onChange={(e) => setBaseUrl(e.target.value)}
                 placeholder={isFactorySubForm ? 'https://api.factory.ai' : 'https://api.example.com/v1'}
               />
@@ -1646,8 +1795,7 @@ export function ModelChannelsPanel({
                   />
                   <button
                     type="button"
-                    className="cc-mini-btn"
-                    style={{ flexShrink: 0, minHeight: 34 }}
+                    className="cc-mini-btn v3-channel-key-toggle-btn"
                     aria-pressed={showApiKey}
                     aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
                     title={
@@ -1793,8 +1941,7 @@ export function ModelChannelsPanel({
                         />
                         <button
                           type="button"
-                          className="cc-mini-btn"
-                          style={{ flexShrink: 0 }}
+                          className="cc-mini-btn v3-channel-key-toggle-btn"
                           aria-pressed={isShown}
                           aria-label={isShown ? '隐藏请求头值' : '显示请求头值'}
                           title={isShown ? '隐藏请求头明文' : '显示请求头明文'}
@@ -1898,7 +2045,9 @@ export function ModelChannelsPanel({
 
             {formProbeError && (
               <div style={{ marginTop: 8 }}>
-                <Banner tone="error">{formProbeError}</Banner>
+                <Banner tone="error" onDismiss={() => setFormProbeError(null)}>
+                  {formProbeError}
+                </Banner>
               </div>
             )}
 
@@ -1996,11 +2145,10 @@ export function ModelChannelsPanel({
                   if (manualModelHint) setManualModelHint(null);
                 }}
                 onKeyDown={(e) => {
+                  if (e.key !== 'Enter') return;
+                  e.preventDefault();
                   if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    addManualModel();
-                  }
+                  addManualModel();
                 }}
                 placeholder="手动输入模型 ID（如 claude-sonnet-4-6 / gpt-5.4 / deepseek-reasoner）并按添加"
               />
@@ -2110,6 +2258,7 @@ export function ModelChannelsPanel({
                         className="cc-input mono"
                         list="cc-channel-models-datalist"
                         value={slotMapping.opusModel ?? ''}
+                        onKeyDown={preventFormSubmitOnEnter}
                         onChange={(e) => setSlotMapping((prev) => ({ ...prev, opusModel: e.target.value }))}
                         placeholder="留空跟随当前选中模型"
                       />
@@ -2120,6 +2269,7 @@ export function ModelChannelsPanel({
                         className="cc-input mono"
                         list="cc-channel-models-datalist"
                         value={slotMapping.sonnetModel ?? ''}
+                        onKeyDown={preventFormSubmitOnEnter}
                         onChange={(e) => setSlotMapping((prev) => ({ ...prev, sonnetModel: e.target.value }))}
                         placeholder="留空跟随当前选中模型"
                       />
@@ -2130,6 +2280,7 @@ export function ModelChannelsPanel({
                         className="cc-input mono"
                         list="cc-channel-models-datalist"
                         value={slotMapping.haikuModel ?? ''}
+                        onKeyDown={preventFormSubmitOnEnter}
                         onChange={(e) => setSlotMapping((prev) => ({ ...prev, haikuModel: e.target.value }))}
                         placeholder="例如轻量高速模型 ID"
                       />
@@ -2234,8 +2385,10 @@ export function ModelChannelsPanel({
           </div>
 
           {error && (
-            <div style={{ fontSize: 12, color: 'var(--red)' }} role="alert">
-              {error}
+            <div ref={errorBannerRef}>
+              <Banner tone="error" onDismiss={() => setError(null)}>
+                {error}
+              </Banner>
             </div>
           )}
 
@@ -2244,7 +2397,9 @@ export function ModelChannelsPanel({
               type="button"
               variant="ghost"
               disabled={saving}
-              onClick={requestCloseForm}
+              onClick={() => {
+                requestCloseForm();
+              }}
             >
               取消
             </Button>

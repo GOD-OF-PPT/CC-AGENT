@@ -50,8 +50,9 @@ import {
   UnlockIcon,
 } from '../../components/ui/icons';
 import { HarnessBadge as V5HarnessBadge } from '../../components/ui/IconFirst';
-import { isImageFilePath } from '../../components/ui/MarkdownContent';
+import { IMAGE_FILE_EXT_RE, isImageFilePath } from '../../components/ui/MarkdownContent';
 import {
+  acquireModelSheetBodyLock,
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   copyTextToClipboard,
@@ -75,6 +76,7 @@ import {
   isScratchChatProject,
   projectsApi,
   tasksApi,
+  teamsApi,
   type ComposerChipItem,
   type ExternalPreviewMessage,
   type ExternalSessionItem,
@@ -155,7 +157,10 @@ import {
 import {
   buildTimelineBlocks,
   ConversationTimeline,
+  isGoalContinueText,
+  isSupervisorWakeText,
   TIMELINE_VIEW_OPTIONS,
+  type TimelineBlock,
   type TimelineViewMode,
 } from './ConversationTimeline';
 import type { TimelinePosition } from './timeline/useTimelineFollow';
@@ -174,6 +179,127 @@ import {
 
 const DOCK_WIDTH_STORAGE_KEY = 'cc_dock_w_v3';
 const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
+
+const DATA_IMAGE_MIME_EXT: Record<string, string> = {
+  'image/svg+xml': '.svg',
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/bmp': '.bmp',
+  'image/x-icon': '.ico',
+  'image/vnd.microsoft.icon': '.ico',
+};
+
+export interface InternalSystemUserBlockInput {
+  type?: TimelineBlock['type'];
+  role?: 'user' | 'assistant';
+  text?: string;
+  isDelegated?: boolean;
+  crossSession?: unknown;
+}
+
+/**
+ * Identifies synthetic / internal user-role timeline blocks (supervisor wakes, goal auto-continues,
+ * delegated subagent prompts, cross-session relay envelopes, or system queue markers) so
+ * "Retry last turn" and "Edit last user message" skip them instead of replaying internal payloads.
+ */
+export function isInternalSystemUserBlock(
+  block: TimelineBlock | InternalSystemUserBlockInput | null | undefined,
+): boolean {
+  if (!block) return false;
+  if ('type' in block && block.type !== undefined && block.type !== 'message') {
+    return false;
+  }
+  const candidate = block as InternalSystemUserBlockInput;
+  if (candidate.role !== 'user') return false;
+  if (candidate.isDelegated || candidate.crossSession) return true;
+  const text = typeof candidate.text === 'string' ? candidate.text : '';
+  if (!text.trim()) return false;
+  return (
+    isSupervisorWakeText(text) ||
+    isGoalContinueText(text) ||
+    isSystemQueueItem({ prompt: text })
+  );
+}
+
+/**
+ * Returns `src` unchanged for inline `data:` / `blob:` URLs; otherwise appends or replaces
+ * the `_r=<retryToken>` cache-busting query parameter while preserving any hash fragment.
+ */
+export function buildLightboxRetrySrc(
+  src: string,
+  retryToken: string | number = Date.now(),
+): string {
+  if (!src || /^(?:data:|blob:)/i.test(src.trim())) {
+    return src;
+  }
+  const hashIdx = src.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? src.slice(0, hashIdx) : src;
+  const hashPart = hashIdx >= 0 ? src.slice(hashIdx) : '';
+  const queryIdx = withoutHash.indexOf('?');
+  const basePath = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
+  const rawQuery = queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : '';
+  const keptParams = rawQuery
+    .split('&')
+    .filter((part) => part.length > 0 && !/^_r(?:=|$)/.test(part));
+  keptParams.push(`_r=${encodeURIComponent(String(retryToken))}`);
+  return `${basePath}?${keptParams.join('&')}${hashPart}`;
+}
+
+/**
+ * Resolves a safe download filename with an accurate image extension (e.g. `.svg` for
+ * `data:image/svg+xml` Mermaid exports or MIME-matched extensions for inline `data:image/*` URLs).
+ */
+export function resolveLightboxDownloadName(src: string, fallbackLabel?: string): string {
+  const trimmedSrc = (src ?? '').trim();
+  const mimeMatch = trimmedSrc.match(/^data:(image\/[a-z0-9.+-]+)[;,]/i);
+  const mimeExt = mimeMatch
+    ? (DATA_IMAGE_MIME_EXT[mimeMatch[1]!.toLowerCase()] ?? '.png')
+    : null;
+
+  const srcBasename =
+    !trimmedSrc || /^(?:data:|blob:)/i.test(trimmedSrc)
+      ? ''
+      : (trimmedSrc
+          .replace(/[?#].*$/, '')
+          .replace(/\\/g, '/')
+          .split('/')
+          .filter(Boolean)
+          .pop() ?? '');
+  const srcExtMatch = srcBasename.match(IMAGE_FILE_EXT_RE);
+  const srcExt = srcExtMatch ? srcExtMatch[0].toLowerCase() : null;
+
+  const rawBase = (fallbackLabel ?? '')
+    .trim()
+    .replace(/[?#].*$/, '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .pop()
+    ?.replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '-')
+    .trim() ?? '';
+
+  if (!rawBase) {
+    if (srcBasename && IMAGE_FILE_EXT_RE.test(srcBasename)) {
+      return srcBasename;
+    }
+    return `image${mimeExt ?? srcExt ?? '.png'}`;
+  }
+
+  if (mimeExt === '.svg' && !/\.svg$/i.test(rawBase)) {
+    return IMAGE_FILE_EXT_RE.test(rawBase)
+      ? rawBase.replace(IMAGE_FILE_EXT_RE, '.svg')
+      : `${rawBase}.svg`;
+  }
+
+  if (IMAGE_FILE_EXT_RE.test(rawBase)) {
+    return rawBase;
+  }
+
+  return `${rawBase}${mimeExt ?? srcExt ?? '.png'}`;
+}
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   running: '执行中',
@@ -579,6 +705,7 @@ export function WorkbenchPage({
     () => typeof window !== 'undefined' && window.innerWidth <= 920,
   );
   const lightboxBackdropRef = useRef<HTMLDivElement | null>(null);
+  const lightboxCardRef = useRef<HTMLDivElement | null>(null);
   const sessionSheetBackdropRef = useRef<HTMLDivElement | null>(null);
   const sessionSheetCardRef = useRef<HTMLDivElement | null>(null);
   const [editingHeaderTitle, setEditingHeaderTitle] = useState(false);
@@ -601,6 +728,7 @@ export function WorkbenchPage({
     filePath?: string;
     loadError?: boolean;
   } | null>(null);
+  const lightboxOpen = Boolean(lightbox);
   const [centerWidthBand, setCenterWidthBand] = useState<'normal' | 'compact' | 'tight'>(() => {
     if (typeof window === 'undefined') return 'normal';
     if (window.innerWidth <= 560) return 'tight';
@@ -878,7 +1006,20 @@ export function WorkbenchPage({
   }, []);
 
   useBackDismiss(isMobileDockViewport && inspectorOpen, () => setInspectorOpen(false), 'inspector-dock');
-  useBackDismiss(Boolean(lightbox), () => setLightbox(null), 'image-lightbox');
+  useBackDismiss(
+    lightboxOpen,
+    () => {
+      setLightbox(null);
+      return true;
+    },
+    'image-lightbox',
+  );
+
+  useModalFocus({
+    open: lightboxOpen,
+    containerRef: lightboxCardRef,
+    onClose: () => setLightbox(null),
+  });
 
   // Lock background timeline touch scrolling & handle Escape when mobile slide-over Inspector Dock is open (<= 920px)
   useEffect(() => {
@@ -907,34 +1048,25 @@ export function WorkbenchPage({
     };
   }, [inspectorOpen, isMobileDockViewport]);
 
-  // Lock lightbox backdrop, manage focus, & close on capture Escape
+  // Lock body scroll & touch gestures while the full-screen image/diagram lightbox is open
   useEffect(() => {
-    if (!lightbox) return;
-    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const raf = window.requestAnimationFrame(() => {
-      lightboxBackdropRef.current?.querySelector<HTMLElement>('button')?.focus();
-    });
-    const onKeyCapture = (e: globalThis.KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setLightbox(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyCapture, true);
-    const detach = lightboxBackdropRef.current
+    if (!lightboxOpen) return;
+    const releaseBodyLock = acquireModelSheetBodyLock();
+    const detachBackdrop = lightboxBackdropRef.current
       ? attachBackdropTouchLock(lightboxBackdropRef.current)
       : undefined;
+    const detachCardGuard = lightboxCardRef.current
+      ? attachTouchScrollGuard(lightboxCardRef.current, {
+          verticalScrollSelectors: ['.cc-lightbox-error'],
+          allowSelfVerticalScroll: true,
+        })
+      : undefined;
     return () => {
-      window.cancelAnimationFrame(raf);
-      window.removeEventListener('keydown', onKeyCapture, true);
-      detach?.();
-      if (prevFocused && prevFocused.isConnected) {
-        prevFocused.focus();
-      }
+      detachCardGuard?.();
+      detachBackdrop?.();
+      releaseBodyLock();
     };
-  }, [lightbox]);
+  }, [lightboxOpen]);
 
   const selectedExternal = useMemo(
     () =>
@@ -2920,9 +3052,14 @@ export function WorkbenchPage({
           showTransientNotice(
             dispatchMode === 'steer' ? '已作为 Steer 指令发送回答/指令' : '已发送指令',
           );
-          await onRefreshDetail();
+          try {
+            await onRefreshDetail();
+          } catch {
+            showTransientNotice('指令已发送，但刷新会话状态失败，稍后将自动同步');
+          }
         } catch (err) {
-          setError(err instanceof Error ? err.message : '发送指令失败');
+          setError(formatUiError(err, '发送指令失败'));
+          throw err;
         } finally {
           setBusy(false);
         }
@@ -2954,11 +3091,16 @@ export function WorkbenchPage({
           if (confirmed === false) return;
           showTransientNotice('已发送回答并原地续聊');
         } catch (err) {
-          setError(err instanceof Error ? err.message : '发送回答失败');
+          setError(formatUiError(err, '发送指令失败'));
+          throw err;
         } finally {
           setBusy(false);
         }
+        return;
       }
+      const inactiveErr = new Error('当前会话未选中或已关闭，无法发送指令');
+      setError(formatUiError(inactiveErr, '发送指令失败'));
+      throw inactiveErr;
     },
     [
       activeTask,
@@ -3209,7 +3351,7 @@ export function WorkbenchPage({
       return addedAny;
     } catch (err) {
       if (taskHistoryReqSeqRef.current === reqSeq) {
-        setTaskHistoryError(err instanceof Error ? err.message : '加载更早的历史消息失败');
+        setTaskHistoryError(formatUiError(err, '加载更早的历史消息失败'));
       }
       return false;
     } finally {
@@ -3219,12 +3361,24 @@ export function WorkbenchPage({
     }
   }, [activeTask, matchedDetail?.eventsPagination, onPrependTaskHistory, timelineMode]);
 
+  const channelNameById = useMemo(
+    () => new Map(modelChannels.map((c) => [c.id, c.name])),
+    [modelChannels],
+  );
+  const [switchingErrorBlockId, setSwitchingErrorBlockId] = useState<string | null>(null);
+  const [recoveryStatusByBlockId, setRecoveryStatusByBlockId] = useState<Record<string, string>>(
+    {},
+  );
+
   const taskTimelineBlocks = useMemo(() => {
     if (!activeTask || selection.kind !== 'task') return [];
     const liveEvents = matchedDetail?.events ?? [];
     const blocks = buildTimelineBlocks({
       importedHistory,
       liveEvents,
+      sessions: matchedDetail?.sessions ?? [],
+      activeTaskRole: activeTask.role ?? null,
+      channelNameById,
       approvals: matchedDetail?.approvals ?? [],
       switches: matchedDetail?.switches ?? [],
       checkpoints,
@@ -3253,7 +3407,15 @@ export function WorkbenchPage({
       }
     }
     return blocks;
-  }, [matchedDetail, activeTask, selection.kind, importedHistory, checkpoints, optimisticTurn]);
+  }, [
+    matchedDetail,
+    activeTask,
+    selection.kind,
+    importedHistory,
+    checkpoints,
+    optimisticTurn,
+    channelNameById,
+  ]);
 
   const pendingApprovals = useMemo(
     () => (matchedDetail?.approvals ?? []).filter((a) => a.status === 'pending'),
@@ -3537,21 +3699,348 @@ export function WorkbenchPage({
     setDockedQuestionFocusSignal((n) => n + 1);
   }, []);
 
-  const handleRetryLastTurn = useCallback(async () => {
-    const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
-    for (let i = blocks.length - 1; i >= 0; i--) {
-      const b = blocks[i];
-      if (b?.type === 'message' && b.role === 'user' && b.text.trim()) {
-        await handleSendDirect(b.text);
+  const resolveRetryPromptForBlocks = useCallback(
+    (
+      blocks: TimelineBlock[],
+      beforeBlockId?: string | null,
+    ): string | null => {
+      const errIdx = beforeBlockId ? blocks.findIndex((b) => b.id === beforeBlockId) : -1;
+      const startIdx = errIdx > 0 ? errIdx - 1 : blocks.length - 1;
+      for (let i = startIdx; i >= 0; i--) {
+        const b = blocks[i];
+        if (
+          b?.type === 'message' &&
+          b.role === 'user' &&
+          b.text.trim() &&
+          !isInternalSystemUserBlock(b)
+        ) {
+          return b.text.trim();
+        }
+      }
+      // Fallback for delegated role subtasks (designer/implementer/reviewer) whose initial prompt is marked delegated/crossSession
+      for (let i = startIdx; i >= 0; i--) {
+        const b = blocks[i];
+        if (
+          b?.type === 'message' &&
+          b.role === 'user' &&
+          b.text.trim() &&
+          !isSupervisorWakeText(b.text)
+        ) {
+          return b.text.trim();
+        }
+      }
+      if (composerMode === 'task' && activeTask?.description?.trim()) {
+        return activeTask.description.trim();
+      }
+      return null;
+    },
+    [composerMode, activeTask],
+  );
+
+  const handleRetryLastTurn = useCallback(
+    async (failedBlock?: Extract<TimelineBlock, { type: 'error' }>) => {
+      const fs = failedBlock?.failedSession ?? null;
+      if (composerMode === 'task' && activeTask && fs?.isAuxiliaryRole && fs.role === 'supervisor') {
+        setBusy(true);
+        setError(null);
+        try {
+          await tasksApi.wakeSupervisor(activeTask.id, 'manual');
+          if (failedBlock) {
+            setRecoveryStatusByBlockId((prev) => ({
+              ...prev,
+              [failedBlock.id]: `已重新唤醒「${fs.roleLabel || '监督者'}」执行巡检`,
+            }));
+          }
+          showTransientNotice(`已重新唤醒「${fs.roleLabel || '监督者'}」执行巡检`);
+          await onRefreshDetail();
+        } finally {
+          setBusy(false);
+        }
         return;
       }
-    }
-    showTransientNotice('未找到可重试的上一条用户指令');
-  }, [composerMode, taskTimelineBlocks, externalTimelineBlocks, handleSendDirect, showTransientNotice]);
 
-  const handleRequestModelSwitch = useCallback(() => {
-    composerApiRef.current?.openModelPicker();
-  }, []);
+      const blocks = composerMode === 'task' ? taskTimelineBlocks : externalTimelineBlocks;
+      const retryPrompt = resolveRetryPromptForBlocks(blocks, failedBlock?.id);
+      if (retryPrompt) {
+        await handleSendDirect(retryPrompt);
+        return;
+      }
+      if (composerMode === 'task' && activeTask) {
+        await handleSendDirect('请基于当前任务目标与上下文继续执行。');
+        return;
+      }
+      showTransientNotice('未找到可重试的上一条用户指令');
+    },
+    [
+      composerMode,
+      activeTask,
+      taskTimelineBlocks,
+      externalTimelineBlocks,
+      resolveRetryPromptForBlocks,
+      handleSendDirect,
+      onRefreshDetail,
+      showTransientNotice,
+    ],
+  );
+
+  const switchAuxiliarySupervisorRoleAndWake = useCallback(
+    async (
+      failedBlock: Extract<TimelineBlock, { type: 'error' }>,
+      targetHarness: HarnessKind,
+      targetModel: string,
+      targetEffort: string,
+      targetChannelId?: string | null,
+    ) => {
+      if (!activeTask) return;
+      const roleLabel = failedBlock.failedSession?.roleLabel || '监督者';
+      const chName = targetChannelId ? channelNameById.get(targetChannelId) : null;
+      const targetDesc = `${chName || targetHarness} / ${targetModel}`;
+      setSwitchingErrorBlockId(failedBlock.id);
+      setError(null);
+      setRecoveryStatusByBlockId((prev) => ({
+        ...prev,
+        [failedBlock.id]: `正在将「${roleLabel}」切换至 ${targetDesc} 并重新唤醒…`,
+      }));
+      try {
+        const tplId = activeTask.teamTemplateId || 'tpl_default_coding_team';
+        const teamRes = await teamsApi.list();
+        const tpl =
+          teamRes.items.find((t) => t.id === tplId) ??
+          teamRes.items.find((t) => t.isDefault) ??
+          teamRes.items[0] ??
+          null;
+        if (tpl) {
+          const nextRoles = tpl.roles.map((r) =>
+            r.role === 'supervisor'
+              ? {
+                  ...r,
+                  hostId: null,
+                  harness: targetHarness,
+                  channelId: targetChannelId ?? null,
+                  model: targetModel,
+                  effort: targetEffort || r.effort || 'high',
+                }
+              : r,
+          );
+          await teamsApi.update(tpl.id, { roles: nextRoles });
+        }
+        await tasksApi.wakeSupervisor(activeTask.id, 'manual');
+        const okMsg = `已将「${roleLabel}」切换至 ${targetDesc} 并重新唤醒执行`;
+        setRecoveryStatusByBlockId((prev) => ({
+          ...prev,
+          [failedBlock.id]: okMsg,
+        }));
+        showTransientNotice(okMsg);
+        await onRefreshDetail();
+        await onRefreshWorkspace();
+      } catch (err) {
+        const errMsg = formatUiError(err, `切换「${roleLabel}」模型失败`);
+        setError(errMsg);
+        setRecoveryStatusByBlockId((prev) => ({
+          ...prev,
+          [failedBlock.id]: errMsg,
+        }));
+      } finally {
+        setSwitchingErrorBlockId((cur) => (cur === failedBlock.id ? null : cur));
+      }
+    },
+    [activeTask, channelNameById, onRefreshDetail, onRefreshWorkspace, showTransientNotice],
+  );
+
+  const handleRequestModelSwitch = useCallback(
+    (
+      failedBlock?: Extract<TimelineBlock, { type: 'error' }>,
+      anchorEl?: HTMLButtonElement | null,
+    ) => {
+      if (!failedBlock) {
+        composerApiRef.current?.openModelPicker();
+        return;
+      }
+
+      const fs = failedBlock.failedSession ?? null;
+      const isAuxSupervisor = Boolean(
+        composerMode === 'task' && activeTask && fs?.isAuxiliaryRole && fs.role === 'supervisor',
+      );
+      const fallbackExtHarness: HarnessKind =
+        composerMode === 'external' && selectedExternal
+          ? (stagedExternalSwitch?.targetHarness ?? selectedExternal.harness)
+          : draftHarness;
+      const fallbackExtChannelId: string | null =
+        composerMode === 'external'
+          ? (stagedExternalSwitch?.targetChannelId ?? null)
+          : draftChannelId;
+      const fallbackExtModel =
+        composerMode === 'external'
+          ? (stagedExternalSwitch?.targetModel || resumeModel)
+          : draftModel;
+      const fallbackExtEffort =
+        composerMode === 'external'
+          ? (stagedExternalSwitch?.targetEffort || resumeEffort)
+          : draftEffort;
+
+      const curHarness = isAuxSupervisor && fs
+        ? fs.harness
+        : composerMode === 'task' && activeTask
+          ? activeTask.harness
+          : fallbackExtHarness;
+      const curChannelId = isAuxSupervisor && fs
+        ? (fs.channelId ?? null)
+        : composerMode === 'task' && activeTask
+          ? (activeTask.channelId ?? null)
+          : fallbackExtChannelId;
+      const curModel = isAuxSupervisor && fs
+        ? fs.model
+        : composerMode === 'task' && activeTask
+          ? activeTask.model
+          : fallbackExtModel;
+      const curEffort = isAuxSupervisor && fs
+        ? fs.effort
+        : composerMode === 'task' && activeTask
+          ? (activeTask.effort || 'high')
+          : fallbackExtEffort;
+      const roleTag = fs?.roleLabel ? `角色「${fs.roleLabel}」` : '当前会话';
+
+      composerApiRef.current?.openModelPicker({
+        harness: curHarness,
+        channelId: curChannelId,
+        model: curModel,
+        effort: curEffort,
+        anchorEl: anchorEl ?? null,
+        bannerText: isAuxSupervisor
+          ? `正在为${roleTag}切换模型 · 选定后将更新团队角色并立即唤醒重试`
+          : `正在为${roleTag}切换恢复模型 · 选定后将立即自动重试`,
+        onPicked: async (nextHarness, nextModel, nextEffort, nextChannelId) => {
+          const normChannelId = nextChannelId ?? null;
+          if (isAuxSupervisor) {
+            await switchAuxiliarySupervisorRoleAndWake(
+              failedBlock,
+              nextHarness,
+              nextModel,
+              nextEffort,
+              normChannelId,
+            );
+            return;
+          }
+
+          const chName = normChannelId ? channelNameById.get(normChannelId) : null;
+          const targetDesc = `${chName || nextHarness} / ${nextModel}`;
+          setSwitchingErrorBlockId(failedBlock.id);
+          setRecoveryStatusByBlockId((prev) => ({
+            ...prev,
+            [failedBlock.id]: `正在切换至 ${targetDesc} 并自动重试…`,
+          }));
+          try {
+            if (composerMode === 'task' && activeTask) {
+              const sameExec =
+                nextHarness === activeTask.harness &&
+                normChannelId === (activeTask.channelId ?? null);
+              if (sameExec && !activeTask.stagedSwitch) {
+                await tasksApi.updateSettings(activeTask.id, {
+                  model: nextModel,
+                  ...(nextEffort ? { effort: nextEffort } : {}),
+                });
+                const retryPrompt =
+                  resolveRetryPromptForBlocks(taskTimelineBlocks, failedBlock.id) ||
+                  '请基于当前任务目标与上下文继续执行。';
+                const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
+                await tasksApi.sendMessage(activeTask.id, retryPrompt, undefined, {
+                  dispatchMode,
+                });
+                const okMsg = `已切换至 ${targetDesc} 并重新发起执行`;
+                setRecoveryStatusByBlockId((prev) => ({ ...prev, [failedBlock.id]: okMsg }));
+                showTransientNotice(okMsg);
+                await onRefreshDetail();
+                await onRefreshWorkspace();
+              } else {
+                await runPreflightAndSwitch({
+                  mode: 'task',
+                  intent: 'resume_interrupted',
+                  targetHarness: nextHarness,
+                  targetModel: nextModel,
+                  targetEffort: nextEffort,
+                  targetChannelId: normChannelId,
+                });
+                setRecoveryStatusByBlockId((prev) => ({
+                  ...prev,
+                  [failedBlock.id]: `已切换至 ${targetDesc} 并从断点继续执行`,
+                }));
+              }
+              return;
+            }
+
+            if (composerMode === 'external' && selectedExternal) {
+              if (nextHarness === selectedExternal.harness && !normChannelId) {
+                resumeModelTouchedRef.current = true;
+                setResumeModel(nextModel);
+                if (nextEffort) {
+                  resumeEffortTouchedRef.current = true;
+                  setResumeEffort(nextEffort);
+                }
+                const retryPrompt = resolveRetryPromptForBlocks(
+                  externalTimelineBlocks,
+                  failedBlock.id,
+                );
+                if (retryPrompt) {
+                  await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
+                    initialPrompt: retryPrompt,
+                    model: nextModel,
+                    effort: nextEffort || undefined,
+                    permissionLevel: resumePerm,
+                  });
+                }
+                setRecoveryStatusByBlockId((prev) => ({
+                  ...prev,
+                  [failedBlock.id]: `已切换至 ${targetDesc} 并继续执行`,
+                }));
+              } else {
+                await runPreflightAndSwitch({
+                  mode: 'external',
+                  intent: 'resume_interrupted',
+                  targetHarness: nextHarness,
+                  targetModel: nextModel,
+                  targetEffort: nextEffort,
+                  targetChannelId: normChannelId,
+                });
+                setRecoveryStatusByBlockId((prev) => ({
+                  ...prev,
+                  [failedBlock.id]: `已切换至 ${targetDesc} 并从断点继续执行`,
+                }));
+              }
+            }
+          } catch (err) {
+            const errMsg = formatUiError(err, '切换模型并重试失败');
+            setError(errMsg);
+            setRecoveryStatusByBlockId((prev) => ({ ...prev, [failedBlock.id]: errMsg }));
+          } finally {
+            setSwitchingErrorBlockId((cur) => (cur === failedBlock.id ? null : cur));
+          }
+        },
+      });
+    },
+    [
+      composerMode,
+      activeTask,
+      stagedExternalSwitch,
+      draftHarness,
+      draftChannelId,
+      draftModel,
+      draftEffort,
+      resumeModel,
+      resumeEffort,
+      channelNameById,
+      switchAuxiliarySupervisorRoleAndWake,
+      resolveRetryPromptForBlocks,
+      taskTimelineBlocks,
+      externalTimelineBlocks,
+      selectedExternal,
+      extPreview,
+      resumePerm,
+      onTakeoverExternal,
+      onRefreshDetail,
+      onRefreshWorkspace,
+      showTransientNotice,
+    ],
+  );
 
   const toggleInspectorTab = useCallback(
     (tab: InspectorTab) => {
@@ -3578,7 +4067,12 @@ export function WorkbenchPage({
     let lastUser: Extract<(typeof blocks)[number], { type: 'message' }> | null = null;
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
-      if (b?.type === 'message' && b.role === 'user' && b.text.trim()) {
+      if (
+        b?.type === 'message' &&
+        b.role === 'user' &&
+        b.text.trim() &&
+        !isInternalSystemUserBlock(b)
+      ) {
         lastUser = b;
         break;
       }
@@ -5174,6 +5668,47 @@ export function WorkbenchPage({
                 onRetryLastTurn={handleRetryLastTurn}
                 onRequestModelSwitch={handleRequestModelSwitch}
                 quickFallback={quickFallbackOption}
+                resolveQuickFallback={(failedBlock) => {
+                  const fs = failedBlock.failedSession ?? null;
+                  if (fs?.isAuxiliaryRole && fs.role === 'supervisor' && activeTask) {
+                    const hostId = activeTask.hostId;
+                    const targetHost = hosts.find((h) => h.id === hostId) ?? activeHost;
+                    const candidates: HarnessKind[] = ['codex', 'claude', 'antigravity', 'droid', 'dsh'];
+                    const labelMap: Record<HarnessKind, string> = {
+                      antigravity: 'Antigravity',
+                      droid: 'Droid',
+                      codex: 'Codex',
+                      claude: 'Claude Code',
+                      dsh: 'DSH',
+                      pty: 'Terminal',
+                    };
+                    for (const h of candidates) {
+                      if (h === fs.harness) continue;
+                      const cli = targetHost?.clis?.find((c) => c.kind === h);
+                      if (cli && cli.installed === false) continue;
+                      const cat = resolveHarnessModels(modelCatalogs, hostId, h);
+                      if (!cat.installed && cli?.installed !== true) continue;
+                      return {
+                        harness: h,
+                        label: labelMap[h] ?? h,
+                        model: cat.defaultModel,
+                        effort: cat.defaultEffort,
+                        onSwitchAndContinue: async () => {
+                          await switchAuxiliarySupervisorRoleAndWake(
+                            failedBlock,
+                            h,
+                            cat.defaultModel,
+                            cat.defaultEffort,
+                            null,
+                          );
+                        },
+                      };
+                    }
+                  }
+                  return quickFallbackOption;
+                }}
+                switchingErrorBlockId={switchingErrorBlockId}
+                recoveryStatusByBlockId={recoveryStatusByBlockId}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
@@ -5562,6 +6097,47 @@ export function WorkbenchPage({
                 onRetryLastTurn={handleRetryLastTurn}
                 onRequestModelSwitch={handleRequestModelSwitch}
                 quickFallback={quickFallbackOption}
+                resolveQuickFallback={(failedBlock) => {
+                  const fs = failedBlock.failedSession ?? null;
+                  if (fs?.isAuxiliaryRole && fs.role === 'supervisor' && activeTask) {
+                    const hostId = activeTask.hostId;
+                    const targetHost = hosts.find((h) => h.id === hostId) ?? activeHost;
+                    const candidates: HarnessKind[] = ['codex', 'claude', 'antigravity', 'droid', 'dsh'];
+                    const labelMap: Record<HarnessKind, string> = {
+                      antigravity: 'Antigravity',
+                      droid: 'Droid',
+                      codex: 'Codex',
+                      claude: 'Claude Code',
+                      dsh: 'DSH',
+                      pty: 'Terminal',
+                    };
+                    for (const h of candidates) {
+                      if (h === fs.harness) continue;
+                      const cli = targetHost?.clis?.find((c) => c.kind === h);
+                      if (cli && cli.installed === false) continue;
+                      const cat = resolveHarnessModels(modelCatalogs, hostId, h);
+                      if (!cat.installed && cli?.installed !== true) continue;
+                      return {
+                        harness: h,
+                        label: labelMap[h] ?? h,
+                        model: cat.defaultModel,
+                        effort: cat.defaultEffort,
+                        onSwitchAndContinue: async () => {
+                          await switchAuxiliarySupervisorRoleAndWake(
+                            failedBlock,
+                            h,
+                            cat.defaultModel,
+                            cat.defaultEffort,
+                            null,
+                          );
+                        },
+                      };
+                    }
+                  }
+                  return quickFallbackOption;
+                }}
+                switchingErrorBlockId={switchingErrorBlockId}
+                recoveryStatusByBlockId={recoveryStatusByBlockId}
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
@@ -6624,130 +7200,139 @@ export function WorkbenchPage({
         )}
 
       {/* Full-Screen Image Lightbox Modal */}
-      {lightbox && (
-        <div
-          ref={lightboxBackdropRef}
-          role="dialog"
-          aria-modal="true"
-          aria-label="图片放大预览"
-          className="cc-lightbox-backdrop"
-          onClick={() => setLightbox(null)}
-        >
-          <div className="cc-lightbox-inner" onClick={(e) => e.stopPropagation()}>
-            <div className="cc-lightbox-bar">
-              <span
-                className="mono"
-                style={{
-                  fontSize: 12,
-                  color: 'var(--ink)',
-                  flex: 1,
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-                title={lightbox.alt || '图片预览'}
-              >
-                {lightbox.alt || '图片预览'}
-              </span>
-              <div className="cc-lightbox-actions">
-                {lightbox.filePath && (
-                  <button
-                    type="button"
-                    className="cc-mini-btn"
-                    title="在右侧文件面板打开"
-                    onClick={() => {
-                      const fp = lightbox.filePath!;
-                      setLightbox(null);
-                      handleOpenFileInInspector(fp);
-                    }}
-                  >
-                    <PanelRightIcon size={13} />
-                    <span>右侧打开</span>
-                  </button>
-                )}
-                {!lightbox.loadError && (
-                  <a
-                    href={lightbox.src}
-                    download={
-                      (lightbox.filePath || lightbox.alt || 'image.png')
-                        .replace(/\\/g, '/')
-                        .split('/')
-                        .filter(Boolean)
-                        .pop() || 'image.png'
-                    }
-                    className="cc-mini-btn"
-                    title="下载原图"
-                  >
-                    <DownloadIcon size={13} />
-                    <span>下载</span>
-                  </a>
-                )}
-                <button
-                  type="button"
-                  className="v3-modal-close-btn"
-                  title="关闭 (Esc)"
-                  aria-label="关闭"
-                  onClick={() => setLightbox(null)}
+      {lightbox &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={lightboxBackdropRef}
+            className="cc-lightbox-backdrop"
+            onClick={() => setLightbox(null)}
+          >
+            <div
+              ref={lightboxCardRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="图片放大预览"
+              tabIndex={-1}
+              className="cc-lightbox-inner"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="cc-lightbox-bar">
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--ink)',
+                    flex: 1,
+                    minWidth: 0,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                  title={lightbox.alt || '图片预览'}
                 >
-                  <CloseIcon size={15} />
-                </button>
-              </div>
-            </div>
-            {lightbox.loadError ? (
-              <div className="cc-lightbox-error">
-                <div style={{ fontSize: 13, color: 'var(--ink)', fontWeight: 500 }}>
-                  图片暂时无法加载（文件可能不在当前宿主机、已被移动或超出允许预览目录）
-                </div>
-                <div className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', wordBreak: 'break-all' }}>
-                  {lightbox.filePath || lightbox.alt || lightbox.src}
-                </div>
-                <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
-                  <button
-                    type="button"
-                    className="cc-mini-btn"
-                    onClick={() =>
-                      setLightbox((prev) =>
-                        prev
-                          ? {
-                              ...prev,
-                              loadError: false,
-                              src: `${prev.src.replace(/([?&])_r=\d+/, '$1').replace(/[?&]$/, '')}${prev.src.includes('?') ? '&' : '?'}_r=${Date.now()}`,
-                            }
-                          : null,
-                      )
-                    }
-                  >
-                    <RefreshIcon size={12} /> 重试
-                  </button>
+                  {lightbox.alt || '图片预览'}
+                </span>
+                <div className="cc-lightbox-actions">
                   {lightbox.filePath && (
                     <button
                       type="button"
                       className="cc-mini-btn"
+                      title="在右侧文件面板打开"
                       onClick={() => {
                         const fp = lightbox.filePath!;
                         setLightbox(null);
                         handleOpenFileInInspector(fp);
                       }}
                     >
-                      <PanelRightIcon size={12} /> 在右侧查看详情
+                      <PanelRightIcon size={13} />
+                      <span>右侧打开</span>
                     </button>
                   )}
+                  {!lightbox.loadError && (
+                    <a
+                      href={lightbox.src}
+                      download={resolveLightboxDownloadName(
+                        lightbox.src,
+                        lightbox.filePath || lightbox.alt,
+                      )}
+                      className="cc-mini-btn"
+                      title="下载原图"
+                    >
+                      <DownloadIcon size={13} />
+                      <span>下载</span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    className="v3-modal-close-btn"
+                    title="关闭 (Esc)"
+                    aria-label="关闭"
+                    onClick={() => setLightbox(null)}
+                  >
+                    <CloseIcon size={15} />
+                  </button>
                 </div>
               </div>
-            ) : (
-              <img
-                src={lightbox.src}
-                alt={lightbox.alt || 'preview'}
-                className="cc-lightbox-img"
-                onError={() =>
-                  setLightbox((prev) => (prev ? { ...prev, loadError: true } : null))
-                }
-              />
-            )}
-          </div>
-        </div>
-      )}
+              {lightbox.loadError ? (
+                <div className="cc-lightbox-error">
+                  <div style={{ fontSize: 13, color: 'var(--ink)', fontWeight: 500 }}>
+                    图片暂时无法加载（文件可能不在当前宿主机、已被移动或超出允许预览目录）
+                  </div>
+                  <div className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', wordBreak: 'break-all' }}>
+                    {lightbox.filePath || lightbox.alt || lightbox.src}
+                  </div>
+                  {(!/^(?:data:|blob:)/i.test(lightbox.src.trim()) || lightbox.filePath) && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 4 }}>
+                      {!/^(?:data:|blob:)/i.test(lightbox.src.trim()) && (
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() =>
+                            setLightbox((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    loadError: false,
+                                    src: buildLightboxRetrySrc(prev.src, Date.now()),
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <RefreshIcon size={12} /> 重试
+                        </button>
+                      )}
+                      {lightbox.filePath && (
+                        <button
+                          type="button"
+                          className="cc-mini-btn"
+                          onClick={() => {
+                            const fp = lightbox.filePath!;
+                            setLightbox(null);
+                            handleOpenFileInInspector(fp);
+                          }}
+                        >
+                          <PanelRightIcon size={12} /> 在右侧查看详情
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <img
+                  src={lightbox.src}
+                  alt={lightbox.alt || 'preview'}
+                  className="cc-lightbox-img"
+                  onError={() =>
+                    setLightbox((prev) => (prev ? { ...prev, loadError: true } : null))
+                  }
+                />
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {preflightPrompt && (
         <SwitchPreflightModal

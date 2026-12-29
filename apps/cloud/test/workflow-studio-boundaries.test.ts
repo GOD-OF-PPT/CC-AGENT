@@ -1176,4 +1176,197 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     });
     sesSvc.stop();
   });
+
+  it('persists and resets per-step orchestration on built-in workflows via PUT/DELETE /api/workflows/:id/steps and honors pinnedExecutor over teamTemplateId', async () => {
+    startedSessions.length = 0;
+    sessionBehavior = 'normal';
+
+    const saveRes = await apiJson<{
+      id: string;
+      isBuiltin: boolean;
+      steps: Array<{
+        name: string;
+        harness: string;
+        model: string;
+        fallbacks?: unknown[];
+        pinnedExecutor?: boolean;
+      }>;
+    }>('/api/workflows/wf_builtin_audit/steps', {
+      method: 'PUT',
+      body: {
+        steps: [
+          {
+            name: '架构与实现审查',
+            role: 'reviewer',
+            harness: 'codex',
+            channelId: null,
+            model: 'gpt-5.3-codex',
+            effort: 'medium',
+            permissionLevel: 'read_only',
+            promptTemplate: '自定义步骤1审查：{{task_goal}}',
+            outputArtifact: 'plan.md',
+            fallbacks: [],
+          },
+          {
+            name: '边界与安全终审',
+            role: 'orchestrator',
+            harness: 'claude',
+            channelId: null,
+            model: 'sonnet',
+            effort: 'medium',
+            permissionLevel: 'read_only',
+            promptTemplate: '自定义步骤2终审：{{plan}}',
+            outputArtifact: 'review.md',
+            fallbacks: [],
+          },
+        ],
+      },
+    });
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.data.isBuiltin).toBe(true);
+    expect(saveRes.data.steps[0]?.model).toBe('gpt-5.3-codex');
+    expect(saveRes.data.steps[0]?.fallbacks).toEqual([]);
+    expect(saveRes.data.steps[0]?.pinnedExecutor).toBe(true);
+
+    // Run wf_builtin_audit WITH teamTemplateId (whose reviewer is claude/claude-opus-4-6) and WITHOUT stepsOverride:
+    // pinnedExecutor=true must keep codex/gpt-5.3-codex authoritative instead of being overwritten by teamTemplateId!
+    const runRes = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Pinned Builtin Step Run',
+        description: 'Verify saved builtin steps override team role bindings',
+        teamTemplateId: 'tpl_default_coding_team',
+        mode: 'main_dir',
+      },
+    });
+    expect(runRes.status).toBe(201);
+    await waitFor(async () => {
+      const r = await apiJson<{ run: { status: string } }>(`/api/workflows/runs/${runRes.data.runId}`);
+      return r.data.run.status === 'completed' ? r.data.run : null;
+    });
+    const runSessions = startedSessions.filter((s) => s.taskId === runRes.data.taskId);
+    expect(runSessions[0]?.harness).toBe('codex');
+    expect(runSessions[0]?.model).toBe('gpt-5.3-codex');
+    expect(runSessions[1]?.harness).toBe('claude');
+    expect(runSessions[1]?.model).toBe('sonnet');
+
+    // Reset wf_builtin_audit back to factory defaults
+    const resetRes = await apiJson<{
+      id: string;
+      steps: Array<{ harness: string; model: string; pinnedExecutor?: boolean }>;
+    }>('/api/workflows/wf_builtin_audit/steps', {
+      method: 'DELETE',
+    });
+    expect(resetRes.status).toBe(200);
+    expect(resetRes.data.steps[0]?.harness).toBe('claude');
+    expect(resetRes.data.steps[0]?.pinnedExecutor).toBeUndefined();
+  });
+
+  it('auto-fails over SupervisorEngine wake to supervisor role fallback when prior supervisor session failed, and isolates externalThreadId across harnesses', async () => {
+    const db = server.dbHandle.db;
+    sessionBehavior = 'normal';
+    startedSessions.length = 0;
+
+    // Configure a custom team template where supervisor primary is droid/deprecated-model with codex/gpt-5.3-codex fallback
+    const tplRes = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'sup-failover-team',
+        name: '监督降级测试团队',
+        description: '验证监督者主模型报错后自动降级且不跨引擎复用 externalThreadId',
+        roles: [
+          {
+            role: 'orchestrator',
+            label: '编排者',
+            harness: 'codex',
+            channelId: null,
+            model: 'gpt-5.3-codex',
+            effort: 'high',
+            permissionLevel: 'auto_in_worktree',
+            fallbacks: [],
+          },
+          {
+            role: 'supervisor',
+            label: '监督者',
+            harness: 'droid',
+            channelId: null,
+            model: 'deepseek-v4.1-flash-1214',
+            effort: 'high',
+            permissionLevel: 'read_only',
+            fallbacks: [
+              {
+                harness: 'codex',
+                channelId: null,
+                model: 'gpt-5.3-codex',
+                effort: 'high',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(tplRes.status).toBe(201);
+
+    const orchTaskRes = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Supervisor Failover Root Task',
+        description: 'Root orchestrator task',
+        mode: 'main_dir',
+        harness: 'codex',
+        model: 'gpt-5.3-codex',
+        teamTemplateId: tplRes.data.id,
+        role: 'orchestrator',
+      },
+    });
+    expect(orchTaskRes.status).toBe(201);
+
+    // Seed a prior supervisor session on droid/deepseek-v4.1-flash-1214 that emitted an error event (then idle-released)
+    await db.insert(sessions).values({
+      id: 'ses_prev_sup_failed',
+      taskId: orchTaskRes.data.id,
+      hostId: onlineHostId,
+      harness: 'droid',
+      channelId: null,
+      role: 'supervisor',
+      model: 'deepseek-v4.1-flash-1214',
+      effort: 'high',
+      permissionLevel: 'read_only',
+      status: 'released',
+      externalThreadId: '0e456ec6-8cd9-4123-93d5-d64462e67e16',
+    });
+    await db.insert(hostEvents).values({
+      id: 'hev_prev_sup_err',
+      hostId: onlineHostId,
+      seq: 901,
+      taskId: orchTaskRes.data.id,
+      sessionId: 'ses_prev_sup_failed',
+      eventType: 'error',
+      payloadJson: {
+        message: '400 DeepSeek V4.1 Flash is deprecated and no longer available.',
+      },
+    });
+
+    startedSessions.length = 0;
+    const wakeRes = await apiJson<{
+      ok: boolean;
+      sessionId: string;
+      harness: string;
+      model: string;
+    }>(`/api/tasks/${orchTaskRes.data.id}/supervisor/wake`, {
+      method: 'POST',
+      body: { reason: 'periodic' },
+    });
+    expect(wakeRes.status).toBe(200);
+    expect(wakeRes.data.harness).toBe('codex');
+    expect(wakeRes.data.model).toBe('gpt-5.3-codex');
+
+    const supStart = startedSessions.find((s) => s.sessionId === wakeRes.data.sessionId);
+    expect(supStart).toBeTruthy();
+    expect(supStart?.harness).toBe('codex');
+    // Must NOT pass Droid's externalThreadId UUID into Codex!
+    expect(supStart?.resumeThreadId).toBeUndefined();
+  });
 });

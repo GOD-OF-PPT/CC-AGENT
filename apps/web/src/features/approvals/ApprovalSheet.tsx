@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom';
 import { CheckIcon, ChevronRightIcon, CloseIcon, CopyIcon, FileTextIcon, ShieldIcon } from '../../components/ui/icons';
 import { Badge, Banner, Button, FieldHint, HarnessBadge } from '../../components/ui/primitives';
 import {
+  acquireModelSheetBodyLock,
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   isFinePointerDevice,
@@ -313,20 +314,24 @@ export function ApprovalCard({
       )}
 
       {cmdOrFile && (
-        <div style={{ position: 'relative' }}>
-          <pre className="cc-code-block v3-approval-code">{cmdOrFile}</pre>
-          <button
-            type="button"
-            className="cc-mini-btn"
-            style={{ position: 'absolute', top: 6, right: 6 }}
-            aria-label="复制审批内容"
-            onClick={() => void cmdCopy.copy(cmdOrFile)}
-          >
-            {cmdCopy.state === 'ok' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
-            <span>
-              {cmdCopy.state === 'ok' ? '已复制' : cmdCopy.state === 'fail' ? '复制失败' : '复制'}
+        <div className="v3-approval-code-wrap">
+          <div className="v3-approval-code-bar">
+            <span className="v3-approval-code-kind mono">
+              {approval.commandText ? '执行命令' : '目标路径'}
             </span>
-          </button>
+            <button
+              type="button"
+              className={`cc-mini-btn v3-approval-copy-btn${cmdCopy.state === 'ok' ? ' is-ok' : cmdCopy.state === 'fail' ? ' is-fail' : ''}`}
+              aria-label="复制审批内容"
+              onClick={() => void cmdCopy.copy(cmdOrFile)}
+            >
+              {cmdCopy.state === 'ok' ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
+              <span>
+                {cmdCopy.state === 'ok' ? '已复制' : cmdCopy.state === 'fail' ? '复制失败' : '复制'}
+              </span>
+            </button>
+          </div>
+          <pre className="cc-code-block v3-approval-code">{cmdOrFile}</pre>
         </div>
       )}
 
@@ -363,7 +368,7 @@ export function ApprovalCard({
             {showRawJson && (
               <button
                 type="button"
-                className="cc-mini-btn"
+                className={`cc-mini-btn v3-approval-copy-btn${rawCopy.state === 'ok' ? ' is-ok' : rawCopy.state === 'fail' ? ' is-fail' : ''}`}
                 onClick={() => void rawCopy.copy(formattedRawJson)}
               >
                 {rawCopy.state === 'ok' ? '已复制' : rawCopy.state === 'fail' ? '复制失败' : '复制 JSON'}
@@ -426,7 +431,21 @@ export function ApprovalCard({
           </div>
           {showNote && (
             <>
-              <div className="v3-approval-note-row" data-escape-trap="true">
+              <div
+                className="v3-approval-note-row"
+                data-escape-trap="true"
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key !== 'Escape' || e.defaultPrevented || busy) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setShowNote(false);
+                  setEmptyNoteHint(false);
+                  cardRef.current
+                    ?.querySelector<HTMLButtonElement>('[data-approval-note-toggle]')
+                    ?.focus();
+                }}
+              >
                 <input
                   ref={noteInputRef}
                   className="cc-input"
@@ -506,9 +525,15 @@ export function ApprovalSheet({
     setCardBusy(false);
   }, [approval?.id]);
 
-  useBackDismiss(Boolean(approval), () => {
-    if (!cardBusy) onClose();
-  }, 'approval-sheet');
+  useBackDismiss(
+    Boolean(approval),
+    () => {
+      if (cardBusy) return false;
+      onClose();
+      return true;
+    },
+    'approval-sheet',
+  );
 
   useModalFocus({
     open: Boolean(approval),
@@ -524,6 +549,8 @@ export function ApprovalSheet({
   useEffect(() => {
     if (!isOpen) return;
     const cleanups: Array<() => void> = [];
+    const releaseBodyLock = acquireModelSheetBodyLock();
+    cleanups.push(releaseBodyLock);
     if (backdropRef.current) {
       cleanups.push(attachBackdropTouchLock(backdropRef.current));
     }
@@ -531,6 +558,7 @@ export function ApprovalSheet({
       cleanups.push(
         attachTouchScrollGuard(panelRef.current, {
           verticalScrollSelectors: ['.v3-approval-sheet-body', '.v3-approval-code', '.v3-approval-raw-pre'],
+          horizontalScrollSelectors: ['.v3-q-stepper'],
           allowSelfVerticalScroll: true,
         }),
       );
