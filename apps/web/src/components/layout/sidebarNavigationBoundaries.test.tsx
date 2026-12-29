@@ -877,6 +877,49 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(count()).toContain('(3)');
     });
 
+    it('updates the leading mark and spoken state together for a live session', () => {
+      const session = makeSession();
+      const { root, props, container } = renderSidebar({ unifiedSessions: [session] });
+      function update(changes: Partial<UnifiedSessionItem>, expected: string, label: string) {
+        const item = { ...session, ...changes };
+        act(() => root.render(<ThreadSidebar {...props} unifiedSessions={[item]} />));
+        const row = container.querySelector('.v3-thread-row')!;
+        expect(row.getAttribute('aria-label')).toContain(label);
+        expect(row.querySelector('.v3-thread-status')?.getAttribute('data-status')).toBe(expected);
+        expect(row.querySelectorAll('.session-mark svg')).toHaveLength(1);
+      }
+      update({ status: 'queued' }, 'queued', '排队中');
+      update({ status: 'plan_review', activeWriting: true }, 'plan_review', '计划待确认');
+      update({ status: 'completed', activeWriting: true }, 'running', '运行中');
+      update({ status: 'cancelled', activeWriting: true }, 'cancelled', '已取消');
+      update({ kind: 'external', status: 'external' }, 'external', '本地续聊');
+    });
+
+    it('keeps the byline stable for duplicate titles and announces quiet completion on touch', () => {
+      mockViewport(320, 640, true);
+      const sessions = [
+        makeSession({ title: '合并前检查', status: 'completed', projectLabel: 'Atlas' }),
+        makeSession({ id: 't2', key: 'task:t2', title: '合并前检查', status: 'waiting_approval', projectLabel: 'Relay' }),
+      ];
+      const { container, props } = renderSidebar({ unifiedSessions: sessions });
+      const done = container.querySelector('.v3-thread-row[aria-label*="已完成"]')!;
+      const pending = container.querySelector('.v3-thread-row[aria-label*="待审批"]')!;
+
+      expect(done.querySelector('.session-mark svg')?.getAttribute('aria-hidden')).toBe('true');
+      expect(done.querySelector('.v3-thread-top .v3-thread-status')).toBeNull();
+      expect(done.querySelector('.v3-thread-sub .v3-thread-project')?.textContent).toBe('Atlas');
+      expect(done.querySelector('.session-source')).toBeNull();
+      expect(done.querySelector('.v3-thread-status')?.classList.contains('cc-sr-only')).toBe(true);
+      expect(pending.querySelector('.v3-thread-status')?.classList.contains('cc-sr-only')).toBe(false);
+      expect(pending.querySelector('.v3-thread-sub .v3-thread-project')?.textContent).toBe('Relay');
+
+      const time = done.querySelector<HTMLButtonElement>('.v3-thread-top .v3-thread-touch-more-btn')!;
+      expect(time.querySelector('time')?.getAttribute('datetime')).toBe(sessions[0]!.updatedAt);
+      act(() => time.click());
+      expect(props.onSelectSession).not.toHaveBeenCalled();
+      expect(document.body.querySelector('.v3-thread-action-sheet-title')?.textContent).toBe('合并前检查');
+    });
+
     it('retains selected, unread and failed signals with a long branch and complete details on touch', () => {
       mockViewport(320, 640, true);
       const item = makeSession({

@@ -104,6 +104,78 @@ export interface ThreadSidebarProps {
   footerSlot?: ReactNode;
 }
 
+// Resolve the lifecycle override once so the marker, byline and accessible name agree.
+const sessionStates = {
+  waiting_approval: { label: '待审批', icon: 'approval', tone: 'ask' },
+  plan_review: { label: '计划待确认', icon: 'approval', tone: 'ask' },
+  review: { label: '待审查', icon: 'review', tone: 'live' },
+  running: { label: '运行中', icon: 'running', tone: 'live' },
+  failed: { label: '失败', icon: 'failure', tone: 'alert' },
+  queued: { label: '排队中', icon: 'pending', tone: 'soft' },
+  offline: { label: '离线排队', icon: 'pending', tone: 'ask' },
+  cancelled: { label: '已取消', icon: 'cancelled', tone: 'soft' },
+  snoozed: { label: '已延后', icon: 'pending', tone: 'soft' },
+  completed: { label: '已完成', icon: 'ok', tone: 'soft' },
+  settled: { label: '已结案', icon: 'settled', tone: 'soft' },
+  external: { label: '本地续聊', icon: 'local', tone: 'soft' },
+} as const;
+
+function sessionState(item: UnifiedSessionItem, snoozed: boolean) {
+  if (item.lifecycleState === 'settled') return 'settled';
+  switch (item.status) {
+    case 'waiting_approval':
+    case 'plan_review':
+    case 'review':
+    case 'failed':
+    case 'cancelled':
+      return item.status;
+  }
+  if (snoozed) return 'snoozed';
+  if (item.status === 'running' || item.activeWriting) return 'running';
+  if (item.task?.queuedOffline) return 'offline';
+  return item.status;
+}
+
+const sessionGlyphs = {
+  ok: <path d="m4 12 5 5L20 6" />,
+  review: <><path d="M2 12q10-16 20 0-10 16-20 0z" /><circle cx="12" cy="12" r="3" /></>,
+  approval: <path d="M12 2 20 5v6c0 5-5 9-8 11-4-2-8-6-8-11V5Z M12 7v5m0 3v.2" />,
+  failure: <><circle cx="12" cy="12" r="9" /><path d="M12 7.5v5m0 3v.1" /></>,
+  pending: <><circle cx="12" cy="12" r="8.5" /><path d="M12 7v5l3 2" /></>,
+  running: (
+    <>
+      <circle cx="12" cy="12" r="8.4" opacity=".22" />
+      <path strokeWidth="2.5" d="M12 3.6a8.4 8.4 0 1 1-7.5 12" />
+    </>
+  ),
+  branch: (
+    <>
+      <path d="M6 3v12m12-7c0 6-12 3-12 8" />
+      <circle cx="6" cy="18" r="3" />
+      <circle cx="18" cy="5" r="3" />
+    </>
+  ),
+  local: <><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8m-4-4v4" /></>,
+  cancelled: <><circle cx="12" cy="12" r="8.5" /><path d="M6 6l12 12" /></>,
+  settled: <path d="M3 4h18v4H3zM5 8v12h14V8m-10 5h6" />,
+};
+
+function SessionGlyph({ name }: { name: keyof typeof sessionGlyphs }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      {sessionGlyphs[name]}
+    </svg>
+  );
+}
+
 const SIDEBAR_MODE_STORAGE_KEY = 'cc_sidebar_mode_v1';
 const THREAD_DRAG_MIME = 'application/x-cc-thread-key';
 
@@ -893,22 +965,6 @@ export function ThreadSidebar({
     }
   }
 
-  function rowStatus(item: UnifiedSessionItem) {
-    if (item.lifecycleState === 'settled') return '已结案';
-    if (item.status === 'waiting_approval') return '待审批';
-    if (item.status === 'plan_review') return '计划待确认';
-    if (item.status === 'review') return '待审查';
-    if (item.status === 'failed') return '失败';
-    if (item.status === 'cancelled') return '已取消';
-    if (item.snoozedUntil === INDEFINITE_SNOOZE || (item.snoozedUntil ?? 0) > nowMs) return '已延后';
-    if (item.status === 'running' || item.activeWriting) return '运行中';
-    if (item.task?.queuedOffline) return '离线排队';
-    if (item.status === 'queued') return '排队中';
-    if (item.status === 'completed') return '已完成';
-    if (item.kind === 'external') return '本地续聊';
-    return null;
-  }
-
   function rowDetails(item: UnifiedSessionItem) {
     const host = activeHosts.find((h) => h.id === item.hostId);
     const roleLabels: Record<string, string> = {
@@ -942,11 +998,15 @@ export function ThreadSidebar({
       !isSettled && item.kind === 'task' && (item.status === 'failed' || item.status === 'cancelled');
     const isRenaming = renamingKey === item.key;
     const isDragTarget = dragOverKey === item.key;
-    const status = rowStatus(item);
-    const projectLabel = (projectHosts.get(item.projectLabel)?.size ?? 0) > 1
-      ? `${item.projectLabel} · ${activeHosts.find((host) => host.id === item.hostId)?.name ?? item.hostId}`
+    const state = sessionState(item, isSnoozed);
+    const { label: status, icon, tone } = sessionStates[state];
+    const compactStatus = state === 'completed' || state === 'external' || state === 'settled';
+    // Lead with the varying part so truncation cannot hide which host owns a same-named project.
+    const multipleHosts = (projectHosts.get(item.projectLabel)?.size ?? 0) > 1;
+    const projectLabel = multipleHosts
+      ? `${activeHosts.find((host) => host.id === item.hostId)?.name ?? item.hostId} · ${item.projectLabel}`
       : item.projectLabel;
-    const isRunningRow = status === '运行中';
+    const isRunningRow = state === 'running';
     const isAttentionRow = !isSettled && (isInboxAttentionSession(item) || Boolean(wtProg?.requiresApproval));
     const isIdleRow = !isRunningRow && !isAttentionRow && !selected;
     const rowTps = item.kind === 'task' ? sessionTpsByTaskId?.[item.id] : undefined;
@@ -958,6 +1018,7 @@ export function ThreadSidebar({
         key={item.key}
         role="button"
         tabIndex={0}
+        data-tone={tone}
         aria-current={selected ? 'true' : undefined}
         aria-label={[item.title, status, item.unread && '未读', projectLabel, item.task?.branchName, item.harness].filter(Boolean).join(' · ')}
         draggable={isFinePointerDevice() && !isRenaming && mode === 'lifecycle'}
@@ -1049,6 +1110,10 @@ export function ThreadSidebar({
         }}
         title={isDragTarget ? `松手将文件附加到「${item.title}」` : undefined}
       >
+        <span className="session-mark" aria-hidden="true">
+          <SessionGlyph name={icon} />
+          {item.unread && <span className="v3-thread-unread" />}
+        </span>
         <div className="v3-thread-body">
           <div className="v3-thread-top">
             {isRenaming ? (
@@ -1076,17 +1141,32 @@ export function ThreadSidebar({
               />
             ) : (
               <span className="v3-thread-title" title={item.title}>
-                {item.unread && <span className="v3-thread-unread" aria-hidden="true" />}
                 {item.title}
               </span>
             )}
-            {status && (
-              <span
-                data-status={isSettled ? 'settled' : isRunningRow ? 'running' : item.status}
-                className={`v3-thread-status ${item.status === 'failed' && !isSettled ? 'is-failed' : ''}`}
+            {isMobileTouch && !isRenaming ? (
+              <button
+                type="button"
+                className="v3-thread-touch-more-btn"
+                aria-haspopup="dialog"
+                aria-label={`会话详情与操作 · ${item.title} · ${formatFullTimestamp(item.updatedAt)}`}
+                title="会话详情与操作"
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  cancelRowLongPress();
+                }}
+                onTouchEnd={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setActionSheetItem(item);
+                }}
               >
-                {status}
-              </span>
+                <time dateTime={item.updatedAt}>{formatShortTime(item.updatedAt) || '更多'}</time>
+              </button>
+            ) : (
+              <time className="v3-thread-time" dateTime={item.updatedAt} title={formatFullTimestamp(item.updatedAt)}>
+                {formatShortTime(item.updatedAt)}
+              </time>
             )}
           </div>
           {item.isResident && <span className="v3-thread-resident">常驻自进化</span>}
@@ -1094,25 +1174,35 @@ export function ThreadSidebar({
             <span className="session-harness">
               <HarnessBadge harness={item.harness} size="xs" />
             </span>
-            <span className="v3-thread-project" title={projectLabel}>
+            <span className={`v3-thread-project${multipleHosts ? ' has-host' : ''}`} title={projectLabel}>
               <bdi dir="auto">{projectLabel}</bdi>
             </span>
-            {item.task?.branchName && (
-              <span className="v3-thread-branch" title={item.task.branchName}>
-                <i aria-hidden="true">⑂ </i><bdi dir="ltr">{item.task.branchName}</bdi>
-              </span>
+            {(item.task?.branchName || item.kind === 'external') && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="session-source">
+                  {item.task?.branchName ? (
+                    <>
+                      <SessionGlyph name="branch" />
+                      <span className="v3-thread-branch" title={item.task.branchName}>
+                        <bdi dir="ltr">{item.task.branchName}</bdi>
+                      </span>
+                    </>
+                  ) : '本地历史'}
+                </span>
+              </>
             )}
-            {item.kind === 'external' && <span className="v3-thread-branch">本地历史</span>}
             {showRowTps && (
               <span className={`v3-thread-tps mono ${rowTps?.phase === 'streaming' ? 'is-streaming' : ''}`}>
                 TPS {formatTpsNumber(currentTps)}
               </span>
             )}
-            {(!isMobileTouch || isRenaming) && (
-              <time className="v3-thread-time" dateTime={item.updatedAt} title={formatFullTimestamp(item.updatedAt)}>
-                {formatShortTime(item.updatedAt)}
-              </time>
-            )}
+            <span
+              data-status={state}
+              className={`v3-thread-status${compactStatus ? ' cc-sr-only' : ''}`}
+            >
+              {status}
+            </span>
           </div>
           {showWtProgress && wtProg && (
             <div className="v3-wt-progress">
@@ -1130,24 +1220,6 @@ export function ThreadSidebar({
         </div>
         {!isRenaming && (
           <>
-            <button
-              type="button"
-              className="v3-thread-touch-more-btn"
-              aria-haspopup="dialog"
-              aria-label={`会话详情与操作 · ${item.title} · ${formatFullTimestamp(item.updatedAt)}`}
-              title="会话详情与操作"
-              onTouchStart={(e) => {
-                e.stopPropagation();
-                cancelRowLongPress();
-              }}
-              onTouchEnd={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                setActionSheetItem(item);
-              }}
-            >
-              <time dateTime={item.updatedAt}>{formatShortTime(item.updatedAt) || '更多'}</time>
-            </button>
             <div className={`v3-thread-actions ${snoozeMenuKey === item.key ? 'open' : ''}`}>
               {showRestart && onRestartThread && (
                 <button
