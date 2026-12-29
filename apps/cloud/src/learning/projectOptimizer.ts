@@ -163,6 +163,7 @@ export const MAX_PENDING_REVIEW_CARDS_GLOBAL = 3;
 export const MAX_PENDING_REVIEW_CARDS_DURING_DRAIN = MAX_PENDING_REVIEW_CARDS_GLOBAL;
 export const MAX_CONSECUTIVE_DRAIN_FAILURES = 4;
 export const MAX_DRAIN_PARALLEL_CONCURRENCY = 3;
+export const DEFAULT_MEGA_BATCH_IN_WORKTREE_CONCURRENCY = 3;
 export const MAX_NORMAL_STAGE_DEFERRED_FINDINGS = 2;
 export { DEFAULT_MEGA_BATCH_FINDINGS, MAX_MEGA_BATCH_FINDINGS };
 
@@ -171,6 +172,73 @@ export function normalizeMegaBatchSize(raw?: number | null): number {
     return DEFAULT_MEGA_BATCH_FINDINGS;
   }
   return Math.max(1, Math.min(MAX_MEGA_BATCH_FINDINGS, Math.floor(raw)));
+}
+
+export function resolveMegaBatchInWorktreeConcurrency(opts: {
+  mode?: BacklogDrainMode | null;
+  maxConcurrency?: number | null;
+  findingCount: number;
+}): number {
+  const norm = normalizeDrainModeAndConcurrency(opts.mode, opts.maxConcurrency);
+  // Single-Worktree Mega-Batch runs strictly 1 worktree at a time across serial rounds;
+  // when the outer drain is set to `serial`, keep file-disjoint inner shard workers parallel
+  // (default 3) so a 50-finding 8-shard batch finishes in ~3 waves instead of 8 sequential waves.
+  if (opts.findingCount >= 4 && norm.mode === 'serial') {
+    return Math.min(MAX_DRAIN_PARALLEL_CONCURRENCY, DEFAULT_MEGA_BATCH_IN_WORKTREE_CONCURRENCY);
+  }
+  return norm.maxConcurrency;
+}
+
+export interface PipelineTimeoutBudget {
+  stageSoftMs: number;
+  stageHardMs: number;
+  heartbeatWindowMs: number;
+  totalSoftMs: number;
+  totalHardMs: number;
+}
+
+export function computePipelineTimeouts(opts: {
+  isMultiAgent: boolean;
+  isMegaBatch: boolean;
+  shardCount?: number;
+  inWorktreeConcurrency?: number;
+}): PipelineTimeoutBudget {
+  if (!opts.isMultiAgent) {
+    return {
+      stageSoftMs: 45 * 60_000,
+      stageHardMs: 45 * 60_000,
+      heartbeatWindowMs: 8 * 60_000,
+      totalSoftMs: 45 * 60_000,
+      totalHardMs: 45 * 60_000,
+    };
+  }
+  if (!opts.isMegaBatch) {
+    return {
+      stageSoftMs: 35 * 60_000,
+      stageHardMs: 60 * 60_000,
+      heartbeatWindowMs: 8 * 60_000,
+      totalSoftMs: 120 * 60_000,
+      totalHardMs: 160 * 60_000,
+    };
+  }
+  const shards = Math.max(1, Math.floor(opts.shardCount ?? 1));
+  const conc = Math.max(
+    1,
+    Math.min(MAX_DRAIN_PARALLEL_CONCURRENCY, Math.floor(opts.inWorktreeConcurrency ?? 2)),
+  );
+  const estimatedWaves = Math.max(1, Math.ceil(shards / conc));
+  const totalSoftMs = Math.min(
+    420 * 60_000,
+    Math.max(240 * 60_000, estimatedWaves * 65 * 60_000 + 60 * 60_000),
+  );
+  const totalHardMs = Math.min(480 * 60_000, Math.max(360 * 60_000, totalSoftMs + 90 * 60_000));
+  return {
+    stageSoftMs: 45 * 60_000,
+    stageHardMs: 95 * 60_000,
+    heartbeatWindowMs: 10 * 60_000,
+    totalSoftMs,
+    totalHardMs,
+  };
 }
 
 export function computeMegaBatchDiffBudget(
@@ -2350,6 +2418,7 @@ export class ProjectSelfOptimizationEngine {
             await this.releaseClaimedFindings(
               run.id,
               '四重门禁验证因服务重启中断，问题已释放回待修池',
+              { decrementAttemptCount: true },
             ).catch(() => {});
             const verifyingGateReport =
               run.gateReportJson && typeof run.gateReportJson === 'object'
@@ -2368,6 +2437,7 @@ export class ProjectSelfOptimizationEngine {
               })
               .where(eq(projectOptimizationRuns.id, run.id));
             await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
+            await this.handleRunSettledForBacklogDrain(run.projectId, run.id).catch(() => {});
             reconciled++;
           }
           continue;
@@ -2378,9 +2448,27 @@ export class ProjectSelfOptimizationEngine {
           run.gateReportJson && typeof run.gateReportJson === 'object'
             ? (run.gateReportJson as Record<string, unknown>)
             : {};
+        const isDiscoveryRun =
+          gateReportObj.runKind === 'broad_discovery' ||
+          run.auditDimension === BROAD_DISCOVERY_DIMENSION;
+        const isMultiAgent = gateReportObj.pipelineMode === 'multi_agent_6role';
+        const megaBatchObj =
+          gateReportObj.megaBatch &&
+          typeof gateReportObj.megaBatch === 'object' &&
+          (gateReportObj.megaBatch as { enabled?: unknown }).enabled === true
+            ? (gateReportObj.megaBatch as MegaBatchContext)
+            : null;
         const rawMegaShardsReconcile = Array.isArray(gateReportObj.megaBatchShards)
           ? (gateReportObj.megaBatchShards as MegaBatchShardReceipt[])
           : [];
+        const isMegaBatch = Boolean(megaBatchObj) || rawMegaShardsReconcile.length > 0;
+        const timeouts = computePipelineTimeouts({
+          isMultiAgent,
+          isMegaBatch,
+          shardCount: Math.max(rawMegaShardsReconcile.length, 1),
+          inWorktreeConcurrency: megaBatchObj?.inWorktreeConcurrency,
+        });
+
         const runningMegaShardsReconcile =
           run.pipelineStage === 'implementing'
             ? rawMegaShardsReconcile.filter((s) => s.status === 'running' && Boolean(s.sessionId))
@@ -2393,26 +2481,104 @@ export class ProjectSelfOptimizationEngine {
             .select({ id: sessions.id, status: sessions.status, startedAt: sessions.startedAt })
             .from(sessions)
             .where(inArray(sessions.id, workerSesIds));
+          const workerRowById = new Map(workerSesRows.map((r) => [r.id, r]));
           const settledWorker = workerSesRows.find(
             (r) =>
               r.status === 'idle' ||
               r.status === 'released' ||
               r.status === 'completed' ||
-              r.status === 'failed',
+              r.status === 'failed' ||
+              r.status === 'interrupted' ||
+              r.status === 'cancelled' ||
+              r.status === 'stopped',
           );
           if (settledWorker) {
+            const okSettle =
+              settledWorker.status === 'idle' ||
+              settledWorker.status === 'released' ||
+              settledWorker.status === 'completed';
             this.verifyingRunIds.delete(candidateRun.id);
             ownsLock = false;
             void this.handleProjectOptimizerTurnSettled({
               taskId: run.candidateTaskId,
               sessionId: settledWorker.id,
-              status: settledWorker.status === 'failed' ? 'failed' : 'idle',
+              status: okSettle ? 'idle' : 'failed',
             }).catch(() => {});
             reconciled++;
             continue;
           }
-          // Still actively running at least one parallel worker inside the shared worktree
-          if (ageMs < 160 * 60_000) {
+          // Per-worker activity-aware check inside the shared Mega-Batch worktree:
+          // never nuke completed shards at the old 160m single-run cap; instead evaluate each
+          // running worker's own elapsed time + heartbeat up to the scaled Mega-Batch ceiling.
+          if (ageMs < timeouts.totalHardMs) {
+            const hostOnline = !run.hostId || this.hub.isHostOnline(run.hostId);
+            let stalledWorkerId: string | null = null;
+            for (const shard of runningMegaShardsReconcile) {
+              const sid = shard.sessionId!;
+              const wRow = workerRowById.get(sid);
+              const wStartMs =
+                wRow?.startedAt instanceof Date
+                  ? wRow.startedAt.getTime()
+                  : wRow?.startedAt
+                    ? Date.parse(String(wRow.startedAt))
+                    : shard.startedAt
+                      ? Date.parse(shard.startedAt)
+                      : createdMs;
+              const workerAgeMs = Number.isFinite(wStartMs) ? Math.max(0, nowMs - wStartMs) : 0;
+              if (workerAgeMs >= timeouts.stageHardMs) {
+                stalledWorkerId = sid;
+                break;
+              }
+              if (workerAgeMs >= timeouts.stageSoftMs) {
+                if (!hostOnline) {
+                  stalledWorkerId = sid;
+                  break;
+                }
+                const [latestEv] = await this.db
+                  .select({ createdAt: hostEvents.createdAt })
+                  .from(hostEvents)
+                  .where(eq(hostEvents.sessionId, sid))
+                  .orderBy(desc(hostEvents.createdAt))
+                  .limit(1);
+                const lastEvMs =
+                  latestEv?.createdAt instanceof Date
+                    ? latestEv.createdAt.getTime()
+                    : latestEv?.createdAt
+                      ? Date.parse(String(latestEv.createdAt))
+                      : NaN;
+                const hasRecentHeartbeat =
+                  Number.isFinite(lastEvMs) &&
+                  Math.max(0, nowMs - lastEvMs) < timeouts.heartbeatWindowMs;
+                if (!hasRecentHeartbeat) {
+                  stalledWorkerId = sid;
+                  break;
+                }
+              }
+            }
+            if (stalledWorkerId) {
+              if (run.hostId) {
+                await this.releaseSingleCandidateSession(
+                  { id: run.candidateTaskId, hostId: run.hostId },
+                  stalledWorkerId,
+                  'mega_shard_worker_timeout',
+                ).catch(() => {});
+              }
+              await this.db
+                .update(sessions)
+                .set({ status: 'failed', endedAt: new Date() })
+                .where(eq(sessions.id, stalledWorkerId))
+                .catch(() => {});
+              this.verifyingRunIds.delete(candidateRun.id);
+              ownsLock = false;
+              void this.handleProjectOptimizerTurnSettled({
+                taskId: run.candidateTaskId,
+                sessionId: stalledWorkerId,
+                status: 'failed',
+              }).catch(() => {});
+              reconciled++;
+              continue;
+            }
+            // All running shard workers are healthy within per-worker & Mega-Batch budgets
             continue;
           }
         }
@@ -2432,21 +2598,9 @@ export class ProjectSelfOptimizationEngine {
                 .limit(1)
             : [];
 
-        const isDiscoveryRun =
-          gateReportObj.runKind === 'broad_discovery' ||
-          run.auditDimension === BROAD_DISCOVERY_DIMENSION;
-        const isMultiAgent = gateReportObj.pipelineMode === 'multi_agent_6role';
-
-        // Activity-aware stage timeout calculation: for 6-role pipelines, measure active stage elapsed
-        // time with a 35m idle/soft threshold (120m total soft) and grant grace up to a 60m hard per-stage
-        // ceiling (160m total hard) while the running session on an online host emitted a host_event
-        // within the last 8 minutes — preventing reconcileStaleRuns from killing active implementers mid-test.
-        const MULTI_AGENT_STAGE_SOFT_TIMEOUT_MS = 35 * 60_000;
-        const MULTI_AGENT_STAGE_HARD_TIMEOUT_MS = 60 * 60_000;
-        const MULTI_AGENT_STAGE_HEARTBEAT_WINDOW_MS = 8 * 60_000;
-        const MULTI_AGENT_TOTAL_SOFT_TIMEOUT_MS = 120 * 60_000;
-        const MULTI_AGENT_TOTAL_HARD_TIMEOUT_MS = 160 * 60_000;
-
+        // Activity-aware stage timeout calculation: for normal 6-role pipelines, 35m/60m per-stage
+        // and 120m/160m total; for Single-Worktree Mega-Batches, scaled 45m/95m per-stage and
+        // 240-480m total while the active stage on an online host emits recent host_events.
         const rawStages: OptimizationStageRecord[] = Array.isArray(run.stagesJson)
           ? (run.stagesJson as OptimizationStageRecord[])
           : [];
@@ -2464,15 +2618,15 @@ export class ProjectSelfOptimizationEngine {
 
         let timedOut = false;
         if (!isMultiAgent) {
-          timedOut = ageMs >= 45 * 60_000;
+          timedOut = ageMs >= timeouts.totalHardMs;
         } else if (
-          stageAgeMs >= MULTI_AGENT_STAGE_HARD_TIMEOUT_MS ||
-          ageMs >= MULTI_AGENT_TOTAL_HARD_TIMEOUT_MS
+          stageAgeMs >= timeouts.stageHardMs ||
+          ageMs >= timeouts.totalHardMs
         ) {
           timedOut = true;
         } else if (
-          stageAgeMs >= MULTI_AGENT_STAGE_SOFT_TIMEOUT_MS ||
-          ageMs >= MULTI_AGENT_TOTAL_SOFT_TIMEOUT_MS
+          stageAgeMs >= timeouts.stageSoftMs ||
+          ageMs >= timeouts.totalSoftMs
         ) {
           const canCheckHeartbeat =
             Boolean(ses?.id) &&
@@ -2493,7 +2647,7 @@ export class ProjectSelfOptimizationEngine {
                   : NaN;
             const hasRecentHeartbeat =
               Number.isFinite(lastEventMs) &&
-              Math.max(0, nowMs - lastEventMs) < MULTI_AGENT_STAGE_HEARTBEAT_WINDOW_MS;
+              Math.max(0, nowMs - lastEventMs) < timeouts.heartbeatWindowMs;
             timedOut = !hasRecentHeartbeat;
           } else {
             timedOut = true;
@@ -2581,13 +2735,18 @@ export class ProjectSelfOptimizationEngine {
           }
         }
 
+        const softMin = Math.round(timeouts.stageSoftMs / 60_000);
+        const hardMin = Math.round(timeouts.stageHardMs / 60_000);
+        const totalHardMin = Math.round(timeouts.totalHardMs / 60_000);
         const abortReason = sessionDead
-          ? `隔离沙箱会话异常中断（${ses?.status ?? 'missing'}），问题已释放回待修池`
+          ? `隔离沙箱会话异常中断（${ses?.status ?? 'missing'}），问题已释放回待修池（不计入失败次数）`
           : isMultiAgent
-            ? '单阶段执行超过 35 分钟且无近期活动（或达 60 分钟硬上限 / 流水线总耗时超限），已自动回收沙箱并释放问题'
+            ? `单阶段执行超过 ${softMin} 分钟且无近期活动（或达 ${hardMin} 分钟单阶段上限 / ${totalHardMin} 分钟总上限），已自动回收沙箱并释放问题${isMegaBatch ? '（不计入失败次数）' : ''}`
             : '隔离沙箱巡检超时未结束，问题已释放回待修池';
         if (!isDiscoveryRun) {
-          await this.releaseClaimedFindings(run.id, abortReason).catch(() => {});
+          await this.releaseClaimedFindings(run.id, abortReason, {
+            decrementAttemptCount: sessionDead || isMegaBatch,
+          }).catch(() => {});
         }
 
         const nowDate = new Date();
@@ -2676,6 +2835,7 @@ export class ProjectSelfOptimizationEngine {
           }).catch(() => {});
         }
         await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
+        await this.handleRunSettledForBacklogDrain(run.projectId, run.id).catch(() => {});
         reconciled++;
       } finally {
         if (ownsLock) {
@@ -6523,7 +6683,6 @@ export class ProjectSelfOptimizationEngine {
       }
 
       const normExec = normalizeDrainModeAndConcurrency(state.mode, state.maxConcurrency);
-      const inWorktreeConcurrency = normExec.maxConcurrency;
       const batchSize = normalizeMegaBatchSize(state.batchSize);
 
       const activeRuns = await this.db
@@ -6638,6 +6797,11 @@ export class ProjectSelfOptimizationEngine {
       // Pack up to `batchSize` (default 50) eligible findings into ONE single-worktree Mega-Batch round!
       // e.g. 238 eligible findings -> 5 serial rounds (50 + 50 + 50 + 50 + 38).
       const batch = pool.slice(0, batchSize);
+      const inWorktreeConcurrency = resolveMegaBatchInWorktreeConcurrency({
+        mode: normExec.mode,
+        maxConcurrency: normExec.maxConcurrency,
+        findingCount: batch.length,
+      });
       const lead = batch[0]!;
       const remainingBatches = Math.max(1, Math.ceil(eligible.length / batchSize));
       const nextBatchIndex = state.processedRunsCount + 1;

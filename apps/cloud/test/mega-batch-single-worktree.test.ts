@@ -17,9 +17,12 @@ import {
   type MegaBatchFindingInput,
 } from '../src/learning/multiAgentPipeline.js';
 import {
+  DEFAULT_MEGA_BATCH_IN_WORKTREE_CONCURRENCY,
   canonicalProjectRepoKey,
   computeMegaBatchDiffBudget,
+  computePipelineTimeouts,
   normalizeMegaBatchSize,
+  resolveMegaBatchInWorktreeConcurrency,
 } from '../src/learning/projectOptimizer.js';
 
 describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-Role Engine', () => {
@@ -668,6 +671,482 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       const inProgressCount = findingsAfterR1.data.items.filter((f) => f.status === 'in_progress').length;
       expect(resolvedCount).toBe(50);
       expect(inProgressCount).toBe(2);
+    } finally {
+      if (hostWs && hostWs.readyState === WebSocket.OPEN) {
+        hostWs.close();
+      }
+      await server.close();
+    }
+  }, 45_000);
+
+  it('scales Mega-Batch timeouts past 160m, decouples serial outer drain from inner 3-way shard concurrency, isolates single stalled shards, and preserves attempt_count on hard cap', async () => {
+    // 1. Pure helper invariants
+    expect(DEFAULT_MEGA_BATCH_IN_WORKTREE_CONCURRENCY).toBe(3);
+    expect(
+      resolveMegaBatchInWorktreeConcurrency({ mode: 'serial', maxConcurrency: 1, findingCount: 50 }),
+    ).toBe(3);
+    expect(
+      resolveMegaBatchInWorktreeConcurrency({ mode: 'serial', maxConcurrency: 1, findingCount: 2 }),
+    ).toBe(1);
+    expect(
+      resolveMegaBatchInWorktreeConcurrency({ mode: 'parallel', maxConcurrency: 2, findingCount: 50 }),
+    ).toBe(2);
+    expect(
+      resolveMegaBatchInWorktreeConcurrency({ mode: 'parallel', maxConcurrency: 3, findingCount: 50 }),
+    ).toBe(3);
+
+    const normalBudget = computePipelineTimeouts({ isMultiAgent: true, isMegaBatch: false });
+    expect(normalBudget).toEqual({
+      stageSoftMs: 35 * 60_000,
+      stageHardMs: 60 * 60_000,
+      heartbeatWindowMs: 8 * 60_000,
+      totalSoftMs: 120 * 60_000,
+      totalHardMs: 160 * 60_000,
+    });
+
+    const mega8Conc3 = computePipelineTimeouts({
+      isMultiAgent: true,
+      isMegaBatch: true,
+      shardCount: 8,
+      inWorktreeConcurrency: 3,
+    });
+    expect(mega8Conc3.stageSoftMs).toBe(45 * 60_000);
+    expect(mega8Conc3.stageHardMs).toBe(95 * 60_000);
+    expect(mega8Conc3.totalSoftMs).toBeGreaterThanOrEqual(240 * 60_000);
+    expect(mega8Conc3.totalHardMs).toBeGreaterThanOrEqual(360 * 60_000);
+
+    // 2. End-to-end Mega-Batch reconcileStaleRuns test
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'mega-timeout-test-secret-32chars!',
+      bootstrapToken: 'mega-timeout-bootstrap',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let hostWs: WebSocket | null = null;
+    try {
+      let cookie = '';
+      let csrf = '';
+      const apiJson = async <T = Record<string, unknown>>(
+        path: string,
+        opts: { method?: string; body?: unknown } = {},
+      ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+        const res = await fetch(`${server.url}${path}`, {
+          method: opts.method ?? 'GET',
+          headers: {
+            ...(cookie ? { cookie } : {}),
+            ...(csrf && opts.method && !['GET', 'HEAD'].includes(opts.method)
+              ? { 'x-csrf-token': csrf }
+              : {}),
+            ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
+          },
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        });
+        const text = await res.text();
+        return {
+          status: res.status,
+          data: (text ? JSON.parse(text) : {}) as T,
+          setCookie: res.headers.get('set-cookie'),
+        };
+      };
+
+      const boot = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'mega-timeout-bootstrap', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'mega-timeout-bootstrap',
+          userId: boot.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: boot.data.totpSecret,
+          totpCode: generateTotpCode(boot.data.totpSecret),
+        },
+      });
+      const setCookie = comp.setCookie ?? '';
+      const cookieMatch = setCookie.match(/cc_session=[^;]+/);
+      cookie = cookieMatch ? cookieMatch[0] : '';
+      csrf = comp.data.csrfToken;
+
+      const pairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'MEGA-TIMEOUT-HOST' },
+      });
+      const pair = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pairCode.data.code,
+          name: 'MEGA-TIMEOUT-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.36',
+          defaultCloneRoot: '/repos',
+        },
+      });
+      const { hostId, deviceToken } = pair.data;
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'MegaTimeoutRepo', repoPath: '/repos/mega-timeout', defaultBranch: 'main' },
+      });
+      const projectId = projRes.data.id;
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'MegaTimeoutRepo',
+        repoPath: '/repos/mega-timeout',
+      });
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm lint:invariants'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
+        },
+      });
+
+      const startedSessions: Array<{ taskId: string; sessionId: string }> = [];
+      const closedSessionIds: string[] = [];
+      let worktreeHasEdits = false;
+      let evSeq = 1;
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+          headers: { Authorization: `Bearer ${deviceToken}` },
+        });
+        hostWs = ws;
+        ws.on('error', reject);
+        ws.on('open', () => {
+          ws.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                hostId,
+                name: 'MEGA-TIMEOUT-HOST',
+                version: '0.4.36',
+                os: 'darwin',
+                arch: 'arm64',
+                capabilities: [
+                  'skills.catalog',
+                  'learning.write',
+                  'learning.write_global',
+                  'session.steer',
+                  'session.release_lock',
+                  'git.worktree.verify',
+                ],
+                clis: [
+                  { kind: 'codex', installed: true, credentialPresent: true },
+                  { kind: 'claude', installed: true, credentialPresent: true },
+                ],
+              }),
+            ),
+          );
+        });
+        ws.on('message', (raw) => {
+          const f = JSON.parse(String(raw)) as WSFrame<Record<string, unknown>>;
+          if (f.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (f.type === 'git.worktree.create') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      worktreePath: '/tmp/mega-timeout-wt-1',
+                      branchName: 'evo/mega-timeout-1',
+                      baseBranch: 'main',
+                      baselineSyncStatus: 'synced',
+                      mode: 'worktree',
+                    },
+                  },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.artifact.write') {
+            const p = (f.payload ?? {}) as { relPath?: string };
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { path: `.agents/task/${p.relPath}` } },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.finish') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame('git.response', { ok: true, data: { ok: true } }, { id: f.id }),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.read_file') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { exists: true, content: 'export const x = 1;\n' } },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.diff') {
+            const files = worktreeHasEdits
+              ? [
+                  {
+                    path: 'apps/cloud/src/alpha.ts',
+                    status: 'modified',
+                    additions: 12,
+                    deletions: 3,
+                    patch: '+export const fixed = true;',
+                  },
+                ]
+              : [];
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  {
+                    ok: true,
+                    data: {
+                      files,
+                      totalAdditions: files.reduce((a, x) => a + x.additions, 0),
+                      totalDeletions: files.reduce((a, x) => a + x.deletions, 0),
+                    },
+                  },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'git.worktree.verify') {
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: { ok: true, exitCode: 0, output: 'ok' } },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'session.start' || f.type === 'session.send') {
+            const p = (f.payload ?? {}) as { taskId?: string; sessionId?: string };
+            if (f.type === 'session.start' && p.sessionId) {
+              startedSessions.push({
+                taskId: String(p.taskId ?? ''),
+                sessionId: String(p.sessionId),
+              });
+            }
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: true, data: { sessionId: p.sessionId ?? 's', started: true } },
+                  { id: f.id },
+                ),
+              ),
+            );
+            return;
+          }
+          if (f.type === 'session.close') {
+            const p = (f.payload ?? {}) as { sessionId?: string };
+            if (p.sessionId) closedSessionIds.push(p.sessionId);
+            ws.send(
+              JSON.stringify(
+                createWSFrame(
+                  'session.response',
+                  { ok: true, data: { released: true, releasedCount: 1 } },
+                  { id: f.id },
+                ),
+              ),
+            );
+          }
+        });
+      });
+
+      // Seed 6 open findings (triggers Single-Worktree Mega-Batch >= 4)
+      for (let i = 1; i <= 6; i++) {
+        const file = i <= 3 ? 'apps/cloud/src/alpha.ts' : 'apps/cloud/src/beta.ts';
+        await server.dbHandle.executeRaw(
+          `INSERT INTO project_optimization_findings
+             (id, project_id, canonical_repo_key, fingerprint, audit_dimension, surface, disposal_track, severity, title, description, evidence, file_paths_json, status, attempt_count)
+           VALUES
+             ('pof_mt_${i}', '${projectId}', '${repoKey}', 'fp_mt_${i}', 'security', 'cloud', 'auto_fix', 'high', 'Timeout 边界项 #${i}', '描述 #${i}', '${file}:${i}', '["${file}"]'::jsonb, 'open', 0);`,
+        );
+      }
+
+      const emitAssistantAndIdle = (taskId: string, sessionId: string, text: string) => {
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId,
+              sessionId,
+              seq: evSeq++,
+              eventType: 'message',
+              payload: { role: 'assistant', text },
+            }),
+          ),
+        );
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId,
+              sessionId,
+              seq: evSeq++,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+      };
+
+      const waitForSessions = async (n: number) => {
+        for (let i = 0; i < 80; i++) {
+          if (startedSessions.length >= n) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+      };
+
+      // Launch with mode: 'serial' -> outer drain is strictly 1 worktree, inner Mega-Batch concurrency defaults to 3!
+      const startRes = await apiJson<{
+        startedRuns: Array<{
+          id: string;
+          candidateTaskId: string;
+          megaBatch?: { enabled: boolean; inWorktreeConcurrency: number };
+        }>;
+      }>(`/api/learnings/projects/${projectId}/findings/delegate-all`, {
+        method: 'POST',
+        body: { mode: 'serial', maxConcurrency: 1 },
+      });
+      expect(startRes.status).toBe(201);
+      expect(startRes.data.startedRuns).toHaveLength(1);
+      expect(startRes.data.startedRuns[0]!.megaBatch?.enabled).toBe(true);
+      expect(startRes.data.startedRuns[0]!.megaBatch?.inWorktreeConcurrency).toBe(3);
+
+      const run1 = startRes.data.startedRuns[0]!;
+      await waitForSessions(1);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[0]!.sessionId,
+        `<SCAN_REPORT_JSON>{"verdict":"NEEDS_OPTIMIZATION","healthScore":65,"summary":"6项需修","alreadyFixedFindingIds":[],"findings":[{"title":"alpha & beta","severity":"high","surface":"cloud","filePaths":["apps/cloud/src/alpha.ts","apps/cloud/src/beta.ts"],"evidence":"alpha.ts:1","description":"6项"}]}</SCAN_REPORT_JSON>`,
+      );
+      await waitForSessions(2);
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        startedSessions[1]!.sessionId,
+        `<PLAN_SPEC_JSON>{"changeKind":"bug_boundary","title":"2分片并行","rootCause":"批量修","antiBandAidCheck":"互斥","allowedFiles":["apps/cloud/src/alpha.ts","apps/cloud/src/beta.ts"],"nonGoals":[],"sevenStateContract":"全覆盖","targetedTests":["pnpm lint:invariants"],"megaShards":[{"shardId":"W1","title":"Alpha","goal":"修1-3","findingIds":["pof_mt_1","pof_mt_2","pof_mt_3"],"allowedFiles":["apps/cloud/src/alpha.ts"],"targetedTests":[]},{"shardId":"W2","title":"Beta","goal":"修4-6","findingIds":["pof_mt_4","pof_mt_5","pof_mt_6"],"allowedFiles":["apps/cloud/src/beta.ts"],"targetedTests":[]}]}</PLAN_SPEC_JSON>`,
+      );
+      await waitForSessions(4);
+      const w1Ses = startedSessions[2]!;
+      const w2Ses = startedSessions[3]!;
+      // Wait for Stage ③ wave metadata (`pipelineStage === 'implementing'` & 2 running shards) to persist before backdating
+      for (let i = 0; i < 40; i++) {
+        const check = await apiJson<{
+          runs: Array<{ id: string; pipelineStage: string; megaBatchShards?: Array<{ status: string }> }>;
+        }>(`/api/learnings/projects/${projectId}/optimizer`);
+        const r = check.data.runs.find((x) => x.id === run1.id);
+        if (r?.pipelineStage === 'implementing' && (r.megaBatchShards?.filter((s) => s.status === 'running').length ?? 0) === 2) {
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 40));
+      }
+
+      // A. Backdate run created_at to 185 minutes ago (> old 160m fatal cap!) while W1 & W2 are freshly running
+      // -> MUST remain `running`!
+      await server.dbHandle.executeRaw(
+        `UPDATE project_optimization_runs SET created_at = NOW() - INTERVAL '185 minutes' WHERE id = '${run1.id}';`,
+      );
+      const past160 = await apiJson<{
+        runs: Array<{ id: string; status: string; pipelineStage: string; summary: string }>;
+      }>(
+        `/api/learnings/projects/${projectId}/optimizer`,
+      );
+      const past160Run = past160.data.runs.find((r) => r.id === run1.id);
+      expect(past160Run?.status, past160Run?.summary).toBe('running');
+      expect(past160Run?.pipelineStage).toBe('implementing');
+
+      // B. Backdate ONLY W1 to 55m old (> 45m soft, no heartbeat) while W2 stays fresh
+      // -> ONLY W1 is closed & retried onto a new worker session; worktree & W2 survive!
+      await server.dbHandle.executeRaw(
+        `UPDATE sessions SET started_at = NOW() - INTERVAL '55 minutes' WHERE id = '${w1Ses.sessionId}';`,
+      );
+      const afterSingleWorkerStall = await apiJson<{
+        runs: Array<{ id: string; status: string; pipelineStage: string }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(afterSingleWorkerStall.data.runs.find((r) => r.id === run1.id)?.status).toBe('running');
+      await waitForSessions(5);
+      expect(closedSessionIds).toContain(w1Ses.sessionId);
+      expect(closedSessionIds).not.toContain(w2Ses.sessionId);
+
+      // C. Settle retried W1 + W2 -> enters Stage ④ Reviewer while run age is STILL 185m (> old 160m cap!)
+      // -> Stage ④ Reviewer MUST stay `running` (stageAge is only seconds old, totalHard >= 360m)!
+      worktreeHasEdits = true;
+      const w1RetrySes = startedSessions[4]!;
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        w1RetrySes.sessionId,
+        `<IMPLEMENT_REPORT_JSON>{"summary":"W1重试完成","touchedFiles":["apps/cloud/src/alpha.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>`,
+      );
+      emitAssistantAndIdle(
+        run1.candidateTaskId,
+        w2Ses.sessionId,
+        `<IMPLEMENT_REPORT_JSON>{"summary":"W2完成","touchedFiles":["apps/cloud/src/beta.ts"],"selfTestNotes":"ok"}</IMPLEMENT_REPORT_JSON>`,
+      );
+      await waitForSessions(6);
+      const reviewerCheck = await apiJson<{
+        runs: Array<{ id: string; status: string; pipelineStage: string }>;
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(reviewerCheck.data.runs.find((r) => r.id === run1.id)?.status).toBe('running');
+      expect(reviewerCheck.data.runs.find((r) => r.id === run1.id)?.pipelineStage).toBe('reviewing');
+
+      // D. Pause drain first so hard-cap settle won't immediately re-claim findings, then exceed 490m totalHardMs
+      // -> cleanly aborts `gate_failed` AND preserves attempt_count = 0 (`decrementAttemptCount: true`)!
+      await apiJson(`/api/learnings/projects/${projectId}/findings/delegate-all/pause`, { method: 'POST' });
+      await server.dbHandle.executeRaw(
+        `UPDATE project_optimization_runs SET created_at = NOW() - INTERVAL '490 minutes' WHERE id = '${run1.id}';`,
+      );
+      const hardAbort = await apiJson<{ runs: Array<{ id: string; status: string; pipelineStage: string }> }>(
+        `/api/learnings/projects/${projectId}/optimizer`,
+      );
+      expect(hardAbort.data.runs.find((r) => r.id === run1.id)?.status).toBe('gate_failed');
+
+      const findingsAfterAbort = await apiJson<{
+        items: Array<{ id: string; status: string; attemptCount: number }>;
+      }>(`/api/learnings/projects/${projectId}/findings?limit=20`);
+      const mtItems = findingsAfterAbort.data.items.filter((f) => f.id.startsWith('pof_mt_'));
+      expect(mtItems).toHaveLength(6);
+      for (const f of mtItems) {
+        expect(f.status).toBe('open');
+        expect(f.attemptCount).toBe(0);
+      }
     } finally {
       if (hostWs && hostWs.readyState === WebSocket.OPEN) {
         hostWs.close();
