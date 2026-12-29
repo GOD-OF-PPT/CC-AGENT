@@ -251,6 +251,9 @@
   scroll-padding-top: calc(var(--project-head-hit) + 6px);
 }
 .session-rail .session-project {
+  /* Leave a full type step between Latin project names and dense CJK titles,
+     including the bold selected row. Keep the original two-line rhythm. */
+  --project-session-size: 14px;
   --project-tint: color-mix(in srgb, var(--ink) 5%, var(--session-paper));
   --project-indent: 11px;
   margin-inline: -3px;
@@ -274,7 +277,7 @@
   padding: 0 4px 0 7px;
   min-height: var(--project-head-hit);
   color: var(--ink);
-  font: 650 16px/20px var(--font-sans);
+  font: 700 18px/22px var(--font-sans);
   letter-spacing: normal;
   text-align: start;
   border-radius: 8px;
@@ -371,7 +374,7 @@
   }
 }
 @container rail (max-width: 245px) {
-  .session-rail .session-project .v3-rail-section-head { gap: 3px; padding-inline: 4px 2px; font-size: 15px; }
+  .session-rail .session-project .v3-rail-section-head { gap: 2px; padding-inline: 4px 2px; font-size: 17px; }
   .session-rail .session-project .session-project-folder { width: 16px; }
 }
 
@@ -472,7 +475,7 @@
   overflow: hidden;
   overflow-wrap: anywhere;
   white-space: normal;
-  font: 485 15px/1.44 var(--font-sans);
+  font: 485 var(--project-session-size, 15px)/21.6px var(--font-sans);
   color: var(--session-secondary);
   letter-spacing: normal;
 }
@@ -742,7 +745,8 @@
     column-gap: 6px;
   }
   .session-rail .session-mark { height: 22px; }
-  .session-rail .v3-thread-row .v3-thread-top .v3-thread-title { font-size: 16px; line-height: 22px; }
+  .session-rail .session-project { --project-session-size: 15px; }
+  .session-rail .v3-thread-row .v3-thread-top .v3-thread-title { font-size: var(--project-session-size, 16px); line-height: 22px; }
   .session-rail .v3-thread-body .v3-thread-top { gap: 4px; }
   .session-rail .v3-thread-body .v3-thread-sub { font: 440 12.5px/18px var(--font-sans); gap: 5px; }
   .session-rail .v3-thread-sub .v3-thread-branch { line-height: 18px; }
