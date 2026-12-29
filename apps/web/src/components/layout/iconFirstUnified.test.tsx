@@ -113,6 +113,16 @@ function makeBaseShellProps() {
   };
 }
 
+function expectVectorDock(dock: Element) {
+  const buttons = Array.from(dock.querySelectorAll('button'));
+  expect(buttons.map((button) => button.querySelector('.cc-dock-micro-label')?.textContent))
+    .toEqual(['看板', '工作流', '自动化', '风格', '设置']);
+  for (const button of buttons) {
+    expect(button.querySelectorAll('svg[aria-hidden="true"]')).toHaveLength(1);
+    expect(button.getAttribute('aria-label')).toBeTruthy();
+  }
+}
+
 describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
   const origInnerWidth = window.innerWidth;
   const origMatchMedia = window.matchMedia;
@@ -156,7 +166,7 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
       filterToggle!.click();
     });
     expect(container.querySelector('.v5-harness-icon-grid')).toBeTruthy();
-    expect(container.querySelector('.v5-desktop-rail-footer')).toBeTruthy();
+    expectVectorDock(container.querySelector('.v5-desktop-rail-footer')!);
     expect(container.querySelector('.v5-mobile-icon-dock')).toBeNull();
     // Thread row uses vector HarnessBadge instead of verbose CODEX / 本地续聊 text pills
     const row = container.querySelector('.v3-thread-row')!;
@@ -210,7 +220,7 @@ describe('Unified Desktop Web x Mobile Icon-First Architecture', () => {
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v5-mobile-icon-dock')).toBeTruthy();
+    expectVectorDock(container.querySelector('.v5-mobile-icon-dock')!);
     expect(container.querySelectorAll('.v5-mobile-icon-dock > *')).toHaveLength(5);
     expect(container.querySelector('.v5-harness-icon-grid')).toBeNull();
 

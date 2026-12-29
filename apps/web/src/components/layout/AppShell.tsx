@@ -65,6 +65,7 @@ import {
 import { DesktopTooltipLayer } from '../ui/IconFirst';
 
 const SIDEBAR_WIDTH_KEY = 'cc_sidebar_w_v3';
+const DOCK_ICON_SIZE = 20;
 
 function loadSavedSidebarWidth(): number {
   try {
@@ -1170,11 +1171,7 @@ export function AppShell({
           data-tip={`视觉风格：${themePresetDef.name}`}
           aria-label="切换视觉主题风格"
         >
-          {microLabel ? (
-            <span className="session-glyph" aria-hidden="true">◐</span>
-          ) : (
-            <ContrastIcon size={iconSize} />
-          )}
+          <ContrastIcon size={iconSize} />
           {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
         </button>
         {activeSurface &&
@@ -1388,10 +1385,10 @@ export function AppShell({
         aria-label={isMobileViewport ? '快捷导航' : '工作台工具栏'}
       >
         {([
-          { id: 'board', glyph: '▦', label: '看板', name: '任务看板' },
-          { id: 'workflows', glyph: '⑂', label: '工作流', name: '多步骤工作流' },
-          { id: 'automations', glyph: '◷', label: '自动化', name: '定时自动化与用量' },
-        ] as const).map(({ id, glyph, label, name }) => (
+          { id: 'board', Icon: KanbanIcon, label: '看板', name: '任务看板' },
+          { id: 'workflows', Icon: WorkflowIcon, label: '工作流', name: '多步骤工作流' },
+          { id: 'automations', Icon: ClockIcon, label: '自动化', name: '定时自动化与用量' },
+        ] as const).map(({ id, Icon, label, name }) => (
           <button
             key={id}
             type="button"
@@ -1402,11 +1399,11 @@ export function AppShell({
             }}
             aria-label={name}
           >
-            <span className="session-glyph" aria-hidden="true">{glyph}</span>
+            <Icon size={DOCK_ICON_SIZE} />
             <span className="cc-dock-micro-label">{label}</span>
           </button>
         ))}
-        {renderThemePickerTrigger(17, 'v5-dock-icon-btn', '风格', isMobileViewport || !sidebarCollapsed)}
+        {renderThemePickerTrigger(DOCK_ICON_SIZE, 'v5-dock-icon-btn', '风格', isMobileViewport || !sidebarCollapsed)}
         <button
           type="button"
           className={isMobileViewport ? 'v5-dock-icon-btn' : 'cc-rail-settings-btn'}
@@ -1417,7 +1414,7 @@ export function AppShell({
           data-kbd={formatShortcutForOs('⌘,')}
           aria-label="设置"
         >
-          <span className="session-glyph" aria-hidden="true">⚙</span>
+          <SettingsIcon size={DOCK_ICON_SIZE} />
           <span className="cc-dock-micro-label">设置</span>
           {!isMobileViewport && <span className="v3-kbd">{formatShortcutForOs('⌘,')}</span>}
         </button>

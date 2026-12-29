@@ -619,6 +619,10 @@
   border-top: 1px solid var(--line);
   background: transparent;
 }
+@container rail (max-width: 245px) {
+  /* Keep Settings clear of the 6px resize handle without narrowing the five columns. */
+  .session-rail .session-dock.v5-desktop-rail-footer { padding-inline: 2px 6px; }
+}
 .session-rail .session-dock .v3-kbd { display: none; }
 .session-rail .session-dock .v4-rail-theme-picker { width: 100%; min-width: 0; }
 .session-rail .session-dock button:is(.v5-dock-icon-btn,.cc-rail-view-btn,.cc-rail-settings-btn) {
@@ -637,9 +641,9 @@
   box-shadow: none;
   font: 10px/normal var(--font-sans);
 }
-.session-rail .session-dock .session-glyph {
+.session-rail .session-dock .cc-icon {
+  display: block;
   color: var(--ink);
-  font: 18px/normal var(--font-sans);
 }
 .session-rail .session-dock .cc-dock-micro-label {
   display: block;
