@@ -739,8 +739,10 @@ func (m *Manager) CloseSessionByCommand(cmd protocol.SessionCloseCommand) (map[s
 		if as, ok := m.sessions[targetSessionID]; ok {
 			matched = append(matched, as)
 		}
-	}
-	if len(matched) == 0 && targetTaskID != "" {
+	} else if targetTaskID != "" {
+		// Only match by taskId when no explicit sessionId was requested; otherwise an
+		// idempotent second close of an already-closed sessionId would wipe sibling
+		// parallel workers sharing the same task worktree!
 		for _, as := range m.sessions {
 			if as.taskID == targetTaskID {
 				matched = append(matched, as)

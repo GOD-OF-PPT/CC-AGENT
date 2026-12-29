@@ -228,13 +228,13 @@ export function computePipelineTimeouts(opts: {
   );
   const estimatedWaves = Math.max(1, Math.ceil(shards / conc));
   const totalSoftMs = Math.min(
-    420 * 60_000,
-    Math.max(240 * 60_000, estimatedWaves * 65 * 60_000 + 60 * 60_000),
+    450 * 60_000,
+    Math.max(240 * 60_000, estimatedWaves * 75 * 60_000 + 60 * 60_000),
   );
-  const totalHardMs = Math.min(480 * 60_000, Math.max(360 * 60_000, totalSoftMs + 90 * 60_000));
+  const totalHardMs = Math.min(540 * 60_000, Math.max(360 * 60_000, totalSoftMs + 90 * 60_000));
   return {
     stageSoftMs: 45 * 60_000,
-    stageHardMs: 95 * 60_000,
+    stageHardMs: 120 * 60_000,
     heartbeatWindowMs: 10 * 60_000,
     totalSoftMs,
     totalHardMs,
@@ -2016,12 +2016,14 @@ export class ProjectSelfOptimizationEngine {
     const supportsClose =
       hostOnline && this.hub.hasHostCapability(task.hostId, 'session.release_lock');
     if (supportsClose) {
+      // CRITICAL: omit `taskId` when targeting a single parallel worker session so Host's
+      // `CloseSessionByCommand` can never fall back to closing sibling workers sharing `task.id`
+      // if `sessionId` was already torn down by an earlier timeout/exit event.
       await this.hub
         .requestHost(
           task.hostId,
           createWSFrame<SessionCloseCommand>('session.close', {
             sessionId,
-            taskId: task.id,
             reason,
           }),
           8_000,

@@ -292,6 +292,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
         prompt: string;
       }> = [];
       const closedSessionIds: string[] = [];
+      const closedSessionFrames: Array<{ sessionId?: string; taskId?: string; reason?: string }> = [];
       let worktreeHasEdits = false;
       let evSeq = 1;
       const getSessionRole = async (sessionId: string): Promise<string | null> => {
@@ -405,8 +406,9 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             return;
           }
           if (frame.type === 'session.close') {
-            const p = (frame.payload ?? {}) as { sessionId?: string };
+            const p = (frame.payload ?? {}) as { sessionId?: string; taskId?: string; reason?: string };
             if (p.sessionId) closedSessionIds.push(p.sessionId);
+            closedSessionFrames.push({ sessionId: p.sessionId, taskId: p.taskId, reason: p.reason });
             ws.send(
               JSON.stringify(
                 createWSFrame(
@@ -600,6 +602,12 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       await waitForSessionsCount(5);
       expect(closedSessionIds).toContain(w1Ses.sessionId);
       expect(closedSessionIds).not.toContain(w2Ses.sessionId);
+      // Single-worker close frames MUST omit taskId so an idempotent second close can never wipe sibling workers!
+      const w1CloseFrames = closedSessionFrames.filter((c) => c.sessionId === w1Ses.sessionId);
+      expect(w1CloseFrames.length).toBeGreaterThanOrEqual(1);
+      for (const cf of w1CloseFrames) {
+        expect(cf.taskId).toBeUndefined();
+      }
       const w3Ses = startedSessions[4]!;
       expect(w3Ses.taskId).toBe(run1.candidateTaskId);
       expect(w3Ses.worktreePath).toBe('/tmp/mega-wt-1');
@@ -711,7 +719,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       inWorktreeConcurrency: 3,
     });
     expect(mega8Conc3.stageSoftMs).toBe(45 * 60_000);
-    expect(mega8Conc3.stageHardMs).toBe(95 * 60_000);
+    expect(mega8Conc3.stageHardMs).toBe(120 * 60_000);
     expect(mega8Conc3.totalSoftMs).toBeGreaterThanOrEqual(240 * 60_000);
     expect(mega8Conc3.totalHardMs).toBeGreaterThanOrEqual(360 * 60_000);
 
@@ -819,6 +827,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
 
       const startedSessions: Array<{ taskId: string; sessionId: string }> = [];
       const closedSessionIds: string[] = [];
+      const closedSessionFrames: Array<{ sessionId?: string; taskId?: string; reason?: string }> = [];
       let worktreeHasEdits = false;
       let evSeq = 1;
 
@@ -975,8 +984,13 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             return;
           }
           if (f.type === 'session.close') {
-            const p = (f.payload ?? {}) as { sessionId?: string };
+            const p = (f.payload ?? {}) as { sessionId?: string; taskId?: string; reason?: string };
             if (p.sessionId) closedSessionIds.push(p.sessionId);
+            closedSessionFrames.push({
+              sessionId: p.sessionId,
+              taskId: p.taskId,
+              reason: p.reason,
+            });
             ws.send(
               JSON.stringify(
                 createWSFrame(
@@ -1105,6 +1119,12 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       await waitForSessions(5);
       expect(closedSessionIds).toContain(w1Ses.sessionId);
       expect(closedSessionIds).not.toContain(w2Ses.sessionId);
+      // Single-worker close frames MUST omit taskId so an idempotent second close can never wipe sibling workers!
+      const w1CloseFrames = closedSessionFrames.filter((c) => c.sessionId === w1Ses.sessionId);
+      expect(w1CloseFrames.length).toBeGreaterThanOrEqual(1);
+      for (const cf of w1CloseFrames) {
+        expect(cf.taskId).toBeUndefined();
+      }
 
       // C. Settle retried W1 + W2 -> enters Stage ④ Reviewer while run age is STILL 185m (> old 160m cap!)
       // -> Stage ④ Reviewer MUST stay `running` (stageAge is only seconds old, totalHard >= 360m)!

@@ -275,3 +275,60 @@ func TestListAllModelsPreservesCacheOnTransientErrorAndCancelledContext(t *testi
 		t.Fatalf("expected error metadata to be recorded alongside preserved models")
 	}
 }
+
+type noopCloseHandle struct{ closed atomic.Bool }
+
+func (h *noopCloseHandle) Send(context.Context, string, []StagedFile) error { return nil }
+func (h *noopCloseHandle) Interrupt(context.Context) error                  { return nil }
+func (h *noopCloseHandle) SetModel(string, string) error                    { return nil }
+func (h *noopCloseHandle) SetPermission(protocol.PermissionLevel) error     { return nil }
+func (h *noopCloseHandle) ExternalThreadID() string                         { return "" }
+func (h *noopCloseHandle) Close() error                                     { h.closed.Store(true); return nil }
+
+func TestCloseSessionByCommandDoesNotFallbackToTaskIdWhenSessionIdSpecified(t *testing.T) {
+	mgr := NewManager(nil, nil, nil)
+	h1 := &noopCloseHandle{}
+	h2 := &noopCloseHandle{}
+	mgr.mu.Lock()
+	mgr.sessions["ses-w1"] = &activeSession{id: "ses-w1", taskID: "t-shared", harness: protocol.HarnessKindCodex, handle: h1}
+	mgr.sessions["ses-w2"] = &activeSession{id: "ses-w2", taskID: "t-shared", harness: protocol.HarnessKindCodex, handle: h2}
+	mgr.mu.Unlock()
+
+	// 1. First close targeting ses-w1 closes ONLY ses-w1, leaving sibling ses-w2 untouched.
+	res1, err := mgr.CloseSessionByCommand(protocol.SessionCloseCommand{
+		SessionID: "ses-w1",
+		TaskID:    "t-shared",
+		Reason:    "mega_shard_worker_timeout",
+	})
+	if err != nil {
+		t.Fatalf("first close failed: %v", err)
+	}
+	if !h1.closed.Load() || h2.closed.Load() || res1["releasedCount"] != 1 {
+		t.Fatalf("expected only ses-w1 closed, got h1=%v h2=%v res=%+v", h1.closed.Load(), h2.closed.Load(), res1)
+	}
+
+	// 2. Idempotent second close for already-closed ses-w1 (even with TaskID populated) MUST NOT wipe sibling ses-w2!
+	res2, err := mgr.CloseSessionByCommand(protocol.SessionCloseCommand{
+		SessionID: "ses-w1",
+		TaskID:    "t-shared",
+		Reason:    "mega_batch_worker_settled",
+	})
+	if err != nil {
+		t.Fatalf("second close failed: %v", err)
+	}
+	if h2.closed.Load() || res2["releasedCount"] != 0 {
+		t.Fatalf("sibling ses-w2 must survive duplicate close of ses-w1, got h2=%v res=%+v", h2.closed.Load(), res2)
+	}
+
+	// 3. Explicit task-wide close (empty SessionID) still closes remaining sibling ses-w2 cleanly.
+	res3, err := mgr.CloseSessionByCommand(protocol.SessionCloseCommand{
+		TaskID: "t-shared",
+		Reason: "optimizer_turn_settled",
+	})
+	if err != nil {
+		t.Fatalf("task-wide close failed: %v", err)
+	}
+	if !h2.closed.Load() || res3["releasedCount"] != 1 {
+		t.Fatalf("expected task-wide close to release ses-w2, got h2=%v res=%+v", h2.closed.Load(), res3)
+	}
+}
