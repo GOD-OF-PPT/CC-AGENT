@@ -331,7 +331,10 @@
 
 @media (hover: hover) and (pointer: fine) {
   :root[data-theme='light']:not([data-theme-preset='monochrome']) .v3-thread-row:hover:not(.selected) {
-    background: rgba(255, 254, 250, 0.58);
+    background: color-mix(in srgb, var(--raised) 58%, transparent);
+  }
+  :root[data-theme='light']:not([data-theme-preset='monochrome']) .session-rail {
+    --session-row-hover: color-mix(in srgb, var(--raised) 58%, transparent);
   }
 }
 

@@ -1,0 +1,22 @@
+{
+  "description": "Design Language v0 compliant UI files enforced by scripts/check-invariants.mjs (INV-7). Files listed here must not introduce raw #hex color literals, new !important overrides beyond registered maxImportant budget, or unapproved inline fontSize numbers.",
+  "allowedFontSizesPx": [10, 11.5, 12, 13, 14, 15, 16, 20],
+  "files": [
+    {
+      "path": "apps/web/src/styles/session-rail.css",
+      "maxImportant": 21
+    },
+    {
+      "path": "apps/web/src/features/workbench/ThreadSidebar.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/main.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/patterns/PatternComparisonWall.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/dev/fixtures/selfopt/SelfOptimizeAB.fixtures.tsx"
+    }
+  ]
+}

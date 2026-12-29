@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "fixtures:dev": "vite --config vite.fixtures.config.ts",
+    "fixtures:build": "vite build --config vite.fixtures.config.ts",
+    "visual:capture": "node ../../scripts/visual/capture.mjs",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run"

@@ -145,6 +145,33 @@
   --appbar-h: 44px;
   --sidebar-w: 268px;
 
+  /* Design Language v0 (docs/design/design-language.md) — definitions only */
+  --fs-num: 11.5px;
+  --fs-meta: 12px;
+  --fs-body: 14px;
+  --fs-title: 16px;
+  --fs-display: 20px;
+  --text-1: var(--ink);
+  --text-2: color-mix(in srgb, var(--dim) 88%, var(--ink));
+  --text-3: var(--dim);
+  --signal-ask: color-mix(in srgb, var(--amber) 69%, var(--ink));
+  --signal-alert: color-mix(in srgb, var(--red) 73%, var(--ink));
+  --signal-live: color-mix(in srgb, var(--accent) 69%, var(--ink));
+  --signal-soft: var(--dim);
+  --hit-sm: 30px;
+  --hit-md: 36px;
+  --hit-touch: 44px;
+  --radius-control: 7px;
+  --radius-strip: 8px;
+  --radius-row: 9px;
+  --radius-pill: 12px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
   /* 4-Step Editorial Typography Scale (Crisp Integer Pixel Grid) */
   --chat-fs-body: 13px;
   --chat-fs-meta: 12px;
@@ -3779,6 +3806,8 @@ a.cc-md-file-chip {
   padding: 0;
   overflow: hidden;
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .v3-sidebar-controls {
@@ -14743,7 +14772,7 @@ select.cc-input.v4-kanban-select {
 }
 
 .v3-thread-row.is-dragging {
-  opacity: 0.45;
+  opacity: 0.55;
 }
 
 .v3-rail-drop-shelf {
@@ -32818,6 +32847,10 @@ button.cc-card:focus-visible,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .v3-sidebar,
+  .v3-sidebar.collapsed {
+    transition: none !important;
+  }
   *,
   *::before,
   *::after {

@@ -41,7 +41,7 @@ export const THEME_PRESETS: readonly ThemePresetDefinition[] = [
     lightLabel: '宋韵水墨',
     swatches: {
       light: ['#e5e3da', '#faf9f5', '#3a6661', '#a43b2e'],
-      dark: ['#0e1014', '#15181f', '#5865f2', '#f6f5f2'],
+      dark: ['#0e1014', '#15181f', '#6e7bf2', '#f6f5f2'],
     },
   },
   {

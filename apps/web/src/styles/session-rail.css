@@ -3,15 +3,16 @@
 :root .v3-sidebar.session-rail {
   --session-paper: color-mix(in srgb, var(--rail) 54%, var(--bg));
   container: rail / inline-size;
-  --session-hit: 30px;
-  --project-head-hit: max(36px, var(--session-hit));
+  --session-hit: var(--hit-sm, 30px);
+  --project-head-hit: max(var(--hit-md, 36px), var(--session-hit));
+  --session-row-hover: var(--well);
   padding: 0 !important;
   gap: 0;
-  color: var(--ink);
+  color: var(--text-1, var(--ink));
   background: var(--session-paper);
   border-right: 1px solid var(--line);
   box-shadow: none;
-  font: 16px/normal var(--font-sans);
+  font: var(--fs-title, 16px)/normal var(--font-sans);
 }
 .session-rail .v3-sidebar-resizer { right: 0; }
 .session-rail .session-cap,
@@ -30,7 +31,7 @@
   box-shadow: none;
 }
 .session-rail .session-cap { position: relative; z-index: 45; flex: none; display: block; }
-.session-rail .v4-brand-row { padding: 17px 16px 10px; }
+.session-rail .v4-brand-row { padding: 16px 14px 10px; }
 .session-rail .v4-brand-actions { justify-content: space-between; }
 .session-rail .session-header .v4-rail-popover {
   inset-inline: 8px;
@@ -48,7 +49,7 @@
   background: none;
   border: 0;
   box-shadow: none;
-  font: 700 20px/28px var(--font-sans);
+  font: 700 var(--fs-display, 20px)/28px var(--font-sans);
   letter-spacing: -.04em;
 }
 .session-rail .v4-brand-actions .session-collapse {
@@ -81,7 +82,7 @@
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   width: auto;
-  margin: 1px 14px 9px;
+  margin: 0 14px 8px;
   padding: 0;
   gap: 6px;
 }
@@ -94,9 +95,9 @@
   background: var(--raised);
   color: var(--ink);
   border: 1px solid var(--line);
-  border-radius: 7px;
+  border-radius: var(--radius-control, 7px);
   box-shadow: none;
-  font: 12px/normal var(--font-sans);
+  font: var(--fs-meta, 12px)/normal var(--font-sans);
   letter-spacing: normal;
   white-space: nowrap;
 }
@@ -115,7 +116,7 @@
   gap: 0;
   border: 1px solid var(--line);
   background: var(--raised);
-  border-radius: 7px;
+  border-radius: var(--radius-control, 7px);
   box-shadow: none;
 }
 .session-rail .v3-search-box input {
@@ -139,13 +140,20 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin: 0;
   padding: 4px 14px;
   border-bottom: 1px solid var(--line);
-  color: var(--dim);
-  font: 12px/normal var(--font-sans);
+  color: var(--text-3, var(--dim));
+  font: var(--fs-meta, 12px)/normal var(--font-sans);
 }
-.session-rail .session-modes > button:is(.cc-desktop-filter-toggle,.v5-filter-toggle-btn,.cc-sidebar-filter-reset) {
+.session-rail .session-modes-leading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.session-rail .session-modes button:is(.cc-desktop-filter-toggle,.v5-filter-toggle-btn,.cc-sidebar-filter-reset) {
   display: block;
   width: auto !important;
   height: auto;
@@ -159,6 +167,55 @@
   border-radius: 4px;
   min-height: var(--session-hit) !important;
   font: 600 13px/normal var(--font-sans);
+}
+.session-rail .session-modes .cc-sidebar-inbox-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill, 12px);
+  border: 0;
+  background: color-mix(in srgb, var(--amber) 16%, var(--raised));
+  color: var(--signal-ask, var(--amber));
+  font: 500 var(--fs-num, 11.5px)/1.2 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.session-rail .session-modes .cc-sidebar-refresh-error-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--session-hit);
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--signal-alert, var(--red));
+  font: 500 var(--fs-meta, 12px)/normal var(--font-sans);
+  white-space: nowrap;
+}
+.session-rail .session-modes .cc-sidebar-refresh-error-text {
+  color: var(--signal-alert, var(--red));
+  font: 500 var(--fs-meta, 12px)/normal var(--font-sans);
+  white-space: nowrap;
+}
+.session-rail .cc-rail-add-form {
+  display: grid;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+}
+.session-rail .cc-rail-add-hint {
+  font-size: var(--fs-meta, 12px);
+  color: var(--text-3, var(--dim));
+}
+.session-rail .cc-rail-add-input {
+  min-height: var(--session-hit);
+  font-size: var(--fs-meta, 12px);
+}
+.session-rail .cc-rail-add-error {
+  font-size: var(--fs-meta, 12px);
+  color: var(--signal-alert, var(--red));
 }
 .session-rail .session-modes button[aria-expanded=true] span { display: inline-block; transform: rotate(180deg); }
 .session-rail .session-modes .cc-sidebar-view-count { color: inherit; font: inherit; }
@@ -226,8 +283,8 @@
   height: var(--session-hit);
   min-height: var(--session-hit);
   background: none;
-  color: var(--dim);
-  font: 550 12px/18px var(--font-sans);
+  color: var(--text-3, var(--dim));
+  font: 550 var(--fs-meta, 12px)/18px var(--font-sans);
   letter-spacing: .015em;
   text-transform: none;
   border: 0;
@@ -241,7 +298,7 @@
   color: inherit;
   border: 0;
   background: transparent;
-  font: 480 11.5px/1.2 var(--font-sans);
+  font: 480 var(--fs-num, 11.5px)/1.2 var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 /* Only project groups have a folder and an indented list. Keep the shared
@@ -251,7 +308,7 @@
 }
 .session-rail .session-project {
   /* Folder, tint and indentation carry the hierarchy alongside the name. */
-  --project-session-size: 14px;
+  --project-session-size: var(--fs-body, 14px);
   --project-tint: color-mix(in srgb, var(--ink) 5%, var(--session-paper));
   --project-indent: 11px;
   margin-inline: -3px;
@@ -266,7 +323,7 @@
 .session-rail .v3-rail-section.session-project .v3-rail-section-bar {
   min-height: var(--project-head-hit);
   gap: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-strip, 8px);
   background: var(--project-tint);
 }
 .session-rail .session-project .v3-rail-section-head {
@@ -275,10 +332,10 @@
   padding: 0 4px 0 7px;
   min-height: var(--project-head-hit);
   color: var(--ink);
-  font: 600 16px/22px var(--font-sans);
+  font: 600 var(--fs-title, 16px)/22px var(--font-sans);
   letter-spacing: normal;
   text-align: start;
-  border-radius: 8px;
+  border-radius: var(--radius-strip, 8px);
 }
 .session-rail .session-project .v3-rail-section-head::before { content: none; }
 .session-rail .session-project .v3-rail-section-head .v3-chev-svg {
@@ -302,18 +359,18 @@
   text-overflow: ellipsis;
 }
 .session-rail .session-project-host {
-  font: 500 12px/16px var(--font-sans);
+  font: 500 var(--fs-meta, 12px)/16px var(--font-sans);
   color: var(--ink);
 }
 .session-rail .session-project .v3-rail-section-count {
   flex: none;
-  min-width: 23px;
+  min-width: 24px;
   padding: 3px 6px;
   background: color-mix(in srgb, var(--raised) 80%, transparent);
   color: var(--ink);
   text-align: center;
   font-weight: 500;
-  border-radius: 12px;
+  border-radius: var(--radius-pill, 12px);
   line-height: 14px;
 }
 .session-rail .session-project .v3-rail-section-head .v3-spinner {
@@ -330,7 +387,7 @@
   flex: none;
   width: var(--project-head-hit);
   height: var(--project-head-hit);
-  border-radius: 7px;
+  border-radius: var(--radius-control, 7px);
   color: var(--ink);
   background: transparent;
 }
@@ -345,7 +402,7 @@
 .session-rail .session-project > .v3-thread-node::before {
   content: '';
   position: absolute;
-  inset: 0 auto 0 calc(6px - var(--project-indent));
+  inset: 0 auto 0 3px;
   width: 1px;
   background: color-mix(in srgb, var(--dim) 27%, transparent);
   pointer-events: none;
@@ -354,18 +411,21 @@
   bottom: 8px;
 }
 :root[data-theme] .session-rail .v3-rail-section.session-project .v3-thread-row {
+  --session-actions-left: 29px;
   padding-inline: 7px 8px;
   column-gap: 6px;
 }
 .session-rail .session-project :is(.cc-proj-empty-cta,.v4-sidebar-more-btn) {
   margin-inline: var(--project-indent) 0;
   width: calc(100% - var(--project-indent));
+  min-height: var(--session-hit);
   text-align: start;
 }
 /* Trade internal spacing for the tree guide before taking width from the title. */
 @container rail (max-width: 295px) {
   .session-rail .session-project { --project-indent: 9px; }
   :root[data-theme] .session-rail .v3-rail-section.session-project .v3-thread-row {
+    --session-actions-left: 24px;
     column-gap: 4px;
     padding-inline-start: 4px;
   }
@@ -378,8 +438,9 @@
 /* A · title first. The two text lines share a left edge; only actionable states
    reserve room for a label. The leading glyph and accessible name always remain. */
 :root[data-theme] .session-rail .v3-rail-section .v3-thread-row {
-  --session-secondary: color-mix(in srgb, var(--dim) 88%, var(--ink));
-  --signal: var(--dim);
+  --session-secondary: var(--text-2, color-mix(in srgb, var(--dim) 88%, var(--ink)));
+  --signal: var(--signal-soft, var(--dim));
+  --session-actions-left: 33px;
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr);
   align-items: start;
@@ -387,7 +448,7 @@
   width: 100%;
   min-width: 0;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--radius-row, 9px);
   gap: 8px;
   padding: 9px;
   margin: 2px 0 0;
@@ -397,9 +458,9 @@
   box-shadow: none;
   opacity: 1;
 }
-.session-rail .v3-thread-row[data-tone="ask"] { --signal: color-mix(in srgb, var(--amber) 69%, var(--ink)); }
-.session-rail .v3-thread-row[data-tone="alert"] { --signal: color-mix(in srgb, var(--red) 73%, var(--ink)); }
-.session-rail .v3-thread-row[data-tone="live"] { --signal: color-mix(in srgb, var(--accent) 69%, var(--ink)); }
+.session-rail .v3-thread-row[data-tone="ask"] { --signal: var(--signal-ask, color-mix(in srgb, var(--amber) 69%, var(--ink))); }
+.session-rail .v3-thread-row[data-tone="alert"] { --signal: var(--signal-alert, color-mix(in srgb, var(--red) 73%, var(--ink))); }
+.session-rail .v3-thread-row[data-tone="live"] { --signal: var(--signal-live, color-mix(in srgb, var(--accent) 69%, var(--ink))); }
 
 .session-rail .v3-thread-row::before,
 .session-rail .v3-thread-row::after,
@@ -413,7 +474,7 @@
 :root[data-theme] .session-rail .v3-rail-section .v3-thread-row.selected::before {
   content: '';
   position: absolute;
-  inset: 10.5px auto 10.5px 0;
+  inset: 10px auto 10px 0;
   width: 3px;
   background: var(--accent);
   border-radius: 0 3px 3px 0;
@@ -440,7 +501,7 @@
   border-radius: 50%;
   border: none;
   background: var(--accent);
-  outline: 1.5px solid var(--session-paper);
+  outline: 2px solid var(--session-paper);
   box-shadow: none;
 }
 
@@ -455,7 +516,7 @@
   padding: 0;
   color: var(--session-secondary);
   opacity: 1;
-  font: 440 12px/17px var(--font-sans);
+  font: 440 var(--fs-meta, 12px)/17px var(--font-sans);
 }
 .session-rail .v3-thread-body .v3-thread-top {
   align-items: baseline;
@@ -481,7 +542,7 @@
 .session-rail .v3-thread-top :is(.v3-thread-touch-more-btn,.v3-thread-time) {
   flex: none;
   margin: 0;
-  font: 440 11.5px/17px var(--font-sans);
+  font: 440 var(--fs-num, 11.5px)/17px var(--font-sans);
   letter-spacing: 0;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -575,7 +636,7 @@
   .session-rail .v3-thread-body .v3-thread-sub { gap: 4px; }
   .session-rail .v3-thread-top .v3-thread-time { font-size: 11px; }
   .session-rail .session-source svg { display: none; }
-  .session-rail .v3-thread-sub .v3-thread-branch { font-size: 11.6px; }
+  .session-rail .v3-thread-sub .v3-thread-branch { font-size: var(--fs-num, 11.5px); }
 }
 
 /* The visible timestamp stays on the title baseline. Give its native action
@@ -664,10 +725,13 @@
 }
 .session-rail .session-load button {
   min-height: var(--session-hit);
-  border-radius: 7px;
+  border-radius: var(--radius-control, 7px);
   background: var(--raised);
   border: 1px solid var(--line);
   color: var(--ink);
+}
+.session-rail .v3-thread-action-btn {
+  color: var(--text-3, var(--dim));
 }
 .session-rail .v5-host-chip small { font-size: 12px; color: var(--red); }
 .session-rail .session-filters[hidden] { display: none; }
@@ -678,10 +742,10 @@
 }
 .session-rail .session-filters :is(.v3-sidebar-host-filter,.v5-harness-icon-grid) { overflow-x: auto; }
 @media (hover: hover) and (pointer: fine) {
-  .session-rail .v3-thread-row:hover:not(.selected),
+  :root[data-theme] .session-rail .v3-rail-section .v3-thread-row:hover:not(.selected),
   .session-rail .session-dock button:hover,
   .session-rail .cc-sidebar-cta-row > button:hover,
-  .session-rail .v3-rail-section:not(.session-project) .v3-rail-section-head:hover { background: var(--well); color: var(--ink); }
+  .session-rail .v3-rail-section:not(.session-project) .v3-rail-section-head:hover { background: var(--session-row-hover, var(--well)); color: var(--ink); }
   /* One project surface, with separate disclosure and create actions. */
   .session-rail .session-project .v3-rail-section-bar:hover:not(.is-drop-target) {
     background: color-mix(in srgb, var(--ink) 5%, var(--project-tint));
@@ -720,19 +784,19 @@
   }
   @container rail (max-width: 245px) {
     /* Leave room for 计划待确认 even at the 220px resize limit. */
-    .session-rail .v3-thread-actions { --session-actions-left: 9px; }
+    :root[data-theme] .session-rail .v3-rail-section .v3-thread-row { --session-actions-left: 9px; }
   }
 }
 @media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
   :root .v3-sidebar.session-rail {
-    --session-hit: 44px;
+    --session-hit: var(--hit-touch, 44px);
     --session-paper: var(--bg);
     width: calc(100% - 34px) !important;
     max-width: calc(100% - 34px) !important;
     background: var(--session-paper) !important;
     border-right: 1px solid var(--line) !important;
     padding: env(safe-area-inset-top, 0px) 0 0 env(safe-area-inset-left, 0px) !important;
-    box-shadow: 3px 0 16px #0001;
+    box-shadow: var(--shadow-floating);
   }
   .session-rail .v4-brand-row { padding: 2px 8px 2px 14px; }
   .session-rail .v4-brand-actions :is(.session-collapse,.v5-host-chip) { min-width: 44px; min-height: 44px; }
@@ -756,10 +820,29 @@
   .session-rail .session-project .v3-rail-section-head { font-size: 17px; }
   .session-rail .v3-thread-row .v3-thread-top .v3-thread-title { font-size: var(--project-session-size, 16px); line-height: 22px; }
   .session-rail .v3-thread-body .v3-thread-top { gap: 4px; }
-  .session-rail .v3-thread-body .v3-thread-sub { font: 440 12.5px/18px var(--font-sans); gap: 5px; }
+  .session-rail .v3-thread-body .v3-thread-sub { font: 440 var(--fs-meta, 12px)/18px var(--font-sans); gap: 6px; }
   .session-rail .v3-thread-sub .v3-thread-branch { line-height: 18px; }
   .session-rail .v3-thread-top .v3-thread-time { font: 440 12px/18px var(--font-sans); }
   .session-rail .session-filters button { min-width: 44px; }
+  .session-rail .cc-rail-add-input {
+    min-height: var(--hit-touch, 44px);
+    font-size: var(--fs-title, 16px);
+  }
+  .session-rail .session-modes .cc-sidebar-inbox-badge {
+    position: relative;
+    isolation: isolate;
+    min-height: var(--hit-touch, 44px);
+    padding-inline: 10px;
+    background: transparent;
+  }
+  .session-rail .session-modes .cc-sidebar-inbox-badge::before {
+    content: '';
+    position: absolute;
+    inset: 11px 2px;
+    border-radius: var(--radius-pill, 12px);
+    background: color-mix(in srgb, var(--amber) 16%, var(--raised));
+    z-index: -1;
+  }
 
   .session-rail .session-tools .v5-rail-foot-group { display: flex; flex-wrap: wrap; }
   .session-rail .session-tools button.v5-user-avatar-btn {
@@ -779,4 +862,19 @@
 @media (max-height: 520px) {
   .session-rail .v3-sidebar-controls.session-controls { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
   .session-rail .v3-sidebar-scroll { min-height: 86px; }
+}
+@media (min-width: 861px) {
+  :root .v3-sidebar.session-rail.collapsed {
+    width: 0;
+    border-right: 0;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root .v3-sidebar.session-rail,
+  :root .v3-sidebar.session-rail.collapsed {
+    transition: none !important;
+  }
 }

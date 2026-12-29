@@ -182,6 +182,79 @@ function rel(p) {
   }
 }
 
+// 7. Design Language v0 Visual Compliance Ratchet (docs/design/compliant-files.json)
+{
+  const listPath = path.join(ROOT, 'docs/design/compliant-files.json');
+  if (fs.existsSync(listPath)) {
+    let inv7Ok = true;
+    const cfg = JSON.parse(fs.readFileSync(listPath, 'utf8'));
+    const allowedFs = new Set(Array.isArray(cfg.allowedFontSizesPx) ? cfg.allowedFontSizesPx : []);
+    const entries = Array.isArray(cfg.files) ? cfg.files : [];
+
+    for (const entry of entries) {
+      const relPath = typeof entry === 'string' ? entry : entry.path;
+      const maxImportant = typeof entry === 'object' && typeof entry.maxImportant === 'number' ? entry.maxImportant : 0;
+      const allowHex = new Set(typeof entry === 'object' && Array.isArray(entry.allowHex) ? entry.allowHex.map((h) => h.toLowerCase()) : []);
+      const full = path.join(ROOT, relPath);
+      if (!fs.existsSync(full)) {
+        inv7Ok = false;
+        violations.push(`[INV-7 Visual-Compliance] Missing registered compliant file: ${relPath}`);
+        continue;
+      }
+
+      const raw = fs.readFileSync(full, 'utf8');
+      const strippedBlockComments = raw.replace(/\/\*[\s\S]*?\*\//g, '');
+      const lines = strippedBlockComments.split(/\r?\n/);
+
+      let importantCount = 0;
+      lines.forEach((line, idx) => {
+        const cleanLine = line.replace(/\/\/.*$/, '');
+        // Count !important in CSS files
+        if (relPath.endsWith('.css')) {
+          const impMatches = cleanLine.match(/!important\b/g);
+          if (impMatches) importantCount += impMatches.length;
+        }
+        // Check raw #hex color literals (3, 4, 6, or 8 hex chars)
+        const hexMatches = cleanLine.match(/#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})\b/g);
+        if (hexMatches) {
+          for (const hx of hexMatches) {
+            if (!allowHex.has(hx.toLowerCase())) {
+              inv7Ok = false;
+              violations.push(
+                `[INV-7 Visual-Compliance] ${relPath}:${idx + 1} contains raw hex literal "${hx}" (use semantic CSS token instead)`,
+              );
+            }
+          }
+        }
+        // Check inline fontSize numeric literals in TSX
+        if (relPath.endsWith('.tsx')) {
+          const fsMatch = cleanLine.match(/\bfontSize:\s*([0-9]+(?:\.[0-9]+)?)\b/);
+          if (fsMatch) {
+            const num = Number(fsMatch[1]);
+            if (!allowedFs.has(num)) {
+              inv7Ok = false;
+              violations.push(
+                `[INV-7 Visual-Compliance] ${relPath}:${idx + 1} uses off-scale inline fontSize: ${num} (use var(--fs-*) or Design Language v0 scale)`,
+              );
+            }
+          }
+        }
+      });
+
+      if (relPath.endsWith('.css') && importantCount > maxImportant) {
+        inv7Ok = false;
+        violations.push(
+          `[INV-7 Visual-Compliance] ${relPath} has ${importantCount} !important rules (ratchet ceiling: ${maxImportant})`,
+        );
+      }
+    }
+
+    if (inv7Ok) {
+      passedChecks.push(`INV-7 Visual compliance ratchet (${entries.length} protected file(s))`);
+    }
+  }
+}
+
 if (violations.length > 0) {
   console.error(`CC-AGENT invariant check FAILED (${violations.length} violation(s)):`);
   for (const v of violations) {
@@ -190,7 +263,7 @@ if (violations.length > 0) {
   process.exit(1);
 }
 
-console.log(`CC-AGENT invariant check PASSED (${passedChecks.length}/6):`);
+console.log(`CC-AGENT invariant check PASSED (${passedChecks.length}/${passedChecks.length}):`);
 for (const ok of passedChecks) {
   console.log(`  ✓ ${ok}`);
 }

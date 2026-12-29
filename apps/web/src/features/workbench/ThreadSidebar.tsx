@@ -33,7 +33,7 @@ import {
 } from '../../components/ui/icons';
 import { HarnessBadge, HarnessGlyph } from '../../components/ui/IconFirst';
 import { Button, DisabledHint } from '../../components/ui/primitives';
-import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm } from '../../components/ui/ConfirmArm';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -44,7 +44,7 @@ import {
 } from '../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
-import { useModalFocus } from '../../lib/useModalFocus';
+import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
 import {
   projectsApi,
   type HostItem,
@@ -177,6 +177,11 @@ function SessionGlyph({ name }: { name: keyof typeof sessionGlyphs }) {
 }
 
 const SIDEBAR_MODE_STORAGE_KEY = 'cc_sidebar_mode_v1';
+const SIDEBAR_COLLAPSED_SECTIONS_STORAGE_KEY = 'cc_sidebar_collapsed_sections_v1';
+const DEFAULT_COLLAPSED_SECTIONS: Readonly<Record<string, boolean>> = {
+  settled: true,
+  snoozed: true,
+};
 const THREAD_DRAG_MIME = 'application/x-cc-thread-key';
 
 function loadSavedSidebarMode(): 'lifecycle' | 'project' {
@@ -186,6 +191,57 @@ function loadSavedSidebarMode(): 'lifecycle' | 'project' {
     return 'lifecycle';
   }
 }
+
+function loadSavedCollapsedSections(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_COLLAPSED_SECTIONS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_COLLAPSED_SECTIONS };
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ...DEFAULT_COLLAPSED_SECTIONS };
+    }
+    const out: Record<string, boolean> = { ...DEFAULT_COLLAPSED_SECTIONS };
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'boolean') out[k] = v;
+    }
+    return out;
+  } catch {
+    return { ...DEFAULT_COLLAPSED_SECTIONS };
+  }
+}
+
+function isSessionSnoozed(item: UnifiedSessionItem, nowMs: number): boolean {
+  return (
+    item.snoozedUntil != null &&
+    (item.snoozedUntil === INDEFINITE_SNOOZE || item.snoozedUntil > nowMs)
+  );
+}
+
+const SNOOZE_PRESET_OPTIONS: ReadonlyArray<{
+  id: '1h' | 'morning' | 'indefinite';
+  menuLabel: string;
+  sheetLabel: string;
+  resolveUntilMs: () => number;
+}> = [
+  {
+    id: '1h',
+    menuLabel: '延后 1 小时',
+    sheetLabel: '延后 1 小时',
+    resolveUntilMs: () => Date.now() + 60 * 60 * 1000,
+  },
+  {
+    id: 'morning',
+    menuLabel: '明天 09:00',
+    sheetLabel: '延后至明天 09:00',
+    resolveUntilMs: () => nextMorning9AmMs(),
+  },
+  {
+    id: 'indefinite',
+    menuLabel: '无限期延后',
+    sheetLabel: '无限期延后',
+    resolveUntilMs: () => INDEFINITE_SNOOZE,
+  },
+];
 
 export function isInboxAttentionSession(item: UnifiedSessionItem): boolean {
   if (item.lifecycleState === 'settled') return false;
@@ -282,10 +338,9 @@ export function ThreadSidebar({
     if (collapsed) setShowFilterRows(false);
   }, [collapsed]);
   const drawerSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
-  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({
-    settled: true,
-    snoozed: true,
-  });
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>(
+    loadSavedCollapsedSections,
+  );
   const [expandedChildren, setExpandedChildren] = useState<Record<string, boolean>>({});
   const [sectionVisibleLimit, setSectionVisibleLimit] = useState<Record<string, number>>({});
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
@@ -582,6 +637,9 @@ export function ThreadSidebar({
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || hasActiveConfirmArm()) return;
+        const anchor = snoozeTriggerRef.current ?? sidebarAsideRef.current ?? snoozeMenuRef.current;
+        if (anchor && !isTopmostModalContainer(anchor)) return;
         e.preventDefault();
         e.stopPropagation();
         setSnoozeMenuKey(null);
@@ -620,6 +678,9 @@ export function ThreadSidebar({
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || hasActiveConfirmArm()) return;
+        const anchor = ctxTriggerRef.current ?? sidebarAsideRef.current ?? ctxMenuRef.current;
+        if (anchor && !isTopmostModalContainer(anchor)) return;
         e.preventDefault();
         e.stopPropagation();
         setCtxMenu(null);
@@ -832,7 +893,15 @@ export function ThreadSidebar({
   });
 
   function toggleSection(key: string) {
-    setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
+    setCollapsedSections((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_SECTIONS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
   }
 
   function isSelected(item: UnifiedSessionItem): boolean {
@@ -1065,7 +1134,7 @@ export function ThreadSidebar({
           setSnoozeMenuKey(null);
           setSnoozeMenuPos(null);
           const menuW = 204;
-          const menuH = 250;
+          const menuH = onSnoozeSession && item.lifecycleState !== 'settled' ? 320 : 250;
           const x = Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX));
           const y = Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY));
           setCtxMenu({ item, x, y });
@@ -1364,39 +1433,20 @@ export function ThreadSidebar({
                           )
                         }
                       >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            onSnoozeSession(item, Date.now() + 60 * 60 * 1000);
-                            setSnoozeMenuKey(null);
-                            setSnoozeMenuPos(null);
-                          }}
-                        >
-                          延后 1 小时
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            onSnoozeSession(item, nextMorning9AmMs());
-                            setSnoozeMenuKey(null);
-                            setSnoozeMenuPos(null);
-                          }}
-                        >
-                          明天 09:00
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            onSnoozeSession(item, 0);
-                            setSnoozeMenuKey(null);
-                            setSnoozeMenuPos(null);
-                          }}
-                        >
-                          无限期延后
-                        </button>
+                        {SNOOZE_PRESET_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              onSnoozeSession(item, opt.resolveUntilMs());
+                              setSnoozeMenuKey(null);
+                              setSnoozeMenuPos(null);
+                            }}
+                          >
+                            {opt.menuLabel}
+                          </button>
+                        ))}
                         {isSnoozed && (
                           <button
                             type="button"
@@ -1490,10 +1540,28 @@ export function ThreadSidebar({
     }
   }
 
+  const hasRefreshErrorWithRows = !awaitingWorkspace && Boolean(sessionsError);
   const viewCount = hasClearableFilter ? (
     <button type="button" className="cc-sidebar-filter-reset" onClick={resetFilters}>
       重置筛选
     </button>
+  ) : hasRefreshErrorWithRows ? (
+    onRetrySessions ? (
+      <button
+        type="button"
+        className="cc-sidebar-refresh-error-btn"
+        data-tip={sessionsError ?? '会话同步失败'}
+        aria-label="会话刷新失败，点击重试"
+        disabled={retrying}
+        onClick={() => void retrySessions()}
+      >
+        {retrying ? '重试中…' : '刷新失败 · 重试'}
+      </button>
+    ) : (
+      <span className="cc-sidebar-refresh-error-text" role="status">
+        刷新失败
+      </span>
+    )
   ) : (
     <span className="cc-sidebar-view-count" aria-live="polite">
       {awaitingWorkspace ? (loadingSessions ? '加载中…' : '加载失败') : `${filtered.length} 个会话`}
@@ -1507,6 +1575,8 @@ export function ThreadSidebar({
       className={`v3-sidebar session-rail ${collapsed ? 'collapsed' : ''}`}
       style={!collapsed && width ? { width } : undefined}
       aria-label="会话列表"
+      aria-hidden={collapsed || undefined}
+      inert={collapsed || undefined}
     >
       {headerSlot && <div className="session-cap">{headerSlot}</div>}
       <div
@@ -1590,17 +1660,37 @@ export function ThreadSidebar({
           </div>
         </div>
         <div className="session-modes">
-          <button
-            ref={filterTriggerRef}
-            type="button"
-            className={isMobileTouch ? 'v5-filter-toggle-btn' : 'cc-desktop-filter-toggle'}
-            aria-expanded={showFilterRows}
-            aria-controls={controlsId}
-            aria-label={`${mode === 'lifecycle' ? '生命周期' : '按项目'} · ${showFilterRows ? '收起' : '展开'}筛选与分组`}
-            onClick={() => setShowFilterRows((open) => !open)}
-          >
-            {mode === 'lifecycle' ? '生命周期' : '按项目'} <span aria-hidden="true">▾</span>
-          </button>
+          <div className="session-modes-leading">
+            <button
+              ref={filterTriggerRef}
+              type="button"
+              className={isMobileTouch ? 'v5-filter-toggle-btn' : 'cc-desktop-filter-toggle'}
+              aria-expanded={showFilterRows}
+              aria-controls={controlsId}
+              aria-label={`${mode === 'lifecycle' ? '生命周期' : '按项目'} · ${showFilterRows ? '收起' : '展开'}筛选与分组`}
+              onClick={() => setShowFilterRows((open) => !open)}
+            >
+              {mode === 'lifecycle' ? '生命周期' : '按项目'} <span aria-hidden="true">▾</span>
+            </button>
+            {!showFilterRows && inboxItems.length > 0 && (
+              <button
+                type="button"
+                className="cc-sidebar-inbox-badge"
+                data-tip="展开待处理会话分拣"
+                aria-label={`待处理 ${inboxItems.length} 条，点击展开筛选与分拣`}
+                onClick={() => {
+                  setShowFilterRows(true);
+                  window.requestAnimationFrame(() => {
+                    sidebarAsideRef.current
+                      ?.querySelector<HTMLElement>('.v3-inbox-triage-bar button')
+                      ?.focus({ preventScroll: true });
+                  });
+                }}
+              >
+                待处理 {inboxItems.length}
+              </button>
+            )}
+          </div>
           {viewCount}
         </div>
         {showAddProj && (
@@ -1617,14 +1707,13 @@ export function ThreadSidebar({
             }}
           >
             {currentHost && (
-              <div style={{ fontSize: 11, color: 'var(--dim)' }}>
+              <div className="cc-rail-add-hint">
                 目标宿主机：{activeHosts.find((h) => h.id === (hostFilterId ?? currentHost.id))?.name ?? currentHost.name}
               </div>
             )}
             <input
               autoFocus
-              className="cc-input mono"
-              style={{ minHeight: 30, fontSize: 11.5 }}
+              className="cc-input cc-rail-add-input mono"
               required
               value={newProjPath}
               onChange={(e) => {
@@ -1639,8 +1728,7 @@ export function ThreadSidebar({
               placeholder={currentHost?.cloneRoot ? `${currentHost.cloneRoot}/my-app` : 'E:/githome/my-app'}
             />
             <input
-              className="cc-input"
-              style={{ minHeight: 30, fontSize: 12 }}
+              className="cc-input cc-rail-add-input"
               required
               value={newProjName}
               onChange={(e) => {
@@ -1650,7 +1738,7 @@ export function ThreadSidebar({
               placeholder="项目名称（自动取目录名）"
             />
             {addProjError && (
-              <div style={{ fontSize: 11, color: 'var(--red, #d9534f)' }} role="alert">{addProjError}</div>
+              <div className="cc-rail-add-error" role="alert">{addProjError}</div>
             )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
               <Button type="button" size="sm" variant="ghost" disabled={addProjBusy} onClick={() => setShowAddProj(false)}>
@@ -1813,11 +1901,7 @@ export function ThreadSidebar({
               className={`v3-rail-batch-btn ${batchSettleConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
               title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ${formatShortcutForOs('⌘Z')} 撤销）`}
               onClick={() => {
-                if (!isFinePointerDevice()) {
-                  batchSettleConfirm.trigger(() => onBatchSettleCompleted(completedInActive));
-                } else {
-                  onBatchSettleCompleted(completedInActive);
-                }
+                batchSettleConfirm.trigger(() => onBatchSettleCompleted(completedInActive));
               }}
             >
               {batchSettleConfirm.armed
@@ -1831,9 +1915,9 @@ export function ThreadSidebar({
           <div
             role={sidebarFeedback.tone === 'error' ? 'alert' : 'status'}
             style={{
-              fontSize: 11.5,
+              fontSize: 'var(--fs-num, 11.5px)',
               padding: '5px 8px',
-              borderRadius: 6,
+              borderRadius: 'var(--radius-control, 7px)',
               background: sidebarFeedback.tone === 'error' ? 'var(--redwash)' : 'var(--well)',
               color: sidebarFeedback.tone === 'error' ? 'var(--red)' : 'var(--dim)',
               border: `1px solid ${sidebarFeedback.tone === 'error' ? 'var(--redline)' : 'var(--hair)'}`,
@@ -2216,7 +2300,7 @@ export function ThreadSidebar({
               {hostPressure.summary}
             </span>
           </span>
-          <span style={{ textDecoration: 'underline', fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}>详情</span>
+          <span style={{ textDecoration: 'underline', fontSize: 'var(--fs-num, 11.5px)', flexShrink: 0, whiteSpace: 'nowrap' }}>详情</span>
         </button>
       )}
 
@@ -2319,27 +2403,60 @@ export function ThreadSidebar({
               </button>
             )}
             {onSnoozeSession && ctxMenu.item.lifecycleState !== 'settled' && (
-              <button
-                type="button"
-                role="menuitem"
-                className="v3-session-more-item"
-                onClick={() => {
-                  const it = ctxMenu.item;
-                  const snoozed =
-                    it.snoozedUntil != null && (it.snoozedUntil === 0 || it.snoozedUntil > nowMs);
-                  setCtxMenu(null);
-                  onSnoozeSession(it, snoozed ? null : Date.now() + 60 * 60 * 1000);
-                }}
-              >
-                <ClockIcon size={13} />
-                <span>
-                  {ctxMenu.item.snoozedUntil != null &&
-                  (ctxMenu.item.snoozedUntil === 0 || ctxMenu.item.snoozedUntil > nowMs)
-                    ? '取消延后提醒'
-                    : '延后提醒 1 小时'}
-                </span>
-              </button>
+              <>
+                {SNOOZE_PRESET_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="menuitem"
+                    className="v3-session-more-item"
+                    onClick={() => {
+                      const it = ctxMenu.item;
+                      setCtxMenu(null);
+                      onSnoozeSession(it, opt.resolveUntilMs());
+                    }}
+                  >
+                    <ClockIcon size={13} />
+                    <span>{opt.menuLabel}</span>
+                  </button>
+                ))}
+                {isSessionSnoozed(ctxMenu.item, nowMs) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="v3-session-more-item"
+                    onClick={() => {
+                      const it = ctxMenu.item;
+                      setCtxMenu(null);
+                      onSnoozeSession(it, null);
+                    }}
+                  >
+                    <ClockIcon size={13} />
+                    <span>取消延后</span>
+                  </button>
+                )}
+              </>
             )}
+            {ctxMenu.item.lifecycleState !== 'settled' &&
+              ctxMenu.item.kind === 'task' &&
+              (ctxMenu.item.status === 'failed' || ctxMenu.item.status === 'cancelled') &&
+              onRestartThread && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="v3-session-more-item"
+                  disabled={restartingKey === ctxMenu.item.key}
+                  aria-label={`重启并恢复会话「${ctxMenu.item.title}」 · ${sessionIdentity(ctxMenu.item)}`}
+                  onClick={() => {
+                    const it = ctxMenu.item;
+                    setCtxMenu(null);
+                    runRestartThread(it);
+                  }}
+                >
+                  <RefreshIcon size={13} />
+                  <span>{restartingKey === ctxMenu.item.key ? '正在重启会话…' : '重启并恢复会话'}</span>
+                </button>
+              )}
             {(ctxMenu.item.task?.branchName || ctxMenu.item.external?.cwd) && (
               <button
                 type="button"
@@ -2417,6 +2534,24 @@ export function ThreadSidebar({
                 </button>
               </div>
               <div className="v3-thread-action-sheet-list">
+                {actionSheetItem.projectId && (
+                  <button
+                    type="button"
+                    className="v3-thread-action-sheet-row"
+                    onClick={() => {
+                      const pid = actionSheetItem.projectId;
+                      setActionSheetItem(null);
+                      if (onOpenNewTask) {
+                        onOpenNewTask(pid);
+                      } else {
+                        onSelectSession({ kind: 'new', projectId: pid });
+                      }
+                    }}
+                  >
+                    <PlusIcon size={15} />
+                    <span>在此项目新建会话</span>
+                  </button>
+                )}
                 {onRenameSession && (
                   <button
                     type="button"
@@ -2442,56 +2577,63 @@ export function ThreadSidebar({
                   <PinIcon size={15} filled={actionSheetItem.pinned} />
                   <span>{actionSheetItem.pinned ? '取消置顶' : '置顶会话'}</span>
                 </button>
+                {(actionSheetItem.task?.branchName || actionSheetItem.external?.cwd) && (
+                  <button
+                    type="button"
+                    className="v3-thread-action-sheet-row"
+                    onClick={() => {
+                      const isBranch = Boolean(actionSheetItem.task?.branchName);
+                      const val =
+                        actionSheetItem.task?.branchName || actionSheetItem.external?.cwd || '';
+                      setActionSheetItem(null);
+                      if (val) {
+                        void copyTextToClipboard(val).then((ok) => {
+                          flashSidebarFeedback(
+                            ok
+                              ? isBranch
+                                ? `已复制分支名：${val}`
+                                : '已复制目录路径'
+                              : '复制失败，请检查剪贴板权限',
+                            ok ? 'info' : 'error',
+                          );
+                        });
+                      }
+                    }}
+                  >
+                    <CopyIcon size={15} />
+                    <span>{actionSheetItem.task?.branchName ? '复制分支名' : '复制目录路径'}</span>
+                  </button>
+                )}
                 {onSnoozeSession && actionSheetItem.lifecycleState !== 'settled' && (
                   <>
                     <div className="v3-thread-action-sheet-sep">延后提醒 Snooze（遇审批/异常自动唤醒）</div>
-                    <button
-                      type="button"
-                      className="v3-thread-action-sheet-row"
-                      onClick={() => {
-                        onSnoozeSession(actionSheetItem, Date.now() + 60 * 60 * 1000);
-                        setActionSheetItem(null);
-                      }}
-                    >
-                      <ClockIcon size={15} />
-                      <span>延后 1 小时</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="v3-thread-action-sheet-row"
-                      onClick={() => {
-                        onSnoozeSession(actionSheetItem, nextMorning9AmMs());
-                        setActionSheetItem(null);
-                      }}
-                    >
-                      <ClockIcon size={15} />
-                      <span>延后至明天 09:00</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="v3-thread-action-sheet-row"
-                      onClick={() => {
-                        onSnoozeSession(actionSheetItem, 0);
-                        setActionSheetItem(null);
-                      }}
-                    >
-                      <ClockIcon size={15} />
-                      <span>无限期延后</span>
-                    </button>
-                    {actionSheetItem.snoozedUntil != null &&
-                      (actionSheetItem.snoozedUntil === 0 || actionSheetItem.snoozedUntil > nowMs) && (
-                        <button
-                          type="button"
-                          className="v3-thread-action-sheet-row"
-                          onClick={() => {
-                            onSnoozeSession(actionSheetItem, null);
-                            setActionSheetItem(null);
-                          }}
-                        >
-                          <ClockIcon size={15} />
-                          <span>取消延后</span>
-                        </button>
-                      )}
+                    {SNOOZE_PRESET_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className="v3-thread-action-sheet-row"
+                        onClick={() => {
+                          onSnoozeSession(actionSheetItem, opt.resolveUntilMs());
+                          setActionSheetItem(null);
+                        }}
+                      >
+                        <ClockIcon size={15} />
+                        <span>{opt.sheetLabel}</span>
+                      </button>
+                    ))}
+                    {isSessionSnoozed(actionSheetItem, nowMs) && (
+                      <button
+                        type="button"
+                        className="v3-thread-action-sheet-row"
+                        onClick={() => {
+                          onSnoozeSession(actionSheetItem, null);
+                          setActionSheetItem(null);
+                        }}
+                      >
+                        <ClockIcon size={15} />
+                        <span>取消延后</span>
+                      </button>
+                    )}
                   </>
                 )}
                 {actionSheetItem.lifecycleState !== 'settled' && actionSheetItem.kind === 'task' &&
@@ -2551,7 +2693,7 @@ export function ThreadSidebar({
           >
             <div ref={pressureCardRef} tabIndex={-1} className="v3-modal-card" style={{ maxWidth: 460 }}>
               <div className="v3-modal-head">
-                <strong style={{ fontSize: 13.5 }}>宿主机资源告警 · {hostPressure.hostName}</strong>
+                <strong style={{ fontSize: 'var(--fs-body, 14px)' }}>宿主机资源告警 · {hostPressure.hostName}</strong>
                 <button
                   type="button"
                   className="v3-modal-close-btn"
@@ -2563,7 +2705,7 @@ export function ThreadSidebar({
                 </button>
               </div>
               <div style={{ padding: 16, display: 'grid', gap: 12 }}>
-                <div style={{ fontSize: 12.5, color: 'var(--dim)' }}>
+                <div style={{ fontSize: 'var(--fs-meta, 12px)', color: 'var(--dim)' }}>
                   {hostPressure.memPct !== null && `内存占用 ${hostPressure.memPct}%`}
                   {hostPressure.memPct !== null && hostPressure.freeGb !== null ? ' · ' : ''}
                   {hostPressure.freeGb !== null && `可用磁盘 ${hostPressure.freeGb} GB`}

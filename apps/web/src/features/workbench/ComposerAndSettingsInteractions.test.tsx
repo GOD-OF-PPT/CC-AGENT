@@ -755,4 +755,91 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
     window.removeEventListener('keydown', onLeaked);
     act(() => root.unmount());
   });
+
+  it('Composer @ mention exposes @视觉 / @visual specialist agent and inserts visual-craft skill chip cleanly', async () => {
+    mockViewport(1440, false);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    let prompt = '@视觉 优化自优化页';
+    let chips: Array<{ id: string; kind: 'file' | 'folder' | 'thread' | 'skill'; label: string; value: string }> = [];
+
+    const renderComp = async () => {
+      await act(async () => {
+        root.render(
+          <Composer
+            composerMode="new"
+            threadKey="new:p1"
+            activeTask={null}
+            activeTaskPriorHarnesses={[]}
+            activeHost={MOCK_HOST}
+            activeProjectId="p1"
+            modelCatalogs={[]}
+            currentHarness="codex"
+            currentModel="gpt-5"
+            currentEffort="high"
+            currentPerm="auto_in_worktree"
+            draftMode="worktree"
+            onChangeDraftHarness={vi.fn()}
+            onChangeModel={vi.fn()}
+            onChangeEffort={vi.fn()}
+            onChangePerm={vi.fn()}
+            onChangeDraftMode={vi.fn()}
+            prompt={prompt}
+            onChangePrompt={(next) => {
+              prompt = typeof next === 'function' ? next(prompt) : next;
+            }}
+            chips={chips}
+            onChangeChips={(next) => {
+              chips = (typeof next === 'function' ? next(chips) : next) as typeof chips;
+            }}
+            attachments={[]}
+            onChangeAttachments={vi.fn()}
+            queueItems={[]}
+            onDeleteQueueItem={vi.fn(async () => {})}
+            onPromoteQueueItem={vi.fn(async () => {})}
+            onResumeQueue={vi.fn(async () => {})}
+            workspaceFiles={[]}
+            recentTasks={[]}
+            busy={false}
+            canCreateNew={true}
+            onSubmit={vi.fn(async () => {})}
+            onImmediateSwitchHarness={vi.fn(async () => {})}
+            onInterrupt={vi.fn(async () => {})}
+            onOpenDiff={vi.fn()}
+            onOpenSwitchStrip={vi.fn()}
+            onZoomImage={vi.fn()}
+            onError={vi.fn()}
+            onNotice={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    await renderComp();
+    const textarea = container.querySelector<HTMLTextAreaElement>('textarea')!;
+    expect(textarea).toBeTruthy();
+
+    await act(async () => {
+      textarea.focus();
+      textarea.setSelectionRange(3, 3); // caret right after `@视觉`
+      textarea.click();
+    });
+
+    const opt = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((b) =>
+      b.textContent?.includes('视觉优化 Agent (visual-craft)'),
+    );
+    expect(opt).toBeTruthy();
+    expect(opt!.textContent).toContain('专项 Agent');
+
+    await act(async () => {
+      opt!.click();
+    });
+
+    expect(chips.some((c) => c.kind === 'skill' && c.value === 'visual-craft')).toBe(true);
+    expect(prompt.trim()).toBe('优化自优化页');
+
+    act(() => root.unmount());
+  });
 });

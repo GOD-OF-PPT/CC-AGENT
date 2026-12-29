@@ -317,7 +317,7 @@ type CombinedSlashEntry =
 
 interface AtMentionItem {
   id: string;
-  kind: 'file' | 'folder' | 'thread';
+  kind: 'agent' | 'file' | 'folder' | 'thread';
   label: string;
   value: string;
   sublabel?: string;
@@ -1798,6 +1798,25 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const items: AtMentionItem[] = [];
     const seen = new Set<string>();
 
+    // 0. Specialist Visual Craft Agent (`@视觉` / `@visual` / `@ui`)
+    const matchesVisualAgent =
+      !qLow ||
+      '视觉优化'.includes(qLow) ||
+      '视觉重塑'.includes(qLow) ||
+      'visual-craft'.includes(qLow) ||
+      'ui'.includes(qLow) ||
+      '排版'.includes(qLow) ||
+      'design'.includes(qLow);
+    if (matchesVisualAgent) {
+      items.push({
+        id: 'agent:visual-craft',
+        kind: 'agent',
+        label: '🎨 视觉优化 Agent (visual-craft)',
+        value: 'visual-craft',
+        sublabel: '设计语言 v0 · 信息分层与 7 态边界 · 功能级强制 A/B 双稿审查',
+      });
+    }
+
     // Filter remote hits client-side by current qLow so stale debounce results never slip in
     const matchingRemoteHits =
       remoteFileHits && remoteFileHits.length > 0
@@ -2114,6 +2133,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   function applyAtMention(item: AtMentionItem) {
     if (!atToken) return;
+    if (item.kind === 'agent') {
+      const status = addChipUnique({
+        id: `skill::${item.value}`,
+        kind: 'skill',
+        label: item.value,
+        value: item.value,
+      });
+      if (status === 'limit') return;
+      const next = replaceRange(prompt, atToken.start, atToken.end, '');
+      syncPromptAndCaret(next.text, next.caret);
+      return;
+    }
     const status = addChipUnique({
       id: `chip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       kind: item.kind,
@@ -3648,7 +3679,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 >
                   <span className="v3-popover-left">
                     <span className="v3-skill-src-tag">
-                      {item.kind === 'folder' ? '目录' : item.kind === 'file' ? '文件' : '会话'}
+                      {item.kind === 'agent'
+                        ? '专项 Agent'
+                        : item.kind === 'folder'
+                          ? '目录'
+                          : item.kind === 'file'
+                            ? '文件'
+                            : '会话'}
                     </span>
                     <span className="mono" style={{ color: 'var(--ink)' }}>
                       {item.kind === 'folder'
@@ -3658,7 +3695,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           : item.label}
                     </span>
                   </span>
-                  {item.kind === 'thread' && item.sublabel && (
+                  {(item.kind === 'thread' || item.kind === 'agent') && item.sublabel && (
                     <span className="v3-popover-desc mono">{item.sublabel}</span>
                   )}
                 </button>
