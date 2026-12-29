@@ -202,6 +202,7 @@ export function computePipelineTimeouts(opts: {
   isMegaBatch: boolean;
   shardCount?: number;
   inWorktreeConcurrency?: number;
+  reworkRound?: number;
 }): PipelineTimeoutBudget {
   if (!opts.isMultiAgent) {
     return {
@@ -227,11 +228,15 @@ export function computePipelineTimeouts(opts: {
     Math.min(MAX_DRAIN_PARALLEL_CONCURRENCY, Math.floor(opts.inWorktreeConcurrency ?? 2)),
   );
   const estimatedWaves = Math.max(1, Math.ceil(shards / conc));
-  const totalSoftMs = Math.min(
-    450 * 60_000,
-    Math.max(240 * 60_000, estimatedWaves * 75 * 60_000 + 60 * 60_000),
+  const reworkBonusMs = Math.min(
+    180 * 60_000,
+    Math.max(0, Math.floor(opts.reworkRound ?? 0)) * 60 * 60_000,
   );
-  const totalHardMs = Math.min(540 * 60_000, Math.max(360 * 60_000, totalSoftMs + 90 * 60_000));
+  const totalSoftMs = Math.min(
+    540 * 60_000,
+    Math.max(240 * 60_000, estimatedWaves * 75 * 60_000 + 60 * 60_000) + reworkBonusMs,
+  );
+  const totalHardMs = Math.min(660 * 60_000, Math.max(360 * 60_000, totalSoftMs + 90 * 60_000));
   return {
     stageSoftMs: 45 * 60_000,
     stageHardMs: 120 * 60_000,
@@ -2469,6 +2474,7 @@ export class ProjectSelfOptimizationEngine {
           isMegaBatch,
           shardCount: Math.max(rawMegaShardsReconcile.length, 1),
           inWorktreeConcurrency: megaBatchObj?.inWorktreeConcurrency,
+          reworkRound: run.reworkRound ?? 0,
         });
 
         const runningMegaShardsReconcile =
