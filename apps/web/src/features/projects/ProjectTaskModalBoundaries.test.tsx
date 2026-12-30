@@ -1221,6 +1221,19 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
       );
     });
 
+    const modelTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="切换执行器与模型"]')!;
+    await act(async () => {
+      modelTrigger.focus();
+      modelTrigger.click();
+    });
+    const modelPickerSelector = '[role="dialog"][aria-label="执行器与模型选择器"]';
+    expect(document.body.querySelector(modelPickerSelector)).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.body.querySelector(modelPickerSelector)).toBeNull();
+    expect(container.querySelector('[role="dialog"][aria-label="新建会话"]')).toBeTruthy();
+
     // Open advanced details and verify title input IME 229 & isComposing Enter guard
     const details = container.querySelector<HTMLDetailsElement>('details.cc-nt-advanced-box')!;
     await act(async () => {

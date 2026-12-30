@@ -5,7 +5,7 @@
   --entry-quiet: color-mix(in srgb, var(--ink) 12%, var(--dim));
   --entry-control: color-mix(in srgb, var(--ink) 4%, var(--entry-paper));
   --entry-line: color-mix(in srgb, var(--ink) 10%, transparent);
-  --entry-edge: color-mix(in srgb, var(--dim) 50%, var(--raised));
+  --entry-edge: color-mix(in srgb, var(--ink) 53%, var(--entry-paper));
   --control-height: 32px;
   position: relative;
   display: flex;
@@ -33,7 +33,7 @@
   border-color: var(--entry-edge);
   box-shadow: none;
 }
-:root[data-theme] .cc-ide-composer .cc-composer-pod:has(.cc-composer-input:focus-visible) {
+:root[data-theme] .cc-ide-composer .cc-composer-deck > .cc-composer-pod:has(.cc-composer-input:focus-visible) {
   border-color: color-mix(in srgb, var(--accent) 64%, var(--line));
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
@@ -428,6 +428,9 @@
   background: transparent;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
+}
+.v3-model-popover[aria-modal='true']:not(.is-mobile-sheet) {
+  z-index: 130;
 }
 
 /* Scope the tabbed menu to the picker. Other popovers share the legacy row and search classes. */
@@ -1085,8 +1088,12 @@
   max-height: 7em;
   overflow: auto;
 }
-@media (max-width: 860px) {
-  .cc-composer-queue-receipt .cc-mini-btn { min-height: 44px; }
+@media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
+  .cc-composer-queue-receipt .cc-mini-btn,
+  .v3-composer-queue-edit-bar .cc-mini-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
 }
 
 .cc-ide-composer .cc-composer-hint-strip { max-width: var(--composer-width); }

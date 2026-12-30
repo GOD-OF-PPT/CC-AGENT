@@ -402,8 +402,9 @@ export function ModelPicker({
   // Close on click/tap outside, topmost Escape (capture + IME guard), or Mod+Shift+M toggle
   useEffect(() => {
     if (!open) return;
+    // A picker inside a modal is portaled on desktop too, so its trigger belongs to the parent layer.
     const getLayerAnchor = () =>
-      isMobileSheet ? popoverRef.current : (triggerRef.current ?? anchorEl ?? popoverRef.current);
+      isMobileSheet || withinModal ? popoverRef.current : (triggerRef.current ?? anchorEl ?? popoverRef.current);
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -447,7 +448,7 @@ export function ModelPicker({
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyCapture, true);
     };
-  }, [open, isMobileSheet, anchorEl, closePicker, armBackdropClickSwallow]);
+  }, [open, isMobileSheet, withinModal, anchorEl, closePicker, armBackdropClickSwallow]);
 
   // Bulletproof iOS Safari touch-scroll isolation: keep scroll inside model list / harness rail,
   // and block overscroll or non-scrollable drags from bleeding into the background history timeline.
