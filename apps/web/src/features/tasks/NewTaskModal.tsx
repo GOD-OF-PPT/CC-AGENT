@@ -159,9 +159,9 @@ export function NewTaskModal({
   const lastInjectedSeqRef = useRef(0);
 
   const requestClose = useCallback(() => {
-    if (busy || submitInFlightRef.current) return;
+    if (busy || submitInFlightRef.current || modelPickerOpen) return;
     onClose();
-  }, [busy, onClose]);
+  }, [busy, modelPickerOpen, onClose]);
 
   useBackDismiss(open, requestClose, 'new-task-modal');
   useModalFocus({

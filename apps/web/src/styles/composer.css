@@ -937,7 +937,11 @@
   border-inline-start: 1px solid var(--entry-line);
 }
 .cc-composer-pod .cc-composer-bar .v5-composer-labeled-cta.is-empty {
-  opacity: .55;
+  color: var(--entry-quiet);
+  background: var(--entry-control);
+  border-color: var(--entry-line);
+  box-shadow: none;
+  opacity: 1;
 }
 @media (max-width: 767px) {
   .cc-composer-pod > .cc-composer-bar.cc-composer-parameters {
