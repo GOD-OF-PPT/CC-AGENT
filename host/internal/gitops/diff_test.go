@@ -9,6 +9,7 @@ import (
 )
 
 func TestComputeDiffRejectsInvalidWorktrees(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	for _, dir := range []string{"", t.TempDir(), filepath.Join(repo, "missing")} {
 		if diff, err := ComputeDiff(dir, ""); err == nil {
@@ -46,6 +47,7 @@ func TestComputeDiffRejectsInvalidWorktrees(t *testing.T) {
 }
 
 func TestComputeDiffCleanAndBaseBranchErrors(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	sub := filepath.Join(repo, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
@@ -169,6 +171,7 @@ func TestUnifiedDiffQuotedPathsAndHunkBody(t *testing.T) {
 }
 
 func TestDiffCheckpointAndRewindPreservePaths(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	write := func(name, content string) {
 		t.Helper()
@@ -233,6 +236,7 @@ func TestDiffCheckpointAndRewindPreservePaths(t *testing.T) {
 }
 
 func TestDiffGuardsCredentialsAndLinks(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	for _, name := range []string{".env.local", ".env.example", "secrets.json"} {
 		if err := os.WriteFile(filepath.Join(repo, name), []byte("fixture\n"), 0o644); err != nil {
@@ -272,6 +276,7 @@ func TestDiffGuardsCredentialsAndLinks(t *testing.T) {
 }
 
 func TestDiffGuardsSensitiveWorktreeRoot(t *testing.T) {
+	t.Parallel()
 	repo := filepath.Join(t.TempDir(), ".ssh")
 	if err := os.Mkdir(repo, 0o755); err != nil {
 		t.Fatal(err)
@@ -303,6 +308,7 @@ func TestDiffGuardsSensitiveWorktreeRoot(t *testing.T) {
 }
 
 func TestCheckpointRenamePathsAreNulDelimited(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	if _, err := runGitWithEnv(repo, nil, "config", "diff.renames", "true"); err != nil {
 		t.Fatal(err)
@@ -349,6 +355,7 @@ func TestCheckpointRenamePathsAreNulDelimited(t *testing.T) {
 }
 
 func TestDiffGuardsTrackedSensitiveFiles(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	for name, content := range map[string]string{
 		".env.local":   "SECRET=1\n",
@@ -406,6 +413,7 @@ func TestDiffGuardsTrackedSensitiveFiles(t *testing.T) {
 }
 
 func TestDiffGuardsSymlinkAncestorEscape(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	nested := filepath.Join(repo, "nested")
 	if err := os.MkdirAll(nested, 0o755); err != nil {
@@ -467,6 +475,7 @@ func TestDiffGuardsSymlinkAncestorEscape(t *testing.T) {
 }
 
 func TestRewindRejectsProtectedDirectoryBeforeDeletion(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	agents := filepath.Join(repo, ".agents")
 	if err := os.WriteFile(agents, []byte("original\n"), 0o644); err != nil {
@@ -499,6 +508,7 @@ func TestRewindRejectsProtectedDirectoryBeforeDeletion(t *testing.T) {
 }
 
 func TestListFilesRejectsMissingAndNonDirectoryRoots(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	plain := filepath.Join(dir, "plain.txt")
 	if err := os.WriteFile(plain, []byte("hello\n"), 0o644); err != nil {

@@ -60,9 +60,14 @@ func sanitizeTaskID(taskID string) string {
 	return s
 }
 
+func nonInteractiveGitEnv() []string {
+	return append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never")
+}
+
 func runGit(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	cmd.Env = nonInteractiveGitEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -84,6 +89,7 @@ func runGitWithTimeout(dir string, timeout time.Duration, args ...string) (strin
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Env = nonInteractiveGitEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -534,6 +540,7 @@ var defaultSafeVerifyPrefixes = []string{
 	"yarn lint",
 	"yarn build",
 	"go test",
+	"go -C host test",
 	"go vet",
 	"go build",
 	"cargo test",
@@ -1554,6 +1561,7 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 		execCmd = exec.CommandContext(ctx, "sh", "-c", trimmed)
 	}
 	execCmd.Dir = absWT
+	execCmd.Env = append(nonInteractiveGitEnv(), "CI=true")
 	configureVerifyProcessTree(execCmd)
 	execCmd.Cancel = func() error {
 		terminateVerifyProcessTree(execCmd)

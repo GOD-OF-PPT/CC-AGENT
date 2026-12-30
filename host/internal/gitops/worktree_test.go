@@ -36,6 +36,7 @@ func initTempRepo(t *testing.T) string {
 }
 
 func TestConcurrentWorktreesDiffAndMerge(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 
 	// Create 3 isolated concurrent worktrees (S05 acceptance gate)
@@ -175,6 +176,7 @@ func TestVerifyWorktreeCommandValidatesShellParsedArgs(t *testing.T) {
 }
 
 func TestFinishWorktreeRefusesSubdirectoryAndUnregisteredCleanup(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	sub := filepath.Join(repo, "packages", "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
@@ -239,6 +241,7 @@ func TestFinishWorktreeRefusesSubdirectoryAndUnregisteredCleanup(t *testing.T) {
 }
 
 func TestVerifyWorktreeCommandTimeoutTerminatesChildAndReturns(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	// The node child keeps stdout open indefinitely; killing only the outer shell
 	// would leave cmd/sh.Wait blocked on the inherited pipe.
@@ -299,6 +302,7 @@ func TestCreateWorktreeNonGitFallback(t *testing.T) {
 }
 
 func TestFinishWorktreeMergePushDeployAndVerify(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 	if _, err := runGit(t.TempDir(), "init", "--bare", bareOrigin); err != nil {
@@ -425,6 +429,7 @@ func TestReadFileAndListFilesBlockSymlinkEscape(t *testing.T) {
 }
 
 func TestFinishWorktreeDiscardRefusesDirtyMainDir(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	if err := EnsureAgentsExclude(repo); err != nil {
 		t.Fatal(err)
@@ -454,6 +459,7 @@ func TestFinishWorktreeDiscardRefusesDirtyMainDir(t *testing.T) {
 }
 
 func TestWorktreeCleanupRefusesLockedRegistrationAndRetries(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	wt, err := CreateWorktree(repo, "locked", "main", "worktree")
 	if err != nil {
@@ -492,6 +498,7 @@ func TestWorktreeCleanupRefusesLockedRegistrationAndRetries(t *testing.T) {
 }
 
 func TestWorktreeGuardedDiscardMissingRequiresAbsenceAndCleansStaleRegistration(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	wt, err := CreateWorktree(repo, "missing-retry", "main", "worktree")
 	if err != nil {
@@ -531,6 +538,7 @@ func TestWorktreeGuardedDiscardMissingRequiresAbsenceAndCleansStaleRegistration(
 }
 
 func TestWorktreeMergeConflictPreservesMounts(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	wt, err := CreateWorktree(repo, "conflict", "main", "worktree")
 	if err != nil {
@@ -563,6 +571,7 @@ func TestWorktreeMergeConflictPreservesMounts(t *testing.T) {
 }
 
 func TestCreateWorktreeSyncRemoteBaselineStates(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	bareOrigin := filepath.Join(base, "origin.git")
 	if _, err := runGit(base, "init", "--bare", bareOrigin); err != nil {

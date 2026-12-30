@@ -52,8 +52,11 @@ func TestWorktreeRootInspectionDistinguishesMissingFromErrors(t *testing.T) {
 }
 
 func TestWorktreeLockedJunctionFailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"guarded_discard", "guarded_merge", "guarded_merge_and_push", "guarded_merge_push_deploy"} {
+		action := action
 		t.Run(action, func(t *testing.T) {
+			t.Parallel()
 			repo := initTempRepo(t)
 			wt, err := CreateWorktree(repo, "junction", "main", "worktree")
 			if err != nil {

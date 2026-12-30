@@ -1715,9 +1715,9 @@ describe('Round 15 Milestone 5 Finale — SettingsModal, SettingsPage, PWA Insta
     expect(errText).toContain('网络连接异常，请检查网络后重试');
     expect(errText).not.toContain('Failed to fetch');
 
-    // LATEST_HOST_VERSION synced to '0.4.37'
+    // LATEST_HOST_VERSION synced to '0.4.38'
     const settingsSrc = fs.readFileSync(path.resolve(__dirname, './SettingsPage.tsx'), 'utf8');
-    expect(settingsSrc).toMatch(/const LATEST_HOST_VERSION = '0\.4\.37';/);
+    expect(settingsSrc).toMatch(/const LATEST_HOST_VERSION = '0\.4\.38';/);
   });
 
   // =========================================================================
