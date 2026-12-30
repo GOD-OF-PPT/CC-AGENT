@@ -983,3 +983,36 @@
     margin-inline-end: auto;
   }
 }
+
+.cc-queue-recovery {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.cc-queue-recovery > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.cc-queue-attachment-note {
+  align-self: start;
+  margin-inline: 6px;
+  padding: 3px 6px;
+  border: 1px solid var(--entry-line);
+  border-radius: 6px;
+  background: var(--entry-control);
+  color: var(--entry-quiet);
+  font-size: var(--fs-xs, 12px);
+}
+.cc-queue-edit-more { position: relative; }
+.cc-queue-edit-more > summary {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  cursor: pointer;
+}
+.cc-queue-edit-more > button {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: 100%;
+  z-index: 5;
+  white-space: nowrap;
+  background: var(--raised);
+}

@@ -6912,7 +6912,8 @@ export function WorkbenchPage({
           onChangeChips={setChips}
           attachments={attachments}
           onChangeAttachments={setAttachments}
-          queueItems={queueItems}
+          queueItems={prevQueueSyncTaskIdRef.current === activeTask?.id ? queueItems : []}
+          queueReady={hasMatchedDetail}
           onUpdateQueueItem={handleUpdateQueueItem}
           onReorderQueueIds={handleReorderQueueIds}
           onMergeQueueItems={handleMergeQueueItems}

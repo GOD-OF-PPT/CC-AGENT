@@ -16,7 +16,8 @@ import {
   type ThreadQueueItem,
 } from '../../../lib/api';
 import { formatShortcutForOs } from '../../../lib/shortcuts';
-import { Composer } from '../Composer';
+import { Composer, textToAttachment } from '../Composer';
+import { loadQueueEditDraft, persistQueueEditDraft } from './queueEditDraft';
 import { DEFAULT_DRAFT_GOAL_STATE, GoalHudPanel } from './GoalHudPanel';
 import { QueueTray } from './QueueTray';
 import { listThreadStashes, pushThreadStash } from './stashStore';
@@ -335,7 +336,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangeChips={setChips}
             attachments={[]}
             onChangeAttachments={vi.fn()}
-            queueItems={[q1]}
+            queueItems={[{ ...q1, taskId: task.id }]}
             onUpdateQueueItem={vi.fn(async () => {})}
             onDeleteQueueItem={vi.fn(async () => {})}
             onPromoteQueueItem={vi.fn(async () => {})}
@@ -477,11 +478,12 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
       await act(async () => root600.unmount());
     });
 
-    it('preserves unsent draft into previous thread stash stack when switching threadKey mid-queue-edit', async () => {
+    it('keeps queue edit text and original draft attachments isolated across thread switches', async () => {
       mockViewport(1280, false);
       const taskA = makeTask('t_alpha', 'running');
       const taskB = makeTask('t_beta', 'review');
-      const qA = makeQueueItem('q_alpha_1', 1, '原排队指令 Alpha');
+      const qA = { ...makeQueueItem('q_alpha_1', 1, '原排队指令 Alpha'), taskId: taskA.id, attachmentCount: 2 };
+      const originalAttachment = textToAttachment('原草稿的附件');
       const draftChip: ComposerChipItem = {
         id: 'chip-app',
         kind: 'file',
@@ -525,7 +527,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangePrompt={setPrompt}
             chips={chips}
             onChangeChips={setChips}
-            attachments={[]}
+            attachments={active === 'a' ? [originalAttachment] : []}
             onChangeAttachments={vi.fn()}
             queueItems={active === 'a' ? [qA] : []}
             onUpdateQueueItem={vi.fn(async () => {})}
@@ -552,24 +554,40 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
         root.render(<SwitchHarness />);
       });
 
-      // Enter queue edit mode on thread A (saving unsent draft + chip into preQueueEditDraftRef)
-      const editBtn = container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!;
+      const input = () => container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')!;
+      input().setSelectionRange(1, 4, 'backward');
       await act(async () => {
-        editBtn.click();
+        container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!.click();
       });
-      expect(container.querySelector('.v3-composer-queue-edit-bar')).not.toBeNull();
-
-      // Switch to thread B without cancelling edit -> must preserve unsent draft in thread A's stash stack!
+      expect(input().value).toBe('原排队指令 Alpha');
+      expect(container.textContent).toContain('已有 2 个附件');
+      expect(container.querySelector('.cc-att-remove')).toBeNull();
+      const setNativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
       await act(async () => {
-        switchThread('b');
+        setNativeValue.call(input(), '编辑时写入的文字');
+        input().dispatchEvent(new Event('input', { bubbles: true }));
       });
+      await act(async () => switchThread('b'));
+      expect(input().value).toBe('不能丢失的未发草稿');
+      expect(loadQueueEditDraft('task:t_beta')).toBeNull();
+      expect(loadQueueEditDraft('task:t_alpha')?.prompt).toBe('编辑时写入的文字');
+      expect(listThreadStashes('task:t_alpha')).toHaveLength(0);
 
-      const savedA = listThreadStashes('task:t_alpha');
-      expect(savedA).toHaveLength(1);
-      expect(savedA[0]!.prompt).toBe('不能丢失的未发草稿');
-      expect(savedA[0]!.chips).toEqual([draftChip]);
-      expect(listThreadStashes('task:t_beta')).toHaveLength(0);
-      expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('自动暂存至原会话暂存栈'));
+      await act(async () => switchThread('a'));
+      expect(input().value).toBe('编辑时写入的文字');
+      await act(async () => {
+        input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(container.textContent).toContain('放弃本次修改？');
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((button) => button.textContent === '放弃修改')!.click();
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      });
+      expect(input().value).toBe('不能丢失的未发草稿');
+      expect(container.querySelector('.cc-att-remove')).not.toBeNull();
+      expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+      expect(loadQueueEditDraft('task:t_alpha')).toBeNull();
+      persistQueueEditDraft('task:t_alpha', null);
 
       await act(async () => root.unmount());
     });
@@ -639,7 +657,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangeChips={vi.fn()}
             attachments={[]}
             onChangeAttachments={vi.fn()}
-            queueItems={[q1]}
+            queueItems={[{ ...q1, taskId: task.id }]}
             onDeleteQueueItem={vi.fn(async () => {})}
             onPromoteQueueItem={vi.fn(async () => {})}
             onResumeQueue={vi.fn(async () => {})}
@@ -876,7 +894,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangeChips={setChips}
             attachments={[]}
             onChangeAttachments={vi.fn()}
-            queueItems={[q1]}
+            queueItems={[{ ...q1, taskId: task.id }]}
             onUpdateQueueItem={vi.fn(async () => {})}
             onDeleteQueueItem={vi.fn(async () => {})}
             onPromoteQueueItem={vi.fn(async () => {})}
@@ -901,7 +919,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
         root.render(<MobileHarness />);
       });
 
-      const bar = () => container.querySelector<HTMLDivElement>('.cc-composer-bar')!;
+      const bar = () => container.querySelector<HTMLDivElement>('.cc-composer-bar:not(.cc-composer-parameters)')!;
 
       // 1. Running with draft -> .is-running-draft-bar
       expect(bar().classList.contains('is-running-draft-bar')).toBe(true);

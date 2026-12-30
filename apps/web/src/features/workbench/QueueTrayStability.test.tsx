@@ -728,8 +728,8 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     });
     const mainTa = container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input');
     expect(mainTa?.value).toBe('第一条排队任务');
-    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('正在编辑排队消息 #1');
-    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存保护');
+    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('编辑排队第 1 条');
+    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存');
     expect(container.querySelector('.v3-queue-row.is-editing-slot')).not.toBeNull();
     expect(container.querySelector('.v3-queue-inline-textarea')).toBeNull();
 
@@ -1556,7 +1556,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!.click();
     });
     expect(ta.value).toBe('原始排队项一');
-    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存保护');
+    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存');
     act(() => {
       setter.call(ta, '编辑后的排队项一');
       ta.dispatchEvent(new Event('input', { bubbles: true }));

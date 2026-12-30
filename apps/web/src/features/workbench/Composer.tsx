@@ -112,6 +112,7 @@ import {
   formatTokensShort,
   type ContextUsageSummary,
 } from './composer/ContextUsageRing';
+import { loadQueueEditDraft, persistQueueEditDraft, type QueueEditDraft } from './composer/queueEditDraft';
 import { willExceedIdbDraftLimit } from './composer/composerDraftStore';
 import {
   detectTriggerAtCaret,
@@ -183,6 +184,8 @@ export interface ComposerAttachment {
   dataBase64: string;
   previewUrl?: string;
 }
+
+const EMPTY_EDIT_ATTACHMENTS: ComposerAttachment[] = [];
 
 export interface ThreadStashPayload {
   prompt: string;
@@ -534,6 +537,7 @@ export interface ComposerProps {
     next: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[]),
   ) => void;
   queueItems: ThreadQueueItem[];
+  queueReady?: boolean;
   onUpdateQueueItem?: (
     itemId: string,
     nextPrompt: string,
@@ -650,13 +654,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onChangeEffort,
     onChangePerm,
     onChangeDraftMode,
-    prompt,
-    onChangePrompt,
-    chips,
-    onChangeChips,
-    attachments,
+    prompt: originalPrompt,
+    onChangePrompt: onChangeOriginalPrompt,
+    chips: originalChips,
+    onChangeChips: onChangeOriginalChips,
+    attachments: originalAttachments,
     onChangeAttachments,
     queueItems,
+    queueReady = true,
     onUpdateQueueItem,
     onReorderQueueIds,
     onReorderQueueItems,
@@ -704,6 +709,48 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   },
   ref,
 ) {
+  const [queueDraft, setQueueDraft] = useState(() => loadQueueEditDraft(threadKey));
+  const activeQueueDraft = composerMode === 'task' && queueDraft?.threadKey === threadKey
+    ? queueDraft : null;
+  const editingQueueId = activeQueueDraft?.itemId ?? null;
+  const prompt = activeQueueDraft?.prompt ?? originalPrompt;
+  const chips = activeQueueDraft?.chips ?? originalChips;
+  const attachments = activeQueueDraft ? EMPTY_EDIT_ATTACHMENTS : originalAttachments;
+  const visibleThreadKeyRef = useRef(threadKey);
+  visibleThreadKeyRef.current = threadKey;
+  const editInFlightRef = useRef(new Set<string>());
+  const [savingQueueThreads, setSavingQueueThreads] = useState<ReadonlySet<string>>(() => new Set());
+  const savingQueueEdit = savingQueueThreads.has(threadKey);
+  const [discardQueueEdit, setDiscardQueueEdit] = useState(false);
+  const queueDraftRef = useRef(activeQueueDraft);
+  queueDraftRef.current = activeQueueDraft;
+
+  function writeQueueDraft(next: QueueEditDraft | null) {
+    persistQueueEditDraft(threadKey, next);
+    if (visibleThreadKeyRef.current === threadKey) {
+      queueDraftRef.current = next;
+      setQueueDraft(next);
+    }
+  }
+
+  const onChangePrompt: ComposerProps['onChangePrompt'] = (update) => {
+    const current = queueDraftRef.current;
+    if (!current) {
+      onChangeOriginalPrompt(update);
+      return;
+    }
+    writeQueueDraft({ ...current, prompt: typeof update === 'function' ? update(current.prompt) : update });
+  };
+
+  const onChangeChips: ComposerProps['onChangeChips'] = (update) => {
+    const current = queueDraftRef.current;
+    if (!current) {
+      onChangeOriginalChips(update);
+      return;
+    }
+    writeQueueDraft({ ...current, chips: typeof update === 'function' ? update(current.chips) : update });
+  };
+
   const [compactLongText, setCompactLongText] = useState(false);
   const [isComposing, setIsComposing] = useState(false);
   const isComposingRef = useRef(false);
@@ -773,11 +820,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [pendingContextConfirm, setPendingContextConfirm] = useState<'compact' | 'clear' | null>(null);
   const [isDictating, setIsDictating] = useState(false);
   const [interimVoiceText, setInterimVoiceText] = useState('');
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
-  const [savingQueueEdit, setSavingQueueEdit] = useState(false);
-  const preQueueEditDraftRef = useRef<{ prompt: string; chips: ComposerChipItem[] } | null>(null);
-  const editingQueueBaselineRef = useRef<{ prompt: string; chipsKey: string } | null>(null);
-  const committingQueueEditRef = useRef(false);
   const userQueueItems = useMemo(
     () => queueItems.filter((it) => !isSystemQueueItem(it) && !it.id.startsWith('opt_q_')),
     [queueItems],
@@ -785,9 +827,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const hasVisibleQueueTray = queueItems.some((it) => !isSystemQueueItem(it) || it.status === 'paused');
   const showDockedQueueTray =
     composerMode === 'task' && (hasVisibleQueueTray || undoQueueCount > 0);
-  const editingQueueIndex = editingQueueId
-    ? userQueueItems.findIndex((it) => it.id === editingQueueId)
-    : -1;
+  const editingQueueIndex = userQueueItems.findIndex((it) => it.id === editingQueueId);
+  const queueItemLeft = Boolean(activeQueueDraft && queueReady && editingQueueIndex === -1 && !savingQueueEdit);
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -846,7 +887,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const overflowPopoverRef = useRef<HTMLDivElement | null>(null);
   const overflowBackdropRef = useRef<HTMLDivElement | null>(null);
   const quickSlashTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const prevThreadKeyRef = useRef(threadKey);
   const completionPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextConfirmTimerRef = useRef<number | null>(null);
 
@@ -911,30 +951,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   );
   const steerVerb = supportsNativeSteer ? '插队' : '中断发送';
 
-  // Reset cross-harness staging, history recall, queue edit, voice & confirm arms on thread switch
   useEffect(() => {
-    const prevThreadKey = prevThreadKeyRef.current;
-    const savedPreQueueDraft = preQueueEditDraftRef.current;
-    const hasSavedPreQueueDraft = Boolean(
-      savedPreQueueDraft &&
-        (savedPreQueueDraft.prompt.trim() || savedPreQueueDraft.chips.length > 0),
-    );
-    if (hasSavedPreQueueDraft && savedPreQueueDraft) {
-      if (prevThreadKey && prevThreadKey !== threadKey) {
-        pushThreadStash(prevThreadKey, savedPreQueueDraft);
-        onNotice(
-          `切换会话前已将原未发草稿自动暂存至原会话暂存栈（切回后按 ${formatShortcutForOs('⌘S')} 恢复）`,
-        );
-      } else {
-        onChangeChips(savedPreQueueDraft.chips);
-        syncPromptAndCaret(savedPreQueueDraft.prompt, savedPreQueueDraft.prompt.length, {
-          skipFocus: true,
-          preserveUndo: false,
-        });
-      }
-    }
-    prevThreadKeyRef.current = threadKey;
+    setQueueDraft(loadQueueEditDraft(threadKey));
+    pendingCaretRef.current = null;
+    setDiscardQueueEdit(false);
+  }, [threadKey]);
 
+  // Reset view-local state when a session or executor changes.
+  useEffect(() => {
     setPendingHarness(null);
     setPendingChannelId(undefined);
     setPendingModel('');
@@ -948,11 +972,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
     setCompactLongText(false);
     setHistoryIdx(null);
-    preQueueEditDraftRef.current = null;
-    editingQueueBaselineRef.current = null;
-    committingQueueEditRef.current = false;
-    setEditingQueueId(null);
-    setSavingQueueEdit(false);
     setDismissedTriggerKey(null);
     setModelPickerOpen(false);
     setRecoveryPickerOverride(null);
@@ -991,110 +1010,110 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }, [prompt]);
 
-  const serializeChipsKey = (list: ComposerChipItem[]) =>
-    list.map((c) => `${c.id}|${c.kind}|${c.label}|${c.value}|${c.snippet ?? ''}`).join('\n');
-
   function beginEditQueueItem(item: ThreadQueueItem) {
-    if (savingQueueEdit) return;
-    if (editingQueueId === null) {
-      preQueueEditDraftRef.current = {
-        prompt: promptRef.current,
-        chips: [...chipsRef.current],
-      };
-    }
-    const nextChips = Array.isArray(item.chips) ? [...item.chips] : [];
-    editingQueueBaselineRef.current = {
+    if (activeQueueDraft || savingQueueEdit || isComposingRef.current || item.taskId !== activeTask?.id || !onUpdateQueueItem) return;
+    const editor = textareaRef.current;
+    if (editor && editor.value !== originalPrompt) onChangeOriginalPrompt(editor.value);
+    const nextChips = item.chips ?? [];
+    const draft: QueueEditDraft = {
+      threadKey,
+      itemId: item.id,
+      position: userQueueItems.findIndex((entry) => entry.id === item.id) + 1,
+      attachmentCount: item.attachmentCount ?? 0,
+      baseline: { prompt: item.prompt, chips: nextChips },
       prompt: item.prompt,
-      chipsKey: serializeChipsKey(nextChips),
+      chips: nextChips,
+      originalSelection: {
+        start: editor?.selectionStart ?? originalPrompt.length,
+        end: editor?.selectionEnd ?? originalPrompt.length,
+        direction: editor?.selectionDirection ?? 'none',
+      },
     };
+    closeOverflowMenu(false);
+    closeQuickPicker(false);
+    closeStashMenu(false);
+    if (isDictating) stopVoiceDictation();
+    setModelPickerOpen(false);
     setHistoryIdx(null);
-    setEditingQueueId(item.id);
+    setCaretPos(item.prompt.length);
+    writeQueueDraft(draft);
     onError(null);
-    onChangeChips(nextChips);
-    syncPromptAndCaret(item.prompt, item.prompt.length, { preserveUndo: false });
-    const initialTrigger = detectTriggerAtCaret(item.prompt, item.prompt.length);
-    if (initialTrigger) {
-      setDismissedTriggerKey(
-        `${initialTrigger.trigger}:${initialTrigger.start}:${item.prompt.slice(initialTrigger.start, initialTrigger.end)}`,
-      );
-    }
-    window.setTimeout(() => {
+    window.requestAnimationFrame(() => {
+      if (visibleThreadKeyRef.current !== threadKey || queueDraftRef.current?.itemId !== item.id) return;
       const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    }, 0);
+      el?.focus();
+      el?.setSelectionRange(item.prompt.length, item.prompt.length);
+    });
   }
 
-  function restorePreQueueEditDraft() {
-    const restored = preQueueEditDraftRef.current;
-    preQueueEditDraftRef.current = null;
-    editingQueueBaselineRef.current = null;
-    setEditingQueueId(null);
-    if (restored) {
-      onChangeChips(restored.chips);
-      syncPromptAndCaret(restored.prompt, restored.prompt.length, { preserveUndo: false });
-    } else {
-      onChangeChips([]);
-      syncPromptAndCaret('', 0, { preserveUndo: false });
-    }
+  function restoreOriginalDraft(draft: QueueEditDraft) {
+    writeQueueDraft(null);
+    if (visibleThreadKeyRef.current !== draft.threadKey) return;
+    setDiscardQueueEdit(false);
+    setDismissedTriggerKey(null);
+    const { start, end, direction } = draft.originalSelection;
+    setCaretPos(start);
+    window.requestAnimationFrame(() => {
+      if (visibleThreadKeyRef.current !== draft.threadKey || queueDraftRef.current) return;
+      const el = textareaRef.current;
+      el?.focus();
+      el?.setSelectionRange(start, end, direction);
+    });
   }
 
   function cancelEditQueueItem() {
-    if (!editingQueueId || savingQueueEdit) return;
-    restorePreQueueEditDraft();
-    textareaRef.current?.focus();
-  }
-
-  async function commitEditQueueItem(andSteer = false) {
-    if (!editingQueueId || savingQueueEdit) return;
-    const livePrompt = textareaRef.current ? textareaRef.current.value : promptRef.current;
-    const trimmed = livePrompt.trim();
-    const liveChips = [...chipsRef.current];
-    if (!trimmed && liveChips.length === 0) {
-      onError('排队指令内容不能为空');
-      textareaRef.current?.focus();
+    if (!activeQueueDraft || savingQueueEdit) return;
+    const { baseline } = activeQueueDraft;
+    if (prompt !== baseline.prompt || JSON.stringify(chips) !== JSON.stringify(baseline.chips)) {
+      setDiscardQueueEdit(true);
       return;
     }
-    const targetId = editingQueueId;
-    committingQueueEditRef.current = true;
-    setSavingQueueEdit(true);
-    onError(null);
-    try {
-      await onUpdateQueueItem?.(targetId, trimmed || '请结合以上引用上下文处理', liveChips);
-      if (andSteer && !busy) {
-        await onPromoteQueueItem(targetId);
-      }
-      restorePreQueueEditDraft();
-      textareaRef.current?.focus();
-    } catch (err) {
-      onError(formatUiError(err, andSteer ? '保存并插队失败，请重试' : '保存排队修改失败，请重试'));
-    } finally {
-      committingQueueEditRef.current = false;
-      setSavingQueueEdit(false);
-    }
+    restoreOriginalDraft(activeQueueDraft);
   }
 
-  // Guard against the currently-edited queue item disappearing externally (e.g. auto-drained on turn settle)
-  useEffect(() => {
-    if (!editingQueueId || committingQueueEditRef.current) return;
-    if (userQueueItems.some((it) => it.id === editingQueueId)) return;
-    const baseline = editingQueueBaselineRef.current;
-    const isDirty = baseline
-      ? promptRef.current !== baseline.prompt ||
-        serializeChipsKey(chipsRef.current) !== baseline.chipsKey
-      : false;
-    if (!isDirty) {
-      restorePreQueueEditDraft();
-      onNotice('正在编辑的排队指令已自动下发或移除');
-    } else {
-      preQueueEditDraftRef.current = null;
-      editingQueueBaselineRef.current = null;
-      setEditingQueueId(null);
-      onNotice('原排队消息已自动下发，未保存的修改已保留在输入框中');
+  function stashQueueEdit() {
+    if (!activeQueueDraft) return;
+    const saved = pushThreadStashDetailed(threadKey, { prompt, chips });
+    if (!saved.saved) {
+      onError('暂存失败，修改仍在输入框中');
+      return;
     }
-  }, [editingQueueId, userQueueItems]);
+    setStashes(saved.items);
+    restoreOriginalDraft(activeQueueDraft);
+    onNotice('修改已单独暂存，原草稿已恢复');
+  }
+
+  const canSteerQueueEdit = isRunning && supportsNativeSteer && !isWaitingApproval && !isHostOffline && !busy;
+
+  async function commitEditQueueItem(andSteer = false) {
+    const draft = queueDraftRef.current;
+    if (!draft || !onUpdateQueueItem || !queueReady || queueItemLeft ||
+        editInFlightRef.current.has(threadKey) || isComposingRef.current) return;
+    const trimmed = (textareaRef.current?.value ?? draft.prompt).trim();
+    if (!trimmed && draft.chips.length === 0) return;
+    if (trimmed.length > 200_000 || draft.chips.length > 24) {
+      onError('排队消息最多 200,000 字符和 24 条引用');
+      return;
+    }
+    const promoteAfterSave = andSteer && canSteerQueueEdit && !isNonSteerableSlashPrompt(trimmed);
+    editInFlightRef.current.add(threadKey);
+    setSavingQueueThreads(new Set(editInFlightRef.current));
+    setDiscardQueueEdit(false);
+    onError(null);
+    try {
+      await onUpdateQueueItem(draft.itemId, trimmed || '请结合以上引用上下文处理', draft.chips);
+      if (promoteAfterSave && visibleThreadKeyRef.current === threadKey) {
+        await onPromoteQueueItem(draft.itemId);
+      }
+      restoreOriginalDraft(draft);
+      if (visibleThreadKeyRef.current === threadKey) onNotice('修改已保存，原草稿已恢复');
+    } catch (err) {
+      if (visibleThreadKeyRef.current === threadKey) onError(formatUiError(err, '保存排队修改失败'));
+    } finally {
+      editInFlightRef.current.delete(threadKey);
+      setSavingQueueThreads(new Set(editInFlightRef.current));
+    }
+  }
 
   // Single consolidated auto-grow textarea effect reading computed CSS minHeight/maxHeight & reacting to width changes
   useLayoutEffect(() => {
@@ -1655,8 +1674,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // Caret-aware trigger detection (`@`, `/`, `$`) — suppressed during active IME composition
   const rawTrigger = useMemo(
-    () => (isComposing ? null : detectTriggerAtCaret(prompt, caretPos)),
-    [prompt, caretPos, isComposing],
+    () => {
+      const trigger = isComposing ? null : detectTriggerAtCaret(prompt, caretPos);
+      return editingQueueId && trigger?.trigger !== '@' ? null : trigger;
+    },
+    [prompt, caretPos, isComposing, editingQueueId],
   );
   const triggerKey = rawTrigger
     ? `${rawTrigger.trigger}:${rawTrigger.start}:${prompt.slice(rawTrigger.start, rawTrigger.end)}`
@@ -2000,6 +2022,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function openModelPickerInternal(recoveryOverride?: RecoveryModelPickerOverride | null) {
+    if (editingQueueId) return;
     if (recoveryOverride) {
       setRecoveryPickerOverride(recoveryOverride);
       setModelPickerOpen(true);
@@ -2010,6 +2033,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function openGoalEditorInternal(initialText?: string) {
+    if (editingQueueId) return;
     setOverflowOpen(false);
     setQuickPickerMode(null);
     if (initialText && !activeTaskGoal) {
@@ -2164,7 +2188,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   async function addFilesToComposer(files: File[]) {
-    if (files.length === 0) return;
+    if (files.length === 0 || queueDraftRef.current) return;
     onError(null);
     const currentAttachments = attachmentsRef.current;
     const remainingSlots = Math.max(0, 8 - currentAttachments.length);
@@ -2192,6 +2216,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         errors.push(`无法读取文件 ${f.name || '（未知文件）'}，可能为文件夹或权限受限`);
       }
     }
+    if (visibleThreadKeyRef.current !== threadKey || queueDraftRef.current) return;
     if (added.length > 0) {
       const latest = attachmentsRef.current;
       const nextList = [...latest, ...added].slice(0, 8);
@@ -2214,6 +2239,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   function processClipboardData(dataTransfer: DataTransfer | null, isGlobalPaste: boolean): boolean {
     if (!dataTransfer) return false;
+    if (queueDraftRef.current && Array.from(dataTransfer.items ?? []).some((item) => item.kind === 'file')) {
+      onNotice('排队编辑只支持文字与引用，原附件随队列消息保留');
+      return true;
+    }
     const forceInline = Date.now() <= forceInlinePasteUntilRef.current;
     forceInlinePasteUntilRef.current = 0;
 
@@ -2243,7 +2272,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!plainText) return false;
 
     const pastePlainKey = formatShortcutForOs('⌘⇧V');
-    if (shouldConvertPasteToAttachment(plainText)) {
+    if (!queueDraftRef.current && shouldConvertPasteToAttachment(plainText)) {
       if (!forceInline) {
         if (attachmentsRef.current.length >= 8) {
           onError(
@@ -2291,7 +2320,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function cycleEffortInternal() {
-    if (supportedEfforts.length <= 1) return;
+    if (editingQueueId || supportedEfforts.length <= 1) return;
     const curIdx = supportedEfforts.indexOf(effectiveEffort);
     const nextEffort = supportedEfforts[(curIdx + 1) % supportedEfforts.length]!;
     if (pendingCrossHarness) {
@@ -2756,6 +2785,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (submitLockRef.current || busy) {
       return;
     }
+    if (editingQueueId) return;
     if (isDictating) {
       stopVoiceDictation();
     }
@@ -2930,7 +2960,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (mod && e.shiftKey && e.key.toLowerCase() === 'm') {
       e.preventDefault();
       e.stopPropagation();
-      setModelPickerOpen((v) => !v);
+      if (!editingQueueId) setModelPickerOpen((v) => !v);
       return;
     }
 
@@ -3055,7 +3085,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (e.key === 'Escape' && !mod && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
-        cancelEditQueueItem();
+        if (discardQueueEdit) setDiscardQueueEdit(false);
+        else cancelEditQueueItem();
         return;
       }
       const finePointerEdit = isFinePointerDevice();
@@ -3067,7 +3098,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         e.stopPropagation();
         const liveText = textareaRef.current?.value ?? promptRef.current;
         const canSteerEdited =
-          isRunning && !isWaitingApproval && !busy && !isNonSteerableSlashPrompt(liveText);
+          canSteerQueueEdit && !isNonSteerableSlashPrompt(liveText);
         void commitEditQueueItem(canSteerEdited);
         return;
       }
@@ -3075,10 +3106,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         e.preventDefault();
         e.stopPropagation();
         void commitEditQueueItem(false);
-        return;
-      }
-      if (e.key === 'Tab' && !e.shiftKey && !mod && !e.altKey) {
-        e.preventDefault();
         return;
       }
     }
@@ -3369,6 +3396,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           aria-pressed={planMode}
           aria-label={planMode ? '关闭计划模式' : '开启计划模式'}
           data-tip={planMode ? '计划模式已开启（点击关闭）' : '开启计划模式（先规划后改）'}
+          disabled={Boolean(editingQueueId)}
           onClick={onTogglePlanMode}
         >
           <PlanChecksIcon size={15} />
@@ -3388,6 +3416,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               ? '目标模式已开启：发送指令后自动持续推进直至验证通过（点击关闭）'
               : '开启目标模式（Goal Mode 2.0：结构化验收清单 + 0 延迟续跑 + 硬验证门禁）'
         }
+        disabled={Boolean(editingQueueId)}
         onClick={handleGoalToolbarPillClick}
       >
         <TargetIcon size={16} />
@@ -4334,7 +4363,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
           <div className="cc-composer-exec-group">
             <ModelPicker
-              open={modelPickerOpen}
+              open={modelPickerOpen && !editingQueueId}
+              disabled={Boolean(editingQueueId)}
               onOpenChange={(nextOpen) => {
                 setModelPickerOpen(nextOpen);
                 if (!nextOpen) setRecoveryPickerOverride(null);
@@ -4403,7 +4433,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   userGlobalDefault={userGlobalDefaultPerm}
                   compact={isNarrowBar || isMobileTouch}
                   ultraCompact={!isMobileTouch && barWidth < 380}
-                  disabled={isReadOnlyRoleLocked}
+                  disabled={Boolean(editingQueueId) || isReadOnlyRoleLocked}
                   disabledReason={
                     isReadOnlyRoleLocked ? '只读监督/蒸馏角色固定使用只读权限' : undefined
                   }
@@ -4419,19 +4449,31 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             )}
           </div>
       </div>
-      {editingQueueId && (
+      {activeQueueDraft && (
         <div className="v3-composer-queue-edit-bar" role="status">
-          <span className="v3-composer-queue-edit-label">
-            <EditPenIcon size={12} />
-            <span>
-              正在编辑排队消息 #{editingQueueIndex >= 0 ? editingQueueIndex + 1 : '?'}
-              {preQueueEditDraftRef.current &&
-              (preQueueEditDraftRef.current.prompt.trim() ||
-                preQueueEditDraftRef.current.chips.length > 0)
-                ? ' · 原草稿已暂存保护'
-                : ''}
+          {queueItemLeft ? (
+            <div className="cc-queue-recovery">
+              <strong>这条消息已离开队列</strong>
+              <span>原草稿和本次修改均已保留。</span>
+              <div>
+                <button type="button" className="cc-mini-btn" onClick={stashQueueEdit}>保留为草稿</button>
+                <button type="button" className="cc-mini-btn" onClick={() => restoreOriginalDraft(activeQueueDraft)}>返回原草稿</button>
+              </div>
+            </div>
+          ) : discardQueueEdit ? (
+            <div className="cc-queue-recovery">
+              <strong>放弃本次修改？</strong>
+              <div>
+                <button type="button" className="cc-mini-btn" onClick={() => { setDiscardQueueEdit(false); textareaRef.current?.focus(); }}>继续编辑</button>
+                <button type="button" className="cc-mini-btn" onClick={() => restoreOriginalDraft(activeQueueDraft)}>放弃修改</button>
+              </div>
+            </div>
+          ) : (
+            <span className="v3-composer-queue-edit-label">
+              <strong>编辑排队第 {editingQueueIndex >= 0 ? editingQueueIndex + 1 : activeQueueDraft.position} 条</strong>
+              <span>{queueReady ? '原草稿已暂存 · 保存后保持队列位置' : '正在同步队列'}</span>
             </span>
-          </span>
+          )}
         </div>
       )}
       {dragOver && (
@@ -4674,7 +4716,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
 
       {/* Plan Mode Active Indicator Strip (Stage 7) */}
-      {planMode && (
+      {planMode && !editingQueueId && (
         <div className="v3-plan-mode-banner" role="status">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <CheckIcon size={12} /> 计划模式已开启：发送时将自动附加只读调研与分步规划约束
@@ -4739,6 +4781,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         aria-expanded={hasCompletionPopover ? true : undefined}
         aria-activedescendant={activePopoverOptionId}
         value={prompt}
+        readOnly={savingQueueEdit}
         onCompositionStart={() => {
           isComposingRef.current = true;
           setIsComposing(true);
@@ -4812,6 +4855,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         })()}
       />
 
+      {activeQueueDraft && activeQueueDraft.attachmentCount > 0 && (
+        <span className="cc-queue-attachment-note">已有 {activeQueueDraft.attachmentCount} 个附件 · 随原消息保留</span>
+      )}
       <div
         ref={composerBarRef}
         className={`cc-composer-bar${isMobileTouch ? ' is-touch' : ''}${barWidth < 326 ? ' is-mini' : ''} ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
@@ -4822,15 +4868,18 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       >
         <div className="cc-composer-left">
           <div className="cc-composer-tools-group">
-            {attachControl}
+            {!editingQueueId && attachControl}
             <button
               type="button"
               className="cc-mini-btn v5-icon-pill-btn"
               aria-label="引用目录、文件与会话"
+              disabled={savingQueueEdit}
               onClick={() => insertTriggerAtCaret('@')}
             >
               <AtSignIcon size={16} />
+              {editingQueueId && <span>修改文本与引用</span>}
             </button>
+            {!editingQueueId && <>
             <button
                 ref={quickSlashTriggerRef}
                 type="button"
@@ -5042,7 +5091,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                             onClick={() => selectRunningEnterMode('queue')}
                           >
                             <QueueAddIcon size={12} />
-                            <span>{queueSubmitting ? '排队确认中…' : '排队'}</span>
+                            <span>排队</span>
                           </button>
                           <button
                             type="button"
@@ -5051,7 +5100,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                             onClick={() => selectRunningEnterMode('steer')}
                           >
                             {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
-                            <span>{!supportsNativeSteer && interruptSendConfirm.armed && !interruptHeadIdRef.current ? '确认中断' : steerVerb}</span>
+                            <span>{steerVerb}</span>
                           </button>
                         </div>
                       </div>
@@ -5088,11 +5137,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 <span>暂存</span>
               </button>
             )}
+            </>}
           </div>
         </div>
 
         <div className="cc-composer-right">
-          {composerMode === 'task' && contextUsage && !moveCtxRingToOverflow && (
+          {composerMode === 'task' && contextUsage && !editingQueueId && !moveCtxRingToOverflow && (
             <ContextUsageRing
               usage={contextUsage}
               taskId={activeTask?.id}
@@ -5112,13 +5162,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               (isRunning || isWaitingApproval) && !pendingCrossHarness && !hasDraftContent && !isComposing;
 
             if (editingQueueId) {
-              const canSaveQueue = Boolean(prompt.trim() || chips.length > 0);
-              const canSaveAndSteer =
-                isRunning &&
-                !isWaitingApproval &&
-                !isNarrowBar &&
-                !isMobileTouch &&
-                !isNonSteerableSlashPrompt(prompt);
+              if (queueItemLeft) return null;
+              const canSaveQueue = queueReady && !discardQueueEdit && Boolean(prompt.trim() || chips.length > 0);
+              const canSaveAndSteer = canSteerQueueEdit && !isNonSteerableSlashPrompt(prompt);
               return (
                 <>
                   <button
@@ -5131,26 +5177,32 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <span>取消</span>
                     {!isMobileTouch && !isNarrowBar && <span className="v3-kbd">Esc</span>}
                   </button>
-                  {canSaveAndSteer && (
+                  {canSaveAndSteer && (isMobileTouch ? (
+                    <details className="cc-queue-edit-more" onKeyDown={(event) => {
+                      if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                          !event.currentTarget.open) return;
+                      event.stopPropagation();
+                      event.preventDefault();
+                      event.currentTarget.open = false;
+                      event.currentTarget.querySelector('summary')?.focus();
+                    }}>
+                      <summary aria-label="排队修改操作">⋯</summary>
+                      <button type="button" className="cc-mini-btn" disabled={savingQueueEdit || !canSaveQueue}
+                        onClick={() => void commitEditQueueItem(true)}>保存后插队</button>
+                    </details>
+                  ) : (
                     <button
                       type="button"
-                      className={`v5-composer-icon-cta soft v5-composer-labeled-cta ${savingQueueEdit ? 'is-busy' : ''}`}
-                      disabled={savingQueueEdit || busy || !canSaveQueue}
-                      aria-label={`保存修改并${steerVerb}`}
-                      data-tip={
-                        busy
-                          ? '当前会话正在下发指令中，请稍候'
-                          : supportsNativeSteer
-                            ? '保存修改并立即无损插队注入当前回合'
-                            : '保存修改并中断当前回合立即发送'
-                      }
+                      className="v5-composer-icon-cta soft v5-composer-labeled-cta"
+                      disabled={savingQueueEdit || !canSaveQueue}
+                      aria-label="保存修改并插队"
                       onClick={() => void commitEditQueueItem(true)}
                     >
-                      {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
-                      <span>保存并{steerVerb}</span>
+                      <SlidersIcon size={13} />
+                      <span>保存后插队</span>
                       {barWidth >= 600 && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
                     </button>
-                  )}
+                  ))}
                   <button
                     type="button"
                     className={`v5-composer-icon-cta primary v5-composer-labeled-cta ${savingQueueEdit ? 'is-busy' : ''}`}
@@ -5181,7 +5233,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     const slashBlocksSteer = isNonSteerableSlashPrompt(prompt);
                     return (
                     <>
-                      {!isWaitingApproval && !isHostOffline && !slashBlocksSteer && (
                       <button
                         type="button"
                         className={`v5-composer-icon-cta v5-composer-labeled-cta ${runningEnterMode === 'queue' || slashBlocksSteer || isWaitingApproval || isHostOffline ? 'primary' : 'soft'} ${queueSubmitting ? 'is-busy' : ''}`}
@@ -5200,7 +5251,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         )}
                         {(
                           <>
-                            <span>排队</span>
+                            <span>{queueSubmitting ? '排队确认中…' : '排队'}</span>
                             {showRunKbds && (
                               <span className="v3-kbd">
                                 {runningEnterMode === 'queue' || slashBlocksSteer ? '⏎' : formatShortcutForOs('⌘⏎')}
@@ -5209,7 +5260,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           </>
                         )}
                       </button>
-                      )}
+                      {!isWaitingApproval && !isHostOffline && !slashBlocksSteer && (
                       <button
                         type="button"
                         className={`v5-composer-icon-cta v5-composer-labeled-cta ${runningEnterMode === 'steer' && !slashBlocksSteer ? 'primary' : 'soft'} ${steerSubmitting ? 'is-busy' : ''}`}
@@ -5236,7 +5287,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         )}
                         {(
                           <>
-                            <span>{steerVerb}</span>
+                            <span>{!supportsNativeSteer && interruptSendConfirm.armed && !interruptHeadIdRef.current ? '确认中断' : steerVerb}</span>
                             {showRunKbds && !slashBlocksSteer && (
                               <span className="v3-kbd">
                                 {runningEnterMode === 'steer' ? '⏎' : formatShortcutForOs('⌘⏎')}
@@ -5245,6 +5296,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           </>
                         )}
                       </button>
+                      )}
                     </>
                     );
                   })()}
