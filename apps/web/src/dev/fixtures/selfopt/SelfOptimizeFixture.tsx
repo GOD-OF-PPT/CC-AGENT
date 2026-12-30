@@ -17,6 +17,7 @@ import {
   live,
   review,
   secondReview,
+  settledOverviewRuns,
   statusSeed,
   stressDrain,
   stressFeatureTree,
@@ -48,6 +49,7 @@ export interface SelfOptimizeScenario {
   pending?: boolean;
   startWith?: 'filters' | 'tree';
   highEntropy?: boolean;
+  settledHighEntropy?: boolean;
 }
 
 export const scenarios: SelfOptimizeScenario[] = [
@@ -76,6 +78,7 @@ export const scenarios: SelfOptimizeScenario[] = [
   { id: 'syncing', title: '加载 · 模型同步中', view: 'config', busy: true },
   { id: 'dismissed', title: '分拣 · 已忽略条目与重开', view: 'explore', findingStatus: 'dismissed' },
   { id: 'stress-overview', title: '高熵压力 · 长错误摘要与 8/8 分片快照', view: 'overview', highEntropy: true },
+  { id: 'settled-overview', title: '高熵稳态 · 已合入快照与多维运行记录', view: 'overview', settledHighEntropy: true },
   { id: 'stress-explore', title: '高熵压力 · 分叉徽章与清池上限双栏防撞', view: 'explore', highEntropy: true },
 ];
 
@@ -123,12 +126,14 @@ export function SelfOptimizeFixture({
   const [view, setView] = useState<Props['subView']>(scenario.view ?? 'overview');
   const [selectedProject, setSelectedProject] = useState(projectId);
   const [work, setWork] = useState<ProjectOptimizationFindingItem[]>(scenario.empty ? [] : findings);
-  const [runHistory, setRunHistory] = useState(scenario.empty ? [] : history);
+  const [runHistory, setRunHistory] = useState(
+    scenario.empty ? [] : scenario.settledHighEntropy ? settledOverviewRuns : history,
+  );
   const layoutReview = scenario.denseRun
     ? { ...review, baselineSync: { status: 'diverged' as const, localAhead: 30, remoteAhead: 48 } }
     : review;
   const [reviews, setReviews] = useState(
-    scenario.empty || scenario.gateFailed
+    scenario.empty || scenario.gateFailed || scenario.settledHighEntropy
       ? []
       : scenario.highEntropy
         ? stressReviews
@@ -163,9 +168,9 @@ export function SelfOptimizeFixture({
   const [config, setConfig] = useState<NonNullable<typeof statusSeed.projectConfig>>({
     ...statusSeed.projectConfig!,
     enabled: !scenario.cold,
-    ...(scenario.highEntropy
+    ...(scenario.highEntropy || scenario.settledHighEntropy
       ? {
-          updatedAt: '2026-12-30T03:38:00Z',
+          updatedAt: '2026-12-30T17:00:00Z',
           roleExecutors: {
             scanner: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'high' },
             architect: { hostId: 'host_mac', harness: 'antigravity', channelId: null, model: 'gemini-4-carbon', effort: 'high' },

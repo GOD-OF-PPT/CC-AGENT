@@ -16,6 +16,7 @@ import {
   deriveRunTouchedFilesFallback,
   formatCompactRunHeadline,
   formatDateTimeSafe,
+  formatHumanAuditDimension,
   formatModuleTagMeta,
   formatOptRunStatus,
   type SelfOptBusyScopes,
@@ -293,16 +294,23 @@ export function SelfOptPipelineAndHistory({
       {/* Sandbox Execution History */}
       <div className="cc-so-well cc-so-run-history" data-testid="optimization-runs-history">
         <div className="cc-so-flex-between">
-          <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
-            隔离沙箱演化与四重门禁记录 ({filteredOptRuns.length}/{optimizationRuns.length})
-          </span>
+          <div className="cc-so-flex-wrap" style={{ gap: 6 }}>
+            <span className="cc-so-section-title" style={{ fontSize: 'var(--fs-body)' }}>
+              沙箱运行记录
+            </span>
+            <span className="cc-so-history-count">
+              {optRunFilter === 'all'
+                ? `${optimizationRuns.length}`
+                : `${filteredOptRuns.length}/${optimizationRuns.length}`}
+            </span>
+          </div>
           {optimizationRuns.length > 0 && (
             <div className="cc-so-flex-wrap" role="group" aria-label="筛选沙箱执行记录">
               {(
                 [
-                  { key: 'all', label: '全部记录' },
-                  { key: 'ui_ux', label: '🎨 含界面/交互' },
-                  { key: 'broad_discovery', label: '全仓广度扫描' },
+                  { key: 'all', label: '全部' },
+                  { key: 'ui_ux', label: '界面/交互' },
+                  { key: 'broad_discovery', label: '全仓扫描' },
                   { key: 'gate_failed', label: '门禁拦截' },
                 ] as const
               ).map((rf) => (
@@ -340,7 +348,7 @@ export function SelfOptPipelineAndHistory({
             )}
           </div>
         ) : (
-          <div className="cc-so-stack" style={{ gap: 6 }}>
+          <div className="cc-so-history-list">
             {visibleOptRuns.map((run) => {
               const badgeMeta = formatOptRunStatus(run.status, run.runKind);
               const modTags = deriveRunModuleTagsFallback(run);
@@ -348,6 +356,13 @@ export function SelfOptPipelineAndHistory({
               const touchedFiles = deriveRunTouchedFilesFallback(run);
               const aiSummaryText = deriveRunAiSummaryFallback(run);
               const { headline: historyHeadline, detail: historyDetail } = formatCompactRunHeadline(run);
+              const primaryRowTitle =
+                historyHeadline || aiSummaryText || run.featureNodeTitle || run.summary;
+              const humanDim = formatHumanAuditDimension(run.auditDimension);
+              const scopeSubLabel =
+                run.featureNodeTitle && run.featureNodeTitle !== primaryRowTitle
+                  ? run.featureNodeTitle
+                  : humanDim;
               const reviewGates = getOptimizationReviewGates(run);
               const mergeBlock = run.status === 'review_ready'
                 ? getOptimizationMergeBlock(reviewGates, reviewDiff?.getBlock(run.id))
@@ -380,48 +395,30 @@ export function SelfOptPipelineAndHistory({
                   className="cc-so-panel cc-so-run-history-row"
                   data-pending-approval={Boolean(pendingApproval)}
                 >
-                  <div className="cc-so-flex-between">
-                    <div className="cc-so-flex-wrap">
+                  {/* Line 1: Status + Single Human Title (left) | Primary Outcome Stat + Action (right) */}
+                  <div className="cc-so-history-main">
+                    <div className="cc-so-history-title-group">
                       <Badge tone={badgeMeta.tone}>{badgeMeta.label}</Badge>
-                      {epicSlices.length >= 2 && (
-                        <Badge tone="purple">
-                          完整功能卡 {epicSlices.filter((s) => s.status === 'passed').length}/{epicSlices.length} 片
-                        </Badge>
-                      )}
-                      {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
-                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
-                        {run.auditDimension} · {run.harness}/{run.model}
-                      </code>
-                      <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} compact />
-                      {modTags.map((tag) => {
-                        const tm = formatModuleTagMeta(tag);
-                        return (
-                          <Badge key={tag} tone={tm.tone}>
-                            {tm.label}
-                          </Badge>
-                        );
-                      })}
-                      {(run.resolvedFindingIds?.length ?? 0) > 0 && (
-                        <Badge tone="green">消纳问题池 {run.resolvedFindingIds!.length} 项</Badge>
-                      )}
-                      {(run.discoveredFindingsCount ?? 0) > 0 && (
-                        <Badge tone="blue">新入池 +{run.discoveredFindingsCount}</Badge>
-                      )}
+                      <span className="cc-so-history-title">{primaryRowTitle}</span>
+                    </div>
+
+                    <div className="cc-so-history-actions">
+                      {(run.discoveredFindingsCount ?? 0) > 0 ? (
+                        <span className="cc-so-history-tally is-live">
+                          新入池 +{run.discoveredFindingsCount}
+                        </span>
+                      ) : (run.resolvedFindingIds?.length ?? 0) > 0 ? (
+                        <span className="cc-so-history-tally is-ok">
+                          消纳问题池 {run.resolvedFindingIds!.length} 项
+                        </span>
+                      ) : null}
                       {run.touchedFilesCount > 0 && (
-                        <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-                          {run.touchedFilesCount} 文件 ·{' '}
+                        <span className="mono cc-so-history-diffstat">
+                          {run.touchedFilesCount} 文件{' '}
                           <span style={{ color: 'var(--green)' }}>+{run.additions}</span>/
                           <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
                         </span>
                       )}
-                      {run.mergedCommitSha && (
-                        <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
-                          #{run.mergedCommitSha.slice(0, 8)}
-                        </code>
-                      )}
-                    </div>
-
-                    <div className="cc-so-flex-wrap">
                       {canViewDiff && (
                         <Button
                           type="button"
@@ -449,7 +446,16 @@ export function SelfOptPipelineAndHistory({
                           </Button>
                         )}
                       {run.status === 'review_ready' && (
-                        <>
+                        <span
+                          className="cc-so-history-review-actions"
+                          data-keep-visible={
+                            showHistoryRejectNoteRunId === run.id ||
+                            discardConfirm.armedKey === `hist:${run.id}` ||
+                            forceMergeConfirm.armedKey === `hmerge:${run.id}`
+                              ? 'true'
+                              : undefined
+                          }
+                        >
                           <Button
                             type="button"
                             size="sm"
@@ -527,9 +533,90 @@ export function SelfOptPipelineAndHistory({
                           >
                             {discardConfirm.armedKey === `hist:${run.id}` ? '确认丢弃？' : '丢弃沙箱'}
                           </Button>
-                        </>
+                        </span>
                       )}
                     </div>
+                  </div>
+
+                  {/* Line 2: Quiet Human Scope / Time / Commit SHA + Single Inline "明细" Disclosure (H19) */}
+                  <div className="cc-so-history-sub">
+                    <span>
+                      {scopeSubLabel} · {formatDateTimeSafe(run.createdAt)}
+                      {run.mergedCommitSha ? ` · #${run.mergedCommitSha.slice(0, 7)}` : ''}
+                    </span>
+                    <details className="cc-so-history-details">
+                      <summary>明细</summary>
+                      <div className="cc-so-history-details-body">
+                        <div className="cc-so-flex-wrap">
+                          <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
+                            {run.auditDimension} · {run.harness}/{run.model}
+                          </code>
+                          <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} compact />
+                          {epicSlices.length >= 2 && (
+                            <Badge tone="purple">
+                              完整功能卡 {epicSlices.filter((s) => s.status === 'passed').length}/{epicSlices.length} 片
+                            </Badge>
+                          )}
+                          {modTags.map((tag) => {
+                            const tm = formatModuleTagMeta(tag);
+                            return (
+                              <Badge key={tag} tone={tm.tone}>
+                                {tm.label}
+                              </Badge>
+                            );
+                          })}
+                        </div>
+
+                        {historyDetail && historyDetail !== primaryRowTitle && (
+                          <div className="cc-so-wrap" style={{ color: 'var(--text-2)', lineHeight: 1.5 }}>
+                            {historyDetail}
+                          </div>
+                        )}
+
+                        {run.runKind !== 'broad_discovery' && (
+                          <div className="cc-so-flex-wrap">
+                            <OptimizationGateBadges gates={reviewGates} />
+                          </div>
+                        )}
+
+                        {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
+                          <div className="cc-so-stack" style={{ gap: 4 }}>
+                            <span style={{ fontWeight: 500, color: 'var(--signal-alert)' }}>
+                              Gate 2 违规明细 ({gate2!.violations.length})
+                            </span>
+                            {gate2!.violations.map((v, idx) => (
+                              <div
+                                key={`${run.id}-hg2v-${idx}`}
+                                className="cc-so-wrap"
+                                style={{
+                                  padding: '5px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--well)',
+                                  color: 'var(--text)',
+                                }}
+                              >
+                                {v}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {touchedFiles.length > 0 && (
+                          <div className="cc-so-flex-wrap">
+                            {touchedFiles.slice(0, 8).map((fp) => (
+                              <code key={fp} className="mono cc-so-code-chip">
+                                {fp}
+                              </code>
+                            ))}
+                            {touchedFiles.length > 8 && (
+                              <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
+                                +{touchedFiles.length - 8} 个文件
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </details>
                   </div>
 
                   {pendingApproval && (
@@ -599,64 +686,10 @@ export function SelfOptPipelineAndHistory({
                     </div>
                   )}
 
-                  <div style={{ color: 'var(--text)', lineHeight: 1.5 }} className="cc-so-wrap">
-                    {historyHeadline || aiSummaryText || run.summary}
-                  </div>
-                  {historyDetail && historyDetail !== historyHeadline && (
-                    <details style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-                      <summary style={{ cursor: 'pointer' }}>展开完整执行诊断说明</summary>
-                      <div style={{ marginTop: 4 }} className="cc-so-wrap">
-                        {historyDetail}
-                      </div>
-                    </details>
-                  )}
-
-                  {run.runKind !== 'broad_discovery' && (
-                    <div className="cc-so-flex-wrap"><OptimizationGateBadges gates={reviewGates} /></div>
-                  )}
                   {mergeBlock && (
                     <OptimizationMergeBlocked message={mergeBlock} onRetry={
                       reviewDiff && !isDiffOpen && loadingDiffRunId !== run.id ? () => reviewDiff.retry(run.id) : undefined
                     } />
-                  )}
-
-                  {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
-                    <details style={{ fontSize: 'var(--fs-meta)', color: 'var(--red)' }}>
-                      <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
-                        查看 Gate 2 违规明细 ({gate2!.violations.length})
-                      </summary>
-                      <div className="cc-so-stack" style={{ gap: 4, marginTop: 6 }}>
-                        {gate2!.violations.map((v, idx) => (
-                          <div
-                            key={`${run.id}-hg2v-${idx}`}
-                            className="cc-so-wrap"
-                            style={{
-                              padding: '5px 8px',
-                              borderRadius: 6,
-                              background: 'var(--well)',
-                              color: 'var(--text)',
-                            }}
-                          >
-                            {v}
-                          </div>
-                        ))}
-                      </div>
-                    </details>
-                  )}
-
-                  {touchedFiles.length > 0 && (
-                    <div className="cc-so-flex-wrap">
-                      {touchedFiles.slice(0, 8).map((fp) => (
-                        <code key={fp} className="mono cc-so-code-chip">
-                          {fp}
-                        </code>
-                      ))}
-                      {touchedFiles.length > 8 && (
-                        <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
-                          +{touchedFiles.length - 8} 个文件
-                        </span>
-                      )}
-                    </div>
                   )}
 
                   {isDiffOpen && renderDiffBox(run.id)}
@@ -709,8 +742,8 @@ export function SelfOptPipelineAndHistory({
             }}
             placeholder={
               isResidentProject
-                ? '快速反馈 CC-AGENT 使用问题（简短描述即可，自动按底座表达转译规则全站根因排查）…'
-                : `附带项目「${projectName}」上下文提报问题给自优化管家…`
+                ? '快速反馈问题或体验缺陷，交由管家排查修复…'
+                : `附带项目「${projectName}」上下文提报问题…`
             }
             aria-label="快速反馈 CC-AGENT 使用问题"
           />
@@ -721,18 +754,26 @@ export function SelfOptPipelineAndHistory({
             loadingLabel="提报中…"
             disabled={busyScopes.feedback || !quickFeedback.trim()}
           >
-            提报给管家修复
+            提报修复
           </Button>
         </form>
 
         {(selfOptStatus?.latestResidentTurn ||
           (selfOptStatus?.recentRuns?.length ?? 0) > 0 ||
           Boolean(selfOptStatus?.recentSignals)) && (
-          <details style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', paddingTop: 4, borderTop: '1px dashed var(--hair)' }}>
-            <summary style={{ cursor: 'pointer', color: 'var(--ink)', fontWeight: 500 }}>
-              常驻管家最近回执与定时调度日志（72h 信号：错误 {selfOptStatus?.recentSignals?.errorCount ?? 0} · 失败任务 {selfOptStatus?.recentSignals?.failedTaskCount ?? 0} · 用户反馈/纠偏 {selfOptStatus?.recentSignals?.userCorrectionCount ?? 0} · 细节/边界遗漏 {selfOptStatus?.recentSignals?.boundaryOmissionCount ?? 0} · 累计 {selfOptStatus?.automation?.runCount ?? 0} 轮）
+          <details className="cc-so-inline-disclosure" style={{ paddingTop: 4, borderTop: '1px solid var(--line)' }}>
+            <summary>
+              管家回执与调度日志（累计 {selfOptStatus?.automation?.runCount ?? 0} 轮）
             </summary>
             <div className="cc-so-stack" style={{ marginTop: 8, gap: 8 }}>
+              {selfOptStatus?.recentSignals && (
+                <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--text-3)' }}>
+                  近 72h 信号：错误 {selfOptStatus.recentSignals.errorCount ?? 0} · 失败任务{' '}
+                  {selfOptStatus.recentSignals.failedTaskCount ?? 0} · 用户反馈/纠偏{' '}
+                  {selfOptStatus.recentSignals.userCorrectionCount ?? 0} · 细节/边界遗漏{' '}
+                  {selfOptStatus.recentSignals.boundaryOmissionCount ?? 0}
+                </div>
+              )}
               {selfOptStatus?.latestResidentTurn && (
                 <div className="cc-so-well" style={{ gap: 4 }}>
                   <div className="cc-so-flex-between">
