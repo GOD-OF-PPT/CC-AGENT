@@ -1,4 +1,5 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
@@ -538,8 +539,8 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                       ok: true,
                       data:
                         p.action === 'merge'
-                          ? { merged: true, commitSha: 'cafe12345678' }
-                          : { discarded: true },
+                          ? { merged: true, commitSha: 'cafe12345678', cleaned: true }
+                          : { discarded: true, cleaned: true },
                     },
                     { id: frame.id },
                   ),
@@ -2471,7 +2472,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       }
     });
 
-    it('runs commit -> git.worktree.verify -> merge on Windows worktrees, fails closed on cc-host < 0.4.30, and skips main_dir/POSIX', async () => {
+    it('keeps Windows mounts through merge, verifies before discard, and skips pre-detach for main_dir/POSIX', async () => {
       const { TaskService, WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD } = await import(
         '../src/tasks/service.js'
       );
@@ -2497,10 +2498,10 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
           if (frame.type === 'git.worktree.verify') {
             return verifyResult;
           }
-          if (frame.type === 'git.worktree.finish' && frame.payload.action === 'commit') {
-            return { action: 'commit', commitSha: 'pre1234' };
+          if (frame.payload.action === 'guarded_check_root') {
+            return { rootExists: true };
           }
-          return { action: frame.payload.action, commitSha: '', mergedHead: 'mrg5678' };
+          return { action: frame.payload.action, commitSha: 'pre1234', mergedHead: 'mrg5678', cleaned: true };
         },
       };
 
@@ -2572,34 +2573,36 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         })
         .returning();
 
-      // 1. Windows distinct worktree merge -> commit -> verify(detach) -> merge, preserving preCommitSha
+      // 1. A legacy host cannot merge safely while keeping dependencies mounted.
       calls.length = 0;
+      await expect(svc.finishTask(winTask!, 'merge', 'feat: guard', 'test')).rejects.toThrow(/cc-host < 0\.4\.30/);
+      expect(calls).toEqual([]);
+      await server.dbHandle.db.update(hostsTable).set({ version: '0.4.30' }).where(eq(hostsTable.id, winHostId));
       const mergeOut = await svc.finishTask(winTask!, 'merge', 'feat: guard', 'test');
       expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? 'verify')}`)).toEqual([
-        'git.worktree.finish:commit',
-        'git.worktree.verify:verify',
-        'git.worktree.finish:merge',
+        'git.worktree.finish:guarded_merge',
       ]);
-      expect(calls[1]!.payload.command).toBe(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD);
-      expect(calls[1]!.payload.safeCommands).toEqual(['node -e']);
       expect(mergeOut.result.commitSha).toBe('pre1234');
       expect(mergeOut.result.mergedHead).toBe('mrg5678');
 
-      // 2. Windows distinct worktree discard -> verify(detach) -> discard (no commit)
+      // 2. Check the root before entering the worktree for pre-detach.
       calls.length = 0;
       await svc.finishTask(winTask!, 'discard', undefined, 'test');
       expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? 'verify')}`)).toEqual([
+        'git.worktree.finish:guarded_check_root',
         'git.worktree.verify:verify',
-        'git.worktree.finish:discard',
+        'git.worktree.finish:guarded_discard',
       ]);
+      expect(calls[1]!.payload.command).toBe(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD);
+      expect(calls[1]!.payload.safeCommands).toEqual(['node -e']);
 
-      // 3. Fail-closed on cc-host < 0.4.30 when pre-detach returns non-zero exit code
+      // 3. A non-zero exit code blocks discard even on cc-host >= 0.4.30.
       calls.length = 0;
       verifyResult = { ok: false, exitCode: 2, output: 'junction remained attached' };
       await expect(svc.finishTask(winTask!, 'discard', undefined, 'test')).rejects.toThrow(
-        /Refusing to remove Windows worktree on cc-host < 0\.4\.30/,
+        /NTFS junction pre-detach failed \(exitCode=2/,
       );
-      expect(calls.map((c) => c.type)).toEqual(['git.worktree.verify']);
+      expect(calls.map((c) => c.type)).toEqual(['git.worktree.finish', 'git.worktree.verify']);
       verifyResult = { ok: true, exitCode: 0, output: '' };
 
       // 4. Skips pre-detach on main_dir even on Windows

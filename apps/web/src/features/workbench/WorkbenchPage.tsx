@@ -177,6 +177,7 @@ import {
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './sessionGrouping';
+import { ResidentLifecycleHint, residentLifecycleControls } from './ThreadSidebar';
 import {
   formatFileRangeChip,
   WorkspaceInspectorDock,
@@ -635,6 +636,7 @@ export function WorkbenchPage({
   onOpenJumpPalette,
   onCollapseSidebarForInspector,
 }: WorkbenchPageProps) {
+  const lifecycleControls = residentLifecycleControls(activeSessionItem);
   const [prompt, setPrompt] = useState('');
   const [chips, setChips] = useState<ComposerChipItem[]>([]);
   const promptRef = useRef(prompt);
@@ -5270,6 +5272,7 @@ export function WorkbenchPage({
                   </Button>
                 )}
                 {activeSessionItem &&
+                  !activeSessionItem.isResident &&
                   onToggleSettleSession &&
                   (activeTask.status === 'review' ||
                     activeTask.status === 'completed' ||
@@ -5312,6 +5315,7 @@ export function WorkbenchPage({
                   </button>
                   {headerMoreOpen && (
                     <div className="v3-session-more-menu" role="menu">
+                      {activeSessionItem?.isResident && <ResidentLifecycleHint />}
                       {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
                         <button
                           type="button"
@@ -5359,6 +5363,7 @@ export function WorkbenchPage({
                           type="button"
                           className="v3-session-more-item"
                           role="menuitem"
+                          {...lifecycleControls.pin}
                           onClick={() => {
                             setHeaderMoreOpen(false);
                             onTogglePinSession(activeSessionItem);
@@ -5402,6 +5407,7 @@ export function WorkbenchPage({
                           type="button"
                           className="v3-session-more-item"
                           role="menuitem"
+                          {...lifecycleControls.settle}
                           onClick={() => {
                             setHeaderMoreOpen(false);
                             onToggleSettleSession(activeSessionItem);
@@ -5986,6 +5992,7 @@ export function WorkbenchPage({
                       </button>
                       {headerMoreOpen && (
                         <div className="v3-session-more-menu" role="menu">
+                          {activeSessionItem?.isResident && <ResidentLifecycleHint />}
                           {onRenameSession && (
                             <button
                               type="button"
@@ -6006,6 +6013,7 @@ export function WorkbenchPage({
                               type="button"
                               className="v3-session-more-item"
                               role="menuitem"
+                              {...lifecycleControls.pin}
                               onClick={() => {
                                 setHeaderMoreOpen(false);
                                 onTogglePinSession(activeSessionItem);
@@ -6049,6 +6057,7 @@ export function WorkbenchPage({
                               type="button"
                               className="v3-session-more-item"
                               role="menuitem"
+                              {...lifecycleControls.settle}
                               onClick={() => {
                                 setHeaderMoreOpen(false);
                                 onToggleSettleSession(activeSessionItem);
@@ -7195,6 +7204,7 @@ export function WorkbenchPage({
               )}
 
               {/* 2x4 Control-Center Icon Grid */}
+              {activeSessionItem?.isResident && <ResidentLifecycleHint />}
               <div className="v5-sheet-tile-grid-4">
                 <button
                   type="button"
@@ -7246,6 +7256,7 @@ export function WorkbenchPage({
                   type="button"
                   className={`v5-cc-tile ${activeSessionItem?.pinned ? 'accent' : ''}`}
                   disabled={!activeSessionItem || !onTogglePinSession}
+                  {...lifecycleControls.pin}
                   onClick={() => {
                     setMobileSessionSheetOpen(false);
                     if (activeSessionItem && onTogglePinSession) {
@@ -7300,6 +7311,7 @@ export function WorkbenchPage({
                   type="button"
                   className="v5-cc-tile"
                   disabled={!activeSessionItem || !onToggleSettleSession}
+                  {...lifecycleControls.settle}
                   onClick={() => {
                     setMobileSessionSheetOpen(false);
                     if (activeSessionItem && onToggleSettleSession) {

@@ -469,6 +469,320 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     }
   });
 
+  it('buffers in-flight streaming frames, retains live tails across stale detail refreshes, and pulls only real seq gaps', async () => {
+    vi.useFakeTimers();
+    try {
+      mockViewport(1280, false);
+
+      let activeWs: StubWebSocket | null = null;
+      class StubWebSocket {
+        static OPEN = 1;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onclose: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor() {
+          activeWs = this;
+        }
+        send() {}
+        close() {}
+        emitFrame(type: string, payload: unknown) {
+          this.onmessage?.({ data: JSON.stringify(createWSFrame(type as never, payload)) });
+        }
+      }
+      vi.stubGlobal('WebSocket', StubWebSocket);
+
+      vi.spyOn(authApi, 'status').mockResolvedValue({
+        bootstrapped: true,
+        authenticated: true,
+        cfAccessEnabled: false,
+        csrfToken: 'csrf-test',
+        user: USER,
+      });
+      vi.spyOn(hostsApi, 'list').mockResolvedValue({ items: [HOST] });
+      vi.spyOn(projectsApi, 'list').mockResolvedValue({ items: [PROJECT] });
+      vi.spyOn(approvalsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [] as ExternalSessionItem[] });
+      vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
+      vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [TASK_RUNNING] });
+
+      const persisted: TaskDetailResponse['events'][number] = {
+        id: 'hev_2',
+        seq: 2,
+        sessionId: 'ses_1',
+        eventType: 'message',
+        payload: { role: 'assistant', text: 'alphabeta', streamChunkCount: 2 },
+        createdAt: '2026-12-23T00:44:02.000Z',
+      };
+      const withEvents = (events: TaskDetailResponse['events']): TaskDetailResponse => ({
+        ...makeDetail([]),
+        events,
+      });
+
+      let resolveInitial: ((d: TaskDetailResponse) => void) | null = null;
+      let resolveStale: ((d: TaskDetailResponse) => void) | null = null;
+      let detailCalls = 0;
+      const detailSpy = vi.spyOn(tasksApi, 'detail').mockImplementation(() => {
+        detailCalls += 1;
+        if (detailCalls === 1) {
+          return new Promise<TaskDetailResponse>((resolve) => {
+            resolveInitial = resolve;
+          });
+        }
+        if (detailCalls === 2) {
+          return new Promise<TaskDetailResponse>((resolve) => {
+            resolveStale = resolve;
+          });
+        }
+        return Promise.resolve(withEvents([persisted]));
+      });
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(<App />);
+      });
+      await act(async () => {
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      });
+
+      expect(activeWs).not.toBeNull();
+      expect(detailCalls).toBe(1);
+      expect(resolveInitial).not.toBeNull();
+
+      // Initial detail is still in flight; stream frames must be buffered, with
+      // same-session seq dedupe while equal seqs in another session stay distinct.
+      await act(async () => {
+        activeWs!.emitFrame('host.event', {
+          seq: 1,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:01.000Z',
+          payload: { role: 'assistant', text: 'alpha', delta: true },
+        });
+        activeWs!.emitFrame('host.event', {
+          seq: 2,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:02.000Z',
+          payload: { role: 'assistant', text: 'beta', delta: true },
+        });
+        activeWs!.emitFrame('host.event', {
+          seq: 2,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:02.000Z',
+          payload: { role: 'assistant', text: 'beta', delta: true },
+        });
+        activeWs!.emitFrame('host.event', {
+          seq: 2,
+          sessionId: 'ses_other',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:00.500Z',
+          payload: { role: 'assistant', text: 'other-session', delta: false },
+        });
+        await Promise.resolve();
+      });
+      expect(detailCalls).toBe(1);
+      expect(resolveInitial).not.toBeNull();
+
+      await act(async () => {
+        resolveInitial!(withEvents([persisted]));
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+
+      const timelineText = () => container.querySelector('.v3-timeline-scroll')?.textContent ?? '';
+      expect(timelineText()).toContain('alphabeta');
+      expect(timelineText()).toContain('other-session');
+      expect(timelineText().match(/alphabeta/g)).toHaveLength(1);
+
+      // A detail refresh started before seq 3 resolves stale; the live tail must survive.
+      await act(async () => {
+        activeWs!.emitFrame('task.updated', { taskId: TASK_RUNNING.id, status: 'running' });
+        await Promise.resolve();
+      });
+      expect(detailCalls).toBe(2);
+      expect(resolveStale).not.toBeNull();
+
+      await act(async () => {
+        activeWs!.emitFrame('host.event', {
+          seq: 3,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:03.000Z',
+          payload: { role: 'assistant', text: 'gamma', delta: true },
+        });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        resolveStale!(withEvents([persisted]));
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+      expect(timelineText()).toContain('alphabetagamma');
+      expect(timelineText()).toContain('other-session');
+
+      // A hole fill arriving before the 1500ms gap-only timer cancels the re-pull.
+      await act(async () => {
+        activeWs!.emitFrame('host.event', {
+          seq: 5,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:05.000Z',
+          payload: { role: 'assistant', text: 'epsilon', delta: true },
+        });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        activeWs!.emitFrame('host.event', {
+          seq: 4,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:04.000Z',
+          payload: { role: 'assistant', text: 'delta', delta: true },
+        });
+        await Promise.resolve();
+      });
+      expect(timelineText()).toContain('alphabetagammadeltaepsilon');
+      await act(async () => {
+        vi.advanceTimersByTime(2000);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+      expect(detailCalls).toBe(2);
+
+      // A real remaining gap (seq 6 missing) triggers one bounded gap-only re-pull.
+      await act(async () => {
+        activeWs!.emitFrame('host.event', {
+          seq: 7,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:07.000Z',
+          payload: { role: 'assistant', text: 'eta', delta: true },
+        });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+      expect(detailCalls).toBe(3);
+      expect(timelineText()).toContain('alphabetagammadeltaepsiloneta');
+
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains the cached timeline when a detail refresh rejects and keeps applying subsequent live frames', async () => {
+    vi.useFakeTimers();
+    try {
+      mockViewport(1280, false);
+
+      let activeWs: StubWebSocket | null = null;
+      class StubWebSocket {
+        static OPEN = 1;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onclose: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor() {
+          activeWs = this;
+        }
+        send() {}
+        close() {}
+        emitFrame(type: string, payload: unknown) {
+          this.onmessage?.({ data: JSON.stringify(createWSFrame(type as never, payload)) });
+        }
+      }
+      vi.stubGlobal('WebSocket', StubWebSocket);
+
+      vi.spyOn(authApi, 'status').mockResolvedValue({
+        bootstrapped: true,
+        authenticated: true,
+        cfAccessEnabled: false,
+        csrfToken: 'csrf-test',
+        user: USER,
+      });
+      vi.spyOn(hostsApi, 'list').mockResolvedValue({ items: [HOST] });
+      vi.spyOn(projectsApi, 'list').mockResolvedValue({ items: [PROJECT] });
+      vi.spyOn(approvalsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(externalApi, 'list').mockResolvedValue({ items: [] as ExternalSessionItem[] });
+      vi.spyOn(modelsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(quotasApi, 'get').mockResolvedValue({ items: [], groups: [] });
+      vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
+      vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [TASK_RUNNING] });
+
+      let detailCalls = 0;
+      vi.spyOn(tasksApi, 'detail').mockImplementation(() => {
+        detailCalls += 1;
+        if (detailCalls === 1) return Promise.resolve(makeDetail([]));
+        if (detailCalls === 2) return Promise.reject(new Error('temporary detail outage'));
+        return Promise.resolve(makeDetail([]));
+      });
+
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(<App />);
+      });
+      await act(async () => {
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      });
+      expect(activeWs).not.toBeNull();
+      expect(detailCalls).toBe(1);
+
+      const timelineText = () => container.querySelector('.v3-timeline-scroll')?.textContent ?? '';
+      await act(async () => {
+        activeWs!.emitFrame('host.event', {
+          seq: 1,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:01.000Z',
+          payload: { role: 'assistant', text: 'hel', delta: true },
+        });
+        await Promise.resolve();
+      });
+      expect(timelineText()).toContain('hel');
+
+      await act(async () => {
+        activeWs!.emitFrame('task.updated', { taskId: TASK_RUNNING.id, status: 'running' });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(detailCalls).toBe(2);
+      expect(container.querySelector('.v3-timeline-scroll')).toBeTruthy();
+      expect(timelineText()).toContain('hel');
+
+      await act(async () => {
+        activeWs!.emitFrame('host.event', {
+          seq: 2,
+          sessionId: 'ses_1',
+          taskId: TASK_RUNNING.id,
+          eventType: 'message',
+          ts: '2026-12-23T00:44:02.000Z',
+          payload: { role: 'assistant', text: 'lo', delta: true },
+        });
+        await Promise.resolve();
+      });
+      expect(timelineText()).toContain('hello');
+
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('hides queued [SUBTASK_EVENT] system wakeups from QueueTray & Alt+ArrowUp, isolates user queue actions, and renders clean paused system banner', async () => {
     mockViewport(1280, false);
 

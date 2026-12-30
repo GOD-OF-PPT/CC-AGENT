@@ -882,6 +882,135 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     await server.dbHandle.db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
   });
 
+  it('keeps guarded Codex exhaustion out of the fallback chain until a valid paid update restores availability', async () => {
+    sessionBehavior = 'normal';
+    startedSessions.length = 0;
+    const db = server.dbHandle.db;
+    await db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+    const resetAt = new Date(Date.now() + 3600_000).toISOString();
+    const paid = {
+      harness: 'codex' as const,
+      modelKey: 'codex-account',
+      status: 'normal' as const,
+      usedPercent: 5,
+      source: 'active_rpc',
+      resetAt: new Date(Date.now() + 3600_000).toISOString(),
+      detail: {
+        planType: 'plus',
+        sampledAt: new Date().toISOString(),
+        accountMetaSampledAt: new Date().toISOString(),
+        providerMode: 'native',
+        windowDurationMins: 10080,
+      },
+    };
+    const free = {
+      harness: 'codex' as const,
+      modelKey: 'codex-account',
+      status: 'normal' as const,
+      usedPercent: 7,
+      source: 'active_rpc',
+      resetAt: new Date(Date.now() + 7200_000).toISOString(),
+      detail: { planType: 'free', accountMetaSampledAt: new Date().toISOString(), windowDurationMins: 10080 },
+    };
+    const sendQuotaReport = async (item: unknown, predicate: (row: typeof quotaStates.$inferSelect) => boolean) => {
+      hostWs!.send(JSON.stringify(createWSFrame('quota.report', { items: [item] })));
+      return waitFor(async () => {
+        const [row] = await db.select().from(quotaStates).where(eq(quotaStates.id, 'quo_codex_guarded_fallback'));
+        return row && predicate(row) ? row : null;
+      });
+    };
+
+    await db.insert(quotaStates).values([
+      {
+        id: 'quo_codex_guarded_fallback',
+        hostId: onlineHostId,
+        harness: 'codex',
+        modelKey: 'codex-account',
+        usedPercent: 100,
+        status: 'exhausted',
+        source: 'passive_event',
+        resetAt: new Date(resetAt),
+        detailJson: { planType: 'plus', sampledAt: new Date().toISOString(), windowDurationMins: 10080 },
+      },
+      {
+        id: 'quo_claude_primary_exhausted',
+        hostId: onlineHostId,
+        harness: 'claude',
+        modelKey: 'claude-account',
+        usedPercent: 100,
+        status: 'exhausted',
+        source: 'cli_rpc',
+        detailJson: {},
+      },
+    ]);
+
+    const guarded = await sendQuotaReport(free, (row) => {
+      const detail = row.detailJson as Record<string, unknown>;
+      return Boolean(detail.rpcMismatch);
+    });
+    expect(guarded).toMatchObject({
+      status: 'exhausted',
+      source: 'passive_event',
+      usedPercent: 100,
+      resetAt: new Date(resetAt),
+      detailJson: { planType: 'plus', rpcMismatch: { ignoredPlanType: 'free' } },
+    });
+
+    const fallbackRequest = {
+      projectId,
+      title: 'Exhausted Codex Excluded From Fallback',
+      description: 'Guarded Free report must not make codex selectable',
+      mode: 'main_dir',
+      autoSwitchEnabled: true,
+      stepsOverride: [
+        {
+          name: '只读审查',
+          role: 'reviewer',
+          harness: 'claude',
+          model: 'opus',
+          effort: 'high',
+          permissionLevel: 'read_only',
+          promptTemplate: 'Audit {{task_goal}}',
+        },
+      ],
+    };
+    const runToCompletion = async (runId: string) =>
+      waitFor(async () => {
+        const r = await apiJson<{
+          run: { status: string };
+          steps: Array<{ harness: string }>;
+        }>(`/api/workflows/runs/${runId}`);
+        return r.data.run.status === 'completed' ? r.data : null;
+      });
+
+    const blocked = await apiJson<{ runId?: string; error?: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: fallbackRequest,
+    });
+    if (blocked.status === 201) {
+      const fallbackDone = await runToCompletion(blocked.data.runId!);
+      expect(fallbackDone.steps[0]!.harness).not.toBe('codex');
+    } else {
+      expect(blocked.status).toBe(400);
+      expect(blocked.data.error).toContain('无可用的健康备选渠道');
+    }
+
+    const recovered = await sendQuotaReport(paid, (row) => row.status === 'normal' && row.usedPercent === 5);
+    expect(recovered.detailJson).toMatchObject({ planType: 'plus' });
+    expect((recovered.detailJson as Record<string, unknown>).rpcMismatch).toBeUndefined();
+
+    const allowed = await apiJson<{ runId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST',
+      body: fallbackRequest,
+    });
+    expect(allowed.status).toBe(201);
+    const done = await runToCompletion(allowed.data.runId);
+    expect(done.steps).toHaveLength(1);
+    expect(done.steps[0]!.harness).toBe('codex');
+
+    await db.delete(quotaStates).where(eq(quotaStates.hostId, onlineHostId));
+  });
+
   it('supports blank-start interactive Team Orchestrator session: waits silently until Turn 1, injects [TEAM_ORCHESTRATOR] + workflowBlueprint, and auto-titles task', async () => {
     sessionBehavior = 'normal';
     startedSessions.length = 0;

@@ -1064,6 +1064,7 @@ export class LearningAndEvolutionService {
     hostId: string;
     projectId: string;
     episodeIds: string[];
+    triagedEpisodeIds: Set<string>;
     requestedExecutor: DistillationExecutorSpec;
     actualExecutor: ResolvedDistillationExecutor;
     excludedKeys: Set<string>;
@@ -5092,6 +5093,7 @@ export class LearningAndEvolutionService {
       hostId: execHostId,
       projectId: contextProject.id,
       episodeIds: batch.map((b) => b.id),
+      triagedEpisodeIds: new Set<string>(),
       requestedExecutor,
       actualExecutor: resolvedExec,
       excludedKeys,
@@ -5145,6 +5147,13 @@ export class LearningAndEvolutionService {
     };
   }
 
+  private activeDistillFor(source: Pick<RecordLearningInput, 'sourceTaskId' | 'sourceSessionId'>) {
+    const state = this.activeAiDistillState;
+    return state && state.taskId === source.sourceTaskId && state.sessionId === source.sourceSessionId
+      ? state
+      : null;
+  }
+
   private async handleAiDistillTurnSettled(info: {
     hostId: string;
     taskId: string;
@@ -5153,22 +5162,25 @@ export class LearningAndEvolutionService {
     status: 'idle' | 'failed';
   }): Promise<void> {
     const state = this.activeAiDistillState;
-    if (!state || !info.sessionId || state.sessionId !== info.sessionId) return;
+    if (!state || state.sessionId !== info.sessionId || state.taskId !== info.taskId) return;
 
     this.activeAiDistillState = null;
     const now = new Date();
 
-    // Zero-loss verification: check whether the AI distiller actually called MCP tools to triage
-    // episodes before treating an `idle` completion as valid. A hijacked/no-op turn MUST NEVER
-    // wipe untouched high-signal episodes to `skipped`!
-    let explicitlyTriaged = 0;
-    if (info.status === 'idle' && state.episodeIds.length > 0) {
-      const currentEps = await this.db
-        .select({ id: learningEpisodes.id, status: learningEpisodes.status })
-        .from(learningEpisodes)
-        .where(inArray(learningEpisodes.id, state.episodeIds));
-      explicitlyTriaged = currentEps.filter((e) => e.status !== 'pending').length;
-    }
+    // Only this session's MCP writes establish progress. Other callers may also change the queue.
+    const explicitlyTriaged = state.triagedEpisodeIds.size;
+    const pending = await this.db
+      .select({ id: learningEpisodes.id })
+      .from(learningEpisodes)
+      .where(and(inArray(learningEpisodes.id, state.episodeIds), eq(learningEpisodes.status, 'pending')));
+    const progress = `已处理 ${explicitlyTriaged}/${state.episodeIds.length} 条物料，保留待炼 ${pending.length} 条`;
+    const detail = {
+      episodeCount: state.episodeIds.length,
+      explicitlyTriaged,
+      remainingPending: pending.length,
+      mcpWriteCount: state.mcpWriteCount,
+      executor: state.actualExecutor,
+    };
 
     const isZeroToolNoOp =
       info.status === 'idle' &&
@@ -5224,8 +5236,7 @@ export class LearningAndEvolutionService {
           targetType: 'session',
           targetId: state.sessionId,
           detail: {
-            episodeCount: state.episodeIds.length,
-            executor: state.actualExecutor,
+            ...detail,
             nextExecutor: nextExec,
             retryCount: state.retryCount + 1,
             preservedPending: isZeroToolNoOp,
@@ -5245,7 +5256,7 @@ export class LearningAndEvolutionService {
     }
 
     if (isZeroToolNoOp) {
-      const note = `${state.actualExecutor.harness}/${state.actualExecutor.model} 未调用 MCP 落库/消费工具，${state.episodeIds.length} 条物料已原样保留待重试`;
+      const note = `${state.actualExecutor.harness}/${state.actualExecutor.model} 未调用有效 MCP 落库/消费工具，${progress}`;
       this.lastAiDistillMeta = {
         lastRunAt: now.toISOString(),
         lastStatus: 'failed',
@@ -5266,32 +5277,9 @@ export class LearningAndEvolutionService {
         action: 'learning.ai_distill_noop_preserved',
         targetType: 'session',
         targetId: state.sessionId,
-        detail: {
-          episodeCount: state.episodeIds.length,
-          executor: state.actualExecutor,
-          preservedPending: true,
-        },
+        detail: { ...detail, preservedPending: true },
       });
       return;
-    }
-
-    if (
-      info.status === 'idle' &&
-      state.episodeIds.length > 0 &&
-      explicitlyTriaged >= Math.ceil(state.episodeIds.length * 0.5)
-    ) {
-      await this.db
-        .update(learningEpisodes)
-        .set({
-          status: 'skipped',
-          distilledAt: now,
-        })
-        .where(
-          and(
-            inArray(learningEpisodes.id, state.episodeIds),
-            eq(learningEpisodes.status, 'pending'),
-          ),
-        );
     }
 
     this.lastAiDistillMeta = {
@@ -5304,7 +5292,7 @@ export class LearningAndEvolutionService {
       .set({
         lastRefinedAt: now,
         lastRefineStatus: info.status === 'idle' ? 'completed' : 'failed',
-        lastRefineNote: `${state.actualExecutor.harness}/${state.actualExecutor.model} (已处理 ${explicitlyTriaged}/${state.episodeIds.length} 条物料)`,
+        lastRefineNote: `${state.actualExecutor.harness}/${state.actualExecutor.model} (${progress})`,
         updatedAt: now,
       })
       .where(eq(selfEvolutionConfig.id, 'default'))
@@ -5315,16 +5303,10 @@ export class LearningAndEvolutionService {
       action: info.status === 'idle' ? 'learning.ai_distill_completed' : 'learning.ai_distill_failed',
       targetType: 'session',
       targetId: state.sessionId,
-      detail: {
-        episodeCount: state.episodeIds.length,
-        explicitlyTriaged,
-        mcpWriteCount: state.mcpWriteCount,
-        executor: state.actualExecutor,
-        status: info.status,
-      },
+      detail: { ...detail, status: info.status },
     });
 
-    if (info.status === 'idle' && state.remainingBatches > 0) {
+    if (info.status === 'idle' && explicitlyTriaged > 0 && state.remainingBatches > 0) {
       await this.dispatchAiSemanticDistillation({
         projectId: state.projectId,
         executorOverride: state.requestedExecutor,
@@ -6332,6 +6314,8 @@ export class LearningAndEvolutionService {
     learningItemIds?: string[];
     limit?: number;
     actor: string;
+    sourceTaskId?: string | null;
+    sourceSessionId?: string | null;
   }) {
     if (opts.action === 'list') {
       return this.listEpisodes({ status: 'pending', limit: opts.limit ?? 30 });
@@ -6363,19 +6347,27 @@ export class LearningAndEvolutionService {
       }
     }
 
-    const episodeRows =
-      nextStatus === 'distilled' && matchedLearningRows.length > 0
-        ? await this.db.select().from(learningEpisodes).where(inArray(learningEpisodes.id, ids))
-        : [];
-
-    await this.db
+    const state = this.activeDistillFor(opts);
+    const episodeRows = await this.db
       .update(learningEpisodes)
       .set({
         status: nextStatus,
         ...(Array.isArray(opts.learningItemIds) ? { learningItemIdsJson: canonicalLearningIds } : {}),
         distilledAt: now,
       })
-      .where(inArray(learningEpisodes.id, ids));
+      .where(
+        and(
+          inArray(learningEpisodes.id, ids),
+          state ? eq(learningEpisodes.status, 'pending') : undefined,
+        ),
+      )
+      .returning();
+
+    if (state && state === this.activeAiDistillState) {
+      const triaged = episodeRows.filter((ep) => state.episodeIds.includes(ep.id));
+      for (const ep of triaged) state.triagedEpisodeIds.add(ep.id);
+      if (triaged.length > 0) state.mcpWriteCount += 1;
+    }
 
     if (nextStatus === 'distilled' && matchedLearningRows.length > 0 && episodeRows.length > 0) {
       const incomingEvidence: LearningEvidenceItem[] = episodeRows.map((ep) => {
@@ -6405,20 +6397,16 @@ export class LearningAndEvolutionService {
       }
     }
 
-    if (this.activeAiDistillState) {
-      this.activeAiDistillState.mcpWriteCount += 1;
-    }
-
     await recordAudit(this.db, {
       actor: opts.actor,
       action: 'learning.episodes_consumed',
       targetType: 'learning_episode',
       targetId: ids[0] ?? 'batch',
-      detail: { count: ids.length, status: nextStatus, learningItemIds: canonicalLearningIds },
+      detail: { count: episodeRows.length, status: nextStatus, learningItemIds: canonicalLearningIds },
     });
 
     const counts = await this.countEpisodes();
-    return { ok: true, updatedCount: ids.length, status: nextStatus, counts };
+    return { ok: true, updatedCount: episodeRows.length, status: nextStatus, counts };
   }
 
   private buildPersonalProjectAgentsMd(projectName: string, globalItems: LearningItemView[]): string {
@@ -7473,6 +7461,9 @@ export class LearningAndEvolutionService {
       });
     }
 
+    const state = this.activeDistillFor(input);
+    if (state) state.mcpWriteCount += 1;
+
     const [savedPreRev] = await this.db
       .select()
       .from(learningItems)
@@ -7500,10 +7491,6 @@ export class LearningAndEvolutionService {
       .from(learningItems)
       .where(eq(learningItems.id, savedId))
       .limit(1);
-
-    if (this.activeAiDistillState) {
-      this.activeAiDistillState.mcpWriteCount += 1;
-    }
 
     await recordAudit(this.db, {
       actor: input.actor,

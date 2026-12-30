@@ -44,7 +44,17 @@ import {
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './features/workbench/sessionGrouping';
+import { RESIDENT_LIFECYCLE_REASON } from './features/workbench/ThreadSidebar';
+import { isApprovalConflictOrGoneError } from './features/workbench/timeline/StructuredCards';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
+import {
+  hasLiveGap,
+  insertLiveEvent,
+  liveEventId,
+  mergeTimelineEvents,
+  type TaskEventItem,
+} from './features/workbench/timeline/timelineModel';
+import { TimelineHydrationContext } from './features/workbench/timeline/useTimelineFollow';
 import {
   areQueueItemsEqual,
   attachQueueRevision,
@@ -173,30 +183,26 @@ function loadJsonRecord<T>(key: string): Record<string, T> {
   }
 }
 
+type LifecycleChange = { pinned: boolean } | { lifecycleState: 'active' | 'settled' };
+type LifecycleFields = Pick<TaskItem, 'pinnedAt' | 'pinOrder' | 'lifecycleState' | 'isResident' | 'residentKind'>;
+
+type TimelineDetail = TaskDetailResponse & { hydratedIds?: ReadonlyMap<string, string> };
+
 function mergeRefreshedTaskDetail(
-  prev: TaskDetailResponse | null,
+  prev: TimelineDetail | undefined,
   fresh: TaskDetailResponse,
-): TaskDetailResponse {
-  if (!prev || prev.task.id !== fresh.task.id) return fresh;
-
-  let mergedEvents = fresh.events;
-  let preservedOlderPrefix = false;
-  if (fresh.events.length > 0 && prev.events.length > 0) {
-    const freshIds = new Set(fresh.events.map((e) => e.id));
-    const overlapIdx = prev.events.findIndex((e) => freshIds.has(e.id));
-    if (overlapIdx > 0) {
-      mergedEvents = [...prev.events.slice(0, overlapIdx), ...fresh.events];
-      preservedOlderPrefix = true;
-    }
-  }
-
-  const prevPag = prev.eventsPagination;
+  buffered: TaskEventItem[],
+): TimelineDetail {
+  const { events, preservedOlderPrefix, hydratedIds } = mergeTimelineEvents(
+    prev?.events ?? buffered, fresh.events, prev?.hydratedIds,
+  );
+  const prevPag = prev?.eventsPagination;
   const freshPag = fresh.eventsPagination;
   let mergedPagination = freshPag;
   if (preservedOlderPrefix && prevPag) {
     mergedPagination = {
       ...prevPag,
-      totalEvents: Math.max(prevPag.totalEvents, freshPag?.totalEvents ?? mergedEvents.length),
+      totalEvents: Math.max(prevPag.totalEvents, freshPag?.totalEvents ?? events.length),
     };
   } else if (
     prevPag &&
@@ -211,7 +217,8 @@ function mergeRefreshedTaskDetail(
 
   return {
     ...fresh,
-    events: mergedEvents,
+    events,
+    hydratedIds,
     ...(mergedPagination ? { eventsPagination: mergedPagination } : {}),
   };
 }
@@ -251,14 +258,21 @@ export function App() {
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
-  const [taskDetail, setTaskDetail] = useState<TaskDetailResponse | null>(null);
+  const [taskDetail, setTaskDetail] = useState<TimelineDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   // Keep the last usable list on refresh. Only the first snapshot owns the loading / retry UI.
   const [workspaceInit, setWorkspaceInit] = useState<'loading' | 'ready' | { error: string }>('loading');
   const workspaceError = typeof workspaceInit === 'object' ? workspaceInit.error : null;
   const [authExpiredNotice, setAuthExpiredNotice] = useState(false);
-  const [activeApproval, setActiveApproval] = useState<ApprovalItem | null>(null);
+  const [activeApprovalId, setActiveApprovalId] = useState<string | null>(null);
+  const [decidingApprovalId, setDecidingApprovalId] = useState<string | null>(null);
+  const boardApprovalFallbackRef = useRef<HTMLButtonElement | null>(null);
+  const pendingApprovals = useMemo(() => approvals.filter((a) => a.status === 'pending'), [approvals]);
+  const activeApproval = useMemo(
+    () => approvals.find((a) => a.id === activeApprovalId) ?? null,
+    [approvals, activeApprovalId],
+  );
 
   // Local fallbacks for not-yet-resumed external threads (pin/settle/visited/snooze/custom title)
   const [localPinnedKeys, setLocalPinnedKeys] = useState<string[]>(() => loadJsonArray('cc_pinned_sessions'));
@@ -334,10 +348,10 @@ export function App() {
       h: typeof window !== 'undefined' ? window.innerHeight : null,
     }),
   );
-  const [diffHasUnsavedDraft, setDiffHasUnsavedDraft] = useState(false);
-  const [confirmDiscardDiffCloseOpen, setConfirmDiscardDiffCloseOpen] = useState(false);
-  const [planHasUnsavedDraft, setPlanHasUnsavedDraft] = useState(false);
-  const [confirmDiscardPlanCloseOpen, setConfirmDiscardPlanCloseOpen] = useState(false);
+  const [planTask, setPlanTask] = useState<TaskItem | null>(null);
+  const [pendingSecondaryView, setPendingSecondaryView] = useState<{ target: SecondaryModalView } | null>(null);
+  const [secondaryBusy, setSecondaryBusy] = useState(false);
+  const secondaryGuardRef = useRef({ dirty: false, busy: false });
   const [automationsHasUnsavedDraft, setAutomationsHasUnsavedDraft] = useState(false);
   const [pendingAutomationsLeaveTarget, setPendingAutomationsLeaveTarget] = useState<
     SecondaryModalView | '__close__' | null
@@ -394,21 +408,22 @@ export function App() {
   selectionRef.current = selection;
   const selectedTaskIdRef = useRef<string | null>(null);
   selectedTaskIdRef.current = selectedTaskId;
-  const taskDetailRef = useRef<TaskDetailResponse | null>(null);
-  taskDetailRef.current = taskDetail;
-  const taskDetailCacheRef = useRef<Map<string, TaskDetailResponse>>(new Map());
+  const taskDetailCacheRef = useRef(new Map<string, TimelineDetail>());
+  const restoredSelectionRef = useRef<WorkbenchSelection | null>(null);
   const pendingTaskLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
+  const lifecycleChangesRef = useRef(new Map<string, LifecycleFields>());
+  const pendingChangesRef = useRef(new Map<string, { pin?: LifecycleFields; settle?: LifecycleFields }>());
   const pendingExtLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
   const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
   const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
-  const lastSeenPosSeqBySessionRef = useRef<Map<string, number>>(new Map());
-  const inFlightDetailRef = useRef<{ id: string; promise: Promise<void>; pending: boolean } | null>(null);
+  const bufferedEventsRef = useRef(new Map<string, TaskEventItem[]>());
+  const inFlightDetailRef = useRef(new Map<string, { promise: Promise<void>; pending: boolean }>());
   const trailingDetailTimerRef = useRef<number | null>(null);
-  const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number } | null>(null);
+  const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number; gapOnly: boolean } | null>(null);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
   const externalRefreshTimerRef = useRef<number | null>(null);
 
-  const cacheTaskDetail = useCallback((next: TaskDetailResponse) => {
+  const cacheTaskDetail = useCallback((next: TimelineDetail) => {
     const cache = taskDetailCacheRef.current;
     cache.delete(next.task.id);
     cache.set(next.task.id, next);
@@ -416,6 +431,40 @@ export function App() {
       const oldestKey = cache.keys().next().value;
       if (oldestKey) cache.delete(oldestKey);
     }
+  }, []);
+
+  const applyTaskUpdate = useCallback((id: string, patch: Partial<TaskItem>) => {
+    if (Object.keys(patch).length === 0) return;
+    const update = (task: TaskItem) => ({ ...task, ...patch });
+    setTasks((prev) => prev.map((task) => (task.id === id ? update(task) : task)));
+    setTaskDetail((prev) => prev?.task.id === id ? { ...prev, task: update(prev.task) } : prev);
+    const cached = taskDetailCacheRef.current.get(id);
+    if (cached) cacheTaskDetail({ ...cached, task: update(cached.task) });
+
+    const fields: LifecycleFields = {};
+    if (patch.lifecycleState !== undefined) fields.lifecycleState = patch.lifecycleState;
+    if (patch.pinnedAt !== undefined) fields.pinnedAt = patch.pinnedAt;
+    if (patch.pinOrder !== undefined) fields.pinOrder = patch.pinOrder;
+    if (patch.isResident !== undefined) fields.isResident = patch.isResident;
+    if (patch.residentKind !== undefined) fields.residentKind = patch.residentKind;
+    if (Object.keys(fields).length) {
+      lifecycleChangesRef.current.set(id, { ...lifecycleChangesRef.current.get(id), ...fields });
+    }
+  }, [cacheTaskDetail]);
+
+  // A list or detail fetch started before a lifecycle change can finish after its receipt.
+  const reconcileLifecycle = useCallback((task: TaskItem, atStart: LifecycleFields | undefined) => {
+    const latest = lifecycleChangesRef.current.get(task.id);
+    const pending = pendingChangesRef.current.get(task.id);
+    const batchState = pendingTaskLifecycleRef.current.get(task.id);
+    if (latest === atStart && !pending && !batchState) return task;
+    return {
+      ...task,
+      ...(latest !== atStart ? latest : undefined),
+      ...pending?.pin,
+      ...pending?.settle,
+      ...(batchState ? { lifecycleState: batchState } : {}),
+    };
   }, []);
 
   const setQueueSyncRecord = useCallback((taskId: string, record: QueueSyncRecord) => {
@@ -454,9 +503,7 @@ export function App() {
         if (areQueueItemsEqual(prevItems, nextItems) && prevRev === nextRev) {
           return prev;
         }
-        const updated = attachQueueRevision({ ...prev, queueItems: nextItems }, nextRev);
-        cacheTaskDetail(updated);
-        return updated;
+        return attachQueueRevision({ ...prev, queueItems: nextItems }, nextRev);
       });
       return true;
     },
@@ -598,6 +645,8 @@ export function App() {
       offlineHostIds,
     ],
   );
+  const unifiedSessionsRef = useRef(unifiedSessions);
+  unifiedSessionsRef.current = unifiedSessions;
 
   // Dynamic browser tab title with attention/running badge (T3 Code ThreadActivityAnnouncer pattern)
   useEffect(() => {
@@ -726,52 +775,67 @@ export function App() {
   const stepActiveThreadRef = useRef<(dir: -1 | 1) => void>(() => {});
   const startNewInContextRef = useRef<() => void>(() => {});
 
-  const requestCloseSecondaryView = useCallback(() => {
-    if (secondaryView === 'diff' && diffHasUnsavedDraft) {
-      setConfirmDiscardDiffCloseOpen(true);
+  const onSecondaryDraftChange = useCallback((dirty: boolean) => {
+    secondaryGuardRef.current.dirty = dirty;
+  }, []);
+  const onSecondaryBusyChange = useCallback((busy: boolean) => {
+    secondaryGuardRef.current.busy = busy;
+    setSecondaryBusy(busy);
+  }, []);
+
+  const commitSecondaryView = useCallback((next: SecondaryModalView) => {
+    if (secondaryGuardRef.current.busy) return;
+    secondaryGuardRef.current.dirty = false;
+    setPendingSecondaryView(null);
+    if (next !== 'automations') {
+      setAutomationsHasUnsavedDraft(false);
+      setPendingAutomationsLeaveTarget(null);
+    }
+    if (next !== 'workflows') {
+      setWorkflowsHasUnsavedDraft(false);
+      setPendingWorkflowsLeaveTarget(null);
+    }
+    // Keep the editor bound to its opening task across workspace/detail refreshes.
+    setPlanTask(next === 'plan' ? activeSelectedTask : null);
+    setSecondaryView(next);
+  }, [activeSelectedTask]);
+
+  const requestSecondaryView = useCallback((next: SecondaryModalView) => {
+    if (
+      secondaryGuardRef.current.busy ||
+      pendingSecondaryView ||
+      pendingAutomationsLeaveTarget ||
+      pendingWorkflowsLeaveTarget ||
+      next === secondaryView
+    ) {
       return;
     }
-    if (secondaryView === 'plan' && planHasUnsavedDraft) {
-      setConfirmDiscardPlanCloseOpen(true);
+    if (secondaryGuardRef.current.dirty) {
+      setPendingSecondaryView({ target: next });
       return;
     }
-    if (secondaryView === 'automations' && automationsHasUnsavedDraft) {
-      setPendingAutomationsLeaveTarget('__close__');
+    if (secondaryView === 'automations' && next !== 'automations' && automationsHasUnsavedDraft) {
+      setPendingAutomationsLeaveTarget(next ?? '__close__');
       return;
     }
-    if (secondaryView === 'workflows' && workflowsHasUnsavedDraft) {
-      setPendingWorkflowsLeaveTarget('__close__');
+    if (secondaryView === 'workflows' && next !== 'workflows' && workflowsHasUnsavedDraft) {
+      setPendingWorkflowsLeaveTarget(next ?? '__close__');
       return;
     }
-    setSecondaryView(null);
+    commitSecondaryView(next);
   }, [
     secondaryView,
-    diffHasUnsavedDraft,
-    planHasUnsavedDraft,
+    pendingSecondaryView,
+    pendingAutomationsLeaveTarget,
+    pendingWorkflowsLeaveTarget,
     automationsHasUnsavedDraft,
     workflowsHasUnsavedDraft,
+    commitSecondaryView,
   ]);
 
-  const requestSwitchSecondaryView = useCallback(
-    (next: SecondaryModalView) => {
-      if (secondaryView === 'automations' && next !== 'automations' && automationsHasUnsavedDraft) {
-        setPendingAutomationsLeaveTarget(next);
-        return;
-      }
-      if (secondaryView === 'workflows' && next !== 'workflows' && workflowsHasUnsavedDraft) {
-        setPendingWorkflowsLeaveTarget(next);
-        return;
-      }
-      setSecondaryView(next);
-    },
-    [secondaryView, automationsHasUnsavedDraft, workflowsHasUnsavedDraft],
-  );
+  const requestCloseSecondaryView = useCallback(() => requestSecondaryView(null), [requestSecondaryView]);
 
   useEffect(() => {
-    if (secondaryView !== 'diff') {
-      setDiffHasUnsavedDraft(false);
-      setConfirmDiscardDiffCloseOpen(false);
-    }
     if (secondaryView !== 'automations') {
       setAutomationsHasUnsavedDraft(false);
       setPendingAutomationsLeaveTarget(null);
@@ -878,7 +942,11 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen, requestCloseSecondaryView]);
 
+  const approvalRefreshSeqRef = useRef(0);
+
   const refreshWorkspace = useCallback(async () => {
+    const approvalRefreshSeq = ++approvalRefreshSeqRef.current;
+    const lifecycleAtStart = new Map(lifecycleChangesRef.current);
     try {
       const [hRes, pRes, tRes, aRes, extRes, mRes, qRes, chRes] = await Promise.all([
         hostsApi.list(),
@@ -892,13 +960,7 @@ export function App() {
       ]);
       setWorkspaceInit('ready');
       setAuthExpiredNotice(false);
-      const mergedTasks =
-        pendingTaskLifecycleRef.current.size > 0
-          ? tRes.items.map((t) => {
-              const override = pendingTaskLifecycleRef.current.get(t.id);
-              return override ? { ...t, lifecycleState: override } : t;
-            })
-          : tRes.items;
+      const mergedTasks = tRes.items.map((t) => reconcileLifecycle(t, lifecycleAtStart.get(t.id)));
       const mergedExts =
         pendingExtLifecycleRef.current.size > 0
           ? extRes.items.map((ext) => {
@@ -909,7 +971,7 @@ export function App() {
       setHosts(hRes.items);
       setProjects(pRes.items);
       setTasks(mergedTasks);
-      setApprovals(aRes.items);
+      if (approvalRefreshSeq === approvalRefreshSeqRef.current) setApprovals(aRes.items);
       setExternalSessions(mergedExts);
       if (mRes) setModelCatalogs(mRes.items);
       if (qRes) setQuotas(qRes.items);
@@ -942,7 +1004,7 @@ export function App() {
       const error = formatUiError(err, '工作区初始化数据加载失败，请检查网络后重试');
       setWorkspaceInit((prev) => prev === 'ready' ? prev : { error });
     }
-  }, [updateSelection]);
+  }, [reconcileLifecycle, updateSelection]);
 
   const scheduleWorkspaceRefresh = useCallback((delayMs = 400) => {
     if (workspaceRefreshTimerRef.current !== null) return;
@@ -972,6 +1034,23 @@ export function App() {
     }, delayMs);
   }, []);
 
+  const scheduleDetailRefresh = useCallback((id: string, delayMs = 600, gapOnly = false) => {
+    const nextFireAt = Date.now() + delayMs;
+    const existing = trailingDetailTargetRef.current;
+    if (trailingDetailTimerRef.current !== null) {
+      if (existing && existing.taskId === id && existing.fireAt <= nextFireAt && (!existing.gapOnly || gapOnly)) return;
+      window.clearTimeout(trailingDetailTimerRef.current);
+    }
+    trailingDetailTargetRef.current = { taskId: id, fireAt: nextFireAt, gapOnly };
+    trailingDetailTimerRef.current = window.setTimeout(() => {
+      trailingDetailTimerRef.current = null;
+      trailingDetailTargetRef.current = null;
+      if (selectedTaskIdRef.current !== id) return;
+      if (gapOnly && !hasLiveGap(taskDetailCacheRef.current.get(id)?.events ?? [])) return;
+      void refreshTaskDetailRef.current(id);
+    }, delayMs);
+  }, []);
+
   const refreshTaskDetail = useCallback(async (id: string | null) => {
     if (trailingDetailTimerRef.current !== null) {
       window.clearTimeout(trailingDetailTimerRef.current);
@@ -979,39 +1058,34 @@ export function App() {
       trailingDetailTargetRef.current = null;
     }
     if (!id) {
-      inFlightDetailRef.current = null;
       setTaskDetail(null);
       setDetailLoading(false);
       return;
     }
-    if (inFlightDetailRef.current?.id === id) {
-      inFlightDetailRef.current.pending = true;
-      return inFlightDetailRef.current.promise;
+    const inFlight = inFlightDetailRef.current.get(id);
+    if (inFlight) {
+      inFlight.pending = true;
+      return inFlight.promise;
     }
 
     if (!taskDetailCacheRef.current.has(id)) {
       setDetailLoading(true);
     }
 
-    const entry: { id: string; promise: Promise<void>; pending: boolean } = {
-      id,
+    const entry = {
       pending: false,
       promise: Promise.resolve(),
     };
     const reqQueueEpoch = queueSyncByTaskRef.current.get(id)?.epoch ?? 0;
     const reqCpEpoch = checkpointEpochByTaskRef.current.get(id) ?? 0;
+    const lifecycleAtStart = lifecycleChangesRef.current.get(id);
     entry.promise = (async () => {
       try {
         const rawDetail = await tasksApi.detail(id);
-        const pendingLc = pendingTaskLifecycleRef.current.get(id);
-        const d = pendingLc
-          ? { ...rawDetail, task: { ...rawDetail.task, lifecycleState: pendingLc } }
-          : rawDetail;
-        const existing =
-          taskDetailRef.current?.task.id === id
-            ? taskDetailRef.current
-            : (taskDetailCacheRef.current.get(id) ?? null);
-        const merged = mergeRefreshedTaskDetail(existing, d);
+        const d = { ...rawDetail, task: reconcileLifecycle(rawDetail.task, lifecycleAtStart) };
+        const existing = taskDetailCacheRef.current.get(id);
+        const buffered = bufferedEventsRef.current.get(id) ?? [];
+        const merged = mergeRefreshedTaskDetail(existing, d, buffered);
         const rawQueueItems = Array.isArray(d.queueItems) ? d.queueItems : [];
         const rawQueueRev = readQueueRevision(d);
         const queueRecon = reconcileQueueDetailSnapshot(
@@ -1023,7 +1097,7 @@ export function App() {
         setQueueSyncRecord(id, queueRecon.record);
         const cpChangedDuringFetch =
           (checkpointEpochByTaskRef.current.get(id) ?? 0) !== reqCpEpoch;
-        const reconciled: TaskDetailResponse = attachQueueRevision(
+        const reconciled = attachQueueRevision(
           {
             ...merged,
             queueItems: queueRecon.items,
@@ -1033,19 +1107,14 @@ export function App() {
           },
           queueRecon.revision,
         );
-        for (const evItem of reconciled.events) {
-          if (evItem.seq > 0) {
-            const seqKey = `${id}::${evItem.sessionId ?? ''}`;
-            const prevMax = lastSeenPosSeqBySessionRef.current.get(seqKey) ?? 0;
-            if (evItem.seq > prevMax) {
-              lastSeenPosSeqBySessionRef.current.set(seqKey, evItem.seq);
-            }
-          }
-        }
+        bufferedEventsRef.current.delete(id);
         cacheTaskDetail(reconciled);
         if (selectedTaskIdRef.current === id) {
           setTaskDetail(reconciled);
           setDetailError(null);
+          if (hasLiveGap(reconciled.events) && !hasLiveGap(existing?.events ?? [])) {
+            scheduleDetailRefresh(id, 1500, true);
+          }
         }
       } catch (err) {
         if (selectedTaskIdRef.current === id) {
@@ -1060,83 +1129,36 @@ export function App() {
         if (selectedTaskIdRef.current === id) {
           setDetailLoading(false);
         }
-        if (inFlightDetailRef.current === entry) {
-          inFlightDetailRef.current = null;
-        }
+        inFlightDetailRef.current.delete(id);
         if (entry.pending && selectedTaskIdRef.current === id) {
-          const fireAt = Date.now() + 220;
-          trailingDetailTargetRef.current = { taskId: id, fireAt };
-          trailingDetailTimerRef.current = window.setTimeout(() => {
-            trailingDetailTimerRef.current = null;
-            trailingDetailTargetRef.current = null;
-            if (selectedTaskIdRef.current === id) {
-              void refreshTaskDetailRef.current(id);
-            }
-          }, 220);
+          scheduleDetailRefresh(id, 220);
         }
       }
     })();
-    inFlightDetailRef.current = entry;
+    inFlightDetailRef.current.set(id, entry);
     return entry.promise;
-  }, [cacheTaskDetail, setQueueSyncRecord, showToast]);
+  }, [cacheTaskDetail, reconcileLifecycle, scheduleDetailRefresh, setQueueSyncRecord, showToast]);
 
   const handlePrependTaskHistory = useCallback(
     (taskId: string, page: TaskHistoryPageResponse) => {
-      const apply = (prev: TaskDetailResponse | null): TaskDetailResponse | null => {
-        if (!prev || prev.task.id !== taskId) return prev;
-        if (page.kind === 'events') {
-          const existingIds = new Set(prev.events.map((e) => e.id));
-          const uniqueOlder = page.events.filter((e) => !existingIds.has(e.id));
-          const nextDetail: TaskDetailResponse = {
-            ...prev,
-            events: uniqueOlder.length > 0 ? [...uniqueOlder, ...prev.events] : prev.events,
-            eventsPagination: {
-              hasMore: page.hasMore,
-              nextCursor: page.nextCursor,
-              totalEvents: Math.max(page.totalEvents, prev.eventsPagination?.totalEvents ?? 0),
-              historyTruncatedByHost: page.historyTruncatedByHost,
-            },
-          };
-          cacheTaskDetail(nextDetail);
-          return nextDetail;
-        }
-        const nextDetail: TaskDetailResponse = {
-          ...prev,
-          eventsPagination: {
-            hasMore: page.hasMore,
-            nextCursor: page.nextCursor,
-            totalEvents: prev.eventsPagination?.totalEvents ?? prev.events.length,
-            historyTruncatedByHost: page.historyTruncatedByHost,
-          },
-        };
-        cacheTaskDetail(nextDetail);
-        return nextDetail;
+      const cached = taskDetailCacheRef.current.get(taskId);
+      if (!cached) return;
+      const existingIds = new Set(cached.events.map((event) => event.id));
+      const older = page.kind === 'events' ? page.events.filter((event) => !existingIds.has(event.id)) : [];
+      const events = older.length ? [...older, ...cached.events] : cached.events;
+      const eventsPagination = {
+        hasMore: page.hasMore,
+        nextCursor: page.nextCursor,
+        totalEvents: page.kind === 'events'
+          ? Math.max(page.totalEvents, cached.eventsPagination?.totalEvents ?? 0)
+          : cached.eventsPagination?.totalEvents ?? cached.events.length,
+        historyTruncatedByHost: page.historyTruncatedByHost,
       };
-      setTaskDetail((prev) => apply(prev));
+      cacheTaskDetail({ ...cached, events, eventsPagination });
+      setTaskDetail((prev) => prev?.task.id === taskId ? { ...prev, events, eventsPagination } : prev);
     },
     [cacheTaskDetail],
   );
-
-  const scheduleDetailRefresh = useCallback((id: string, delayMs = 600) => {
-    const nextFireAt = Date.now() + delayMs;
-    const existing = trailingDetailTargetRef.current;
-    if (trailingDetailTimerRef.current !== null) {
-      if (existing && existing.taskId === id && existing.fireAt <= nextFireAt) {
-        return;
-      }
-      window.clearTimeout(trailingDetailTimerRef.current);
-      trailingDetailTimerRef.current = null;
-      trailingDetailTargetRef.current = null;
-    }
-    trailingDetailTargetRef.current = { taskId: id, fireAt: nextFireAt };
-    trailingDetailTimerRef.current = window.setTimeout(() => {
-      trailingDetailTimerRef.current = null;
-      trailingDetailTargetRef.current = null;
-      if (selectedTaskIdRef.current === id) {
-        void refreshTaskDetailRef.current(id);
-      }
-    }, delayMs);
-  }, []);
 
   const refreshWorkspaceRef = useRef(refreshWorkspace);
   refreshWorkspaceRef.current = refreshWorkspace;
@@ -1339,6 +1361,11 @@ export function App() {
           model?: string;
           effort?: string;
           watchdogEnabled?: boolean;
+          lifecycleState?: TaskItem['lifecycleState'];
+          pinnedAt?: string | null;
+          pinOrder?: number | null;
+          isResident?: boolean;
+          residentKind?: string | null;
           goal?: TaskItem['goal'];
           stagedSwitch?: TaskItem['stagedSwitch'];
           preparedHandoff?: TaskItem['preparedHandoff'];
@@ -1347,22 +1374,8 @@ export function App() {
         const hasStagedSwitchField = Object.prototype.hasOwnProperty.call(p, 'stagedSwitch');
         const hasPreparedHandoffField = Object.prototype.hasOwnProperty.call(p, 'preparedHandoff');
         const hasChannelIdField = Object.prototype.hasOwnProperty.call(p, 'channelId');
-        if (
-          p.taskId &&
-          (typeof p.title === 'string' ||
-            typeof p.description === 'string' ||
-            typeof p.status === 'string' ||
-            typeof p.harness === 'string' ||
-            hasChannelIdField ||
-            typeof p.model === 'string' ||
-            typeof p.effort === 'string' ||
-            typeof p.watchdogEnabled === 'boolean' ||
-            hasGoalField ||
-            hasStagedSwitchField ||
-            hasPreparedHandoffField)
-        ) {
-          const patchTask = (t: TaskItem): TaskItem => ({
-            ...t,
+        if (p.taskId) {
+          applyTaskUpdate(p.taskId, {
             ...(typeof p.title === 'string' ? { title: p.title } : {}),
             ...(typeof p.description === 'string' ? { description: p.description } : {}),
             ...(typeof p.status === 'string' ? { status: p.status } : {}),
@@ -1371,19 +1384,17 @@ export function App() {
             ...(typeof p.model === 'string' ? { model: p.model } : {}),
             ...(typeof p.effort === 'string' ? { effort: p.effort } : {}),
             ...(typeof p.watchdogEnabled === 'boolean' ? { watchdogEnabled: p.watchdogEnabled } : {}),
+            ...(p.lifecycleState === 'active' || p.lifecycleState === 'settled'
+              ? { lifecycleState: p.lifecycleState }
+              : {}),
+            ...(p.pinnedAt === null || typeof p.pinnedAt === 'string' ? { pinnedAt: p.pinnedAt } : {}),
+            ...(p.pinOrder === null || typeof p.pinOrder === 'number' ? { pinOrder: p.pinOrder } : {}),
+            ...(typeof p.isResident === 'boolean' ? { isResident: p.isResident } : {}),
+            ...(p.residentKind === null || typeof p.residentKind === 'string' ? { residentKind: p.residentKind } : {}),
             ...(hasGoalField ? { goal: p.goal ?? null } : {}),
             ...(hasStagedSwitchField ? { stagedSwitch: p.stagedSwitch ?? null } : {}),
             ...(hasPreparedHandoffField ? { preparedHandoff: p.preparedHandoff ?? null } : {}),
           });
-          setTasks((prev) => prev.map((t) => (t.id === p.taskId ? patchTask(t) : t)));
-          setTaskDetail((prev) =>
-            prev && prev.task.id === p.taskId
-              ? {
-                  ...prev,
-                  task: patchTask(prev.task),
-                }
-              : prev,
-          );
         }
         if (
           p.source === 'external_sessions_synced' &&
@@ -1438,9 +1449,7 @@ export function App() {
           }
           setTaskDetail((prev) => {
             if (!prev || prev.task.id !== p.taskId) return prev;
-            const updated = { ...prev, checkpoints: upsertCp(prev.checkpoints) };
-            cacheTaskDetail(updated);
-            return updated;
+            return { ...prev, checkpoints: upsertCp(prev.checkpoints) };
           });
         }
       }
@@ -1460,74 +1469,33 @@ export function App() {
         if (isLifecycleEvent) {
           scheduleWorkspaceRefresh(350);
         }
-        if (ev.taskId && ev.taskId === selectedTaskIdRef.current) {
-          const curDetail = taskDetailRef.current;
-          if (curDetail && curDetail.task.id === ev.taskId && typeof ev.seq === 'number' && ev.eventType) {
-            const seqVal = ev.seq;
-            const eventType = ev.eventType;
-            const payloadObj = ev.payload ?? {};
-            const createdAt = ev.ts ?? new Date().toISOString();
-            const sessionId = ev.sessionId ?? null;
-            let seqGapDetected = false;
-            if (seqVal > 0) {
-              const seqKey = `${ev.taskId}::${sessionId ?? ''}`;
-              let prevMaxPosSeq = lastSeenPosSeqBySessionRef.current.get(seqKey) ?? 0;
-              for (const x of curDetail.events) {
-                if (x.seq > 0 && (!sessionId || !x.sessionId || x.sessionId === sessionId)) {
-                  if (x.seq > prevMaxPosSeq) prevMaxPosSeq = x.seq;
-                }
-              }
-              if (prevMaxPosSeq > 0 && seqVal > prevMaxPosSeq + 1) {
-                seqGapDetected = true;
-              }
-              if (seqVal > prevMaxPosSeq) {
-                lastSeenPosSeqBySessionRef.current.set(seqKey, seqVal);
-              }
-            }
-            setTaskDetail((prev) => {
-              if (!prev || prev.task.id !== ev.taskId) return prev;
-              if (prev.events.some((x) => x.seq === seqVal)) return prev;
-              if (seqVal > 0) {
-                let maxPosSeq = 0;
-                for (const x of prev.events) {
-                  if (x.seq > 0 && (!sessionId || !x.sessionId || x.sessionId === sessionId)) {
-                    if (x.seq > maxPosSeq) maxPosSeq = x.seq;
-                  }
-                }
-                if (seqVal <= maxPosSeq) return prev;
-              }
-              const nextEv = {
-                id: `ws_${seqVal}`,
-                seq: seqVal,
-                sessionId,
-                eventType,
-                payload: payloadObj,
-                createdAt,
-              };
-              const nextEvents = [...prev.events, nextEv];
-              // Keep contiguous trailing positive host seqs in monotonic seq order
-              if (seqVal > 0) {
-                let tailStart = nextEvents.length - 1;
-                while (tailStart > 0 && nextEvents[tailStart - 1].seq > 0) {
-                  tailStart--;
-                }
-                if (nextEvents.length - tailStart > 1) {
-                  const tail = nextEvents.slice(tailStart).sort((a, b) => a.seq - b.seq);
-                  nextEvents.splice(tailStart, tail.length, ...tail);
-                }
-              }
-              const updatedDetail = { ...prev, events: nextEvents };
-              cacheTaskDetail(updatedDetail);
-              return updatedDetail;
-            });
-            if (isLifecycleEvent) {
-              void refreshTaskDetailRef.current(ev.taskId);
-            } else if (seqGapDetected) {
-              scheduleDetailRefresh(ev.taskId, 1500);
-            }
-          } else {
-            void refreshTaskDetailRef.current(ev.taskId);
-          }
+        const id = ev.taskId;
+        if (!id || id !== selectedTaskIdRef.current || typeof ev.seq !== 'number' || !Number.isFinite(ev.seq) || !ev.eventType) return;
+        const sessionId = ev.sessionId ?? null;
+        const frameEvent: TaskEventItem = {
+          id: liveEventId(sessionId, ev.seq),
+          seq: ev.seq,
+          sessionId,
+          eventType: ev.eventType,
+          payload: ev.payload ?? {},
+          createdAt: ev.ts ?? new Date().toISOString(),
+        };
+        // Publish the event set synchronously so a same-tick detail response
+        // sees every frame, even before React commits the batched state updates.
+        const cached = taskDetailCacheRef.current.get(id);
+        const buffered = bufferedEventsRef.current.get(id);
+        const current = cached?.events ?? buffered ?? [];
+        const { events, gap, hydratedIds } = insertLiveEvent(current, frameEvent, cached?.hydratedIds);
+        if (events === current) return;
+        if (cached) {
+          cacheTaskDetail({ ...cached, events, hydratedIds });
+          setTaskDetail((prev) => prev?.task.id === id ? { ...prev, events, hydratedIds } : prev);
+          if (gap) scheduleDetailRefresh(id, 1500, true);
+        } else {
+          bufferedEventsRef.current.set(id, events);
+        }
+        if (isLifecycleEvent || (!cached && !buffered && !inFlightDetailRef.current.has(id))) {
+          void refreshTaskDetailRef.current(id);
         }
       }
     });
@@ -1560,11 +1528,16 @@ export function App() {
     scheduleExternalSessionsRefresh,
     scheduleDetailRefresh,
     cacheTaskDetail,
+    applyTaskUpdate,
     applyAuthoritativeQueueForTask,
   ]);
 
   useEffect(() => {
+    const restored = restoredSelectionRef.current;
+    restoredSelectionRef.current = null;
     if (user && selectedTaskId) {
+      // Rollback already restored the cached detail with the authoritative lifecycle receipt.
+      if (restored === selectionRef.current && taskDetailCacheRef.current.has(selectedTaskId)) return;
       void refreshTaskDetail(selectedTaskId);
     } else if (!selectedTaskId) {
       setTaskDetail(null);
@@ -1589,11 +1562,11 @@ export function App() {
       void tasksApi
         .updateLifecycle(next.id, { markVisited: true })
         .then((updated) => {
-          setTasks((prev) => prev.map((t) => (t.id === updated.id ? { ...t, ...updated } : t)));
+          applyTaskUpdate(updated.id, { lastVisitedAt: updated.lastVisitedAt });
         })
         .catch(() => {});
     }
-  }, []);
+  }, [applyTaskUpdate]);
 
   const handleSelectSession = useCallback(
     (next: WorkbenchSelection) => {
@@ -1786,11 +1759,11 @@ export function App() {
   useEffect(() => {
     const onOpenSubscriptions = () => {
       setSettingsOpen(false);
-      setSecondaryView('subscriptions');
+      requestSecondaryView('subscriptions');
     };
     window.addEventListener('cc-agent:open-subscriptions', onOpenSubscriptions);
     return () => window.removeEventListener('cc-agent:open-subscriptions', onOpenSubscriptions);
-  }, []);
+  }, [requestSecondaryView]);
 
   useEffect(() => {
     if (!user || !deepLinkRef.current) return;
@@ -1804,10 +1777,10 @@ export function App() {
     if (dl.view && !dl.viewConsumed) {
       dl.viewConsumed = true;
       if (dl.view === 'subscriptions') {
-        setSecondaryView('subscriptions');
+        requestSecondaryView('subscriptions');
         urlDirty = true;
       } else if (dl.view === 'usage') {
-        setSecondaryView('usage');
+        requestSecondaryView('usage');
         urlDirty = true;
       } else if (dl.view === 'quotas') {
         openSettingsModal('quotas');
@@ -1817,7 +1790,7 @@ export function App() {
     if (dl.approvalId && !dl.approvalConsumed && approvals.length > 0) {
       const hit = approvals.find((a) => a.id === dl.approvalId);
       dl.approvalConsumed = true;
-      if (hit) setActiveApproval(hit);
+      if (hit) setActiveApprovalId(hit.id);
       urlDirty = true;
     }
     if (dl.feedbackId && !dl.feedbackConsumed) {
@@ -1842,7 +1815,27 @@ export function App() {
         // ignore
       }
     }
-  }, [user, approvals, handleSelectSession, openFeedbackModal]);
+  }, [user, approvals, handleSelectSession, openFeedbackModal, requestSecondaryView]);
+
+  useEffect(() => {
+    if (activeApprovalId && !activeApproval) {
+      setActiveApprovalId(null);
+      showToast('审批已从最新列表移除，请查看会话状态', { tone: 'warning' });
+    }
+  }, [activeApprovalId, activeApproval, showToast]);
+
+  useEffect(() => {
+    if (activeApprovalId || !boardApprovalFallbackRef.current) return;
+    // The sheet restores its trigger unless a refresh removed that action.
+    if (secondaryView === 'board' && document.activeElement === document.body) {
+      const fallback = boardApprovalFallbackRef.current;
+      const target = fallback.isConnected
+        ? fallback
+        : secondaryCardRef.current?.querySelector<HTMLButtonElement>('.v3-modal-close-btn');
+      target?.focus({ preventScroll: true });
+    }
+    boardApprovalFallbackRef.current = null;
+  }, [activeApprovalId, secondaryView]);
 
   // Signal global overlay state so Dharma wooden-fish & HostOfflineNotifications yield to active modals
   const hasGlobalOverlay =
@@ -1878,7 +1871,7 @@ export function App() {
     const d1 = secondaryBackdropRef.current ? attachBackdropTouchLock(secondaryBackdropRef.current) : undefined;
     const d2 = secondaryCardRef.current
       ? attachTouchScrollGuard(secondaryCardRef.current, {
-          verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-kanban-col', '.cc-review-tree'],
+          verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-kanban-col', '.v4-kanban-col-list', '.cc-review-tree'],
           horizontalScrollSelectors: ['.cc-kanban-grid', '.cc-diff-table', '.cc-secondary-tabs', 'pre'],
         })
       : undefined;
@@ -1899,6 +1892,7 @@ export function App() {
     open: Boolean(secondaryView),
     containerRef: secondaryCardRef,
     onClose: requestCloseSecondaryView,
+    canClose: !secondaryBusy,
     handleEscape: false,
   });
 
@@ -2004,29 +1998,96 @@ export function App() {
     }
   }
 
+  async function changeTaskLifecycle(
+    item: UnifiedSessionItem,
+    change: LifecycleChange,
+    undo?: { returnTo?: WorkbenchSelection },
+  ) {
+    const current = unifiedSessionsRef.current.find((s) => s.key === item.key);
+    if (!current) return;
+    const pin = 'pinned' in change;
+    const archiving = !pin && change.lifecycleState === 'settled';
+    if ((item.isResident || current.isResident) && (archiving || (pin && !change.pinned))) {
+      showToast(RESIDENT_LIFECYCLE_REASON, { tone: 'info' });
+      return;
+    }
+
+    const previous: LifecycleFields = pin
+      ? { pinnedAt: current.task?.pinnedAt ?? null, pinOrder: current.task?.pinOrder ?? null }
+      : { lifecycleState: current.lifecycleState };
+    const optimistic: LifecycleFields = pin
+      ? { pinnedAt: change.pinned ? new Date().toISOString() : null, pinOrder: change.pinned ? current.pinOrder : null }
+      : { lifecycleState: change.lifecycleState };
+    const action = pin ? 'pin' : 'settle';
+    const pending = pendingChangesRef.current;
+    pending.set(item.id, { ...pending.get(item.id), [action]: optimistic });
+    applyTaskUpdate(item.id, optimistic);
+
+    const previousSelection = selectionRef.current;
+    const wasSelected = previousSelection.kind === 'task' && previousSelection.id === item.id;
+    const nextSelection = archiving && wasSelected
+      ? pickNextActiveSelection(new Set([item.key]), current.projectId, current.hostId)
+      : undo?.returnTo;
+    if (nextSelection) updateSelection(nextSelection);
+
+    const restoreSelection = () => {
+      if (nextSelection && selectionRef.current === nextSelection) {
+        restoredSelectionRef.current = previousSelection;
+        updateSelection(previousSelection);
+      }
+    };
+    const finish = () => {
+      const changes = pending.get(item.id);
+      if (changes?.[action] !== optimistic) return false;
+      delete changes[action];
+      if (!changes.pin && !changes.settle) pending.delete(item.id);
+      return true;
+    };
+    const verb = pin ? (change.pinned ? '置顶' : '取消置顶') : (archiving ? '归档' : '恢复');
+    let updated: TaskItem;
+    try {
+      updated = await tasksApi.updateLifecycle(item.id, change);
+    } catch (err) {
+      if (!finish()) return;
+      applyTaskUpdate(item.id, previous);
+      restoreSelection();
+      showToast(`${verb}「${current.title}」失败，已恢复原状态：${formatUiError(err)}`, {
+        tone: 'error',
+        actionLabel: '重试',
+        undo: () => void changeTaskLifecycle(item, change, undo),
+      });
+      return;
+    }
+
+    if (!finish()) return;
+    const remaining = pending.get(item.id);
+    applyTaskUpdate(item.id, { ...updated, ...remaining?.pin, ...remaining?.settle });
+    const confirmed = pin
+      ? Boolean(updated.pinnedAt) === change.pinned
+      : updated.lifecycleState === change.lifecycleState;
+    if (!confirmed) {
+      restoreSelection();
+      showToast(
+        updated.isResident ? RESIDENT_LIFECYCLE_REASON : `未能${verb}「${current.title}」，已同步服务端状态`,
+        { tone: 'warning' },
+      );
+      return;
+    }
+    if (nextSelection && selectionRef.current === nextSelection) markThreadVisited(nextSelection);
+    if (!undo) {
+      const reverse: LifecycleChange = pin ? { pinned: current.pinned } : { lifecycleState: current.lifecycleState };
+      const returnTo = archiving && wasSelected ? previousSelection : undefined;
+      showToast(`已${verb}「${updated.title}」${!pin && !archiving ? '到活跃列表' : ''}`, () => {
+        void changeTaskLifecycle(item, reverse, { returnTo });
+      });
+    }
+  }
+
   function handleTogglePin(item: UnifiedSessionItem) {
     const prevPinned = item.pinned;
     const nextPinned = !prevPinned;
     if (item.kind === 'task') {
-      const apply = (val: boolean) => {
-        setTasks((prev) =>
-          prev.map((t) =>
-            t.id === item.id ? { ...t, pinnedAt: val ? new Date().toISOString() : null } : t,
-          ),
-        );
-        void tasksApi.updateLifecycle(item.id, { pinned: val }).catch((err) => {
-          setTasks((prev) =>
-            prev.map((t) =>
-              t.id === item.id ? { ...t, pinnedAt: val ? null : new Date().toISOString() } : t,
-            ),
-          );
-          showToast(`置顶状态同步失败，已恢复原状态：${formatUiError(err)}`, { tone: 'error' });
-        });
-      };
-      apply(nextPinned);
-      showToast(nextPinned ? `已置顶「${item.title}」` : `已取消置顶「${item.title}」`, () =>
-        apply(prevPinned),
-      );
+      void changeTaskLifecycle(item, { pinned: nextPinned });
     } else {
       const applyLocal = (val: boolean) => {
         setLocalPinnedKeys((prev) => {
@@ -2084,54 +2145,7 @@ export function App() {
     const prevSelection = selection;
 
     if (item.kind === 'task') {
-      const applyTaskState = (val: 'active' | 'settled') => {
-        setTasks((prev) => prev.map((t) => (t.id === item.id ? { ...t, lifecycleState: val } : t)));
-        setTaskDetail((prev) =>
-          prev && prev.task.id === item.id
-            ? { ...prev, task: { ...prev.task, lifecycleState: val } }
-            : prev,
-        );
-        const cached = taskDetailCacheRef.current.get(item.id);
-        if (cached) {
-          taskDetailCacheRef.current.set(item.id, {
-            ...cached,
-            task: { ...cached.task, lifecycleState: val },
-          });
-        }
-      };
-      const apply = (val: 'active' | 'settled') => {
-        pendingTaskLifecycleRef.current.set(item.id, val);
-        applyTaskState(val);
-        void tasksApi
-          .updateLifecycle(item.id, { lifecycleState: val })
-          .then(() => {
-            if (pendingTaskLifecycleRef.current.get(item.id) === val) {
-              pendingTaskLifecycleRef.current.delete(item.id);
-            }
-          })
-          .catch(() => {
-            if (pendingTaskLifecycleRef.current.get(item.id) === val) {
-              pendingTaskLifecycleRef.current.delete(item.id);
-              applyTaskState(val === 'settled' ? 'active' : 'settled');
-              showToast('归档状态同步失败，请检查网络连接');
-            }
-          });
-      };
-      apply(nextState);
-      if (nextState === 'settled' && wasSelected) {
-        handleSelectSession(
-          pickNextActiveSelection(new Set([item.key]), item.projectId, item.hostId),
-        );
-      }
-      showToast(
-        nextState === 'settled' ? `已归档「${item.title}」` : `已恢复「${item.title}」到活跃列表`,
-        () => {
-          apply(prevState);
-          if (nextState === 'settled' && wasSelected) {
-            handleSelectSession(prevSelection);
-          }
-        },
-      );
+      void changeTaskLifecycle(item, { lifecycleState: nextState });
     } else {
       const applyLocal = (val: 'active' | 'settled') => {
         pendingExtLifecycleRef.current.set(item.id, val);
@@ -2546,15 +2560,38 @@ export function App() {
     }
   }
 
+  function openBoardApproval(id: string) {
+    const card = document.activeElement?.closest('article');
+    boardApprovalFallbackRef.current = card?.querySelector<HTMLButtonElement>('.v4-kanban-card-open') ?? null;
+    setActiveApprovalId(id);
+  }
+
+  function openApprovalFile(filePath: string, line?: number) {
+    if (!activeApproval || decidingApprovalId === activeApproval.id) return;
+    setActiveApprovalId(null);
+    if (secondaryView === 'board') requestCloseSecondaryView();
+    if (selectedTaskId !== activeApproval.taskId) {
+      handleSelectSession({ kind: 'task', id: activeApproval.taskId });
+    }
+    setWorkspaceCommandReq({ kind: 'open_file', path: filePath, line, seq: Date.now() });
+  }
+
   async function handleDecideApproval(id: string, decision: ApprovalDecisionKind, note?: string) {
     try {
-      await approvalsApi.decide(id, decision, note);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 409) {
+      const res = await approvalsApi.decide(id, decision, note);
+      const status = res?.status;
+      if (status === 'allowed' || status === 'denied') {
+        // Keep the confirmed decision even if the workspace refresh fails.
+        setApprovals((prev) =>
+          prev.map((a) => (a.id === id && a.status === 'pending' ? { ...a, status } : a)),
+        );
+      }
+    } catch (err) {
+      if (isApprovalConflictOrGoneError(err)) {
         await refreshWorkspace();
         if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
       }
-      throw error;
+      throw err;
     }
     await refreshWorkspace();
     if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
@@ -2567,9 +2604,15 @@ export function App() {
     // before the currently paused command resumes—and if this fails, the approval remains pending (no 409 on retry).
     await tasksApi.updateSettings(ap.taskId, { permissionLevel: 'full_auto' });
     try {
-      await approvalsApi.decide(ap.id, 'allow_once');
+      const res = await approvalsApi.decide(ap.id, 'allow_once');
+      const status = res?.status;
+      if (status === 'allowed' || status === 'denied') {
+        setApprovals((prev) =>
+          prev.map((a) => (a.id === ap.id && a.status === 'pending' ? { ...a, status } : a)),
+        );
+      }
     } catch (error) {
-      if (error instanceof ApiError && error.status === 409) {
+      if (isApprovalConflictOrGoneError(error)) {
         await refreshWorkspace();
         if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
         return;
@@ -2591,6 +2634,24 @@ export function App() {
     );
     await refreshWorkspace();
     if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+  }
+
+  async function handleSheetDecision(id: string, decision: ApprovalDecisionKind, note?: string) {
+    setDecidingApprovalId(id);
+    try {
+      await handleDecideApproval(id, decision, note);
+    } finally {
+      setDecidingApprovalId(null);
+    }
+  }
+
+  async function handleSheetAllowAndUpgradeFullAuto(ap: ApprovalItem) {
+    setDecidingApprovalId(ap.id);
+    try {
+      await handleAllowAndUpgradeFullAuto(ap);
+    } finally {
+      setDecidingApprovalId(null);
+    }
   }
 
   function toggleTheme() {
@@ -2628,6 +2689,12 @@ export function App() {
     try {
       await authApi.logout();
       setSettingsOpen(false);
+      setPendingSecondaryView(null);
+      setPendingAutomationsLeaveTarget(null);
+      setAutomationsHasUnsavedDraft(false);
+      setPendingWorkflowsLeaveTarget(null);
+      setWorkflowsHasUnsavedDraft(false);
+      setPlanTask(null);
       setSecondaryView(null);
       setJumpOpen(false);
       setShortcutsHelpOpen(false);
@@ -2636,6 +2703,8 @@ export function App() {
       setWorkspaceInit('loading');
       setHosts([]);
       setTasks([]);
+      setApprovals([]);
+      setActiveApprovalId(null);
       hasAutoSelectedRef.current = false;
     } catch (err) {
       showToast(`退出登录失败：${formatUiError(err)}`, { tone: 'error' });
@@ -2675,10 +2744,10 @@ export function App() {
     );
   }
 
-  const pendingApprovals = approvals.filter((a) => a.status === 'pending');
+  const displayedPlanTask = planTask ?? activeSelectedTask;
 
   return (
-    <>
+    <TimelineHydrationContext.Provider value={taskDetail?.hydratedIds}>
       <AppShell
         sessionsReady={workspaceInit === 'ready'}
         sessionsError={workspaceError}
@@ -2727,7 +2796,7 @@ export function App() {
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onOpenSecondaryView={(v) => {
           if (v === 'automations') setAutomationsInitialTab('schedules');
-          setSecondaryView(v);
+          requestSecondaryView(v);
         }}
         onProbeWs={() => {
           const status = wsRef.current?.probeWithResult() ?? 'disconnected';
@@ -2820,10 +2889,10 @@ export function App() {
             handleSelectSession({ kind: 'task', id: t.id });
           }}
           onTaskCreatedInBackground={handleTasksCreatedInBackground}
-          onOpenDiffReview={() => setSecondaryView('diff')}
-          onOpenPlanApproval={() => setSecondaryView('plan')}
-          onOpenTimeline={() => setSecondaryView('timeline')}
-          onOpenUsageAnalytics={() => setSecondaryView('usage')}
+          onOpenDiffReview={() => requestSecondaryView('diff')}
+          onOpenPlanApproval={() => requestSecondaryView('plan')}
+          onOpenTimeline={() => requestSecondaryView('timeline')}
+          onOpenUsageAnalytics={() => requestSecondaryView('usage')}
           onOpenResidentFeedback={async (feedbackPrompt) => {
             try {
               const trimmed = feedbackPrompt?.trim();
@@ -2913,7 +2982,7 @@ export function App() {
         onOpenShortcutsHelp={() => setShortcutsHelpOpen(true)}
         onOpenSubscriptionBoard={() => {
           setSettingsOpen(false);
-          setSecondaryView('subscriptions');
+          requestSecondaryView('subscriptions');
         }}
         onLogout={handleLogout}
         onToast={showToast}
@@ -2945,7 +3014,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'board'}
                       className={secondaryView === 'board' ? 'active' : ''}
-                      onClick={() => requestSwitchSecondaryView('board')}
+                      onClick={() => requestSecondaryView('board')}
                     >
                       任务看板
                     </button>
@@ -2956,7 +3025,7 @@ export function App() {
                       className={secondaryView === 'automations' ? 'active' : ''}
                       onClick={() => {
                         setAutomationsInitialTab('schedules');
-                        requestSwitchSecondaryView('automations');
+                        requestSecondaryView('automations');
                       }}
                     >
                       定时自动化
@@ -2966,7 +3035,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'workflows'}
                       className={secondaryView === 'workflows' ? 'active' : ''}
-                      onClick={() => requestSwitchSecondaryView('workflows')}
+                      onClick={() => requestSecondaryView('workflows')}
                     >
                       工作流
                     </button>
@@ -2975,7 +3044,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'subscriptions'}
                       className={secondaryView === 'subscriptions' ? 'active' : ''}
-                      onClick={() => requestSwitchSecondaryView('subscriptions')}
+                      onClick={() => requestSecondaryView('subscriptions')}
                     >
                       订阅额度
                     </button>
@@ -2984,7 +3053,7 @@ export function App() {
                       role="tab"
                       aria-selected={secondaryView === 'usage'}
                       className={secondaryView === 'usage' ? 'active' : ''}
-                      onClick={() => requestSwitchSecondaryView('usage')}
+                      onClick={() => requestSecondaryView('usage')}
                     >
                       用量统计
                     </button>
@@ -3004,6 +3073,7 @@ export function App() {
                 className="v3-modal-close-btn"
                 title="关闭 (Esc)"
                 aria-label="关闭"
+                disabled={secondaryBusy}
                 onClick={requestCloseSecondaryView}
               >
                 <CloseIcon size={15} />
@@ -3015,17 +3085,19 @@ export function App() {
                   hosts={hosts}
                   projects={projects}
                   tasks={tasks}
+                  pendingApprovals={pendingApprovals}
+                  onOpenApproval={openBoardApproval}
                   unifiedSessions={unifiedSessions}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                   onOpenExternal={(extId) => {
                     handleSelectSession({ kind: 'external', id: extId });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                   onOpenNewTask={() => {
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                     openNewTaskModal(null);
                   }}
                 />
@@ -3046,7 +3118,7 @@ export function App() {
                   onRefreshChannels={handleRefreshChannels}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                 />
               ) : secondaryView === 'subscriptions' ? (
@@ -3056,9 +3128,9 @@ export function App() {
                   modelChannels={modelChannels}
                   sessionTpsByTaskId={sessionTpsByTaskId}
                   selectedHostId={selectedHostId}
-                  onOpenUsageAnalytics={() => setSecondaryView('usage')}
+                  onOpenUsageAnalytics={() => requestSecondaryView('usage')}
                   onOpenQuotaSettings={() => {
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                     openSettingsModal('quotas');
                   }}
                   onToast={showToast}
@@ -3068,10 +3140,10 @@ export function App() {
                   projects={projects}
                   hosts={hosts}
                   modelChannels={modelChannels}
-                  onOpenSubscriptionBoard={() => setSecondaryView('subscriptions')}
+                  onOpenSubscriptionBoard={() => requestSecondaryView('subscriptions')}
                   onOpenTask={(tid) => {
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                 />
               ) : secondaryView === 'workflows' ? (
@@ -3091,13 +3163,13 @@ export function App() {
                     if (autoJump) {
                       setWorkflowsHasUnsavedDraft(false);
                       handleSelectSession({ kind: 'task', id: taskId });
-                      setSecondaryView(null);
+                      commitSecondaryView(null);
                     }
                   }}
                   onOpenTask={(tid) => {
                     setWorkflowsHasUnsavedDraft(false);
                     handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
+                    commitSecondaryView(null);
                   }}
                 />
               ) : secondaryView === 'diff' && taskDetail ? (
@@ -3105,33 +3177,33 @@ export function App() {
                   task={taskDetail.task}
                   comments={taskDetail.comments}
                   onRefresh={() => refreshTaskDetail(selectedTaskId)}
-                  onBack={() => {
-                    setDiffHasUnsavedDraft(false);
-                    setSecondaryView(null);
-                  }}
-                  onUnsavedDraftChange={setDiffHasUnsavedDraft}
+                  onBack={() => commitSecondaryView(null)}
+                  onUnsavedDraftChange={onSecondaryDraftChange}
                   onAttachToComposer={() => {
-                    setDiffHasUnsavedDraft(false);
-                    setSecondaryView(null);
+                    commitSecondaryView(null);
                     setWorkspaceCommandReq({ kind: 'attach_review_comments', seq: Date.now() });
                   }}
                 />
-              ) : secondaryView === 'plan' && taskDetail ? (
+              ) : secondaryView === 'plan' && displayedPlanTask ? (
                 <PlanApprovalPage
-                  task={taskDetail.task}
+                  task={displayedPlanTask}
                   hosts={hosts}
                   quotas={quotas}
                   modelCatalogs={modelCatalogs}
                   modelChannels={modelChannels}
-                  onDirtyChange={setPlanHasUnsavedDraft}
+                  discardPromptOpen={pendingSecondaryView !== null}
+                  onDirtyChange={onSecondaryDraftChange}
+                  onUnsavedDraftChange={onSecondaryDraftChange}
+                  onBusyChange={onSecondaryBusyChange}
+                  onBack={() => commitSecondaryView(null)}
                   onOpenSubtask={(subId) => {
-                    setPlanHasUnsavedDraft(false);
+                    if (secondaryGuardRef.current.busy) return;
+                    commitSecondaryView(null);
                     handleSelectSession({ kind: 'task', id: subId });
-                    setSecondaryView(null);
                   }}
                   onPlanChanged={async () => {
                     await refreshWorkspace();
-                    await refreshTaskDetail(selectedTaskId);
+                    await refreshTaskDetail(displayedPlanTask.id);
                   }}
                 />
               ) : secondaryView === 'timeline' && taskDetail ? (
@@ -3139,7 +3211,7 @@ export function App() {
                   task={taskDetail.task}
                   onOpenSubtask={(subId) => {
                     handleSelectSession({ kind: 'task', id: subId });
-                    setSecondaryView(null);
+                    requestCloseSecondaryView();
                   }}
                 />
               ) : detailError ? (
@@ -3170,32 +3242,18 @@ export function App() {
       )}
 
       <ConfirmModal
-        open={confirmDiscardDiffCloseOpen}
-        title="放弃未保存的行内批注草稿？"
-        description="您在 Diff 审查页输入的行内批注尚未保存，关闭视图将丢弃当前未保存的草稿内容。"
-        confirmLabel="放弃草稿并关闭"
+        open={pendingSecondaryView !== null}
+        title={secondaryView === 'diff' ? '放弃未保存的行内批注草稿？' : '放弃未保存的计划草稿？'}
+        description={secondaryView === 'diff'
+          ? '您在 Diff 审查页输入的行内批注尚未保存，关闭视图将丢弃当前未保存的草稿内容。'
+          : '计划步骤、前置依赖或退回意见尚未保存，离开当前计划将丢弃这些修改。'}
+        confirmLabel={pendingSecondaryView?.target ? '放弃草稿并切换' : '放弃草稿并关闭'}
         cancelLabel="继续编辑"
         danger
-        onCancel={() => setConfirmDiscardDiffCloseOpen(false)}
+        busy={secondaryBusy}
+        onCancel={() => setPendingSecondaryView(null)}
         onConfirm={() => {
-          setConfirmDiscardDiffCloseOpen(false);
-          setDiffHasUnsavedDraft(false);
-          setSecondaryView(null);
-        }}
-      />
-
-      <ConfirmModal
-        open={confirmDiscardPlanCloseOpen}
-        title="放弃未保存的经理执行计划修改？"
-        description="您在「经理执行计划」中调整了步骤订阅、模型或退回意见但尚未保存，关闭视图将丢弃这些未保存修改。"
-        confirmLabel="放弃修改并关闭"
-        cancelLabel="继续编辑"
-        danger
-        onCancel={() => setConfirmDiscardPlanCloseOpen(false)}
-        onConfirm={() => {
-          setConfirmDiscardPlanCloseOpen(false);
-          setPlanHasUnsavedDraft(false);
-          setSecondaryView(null);
+          if (pendingSecondaryView) commitSecondaryView(pendingSecondaryView.target);
         }}
       />
 
@@ -3211,7 +3269,7 @@ export function App() {
           const target = pendingAutomationsLeaveTarget;
           setPendingAutomationsLeaveTarget(null);
           setAutomationsHasUnsavedDraft(false);
-          setSecondaryView(target === '__close__' ? null : target);
+          commitSecondaryView(target === '__close__' ? null : target);
         }}
       />
 
@@ -3227,7 +3285,7 @@ export function App() {
           const target = pendingWorkflowsLeaveTarget;
           setPendingWorkflowsLeaveTarget(null);
           setWorkflowsHasUnsavedDraft(false);
-          setSecondaryView(target === '__close__' ? null : target);
+          commitSecondaryView(target === '__close__' ? null : target);
         }}
       />
 
@@ -3329,7 +3387,7 @@ export function App() {
         onOpenSettings={() => openSettingsModal('models')}
         onOpenSecondaryView={(v) => {
           if (v === 'automations') setAutomationsInitialTab('schedules');
-          setSecondaryView(v);
+          requestSecondaryView(v);
         }}
         onToggleSidebar={handleToggleSidebar}
         onToggleInspector={() =>
@@ -3361,18 +3419,15 @@ export function App() {
 
       <ApprovalSheet
         approval={activeApproval}
-        onClose={() => setActiveApproval(null)}
-        onDecide={handleDecideApproval}
-        onAllowAndUpgradeFullAuto={handleAllowAndUpgradeFullAuto}
+        onClose={() => setActiveApprovalId((id) => (id === activeApprovalId ? null : id))}
+        onDecide={handleSheetDecision}
+        onAllowAndUpgradeFullAuto={handleSheetAllowAndUpgradeFullAuto}
         canUpgradeToFullAuto={
           activeApproval
             ? tasks.find((t) => t.id === activeApproval.taskId)?.permissionLevel !== 'full_auto'
             : false
         }
-        onOpenFilePath={(filePath, line) => {
-          setActiveApproval(null);
-          setWorkspaceCommandReq({ kind: 'open_file', path: filePath, line, seq: Date.now() });
-        }}
+        onOpenFilePath={decidingApprovalId === activeApprovalId ? undefined : openApprovalFile}
       />
 
       {takeoverConflict && (
@@ -3469,7 +3524,7 @@ export function App() {
         }}
         onOpenSelfOptimizeConsole={() => {
           setAutomationsInitialTab('self_optimize');
-          setSecondaryView('automations');
+          requestSecondaryView('automations');
         }}
         onOpenTask={(tid) => {
           handleSelectSession({ kind: 'task', id: tid });
@@ -3489,6 +3544,6 @@ export function App() {
 
       {/* Queued Toned Undo / Action Toast Host */}
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
-    </>
+    </TimelineHydrationContext.Provider>
   );
 }

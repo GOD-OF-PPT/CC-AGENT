@@ -5,6 +5,7 @@ import { Badge, Button, HarnessBadge, StudioSelect } from '../../components/ui/p
 import { useIsMobileTouch } from '../../lib/mobileTouch';
 import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
+import type { ApprovalItem } from '../approvals/ApprovalSheet';
 import { formatShortTime, type UnifiedSessionItem } from '../workbench/sessionGrouping';
 
 const STANDALONE_HIGHER_OVERLAY_SELECTOR =
@@ -60,6 +61,8 @@ interface KanbanBoardPageProps {
   hosts: HostItem[];
   projects: ProjectItem[];
   tasks: TaskItem[];
+  pendingApprovals?: ApprovalItem[];
+  onOpenApproval?: (approvalId: string) => void;
   unifiedSessions?: UnifiedSessionItem[];
   onOpenTask: (taskId: string) => void;
   onOpenExternal?: (extId: string) => void;
@@ -124,10 +127,76 @@ export const ROLE_META: Record<
   },
 };
 
+function groupTaskBlockers(tasks: TaskItem[], pendingApprovals: ApprovalItem[] = []) {
+  const parentById = new Map<string, string>();
+  const childCounts = new Map<string, number>();
+  const approvalsByTask = new Map<string, ApprovalItem[]>();
+  const blockersByParent = new Map<string, TaskItem[]>();
+  for (const task of tasks) {
+    if (!task.parentTaskId) continue;
+    parentById.set(task.id, task.parentTaskId);
+    childCounts.set(task.parentTaskId, (childCounts.get(task.parentTaskId) ?? 0) + 1);
+  }
+  for (const approval of pendingApprovals) {
+    if (approval.status !== 'pending' || !approval.id?.trim()) continue;
+    const items = approvalsByTask.get(approval.taskId) ?? [];
+    items.push(approval);
+    approvalsByTask.set(approval.taskId, items);
+  }
+
+  // Walk up from each blocker in board order, including ancestors outside the current filters.
+  for (const task of tasks) {
+    if (task.lifecycleState === 'settled') continue;
+    const needsAttention = task.status === 'waiting_approval' || task.status === 'plan_review';
+    if (!needsAttention && !approvalsByTask.has(task.id)) continue;
+    const visited = new Set([task.id]);
+    let parentId = parentById.get(task.id);
+    while (parentId && !visited.has(parentId)) {
+      visited.add(parentId);
+      const blockers = blockersByParent.get(parentId) ?? [];
+      blockers.push(task);
+      blockersByParent.set(parentId, blockers);
+      parentId = parentById.get(parentId);
+    }
+  }
+  return { childCounts, approvalsByTask, blockersByParent };
+}
+
+function ApprovalActions({
+  approvals,
+  onOpenApproval,
+}: {
+  approvals?: ApprovalItem[];
+  onOpenApproval?: (approvalId: string) => void;
+}) {
+  if (!onOpenApproval || !approvals?.length) return null;
+  return approvals.map((approval) => {
+    const label = approval.category === 'user_question' ? '回答提问' : '立即审批';
+    return (
+      <button
+        key={approval.id}
+        type="button"
+        className="v4-kanban-approval"
+        aria-label={`${label} · ${approval.title} · ${approval.id}`}
+        title={approval.title}
+        onClick={(event) => {
+          event.currentTarget.focus({ preventScroll: true });
+          onOpenApproval(approval.id);
+        }}
+      >
+        <strong>{label}</strong>
+        <span>{approval.title}</span>
+      </button>
+    );
+  });
+}
+
 export function KanbanBoardPage({
   hosts,
   projects,
   tasks,
+  pendingApprovals,
+  onOpenApproval,
   unifiedSessions = [],
   onOpenTask,
   onOpenExternal,
@@ -143,6 +212,7 @@ export function KanbanBoardPage({
   const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [expandedExtCols, setExpandedExtCols] = useState<Record<string, boolean>>({});
+  const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
   const [highlightedColKey, setHighlightedColKey] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -255,15 +325,10 @@ export function KanbanBoardPage({
     });
   }, [unifiedSessions, projectFilter, hostFilter, normalizedSearch]);
 
-  const subtaskCountByParent = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const t of tasks) {
-      if (t.parentTaskId) {
-        map.set(t.parentTaskId, (map.get(t.parentTaskId) ?? 0) + 1);
-      }
-    }
-    return map;
-  }, [tasks]);
+  const { childCounts, approvalsByTask, blockersByParent } = useMemo(
+    () => groupTaskBlockers(tasks, pendingApprovals),
+    [tasks, pendingApprovals],
+  );
 
   const columnsWithItems = useMemo(() => {
     return KANBAN_COLUMNS.map((col) => {
@@ -319,16 +384,16 @@ export function KanbanBoardPage({
       return;
     }
     const targetEl = e.target instanceof HTMLElement ? e.target : null;
-    const card = targetEl?.closest<HTMLButtonElement>('.cc-kanban-card');
+    const card = targetEl?.closest<HTMLElement>('.cc-kanban-card');
     if (!card) return;
     const col = card.closest<HTMLElement>('.cc-kanban-col');
     if (!col) return;
 
-    const colCards = Array.from(col.querySelectorAll<HTMLButtonElement>('.cc-kanban-card:not([disabled])'));
+    const colCards = Array.from(col.querySelectorAll<HTMLElement>('.cc-kanban-card:not([disabled])'));
     const cardIdx = colCards.indexOf(card);
     if (cardIdx < 0) return;
 
-    let nextCard: HTMLButtonElement | null = null;
+    let nextCard: HTMLElement | null = null;
     if (e.key === 'ArrowDown') {
       nextCard = colCards[Math.min(cardIdx + 1, colCards.length - 1)] ?? null;
     } else if (e.key === 'ArrowUp') {
@@ -350,7 +415,7 @@ export function KanbanBoardPage({
         const targetCol = nonEmptyCols[nextColIdx];
         if (targetCol && targetCol !== col) {
           const targetCards = Array.from(
-            targetCol.querySelectorAll<HTMLButtonElement>('.cc-kanban-card:not([disabled])'),
+            targetCol.querySelectorAll<HTMLElement>('.cc-kanban-card:not([disabled])'),
           );
           nextCard = targetCards[Math.min(cardIdx, targetCards.length - 1)] ?? null;
         }
@@ -359,7 +424,11 @@ export function KanbanBoardPage({
 
     e.preventDefault();
     if (nextCard && nextCard !== card) {
-      nextCard.focus();
+      const focusTarget =
+        targetEl === card
+          ? nextCard
+          : nextCard.querySelector<HTMLButtonElement>('.v4-kanban-card-open:not([disabled])') ?? nextCard;
+      focusTarget.focus();
       nextCard.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
   }
@@ -616,46 +685,75 @@ export function KanbanBoardPage({
                   <>
                     {colTasks.map((t) => {
                       const roleInfo = t.role ? ROLE_META[t.role] : null;
-                      const childCount = subtaskCountByParent.get(t.id) ?? 0;
+                      const childCount = childCounts.get(t.id) ?? 0;
+                      const blockers = blockersByParent.get(t.id) ?? [];
+                      const expanded = Boolean(expandedParents[t.id]);
                       const displayTitle = t.title.replace(/^\[接管\]\s*/, '');
                       return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          className="cc-kanban-card"
-                          onClick={() => onOpenTask(t.id)}
-                        >
-                          <div className="v4-kanban-card-top">
-                            {roleInfo && (
-                              <span
-                                className={`cc-role-avatar ${roleInfo.className}`}
-                                title={roleInfo.label}
-                                aria-label={roleInfo.label}
-                              >
-                                {roleInfo.short}
+                        <article key={t.id} className="cc-kanban-card" tabIndex={-1}>
+                          <button type="button" className="v4-kanban-card-open" onClick={() => onOpenTask(t.id)}>
+                            <span className="v4-kanban-card-top">
+                              {roleInfo && (
+                                <span
+                                  className={`cc-role-avatar ${roleInfo.className}`}
+                                  title={roleInfo.label}
+                                  aria-label={roleInfo.label}
+                                >
+                                  {roleInfo.short}
+                                </span>
+                              )}
+                              <strong className="v4-kanban-card-title">{displayTitle}</strong>
+                            </span>
+
+                            <span className="v4-kanban-card-tags">
+                              <HarnessBadge kind={t.harness} />
+                              {t.teamTemplateId && <Badge tone="purple">团队</Badge>}
+                              {t.queuedOffline && <Badge tone="amber">离线排队</Badge>}
+                              {childCount > 0 && <Badge tone="blue">{childCount} 子任务</Badge>}
+                              {t.parentTaskId && <Badge>子任务</Badge>}
+                            </span>
+
+                            <span className="v4-kanban-card-foot">
+                              <span className="v4-kanban-card-proj">
+                                {projectNameById.get(t.projectId) || t.projectId}
+                                {hostNameById.get(t.hostId) ? ` · ${hostNameById.get(t.hostId)}` : ''}
                               </span>
-                            )}
-                            <strong className="v4-kanban-card-title">{displayTitle}</strong>
-                          </div>
-
-                          <div className="v4-kanban-card-tags">
-                            <HarnessBadge kind={t.harness} />
-                            {t.teamTemplateId && <Badge tone="purple">团队</Badge>}
-                            {t.queuedOffline && <Badge tone="amber">离线排队</Badge>}
-                            {childCount > 0 && <Badge tone="blue">{childCount} 子任务</Badge>}
-                            {t.parentTaskId && <Badge>子任务</Badge>}
-                          </div>
-
-                          <div className="v4-kanban-card-foot">
-                            <span className="v4-kanban-card-proj">
-                              {projectNameById.get(t.projectId) || t.projectId}
-                              {hostNameById.get(t.hostId) ? ` · ${hostNameById.get(t.hostId)}` : ''}
+                              <span className="v4-kanban-card-branch mono">
+                                {formatShortTime(t.updatedAt)}
+                              </span>
                             </span>
-                            <span className="v4-kanban-card-branch mono">
-                              {formatShortTime(t.updatedAt)}
-                            </span>
-                          </div>
-                        </button>
+                          </button>
+                          <ApprovalActions approvals={approvalsByTask.get(t.id)} onOpenApproval={onOpenApproval} />
+                          {blockers.length > 0 && (
+                            <div className="v4-kanban-blockers">
+                              <strong>阻塞子任务 · {blockers.length}</strong>
+                              {(expanded ? blockers : blockers.slice(0, 2)).map((child) => {
+                                const items = approvalsByTask.get(child.id);
+                                return (
+                                  <div key={child.id} className="v4-kanban-blocker">
+                                    <button type="button" onClick={() => onOpenTask(child.id)}>
+                                      <strong>{child.role ? ROLE_META[child.role].label : '未标角色'}</strong>
+                                      <span>{child.title.replace(/^\[接管\]\s*/, '')}</span>
+                                      {(!items || !onOpenApproval) && (
+                                        <small>{child.status === 'plan_review' ? '计划待确认' : '待审批'}</small>
+                                      )}
+                                    </button>
+                                    <ApprovalActions approvals={items} onOpenApproval={onOpenApproval} />
+                                  </div>
+                                );
+                              })}
+                              {blockers.length > 2 && (
+                                <button
+                                  type="button"
+                                  aria-expanded={expanded}
+                                  onClick={() => setExpandedParents((prev) => ({ ...prev, [t.id]: !expanded }))}
+                                >
+                                  {expanded ? '收起' : `展开其余 ${blockers.length - 2} 项`}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </article>
                       );
                     })}
 

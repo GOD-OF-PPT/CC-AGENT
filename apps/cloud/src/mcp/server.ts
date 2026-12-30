@@ -4,6 +4,7 @@ import {
   createWSFrame,
   HARNESS_KINDS,
   type AttachmentPayload,
+  type CLIProbeInfo,
   type HarnessKind,
   type McpToolCallCommand,
   type McpToolResultPayload,
@@ -17,12 +18,13 @@ import { recordAudit } from '../audit/service.js';
 import type { AutomationMode, AutomationScheduler } from '../automations/routes.js';
 import type { ImageCapabilityService } from '../capabilities/image.js';
 import type { ModelChannelService } from '../channels/service.js';
-import { evaluateSwitchPreflight, normalizeWorkspacePathForCompare } from '../context/preflight.js';
+import { clampEffortForModel, evaluateSwitchPreflight, normalizeWorkspacePathForCompare } from '../context/preflight.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
 import {
   approvals,
   artifacts,
+  automations,
   executorSwitches,
   externalSessions,
   hostEvents,
@@ -63,6 +65,7 @@ import {
   isHarnessInstalledOnHost,
   resolveLiveHarnessModel,
   STANDARD_ROLES,
+  TeamTemplateNotFoundError,
   type StandardRole,
   type TeamService,
 } from '../teams/routes.js';
@@ -120,6 +123,29 @@ export interface McpCallContext {
   sessionId?: string;
   cwd?: string;
   actor?: string;
+}
+
+function requireOwned<T extends { hostId: string }>(hostId: string | undefined, row: T | undefined, kind: string): T {
+  if (!row) throw new Error(`RESOURCE_NOT_FOUND: ${kind} not found`);
+  if (hostId && row.hostId !== hostId) {
+    throw new Error(`HOST_BOUNDARY: ${kind} is not owned by the authenticated host`);
+  }
+  return row;
+}
+
+function assertMcpExecutor(args: { harness?: unknown; model?: unknown }): void {
+  if (args.model != null && (typeof args.model !== 'string' || !args.model.trim())) {
+    throw new Error('MODEL_NOT_FOUND: expected a model ID from list_agents.');
+  }
+  if (args.harness != null && !(HARNESS_KINDS as readonly unknown[]).includes(args.harness)) {
+    throw new Error('RESOURCE_NOT_FOUND: unknown harness. Call list_agents.');
+  }
+}
+
+function publicClis(clis: unknown[]) {
+  return (clis as CLIProbeInfo[])
+    .filter((cli) => cli?.kind)
+    .map(({ kind, installed, version, credentialPresent }) => ({ kind, installed, version, credentialPresent }));
 }
 
 export interface SupervisorToolHandler {
@@ -1231,6 +1257,68 @@ export class McpOrchestrationService {
     }
   }
 
+  private async assertHostScope(
+    hostId: string,
+    tool: string,
+    args: Record<string, unknown>,
+    ctx: McpCallContext,
+    effectiveId?: string,
+  ): Promise<void> {
+    const { db } = this.deps;
+    const id = (key: string) => {
+      const value = args[key];
+      return typeof value === 'string' ? value.trim() : '';
+    };
+    const taskIds = new Set([
+      ctx.taskId, effectiveId, id('parentTaskId'), id('sourceTaskId'), id('fromTaskId'),
+      tool === 'send_session_message' ? '' : id('targetTaskId'),
+    ].filter((value): value is string => Boolean(value)));
+    if (taskIds.size) {
+      const rows = await db.select({ id: tasks.id, hostId: tasks.hostId }).from(tasks)
+        .where(inArray(tasks.id, [...taskIds]));
+      for (const taskId of taskIds) {
+        requireOwned(hostId, rows.find((t) => t.id === taskId), 'Task');
+      }
+    }
+    // Resolve external IDs without taking over a session or cancelling a prior review.
+    const peerId = tool === 'send_session_message' ? id('targetTaskId') : id('reviewerTaskId');
+    const explicitReviewer = tool === 'request_task_acceptance' && !['auto', 'new'].includes(peerId.toLowerCase());
+    if (peerId && (tool === 'send_session_message' || explicitReviewer)) {
+      await this.lookupPeerTarget(peerId, hostId, true);
+    }
+    if (ctx.sessionId) {
+      const [session] = await db.select({ hostId: sessions.hostId }).from(sessions)
+        .where(eq(sessions.id, ctx.sessionId));
+      if (session) requireOwned(hostId, session, 'Session');
+    }
+    if (id('projectId')) {
+      const [project] = await db.select({ hostId: projects.hostId }).from(projects)
+        .where(eq(projects.id, id('projectId')));
+      requireOwned(hostId, project, 'Project');
+    }
+    if (id('hostId') && id('hostId') !== hostId) {
+      const [host] = await db.select({ hostId: hosts.id, revokedAt: hosts.revokedAt }).from(hosts)
+        .where(eq(hosts.id, id('hostId')));
+      requireOwned(hostId, host?.revokedAt ? undefined : host, 'Host');
+    }
+    if (tool === 'delete_schedule' && id('scheduleId')) {
+      const [schedule] = await db.select({ hostId: automations.hostId }).from(automations)
+        .where(eq(automations.id, id('scheduleId')));
+      requireOwned(hostId, schedule, 'Schedule');
+    }
+    if (tool === 'submit_acceptance_verdict' && id('contractId')) {
+      const [contract] = await db.select({ hostId: taskHandoffContracts.hostId }).from(taskHandoffContracts)
+        .where(eq(taskHandoffContracts.id, id('contractId')));
+      requireOwned(hostId, contract, 'Contract');
+    }
+  }
+
+  private assertHostOnline(hostId: string): void {
+    if (!this.deps.hub.isHostOnline(hostId)) {
+      throw new Error('HOST_OFFLINE: target host is offline. Retry when it reconnects.');
+    }
+  }
+
   async callTool(
     toolName: string,
     args: Record<string, unknown>,
@@ -1247,18 +1335,11 @@ export class McpOrchestrationService {
       ctx.taskId ||
       (await this.resolveCallerTaskId(explicitTaskArg || undefined, ctx)) ||
       undefined;
-    if (ctx.hostId && effectiveTaskId) {
-      const [boundTask] = await db
-        .select({ hostId: tasks.hostId })
-        .from(tasks)
-        .where(eq(tasks.id, effectiveTaskId))
-        .limit(1);
-      if (!boundTask) {
-        throw new Error(`Task ${effectiveTaskId} not found`);
-      }
-      if (boundTask.hostId !== ctx.hostId) {
-        throw new Error('Task is not owned by the authenticated host');
-      }
+    if (ctx.hostId) {
+      await this.assertHostScope(ctx.hostId, toolName, args, ctx, effectiveTaskId);
+    }
+    if (toolName === 'dispatch' || toolName === 'create_task') {
+      assertMcpExecutor(args);
     }
     const actor = ctx.actor || 'mcp-orchestrator';
 
@@ -1275,7 +1356,7 @@ export class McpOrchestrationService {
               arch: h.arch,
               online: !h.revokedAt && this.deps.hub.isHostOnline(h.id),
               maxConcurrentTasks: h.maxConcurrentTasks ?? null,
-              clis: h.clisJson,
+              clis: publicClis(h.clisJson),
             })),
         };
       }
@@ -1284,6 +1365,7 @@ export class McpOrchestrationService {
         const [selfTask] = effectiveTaskId
           ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
           : [];
+        if (effectiveTaskId) requireOwned(ctx.hostId, selfTask, 'Task');
         const allHosts = (await db.select().from(hosts).orderBy(desc(hosts.createdAt))).filter(
           (h) => !h.revokedAt,
         );
@@ -1296,233 +1378,17 @@ export class McpOrchestrationService {
           resolvedHostId =
             allHosts.find((h) => this.deps.hub.isHostOnline(h.id))?.id ?? allHosts[0]?.id;
         }
+        const targetHost = allHosts.find((h) => h.id === resolvedHostId);
+        if (resolvedHostId && !targetHost) throw new Error('RESOURCE_NOT_FOUND: Host not found');
         if (resolvedHostId && this.deps.modelService) {
           await this.deps.modelService.ensureOnlineHostsPopulated(resolvedHostId).catch(() => {});
         }
 
         const tplId = typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined;
-        const [catalogRows, quotas, tpl, channels] = await Promise.all([
-          resolvedHostId
-            ? db.select().from(modelCatalogs).where(eq(modelCatalogs.hostId, resolvedHostId))
-            : db.select().from(modelCatalogs),
-          resolvedHostId
-            ? db.select().from(quotaStates).where(eq(quotaStates.hostId, resolvedHostId))
-            : db.select().from(quotaStates),
+        const [{ subscriptions, nativeCatalogs, enrichedCustomChannels, quotas }, tpl] = await Promise.all([
+          this.readAgentCatalogs(targetHost, selfTask),
           this.deps.teamService.getTemplate(tplId),
-          db.select().from(modelChannels).orderBy(asc(modelChannels.sortOrder), asc(modelChannels.createdAt)),
         ]);
-
-        const targetHost =
-          (resolvedHostId ? allHosts.find((h) => h.id === resolvedHostId) : undefined) ?? allHosts[0];
-        const hostClis = Array.isArray(targetHost?.clisJson)
-          ? (targetHost.clisJson as Array<{
-              kind?: string;
-              installed?: boolean;
-              credentialPresent?: boolean;
-              version?: string;
-            }>)
-          : [];
-        const cliByKind = new Map<
-          string,
-          { kind?: string; installed?: boolean; credentialPresent?: boolean; version?: string }
-        >();
-        for (const cli of hostClis) {
-          if (cli?.kind) cliByKind.set(cli.kind.toLowerCase(), cli);
-        }
-
-        const catalogByHarness = new Map<string, ReturnType<typeof deserializeCatalog>>();
-        for (const row of catalogRows) {
-          const parsed = deserializeCatalog(
-            row.hostId,
-            row.harness,
-            Array.isArray(row.modelsJson) ? row.modelsJson : [],
-            row.updatedAt,
-          );
-          const key = row.harness.toLowerCase();
-          if (!catalogByHarness.has(key) || parsed.models.length > (catalogByHarness.get(key)?.models.length ?? 0)) {
-            catalogByHarness.set(key, parsed);
-          }
-        }
-
-        const summarizeQuotas = (rows: Array<typeof quotaStates.$inferSelect>) => {
-          if (rows.length === 0) return { quota: null, account: null };
-          let status: 'normal' | 'warning' | 'exhausted' = 'normal';
-          let maxUsed: number | null = null;
-          let earliestReset: string | null = null;
-          let account: Record<string, unknown> | null = null;
-          for (const q of rows) {
-            if (q.status === 'exhausted') status = 'exhausted';
-            else if (q.status === 'warning' && status !== 'exhausted') status = 'warning';
-            if (typeof q.usedPercent === 'number' && Number.isFinite(q.usedPercent)) {
-              maxUsed = maxUsed === null ? q.usedPercent : Math.max(maxUsed, q.usedPercent);
-            }
-            const rIso = q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt ? String(q.resetAt) : null;
-            if (rIso && (!earliestReset || rIso < earliestReset)) earliestReset = rIso;
-            if (!account) {
-              account = extractSafeQuotaAccountMeta(q.detailJson);
-            }
-          }
-          return {
-            quota: {
-              status,
-              usedPercent: maxUsed,
-              remainingPercent:
-                maxUsed !== null ? Math.max(0, Math.round((100 - maxUsed) * 10) / 10) : null,
-              resetAt: earliestReset,
-            },
-            account,
-          };
-        };
-
-        const nativeCatalogs: Array<Record<string, unknown>> = [];
-        const subscriptions: Array<Record<string, unknown>> = [];
-
-        for (const harness of NATIVE_HARNESSES) {
-          const cat = catalogByHarness.get(harness);
-          const cli = cliByKind.get(harness);
-          const nativeQuotas = quotas.filter(
-            (q) => q.harness.toLowerCase() === harness && !q.modelKey.startsWith('channel:'),
-          );
-          const { quota, account } = summarizeQuotas(nativeQuotas);
-          const installed = cat
-            ? Boolean(cat.installed)
-            : cli
-              ? cli.installed !== false
-              : nativeQuotas.length > 0;
-          const authenticated =
-            cat?.authenticated ?? cli?.credentialPresent ?? (nativeQuotas.length > 0 ? true : undefined);
-          const models =
-            cat && cat.models.length > 0
-              ? cat.models
-              : !cat && installed
-                ? (FALLBACK_CATALOG_MODELS_BY_HARNESS[harness] ?? [])
-                : [];
-          const defaultModel =
-            cat?.defaultModel ??
-            models.find((m) => m.isDefault)?.id ??
-            models[0]?.id ??
-            (installed ? FALLBACK_DEFAULT_MODEL_BY_HARNESS[harness]?.model : null) ??
-            null;
-          const defaultEffort =
-            cat?.defaultEffort ??
-            models.find((m) => m.isDefault)?.defaultEffort ??
-            models[0]?.defaultEffort ??
-            (installed ? FALLBACK_DEFAULT_MODEL_BY_HARNESS[harness]?.effort : null) ??
-            null;
-          const isCurrentSubscription = Boolean(
-            selfTask && !selfTask.channelId && selfTask.harness.toLowerCase() === harness,
-          );
-          const available = installed && quota?.status !== 'exhausted';
-
-          nativeCatalogs.push({
-            harness,
-            installed,
-            authenticated: authenticated ?? null,
-            source: cat?.source ?? (installed ? 'host_probe' : 'not_installed'),
-            defaultModel,
-            defaultEffort,
-            models,
-            ...(cli?.version ? { cliVersion: cli.version } : {}),
-            ...(cat?.probedAt ? { probedAt: cat.probedAt } : {}),
-          });
-
-          if (installed || models.length > 0 || nativeQuotas.length > 0 || isCurrentSubscription) {
-            subscriptions.push({
-              subscriptionId: `native:${harness}`,
-              kind: 'native_subscription',
-              title: NATIVE_SUBSCRIPTION_TITLES[harness] ?? `${harness} 官方订阅`,
-              harness,
-              channelId: null,
-              installed,
-              authenticated: authenticated ?? null,
-              available,
-              isCurrentSubscription,
-              defaultModel,
-              defaultEffort,
-              models,
-              ...(account ? { account } : {}),
-              quota,
-            });
-          }
-        }
-
-        const droidNativeModels = catalogByHarness.get('droid')?.models ?? [];
-        let cachedFactoryFallbackModels: ChannelModelDef[] | null = null;
-        const enrichedCustomChannels: Array<Record<string, unknown>> = [];
-
-        for (const ch of channels.filter((c) => c.enabled)) {
-          const isFactorySub = ch.wireProtocol === 'factory_subscription';
-          const effectiveHarness = (isFactorySub ? 'droid' : ch.carrierHarness) as HarnessKind;
-          let chModels: ChannelModelDef[] = Array.isArray(ch.modelsJson) ? ch.modelsJson : [];
-          if (isFactorySub && chModels.length === 0) {
-            if (droidNativeModels.length > 0) {
-              chModels = droidNativeModels.map((m) => ({
-                id: m.id,
-                displayName: m.displayName,
-                efforts: m.efforts,
-                defaultEffort: m.defaultEffort,
-                supportsImageInput: m.supportsImageInput,
-                isDefault: m.isDefault,
-              }));
-            } else {
-              if (!cachedFactoryFallbackModels) {
-                cachedFactoryFallbackModels = this.deps.channelService
-                  ? await this.deps.channelService.resolveDroidCatalogModels().catch(() => [])
-                  : [];
-              }
-              chModels =
-                cachedFactoryFallbackModels.length > 0
-                  ? cachedFactoryFallbackModels
-                  : (FALLBACK_CATALOG_MODELS_BY_HARNESS.droid ?? []);
-            }
-          }
-          const defaultEntry = chModels.find((m) => m.isDefault) ?? chModels[0];
-          const defaultModel =
-            ch.slotMappingJson?.defaultModel?.trim() || defaultEntry?.id?.trim() || null;
-          const defaultEffort = defaultEntry?.defaultEffort?.trim() || 'high';
-          const chQuotas = quotas.filter((q) => q.modelKey === `channel:${ch.id}`);
-          const { quota, account } = summarizeQuotas(chQuotas);
-          const carrierInstalled = targetHost
-            ? isHarnessInstalledOnHost(targetHost.clisJson, effectiveHarness)
-            : true;
-          const isCurrentSubscription = Boolean(selfTask && selfTask.channelId === ch.id);
-          const available = carrierInstalled && quota?.status !== 'exhausted';
-
-          enrichedCustomChannels.push({
-            id: ch.id,
-            slug: ch.slug,
-            name: ch.name,
-            carrierHarness: effectiveHarness,
-            wireProtocol: ch.wireProtocol,
-            defaultModel,
-            defaultEffort,
-            models: chModels,
-            available,
-            isCurrentSubscription,
-            ...(account ? { account } : {}),
-            quota,
-          });
-
-          subscriptions.push({
-            subscriptionId: `channel:${ch.id}`,
-            kind: isFactorySub ? 'factory_subscription' : 'custom_channel',
-            title: ch.name,
-            slug: ch.slug,
-            harness: effectiveHarness,
-            channelId: ch.id,
-            wireProtocol: ch.wireProtocol,
-            installed: carrierInstalled,
-            authenticated: true,
-            available,
-            isCurrentSubscription,
-            defaultModel,
-            defaultEffort,
-            models: chModels,
-            ...(account ? { account } : {}),
-            quota,
-          });
-        }
-
         return {
           hostId: resolvedHostId ?? null,
           currentSession: selfTask
@@ -1563,13 +1429,14 @@ export class McpOrchestrationService {
         const rawSteps = Array.isArray(args.steps) ? args.steps : [];
         if (rawSteps.length === 0) throw new Error('submit_plan requires at least one step');
         const requireApproval = args.requireApproval !== false;
-        return this.submitPlan(effectiveTaskId, rawSteps as Partial<PlanStepItem>[], requireApproval, actor);
+        return this.submitPlan(effectiveTaskId, rawSteps as Partial<PlanStepItem>[], requireApproval, actor, { hostId: ctx.hostId });
       }
 
       case 'create_task': {
         const [callerTask] = effectiveTaskId
           ? await db.select().from(tasks).where(eq(tasks.id, effectiveTaskId)).limit(1)
           : [];
+        if (effectiveTaskId) requireOwned(ctx.hostId, callerTask, 'Task');
         const projectId =
           (typeof args.projectId === 'string' && args.projectId.trim()) ||
           callerTask?.projectId ||
@@ -1591,7 +1458,8 @@ export class McpOrchestrationService {
           .from(projects)
           .where(eq(projects.id, projectId))
           .limit(1);
-        const targetHostId = targetProject?.hostId ?? callerTask?.hostId ?? ctx.hostId;
+        const targetHostId = requireOwned(ctx.hostId, targetProject, 'Project').hostId;
+        this.assertHostOnline(targetHostId);
 
         const rawMode = (
           typeof args.worktreeMode === 'string'
@@ -1629,7 +1497,15 @@ export class McpOrchestrationService {
           permissionLevelArg = 'full_auto';
         }
 
-        if (channelRef.kind === 'channel') {
+        if (explicitModel) {
+          const selected = await this.resolveMcpModel(
+            targetHostId, channelRef, rawHarness, explicitModel, explicitEffort, callerTask,
+          );
+          harnessArg = selected.harness;
+          channelIdArg = selected.channelId;
+          modelArg = selected.model;
+          effortArg = selected.effort;
+        } else if (channelRef.kind === 'channel') {
           const isFactorySub = channelRef.row.wireProtocol === 'factory_subscription';
           harnessArg = isFactorySub
             ? 'droid'
@@ -1638,11 +1514,7 @@ export class McpOrchestrationService {
               : channelRef.carrierHarness;
           channelIdArg = channelRef.row.id;
           const sameChannel = callerTask?.channelId === channelRef.row.id;
-          modelArg =
-            explicitModel ||
-            (sameChannel ? callerTask?.model : '') ||
-            channelRef.defaultModel ||
-            'default';
+          modelArg = (sameChannel ? callerTask?.model : '') || channelRef.defaultModel || 'default';
           effortArg =
             explicitEffort ||
             (sameChannel ? callerTask?.effort : '') ||
@@ -1652,16 +1524,10 @@ export class McpOrchestrationService {
           const targetHarness = (explicitHarness ?? callerTask?.harness ?? 'codex') as HarnessKind;
           harnessArg = targetHarness;
           if (callerTask && targetHarness === callerTask.harness && channelRef.kind !== 'native') {
-            const switchToNative = await this.shouldSwitchParentChannelToNative(
-              targetHostId,
-              targetHarness,
-              callerTask.channelId,
-              explicitModel,
-            );
-            channelIdArg = switchToNative ? null : (callerTask.channelId ?? null);
-            const reqModel = explicitModel || callerTask.model;
+            channelIdArg = callerTask.channelId ?? null;
+            const reqModel = callerTask.model;
             const reqEffort = explicitEffort || callerTask.effort || 'high';
-            if (!channelIdArg && targetHostId && targetHarness !== 'pty') {
+            if (!channelIdArg && targetHarness !== 'pty') {
               const live = await resolveLiveHarnessModel(
                 db,
                 targetHostId,
@@ -1679,41 +1545,21 @@ export class McpOrchestrationService {
             channelIdArg = null;
             const reqEffort =
               explicitEffort || FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.effort || 'high';
-            if (targetHostId && targetHarness !== 'pty') {
+            if (targetHarness !== 'pty') {
               const live = await resolveLiveHarnessModel(
                 db,
                 targetHostId,
                 targetHarness,
-                explicitModel,
+                '',
                 reqEffort,
               ).catch(() => ({ model: explicitModel, effort: reqEffort }));
               modelArg =
                 live.model || FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.model || 'default';
               effortArg = live.effort || reqEffort;
             } else {
-              modelArg =
-                explicitModel || FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.model || 'default';
+              modelArg = FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.model || 'default';
               effortArg = reqEffort;
             }
-          }
-        } else if (explicitModel) {
-          const inferred = await this.inferSubscriptionFromModel(
-            targetHostId,
-            explicitModel,
-            callerTask ? (callerTask.harness as HarnessKind) : undefined,
-          );
-          if (inferred) {
-            harnessArg = inferred.harness;
-            channelIdArg = inferred.channelId;
-            modelArg = inferred.model;
-            effortArg = explicitEffort || inferred.effort;
-          } else if (callerTask) {
-            harnessArg = callerTask.harness as HarnessKind;
-            channelIdArg = callerTask.channelId ?? null;
-            modelArg = explicitModel;
-            effortArg = explicitEffort || callerTask.effort;
-          } else {
-            modelArg = explicitModel;
           }
         } else if (callerTask && !teamTemplateIdArg) {
           harnessArg = callerTask.harness as HarnessKind;
@@ -1722,6 +1568,7 @@ export class McpOrchestrationService {
           effortArg = explicitEffort || callerTask.effort;
         }
 
+        this.assertHostOnline(targetHostId);
         const created = await this.deps.taskService.createTask({
           projectId,
           title,
@@ -1751,11 +1598,14 @@ export class McpOrchestrationService {
 
       case 'dispatch': {
         const parentTaskId =
-          (typeof args.parentTaskId === 'string' && args.parentTaskId) || effectiveTaskId;
+          (typeof args.parentTaskId === 'string' && args.parentTaskId.trim()) || effectiveTaskId;
         if (!parentTaskId) throw new Error('dispatch requires parentTaskId');
         const role = (typeof args.role === 'string' ? args.role : 'implementer') as StandardRole;
         const title = typeof args.title === 'string' ? args.title : `${role} subtask`;
         const goal = typeof args.goal === 'string' ? args.goal : title;
+        if (args.cwd !== undefined && (typeof args.cwd !== 'string' || !args.cwd.trim())) {
+          throw new Error('WORKSPACE_PATH_FORBIDDEN: expected a non-empty workspace directory');
+        }
         const rawMode = typeof args.worktreeMode === 'string' ? args.worktreeMode.trim() : '';
         const worktreeMode: WorktreeMode | undefined =
           rawMode === 'main_dir' || rawMode === 'worktree' ? rawMode : undefined;
@@ -1767,6 +1617,7 @@ export class McpOrchestrationService {
               : undefined;
         return this.dispatchSubtask({
           parentTaskId,
+          mcp: { hostId: ctx.hostId },
           role,
           title,
           goal,
@@ -1775,7 +1626,7 @@ export class McpOrchestrationService {
           model: typeof args.model === 'string' ? args.model : undefined,
           effort: typeof args.effort === 'string' ? args.effort : undefined,
           worktreeMode,
-          cwd: typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : undefined,
+          cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
           designArtifactId:
             typeof args.designArtifactId === 'string' ? args.designArtifactId : undefined,
           stepNo: typeof args.stepNo === 'number' ? args.stepNo : undefined,
@@ -1874,14 +1725,7 @@ export class McpOrchestrationService {
                 .limit(1);
           extRow = candidates[0];
         }
-        if (!extRow) {
-          throw new Error(
-            `External session not found (${externalSessionIdArg || externalIdArg}); call list_external_sessions to inspect available sessions`,
-          );
-        }
-        if (resolvedHostId && extRow.hostId !== resolvedHostId) {
-          throw new Error('External session belongs to a different host');
-        }
+        extRow = requireOwned(resolvedHostId, extRow, 'External session');
         if (parentTask) {
           const parentRef = (parentTask.sourceRefJson ?? {}) as Record<string, unknown>;
           if (
@@ -2214,7 +2058,7 @@ export class McpOrchestrationService {
       }
 
       case 'wait_result': {
-        const targetId = typeof args.taskId === 'string' ? args.taskId : effectiveTaskId;
+        const targetId = effectiveTaskId;
         if (!targetId) throw new Error('wait_result requires taskId');
         const timeoutMs = Math.max(100, Math.min(Number(args.timeoutMs ?? 2000), 10_000));
         const deadline = Date.now() + timeoutMs;
@@ -2240,14 +2084,14 @@ export class McpOrchestrationService {
       }
 
       case 'get_diff': {
-        const targetId = typeof args.taskId === 'string' ? args.taskId : effectiveTaskId;
+        const targetId = effectiveTaskId;
         if (!targetId) throw new Error('get_diff requires taskId');
         const diff = await this.deps.taskService.getTaskDiff(targetId);
         return { taskId: targetId, ...diff };
       }
 
       case 'get_artifact': {
-        const targetId = typeof args.taskId === 'string' ? args.taskId : effectiveTaskId;
+        const targetId = effectiveTaskId;
         const name = typeof args.name === 'string' ? args.name : '';
         if (!targetId || !name) throw new Error('get_artifact requires taskId and name');
         const [task] = await db.select().from(tasks).where(eq(tasks.id, targetId)).limit(1);
@@ -2419,8 +2263,10 @@ export class McpOrchestrationService {
           targetTaskId: filterTarget,
           projectId: filterProject,
         });
+        const items = ctx.hostId ? listed.items.filter((a) => a.hostId === ctx.hostId) : listed.items;
+        const visibleIds = new Set(items.map((a) => a.id));
         return {
-          items: listed.items.map((a) => ({
+          items: items.map((a) => ({
             id: a.id,
             name: a.name,
             mode: a.mode,
@@ -2434,7 +2280,7 @@ export class McpOrchestrationService {
             enabled: a.enabled,
             lastRunAt: a.lastRunAt instanceof Date ? a.lastRunAt.toISOString() : a.lastRunAt,
           })),
-          recentRuns: listed.recentRuns.slice(0, 20).map((r) => ({
+          recentRuns: listed.recentRuns.filter((r) => !ctx.hostId || visibleIds.has(r.automationId)).slice(0, 20).map((r) => ({
             id: r.id,
             automationId: r.automationId,
             taskId: r.taskId,
@@ -2494,6 +2340,7 @@ export class McpOrchestrationService {
           null;
         return this.sendPeerSessionMessage({
           fromTaskId,
+          hostId: ctx.hostId,
           fromSessionId: ctx.sessionId ?? null,
           targetTaskOrExtId: targetTaskId,
           message,
@@ -2969,6 +2816,8 @@ export class McpOrchestrationService {
           learningItemIds,
           limit,
           actor,
+          sourceTaskId: effectiveTaskId ?? null,
+          sourceSessionId: ctx.sessionId ?? null,
         });
         return res as unknown as Record<string, unknown>;
       }
@@ -2991,6 +2840,278 @@ export class McpOrchestrationService {
       default:
         throw new Error(`Unknown MCP tool: ${toolName}`);
     }
+  }
+
+  private async readAgentCatalogs(targetHost: typeof hosts.$inferSelect | undefined, selfTask?: TaskRow) {
+    const { db } = this.deps;
+    const resolvedHostId = targetHost?.id;
+    const [catalogRows, quotas, channels] = await Promise.all([
+      resolvedHostId
+        ? db.select().from(modelCatalogs).where(eq(modelCatalogs.hostId, resolvedHostId))
+        : db.select().from(modelCatalogs),
+      resolvedHostId
+        ? db.select().from(quotaStates).where(eq(quotaStates.hostId, resolvedHostId))
+        : db.select().from(quotaStates),
+      db.select().from(modelChannels).orderBy(asc(modelChannels.sortOrder), asc(modelChannels.createdAt)),
+    ]);
+
+    const hostClis = publicClis(targetHost?.clisJson ?? []);
+    const cliByKind = new Map<
+      string,
+      { kind?: string; installed?: boolean; credentialPresent?: boolean; version?: string }
+    >();
+    for (const cli of hostClis) {
+      if (cli?.kind) cliByKind.set(cli.kind.toLowerCase(), cli);
+    }
+
+    const catalogByHarness = new Map<string, ReturnType<typeof deserializeCatalog>>();
+    for (const row of catalogRows) {
+      const parsed = deserializeCatalog(
+        row.hostId,
+        row.harness,
+        Array.isArray(row.modelsJson) ? row.modelsJson : [],
+        row.updatedAt,
+      );
+      const key = row.harness.toLowerCase();
+      if (!catalogByHarness.has(key) || parsed.models.length > (catalogByHarness.get(key)?.models.length ?? 0)) {
+        catalogByHarness.set(key, parsed);
+      }
+    }
+
+    const summarizeQuotas = (rows: Array<typeof quotaStates.$inferSelect>) => {
+      if (rows.length === 0) return { quota: null, account: null };
+      let status: 'normal' | 'warning' | 'exhausted' = 'normal';
+      let maxUsed: number | null = null;
+      let earliestReset: string | null = null;
+      let account: Record<string, unknown> | null = null;
+      for (const q of rows) {
+        if (q.status === 'exhausted') status = 'exhausted';
+        else if (q.status === 'warning' && status !== 'exhausted') status = 'warning';
+        if (typeof q.usedPercent === 'number' && Number.isFinite(q.usedPercent)) {
+          maxUsed = maxUsed === null ? q.usedPercent : Math.max(maxUsed, q.usedPercent);
+        }
+        const rIso = q.resetAt instanceof Date ? q.resetAt.toISOString() : q.resetAt ? String(q.resetAt) : null;
+        if (rIso && (!earliestReset || rIso < earliestReset)) earliestReset = rIso;
+        if (!account) {
+          account = extractSafeQuotaAccountMeta(q.detailJson);
+        }
+      }
+      return {
+        quota: {
+          status,
+          usedPercent: maxUsed,
+          remainingPercent:
+            maxUsed !== null ? Math.max(0, Math.round((100 - maxUsed) * 10) / 10) : null,
+          resetAt: earliestReset,
+        },
+        account,
+      };
+    };
+
+    const nativeCatalogs: Array<Record<string, unknown>> = [];
+    const subscriptions: Array<Record<string, unknown> & {
+      harness: HarnessKind;
+      channelId: string | null;
+      models: ChannelModelDef[];
+      defaultModel: string | null;
+      defaultEffort: string | null;
+      available: boolean;
+    }> = [];
+
+    for (const harness of NATIVE_HARNESSES) {
+      const cat = catalogByHarness.get(harness);
+      const cli = cliByKind.get(harness);
+      const nativeQuotas = quotas.filter(
+        (q) => q.harness.toLowerCase() === harness && !q.modelKey.startsWith('channel:'),
+      );
+      const { quota, account } = summarizeQuotas(nativeQuotas);
+      const installed = cat
+        ? Boolean(cat.installed)
+        : cli
+          ? cli.installed !== false
+          : nativeQuotas.length > 0;
+      const authenticated =
+        cat?.authenticated ?? cli?.credentialPresent ?? (nativeQuotas.length > 0 ? true : undefined);
+      const models =
+        cat && cat.models.length > 0
+          ? cat.models
+          : !cat && installed
+            ? (FALLBACK_CATALOG_MODELS_BY_HARNESS[harness] ?? [])
+            : [];
+      const defaultModel =
+        cat?.defaultModel ??
+        models.find((m) => m.isDefault)?.id ??
+        models[0]?.id ??
+        (installed ? FALLBACK_DEFAULT_MODEL_BY_HARNESS[harness]?.model : null) ??
+        null;
+      const defaultEffort =
+        cat?.defaultEffort ??
+        models.find((m) => m.isDefault)?.defaultEffort ??
+        models[0]?.defaultEffort ??
+        (installed ? FALLBACK_DEFAULT_MODEL_BY_HARNESS[harness]?.effort : null) ??
+        null;
+      const isCurrentSubscription = Boolean(
+        selfTask && !selfTask.channelId && selfTask.harness.toLowerCase() === harness,
+      );
+      const available = installed && quota?.status !== 'exhausted';
+
+      nativeCatalogs.push({
+        harness,
+        installed,
+        authenticated: authenticated ?? null,
+        source: cat?.source ?? (installed ? 'host_probe' : 'not_installed'),
+        defaultModel,
+        defaultEffort,
+        models,
+        ...(cli?.version ? { cliVersion: cli.version } : {}),
+        ...(cat?.probedAt ? { probedAt: cat.probedAt } : {}),
+      });
+
+      if (installed || models.length > 0 || nativeQuotas.length > 0 || isCurrentSubscription) {
+        subscriptions.push({
+          subscriptionId: `native:${harness}`,
+          kind: 'native_subscription',
+          title: NATIVE_SUBSCRIPTION_TITLES[harness] ?? `${harness} 官方订阅`,
+          harness,
+          channelId: null,
+          installed,
+          authenticated: authenticated ?? null,
+          available,
+          isCurrentSubscription,
+          defaultModel,
+          defaultEffort,
+          models,
+          ...(account ? { account } : {}),
+          quota,
+        });
+      }
+    }
+
+    const droidNativeModels = catalogByHarness.get('droid')?.models ?? [];
+    let cachedFactoryFallbackModels: ChannelModelDef[] | null = null;
+    const enrichedCustomChannels: Array<Record<string, unknown>> = [];
+
+    for (const ch of channels.filter((c) => c.enabled)) {
+      const isFactorySub = ch.wireProtocol === 'factory_subscription';
+      const effectiveHarness = (isFactorySub ? 'droid' : ch.carrierHarness) as HarnessKind;
+      let chModels: ChannelModelDef[] = Array.isArray(ch.modelsJson) ? ch.modelsJson : [];
+      if (isFactorySub && chModels.length === 0) {
+        if (droidNativeModels.length > 0) {
+          chModels = droidNativeModels.map((m) => ({
+            id: m.id,
+            displayName: m.displayName,
+            efforts: m.efforts,
+            defaultEffort: m.defaultEffort,
+            supportsImageInput: m.supportsImageInput,
+            isDefault: m.isDefault,
+          }));
+        } else {
+          if (!cachedFactoryFallbackModels) {
+            cachedFactoryFallbackModels = this.deps.channelService
+              ? await this.deps.channelService.resolveDroidCatalogModels().catch(() => [])
+              : [];
+          }
+          chModels =
+            cachedFactoryFallbackModels.length > 0
+              ? cachedFactoryFallbackModels
+              : (FALLBACK_CATALOG_MODELS_BY_HARNESS.droid ?? []);
+        }
+      }
+      chModels = chModels.filter((m) => typeof m?.id === 'string').map((m) => ({
+        id: m.id, displayName: m.displayName, efforts: m.efforts, defaultEffort: m.defaultEffort,
+        supportsImageInput: m.supportsImageInput, isDefault: m.isDefault,
+        contextWindowTokens: m.contextWindowTokens, inputPricePer1M: m.inputPricePer1M,
+        outputPricePer1M: m.outputPricePer1M,
+      }));
+      const defaultEntry = chModels.find((m) => m.isDefault) ?? chModels[0];
+      const defaultModel =
+        ch.slotMappingJson?.defaultModel?.trim() || defaultEntry?.id?.trim() || null;
+      const defaultEffort = defaultEntry?.defaultEffort?.trim() || 'high';
+      const chQuotas = quotas.filter((q) => q.modelKey === `channel:${ch.id}`);
+      const { quota, account } = summarizeQuotas(chQuotas);
+      const carrierInstalled = targetHost
+        ? isHarnessInstalledOnHost(targetHost.clisJson, effectiveHarness)
+        : true;
+      const isCurrentSubscription = Boolean(selfTask && selfTask.channelId === ch.id);
+      const available = carrierInstalled && quota?.status !== 'exhausted';
+
+      enrichedCustomChannels.push({
+        id: ch.id,
+        slug: ch.slug,
+        name: ch.name,
+        carrierHarness: effectiveHarness,
+        wireProtocol: ch.wireProtocol,
+        defaultModel,
+        defaultEffort,
+        models: chModels,
+        available,
+        isCurrentSubscription,
+        ...(account ? { account } : {}),
+        quota,
+      });
+
+      subscriptions.push({
+        subscriptionId: `channel:${ch.id}`,
+        kind: isFactorySub ? 'factory_subscription' : 'custom_channel',
+        title: ch.name,
+        slug: ch.slug,
+        harness: effectiveHarness,
+        channelId: ch.id,
+        wireProtocol: ch.wireProtocol,
+        installed: carrierInstalled,
+        authenticated: true,
+        available,
+        isCurrentSubscription,
+        defaultModel,
+        defaultEffort,
+        models: chModels,
+        ...(account ? { account } : {}),
+        quota,
+      });
+    }
+
+    return { subscriptions, nativeCatalogs, enrichedCustomChannels, quotas };
+  }
+
+  private async resolveMcpModel(
+    hostId: string,
+    channel: ResolvedChannelRef,
+    harness: HarnessKind | undefined,
+    model: string,
+    effort: string,
+    source?: TaskRow,
+  ) {
+    const [host] = await this.deps.db.select().from(hosts).where(eq(hosts.id, hostId));
+    if (!host || host.revokedAt) throw new Error('RESOURCE_NOT_FOUND: Host not found');
+    const { subscriptions } = await this.readAgentCatalogs(host);
+    const matches = subscriptions.filter((s) => s.models.some((entry) => entry.id === model));
+    const native = matches.filter((s) => !s.channelId);
+    let selected: (typeof subscriptions)[number] | undefined;
+    if (channel.kind === 'channel') {
+      const canOverride = harness && channel.row.wireProtocol !== 'factory_subscription' &&
+        SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness);
+      selected = matches.find((s) => s.channelId === channel.row.id && (!harness || s.harness === harness || canOverride));
+    } else if (channel.kind === 'native') {
+      const target = channel.nativeHarness ?? harness ?? source?.harness ?? 'codex';
+      selected = native.find((s) => s.harness === target && (!harness || harness === target));
+    } else if (harness) {
+      selected = matches.find((s) => s.harness === harness && s.channelId === source?.channelId)
+        ?? native.find((s) => s.harness === harness);
+    } else {
+      const candidates = [...native, ...matches.filter((s) => s.channelId)];
+      selected = native.find((s) => s.available && s.harness === source?.harness)
+        ?? candidates.find((s) => s.available) ?? candidates[0];
+    }
+    if (!selected) {
+      throw new Error('MODEL_NOT_FOUND: model ID is absent from the target subscription. Call list_agents.');
+    }
+    const entry = selected.models.find((m) => m.id === model)!;
+    return {
+      harness: harness ?? selected.harness,
+      channelId: selected.channelId,
+      model,
+      effort: clampEffortForModel(effort, entry.efforts, entry.defaultEffort ?? selected.defaultEffort ?? 'high'),
+    };
   }
 
   private async isParentCrossHarnessSwitched(
@@ -3042,7 +3163,7 @@ export class McpOrchestrationService {
       if ((HARNESS_KINDS as readonly string[]).includes(suffix) && suffix !== 'pty') {
         return { kind: 'native', nativeHarness: suffix as HarnessKind };
       }
-      return { kind: 'native' };
+      throw new Error('RESOURCE_NOT_FOUND: unknown native subscription. Call list_agents.');
     }
 
     const lookupKey = low.startsWith('channel:') ? raw.slice('channel:'.length).trim() : raw;
@@ -3319,6 +3440,7 @@ export class McpOrchestrationService {
       channelId?: string | null;
       model?: string;
       effort?: string;
+      mcp?: boolean;
     },
   ): Promise<{
     harness: HarnessKind;
@@ -3327,25 +3449,36 @@ export class McpOrchestrationService {
     effort: string;
     permissionLevel: PermissionLevel;
     originHarness: string | null;
+    teamTemplateId: string | null;
   }> {
-    const roleResolved = await this.deps.teamService.resolveRoleExecutor(
-      parent.hostId,
-      parent.teamTemplateId,
-      role,
-    );
+    const templateRef = parent.teamTemplateId?.trim();
+    const archived = parent.sourceRefJson?.archivedTeamTemplate as { id?: string } | undefined;
+    const template = !templateRef && archived ? null : await this.deps.teamService.getTemplate(templateRef);
+    const missingId = template ? null : templateRef || archived?.id;
+    const roleResolved = missingId
+      ? null
+      : await this.deps.teamService.resolveTemplateRole(parent.hostId, template, role);
     const sw = await this.isParentCrossHarnessSwitched(parent);
+    const context = { originHarness: sw.originHarness, teamTemplateId: templateRef ? template?.id ?? null : null };
     const inheritedFullAuto = parent.permissionLevel === 'full_auto' && role !== 'supervisor';
     const defaultPerm: PermissionLevel = inheritedFullAuto
       ? 'full_auto'
       : role === 'reviewer' || role === 'supervisor'
         ? 'read_only'
-        : (roleResolved.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
+        : (roleResolved?.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
 
     const channelRef = await this.resolveChannelReference(explicit.channelId);
     const explicitHarness =
       explicit.harness ?? (channelRef.kind === 'native' ? channelRef.nativeHarness : undefined);
     const explicitModel = explicit.model?.trim() || '';
     const explicitEffort = explicit.effort?.trim() || '';
+
+    if ((explicit.mcp || missingId) && explicitModel) {
+      const selected = await this.resolveMcpModel(
+        parent.hostId, channelRef, explicit.harness, explicitModel, explicitEffort, parent,
+      );
+      return { ...selected, permissionLevel: defaultPerm, ...context };
+    }
 
     // Branch 1: Explicit target subscription/custom channel (never clobbered by parent.channelId!)
     if (channelRef.kind === 'channel') {
@@ -3365,7 +3498,7 @@ export class McpOrchestrationService {
         explicitEffort ||
         (sameChannel ? parent.effort : '') ||
         channelRef.defaultEffort ||
-        roleResolved.effort ||
+        roleResolved?.effort ||
         'high';
       return {
         harness: chosenHarness,
@@ -3373,12 +3506,12 @@ export class McpOrchestrationService {
         model: chosenModel,
         effort: chosenEffort,
         permissionLevel: defaultPerm,
-        originHarness: sw.originHarness,
+        ...context,
       };
     }
 
     // Branch 2: Explicit harness or explicit native channel
-    if (explicitHarness !== undefined || channelRef.kind === 'native') {
+    if (explicitHarness !== undefined || (channelRef.kind === 'native' && roleResolved)) {
       const targetHarness = (explicitHarness ?? parent.harness) as HarnessKind;
       if (targetHarness === parent.harness && channelRef.kind !== 'native') {
         const switchToNative = await this.shouldSwitchParentChannelToNative(
@@ -3406,13 +3539,13 @@ export class McpOrchestrationService {
           model: live.model,
           effort: live.effort,
           permissionLevel: defaultPerm,
-          originHarness: sw.originHarness,
+          ...context,
         };
       }
 
       const reqEffort =
         explicitEffort ||
-        (roleResolved.harness === targetHarness ? roleResolved.effort : '') ||
+        (roleResolved?.harness === targetHarness ? roleResolved.effort : '') ||
         FALLBACK_DEFAULT_MODEL_BY_HARNESS[targetHarness]?.effort ||
         'high';
       const live =
@@ -3426,7 +3559,7 @@ export class McpOrchestrationService {
               reqEffort,
             ).catch(() => ({ model: explicitModel, effort: reqEffort }));
       const roleFallbackModel =
-        roleResolved.harness === targetHarness && !roleResolved.channelId ? roleResolved.model : '';
+        roleResolved?.harness === targetHarness && !roleResolved.channelId ? roleResolved.model : '';
       return {
         harness: targetHarness,
         channelId: null,
@@ -3437,7 +3570,7 @@ export class McpOrchestrationService {
           'default',
         effort: live.effort || reqEffort,
         permissionLevel: defaultPerm,
-        originHarness: sw.originHarness,
+        ...context,
       };
     }
 
@@ -3455,12 +3588,13 @@ export class McpOrchestrationService {
           model: inferred.model,
           effort: explicitEffort || inferred.effort,
           permissionLevel: defaultPerm,
-          originHarness: sw.originHarness,
+          ...context,
         };
       }
     }
 
     // Branch 4: Pure role/switched-parent inheritance (preserves existing cross-harness boundaries)
+    if (!roleResolved) throw new TeamTemplateNotFoundError(missingId!);
     if (sw.switched) {
       const inheritedHarness = parent.harness as HarnessKind;
       const inheritedChannelId = parent.channelId ?? null;
@@ -3482,7 +3616,7 @@ export class McpOrchestrationService {
         model: live.model,
         effort: live.effort,
         permissionLevel: defaultPerm,
-        originHarness: sw.originHarness,
+        ...context,
       };
     }
 
@@ -3492,7 +3626,7 @@ export class McpOrchestrationService {
       model: explicitModel || roleResolved.model,
       effort: explicitEffort || roleResolved.effort,
       permissionLevel: inheritedFullAuto ? 'full_auto' : roleResolved.permissionLevel,
-      originHarness: sw.originHarness,
+      ...context,
     };
   }
 
@@ -3544,14 +3678,17 @@ export class McpOrchestrationService {
     rawSteps: Partial<PlanStepItem>[],
     requireApproval = true,
     actor = 'orchestrator',
+    mcp?: { hostId?: string },
   ): Promise<Record<string, unknown>> {
     const { db } = this.deps;
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-    if (!task) throw new Error('Task not found');
+    const [row] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    const task = requireOwned(mcp?.hostId, row, 'Task');
+    if (mcp && !requireApproval) this.assertHostOnline(task.hostId);
 
     const normalized: PlanStepItem[] = [];
     for (let i = 0; i < rawSteps.length; i++) {
       const s = rawSteps[i] ?? {};
+      if (mcp) assertMcpExecutor(s);
       const role = (STANDARD_ROLES.includes(s.role as StandardRole)
         ? s.role
         : 'implementer') as StandardRole;
@@ -3560,6 +3697,7 @@ export class McpOrchestrationService {
         channelId: s.channelId,
         model: s.model,
         effort: s.effort,
+        mcp: Boolean(mcp),
       });
       normalized.push({
         stepNo: typeof s.stepNo === 'number' && s.stepNo > 0 ? Math.floor(s.stepNo) : i + 1,
@@ -3584,6 +3722,7 @@ export class McpOrchestrationService {
     const initialStatus = requireApproval ? 'pending_review' : 'approved';
 
     const [existing] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1);
+    if (mcp && !requireApproval) this.assertHostOnline(task.hostId);
     if (existing) {
       await db
         .update(taskPlans)
@@ -3654,7 +3793,7 @@ export class McpOrchestrationService {
       };
     }
 
-    const approvedRes = await this.approvePlan(taskId, actor);
+    const approvedRes = await this.approvePlan(taskId, actor, undefined, undefined, mcp);
     return approvedRes;
   }
 
@@ -3736,6 +3875,7 @@ export class McpOrchestrationService {
     actor: string,
     ip?: string,
     userAgent?: string,
+    mcp?: { hostId?: string },
   ): Promise<Record<string, unknown>> {
     const { db } = this.deps;
     const [[task], [plan]] = await Promise.all([
@@ -3761,6 +3901,7 @@ export class McpOrchestrationService {
       if ((step.status ?? 'pending') === 'pending' && step.dependsOn.length === 0) {
         const res = await this.dispatchSubtask({
           parentTaskId: taskId,
+          mcp,
           role: step.role,
           title: step.title,
           goal: step.goal,
@@ -3886,6 +4027,7 @@ export class McpOrchestrationService {
    */
   async dispatchSubtask(opts: {
     parentTaskId: string;
+    mcp?: { hostId?: string };
     role: StandardRole;
     title: string;
     goal: string;
@@ -3900,28 +4042,31 @@ export class McpOrchestrationService {
     actor: string;
   }): Promise<Record<string, unknown>> {
     const { db } = this.deps;
-    const [parent] = await db.select().from(tasks).where(eq(tasks.id, opts.parentTaskId)).limit(1);
-    if (!parent) throw new Error(`Parent task ${opts.parentTaskId} not found`);
-    const [proj] = await db.select().from(projects).where(eq(projects.id, parent.projectId)).limit(1);
-    if (!proj) throw new Error('Project not found');
+    const [parentRow] = await db.select().from(tasks).where(eq(tasks.id, opts.parentTaskId)).limit(1);
+    const parent = requireOwned(opts.mcp?.hostId, parentRow, 'Parent task');
+    const [projectRow] = await db.select().from(projects).where(eq(projects.id, parent.projectId)).limit(1);
+    const proj = requireOwned(parent.hostId, projectRow, 'Project');
+    if (opts.mcp) this.assertHostOnline(proj.hostId);
 
     const resolved = await this.resolveChildExecutor(parent, opts.role, {
       harness: opts.harness,
       channelId: opts.channelId,
       model: opts.model,
       effort: opts.effort,
+      mcp: Boolean(opts.mcp),
     });
     const chosenHarness = resolved.harness;
     const chosenChannelId = resolved.channelId;
     const chosenModel = resolved.model;
     const chosenEffort = resolved.effort;
     const chosenPerm = resolved.permissionLevel;
-    const customCwd = opts.cwd?.trim() || '';
-    const effectiveMode: WorktreeMode = customCwd ? 'main_dir' : (opts.worktreeMode ?? 'worktree');
+    const effectiveMode: WorktreeMode = opts.cwd !== undefined ? 'main_dir' : (opts.worktreeMode ?? 'worktree');
 
     // Create child task without auto-starting default session so we can attach multimodal design images if needed
-    let child = await this.deps.taskService.createTask({
+    if (opts.mcp) this.assertHostOnline(proj.hostId);
+    const child = await this.deps.taskService.createTask({
       projectId: parent.projectId,
+      customCwd: opts.cwd,
       title: opts.title,
       description: opts.goal,
       mode: effectiveMode,
@@ -3933,17 +4078,14 @@ export class McpOrchestrationService {
       permissionLevel: chosenPerm,
       parentTaskId: parent.id,
       role: opts.role,
-      teamTemplateId: parent.teamTemplateId,
+      teamTemplateId: resolved.teamTemplateId,
       autoStart: false,
       actor: opts.actor,
     });
 
-    if (customCwd && child.worktreePath !== customCwd) {
-      await db
-        .update(tasks)
-        .set({ worktreePath: customCwd, updatedAt: new Date() })
-        .where(eq(tasks.id, child.id));
-      child = { ...child, worktreePath: customCwd };
+    if (child.status !== 'queued' && !child.worktreePath?.trim()) {
+      await this.deps.taskService.rollbackRejectedSubtask(child.id);
+      throw new Error('WORKSPACE_PATH_FORBIDDEN: missing worktree directory');
     }
 
     let attachments: AttachmentPayload[] | undefined;
@@ -4010,10 +4152,22 @@ export class McpOrchestrationService {
         permissionLevel: chosenPerm,
         initialPrompt: prompt,
         attachments,
+        // Recording an image preview writes to the workspace. Wait for Host validation.
+        skipInitialUserEvent: Boolean(attachments),
         bridgeMcpNames: inheritedBridge.bridgeMcpNames,
         bridgeSkillSlugs: inheritedBridge.bridgeSkillSlugs,
+      }).catch(async (err: unknown) => {
+        if (err instanceof Error && err.message.includes('WORKSPACE_PATH_FORBIDDEN')) {
+          await this.deps.taskService.rollbackRejectedSubtask(child.id);
+        }
+        throw err;
       });
       sessionId = ses.id;
+      if (attachments) {
+        await this.deps.sessionService['recordUserMessageEvent'](
+          child.hostId, child.id, sessionId, prompt, attachments, { worktreePath: child.worktreePath },
+        );
+      }
     }
 
     const [freshChild] = await db.select().from(tasks).where(eq(tasks.id, child.id)).limit(1);
@@ -4709,15 +4863,12 @@ export class McpOrchestrationService {
     };
   }
 
-  private async resolvePeerTargetTask(
-    targetIdOrExtId: string,
-    callerHostId?: string,
-    actor = 'mcp-peer',
-  ): Promise<TaskRow> {
+  private async lookupPeerTarget(targetIdOrExtId: string, callerHostId?: string, enforceHost = false) {
     const { db } = this.deps;
+    const scope = enforceHost ? callerHostId : undefined;
     const cleaned = targetIdOrExtId.trim();
     const [directTask] = await db.select().from(tasks).where(eq(tasks.id, cleaned)).limit(1);
-    if (directTask) return directTask;
+    if (directTask) return { task: requireOwned(scope, directTask, 'Task') };
 
     // Check if caller passed an externalSessionId (`ext_...`) or raw external CLI UUID
     const extCandidates = await db
@@ -4740,11 +4891,7 @@ export class McpOrchestrationService {
             .limit(1);
       extRow = byRawExt[0];
     }
-    if (!extRow) {
-      throw new Error(
-        `Target session "${cleaned}" not found; call list_tasks (or list_external_sessions) to inspect available sessions`,
-      );
-    }
+    extRow = requireOwned(scope, extRow, 'External session');
 
     const sum = (extRow.summaryJson ?? {}) as Record<string, unknown>;
     if (typeof sum.takenOverTaskId === 'string' && sum.takenOverTaskId.trim()) {
@@ -4753,9 +4900,20 @@ export class McpOrchestrationService {
         .from(tasks)
         .where(eq(tasks.id, sum.takenOverTaskId.trim()))
         .limit(1);
-      if (alreadyTaken) return alreadyTaken;
+      if (alreadyTaken) return { task: requireOwned(scope, alreadyTaken, 'Task') };
     }
+    return { external: extRow };
+  }
 
+  private async resolvePeerTargetTask(
+    targetIdOrExtId: string,
+    callerHostId?: string,
+    actor = 'mcp-peer',
+  ): Promise<TaskRow> {
+    const { db } = this.deps;
+    const target = await this.lookupPeerTarget(targetIdOrExtId, callerHostId);
+    if (target.task) return target.task;
+    const extRow = target.external;
     if (extRow.activeWriting) {
       throw new Error(
         `目标外部会话「${extRow.title}」正在本地终端/IDE 活跃写入中，为防止双端并发写冲突已拒绝强行接管。`,
@@ -4965,6 +5123,7 @@ export class McpOrchestrationService {
 
   async sendPeerSessionMessage(opts: {
     fromTaskId: string | null;
+    hostId?: string;
     fromSessionId?: string | null;
     targetTaskOrExtId: string;
     message: string;
@@ -4986,7 +5145,7 @@ export class McpOrchestrationService {
       : null;
     const targetTask = await this.resolvePeerTargetTask(
       opts.targetTaskOrExtId,
-      fromTask?.hostId,
+      opts.hostId ?? fromTask?.hostId,
       opts.actor,
     );
     if (fromTask && targetTask.id === fromTask.id) {

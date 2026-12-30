@@ -1,15 +1,19 @@
-import type { WSFrame } from '@cc-agent/protocol';
+import { createWSFrame, type QuotaSnapshotItem, type WSFrame } from '@cc-agent/protocol';
 import { eq } from 'drizzle-orm';
-import { describe, expect, it } from 'vitest';
-import { createDb } from '../src/db/index.js';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createDb, type DbHandle } from '../src/db/index.js';
 import { hosts, quotaStates } from '../src/db/schema.js';
 import {
   codexRateLimitsToQuotaSnapshot,
   inspectTranscriptLiveState,
 } from '../src/external/transcript.js';
-import type { HostHub } from '../src/hosts/hub.js';
+import type { HostFrameHandler, HostHub } from '../src/hosts/hub.js';
 import type { PushService } from '../src/push/service.js';
-import { mergeQuotaDetailWithStickyMeta, QuotaService } from '../src/quotas/routes.js';
+import {
+  isContradictoryFreeCodexRpc,
+  mergeQuotaDetailWithStickyMeta,
+  QuotaService,
+} from '../src/quotas/routes.js';
 
 describe('Codex quota account & reset-card metadata retention', () => {
   it('extracts credits and individual_limit from local Codex JSONL transcripts', () => {
@@ -309,5 +313,291 @@ describe('Codex quota account & reset-card metadata retention', () => {
     } finally {
       await dbHandle.close();
     }
+  });
+});
+
+describe('Codex account Free RPC admission', () => {
+  const hostId = 'paid-host';
+  const now = Date.parse('2026-12-27T00:00:00Z');
+  const day = 24 * 60 * 60 * 1000;
+  const paid: QuotaSnapshotItem = {
+    harness: 'codex',
+    modelKey: 'codex-account',
+    status: 'normal',
+    usedPercent: 41,
+    source: 'active_push',
+    resetAt: new Date(now + day).toISOString(),
+    detail: { planType: 'plus', sampledAt: new Date(now).toISOString(), windowDurationMins: 10080 },
+  };
+  const free: QuotaSnapshotItem = {
+    ...paid,
+    modelKey: 'gpt-6.2-sol',
+    source: 'active_rpc',
+    usedPercent: 7,
+    resetAt: new Date(now + 2 * day).toISOString(),
+    detail: { planType: 'free', accountMetaSampledAt: new Date(now).toISOString(), windowDurationMins: 10080 },
+  };
+  let handle: DbHandle;
+  let receive: HostFrameHandler;
+  const broadcasts: WSFrame[] = [];
+  const report = (item: QuotaSnapshotItem, id = hostId) =>
+    receive(id, createWSFrame('quota.report', { items: [item] }));
+  const row = async () => {
+    const [saved] = await handle.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId));
+    return saved;
+  };
+
+  beforeAll(async () => {
+    handle = await createDb('pglite://memory');
+    await handle.ensureSchema();
+    await handle.db.insert(hosts).values([hostId, 'other-host'].map((id) => ({
+      id, name: id, os: 'windows', arch: 'amd64', version: '0.4.14', tokenHash: 'hash', online: true,
+    })));
+    const hub = {
+      setHostFrameHandler(handler: HostFrameHandler) { receive = handler; },
+      broadcastToClients(frame: WSFrame) { broadcasts.push(frame); },
+    } as unknown as HostHub;
+    new QuotaService(handle.db, hub, { async notifyOwner() {} } as unknown as PushService);
+  });
+
+  beforeEach(async () => {
+    await handle.db.delete(quotaStates);
+    broadcasts.length = 0;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  afterAll(async () => { await handle.close(); });
+
+  it.each(['local_transcript', 'active_push'])('protects %s for 24 hours without extending evidence on repeated Free reports', async (source) => {
+    await report({ ...paid, source });
+    const original = await row();
+    vi.setSystemTime(now + day);
+    await report(free);
+    await report(free);
+    const kept = await row();
+    expect(kept).toEqual({
+      ...original,
+      detailJson: { ...original.detailJson, rpcMismatch: expect.objectContaining({ ignoredUsedPercent: 7 }) },
+    });
+    for (const frame of broadcasts.slice(1)) {
+      expect(frame.payload).toEqual({ hostId, item: { ...paid, source, detail: kept.detailJson } });
+    }
+    vi.setSystemTime(now + day + 1);
+    await report(free);
+    expect(await row()).toMatchObject({ usedPercent: 7, source: 'active_rpc', detailJson: { planType: 'free' } });
+  });
+
+  it('uses the original updatedAt when no sampledAt exists and retains custom provider protection after reset', async () => {
+    await report(paid);
+    await handle.db.update(quotaStates).set({ detailJson: { planType: 'plus' } });
+    vi.setSystemTime(now + day - 1);
+    await report(free);
+    expect((await row()).updatedAt).toEqual(new Date(now));
+    vi.setSystemTime(now + day + 1);
+    await report(free);
+    expect((await row()).detailJson.planType).toBe('free');
+
+    await report({
+      ...paid, status: 'exhausted', usedPercent: 100, source: 'active_rpc',
+      detail: { planType: 'plus', providerMode: 'custom' },
+    });
+    await report(free);
+    expect(await row()).toMatchObject({ status: 'exhausted', detailJson: { providerMode: 'custom' } });
+  });
+
+  it.each(['passive_event', 'active_push'])('allows a non-custom exhausted %s row to recover at the reset instant', async (source) => {
+    const resetAt = new Date(now + 1000).toISOString();
+    await report({ ...paid, status: 'exhausted', source, usedPercent: 100, resetAt });
+    vi.setSystemTime(now + 999);
+    await report(free);
+    expect(await row()).toMatchObject({ status: 'exhausted', usedPercent: 100, resetAt: new Date(resetAt) });
+    vi.setSystemTime(now + 1000);
+    await report(free);
+    expect(await row()).toMatchObject({ status: 'normal', usedPercent: 7, detailJson: { planType: 'free' } });
+  });
+
+  it('keeps an exhausted paid row without resetAt until a paid update, isolating hosts and channels', async () => {
+    await report({ ...paid, status: 'exhausted', usedPercent: 100, source: 'passive_event', resetAt: undefined });
+    vi.setSystemTime(now + 2 * day);
+    await report(free);
+    expect(await row()).toMatchObject({ status: 'exhausted', resetAt: null, detailJson: { planType: 'plus' } });
+    await report({ ...paid, source: 'active_rpc', usedPercent: 3 });
+    expect(await row()).toMatchObject({ status: 'normal', usedPercent: 3, detailJson: { planType: 'plus' } });
+    expect((await row()).detailJson).toEqual(paid.detail);
+    await report({ ...paid, modelKey: 'channel:relay' });
+    await report({ ...free, modelKey: 'channel:relay' });
+    await report(free, 'other-host');
+    const rows = await handle.db.select().from(quotaStates);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ hostId, modelKey: 'codex-account', usedPercent: 3 }),
+      expect.objectContaining({ hostId, modelKey: 'channel:relay', usedPercent: 7 }),
+      expect.objectContaining({ hostId: 'other-host', modelKey: 'codex-account', usedPercent: 7 }),
+    ]));
+  });
+
+  it('rechecks a 429 committed between the Free read and write, and only broadcasts the saved state', async () => {
+    await report({ ...paid, source: 'active_rpc' });
+    const original = await row();
+    const exhausted = {
+      status: 'exhausted', source: 'passive_event', usedPercent: 100,
+      detailJson: { ...original.detailJson, reason: 'HTTP 429' },
+    };
+    const update = handle.db.update.bind(handle.db);
+    let concurrentWrite: Promise<unknown> | undefined;
+    vi.spyOn(handle.db, 'update').mockImplementationOnce((table) => {
+      concurrentWrite = update(quotaStates).set(exhausted).where(eq(quotaStates.id, original.id)).execute();
+      return update(table);
+    });
+    await report(free);
+    await concurrentWrite;
+    const saved = await row();
+    expect(saved).toMatchObject({ ...exhausted, updatedAt: original.updatedAt });
+    expect(saved.detailJson.rpcMismatch).toMatchObject({ ignoredPlanType: 'free' });
+    expect(broadcasts).toHaveLength(2);
+    expect(broadcasts[1].payload).toMatchObject({
+      hostId, item: { status: 'exhausted', usedPercent: 100, source: 'passive_event', detail: saved.detailJson },
+    });
+  });
+
+  it('does not broadcast failed writes and retries on the next report without extending a bare 429', async () => {
+    await report({ ...paid, status: 'exhausted', source: 'passive_event', detail: { reason: '429' } });
+    vi.spyOn(handle.db, 'update').mockImplementationOnce(() => { throw new Error('write failed'); });
+    await expect(report(free)).rejects.toThrow('write failed');
+    expect(broadcasts).toHaveLength(1);
+    expect((await row()).status).toBe('exhausted');
+    await report(free);
+    expect(await row()).toMatchObject({ status: 'normal', detailJson: { planType: 'free' } });
+    expect(broadcasts).toHaveLength(2);
+  });
+
+  it('does not broadcast a failed guarded write and enforces the guard again on retry', async () => {
+    const resetAt = new Date(now + day).toISOString();
+    await report({ ...paid, status: 'exhausted', source: 'passive_event', usedPercent: 100, resetAt });
+    const original = await row();
+    vi.spyOn(handle.db, 'update').mockImplementationOnce(() => { throw new Error('guarded write failed'); });
+    await expect(report(free)).rejects.toThrow('guarded write failed');
+    expect(broadcasts).toHaveLength(1);
+    expect(await row()).toEqual(original);
+
+    vi.setSystemTime(now + day - 1);
+    await report(free);
+    const kept = await row();
+    expect(kept).toMatchObject({
+      status: 'exhausted',
+      source: 'passive_event',
+      usedPercent: 100,
+      resetAt: new Date(resetAt),
+      detailJson: { planType: 'plus', rpcMismatch: { ignoredPlanType: 'free', ignoredUsedPercent: 7 } },
+    });
+    expect(kept.updatedAt).toEqual(original.updatedAt);
+    expect(broadcasts).toHaveLength(2);
+    expect(broadcasts[1].payload).toEqual({
+      hostId,
+      item: {
+        harness: 'codex',
+        modelKey: 'codex-account',
+        status: 'exhausted',
+        usedPercent: 100,
+        resetAt,
+        source: 'passive_event',
+        detail: kept.detailJson,
+      },
+    });
+  });
+
+  it('keeps exhausted paid evidence across a service restart and judges the first reconnect Free report', async () => {
+    const resetAt = new Date(now + day).toISOString();
+    await report({ ...paid, status: 'exhausted', source: 'passive_event', usedPercent: 100, resetAt });
+    const reconnectedBroadcasts: WSFrame[] = [];
+    let reconnectReceive: HostFrameHandler = () => {};
+    const reconnectedHub = {
+      setHostFrameHandler(handler: HostFrameHandler) { reconnectReceive = handler; },
+      broadcastToClients(frame: WSFrame) { reconnectedBroadcasts.push(frame); },
+    } as unknown as HostHub;
+    new QuotaService(handle.db, reconnectedHub, { async notifyOwner() {} } as unknown as PushService);
+
+    vi.setSystemTime(now + day - 1);
+    await reconnectReceive(hostId, createWSFrame('quota.report', { items: [free] }));
+    const kept = await row();
+    expect(kept).toMatchObject({
+      status: 'exhausted',
+      source: 'passive_event',
+      usedPercent: 100,
+      resetAt: new Date(resetAt),
+      detailJson: { planType: 'plus', rpcMismatch: { ignoredPlanType: 'free' } },
+    });
+    expect(reconnectedBroadcasts).toHaveLength(1);
+    expect(reconnectedBroadcasts[0].payload).toMatchObject({
+      hostId,
+      item: { status: 'exhausted', source: 'passive_event', usedPercent: 100, resetAt, detail: kept.detailJson },
+    });
+
+    vi.setSystemTime(now + day);
+    await reconnectReceive(hostId, createWSFrame('quota.report', { items: [free] }));
+    expect(await row()).toMatchObject({ status: 'normal', usedPercent: 7, detailJson: { planType: 'free' } });
+  });
+
+  it('rechecks a fresh paid update committed during a Free write and preserves both', async () => {
+    await report(paid);
+    const original = await row();
+    const concurrentPaid = {
+      status: 'normal',
+      source: 'active_push',
+      usedPercent: 55,
+      resetAt: new Date(now + day),
+      detailJson: { ...(paid.detail as Record<string, unknown>), primaryUsedPercent: 55 },
+      updatedAt: new Date(now + 5),
+    };
+    const update = handle.db.update.bind(handle.db);
+    let concurrentWrite: Promise<unknown> | undefined;
+    vi.spyOn(handle.db, 'update').mockImplementationOnce((table) => {
+      concurrentWrite = update(quotaStates).set(concurrentPaid).where(eq(quotaStates.id, original.id)).execute();
+      return update(table);
+    });
+    await report(free);
+    await concurrentWrite;
+    const saved = await row();
+    expect(saved).toMatchObject({
+      status: 'normal',
+      source: 'active_push',
+      usedPercent: 55,
+      updatedAt: concurrentPaid.updatedAt,
+      detailJson: {
+        ...(paid.detail as Record<string, unknown>),
+        primaryUsedPercent: 55,
+        rpcMismatch: { ignoredPlanType: 'free' },
+      },
+    });
+    expect(broadcasts).toHaveLength(2);
+    expect(broadcasts[1].payload).toMatchObject({
+      hostId,
+      item: { status: 'normal', source: 'active_push', usedPercent: 55, detail: saved.detailJson },
+    });
+  });
+
+  it('evaluates contradiction boundaries directly for normalized codex-account Free RPCs', () => {
+    const detail = { planType: 'plus' };
+    const freeDetail = { planType: 'free' };
+    const at = now;
+    const next = new Date(at + 1);
+    expect(isContradictoryFreeCodexRpc('active_push', detail, at, { ...free, harness: 'claude' }, freeDetail, at)).toBe(false);
+    expect(isContradictoryFreeCodexRpc('active_push', detail, at, { ...free, modelKey: 'channel:relay' }, freeDetail, at)).toBe(false);
+    expect(isContradictoryFreeCodexRpc('active_push', detail, at, free, { planType: 'plus' }, at)).toBe(false);
+    expect(isContradictoryFreeCodexRpc('active_push', { planType: 'free' }, at, free, freeDetail, at)).toBe(false);
+    expect(isContradictoryFreeCodexRpc('active_push', null, at, free, freeDetail, at)).toBe(false);
+    expect(isContradictoryFreeCodexRpc('passive_event', detail, at, free, freeDetail, at, { status: 'exhausted', resetAt: next })).toBe(true);
+    expect(isContradictoryFreeCodexRpc('passive_event', detail, at, free, freeDetail, at, { status: 'exhausted', resetAt: null })).toBe(true);
+    expect(isContradictoryFreeCodexRpc('passive_event', detail, at, free, freeDetail, at + 1, { status: 'exhausted', resetAt: next })).toBe(false);
+    expect(isContradictoryFreeCodexRpc('local_transcript', { ...detail, sampledAt: new Date(at).toISOString() }, at, free, freeDetail, at + day)).toBe(true);
+    expect(isContradictoryFreeCodexRpc('local_transcript', { ...detail, sampledAt: new Date(at).toISOString() }, at, free, freeDetail, at + day + 1)).toBe(false);
+    expect(isContradictoryFreeCodexRpc('active_push', detail, at, free, freeDetail, at + day)).toBe(true);
+    expect(isContradictoryFreeCodexRpc('active_rpc', { planType: 'plus', providerMode: 'custom' }, at - 2 * day, free, freeDetail, at)).toBe(true);
+    expect(isContradictoryFreeCodexRpc('passive_event', detail, at, free, freeDetail, at, { status: 'normal', resetAt: null })).toBe(false);
   });
 });

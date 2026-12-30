@@ -254,6 +254,15 @@ export interface QuestionDraftState {
   revealedByIdx: Record<number, boolean>;
 }
 
+type QuestionAction = 'submit' | 'skip';
+type PendingQuestionAction = { status: 'pending'; action: QuestionAction; startedAt: number };
+export type QuestionSubmission =
+  | PendingQuestionAction
+  | { status: 'failed'; action: QuestionAction; message: string; conflict: boolean }
+  | null;
+
+const QUESTION_LOADING_DELAY_MS = 150;
+
 export function createEmptyQuestionDraft(): QuestionDraftState {
   return {
     selectedByIdx: {},
@@ -559,6 +568,7 @@ export function QuestionCard({
   headerActions,
   draft: controlledDraft,
   onChangeDraft,
+  submission: controlledSubmission,
   onOpenFilePath,
   onSendDirect,
   onSubmitStructured,
@@ -581,6 +591,10 @@ export function QuestionCard({
   headerActions?: ReactNode;
   draft?: QuestionDraftState;
   onChangeDraft?: (updater: (prev: QuestionDraftState) => QuestionDraftState) => void;
+  submission?: {
+    value: QuestionSubmission;
+    replace: (previous: QuestionSubmission, next: QuestionSubmission) => boolean;
+  };
   onOpenFilePath?: (filePath: string, line?: number) => void;
   onSendDirect?: (text: string) => Promise<void>;
   onSubmitStructured?: (
@@ -594,7 +608,33 @@ export function QuestionCard({
 }) {
   const [internalDraft, setInternalDraft] = useState<QuestionDraftState>(createEmptyQuestionDraft);
   const draft = controlledDraft ?? internalDraft;
+  const [localSubmission, setLocalSubmission] = useState<QuestionSubmission>(null);
+  const submissionRef = useRef<QuestionSubmission>(null);
+  const submission = controlledSubmission ? controlledSubmission.value : localSubmission;
+  const pending = submission?.status === 'pending' ? submission : null;
+  const failure = submission?.status === 'failed' ? submission : null;
+  const submitting = pending !== null;
+  const [loadingRequest, setLoadingRequest] = useState<PendingQuestionAction | null>(null);
+  const loadingAction = pending === loadingRequest ? pending?.action : undefined;
+
+  // Compare request identities synchronously, including two actions in the same event batch.
+  function replaceSubmission(previous: QuestionSubmission, next: QuestionSubmission) {
+    if (controlledSubmission) {
+      if (!controlledSubmission.replace(previous, next)) return false;
+    } else {
+      if (submissionRef.current !== previous) return false;
+      setLocalSubmission(next);
+    }
+    submissionRef.current = next;
+    return true;
+  }
+
+  function isLocked() {
+    return submitting || submissionRef.current?.status === 'pending';
+  }
+
   const updateDraft = (updater: (prev: QuestionDraftState) => QuestionDraftState) => {
+    if (isLocked()) return;
     if (onChangeDraft) {
       onChangeDraft(updater);
     } else {
@@ -610,9 +650,6 @@ export function QuestionCard({
 
   const [submitted, setSubmitted] = useState(false);
   const [localSkipped, setLocalSkipped] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [submitConflictHint, setSubmitConflictHint] = useState(false);
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
   const skipConfirm = useConfirmArm(3500);
@@ -639,15 +676,28 @@ export function QuestionCard({
     }
     setSubmitted(false);
     setLocalSkipped(false);
-    setSubmitting(false);
-    setSubmitError(null);
-    setSubmitConflictHint(false);
+    submissionRef.current = null;
+    setLocalSubmission(null);
     setReceiptOpen(false);
     setLocalResolvedByIdx({});
     if (!controlledDraft) {
       setInternalDraft(createEmptyQuestionDraft());
     }
   }, [questionSetSignature, controlledDraft, disarmSkipConfirm]);
+
+  useEffect(() => {
+    if (!pending) {
+      setLoadingRequest(null);
+      return;
+    }
+    const remaining = QUESTION_LOADING_DELAY_MS - (Date.now() - pending.startedAt);
+    if (remaining <= 0) {
+      setLoadingRequest(pending);
+      return;
+    }
+    const id = window.setTimeout(() => setLoadingRequest(pending), remaining);
+    return () => window.clearTimeout(id);
+  }, [pending]);
 
   useEffect(() => {
     onBusyChange?.(submitting);
@@ -678,13 +728,13 @@ export function QuestionCard({
 
   // Auto-focus free-text-only input on fine-pointer desktops when docked
   useEffect(() => {
-    if (variant !== 'docked' || !interactive || submitted || !activeFreeTextFocusKey) return;
+    if (variant !== 'docked' || !interactive || submitted || submitting || !activeFreeTextFocusKey) return;
     if (!isFinePointerDevice()) return;
     const id = window.setTimeout(() => {
       freeInputRef.current?.focus();
     }, 30);
     return () => window.clearTimeout(id);
-  }, [variant, interactive, submitted, activeFreeTextFocusKey]);
+  }, [variant, interactive, submitted, submitting, activeFreeTextFocusKey]);
 
   const recommendedByIdx = useMemo(() => {
     const map: Record<number, string> = {};
@@ -831,17 +881,22 @@ export function QuestionCard({
     );
   }
 
-  function setActiveQ(nextIdx: number) {
+  function cancelAdvance() {
     if (advanceTimerRef.current !== null) {
       window.clearTimeout(advanceTimerRef.current);
       advanceTimerRef.current = null;
     }
+  }
+
+  function setActiveQ(nextIdx: number) {
+    cancelAdvance();
     const clamped = Math.max(0, Math.min(nextIdx, Math.max(0, questions.length - 1)));
     updateDraft((prev) => ({ ...prev, activeQ: clamped }));
   }
 
   function toggleOption(qIdx: number, label: string, multiSelect: boolean) {
-    if (submitting) return;
+    if (isLocked()) return;
+    if (failure) replaceSubmission(failure, null);
     let deselected = false;
     updateDraft((prev) => {
       const cur = prev.selectedByIdx[qIdx] ?? [];
@@ -884,9 +939,8 @@ export function QuestionCard({
   }
 
   function applyRecommendedOptions() {
-    if (submitting) return;
-    setSubmitError(null);
-    setSubmitConflictHint(false);
+    if (isLocked()) return;
+    if (failure) replaceSubmission(failure, null);
     updateDraft((prev) => {
       const nextSel = { ...prev.selectedByIdx };
       const nextCustom = { ...prev.customByIdx };
@@ -952,74 +1006,57 @@ export function QuestionCard({
   const hasAnyAnswer = answeredCount > 0;
   const canSubmit = Boolean(onSubmitStructured || onSendDirect) && !disabledReason;
 
-  async function handleSubmit() {
-    if (!canSubmit || !hasAnyAnswer || submitting) return;
-    const payload = buildAnswerPayload();
-    setSubmitting(true);
-    setSubmitError(null);
-    setSubmitConflictHint(false);
+  async function runAction(action: QuestionAction) {
+    if (isLocked() || disabledReason || submitted) return;
+    if (action === 'submit' ? !canSubmit || !hasAnyAnswer : !onSkip) return;
+    const request: PendingQuestionAction = { status: 'pending', action, startedAt: Date.now() };
+    if (!replaceSubmission(submission, request)) return;
+    cancelAdvance();
+    skipConfirm.disarm();
+    const payload = action === 'submit' ? buildAnswerPayload() : null;
     try {
-      if (onSubmitStructured) {
+      if (!payload) {
+        await onSkip?.();
+      } else if (onSubmitStructured) {
         await onSubmitStructured(payload, payload.summary);
       } else if (onSendDirect) {
         await onSendDirect(payload.summary);
       }
-      const nextLocal: Record<number, string> = {};
-      payload.answersByIndex.forEach((row) => {
-        if (row.answers.length > 0) {
-          nextLocal[row.index] = row.isSecret ? '••••••' : row.answers.join('、');
-        }
+    } catch (err) {
+      const conflict = isApprovalConflictOrGoneError(err);
+      replaceSubmission(request, {
+        status: 'failed',
+        action,
+        conflict,
+        message: formatUiError(
+          err,
+          conflict
+            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
+            : action === 'submit' ? '提交回答失败，请重试' : '跳过提问失败，请重试',
+        ),
       });
-      setLocalResolvedByIdx(nextLocal);
-      setSubmitted(true);
-    } catch (err) {
-      const isConflict = isApprovalConflictOrGoneError(err);
-      setSubmitConflictHint(isConflict);
-      setSubmitError(
-        formatUiError(
-          err,
-          isConflict
-            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
-            : '提交回答失败，请重试',
-        ),
-      );
-    } finally {
-      setSubmitting(false);
+      return;
     }
-  }
 
-  async function executeSkip() {
-    if (!onSkip || submitting) return;
-    setSubmitting(true);
-    setSubmitError(null);
-    setSubmitConflictHint(false);
-    try {
-      await onSkip();
-      setLocalSkipped(true);
-      setSubmitted(true);
-    } catch (err) {
-      const isConflict = isApprovalConflictOrGoneError(err);
-      setSubmitConflictHint(isConflict);
-      setSubmitError(
-        formatUiError(
-          err,
-          isConflict
-            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
-            : '跳过提问失败，请重试',
-        ),
-      );
-    } finally {
-      setSubmitting(false);
+    if (!replaceSubmission(request, null)) return;
+    const nextLocal: Record<number, string> = {};
+    for (const row of payload?.answersByIndex ?? []) {
+      if (row.answers.length > 0) {
+        nextLocal[row.index] = row.isSecret ? '••••••' : row.answers.join('、');
+      }
     }
+    setLocalResolvedByIdx(nextLocal);
+    setLocalSkipped(action === 'skip');
+    setSubmitted(true);
   }
 
   function handleSkip() {
-    if (!onSkip || submitting) return;
+    if (!onSkip || isLocked() || disabledReason) return;
     if (answeredCount > 0) {
-      skipConfirm.trigger(() => void executeSkip());
+      skipConfirm.trigger(() => void runAction('skip'));
       return;
     }
-    void executeSkip();
+    void runAction('skip');
   }
 
   const visibleQuestionIndices = isStepped ? [activeQ] : questions.map((_, idx) => idx);
@@ -1030,13 +1067,20 @@ export function QuestionCard({
       role="region"
       aria-label="需要你确认的问题"
       tabIndex={0}
-      onKeyDown={(e) => {
+      data-escape-trap={onRequestCollapse || submitting ? 'true' : undefined}
+      onKeyDownCapture={(e) => {
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape') {
           if (e.defaultPrevented) return;
-          if (submitting) {
+          if (isLocked()) {
             e.preventDefault();
             e.stopPropagation();
+            return;
+          }
+          if (skipConfirm.armed) {
+            e.preventDefault();
+            e.stopPropagation();
+            skipConfirm.disarm();
             return;
           }
           if (onRequestCollapse) {
@@ -1044,13 +1088,29 @@ export function QuestionCard({
             e.stopPropagation();
             onRequestCollapse();
           }
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (isLocked()) {
+          if (
+            e.key === 'Enter' ||
+            e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'Home' ||
+            e.key === 'End' ||
+            /^[1-9]$/.test(e.key)
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
           return;
         }
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-          if (hasAnyAnswer && canSubmit && !submitting) {
+          if (hasAnyAnswer && canSubmit) {
             e.preventDefault();
             e.stopPropagation();
-            void handleSubmit();
+            void runAction('submit');
           }
           return;
         }
@@ -1148,10 +1208,11 @@ export function QuestionCard({
                 aria-selected={current}
                 aria-controls={`${tabsBaseId}-panel-${qi}`}
                 tabIndex={current ? 0 : -1}
+                disabled={submitting}
                 className={`v3-q-step-pill ${current ? 'is-current' : ''} ${done ? 'is-done' : ''}`}
                 onClick={() => setActiveQ(qi)}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || isLocked()) return;
                   let nextIdx: number | null = null;
                   if (e.key === 'ArrowLeft') {
                     nextIdx = (qi - 1 + questions.length) % questions.length;
@@ -1198,7 +1259,7 @@ export function QuestionCard({
                 isStepped && questions.length > 1 ? `${tabsBaseId}-tab-${qi}` : undefined
               }
               className={`v3-question-item ${isCurrent ? 'is-active' : ''}`}
-              onClick={() => setActiveQ(qi)}
+              onClick={submitting ? undefined : () => setActiveQ(qi)}
             >
               {((!isStepped && q.header) || isMulti || isSecret) && (
                 <div className="v3-question-prompt">
@@ -1239,15 +1300,14 @@ export function QuestionCard({
                           type={isMulti ? 'checkbox' : 'radio'}
                           name={`q-${variant}-${qi}`}
                           checked={checked}
+                          disabled={submitting}
                           onClick={(e) => {
                             if (!isMulti && checked) {
                               e.preventDefault();
-                              setSubmitError(null);
                               toggleOption(qi, opt.label, false);
                             }
                           }}
                           onChange={() => {
-                            setSubmitError(null);
                             toggleOption(qi, opt.label, isMulti);
                           }}
                         />
@@ -1271,6 +1331,7 @@ export function QuestionCard({
                     type={isSecret && !revealed ? 'password' : 'text'}
                     className="v3-question-other-input"
                     value={customByIdx[qi] ?? ''}
+                    disabled={submitting}
                     autoComplete={isSecret ? 'off' : undefined}
                     spellCheck={isSecret ? false : undefined}
                     placeholder={
@@ -1282,7 +1343,7 @@ export function QuestionCard({
                     }
                     onFocus={() => setActiveQ(qi)}
                     onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.nativeEvent.isComposing || e.keyCode === 229 || isLocked()) return;
                       if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
                         e.preventDefault();
                         e.stopPropagation();
@@ -1302,14 +1363,14 @@ export function QuestionCard({
                             return;
                           }
                         }
-                        if (hasAnyAnswer && canSubmit && !submitting) {
-                          void handleSubmit();
+                        if (hasAnyAnswer && canSubmit) {
+                          void runAction('submit');
                         }
                       }
                     }}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setSubmitError(null);
+                      if (failure) replaceSubmission(failure, null);
                       updateDraft((prev) => ({
                         ...prev,
                         customByIdx: { ...prev.customByIdx, [qi]: val },
@@ -1323,6 +1384,7 @@ export function QuestionCard({
                     <button
                       type="button"
                       className="cc-mini-btn v3-q-secret-toggle"
+                      disabled={submitting}
                       aria-pressed={revealed}
                       onClick={() =>
                         updateDraft((prev) => ({
@@ -1341,10 +1403,10 @@ export function QuestionCard({
         })}
       </div>
 
-      {submitError && (
+      {failure && (
         <div className="v3-q-submit-error" role="alert">
-          <span className="v3-q-submit-error-text">{submitError}</span>
-          {submitConflictHint && (onDismiss || onRequestCollapse) && (
+          <span className="v3-q-submit-error-text">{failure.message}</span>
+          {failure.conflict && (onDismiss || onRequestCollapse) && (
             <Button
               type="button"
               size="sm"
@@ -1355,6 +1417,12 @@ export function QuestionCard({
               关闭并查看最新状态
             </Button>
           )}
+          {!failure.conflict && !disabledReason &&
+            (failure.action === 'skip' ? onSkip : canSubmit && hasAnyAnswer) && (
+              <Button type="button" size="sm" onClick={() => void runAction(failure.action)}>
+                重试{failure.action === 'skip' ? '跳过' : '提交'}
+              </Button>
+            )}
         </div>
       )}
 
@@ -1365,7 +1433,7 @@ export function QuestionCard({
               <button
                 type="button"
                 className="cc-mini-btn v3-q-nav-btn"
-                disabled={activeQ <= 0}
+                disabled={submitting || activeQ <= 0}
                 aria-label="上一题"
                 onClick={() => setActiveQ(activeQ - 1)}
               >
@@ -1375,7 +1443,7 @@ export function QuestionCard({
               <button
                 type="button"
                 className="cc-mini-btn v3-q-nav-btn"
-                disabled={activeQ >= questions.length - 1}
+                disabled={submitting || activeQ >= questions.length - 1}
                 aria-label="下一题"
                 onClick={() => setActiveQ(activeQ + 1)}
               >
@@ -1400,7 +1468,9 @@ export function QuestionCard({
               variant={skipConfirm.armed ? 'danger' : 'ghost'}
               onClick={handleSkip}
             >
-              {skipConfirm.armed ? `确认放弃已答 ${answeredCount} 题并跳过？` : '跳过提问'}
+              {loadingAction === 'skip'
+                ? '跳过中…'
+                : skipConfirm.armed ? `确认放弃已答 ${answeredCount} 题并跳过？` : '跳过提问'}
             </Button>
           )}
           <Button
@@ -1408,9 +1478,9 @@ export function QuestionCard({
             size="sm"
             variant="primary"
             disabled={submitting || !hasAnyAnswer || !canSubmit}
-            onClick={() => void handleSubmit()}
+            onClick={() => void runAction('submit')}
           >
-            {submitting
+            {loadingAction === 'submit'
               ? '发送中…'
               : questions.length > 1 && answeredCount > 0 && answeredCount < questions.length
                 ? `提交已答 (${answeredCount}/${questions.length})`

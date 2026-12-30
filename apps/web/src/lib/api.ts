@@ -3216,7 +3216,7 @@ export const teamsApi = {
       body: JSON.stringify(payload),
     });
   },
-  update(id: string, payload: { name?: string; description?: string; roles?: RoleBindingItem[] }) {
+  update(id: string, payload: { name?: string; description?: string; roles?: RoleBindingItem[]; expectedUpdatedAt?: string }) {
     return apiFetch<TeamTemplateItem>(`/api/team-templates/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),

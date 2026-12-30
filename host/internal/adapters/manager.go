@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -372,6 +374,11 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 		return nil, fmt.Errorf("adapter %q is not registered", cmd.Harness)
 	}
 
+	if len(cmd.BridgeSkillSlugs) > 0 {
+		if err := checkSkillDestinations(cmd.WorktreePath); err != nil {
+			return nil, err
+		}
+	}
 	staged, err := stageAttachments(cmd.WorktreePath, cmd.Attachments)
 	if err != nil {
 		return nil, err
@@ -558,13 +565,13 @@ func (m *Manager) Send(cmd protocol.SessionSendCommand) error {
 		return fmt.Errorf("session %s is not active", cmd.SessionID)
 	}
 	as.cancelIdleTimer()
-	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
-		ch.SetCollaborationMode(cmd.CollaborationMode)
-	}
 	staged, err := stageAttachments(as.worktree, cmd.Attachments)
 	if err != nil {
 		m.maybeArmIdleTimer(as)
 		return err
+	}
+	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
+		ch.SetCollaborationMode(cmd.CollaborationMode)
 	}
 	if err := as.handle.Send(context.Background(), cmd.Prompt, staged); err != nil {
 		as.markTurnFinished(m.inhibitor)
@@ -584,16 +591,20 @@ func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
 	as.cancelIdleTimer()
 	steerable, ok := as.handle.(SteerableHandle)
 	if !ok {
+		if err := checkSessionWorkspace(as.worktree); err != nil {
+			m.maybeArmIdleTimer(as)
+			return err
+		}
 		_ = as.handle.Interrupt(context.Background())
 		return fmt.Errorf("harness %s does not support native steer", as.harness)
-	}
-	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
-		ch.SetCollaborationMode(cmd.CollaborationMode)
 	}
 	staged, err := stageAttachments(as.worktree, cmd.Attachments)
 	if err != nil {
 		m.maybeArmIdleTimer(as)
 		return err
+	}
+	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
+		ch.SetCollaborationMode(cmd.CollaborationMode)
 	}
 	return steerable.Steer(context.Background(), cmd.Prompt, staged)
 }
@@ -981,33 +992,140 @@ func (m *Manager) ListAllModels(
 	return results
 }
 
+var errForbiddenWorkspace = errors.New("WORKSPACE_PATH_FORBIDDEN: invalid, protected or redirected workspace")
+
+func protectedWorkspaceName(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch name {
+	case ".git", ".ssh", ".aws", ".azure", ".kube", ".gnupg", ".gnupg2", ".docker",
+		".codex", ".claude", ".factory", ".gemini", ".antigravity", ".dsh", ".cc-agent",
+		".config", ".pki", ".cert", ".certs", ".password-store", ".op", ".1password", ".vault",
+		".cursor", ".windsurf", ".continue", ".aider", ".mozilla", ".thunderbird", ".gcloud",
+		".vercel", ".netlify", ".cloudflare", ".supabase", ".wrangler", ".heroku", ".ngrok",
+		".bitcoin", ".ethereum", ".solana", "keyrings", "keystore", "kwalletd",
+		"credentials", "secrets", ".env", ".git-credentials", ".npmrc", ".netrc",
+		"id_rsa", "id_ed25519", "auth.json", "secrets.json", "secrets.yml", "secrets.yaml":
+		return true
+	}
+	switch filepath.Ext(name) {
+	case ".pem", ".key", ".p12", ".pfx", ".kdbx", ".keystore", ".kubeconfig":
+		return true
+	}
+	return strings.HasPrefix(name, ".env.") || strings.ContainsAny(name, ":\\") ||
+		(runtime.GOOS == "windows" && strings.HasSuffix(name, "."))
+}
+
+// session.start supplies only the chosen directory. An inferred Git root could
+// already belong to the link's target, so require every component to stay put.
+func checkSessionWorkspace(worktreePath string) error {
+	clean := filepath.Clean(worktreePath)
+	if !filepath.IsAbs(clean) || filepath.Dir(clean) == clean || len(filepath.VolumeName(clean)) > 2 {
+		return errForbiddenWorkspace
+	}
+	for _, part := range strings.Split(filepath.ToSlash(worktreePath), "/") {
+		if part == ".." {
+			return errForbiddenWorkspace
+		}
+	}
+	real, err := filepath.EvalSymlinks(clean)
+	if err != nil || (real != clean && !(runtime.GOOS == "windows" && strings.EqualFold(real, clean))) {
+		return errForbiddenWorkspace
+	}
+	for dir := real; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 ||
+			protectedWorkspaceName(filepath.Base(dir)) {
+			return errForbiddenWorkspace
+		}
+		if strings.EqualFold(filepath.Base(dir), "AppData") {
+			rel, err := filepath.Rel(filepath.Join(dir, "Local", "Temp"), real)
+			if err != nil || !filepath.IsLocal(rel) || rel == "." {
+				return errForbiddenWorkspace
+			}
+		}
+	}
+	// Missing scratch components may be created later. Never follow existing ones.
+	dir := real
+	for _, name := range []string{".agents", "task", "attachments"} {
+		dir = filepath.Join(dir, name)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return errForbiddenWorkspace
+		}
+	}
+	return nil
+}
+
+func checkSkillDestinations(worktreePath string) error {
+	if err := checkSessionWorkspace(worktreePath); err != nil {
+		return err
+	}
+	dir := filepath.Join(worktreePath, ".agents", "task", "skills")
+	return filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil || entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || protectedWorkspaceName(entry.Name()) {
+			return errForbiddenWorkspace
+		}
+		return nil
+	})
+}
+
 func stageAttachments(worktreePath string, items []protocol.AttachmentPayload) ([]StagedFile, error) {
+	if err := checkSessionWorkspace(worktreePath); err != nil {
+		return nil, err
+	}
 	if len(items) == 0 {
 		return nil, nil
 	}
-	dir := filepath.Join(worktreePath, ".agents", "task", "attachments")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
+	root, err := os.OpenRoot(worktreePath)
+	if err != nil {
+		return nil, errForbiddenWorkspace
 	}
+	defer root.Close()
+	dir := filepath.Join(".agents", "task", "attachments")
 	out := make([]StagedFile, 0, len(items))
+	for i, item := range items {
+		safeName := filepath.Base(strings.ReplaceAll(item.Name, "\\", "/"))
+		if safeName == "" || safeName == "." || safeName == ".." {
+			safeName = fmt.Sprintf("attachment-%d.bin", i+1)
+		}
+		if protectedWorkspaceName(safeName) || !filepath.IsLocal(safeName) {
+			return nil, errForbiddenWorkspace
+		}
+		target := filepath.Join(dir, safeName)
+		info, err := root.Lstat(target)
+		if !errors.Is(err, os.ErrNotExist) && (err != nil || !info.Mode().IsRegular()) {
+			return nil, errForbiddenWorkspace
+		}
+		out = append(out, StagedFile{
+			Name:     safeName,
+			MimeType: item.MimeType,
+			Path:     filepath.Join(worktreePath, target),
+		})
+	}
+	for _, subdir := range []string{".agents", filepath.Join(".agents", "task"), dir} {
+		if err := root.Mkdir(subdir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, errForbiddenWorkspace
+		}
+	}
 	for i, item := range items {
 		raw, err := base64.StdEncoding.DecodeString(item.DataBase64)
 		if err != nil {
 			return nil, fmt.Errorf("decode attachment %s: %w", item.Name, err)
 		}
-		safeName := filepath.Base(strings.ReplaceAll(item.Name, "\\", "/"))
-		if safeName == "" || safeName == "." || safeName == ".." {
-			safeName = fmt.Sprintf("attachment-%d.bin", i+1)
+		file, err := root.OpenFile(filepath.Join(dir, out[i].Name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return nil, errForbiddenWorkspace
 		}
-		target := filepath.Join(dir, safeName)
-		if err := os.WriteFile(target, raw, 0o600); err != nil {
-			return nil, err
+		_, writeErr := file.Write(raw)
+		if err := file.Close(); writeErr != nil || err != nil {
+			return nil, errors.Join(writeErr, err)
 		}
-		out = append(out, StagedFile{
-			Name:     safeName,
-			MimeType: item.MimeType,
-			Path:     target,
-		})
 	}
 	return out, nil
 }

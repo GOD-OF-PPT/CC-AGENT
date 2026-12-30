@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, type QuotaSnapshotItem, type WSFrame } from '@cc-agent/protocol';
-import { and, desc, eq, inArray, isNull, lte, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -128,12 +128,18 @@ export function isPaidCodexPlanType(raw: unknown): boolean {
 
 const PAID_SESSION_GUARD_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-/**
- * Detects when a Codex `active_rpc` snapshot reports a Free ChatGPT account (`planType: "free"`)
- * while the host has a fresh paid-tier (`pro`, `prolite`, `plus`, `team`, etc.) quota from actual
- * session turns (`local_transcript` / `active_push`). This happens when Codex routes turns through
- * a custom `model_provider` / relay gateway while `~/.codex/auth.json` holds an unrelated Free login.
- */
+type QuotaRow = typeof quotaStates.$inferSelect;
+
+function isFreeCodexAccountRpc(item: QuotaSnapshotItem, detail: Record<string, unknown>): boolean {
+  return (
+    item.harness === 'codex' &&
+    normalizeQuotaModelKey(item.harness, item.modelKey) === 'codex-account' &&
+    item.source === 'active_rpc' &&
+    typeof detail.planType === 'string' &&
+    detail.planType.trim().toLowerCase() === 'free'
+  );
+}
+
 export function isContradictoryFreeCodexRpc(
   existingSource: string,
   existingDetail: unknown,
@@ -141,15 +147,9 @@ export function isContradictoryFreeCodexRpc(
   incomingItem: QuotaSnapshotItem,
   incomingDetail: Record<string, unknown>,
   nowMs = Date.now(),
+  existingState?: Pick<QuotaRow, 'status' | 'resetAt'>,
 ): boolean {
-  if (incomingItem.harness !== 'codex' || incomingItem.source !== 'active_rpc') {
-    return false;
-  }
-  const incomingPlan =
-    typeof incomingDetail.planType === 'string' ? incomingDetail.planType.trim().toLowerCase() : '';
-  if (incomingPlan !== 'free') {
-    return false;
-  }
+  if (!isFreeCodexAccountRpc(incomingItem, incomingDetail)) return false;
   if (!existingDetail || typeof existingDetail !== 'object' || Array.isArray(existingDetail)) {
     return false;
   }
@@ -157,30 +157,44 @@ export function isContradictoryFreeCodexRpc(
   if (!isPaidCodexPlanType(cur.planType)) {
     return false;
   }
-  const isCustomProv = cur.providerMode === 'custom' || Boolean(cur.customProvider);
-  const fromRealTurn = existingSource === 'local_transcript' || existingSource === 'active_push';
-  if (!fromRealTurn && !isCustomProv) {
-    return false;
+  if (cur.providerMode === 'custom' || cur.customProvider) return true;
+  if (existingState?.status === 'exhausted') {
+    return !existingState.resetAt || existingState.resetAt.getTime() > nowMs;
   }
-  const parsedExistingSampleMs =
-    typeof cur.sampledAt === 'string' ? Date.parse(cur.sampledAt) : Number.NaN;
-  const existingSampleMs = Number.isFinite(parsedExistingSampleMs)
-    ? parsedExistingSampleMs
-    : existingUpdatedAtMs;
-  if (!isCustomProv && existingSampleMs > 0 && nowMs - existingSampleMs > PAID_SESSION_GUARD_WINDOW_MS) {
-    return false;
+  if (existingSource !== 'local_transcript' && existingSource !== 'active_push') return false;
+
+  const sampledMs = typeof cur.sampledAt === 'string' ? Date.parse(cur.sampledAt) : Number.NaN;
+  const evidenceMs = Number.isFinite(sampledMs) ? sampledMs : existingUpdatedAtMs;
+  return nowMs - evidenceMs <= PAID_SESSION_GUARD_WINDOW_MS;
+}
+
+function unchangedQuota(row: QuotaRow) {
+  // PostgreSQL defaults can have sub-millisecond precision. Compare at the precision read by Date.
+  return and(
+    eq(quotaStates.id, row.id),
+    eq(quotaStates.status, row.status),
+    eq(quotaStates.source, row.source),
+    eq(quotaStates.detailJson, row.detailJson),
+    sql`${quotaStates.usedPercent} is not distinct from ${row.usedPercent}`,
+    sql`date_trunc('milliseconds', ${quotaStates.resetAt}) is not distinct from ${row.resetAt?.toISOString() ?? null}::timestamptz`,
+    sql`date_trunc('milliseconds', ${quotaStates.updatedAt}) = ${row.updatedAt.toISOString()}::timestamptz`,
+  );
+}
+
+function freeRpcMismatch(item: QuotaSnapshotItem, detail: Record<string, unknown>) {
+  const mismatch: Record<string, unknown> = {
+    reason: 'paid_session_contradicts_free_rpc',
+    ignoredPlanType: 'free',
+    ignoredUsedPercent: item.usedPercent ?? 0,
+    detectedAt: new Date().toISOString(),
+  };
+  if (typeof detail.windowDurationMins === 'number') {
+    mismatch.ignoredWindowDurationMins = detail.windowDurationMins;
   }
-
-  const incomingUsed = typeof incomingItem.usedPercent === 'number' ? incomingItem.usedPercent : 0;
-  const incomingDur =
-    typeof incomingDetail.windowDurationMins === 'number' ? incomingDetail.windowDurationMins : null;
-  const existingDur =
-    typeof cur.windowDurationMins === 'number' ? cur.windowDurationMins : null;
-  const legacyHostWithoutMeta = typeof incomingDetail.accountMetaSampledAt !== 'string';
-  const windowMismatch =
-    incomingDur !== null && existingDur !== null && incomingDur !== existingDur;
-
-  return isCustomProv || legacyHostWithoutMeta || incomingUsed === 0 || windowMismatch;
+  if (typeof detail.accountEmail === 'string' && detail.accountEmail.trim()) {
+    mismatch.ignoredAccountEmail = detail.accountEmail.trim();
+  }
+  return mismatch;
 }
 
 /**
@@ -423,23 +437,19 @@ export class QuotaService {
     const resetAt = item.resetAt ? new Date(item.resetAt) : null;
     const validResetAt = resetAt && !Number.isNaN(resetAt.getTime()) ? resetAt : null;
 
-    const existing = await this.db
-      .select()
-      .from(quotaStates)
-      .where(
-        and(
-          eq(quotaStates.hostId, hostId),
-          eq(quotaStates.harness, item.harness),
-          eq(quotaStates.modelKey, modelKey),
-        ),
-      )
-      .limit(1);
+    const pool = and(
+      eq(quotaStates.hostId, hostId),
+      eq(quotaStates.harness, item.harness),
+      eq(quotaStates.modelKey, modelKey),
+    );
+    const readQuota = () => this.db.select().from(quotaStates).where(pool).limit(1);
+    let [current] = await readQuota();
 
     // Metadata-only custom provider report from upgraded cc-host: enrich existing detail
     // without touching real gateway quota percentages, planType, resetAt, or sampledAt.
     if (item.source === 'provider_meta') {
-      if (existing.length > 0) {
-        const cur = existing[0];
+      if (current) {
+        const cur = current;
         const curDetail =
           cur.detailJson && typeof cur.detailJson === 'object' && !Array.isArray(cur.detailJson)
             ? { ...(cur.detailJson as Record<string, unknown>) }
@@ -512,8 +522,8 @@ export class QuotaService {
 
     // Guard: local `passive_stats` / heuristic `local_transcript_est` fallback (e.g. Claude stats-cache.json
     // or local JSONL estimate) must NOT clobber a fresh active `exhausted` state (e.g. from a real 429 passive_event) before reset/cooldown.
-    if (existing.length > 0 && (item.source === 'passive_stats' || item.source === 'local_transcript_est')) {
-      const cur = existing[0];
+    if (current && (item.source === 'passive_stats' || item.source === 'local_transcript_est')) {
+      const cur = current;
       if (cur.status === 'exhausted') {
         const resetMs = cur.resetAt instanceof Date ? cur.resetAt.getTime() : Number.NaN;
         const curUpdatedMs =
@@ -527,60 +537,8 @@ export class QuotaService {
       }
     }
 
-    // Defense-in-depth guard: never let an unrelated Free ChatGPT `active_rpc` snapshot
-    // overwrite a fresh paid-tier Codex quota observed from real turns (`local_transcript`/`active_push`).
-    if (existing.length > 0) {
-      const cur = existing[0];
-      const curUpdatedMs =
-        cur.updatedAt instanceof Date ? cur.updatedAt.getTime() : Date.parse(String(cur.updatedAt)) || 0;
-      if (isContradictoryFreeCodexRpc(cur.source, cur.detailJson, curUpdatedMs, item, rawDetail, now.getTime())) {
-        const curDetail =
-          cur.detailJson && typeof cur.detailJson === 'object' && !Array.isArray(cur.detailJson)
-            ? { ...(cur.detailJson as Record<string, unknown>) }
-            : {};
-        const mismatch: Record<string, unknown> = {
-          reason: 'paid_session_contradicts_free_rpc',
-          ignoredPlanType: 'free',
-          ignoredUsedPercent: item.usedPercent ?? 0,
-          detectedAt: now.toISOString(),
-        };
-        if (typeof rawDetail.windowDurationMins === 'number') {
-          mismatch.ignoredWindowDurationMins = rawDetail.windowDurationMins;
-        }
-        if (typeof rawDetail.accountEmail === 'string' && rawDetail.accountEmail.trim()) {
-          mismatch.ignoredAccountEmail = rawDetail.accountEmail.trim();
-        }
-        curDetail.rpcMismatch = mismatch;
-        console.log(
-          `[cc-cloud] guarded codex quota downgrade host=${hostId} kept=${String(curDetail.planType)} (${cur.usedPercent}%) ignored=free (${item.usedPercent ?? 0}%)`,
-        );
-        await this.db
-          .update(quotaStates)
-          .set({
-            detailJson: curDetail,
-            updatedAt: now,
-          })
-          .where(eq(quotaStates.id, cur.id));
-        this.hub.broadcastToClients(
-          createWSFrame('quota.report', {
-            hostId,
-            item: {
-              harness: cur.harness as QuotaSnapshotItem['harness'],
-              modelKey: cur.modelKey,
-              usedPercent: cur.usedPercent ?? undefined,
-              status: cur.status as QuotaSnapshotItem['status'],
-              resetAt: cur.resetAt instanceof Date ? cur.resetAt.toISOString() : undefined,
-              source: cur.source,
-              detail: curDetail,
-            },
-          }),
-        );
-        return;
-      }
-    }
-
-    if (existing.length > 0 && item.source === 'local_transcript' && incomingSampledMs > 0) {
-      const cur = existing[0];
+    if (current && item.source === 'local_transcript' && incomingSampledMs > 0) {
+      const cur = current;
       const curDetail =
         cur.detailJson && typeof cur.detailJson === 'object'
           ? (cur.detailJson as Record<string, unknown>)
@@ -621,55 +579,73 @@ export class QuotaService {
       }
     }
 
-    const prevStatus = existing[0]?.status;
-    const mergedDetail = mergeQuotaDetailWithStickyMeta(
-      existing[0]?.detailJson,
-      rawDetail,
-      item.source,
-    );
-    const broadcastItem: QuotaSnapshotItem = {
-      ...item,
-      detail: mergedDetail,
-    };
+    const freeRpc = isFreeCodexAccountRpc(item, rawDetail);
+    const target = [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey];
+    let broadcastItem: QuotaSnapshotItem;
+    for (;;) {
+      const detailJson = mergeQuotaDetailWithStickyMeta(current?.detailJson, rawDetail, item.source);
+      const values = {
+        usedPercent: item.usedPercent ?? current?.usedPercent ?? null,
+        status: item.status,
+        resetAt: validResetAt ?? current?.resetAt ?? null,
+        source: item.source,
+        detailJson,
+        updatedAt: now,
+      };
+      const insert = () => this.db.insert(quotaStates).values({
+        id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        hostId,
+        harness: item.harness,
+        modelKey,
+        ...values,
+      });
+      if (!freeRpc) {
+        if (current) {
+          await this.db.update(quotaStates).set(values).where(eq(quotaStates.id, current.id));
+        } else {
+          await insert().onConflictDoUpdate({ target, set: values });
+        }
+        broadcastItem = { ...item, detail: detailJson };
+        break;
+      }
 
-    if (existing.length > 0) {
-      await this.db
-        .update(quotaStates)
-        .set({
-          usedPercent: item.usedPercent ?? existing[0].usedPercent,
-          status: item.status,
-          resetAt: validResetAt ?? existing[0].resetAt,
-          source: item.source,
-          detailJson: mergedDetail,
-          updatedAt: now,
-        })
-        .where(eq(quotaStates.id, existing[0].id));
-    } else {
-      await this.db
-        .insert(quotaStates)
-        .values({
-          id: `qst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-          hostId,
-          harness: item.harness,
-          modelKey,
-          usedPercent: item.usedPercent ?? null,
-          status: item.status,
-          resetAt: validResetAt,
-          source: item.source,
-          detailJson: mergedDetail,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey],
-          set: {
-            usedPercent: item.usedPercent ?? null,
-            status: item.status,
-            resetAt: validResetAt,
-            source: item.source,
-            detailJson: mergedDetail,
-            updatedAt: now,
-          },
-        });
+      const guarded = current && isContradictoryFreeCodexRpc(
+        current.source,
+        current.detailJson,
+        current.updatedAt.getTime(),
+        item,
+        rawDetail,
+        Date.now(),
+        current,
+      );
+      const changes = guarded
+        ? { detailJson: { ...current.detailJson, rpcMismatch: freeRpcMismatch(item, rawDetail) } }
+        : values;
+      const [saved] = current
+        ? await this.db.update(quotaStates)
+            .set(changes)
+            .where(and(pool, unchangedQuota(current)))
+            .returning()
+        : await insert().onConflictDoNothing({ target }).returning();
+      if (!saved) {
+        // A concurrent 429 or first report won the write. Re-evaluate against its evidence.
+        [current] = await readQuota();
+        continue;
+      }
+      broadcastItem = {
+        harness: item.harness,
+        modelKey: saved.modelKey,
+        usedPercent: saved.usedPercent ?? undefined,
+        status: saved.status as QuotaSnapshotItem['status'],
+        resetAt: saved.resetAt?.toISOString(),
+        source: saved.source,
+        detail: saved.detailJson,
+      };
+      if (guarded) {
+        this.hub.broadcastToClients(createWSFrame('quota.report', { hostId, item: broadcastItem }));
+        return;
+      }
+      break;
     }
 
     // Reconcile official Claude single-pool quota aliases (`claude-account` written by passive 429
@@ -701,7 +677,7 @@ export class QuotaService {
       }
     }
 
-    if ((item.status === 'warning' || item.status === 'exhausted') && prevStatus !== item.status) {
+    if ((item.status === 'warning' || item.status === 'exhausted') && current?.status !== item.status) {
       await this.push.notifyOwner({
         title:
           item.status === 'exhausted'

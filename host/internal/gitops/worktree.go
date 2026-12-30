@@ -544,58 +544,124 @@ var defaultSafeVerifyPrefixes = []string{
 	"git show",
 }
 
-// detachWorktreeReparsePoints unlinks every symlink and Windows NTFS directory junction
-// inside root WITHOUT recursing into any reparse-point target.
-//
-// Git for Windows `git worktree remove --force` treats NTFS Directory Junctions
-// (`mklink /J`, `IO_REPARSE_TAG_MOUNT_POINT`) as ordinary directories during
-// `remove_subtree`, recursing through `<wt>/node_modules` (and mirrored workspace
-// junctions) and deleting files inside the main repository's shared directories.
-// Unlinking reparse points first removes only the link itself and leaves main-repo
-// shared directories completely intact.
-func detachWorktreeReparsePoints(root string) error {
-	cleanRoot := filepath.Clean(strings.TrimSpace(root))
-	if cleanRoot == "" || cleanRoot == "." {
+// Git for Windows can recurse through junctions during worktree removal.
+// Only an absent directory entry proves that its target is no longer reachable.
+func requireWorktreePathAbsent(path string) error {
+	_, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	info, err := os.Lstat(cleanRoot)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+		return fmt.Errorf("verify removal of %q: %w", path, err)
+	}
+	return fmt.Errorf("path still exists after removal: %q", path)
+}
+
+// A missing root is safe for idempotent cleanup, but never a valid cwd.
+func inspectWorktreeRoot(path string) (fs.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lstat worktree root %q: %w", path, err)
 	}
 	if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
-		return os.Remove(cleanRoot)
+		return nil, fmt.Errorf("refusing worktree root reparse point: %q", path)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("worktree root is not a directory: %q", path)
+	}
+	return info, nil
+}
+
+func requireWorktreeDirectory(path string) error {
+	info, err := inspectWorktreeRoot(path)
+	if err == nil && info == nil {
+		return fmt.Errorf("worktree directory does not exist: %s", path)
+	}
+	return err
+}
+
+func detachWorktreeReparsePoints(root string) error {
+	cleanRoot := filepath.Clean(root)
+	if cleanRoot == "." {
+		return errors.New("invalid worktree root for reparse point detachment")
+	}
+	info, err := inspectWorktreeRoot(cleanRoot)
+	if err != nil || info == nil {
+		return err
+	}
+	return detachWorktreeEntry(cleanRoot, info)
+}
+
+func detachWorktreeEntry(path string, info fs.FileInfo) error {
+	if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("detach reparse point %q: %w", path, err)
+		}
+		return requireWorktreePathAbsent(path)
 	}
 	if !info.IsDir() {
 		return nil
 	}
-	entries, err := os.ReadDir(cleanRoot)
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return fmt.Errorf("read worktree directory %q: %w", path, err)
+	}
+	for _, entry := range entries {
+		child := filepath.Join(path, entry.Name())
+		childInfo, err := os.Lstat(child)
+		if err != nil {
+			return fmt.Errorf("lstat %q: %w", child, err)
+		}
+		if err := detachWorktreeEntry(child, childInfo); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cleanupIsolatedWorktreeFailClosed(repo, wt string, opts FinishWorktreeOptions, deleteFlag string) error {
+	if err := detachWorktreeReparsePoints(wt); err != nil {
+		return fmt.Errorf("worktree cleanup blocked: %w", err)
+	}
+	// A retry can find a missing directory with a still-registered Git worktree.
+	// Only remove that registration, never prune unrelated worktrees.
+	root, err := inspectWorktreeRoot(wt)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == ".git" {
-			continue
+	registered := root != nil
+	if !registered {
+		list, err := runGit(repo, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return err
 		}
-		full := filepath.Join(cleanRoot, name)
-		linfo, lerr := os.Lstat(full)
-		if lerr != nil {
-			continue
-		}
-		if linfo.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
-			if rerr := os.Remove(full); rerr != nil && runtime.GOOS == "windows" {
-				_ = os.Chmod(full, 0o755)
-				if rerr2 := os.Remove(full); rerr2 != nil {
-					_ = exec.Command("cmd", "/c", "rmdir", full).Run()
-				}
+		for _, field := range strings.Split(list, "\x00") {
+			if name, ok := strings.CutPrefix(field, "worktree "); ok && filepath.Clean(name) == wt {
+				registered = true
+				break
 			}
-			continue
 		}
-		if linfo.IsDir() {
-			_ = detachWorktreeReparsePoints(full)
+	}
+	if registered {
+		if _, err := runGit(repo, "worktree", "remove", "--force", wt); err != nil {
+			return fmt.Errorf("worktree cleanup failed: %w", err)
+		}
+	}
+	if err := requireWorktreePathAbsent(wt); err != nil {
+		return fmt.Errorf("worktree cleanup failed: %w", err)
+	}
+	if opts.BranchName != "" && opts.BranchName != opts.BaseBranch {
+		branch, err := runGit(repo, "branch", "--list", "--", opts.BranchName)
+		if err != nil {
+			return err
+		}
+		if branch != "" {
+			if _, err := runGit(repo, "branch", deleteFlag, "--", opts.BranchName); err != nil {
+				return fmt.Errorf("worktree branch cleanup failed: %w", err)
+			}
 		}
 	}
 	return nil
@@ -632,6 +698,30 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 	baseAction := strings.TrimSpace(opts.Action)
 	doPush := opts.Push
 	doDeploy := strings.TrimSpace(opts.DeployCommand) != ""
+
+	// Older hosts reject these actions instead of running their unguarded cleanup.
+	if action, guarded := strings.CutPrefix(baseAction, "guarded_"); guarded {
+		if action == "check_root" {
+			root, err := inspectWorktreeRoot(absWT)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"rootExists": root != nil}, nil
+		}
+		if action == "discard_missing" {
+			if err := requireWorktreePathAbsent(absWT); err != nil {
+				return nil, fmt.Errorf("worktree absence unconfirmed: %w", err)
+			}
+			action = "discard"
+		}
+		switch action {
+		case "discard", "merge", "merge_and_push", "merge_push_deploy":
+			opts.Action = action
+			baseAction = action
+		default:
+			return nil, fmt.Errorf("unsupported finish action: %s", opts.Action)
+		}
+	}
 
 	switch baseAction {
 	case "commit_and_push":
@@ -787,6 +877,11 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 		return out, nil
 
 	case "merge":
+		if !isMainDir {
+			if err := requireWorktreeDirectory(absWT); err != nil {
+				return nil, err
+			}
+		}
 		sha, err := commitIfDirty()
 		if err != nil {
 			return nil, err
@@ -801,14 +896,15 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 				_, _ = runGit(absRepo, "merge", "--abort")
 				return nil, err
 			}
-			_ = detachWorktreeReparsePoints(absWT)
-			_, _ = runGit(absRepo, "worktree", "remove", "--force", absWT)
-			if opts.BranchName != "" && opts.BranchName != opts.BaseBranch {
-				_, _ = runGit(absRepo, "branch", "-d", opts.BranchName)
+			if err := cleanupIsolatedWorktreeFailClosed(absRepo, absWT, opts, "-d"); err != nil {
+				return nil, err
 			}
 		}
 		headSha, _ := runGit(absRepo, "rev-parse", "--short", "HEAD")
 		out := map[string]any{"action": opts.Action, "commitSha": sha, "mergedHead": headSha}
+		if !isMainDir {
+			out["cleaned"] = true
+		}
 		if doPush {
 			if err := runPushStep(absRepo, opts.BaseBranch, out); err != nil {
 				return nil, err
@@ -832,15 +928,8 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 			}
 			_, _ = runGit(absWT, "checkout", "--", ".")
 			_, _ = runGit(absWT, "clean", "-fd")
-		} else {
-			_ = detachWorktreeReparsePoints(absWT)
-			if _, err := runGit(absRepo, "worktree", "remove", "--force", absWT); err != nil {
-				_ = os.RemoveAll(absWT)
-				_, _ = runGit(absRepo, "worktree", "prune")
-			}
-			if opts.BranchName != "" && opts.BranchName != opts.BaseBranch {
-				_, _ = runGit(absRepo, "branch", "-D", opts.BranchName)
-			}
+		} else if err := cleanupIsolatedWorktreeFailClosed(absRepo, absWT, opts, "-D"); err != nil {
+			return nil, err
 		}
 		return map[string]any{"action": "discard", "cleaned": true}, nil
 
@@ -897,8 +986,8 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 	if err != nil {
 		return nil, err
 	}
-	if st, err := os.Stat(absWT); err != nil || !st.IsDir() {
-		return nil, fmt.Errorf("worktree directory does not exist: %s", absWT)
+	if err := requireWorktreeDirectory(absWT); err != nil {
+		return nil, err
 	}
 	if dec := guard.CheckCommand(trimmed); !dec.Allowed {
 		return nil, fmt.Errorf("command blocked by power guard: %s", dec.Reason)
