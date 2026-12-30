@@ -894,13 +894,14 @@ type McpToolResultPayload struct {
 	Error string `json:"error,omitempty"`
 }
 
-// SessionSteerCommand: Steer an actively running turn in-place (or trigger interrupt-and-resume fallback).
+// SessionSteerCommand: Steer a turn, optionally requiring in-place delivery without fallback.
 type SessionSteerCommand struct {
 	SessionID string `json:"sessionId"`
 	TaskID string `json:"taskId"`
 	Prompt string `json:"prompt"`
 	Attachments []AttachmentPayload `json:"attachments,omitempty"`
 	CollaborationMode string `json:"collaborationMode,omitempty"`
+	NativeOnly bool `json:"nativeOnly,omitempty"`
 }
 
 // WorktreeSearchFilesCommand: Fast fuzzy file search inside a worktree or repository for @ mentions.

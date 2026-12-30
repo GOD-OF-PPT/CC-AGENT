@@ -7,6 +7,7 @@ export interface QueueEditDraft {
   attachmentCount: number;
   baseline: QueueItemContent;
   pendingSave?: QueueItemContent;
+  pendingEditorSnapshot?: QueueItemContent;
   suspended?: boolean;
   prompt: string;
   chips: ComposerChipItem[];
@@ -45,7 +46,7 @@ export function persistQueueEditDraft(threadKey: string, draft: QueueEditDraft |
   }
 }
 
-export function queueItemMatches(item: ThreadQueueItem, content: QueueItemContent): boolean {
+export function queueItemMatches(item: Pick<ThreadQueueItem, 'prompt' | 'chips'>, content: QueueItemContent): boolean {
   const keys = (chips: ComposerChipItem[]) =>
     chips.map(({ id, kind, label, value, snippet }) => [id, kind, label, value, snippet]);
   return item.prompt === content.prompt &&

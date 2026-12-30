@@ -81,6 +81,8 @@ import {
   type ModelChannelItem,
   type QuotaStateItem,
   type QueueItemContent,
+  type QueuePromotionIntent,
+  type SteerIntent,
   type RoutingRecommendationItem,
   type SkillCatalogItem,
   type StoredHarnessCatalogItem,
@@ -552,7 +554,7 @@ export interface ComposerProps {
   onMergeQueueItems?: () => Promise<void>;
   onClearQueueItems?: () => Promise<void>;
   onDeleteQueueItem: (itemId: string) => Promise<void>;
-  onPromoteQueueItem: (itemId: string, expectedContent?: QueueItemContent) => Promise<void>;
+  onPromoteQueueItem: (itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) => Promise<void>;
   onResumeQueue: () => Promise<void>;
   undoQueueCount?: number;
   onUndoQueueRemove?: () => Promise<void>;
@@ -576,6 +578,7 @@ export interface ComposerProps {
   canCreateNew: boolean;
   onSubmit: (opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
+    steerIntent?: SteerIntent;
     backgroundLaunch?: boolean;
     promptOverride?: string;
     goalOverride?: GoalConfigInput;
@@ -849,7 +852,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [isDictating, setIsDictating] = useState(false);
   const [interimVoiceText, setInterimVoiceText] = useState('');
   const userQueueItems = useMemo(
-    () => queueItems.filter((it) => !isSystemQueueItem(it) && !it.id.startsWith('opt_q_')),
+    () => queueItems.filter((it) => !isSystemQueueItem(it) && !it.id.startsWith('opt_q_') && it.status !== 'promotion_pending'),
     [queueItems],
   );
   const hasVisibleQueueTray = queueItems.some((it) => !isSystemQueueItem(it) || it.status === 'paused');
@@ -1199,10 +1202,28 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (draft?.pendingSave && !editInFlightRef.current.has(threadKey)) {
         const current = latest.find((item) => item.id === draft.itemId);
         if (current && queueItemMatches(current, draft.pendingSave)) {
-          restoreOriginalDraft(draft);
-          onNotice('队列当前已保留这份修改，原草稿已恢复');
+          const editorText = textareaRef.current?.value ?? draft.prompt;
+          const editorContent = { prompt: editorText, chips: draft.chips };
+          if (queueItemMatches(editorContent, draft.pendingEditorSnapshot ?? draft.pendingSave)) {
+            restoreOriginalDraft(draft);
+            onNotice('队列当前已保留这份修改，原草稿已恢复');
+          } else {
+            writeQueueDraft({
+              ...draft,
+              prompt: editorText,
+              baseline: { prompt: current.prompt, chips: current.chips ?? [] },
+              pendingSave: undefined,
+              pendingEditorSnapshot: undefined,
+            });
+            onNotice('已核对上次保存，本次新修改仍在输入框中');
+          }
         } else {
-          writeQueueDraft({ ...draft, pendingSave: undefined });
+          writeQueueDraft({
+            ...draft,
+            prompt: textareaRef.current?.value ?? draft.prompt,
+            pendingSave: undefined,
+            pendingEditorSnapshot: undefined,
+          });
         }
       }
     } catch (err) {
@@ -1220,12 +1241,16 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     try {
       const current = (await onRefreshQueue()).find((item) => item.id === partialQueueSend.itemId);
       if (visibleThreadKeyRef.current !== threadKey || !canSteerCurrentQueueRef.current) return;
+      if (current?.status === 'promotion_pending') {
+        onNotice('宿主机接收状态待核对，请先查看时间线');
+        return;
+      }
       if (!current || !queueItemMatches(current, partialQueueSend.saved)) {
         setPartialQueueSend();
         onNotice('排队消息已变化，已保存的修改无需再提交。请查看当前队列。');
         return;
       }
-      await onPromoteQueueItem(current.id, partialQueueSend.saved);
+      await onPromoteQueueItem(current.id, 'native_only', partialQueueSend.saved);
       setPartialQueueSend();
     } catch (err) {
       if (visibleThreadKeyRef.current === threadKey) onError(formatUiError(err, '插队暂未确认'));
@@ -1240,7 +1265,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!draft || draft.pendingSave || !onUpdateQueueItem || !queueReady || queueItemLeft || queueItemChanged ||
         browserOffline || queueReconnectRequired || editInFlightRef.current.has(threadKey) || isComposingRef.current) return;
     if ((rateLimitUntil[threadKey] ?? 0) > Date.now()) return;
-    const trimmed = (textareaRef.current?.value ?? draft.prompt).trim();
+    const editorText = textareaRef.current?.value ?? draft.prompt;
+    const trimmed = editorText.trim();
     if (!trimmed && draft.chips.length === 0) return;
     if (trimmed.length > 200_000 || draft.chips.length > 24) {
       onError('排队消息最多 200,000 字符和 24 条引用');
@@ -1248,7 +1274,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
     const content = { prompt: trimmed || '请结合以上引用上下文处理', chips: draft.chips };
     const promoteAfterSave = andSteer && canSteerQueueEdit && !isNonSteerableSlashPrompt(trimmed);
-    const pending = { ...draft, pendingSave: content };
+    const pending = {
+      ...draft,
+      prompt: editorText,
+      pendingSave: content,
+      pendingEditorSnapshot: { prompt: editorText, chips: draft.chips },
+    };
     editInFlightRef.current.add(threadKey);
     setSavingQueueThreads(new Set(editInFlightRef.current));
     writeQueueDraft(pending);
@@ -1288,7 +1319,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       return;
     }
     try {
-      await onPromoteQueueItem(draft.itemId, content);
+      await onPromoteQueueItem(draft.itemId, 'native_only', content);
     } catch {
       setPartialQueueSend({ itemId: draft.itemId, saved: content });
     }
@@ -3067,7 +3098,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       onNotice('宿主机离线，可以先加入队列');
       return;
     }
-    if (dispatchMode === 'steer' && isRunning && !supportsNativeSteer) {
+    if (dispatchMode === 'steer' && !supportsNativeSteer) {
       if (!interruptSendConfirm.armed || interruptHeadIdRef.current !== null) {
         interruptHeadIdRef.current = null;
         interruptSendConfirm.arm();
@@ -3077,6 +3108,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       interruptSendConfirm.disarm();
     }
 
+    const steerIntent: SteerIntent | undefined = dispatchMode === 'steer'
+      ? supportsNativeSteer ? 'native_only' : 'interrupt_and_resume'
+      : undefined;
     submitLockRef.current = true;
     setLocalSubmittingMode(backgroundLaunch ? 'bg' : dispatchMode);
     if (onRefreshQueue) storeSendMarker(true);
@@ -3086,6 +3120,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     try {
       const result = await onSubmit({
         dispatchMode,
+        ...(steerIntent ? { steerIntent } : {}),
         ...(backgroundLaunch ? { backgroundLaunch: true } : {}),
         promptOverride: effectivePromptForSubmit,
         ...(effectiveGoalOverride ? { goalOverride: effectiveGoalOverride } : {}),
@@ -3331,7 +3366,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             }
             interruptSendConfirm.disarm();
           }
-          void onPromoteQueueItem(head.id).catch((err) => onError(formatUiError(err, '发送队首失败')));
+          const intent = !isRunning ? 'send_when_idle'
+            : supportsNativeSteer ? 'native_only' : 'interrupt_and_resume';
+          void onPromoteQueueItem(head.id, intent).catch((err) => onError(formatUiError(err, '发送队首失败')));
           return;
         }
       }

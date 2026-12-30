@@ -13,7 +13,7 @@ import {
   StopSquareIcon,
   ZapIcon,
 } from '../../../components/ui/icons';
-import type { HostItem, ThreadQueueItem } from '../../../lib/api';
+import type { HostItem, QueuePromotionIntent, ThreadQueueItem } from '../../../lib/api';
 import { attachTouchScrollGuard, useIsMobileTouch } from '../../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
@@ -239,7 +239,7 @@ export interface QueueTrayProps {
   onReorderIds: (orderedIds: string[]) => Promise<void> | void;
   onMergeAll: () => Promise<void>;
   onClearAll: () => Promise<void>;
-  onPromote: (itemId: string) => Promise<void>;
+  onPromote: (itemId: string, intent: QueuePromotionIntent) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
   onResume: () => Promise<void>;
   undoCount?: number;
@@ -302,9 +302,12 @@ export function QueueTray({
   const pausedSystemItems = items.filter(
     (item) => isSystemQueueItem(item) && item.status === 'paused',
   );
+  const manageableCount = userItems.filter((item) => item.status !== 'promotion_pending').length;
   const confirmedCount = userItems.filter((item) => !item.id.startsWith('opt_q_')).length;
   const hasUnconfirmed = confirmedCount !== userItems.length;
-  const queueHint = isWaitingApproval ? '等待审批' : hostOffline ? '等待宿主机' : '按顺序发送';
+  const pendingPromotion = userItems.some((item) => item.status === 'promotion_pending');
+  const queueHint = pendingPromotion ? '有消息待核对'
+    : isWaitingApproval ? '等待审批' : hostOffline ? '等待宿主机' : '按顺序发送';
   const localBusy = offline || actionBusyKey !== null || hasUnconfirmed;
   const dispatchBusy = busy || localBusy || hostOffline || isWaitingApproval;
   const hasPausedQueue =
@@ -364,7 +367,8 @@ export function QueueTray({
   }
 
   function moveItem(fromIndex: number, toIndex: number, focusMovedGrip = false) {
-    if (localBusy) return;
+    if (localBusy || userItems[fromIndex]?.status === 'promotion_pending' ||
+        userItems[toIndex]?.status === 'promotion_pending') return;
     if (
       fromIndex === toIndex ||
       fromIndex < 0 ||
@@ -544,7 +548,7 @@ export function QueueTray({
   const editShortcut = formatShortcutForOs('⌥↑');
   const headSteerShortcut = formatShortcutForOs('⌘⇧⏎');
   const emptySteerShortcut = formatShortcutForOs('⌘⏎');
-  const showClearAllInHeader = userItems.length >= 2 || hasPausedQueue;
+  const showClearAllInHeader = manageableCount >= 2 || hasPausedQueue;
   const canFoldHeader = !hasPausedQueue && !editingItemId;
 
   return (
@@ -615,14 +619,14 @@ export function QueueTray({
               <PlayIcon size={10} /> {actionBusyKey === 'resume' ? '恢复中…' : '继续发送'}
             </button>
           )}
-          {(userItems.length >= 2 || showClearAllInHeader) && (
+          {(manageableCount >= 2 || showClearAllInHeader) && (
             <QueueActionsDisclosure label="管理队列" toggle="管理">
-          {userItems.length >= 2 && (
+          {manageableCount >= 2 && (
             <button
               type="button"
               className="cc-mini-btn"
               disabled={localBusy}
-              title={`将全部 ${userItems.length} 条排队指令合并为 1 条`}
+              title={`将全部 ${manageableCount} 条排队指令合并为 1 条`}
               onClick={() =>
                 void runQueueAction('merge', onMergeAll, '合并队列指令失败')
               }
@@ -678,7 +682,8 @@ export function QueueTray({
           const isPreviewExpanded = expandedItemId === item.id;
           const isExpandableText =
             item.prompt.includes('\n') || item.prompt.length > 68 || isPreviewExpanded;
-          const canDrag = !isTouch && userItems.length > 1 && !localBusy && !editingItemId;
+          const promotionPending = item.status === 'promotion_pending';
+          const canDrag = !isTouch && userItems.length > 1 && !promotionPending && !localBusy && !editingItemId;
           const nonSteerableSlash = isRunning && isNonSteerableSlashPrompt(item.prompt);
           const chipTooltip =
             Array.isArray(item.chips) && item.chips.length > 0
@@ -767,7 +772,7 @@ export function QueueTray({
             >
               <span className="v3-queue-lead mono">
                 <span className="v3-queue-idx">#{idx + 1}</span>
-                {!isTouch && userItems.length > 1 && !editingItemId && (
+                {!isTouch && userItems.length > 1 && !promotionPending && !editingItemId && (
                   <button
                     type="button"
                     className="v3-queue-grip"
@@ -830,6 +835,8 @@ export function QueueTray({
 
               {item.id.startsWith('opt_q_') ? (
                 <span className="v3-queue-wait-tag" role="status">待确认</span>
+              ) : promotionPending ? (
+                <span className="v3-queue-wait-tag" role="status">接收待核对</span>
               ) : isEditing ? (
                 <span className="v3-queue-editing-pill">编辑中</span>
               ) : (
@@ -937,7 +944,7 @@ export function QueueTray({
                       onClick={() =>
                         void runQueueAction(
                           `promote:${item.id}`,
-                          () => onPromote(item.id),
+                          () => onPromote(item.id, 'send_when_idle'),
                           '发送排队指令失败',
                           { requiresSessionIdle: true },
                         )
@@ -960,7 +967,7 @@ export function QueueTray({
                       onClick={() =>
                         void runQueueAction(
                           `promote:${item.id}`,
-                          () => onPromote(item.id),
+                          () => onPromote(item.id, 'native_only'),
                           '插队发送失败',
                           { requiresSessionIdle: true },
                         )
@@ -988,7 +995,7 @@ export function QueueTray({
                         }
                         interruptSendConfirm.trigger(() => runQueueAction(
                           `promote:${item.id}`,
-                          () => onPromote(item.id),
+                          () => onPromote(item.id, 'interrupt_and_resume'),
                           '中断并发送失败',
                           { requiresSessionIdle: true },
                         ));

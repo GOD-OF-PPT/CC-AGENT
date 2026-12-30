@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"cc-agent/host/internal/protocol"
@@ -172,6 +173,13 @@ type SessionHandle interface {
 type SteerableHandle interface {
 	Steer(ctx context.Context, prompt string, files []StagedFile) error
 }
+
+// NativeSteerableHandle may only inject into an existing turn.
+type NativeSteerableHandle interface {
+	SteerNative(ctx context.Context, prompt string, files []StagedFile) error
+}
+
+var ErrNativeSteerUnconfirmed = errors.New("native steer delivery unconfirmed")
 
 // CollaborationModeHandle is an optional interface for harnesses (e.g. Codex app-server)
 // supporting native turn collaboration modes ("plan" | "default").

@@ -28,6 +28,10 @@ import type { ThemePreset } from './theme';
 
 export type ComposerChipItem = ComposerChipPayload;
 export type QueueItemContent = { prompt: string; chips: ComposerChipItem[] };
+export type SteerIntent = 'native_only' | 'interrupt_and_resume';
+export type QueuePromotionIntent = SteerIntent | 'send_when_idle';
+export type QueueRemovalReceipt = { id: string; expiresAt: number; count: number };
+type QueueRemovalResponse = { items: ThreadQueueItem[]; queueRevision?: number; undo?: QueueRemovalReceipt };
 export type ThreadQueueItem = ThreadQueueItemPayload;
 export type SkillCatalogItem = SkillCatalogEntry;
 export type FileSearchMatch = WorktreeFileMatch;
@@ -1239,6 +1243,7 @@ export const tasksApi = {
     options?: {
       chips?: ComposerChipItem[];
       dispatchMode?: 'auto' | 'queue' | 'steer';
+      steerIntent?: SteerIntent;
       /** Raw Host wire prompt while `prompt` stays the redacted visible event text. */
       wirePromptOverride?: string;
       targetHarness?: HarnessKind;
@@ -1257,6 +1262,7 @@ export const tasksApi = {
       items?: ThreadQueueItem[];
       queueRevision?: number;
       steered?: boolean;
+      recordingIncomplete?: boolean;
       mode?: string;
       switched?: boolean;
       handoffMode?: string;
@@ -1269,6 +1275,7 @@ export const tasksApi = {
         ...(options?.wirePromptOverride ? { wirePromptOverride: options.wirePromptOverride } : {}),
         ...(options?.chips && options.chips.length > 0 ? { chips: options.chips } : {}),
         ...(options?.dispatchMode ? { dispatchMode: options.dispatchMode } : {}),
+        ...(options?.steerIntent ? { steerIntent: options.steerIntent } : {}),
         ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),
         ...(options?.targetChannelId !== undefined ? { targetChannelId: options.targetChannelId } : {}),
         ...(options?.targetModel ? { targetModel: options.targetModel } : {}),
@@ -1298,32 +1305,41 @@ export const tasksApi = {
     );
   },
   deleteQueueItem(id: string, itemId: string) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<QueueRemovalResponse>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
       { method: 'DELETE' },
     );
   },
-  reorderQueue(id: string, orderedIds: string[]) {
+  reorderQueue(id: string, orderedIds: string[], expectedRevision?: number) {
     return apiFetch<{ items: ThreadQueueItem[] }>(
       `/api/threads/${encodeURIComponent(id)}/queue/reorder`,
       {
         method: 'POST',
-        body: JSON.stringify({ orderedIds }),
+        body: JSON.stringify({ orderedIds, expectedRevision }),
       },
     );
   },
   clearQueue(id: string) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<QueueRemovalResponse>(
       `/api/threads/${encodeURIComponent(id)}/queue`,
       { method: 'DELETE' },
     );
   },
-  promoteQueueItem(id: string, itemId: string, expectedContent?: QueueItemContent) {
-    return apiFetch<{ sessionId: string; steered: boolean; mode: string; items: ThreadQueueItem[] }>(
+  undoQueueRemoval(id: string, removalId: string) {
+    return apiFetch<{ restored: number; items: ThreadQueueItem[]; queueRevision?: number }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/undo-remove`,
+      { method: 'POST', body: JSON.stringify({ removalId }) },
+    );
+  },
+  promoteQueueItem(id: string, itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) {
+    return apiFetch<{
+      sessionId: string; steered: boolean; mode: string; items?: ThreadQueueItem[];
+      queueRevision?: number; recordingIncomplete?: boolean;
+    }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/promote`,
       {
         method: 'POST',
-        body: JSON.stringify({ expectedContent }),
+        body: JSON.stringify({ intent, expectedContent }),
       },
     );
   },

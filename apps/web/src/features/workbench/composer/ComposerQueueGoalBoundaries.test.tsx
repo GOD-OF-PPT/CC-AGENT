@@ -5,6 +5,7 @@ import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ApiError,
   learningsApi,
   skillsApi,
   tasksApi,
@@ -590,6 +591,110 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
       persistQueueEditDraft('task:t_alpha', null);
 
       await act(async () => root.unmount());
+    });
+
+    it.each([
+      { label: 'later text and reference change', newText: '最后一次修改', leavesQueue: false },
+      { label: 'reference-only change', newText: '先提交的内容', leavesQueue: false },
+      { label: 'item leaves the queue', newText: '离队前又补了两句', leavesQueue: true },
+    ])('keeps a newer editor draft after an unconfirmed save with $label', async ({ newText, leavesQueue }) => {
+      mockViewport(1280, false);
+      const task = makeTask(`t_save_receipt_${leavesQueue ? 'left' : newText.length}`);
+      const key = `task:${task.id}`;
+      const other = makeTask('t_save_receipt_other');
+      const oldRef: ComposerChipItem = { id: 'original-ref', kind: 'file', label: '排队原引用', value: 'queue.md' };
+      const originalRef: ComposerChipItem = { id: 'draft-ref', kind: 'file', label: '原草稿引用', value: 'draft.md' };
+      const attachment = textToAttachment('与队列修改无关的原附件');
+      const item = { ...makeQueueItem('q_lost_save_receipt', 1, '队列原文'), taskId: task.id, chips: [oldRef] };
+      let serverQueue: ThreadQueueItem[] = [item];
+      let submittedChips: ComposerChipItem[] | undefined;
+      const save = vi.fn(async (_itemId: string, prompt: string, chips?: ComposerChipItem[]) => {
+        submittedChips = chips;
+        serverQueue = [{ ...item, prompt, chips }];
+        throw new ApiError(504, '储存成功后的回执丢失');
+      });
+      let move!: (ownThread: boolean) => void;
+      let remount!: () => void;
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      function Harness() {
+        const [own, setOwn] = useState(true);
+        const [mount, setMount] = useState(0);
+        const [rows, setRows] = useState<ThreadQueueItem[]>([item]);
+        move = setOwn;
+        remount = () => setMount((previous) => previous + 1);
+        const activeTask = own ? task : other;
+        return <Composer
+          key={mount} composerMode="task" threadKey={`task:${activeTask.id}`}
+          activeTask={activeTask} activeTaskPriorHarnesses={[]} activeHost={MOCK_HOST}
+          activeProjectId="prj_1" modelCatalogs={[]} currentHarness="codex" currentModel="gpt-5.4"
+          currentEffort="high" currentPerm="auto_in_worktree" draftMode="worktree"
+          onChangeDraftHarness={vi.fn()} onChangeModel={vi.fn()} onChangeEffort={vi.fn()}
+          onChangePerm={vi.fn()} onChangeDraftMode={vi.fn()}
+          prompt={own ? '独立原草稿' : '另一个会话的草稿'} chips={own ? [originalRef] : []}
+          attachments={own ? [attachment] : []} onChangePrompt={vi.fn()} onChangeChips={vi.fn()}
+          onChangeAttachments={vi.fn()} queueItems={own ? rows : []}
+          onRefreshQueue={async () => { setRows(serverQueue); return serverQueue; }}
+          onUpdateQueueItem={save} onDeleteQueueItem={vi.fn()} onPromoteQueueItem={vi.fn()}
+          onResumeQueue={vi.fn()} workspaceFiles={[]} recentTasks={[task, other]}
+          busy={false} canCreateNew onSubmit={vi.fn()} onImmediateSwitchHarness={vi.fn()}
+          onInterrupt={vi.fn()} onOpenDiff={vi.fn()} onOpenSwitchStrip={vi.fn()}
+          onZoomImage={vi.fn()} onError={vi.fn()} onNotice={vi.fn()}
+        />;
+      }
+
+      const button = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+      const textButton = (label: string) => Array.from(container.querySelectorAll('button')).find((node) => node.textContent?.trim() === label)!;
+      const input = () => container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')!;
+      const write = async (value: string) => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        await act(async () => {
+          setValue.call(input(), value);
+          input().dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      };
+      try {
+        await act(async () => root.render(<Harness />));
+        await act(async () => button('编辑第 1 条排队指令').click());
+        await write('先提交的内容');
+        await act(async () => button('保存排队指令修改').click());
+        expect(submittedChips).toEqual([oldRef]);
+        expect(serverQueue[0]?.prompt).toBe('先提交的内容');
+        expect(input().readOnly).toBe(false);
+        await write(newText);
+        await act(async () => button('移除引用 排队原引用').click());
+        if (leavesQueue) serverQueue = [];
+        await act(async () => textButton('查询队列').click());
+        expect(input().value).toBe(newText);
+        expect(loadQueueEditDraft(key)).toMatchObject({
+          prompt: newText, chips: [], pendingSave: undefined,
+          ...(!leavesQueue ? { baseline: { prompt: '先提交的内容', chips: [oldRef] } } : {}),
+        });
+        expect(container.querySelector('.cc-att-remove')).toBeNull();
+        expect(JSON.parse(sessionStorage.getItem(`cc_queue_edit:${key}`)!).prompt).toBe(newText);
+
+        await act(async () => move(false));
+        expect(input().value).toBe('另一个会话的草稿');
+        await act(async () => move(true));
+        expect(input().value).toBe(newText);
+        await act(async () => remount());
+        expect(input().value).toBe(newText);
+        if (leavesQueue) {
+          await act(async () => textButton('返回原草稿').click());
+        } else {
+          await act(async () => button('取消编辑排队消息').click());
+          await act(async () => textButton('放弃修改').click());
+        }
+        expect(input().value).toBe('独立原草稿');
+        expect(container.querySelector('.cc-att-remove')).not.toBeNull();
+        expect(button('移除引用 原草稿引用')).not.toBeNull();
+      } finally {
+        await act(async () => root.unmount());
+        persistQueueEditDraft(key, null);
+        container.remove();
+      }
     });
 
     it('renders OS-adaptive Ctrl+ shortcuts on Windows/Linux and exposes QuickPicker role="option" while clearing stale quickPickerFeedback on reopen', async () => {

@@ -89,6 +89,9 @@ import {
   type ModelChannelItem,
   type ProjectItem,
   type QueueItemContent,
+  type QueuePromotionIntent,
+  type QueueRemovalReceipt,
+  type SteerIntent,
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type SwitchPreflightResponse,
@@ -655,7 +658,7 @@ export function WorkbenchPage({
   const prevQueueSyncTaskIdRef = useRef<string | null>(null);
   const [undoQueueBatch, setUndoQueueBatch] = useState<{
     taskId: string;
-    items: Array<{ prompt: string; chips?: ComposerChipItem[] }>;
+    receipt: QueueRemovalReceipt;
   } | null>(null);
   const undoQueueTimerRef = useRef<number | null>(null);
   const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
@@ -1442,6 +1445,7 @@ export function WorkbenchPage({
       ? matchedDetail?.task ?? tasks.find((t) => t.id === selection.id) ?? null
       : null;
   activeTaskIdRef.current = activeTask?.id ?? null;
+  const renderedQueueRevision = activeTask ? queueSyncByTaskRef.current.get(activeTask.id)?.revision ?? null : null;
 
   useEffect(() => {
     setStagedResumeError(null);
@@ -1534,18 +1538,10 @@ export function WorkbenchPage({
     setUndoQueueBatch(null);
   }, []);
 
-  const armUndoQueueBatch = useCallback((taskId: string, removed: ThreadQueueItem[]) => {
-    if (removed.length === 0) return;
-    if (undoQueueTimerRef.current !== null) {
-      window.clearTimeout(undoQueueTimerRef.current);
-    }
-    setUndoQueueBatch({
-      taskId,
-      items: removed.map((it) => ({
-        prompt: it.prompt,
-        ...(Array.isArray(it.chips) && it.chips.length > 0 ? { chips: [...it.chips] } : {}),
-      })),
-    });
+  const armUndoQueueBatch = useCallback((taskId: string, receipt: QueueRemovalReceipt) => {
+    if (activeTaskIdRef.current !== taskId) return;
+    if (undoQueueTimerRef.current !== null) window.clearTimeout(undoQueueTimerRef.current);
+    setUndoQueueBatch({ taskId, receipt });
     undoQueueTimerRef.current = window.setTimeout(() => {
       undoQueueTimerRef.current = null;
       setUndoQueueBatch(null);
@@ -2084,6 +2080,7 @@ export function WorkbenchPage({
 
   async function handleComposerSubmit(opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
+    steerIntent?: SteerIntent;
     backgroundLaunch?: boolean;
     promptOverride?: string;
     goalOverride?: GoalConfigInput;
@@ -2262,6 +2259,7 @@ export function WorkbenchPage({
           {
             chips: savedChips.length > 0 ? savedChips : undefined,
             dispatchMode: opts.dispatchMode,
+            steerIntent: opts.steerIntent,
             targetHarness: opts.targetHarness,
             ...(opts.targetChannelId !== undefined ? { targetChannelId: opts.targetChannelId } : {}),
             targetModel: opts.targetModel,
@@ -2305,7 +2303,9 @@ export function WorkbenchPage({
           );
         } else if (opts.dispatchMode === 'steer' || res.steered) {
           showTransientNotice(
-            res.mode === 'native' ? '已发送原生 Steer 纠偏指令' : '已通过中断续聊下发 Steer 纠偏指令',
+            res.recordingIncomplete
+              ? '宿主机已接收，时间线记录暂未完成'
+              : res.mode === 'native' ? '已无损插队' : '已中断当前回合并发送',
           );
         }
         const sentReviewIds = savedChips
@@ -2932,23 +2932,26 @@ export function WorkbenchPage({
     if (!activeTask || orderedIds.length < 2) return;
     const taskId = activeTask.id;
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
+    if (startRev !== renderedQueueRevision) {
+      throw new Error('队列已有更新，请核对最新顺序');
+    }
     const snapshot = queueItemsRef.current;
     const byId = new Map(snapshot.map((it) => [it.id, it]));
     const reorderedUser: ThreadQueueItem[] = [];
     const used = new Set<string>();
     for (const id of orderedIds) {
       const found = byId.get(id);
-      if (found && !isSystemQueueItem(found)) {
+      if (found && !isSystemQueueItem(found) && found.status !== 'promotion_pending') {
         reorderedUser.push(found);
         used.add(id);
       }
     }
     for (const it of snapshot) {
-      if (!isSystemQueueItem(it) && !used.has(it.id)) {
+      if (!isSystemQueueItem(it) && it.status !== 'promotion_pending' && !used.has(it.id)) {
         reorderedUser.push(it);
       }
     }
-    const systemItems = snapshot.filter((it) => isSystemQueueItem(it));
+    const systemItems = snapshot.filter((it) => isSystemQueueItem(it) || it.status === 'promotion_pending');
     const optimistic = [
       ...reorderedUser.map((it, idx) => ({ ...it, position: idx + 1 })),
       ...systemItems,
@@ -2957,12 +2960,13 @@ export function WorkbenchPage({
     setError(null);
     applyOptimisticQueueItems(taskId, optimistic);
     try {
-      const res = await tasksApi.reorderQueue(taskId, orderedIds);
+      const res = await tasksApi.reorderQueue(taskId, orderedIds, startRev ?? undefined);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
     } catch (err) {
       rollbackOptimisticQueueItems(taskId, snapshot, startRev);
+      if (err instanceof ApiError && err.status === 409) await handleRefreshComposerQueue().catch(() => {});
       setError(err instanceof Error ? err.message : '调整队列顺序失败');
       throw err;
     } finally {
@@ -2975,7 +2979,7 @@ export function WorkbenchPage({
     const taskId = activeTask.id;
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
-    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q));
+    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q) && q.status !== 'promotion_pending');
     if (userQueue.length < 2) return;
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
@@ -3000,7 +3004,7 @@ export function WorkbenchPage({
       }
       const optimisticMerged: ThreadQueueItem[] = [
         { ...first!, prompt: mergedPrompt, chips: mergedChips },
-        ...snapshot.filter((q) => isSystemQueueItem(q)),
+        ...snapshot.filter((q) => isSystemQueueItem(q) || q.status === 'promotion_pending'),
       ];
       applyOptimisticQueueItems(taskId, optimisticMerged);
       const firstRes = await tasksApi.updateQueueItem(taskId, first!.id, {
@@ -3034,21 +3038,20 @@ export function WorkbenchPage({
     const taskId = activeTask.id;
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
-    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q));
+    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q) && q.status !== 'promotion_pending');
     if (userQueue.length === 0) return;
-    const remaining = snapshot.filter((q) => isSystemQueueItem(q));
+    const remaining = snapshot.filter((q) => isSystemQueueItem(q) || q.status === 'promotion_pending');
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
     applyOptimisticQueueItems(taskId, remaining);
-    armUndoQueueBatch(taskId, userQueue);
     try {
       const res = await tasksApi.clearQueue(taskId);
+      if (res.undo) armUndoQueueBatch(taskId, res.undo);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
     } catch (err) {
       rollbackOptimisticQueueItems(taskId, snapshot, startRev);
-      clearUndoQueueBatch();
       setError(err instanceof Error ? err.message : '清空队列失败');
       throw err;
     } finally {
@@ -3058,57 +3061,21 @@ export function WorkbenchPage({
 
   async function handleUndoQueueRemove() {
     if (!activeTask || !undoQueueBatch || undoQueueBatch.taskId !== activeTask.id) return;
-    const taskId = activeTask.id;
-    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
-    const batch = undoQueueBatch.items;
-    clearUndoQueueBatch();
-    if (batch.length === 0) return;
-    const snapshot = queueItemsRef.current;
-    const basePos = snapshot.reduce((m, it) => Math.max(m, it.position), 0);
-    const nowIso = new Date().toISOString();
-    const optimisticRestored: ThreadQueueItem[] = batch.map((item, idx) => ({
-      id: `opt_undo_${Date.now()}_${idx}`,
-      taskId,
-      position: basePos + idx + 1,
-      prompt: item.prompt,
-      status: snapshot.some((it) => !isSystemQueueItem(it) && it.status === 'paused')
-        ? 'paused'
-        : 'queued',
-      chips: item.chips,
-      attachmentCount: 0,
-      createdAt: nowIso,
-    }));
+    const { taskId, receipt } = undoQueueBatch;
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
-    applyOptimisticQueueItems(taskId, [...snapshot, ...optimisticRestored]);
-    let latestItems: ThreadQueueItem[] | null = null;
-    let latestRev: number | null = null;
     try {
-      for (const item of batch) {
-        const res = await tasksApi.sendMessage(taskId, item.prompt, undefined, {
-          dispatchMode: 'queue',
-          ...(item.chips && item.chips.length > 0 ? { chips: item.chips } : {}),
-        });
-        if (Array.isArray(res.items)) {
-          latestItems = res.items;
-          latestRev = readQueueRevision(res);
-        }
-      }
-      if (latestItems) {
-        applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
-      } else {
-        const qRes = await tasksApi.listQueue(taskId);
-        applyAuthoritativeQueueSnapshot(taskId, qRes.items, readQueueRevision(qRes), {
-          notifyParent: true,
-        });
+      const res = await tasksApi.undoQueueRemoval(taskId, receipt.id);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), { notifyParent: true });
+      if (activeTaskIdRef.current === taskId) {
+        clearUndoQueueBatch();
+        showTransientNotice(`已恢复 ${res.restored} 条排队消息`);
       }
     } catch (err) {
-      if (latestItems !== null) {
-        applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
-      } else {
-        rollbackOptimisticQueueItems(taskId, snapshot, startRev);
+      if (err instanceof ApiError && err.status === 409) {
+        if (activeTaskIdRef.current === taskId) clearUndoQueueBatch();
+        await handleRefreshComposerQueue().catch(() => {});
       }
-      setError(formatUiError(err, '撤销移除失败'));
       throw err;
     } finally {
       adjustInFlightQueueMutations(taskId, -1);
@@ -3253,22 +3220,19 @@ export function WorkbenchPage({
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
     const removed = snapshot.find((it) => it.id === itemId);
-    if (!removed) return;
+    if (!removed || removed.status === 'promotion_pending') return;
     const optimistic = snapshot.filter((it) => it.id !== itemId);
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
     applyOptimisticQueueItems(taskId, optimistic);
-    if (!isSystemQueueItem(removed)) {
-      armUndoQueueBatch(taskId, [removed]);
-    }
     try {
       const res = await tasksApi.deleteQueueItem(taskId, itemId);
+      if (res.undo) armUndoQueueBatch(taskId, res.undo);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
     } catch (err) {
       rollbackOptimisticQueueItems(taskId, snapshot, startRev);
-      clearUndoQueueBatch();
       setError(err instanceof Error ? err.message : '移除排队项失败');
       throw err;
     } finally {
@@ -3276,21 +3240,20 @@ export function WorkbenchPage({
     }
   }
 
-  async function handlePromoteQueueItem(itemId: string, expectedContent?: QueueItemContent) {
+  async function handlePromoteQueueItem(itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) {
     if (!activeTask) return;
     const taskId = activeTask.id;
     adjustInFlightQueueMutations(taskId, 1);
     setBusy(true);
     setError(null);
     try {
-      const res = expectedContent
-        ? await tasksApi.promoteQueueItem(taskId, itemId, expectedContent)
-        : await tasksApi.promoteQueueItem(taskId, itemId);
-      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+      const res = await tasksApi.promoteQueueItem(taskId, itemId, intent, expectedContent);
+      if (res.items) applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
       if (activeTaskIdRef.current === taskId) showTransientNotice(
-        res.mode === 'native'
+        res.recordingIncomplete ? '宿主机已接收，队列或时间线记录暂未完成'
+          : res.mode === 'native'
           ? '已无损插队注入当前回合'
           : res.mode === 'send'
             ? '已立即发送该排队指令'
@@ -3298,6 +3261,9 @@ export function WorkbenchPage({
       );
       void onRefreshDetail().catch(() => {});
     } catch (err) {
+      if (err instanceof ApiError && [0, 408, 502, 503, 504].includes(err.status)) {
+        await handleRefreshComposerQueue().catch(() => {});
+      }
       if (!expectedContent && activeTaskIdRef.current === taskId) setError(err instanceof Error ? err.message : '插队执行失败');
       throw err;
     } finally {
@@ -6966,7 +6932,7 @@ export function WorkbenchPage({
           onResumeQueue={handleResumeQueue}
           undoQueueCount={
             undoQueueBatch && activeTask && undoQueueBatch.taskId === activeTask.id
-              ? undoQueueBatch.items.length
+              ? undoQueueBatch.receipt.count
               : 0
           }
           onUndoQueueRemove={handleUndoQueueRemove}

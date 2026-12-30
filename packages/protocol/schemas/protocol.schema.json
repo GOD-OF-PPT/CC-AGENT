@@ -758,13 +758,14 @@
       ]
     },
     "SessionSteerCommand": {
-      "description": "Steer an actively running turn in-place (or trigger interrupt-and-resume fallback).",
+      "description": "Steer a turn, optionally requiring in-place delivery without fallback.",
       "fields": [
         { "name": "sessionId", "type": "string", "required": true },
         { "name": "taskId", "type": "string", "required": true },
         { "name": "prompt", "type": "string", "required": true },
         { "name": "attachments", "type": "AttachmentPayload[]", "required": false },
-        { "name": "collaborationMode", "type": "string", "required": false }
+        { "name": "collaborationMode", "type": "string", "required": false },
+        { "name": "nativeOnly", "type": "boolean", "required": false }
       ]
     },
     "WorktreeSearchFilesCommand": {
