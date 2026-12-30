@@ -118,6 +118,54 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
               updatedAt: now,
             },
           ]}
+          quotas={[
+            {
+              id: 'codex-quota',
+              hostId: 'h1',
+              harness: 'codex',
+              modelKey: 'default',
+              usedPercent: 89,
+              status: 'warning',
+              resetAt: null,
+              source: 'rpc',
+              updatedAt: now,
+            },
+          ]}
+          modelChannels={[
+            {
+              id: 'relay',
+              slug: 'design-relay',
+              name: '自定义渠道 例程验证',
+              enabled: true,
+              wireProtocol: 'openai_responses',
+              carrierHarness: 'codex',
+              authMode: 'none',
+              baseUrl: 'https://fixture.invalid',
+              hasApiKey: false,
+              apiKeyMasked: '',
+              customHeaderKeys: [],
+              models: [],
+              slotMapping: {},
+              budget: {},
+              maxOutputTokens: null,
+              sortOrder: 0,
+              lastProbedAt: null,
+              lastProbeOk: null,
+              lastProbeError: null,
+              createdAt: now,
+              updatedAt: now,
+              usageSummary: {
+                period: 'total',
+                sessions: 0,
+                inputTokens: 0,
+                outputTokens: 0,
+                totalTokens: 0,
+                estimatedCostUsd: 0,
+                budgetUsedPercent: null,
+                status: 'normal',
+              },
+            },
+          ]}
           effectiveHarness="codex"
           effectiveModel="gpt-5.4-codex"
           effectiveEffort="high"
@@ -129,10 +177,15 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
       );
     });
 
-    const railTabs = Array.from(container.querySelectorAll('.v3-model-rail-btn')) as HTMLButtonElement[];
+    const railTabs = Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-model-engine-tabs [role=tab]'));
     const tabLabels = railTabs.map((b) => b.querySelector('.v3-model-rail-name')?.textContent?.trim());
     expect(tabLabels).toEqual(['Codex', 'Claude', 'Droid', 'Antigravity', 'DSH']);
 
+    const customTab = container.querySelector<HTMLButtonElement>('.v3-model-channel-tabs [role=tab]')!;
+    expect(customTab.textContent).toContain('自定义渠道 例程验证');
+    expect(railTabs[0]?.textContent).toBe('Codex');
+    expect(railTabs[0]?.getAttribute('aria-description')).toContain('11%');
+    expect(container.querySelector('.v3-model-meta')?.textContent).toContain('11%');
     const tablist = container.querySelector('[role="tablist"]')!;
     expect(tablist.getAttribute('aria-orientation')).toBe('horizontal');
     const press = (target: HTMLElement, key: string, isComposing = false) => {
@@ -140,6 +193,13 @@ describe('ModelPicker cross-harness selection in external Codex sessions', () =>
         target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, isComposing }));
       });
     };
+    // Home and End still traverse both rows as a single set of sources.
+    press(railTabs[0]!, 'End');
+    expect(document.activeElement).toBe(customTab);
+    expect(customTab.getAttribute('aria-selected')).toBe('true');
+    press(customTab, 'Home');
+    expect(document.activeElement).toBe(railTabs[0]);
+
     const search = container.querySelector('input')!;
     press(search, 'Enter', true);
     press(railTabs[0]!, 'ArrowRight', true);
