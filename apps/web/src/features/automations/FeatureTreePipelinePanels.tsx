@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import { Badge, Banner, Button, StudioSelect } from '../../components/ui/primitives';
 import type {
@@ -159,6 +159,20 @@ function formatDurationShort(ms?: number | null): string {
   const sec = Math.round(ms / 1000);
   if (sec < 60) return `${sec}s`;
   return `${Math.floor(sec / 60)}m${sec % 60}s`;
+}
+
+function renderSlashBreakablePath(fp: string) {
+  const parts = fp.split('/');
+  return parts.map((seg, idx) =>
+    idx === 0 ? (
+      <Fragment key={idx}>{seg}</Fragment>
+    ) : (
+      <Fragment key={idx}>
+        /<wbr />
+        {seg}
+      </Fragment>
+    ),
+  );
 }
 
 export function normalizeDisplayStageStatus(
@@ -342,13 +356,46 @@ export function SixRoleMiniBadges({
   stages,
   reworkRound,
   runStatus,
+  compact = false,
 }: {
   stages?: OptimizationStageRecord[];
   reworkRound?: number;
   runStatus?: string | null;
+  compact?: boolean;
 }) {
   if (!stages || stages.length === 0) return null;
   const stageMap = new Map(stages.map((s) => [s.role, s]));
+  if (compact) {
+    const normalized = SIX_ROLE_ORDER.map((role) => ({
+      role,
+      status: normalizeDisplayStageStatus(stageMap.get(role)?.status ?? 'pending', runStatus),
+    }));
+    const allPassed = normalized.every((s) => s.status === 'passed');
+    const activeOrFailed =
+      normalized.find((s) => s.status === 'running' || s.status === 'failed' || s.status === 'rework') ??
+      null;
+    const summaryLabel = allPassed
+      ? '✓ 6 角色全通'
+      : activeOrFailed
+        ? `${formatStageGlyph(activeOrFailed.status)} ${SIX_ROLE_DISPLAY[activeOrFailed.role].shortLabel}`
+        : `6 角色 ${normalized.filter((s) => s.status === 'passed').length}/6`;
+    const tone = allPassed
+      ? 'green'
+      : activeOrFailed
+        ? formatStageTone(activeOrFailed.status)
+        : 'default';
+    return (
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <Badge tone={tone}>{summaryLabel}</Badge>
+        {(reworkRound ?? 0) > 0 && <Badge tone="amber">返工 {reworkRound}/2</Badge>}
+        <span className="cc-sr-only">
+          {normalized
+            .map((s) => `${formatStageGlyph(s.status)} ${SIX_ROLE_DISPLAY[s.role].shortLabel}`)
+            .join(' ')}
+        </span>
+      </span>
+    );
+  }
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
       {SIX_ROLE_ORDER.map((role) => {
@@ -475,8 +522,8 @@ export function SixRolePipelinePanel({
           gap: 6,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-          <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+          <span style={{ fontSize: 'var(--fs-body)', fontWeight: 600, color: 'var(--ink)' }}>
             6 角色多 Agent 关注点分离流水线
           </span>
           {isLiveRun ? (
@@ -488,12 +535,6 @@ export function SixRolePipelinePanel({
           )}
           {anyStageUsedFallback && (
             <Badge tone="amber">含配额/异常回退</Badge>
-          )}
-          {run.featureNodeTitle && (
-            <Badge tone="blue">{run.featureNodeTitle}</Badge>
-          )}
-          {run.microSpecCard && (
-            <Badge tone="purple">微规格卡 {run.microSpecCard.cardId}</Badge>
           )}
           {megaBatch && (
             <Badge tone="purple">
@@ -508,25 +549,8 @@ export function SixRolePipelinePanel({
               完整功能拆链 {passedEpicCount}/{epicSlices.length} 子功能
             </Badge>
           )}
-          {run.changeKind && (
-            <Badge tone={run.changeKind === 'ui_ux' || run.changeKind === 'arch_consolidation' ? 'purple' : 'default'}>
-              {run.changeKind === 'ui_ux'
-                ? '显性 UI 升级'
-                : run.changeKind === 'arch_consolidation'
-                  ? '架构收敛重构'
-                  : run.changeKind === 'test_gap'
-                    ? '定向测试补齐'
-                    : '底层缺陷边界'}
-            </Badge>
-          )}
-          {(run.reworkRound ?? 0) > 0 && (
-            <Badge tone="amber">审测返工 {run.reworkRound}/2</Badge>
-          )}
           {isHealthyEarlyStop && (
             <Badge tone="green">健康秒停 · 跳过后 4 角色</Badge>
-          )}
-          {baselineBadge && (
-            <Badge tone={baselineBadge.tone}>{baselineBadge.label}</Badge>
           )}
         </div>
         {run.candidateTaskId && onOpenTask && (
@@ -541,53 +565,74 @@ export function SixRolePipelinePanel({
         )}
       </div>
 
-      {/* Honest Config-vs-Snapshot Notice when displaying a historical run whose models differ from current saved config */}
+      {(run.featureNodeTitle ||
+        run.microSpecCard ||
+        run.changeKind ||
+        (run.reworkRound ?? 0) > 0 ||
+        baselineBadge) && (
+        <div className="cc-so-pipeline-submeta">
+          {run.featureNodeTitle && <span>{run.featureNodeTitle}</span>}
+          {run.microSpecCard && <span>微规格卡 {run.microSpecCard.cardId}</span>}
+          {run.changeKind && (
+            <span>
+              {run.changeKind === 'ui_ux'
+                ? '显性 UI 升级'
+                : run.changeKind === 'arch_consolidation'
+                  ? '架构收敛重构'
+                  : run.changeKind === 'test_gap'
+                    ? '定向测试补齐'
+                    : '底层缺陷边界'}
+            </span>
+          )}
+          {(run.reworkRound ?? 0) > 0 && <span>审测返工 {run.reworkRound}/2</span>}
+          {baselineBadge && (
+            <Badge tone={baselineBadge.tone}>{baselineBadge.label}</Badge>
+          )}
+        </div>
+      )}
+
+      {/* Honest Config-vs-Snapshot Notice — compact 1-line disclosure by default (H14) */}
       {showCurrentConfigDiffStrip && (
-        <div className="cc-so-pipeline-config-diff" data-testid="six-role-current-config-diff">
-          <div className="cc-so-flex-between">
-            <div className="cc-so-flex-wrap">
-              <Badge tone="blue">当前已保存 6 角色配置（下轮运行生效）</Badge>
-              <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
+        <div className="cc-so-config-diff-bar" data-testid="six-role-current-config-diff">
+          <details className="cc-so-config-diff-details">
+            <summary>
+              当前已保存 6 角色配置（下轮运行生效） · 展开配置明细
+            </summary>
+            <div className="cc-so-config-diff-body">
+              <span>
                 {configUpdatedAfterRun && anyStageUsedFallback
                   ? `下方为 ${runCreatedText} 历史快照（当时曾触发额度/异常回退）；你在 ${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的最新配置将在下一次沙箱运行生效。`
                   : configUpdatedAfterRun
                     ? `下方为 ${runCreatedText} 历史快照；你在 ${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的最新配置将在下一次运行生效。`
                     : `下方历史运行曾因额度耗尽或启动异常自动回退至备选模型，并非配置失效；下轮运行将优先使用以下最新配置：`}
               </span>
+              <div className="cc-so-pipeline-role-chips">
+                {configuredRoleModels.map((cfgRole) => (
+                  <span key={cfgRole.role} className="cc-so-pipeline-role-chip">
+                    <span style={{ color: 'var(--quiet)' }}>{SIX_ROLE_DISPLAY[cfgRole.role].shortLabel}</span>
+                    <code className="mono">{cfgRole.label || '继承主模型'}</code>
+                  </span>
+                ))}
+              </div>
             </div>
-            {onOpenConfig && (
-              <Button type="button" size="sm" variant="ghost" onClick={onOpenConfig}>
-                调整策略与模型 →
-              </Button>
-            )}
-          </div>
-          <div className="cc-so-pipeline-role-chips">
-            {configuredRoleModels.map((cfgRole) => (
-              <span key={cfgRole.role} className="cc-so-pipeline-role-chip">
-                <span style={{ color: 'var(--quiet)' }}>{SIX_ROLE_DISPLAY[cfgRole.role].shortLabel}</span>
-                <code className="mono">{cfgRole.label || '继承主模型'}</code>
-              </span>
-            ))}
-          </div>
+          </details>
+          {onOpenConfig && (
+            <Button type="button" size="sm" variant="ghost" onClick={onOpenConfig}>
+              调整策略与模型 →
+            </Button>
+          )}
         </div>
       )}
 
-      {/* Mega-Batch Single-Worktree Parallel Shard Progress Strip (Up to 50 Findings -> 1 Worktree -> 1× 6-Role) */}
+      {/* Mega-Batch Single-Worktree Parallel Shard Progress Strip — collapsed to 1-line summary when 100% passed & settled (H14) */}
       {megaBatch && megaShards.length > 0 && (
-        <div
+        <details
           data-testid="six-role-mega-shards-strip"
-          style={{
-            display: 'grid',
-            gap: 6,
-            padding: '8px 10px',
-            borderRadius: 6,
-            background: 'var(--well)',
-            border: '1px solid var(--hair)',
-            minWidth: 0,
-          }}
+          className="cc-so-fold-strip"
+          open={isLiveRun || megaShards.some((sh) => sh.status !== 'passed')}
         >
-          <div className="cc-so-flex-between">
-            <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
+          <summary>
+            <span>
               单 Worktree 同沙箱并行修复分片（合并 {megaBatch.findingCount} 项 · 并行 {megaBatch.inWorktreeConcurrency} 路 · 已完成 {passedMegaCount}/{megaShards.length} 片）
             </span>
             {isLiveRun && runningMegaCount > 0 && (
@@ -595,15 +640,8 @@ export function SixRolePipelinePanel({
                 在跑 {runningMegaCount}/{megaBatch.inWorktreeConcurrency} 路
               </Badge>
             )}
-          </div>
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
-              gap: 6,
-              minWidth: 0,
-            }}
-          >
+          </summary>
+          <div className="cc-so-fold-strip-grid">
             {megaShards.map((sh) => {
               const tone =
                 sh.status === 'passed'
@@ -649,21 +687,19 @@ export function SixRolePipelinePanel({
                       fontSize: 'var(--fs-meta)',
                       fontWeight: 600,
                       color: 'var(--ink)',
-                      overflowWrap: 'anywhere',
+                      overflowWrap: 'break-word',
                     }}
                   >
                     {sh.title}
                   </div>
                   {sh.allowedFiles.length > 0 && (
-                    <div
-                      className="mono"
-                      style={{
-                        fontSize: 'var(--fs-meta)',
-                        color: 'var(--quiet)',
-                        overflowWrap: 'anywhere',
-                      }}
-                    >
-                      {sh.allowedFiles.slice(0, 3).join(', ')}
+                    <div className="mono cc-so-shard-files">
+                      {sh.allowedFiles.slice(0, 3).map((fp, idx) => (
+                        <Fragment key={fp}>
+                          {idx > 0 ? ', ' : null}
+                          {renderSlashBreakablePath(fp)}
+                        </Fragment>
+                      ))}
                       {sh.allowedFiles.length > 3 ? ` +${sh.allowedFiles.length - 3}` : ''}
                     </div>
                   )}
@@ -671,25 +707,18 @@ export function SixRolePipelinePanel({
               );
             })}
           </div>
-        </div>
+        </details>
       )}
 
-      {/* Multi-Slice Epic Progress Strip (1 Shared Worktree -> Sequential Deep Sub-Features -> 1 Complete Acceptance Card) */}
+      {/* Multi-Slice Epic Progress Strip — collapsed when settled & 100% passed */}
       {epicSlices.length >= 2 && (
-        <div
+        <details
           data-testid="six-role-epic-slices-strip"
-          style={{
-            display: 'grid',
-            gap: 6,
-            padding: '8px 10px',
-            borderRadius: 6,
-            background: 'var(--well)',
-            border: '1px solid var(--hair)',
-            minWidth: 0,
-          }}
+          className="cc-so-fold-strip"
+          open={isLiveRun || epicSlices.some((sl) => sl.status !== 'passed')}
         >
-          <div className="cc-so-flex-between">
-            <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
+          <summary>
+            <span>
               同沙箱子功能纵深交付链（已完成 {passedEpicCount}/{epicSlices.length} 片 · 汇总生成单张完整验收卡）
             </span>
             {typeof run.activeEpicSliceIndex === 'number' && isLiveRun && (
@@ -697,15 +726,8 @@ export function SixRolePipelinePanel({
                 当前切片 S{run.activeEpicSliceIndex + 1}/{epicSlices.length}
               </Badge>
             )}
-          </div>
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))',
-              gap: 6,
-              minWidth: 0,
-            }}
-          >
+          </summary>
+          <div className="cc-so-fold-strip-grid">
             {epicSlices.map((sl) => {
               const tone =
                 sl.status === 'passed'
@@ -767,7 +789,7 @@ export function SixRolePipelinePanel({
               );
             })}
           </div>
-        </div>
+        </details>
       )}
 
       <div
@@ -1118,58 +1140,41 @@ export function FeatureTreePanel({
       data-testid="optimization-feature-tree"
       className="cc-so-panel cc-so-tree-panel"
     >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 8,
-        }}
-      >
-        <div className="cc-so-tree-overview">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <h3 className="cc-so-tree-heading">功能树</h3>
-            <span className="cc-sr-only">
-              {hasThreeLevels
-                ? summary.sourceKind === 'builtin'
-                  ? `全栈三级功能树与整批微规格卡入口（${summary.totalDomains} 大域 · ${summary.totalModules} 模块 · ${summary.totalNodes} 原子切片）`
-                  : `自动推导三级功能树与微规格卡（${summary.totalDomains} 大域 · ${summary.totalModules} 模块 · ${summary.totalNodes} 原子切片）`
-                : summary.sourceKind === 'builtin'
-                  ? `全栈功能树扫描入口（${summary.totalDomains} 大域 · ${summary.totalNodes} 垂直功能节点）`
-                  : `自动推导项目功能树（${summary.totalDomains} 大域 · ${summary.totalNodes} 模块节点）`}
-            </span>
-            <Badge tone="blue">
-              覆盖率 {summary.coveredNodes}/{summary.totalNodes} ({summary.coveragePercent}%)
-            </Badge>
-            {totalMicroSpecs > 0 && (
-              <Badge tone="purple">
-                七态微规格卡 {verifiedMicroSpecs}/{totalMicroSpecs} 已验
-              </Badge>
-            )}
-            <Badge tone="default">未扫冷区 {summary.unscannedNodes}</Badge>
-            {summary.healthyCooldownNodes > 0 && (
-              <Badge tone="green">健康冷却 {summary.healthyCooldownNodes}</Badge>
-            )}
-            {summary.needsAttentionNodes > 0 && (
-              <Badge tone="amber">待优化 {summary.needsAttentionNodes}</Badge>
-            )}
-            {summary.consolidateArchNodes > 0 && (
-              <Badge tone="purple">需架构收敛 {summary.consolidateArchNodes}</Badge>
-            )}
-            {baselineBadge && (
-              <Badge tone={baselineBadge.tone}>{baselineBadge.label}</Badge>
-            )}
-          </div>
-          {summary.recommendedNextNodeTitle && (
-            <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', overflowWrap: 'anywhere' }}>
-              下一自动轮巡推荐：<strong style={{ color: 'var(--ink)' }}>{summary.recommendedNextNodeTitle}</strong>
-              {summary.recommendedReason ? `（${summary.recommendedReason}）` : ''}
-            </div>
+      <div className="cc-so-tree-head-stack">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+          <h3 className="cc-so-tree-heading">功能树</h3>
+          <span className="cc-sr-only">
+            {hasThreeLevels
+              ? summary.sourceKind === 'builtin'
+                ? `全栈三级功能树与整批微规格卡入口（${summary.totalDomains} 大域 · ${summary.totalModules} 模块 · ${summary.totalNodes} 原子切片）`
+                : `自动推导三级功能树与微规格卡（${summary.totalDomains} 大域 · ${summary.totalModules} 模块 · ${summary.totalNodes} 原子切片）`
+              : summary.sourceKind === 'builtin'
+                ? `全栈功能树扫描入口（${summary.totalDomains} 大域 · ${summary.totalNodes} 垂直功能节点）`
+                : `自动推导项目功能树（${summary.totalDomains} 大域 · ${summary.totalNodes} 模块节点）`}
+          </span>
+          <Badge tone="blue">
+            覆盖率 {summary.coveredNodes}/{summary.totalNodes} ({summary.coveragePercent}%)
+          </Badge>
+          {summary.needsAttentionNodes > 0 ? (
+            <Badge tone="amber">待优化 {summary.needsAttentionNodes}</Badge>
+          ) : (
+            <Badge tone="default">冷区 {summary.unscannedNodes}</Badge>
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            data-tip={runBlocked ? runDisabledTip : '按功能树冷区与报错权重自动启动下一项 6 角色巡检'}
+            loading={busyKey === 'feature-tree-auto'}
+            loadingLabel="启动 6-Agent…"
+            disabled={runBlocked}
+            onClick={() => void onRunNextAuto()}
+          >
+            巡检下一冷区
+          </Button>
           <Button
             type="button"
             size="sm"
@@ -1191,19 +1196,39 @@ export function FeatureTreePanel({
           >
             同步功能树
           </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="primary"
-            data-tip={runBlocked ? runDisabledTip : undefined}
-            loading={busyKey === 'feature-tree-auto'}
-            loadingLabel="启动 6-Agent…"
-            disabled={runBlocked}
-            onClick={() => void onRunNextAuto()}
-          >
-            按功能树冷区自动巡检下一项
-          </Button>
         </div>
+
+        <details className="cc-so-tree-more">
+          <summary>
+            更多指标与轮巡推荐
+            {baselineBadge?.tone === 'red' ? ' · 含基线分叉提示' : ''}
+          </summary>
+          <div className="cc-so-tree-more-body">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+              {totalMicroSpecs > 0 && (
+                <Badge tone="purple">
+                  七态微规格卡 {verifiedMicroSpecs}/{totalMicroSpecs} 已验
+                </Badge>
+              )}
+              <Badge tone="default">未扫冷区 {summary.unscannedNodes}</Badge>
+              {summary.healthyCooldownNodes > 0 && (
+                <Badge tone="green">健康冷却 {summary.healthyCooldownNodes}</Badge>
+              )}
+              {summary.consolidateArchNodes > 0 && (
+                <Badge tone="purple">需架构收敛 {summary.consolidateArchNodes}</Badge>
+              )}
+              {baselineBadge && (
+                <Badge tone={baselineBadge.tone}>{baselineBadge.label}</Badge>
+              )}
+            </div>
+            {summary.recommendedNextNodeTitle && (
+              <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+                下一自动轮巡推荐：<strong style={{ color: 'var(--ink)' }}>{summary.recommendedNextNodeTitle}</strong>
+                {summary.recommendedReason ? `（${summary.recommendedReason}）` : ''}
+              </div>
+            )}
+          </div>
+        </details>
       </div>
 
       {/* Coverage progress bar */}
@@ -1248,7 +1273,7 @@ export function FeatureTreePanel({
                   setTreeSearch('');
                 }
               }}
-              placeholder="搜索功能域、模块、路径或微规格卡 ID…"
+              placeholder="搜索功能域、模块或规格卡…"
             />
             {treeSearch && (
               <button

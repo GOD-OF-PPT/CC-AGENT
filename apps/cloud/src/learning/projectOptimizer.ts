@@ -552,6 +552,8 @@ export interface ProjectOptimizationFindingsSummary {
   total: number;
   open: number;
   inProgress: number;
+  activeInProgress?: number;
+  pendingReview?: number;
   resolved: number;
   dismissed: number;
   openBySurface: Record<OptimizationFindingSurface, number>;
@@ -1424,6 +1426,7 @@ export function serializeProjectOptimizationFinding(
 
 export function summarizeOptimizationFindings(
   items: ReadonlyArray<ProjectOptimizationFindingView>,
+  claimedRunStatusById?: ReadonlyMap<string, string>,
 ): ProjectOptimizationFindingsSummary {
   const openBySurface: Record<OptimizationFindingSurface, number> = {
     ui_ux: 0,
@@ -1436,6 +1439,8 @@ export function summarizeOptimizationFindings(
   let open = 0;
   let openPoisonedCount = 0;
   let inProgress = 0;
+  let activeInProgress = 0;
+  let pendingReview = 0;
   let resolved = 0;
   let dismissed = 0;
   for (const f of items) {
@@ -1450,6 +1455,15 @@ export function summarizeOptimizationFindings(
       }
     } else if (f.status === 'in_progress') {
       inProgress++;
+      const runSt =
+        f.claimedRunId && claimedRunStatusById
+          ? claimedRunStatusById.get(f.claimedRunId)
+          : undefined;
+      if (runSt === 'review_ready') {
+        pendingReview++;
+      } else if (!claimedRunStatusById || runSt === 'running' || runSt === 'verifying') {
+        activeInProgress++;
+      }
     } else if (f.status === 'resolved') {
       resolved++;
     } else if (f.status === 'dismissed') {
@@ -1460,6 +1474,8 @@ export function summarizeOptimizationFindings(
     total: items.length,
     open,
     inProgress,
+    activeInProgress,
+    pendingReview,
     resolved,
     dismissed,
     openBySurface,
@@ -2586,71 +2602,164 @@ export class ProjectSelfOptimizationEngine {
    * interrupted by a host or Cloud restart, preventing permanent single-flight deadlocks
    * while rescuing completed (`idle` / `released` / `completed`) turns into the 4-Gate verifier.
    */
-  private async releaseTerminalRunFindingClaims(projectId?: string): Promise<number> {
-    const whereClause = projectId
-      ? and(
-          eq(projectOptimizationFindings.projectId, projectId),
-          eq(projectOptimizationFindings.status, 'in_progress'),
+  private async reconcileOrphanedInProgressFindings(projectId?: string): Promise<number> {
+    if (projectId && this.activeProjectLocks.has(projectId)) return 0;
+
+    let inProgressRows: Array<typeof projectOptimizationFindings.$inferSelect>;
+    if (projectId) {
+      const [proj] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .limit(1);
+      if (!proj) return 0;
+      const repoKey = canonicalProjectRepoKey(proj);
+      inProgressRows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(
+          and(
+            eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+            eq(projectOptimizationFindings.status, 'in_progress'),
+          ),
         )
-      : eq(projectOptimizationFindings.status, 'in_progress');
-    const claimed = await this.db
-      .select({
-        id: projectOptimizationFindings.id,
-        claimedRunId: projectOptimizationFindings.claimedRunId,
-      })
-      .from(projectOptimizationFindings)
-      .where(whereClause)
-      .limit(500)
-      .catch(() => [] as Array<{ id: string; claimedRunId: string | null }>);
-    if (claimed.length === 0) return 0;
-    const runIds = Array.from(
+        .limit(500);
+    } else {
+      inProgressRows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(eq(projectOptimizationFindings.status, 'in_progress'))
+        .limit(500);
+    }
+    if (inProgressRows.length === 0) return 0;
+
+    const claimedRunIds = Array.from(
       new Set(
-        claimed
-          .map((row) => row.claimedRunId)
-          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+        inProgressRows
+          .map((r) => r.claimedRunId?.trim() || '')
+          .filter((id) => id.length > 0),
       ),
     );
-    const runs = runIds.length
-      ? await this.db
-          .select({ id: projectOptimizationRuns.id, status: projectOptimizationRuns.status })
-          .from(projectOptimizationRuns)
-          .where(inArray(projectOptimizationRuns.id, runIds))
-          .catch(() => [] as Array<{ id: string; status: string }>)
-      : [];
-    const statusByRunId = new Map(runs.map((row) => [row.id, row.status]));
-    const terminalStatuses = new Set([
-      'gate_failed',
-      'clean_noop',
-      'discarded',
-      'auto_merged',
-      'merged_manual',
-    ]);
-    const orphanIds = claimed
-      .filter((row) => {
-        if (!row.claimedRunId) return true;
-        if (this.verifyingRunIds.has(row.claimedRunId) || this.disposingRunIds.has(row.claimedRunId)) {
-          return false;
+    const runRows =
+      claimedRunIds.length > 0
+        ? await this.db
+            .select({
+              id: projectOptimizationRuns.id,
+              status: projectOptimizationRuns.status,
+              mergedCommitSha: projectOptimizationRuns.mergedCommitSha,
+              gateReportJson: projectOptimizationRuns.gateReportJson,
+            })
+            .from(projectOptimizationRuns)
+            .where(inArray(projectOptimizationRuns.id, claimedRunIds))
+        : [];
+    const runById = new Map(runRows.map((r) => [r.id, r]));
+
+    const nowMs = Date.now();
+    const mergedRunsToResolve = new Map<
+      string,
+      { mergedCommitSha: string | null; gateReportJson: unknown }
+    >();
+    const orphanedToRelease: Array<{ id: string; attemptCount: number | null }> = [];
+
+    for (const row of inProgressRows) {
+      if (this.activeProjectLocks.has(row.projectId)) continue;
+      const runId = row.claimedRunId?.trim() || '';
+      if (runId && (this.verifyingRunIds.has(runId) || this.disposingRunIds.has(runId))) {
+        continue;
+      }
+      const run = runId ? runById.get(runId) : undefined;
+      if (run) {
+        if (
+          run.status === 'running' ||
+          run.status === 'verifying' ||
+          run.status === 'review_ready'
+        ) {
+          continue;
         }
-        const status = statusByRunId.get(row.claimedRunId);
-        return !status || terminalStatuses.has(status);
-      })
-      .map((row) => row.id);
-    if (orphanIds.length === 0) return 0;
-    await this.db
-      .update(projectOptimizationFindings)
-      .set({
-        status: 'open',
-        claimedRunId: null,
-        lastError: '原认领运行已结束，问题已自动释放回待修池',
-        updatedAt: new Date(),
-      })
-      .where(inArray(projectOptimizationFindings.id, orphanIds))
-      .catch(() => {});
-    return orphanIds.length;
+        if (run.status === 'auto_merged' || run.status === 'merged_manual') {
+          if (!mergedRunsToResolve.has(run.id)) {
+            mergedRunsToResolve.set(run.id, {
+              mergedCommitSha: run.mergedCommitSha ?? null,
+              gateReportJson: run.gateReportJson,
+            });
+          }
+          continue;
+        }
+        orphanedToRelease.push({ id: row.id, attemptCount: row.attemptCount });
+      } else {
+        // Guard against releasing an in-flight claim before `projectOptimizationRuns` insert finishes
+        if (runId && this.activeProjectLocks.size > 0) {
+          const updatedMs =
+            row.updatedAt instanceof Date
+              ? row.updatedAt.getTime()
+              : Date.parse(String(row.updatedAt));
+          if (Number.isFinite(updatedMs) && nowMs - updatedMs < 2 * 60_000) {
+            continue;
+          }
+        }
+        orphanedToRelease.push({ id: row.id, attemptCount: row.attemptCount });
+      }
+    }
+
+    let reconciledCount = 0;
+    for (const [mRunId, mRun] of mergedRunsToResolve.entries()) {
+      const prevReport =
+        mRun.gateReportJson && typeof mRun.gateReportJson === 'object'
+          ? (mRun.gateReportJson as Record<string, unknown>)
+          : {};
+      const verifiedMeta =
+        prevReport.verifiedDiffMeta && typeof prevReport.verifiedDiffMeta === 'object'
+          ? (prevReport.verifiedDiffMeta as { touchedPaths?: unknown })
+          : null;
+      const gate1Obj =
+        prevReport.gate1Diff && typeof prevReport.gate1Diff === 'object'
+          ? (prevReport.gate1Diff as { touchedFiles?: unknown })
+          : null;
+      const mergedTouched = Array.isArray(verifiedMeta?.touchedPaths)
+        ? (verifiedMeta!.touchedPaths as unknown[]).filter((x): x is string => typeof x === 'string')
+        : Array.isArray(gate1Obj?.touchedFiles)
+          ? (gate1Obj!.touchedFiles as unknown[]).filter((x): x is string => typeof x === 'string')
+          : undefined;
+      const resolvedIds = await this.resolveClaimedFindings(
+        mRunId,
+        mRun.mergedCommitSha,
+        mergedTouched,
+        collectExplicitResolvedFindingIds(prevReport),
+      ).catch(() => []);
+      reconciledCount += Math.max(1, resolvedIds.length);
+    }
+
+    if (orphanedToRelease.length > 0) {
+      const now = new Date();
+      const grouped = new Map<number, string[]>();
+      for (const item of orphanedToRelease) {
+        const nextCount = Math.max(0, (item.attemptCount ?? 1) - 1);
+        const list = grouped.get(nextCount) ?? [];
+        list.push(item.id);
+        grouped.set(nextCount, list);
+      }
+      for (const [nextCount, ids] of grouped.entries()) {
+        await this.db
+          .update(projectOptimizationFindings)
+          .set({
+            status: 'open',
+            claimedRunId: null,
+            attemptCount: nextCount,
+            lastError: '原认领运行已结束，问题已自动释放回待修池',
+            updatedAt: now,
+          })
+          .where(inArray(projectOptimizationFindings.id, ids));
+      }
+      reconciledCount += orphanedToRelease.length;
+    }
+
+    return reconciledCount;
   }
 
   async reconcileStaleRuns(projectId?: string): Promise<number> {
-    await this.releaseTerminalRunFindingClaims(projectId).catch(() => {});
+    const orphanFindingsReconciled = await this.reconcileOrphanedInProgressFindings(projectId).catch(
+      () => 0,
+    );
     const whereClause = projectId
       ? and(
           eq(projectOptimizationRuns.projectId, projectId),
@@ -2663,9 +2772,9 @@ export class ProjectSelfOptimizationEngine {
       .where(whereClause)
       .orderBy(desc(projectOptimizationRuns.createdAt))
       .limit(100);
-    if (activeRuns.length === 0) return 0;
+    if (activeRuns.length === 0) return orphanFindingsReconciled;
 
-    let reconciled = 0;
+    let reconciled = orphanFindingsReconciled;
     const nowMs = Date.now();
     for (const candidateRun of activeRuns) {
       if (this.verifyingRunIds.has(candidateRun.id) || this.activeProjectLocks.has(candidateRun.projectId)) {
@@ -3905,17 +4014,39 @@ export class ProjectSelfOptimizationEngine {
       .from(projectOptimizationFindings)
       .where(eq(projectOptimizationFindings.canonicalRepoKey, repoKey));
 
+    const claimedRunIds = Array.from(
+      new Set(
+        allRows
+          .filter((r) => r.status === 'in_progress' && Boolean(r.claimedRunId))
+          .map((r) => r.claimedRunId!),
+      ),
+    );
+    const claimedRunRows =
+      claimedRunIds.length > 0
+        ? await this.db
+            .select({
+              id: projectOptimizationRuns.id,
+              status: projectOptimizationRuns.status,
+            })
+            .from(projectOptimizationRuns)
+            .where(inArray(projectOptimizationRuns.id, claimedRunIds))
+        : [];
+    const claimedRunStatusById = new Map(claimedRunRows.map((r) => [r.id, r.status]));
+
     const sevWeight: Record<string, number> = { high: 0, medium: 1, low: 2 };
-    const statusWeight: Record<string, number> = {
-      in_progress: 0,
-      open: 1,
-      resolved: 2,
-      dismissed: 3,
+    const computeFindingSortBucket = (f: ProjectOptimizationFindingView): number => {
+      if (f.status === 'in_progress') {
+        const runSt = f.claimedRunId ? claimedRunStatusById.get(f.claimedRunId) : undefined;
+        return runSt === 'review_ready' ? 2 : 0;
+      }
+      if (f.status === 'open') return 1;
+      if (f.status === 'resolved') return 3;
+      return 4;
     };
     const serializedAll = allRows
       .map(serializeProjectOptimizationFinding)
       .sort((a, b) => {
-        const sw = (statusWeight[a.status] ?? 9) - (statusWeight[b.status] ?? 9);
+        const sw = computeFindingSortBucket(a) - computeFindingSortBucket(b);
         if (sw !== 0) return sw;
         const sv = (sevWeight[a.severity] ?? 9) - (sevWeight[b.severity] ?? 9);
         if (sv !== 0) return sv;
@@ -3924,7 +4055,7 @@ export class ProjectSelfOptimizationEngine {
         return a.id.localeCompare(b.id);
       });
 
-    const summary = summarizeOptimizationFindings(serializedAll);
+    const summary = summarizeOptimizationFindings(serializedAll, claimedRunStatusById);
     const filtered = serializedAll.filter((f) => {
       if (opts?.status && f.status !== opts.status) return false;
       if (opts?.surface && f.surface !== opts.surface) return false;
@@ -8893,11 +9024,22 @@ export class ProjectSelfOptimizationEngine {
           };
         }
         const passedCnt = priorReceiptsForAbort.filter((r) => r.status === 'passed').length;
+        const roleLabelMap: Record<string, string> = {
+          scanner: '扫描',
+          architect: '方案',
+          implementer: '修复',
+          reviewer: '审核',
+          tester: '测试',
+          evolver: '反馈',
+        };
+        const failedRoleLabel = roleLabelMap[failedRole] ?? failedRole;
+        const conciseHoldHeadline = `子功能纵深修复 (${passedCnt}/${priorReceiptsForAbort.length} 片) · S${curEpicIdxForAbort + 1} ${failedRoleLabel}遇阻待审`;
         const holdMsg = `已完成前 ${passedCnt}/${priorReceiptsForAbort.length} 个子功能切片验证，子切片 S${curEpicIdxForAbort + 1} 在阶段 ${failedRole} 遇阻（已保留全部已完成代码转为完整验收卡待人工检视）：${reason.slice(0, 140)}`;
         const holdGateReport = stripEphemeralGateFields({
           ...prevGateReport,
           ...extraGatePatch,
           failedRole,
+          aiSummary: conciseHoldHeadline,
           epicPartialHold: true,
           epicSliceReceipts: priorReceiptsForAbort,
           gate2Invariants: {
@@ -8912,7 +9054,7 @@ export class ProjectSelfOptimizationEngine {
           totalAdditions: persistedAdditions,
           totalDeletions: persistedDeletions,
           gateReport: holdGateReport,
-          aiSummary: holdMsg,
+          aiSummary: conciseHoldHeadline,
           holdReason: holdMsg,
         }).catch(() => null);
         await this.updateFeatureNodeOnOutcome({
@@ -8967,6 +9109,16 @@ export class ProjectSelfOptimizationEngine {
           Array.isArray(diffCounts?.touchedPaths) && diffCounts.touchedPaths.length > 0
             ? diffCounts.touchedPaths
             : Array.from(new Set(megaShardsForAbort.flatMap((s) => s.touchedFiles ?? [])));
+        const roleLabelMap: Record<string, string> = {
+          scanner: '扫描',
+          architect: '方案',
+          implementer: '修复',
+          reviewer: '审核',
+          tester: '测试',
+          evolver: '反馈',
+        };
+        const failedRoleLabel = roleLabelMap[failedRole] ?? failedRole;
+        const conciseHoldHeadline = `大合并并行修复 (${passedMegaShardsCount}/${megaShardsForAbort.length} 分片 · ${megaBatchCtx!.findingCount} 项) · ${failedRoleLabel}阶段遇阻待审`;
         const holdMsg = `已完成 ${passedMegaShardsCount}/${megaShardsForAbort.length} 个大合并并行修复分片（共 ${megaBatchCtx!.findingCount} 项，${persistedTouched} 文件），但在阶段 ${failedRole} 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：${reason.slice(0, 140)}`;
         const existingGate2 =
           extraGatePatch.gate2Invariants && typeof extraGatePatch.gate2Invariants === 'object'
@@ -8976,6 +9128,7 @@ export class ProjectSelfOptimizationEngine {
           ...prevGateReport,
           ...extraGatePatch,
           failedRole,
+          aiSummary: conciseHoldHeadline,
           megaBatchPartialHold: true,
           megaBatchHoldReason: reason.slice(0, 240),
           megaBatchShards: megaShardsForAbort,
@@ -8991,7 +9144,7 @@ export class ProjectSelfOptimizationEngine {
           totalAdditions: persistedAdditions,
           totalDeletions: persistedDeletions,
           gateReport: holdGateReport,
-          aiSummary: holdMsg,
+          aiSummary: conciseHoldHeadline,
           holdReason: holdMsg,
         }).catch(() => null);
         await this.updateFeatureNodeOnOutcome({

@@ -2377,4 +2377,238 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       await server.close();
     }
   }, 30_000);
+
+  it('reconciles orphaned in_progress findings on zero-active-run load, separates activeInProgress vs pendingReview, sorts open above pendingReview, and discards review_ready runs even if candidateTask was removed', async () => {
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-orphan-reconcile-secret-32c!!',
+      bootstrapToken: 'test-orphan-reconcile-boot',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T>(
+      pathname: string,
+      opts: { method?: string; body?: unknown } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = {};
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'test-orphan-reconcile-boot', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-orphan-reconcile-boot',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'ORPHAN-HOST' },
+      });
+      const exchanged = await apiJson<{ hostId: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'ORPHAN-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.36',
+          defaultCloneRoot: '/tmp/repos',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+
+      const {
+        projects: projectsTable,
+        projectOptimizationFindings: pofTable,
+        projectOptimizationRuns: porTable,
+      } = await import('../src/db/schema.js');
+
+      const projectId = 'prj_orphan_reconcile_1';
+      await server.dbHandle.db.insert(projectsTable).values({
+        id: projectId,
+        hostId,
+        name: 'CC-AGENT',
+        repoPath: '/tmp/repos/CC-AGENT',
+        defaultBranch: 'main',
+      });
+      const repoKey = canonicalProjectRepoKey({
+        name: 'CC-AGENT',
+        repoPath: '/tmp/repos/CC-AGENT',
+      });
+
+      // Insert 1 review_ready run (with ON DELETE SET NULL candidateTaskId = null) and 1 settled gate_failed run (zero running/verifying runs!)
+      await server.dbHandle.db.insert(porTable).values([
+        {
+          id: 'por_review_hold_1',
+          projectId,
+          hostId,
+          candidateTaskId: null,
+          auditDimension: 'ui-ux',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'review_ready',
+          disposalPolicy: 'review_card',
+          touchedFilesCount: 2,
+          additions: 30,
+          deletions: 4,
+          gateReportJson: {},
+          summary: '大合并保留待审',
+        },
+        {
+          id: 'por_failed_done_1',
+          projectId,
+          hostId,
+          auditDimension: 'cloud-reliability',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'gate_failed',
+          disposalPolicy: 'review_card',
+          touchedFilesCount: 0,
+          additions: 0,
+          deletions: 0,
+          gateReportJson: {},
+          summary: '历史已失败',
+        },
+      ]);
+
+      await server.dbHandle.db.insert(pofTable).values([
+        // Legitimately claimed by review_ready run
+        {
+          id: 'pof_pending_rev',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_pending_rev',
+          auditDimension: 'ui-ux',
+          surface: 'ui_ux',
+          disposalTrack: 'ui_review_card',
+          severity: 'high',
+          title: '提案已修复待审问题',
+          description: 'desc',
+          evidence: 'ev',
+          filePathsJson: ['apps/web/src/App.tsx'],
+          status: 'in_progress',
+          claimedRunId: 'por_review_hold_1',
+          attemptCount: 1,
+        },
+        // Orphaned #1: claimedRunId points to already settled gate_failed run
+        {
+          id: 'pof_orphan_settled',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_orphan_settled',
+          auditDimension: 'cloud-reliability',
+          surface: 'cloud',
+          disposalTrack: 'auto_fix',
+          severity: 'high',
+          title: '滞留在已结束运行上的孤儿问题',
+          description: 'desc',
+          evidence: 'ev',
+          filePathsJson: ['apps/cloud/src/server.ts'],
+          status: 'in_progress',
+          claimedRunId: 'por_failed_done_1',
+          attemptCount: 2,
+        },
+        // Orphaned #2: claimedRunId is null
+        {
+          id: 'pof_orphan_null',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_orphan_null',
+          auditDimension: 'cloud-reliability',
+          surface: 'cloud',
+          disposalTrack: 'auto_fix',
+          severity: 'medium',
+          title: '无认领运行 ID 的孤儿问题',
+          description: 'desc',
+          evidence: 'ev',
+          filePathsJson: ['apps/cloud/src/index.ts'],
+          status: 'in_progress',
+          claimedRunId: null,
+          attemptCount: 1,
+        },
+      ]);
+
+      // Calling optimizer endpoint triggers reconcileStaleRuns -> heals both orphaned findings even with 0 active runs!
+      const optRes = await apiJson<{
+        findings: Array<{ id: string; status: string; attemptCount: number; claimedRunId: string | null }>;
+        findingsSummary: {
+          open: number;
+          inProgress: number;
+          activeInProgress?: number;
+          pendingReview?: number;
+        };
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(optRes.status).toBe(200);
+      expect(optRes.data.findingsSummary.open).toBe(2);
+      expect(optRes.data.findingsSummary.inProgress).toBe(1);
+      expect(optRes.data.findingsSummary.activeInProgress).toBe(0);
+      expect(optRes.data.findingsSummary.pendingReview).toBe(1);
+
+      // Actionable `open` findings MUST sort ahead of `review_ready`-locked findings!
+      expect(optRes.data.findings.map((f) => f.id)).toEqual([
+        'pof_orphan_settled',
+        'pof_orphan_null',
+        'pof_pending_rev',
+      ]);
+      expect(optRes.data.findings[0]?.status).toBe('open');
+      expect(optRes.data.findings[0]?.attemptCount).toBe(1);
+      expect(optRes.data.findings[1]?.status).toBe('open');
+      expect(optRes.data.findings[1]?.attemptCount).toBe(0);
+      expect(optRes.data.findings[2]?.status).toBe('in_progress');
+
+      // Discarding a review_ready run whose candidateTask was already deleted still succeeds & releases its findings!
+      const discardRes = await apiJson<{ run: { status: string } }>(
+        '/api/learnings/optimization-runs/por_review_hold_1/dispose',
+        { method: 'POST', body: { action: 'discard' } },
+      );
+      expect(discardRes.status).toBe(200);
+      expect(discardRes.data.run.status).toBe('discarded');
+
+      const afterDiscard = await apiJson<{
+        items: Array<{ id: string; status: string }>;
+        summary: { open: number; inProgress: number; activeInProgress?: number; pendingReview?: number };
+      }>(`/api/learnings/projects/${projectId}/findings`);
+      expect(afterDiscard.data.summary.open).toBe(3);
+      expect(afterDiscard.data.summary.inProgress).toBe(0);
+      expect(afterDiscard.data.summary.activeInProgress).toBe(0);
+      expect(afterDiscard.data.summary.pendingReview).toBe(0);
+    } finally {
+      await server.close();
+    }
+  }, 30_000);
 });

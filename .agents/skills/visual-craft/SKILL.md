@@ -12,11 +12,11 @@ Use this skill whenever optimizing UI aesthetics, typography, layout rhythm, inf
 
 Every iteration MUST simultaneously satisfy all three pillars defined in `docs/design/design-language.md`:
 1. **精美一致 (Refined & Consistent)**: Strictly follow `docs/design/design-language.md` (S1–S9 style rules, `--fs-*` / `--text-*` / `--hit-*` / `--radius-*` / `--signal-*` tokens, controlled primitives in `apps/web/src/components/ui/primitives.tsx`, 6-theme parity across `song_zen / classic / monochrome × light / dark`, and crisp focus/hover/active micro-states).
-2. **信息结构明确 (Clear Information Hierarchy)**: Enforce H1–H11 progressive disclosure (at most 1 Primary CTA per view, low-frequency filters/batch tools folded into a single disclosure, `<= 8` CJK chars on action buttons, long explanations moved to `FieldHint` or `data-tip`).
-3. **覆盖交互场景与边界 (Exhaustive Scenarios & Boundaries)**: Cover all 7 UI states (`Empty / Loading / Ready / Optimistic / Offline / Error-Recoverable / Disabled`), state transitions, 6 boundary dimensions, keyboard/`Escape`/focus restoration, IME guard (`e.nativeEvent.isComposing || e.keyCode === 229`), and `1280px / 375px / 320px` zero-overflow geometry.
+2. **信息结构明确 (Clear Information Hierarchy & Information Diet)**: Enforce H1–H15 progressive disclosure and information diet rules (at most 1 Primary CTA per view, low-frequency filters/batch tools folded into a single disclosure, `<= 8` CJK chars on action buttons, human-readable headlines `<= 45` chars with raw CLI/diagnostic errors folded, 100%-passed sub-shards collapsed by default, non-contradictory scoped counters, and `<= 2` permanent header metrics in `<= 300px` narrow rails).
+3. **覆盖交互场景与边界 (Exhaustive Scenarios & Boundaries)**: Cover all 7 UI states (`Empty / Loading / Ready / Optimistic / Offline / Error-Recoverable / Disabled`), state transitions, 6 boundary dimensions, keyboard/`Escape`/focus restoration, IME guard (`e.nativeEvent.isComposing || e.keyCode === 229`), and `1280px / 1024px / 375px / 320px` zero-overflow & zero-column-collision geometry using high-entropy production-like fixture strings.
 
 **Conflict Tie-Breakers**:
-1. **只增不减 (States & Actions Never Decrease)**: Never delete existing states, error recovery actions, keyboard shortcuts, or handlers just to make a layout look cleaner. Any intentional removal must be explicitly listed in the spec card and approved by the user.
+1. **只增不减 (Capabilities, States & Actions Never Decrease — Raw Telemetry Noise Must Compress)**: Never delete existing interactive actions, 7-state branches, error recovery paths, keyboard shortcuts, or handlers just to make a layout look cleaner. However, "只增不减" does **NOT** mean keeping duplicate counters, raw CLI error strings in titles, idle tutorial banners, or expanded 100%-passed sub-task cards on the first screen—compress and fold low-signal telemetry strictly via H12–H15. Any intentional capability removal must be explicitly listed in the spec card and approved by the user.
 2. **Structure Over Deletion**: Resolve visual crowding via 3-tier hierarchy and progressive disclosure (folding, secondary menus, bottom sheets), never by dropping features.
 3. **Design Language Consistency Over Ad-Hoc Novelty**: Reuse `docs/design/design-language.md` patterns (anchored on the benchmark `docs/design/benchmarks/session-sidebar.md`). Propose any new cross-cutting design rule as a pending revision for user approval—never apply silently.
 
@@ -34,7 +34,7 @@ Classify the target into one of 4 scope levels and enforce file/line budgets (lo
 
 ### S1 — Dual-Source Decomposition & Baseline Fixture
 1. **Source Audit**: Inspect JSX branches, event handlers, timers, ARIA attributes, and existing tests to produce an explicit **Existing States & Actions Checklist** ("只增不减" baseline) and **Interaction Spec Table** (trigger / feedback / threshold ms or px / cancel path / desktop vs touch).
-2. **Baseline Fixture & Capture**: Create or update `<Component>.fixtures.tsx` for the **unmodified** code covering its states and transient state frames (`hover`, `focus`, menus, drawers). Run:
+2. **Baseline & High-Entropy Stress Fixture**: Create or update `<Component>.fixtures.tsx` covering all states, transient state frames (`hover`, `focus`, menus, drawers), AND **production-entropy long strings** (40+ char branch/divergence badges, 150+ char machine error summaries, 8+ multi-shard items, deep file paths) so narrow-rail overflows cannot hide behind toy strings. Run:
    ```bash
    pnpm --filter @cc-agent/web visual:capture --fixture <fixture-id> --themes all --out .agents/task/visual/<id>-before
    ```
@@ -60,11 +60,11 @@ Classify the target into one of 4 scope levels and enforce file/line budgets (lo
 Run all 5 verification layers before claiming completion:
 1. **Static & Ratchet**: `pnpm lint:invariants` and `pnpm --filter @cc-agent/web typecheck`.
 2. **Targeted Component Tests**: `pnpm --filter @cc-agent/web exec vitest run <targeted-tests>`.
-3. **6-Theme × 3-Viewport Capture & DOM Audit**:
+3. **6-Theme × 4-Viewport (`desktop=1280, 1024, 375, 320`) Capture & DOM Audit**:
    ```bash
    pnpm --filter @cc-agent/web visual:capture --fixture <fixture-id> --themes all --compare-before .agents/task/visual/<id>-before --out .agents/task/visual/<id>-after
    ```
-   Verify `horizontalOverflowCount === 0` (especially at `320px`), `contrastViolationsCount === 0`, `tooltipXorViolationsCount === 0`, and mobile `smallTouchTargetsCount === 0`.
+   Verify `horizontalOverflowCount === 0` and `siblingCollisionCount === 0` across all 4 viewports (`1280 / 1024 / 375 / 320`, especially medium-desktop `1024px` 2-column breakpoints and `320px` mobile), `contrastViolationsCount === 0`, `tooltipXorViolationsCount === 0`, and mobile `smallTouchTargetsCount === 0`, PLUS visually inspect the rendered PNGs directly.
 4. **Non-Decreasing Interaction Diff ("只增不减")**: Confirm `report.json` `comparisons[*].inventoryDiff.nonDecreasingOk === true` (zero unapproved action/state removals) and verify dynamic interaction spec parity.
 5. **Independent Visual Audit**: Score D1–D8 (and F1–F5 for feature-level) in an isolated review context (using a different vision-capable model when available; never silently swap models if unavailable—state clearly which model performed the audit).
 

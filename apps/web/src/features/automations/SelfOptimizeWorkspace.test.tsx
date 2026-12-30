@@ -2020,4 +2020,176 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     expect(repair51Btn.disabled).toBe(true);
     expect(repair51Btn.getAttribute('data-tip')).toContain('最多认领 50 项');
   });
+
+  it('enforces Information Diet (H12-H15): summarizes machine error headlines, collapses 100%-passed settled Mega-Batch shards & config diff by default, hides idle confirm strip, and avoids false 修复中 header when 0 runs are active', async () => {
+    const { formatCompactRunHeadline } = await import('./selfopt/types');
+    const rawHoldRun = {
+      id: 'por_hold_test',
+      projectId: 'proj_cc',
+      hostId: 'host_mac',
+      candidateTaskId: 't_hold_1',
+      sessionId: 'ses_hold_1',
+      auditDimension: 'host-adapters-safety',
+      branchName: 'evo/hold-1',
+      worktreePath: '/tmp/wt-hold-1',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: true,
+      status: 'review_ready',
+      disposalPolicy: 'review_card' as const,
+      touchedFilesCount: 68,
+      additions: 14707,
+      deletions: 1360,
+      gateReport: {},
+      summary:
+        '已完成 10/10 个大合并并行修复分片（共 50 项，68 文件），但在阶段 tester 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：验证器执行基础设施异常 (command_error:go -C host test -timeout 150s ./cmd/cc-host ./internal/adapters)',
+      stages: [
+        { role: 'scanner' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4', usedFallback: true },
+        { role: 'architect' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'implementer' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'reviewer' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'tester' as const, status: 'rework' as const, round: 1, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'evolver' as const, status: 'passed' as const, round: 1, harness: 'codex', model: 'gpt-5.4' },
+      ],
+      megaBatch: {
+        enabled: true as const,
+        findingCount: 50,
+        inWorktreeConcurrency: 2,
+        batchSize: 50,
+        batchIndex: 24,
+        totalPlannedBatches: 25,
+        manifestPath: '.agents/task/mega-batch-findings.md',
+      },
+      megaBatchShards: [
+        {
+          shardIndex: 0,
+          shardId: 'W1',
+          title: 'Cloud 认领回收分片',
+          goal: '修复 25 项',
+          findingIds: ['f1'],
+          allowedFiles: ['apps/cloud/src/learning/projectOptimizer.ts'],
+          targetedTests: [],
+          status: 'passed' as const,
+          touchedFiles: ['apps/cloud/src/learning/projectOptimizer.ts'],
+        },
+        {
+          shardIndex: 1,
+          shardId: 'W2',
+          title: 'Web 密度治理分片',
+          goal: '修复 25 项',
+          findingIds: ['f2'],
+          allowedFiles: ['apps/web/src/features/automations/self-optimize-workspace.css'],
+          targetedTests: [],
+          status: 'passed' as const,
+          touchedFiles: ['apps/web/src/features/automations/self-optimize-workspace.css'],
+        },
+      ],
+      mergedCommitSha: null,
+      createdAt: '2026-12-29T10:00:00Z',
+      completedAt: '2026-12-29T10:20:00Z',
+    };
+
+    const parsed = formatCompactRunHeadline(rawHoldRun);
+    expect(parsed.headline).toContain('大合并修复 (10/10 分片 · 50 项)');
+    expect(parsed.headline).not.toContain('command_error:');
+    expect(parsed.detail).toContain('command_error:go -C host test');
+
+    const so = makeBaseSelfOpt({
+      projectConfig: {
+        ...makeBaseSelfOpt().projectConfig!,
+        updatedAt: '2026-12-30T01:00:00Z',
+        roleExecutors: {
+          scanner: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'high' },
+        },
+      },
+      optimizationRuns: [rawHoldRun],
+      optimizationFindings: [
+        {
+          id: 'pof_locked_1',
+          projectId: 'proj_cc',
+          canonicalRepoKey: 'cc-agent',
+          sourceRunId: 'run_d',
+          auditDimension: 'ui-ux',
+          surface: 'ui_ux',
+          severity: 'high',
+          title: '提案已锁定的问题项',
+          description: 'desc',
+          evidence: 'ev',
+          filePaths: ['apps/web/src/App.tsx'],
+          disposalTrack: 'ui_review_card',
+          status: 'in_progress',
+          claimedRunId: 'por_hold_test',
+          resolvedRunId: null,
+          resolvedCommitSha: null,
+          attemptCount: 1,
+          lastError: null,
+          createdAt: '2026-12-29T09:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+      findingsSummary: {
+        total: 194,
+        open: 44,
+        inProgress: 150,
+        activeInProgress: 0,
+        pendingReview: 150,
+        resolved: 0,
+        dismissed: 0,
+        openBySurface: { ui_ux: 44, cloud: 0, host: 0, tests: 0, boundary: 0 },
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    // Collapsed proposal header uses concise human headline without raw CLI string
+    const headStrong = container.querySelector(
+      '[data-testid="opt-proposal-card-por_hold_test"] .cc-so-review-head strong',
+    )!;
+    expect(headStrong.textContent).toContain('大合并修复 (10/10 分片 · 50 项)');
+    expect(headStrong.textContent).not.toContain('command_error:');
+
+    // Settled 100%-passed Mega-Batch shards and config-diff details are collapsed (<details> not open) by default
+    const megaDetails = container.querySelector<HTMLDetailsElement>(
+      'details[data-testid="six-role-mega-shards-strip"]',
+    )!;
+    expect(megaDetails).toBeTruthy();
+    expect(megaDetails.open).toBe(false);
+
+    const cfgDetails = container.querySelector<HTMLDetailsElement>(
+      '[data-testid="six-role-current-config-diff"] details',
+    )!;
+    expect(cfgDetails).toBeTruthy();
+    expect(cfgDetails.open).toBe(false);
+
+    // Explore tab: Problem Pool header must NOT falsely claim "修复中 150" when activeInProgress === 0
+    const exploreTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    await act(async () => {
+      exploreTab.click();
+    });
+    const backlogHead = container.querySelector('.cc-so-backlog-head')!;
+    expect(backlogHead.textContent).not.toContain('修复中 150');
+  });
 });

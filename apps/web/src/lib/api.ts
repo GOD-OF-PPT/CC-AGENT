@@ -3694,6 +3694,8 @@ export interface ProjectOptimizationFindingsSummaryItem {
   total: number;
   open: number;
   inProgress: number;
+  activeInProgress?: number;
+  pendingReview?: number;
   resolved: number;
   dismissed: number;
   openBySurface: Record<OptimizationFindingSurface, number>;

@@ -8,7 +8,20 @@ import {
 import './self-optimize-fixture.css';
 import { EMPTY_SELF_OPT_BUSY, formatOptRunStatus } from '../../../features/automations/selfopt/types';
 import type { BacklogDrainStateItem, LearningItem, ProjectOptimizationFindingItem } from '../../../lib/api';
-import { approval, drain, findings, history, learnings, live, review, secondReview, statusSeed } from './selfOptimizeFixtureData';
+import {
+  approval,
+  drain,
+  findings,
+  history,
+  learnings,
+  live,
+  review,
+  secondReview,
+  statusSeed,
+  stressDrain,
+  stressFeatureTree,
+  stressReviews,
+} from './selfOptimizeFixtureData';
 
 type Props = SelfOptimizeWorkspaceProps;
 
@@ -34,6 +47,7 @@ export interface SelfOptimizeScenario {
   findingStatus?: Props['findingStatusFilter'];
   pending?: boolean;
   startWith?: 'filters' | 'tree';
+  highEntropy?: boolean;
 }
 
 export const scenarios: SelfOptimizeScenario[] = [
@@ -61,6 +75,8 @@ export const scenarios: SelfOptimizeScenario[] = [
   { id: 'dirty', title: '表单 · 六角色未保存', view: 'config', dirty: true },
   { id: 'syncing', title: '加载 · 模型同步中', view: 'config', busy: true },
   { id: 'dismissed', title: '分拣 · 已忽略条目与重开', view: 'explore', findingStatus: 'dismissed' },
+  { id: 'stress-overview', title: '高熵压力 · 长错误摘要与 8/8 分片快照', view: 'overview', highEntropy: true },
+  { id: 'stress-explore', title: '高熵压力 · 分叉徽章与清池上限双栏防撞', view: 'explore', highEntropy: true },
 ];
 
 const projectId = 'proj_cc';
@@ -111,30 +127,70 @@ export function SelfOptimizeFixture({
   const layoutReview = scenario.denseRun
     ? { ...review, baselineSync: { status: 'diverged' as const, localAhead: 30, remoteAhead: 48 } }
     : review;
-  const [reviews, setReviews] = useState(scenario.empty || scenario.gateFailed ? [] : scenario.paused ? [layoutReview, secondReview, { ...secondReview, id: 'review-model', summary: '六角色表单标签对齐' }] : [layoutReview, secondReview]);
+  const [reviews, setReviews] = useState(
+    scenario.empty || scenario.gateFailed
+      ? []
+      : scenario.highEntropy
+        ? stressReviews
+        : scenario.paused
+          ? [layoutReview, secondReview, { ...secondReview, id: 'review-model', summary: '六角色表单标签对齐' }]
+          : [layoutReview, secondReview],
+  );
   const [currentRun, setCurrentRun] = useState(scenario.approving ? approval : scenario.active ? live : null);
   const [rules, setRules] = useState<LearningItem[]>(scenario.empty ? [] : learnings);
-  const [drainState, setDrainState] = useState<BacklogDrainStateItem | null>(scenario.denseRun ? {
-    ...drain,
-    active: true,
-    pausedReason: 'review_backlog_cap',
-    pausedNote: '已有 3 个待确认合入提案等待审查，请先合入或驳回任一提案，管家将自动继续清池。',
-    currentBatchIndex: 24,
-    totalPlannedBatches: 30,
-    batchSize: 50,
-    processedRunsCount: 24,
-    resolvedCount: 8,
-    reviewReadyCount: 22,
-  } : scenario.draining ? drain : scenario.paused ? { ...drain, active: false, reviewReadyCount: 3, pausedReason: 'review_backlog_cap' as const } : null);
+  const [drainState, setDrainState] = useState<BacklogDrainStateItem | null>(
+    scenario.highEntropy
+      ? stressDrain
+      : scenario.denseRun
+        ? {
+            ...drain,
+            active: true,
+            pausedReason: 'review_backlog_cap',
+            pausedNote: '已有 3 个待确认合入提案等待审查，请先合入或驳回任一提案，管家将自动继续清池。',
+            currentBatchIndex: 24,
+            totalPlannedBatches: 30,
+            batchSize: 50,
+            processedRunsCount: 24,
+            resolvedCount: 8,
+            reviewReadyCount: 22,
+          }
+        : scenario.draining
+          ? drain
+          : scenario.paused
+            ? { ...drain, active: false, reviewReadyCount: 3, pausedReason: 'review_backlog_cap' as const }
+            : null,
+  );
   const [config, setConfig] = useState<NonNullable<typeof statusSeed.projectConfig>>({
     ...statusSeed.projectConfig!,
     enabled: !scenario.cold,
-    roleExecutors: {
-      scanner: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
-    },
+    ...(scenario.highEntropy
+      ? {
+          updatedAt: '2026-12-30T03:38:00Z',
+          roleExecutors: {
+            scanner: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'high' },
+            architect: { hostId: 'host_mac', harness: 'antigravity', channelId: null, model: 'gemini-4-carbon', effort: 'high' },
+            implementer: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'high' },
+            reviewer: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'high' },
+            tester: { hostId: 'host_mac', harness: 'droid', channelId: null, model: 'deepseek-v4.1-flash-1214', effort: 'high' },
+            evolver: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'high' },
+          },
+        }
+      : {
+          roleExecutors: {
+            scanner: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          },
+        }),
   });
   const [initialized, setInitialized] = useState(!scenario.cold);
-  const [tree, setTree] = useState(scenario.cold || scenario.noTree ? null : scenario.denseRun ? denseTree : statusSeed.featureTree);
+  const [tree, setTree] = useState(
+    scenario.cold || scenario.noTree
+      ? null
+      : scenario.highEntropy
+        ? stressFeatureTree
+        : scenario.denseRun
+          ? denseTree
+          : statusSeed.featureTree,
+  );
   const [degraded, setDegraded] = useState(Boolean(scenario.degraded));
   const [findingStatus, setFindingStatus] = useState<Props['findingStatusFilter']>(scenario.findingStatus ?? 'open');
   const [surface, setSurface] = useState<Props['findingSurfaceFilter']>('all');
@@ -224,24 +280,39 @@ export function SelfOptimizeFixture({
       featureTree: selectedProject === projectId ? tree : null,
       optimizationRuns: runList,
       optimizationFindings: projectFindings,
-      findingsSummary: {
-        total: scenario.denseRun ? 238 : projectFindings.length,
-        open: scenario.denseRun ? 44 : open.length,
-        resolved: scenario.denseRun ? 44 : projectFindings.filter((finding) => finding.status === 'resolved').length,
-        inProgress: scenario.denseRun ? 150 : projectFindings.filter((finding) => finding.status === 'in_progress').length,
-        dismissed: projectFindings.filter((finding) => finding.status === 'dismissed').length,
-        openBySurface: {
-          ui_ux: open.filter((finding) => finding.surface === 'ui_ux').length,
-          host: open.filter((finding) => finding.surface === 'host').length,
-          cloud: 0, tests: 0, boundary: 0,
-        },
-        openBySeverity: {
-          high: open.filter((finding) => finding.severity === 'high').length,
-          medium: open.filter((finding) => finding.severity === 'medium').length,
-          low: open.filter((finding) => finding.severity === 'low').length,
-        },
-        openPoisonedCount: open.filter((finding) => finding.attemptCount >= 3).length,
-      },
+      findingsSummary: scenario.highEntropy || scenario.denseRun
+        ? {
+            total: 238,
+            open: 44,
+            resolved: 44,
+            inProgress: 150,
+            activeInProgress: 0,
+            pendingReview: 150,
+            dismissed: 0,
+            openBySurface: { ui_ux: 18, cloud: 12, host: 6, tests: 3, boundary: 5 },
+            openBySeverity: { high: 16, medium: 20, low: 8 },
+            openPoisonedCount: 1,
+          }
+        : {
+            total: projectFindings.length,
+            open: open.length,
+            resolved: projectFindings.filter((finding) => finding.status === 'resolved').length,
+            inProgress: projectFindings.filter((finding) => finding.status === 'in_progress').length,
+            activeInProgress: currentRun ? projectFindings.filter((finding) => finding.status === 'in_progress').length : 0,
+            pendingReview: currentRun ? 0 : projectFindings.filter((finding) => finding.status === 'in_progress').length,
+            dismissed: projectFindings.filter((finding) => finding.status === 'dismissed').length,
+            openBySurface: {
+              ui_ux: open.filter((finding) => finding.surface === 'ui_ux').length,
+              host: open.filter((finding) => finding.surface === 'host').length,
+              cloud: 0, tests: 0, boundary: 0,
+            },
+            openBySeverity: {
+              high: open.filter((finding) => finding.severity === 'high').length,
+              medium: open.filter((finding) => finding.severity === 'medium').length,
+              low: open.filter((finding) => finding.severity === 'low').length,
+            },
+            openPoisonedCount: open.filter((finding) => finding.attemptCount >= 3).length,
+          },
     },
     residentStatus: null,
     foundationStatus: null,
