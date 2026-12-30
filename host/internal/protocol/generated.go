@@ -404,6 +404,7 @@ type HostHelloPayload struct {
 	Arch string `json:"arch"`
 	Version string `json:"version"`
 	DefaultCloneRoot string `json:"defaultCloneRoot,omitempty"`
+	ProcessStartId string `json:"processStartId,omitempty"`
 	LastSeq int64 `json:"lastSeq"`
 	CLIs []CLIProbeInfo `json:"clis"`
 	Capabilities []string `json:"capabilities,omitempty"`
@@ -893,13 +894,14 @@ type McpToolResultPayload struct {
 	Error string `json:"error,omitempty"`
 }
 
-// SessionSteerCommand: Steer an actively running turn in-place (or trigger interrupt-and-resume fallback).
+// SessionSteerCommand: Steer a turn, optionally requiring in-place delivery without fallback.
 type SessionSteerCommand struct {
 	SessionID string `json:"sessionId"`
 	TaskID string `json:"taskId"`
 	Prompt string `json:"prompt"`
 	Attachments []AttachmentPayload `json:"attachments,omitempty"`
 	CollaborationMode string `json:"collaborationMode,omitempty"`
+	NativeOnly bool `json:"nativeOnly,omitempty"`
 }
 
 // WorktreeSearchFilesCommand: Fast fuzzy file search inside a worktree or repository for @ mentions.
@@ -959,6 +961,7 @@ type ThreadQueueItemPayload struct {
 	Prompt string `json:"prompt"`
 	Status string `json:"status"`
 	Chips []ComposerChipPayload `json:"chips,omitempty"`
+	CanCloseUnconfirmed bool `json:"canCloseUnconfirmed,omitempty"`
 	AttachmentCount int64 `json:"attachmentCount,omitempty"`
 	CreatedAt string `json:"createdAt"`
 }

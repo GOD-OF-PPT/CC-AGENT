@@ -281,10 +281,12 @@ describe('iPhone Safari & mobile responsive layout', () => {
     const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
     const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8').replace(/\r\n/g, '\n');
 
-    // Hover-reveal of .v3-thread-actions and monochrome .v3-thread-sub must be strictly gated behind fine hover
-    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.v3-thread-row:hover \.v3-thread-actions \{/);
-    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\[data-theme-preset='monochrome'\] \.v3-thread-row\.is-idle:not\(:hover\):not\(\.selected\)/);
-    expect(css).toMatch(/@media \(hover: none\), \(pointer: coarse\) \{\s*\.v3-thread-actions:not\(\.open\) \{\s*display: none !important;/);
+    const railCss = fs.readFileSync(path.resolve(__dirname, '../../styles/session-rail.css'), 'utf8');
+    expect(railCss).toMatch(/\.v3-thread-card\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto/);
+    expect(railCss).not.toMatch(/:hover[^\n{]*\.v3-thread-actions/);
+    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\[data-theme-preset='monochrome'\] \.v3-thread-row:hover \{/);
+    expect(css).toMatch(/\[data-theme-preset='monochrome'\] \.v3-thread-row \.v3-thread-sub \{\s*min-block-size: 17px;/);
+    expect(css).not.toMatch(/\[data-theme-preset='monochrome'\] \.v3-thread-row\.is-idle:not\(:hover\):not\(\.selected\)\s*\{[^}]*padding/);
     expect(dharmaCss).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*:root\[data-theme='light'\]:not\(\[data-theme-preset='monochrome'\]\) \.v3-thread-row:hover:not\(\.selected\)/);
 
     const onSelectSession = vi.fn();
@@ -566,15 +568,9 @@ describe('iPhone Safari & mobile responsive layout', () => {
     branchesSpy.mockRestore();
   });
 
-  it('keeps sidebar Restart chip compact on mobile with isolated touch handling and drawer auto-close', async () => {
-    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
-
-    // Restart chip must NOT be stretched to 44px tall inside the 16px sidebar sub-row;
-    // instead it renders at 24px visually with an invisible ::after touch hit cushion
-    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.v3-restart-chip:hover:not\(:disabled\)/);
-    expect(css).toMatch(/\.v3-restart-chip \{\s*height: 24px !important;\s*min-height: 24px !important;/);
-    expect(css).toMatch(/\.v3-restart-chip::after \{\s*content: '';\s*position: absolute;/);
-    expect(css).toContain('.v3-restart-chip:active:not(:disabled)');
+  it('keeps mobile Restart in explicit actions with drawer auto-close and in-flight protection', async () => {
+    const railCss = fs.readFileSync(path.resolve(__dirname, '../../styles/session-rail.css'), 'utf8');
+    expect(railCss).toMatch(/\.v3-thread-more-btn\s*\{\s*width: 44px;\s*height: 44px;/);
 
     const onSelectSession = vi.fn();
     let resolveRestart: (() => void) | null = null;
@@ -661,34 +657,29 @@ describe('iPhone Safari & mobile responsive layout', () => {
     const sidebar = container.querySelector('aside.v3-sidebar') as HTMLElement;
     expect(sidebar.className).not.toContain('collapsed');
 
-    const restartBtn = container.querySelector('.v3-restart-chip') as HTMLButtonElement;
-    expect(restartBtn).toBeTruthy();
-    expect(restartBtn.textContent).toBe('重启');
-
-    // Touching Restart must not bubble into parent row long-press or select-row
-    act(() => {
-      restartBtn.dispatchEvent(new Event('touchstart', { bubbles: true }));
-      restartBtn.click();
-    });
+    const more = container.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!;
+    const restartAction = () => document.body.querySelector<HTMLButtonElement>('.v3-thread-action-sheet-row[aria-label^="重启并恢复会话"]')!;
+    expect(container.querySelector('.v3-restart-chip')).toBeNull();
+    act(() => more.click());
+    expect(restartAction().textContent).toBe('重启并恢复会话');
+    act(() => restartAction().click());
 
     expect(onRestartThread).toHaveBeenCalledTimes(1);
     expect(onSelectSession).not.toHaveBeenCalled();
     expect(sidebar.className).toContain('collapsed');
-    expect(restartBtn.disabled).toBe(true);
-    expect(restartBtn.textContent).toBe('重启中…');
-
-    // Second rapid tap while in flight is ignored
-    act(() => {
-      restartBtn.click();
-    });
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="展开左侧会话轨"]')!.click());
+    act(() => more.click());
+    expect(restartAction().disabled).toBe(true);
+    expect(restartAction().textContent).toBe('正在重启会话…');
+    act(() => restartAction().click());
     expect(onRestartThread).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       resolveRestart?.();
       await Promise.resolve();
     });
-    expect(restartBtn.disabled).toBe(false);
-    expect(restartBtn.textContent).toBe('重启');
+    expect(restartAction().disabled).toBe(false);
+    expect(restartAction().textContent).toBe('重启并恢复会话');
 
     act(() => {
       root.unmount();

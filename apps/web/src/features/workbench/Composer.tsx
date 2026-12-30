@@ -38,13 +38,15 @@ import {
   GitBranchIcon,
   MicIcon,
   PaperclipIcon,
+  MoreHorizontalIcon,
   PlanChecksIcon,
-  PlusIcon,
   QueueAddIcon,
   RefreshIcon,
   SignalBarsIcon,
+  SlidersIcon,
   SlashBoxIcon,
   StopSquareIcon,
+  TargetIcon,
   TerminalIcon,
   ZapIcon,
 } from '../../components/ui/icons';
@@ -58,6 +60,7 @@ import {
 } from '../../lib/useModalFocus';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
+import { acceptanceDisposalCopy, isQuestionApproval } from '../approvals/ApprovalSheet';
 import {
   LOCAL_PERMISSION_META,
   orderSupportedPermissionLevels,
@@ -68,8 +71,8 @@ import {
   type DockedQuestionDescriptor,
 } from './composer/DockedQuestionTray';
 import type { StructuredQuestionAnswerPayload } from './timeline/StructuredCards';
-import { extractQuestionsFromApproval } from './timeline/structuredTools';
 import {
+  ApiError,
   learningsApi,
   projectsApi,
   skillsApi,
@@ -81,6 +84,9 @@ import {
   type HostItem,
   type ModelChannelItem,
   type QuotaStateItem,
+  type QueueItemContent,
+  type QueuePromotionIntent,
+  type SteerIntent,
   type RoutingRecommendationItem,
   type SkillCatalogItem,
   type StoredHarnessCatalogItem,
@@ -114,6 +120,7 @@ import {
   formatTokensShort,
   type ContextUsageSummary,
 } from './composer/ContextUsageRing';
+import { loadQueueEditDraft, persistQueueEditDraft, queueItemMatches, type QueueEditDraft } from './composer/queueEditDraft';
 import { willExceedIdbDraftLimit } from './composer/composerDraftStore';
 import {
   detectTriggerAtCaret,
@@ -131,7 +138,7 @@ import {
   stepHistoryIndex,
 } from './composer/promptHistory';
 import {
-  checkSupportsNativeSteer,
+  getQueueSteerIntent,
   isNonSteerableSlashPrompt,
   isSystemQueueItem,
   QueueTray,
@@ -185,6 +192,8 @@ export interface ComposerAttachment {
   dataBase64: string;
   previewUrl?: string;
 }
+
+const EMPTY_EDIT_ATTACHMENTS: ComposerAttachment[] = [];
 
 export interface ThreadStashPayload {
   prompt: string;
@@ -536,17 +545,21 @@ export interface ComposerProps {
     next: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[]),
   ) => void;
   queueItems: ThreadQueueItem[];
+  queueReady?: boolean;
+  onRefreshQueue?: () => Promise<ThreadQueueItem[]>;
   onUpdateQueueItem?: (
     itemId: string,
     nextPrompt: string,
     nextChips?: ComposerChipItem[],
+    expectedContent?: QueueItemContent,
   ) => Promise<void>;
   onReorderQueueIds?: (orderedIds: string[]) => Promise<void>;
   onReorderQueueItems?: (index: number, direction: 'up' | 'down') => Promise<void>;
   onMergeQueueItems?: () => Promise<void>;
   onClearQueueItems?: () => Promise<void>;
   onDeleteQueueItem: (itemId: string) => Promise<void>;
-  onPromoteQueueItem: (itemId: string) => Promise<void>;
+  onPromoteQueueItem: (itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) => Promise<void>;
+  onCloseUnconfirmedQueueItem?: (itemId: string) => Promise<void>;
   onResumeQueue: () => Promise<void>;
   undoQueueCount?: number;
   onUndoQueueRemove?: () => Promise<void>;
@@ -570,6 +583,7 @@ export interface ComposerProps {
   canCreateNew: boolean;
   onSubmit: (opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
+    steerIntent?: SteerIntent;
     backgroundLaunch?: boolean;
     promptOverride?: string;
     goalOverride?: GoalConfigInput;
@@ -652,13 +666,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onChangeEffort,
     onChangePerm,
     onChangeDraftMode,
-    prompt,
-    onChangePrompt,
-    chips,
-    onChangeChips,
-    attachments,
+    prompt: originalPrompt,
+    onChangePrompt: onChangeOriginalPrompt,
+    chips: originalChips,
+    onChangeChips: onChangeOriginalChips,
+    attachments: originalAttachments,
     onChangeAttachments,
     queueItems,
+    queueReady = true,
+    onRefreshQueue,
     onUpdateQueueItem,
     onReorderQueueIds,
     onReorderQueueItems,
@@ -666,6 +682,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onClearQueueItems,
     onDeleteQueueItem,
     onPromoteQueueItem,
+    onCloseUnconfirmedQueueItem,
     onResumeQueue,
     undoQueueCount = 0,
     onUndoQueueRemove,
@@ -706,6 +723,71 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   },
   ref,
 ) {
+  const [queueDraft, setQueueDraft] = useState(() => loadQueueEditDraft(threadKey));
+  const localQueueDraft = composerMode === 'task' && queueDraft?.threadKey === threadKey ? queueDraft : null;
+  const activeQueueDraft = localQueueDraft?.suspended ? null : localQueueDraft;
+  const editingQueueId = activeQueueDraft?.itemId ?? null;
+  const prompt = activeQueueDraft?.prompt ?? originalPrompt;
+  const chips = activeQueueDraft?.chips ?? originalChips;
+  const attachments = activeQueueDraft ? EMPTY_EDIT_ATTACHMENTS : originalAttachments;
+  const visibleThreadKeyRef = useRef(threadKey);
+  visibleThreadKeyRef.current = threadKey;
+  const editInFlightRef = useRef(new Set<string>());
+  const [savingQueueThreads, setSavingQueueThreads] = useState<ReadonlySet<string>>(() => new Set());
+  const savingQueueEdit = savingQueueThreads.has(threadKey);
+  const [discardQueueEdit, setDiscardQueueEdit] = useState(false);
+  const [browserOffline, setBrowserOffline] = useState(() => typeof navigator !== 'undefined' && navigator.onLine === false);
+  const [queueReconnectRequired, setQueueReconnectRequired] = useState(browserOffline);
+  const [queueChecking, setQueueChecking] = useState(false);
+  const queueCheckLock = useRef(false);
+  const [queueConflictThread, setQueueConflictThread] = useState<string | null>(null);
+  const [partialQueueSends, setPartialQueueSends] = useState<Record<string, { itemId: string; saved: QueueItemContent }>>({});
+  const [sendReceipt, setSendReceipt] = useState<Record<string, 'slow' | 'unknown' | 'checked' | 'rateLimited'>>({});
+  useEffect(() => {
+    try {
+      if (sessionStorage.getItem(`cc_send_in_flight:${threadKey}`)) {
+        setSendReceipt((previous) => previous[threadKey] ? previous : { ...previous, [threadKey]: 'unknown' });
+      }
+    } catch {
+      // A blocked storage backend still supports the current page's receipt.
+    }
+  }, [threadKey]);
+  const [rateLimitUntil, setRateLimitUntil] = useState<Record<string, number>>({});
+  const [editWaitingThread, setEditWaitingThread] = useState<string | null>(null);
+  const partialQueueSend = partialQueueSends[threadKey];
+  const currentSendReceipt = sendReceipt[threadKey];
+  const sendBlocked = browserOffline || (composerMode === 'task' && queueReconnectRequired) ||
+    currentSendReceipt === 'unknown' || currentSendReceipt === 'checked' || currentSendReceipt === 'rateLimited';
+
+  const queueDraftRef = useRef(activeQueueDraft);
+  queueDraftRef.current = activeQueueDraft;
+
+  function writeQueueDraft(next: QueueEditDraft | null) {
+    persistQueueEditDraft(threadKey, next);
+    if (visibleThreadKeyRef.current === threadKey) {
+      queueDraftRef.current = next?.suspended ? null : next;
+      setQueueDraft(next);
+    }
+  }
+
+  const onChangePrompt: ComposerProps['onChangePrompt'] = (update) => {
+    const current = queueDraftRef.current;
+    if (!current) {
+      onChangeOriginalPrompt(update);
+      return;
+    }
+    writeQueueDraft({ ...current, prompt: typeof update === 'function' ? update(current.prompt) : update });
+  };
+
+  const onChangeChips: ComposerProps['onChangeChips'] = (update) => {
+    const current = queueDraftRef.current;
+    if (!current) {
+      onChangeOriginalChips(update);
+      return;
+    }
+    writeQueueDraft({ ...current, chips: typeof update === 'function' ? update(current.chips) : update });
+  };
+
   const [compactLongText, setCompactLongText] = useState(false);
   const [isComposing, setIsComposing] = useState(false);
   const isComposingRef = useRef(false);
@@ -771,25 +853,23 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [searchingFiles, setSearchingFiles] = useState(false);
   const [stashes, setStashes] = useState<ThreadStashEntry[]>(() => listThreadStashes(threadKey));
   const [stashMenuOpen, setStashMenuOpen] = useState(false);
-  const [runningEnterMode, setRunningEnterMode] = useState<RunningEnterMode>(loadRunningEnterMode);
+  const [preferredRunningEnterMode, setRunningEnterMode] = useState<RunningEnterMode>(loadRunningEnterMode);
   const [pendingContextConfirm, setPendingContextConfirm] = useState<'compact' | 'clear' | null>(null);
   const [isDictating, setIsDictating] = useState(false);
   const [interimVoiceText, setInterimVoiceText] = useState('');
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
-  const [savingQueueEdit, setSavingQueueEdit] = useState(false);
-  const preQueueEditDraftRef = useRef<{ prompt: string; chips: ComposerChipItem[] } | null>(null);
-  const editingQueueBaselineRef = useRef<{ prompt: string; chipsKey: string } | null>(null);
-  const committingQueueEditRef = useRef(false);
   const userQueueItems = useMemo(
-    () => queueItems.filter((it) => !isSystemQueueItem(it) && !it.id.startsWith('opt_q_')),
+    () => queueItems.filter((it) => !isSystemQueueItem(it) && !it.id.startsWith('opt_q_') && it.status !== 'promotion_pending'),
     [queueItems],
   );
   const hasVisibleQueueTray = queueItems.some((it) => !isSystemQueueItem(it) || it.status === 'paused');
   const showDockedQueueTray =
     composerMode === 'task' && (hasVisibleQueueTray || undoQueueCount > 0);
-  const editingQueueIndex = editingQueueId
-    ? userQueueItems.findIndex((it) => it.id === editingQueueId)
-    : -1;
+  const editingQueueIndex = userQueueItems.findIndex((it) => it.id === editingQueueId);
+  const currentQueueItem = userQueueItems[editingQueueIndex];
+  const queueItemLeft = Boolean(activeQueueDraft && queueReady && !currentQueueItem &&
+    !activeQueueDraft.pendingSave && !savingQueueEdit);
+  const queueItemChanged = Boolean(activeQueueDraft && !activeQueueDraft.pendingSave && !savingQueueEdit &&
+    (queueConflictThread === threadKey || (currentQueueItem && !queueItemMatches(currentQueueItem, activeQueueDraft.baseline))));
   const [planStripExpanded, setPlanStripExpanded] = useState(false);
   const [textPreview, setTextPreview] = useState<TextPreviewTarget | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
@@ -823,6 +903,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   );
   const isMobileTouch = useIsMobileTouch(860);
   const interruptConfirm = useConfirmArm(3500);
+  const interruptSendConfirm = useConfirmArm(3500);
+  const interruptHeadIdRef = useRef<string | null>(null);
   const clearDraftConfirm = useConfirmArm(3500);
   const clearStashConfirm = useConfirmArm(3500);
   const [overflowDesktopPos, setOverflowDesktopPos] = useState<{
@@ -846,7 +928,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const overflowPopoverRef = useRef<HTMLDivElement | null>(null);
   const overflowBackdropRef = useRef<HTMLDivElement | null>(null);
   const quickSlashTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const prevThreadKeyRef = useRef(threadKey);
   const completionPopoverRef = useRef<HTMLDivElement | null>(null);
   const contextConfirmTimerRef = useRef<number | null>(null);
 
@@ -905,36 +986,52 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     : (currentChannelId ?? null);
   const effectiveModel = pendingCrossHarness ? pendingModel : currentModel;
   const effectiveEffort = pendingCrossHarness ? pendingEffort : currentEffort;
-  const supportsNativeSteer = useMemo(
-    () => checkSupportsNativeSteer(activeHost, effectiveHarness),
-    [activeHost, effectiveHarness],
-  );
+  const runningSteerIntent = getQueueSteerIntent(activeHost, effectiveHarness);
+  const supportsNativeSteer = runningSteerIntent === 'native_only';
+  const runningEnterMode: RunningEnterMode = runningSteerIntent ? preferredRunningEnterMode : 'queue';
+  const queueOnlyHint = isHostOffline
+    ? '宿主机离线，可先加入队列。'
+    : '当前宿主机或执行器暂不支持插队，可先加入队列。';
   const steerVerb = supportsNativeSteer ? '插队' : '中断发送';
 
-  // Reset cross-harness staging, history recall, queue edit, voice & confirm arms on thread switch
   useEffect(() => {
-    const prevThreadKey = prevThreadKeyRef.current;
-    const savedPreQueueDraft = preQueueEditDraftRef.current;
-    const hasSavedPreQueueDraft = Boolean(
-      savedPreQueueDraft &&
-        (savedPreQueueDraft.prompt.trim() || savedPreQueueDraft.chips.length > 0),
-    );
-    if (hasSavedPreQueueDraft && savedPreQueueDraft) {
-      if (prevThreadKey && prevThreadKey !== threadKey) {
-        pushThreadStash(prevThreadKey, savedPreQueueDraft);
-        onNotice(
-          `切换会话前已将原未发草稿自动暂存至原会话暂存栈（切回后按 ${formatShortcutForOs('⌘S')} 恢复）`,
-        );
-      } else {
-        onChangeChips(savedPreQueueDraft.chips);
-        syncPromptAndCaret(savedPreQueueDraft.prompt, savedPreQueueDraft.prompt.length, {
-          skipFocus: true,
-          preserveUndo: false,
-        });
-      }
-    }
-    prevThreadKeyRef.current = threadKey;
+    setQueueDraft(loadQueueEditDraft(threadKey));
+    pendingCaretRef.current = null;
+    setDiscardQueueEdit(false);
+  }, [threadKey]);
 
+  const refreshQueueRef = useRef(onRefreshQueue);
+  refreshQueueRef.current = onRefreshQueue;
+  useEffect(() => {
+    let reconnectGeneration = 0;
+    const onOffline = () => {
+      reconnectGeneration += 1;
+      setBrowserOffline(true);
+      setQueueReconnectRequired(true);
+    };
+    const onOnline = () => {
+      setBrowserOffline(false);
+      const generation = ++reconnectGeneration;
+      const refresh = refreshQueueRef.current;
+      if (!refresh) {
+        setQueueReconnectRequired(false);
+        return;
+      }
+      void refresh().then(() => {
+        if (generation === reconnectGeneration) setQueueReconnectRequired(false);
+      }).catch(() => {});
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      reconnectGeneration += 1;
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
+
+  // Reset view-local state when a session or executor changes.
+  useEffect(() => {
     setPendingHarness(null);
     setPendingChannelId(undefined);
     setPendingModel('');
@@ -948,11 +1045,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
     setCompactLongText(false);
     setHistoryIdx(null);
-    preQueueEditDraftRef.current = null;
-    editingQueueBaselineRef.current = null;
-    committingQueueEditRef.current = false;
-    setEditingQueueId(null);
-    setSavingQueueEdit(false);
     setDismissedTriggerKey(null);
     setModelPickerOpen(false);
     setRecoveryPickerOverride(null);
@@ -967,6 +1059,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     dragDepthRef.current = 0;
     setDragOver(false);
     interruptConfirm.disarm();
+    interruptSendConfirm.disarm();
+    interruptHeadIdRef.current = null;
     clearDraftConfirm.disarm();
     clearStashConfirm.disarm();
     stashDeleteConfirm.disarm();
@@ -989,110 +1083,258 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     }
   }, [prompt]);
 
-  const serializeChipsKey = (list: ComposerChipItem[]) =>
-    list.map((c) => `${c.id}|${c.kind}|${c.label}|${c.value}|${c.snippet ?? ''}`).join('\n');
-
   function beginEditQueueItem(item: ThreadQueueItem) {
-    if (savingQueueEdit) return;
-    if (editingQueueId === null) {
-      preQueueEditDraftRef.current = {
-        prompt: promptRef.current,
-        chips: [...chipsRef.current],
-      };
-    }
-    const nextChips = Array.isArray(item.chips) ? [...item.chips] : [];
-    editingQueueBaselineRef.current = {
+    if (localQueueDraft || savingQueueEdit || isComposingRef.current || item.taskId !== activeTask?.id || !onUpdateQueueItem) return;
+    const editor = textareaRef.current;
+    if (editor && editor.value !== originalPrompt) onChangeOriginalPrompt(editor.value);
+    const nextChips = item.chips ?? [];
+    const draft: QueueEditDraft = {
+      threadKey,
+      itemId: item.id,
+      position: userQueueItems.findIndex((entry) => entry.id === item.id) + 1,
+      attachmentCount: item.attachmentCount ?? 0,
+      baseline: { prompt: item.prompt, chips: nextChips },
       prompt: item.prompt,
-      chipsKey: serializeChipsKey(nextChips),
+      chips: nextChips,
+      originalSelection: {
+        start: editor?.selectionStart ?? originalPrompt.length,
+        end: editor?.selectionEnd ?? originalPrompt.length,
+        direction: editor?.selectionDirection ?? 'none',
+      },
     };
+    closeOverflowMenu(false);
+    closeQuickPicker(false);
+    closeStashMenu(false);
+    if (isDictating) stopVoiceDictation();
+    setModelPickerOpen(false);
     setHistoryIdx(null);
-    setEditingQueueId(item.id);
+    setCaretPos(item.prompt.length);
+    writeQueueDraft(draft);
+    setQueueConflictThread(null);
     onError(null);
-    onChangeChips(nextChips);
-    syncPromptAndCaret(item.prompt, item.prompt.length, { preserveUndo: false });
-    const initialTrigger = detectTriggerAtCaret(item.prompt, item.prompt.length);
-    if (initialTrigger) {
-      setDismissedTriggerKey(
-        `${initialTrigger.trigger}:${initialTrigger.start}:${item.prompt.slice(initialTrigger.start, initialTrigger.end)}`,
-      );
-    }
-    window.setTimeout(() => {
+    window.requestAnimationFrame(() => {
+      if (visibleThreadKeyRef.current !== threadKey || queueDraftRef.current?.itemId !== item.id) return;
       const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    }, 0);
+      el?.focus();
+      el?.setSelectionRange(item.prompt.length, item.prompt.length);
+    });
   }
 
-  function restorePreQueueEditDraft() {
-    const restored = preQueueEditDraftRef.current;
-    preQueueEditDraftRef.current = null;
-    editingQueueBaselineRef.current = null;
-    setEditingQueueId(null);
-    if (restored) {
-      onChangeChips(restored.chips);
-      syncPromptAndCaret(restored.prompt, restored.prompt.length, { preserveUndo: false });
-    } else {
-      onChangeChips([]);
-      syncPromptAndCaret('', 0, { preserveUndo: false });
-    }
+  function restoreOriginalDraft(draft: QueueEditDraft, keepEdit = false) {
+    writeQueueDraft(keepEdit ? { ...draft, suspended: true } : null);
+    if (visibleThreadKeyRef.current !== draft.threadKey) return;
+    setDiscardQueueEdit(false);
+    setQueueConflictThread((current) => current === draft.threadKey ? null : current);
+    setDismissedTriggerKey(null);
+    const { start, end, direction } = draft.originalSelection;
+    setCaretPos(start);
+    window.requestAnimationFrame(() => {
+      if (visibleThreadKeyRef.current !== draft.threadKey || (queueDraftRef.current && !queueDraftRef.current.suspended)) return;
+      const el = textareaRef.current;
+      el?.focus();
+      el?.setSelectionRange(start, end, direction);
+    });
   }
 
   function cancelEditQueueItem() {
-    if (!editingQueueId || savingQueueEdit) return;
-    restorePreQueueEditDraft();
-    textareaRef.current?.focus();
+    if (!activeQueueDraft || savingQueueEdit) return;
+    const { baseline } = activeQueueDraft;
+    if (prompt !== baseline.prompt || JSON.stringify(chips) !== JSON.stringify(baseline.chips)) {
+      setDiscardQueueEdit(true);
+      return;
+    }
+    restoreOriginalDraft(activeQueueDraft);
+  }
+
+  function stashQueueEdit() {
+    if (!activeQueueDraft) return;
+    const saved = pushThreadStashDetailed(threadKey, { prompt, chips });
+    if (!saved.saved) {
+      onError('暂存失败，修改仍在输入框中');
+      return;
+    }
+    setStashes(saved.items);
+    restoreOriginalDraft(activeQueueDraft);
+    onNotice('修改已单独暂存，原草稿已恢复');
+  }
+
+  const savedPromotionPending = partialQueueSend && queueItems.some(
+    (item) => item.id === partialQueueSend.itemId && item.status === 'promotion_pending',
+  );
+  const canSteerQueueEdit = isRunning && supportsNativeSteer && !isWaitingApproval && !isHostOffline && !busy;
+  const canSteerCurrentQueueRef = useRef(canSteerQueueEdit);
+  canSteerCurrentQueueRef.current = canSteerQueueEdit;
+
+  function storeSendMarker(inFlight: boolean) {
+    try {
+      const key = `cc_send_in_flight:${threadKey}`;
+      if (inFlight) sessionStorage.setItem(key, '1');
+      else sessionStorage.removeItem(key);
+    } catch {
+      // The current page retains the receipt in memory.
+    }
+  }
+
+  function setThreadSendReceipt(receipt?: 'slow' | 'unknown' | 'checked' | 'rateLimited') {
+    if (!receipt || receipt === 'rateLimited') storeSendMarker(false);
+    setSendReceipt((previous) => {
+      const next = { ...previous };
+      if (receipt) next[threadKey] = receipt;
+      else delete next[threadKey];
+      return next;
+    });
+  }
+
+  function deferForRateLimit(delay: number) {
+    setRateLimitUntil((previous) => ({ ...previous, [threadKey]: Date.now() + delay }));
+    setThreadSendReceipt('rateLimited');
+    window.setTimeout(() => setThreadSendReceipt(), Math.min(delay, 2147483647));
+  }
+
+  function setPartialQueueSend(next?: { itemId: string; saved: QueueItemContent }) {
+    setPartialQueueSends((previous) => {
+      const updated = { ...previous };
+      if (next) updated[threadKey] = next;
+      else delete updated[threadKey];
+      return updated;
+    });
+  }
+
+  async function checkQueue() {
+    if (browserOffline || queueCheckLock.current || !onRefreshQueue) return;
+    queueCheckLock.current = true;
+    setQueueChecking(true);
+    try {
+      const latest = await onRefreshQueue();
+      if (visibleThreadKeyRef.current !== threadKey) return;
+      setQueueReconnectRequired(false);
+      if (currentSendReceipt === 'unknown') setThreadSendReceipt('checked');
+      const draft = queueDraftRef.current;
+      if (draft?.pendingSave && !editInFlightRef.current.has(threadKey)) {
+        const current = latest.find((item) => item.id === draft.itemId);
+        if (current && queueItemMatches(current, draft.pendingSave)) {
+          const editorText = textareaRef.current?.value ?? draft.prompt;
+          const editorContent = { prompt: editorText, chips: draft.chips };
+          if (queueItemMatches(editorContent, draft.pendingEditorSnapshot ?? draft.pendingSave)) {
+            restoreOriginalDraft(draft);
+            onNotice('队列当前已保留这份修改，原草稿已恢复');
+          } else {
+            writeQueueDraft({
+              ...draft,
+              prompt: editorText,
+              baseline: { prompt: current.prompt, chips: current.chips ?? [] },
+              pendingSave: undefined,
+              pendingEditorSnapshot: undefined,
+            });
+            onNotice('已核对上次保存，本次新修改仍在输入框中');
+          }
+        } else {
+          writeQueueDraft({
+            ...draft,
+            prompt: textareaRef.current?.value ?? draft.prompt,
+            pendingSave: undefined,
+            pendingEditorSnapshot: undefined,
+          });
+        }
+      }
+    } catch (err) {
+      if (visibleThreadKeyRef.current === threadKey) onError(formatUiError(err, '队列状态暂时无法核对'));
+    } finally {
+      queueCheckLock.current = false;
+      setQueueChecking(false);
+    }
+  }
+
+  async function retrySavedPromotion() {
+    if (!partialQueueSend || !canSteerQueueEdit || sendBlocked || queueCheckLock.current || !onRefreshQueue) return;
+    queueCheckLock.current = true;
+    setQueueChecking(true);
+    try {
+      const current = (await onRefreshQueue()).find((item) => item.id === partialQueueSend.itemId);
+      if (visibleThreadKeyRef.current !== threadKey || !canSteerCurrentQueueRef.current) return;
+      if (current?.status === 'promotion_pending') {
+        onNotice('宿主机接收状态待核对，请先查看时间线');
+        return;
+      }
+      if (!current || !queueItemMatches(current, partialQueueSend.saved)) {
+        setPartialQueueSend();
+        onNotice('排队消息已变化，已保存的修改无需再提交。请查看当前队列。');
+        return;
+      }
+      await onPromoteQueueItem(current.id, 'native_only', partialQueueSend.saved);
+      setPartialQueueSend();
+    } catch (err) {
+      if (visibleThreadKeyRef.current === threadKey) onError(formatUiError(err, '插队暂未确认'));
+    } finally {
+      queueCheckLock.current = false;
+      setQueueChecking(false);
+    }
   }
 
   async function commitEditQueueItem(andSteer = false) {
-    if (!editingQueueId || savingQueueEdit) return;
-    const livePrompt = textareaRef.current ? textareaRef.current.value : promptRef.current;
-    const trimmed = livePrompt.trim();
-    const liveChips = [...chipsRef.current];
-    if (!trimmed && liveChips.length === 0) {
-      onError('排队指令内容不能为空');
-      textareaRef.current?.focus();
+    const draft = queueDraftRef.current;
+    if (!draft || draft.pendingSave || !onUpdateQueueItem || !queueReady || queueItemLeft || queueItemChanged ||
+        browserOffline || queueReconnectRequired || editInFlightRef.current.has(threadKey) || isComposingRef.current) return;
+    if ((rateLimitUntil[threadKey] ?? 0) > Date.now()) return;
+    const editorText = textareaRef.current?.value ?? draft.prompt;
+    const trimmed = editorText.trim();
+    if (!trimmed && draft.chips.length === 0) return;
+    if (trimmed.length > 200_000 || draft.chips.length > 24) {
+      onError('排队消息最多 200,000 字符和 24 条引用');
       return;
     }
-    const targetId = editingQueueId;
-    committingQueueEditRef.current = true;
-    setSavingQueueEdit(true);
+    const content = { prompt: trimmed || '请结合以上引用上下文处理', chips: draft.chips };
+    const promoteAfterSave = andSteer && canSteerQueueEdit && !isNonSteerableSlashPrompt(trimmed);
+    const pending = {
+      ...draft,
+      prompt: editorText,
+      pendingSave: content,
+      pendingEditorSnapshot: { prompt: editorText, chips: draft.chips },
+    };
+    editInFlightRef.current.add(threadKey);
+    setSavingQueueThreads(new Set(editInFlightRef.current));
+    writeQueueDraft(pending);
+    setDiscardQueueEdit(false);
     onError(null);
+    const waitTimer = window.setTimeout(() => setEditWaitingThread(threadKey), 5000);
     try {
-      await onUpdateQueueItem?.(targetId, trimmed || '请结合以上引用上下文处理', liveChips);
-      if (andSteer && !busy) {
-        await onPromoteQueueItem(targetId);
-      }
-      restorePreQueueEditDraft();
-      textareaRef.current?.focus();
+      await onUpdateQueueItem(draft.itemId, content.prompt, content.chips, draft.baseline);
     } catch (err) {
-      onError(formatUiError(err, andSteer ? '保存并插队失败，请重试' : '保存排队修改失败，请重试'));
+      const status = err instanceof ApiError ? err.status : undefined;
+      if (status === 409 && visibleThreadKeyRef.current === threadKey) setQueueConflictThread(threadKey);
+      if (status !== undefined && [0, 408, 502, 503, 504].includes(status) && onRefreshQueue) {
+        if (visibleThreadKeyRef.current === threadKey) onNotice('保存回执待确认，请先查询队列');
+      } else {
+        writeQueueDraft(draft);
+        if (err instanceof ApiError && status === 429 && err.retryAfterMs) {
+          deferForRateLimit(err.retryAfterMs);
+        } else if (visibleThreadKeyRef.current === threadKey && status !== 409) {
+          onError(formatUiError(err, '保存排队修改失败'));
+        }
+      }
+      return;
     } finally {
-      committingQueueEditRef.current = false;
-      setSavingQueueEdit(false);
+      window.clearTimeout(waitTimer);
+      setEditWaitingThread((current) => current === threadKey ? null : current);
+      editInFlightRef.current.delete(threadKey);
+      setSavingQueueThreads(new Set(editInFlightRef.current));
+    }
+
+    restoreOriginalDraft(draft);
+    if (!promoteAfterSave) {
+      if (visibleThreadKeyRef.current === threadKey) onNotice('修改已保存，原草稿已恢复');
+      return;
+    }
+    if (visibleThreadKeyRef.current !== threadKey || !canSteerCurrentQueueRef.current) {
+      setPartialQueueSend({ itemId: draft.itemId, saved: content });
+      return;
+    }
+    try {
+      await onPromoteQueueItem(draft.itemId, 'native_only', content);
+    } catch {
+      setPartialQueueSend({ itemId: draft.itemId, saved: content });
     }
   }
-
-  // Guard against the currently-edited queue item disappearing externally (e.g. auto-drained on turn settle)
-  useEffect(() => {
-    if (!editingQueueId || committingQueueEditRef.current) return;
-    if (userQueueItems.some((it) => it.id === editingQueueId)) return;
-    const baseline = editingQueueBaselineRef.current;
-    const isDirty = baseline
-      ? promptRef.current !== baseline.prompt ||
-        serializeChipsKey(chipsRef.current) !== baseline.chipsKey
-      : false;
-    if (!isDirty) {
-      restorePreQueueEditDraft();
-      onNotice('正在编辑的排队指令已自动下发或移除');
-    } else {
-      preQueueEditDraftRef.current = null;
-      editingQueueBaselineRef.current = null;
-      setEditingQueueId(null);
-      onNotice('原排队消息已自动下发，未保存的修改已保留在输入框中');
-    }
-  }, [editingQueueId, userQueueItems]);
 
   // Single consolidated auto-grow textarea effect reading computed CSS minHeight/maxHeight & reacting to width changes
   useLayoutEffect(() => {
@@ -1669,8 +1911,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   // Caret-aware trigger detection (`@`, `/`, `$`) — suppressed during active IME composition
   const rawTrigger = useMemo(
-    () => (isComposing ? null : detectTriggerAtCaret(prompt, caretPos)),
-    [prompt, caretPos, isComposing],
+    () => {
+      const trigger = isComposing ? null : detectTriggerAtCaret(prompt, caretPos);
+      return editingQueueId && trigger?.trigger !== '@' ? null : trigger;
+    },
+    [prompt, caretPos, isComposing, editingQueueId],
   );
   const triggerKey = rawTrigger
     ? `${rawTrigger.trigger}:${rawTrigger.start}:${prompt.slice(rawTrigger.start, rawTrigger.end)}`
@@ -2016,6 +2261,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function openModelPickerInternal(recoveryOverride?: RecoveryModelPickerOverride | null) {
+    if (editingQueueId) return;
     if (recoveryOverride) {
       setRecoveryPickerOverride(recoveryOverride);
       setModelPickerOpen(true);
@@ -2026,6 +2272,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function openGoalEditorInternal(initialText?: string) {
+    if (editingQueueId) return;
     setOverflowOpen(false);
     setQuickPickerMode(null);
     if (initialText && !activeTaskGoal) {
@@ -2180,7 +2427,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   async function addFilesToComposer(files: File[]) {
-    if (files.length === 0) return;
+    if (files.length === 0 || queueDraftRef.current) return;
     onError(null);
     const currentAttachments = attachmentsRef.current;
     const remainingSlots = Math.max(0, 8 - currentAttachments.length);
@@ -2208,6 +2455,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         errors.push(`无法读取文件 ${f.name || '（未知文件）'}，可能为文件夹或权限受限`);
       }
     }
+    if (visibleThreadKeyRef.current !== threadKey || queueDraftRef.current) return;
     if (added.length > 0) {
       const latest = attachmentsRef.current;
       const nextList = [...latest, ...added].slice(0, 8);
@@ -2230,6 +2478,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   function processClipboardData(dataTransfer: DataTransfer | null, isGlobalPaste: boolean): boolean {
     if (!dataTransfer) return false;
+    if (queueDraftRef.current && Array.from(dataTransfer.items ?? []).some((item) => item.kind === 'file')) {
+      onNotice('排队编辑只支持文字与引用，原附件随队列消息保留');
+      return true;
+    }
     const forceInline = Date.now() <= forceInlinePasteUntilRef.current;
     forceInlinePasteUntilRef.current = 0;
 
@@ -2259,7 +2511,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (!plainText) return false;
 
     const pastePlainKey = formatShortcutForOs('⌘⇧V');
-    if (shouldConvertPasteToAttachment(plainText)) {
+    if (!queueDraftRef.current && shouldConvertPasteToAttachment(plainText)) {
       if (!forceInline) {
         if (attachmentsRef.current.length >= 8) {
           onError(
@@ -2307,7 +2559,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function cycleEffortInternal() {
-    if (supportedEfforts.length <= 1) return;
+    if (editingQueueId || supportedEfforts.length <= 1) return;
     const curIdx = supportedEfforts.indexOf(effectiveEffort);
     const nextEffort = supportedEfforts[(curIdx + 1) % supportedEfforts.length]!;
     if (pendingCrossHarness) {
@@ -2330,6 +2582,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   );
 
   function cyclePermissionInternal() {
+    if (editingQueueId) return;
     if (isReadOnlyRoleLocked || supportedPermModes.length <= 1) return;
     const curIdx = supportedPermModes.indexOf(currentPerm);
     const nextPerm = supportedPermModes[(curIdx + 1) % supportedPermModes.length]!;
@@ -2455,6 +2708,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function selectRunningEnterMode(next: RunningEnterMode) {
+    if (next === 'steer' && !runningSteerIntent) return;
     setRunningEnterMode(next);
     try {
       localStorage.setItem(RUNNING_ENTER_MODE_KEY, next);
@@ -2465,7 +2719,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     onNotice(
       next === 'steer'
         ? `运行中按 Enter 将立即${steerVerb}（${modEnter} 加入排队）`
-        : `运行中按 Enter 将加入排队（${modEnter} 立即${steerVerb}）`,
+        : runningSteerIntent ? `运行中按 Enter 将加入排队（${modEnter} 立即${steerVerb}）`
+          : '运行中按 Enter 将加入排队',
     );
   }
 
@@ -2558,6 +2813,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   function toggleVoiceDictation() {
+    if (editingQueueId) return;
     if (isDictating) {
       stopVoiceDictation();
       return;
@@ -2769,9 +3025,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }
 
   async function dispatchSubmit(explicitMode?: 'auto' | 'queue' | 'steer', backgroundLaunch = false) {
-    if (submitLockRef.current || busy) {
+    if (submitLockRef.current || busy || sendBlocked) {
       return;
     }
+    if (editingQueueId) return;
     if (isDictating) {
       stopVoiceDictation();
     }
@@ -2864,18 +3121,36 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         pendingCrossHarness,
         runningEnterMode,
       });
-    const dispatchMode =
-      isRunning &&
-      rawDispatchMode === 'steer' &&
-      isNonSteerableSlashPrompt(effectivePromptForSubmit)
+    const dispatchMode = isWaitingApproval ||
+      (isRunning && rawDispatchMode === 'steer' && isNonSteerableSlashPrompt(effectivePromptForSubmit))
         ? 'queue'
         : rawDispatchMode;
+    const steerIntent: SteerIntent | undefined =
+      dispatchMode === 'steer' ? runningSteerIntent ?? undefined : undefined;
+    if (dispatchMode === 'steer' && !steerIntent) {
+      onNotice(queueOnlyHint);
+      return;
+    }
+    if (steerIntent === 'interrupt_and_resume') {
+      if (!interruptSendConfirm.armed || interruptHeadIdRef.current !== null) {
+        interruptHeadIdRef.current = null;
+        interruptSendConfirm.arm();
+        onNotice('再次选择中断发送，确认结束当前回合并发送');
+        return;
+      }
+      interruptSendConfirm.disarm();
+    }
 
     submitLockRef.current = true;
     setLocalSubmittingMode(backgroundLaunch ? 'bg' : dispatchMode);
+    if (onRefreshQueue) storeSendMarker(true);
+    const receiptTimer = onRefreshQueue
+      ? window.setTimeout(() => setThreadSendReceipt('slow'), 5000)
+      : undefined;
     try {
       const result = await onSubmit({
         dispatchMode,
+        ...(steerIntent ? { steerIntent } : {}),
         ...(backgroundLaunch ? { backgroundLaunch: true } : {}),
         promptOverride: effectivePromptForSubmit,
         ...(effectiveGoalOverride ? { goalOverride: effectiveGoalOverride } : {}),
@@ -2889,6 +3164,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           : {}),
       });
 
+      setThreadSendReceipt();
       if (result !== false) {
         if (submittedPrompt || submittedChips.length > 0) {
           recordPromptHistory({
@@ -2907,8 +3183,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
       }
     } catch (err) {
-      onError(formatUiError(err, '发送失败，请检查网络连接后重试'));
+      const status = err instanceof ApiError ? err.status : undefined;
+      if (onRefreshQueue && status !== undefined && [0, 408, 502, 503, 504].includes(status)) {
+        setThreadSendReceipt('unknown');
+      } else if (err instanceof ApiError && status === 429 && err.retryAfterMs) {
+        deferForRateLimit(err.retryAfterMs);
+      } else {
+        setThreadSendReceipt();
+        if (visibleThreadKeyRef.current === threadKey) onError(formatUiError(err, '发送失败，请检查网络连接后重试'));
+      }
     } finally {
+      if (receiptTimer !== undefined) window.clearTimeout(receiptTimer);
       submitLockRef.current = false;
       setLocalSubmittingMode(null);
     }
@@ -2935,7 +3220,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (mod && e.shiftKey && e.key.toLowerCase() === 'm') {
       e.preventDefault();
       e.stopPropagation();
-      setModelPickerOpen((v) => !v);
+      if (!editingQueueId) setModelPickerOpen((v) => !v);
       return;
     }
 
@@ -3060,7 +3345,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (e.key === 'Escape' && !mod && !e.altKey && !e.shiftKey) {
         e.preventDefault();
         e.stopPropagation();
-        cancelEditQueueItem();
+        if (discardQueueEdit) setDiscardQueueEdit(false);
+        else cancelEditQueueItem();
         return;
       }
       const finePointerEdit = isFinePointerDevice();
@@ -3072,7 +3358,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         e.stopPropagation();
         const liveText = textareaRef.current?.value ?? promptRef.current;
         const canSteerEdited =
-          isRunning && !isWaitingApproval && !busy && !isNonSteerableSlashPrompt(liveText);
+          canSteerQueueEdit && !isNonSteerableSlashPrompt(liveText);
         void commitEditQueueItem(canSteerEdited);
         return;
       }
@@ -3082,14 +3368,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         void commitEditQueueItem(false);
         return;
       }
-      if (e.key === 'Tab' && !e.shiftKey && !mod && !e.altKey) {
-        e.preventDefault();
-        return;
-      }
     }
 
     const getPromotableHead = () => {
-      if (composerMode !== 'task' || editingQueueId || busy || isWaitingApproval) return null;
+      if (composerMode !== 'task' || editingQueueId || busy || isWaitingApproval || sendBlocked) return null;
       const head = userQueueItems[0];
       if (!head) return null;
       if (isRunning && isNonSteerableSlashPrompt(head.prompt)) return null;
@@ -3104,7 +3386,22 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         if (head) {
           e.preventDefault();
           e.stopPropagation();
-          void onPromoteQueueItem(head.id);
+          if (isHostOffline || (isRunning && !runningSteerIntent)) {
+            onNotice(queueOnlyHint);
+            return;
+          }
+          if (isRunning && runningSteerIntent === 'interrupt_and_resume') {
+            if (!interruptSendConfirm.armed || interruptHeadIdRef.current !== head.id) {
+              interruptHeadIdRef.current = head.id;
+              interruptSendConfirm.arm();
+              onNotice('再次按下快捷键，确认中断并发送队首');
+              return;
+            }
+            interruptSendConfirm.disarm();
+          }
+          const intent = isRunning ? runningSteerIntent : 'send_when_idle';
+          if (!intent) return;
+          void onPromoteQueueItem(head.id, intent).catch((err) => onError(formatUiError(err, '发送队首失败')));
           return;
         }
       }
@@ -3288,22 +3585,48 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
   const [dockedQuestionCollapsed, setDockedQuestionCollapsed] = useState(false);
 
+  const hasDraftContent = Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0);
+  const showRunningActions =
+    (isRunning || isWaitingApproval) && !editingQueueId && !pendingCrossHarness && !shellMode && (hasDraftContent || isComposing);
   const isCompactBar = barWidth < 680;
   const isNarrowBar = barWidth < 560;
-  const hideInlineTriggerIcons =
-    isNarrowBar || isCompactBar || isRunning || (composerMode === 'new' && Boolean(activeProjectId));
-  const moveCtxRingToOverflow = (isNarrowBar && isRunning) || barWidth < 360;
+  const showShortcutStrip = !isMobileTouch && !isNarrowBar;
+  const useToolsForModes = isMobileTouch || isNarrowBar;
+  const showDirectoryControls = composerMode === 'new' && Boolean(activeProjectId);
+  const moveCtxRingToOverflow = !isMobileTouch && isNarrowBar && showRunningActions;
   const isMultiParallel = composerMode === 'new' && parallelChoices.length > 1;
   const showBaseBranch =
     composerMode === 'new' &&
     Boolean(activeProjectId) &&
     (draftMode === 'worktree' || isMultiParallel) &&
     Boolean(onChangeDraftBaseBranch);
-  const harnessLabel = HARNESS_DISPLAY[effectiveHarness] ?? effectiveHarness;
 
-  const secondaryControls = (
+  const attachControl = (
     <>
-      {composerMode === 'new' && Boolean(activeProjectId) && (
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.yaml,.yml,.css,.html,.xml,.sql,.sh,.zsh,.bash,.ps1,.toml,.ini,.log,.csv,.diff,.patch,.pdf"
+        multiple
+        style={{ display: 'none' }}
+        onChange={handleAttachFile}
+      />
+      <button
+        type="button"
+        className="cc-mini-btn v5-icon-pill-btn cc-add-attachment"
+        data-tip="上传截图或文件"
+        data-kbd={formatShortcutForOs('⌘V')}
+        aria-label="添加附件"
+        onClick={() => fileInputRef.current?.click()}
+      >
+        <PaperclipIcon size={16} />
+      </button>
+    </>
+  );
+
+  const directoryControls = (
+    <>
+      {showDirectoryControls && (
         <StudioSelect
           variant="inline"
           value={isMultiParallel ? 'worktree' : draftMode}
@@ -3326,6 +3649,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         />
       )}
 
+    </>
+  );
+
+  const secondaryControls = (
+    <>
       {onTogglePlanMode && (
         <button
           type="button"
@@ -3333,9 +3661,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           aria-pressed={planMode}
           aria-label={planMode ? '关闭计划模式' : '开启计划模式'}
           data-tip={planMode ? '计划模式已开启（点击关闭）' : '开启计划模式（先规划后改）'}
+          disabled={Boolean(editingQueueId)}
           onClick={onTogglePlanMode}
         >
-          <PlanChecksIcon size={13} />
+          <PlanChecksIcon size={15} />
           {!isCompactBar && <span>计划</span>}
         </button>
       )}
@@ -3352,9 +3681,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               ? '目标模式已开启：发送指令后自动持续推进直至验证通过（点击关闭）'
               : '开启目标模式（Goal Mode 2.0：结构化验收清单 + 0 延迟续跑 + 硬验证门禁）'
         }
+        disabled={Boolean(editingQueueId)}
         onClick={handleGoalToolbarPillClick}
       >
-        <span aria-hidden="true" style={{ fontSize: 11, lineHeight: 1 }}>🎯</span>
+        <TargetIcon size={16} />
         {!isCompactBar && (
           <span>
             {activeTaskGoal
@@ -3967,15 +4297,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Pending Approval Quick-Action Strip above Composer (Stage 3 — strictly excludes user_question) */}
       {(() => {
         const actionPendingApprovals = pendingApprovals.filter(
-          (ap) => ap.category !== 'user_question' && !extractQuestionsFromApproval(ap.rawInputJson),
+          (ap) => !isQuestionApproval(ap),
         );
         if (composerMode !== 'task' || actionPendingApprovals.length === 0) return null;
         const firstAp = actionPendingApprovals[0]!;
-        const isOptMergeApproval =
-          firstAp.category === 'optimization_review' || firstAp.category === 'acceptance_disposal';
+        const disposal = acceptanceDisposalCopy(firstAp);
+        const isOptMergeApproval = firstAp.category === 'optimization_review';
+        const approvalLabel = disposal ? '待确认处置' : isOptMergeApproval ? '待确认合入' : '待审批';
+        const approvalSummary = disposal?.scope ?? firstAp.title;
         return (
           <div
-            className={`v3-pending-approval-bar v3-security-surface ${approvalExpanded ? 'is-expanded' : ''}`}
+            className={`v3-pending-approval-bar v3-security-surface ${approvalExpanded || disposal ? 'is-expanded' : ''}`}
             data-security-surface="true"
             role="region"
             aria-label="待审批快捷条"
@@ -3984,14 +4316,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               className="v3-pending-approval-text-btn"
               aria-expanded={approvalExpanded}
-              title={firstAp.title}
+              title={approvalSummary}
               onClick={() => setApprovalExpanded((v) => !v)}
             >
               <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
               <span className="v3-pending-approval-text">
-                {isOptMergeApproval ? '待确认合入' : '待审批'} ({actionPendingApprovals.length})：{firstAp.title}
+                {approvalLabel} ({actionPendingApprovals.length})：{approvalSummary}
               </span>
             </button>
+            {disposal && <div style={{ flex: '1 0 100%', color: 'var(--dim)' }}>{disposal.denialEffect}</div>}
             {approvalExpanded && (firstAp.commandText || firstAp.filePath) && (
               <pre className="v3-pending-approval-preview mono">
                 {firstAp.commandText || firstAp.filePath}
@@ -4013,7 +4346,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   size="sm"
                   variant="danger"
                   loading={approvalBusyId === `${firstAp.id}:deny`}
-                  loadingLabel={isOptMergeApproval ? '驳回中…' : '拒绝中…'}
+                  loadingLabel={disposal || isOptMergeApproval ? '驳回中…' : '拒绝中…'}
                   disabled={approvalBusyId !== null}
                   onClick={async () => {
                     setApprovalBusyId(`${firstAp.id}:deny`);
@@ -4021,13 +4354,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       await onDecideApproval(firstAp.id, 'deny');
                       setApprovalExpanded(false);
                     } catch (err) {
-                      onError(formatUiError(err, isOptMergeApproval ? '驳回合入提案失败，请重试' : '拒绝审批失败，请重试'));
+                      onError(formatUiError(err, disposal ? '驳回处置失败，请重试' : isOptMergeApproval ? '驳回合入提案失败，请重试' : '拒绝审批失败，请重试'));
                     } finally {
                       setApprovalBusyId(null);
                     }
                   }}
                 >
-                  {isOptMergeApproval ? '驳回丢弃' : '拒绝'}
+                  {disposal?.deny ?? (isOptMergeApproval ? '驳回丢弃' : '拒绝')}
                 </Button>
               )}
               {onJumpToBlock && isMobileTouch && !approvalExpanded ? (
@@ -4046,7 +4379,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     size="sm"
                     variant="primary"
                     loading={approvalBusyId === `${firstAp.id}:allow`}
-                    loadingLabel={isOptMergeApproval ? '合入中…' : '允许中…'}
+                    loadingLabel={disposal ? '处置中…' : isOptMergeApproval ? '合入中…' : '允许中…'}
                     disabled={approvalBusyId !== null}
                     onClick={async () => {
                       setApprovalBusyId(`${firstAp.id}:allow`);
@@ -4054,13 +4387,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         await onDecideApproval(firstAp.id, 'allow_once');
                         setApprovalExpanded(false);
                       } catch (err) {
-                        onError(formatUiError(err, isOptMergeApproval ? '批准合入失败，请重试' : '允许审批失败，请重试'));
+                        onError(formatUiError(err, disposal ? '批准处置失败，请重试' : isOptMergeApproval ? '批准合入失败，请重试' : '允许审批失败，请重试'));
                       } finally {
                         setApprovalBusyId(null);
                       }
                     }}
                   >
-                    {isOptMergeApproval ? '批准合入' : '允许本次'}
+                    {disposal?.allow ?? (isOptMergeApproval ? '批准合入' : '允许本次')}
                   </Button>
                 )
               )}
@@ -4243,14 +4576,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
       </div>
 
-      {/* Unified Seamless Floating Composer Pod (with flush top-docked Queue Drawer) */}
-      <div
-        className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''} ${
-          hidePodForMobileQuestion ? 'is-question-collapsed' : ''
-        } ${showDockedQueueTray ? 'has-queue-drawer' : ''} ${
-          editingQueueId ? 'is-editing-queue' : ''
-        }`}
-      >
       {showDockedQueueTray && (
         <QueueTray
           key={threadKey}
@@ -4258,7 +4583,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           busy={busy}
           isRunning={isRunning}
           isWaitingApproval={isWaitingApproval}
-          supportsNativeSteer={supportsNativeSteer}
+          runningSteerIntent={runningSteerIntent}
+          hostOffline={isHostOffline}
+          offline={browserOffline || queueReconnectRequired}
           editingItemId={editingQueueId}
           onEditInComposer={beginEditQueueItem}
           onCancelEdit={cancelEditQueueItem}
@@ -4289,25 +4616,216 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             await onClearQueueItems?.();
           }}
           onPromote={onPromoteQueueItem}
+          onCloseUnconfirmed={onCloseUnconfirmedQueueItem && (async (itemId) => {
+            await onCloseUnconfirmedQueueItem(itemId);
+            setPartialQueueSends((previous) => {
+              if (previous[threadKey]?.itemId !== itemId) return previous;
+              const next = { ...previous };
+              delete next[threadKey];
+              return next;
+            });
+          })}
           onDelete={onDeleteQueueItem}
           onResume={onResumeQueue}
           undoCount={undoQueueCount}
           onUndoRemove={onUndoQueueRemove}
         />
       )}
-      {editingQueueId && (
+      <div
+        className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''} ${
+          hidePodForMobileQuestion ? 'is-question-collapsed' : ''
+        } ${
+          editingQueueId ? 'is-editing-queue' : ''
+        }`}
+      >
+      <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
+          <div className="cc-composer-exec-group">
+            <ModelPicker
+              open={modelPickerOpen && !editingQueueId}
+              disabled={Boolean(editingQueueId)}
+              onOpenChange={(nextOpen) => {
+                setModelPickerOpen(nextOpen);
+                if (!nextOpen) setRecoveryPickerOverride(null);
+              }}
+              composerMode={composerMode}
+              activeHost={activeHost}
+              modelCatalogs={modelCatalogs}
+              modelChannels={modelChannels}
+              quotas={quotas}
+              modelsRefreshing={modelsRefreshing}
+              onRefreshModels={onRefreshModels}
+              onProbeChannelModels={onProbeChannelModels}
+              onOpenChannelSettings={onOpenChannelSettings}
+              effectiveHarness={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.harness
+                  : effectiveHarness
+              }
+              effectiveChannelId={
+                modelPickerOpen && recoveryPickerOverride
+                  ? (recoveryPickerOverride.channelId ?? null)
+                  : effectiveChannelId
+              }
+              effectiveModel={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.model
+                  : effectiveModel
+              }
+              effectiveEffort={
+                modelPickerOpen && recoveryPickerOverride
+                  ? recoveryPickerOverride.effort
+                  : effectiveEffort
+              }
+              anchorEl={modelPickerOpen && recoveryPickerOverride ? (recoveryPickerOverride.anchorEl ?? null) : null}
+              recoveryBannerText={
+                modelPickerOpen && recoveryPickerOverride
+                  ? (recoveryPickerOverride.bannerText ?? null)
+                  : null
+              }
+              disableMultiSelect={Boolean(modelPickerOpen && recoveryPickerOverride)}
+              pendingCrossHarness={pendingCrossHarness}
+              parallelChoices={parallelChoices}
+              onChangeParallelChoices={(next) => onChangeParallelChoices?.(next)}
+              onSelectModel={handleModelPickerSelect}
+              onChangeEffort={(nextEffort) => {
+                if (modelPickerOpen && recoveryPickerOverride) {
+                  setRecoveryPickerOverride((prev) =>
+                    prev ? { ...prev, effort: nextEffort } : null,
+                  );
+                } else if (pendingCrossHarness) {
+                  setPendingEffort(nextEffort);
+                } else {
+                  onChangeEffort(nextEffort);
+                }
+              }}
+            />
+
+            {(() => {
+              if (isMobileTouch && isDictating) return null;
+              return (
+                <LocalPermissionPicker
+                  value={currentPerm}
+                  supportedModes={supportedPermModes}
+                  defaultSettingLevel={defaultSettingPerm}
+                  defaultSettingSource={defaultSettingSource}
+                  userGlobalDefault={userGlobalDefaultPerm}
+                  compact={isNarrowBar || isMobileTouch}
+                  ultraCompact={!isMobileTouch && barWidth < 380}
+                  disabled={Boolean(editingQueueId) || isReadOnlyRoleLocked}
+                  disabledReason={
+                    isReadOnlyRoleLocked ? '只读监督/蒸馏角色固定使用只读权限' : undefined
+                  }
+                  onChange={onChangePerm}
+                  onSaveGlobalDefault={onSaveGlobalDefaultPerm}
+                  onOpenSettings={onOpenPermissionSettings}
+                />
+              );
+            })()}
+
+            {!useToolsForModes && (
+              <div className="cc-composer-mode-group">{secondaryControls}</div>
+            )}
+          </div>
+      </div>
+      {activeQueueDraft && (
         <div className="v3-composer-queue-edit-bar" role="status">
-          <span className="v3-composer-queue-edit-label">
-            <EditPenIcon size={12} />
-            <span>
-              正在编辑排队消息 #{editingQueueIndex >= 0 ? editingQueueIndex + 1 : '?'}
-              {preQueueEditDraftRef.current &&
-              (preQueueEditDraftRef.current.prompt.trim() ||
-                preQueueEditDraftRef.current.chips.length > 0)
-                ? ' · 原草稿已暂存保护'
-                : ''}
+          {activeQueueDraft.pendingSave && (!savingQueueEdit || editWaitingThread === threadKey) ? (
+            <div className="cc-queue-recovery">
+              <strong>正在核对保存状态</strong>
+              <span>修改和原草稿均已保留。</span>
+              <div>
+                <button type="button" className="cc-mini-btn" disabled={browserOffline || queueChecking || !onRefreshQueue}
+                  onClick={() => void checkQueue()}>查询队列</button>
+              </div>
+            </div>
+          ) : queueItemLeft ? (
+            <div className="cc-queue-recovery">
+              <strong>这条消息已离开队列</strong>
+              <span>原草稿和本次修改均已保留。</span>
+              <div>
+                <button type="button" className="cc-mini-btn" onClick={stashQueueEdit}>保留为草稿</button>
+                <button type="button" className="cc-mini-btn" onClick={() => restoreOriginalDraft(activeQueueDraft, true)}>返回原草稿</button>
+              </div>
+            </div>
+          ) : queueItemChanged ? (
+            <div className="cc-queue-recovery">
+              <strong>排队消息在另一端有更新</strong>
+              {currentQueueItem && <span className="cc-queue-latest-content">最新内容：{currentQueueItem.prompt}</span>}
+              {currentQueueItem?.chips?.length ? <span>最新引用：{currentQueueItem.chips.map((chip) => chip.label).join('、')}</span> : null}
+              <span>你的修改仍在输入框中。</span>
+              <div>
+                {currentQueueItem && <button type="button" className="cc-mini-btn" onClick={() => {
+                  writeQueueDraft({ ...activeQueueDraft, baseline: { prompt: currentQueueItem.prompt, chips: currentQueueItem.chips ?? [] } });
+                  setQueueConflictThread(null);
+                }}>以此版本继续</button>}
+                <button type="button" className="cc-mini-btn" onClick={stashQueueEdit}>保留为草稿</button>
+              </div>
+            </div>
+          ) : discardQueueEdit ? (
+            <div className="cc-queue-recovery">
+              <strong>放弃本次修改？</strong>
+              <div>
+                <button type="button" className="cc-mini-btn" onClick={() => { setDiscardQueueEdit(false); textareaRef.current?.focus(); }}>继续编辑</button>
+                <button type="button" className="cc-mini-btn" onClick={() => restoreOriginalDraft(activeQueueDraft)}>放弃修改</button>
+              </div>
+            </div>
+          ) : (
+            <span className="v3-composer-queue-edit-label">
+              <strong>编辑排队第 {editingQueueIndex >= 0 ? editingQueueIndex + 1 : activeQueueDraft.position} 条</strong>
+              <span>{queueReady ? '原草稿已暂存 · 保存后保持队列位置' : '正在同步队列'}</span>
             </span>
-          </span>
+          )}
+        </div>
+      )}
+      {localQueueDraft?.suspended && (
+        <div className="cc-composer-queue-receipt cc-queue-recovery" role="status">
+          <span>排队修改草稿已保留</span>
+          <button type="button" className="cc-mini-btn" onClick={() => writeQueueDraft({ ...localQueueDraft, suspended: false })}>
+            恢复排队修改
+          </button>
+        </div>
+      )}
+      {(browserOffline || (composerMode === 'task' && queueReconnectRequired) || currentSendReceipt ||
+        partialQueueSend || isWaitingApproval || (isRunning && !pendingCrossHarness && !runningSteerIntent) || (composerMode === 'task' && !queueReady && !activeQueueDraft)) && (
+        <div className="cc-composer-queue-receipt cc-queue-recovery" role="status">
+          {browserOffline ? (
+            <><strong>浏览器已离线</strong><span>草稿保留在本机，联网后会核对队列。</span></>
+          ) : queueReconnectRequired && composerMode === 'task' ? (
+            <><strong>连接已恢复，等待核对队列</strong><button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void checkQueue()}>查询队列</button></>
+          ) : currentSendReceipt === 'rateLimited' ? (
+            <><strong>请求过于频繁，草稿已保留</strong><span>可在 {new Date(rateLimitUntil[threadKey] ?? 0).toLocaleTimeString()} 后重试。</span></>
+          ) : currentSendReceipt ? (
+            <>
+              <strong>{currentSendReceipt === 'checked' ? '已更新队列，请确认上一条消息' : '正在核对发送状态'}</strong>
+              <span>草稿已保留。请查看队列和时间线，确认后再发送。</span>
+              <div>
+                <button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void checkQueue()}>查询队列</button>
+                {currentSendReceipt === 'checked' && <button type="button" className="cc-mini-btn"
+                  onClick={() => setThreadSendReceipt()}>已核对</button>}
+              </div>
+            </>
+          ) : partialQueueSend ? (
+            <>
+              <strong>修改已保存，插队暂未确认</strong>
+              <span>{savedPromotionPending
+                ? '原草稿已恢复。请核对时间线，再从队列关闭待核对记录。'
+                : '原草稿已恢复。可以单独核对并重试插队。'}</span>
+              <div>
+                <button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void checkQueue()}>查询队列</button>
+                {!savedPromotionPending && canSteerQueueEdit && (
+                  <button type="button" className="cc-mini-btn" disabled={queueChecking}
+                    onClick={() => void retrySavedPromotion()}>重试插队</button>
+                )}
+                <button type="button" className="cc-mini-btn" onClick={() => setPartialQueueSend()}>关闭回执</button>
+              </div>
+            </>
+          ) : isWaitingApproval ? (
+            <><strong>当前回合等待审批</strong><span>可以加入队列，审批完成后再插队。</span></>
+          ) : isRunning && !runningSteerIntent ? (
+            <span>{queueOnlyHint}</span>
+          ) : (
+            <span>正在同步队列…</span>
+          )}
         </div>
       )}
       {dragOver && (
@@ -4550,7 +5068,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
 
       {/* Plan Mode Active Indicator Strip (Stage 7) */}
-      {planMode && (
+      {planMode && !editingQueueId && (
         <div className="v3-plan-mode-banner" role="status">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <CheckIcon size={12} /> 计划模式已开启：发送时将自动附加只读调研与分步规划约束
@@ -4615,6 +5133,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         aria-expanded={hasCompletionPopover ? true : undefined}
         aria-activedescendant={activePopoverOptionId}
         value={prompt}
+        readOnly={savingQueueEdit}
         onCompositionStart={() => {
           isComposingRef.current = true;
           setIsComposing(true);
@@ -4682,163 +5201,38 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             return `已切至 ${HARNESS_DISPLAY[activeTask.harness] ?? activeTask.harness}（携带当前 Worktree + Handoff），输入新任务回车继续…`;
           }
           if (isRunning && !pendingCrossHarness) {
-            const modEnter = formatShortcutForOs('⌘⏎');
-            return runningEnterMode === 'steer'
-              ? `AI 运行中：输入后续指令（⏎ 立即${steerVerb} · ${modEnter} 加入排队）…`
-              : `AI 运行中：输入后续指令（⏎ 加入排队 · ${modEnter} 立即${steerVerb}）…`;
+            return 'AI 运行中：输入后续指令…';
           }
-          if (composerMode === 'new') {
-            return `描述任务目标，向 ${harnessLabel} 发起会话…`;
-          }
-          if (composerMode === 'external') {
-            return `继续 ${harnessLabel} 历史会话…（支持 @ 引用与 / 命令）`;
-          }
-          return `向 ${harnessLabel} 发送指令…（支持 @ 引用与 / 命令）`;
+          return '描述你想做的事…';
         })()}
       />
 
-      {/* Stratified Bottom Control Bar: Cluster A (Execution Context) | Cluster B (Tools) + Primary CTA */}
+      {activeQueueDraft && activeQueueDraft.attachmentCount > 0 && (
+        <span className="cc-queue-attachment-note">已有 {activeQueueDraft.attachmentCount} 个附件 · 随原消息保留</span>
+      )}
       <div
         ref={composerBarRef}
-        className={`cc-composer-bar ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
+        className={`cc-composer-bar${isMobileTouch ? ' is-touch' : ''}${barWidth < 326 ? ' is-mini' : ''} ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
           editingQueueId ? ' is-editing-queue-bar' : ''
         }${
-          composerMode === 'task' &&
-          isRunning &&
-          !editingQueueId &&
-          !pendingCrossHarness &&
-          !shellMode &&
-          Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0 || isComposing)
-            ? ' is-running-draft-bar'
-            : ''
+          showRunningActions ? ' is-running-draft-bar' : ''
         }${isDictating ? ' is-dictating-bar' : ''}`}
       >
         <div className="cc-composer-left">
-          <div className="cc-composer-exec-group">
-            <ModelPicker
-              open={modelPickerOpen}
-              onOpenChange={(nextOpen) => {
-                setModelPickerOpen(nextOpen);
-                if (!nextOpen) setRecoveryPickerOverride(null);
-              }}
-              composerMode={composerMode}
-              activeHost={activeHost}
-              modelCatalogs={modelCatalogs}
-              modelChannels={modelChannels}
-              quotas={quotas}
-              modelsRefreshing={modelsRefreshing}
-              onRefreshModels={onRefreshModels}
-              onProbeChannelModels={onProbeChannelModels}
-              onOpenChannelSettings={onOpenChannelSettings}
-              effectiveHarness={
-                modelPickerOpen && recoveryPickerOverride
-                  ? recoveryPickerOverride.harness
-                  : effectiveHarness
-              }
-              effectiveChannelId={
-                modelPickerOpen && recoveryPickerOverride
-                  ? (recoveryPickerOverride.channelId ?? null)
-                  : effectiveChannelId
-              }
-              effectiveModel={
-                modelPickerOpen && recoveryPickerOverride
-                  ? recoveryPickerOverride.model
-                  : effectiveModel
-              }
-              effectiveEffort={
-                modelPickerOpen && recoveryPickerOverride
-                  ? recoveryPickerOverride.effort
-                  : effectiveEffort
-              }
-              anchorEl={modelPickerOpen && recoveryPickerOverride ? (recoveryPickerOverride.anchorEl ?? null) : null}
-              recoveryBannerText={
-                modelPickerOpen && recoveryPickerOverride
-                  ? (recoveryPickerOverride.bannerText ?? null)
-                  : null
-              }
-              disableMultiSelect={Boolean(modelPickerOpen && recoveryPickerOverride)}
-              pendingCrossHarness={pendingCrossHarness}
-              parallelChoices={parallelChoices}
-              onChangeParallelChoices={(next) => onChangeParallelChoices?.(next)}
-              onSelectModel={handleModelPickerSelect}
-              onChangeEffort={(nextEffort) => {
-                if (modelPickerOpen && recoveryPickerOverride) {
-                  setRecoveryPickerOverride((prev) =>
-                    prev ? { ...prev, effort: nextEffort } : null,
-                  );
-                } else if (pendingCrossHarness) {
-                  setPendingEffort(nextEffort);
-                } else {
-                  onChangeEffort(nextEffort);
-                }
-              }}
-            />
-
-            {(() => {
-              const effBarW =
-                barWidth > 0
-                  ? barWidth
-                  : typeof window !== 'undefined'
-                    ? Math.max(280, window.innerWidth - 28)
-                    : 724;
-              const hasMobileRunningDraft = Boolean(
-                isMobileTouch &&
-                  activeTask?.status === 'running' &&
-                  (Boolean(prompt.trim()) || attachments.length > 0 || chips.length > 0) &&
-                  effBarW < 420,
-              );
-              const hideInlineMobilePerm = Boolean(
-                isMobileTouch && (isDictating || hasMobileRunningDraft),
-              );
-              if (hideInlineMobilePerm) return null;
-              return (
-                <LocalPermissionPicker
-                  value={currentPerm}
-                  supportedModes={supportedPermModes}
-                  defaultSettingLevel={defaultSettingPerm}
-                  defaultSettingSource={defaultSettingSource}
-                  userGlobalDefault={userGlobalDefaultPerm}
-                  compact={isNarrowBar || isMobileTouch}
-                  ultraCompact={effBarW < 380}
-                  disabled={isReadOnlyRoleLocked}
-                  disabledReason={
-                    isReadOnlyRoleLocked ? '只读监督/蒸馏角色固定使用只读权限' : undefined
-                  }
-                  onChange={onChangePerm}
-                  onSaveGlobalDefault={onSaveGlobalDefaultPerm}
-                  onOpenSettings={onOpenPermissionSettings}
-                />
-              );
-            })()}
-
-            {!(isNarrowBar || isMobileTouch) && secondaryControls}
-          </div>
-
-          {!isMobileTouch && <span className="cc-composer-sep" aria-hidden="true" />}
-
           <div className="cc-composer-tools-group">
-            {/* File Attach (always directly accessible) */}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*,.txt,.md,.json,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.go,.rs,.yaml,.yml,.css,.html,.xml,.sql,.sh,.zsh,.bash,.ps1,.toml,.ini,.log,.csv,.diff,.patch,.pdf"
-              multiple
-              style={{ display: 'none' }}
-              onChange={handleAttachFile}
-            />
+            {!editingQueueId && attachControl}
             <button
               type="button"
-              className="cc-mini-btn v5-icon-pill-btn"
-              data-tip="上传截图或文件"
-              data-kbd={formatShortcutForOs('⌘V')}
-              aria-label="添加附件"
-              onClick={() => fileInputRef.current?.click()}
+              className={editingQueueId ? "cc-mini-btn cc-edit-reference" : "cc-mini-btn v5-icon-pill-btn"}
+              aria-label="引用目录、文件与会话"
+              disabled={savingQueueEdit}
+              onClick={() => insertTriggerAtCaret('@')}
             >
-              <PaperclipIcon size={13} />
+              <AtSignIcon size={16} />
+              {editingQueueId && <span>修改文本与引用</span>}
             </button>
-
-            {isMobileTouch && !(isRunning && Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0)) && (
-              <button
+            {!editingQueueId && <>
+            <button
                 ref={quickSlashTriggerRef}
                 type="button"
                 className={`cc-mini-btn v5-icon-pill-btn ${quickPickerMode ? 'active' : ''}`}
@@ -4847,37 +5241,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   closeOverflowMenu(false);
                   setQuickPickerQuery('');
                   if (quickPickerMode) closeQuickPicker(false);
-                  else setQuickPickerMode('slash');
+                  else if (isMobileTouch) setQuickPickerMode('slash');
+                  else insertTriggerAtCaret('/');
                 }}
               >
-                <SlashBoxIcon size={14} />
-              </button>
-            )}
-
-            {!isMobileTouch && !hideInlineTriggerIcons && (
-              <>
-                <button
-                  type="button"
-                  className="cc-mini-btn v5-icon-pill-btn"
-                  aria-label="引用目录、文件与会话"
-                  data-tip="引用文件 / 目录 / 会话"
-                  data-kbd="@"
-                  onClick={() => insertTriggerAtCaret('@')}
-                >
-                  <AtSignIcon size={13} />
-                </button>
-                <button
-                  type="button"
-                  className="cc-mini-btn v5-icon-pill-btn"
-                  aria-label="打开斜杠技能命令"
-                  data-tip="技能与斜杠命令"
-                  data-kbd="/"
-                  onClick={() => insertTriggerAtCaret('/')}
-                >
-                  <SlashBoxIcon size={13} />
-                </button>
-              </>
-            )}
+                <SlashBoxIcon size={16} />
+            </button>
 
             {/* Active State Inline Indicators (never buried when active — visible on BOTH PC and Mobile!) */}
             {isDictating && (
@@ -4892,34 +5261,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               </button>
             )}
 
-            {!isMobileTouch && stashes.length > 0 && (
-              <div className="v3-stash-wrap" ref={stashWrapRef}>
-                <button
-                  ref={stashTriggerRef}
-                  type="button"
-                  className="cc-mini-btn v5-icon-pill-btn has-stash"
-                  aria-label={`查看暂存草稿栈 (${stashes.length})`}
-                  data-tip={`已暂存 ${stashes.length} 条草稿`}
-                  data-kbd={formatShortcutForOs('⌘S')}
-                  onClick={() => {
-                    readLiveComposerDraft();
-                    if (stashMenuOpen) closeStashMenu(false);
-                    else setStashMenuOpen(true);
-                  }}
-                >
-                  <ArchiveIcon size={13} />
-                  <span className="v5-stash-count mono">{stashes.length}</span>
-                </button>
-                {renderDesktopStashPopover()}
-              </div>
-            )}
-
             {/* Always-Available Structured '+' Tools Menu (Desktop structured popover / Mobile sheet) */}
             <div ref={overflowWrapRef} className="v3-overflow-wrap">
               <button
                 ref={overflowTriggerRef}
                 type="button"
-                className={`cc-mini-btn ${isMobileTouch ? 'v5-icon-pill-btn' : ''} cc-composer-tools-trigger v3-overflow-trigger ${overflowOpen ? 'active' : ''} ${shellMode || isDictating || (isNarrowBar && planMode) ? 'has-badge' : ''}`}
+                className={`cc-mini-btn ${isMobileTouch ? 'v5-icon-pill-btn' : ''} cc-composer-tools-trigger v3-overflow-trigger ${overflowOpen ? 'active' : ''} ${shellMode || isDictating || (useToolsForModes && (planMode || isGoalModeHighlighted)) ? 'has-badge' : ''}`}
                 aria-haspopup="dialog"
                 aria-expanded={overflowOpen}
                 aria-label="更多发送选项"
@@ -4931,8 +5278,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   else setOverflowOpen(true);
                 }}
               >
-                <PlusIcon size={13} />
-                {!isMobileTouch && !isCompactBar && <span>工具</span>}
+                <MoreHorizontalIcon size={16} />
+                <span>工具</span>
               </button>
               {overflowOpen && !isMobileTouch && (
                 <div
@@ -4950,10 +5297,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   role="dialog"
                   aria-label="更多发送选项"
                 >
-                  {isNarrowBar && (
+                  {(useToolsForModes || showDirectoryControls) && (
                     <div className="cc-tools-menu-section">
                       <div className="cc-tools-menu-label">执行参数</div>
-                      <div className="v3-overflow-grid">{secondaryControls}</div>
+                      <div className="v3-overflow-grid">
+                        {directoryControls}
+                        {useToolsForModes && secondaryControls}
+                      </div>
                       {moveCtxRingToOverflow && composerMode === 'task' && contextUsage && (
                         <div style={{ marginTop: 6 }}>
                           <ContextUsageRing
@@ -4977,7 +5327,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
 
                   <div className="cc-tools-menu-section">
                     <div className="cc-tools-menu-label">插入与辅助工具</div>
-                    {hideInlineTriggerIcons && (
+                    {!showShortcutStrip && (
                       <>
                         <button
                           type="button"
@@ -4996,7 +5346,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                           onClick={() => insertTriggerAtCaret('/')}
                         >
                           <span className="cc-tools-menu-item-left">
-                            <SlashBoxIcon size={14} />
+                            <SlashBoxIcon size={16} />
                             <span>斜杠命令与工作台动作</span>
                           </span>
                           <span className="v3-kbd">/</span>
@@ -5009,7 +5359,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       onClick={() => openGoalEditorInternal()}
                     >
                       <span className="cc-tools-menu-item-left">
-                        <span aria-hidden="true" style={{ fontSize: 13 }}>🎯</span>
+                        <TargetIcon size={13} />
                         <span>{activeTaskGoal ? '配置目标契约与验收清单' : '开启目标模式 (Goal Mode)'}</span>
                       </span>
                       <span className="cc-tools-menu-item-right">
@@ -5095,15 +5445,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                             <QueueAddIcon size={12} />
                             <span>排队</span>
                           </button>
-                          <button
-                            type="button"
-                            aria-pressed={runningEnterMode === 'steer'}
-                            className={runningEnterMode === 'steer' ? 'active' : ''}
-                            onClick={() => selectRunningEnterMode('steer')}
-                          >
-                            {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
-                            <span>{steerVerb}</span>
-                          </button>
+                          {runningSteerIntent && (
+                            <button
+                              type="button"
+                              aria-pressed={runningEnterMode === 'steer'}
+                              className={runningEnterMode === 'steer' ? 'active' : ''}
+                              onClick={() => selectRunningEnterMode('steer')}
+                            >
+                              {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
+                              <span>{steerVerb}</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -5111,11 +5463,40 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 </div>
               )}
             </div>
+            {!isMobileTouch && stashes.length > 0 && (
+              <div className="v3-stash-wrap" ref={stashWrapRef}>
+                <button
+                  ref={stashTriggerRef}
+                  type="button"
+                  className="cc-mini-btn v5-icon-pill-btn has-stash"
+                  aria-label={`查看暂存草稿栈 (${stashes.length})`}
+                  data-tip={`已暂存 ${stashes.length} 条草稿`}
+                  data-kbd={formatShortcutForOs('⌘S')}
+                  onClick={() => {
+                    readLiveComposerDraft();
+                    if (stashMenuOpen) closeStashMenu(false);
+                    else setStashMenuOpen(true);
+                  }}
+                >
+                  <ArchiveIcon size={13} />
+                  <span>暂存 <span className="v5-stash-count mono">{stashes.length}</span></span>
+                </button>
+                {renderDesktopStashPopover()}
+              </div>
+            )}
+
+            {!isMobileTouch && !isNarrowBar && stashes.length === 0 && (
+              <button type="button" className="cc-mini-btn" onClick={handleStashActionFromToolbar}>
+                <ArchiveIcon size={13} />
+                <span>暂存</span>
+              </button>
+            )}
+            </>}
           </div>
         </div>
 
         <div className="cc-composer-right">
-          {composerMode === 'task' && contextUsage && !moveCtxRingToOverflow && (
+          {composerMode === 'task' && contextUsage && !editingQueueId && !moveCtxRingToOverflow && (
             <ContextUsageRing
               usage={contextUsage}
               taskId={activeTask?.id}
@@ -5131,18 +5512,14 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           )}
 
           {(() => {
-            const hasDraftContent = Boolean(prompt.trim() || attachments.length > 0 || chips.length > 0);
             const showStopOnly =
-              isRunning && !pendingCrossHarness && !hasDraftContent && !isComposing;
+              (isRunning || isWaitingApproval) && !pendingCrossHarness && !hasDraftContent && !isComposing;
 
             if (editingQueueId) {
-              const canSaveQueue = Boolean(prompt.trim() || chips.length > 0);
-              const canSaveAndSteer =
-                isRunning &&
-                !isWaitingApproval &&
-                !isNarrowBar &&
-                !isMobileTouch &&
-                !isNonSteerableSlashPrompt(prompt);
+              if (queueItemLeft) return null;
+              const canSaveQueue = queueReady && !browserOffline && !queueReconnectRequired && !queueItemChanged &&
+                !activeQueueDraft?.pendingSave && currentSendReceipt !== 'rateLimited' && !discardQueueEdit && Boolean(prompt.trim() || chips.length > 0);
+              const canSaveAndSteer = canSteerQueueEdit && !isNonSteerableSlashPrompt(prompt);
               return (
                 <>
                   <button
@@ -5155,26 +5532,32 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     <span>取消</span>
                     {!isMobileTouch && !isNarrowBar && <span className="v3-kbd">Esc</span>}
                   </button>
-                  {canSaveAndSteer && (
+                  {canSaveAndSteer && (isMobileTouch ? (
+                    <details className="cc-queue-edit-more" onKeyDown={(event) => {
+                      if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                          !event.currentTarget.open) return;
+                      event.stopPropagation();
+                      event.preventDefault();
+                      event.currentTarget.open = false;
+                      event.currentTarget.querySelector('summary')?.focus();
+                    }}>
+                      <summary aria-label="排队修改操作">⋯</summary>
+                      <button type="button" className="cc-mini-btn" disabled={savingQueueEdit || !canSaveQueue}
+                        onClick={() => void commitEditQueueItem(true)}>保存后插队</button>
+                    </details>
+                  ) : (
                     <button
                       type="button"
-                      className={`v5-composer-icon-cta soft v5-composer-labeled-cta ${savingQueueEdit ? 'is-busy' : ''}`}
-                      disabled={savingQueueEdit || busy || !canSaveQueue}
-                      aria-label={`保存修改并${steerVerb}`}
-                      data-tip={
-                        busy
-                          ? '当前会话正在下发指令中，请稍候'
-                          : supportsNativeSteer
-                            ? '保存修改并立即无损插队注入当前回合'
-                            : '保存修改并中断当前回合立即发送'
-                      }
+                      className="v5-composer-icon-cta soft v5-composer-labeled-cta"
+                      disabled={savingQueueEdit || !canSaveQueue}
+                      aria-label="保存修改并插队"
                       onClick={() => void commitEditQueueItem(true)}
                     >
-                      {supportsNativeSteer ? <ZapIcon size={12} /> : <StopSquareIcon size={10} />}
-                      <span>保存并{steerVerb}</span>
+                      <SlidersIcon size={13} />
+                      <span>保存后插队</span>
                       {barWidth >= 600 && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
                     </button>
-                  )}
+                  ))}
                   <button
                     type="button"
                     className={`v5-composer-icon-cta primary v5-composer-labeled-cta ${savingQueueEdit ? 'is-busy' : ''}`}
@@ -5196,12 +5579,82 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             }
 
             if (composerMode === 'task' && (isRunning || isWaitingApproval) && !pendingCrossHarness && !shellMode) {
-              const showLabeledPills = !isNarrowBar || (isMobileTouch && hasDraftContent);
               const showRunKbds = !isMobileTouch && barWidth >= 600;
               const queueSubmitting = localSubmittingMode === 'queue';
               const steerSubmitting = localSubmittingMode === 'steer';
               return (
                 <>
+                  {!showStopOnly && (() => {
+                    const slashBlocksSteer = isNonSteerableSlashPrompt(prompt);
+                    return (
+                    <>
+                      <button
+                        type="button"
+                        className={`v5-composer-icon-cta v5-composer-labeled-cta ${runningEnterMode === 'queue' || slashBlocksSteer || isWaitingApproval || isHostOffline ? 'primary' : 'soft'} ${queueSubmitting ? 'is-busy' : ''}`}
+                        disabled={effectiveBusy || sendBlocked || (!hasDraftContent && !isComposing)}
+                        aria-busy={queueSubmitting ? 'true' : undefined}
+                        onPointerDown={handleSubmitCtaPointerDown}
+                        onClick={() => void dispatchSubmit('queue')}
+                        aria-label="加入排队"
+                        data-tip="加入排队（当前回合结束后按序发送）"
+                        data-kbd={runningEnterMode === 'queue' || slashBlocksSteer || isWaitingApproval || isHostOffline ? '⏎' : formatShortcutForOs('⌘⏎')}
+                      >
+                        {queueSubmitting ? (
+                          <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
+                        ) : (
+                          <ArchiveIcon size={14} />
+                        )}
+                        {(
+                          <>
+                            <span>{queueSubmitting ? '排队确认中…' : '排队'}</span>
+                            {showRunKbds && (
+                              <span className="v3-kbd">
+                                {runningEnterMode === 'queue' || slashBlocksSteer || isWaitingApproval || isHostOffline ? '⏎' : formatShortcutForOs('⌘⏎')}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </button>
+                      {!isWaitingApproval && runningSteerIntent && !slashBlocksSteer && (
+                      <button
+                        type="button"
+                        className={`v5-composer-icon-cta v5-composer-labeled-cta ${runningEnterMode === 'steer' && !slashBlocksSteer ? 'primary' : 'soft'} ${steerSubmitting ? 'is-busy' : ''}`}
+                        disabled={effectiveBusy || sendBlocked || slashBlocksSteer || (!hasDraftContent && !isComposing)}
+                        aria-busy={steerSubmitting ? 'true' : undefined}
+                        onPointerDown={handleSubmitCtaPointerDown}
+                        onClick={() => void dispatchSubmit('steer')}
+                        aria-label={supportsNativeSteer ? '立即插队' : '中断当前回合并发送'}
+                        data-tip={
+                          slashBlocksSteer
+                            ? '该斜杠命令需等待当前回合结束后执行，请加入排队'
+                            : supportsNativeSteer
+                              ? '不中断当前回合，在下一工具节点注入'
+                              : '当前引擎不支持无损插队，将中断当前回合并立即发送'
+                        }
+                        data-kbd={runningEnterMode === 'steer' ? '⏎' : formatShortcutForOs('⌘⏎')}
+                      >
+                        {steerSubmitting ? (
+                          <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
+                        ) : supportsNativeSteer ? (
+                          <SlidersIcon size={14} />
+                        ) : (
+                          <StopSquareIcon size={11} />
+                        )}
+                        {(
+                          <>
+                            <span>{!supportsNativeSteer && interruptSendConfirm.armed && !interruptHeadIdRef.current ? '确认中断' : steerVerb}</span>
+                            {showRunKbds && !slashBlocksSteer && (
+                              <span className="v3-kbd">
+                                {runningEnterMode === 'steer' ? '⏎' : formatShortcutForOs('⌘⏎')}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </button>
+                      )}
+                    </>
+                    );
+                  })()}
                   <button
                     type="button"
                     className={`v5-composer-icon-cta danger ${showStopOnly || isWaitingApproval ? 'round' : ''} ${interruptConfirm.armed ? 'is-armed' : ''}`}
@@ -5248,81 +5701,12 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     )}
                     {interruptConfirm.armed && !interrupting && <span className="v5-arm-micro">确认?</span>}
                   </button>
-                  {isRunning && !showStopOnly && (() => {
-                    const slashBlocksSteer = isNonSteerableSlashPrompt(prompt);
-                    return (
-                    <>
-                      <button
-                        type="button"
-                        className={`v5-composer-icon-cta ${showLabeledPills ? 'v5-composer-labeled-cta' : ''} ${runningEnterMode === 'queue' || slashBlocksSteer ? 'primary' : 'soft'} ${queueSubmitting ? 'is-busy' : ''}`}
-                        disabled={effectiveBusy || (!hasDraftContent && !isComposing)}
-                        aria-busy={queueSubmitting ? 'true' : undefined}
-                        onPointerDown={handleSubmitCtaPointerDown}
-                        onClick={() => void dispatchSubmit('queue')}
-                        aria-label="加入排队"
-                        data-tip="加入排队（当前回合结束后按序发送）"
-                        data-kbd={runningEnterMode === 'queue' || slashBlocksSteer ? '⏎' : formatShortcutForOs('⌘⏎')}
-                      >
-                        {queueSubmitting ? (
-                          <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
-                        ) : (
-                          <QueueAddIcon size={14} />
-                        )}
-                        {showLabeledPills && (
-                          <>
-                            <span>排队</span>
-                            {showRunKbds && (
-                              <span className="v3-kbd">
-                                {runningEnterMode === 'queue' || slashBlocksSteer ? '⏎' : formatShortcutForOs('⌘⏎')}
-                              </span>
-                            )}
-                          </>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        className={`v5-composer-icon-cta ${showLabeledPills ? 'v5-composer-labeled-cta' : ''} ${runningEnterMode === 'steer' && !slashBlocksSteer ? 'primary' : 'soft'} ${steerSubmitting ? 'is-busy' : ''}`}
-                        disabled={effectiveBusy || slashBlocksSteer || (!hasDraftContent && !isComposing)}
-                        aria-busy={steerSubmitting ? 'true' : undefined}
-                        onPointerDown={handleSubmitCtaPointerDown}
-                        onClick={() => void dispatchSubmit('steer')}
-                        aria-label={supportsNativeSteer ? '立即插队' : '中断当前回合并发送'}
-                        data-tip={
-                          slashBlocksSteer
-                            ? '该斜杠命令需等待当前回合结束后执行，请加入排队'
-                            : supportsNativeSteer
-                              ? '不中断当前回合，在下一工具节点注入'
-                              : '当前引擎不支持无损插队，将中断当前回合并立即发送'
-                        }
-                        data-kbd={runningEnterMode === 'steer' ? '⏎' : formatShortcutForOs('⌘⏎')}
-                      >
-                        {steerSubmitting ? (
-                          <span className="v3-spinner v5-cta-spinner" aria-hidden="true" />
-                        ) : supportsNativeSteer ? (
-                          <ZapIcon size={13} />
-                        ) : (
-                          <StopSquareIcon size={11} />
-                        )}
-                        {showLabeledPills && (
-                          <>
-                            <span>{steerVerb}</span>
-                            {showRunKbds && !slashBlocksSteer && (
-                              <span className="v3-kbd">
-                                {runningEnterMode === 'steer' ? '⏎' : formatShortcutForOs('⌘⏎')}
-                              </span>
-                            )}
-                          </>
-                        )}
-                      </button>
-                    </>
-                    );
-                  })()}
                 </>
               );
             }
 
             const bgDisabled =
-              effectiveBusy ||
+              effectiveBusy || sendBlocked ||
               (shellMode ? !shellParsed.command : (!hasDraftContent && !isComposing) || (composerMode === 'new' && !canCreateNew));
             const visuallyEmpty = shellMode
               ? !shellParsed.command
@@ -5372,9 +5756,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 )}
                 <button
                   type="button"
-                  className={`v5-composer-icon-cta primary round ${mainSubmitting ? 'is-busy' : ''} ${!effectiveBusy && visuallyEmpty ? 'is-empty' : ''}`}
-                  disabled={effectiveBusy}
-                  aria-disabled={effectiveBusy || visuallyEmpty ? 'true' : undefined}
+                  className={`v5-composer-icon-cta primary v5-composer-labeled-cta ${mainSubmitting ? 'is-busy' : ''} ${!effectiveBusy && visuallyEmpty ? 'is-empty' : ''}`}
+                  disabled={effectiveBusy || sendBlocked}
+                  aria-disabled={effectiveBusy || sendBlocked || visuallyEmpty ? 'true' : undefined}
                   aria-busy={mainSubmitting ? 'true' : undefined}
                   onPointerDown={handleSubmitCtaPointerDown}
                   onClick={() => void dispatchSubmit('auto', false)}
@@ -5391,8 +5775,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       {parallelChoices.length}↑
                     </span>
                   ) : (
-                    <ArrowUpIcon size={16} />
+                    <ArrowUpIcon size={19} />
                   )}
+                  <span>{mainSubmitting ? '发送中…' : isMultiParallel ? '创建' : '发送'}</span>
                 </button>
               </>
             );
@@ -5456,17 +5841,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       )}
 
       {/* Subtle Desktop Trigger & Shortcut Hint Strip below Composer Pod */}
-      {!isMobileTouch && !isNarrowBar && (
+      {showShortcutStrip && (
         <div className="cc-composer-hint-strip" aria-label="输入快捷提示">
           <div className="cc-composer-hint-triggers">
-            <button type="button" onClick={() => insertTriggerAtCaret('@')}>
-              @ 引用
-            </button>
-            <button type="button" onClick={() => insertTriggerAtCaret('/')}>
-              / 命令
-            </button>
             <button type="button" onClick={() => insertTriggerAtCaret('$')}>
-              $ Skill
+              $ 技能
             </button>
             {onRunShellCommand && (
               <button
@@ -5477,22 +5856,29 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 ! 终端
               </button>
             )}
-            <button type="button" onClick={handleStashActionFromToolbar}>
-              {formatShortcutForOs('⌘S')} 暂存{stashes.length > 0 ? ` (${stashes.length})` : ''}
-            </button>
           </div>
           <span className="cc-composer-hint-kbd">
             {editingQueueId
-              ? isRunning && !isWaitingApproval && !isNonSteerableSlashPrompt(prompt)
-                ? `⏎ 保存修改 · ${formatShortcutForOs('⌘⏎')} 保存并${steerVerb} · Esc 取消`
+              ? canSteerQueueEdit && !isNonSteerableSlashPrompt(prompt)
+                ? `⏎ 保存修改 · ${formatShortcutForOs('⌘⏎')} 保存并插队 · Esc 取消`
                 : '⏎ 保存修改 · Esc 取消'
               : isRunning && !pendingCrossHarness
-                ? runningEnterMode === 'steer'
-                  ? `⏎ ${steerVerb} · ${formatShortcutForOs('⌘⏎')} 排队${userQueueItems.length > 0 ? ` · ${formatShortcutForOs('⌘⇧⏎')} 发队首` : ''}`
-                  : `⏎ 排队 · ${formatShortcutForOs('⌘⏎')} ${steerVerb}${userQueueItems.length > 0 ? ` · ${formatShortcutForOs('⌘⇧⏎')} 发队首` : ''}`
+                ? (
+                  <>
+                    <kbd>↵</kbd> {runningEnterMode === 'steer' ? steerVerb : '排队'}
+                    {runningSteerIntent && <> · <kbd>{formatShortcutForOs('⌘⏎')}</kbd> {runningEnterMode === 'steer' ? '排队' : steerVerb}</>}
+                    {' · '}
+                    <kbd>⇧ ↵</kbd> 换行
+                    {runningSteerIntent && userQueueItems.length > 0 && <> · <kbd>{formatShortcutForOs('⌘⇧⏎')}</kbd> 发队首</>}
+                  </>
+                )
                 : composerMode === 'new'
                   ? `⏎ 启动 · ${formatShortcutForOs('⌘⏎')} 后台并发`
-                  : '⏎ 发送 · ⇧⏎ 换行 · Esc×2 重编'}
+                  : (
+                  <>
+                    <kbd>↵</kbd> 发送 · <kbd>⇧ ↵</kbd> 换行 · <kbd>Esc ×2</kbd> 重编
+                  </>
+                )}
           </span>
         </div>
       )}
@@ -5599,7 +5985,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   className={`v5-cc-tile compact ${isGoalModeHighlighted ? 'accent' : ''}`}
                   onClick={() => openGoalEditorInternal()}
                 >
-                  <span aria-hidden="true" style={{ fontSize: 15 }}>🎯</span>
+                  <TargetIcon size={15} />
                   <span>{activeTaskGoal ? '目标清单' : '目标模式'}</span>
                 </button>
                 <button
@@ -5867,7 +6253,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       <ClockIcon size={12} /> 历史
                     </button>
                   )}
-                  {composerMode === 'task' && (
+                  {composerMode === 'task' && runningSteerIntent && (
                     <button
                       type="button"
                       className="cc-mini-btn"

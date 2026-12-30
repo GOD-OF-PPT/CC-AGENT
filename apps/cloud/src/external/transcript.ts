@@ -19,6 +19,7 @@ export interface ExternalPreviewMessage {
   id?: string;
   role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
   text: string;
+  phase?: 'commentary' | 'final_answer';
   timestamp?: string;
   endTimestamp?: string;
   images?: ExternalPreviewImage[];
@@ -30,6 +31,7 @@ export interface ExternalContextMeta {
   hasClaudeMd?: boolean;
   shell?: string;
   detectedModel?: string;
+  modelProvider?: string;
   detectedEffort?: string;
   detectedPermissionLevel?: PermissionLevel;
   isSubagent?: boolean;
@@ -135,6 +137,7 @@ export function mergeExternalContextMeta(
   if (typeof next.detectedModel === 'string' && next.detectedModel.trim()) {
     out.detectedModel = next.detectedModel.trim();
   }
+  if (next.modelProvider !== undefined) out.modelProvider = next.modelProvider;
   if (typeof next.detectedEffort === 'string' && next.detectedEffort.trim()) {
     out.detectedEffort = next.detectedEffort.trim();
   }
@@ -1676,6 +1679,7 @@ export function parseExternalTranscript(
     rawContent: string,
     timestamp?: string,
     images?: ExternalPreviewImage[],
+    phase?: string,
   ) => {
     let effectiveContent = rawContent.trim();
     const hasImages = Array.isArray(images) && images.length > 0;
@@ -1755,13 +1759,20 @@ export function parseExternalTranscript(
 
     const redacted = effectiveContent ? redactSecrets(effectiveContent) : '';
     const bounded = redacted.length > 32_000 ? `${redacted.slice(0, 32_000)}\n…(已截断)` : redacted;
+    const normPhase =
+      role === 'assistant' && (phase === 'commentary' || phase === 'final_answer')
+        ? phase
+        : undefined;
 
     // Deduplicate identical recent turn emitted by both response_item and event_msg
-    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 4); i--) {
+    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 6); i--) {
       const prev = messages[i];
       if (prev.role === role && prev.text === bounded) {
         if (hasImages && (!prev.images || prev.images.length === 0)) {
           prev.images = images;
+        }
+        if (normPhase && !prev.phase) {
+          prev.phase = normPhase;
         }
         return;
       }
@@ -1770,6 +1781,7 @@ export function parseExternalTranscript(
     messages.push({
       role,
       text: bounded,
+      ...(normPhase ? { phase: normPhase } : {}),
       timestamp,
       ...(hasImages ? { images } : {}),
     });
@@ -1996,7 +2008,8 @@ export function parseExternalTranscript(
         return;
       }
       const { text, images } = extractContentParts(item.content, contextMeta, setCwd);
-      if (text || images.length > 0) pushDialogue('assistant', text, timestamp, images);
+      const itemPhase = typeof item.phase === 'string' ? item.phase.trim().toLowerCase() : undefined;
+      if (text || images.length > 0) pushDialogue('assistant', text, timestamp, images, itemPhase);
       return;
     }
 
@@ -2654,6 +2667,12 @@ export function parseExternalTranscript(
     }
 
     // Codex session_meta & turn_context metadata extraction
+    if (harness === 'codex' && (type === 'session_meta' || type === 'turn_context')) {
+      const provider = codexModelProvider(obj, obj.payload);
+      if (type === 'session_meta' || provider !== undefined) {
+        contextMeta.modelProvider = provider ?? 'unknown';
+      }
+    }
     if (type === 'session_meta' && obj.payload && typeof obj.payload === 'object') {
       const payload = obj.payload as Record<string, unknown>;
       if (typeof payload.cwd === 'string') setCwd(payload.cwd);
@@ -2722,8 +2741,12 @@ export function parseExternalTranscript(
             contextMeta,
             setCwd,
           );
+          const msgPhase =
+            rawRole === 'assistant' && typeof payload.phase === 'string'
+              ? payload.phase.trim().toLowerCase()
+              : undefined;
           if (text || images.length > 0) {
-            pushDialogue(rawRole, text, ts, images);
+            pushDialogue(rawRole, text, ts, images, msgPhase);
           }
           for (const tc of toolCalls) pushToolCall(tc, ts);
           for (const tr of toolResults) attachToolResult(tr.callId, tr.outputPreview, tr.isError);
@@ -3003,6 +3026,7 @@ export interface CodexIndividualLimitMeta {
 }
 
 export interface ExtractedCodexRateLimits {
+  modelProvider: 'openai';
   sampledAtMs: number;
   limitId: string | null;
   limitName: string | null;
@@ -3124,10 +3148,34 @@ function parseCodexRateWindow(raw: unknown): CodexRateLimitWindow | null {
   };
 }
 
+// Only structured provider fields are evidence. A model name, a plan, and
+// provider strings quoted in conversation text cannot identify a subscription.
+function codexModelProvider(...records: unknown[]): string | undefined {
+  let provider: string | undefined;
+  for (const record of records) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
+    const obj = record as Record<string, unknown>;
+    for (const candidate of [obj, obj.meta]) {
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue;
+      const fields = candidate as Record<string, unknown>;
+      for (const key of ['model_provider', 'modelProvider', 'model_provider_id', 'modelProviderId']) {
+        if (!(key in fields)) continue;
+        const value = fields[key];
+        const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+        if (!normalized || (provider && provider !== normalized)) return 'unknown';
+        provider = normalized;
+      }
+    }
+  }
+  return provider;
+}
+
 function extractCodexRateLimitsFromPayload(
-  payload: Record<string, unknown>,
+  event: Record<string, unknown>,
   sampledAtMs: number,
+  provider: string | undefined,
 ): ExtractedCodexRateLimits | null {
+  const payload = event.payload as Record<string, unknown>;
   const infoObj =
     payload.info && typeof payload.info === 'object' && !Array.isArray(payload.info)
       ? (payload.info as Record<string, unknown>)
@@ -3139,6 +3187,8 @@ function extractCodexRateLimitsFromPayload(
     infoObj?.rateLimits;
   if (!rlRaw || typeof rlRaw !== 'object' || Array.isArray(rlRaw)) return null;
   const rl = rlRaw as Record<string, unknown>;
+  const eventProvider = codexModelProvider(event, payload, infoObj, rl);
+  if ((eventProvider ?? provider) !== 'openai') return null;
 
   const primary = parseCodexRateWindow(rl.primary);
   const secondary = parseCodexRateWindow(rl.secondary);
@@ -3191,6 +3241,7 @@ function extractCodexRateLimitsFromPayload(
   }
 
   return {
+    modelProvider: 'openai',
     sampledAtMs,
     limitId: pickStr(rl.limit_id, rl.limitId),
     limitName: pickStr(rl.limit_name, rl.limitName),
@@ -3209,7 +3260,7 @@ export function codexRateLimitsToQuotaSnapshot(
   source = 'local_transcript',
 ): QuotaSnapshotItem | null {
   const { primary, secondary } = extracted;
-  if (!primary && !secondary) return null;
+  if (extracted.modelProvider !== 'openai' || (!primary && !secondary)) return null;
 
   const maxUsed = Math.max(primary?.usedPercent ?? 0, secondary?.usedPercent ?? 0);
   const roundedUsed = Math.min(100, Math.max(0, Math.round(maxUsed * 10) / 10));
@@ -3226,6 +3277,7 @@ export function codexRateLimitsToQuotaSnapshot(
   }
 
   const detail: Record<string, unknown> = {
+    providerMode: 'native',
     sampledAt: (extracted.sampledAtMs > 0 ? new Date(extracted.sampledAtMs) : new Date()).toISOString(),
   };
   if (extracted.planType) detail.planType = extracted.planType;
@@ -3291,6 +3343,7 @@ export function inspectTranscriptLiveState(
   harness: string,
   rawText: string,
   nowMs = Date.now(),
+  headProvider?: string,
 ): TranscriptLiveState {
   let latestEventMs = 0;
   let hasDialogueMessages = false;
@@ -3299,6 +3352,7 @@ export function inspectTranscriptLiveState(
   let codexSeenLifecycle = false;
   let codexInTurn = false;
   let latestCodexRateLimits: ExtractedCodexRateLimits | null = null;
+  let codexProvider = headProvider;
 
   // DSH turn lifecycle tracking
   let dshSeenLifecycle = false;
@@ -3348,6 +3402,12 @@ export function inspectTranscriptLiveState(
       parseTimestampMs(obj.time);
 
     if (harness === 'codex') {
+      // Resolve provenance in file order. A new session resets even a previously
+      // native provider. Never apply a later turn's metadata to earlier usage.
+      if (type === 'session_meta' || type === 'turn_context') {
+        const provider = codexModelProvider(obj, obj.payload);
+        if (type === 'session_meta' || provider !== undefined) codexProvider = provider;
+      }
       if (type === 'event_msg' && obj.payload && typeof obj.payload === 'object') {
         const payload = obj.payload as Record<string, unknown>;
         const pt = String(payload.type ?? '');
@@ -3358,7 +3418,11 @@ export function inspectTranscriptLiveState(
           codexSeenLifecycle = true;
           codexInTurn = false;
         } else if (pt === 'token_count') {
-          const extracted = extractCodexRateLimitsFromPayload(payload, lineTs || latestEventMs || 0);
+          const extracted = extractCodexRateLimitsFromPayload(
+            obj,
+            lineTs || latestEventMs || 0,
+            codexProvider,
+          );
           if (
             extracted &&
             (!latestCodexRateLimits || extracted.sampledAtMs >= latestCodexRateLimits.sampledAtMs)

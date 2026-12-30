@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func initTempRepo(t *testing.T) string {
@@ -35,6 +36,7 @@ func initTempRepo(t *testing.T) string {
 }
 
 func TestConcurrentWorktreesDiffAndMerge(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 
 	// Create 3 isolated concurrent worktrees (S05 acceptance gate)
@@ -133,6 +135,156 @@ func TestConcurrentWorktreesDiffAndMerge(t *testing.T) {
 	}
 }
 
+func TestVerifyWorktreeCommandValidatesShellParsedArgs(t *testing.T) {
+	for _, cmd := range []string{
+		`git diff "--output=pwn.txt"`,
+		`git diff --out"put=pwn.txt"`,
+		`git diff \-\-output=pwn.txt`,
+		`git log -n 1 '--output=pwn.txt'`,
+		`git show HEAD --output=pwn.txt`,
+		`pnpm --filter web exec rm -rf /`,
+		`pnpm --filter web exec vitest run -u`,
+		`pnpm --filter web exec tsc`,
+		`pnpm --filter web run deploy`,
+		`pnpm --filter=web install`,
+	} {
+		if matchesVerifyPrefix(cmd, nil) {
+			t.Fatalf("expected parsed unsafe verification command to be rejected: %s", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`pnpm --filter web test`,
+		`pnpm --filter=web run typecheck`,
+		`pnpm --filter @cc-agent/cloud exec vitest run test/foo.test.ts`,
+		`pnpm --filter @cc-agent/web exec tsc --noEmit`,
+		`pnpm -F web build`,
+		`git status`,
+		`git show --stat HEAD`,
+	} {
+		if !matchesVerifyPrefix(cmd, nil) {
+			t.Fatalf("expected safe verification command to be accepted: %s", cmd)
+		}
+	}
+
+	repo := initTempRepo(t)
+	for _, cmd := range []string{
+		`git diff "--output=pwn.txt"`,
+		`git diff --out"put=pwn.txt"`,
+		`git diff \-\-output=pwn.txt`,
+		`pnpm --filter web exec rm -rf /`,
+	} {
+		if res, err := VerifyWorktreeCommand(repo, cmd, nil, 10); err == nil || res != nil {
+			t.Fatalf("VerifyWorktreeCommand accepted parsed unsafe command %q: res=%v err=%v", cmd, res, err)
+		}
+	}
+}
+
+func TestFinishWorktreeRefusesSubdirectoryAndUnregisteredCleanup(t *testing.T) {
+	t.Parallel()
+	repo := initTempRepo(t)
+	sub := filepath.Join(repo, "packages", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "tracked.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "add", "-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "sub"); err != nil {
+		t.Fatal(err)
+	}
+
+	// A clean project subdirectory is main_dir-like: discard must not delete it.
+	res, err := FinishWorktree(repo, sub, "main", "main", "discard", "")
+	if err != nil || res["cleaned"] != true {
+		t.Fatalf("clean subdirectory discard failed: res=%v err=%v", res, err)
+	}
+	if info, err := os.Stat(sub); err != nil || !info.IsDir() {
+		t.Fatalf("project subdirectory was removed by discard: info=%v err=%v", info, err)
+	}
+
+	// A dirty subdirectory containing a junction must fail closed and keep the junction untouched.
+	shared := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shared, "sentinel"), []byte("shared"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(sub, "node_modules")
+	if err := linkSharedDirectoryOS(shared, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "dirty.txt"), []byte("uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = FinishWorktree(repo, sub, "main", "main", "discard", "")
+	if err == nil || res != nil || !strings.Contains(err.Error(), "dirty main_dir") {
+		t.Fatalf("dirty subdirectory discard was not refused: res=%v err=%v", res, err)
+	}
+	if _, err := os.Lstat(link); err != nil {
+		t.Fatalf("junction inside subdirectory was detached: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(shared, "sentinel")); err != nil || string(data) != "shared" {
+		t.Fatalf("junction target was modified: data=%q err=%v", string(data), err)
+	}
+
+	// An unregistered directory outside the repo is never removed.
+	outside := filepath.Join(t.TempDir(), "candidate")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := FinishWorktree(repo, outside, "agent/candidate", "main", "discard", ""); err == nil || res != nil {
+		t.Fatalf("unregistered external directory discard was accepted: res=%v err=%v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep.txt")); err != nil {
+		t.Fatalf("unregistered directory contents were touched: %v", err)
+	}
+}
+
+func TestVerifyWorktreeCommandTimeoutTerminatesChildAndReturns(t *testing.T) {
+	// Intentionally non-parallel: this test asserts wall-clock process-tree teardown
+	// latency (<=12s) and should not contend with 40+ parallel git-spawning tests on Windows.
+	repo := initTempRepo(t)
+	// The node child keeps stdout open indefinitely; killing only the outer shell
+	// would leave cmd/sh.Wait blocked on the inherited pipe.
+	scriptPath := filepath.Join(repo, "long-lived.js")
+	if err := os.WriteFile(scriptPath, []byte("setInterval(function(){},50);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := `node long-lived.js`
+	start := time.Now()
+	res, err := VerifyWorktreeCommand(repo, cmd, []string{"node long-lived.js"}, 5)
+	if err != nil {
+		t.Fatalf("VerifyWorktreeCommand returned unexpected error: %v", err)
+	}
+	if res["timedOut"] != true || res["ok"] != false {
+		t.Fatalf("expected timedOut=true ok=false, got: %+v", res)
+	}
+	if elapsed := time.Since(start); elapsed > 12*time.Second {
+		t.Fatalf("timeout waited too long for child process cleanup: %s", elapsed)
+	}
+}
+
+func TestVerifyTailBufferBoundsMemoryAndKeepsTail(t *testing.T) {
+	buf := &verifyTailBuffer{max: 12000}
+	if _, err := buf.Write([]byte(strings.Repeat("a", 12000))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buf.Write([]byte("TAIL")); err != nil {
+		t.Fatal(err)
+	}
+	if !buf.Truncated() {
+		t.Fatal("expected buffer to report truncation")
+	}
+	out := buf.String()
+	if len(out) != 12000 || !strings.HasSuffix(out, "TAIL") {
+		t.Fatalf("unexpected ring buffer output: len=%d suffix=%q", len(out), out[len(out)-4:])
+	}
+}
+
 func TestCreateWorktreeNonGitFallback(t *testing.T) {
 	plainDir := filepath.Join(t.TempDir(), "keyboard-logger")
 	if err := os.MkdirAll(plainDir, 0o755); err != nil {
@@ -155,6 +307,7 @@ func TestCreateWorktreeNonGitFallback(t *testing.T) {
 }
 
 func TestFinishWorktreeMergePushDeployAndVerify(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	bareOrigin := filepath.Join(t.TempDir(), "origin.git")
 	if _, err := runGit(t.TempDir(), "init", "--bare", bareOrigin); err != nil {
@@ -281,6 +434,7 @@ func TestReadFileAndListFilesBlockSymlinkEscape(t *testing.T) {
 }
 
 func TestFinishWorktreeDiscardRefusesDirtyMainDir(t *testing.T) {
+	t.Parallel()
 	repo := initTempRepo(t)
 	if err := EnsureAgentsExclude(repo); err != nil {
 		t.Fatal(err)
@@ -309,7 +463,120 @@ func TestFinishWorktreeDiscardRefusesDirtyMainDir(t *testing.T) {
 	}
 }
 
+func TestWorktreeCleanupRefusesLockedRegistrationAndRetries(t *testing.T) {
+	t.Parallel()
+	repo := initTempRepo(t)
+	wt, err := CreateWorktree(repo, "locked", "main", "worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := func(action string) (map[string]any, error) {
+		return FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", action, "")
+	}
+	if _, err := runGit(repo, "worktree", "lock", wt.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := finish("guarded_discard"); err == nil || res != nil {
+		t.Fatalf("locked worktree reported success: res=%v err=%v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(wt.WorktreePath, "hello.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "rev-parse", "--verify", wt.BranchName); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "worktree", "unlock", wt.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"guarded_discard", "guarded_discard_missing"} {
+		res, err := finish(action)
+		if err != nil || res["cleaned"] != true || res["action"] != "discard" {
+			t.Fatalf("%s: res=%v err=%v", action, res, err)
+		}
+		if _, err := os.Lstat(wt.WorktreePath); !os.IsNotExist(err) {
+			t.Fatalf("worktree still present: %v", err)
+		}
+		if branch, err := runGit(repo, "branch", "--list", wt.BranchName); err != nil || branch != "" {
+			t.Fatalf("branch still present: %q, err=%v", branch, err)
+		}
+	}
+}
+
+func TestWorktreeGuardedDiscardMissingRequiresAbsenceAndCleansStaleRegistration(t *testing.T) {
+	t.Parallel()
+	repo := initTempRepo(t)
+	wt, err := CreateWorktree(repo, "missing-retry", "main", "worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_discard_missing", ""); err == nil || res != nil || !strings.Contains(err.Error(), "path still exists after removal") {
+		t.Fatalf("guarded_discard_missing accepted existing directory: res=%v err=%v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(wt.WorktreePath, "hello.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "rev-parse", "--verify", wt.BranchName); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(wt.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_merge", ""); err == nil || res != nil || !strings.Contains(err.Error(), "worktree directory does not exist") {
+		t.Fatalf("guarded_merge accepted missing worktree: res=%v err=%v", res, err)
+	}
+	if _, err := runGit(repo, "rev-parse", "--verify", wt.BranchName); err != nil {
+		t.Fatal(err)
+	}
+	res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_discard", "")
+	if err != nil || res["cleaned"] != true || res["action"] != "discard" {
+		t.Fatalf("missing directory cleanup failed: res=%v err=%v", res, err)
+	}
+	if _, err := os.Lstat(wt.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("worktree path still present: %v", err)
+	}
+	if branch, err := runGit(repo, "branch", "--list", wt.BranchName); err != nil || branch != "" {
+		t.Fatalf("branch still present: %q err=%v", branch, err)
+	}
+	if list, err := runGit(repo, "worktree", "list", "--porcelain"); err != nil || strings.Contains(list, filepath.Base(wt.WorktreePath)) {
+		t.Fatalf("stale worktree registration still present: %q err=%v", list, err)
+	}
+}
+
+func TestWorktreeMergeConflictPreservesMounts(t *testing.T) {
+	t.Parallel()
+	repo := initTempRepo(t)
+	wt, err := CreateWorktree(repo, "conflict", "main", "worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureGitExcludes(wt.WorktreePath, []string{"node_modules"}); err != nil {
+		t.Fatal(err)
+	}
+	shared := t.TempDir()
+	link := filepath.Join(wt.WorktreePath, "node_modules")
+	if err := linkSharedDirectoryOS(shared, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "hello.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(repo, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-am", "base"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt.WorktreePath, "hello.txt"), []byte("candidate\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := FinishWorktree(repo, wt.WorktreePath, wt.BranchName, "main", "guarded_merge", "")
+	if err == nil || res != nil || !strings.Contains(err.Error(), "CONFLICT") {
+		t.Fatalf("expected merge conflict: res=%v err=%v", res, err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		t.Fatalf("candidate mount lost: %v, err=%v", info, err)
+	}
+}
+
 func TestCreateWorktreeSyncRemoteBaselineStates(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	bareOrigin := filepath.Join(base, "origin.git")
 	if _, err := runGit(base, "init", "--bare", bareOrigin); err != nil {

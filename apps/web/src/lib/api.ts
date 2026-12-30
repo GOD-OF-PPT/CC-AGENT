@@ -27,6 +27,11 @@ import type {
 import type { ThemePreset } from './theme';
 
 export type ComposerChipItem = ComposerChipPayload;
+export type QueueItemContent = { prompt: string; chips: ComposerChipItem[] };
+export type SteerIntent = 'native_only' | 'interrupt_and_resume';
+export type QueuePromotionIntent = SteerIntent | 'send_when_idle';
+export type QueueRemovalReceipt = { id: string; expiresAt: number; remainingMs?: number; count: number };
+type QueueRemovalResponse = { items: ThreadQueueItem[]; queueRevision?: number; undo?: QueueRemovalReceipt };
 export type ThreadQueueItem = ThreadQueueItemPayload;
 export type SkillCatalogItem = SkillCatalogEntry;
 export type FileSearchMatch = WorktreeFileMatch;
@@ -143,18 +148,20 @@ export class ApiError extends Error {
   readonly body: unknown;
   readonly isTimeout?: boolean;
   readonly isNetwork?: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(
     status: number,
     message: string,
     body?: unknown,
-    opts?: { isTimeout?: boolean; isNetwork?: boolean },
+    opts?: { isTimeout?: boolean; isNetwork?: boolean; retryAfterMs?: number },
   ) {
     super(message);
     this.status = status;
     this.body = body;
     this.isTimeout = opts?.isTimeout;
     this.isNetwork = opts?.isNetwork;
+    this.retryAfterMs = opts?.retryAfterMs;
   }
 }
 
@@ -187,19 +194,21 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
     effectiveSignal = controller.signal;
     if (externalSignal) {
       if (externalSignal.aborted) {
-        controller.abort();
+        controller.abort(externalSignal.reason);
       } else {
-        onExternalAbort = () => controller?.abort();
+        onExternalAbort = () => controller?.abort(externalSignal.reason);
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
     timer = setTimeout(() => {
+      if (controller?.signal.aborted) return;
       timedOut = true;
       controller?.abort();
     }, timeoutMs);
   }
 
   let res: Response;
+  let text: string;
   try {
     res = await fetch(path, {
       ...restInit,
@@ -208,12 +217,14 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
       credentials: 'include',
       ...(effectiveSignal ? { signal: effectiveSignal } : {}),
     });
+    text = await res.text();
   } catch (err) {
     if (timedOut) {
       throw new ApiError(408, '请求超时，请检查网络或宿主机连接后重试', undefined, {
         isTimeout: true,
       });
     }
+    if (externalSignal?.aborted) throw externalSignal.reason;
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
@@ -227,7 +238,6 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
     }
   }
 
-  const text = await res.text();
   let data: unknown = null;
   if (text) {
     try {
@@ -245,7 +255,11 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
       typeof data === 'object' && data !== null && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg, data);
+    const retryAfter = res.status === 429 ? res.headers.get('retry-after') : null;
+    const delay = retryAfter === null ? NaN : /^\d+$/.test(retryAfter)
+      ? Number(retryAfter) * 1000
+      : Date.parse(retryAfter) - Date.now();
+    throw new ApiError(res.status, msg, data, Number.isFinite(delay) ? { retryAfterMs: Math.max(0, delay) } : undefined);
   }
 
   return data as T;
@@ -474,6 +488,7 @@ export type HandoffDisposalPolicy =
   | 'report_only';
 
 export interface HandoffContractPayload {
+  retryContractId?: string;
   reviewerTaskId?: string | null;
   reviewerHarness?: HarnessKind;
   reviewerModel?: string;
@@ -502,8 +517,17 @@ export interface HandoffContractSummaryItem {
   maxRounds: number;
   currentRound: number;
   autoCreatedReviewer: boolean;
+  deliveryError?: string;
+  disposalScope?: {
+    policy: HandoffDisposalPolicy;
+    onHumanApproval?: HandoffDisposalPolicy;
+    includesDeploy: boolean;
+    hasDeployOverride: boolean;
+  };
   status:
     | 'armed'
+    | 'delivery_failed'
+    | 'dispatching'
     | 'in_review'
     | 'changes_requested'
     | 'approved'
@@ -752,6 +776,42 @@ export interface GoalActionPayload extends Omit<GoalConfigInput, 'enabled'> {
   reviveNow?: boolean;
 }
 
+export interface TaskAcceptanceSummary {
+  id: string;
+  sourceTaskId: string;
+  reviewerTaskId: string;
+  reviewerTitle?: string | null;
+  reviewerHarness?: HarnessKind | null;
+  reviewerModel?: string | null;
+  reviewerStatus?: string | null;
+  correlationId?: string;
+  triggerMode?: 'immediate' | 'on_turn_settle' | string;
+  criteria?: string;
+  disposalPolicy?: HandoffDisposalPolicy | string;
+  deployCommand?: string | null;
+  reworkPolicy?: string;
+  maxRounds?: number;
+  currentRound?: number;
+  autoCreatedReviewer?: boolean;
+  status?:
+    | 'armed'
+    | 'in_review'
+    | 'changes_requested'
+    | 'approved'
+    | 'disposed'
+    | 'escalated'
+    | 'cancelled'
+    | string;
+  lastSummary?: string | null;
+  verdictSummary?: string | null;
+  findings?: unknown[];
+  disposalResult?: Record<string, unknown>;
+  pendingApprovalId?: string | null;
+  escalationReason?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface TaskItem {
   id: string;
   projectId: string;
@@ -759,6 +819,15 @@ export interface TaskItem {
   title: string;
   description: string;
   status: TaskStatus;
+  acceptance?: TaskAcceptanceSummary | null;
+  handoffContractId?: string | null;
+  handoffStatus?: string | null;
+  currentRound?: number | null;
+  maxRounds?: number | null;
+  reviewerTaskId?: string | null;
+  verdict?: string | null;
+  verdictSummary?: string | null;
+  escalationReason?: string | null;
   mode: WorktreeMode;
   branchName: string | null;
   worktreePath: string | null;
@@ -827,6 +896,52 @@ export interface LazyEventDetailResponse {
   createdAt: string;
 }
 
+export interface TaskTurnIndexItem {
+  id: string;
+  seq: number;
+  turnNumber: number;
+  preview: string;
+  text: string;
+  timestamp: string;
+  source: 'live' | 'imported';
+}
+
+export interface TaskSupervisorSummary {
+  sessionCount: number;
+  wakeCount: number;
+}
+
+export interface TaskEventGapItem {
+  id: string;
+  afterEventId: string;
+  beforeEventId: string;
+  cursor: string;
+}
+
+export interface TaskSearchHitItem {
+  id: string;
+  role: 'user' | 'assistant';
+  snippet: string;
+  timestamp: string;
+  turnId: string | null;
+  turnNumber: number | null;
+  source: 'live' | 'imported';
+}
+
+export interface TaskSupervisorEntryItem {
+  id: string;
+  sessionId: string;
+  wakeAt: string;
+  reason: string;
+  note?: string;
+  replyText: string;
+  toolCount: number;
+  errorMessage?: string;
+  harness: string;
+  model: string;
+  status: string;
+}
+
 export interface TaskEventsPagination {
   hasMore: boolean;
   nextCursor: string | null;
@@ -837,9 +952,14 @@ export interface TaskEventsPagination {
 export type TaskHistoryPageResponse =
   | {
       kind: 'events';
+      mode?: 'anchor';
+      anchorEventId?: string;
       events: TaskDetailResponse['events'];
       hasMore: boolean;
       nextCursor: string | null;
+      hasGapAfter?: boolean;
+      gapAfterCursor?: string | null;
+      gapFilled?: boolean;
       totalEvents: number;
       historyTruncatedByHost?: boolean;
     }
@@ -876,6 +996,9 @@ export interface TaskDetailResponse {
     createdAt: string;
   }>;
   eventsPagination?: TaskEventsPagination;
+  turnIndex?: TaskTurnIndexItem[];
+  supervisorSummary?: TaskSupervisorSummary;
+  eventGaps?: TaskEventGapItem[];
   approvals: Array<{
     id: string;
     taskId: string;
@@ -991,6 +1114,7 @@ export const projectsApi = {
       mimeType?: string;
     }>(`/api/projects/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
       timeoutMs: 15_000,
+      cache: 'no-store',
     });
   },
   rawFileUrl(id: string, filePath: string) {
@@ -1160,15 +1284,51 @@ export const tasksApi = {
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     return apiFetch<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}${qs}`);
   },
-  history(id: string, opts: { before: string; limit?: number }) {
+  history(
+    id: string,
+    opts: {
+      before?: string;
+      after?: string;
+      anchor?: string;
+      limit?: number;
+      minTurns?: number;
+    },
+  ) {
     const sp = new URLSearchParams();
-    sp.set('before', opts.before);
+    if (opts.before) sp.set('before', opts.before);
+    if (opts.after) sp.set('after', opts.after);
+    if (opts.anchor) sp.set('anchor', opts.anchor);
     if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) {
       sp.set('limit', String(Math.floor(opts.limit)));
+    }
+    if (typeof opts.minTurns === 'number' && Number.isFinite(opts.minTurns) && opts.minTurns > 0) {
+      sp.set('minTurns', String(Math.floor(opts.minTurns)));
     }
     return apiFetch<TaskHistoryPageResponse>(
       `/api/tasks/${encodeURIComponent(id)}/history?${sp.toString()}`,
     );
+  },
+  search(id: string, q: string, limit = 40) {
+    const sp = new URLSearchParams();
+    if (q) sp.set('q', q);
+    sp.set('limit', String(Math.floor(limit)));
+    return apiFetch<{ items: TaskSearchHitItem[]; totalMatches: number }>(
+      `/api/tasks/${encodeURIComponent(id)}/search?${sp.toString()}`,
+    );
+  },
+  supervisorEvents(id: string) {
+    return apiFetch<{
+      sessions: TaskDetailResponse['sessions'];
+      items: TaskSupervisorEntryItem[];
+      notes: Array<{
+        id: string;
+        taskId: string;
+        action: string;
+        summary: string;
+        targetRole?: string | null;
+        createdAt: string;
+      }>;
+    }>(`/api/tasks/${encodeURIComponent(id)}/supervisor-events`);
   },
   sendMessage(
     id: string,
@@ -1177,6 +1337,9 @@ export const tasksApi = {
     options?: {
       chips?: ComposerChipItem[];
       dispatchMode?: 'auto' | 'queue' | 'steer';
+      steerIntent?: SteerIntent;
+      /** Raw Host wire prompt while `prompt` stays the redacted visible event text. */
+      wirePromptOverride?: string;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       targetModel?: string;
@@ -1188,9 +1351,12 @@ export const tasksApi = {
   ) {
     return apiFetch<{
       sessionId?: string;
+      queued?: boolean;
       item?: ThreadQueueItem;
       items?: ThreadQueueItem[];
+      queueRevision?: number;
       steered?: boolean;
+      recordingIncomplete?: boolean;
       mode?: string;
       switched?: boolean;
       handoffMode?: string;
@@ -1200,8 +1366,10 @@ export const tasksApi = {
       body: JSON.stringify({
         prompt,
         attachments,
+        ...(options?.wirePromptOverride ? { wirePromptOverride: options.wirePromptOverride } : {}),
         ...(options?.chips && options.chips.length > 0 ? { chips: options.chips } : {}),
         ...(options?.dispatchMode ? { dispatchMode: options.dispatchMode } : {}),
+        ...(options?.steerIntent ? { steerIntent: options.steerIntent } : {}),
         ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),
         ...(options?.targetChannelId !== undefined ? { targetChannelId: options.targetChannelId } : {}),
         ...(options?.targetModel ? { targetModel: options.targetModel } : {}),
@@ -1213,16 +1381,16 @@ export const tasksApi = {
     });
   },
   listQueue(id: string) {
-    return apiFetch<{ items: ThreadQueueItem[]; paused: boolean }>(
+    return apiFetch<{ items: ThreadQueueItem[]; paused: boolean; queueRevision?: number }>(
       `/api/threads/${encodeURIComponent(id)}/queue`,
     );
   },
   updateQueueItem(
     id: string,
     itemId: string,
-    patch: { prompt?: string; chips?: ComposerChipItem[]; position?: number },
+    patch: { prompt?: string; chips?: ComposerChipItem[]; position?: number; expectedContent?: QueueItemContent },
   ) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<{ item?: ThreadQueueItem | null; items: ThreadQueueItem[]; queueRevision?: number }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
       {
         method: 'PATCH',
@@ -1231,33 +1399,48 @@ export const tasksApi = {
     );
   },
   deleteQueueItem(id: string, itemId: string) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<QueueRemovalResponse>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
       { method: 'DELETE' },
     );
   },
-  reorderQueue(id: string, orderedIds: string[]) {
+  reorderQueue(id: string, orderedIds: string[], expectedRevision?: number) {
     return apiFetch<{ items: ThreadQueueItem[] }>(
       `/api/threads/${encodeURIComponent(id)}/queue/reorder`,
       {
         method: 'POST',
-        body: JSON.stringify({ orderedIds }),
+        body: JSON.stringify({ orderedIds, expectedRevision }),
       },
     );
   },
   clearQueue(id: string) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<QueueRemovalResponse>(
       `/api/threads/${encodeURIComponent(id)}/queue`,
       { method: 'DELETE' },
     );
   },
-  promoteQueueItem(id: string, itemId: string) {
-    return apiFetch<{ sessionId: string; steered: boolean; mode: string; items: ThreadQueueItem[] }>(
+  undoQueueRemoval(id: string, removalId: string) {
+    return apiFetch<{ restored: number; items: ThreadQueueItem[]; queueRevision?: number }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/undo-remove`,
+      { method: 'POST', body: JSON.stringify({ removalId }) },
+    );
+  },
+  promoteQueueItem(id: string, itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) {
+    return apiFetch<{
+      sessionId: string; steered: boolean; mode: string; items?: ThreadQueueItem[];
+      queueRevision?: number; recordingIncomplete?: boolean;
+    }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/promote`,
       {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({ intent, expectedContent }),
       },
+    );
+  },
+  closeUnconfirmedPromotion(id: string, itemId: string) {
+    return apiFetch<{ closed: boolean; items: ThreadQueueItem[]; queueRevision: number }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/close-unconfirmed`,
+      { method: 'POST' },
     );
   },
   resumeQueue(id: string) {
@@ -1316,6 +1499,7 @@ export const tasksApi = {
       mimeType?: string;
     }>(`/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
       timeoutMs: 15_000,
+      cache: 'no-store',
     });
   },
   rawFileUrl(id: string, filePath: string) {
@@ -1496,7 +1680,7 @@ export const tasksApi = {
       body: JSON.stringify({ action }),
     });
   },
-  fork(id: string, payload: { fromEventId?: string; title?: string } = {}) {
+  fork(id: string, payload: { fromEventId?: string; fromSeq?: number; title?: string } = {}) {
     return apiFetch<TaskItem>(`/api/tasks/${encodeURIComponent(id)}/fork`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -1564,9 +1748,10 @@ export const tasksApi = {
       { method: 'POST', body: JSON.stringify(payload) },
     );
   },
-  readArtifact(id: string, relPath: string, asBase64 = false) {
+  readArtifact(id: string, relPath: string, asBase64 = false, signal?: AbortSignal) {
     return apiFetch<{ path: string; relPath: string; exists: boolean; content: string; size: number }>(
       `/api/tasks/${encodeURIComponent(id)}/artifacts/read?path=${encodeURIComponent(relPath)}&base64=${asBase64}`,
+      { signal, cache: 'no-store' },
     );
   },
   writeArtifact(id: string, payload: { relPath: string; content: string; kind?: string; title?: string; isBase64?: boolean }) {
@@ -1651,22 +1836,22 @@ export const tasksApi = {
   getPlan(id: string) {
     return apiFetch<TaskPlanResponse>(`/api/tasks/${encodeURIComponent(id)}/plan`);
   },
-  updatePlan(id: string, steps: PlanStepItem[]) {
-    return apiFetch<{ ok: true; id: string; status: string; steps: PlanStepItem[] }>(
+  updatePlan(id: string, steps: PlanStepItem[], expectedUpdatedAt: string) {
+    return apiFetch<{ ok: true; id: string; updatedAt?: string; status: string; steps: PlanStepItem[] }>(
       `/api/tasks/${encodeURIComponent(id)}/plan`,
-      { method: 'PUT', body: JSON.stringify({ steps }) },
+      { method: 'PUT', body: JSON.stringify({ steps, expectedUpdatedAt }) },
     );
   },
-  approvePlan(id: string) {
-    return apiFetch<{ ok: true; planId: string; status: string; dispatchedSubtaskIds: string[] }>(
+  approvePlan(id: string, expectedUpdatedAt: string) {
+    return apiFetch<{ ok: true; planId: string; status: string; dispatchFailedSteps?: number[]; dispatchedSubtaskIds: string[] }>(
       `/api/tasks/${encodeURIComponent(id)}/plan/approve`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify({ expectedUpdatedAt }) },
     );
   },
-  rejectPlan(id: string, feedbackNote: string) {
+  rejectPlan(id: string, feedbackNote: string, expectedUpdatedAt: string) {
     return apiFetch<{ ok: true; planId: string; status: string }>(
       `/api/tasks/${encodeURIComponent(id)}/plan/reject`,
-      { method: 'POST', body: JSON.stringify({ feedbackNote }) },
+      { method: 'POST', body: JSON.stringify({ feedbackNote, expectedUpdatedAt }) },
     );
   },
   getTimeline(id: string) {
@@ -2068,6 +2253,7 @@ export interface ExternalPreviewMessage {
   id?: string;
   role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
   text: string;
+  phase?: 'commentary' | 'final_answer';
   timestamp?: string;
   endTimestamp?: string;
   images?: ExternalPreviewImage[];
@@ -2162,6 +2348,7 @@ export const externalApi = {
       mimeType?: string;
     }>(`/api/external-sessions/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
       timeoutMs: 15_000,
+      cache: 'no-store',
     });
   },
   rawFileUrl(id: string, filePath: string) {
@@ -3125,7 +3312,8 @@ export interface PlanStepItem {
   dependsOn: number[];
   designArtifactId?: string;
   subtaskId?: string | null;
-  status?: 'pending' | 'dispatched' | 'completed' | 'failed';
+  status?: 'pending' | 'dispatching' | 'dispatched' | 'completed' | 'failed';
+  dispatchError?: string;
 }
 
 export interface TaskPlanResponse {
@@ -3216,7 +3404,7 @@ export const teamsApi = {
       body: JSON.stringify(payload),
     });
   },
-  update(id: string, payload: { name?: string; description?: string; roles?: RoleBindingItem[] }) {
+  update(id: string, payload: { name?: string; description?: string; roles?: RoleBindingItem[]; expectedUpdatedAt?: string }) {
     return apiFetch<TeamTemplateItem>(`/api/team-templates/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
@@ -3635,6 +3823,8 @@ export interface ProjectOptimizationFindingsSummaryItem {
   total: number;
   open: number;
   inProgress: number;
+  activeInProgress?: number;
+  pendingReview?: number;
   resolved: number;
   dismissed: number;
   openBySurface: Record<OptimizationFindingSurface, number>;

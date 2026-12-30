@@ -700,6 +700,7 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         const searchJumpBtn = container.querySelector('.v4-search-jump-kbd');
         expect(searchJumpBtn?.textContent).toBe('Ctrl+J');
 
+        act(() => container.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
         const settleBtn = container.querySelector<HTMLButtonElement>(
           'button[aria-label*="结案会话"]',
         );
@@ -836,12 +837,12 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(list.querySelector('[role="alert"]')).toBeNull();
     });
 
-    it('counts and rotates only through pending sessions matching the host, search and engine', () => {
+    it('filters sessions across host, search and engine without rendering pending inbox triage controls', () => {
       const first = makeSession({ id: 'first', key: 'task:first', title: '合并', status: 'waiting_approval' });
       const last = makeSession({ id: 'last', key: 'task:last', title: '合并', status: 'failed' });
-      const onSelectSession = vi.fn();
-      const { container, root, props } = renderSidebar({
-        onSelectSession,
+      const onChangeHostFilter = vi.fn();
+      const { container } = renderSidebar({
+        onChangeHostFilter,
         hosts: [makeHost(), makeHost({ id: 'h2' })],
         hostFilterId: 'h1',
         unifiedSessions: [
@@ -861,39 +862,27 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
           input.dispatchEvent(new Event('input', { bubbles: true }));
         });
       };
-      const next = '.v3-inbox-next-btn';
-      const count = () => container.querySelector('.v3-inbox-triage-pill')?.textContent;
-      const select = (id: string) => act(() => root.render(
-        <ThreadSidebar {...props} selection={{ kind: 'task', id }} />,
-      ));
+      const visibleRowCount = () => container.querySelectorAll('.v3-thread-row').length;
+      expect(container.querySelector('.cc-sidebar-inbox-badge')).toBeNull();
       click('.cc-desktop-filter-toggle');
+      expect(container.querySelector('.v3-inbox-triage-bar')).toBeNull();
+      expect(container.querySelector('.v3-inbox-triage-pill')).toBeNull();
+      expect(container.querySelector('.v3-inbox-next-btn')).toBeNull();
       click('.v5-h-icon-chip.h-codex, .v5-h-icon-chip.h-co');
       search('合并');
-      expect(count()).toContain('(2)');
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'first' });
-      select(first.id);
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'last' });
-      select(last.id);
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'first' });
-      click('.v3-inbox-triage-pill');
+      expect(visibleRowCount()).toBe(2);
       search('发布');
-      expect(count()).toContain('(1)');
-      click(next);
-      expect(onSelectSession).toHaveBeenLastCalledWith({ kind: 'task', id: 'unrelated' });
-      select('unrelated');
-      expect(container.querySelector(next)).toBeNull();
+      expect(visibleRowCount()).toBe(1);
       search('没有匹配');
-      expect(count()).toContain('(0)');
-      expect(container.querySelector(next)).toBeNull();
+      expect(visibleRowCount()).toBe(0);
+      expect(container.querySelector('.session-load')?.textContent).toContain('当前筛选条件下暂无匹配会话');
       click('.v4-search-clear-btn');
-      expect(count()).toContain('(3)');
+      expect(visibleRowCount()).toBe(3);
       click('.cc-desktop-filter-toggle');
       expect(container.querySelector('.v5-harness-icon-grid')).toBeNull();
       click('.cc-sidebar-filter-reset');
-      expect(count()).toContain('(4)');
+      expect(visibleRowCount()).toBe(4);
+      expect(onChangeHostFilter).toHaveBeenCalledWith(null);
     });
 
     it('distinguishes the five execution states, unread attention and settlement independently', () => {
@@ -909,8 +898,8 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         projectLabel: index % 2 ? 'Relay CLI' : 'Atlas Web',
       }));
       const { container, root, props } = renderSidebar({ unifiedSessions: sessions });
-      const count = () => container.querySelector('.v3-inbox-triage-pill')?.textContent;
-      expect(count()).toContain('(4)');
+      const attentionRowCount = () => container.querySelectorAll('.v3-thread-row.is-attention').length;
+      expect(attentionRowCount()).toBe(4);
       expect(container.querySelectorAll('.sec-needs_you .v3-thread-row')).toHaveLength(2);
       for (const [status, label] of states) {
         const row = container.querySelector(`.v3-thread-row[aria-label*="${label}"]`)!;
@@ -921,10 +910,10 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         <ThreadSidebar {...props} unifiedSessions={items} />,
       ));
       update(sessions.map(item => ({ ...item, unread: item.status === 'completed' })));
-      expect(count()).toContain('(5)');
+      expect(attentionRowCount()).toBe(5);
       expect(container.querySelectorAll('.sec-needs_you .v3-thread-row')).toHaveLength(2);
       update(sessions.map(item => ({ ...item, lifecycleState: item.status === 'review' ? 'settled' : 'active' })));
-      expect(count()).toContain('(3)');
+      expect(attentionRowCount()).toBe(3);
     });
 
     it('updates the leading mark and spoken state together for a live session', () => {
@@ -963,10 +952,12 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(pending.querySelector('.v3-thread-status')?.classList.contains('cc-sr-only')).toBe(false);
       expect(pending.querySelector('.v3-thread-sub .v3-thread-project')?.textContent).toBe('Relay');
 
-      const time = done.querySelector<HTMLButtonElement>('.v3-thread-top .v3-thread-touch-more-btn')!;
-      expect(time.querySelector('time')?.getAttribute('datetime')).toBe(sessions[0]!.updatedAt);
+      const time = done.querySelector<HTMLTimeElement>('.v3-thread-time')!;
+      expect(time.getAttribute('datetime')).toBe(sessions[0]!.updatedAt);
       act(() => time.click());
-      expect(props.onSelectSession).not.toHaveBeenCalled();
+      expect(props.onSelectSession).toHaveBeenCalledTimes(1);
+      act(() => done.parentElement!.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
+      expect(props.onSelectSession).toHaveBeenCalledTimes(1);
       expect(document.body.querySelector('.v3-thread-action-sheet-title')?.textContent).toBe('合并前检查');
     });
 
@@ -991,12 +982,44 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(row.querySelector('.v3-thread-unread')).toBeTruthy();
       expect(row.querySelector('.v3-thread-status')?.textContent).toBe('失败');
       expect(row.querySelector('.v3-thread-project')?.textContent).toBe('Atlas');
-      act(() => row.querySelector<HTMLButtonElement>('.v3-thread-touch-more-btn')!.click());
+      act(() => row.parentElement!.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
       expect(document.body.querySelector('.v3-thread-action-sheet-title')?.textContent).toBe(item.title);
       const details = document.body.querySelector('.v3-thread-action-sheet-sub')!.textContent;
       expect(details).toContain('实现');
       expect(details).toContain('父任务 验收');
       expect(details).toContain('已合并 2 次重试');
+    });
+
+    it.each([false, true])('keeps the reading surface and explicit actions separate (touch: %s)', (touch) => {
+      mockViewport(touch ? 320 : 1280, 800, touch);
+      const { container, props } = renderSidebar();
+      const row = container.querySelector<HTMLElement>('.v3-thread-row')!;
+      expect(row.querySelector('button')).toBeNull();
+      expect(container.querySelector('.v3-thread-actions')).toBeNull();
+
+      for (const selector of ['.v3-thread-title', '.v3-thread-time', '.v3-thread-sub']) {
+        const content = row.querySelector<HTMLElement>(selector)!;
+        act(() => content.click());
+      }
+      expect(props.onSelectSession).toHaveBeenCalledTimes(3);
+      expect(props.onTogglePin).not.toHaveBeenCalled();
+      expect(props.onToggleSettle).not.toHaveBeenCalled();
+
+      const more = row.parentElement!.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!;
+      act(() => more.click());
+      expect(props.onSelectSession).toHaveBeenCalledTimes(3);
+      if (touch) {
+        expect(document.body.querySelector('.v3-thread-action-sheet-title')).toBeTruthy();
+      } else {
+        expect(more.getAttribute('aria-expanded')).toBe('true');
+        const actions = row.parentElement!.querySelector<HTMLElement>('.v3-thread-actions')!;
+        expect(actions.querySelector('button[aria-pressed]')).toBeTruthy();
+        expect(row.contains(actions)).toBe(false);
+        const key = dispatchKey(actions.querySelector('button')!, 'Escape');
+        expect(key.defaultPrevented).toBe(true);
+        expect(container.querySelector('.v3-thread-actions')).toBeNull();
+        expect(document.activeElement).toBe(more);
+      }
     });
 
     it.each([false, true])('identifies the owner of a same-titled restart and invokes only that task (touch: %s)', async (touch) => {
@@ -1010,15 +1033,16 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
         unifiedSessions, onRestartThread, hosts: [makeHost({ name: 'Build 02' })],
       });
       const row = container.querySelector<HTMLElement>('.v3-thread-row[aria-label*="Relay CLI"]')!;
-      const trigger = row.querySelector<HTMLButtonElement>(touch ? '.v3-thread-touch-more-btn' : '.v3-restart-chip')!;
+      const card = row.parentElement!;
+      const trigger = card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!;
       expect(trigger.getAttribute('aria-label')).toContain('Relay CLI');
+      act(() => trigger.click());
       if (touch) {
-        act(() => trigger.click());
         expect(document.body.querySelector('.v3-thread-action-sheet-sub')?.textContent).toContain('Relay CLI');
       }
       const action = touch
         ? document.body.querySelector<HTMLButtonElement>('.v3-thread-action-sheet-row[aria-label^="重启并恢复会话"]')!
-        : trigger;
+        : card.querySelector<HTMLButtonElement>('.v3-restart-chip')!;
       expect(action.getAttribute('aria-label')).toBe('重启并恢复会话「合并前检查」 · Relay CLI · Build 02');
       await act(async () => action.click());
       expect(onRestartThread).toHaveBeenCalledTimes(1);
@@ -1026,7 +1050,7 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(props.onSelectSession).not.toHaveBeenCalled();
     });
 
-    it('does not hijack Enter/Space on nested row buttons to onSelectSession and guards IME 229/isComposing on row keydown', () => {
+    it('isolates action button Enter/Space from row selection and guards IME 229/isComposing on row keydown', () => {
       mockViewport(1440, 900, false);
       const onSelectSession = vi.fn();
       const onTogglePin = vi.fn();
@@ -1040,13 +1064,15 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       const row = container.querySelector<HTMLElement>('.v3-thread-row')!;
       expect(row).toBeTruthy();
 
+      const card = row.parentElement!;
+      act(() => card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
       const actionButtons = Array.from(
-        row.querySelectorAll<HTMLButtonElement>('.v3-thread-actions > button, .v3-snooze-wrap > button'),
+        card.querySelectorAll<HTMLButtonElement>('.v3-thread-actions > button, .v3-snooze-wrap > button'),
       );
       expect(actionButtons).toHaveLength(5); // Details, Rename, Pin, Snooze, Settle
       expect(actionButtons[0].getAttribute('aria-label')).toContain('会话详情');
 
-      // Pressing Enter or Space on any nested action button must NOT hijack to onSelectSession
+      // Pressing Enter or Space on any action button must NOT hijack to onSelectSession
       for (const btn of actionButtons) {
         act(() => {
           btn.focus();
@@ -1058,9 +1084,9 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       }
       expect(onSelectSession).not.toHaveBeenCalled();
 
-      // Clicking nested Pin & Settle activates their own callbacks without selecting row
-      const pinBtn = row.querySelector<HTMLButtonElement>('button[aria-pressed]')!;
-      const settleBtn = row.querySelector<HTMLButtonElement>('button[aria-label*="结案会话"]')!;
+      // Clicking Pin & Settle activates their own callbacks without selecting row
+      const pinBtn = card.querySelector<HTMLButtonElement>('button[aria-pressed]')!;
+      const settleBtn = card.querySelector<HTMLButtonElement>('button[aria-label*="结案会话"]')!;
       act(() => {
         pinBtn.click();
         settleBtn.click();
@@ -1098,10 +1124,12 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       const titleSpan = row.querySelector<HTMLElement>('.v3-thread-title')!;
       expect(titleSpan.getAttribute('title')).toBe('Audit ARIA attributes');
 
-      const renameBtn = row.querySelector<HTMLButtonElement>('button[aria-label="重命名会话「Audit ARIA attributes」"]');
-      const pinBtn = row.querySelector<HTMLButtonElement>('button[aria-label="取消置顶会话「Audit ARIA attributes」"]');
-      const snoozeBtn = row.querySelector<HTMLButtonElement>('button[aria-label="延后提醒「Audit ARIA attributes」"]');
-      const settleBtn = row.querySelector<HTMLButtonElement>('button[aria-label="结案会话「Audit ARIA attributes」"]');
+      const card = row.parentElement!;
+      act(() => card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
+      const renameBtn = card.querySelector<HTMLButtonElement>('button[aria-label="重命名会话「Audit ARIA attributes」"]');
+      const pinBtn = card.querySelector<HTMLButtonElement>('button[aria-label="取消置顶会话「Audit ARIA attributes」"]');
+      const snoozeBtn = card.querySelector<HTMLButtonElement>('button[aria-label="延后提醒「Audit ARIA attributes」"]');
+      const settleBtn = card.querySelector<HTMLButtonElement>('button[aria-label="结案会话「Audit ARIA attributes」"]');
 
       expect(renameBtn).toBeTruthy();
       expect(pinBtn).toBeTruthy();
@@ -1111,8 +1139,8 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       expect(snoozeBtn!.getAttribute('aria-expanded')).toBe('false');
       expect(settleBtn).toBeTruthy();
 
-      // No button or element inside .v3-thread-row may have BOTH data-tip and title simultaneously
-      const rowInteractiveEls = Array.from(row.querySelectorAll<HTMLElement>('[data-tip], [title], button'));
+      // No button or element inside the card may have BOTH data-tip and title simultaneously
+      const rowInteractiveEls = Array.from(card.querySelectorAll<HTMLElement>('[data-tip], [title], button'));
       for (const el of rowInteractiveEls) {
         const hasTip = Boolean(el.getAttribute('data-tip'));
         const hasTitle = Boolean(el.getAttribute('title'));
@@ -1129,7 +1157,9 @@ describe('Round 1 Sidebar & Navigation Boundaries', () => {
       const { container } = renderSidebar();
 
       const row = container.querySelector<HTMLElement>('.v3-thread-row')!;
-      const snoozeBtn = row.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+      const card = row.parentElement!;
+      act(() => card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
+      const snoozeBtn = card.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
 
       // 1) Open portaled .v3-snooze-menu
       act(() => {

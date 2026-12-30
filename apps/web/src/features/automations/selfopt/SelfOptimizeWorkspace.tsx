@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
+import { ChevronDownIcon } from '../../../components/ui/icons';
 import { Badge, Banner, Button, StudioSelect } from '../../../components/ui/primitives';
 import {
   CHILD_DISMISSIBLE_POPOVER_SELECTOR,
@@ -42,6 +43,7 @@ import {
   type SelfOptBusyScopes,
   type SelfOptSubView,
 } from './types';
+import '../self-optimize-workspace.css';
 
 export interface SelfOptimizeWorkspaceProps {
   selfOptStatus: CcAgentSelfOptimizationStatus | null;
@@ -247,6 +249,8 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
   } = props;
 
   const [splitMenuOpen, setSplitMenuOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(false);
+  const [contextToggleFocused, setContextToggleFocused] = useState(false);
   const [splitMenuStyle, setSplitMenuStyle] = useState<CSSProperties | undefined>(undefined);
   const [bypassOnboarding, setBypassOnboarding] = useState(false);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
@@ -261,6 +265,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
   const focusPipelineTimerRef = useRef<number | null>(null);
   const tabIdPrefix = useId();
   const splitMenuId = `${tabIdPrefix}-split-menu`;
+  const contextId = `${tabIdPrefix}-context`;
 
   const isProvisioned = Boolean(selfOptStatus?.provisioned ?? residentStatus?.provisioned);
   const activeProjectId = selectedOptProjectId || selfOptStatus?.project?.id || null;
@@ -559,10 +564,16 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
   const cronExpr =
     selfOptStatus?.projectConfig?.cronExpr || projectAutomation?.cronExpr || '0 */6 * * *';
   const cronHint = formatCronHumanHint(cronExpr);
+  const isRunning = hasActiveOptRun || optTaskMeta?.status === 'running';
+  const contextStatus = hostOffline ? '离线只读'
+    : !isProvisioned ? '待初始化'
+    : isRunning ? '巡检运行中'
+    : optTaskMeta?.status === 'failed' ? '会话待恢复' : '在线待命';
+  const canRetryPoll = pollDegraded && hasActiveOptRun;
 
   if (isColdStart) {
     return (
-      <div ref={rootRef} className="cc-so-root">
+      <div ref={rootRef} className="cc-so-root cc-so-workspace">
         <SelfOptOnboardingCard
           projectName={projectName}
           hostName={hostName}
@@ -584,58 +595,66 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
   }
 
   return (
-    <div ref={rootRef} className="cc-so-root">
+    <div
+      ref={rootRef}
+      className="cc-so-root cc-so-workspace"
+      data-view={subView}
+      data-context-open={contextOpen}
+      data-has-review={pendingReviewRuns.length > 0}
+    >
       {/* Compact Context Bar */}
       <div className="cc-so-context-bar" data-testid="self-opt-context-bar">
         <div className="cc-so-context-top">
           <div className="cc-so-context-identity">
-            <div className="cc-so-context-title-row">
-              <strong style={{ fontSize: 14, color: 'var(--ink)' }}>
-                {isResidentProject
-                  ? optTaskMeta?.title ?? 'CC-AGENT 问题反馈与自优化管家'
-                  : `${projectName} 自优化控制台`}
-              </strong>
-              <Badge
-                tone={
-                  !isProvisioned
-                    ? 'amber'
-                    : hasActiveOptRun || optTaskMeta?.status === 'running'
-                      ? 'purple'
-                      : hostOffline || optTaskMeta?.status === 'failed'
-                        ? 'amber'
-                        : 'green'
-                }
-              >
-                {!isProvisioned
-                  ? '待初始化'
-                  : hasActiveOptRun || optTaskMeta?.status === 'running'
-                    ? '巡检修复运行中'
-                    : hostOffline
-                      ? '宿主机离线（只读）'
-                      : optTaskMeta?.status === 'failed'
-                        ? '上次唤醒异常（待自动恢复）'
-                        : '常驻在线待命'}
-              </Badge>
-              <Badge tone={isResidentProject ? 'blue' : 'default'}>
-                {isResidentProject ? 'System 2 · 构建于「自进化记忆底座」之上' : '通用项目隔离沙箱'}
-              </Badge>
-              {projectAutomation && (
-                <Badge tone={projectAutomation.enabled ? 'purple' : 'default'}>
-                  全局 {selfOptStatus?.auditDimensions?.length ?? 6} 维巡检 {cronExpr}
-                  {cronHint && cronHint !== cronExpr ? ` · ${cronHint}` : ''}
-                </Badge>
-              )}
-            </div>
-            <div className="cc-so-context-meta">
-              目标仓库：{projectName}
-              {showHostInMeta && hostName ? ` (${hostName})` : ''} · 模型：
-              <span className="mono">
-                {optTaskMeta?.channelName ? `${optTaskMeta.channelName} · ` : ''}
-                {boundOptHarness}/{boundOptModel} ({boundOptEffort})
+            <div className="cc-so-context-heading">
+              <h2>{projectName} 自优化</h2>
+              <span className="cc-so-context-signal" role="status" data-tone={hostOffline ? 'alert' : isRunning ? 'live' : undefined}>
+                {contextStatus}
               </span>
-              {projectAutomation?.lastRunAt
-                ? ` · 最近巡检：${formatDateTimeSafe(projectAutomation.lastRunAt)}`
-                : ' · 尚未执行首次定时巡检'}
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="cc-so-context-toggle"
+                aria-label="运行信息"
+                aria-controls={contextId}
+                aria-expanded={contextOpen}
+                data-escape-trap={contextOpen && contextToggleFocused ? 'true' : undefined}
+                onFocus={() => setContextToggleFocused(true)}
+                onBlur={() => setContextToggleFocused(false)}
+                onClick={() => setContextOpen((open) => !open)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Escape' || !contextOpen) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setContextOpen(false);
+                }}
+              >
+                <ChevronDownIcon size={14} />
+              </Button>
+            </div>
+            <div id={contextId} className="cc-so-context-details" hidden={!contextOpen}>
+              {optTaskMeta?.title && <div className="cc-so-context-meta">常驻会话：{optTaskMeta.title}</div>}
+              <div className="cc-so-context-meta">
+                {isResidentProject ? 'System 2 · 构建于「自进化记忆底座」之上' : '通用项目隔离沙箱'}
+                {projectAutomation && (
+                  <span>
+                    {' · '}全局 {selfOptStatus?.auditDimensions?.length ?? 6} 维巡检 {cronExpr}
+                    {cronHint && cronHint !== cronExpr ? ` · ${cronHint}` : ''}
+                  </span>
+                )}
+              </div>
+              <div className="cc-so-context-meta">
+                目标仓库：{projectName}
+                {showHostInMeta && hostName ? ` (${hostName})` : ''} · 模型：
+                <span className="mono">
+                  {optTaskMeta?.channelName ? `${optTaskMeta.channelName} · ` : ''}
+                  {boundOptHarness}/{boundOptModel} ({boundOptEffort})
+                </span>
+                {projectAutomation?.lastRunAt
+                  ? ` · 最近巡检：${formatDateTimeSafe(projectAutomation.lastRunAt)}`
+                  : ' · 尚未执行首次定时巡检'}
+              </div>
             </div>
           </div>
 
@@ -674,7 +693,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
                   }
                 }}
               >
-                {hasActiveOptRun ? '沙箱运行中 · 查看进度' : '一键启动巡检'}
+                {hasActiveOptRun ? '查看进度' : '启动巡检'}
               </Button>
               <Button
                 type="button"
@@ -688,7 +707,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
                 onKeyDown={handleSplitCaretKeyDown}
                 onClick={() => setSplitMenuOpen((v) => !v)}
               >
-                ▾
+                <ChevronDownIcon size={12} />
               </Button>
 
               {splitMenuOpen && (
@@ -809,27 +828,19 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
         )}
       </div>
 
-      {/* Honest Offline Host Banner */}
-      {hostOffline && (
-        <div data-testid="self-opt-offline-banner">
-          <Banner tone="amber">
-            宿主机 {hostName || '目标主机'} 当前离线：可只读查看已持久化快照 Diff、历史记录与项目规范；启动隔离沙箱与合入主分支已暂停保护，主机重连后自动恢复。
+      {(hostOffline || canRetryPoll) && (
+        <div data-testid={hostOffline ? 'self-opt-offline-banner' : 'self-opt-poll-banner'}>
+          <Banner
+            tone="amber"
+            action={canRetryPoll && (
+              <Button type="button" size="sm" onClick={props.onRetryPoll}>重试同步</Button>
+            )}
+          >
+            {hostOffline
+              ? `宿主机 ${hostName || '目标主机'} 离线，只读查看快照、历史和规范。主机重连后恢复执行。`
+              : '实时进度同步失败，当前流水线状态可能滞后。'}
           </Banner>
         </div>
-      )}
-
-      {/* Honest Polling Degraded Recovery Banner */}
-      {pollDegraded && hasActiveOptRun && (
-        <Banner
-          tone="amber"
-          action={
-            <Button type="button" size="sm" onClick={props.onRetryPoll}>
-              立即重试同步
-            </Button>
-          }
-        >
-          实时进度轮询连续失败，当前展示可能滞后，点击右侧立即重新拉取最新流水线状态。
-        </Banner>
       )}
 
       {/* Always-Top Action Inbox: Blocking Tool Approvals always visible; Full Review Proposals in overview & compact strip on other sub-views */}
@@ -881,12 +892,12 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
                   : ''}
               </Badge>
             )}
-            <strong style={{ fontSize: 12, color: 'var(--ink)' }}>
+            <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
               {activeRuns.length > 1
                 ? activeRuns.map((r) => r.featureNodeTitle || r.auditDimension).join(' / ')
                 : activeRun.featureNodeTitle || activeRun.auditDimension}
             </strong>
-            <code className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+            <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
               {activeRun.harness}/{activeRun.model}
             </code>
           </div>

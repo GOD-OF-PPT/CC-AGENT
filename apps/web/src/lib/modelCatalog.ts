@@ -1,5 +1,13 @@
 import type { CanonicalToolEventPayload, HarnessKind, ModelCatalogEntry } from '@cc-agent/protocol';
+import { createContext } from 'react';
 import type { ModelChannelItem, StoredHarnessCatalogItem } from './api';
+
+export interface ModelRefreshScope {
+  hostId?: string | null;
+  harness?: HarnessKind | null;
+}
+
+export const ModelRefreshScopeContext = createContext<readonly ModelRefreshScope[]>([]);
 
 export const EMERGENCY_BASELINES: Record<HarnessKind, { model: string; effort: string }> = {
   codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
@@ -111,6 +119,77 @@ function pickPreferredEffort(efforts: string[], preferred = 'high'): string {
   if (efforts.includes('high')) return 'high';
   if (efforts.includes('medium')) return 'medium';
   return efforts[efforts.length - 1] ?? preferred;
+}
+
+const EFFORT_RANK: Record<string, number> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  med: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+};
+
+function normalizeEffortToken(raw: string | undefined | null): string {
+  const token = (raw ?? '').trim().toLowerCase();
+  if (!token) return '';
+  return token === 'med' ? 'medium' : token;
+}
+
+/**
+ * Semantically clamps a requested reasoning effort to the nearest tier supported by the target
+ * model, keeping cross-harness switches (e.g. xhigh <-> max, none <-> off) lossless and valid.
+ */
+export function clampEffortForModel(
+  requestedEffort: string | undefined | null,
+  supportedEfforts: readonly string[] | undefined | null,
+  fallbackDefault?: string,
+): string {
+  const reqNorm = normalizeEffortToken(requestedEffort);
+  const defNorm = normalizeEffortToken(fallbackDefault) || 'high';
+  const cleanSupported = Array.isArray(supportedEfforts)
+    ? supportedEfforts.map((e) => String(e).trim()).filter(Boolean)
+    : [];
+
+  if (cleanSupported.length === 0) {
+    return reqNorm || defNorm;
+  }
+
+  const target = reqNorm || defNorm;
+  const exact = cleanSupported.find((e) => normalizeEffortToken(e) === target);
+  if (exact) return exact;
+
+  const targetRank = EFFORT_RANK[target];
+  if (targetRank === undefined) {
+    const defMatch = cleanSupported.find((e) => normalizeEffortToken(e) === defNorm);
+    return defMatch ?? cleanSupported[0]!;
+  }
+
+  let best = cleanSupported[0]!;
+  let bestDist = Number.POSITIVE_INFINITY;
+  let bestRank = EFFORT_RANK[normalizeEffortToken(best)] ?? 3;
+
+  for (const cand of cleanSupported) {
+    const candRank = EFFORT_RANK[normalizeEffortToken(cand)];
+    if (candRank === undefined) continue;
+    const dist = Math.abs(candRank - targetRank);
+    // On tie, prefer the higher tier (e.g. `xhigh` -> `max` over `high` when `['low','medium','high','max']`)
+    // except when the user explicitly asked for `off`/`none` (prefer the lowest available tier).
+    const preferCand =
+      dist < bestDist ||
+      (dist === bestDist && (targetRank === 0 ? candRank < bestRank : candRank > bestRank));
+    if (preferCand) {
+      best = cand;
+      bestDist = dist;
+      bestRank = candRank;
+    }
+  }
+
+  return best;
 }
 
 function matchCatalogEntryById(
@@ -800,6 +879,84 @@ export function isLegacyBootstrapNoise(msg: { role?: string; text?: string; imag
  * never falls back to raw `JSON.stringify(p)` dumps.
  * Returns null for non-tool Codex items like `userMessage` or `agentMessage`.
  */
+function humanizeClientToolSummaryAndCategory(params: {
+  lowName: string;
+  rawCategory: string;
+  rawSummary: string;
+  command?: string;
+  filePath?: string;
+}): { category: string; summary: string } {
+  const { lowName, rawCategory, rawSummary, command, filePath } = params;
+  if (lowName === 'update_focus') {
+    return { category: 'phase', summary: rawSummary };
+  }
+  if (lowName === 'schedule' || (lowName === 'manage_task' && rawCategory === 'other')) {
+    return {
+      category: 'wait',
+      summary: rawSummary.trim().toLowerCase() === 'schedule' ? '已设置定时唤醒' : rawSummary,
+    };
+  }
+  if (lowName === 'view_image') {
+    const base = filePath ? filePath.replace(/\\/g, '/').split('/').pop() || filePath : '';
+    return {
+      category: 'read',
+      summary: base ? `查看图片 · ${base}` : '查看图片',
+    };
+  }
+  if (lowName === 'write_stdin') {
+    return {
+      category: 'wait',
+      summary: rawSummary && rawSummary.toLowerCase() !== 'write_stdin' ? rawSummary : '等待终端命令输出',
+    };
+  }
+  if (
+    lowName === 'tool_search' ||
+    lowName === 'toolsearch' ||
+    /\bALL_TOOLS\b|\btool_search\b|\bToolSearch\b/.test(rawSummary) ||
+    (command && /\bALL_TOOLS\b|\btool_search\b|\bToolSearch\b/.test(command))
+  ) {
+    return {
+      category: 'search',
+      summary: '检索可用工具',
+    };
+  }
+
+  // Strip verbose `/.../rtk proxy ` wrappers & multiline Python/Node heredocs on historical rows
+  const cmdSource = (command || rawSummary || '').trim();
+  const rtkCleaned = cmdSource.replace(/^(?:\S*\/)?rtk\s+proxy\s+/i, '').trim();
+  if (rtkCleaned && /<<['"]?[A-Za-z0-9_]+['"]?/.test(rtkCleaned)) {
+    const firstToken = (rtkCleaned.split(/\s+/)[0] || '').replace(/^.*\//, '').toLowerCase();
+    if (firstToken.startsWith('python') || /python3?\s+-\s*<</.test(rtkCleaned)) {
+      return { category: 'command', summary: '执行 Python 内联脚本' };
+    }
+    if (firstToken === 'node' || firstToken === 'tsx' || /node\s+-\s*<</.test(rtkCleaned)) {
+      return { category: 'command', summary: '执行 Node.js 内联脚本' };
+    }
+  }
+  if (rtkCleaned !== cmdSource && rawSummary.includes('rtk proxy')) {
+    const singleLine = rtkCleaned.replace(/\s+/g, ' ');
+    return {
+      category: rawCategory === 'other' ? 'command' : rawCategory,
+      summary: singleLine.length > 140 ? `${singleLine.slice(0, 140)}…` : singleLine,
+    };
+  }
+
+  // Historical bare Codex V8 JS REPL `exec` tool entries without `exec_command`
+  if (lowName === 'exec' && rawSummary.trim().toLowerCase() === 'exec') {
+    if (filePath) {
+      const base = filePath.replace(/\\/g, '/').split('/').pop() || filePath;
+      const isImg = /\.(?:png|jpe?g|webp|gif|svg|bmp)$/i.test(base);
+      return {
+        category: 'read',
+        summary: isImg ? `查看图片 · ${base}` : `处理文件 · ${base}`,
+      };
+    }
+    return { category: 'command', summary: '执行内置 JS 脚本' };
+  }
+
+  return { category: rawCategory, summary: rawSummary };
+}
+
 export function normalizeLiveToolEvent(
   eventType: string,
   rawPayload: Record<string, unknown>,
@@ -808,16 +965,16 @@ export function normalizeLiveToolEvent(
   if (typeof rawPayload.toolName === 'string' && typeof rawPayload.summary === 'string') {
     const lowName = rawPayload.toolName.trim().toLowerCase().replace(/^default_api:/, '');
     const rawCat = typeof rawPayload.category === 'string' ? rawPayload.category : 'other';
-    const normalizedCat =
-      lowName === 'update_focus'
-        ? 'phase'
-        : lowName === 'schedule' || (lowName === 'manage_task' && rawCat === 'other')
-          ? 'wait'
-          : rawCat;
-    const normalizedSummary =
-      lowName === 'schedule' && rawPayload.summary.trim().toLowerCase() === 'schedule'
-        ? '已设置定时唤醒'
-        : rawPayload.summary;
+    const cmdVal = typeof rawPayload.command === 'string' ? rawPayload.command : undefined;
+    const fpVal = typeof rawPayload.filePath === 'string' ? rawPayload.filePath : undefined;
+    const { category: normalizedCat, summary: normalizedSummary } =
+      humanizeClientToolSummaryAndCategory({
+        lowName,
+        rawCategory: rawCat,
+        rawSummary: rawPayload.summary,
+        command: cmdVal,
+        filePath: fpVal,
+      });
     return {
       toolName: rawPayload.toolName,
       category: normalizedCat,

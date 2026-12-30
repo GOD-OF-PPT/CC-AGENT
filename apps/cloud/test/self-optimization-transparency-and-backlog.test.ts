@@ -267,6 +267,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
                 os: 'windows',
                 arch: 'amd64',
                 version: '0.4.31',
+                lastSeq: 0,
                 capabilities: [
                   'skills.catalog',
                   'learning.write',
@@ -285,6 +286,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           const frame = JSON.parse(raw.toString()) as WSFrame;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'session.start' || frame.type === 'session.send') {
@@ -453,8 +458,8 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
                   {
                     ok: true,
                     data:
-                      p.action === 'merge'
-                        ? { action: 'merge', mergedHead: mockMergedSha, commitSha: mockMergedSha }
+                      p.action === 'merge' || p.action === 'guarded_merge'
+                        ? { action: 'merge', mergedHead: mockMergedSha, commitSha: mockMergedSha, cleaned: true }
                         : { action: 'discard', cleaned: true },
                   },
                   { id: frame.id },
@@ -574,7 +579,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             hostId,
             taskId: discStart.data.run.candidateTaskId,
             sessionId: discStart.data.run.sessionId,
-            seq: 101,
+            seq: 1,
             eventType: 'message',
             payload: {
               role: 'assistant',
@@ -589,7 +594,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             hostId,
             taskId: discStart.data.run.candidateTaskId,
             sessionId: discStart.data.run.sessionId,
-            seq: 102,
+            seq: 2,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -663,7 +668,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             hostId,
             taskId: testOnlyUiRun.data.run.candidateTaskId,
             sessionId: testOnlyUiRun.data.run.sessionId,
-            seq: 201,
+            seq: 3,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -720,7 +725,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             hostId,
             taskId: realUiRun.data.run.candidateTaskId,
             sessionId: realUiRun.data.run.sessionId,
-            seq: 301,
+            seq: 4,
             eventType: 'message',
             payload: {
               role: 'assistant',
@@ -749,7 +754,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             hostId,
             taskId: realUiRun.data.run.candidateTaskId,
             sessionId: realUiRun.data.run.sessionId,
-            seq: 302,
+            seq: 5,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -822,7 +827,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             hostId,
             taskId: cloudRun.data.run.candidateTaskId,
             sessionId: cloudRun.data.run.sessionId,
-            seq: 401,
+            seq: 6,
             eventType: 'message',
             payload: { role: 'assistant', text: '为 HostHub 增加重放队列背压上限 MAX_REPLAY_QUEUE' },
           }),
@@ -834,7 +839,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
             hostId,
             taskId: cloudRun.data.run.candidateTaskId,
             sessionId: cloudRun.data.run.sessionId,
-            seq: 402,
+            seq: 7,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1022,6 +1027,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
                 os: 'darwin',
                 arch: 'arm64',
                 version: '0.4.34',
+                lastSeq: 0,
                 capabilities: ['git.worktree.verify', 'session.release_lock'],
                 clis: [
                   { kind: 'codex', installed: true, credentialPresent: true },
@@ -1036,6 +1042,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           const frame = JSON.parse(raw.toString()) as WSFrame;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'git.worktree.create') {
@@ -1063,7 +1073,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           if (frame.type === 'git.worktree.finish') {
             ws.send(
               JSON.stringify(
-                createWSFrame('git.response', { ok: true, data: { action: 'discard' } }, { id: frame.id }),
+                createWSFrame('git.response', { ok: true, data: { action: 'discard', cleaned: true } }, { id: frame.id }),
               ),
             );
             return;
@@ -1308,7 +1318,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
         method: 'POST',
         body: { labelHint: 'BATCH-HOST' },
       });
-      const exchanged = await apiJson<{ hostId: string }>('/api/hosts/pair', {
+      const exchanged = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
         method: 'POST',
         body: {
           code: pair.data.code,
@@ -1320,15 +1330,69 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
         },
       });
       const hostId = exchanged.data.hostId;
+      const deviceToken = exchanged.data.deviceToken;
 
-      const projARes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'RepoA', repoPath: '/repos/repo-a', defaultBranch: 'main' },
-      });
-      const projBRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'RepoB', repoPath: '/repos/repo-b', defaultBranch: 'main' },
-      });
+      // Connect a minimal online mock host just to register RepoA & RepoB via POST /api/projects,
+      // then disconnect so subsequent learning batch-action tests offlinePendingCount honestly.
+      let projARes: { status: number; data: { id: string } };
+      let projBRes: { status: number; data: { id: string } };
+      {
+        let setupWs: WebSocket | null = null;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+              headers: { authorization: `Bearer ${deviceToken}` },
+            });
+            setupWs = ws;
+            ws.on('open', () => {
+              ws.send(
+                JSON.stringify(
+                  createWSFrame('host.hello', {
+                    hostId,
+                    name: 'BATCH-HOST',
+                    os: 'darwin',
+                    arch: 'arm64',
+                    version: '0.4.35',
+                    capabilities: [],
+                    clis: [],
+                  }),
+                ),
+              );
+            });
+            ws.on('error', reject);
+            ws.on('message', (raw) => {
+              const frame = JSON.parse(raw.toString()) as WSFrame;
+              if (frame.type === 'cloud.welcome') {
+                resolve();
+                return;
+              }
+              if (frame.type === 'git.worktree.files') {
+                ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+                return;
+              }
+            });
+          });
+          projARes = await apiJson<{ id: string }>('/api/projects', {
+            method: 'POST',
+            body: { hostId, name: 'RepoA', repoPath: '/repos/repo-a', defaultBranch: 'main' },
+          });
+          projBRes = await apiJson<{ id: string }>('/api/projects', {
+            method: 'POST',
+            body: { hostId, name: 'RepoB', repoPath: '/repos/repo-b', defaultBranch: 'main' },
+          });
+        } finally {
+          if (setupWs && setupWs.readyState === WebSocket.OPEN) {
+            setupWs.close();
+          }
+        }
+        for (let i = 0; i < 40; i++) {
+          const h = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+          if (!h.data.items.find((x) => x.id === hostId)?.online) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      expect(projARes.status).toBe(201);
+      expect(projBRes.status).toBe(201);
       const projA = projARes.data.id;
       const projB = projBRes.data.id;
 
@@ -1592,15 +1656,65 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       const hostId = exchanged.data.hostId;
       const deviceToken = exchanged.data.deviceToken;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: {
-          hostId,
-          name: 'DrainRepo',
-          repoPath: '/repos/drain-repo',
-          defaultBranch: 'main',
-        },
-      });
+      // Register DrainRepo with an online mock host, then disconnect before testing offline delegation
+      let projRes: { status: number; data: { id: string } };
+      {
+        let setupWs: WebSocket | null = null;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+              headers: { authorization: `Bearer ${deviceToken}` },
+            });
+            setupWs = ws;
+            ws.on('open', () => {
+              ws.send(
+                JSON.stringify(
+                  createWSFrame('host.hello', {
+                    hostId,
+                    name: 'DRAIN-HOST',
+                    os: 'darwin',
+                    arch: 'arm64',
+                    version: '0.4.36',
+                    capabilities: ['git.worktree.verify'],
+                    clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
+                  }),
+                ),
+              );
+            });
+            ws.on('error', reject);
+            ws.on('message', (raw) => {
+              const frame = JSON.parse(raw.toString()) as WSFrame;
+              if (frame.type === 'cloud.welcome') {
+                resolve();
+                return;
+              }
+              if (frame.type === 'git.worktree.files') {
+                ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+                return;
+              }
+            });
+          });
+          projRes = await apiJson<{ id: string }>('/api/projects', {
+            method: 'POST',
+            body: {
+              hostId,
+              name: 'DrainRepo',
+              repoPath: '/repos/drain-repo',
+              defaultBranch: 'main',
+            },
+          });
+        } finally {
+          if (setupWs && setupWs.readyState === WebSocket.OPEN) {
+            setupWs.close();
+          }
+        }
+        for (let i = 0; i < 40; i++) {
+          const h = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+          if (!h.data.items.find((x) => x.id === hostId)?.online) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+      expect(projRes.status).toBe(201);
       const projectId = projRes.data.id;
 
       // Configure legacy_single_agent + auto_merge_low_risk for fast deterministic settlement
@@ -1705,6 +1819,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           const frame = JSON.parse(raw.toString()) as WSFrame<Record<string, unknown>>;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'session.start' || frame.type === 'session.send') {
@@ -1822,7 +1940,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { mergedHead: `sha_drain_${wtCounter}` } },
+                  { ok: true, data: { mergedHead: `sha_drain_${wtCounter}`, cleaned: true } },
                   { id: frame.id },
                 ),
               ),
@@ -2032,43 +2150,7 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       const hostId = exchanged.data.hostId;
       const deviceToken = exchanged.data.deviceToken;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'cc-agent', repoPath: '/tmp/repos/cc-agent' },
-      });
-      const projectId = projRes.data.id;
-
-      // Create daily 00:30 parallel backlog drain schedule
-      const created = await apiJson<{ id: string; mode: string; cronExpr: string; prompt: string }>(
-        '/api/automations',
-        {
-          method: 'POST',
-          body: {
-            projectId,
-            mode: 'backlog_drain',
-            name: '每日凌晨并发修复功能树与问题池全部待修',
-            cronExpr: '30 0 * * *',
-            timezone: 'Asia/Shanghai',
-            drainMode: 'parallel',
-            maxConcurrency: 2,
-            offlinePolicy: 'queue',
-          },
-        },
-      );
-      expect(created.status).toBe(201);
-      expect(created.data.mode).toBe('backlog_drain');
-      expect(created.data.cronExpr).toBe('30 0 * * *');
-      expect(created.data.prompt).toContain('[drain:parallel:2]');
-
-      // GET /api/automations enriches drainMode & maxConcurrency
-      const listRes = await apiJson<{
-        items: Array<{ id: string; mode: string; drainMode?: string; maxConcurrency?: number }>;
-      }>('/api/automations');
-      const listed = listRes.data.items.find((a) => a.id === created.data.id);
-      expect(listed?.drainMode).toBe('parallel');
-      expect(listed?.maxConcurrency).toBe(2);
-
-      // Connect online mock host
+      // Connect online mock host before POST /api/projects
       await new Promise<void>((resolve, reject) => {
         const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
           headers: { authorization: `Bearer ${deviceToken}` },
@@ -2094,6 +2176,10 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           const frame = JSON.parse(raw.toString()) as WSFrame;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'git.worktree.create') {
@@ -2139,6 +2225,43 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
           }
         });
       });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'cc-agent', repoPath: '/tmp/repos/cc-agent' },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+
+      // Create daily 00:30 parallel backlog drain schedule
+      const created = await apiJson<{ id: string; mode: string; cronExpr: string; prompt: string }>(
+        '/api/automations',
+        {
+          method: 'POST',
+          body: {
+            projectId,
+            mode: 'backlog_drain',
+            name: '每日凌晨并发修复功能树与问题池全部待修',
+            cronExpr: '30 0 * * *',
+            timezone: 'Asia/Shanghai',
+            drainMode: 'parallel',
+            maxConcurrency: 2,
+            offlinePolicy: 'queue',
+          },
+        },
+      );
+      expect(created.status).toBe(201);
+      expect(created.data.mode).toBe('backlog_drain');
+      expect(created.data.cronExpr).toBe('30 0 * * *');
+      expect(created.data.prompt).toContain('[drain:parallel:2]');
+
+      // GET /api/automations enriches drainMode & maxConcurrency
+      const listRes = await apiJson<{
+        items: Array<{ id: string; mode: string; drainMode?: string; maxConcurrency?: number }>;
+      }>('/api/automations');
+      const listed = listRes.data.items.find((a) => a.id === created.data.id);
+      expect(listed?.drainMode).toBe('parallel');
+      expect(listed?.maxConcurrency).toBe(2);
 
       // 1. Trigger when backlog is empty -> graceful skipped_empty (NOT failed)
       const emptyTrig = await apiJson<{ status: string }>(
@@ -2251,6 +2374,240 @@ describe('Self-Optimization Transparency, Findings Backlog & Visible UI/UX Dual-
       if (hostWs && hostWs.readyState === WebSocket.OPEN) {
         hostWs.close();
       }
+      await server.close();
+    }
+  }, 30_000);
+
+  it('reconciles orphaned in_progress findings on zero-active-run load, separates activeInProgress vs pendingReview, sorts open above pendingReview, and discards review_ready runs even if candidateTask was removed', async () => {
+    const server: RunningCloudServer = await startCloudServer({
+      port: 0,
+      databaseUrl: 'pglite://memory',
+      sessionSecret: 'test-orphan-reconcile-secret-32c!!',
+      bootstrapToken: 'test-orphan-reconcile-boot',
+      publicOrigin: 'http://localhost:5173',
+      enableAutoResidentBootstrap: false,
+    });
+
+    let sessionCookie = '';
+    let csrfToken = '';
+    const apiJson = async <T>(
+      pathname: string,
+      opts: { method?: string; body?: unknown } = {},
+    ): Promise<{ status: number; data: T; setCookie: string | null }> => {
+      const headers: Record<string, string> = {};
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      if (sessionCookie) headers.cookie = sessionCookie;
+      if (csrfToken && opts.method && !['GET', 'HEAD'].includes(opts.method)) {
+        headers['x-csrf-token'] = csrfToken;
+      }
+      const res = await fetch(`${server.url}${pathname}`, {
+        method: opts.method ?? 'GET',
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+      const text = await res.text();
+      return {
+        status: res.status,
+        data: (text ? JSON.parse(text) : null) as T,
+        setCookie: res.headers.get('set-cookie'),
+      };
+    };
+
+    try {
+      const startRes = await apiJson<{ userId: string; totpSecret: string }>(
+        '/api/auth/bootstrap/start',
+        {
+          method: 'POST',
+          body: { bootstrapToken: 'test-orphan-reconcile-boot', username: 'admin', displayName: 'Admin' },
+        },
+      );
+      const comp = await apiJson<{ csrfToken: string }>('/api/auth/bootstrap/complete', {
+        method: 'POST',
+        body: {
+          bootstrapToken: 'test-orphan-reconcile-boot',
+          userId: startRes.data.userId,
+          username: 'admin',
+          displayName: 'Admin',
+          totpSecret: startRes.data.totpSecret,
+          totpCode: generateTotpCode(startRes.data.totpSecret),
+        },
+      });
+      sessionCookie = extractCookie(comp.setCookie, 'cc_session') ?? '';
+      csrfToken = comp.data.csrfToken;
+
+      const pair = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'ORPHAN-HOST' },
+      });
+      const exchanged = await apiJson<{ hostId: string }>('/api/hosts/pair', {
+        method: 'POST',
+        body: {
+          code: pair.data.code,
+          name: 'ORPHAN-HOST',
+          os: 'darwin',
+          arch: 'arm64',
+          version: '0.4.36',
+          defaultCloneRoot: '/tmp/repos',
+        },
+      });
+      const hostId = exchanged.data.hostId;
+
+      const {
+        projects: projectsTable,
+        projectOptimizationFindings: pofTable,
+        projectOptimizationRuns: porTable,
+      } = await import('../src/db/schema.js');
+
+      const projectId = 'prj_orphan_reconcile_1';
+      await server.dbHandle.db.insert(projectsTable).values({
+        id: projectId,
+        hostId,
+        name: 'CC-AGENT',
+        repoPath: '/tmp/repos/CC-AGENT',
+        defaultBranch: 'main',
+      });
+      const repoKey = canonicalProjectRepoKey({
+        name: 'CC-AGENT',
+        repoPath: '/tmp/repos/CC-AGENT',
+      });
+
+      // Insert 1 review_ready run (with ON DELETE SET NULL candidateTaskId = null) and 1 settled gate_failed run (zero running/verifying runs!)
+      await server.dbHandle.db.insert(porTable).values([
+        {
+          id: 'por_review_hold_1',
+          projectId,
+          hostId,
+          candidateTaskId: null,
+          auditDimension: 'ui-ux',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'review_ready',
+          disposalPolicy: 'review_card',
+          touchedFilesCount: 2,
+          additions: 30,
+          deletions: 4,
+          gateReportJson: {},
+          summary: '大合并保留待审',
+        },
+        {
+          id: 'por_failed_done_1',
+          projectId,
+          hostId,
+          auditDimension: 'cloud-reliability',
+          harness: 'codex',
+          model: 'gpt-5.4',
+          status: 'gate_failed',
+          disposalPolicy: 'review_card',
+          touchedFilesCount: 0,
+          additions: 0,
+          deletions: 0,
+          gateReportJson: {},
+          summary: '历史已失败',
+        },
+      ]);
+
+      await server.dbHandle.db.insert(pofTable).values([
+        // Legitimately claimed by review_ready run
+        {
+          id: 'pof_pending_rev',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_pending_rev',
+          auditDimension: 'ui-ux',
+          surface: 'ui_ux',
+          disposalTrack: 'ui_review_card',
+          severity: 'high',
+          title: '提案已修复待审问题',
+          description: 'desc',
+          evidence: 'ev',
+          filePathsJson: ['apps/web/src/App.tsx'],
+          status: 'in_progress',
+          claimedRunId: 'por_review_hold_1',
+          attemptCount: 1,
+        },
+        // Orphaned #1: claimedRunId points to already settled gate_failed run
+        {
+          id: 'pof_orphan_settled',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_orphan_settled',
+          auditDimension: 'cloud-reliability',
+          surface: 'cloud',
+          disposalTrack: 'auto_fix',
+          severity: 'high',
+          title: '滞留在已结束运行上的孤儿问题',
+          description: 'desc',
+          evidence: 'ev',
+          filePathsJson: ['apps/cloud/src/server.ts'],
+          status: 'in_progress',
+          claimedRunId: 'por_failed_done_1',
+          attemptCount: 2,
+        },
+        // Orphaned #2: claimedRunId is null
+        {
+          id: 'pof_orphan_null',
+          projectId,
+          canonicalRepoKey: repoKey,
+          fingerprint: 'fp_orphan_null',
+          auditDimension: 'cloud-reliability',
+          surface: 'cloud',
+          disposalTrack: 'auto_fix',
+          severity: 'medium',
+          title: '无认领运行 ID 的孤儿问题',
+          description: 'desc',
+          evidence: 'ev',
+          filePathsJson: ['apps/cloud/src/index.ts'],
+          status: 'in_progress',
+          claimedRunId: null,
+          attemptCount: 1,
+        },
+      ]);
+
+      // Calling optimizer endpoint triggers reconcileStaleRuns -> heals both orphaned findings even with 0 active runs!
+      const optRes = await apiJson<{
+        findings: Array<{ id: string; status: string; attemptCount: number; claimedRunId: string | null }>;
+        findingsSummary: {
+          open: number;
+          inProgress: number;
+          activeInProgress?: number;
+          pendingReview?: number;
+        };
+      }>(`/api/learnings/projects/${projectId}/optimizer`);
+      expect(optRes.status).toBe(200);
+      expect(optRes.data.findingsSummary.open).toBe(2);
+      expect(optRes.data.findingsSummary.inProgress).toBe(1);
+      expect(optRes.data.findingsSummary.activeInProgress).toBe(0);
+      expect(optRes.data.findingsSummary.pendingReview).toBe(1);
+
+      // Actionable `open` findings MUST sort ahead of `review_ready`-locked findings!
+      expect(optRes.data.findings.map((f) => f.id)).toEqual([
+        'pof_orphan_settled',
+        'pof_orphan_null',
+        'pof_pending_rev',
+      ]);
+      expect(optRes.data.findings[0]?.status).toBe('open');
+      expect(optRes.data.findings[0]?.attemptCount).toBe(1);
+      expect(optRes.data.findings[1]?.status).toBe('open');
+      expect(optRes.data.findings[1]?.attemptCount).toBe(0);
+      expect(optRes.data.findings[2]?.status).toBe('in_progress');
+
+      // Discarding a review_ready run whose candidateTask was already deleted still succeeds & releases its findings!
+      const discardRes = await apiJson<{ run: { status: string } }>(
+        '/api/learnings/optimization-runs/por_review_hold_1/dispose',
+        { method: 'POST', body: { action: 'discard' } },
+      );
+      expect(discardRes.status).toBe(200);
+      expect(discardRes.data.run.status).toBe('discarded');
+
+      const afterDiscard = await apiJson<{
+        items: Array<{ id: string; status: string }>;
+        summary: { open: number; inProgress: number; activeInProgress?: number; pendingReview?: number };
+      }>(`/api/learnings/projects/${projectId}/findings`);
+      expect(afterDiscard.data.summary.open).toBe(3);
+      expect(afterDiscard.data.summary.inProgress).toBe(0);
+      expect(afterDiscard.data.summary.activeInProgress).toBe(0);
+      expect(afterDiscard.data.summary.pendingReview).toBe(0);
+    } finally {
       await server.close();
     }
   }, 30_000);

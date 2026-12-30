@@ -470,7 +470,7 @@ describe('Multi-Dimensional Token Usage Analytics (Ledger, Dual-Track Cost, Delt
               JSON.stringify(
                 createWSFrame(
                   frame.type.startsWith('session.') ? 'session.response' : 'git.response',
-                  { ok: true, data: {} },
+                  { ok: true, data: frame.type === 'git.worktree.files' ? [] : {} },
                   { id: frame.id },
                 ),
               ),

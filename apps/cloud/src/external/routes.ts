@@ -19,7 +19,7 @@ import {
   type WriteHandoffCommand,
   type WSFrame,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, isNotNull, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, isNull, ne } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -54,6 +54,7 @@ import {
   sessions,
   tasks,
   type HarnessThreadAnchor,
+  type ProjectRow,
   type TaskRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
@@ -71,6 +72,7 @@ import {
   inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
+  resolveScopedWorkspaceDirectory,
   resolveWorkspaceFileTargets,
   WorkspaceFileNotFoundError,
   WorkspacePathForbiddenError,
@@ -122,7 +124,7 @@ const DEFAULT_CHUNK_READ_BYTES = 1536 * 1024;
 const OLD_HOST_MAX_READ_BYTES = 2 * 1024 * 1024;
 const TRANSCRIPT_CACHE_MAX_ENTRIES = 32;
 const TRANSCRIPT_CACHE_TTL_MS = 5 * 60 * 1000;
-const MAX_EMPTY_CHUNK_HOPS = 8;
+const MAX_EMPTY_CHUNK_HOPS = 32;
 const CACHED_OFFLINE_MESSAGE_CAP = 60;
 const POLL_SCHEDULER_TICK_MS = 15_000;
 const ACTIVE_HOST_POLL_INTERVAL_MS = 15_000;
@@ -727,6 +729,14 @@ export function matchProjectForCwd<T extends { id: string; name: string; repoPat
   return undefined;
 }
 
+function resolveTakeoverDirectory(cwd: string, project: ProjectRow, hostTasks: TaskRow[]): string {
+  const worktreeRoots = hostTasks
+    .filter((task) => task.projectId === project.id && task.hostId === project.hostId &&
+      task.mode === 'worktree' && task.status !== 'cancelled')
+    .map((task) => task.worktreePath);
+  return resolveScopedWorkspaceDirectory(cwd, project.repoPath, worktreeRoots);
+}
+
 export function normalizePathKey(rawPath: string, isWin: boolean): string {
   let s = rawPath.trim().replace(/\\/g, '/');
   if (s.length > 1) {
@@ -901,6 +911,79 @@ export class TakeoverConflictError extends Error {
   }
 }
 
+export type WorkspaceDiscoveryErrorCode =
+  | 'host_not_found'
+  | 'host_revoked'
+  | 'host_offline'
+  | 'scan_timeout'
+  | 'scan_failed';
+
+export type WorkspaceDiscoveryErrorStatus = 404 | 502 | 503 | 504;
+
+const WORKSPACE_DISCOVERY_STATUS: Record<WorkspaceDiscoveryErrorCode, WorkspaceDiscoveryErrorStatus> = {
+  host_not_found: 404,
+  host_revoked: 404,
+  host_offline: 503,
+  scan_timeout: 504,
+  scan_failed: 502,
+};
+
+export class WorkspaceDiscoveryError extends Error {
+  readonly code: WorkspaceDiscoveryErrorCode;
+  readonly status: WorkspaceDiscoveryErrorStatus;
+  readonly retryable: boolean;
+  readonly hostId?: string;
+
+  constructor(
+    code: WorkspaceDiscoveryErrorCode,
+    message: string,
+    opts?: { hostId?: string; retryable?: boolean; status?: WorkspaceDiscoveryErrorStatus },
+  ) {
+    super(message);
+    this.name = 'WorkspaceDiscoveryError';
+    this.code = code;
+    this.status = opts?.status ?? WORKSPACE_DISCOVERY_STATUS[code];
+    this.retryable = opts?.retryable ?? (code !== 'host_not_found' && code !== 'host_revoked');
+    this.hostId = opts?.hostId;
+  }
+}
+
+export interface HostSyncFailure {
+  hostId: string;
+  hostName: string | null;
+  code: WorkspaceDiscoveryErrorCode;
+  error: string;
+  status: WorkspaceDiscoveryErrorStatus;
+  retryable: boolean;
+}
+
+export interface SyncAllOnlineHostsResult {
+  ok: boolean;
+  syncedHosts: number;
+  totalDiscovered: number;
+  projectsDiscovered: number;
+  error?: string;
+  code?: WorkspaceDiscoveryErrorCode;
+  status?: WorkspaceDiscoveryErrorStatus;
+  retryable?: boolean;
+  failures?: HostSyncFailure[];
+}
+
+function hostSyncFailureOf(
+  err: WorkspaceDiscoveryError,
+  fallbackHostId?: string,
+  hostName?: string | null,
+): HostSyncFailure {
+  return {
+    hostId: err.hostId ?? fallbackHostId ?? '',
+    hostName: hostName ?? null,
+    code: err.code,
+    error: err.message,
+    status: err.status,
+    retryable: err.retryable,
+  };
+}
+
 export class ExternalSessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -1057,12 +1140,6 @@ export class ExternalSessionService {
     const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, task.hostId)).limit(1);
     if (!hostRow) return 0;
 
-    const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
-      maxBytes: 262_144,
-      skipSidecar: true,
-    }).catch(() => null);
-    if (!readRes || readRes.parsed.messages.length === 0) return 0;
-
     const existingEvents = await this.db
       .select({
         eventType: hostEvents.eventType,
@@ -1099,7 +1176,43 @@ export class ExternalSessionService {
       }
     }
 
-    const toInsert = readRes.parsed.messages.filter((m) => {
+    // Adaptive backward chunk read: if a single local Codex Desktop turn wrote >512KiB of tool output,
+    // hop backwards up to 4 chunks so the user's opening prompt at the start of that turn is never cut off.
+    const collectedMessages: ExternalPreviewMessage[] = [];
+    let curEndOffset: number | undefined;
+    const supportsRange = this.hub.hasHostCapability(task.hostId, 'external.read_range');
+    for (let hop = 0; hop < 4; hop++) {
+      const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
+        ...(curEndOffset !== undefined && curEndOffset > 0 ? { endOffset: curEndOffset } : {}),
+        maxBytes: hop === 0 ? 524_288 : DEFAULT_CHUNK_READ_BYTES,
+        skipSidecar: true,
+      }).catch(() => null);
+      if (!readRes) break;
+      if (readRes.parsed.messages.length > 0) {
+        const dedupOlder = readRes.parsed.messages.filter(
+          (cand) => !collectedMessages.some((ex) => messagesRoughlyMatch(cand, ex)),
+        );
+        collectedMessages.unshift(...dedupOlder);
+      }
+      const earliestMs = readRes.parsed.messages.reduce<number | null>((acc, m) => {
+        const ms = m.timestamp ? Date.parse(m.timestamp) : Number.NaN;
+        if (!Number.isFinite(ms)) return acc;
+        return acc === null || ms < acc ? ms : acc;
+      }, null);
+      if (
+        !supportsRange ||
+        !readRes.hasMoreBefore ||
+        readRes.startOffset <= 0 ||
+        (lastKnownMs > 0 && earliestMs !== null && earliestMs <= lastKnownMs)
+      ) {
+        break;
+      }
+      if (curEndOffset !== undefined && readRes.startOffset >= curEndOffset) break;
+      curEndOffset = readRes.startOffset;
+    }
+    if (collectedMessages.length === 0) return 0;
+
+    const toInsert = collectedMessages.filter((m) => {
       if ((m.role !== 'user' && m.role !== 'assistant') || !m.text?.trim()) return false;
       const mMs = m.timestamp ? Date.parse(m.timestamp) : Number.NaN;
       if (!Number.isFinite(mMs)) return false;
@@ -1124,6 +1237,7 @@ export class ExternalSessionService {
         payloadJson: {
           role: m.role,
           text: m.text,
+          ...(m.phase ? { phase: m.phase } : {}),
           syncedFromLocal: true,
         },
         createdAt,
@@ -1618,8 +1732,10 @@ export class ExternalSessionService {
           const parsed = parseExternalTranscript(ext.harness, contentStr, {
             idPrefix: `ext:${startOffset}`,
           });
+          let headProvider: string | undefined;
           if (typeof direct.headContent === 'string' && direct.headContent.trim()) {
             const headMeta = extractTranscriptHeadMeta(ext.harness, direct.headContent);
+            headProvider = headMeta.contextMeta.modelProvider;
             if (!parsed.inferredTitle && headMeta.inferredTitle) {
               parsed.inferredTitle = headMeta.inferredTitle;
             }
@@ -1629,7 +1745,9 @@ export class ExternalSessionService {
             parsed.contextMeta = mergeExternalContextMeta(headMeta.contextMeta, parsed.contextMeta);
           }
 
-          const liveState = inspectTranscriptLiveState(ext.harness, contentStr);
+          // The host supplies a separate metadata prefix for bounded reads.
+          // Tail metadata may describe a later turn than the first token_count.
+          const liveState = inspectTranscriptLiveState(ext.harness, contentStr, Date.now(), headProvider);
           const resolvedPath = direct.path || knownFilePath;
           if (
             !opts?.skipSidecar &&
@@ -2042,13 +2160,49 @@ export class ExternalSessionService {
       return inFlight;
     }
     if (!this.hub.isHostOnline(hostId)) {
-      return { discoveredSessions: 0, projectsDiscovered: 0 };
+      throw new WorkspaceDiscoveryError(
+        'host_offline',
+        `宿主机 ${hostId} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+        { hostId },
+      );
     }
     const work = this.runDiscoverHostWorkspace(hostId, opts).finally(() => {
       this.discoveringHosts.delete(hostId);
     });
     this.discoveringHosts.set(hostId, work);
     return work;
+  }
+
+  private classifyHostDiscoveryError(
+    hostId: string,
+    hostName: string | undefined,
+    err: unknown,
+  ): WorkspaceDiscoveryError {
+    if (err instanceof WorkspaceDiscoveryError) {
+      return err;
+    }
+    const hostLabel = hostName?.trim() || hostId;
+    const raw = (err instanceof Error ? err.message : String(err ?? '')).replace(/\s+/g, ' ').trim();
+    const detail = raw.length > 240 ? `${raw.slice(0, 240)}…` : raw;
+    if (!this.hub.isHostOnline(hostId) || /offline|disconnected|not connected/i.test(raw)) {
+      return new WorkspaceDiscoveryError(
+        'host_offline',
+        `宿主机 ${hostLabel} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+        { hostId },
+      );
+    }
+    if (/timed?\s*out|timeout/i.test(raw)) {
+      return new WorkspaceDiscoveryError(
+        'scan_timeout',
+        `宿主机 ${hostLabel} 项目扫描超时${detail ? `（${detail}）` : ''}；请确认宿主机响应正常后重试`,
+        { hostId },
+      );
+    }
+    return new WorkspaceDiscoveryError(
+      'scan_failed',
+      `宿主机 ${hostLabel} 项目扫描失败${detail ? `：${detail}` : ''}；请检查宿主机连接后重试`,
+      { hostId },
+    );
   }
 
   private async runDiscoverHostWorkspace(
@@ -2058,7 +2212,11 @@ export class ExternalSessionService {
     try {
       const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
       if (!hostRow || hostRow.revokedAt) {
-        return { discoveredSessions: 0, projectsDiscovered: 0 };
+        throw new WorkspaceDiscoveryError(
+          'host_not_found',
+          '未找到目标宿主机，可能已被移除或撤销授权；请刷新宿主机列表后重试',
+          { hostId },
+        );
       }
 
       const isWin = hostRow.os.toLowerCase().includes('win');
@@ -2081,10 +2239,18 @@ export class ExternalSessionService {
       };
       const hasScanMetaCap = this.hub.hasHostCapability(hostId, 'external.scan_meta');
 
-      if (this.hub.isHostOnline(hostId)) {
+      if (!this.hub.isHostOnline(hostId)) {
+        throw new WorkspaceDiscoveryError(
+          'host_offline',
+          `宿主机 ${hostRow.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+          { hostId },
+        );
+      }
+      {
         const useDirectCodexWalk = isLegacyCodexScannerVersion(hostRow.version);
         const prevFingerprint =
           hasScanMetaCap && !opts?.forceScan ? this.lastScanFingerprintByHost.get(hostId) : undefined;
+        let scanError: unknown = null;
         const [scanRes, codexRes] = await Promise.all([
           this.hub
             .requestHost<{ items?: ExternalSessionSummary[]; unchanged?: boolean; fingerprint?: string }>(
@@ -2095,22 +2261,26 @@ export class ExternalSessionService {
               ),
               10_000,
             )
-            .catch(() => null),
+            .catch((err) => {
+              scanError = err;
+              return null;
+            }),
           useDirectCodexWalk
             ? this.discoverCodexFromHostFiles(hostId, hostRow).catch(() => directCodex)
             : Promise.resolve(directCodex),
         ]);
         directCodex = codexRes;
-        if (scanRes) {
-          if (typeof scanRes.fingerprint === 'string' && scanRes.fingerprint.trim()) {
-            this.lastScanFingerprintByHost.set(hostId, scanRes.fingerprint.trim());
-          }
-          scanSucceeded = true;
-          if (scanRes.unchanged === true && !directCodex.walkedSessionsDir) {
-            scanUnchanged = true;
-          } else {
-            scannedItems = Array.isArray(scanRes.items) ? scanRes.items : [];
-          }
+        if (!scanRes) {
+          throw this.classifyHostDiscoveryError(hostId, hostRow.name, scanError);
+        }
+        if (typeof scanRes.fingerprint === 'string' && scanRes.fingerprint.trim()) {
+          this.lastScanFingerprintByHost.set(hostId, scanRes.fingerprint.trim());
+        }
+        scanSucceeded = true;
+        if (scanRes.unchanged === true && !directCodex.walkedSessionsDir) {
+          scanUnchanged = true;
+        } else {
+          scannedItems = Array.isArray(scanRes.items) ? scanRes.items : [];
         }
         const combinedItems: UpsertExternalItem[] = [...scannedItems, ...directCodex.items];
         if (!scanUnchanged && combinedItems.length > 0) {
@@ -2737,34 +2907,153 @@ export class ExternalSessionService {
       }
 
       return { discoveredSessions, projectsDiscovered };
-    } catch {
-      return { discoveredSessions: 0, projectsDiscovered: 0 };
+    } catch (err) {
+      throw this.classifyHostDiscoveryError(hostId, undefined, err);
     }
   }
 
-  async syncAllOnlineHosts(targetHostId?: string): Promise<{
-    syncedHosts: number;
-    totalDiscovered: number;
-    projectsDiscovered: number;
-  }> {
-    const allHosts = targetHostId
-      ? await this.db.select().from(hosts).where(eq(hosts.id, targetHostId))
-      : await this.db.select().from(hosts);
+  async syncAllOnlineHosts(targetHostId?: string): Promise<SyncAllOnlineHostsResult> {
+    if (targetHostId) {
+      const [host] = await this.db.select().from(hosts).where(eq(hosts.id, targetHostId)).limit(1);
+      if (!host || host.revokedAt) {
+        const err = new WorkspaceDiscoveryError(
+          host ? 'host_revoked' : 'host_not_found',
+          host
+            ? `宿主机 ${host.name} 已被撤销授权，无法执行项目扫描`
+            : '未找到目标宿主机，可能已被移除或撤销授权；请刷新宿主机列表后重试',
+          { hostId: targetHostId },
+        );
+        const failure = hostSyncFailureOf(err, targetHostId, host?.name ?? null);
+        return {
+          ok: false,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+          error: err.message,
+          code: err.code,
+          status: err.status,
+          retryable: err.retryable,
+          failures: [failure],
+        };
+      }
+      if (!this.hub.isHostOnline(host.id)) {
+        const err = new WorkspaceDiscoveryError(
+          'host_offline',
+          `宿主机 ${host.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+          { hostId: host.id },
+        );
+        const failure = hostSyncFailureOf(err, host.id, host.name);
+        return {
+          ok: false,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+          error: err.message,
+          code: err.code,
+          status: err.status,
+          retryable: err.retryable,
+          failures: [failure],
+        };
+      }
+      try {
+        const res = await this.discoverHostWorkspace(host.id);
+        return {
+          ok: true,
+          syncedHosts: 1,
+          totalDiscovered: res.discoveredSessions,
+          projectsDiscovered: res.projectsDiscovered,
+        };
+      } catch (err) {
+        const classified = this.classifyHostDiscoveryError(host.id, host.name, err);
+        const failure = hostSyncFailureOf(classified, host.id, host.name);
+        return {
+          ok: false,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+          error: classified.message,
+          code: classified.code,
+          status: classified.status,
+          retryable: classified.retryable,
+          failures: [failure],
+        };
+      }
+    }
+
+    const allHosts = await this.db.select().from(hosts);
+    const activeHosts = allHosts.filter((h) => !h.revokedAt);
     let syncedHosts = 0;
     let totalDiscovered = 0;
     let projectsDiscovered = 0;
-    for (const h of allHosts) {
-      if (h.revokedAt || !this.hub.isHostOnline(h.id)) continue;
+    const failures: HostSyncFailure[] = [];
+
+    for (const h of activeHosts) {
+      if (!this.hub.isHostOnline(h.id)) {
+        const offlineErr = new WorkspaceDiscoveryError(
+          'host_offline',
+          `宿主机 ${h.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+          { hostId: h.id },
+        );
+        failures.push(hostSyncFailureOf(offlineErr, h.id, h.name));
+        continue;
+      }
       try {
         const res = await this.discoverHostWorkspace(h.id, { forceScan: true });
         totalDiscovered += res.discoveredSessions;
         projectsDiscovered += res.projectsDiscovered;
         syncedHosts++;
-      } catch {
-        // ignore offline/timed-out host
+      } catch (err) {
+        const classified = this.classifyHostDiscoveryError(h.id, h.name, err);
+        failures.push(hostSyncFailureOf(classified, h.id, h.name));
       }
     }
-    return { syncedHosts, totalDiscovered, projectsDiscovered };
+
+    if (syncedHosts > 0) {
+      return {
+        ok: true,
+        syncedHosts,
+        totalDiscovered,
+        projectsDiscovered,
+        ...(failures.length > 0 ? { failures } : {}),
+      };
+    }
+    if (activeHosts.length === 0) {
+      return { ok: true, syncedHosts: 0, totalDiscovered: 0, projectsDiscovered: 0 };
+    }
+
+    const offlineCount = failures.filter((f) => f.code === 'host_offline').length;
+    if (offlineCount === activeHosts.length) {
+      return {
+        ok: false,
+        syncedHosts: 0,
+        totalDiscovered: 0,
+        projectsDiscovered: 0,
+        code: 'host_offline',
+        status: 503,
+        retryable: true,
+        error:
+          activeHosts.length === 1
+            ? `宿主机 ${activeHosts[0]!.name} 当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`
+            : `全部 ${activeHosts.length} 台宿主机当前离线，无法执行项目扫描；请等待宿主机重新上线后重试`,
+        failures,
+      };
+    }
+    const primary =
+      failures.find((f) => f.code === 'scan_timeout') ??
+      failures.find((f) => f.code === 'scan_failed') ??
+      failures[0]!;
+    const extra = failures.length > 1 ? `（另有 ${failures.length - 1} 台宿主机扫描失败或离线）` : '';
+    return {
+      ok: false,
+      syncedHosts: 0,
+      totalDiscovered: 0,
+      projectsDiscovered: 0,
+      code: primary.code,
+      status: primary.status,
+      retryable: primary.retryable,
+      error: `${primary.error}${extra}`,
+      failures,
+    };
   }
 
   private sliceBackwardPageFromChunk(
@@ -2840,7 +3129,11 @@ export class ExternalSessionService {
         return chunk;
       }
       if (chunk.startOffset >= curEndOffset) {
-        break;
+        const stepBack = Math.max(65_536, opts?.maxBytes ?? DEFAULT_CHUNK_READ_BYTES);
+        const forcedNext = Math.max(0, curEndOffset - stepBack);
+        if (forcedNext >= curEndOffset) break;
+        curEndOffset = forcedNext;
+        continue;
       }
       curEndOffset = chunk.startOffset;
     }
@@ -3708,7 +4001,7 @@ export class ExternalSessionService {
       ip?: string;
       userAgent?: string;
     },
-  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }> {
+  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string; cwd: string | null }> {
     if (!this.sessionService) {
       throw new Error('Session service is not attached');
     }
@@ -3769,7 +4062,7 @@ export class ExternalSessionService {
       ip?: string;
       userAgent?: string;
     },
-  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }> {
+  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string; cwd: string | null }> {
     if (!this.sessionService) {
       throw new Error('Session service is not attached');
     }
@@ -3833,8 +4126,51 @@ export class ExternalSessionService {
         foundExistingTask = undefined;
       }
     }
+
+    const cancelledTaskError = () => new Error('TASK_CANCELLED: cannot take over a cancelled task');
+    if (foundExistingTask?.status === 'cancelled') throw cancelledTaskError();
+
+    // Anchor overrides to the linked project or the scanned directory. A caller's
+    // override can select a directory within that scope but cannot establish it.
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
+    const hostProjects = await this.db.select().from(projects).where(eq(projects.hostId, ext.hostId));
+    const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
+    const projectId = foundExistingTask?.projectId ?? opts.projectId;
+    const scannedCwd = ext.cwd?.trim();
+    const originalCwd = scannedCwd || hostRow?.cloneRoot?.trim() || '.';
+    let project = projectId
+      ? hostProjects.find((candidate) => candidate.id === projectId)
+      : matchProjectForCwd(originalCwd, hostProjects, isWin);
+    if (projectId && !project) throw new Error('HOST_BOUNDARY: project is not registered on the external session host');
+
+    let overrideCwd: string | undefined;
+    if (opts.cwdOverride != null) {
+      if (!projectId) {
+        if (!scannedCwd || !/^(?:[/\\]|[A-Za-z]:[/\\])/.test(scannedCwd)) {
+          throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: missing scanned workspace directory');
+        }
+        const candidates = project ? [project, ...hostProjects.filter((p) => p.id !== project?.id)] : hostProjects;
+        project = candidates.find((candidate) => {
+          if (candidate.id.startsWith('proj_chat_')) return false;
+          try {
+            resolveTakeoverDirectory(scannedCwd, candidate, candidateTasks);
+            return true;
+          } catch (err) {
+            if (!(err instanceof WorkspacePathForbiddenError)) throw err;
+            return false;
+          }
+        });
+      }
+      if (!project || project.id.startsWith('proj_chat_')) {
+        throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: no trusted project for cwd override');
+      }
+      overrideCwd = resolveTakeoverDirectory(opts.cwdOverride, project, candidateTasks);
+    }
+
     if (foundExistingTask) {
+      if (!project) throw new Error('Project not found');
       let existingTask = foundExistingTask;
+      const stillActive = and(eq(tasks.id, existingTask.id), ne(tasks.status, 'cancelled'));
       const updates: Record<string, unknown> = {};
       if (existingTask.lifecycleState === 'settled') {
         updates.lifecycleState = 'active';
@@ -3853,14 +4189,14 @@ export class ExternalSessionService {
           updates.role = opts.role;
         }
       }
-      const overrideCwd = opts.cwdOverride?.trim();
       if (overrideCwd && overrideCwd !== existingTask.worktreePath) {
         updates.worktreePath = overrideCwd;
       }
       if (Object.keys(updates).length > 0) {
         updates.updatedAt = new Date();
-        await this.db.update(tasks).set(updates).where(eq(tasks.id, existingTask.id));
-        existingTask = { ...existingTask, ...(updates as Partial<typeof existingTask>) };
+        const [updated] = await this.db.update(tasks).set(updates).where(stillActive).returning();
+        if (!updated) throw cancelledTaskError();
+        existingTask = updated;
       }
       const followUp = opts.initialPrompt?.trim();
       let sessionId = '';
@@ -3868,12 +4204,11 @@ export class ExternalSessionService {
         isCrossHarness &&
         (existingTask.harness !== targetHarness || (existingTask.channelId ?? null) !== targetChannelId)
       ) {
-        const [projRow] = await this.db
-          .select()
-          .from(projects)
-          .where(eq(projects.id, existingTask.projectId))
-          .limit(1);
-        if (!projRow) throw new Error('Project not found');
+        const assertReusable = async () => {
+          const [current] = await this.db.select({ id: tasks.id }).from(tasks).where(stillActive).limit(1);
+          if (!current) throw cancelledTaskError();
+        };
+        await assertReusable();
         const [recentEvents, priorSessions, diffRes] = await Promise.all([
           this.db
             .select()
@@ -3891,13 +4226,14 @@ export class ExternalSessionService {
                   existingTask.hostId,
                   createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
                     worktreePath: existingTask.worktreePath,
-                    baseBranch: existingTask.baseBranch || projRow.defaultBranch || 'main',
+                    baseBranch: existingTask.baseBranch || project.defaultBranch || 'main',
                   }),
                   8_000,
                 )
                 .catch(() => null)
             : Promise.resolve(null),
         ]);
+        await assertReusable();
         const prevSession = priorSessions[priorSessions.length - 1];
         if (prevSession) {
           await this.sessionService.recordSessionWatermark(existingTask.id, prevSession.id).catch(() => {});
@@ -4080,7 +4416,7 @@ export class ExternalSessionService {
             ? `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：${existingBridgeSuffix}\n\n${inlineFallback}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUp}`
             : `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：${existingBridgeSuffix}\n\n${inlineFallback}\n\n请简述当前进度并准备继续执行。`;
 
-        const newSession = await this.sessionService.startSessionForTask(existingTask, projRow, {
+        const newSession = await this.sessionService.startSessionForTask(existingTask, project, {
           harness: targetHarness,
           channelId: targetChannelId,
           model: nextModel,
@@ -4095,9 +4431,9 @@ export class ExternalSessionService {
           collaborationMode: opts.collaborationMode,
           bridgeMcpNames: existingBridgeMcps,
           bridgeSkillSlugs: existingBridgeSkills,
+          assertOwner: assertReusable,
         });
-        await upsertTaskLedgerArtifact(this.db, existingTask.id, newSession.id, ledger, 'executor_switch');
-        await this.db
+        const [updated] = await this.db
           .update(tasks)
           .set({
             harness: newSession.harness,
@@ -4107,7 +4443,10 @@ export class ExternalSessionService {
             status: 'running',
             updatedAt: new Date(),
           })
-          .where(eq(tasks.id, existingTask.id));
+          .where(stillActive)
+          .returning({ id: tasks.id });
+        if (!updated) throw cancelledTaskError();
+        await upsertTaskLedgerArtifact(this.db, existingTask.id, newSession.id, ledger, 'executor_switch');
         await this.db.insert(executorSwitches).values({
           id: `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
           taskId: existingTask.id,
@@ -4141,6 +4480,7 @@ export class ExternalSessionService {
           sessionId: newSession.id,
           harness: targetHarness,
           externalThreadId: newSession.externalThreadId || ext.externalId,
+          cwd: existingTask.worktreePath,
         };
       }
       if (followUp) {
@@ -4162,6 +4502,7 @@ export class ExternalSessionService {
         sessionId,
         harness: existingTask.harness as HarnessKind,
         externalThreadId: ext.externalId,
+        cwd: existingTask.worktreePath,
       };
     }
 
@@ -4195,20 +4536,7 @@ export class ExternalSessionService {
       throw new TakeoverConflictError(lockReason);
     }
 
-    // Resolve or auto-register project for this host + cwd
-    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
-    const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
-    const targetCwd = opts.cwdOverride?.trim() || ext.cwd?.trim() || hostRow?.cloneRoot?.trim() || '.';
-
-    let project = opts.projectId
-      ? (await this.db.select().from(projects).where(eq(projects.id, opts.projectId)).limit(1))[0]
-      : undefined;
-
-    if (!project) {
-      const hostProjects = await this.db.select().from(projects).where(eq(projects.hostId, ext.hostId));
-      project = matchProjectForCwd(targetCwd, hostProjects, isWin);
-    }
-
+    const targetCwd = overrideCwd ?? originalCwd;
     if (!project) {
       const projId = `prj_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
       const baseName = baseNameOfPath(targetCwd) || path.basename(targetCwd.replace(/[\\/]+$/, '')) || 'external-workspace';
@@ -4627,6 +4955,7 @@ export class ExternalSessionService {
       sessionId: sessionRow.id,
       harness: targetHarness,
       externalThreadId: sessionRow.externalThreadId || ext.externalId,
+      cwd: targetCwd,
     };
   }
 }
@@ -4841,8 +5170,48 @@ export function createExternalSessionRoutes(
 
   router.post('/sync', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { hostId?: string };
-    const res = await extService.syncAllOnlineHosts(body.hostId?.trim() || undefined);
-    return c.json({ ok: true, ...res });
+    try {
+      const res = await extService.syncAllOnlineHosts(body.hostId?.trim() || undefined);
+      if (res.ok === false) {
+        const status = res.status ?? 503;
+        return c.json(
+          {
+            ok: false,
+            error: res.error ?? '同步宿主机项目失败，请稍后重试',
+            code: res.code ?? 'scan_failed',
+            retryable: res.retryable ?? true,
+            syncedHosts: res.syncedHosts,
+            totalDiscovered: res.totalDiscovered,
+            projectsDiscovered: res.projectsDiscovered,
+            ...(res.failures && res.failures.length > 0 ? { failures: res.failures } : {}),
+          },
+          status,
+        );
+      }
+      return c.json({
+        ok: true,
+        syncedHosts: res.syncedHosts,
+        totalDiscovered: res.totalDiscovered,
+        projectsDiscovered: res.projectsDiscovered,
+      });
+    } catch (err) {
+      const status = err instanceof WorkspaceDiscoveryError ? err.status : 503;
+      return c.json(
+        {
+          ok: false,
+          error:
+            err instanceof WorkspaceDiscoveryError
+              ? err.message
+              : '同步宿主机项目失败，请稍后重试',
+          code: err instanceof WorkspaceDiscoveryError ? err.code : 'scan_failed',
+          retryable: true,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+        },
+        status,
+      );
+    }
   });
 
   router.get('/:id/preview', async (c) => {
@@ -5001,6 +5370,7 @@ export function createExternalSessionRoutes(
       });
       return c.json({ ok: true, ...res }, 201);
     } catch (err) {
+      if (err instanceof WorkspacePathForbiddenError) return c.json({ error: err.message }, 403);
       if (err instanceof TakeoverConflictError) {
         return c.json(
           {

@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { tasksApi, type TaskDetailResponse } from '../../lib/api';
 import { formatUiError } from '../../lib/uiError';
@@ -26,21 +26,59 @@ const SAMPLE_PROMPTS = [
   '移动端底部操作条与卡片列表高对比排版',
 ];
 
+type DesignArtifact = TaskDetailResponse['artifacts'][number];
+
+interface GalleryImage {
+  source: { path: string | null; mimeType: string; embedded: string; createdAt: string; revision: number };
+  attempt: number;
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  base64: string;
+  error?: string;
+}
+
+function getGalleryImages(artifacts: DesignArtifact[], previous?: ReadonlyMap<string, GalleryImage>) {
+  return new Map(artifacts.filter((art) => art.kind === 'image').map((art) => {
+    const old = previous?.get(art.id);
+    const path = art.filePath;
+    const mimeType = art.mimeType || 'image/png';
+    const embedded = typeof art.metaJson?.dataBase64 === 'string' ? art.metaJson.dataBase64 : '';
+    if (old && old.source.path === path && old.source.mimeType === mimeType &&
+        old.source.embedded === embedded && old.source.createdAt === art.createdAt) {
+      return [art.id, old] as const;
+    }
+    const image: GalleryImage = {
+      source: { path, mimeType, embedded, createdAt: art.createdAt, revision: (old?.source.revision ?? 0) + 1 },
+      attempt: 0,
+      status: embedded ? 'ready' : 'idle',
+      base64: embedded,
+    };
+    return [art.id, image] as const;
+  }));
+}
+
 export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGalleryViewProps) {
   const imageArtifacts = artifacts.filter((a) => a.kind === 'image');
   const [prompt, setPrompt] = useState('');
-  const [previewId, setPreviewId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ taskId: string; id: string } | null>(null);
+  const previewId = selection?.taskId === taskId ? selection.id : null;
+  const setPreviewId = useCallback((id: string | null) => setSelection(id ? { taskId, id } : null), [taskId]);
   const [implHarness, setImplHarness] = useState<HarnessKind>('antigravity');
   const [activeAction, setActiveAction] = useState<'generate' | 'adopt' | 'implement' | 'refresh' | null>(null);
   const [generatingPending, setGeneratingPending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
+  const [gallery, setGallery] = useState(() => ({ taskId, artifacts, images: getGalleryImages(artifacts) }));
+  if (gallery.taskId !== taskId || gallery.artifacts !== artifacts) {
+    // Keep previous attempts only while their actual image source is unchanged.
+    setGallery({ taskId, artifacts, images: getGalleryImages(artifacts, gallery.taskId === taskId ? gallery.images : undefined) });
+  }
+  const pendingReads = useRef(new Map<string, { source: GalleryImage['source']; controller: AbortController }>());
   const promptCopy = useCopyFeedback(1800);
 
   const busy = activeAction !== null;
   const previewIdx = previewId ? imageArtifacts.findIndex((a) => a.id === previewId) : -1;
   const previewArt = previewIdx >= 0 ? imageArtifacts[previewIdx]! : null;
+  const previewImage = previewArt ? gallery.images.get(previewArt.id) : undefined;
   const previewOpen = Boolean(previewArt);
   const previewBackdropRef = useRef<HTMLDivElement | null>(null);
   const previewCardRef = useRef<HTMLDivElement | null>(null);
@@ -59,10 +97,68 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
     setActiveAction(null);
     setNotice(null);
     setError(null);
-    setPreviewId(null);
-    setImgErrors({});
+    setSelection(null);
     promptCopy.reset();
   }, [taskId, promptCopy.reset]);
+
+  const updateImage = useCallback((id: string, current: GalleryImage, next: GalleryImage) => {
+    setGallery((prev) => {
+      if (prev.taskId !== taskId || prev.images.get(id) !== current) return prev;
+      return { ...prev, images: new Map(prev.images).set(id, next) };
+    });
+  }, [taskId]);
+
+  useEffect(() => {
+    for (const [id, read] of pendingReads.current) {
+      if (gallery.images.get(id)?.source === read.source) continue;
+      read.controller.abort();
+      pendingReads.current.delete(id);
+    }
+  }, [gallery.images]);
+
+  useEffect(() => {
+    const reads = pendingReads.current;
+    return () => {
+      for (const read of reads.values()) read.controller.abort();
+      reads.clear();
+    };
+  }, []);
+
+  const readImage = useCallback(async (id: string, image: GalleryImage) => {
+    if (pendingReads.current.get(id)?.source === image.source) return;
+    pendingReads.current.get(id)?.controller.abort();
+    const controller = new AbortController();
+    pendingReads.current.set(id, { source: image.source, controller });
+    const loading: GalleryImage = { ...image, status: 'loading', attempt: image.attempt + 1, error: undefined };
+    updateImage(id, image, loading);
+    try {
+      let base64 = image.source.embedded;
+      if (image.source.path) {
+        const reply = await tasksApi.readArtifact(taskId, image.source.path, true, controller.signal);
+        if (!reply.exists || !reply.content) throw new Error('未读取到图片文件内容');
+        base64 = reply.content;
+      } else {
+        await onRefresh();
+      }
+      if (!controller.signal.aborted) updateImage(id, loading, { ...loading, base64, status: 'ready' });
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        updateImage(id, loading, { ...loading, status: 'error', error: formatUiError(err, '读取设计稿失败') });
+      }
+    } finally {
+      if (pendingReads.current.get(id)?.controller === controller) pendingReads.current.delete(id);
+    }
+  }, [onRefresh, taskId, updateImage]);
+
+  useEffect(() => {
+    if (previewId && previewImage?.status === 'idle' && previewImage.source.path) {
+      void readImage(previewId, previewImage);
+    }
+  }, [previewId, previewImage, readImage]);
+
+  function markDecodeFailure(id: string, image: GalleryImage) {
+    updateImage(id, image, { ...image, status: 'error', error: '图片数据损坏或格式不支持预览' });
+  }
 
   useBackDismiss(
     previewOpen,
@@ -128,7 +224,7 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
     return () => {
       window.removeEventListener('keydown', onArrowNav);
     };
-  }, [previewArt, previewIdx, imageArtifacts, busy]);
+  }, [previewArt, previewIdx, imageArtifacts, busy, setPreviewId]);
 
   async function handleManualRefresh() {
     if (actionBusyRef.current) return;
@@ -250,21 +346,17 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
     }
   }
 
-  function handleDownloadPreview(art: TaskDetailResponse['artifacts'][number]) {
-    const meta = (art.metaJson ?? {}) as Record<string, unknown>;
-    const b64 = typeof meta.dataBase64 === 'string' ? meta.dataBase64 : '';
-    if (!b64) return;
-    const mime = art.mimeType || 'image/png';
+  function handleDownloadPreview(art: DesignArtifact, image: GalleryImage) {
+    const mime = image.source.mimeType;
     const ext = mime.includes('jpeg') ? 'jpg' : mime.includes('webp') ? 'webp' : 'png';
     const a = document.createElement('a');
-    a.href = `data:${mime};base64,${b64}`;
+    a.href = `data:${mime};base64,${image.base64}`;
     a.download = `${(art.title || 'design').replace(/[^\w\u4e00-\u9fff.-]+/g, '_')}.${ext}`;
     a.click();
   }
 
   const previewMeta = (previewArt?.metaJson ?? {}) as Record<string, unknown>;
   const previewAdopted = previewMeta.status === 'adopted';
-  const previewB64 = typeof previewMeta.dataBase64 === 'string' ? previewMeta.dataBase64 : '';
   const previewPromptText =
     previewArt?.contentText || String(previewMeta.prompt || '').trim();
 
@@ -382,10 +474,9 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
           )}
           {imageArtifacts.map((art, idx) => {
             const meta = (art.metaJson ?? {}) as Record<string, unknown>;
-            const b64 = typeof meta.dataBase64 === 'string' ? meta.dataBase64 : '';
+            const image = gallery.images.get(art.id);
             const adopted = meta.status === 'adopted';
             const snippet = art.contentText || String(meta.prompt || '');
-            const broken = Boolean(imgErrors[art.id]);
             return (
               <button
                 key={art.id}
@@ -413,16 +504,17 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                     justifyContent: 'center',
                   }}
                 >
-                  {b64 && !broken ? (
+                  {image?.status === 'ready' ? (
                     <img
-                      src={`data:${art.mimeType || 'image/png'};base64,${b64}`}
+                      key={`${taskId}:${image.source.revision}:${image.attempt}`}
+                      src={`data:${image.source.mimeType};base64,${image.base64}`}
                       alt={art.title}
                       style={{ width: '100%', height: '100%', objectFit: 'cover' }}
-                      onError={() => setImgErrors((prev) => ({ ...prev, [art.id]: true }))}
+                      onError={() => markDecodeFailure(art.id, image)}
                     />
                   ) : (
                     <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)', padding: '0 6px', textAlign: 'center' }}>
-                      {broken ? '图片预览损坏，点击查看详情' : art.title}
+                      {image?.status === 'error' ? '图片预览失败，点击查看详情' : art.title}
                     </span>
                   )}
                 </div>
@@ -542,18 +634,28 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                     overflow: 'hidden',
                   }}
                 >
-                  {previewB64 && !imgErrors[previewArt.id] ? (
+                  {previewImage?.status === 'ready' ? (
                     <img
-                      src={`data:${previewArt.mimeType || 'image/png'};base64,${previewB64}`}
+                      key={`${taskId}:${previewArt.id}:${previewImage.source.revision}:${previewImage.attempt}`}
+                      src={`data:${previewImage.source.mimeType};base64,${previewImage.base64}`}
                       alt={previewArt.title}
                       style={{ maxWidth: '100%', maxHeight: 380, objectFit: 'contain' }}
-                      onError={() => setImgErrors((prev) => ({ ...prev, [previewArt.id]: true }))}
+                      onError={() => markDecodeFailure(previewArt.id, previewImage)}
                     />
                   ) : (
-                    <div style={{ color: 'var(--dim)', padding: 24, textAlign: 'center', fontSize: 12.5 }}>
-                      {imgErrors[previewArt.id]
-                        ? '图片数据损坏或格式不支持预览'
-                        : `图片文件位于 ${previewArt.filePath || '工作区产物目录'}`}
+                    <div style={{ color: 'var(--dim)', padding: 24, textAlign: 'center', fontSize: 12.5, display: 'grid', gap: 8, overflowWrap: 'anywhere' }}>
+                      {previewImage?.status === 'error' ? (
+                        <>
+                          <span role="alert">{previewImage.error}</span>
+                          <Button type="button" size="sm" onClick={() => void readImage(previewArt.id, previewImage)}>
+                            重新读取图片
+                          </Button>
+                        </>
+                      ) : previewImage?.source.path ? (
+                        <span role="status">正在读取图片…</span>
+                      ) : (
+                        <span>暂无可预览图片</span>
+                      )}
                     </div>
                   )}
                 </div>
@@ -576,11 +678,11 @@ export function DesignGalleryView({ taskId, artifacts, onRefresh }: DesignGaller
                               : '复制提示词'}
                         </button>
                       )}
-                      {previewB64 && (
+                      {previewImage?.status === 'ready' && (
                         <button
                           type="button"
                           className="cc-mini-btn"
-                          onClick={() => handleDownloadPreview(previewArt)}
+                          onClick={() => handleDownloadPreview(previewArt, previewImage)}
                         >
                           <DownloadIcon size={11} /> 下载
                         </button>

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS } from '@cc-agent/protocol';
-import { asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, notExists } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -99,8 +99,10 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
       .select()
       .from(workflows)
       .orderBy(desc(workflows.isBuiltin), asc(workflows.createdAt), desc(workflows.updatedAt));
+    const used = await db.selectDistinct({ id: workflowRuns.workflowId }).from(workflowRuns);
+    const referenced = new Set(used.map(row => row.id));
     return c.json({
-      items: items.map(formatWorkflowRow),
+      items: items.map(row => ({ ...formatWorkflowRow(row), hasRuns: referenced.has(row.id) })),
     });
   });
 
@@ -269,7 +271,14 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
     if (existing.isBuiltin) {
       return c.json({ error: '内置工作流模板不可删除' }, 400);
     }
-    await db.delete(workflows).where(eq(workflows.id, id));
+    const deleted = await db.transaction(async tx => {
+      // Serialize with FK key-share locks taken by concurrent run creation.
+      await tx.select({ id: workflows.id }).from(workflows).where(eq(workflows.id, id)).for('update');
+      return tx.delete(workflows).where(and(eq(workflows.id, id),
+        notExists(tx.select().from(workflowRuns).where(eq(workflowRuns.workflowId, id))),
+      )).returning({ id: workflows.id });
+    });
+    if (!deleted.length) return c.json({ error: '模板已有运行记录，保留模板以便查看历史和控制运行' }, 409);
     await recordAudit(db, {
       actor: auth.user.username,
       action: 'workflow.deleted',
@@ -305,7 +314,14 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
   });
 
   router.get('/runs', async (c) => {
-    const runs = await db.select().from(workflowRuns).orderBy(desc(workflowRuns.startedAt)).limit(50);
+    // Recent history is bounded, but every controllable instance must remain reachable.
+    const [active, recent] = await Promise.all([
+      db.select().from(workflowRuns).where(inArray(workflowRuns.status, ['queued', 'running', 'paused']))
+        .orderBy(desc(workflowRuns.startedAt)),
+      db.select().from(workflowRuns).orderBy(desc(workflowRuns.startedAt)).limit(50),
+    ]);
+    const activeIds = new Set(active.map(row => row.id));
+    const runs = [...active, ...recent.filter(row => !activeIds.has(row.id))];
     if (runs.length === 0) {
       return c.json({ items: [] });
     }
@@ -413,6 +429,21 @@ export function createWorkflowRoutes(db: AppDb, engine: WorkflowEngine): Hono<Au
     } catch (err) {
       const msg = (err as Error).message;
       return c.json({ error: msg }, msg === 'Workflow run not found' ? 404 : 400);
+    }
+  });
+
+  router.post('/runs/:runId/approve', async (c) => {
+    const parsed = z.object({ stepRunId: z.string().min(1).max(120) }).strict()
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: '请指定待复核步骤' }, 400);
+    try {
+      return c.json(await engine.approveWorkflowRun(c.req.param('runId'), parsed.data.stepRunId, {
+        actor: c.get('auth').user.username,
+        ip: getClientIp(c),
+        userAgent: c.req.header('user-agent'),
+      }));
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 409);
     }
   });
 

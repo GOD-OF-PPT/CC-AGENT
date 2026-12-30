@@ -232,12 +232,10 @@ export function SelfOptPolicyAndModels({
   return (
     <div className="cc-so-stack">
       {/* Card A: Project Policy, Schedule & Verify Commands */}
-      <div className="cc-so-well">
+      <section className="cc-so-well cc-so-settings-section">
         <div className="cc-so-flex-between">
           <div className="cc-so-flex-wrap">
-            <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
-              项目自优化策略与四重门禁基准
-            </span>
+            <h3 className="cc-so-section-title">项目自优化策略与四重门禁基准</h3>
             {projectConfig === null ? (
               <Badge tone="default">定时自优化：待加载配置</Badge>
             ) : (
@@ -341,7 +339,7 @@ export function SelfOptPolicyAndModels({
         </div>
 
         {projectConfig && (
-          <div className="cc-so-flex-wrap" style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+          <div className="cc-so-flex-wrap" style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
             <span>门禁验证命令：</span>
             {projectConfig.verifyCommands.length > 0 ? (
               projectConfig.verifyCommands.map((cmd) => (
@@ -359,22 +357,20 @@ export function SelfOptPolicyAndModels({
             ))}
           </div>
         )}
-      </div>
+      </section>
 
       {/* Card B: Executor Primary Model, Rotation Fallback Chain & 6-Role Overrides */}
-      <div className="cc-so-well">
+      <section className="cc-so-well cc-so-settings-section">
         <div className="cc-so-flex-between">
           <div className="cc-so-flex-wrap">
-            <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
-              {isResidentProject
-                ? 'CC-AGENT 自优化管家模型'
-                : `${projectName} 项目自优化执行模型`}
-            </span>
+            <h3 className="cc-so-section-title">
+              {isResidentProject ? 'CC-AGENT 自优化管家模型' : `${projectName} 项目自优化执行模型`}
+            </h3>
             <Badge tone="blue">
               {isResidentProject ? '同步常驻会话与项目默认' : `项目独立作用域 · ${projectName}`}
             </Badge>
             <Badge tone="default">共 {optModelOptions.length} 个可选模型</Badge>
-            <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+            <span style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
               主模型与备选链变更立即生效；下方 6 角色分配需点击保存按钮提交
             </span>
           </div>
@@ -467,12 +463,12 @@ export function SelfOptPolicyAndModels({
           onDirtyChange={onRoleDraftDirtyChange}
           onSave={onSaveRoleExecutors}
         />
-      </div>
+      </section>
 
       {/* Card C: System 1 Foundation Memory Link */}
-      <div className="cc-so-panel">
+      <div className="cc-so-panel cc-so-settings-section">
         <div className="cc-so-flex-between">
-          <div className="cc-so-flex-wrap" style={{ fontSize: 12, color: 'var(--dim)' }}>
+          <div className="cc-so-flex-wrap" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
             <Badge tone={foundationActive ? 'purple' : 'default'}>
               {foundationActive ? '底座驱动已连接' : '底座尚未沉淀记忆'}
             </Badge>

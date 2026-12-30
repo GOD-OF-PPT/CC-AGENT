@@ -17,7 +17,7 @@ import { ApiError, tasksApi, type ThreadCheckpointItem } from '../../../lib/api'
 import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
 import { formatShortcutForOs, useCopyFeedback } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
-import type { InteractiveQuestionItem } from './structuredTools';
+import { isSecretQuestion, maskQuestionAnswer, questionIndex, type InteractiveQuestionItem } from './structuredTools';
 import { classifyTimelineError } from './timelineFormat';
 
 export type ApprovalResolutionKind =
@@ -75,19 +75,46 @@ function humanizeSystemDecisionNote(rawNote: string): string | null {
   return rawNote;
 }
 
-export function isApprovalConflictOrGoneError(err: unknown): boolean {
+export function approvalDecisionConflict(err: unknown): 'in_flight' | 'remote' | 'expired' | null {
   if (err instanceof ApiError) {
-    if (err.status === 404 || err.status === 409) return true;
-    return /already\s+resolved|already\s+decided|Approval not found|已失效|已在远端|已不存在|not\s+active|not\s+pending/i.test(
-      err.message || '',
-    );
+    const body = err.body && typeof err.body === 'object' ? err.body as { code?: unknown } : null;
+    if (body?.code === 'approval_in_flight') return 'in_flight';
+    if (body?.code === 'session_inactive' || err.status === 404) return 'expired';
+    if (body?.code === 'approval_not_pending') return 'remote';
   }
   if (err instanceof Error) {
-    return /already\s+resolved|already\s+decided|Approval not found|not\s+active|not\s+pending/i.test(
-      err.message || '',
-    );
+    if (/Approval not found|已失效|已不存在|session.*not\s+active/i.test(err.message)) return 'expired';
+    if (/already\s+(?:resolved|decided)|已在远端|审批已处理|not\s+pending/i.test(err.message)) return 'remote';
   }
-  return false;
+  return null;
+}
+
+export function ApprovalReadback({ onRefresh }: { onRefresh: () => Promise<void> }) {
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function refresh() {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await onRefresh();
+    } catch (err) {
+      setError(formatUiError(err, '刷新审批状态失败，请重试'));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button type="button" size="sm" disabled={busy} onClick={() => void refresh()}>
+        {busy ? '刷新中…' : error ? '重试刷新状态' : '刷新状态'}
+      </Button>
+      {error && <span role="alert">{error}</span>}
+    </>
+  );
 }
 
 export function classifyApprovalResolution(
@@ -254,6 +281,16 @@ export interface QuestionDraftState {
   revealedByIdx: Record<number, boolean>;
 }
 
+type QuestionAction = 'submit' | 'skip';
+type PendingQuestionAction = { status: 'pending'; action: QuestionAction; startedAt: number };
+export type QuestionSubmission =
+  | PendingQuestionAction
+  | { status: 'failed'; action: QuestionAction; message: string; conflict: ReturnType<typeof approvalDecisionConflict> }
+  | { status: 'succeeded'; action: QuestionAction; answers: Record<number, string> }
+  | null;
+
+const QUESTION_LOADING_DELAY_MS = 150;
+
 export function createEmptyQuestionDraft(): QuestionDraftState {
   return {
     selectedByIdx: {},
@@ -285,69 +322,98 @@ function stripMarkdownLinksPlain(text: string): string {
 }
 
 function parseResolvedNoteToAnswerMap(
-  note?: string | null,
-  questions?: readonly InteractiveQuestionItem[],
-): { summary: string | null; byIndex: Record<number, string> } {
+  note: string | null | undefined,
+  questions: readonly InteractiveQuestionItem[],
+): { summary: string | null; byIndex: Record<number, string>; hasSecret: boolean } {
   const byIndex: Record<number, string> = {};
-  if (!note || !note.trim()) return { summary: null, byIndex };
+  const sensitive = questions.some(isSecretQuestion);
+  if (!note?.trim()) return { summary: null, byIndex, hasSecret: sensitive };
   const trimmed = note.trim();
-  if (trimmed.startsWith('{')) {
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      const rawSecrets = new Set<string>();
-      if (Array.isArray(obj.answersByIndex)) {
-        for (const entry of obj.answersByIndex) {
-          if (!entry || typeof entry !== 'object') continue;
-          const e = entry as Record<string, unknown>;
-          const idx = typeof e.index === 'number' ? e.index : -1;
-          const ansList = Array.isArray(e.answers)
-            ? e.answers.map((x) => String(x ?? '').trim()).filter(Boolean)
-            : [];
-          if (idx >= 0 && ansList.length > 0) {
-            const isSec = Boolean(e.isSecret || questions?.[idx]?.isSecret);
-            if (isSec) {
-              for (const rawAns of ansList) {
-                if (rawAns && rawAns !== '••••••') rawSecrets.add(rawAns);
-              }
-            }
-            byIndex[idx] = isSec ? '••••••' : ansList.join('、');
-          }
-        }
-      }
-      const answerLines: string[] = [];
-      if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
-        for (const [k, v] of Object.entries(obj.answers as Record<string, unknown>)) {
-          const rawVal = String(v ?? '').trim();
-          const qIdx =
-            questions?.findIndex(
-              (q) => q.question === k || q.id === k || q.header === k,
-            ) ?? -1;
-          const isSec = qIdx >= 0 && Boolean(questions?.[qIdx]?.isSecret);
-          if (isSec && rawVal && rawVal !== '••••••') {
-            rawSecrets.add(rawVal);
-          }
-          const safeVal = isSec ? '••••••' : rawVal;
-          if (qIdx >= 0 && byIndex[qIdx] === undefined && safeVal) {
-            byIndex[qIdx] = safeVal;
-          }
-          answerLines.push(`- ${k}: ${safeVal}`);
-        }
-      }
-      if (typeof obj.summary === 'string' && obj.summary.trim()) {
-        let safeSummary = obj.summary.trim();
-        for (const secret of rawSecrets) {
-          safeSummary = safeSummary.split(secret).join('••••••');
-        }
-        return { summary: safeSummary, byIndex };
-      }
-      if (answerLines.length > 0) {
-        return { summary: answerLines.join('\n'), byIndex };
-      }
-    } catch {
-      // fall through to plain text
+  const fallback = sensitive ? '••••••' : trimmed;
+  if (!trimmed.startsWith('{')) return { summary: fallback, byIndex, hasSecret: sensitive };
+
+  // Old receipts may contain plaintext alongside a mask in the same summary.
+  // Resolve each answer against the prompt before allowing it into the preview.
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    let hasSecret = sensitive;
+    const secretIds = new Set<string>();
+    function add(index: number, value: unknown, flagged = false) {
+      if (index < 0 || byIndex[index] !== undefined) return;
+      const values = Array.isArray(value) ? value : [value];
+      const text = values
+        .map((v) => (typeof v === 'string' ? v.trim() : ''))
+        .filter(Boolean)
+        .join('、');
+      const isSec = Boolean(flagged || (questions[index] && isSecretQuestion(questions[index]!)));
+      if (isSec) hasSecret = true;
+      if (text) byIndex[index] = isSec ? '••••••' : text;
     }
+    if (Array.isArray(obj.answersByIndex)) {
+      obj.answersByIndex.forEach((entry, position) => {
+        if (!entry || typeof entry !== 'object') return;
+        const row = entry as Record<string, unknown>;
+        const id = typeof row.id === 'string' && row.id.trim() ? row.id.trim() : undefined;
+        const label = typeof row.question === 'string' ? row.question.trim() : undefined;
+        const index = typeof row.index === 'number' ? row.index : id ? undefined : position;
+        const rowSecret = isSecretQuestion(row);
+        if (rowSecret) {
+          hasSecret = true;
+          if (id) secretIds.add(id);
+        }
+        const target = questionIndex(questions, id, label, index);
+        if (id && questions[target]?.id !== id) return;
+        add(
+          target,
+          row.answers,
+          rowSecret || (index !== undefined && Boolean(questions[index] && isSecretQuestion(questions[index]!))),
+        );
+      });
+    }
+    if (obj.answersById && typeof obj.answersById === 'object' && !Array.isArray(obj.answersById)) {
+      for (const [id, value] of Object.entries(obj.answersById)) {
+        const cleanId = id.trim();
+        const index = questions.findIndex((q) => q.id === cleanId);
+        if (index >= 0) add(index, value, secretIds.has(cleanId));
+      }
+    }
+    const answerLines: string[] = [];
+    if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
+      for (const [key, value] of Object.entries(obj.answers)) {
+        const matches = questions.filter((q) => q.question === key || q.id === key || q.header === key);
+        if (matches.length === 1) add(questions.indexOf(matches[0]!), value);
+        const rawVal = String(value ?? '').trim();
+        if (rawVal) answerLines.push(`- ${key}: ${rawVal}`);
+      }
+    }
+    const summary = hasSecret
+      ? '••••••'
+      : typeof obj.summary === 'string' && obj.summary.trim()
+        ? obj.summary.trim()
+        : answerLines.length > 0
+          ? answerLines.join('\n')
+          : fallback;
+    return { summary, byIndex, hasSecret };
+  } catch {
+    return { summary: fallback, byIndex, hasSecret: sensitive };
   }
-  return { summary: trimmed, byIndex };
+}
+
+/** Drop any legacy free-form note before the timeline indexes a sensitive receipt. */
+export function safeQuestionReceipt(
+  note: string | null,
+  questions: readonly InteractiveQuestionItem[],
+): string | null {
+  if (!note) return note;
+  const { byIndex, hasSecret } = parseResolvedNoteToAnswerMap(note, questions);
+  if (!hasSecret) return note;
+  if (!Object.keys(byIndex).length) return '••••••';
+  const answersByIndex = questions.map((q, index) => ({
+    index,
+    id: q.id,
+    answers: byIndex[index] ? [byIndex[index]] : [],
+  }));
+  return JSON.stringify({ answersByIndex });
 }
 
 export function TodoCard({ todos }: { todos: ToolTodoItem[] }) {
@@ -546,7 +612,7 @@ export function ProposedPlanCard({
 }
 
 export function QuestionCard({
-  questions,
+  questions: rawQuestions,
   interactive,
   variant = 'inline',
   stepped,
@@ -559,12 +625,15 @@ export function QuestionCard({
   headerActions,
   draft: controlledDraft,
   onChangeDraft,
+  submission: controlledSubmission,
   onOpenFilePath,
   onSendDirect,
   onSubmitStructured,
   onSkip,
   onRequestCollapse,
-  onDismiss,
+  onRefreshApproval,
+  readbackPending = false,
+  approvalRequest = false,
   onBusyChange,
 }: {
   questions: InteractiveQuestionItem[];
@@ -581,6 +650,10 @@ export function QuestionCard({
   headerActions?: ReactNode;
   draft?: QuestionDraftState;
   onChangeDraft?: (updater: (prev: QuestionDraftState) => QuestionDraftState) => void;
+  submission?: {
+    value: QuestionSubmission;
+    replace: (previous: QuestionSubmission, next: QuestionSubmission) => boolean;
+  };
   onOpenFilePath?: (filePath: string, line?: number) => void;
   onSendDirect?: (text: string) => Promise<void>;
   onSubmitStructured?: (
@@ -589,12 +662,54 @@ export function QuestionCard({
   ) => Promise<void>;
   onSkip?: () => Promise<void>;
   onRequestCollapse?: () => void;
-  onDismiss?: () => void;
+  onRefreshApproval?: () => Promise<void>;
+  readbackPending?: boolean;
+  approvalRequest?: boolean;
   onBusyChange?: (busy: boolean) => void;
 }) {
+  const questions = useMemo(
+    () => rawQuestions.map((q) => isSecretQuestion(q) ? { ...q, isSecret: true } : q),
+    [rawQuestions],
+  );
+  const hasSecret = questions.some((q) => q.isSecret);
   const [internalDraft, setInternalDraft] = useState<QuestionDraftState>(createEmptyQuestionDraft);
   const draft = controlledDraft ?? internalDraft;
+  const [localSubmission, setLocalSubmission] = useState<QuestionSubmission>(null);
+  const submissionRef = useRef<QuestionSubmission>(null);
+  const submission = controlledSubmission ? controlledSubmission.value : localSubmission;
+  const pending = submission?.status === 'pending' ? submission : null;
+  const failure = submission?.status === 'failed' ? submission : null;
+  const receipt = submission?.status === 'succeeded' ? submission : null;
+  const submitted = Boolean(receipt);
+  const localSkipped = receipt?.action === 'skip';
+  const terminalConflict = (!resolvedStatus || resolvedStatus === 'pending') &&
+    (failure?.conflict === 'remote' || failure?.conflict === 'expired');
+  const submitting = pending !== null;
+  const [loadingRequest, setLoadingRequest] = useState<PendingQuestionAction | null>(null);
+  const loadingAction = pending === loadingRequest ? pending?.action : undefined;
+
+  // Compare request identities synchronously, including two actions in the same event batch.
+  function replaceSubmission(previous: QuestionSubmission, next: QuestionSubmission) {
+    if (controlledSubmission) {
+      if (!controlledSubmission.replace(previous, next)) return false;
+    } else {
+      if (submissionRef.current !== previous) return false;
+      setLocalSubmission(next);
+    }
+    submissionRef.current = next;
+    return true;
+  }
+
+  function isLocked() {
+    const latest = submissionRef.current;
+    return submitting || latest?.status === 'pending' || latest?.status === 'succeeded' ||
+      (latest?.status === 'failed' && (latest.conflict === 'remote' || latest.conflict === 'expired'));
+  }
+
   const updateDraft = (updater: (prev: QuestionDraftState) => QuestionDraftState) => {
+    if (isLocked()) return;
+    setValidationError(null);
+    setValidationQi(null);
     if (onChangeDraft) {
       onChangeDraft(updater);
     } else {
@@ -608,19 +723,23 @@ export function QuestionCard({
   const activeQ = Math.max(0, Math.min(draft.activeQ, Math.max(0, questions.length - 1)));
   const isStepped = stepped ?? (variant === 'docked' && questions.length > 1);
 
-  const [submitted, setSubmitted] = useState(false);
-  const [localSkipped, setLocalSkipped] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [submitConflictHint, setSubmitConflictHint] = useState(false);
   const [receiptOpen, setReceiptOpen] = useState(false);
-  const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
+  const [recommendFeedback, setRecommendFeedback] = useState<{
+    message: string;
+    undo?: {
+      selectedByIdx: Record<number, string[]>;
+      customByIdx: Record<number, string>;
+    };
+  } | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [validationQi, setValidationQi] = useState<number | null>(null);
   const skipConfirm = useConfirmArm(3500);
   const disarmSkipConfirm = skipConfirm.disarm;
   const tabsBaseId = useId();
   const advanceTimerRef = useRef<number | null>(null);
   const freeInputRef = useRef<HTMLInputElement | null>(null);
   const stepperRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
 
@@ -637,17 +756,30 @@ export function QuestionCard({
       window.clearTimeout(advanceTimerRef.current);
       advanceTimerRef.current = null;
     }
-    setSubmitted(false);
-    setLocalSkipped(false);
-    setSubmitting(false);
-    setSubmitError(null);
-    setSubmitConflictHint(false);
+    submissionRef.current = null;
+    setLocalSubmission(null);
     setReceiptOpen(false);
-    setLocalResolvedByIdx({});
+    setRecommendFeedback(null);
+    setValidationError(null);
+    setValidationQi(null);
     if (!controlledDraft) {
       setInternalDraft(createEmptyQuestionDraft());
     }
   }, [questionSetSignature, controlledDraft, disarmSkipConfirm]);
+
+  useEffect(() => {
+    if (!pending) {
+      setLoadingRequest(null);
+      return;
+    }
+    const remaining = QUESTION_LOADING_DELAY_MS - (Date.now() - pending.startedAt);
+    if (remaining <= 0) {
+      setLoadingRequest(pending);
+      return;
+    }
+    const id = window.setTimeout(() => setLoadingRequest(pending), remaining);
+    return () => window.clearTimeout(id);
+  }, [pending]);
 
   useEffect(() => {
     onBusyChange?.(submitting);
@@ -678,13 +810,28 @@ export function QuestionCard({
 
   // Auto-focus free-text-only input on fine-pointer desktops when docked
   useEffect(() => {
-    if (variant !== 'docked' || !interactive || submitted || !activeFreeTextFocusKey) return;
+    if (variant !== 'docked' || !interactive || submitted || submitting || !activeFreeTextFocusKey) return;
     if (!isFinePointerDevice()) return;
     const id = window.setTimeout(() => {
       freeInputRef.current?.focus();
     }, 30);
     return () => window.clearTimeout(id);
-  }, [variant, interactive, submitted, activeFreeTextFocusKey]);
+  }, [variant, interactive, submitted, submitting, activeFreeTextFocusKey]);
+
+  // Focus and reveal the question flagged by empty-answer inline validation.
+  useEffect(() => {
+    if (!validationError || validationQi === null) return;
+    const item = cardRef.current?.querySelector<HTMLElement>(
+      `.v3-question-item[data-question-index="${validationQi}"]`,
+    );
+    const input = item?.querySelector<HTMLInputElement>('.v3-question-other-input');
+    const option = item?.querySelector<HTMLInputElement>(
+      'input[type="radio"], input[type="checkbox"]',
+    );
+    const target = input ?? option;
+    target?.focus?.();
+    target?.scrollIntoView?.({ block: 'nearest' });
+  }, [validationError, validationQi, activeQ]);
 
   const recommendedByIdx = useMemo(() => {
     const map: Record<number, string> = {};
@@ -700,33 +847,33 @@ export function QuestionCard({
   }, [questions]);
 
   const recommendedCount = Object.keys(recommendedByIdx).length;
+  const pendingRecommendedCount = useMemo(
+    () =>
+      Object.keys(recommendedByIdx).filter((qiStr) => {
+        const qi = Number(qiStr);
+        return (
+          (selectedByIdx[qi] ?? []).length === 0 &&
+          !(customByIdx[qi] ?? '').trim()
+        );
+      }).length,
+    [recommendedByIdx, customByIdx, selectedByIdx],
+  );
 
-  const { resolvedSummary, answerByIndex } = useMemo(() => {
+  const { resolvedSummary, answerByIndex, noteHasSecret } = useMemo(() => {
     const fromNote = parseResolvedNoteToAnswerMap(resolvedNote, questions);
-    const mergedByIndex: Record<number, string> = { ...localResolvedByIdx, ...fromNote.byIndex };
+    const mergedByIndex: Record<number, string> = { ...receipt?.answers, ...fromNote.byIndex };
     if (resolvedAnswers && resolvedAnswers.length > 0) {
       resolvedAnswers.forEach((ans, aIdx) => {
-        let matchIdx = -1;
-        if (ans.questionItemId) {
-          matchIdx = questions.findIndex((q) => q.id === ans.questionItemId);
-        }
-        if (matchIdx < 0 && ans.question) {
-          matchIdx = questions.findIndex((q) => q.question === ans.question);
-        }
-        if (matchIdx < 0 && aIdx < questions.length) {
-          matchIdx = aIdx;
-        }
-        if (matchIdx >= 0) {
-          const isSec = Boolean(ans.isSecret || questions[matchIdx]?.isSecret);
-          mergedByIndex[matchIdx] = isSec ? '••••••' : ans.answer;
-        }
+        const matchIdx = questionIndex(questions, ans.questionItemId, ans.question, aIdx);
+        if (matchIdx >= 0) mergedByIndex[matchIdx] = maskQuestionAnswer(questions, ans).answer;
       });
     }
     return {
       resolvedSummary: fromNote.summary,
       answerByIndex: mergedByIndex,
+      noteHasSecret: fromNote.hasSecret,
     };
-  }, [resolvedNote, resolvedAnswers, questions, localResolvedByIdx]);
+  }, [resolvedNote, resolvedAnswers, questions, receipt]);
 
   const hasResolvedAnswers = Boolean(resolvedAnswers && resolvedAnswers.length > 0);
   const hasAnyResolvedAnswer = hasResolvedAnswers || Object.keys(answerByIndex).length > 0;
@@ -734,19 +881,22 @@ export function QuestionCard({
     ? localSkipped
       ? 'denied'
       : 'allowed'
-    : resolvedStatus;
+    : terminalConflict ? 'denied' : resolvedStatus;
+  const effectiveNote = terminalConflict
+    ? failure?.conflict === 'remote' ? '已在远端/桌面端处理' : '已失效'
+    : resolvedNote;
   const resolution = useMemo(
     () =>
       classifyApprovalResolution({
         status: effectiveStatus,
-        decisionNote: resolvedNote,
+        decisionNote: effectiveNote,
         isQuestion: true,
         hasAnswers: hasAnyResolvedAnswer || (submitted && !localSkipped),
         localSkipped,
       }),
-    [effectiveStatus, resolvedNote, hasAnyResolvedAnswer, submitted, localSkipped],
+    [effectiveStatus, effectiveNote, hasAnyResolvedAnswer, submitted, localSkipped],
   );
-  const isAnswered = !interactive || submitted || hasResolvedAnswers;
+  const isAnswered = !interactive || submitted || hasResolvedAnswers || terminalConflict;
   const showReceiptBody = forceExpand || receiptOpen;
 
   if (isAnswered) {
@@ -776,6 +926,10 @@ export function QuestionCard({
             {firstAnsPreview ? ` · ${firstAnsPreview}` : ''}
           </span>
         </button>
+        {(terminalConflict || readbackPending) && onRefreshApproval && (
+          <ApprovalReadback onRefresh={onRefreshApproval} />
+        )}
+        {headerActions}
         {showReceiptBody && (
           <div className="v3-question-receipt-body">
             {questions.map((q, qi) => {
@@ -811,7 +965,9 @@ export function QuestionCard({
             {resolution.isSystemInvalidationOrRemote &&
               resolution.displayNote &&
               Object.keys(answerByIndex).length === 0 && (
-                <div className="v3-approval-receipt-note">备注：{resolution.displayNote}</div>
+                <div className="v3-approval-receipt-note">
+                  备注：{hasSecret || noteHasSecret ? resolution.questionLabel : resolution.displayNote}
+                </div>
               )}
             {!resolution.isSystemInvalidationOrRemote &&
               resolvedSummary &&
@@ -820,9 +976,7 @@ export function QuestionCard({
                   className="cc-code-block"
                   style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
                 >
-                  {questions.some((q) => q.isSecret) && !resolvedSummary.includes('••••••')
-                    ? '••••••'
-                    : resolvedSummary}
+                  {hasSecret || noteHasSecret ? '••••••' : resolvedSummary}
                 </pre>
               )}
           </div>
@@ -831,17 +985,60 @@ export function QuestionCard({
     );
   }
 
-  function setActiveQ(nextIdx: number) {
+  function cancelAdvance() {
     if (advanceTimerRef.current !== null) {
       window.clearTimeout(advanceTimerRef.current);
       advanceTimerRef.current = null;
     }
+  }
+
+  function setActiveQ(nextIdx: number) {
+    cancelAdvance();
     const clamped = Math.max(0, Math.min(nextIdx, Math.max(0, questions.length - 1)));
+    if (clamped === activeQ) return;
     updateDraft((prev) => ({ ...prev, activeQ: clamped }));
   }
 
+  function hasAnswerForIndex(qIdx: number): boolean {
+    return (
+      (selectedByIdx[qIdx] ?? []).length > 0 ||
+      Boolean((customByIdx[qIdx] ?? '').trim())
+    );
+  }
+
+  function emptyAnswerMessage(qIdx: number): string {
+    const q = questions[qIdx];
+    const prefix =
+      questions.length > 1 ? `${q?.header?.trim() || `第 ${qIdx + 1} 题`}：` : '';
+    if (q?.isSecret) {
+      return `${prefix}请填写敏感凭证后再提交（不能为空或只输入空格）。`;
+    }
+    if (q && q.options.length > 0) {
+      return `${prefix}请先选择一项或填写自定义回答后再提交。`;
+    }
+    return `${prefix}请填写回答内容后再提交（不能为空或只输入空格）。`;
+  }
+
+  function showQuestionValidation(qIdx: number) {
+    const safeIdx = Math.max(0, Math.min(qIdx, Math.max(0, questions.length - 1)));
+    if (safeIdx !== activeQ) setActiveQ(safeIdx);
+    setValidationQi(safeIdx);
+    setValidationError(emptyAnswerMessage(safeIdx));
+  }
+
+  function showEmptyAnswerValidation() {
+    let target = activeQ;
+    if (hasAnswerForIndex(activeQ)) {
+      const firstUnanswered = questions.findIndex((_, idx) => !hasAnswerForIndex(idx));
+      if (firstUnanswered >= 0) target = firstUnanswered;
+    }
+    showQuestionValidation(target);
+  }
+
   function toggleOption(qIdx: number, label: string, multiSelect: boolean) {
-    if (submitting) return;
+    if (isLocked()) return;
+    if (failure) replaceSubmission(failure, null);
+    setRecommendFeedback(null);
     let deselected = false;
     updateDraft((prev) => {
       const cur = prev.selectedByIdx[qIdx] ?? [];
@@ -884,29 +1081,58 @@ export function QuestionCard({
   }
 
   function applyRecommendedOptions() {
-    if (submitting) return;
-    setSubmitError(null);
-    setSubmitConflictHint(false);
+    if (isLocked()) return;
+    if (failure) replaceSubmission(failure, null);
+    const pendingEntries = Object.entries(recommendedByIdx).filter(([qiStr]) =>
+      !hasAnswerForIndex(Number(qiStr)),
+    );
+    if (pendingEntries.length === 0) {
+      setRecommendFeedback((prev) => ({
+        message: '推荐题均已作答，已保留你的手选与自定义输入，不会覆盖现有答案。',
+        ...(prev?.undo ? { undo: prev.undo } : {}),
+      }));
+      return;
+    }
+    const pendingMap = new Map<number, string>();
+    const undo: {
+      selectedByIdx: Record<number, string[]>;
+      customByIdx: Record<number, string>;
+    } = { selectedByIdx: {}, customByIdx: {} };
+    for (const [qiStr, label] of pendingEntries) {
+      const qi = Number(qiStr);
+      pendingMap.set(qi, label);
+      undo.selectedByIdx[qi] = [...(selectedByIdx[qi] ?? [])];
+      undo.customByIdx[qi] = customByIdx[qi] ?? '';
+    }
     updateDraft((prev) => {
       const nextSel = { ...prev.selectedByIdx };
       const nextCustom = { ...prev.customByIdx };
-      const hasUnansweredRecommended = Object.keys(recommendedByIdx).some((qiStr) => {
-        const qi = Number(qiStr);
-        return (prev.selectedByIdx[qi] ?? []).length === 0 && !(prev.customByIdx[qi] ?? '').trim();
-      });
-      for (const [qiStr, label] of Object.entries(recommendedByIdx)) {
-        const qi = Number(qiStr);
-        const alreadyFilled =
-          (prev.selectedByIdx[qi] ?? []).length > 0 || Boolean((prev.customByIdx[qi] ?? '').trim());
-        // Preserve existing custom/selected answers when filling remaining unanswered items
-        if (hasUnansweredRecommended && alreadyFilled) continue;
+      for (const [qi, label] of pendingMap) {
+        const stillUnanswered =
+          (prev.selectedByIdx[qi] ?? []).length === 0 &&
+          !(prev.customByIdx[qi] ?? '').trim();
+        if (!stillUnanswered) continue;
         nextSel[qi] = [label];
-        if (!questions[qi]?.multiSelect) {
-          nextCustom[qi] = '';
-        }
+        // Never clear hand-picked multi-select options or custom text.
+        nextCustom[qi] = prev.customByIdx[qi] ?? '';
       }
       return { ...prev, selectedByIdx: nextSel, customByIdx: nextCustom };
     });
+    setRecommendFeedback({
+      message: `已为 ${pendingMap.size} 道未作答的推荐题填入建议项，已有手选/自定义答案已保留。`,
+      undo,
+    });
+  }
+
+  function undoRecommendedOptions() {
+    const snapshot = recommendFeedback?.undo;
+    if (!snapshot || isLocked()) return;
+    updateDraft((prev) => ({
+      ...prev,
+      selectedByIdx: { ...prev.selectedByIdx, ...snapshot.selectedByIdx },
+      customByIdx: { ...prev.customByIdx, ...snapshot.customByIdx },
+    }));
+    setRecommendFeedback(null);
   }
 
   function buildAnswerPayload(): StructuredQuestionAnswerPayload {
@@ -952,91 +1178,99 @@ export function QuestionCard({
   const hasAnyAnswer = answeredCount > 0;
   const canSubmit = Boolean(onSubmitStructured || onSendDirect) && !disabledReason;
 
-  async function handleSubmit() {
-    if (!canSubmit || !hasAnyAnswer || submitting) return;
-    const payload = buildAnswerPayload();
-    setSubmitting(true);
-    setSubmitError(null);
-    setSubmitConflictHint(false);
+  async function runAction(action: QuestionAction) {
+    if (isLocked() || disabledReason || submitted) return;
+    if (action === 'submit') {
+      if (!canSubmit) return;
+      if (!hasAnyAnswer) {
+        showEmptyAnswerValidation();
+        return;
+      }
+    } else if (!onSkip) {
+      return;
+    }
+    setValidationError(null);
+    setValidationQi(null);
+    if (hasSecret) updateDraft((prev) => ({ ...prev, revealedByIdx: {} }));
+    const request: PendingQuestionAction = { status: 'pending', action, startedAt: Date.now() };
+    if (!replaceSubmission(submission, request)) return;
+    cancelAdvance();
+    skipConfirm.disarm();
+    const payload = action === 'submit' ? buildAnswerPayload() : null;
     try {
-      if (onSubmitStructured) {
+      if (!payload) {
+        await onSkip?.();
+      } else if (onSubmitStructured) {
         await onSubmitStructured(payload, payload.summary);
       } else if (onSendDirect) {
         await onSendDirect(payload.summary);
       }
-      const nextLocal: Record<number, string> = {};
-      payload.answersByIndex.forEach((row) => {
-        if (row.answers.length > 0) {
-          nextLocal[row.index] = row.isSecret ? '••••••' : row.answers.join('、');
-        }
+    } catch (err) {
+      const conflict = approvalRequest ? approvalDecisionConflict(err) : null;
+      // Keep recovery guidance without displaying a diagnostic that can echo the RPC note.
+      const safeError = hasSecret && err instanceof ApiError
+        ? new ApiError(err.status, `HTTP ${err.status}`, undefined, {
+            isTimeout: err.isTimeout || err.status === 504,
+            isNetwork: err.isNetwork,
+          })
+        : undefined;
+      replaceSubmission(request, {
+        status: 'failed',
+        action,
+        conflict,
+        message: conflict === 'in_flight'
+          ? '另一端正在提交这条提问，请稍后刷新或重试。'
+          : hasSecret && err instanceof ApiError && err.status === 503
+          ? '目标宿主机当前离线，请确认宿主机在线后重试。'
+          : formatUiError(
+            hasSecret ? safeError : err,
+            action === 'submit' ? '提交回答失败，请重试' : '跳过提问失败，请重试',
+          ),
       });
-      setLocalResolvedByIdx(nextLocal);
-      setSubmitted(true);
-    } catch (err) {
-      const isConflict = isApprovalConflictOrGoneError(err);
-      setSubmitConflictHint(isConflict);
-      setSubmitError(
-        formatUiError(
-          err,
-          isConflict
-            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
-            : '提交回答失败，请重试',
-        ),
-      );
-    } finally {
-      setSubmitting(false);
+      return;
     }
-  }
 
-  async function executeSkip() {
-    if (!onSkip || submitting) return;
-    setSubmitting(true);
-    setSubmitError(null);
-    setSubmitConflictHint(false);
-    try {
-      await onSkip();
-      setLocalSkipped(true);
-      setSubmitted(true);
-    } catch (err) {
-      const isConflict = isApprovalConflictOrGoneError(err);
-      setSubmitConflictHint(isConflict);
-      setSubmitError(
-        formatUiError(
-          err,
-          isConflict
-            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
-            : '跳过提问失败，请重试',
-        ),
-      );
-    } finally {
-      setSubmitting(false);
+    const nextLocal: Record<number, string> = {};
+    for (const row of payload?.answersByIndex ?? []) {
+      if (row.answers.length > 0) {
+        nextLocal[row.index] = row.isSecret ? '••••••' : row.answers.join('、');
+      }
     }
+    replaceSubmission(request, { status: 'succeeded', action, answers: nextLocal });
   }
 
   function handleSkip() {
-    if (!onSkip || submitting) return;
+    if (!onSkip || isLocked() || disabledReason) return;
     if (answeredCount > 0) {
-      skipConfirm.trigger(() => void executeSkip());
+      skipConfirm.trigger(() => void runAction('skip'));
       return;
     }
-    void executeSkip();
+    void runAction('skip');
   }
 
   const visibleQuestionIndices = isStepped ? [activeQ] : questions.map((_, idx) => idx);
 
   return (
     <div
+      ref={cardRef}
       className={`v3-struct-card v3-question-card ${variant === 'docked' ? 'is-docked' : ''}`}
       role="region"
       aria-label="需要你确认的问题"
       tabIndex={0}
-      onKeyDown={(e) => {
+      data-escape-trap={onRequestCollapse || submitting ? 'true' : undefined}
+      onKeyDownCapture={(e) => {
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === 'Escape') {
           if (e.defaultPrevented) return;
-          if (submitting) {
+          if (isLocked()) {
             e.preventDefault();
             e.stopPropagation();
+            return;
+          }
+          if (skipConfirm.armed) {
+            e.preventDefault();
+            e.stopPropagation();
+            skipConfirm.disarm();
             return;
           }
           if (onRequestCollapse) {
@@ -1044,14 +1278,33 @@ export function QuestionCard({
             e.stopPropagation();
             onRequestCollapse();
           }
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (isLocked()) {
+          if (
+            e.key === 'Enter' ||
+            e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'Home' ||
+            e.key === 'End' ||
+            /^[1-9]$/.test(e.key)
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
           return;
         }
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-          if (hasAnyAnswer && canSubmit && !submitting) {
-            e.preventDefault();
-            e.stopPropagation();
-            void handleSubmit();
+          e.preventDefault();
+          e.stopPropagation();
+          if (!canSubmit) return;
+          if (!hasAnyAnswer) {
+            showEmptyAnswerValidation();
+            return;
           }
+          void runAction('submit');
           return;
         }
         const inTextInput =
@@ -1117,9 +1370,17 @@ export function QuestionCard({
               className="cc-mini-btn"
               disabled={submitting}
               onClick={applyRecommendedOptions}
-              title={`为 ${recommendedCount} 道含建议项的问题一键填入推荐答案`}
+              title={
+                pendingRecommendedCount > 0
+                  ? `仅为 ${pendingRecommendedCount} 道尚未作答的推荐题填入建议项；已有手选/自定义答案将保留`
+                  : '推荐题均已作答，点击不会覆盖现有手选或自定义答案'
+              }
             >
-              一键选建议项（{recommendedCount}）
+              {pendingRecommendedCount === recommendedCount
+                ? `一键选建议项（${recommendedCount}）`
+                : pendingRecommendedCount > 0
+                  ? `一键选建议项（${pendingRecommendedCount}/${recommendedCount} 未答）`
+                  : '一键选建议项（已保留手选）'}
             </button>
           )}
           <span className="v3-struct-card-meta mono v3-kbd-only">
@@ -1132,6 +1393,34 @@ export function QuestionCard({
       </div>
 
       {bannerNotice && <div className="v3-q-banner-notice">{bannerNotice}</div>}
+
+      {recommendFeedback && (
+        <div
+          className="v3-q-recommend-feedback"
+          role="status"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 8,
+            margin: '0 12px 8px',
+            fontSize: 12,
+            color: 'var(--dim)',
+          }}
+        >
+          <span>{recommendFeedback.message}</span>
+          {recommendFeedback.undo && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              disabled={submitting}
+              onClick={undoRecommendedOptions}
+            >
+              撤销填入
+            </button>
+          )}
+        </div>
+      )}
 
       {isStepped && questions.length > 1 && (
         <div ref={stepperRef} className="v3-q-stepper" role="tablist" aria-label="问题步骤">
@@ -1148,10 +1437,11 @@ export function QuestionCard({
                 aria-selected={current}
                 aria-controls={`${tabsBaseId}-panel-${qi}`}
                 tabIndex={current ? 0 : -1}
+                disabled={submitting}
                 className={`v3-q-step-pill ${current ? 'is-current' : ''} ${done ? 'is-done' : ''}`}
                 onClick={() => setActiveQ(qi)}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.nativeEvent.isComposing || e.keyCode === 229 || isLocked()) return;
                   let nextIdx: number | null = null;
                   if (e.key === 'ArrowLeft') {
                     nextIdx = (qi - 1 + questions.length) % questions.length;
@@ -1192,13 +1482,14 @@ export function QuestionCard({
           return (
             <div
               key={qi}
+              data-question-index={qi}
               id={isStepped && questions.length > 1 ? `${tabsBaseId}-panel-${qi}` : undefined}
               role={isStepped && questions.length > 1 ? 'tabpanel' : undefined}
               aria-labelledby={
                 isStepped && questions.length > 1 ? `${tabsBaseId}-tab-${qi}` : undefined
               }
-              className={`v3-question-item ${isCurrent ? 'is-active' : ''}`}
-              onClick={() => setActiveQ(qi)}
+              className={`v3-question-item ${isCurrent ? 'is-active' : ''} ${validationQi === qi ? 'is-invalid' : ''}`}
+              onClick={submitting ? undefined : () => setActiveQ(qi)}
             >
               {((!isStepped && q.header) || isMulti || isSecret) && (
                 <div className="v3-question-prompt">
@@ -1239,15 +1530,14 @@ export function QuestionCard({
                           type={isMulti ? 'checkbox' : 'radio'}
                           name={`q-${variant}-${qi}`}
                           checked={checked}
+                          disabled={submitting}
                           onClick={(e) => {
                             if (!isMulti && checked) {
                               e.preventDefault();
-                              setSubmitError(null);
                               toggleOption(qi, opt.label, false);
                             }
                           }}
                           onChange={() => {
-                            setSubmitError(null);
                             toggleOption(qi, opt.label, isMulti);
                           }}
                         />
@@ -1268,9 +1558,12 @@ export function QuestionCard({
                 <div className={isSecret ? 'v3-q-secret-row' : undefined}>
                   <input
                     ref={q.options.length === 0 && qi === activeQ ? freeInputRef : undefined}
-                    type={isSecret && !revealed ? 'password' : 'text'}
+                    type={isSecret && (!revealed || submitting) ? 'password' : 'text'}
                     className="v3-question-other-input"
                     value={customByIdx[qi] ?? ''}
+                    disabled={submitting}
+                    aria-invalid={validationQi === qi ? true : undefined}
+                    aria-describedby={validationQi === qi ? 'v3-q-validation-error' : undefined}
                     autoComplete={isSecret ? 'off' : undefined}
                     spellCheck={isSecret ? false : undefined}
                     placeholder={
@@ -1282,10 +1575,14 @@ export function QuestionCard({
                     }
                     onFocus={() => setActiveQ(qi)}
                     onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.nativeEvent.isComposing || e.keyCode === 229 || isLocked()) return;
                       if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
                         e.preventDefault();
                         e.stopPropagation();
+                        if (!hasAnswerForIndex(qi)) {
+                          showQuestionValidation(qi);
+                          return;
+                        }
                         if (isStepped && qi < questions.length - 1) {
                           let nextUnanswered = -1;
                           for (let i = qi + 1; i < questions.length; i++) {
@@ -1302,14 +1599,15 @@ export function QuestionCard({
                             return;
                           }
                         }
-                        if (hasAnyAnswer && canSubmit && !submitting) {
-                          void handleSubmit();
+                        if (hasAnyAnswer && canSubmit) {
+                          void runAction('submit');
                         }
                       }
                     }}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setSubmitError(null);
+                      if (failure) replaceSubmission(failure, null);
+                      setRecommendFeedback(null);
                       updateDraft((prev) => ({
                         ...prev,
                         customByIdx: { ...prev.customByIdx, [qi]: val },
@@ -1323,6 +1621,7 @@ export function QuestionCard({
                     <button
                       type="button"
                       className="cc-mini-btn v3-q-secret-toggle"
+                      disabled={submitting}
                       aria-pressed={revealed}
                       onClick={() =>
                         updateDraft((prev) => ({
@@ -1341,20 +1640,26 @@ export function QuestionCard({
         })}
       </div>
 
-      {submitError && (
+      {validationError && (
+        <div
+          id="v3-q-validation-error"
+          className="v3-q-submit-error v3-q-validation-error"
+          role="alert"
+        >
+          <span className="v3-q-submit-error-text">{validationError}</span>
+        </div>
+      )}
+
+      {failure && (
         <div className="v3-q-submit-error" role="alert">
-          <span className="v3-q-submit-error-text">{submitError}</span>
-          {submitConflictHint && (onDismiss || onRequestCollapse) && (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => {
-                (onDismiss ?? onRequestCollapse)?.();
-              }}
-            >
-              关闭并查看最新状态
-            </Button>
-          )}
+          <span className="v3-q-submit-error-text">{failure.message}</span>
+          {failure.conflict === 'in_flight' && onRefreshApproval && <ApprovalReadback onRefresh={onRefreshApproval} />}
+          {!disabledReason &&
+            (failure.action === 'skip' ? onSkip : canSubmit && hasAnyAnswer) && (
+              <Button type="button" size="sm" onClick={() => void runAction(failure.action)}>
+                重试{failure.action === 'skip' ? '跳过' : '提交'}
+              </Button>
+            )}
         </div>
       )}
 
@@ -1365,7 +1670,7 @@ export function QuestionCard({
               <button
                 type="button"
                 className="cc-mini-btn v3-q-nav-btn"
-                disabled={activeQ <= 0}
+                disabled={submitting || activeQ <= 0}
                 aria-label="上一题"
                 onClick={() => setActiveQ(activeQ - 1)}
               >
@@ -1375,7 +1680,7 @@ export function QuestionCard({
               <button
                 type="button"
                 className="cc-mini-btn v3-q-nav-btn"
-                disabled={activeQ >= questions.length - 1}
+                disabled={submitting || activeQ >= questions.length - 1}
                 aria-label="下一题"
                 onClick={() => setActiveQ(activeQ + 1)}
               >
@@ -1400,17 +1705,19 @@ export function QuestionCard({
               variant={skipConfirm.armed ? 'danger' : 'ghost'}
               onClick={handleSkip}
             >
-              {skipConfirm.armed ? `确认放弃已答 ${answeredCount} 题并跳过？` : '跳过提问'}
+              {loadingAction === 'skip'
+                ? '跳过中…'
+                : skipConfirm.armed ? `确认放弃已答 ${answeredCount} 题并跳过？` : '跳过提问'}
             </Button>
           )}
           <Button
             type="button"
             size="sm"
             variant="primary"
-            disabled={submitting || !hasAnyAnswer || !canSubmit}
-            onClick={() => void handleSubmit()}
+            disabled={submitting || !canSubmit}
+            onClick={() => void runAction('submit')}
           >
-            {submitting
+            {loadingAction === 'submit'
               ? '发送中…'
               : questions.length > 1 && answeredCount > 0 && answeredCount < questions.length
                 ? `提交已答 (${answeredCount}/${questions.length})`

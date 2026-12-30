@@ -75,6 +75,7 @@ import {
   type ThemePreset,
 } from '../../lib/theme';
 import {
+  ApiError,
   authApi,
   externalApi,
   formatHostOsShort,
@@ -91,6 +92,10 @@ import {
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
+  type QueueItemContent,
+  type QueuePromotionIntent,
+  type QueueRemovalReceipt,
+  type SteerIntent,
   type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type SwitchPreflightResponse,
@@ -139,7 +144,13 @@ import {
 import { ModelTpsBadge } from './composer/ModelTpsBadge';
 import { PreparedHandoffBanner, StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 import { formatPromptWithChips } from './composer/composerFormat';
-import { getHistoryForThread } from './composer/promptHistory';
+import { getHistoryForThread, hydrateThreadPromptHistory } from './composer/promptHistory';
+import {
+  buildTurnDirectoryEntries,
+  SupervisorInspectionSheet,
+  TurnDirectorySheet,
+  type TurnDirectoryEntry,
+} from './timeline/TurnDirectorySheet';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
 import { findPrecedingCheckpoint } from './timeline/MessageActions';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
@@ -181,6 +192,7 @@ import {
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './sessionGrouping';
+import { ResidentLifecycleHint, residentLifecycleControls } from './ThreadSidebar';
 import {
   formatFileRangeChip,
   WorkspaceInspectorDock,
@@ -503,6 +515,10 @@ export type WorkspaceCommandRequest =
   | { kind: 'timeline_mode'; mode: 'showAll' | 'zen'; seq: number }
   | { kind: 'seed_new_prompt'; prompt: string; seq: number };
 
+function managedQuestionKey(taskId: string, question: Extract<TimelineBlock, { type: 'question' }>) {
+  return JSON.stringify(['taskq', taskId, question.sessionId ?? null, question.callId ?? question.id]);
+}
+
 interface WorkbenchPageProps {
   user?: AuthUser | null;
   onUserUpdated?: (user: AuthUser) => void;
@@ -557,8 +573,13 @@ interface WorkbenchPageProps {
     items: ThreadQueueItem[],
     queueRevision: number | null,
   ) => void;
-  onPrependTaskHistory?: (taskId: string, page: TaskHistoryPageResponse) => void;
+  onPrependTaskHistory?: (
+    taskId: string,
+    page: TaskHistoryPageResponse,
+    meta?: { fillGapId?: string },
+  ) => void;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onRefreshApproval?: (id: string, taskId: string) => Promise<void>;
   onTakeoverExternal: (
     ext: ExternalSessionItem,
     opts?: TakeoverSubmitOptions,
@@ -626,6 +647,7 @@ export function WorkbenchPage({
   onSyncTaskQueue,
   onPrependTaskHistory,
   onDecideApproval,
+  onRefreshApproval,
   onTakeoverExternal,
   onTaskCreated,
   onTaskCreatedInBackground,
@@ -639,6 +661,7 @@ export function WorkbenchPage({
   onOpenJumpPalette,
   onCollapseSidebarForInspector,
 }: WorkbenchPageProps) {
+  const lifecycleControls = residentLifecycleControls(activeSessionItem);
   const [prompt, setPrompt] = useState('');
   const [chips, setChips] = useState<ComposerChipItem[]>([]);
   const promptRef = useRef(prompt);
@@ -655,7 +678,8 @@ export function WorkbenchPage({
   const prevQueueSyncTaskIdRef = useRef<string | null>(null);
   const [undoQueueBatch, setUndoQueueBatch] = useState<{
     taskId: string;
-    items: Array<{ prompt: string; chips?: ComposerChipItem[] }>;
+    receipt: QueueRemovalReceipt;
+    deadline: number;
   } | null>(null);
   const undoQueueTimerRef = useRef<number | null>(null);
   const [checkpoints, setCheckpoints] = useState<ThreadCheckpointItem[]>([]);
@@ -834,6 +858,7 @@ export function WorkbenchPage({
     Record<string, ExternalPreviewMessage[]>
   >({});
   const taskHistoryReqSeqRef = useRef(0);
+  const taskPageBusyRef = useRef(false);
 
   const threadDraftKey =
     selection.kind === 'task'
@@ -1377,7 +1402,6 @@ export function WorkbenchPage({
     const request = ++extPageSeqRef.current;
     extPageBusyRef.current = true;
     setExtLoadingMore(true);
-    setExtHistoryError(null);
     try {
       let cursor: string | null = target.nextCursor;
       const seenCursors = new Set(target.cursors);
@@ -1400,6 +1424,7 @@ export function WorkbenchPage({
       });
       cache.set(extId, merged);
       setExtPreview(merged);
+      setExtHistoryError(null);
       if (!windowKey) setExtLoadedOlderCount((n) => n + Math.max(1, collected.length));
       return collected.length > 0;
     } catch (err) {
@@ -1434,6 +1459,7 @@ export function WorkbenchPage({
 
   useEffect(() => {
     taskHistoryReqSeqRef.current++;
+    taskPageBusyRef.current = false;
     setTaskLoadingMore(false);
     setTaskHistoryError(null);
   }, [selection.kind, selection.kind === 'task' ? selection.id : null]);
@@ -1445,6 +1471,7 @@ export function WorkbenchPage({
       ? matchedDetail?.task ?? tasks.find((t) => t.id === selection.id) ?? null
       : null;
   activeTaskIdRef.current = activeTask?.id ?? null;
+  const renderedQueueRevision = activeTask ? queueSyncByTaskRef.current.get(activeTask.id)?.revision ?? null : null;
 
   useEffect(() => {
     setStagedResumeError(null);
@@ -1537,22 +1564,19 @@ export function WorkbenchPage({
     setUndoQueueBatch(null);
   }, []);
 
-  const armUndoQueueBatch = useCallback((taskId: string, removed: ThreadQueueItem[]) => {
-    if (removed.length === 0) return;
-    if (undoQueueTimerRef.current !== null) {
-      window.clearTimeout(undoQueueTimerRef.current);
-    }
-    setUndoQueueBatch({
-      taskId,
-      items: removed.map((it) => ({
-        prompt: it.prompt,
-        ...(Array.isArray(it.chips) && it.chips.length > 0 ? { chips: [...it.chips] } : {}),
-      })),
-    });
+  const armUndoQueueBatch = useCallback((taskId: string, receipt: QueueRemovalReceipt, startedAt: number) => {
+    if (activeTaskIdRef.current !== taskId) return;
+    const now = performance.now();
+    // The response's clock is authoritative. Charge the round trip conservatively to cover transit.
+    const remaining = Math.min(5500, receipt.remainingMs ?? receipt.expiresAt - Date.now()) -
+      (now - startedAt);
+    if (!Number.isFinite(remaining) || remaining <= 0) return;
+    if (undoQueueTimerRef.current !== null) window.clearTimeout(undoQueueTimerRef.current);
+    setUndoQueueBatch({ taskId, receipt, deadline: now + remaining });
     undoQueueTimerRef.current = window.setTimeout(() => {
       undoQueueTimerRef.current = null;
       setUndoQueueBatch(null);
-    }, 5500);
+    }, remaining);
   }, []);
 
   useEffect(() => {
@@ -1932,16 +1956,110 @@ export function WorkbenchPage({
     [resolveLocalImageUrl, handleOpenFileInInspector],
   );
 
-  const handleJumpToBlock = useCallback((blockId: string) => {
+  const [turnDirectoryOpen, setTurnDirectoryOpen] = useState(false);
+  const [supervisorSheetOpen, setSupervisorSheetOpen] = useState(false);
+  const [jumpingTurnId, setJumpingTurnId] = useState<string | null>(null);
+
+  const flashTimelineBlockElement = useCallback((blockId: string): boolean => {
     const root = timelineScrollRef.current;
-    if (!root) return;
-    const selector = `[data-block-id="${typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(blockId) : blockId}"]`;
-    const target = root.querySelector<HTMLElement>(selector);
-    if (!target) return;
+    if (!root) return false;
+    const esc = (v: string) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : v;
+    const target =
+      root.querySelector<HTMLElement>(`[data-block-id="${esc(blockId)}"]`) ??
+      root.querySelector<HTMLElement>(`[data-block-id="${esc(`hist-m-${blockId}`)}"]`);
+    if (!target) return false;
     target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     target.classList.add('v3-block-flash');
     window.setTimeout(() => target.classList.remove('v3-block-flash'), 1800);
+    return true;
   }, []);
+
+  const handleJumpToBlock = useCallback(
+    (blockId: string) => {
+      if (flashTimelineBlockElement(blockId)) {
+        setTurnDirectoryOpen(false);
+        return;
+      }
+      if (!activeTask || selection.kind !== 'task') return;
+      const taskId = activeTask.id;
+      const matchedTurn = matchedDetail?.turnIndex?.find(
+        (t) => t.id === blockId || `hist-m-${t.id}` === blockId,
+      );
+      if (blockId.startsWith('hist-m-') || matchedTurn?.source === 'imported') {
+        setJumpingTurnId(blockId);
+        void (async () => {
+          try {
+            let cursor = matchedDetail?.eventsPagination?.nextCursor ?? null;
+            let hasMore = Boolean(matchedDetail?.eventsPagination?.hasMore);
+            for (let hop = 0; hop < 8 && hasMore && cursor; hop++) {
+              const page = await tasksApi.history(taskId, {
+                before: cursor,
+                limit: 120,
+                minTurns: 6,
+              });
+              onPrependTaskHistory?.(taskId, page);
+              if (page.kind === 'imported' && page.messages.length > 0) {
+                setOlderTaskImportedByTaskId((prev) => ({
+                  ...prev,
+                  [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
+                }));
+              }
+              hasMore = Boolean(page.hasMore && page.nextCursor && page.nextCursor !== cursor);
+              cursor = hasMore ? page.nextCursor : null;
+              await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+              if (flashTimelineBlockElement(blockId)) break;
+            }
+            window.requestAnimationFrame(() => {
+              flashTimelineBlockElement(blockId);
+            });
+            setTurnDirectoryOpen(false);
+          } catch (err) {
+            showTransientNotice(formatUiError(err, '加载该轮历史消息失败'));
+          } finally {
+            setJumpingTurnId(null);
+          }
+        })();
+        return;
+      }
+
+      const rawEventId = blockId.startsWith('ev:') ? blockId.slice(3) : blockId;
+      setJumpingTurnId(blockId);
+      void (async () => {
+        try {
+          const page = await tasksApi.history(taskId, {
+            anchor: `ev:${rawEventId}`,
+            limit: 80,
+            minTurns: 4,
+          });
+          onPrependTaskHistory?.(taskId, page);
+          const resolvedId =
+            page.kind === 'events' && page.anchorEventId ? page.anchorEventId : rawEventId;
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              if (!flashTimelineBlockElement(resolvedId)) {
+                flashTimelineBlockElement(blockId);
+              }
+            });
+          });
+          setTurnDirectoryOpen(false);
+        } catch (err) {
+          showTransientNotice(formatUiError(err, '按需加载并跳转该轮对话失败'));
+        } finally {
+          setJumpingTurnId(null);
+        }
+      })();
+    },
+    [
+      activeTask,
+      selection.kind,
+      matchedDetail?.turnIndex,
+      matchedDetail?.eventsPagination,
+      onPrependTaskHistory,
+      flashTimelineBlockElement,
+      showTransientNotice,
+    ],
+  );
 
   const handleZoomImage = useCallback((src: string, alt?: string, filePath?: string) => {
     setLightbox({ src, alt, filePath, loadError: false });
@@ -2087,6 +2205,7 @@ export function WorkbenchPage({
 
   async function handleComposerSubmit(opts: {
     dispatchMode: 'auto' | 'queue' | 'steer';
+    steerIntent?: SteerIntent;
     backgroundLaunch?: boolean;
     promptOverride?: string;
     goalOverride?: GoalConfigInput;
@@ -2128,27 +2247,6 @@ export function WorkbenchPage({
       saveThreadAttachmentsImmediate(submitThreadKey, remaining);
       if (attachmentsOwnerKeyRef.current === submitThreadKey) setAttachments(remaining);
     };
-    const restoreSubmittedDraft = (
-      p: string,
-      c: ComposerChipItem[],
-      a: ComposerAttachment[],
-    ) => {
-      const current = currentDraft();
-      if (current.prompt || current.chips.length) {
-        if (isStillOnSubmitThread()) showTransientNotice('上一条发送失败，已保留正在输入的新内容');
-        return;
-      }
-      saveThreadTextAndChips(submitThreadKey, p, c);
-      if (isStillOnSubmitThread()) {
-        setPrompt(p);
-        setChips(c);
-      }
-      if (current.attachments?.length === 0 && a.length > 0) {
-        saveThreadAttachmentsImmediate(submitThreadKey, a);
-        if (attachmentsOwnerKeyRef.current === submitThreadKey) setAttachments(a);
-      }
-    };
-
     const applyPlanForHarness = (
       text: string,
       targetHarness: HarnessKind,
@@ -2179,9 +2277,7 @@ export function WorkbenchPage({
         return false;
       }
       setError(null);
-      const savedPrompt = currentPrompt;
       const savedChips = [...chips];
-      const savedAttachments = [...attachments];
       const basePrompt =
         currentPrompt.trim() || (chips.length > 0 ? '请结合以上引用上下文处理' : '请查看附件图片/文件');
       const effectiveTargetHarness = (opts.targetHarness ?? activeTask.harness) as HarnessKind;
@@ -2255,7 +2351,6 @@ export function WorkbenchPage({
           createdAt: new Date().toISOString(),
         };
         adjustInFlightQueueMutations(submitTaskId, 1);
-        clearSubmittedDraft();
         applyOptimisticQueueItems(submitTaskId, [...prevSnapshot, optimisticQueueItem]);
       } else if (useOptimistic) {
         setOptimisticTurn({
@@ -2265,7 +2360,6 @@ export function WorkbenchPage({
           chips: savedChips.length > 0 ? savedChips : undefined,
           timestamp: new Date().toISOString(),
         });
-        clearSubmittedDraft();
       }
       try {
         const acceptChip = savedChips.find(
@@ -2275,8 +2369,6 @@ export function WorkbenchPage({
           ? {
               reviewerTaskId:
                 !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
-              disposalPolicy: 'merge_push_deploy' as const,
-              maxRounds: 5,
               triggerMode: 'on_turn_settle' as const,
             }
           : undefined;
@@ -2292,6 +2384,7 @@ export function WorkbenchPage({
           {
             chips: savedChips.length > 0 ? savedChips : undefined,
             dispatchMode: opts.dispatchMode,
+            steerIntent: opts.steerIntent,
             targetHarness: opts.targetHarness,
             ...(opts.targetChannelId !== undefined ? { targetChannelId: opts.targetChannelId } : {}),
             targetModel: opts.targetModel,
@@ -2335,7 +2428,9 @@ export function WorkbenchPage({
           );
         } else if (opts.dispatchMode === 'steer' || res.steered) {
           showTransientNotice(
-            res.mode === 'native' ? '已发送原生 Steer 纠偏指令' : '已通过中断续聊下发 Steer 纠偏指令',
+            res.recordingIncomplete
+              ? '宿主机已接收，时间线记录暂未完成'
+              : res.mode === 'native' ? '已无损插队' : '已中断当前回合并发送',
           );
         }
         const sentReviewIds = savedChips
@@ -2353,11 +2448,12 @@ export function WorkbenchPage({
             );
           }
         }
-        if (!useOptimistic && !useOptimisticQueue) {
-          clearSubmittedDraft();
+        clearSubmittedDraft();
+        if (res.queued && isStillOnSubmitThread()) {
+          showTransientNotice(activeHost?.online === false ? '已排队，等待宿主机上线' : '已加入排队');
         }
         const wasQueuedOnly =
-          opts.dispatchMode === 'queue' || Boolean((res as { queued?: boolean }).queued);
+          opts.dispatchMode === 'queue' || Boolean(res.queued);
         if (!useOptimisticQueue) {
           setSubmitBusyLabel(null);
           setBusy(false);
@@ -2385,12 +2481,11 @@ export function WorkbenchPage({
             submitTaskId,
             queueItemsRef.current.filter((it) => it.id !== optimisticQueueId),
           );
-          restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);
         } else if (useOptimistic) {
           setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
-          restoreSubmittedDraft(savedPrompt, savedChips, savedAttachments);
         }
-        setError(formatUiError(err, '发送指令失败'));
+        if (err instanceof ApiError && ([0, 408, 429, 502, 503, 504].includes(err.status))) throw err;
+        if (isStillOnSubmitThread()) setError(formatUiError(err, '发送指令失败'));
         return false;
       } finally {
         if (useOptimisticQueue) {
@@ -2584,8 +2679,6 @@ export function WorkbenchPage({
         ? {
             reviewerTaskId:
               !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
-            disposalPolicy: 'merge_push_deploy' as const,
-            maxRounds: 5,
             triggerMode: 'on_turn_settle' as const,
           }
         : undefined;
@@ -2919,38 +3012,41 @@ export function WorkbenchPage({
     });
   }
 
+  async function handleRefreshComposerQueue(): Promise<ThreadQueueItem[]> {
+    if (!activeTask) return [];
+    const taskId = activeTask.id;
+    const snapshot = await tasksApi.listQueue(taskId);
+    applyAuthoritativeQueueSnapshot(taskId, snapshot.items, readQueueRevision(snapshot), {
+      notifyParent: true,
+    });
+    return queueSyncByTaskRef.current.get(taskId)?.items ?? snapshot.items;
+  }
+
   async function handleUpdateQueueItem(
     itemId: string,
     nextPrompt: string,
     nextChips?: ComposerChipItem[],
+    expectedContent?: QueueItemContent,
   ) {
-    if (!activeTask) return;
+    if (!activeTask) throw new Error('会话已切换');
     const taskId = activeTask.id;
-    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
-    const snapshot = queueItemsRef.current;
-    const optimistic = snapshot.map((item) =>
-      item.id === itemId
-        ? {
-            ...item,
-            prompt: nextPrompt,
-            ...(nextChips !== undefined ? { chips: nextChips } : {}),
-          }
-        : item,
-    );
     adjustInFlightQueueMutations(taskId, 1);
-    setError(null);
-    applyOptimisticQueueItems(taskId, optimistic);
     try {
       const res = await tasksApi.updateQueueItem(taskId, itemId, {
         prompt: nextPrompt,
         ...(nextChips !== undefined ? { chips: nextChips } : {}),
+        ...(expectedContent ? { expectedContent } : {}),
       });
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
+      if (res.item === null || (res.item === undefined && !res.items.some((item) => item.id === itemId))) {
+        throw new ApiError(409, '这条消息已离开队列');
+      }
     } catch (err) {
-      rollbackOptimisticQueueItems(taskId, snapshot, startRev);
-      setError(err instanceof Error ? err.message : '更新排队项失败');
+      if (err instanceof ApiError && err.status === 409) {
+        await handleRefreshComposerQueue().catch(() => {});
+      }
       throw err;
     } finally {
       adjustInFlightQueueMutations(taskId, -1);
@@ -2961,23 +3057,26 @@ export function WorkbenchPage({
     if (!activeTask || orderedIds.length < 2) return;
     const taskId = activeTask.id;
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
+    if (startRev !== renderedQueueRevision) {
+      throw new Error('队列已有更新，请核对最新顺序');
+    }
     const snapshot = queueItemsRef.current;
     const byId = new Map(snapshot.map((it) => [it.id, it]));
     const reorderedUser: ThreadQueueItem[] = [];
     const used = new Set<string>();
     for (const id of orderedIds) {
       const found = byId.get(id);
-      if (found && !isSystemQueueItem(found)) {
+      if (found && !isSystemQueueItem(found) && found.status !== 'promotion_pending') {
         reorderedUser.push(found);
         used.add(id);
       }
     }
     for (const it of snapshot) {
-      if (!isSystemQueueItem(it) && !used.has(it.id)) {
+      if (!isSystemQueueItem(it) && it.status !== 'promotion_pending' && !used.has(it.id)) {
         reorderedUser.push(it);
       }
     }
-    const systemItems = snapshot.filter((it) => isSystemQueueItem(it));
+    const systemItems = snapshot.filter((it) => isSystemQueueItem(it) || it.status === 'promotion_pending');
     const optimistic = [
       ...reorderedUser.map((it, idx) => ({ ...it, position: idx + 1 })),
       ...systemItems,
@@ -2986,12 +3085,13 @@ export function WorkbenchPage({
     setError(null);
     applyOptimisticQueueItems(taskId, optimistic);
     try {
-      const res = await tasksApi.reorderQueue(taskId, orderedIds);
+      const res = await tasksApi.reorderQueue(taskId, orderedIds, startRev ?? undefined);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
     } catch (err) {
       rollbackOptimisticQueueItems(taskId, snapshot, startRev);
+      if (err instanceof ApiError && err.status === 409) await handleRefreshComposerQueue().catch(() => {});
       setError(err instanceof Error ? err.message : '调整队列顺序失败');
       throw err;
     } finally {
@@ -3004,7 +3104,7 @@ export function WorkbenchPage({
     const taskId = activeTask.id;
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
-    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q));
+    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q) && q.status !== 'promotion_pending');
     if (userQueue.length < 2) return;
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
@@ -3029,7 +3129,7 @@ export function WorkbenchPage({
       }
       const optimisticMerged: ThreadQueueItem[] = [
         { ...first!, prompt: mergedPrompt, chips: mergedChips },
-        ...snapshot.filter((q) => isSystemQueueItem(q)),
+        ...snapshot.filter((q) => isSystemQueueItem(q) || q.status === 'promotion_pending'),
       ];
       applyOptimisticQueueItems(taskId, optimisticMerged);
       const firstRes = await tasksApi.updateQueueItem(taskId, first!.id, {
@@ -3063,21 +3163,21 @@ export function WorkbenchPage({
     const taskId = activeTask.id;
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
-    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q));
+    const userQueue = snapshot.filter((q) => !isSystemQueueItem(q) && q.status !== 'promotion_pending');
     if (userQueue.length === 0) return;
-    const remaining = snapshot.filter((q) => isSystemQueueItem(q));
+    const remaining = snapshot.filter((q) => isSystemQueueItem(q) || q.status === 'promotion_pending');
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
     applyOptimisticQueueItems(taskId, remaining);
-    armUndoQueueBatch(taskId, userQueue);
     try {
+      const startedAt = performance.now();
       const res = await tasksApi.clearQueue(taskId);
+      if (res.undo) armUndoQueueBatch(taskId, res.undo, startedAt);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
     } catch (err) {
       rollbackOptimisticQueueItems(taskId, snapshot, startRev);
-      clearUndoQueueBatch();
       setError(err instanceof Error ? err.message : '清空队列失败');
       throw err;
     } finally {
@@ -3087,57 +3187,26 @@ export function WorkbenchPage({
 
   async function handleUndoQueueRemove() {
     if (!activeTask || !undoQueueBatch || undoQueueBatch.taskId !== activeTask.id) return;
-    const taskId = activeTask.id;
-    const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
-    const batch = undoQueueBatch.items;
-    clearUndoQueueBatch();
-    if (batch.length === 0) return;
-    const snapshot = queueItemsRef.current;
-    const basePos = snapshot.reduce((m, it) => Math.max(m, it.position), 0);
-    const nowIso = new Date().toISOString();
-    const optimisticRestored: ThreadQueueItem[] = batch.map((item, idx) => ({
-      id: `opt_undo_${Date.now()}_${idx}`,
-      taskId,
-      position: basePos + idx + 1,
-      prompt: item.prompt,
-      status: snapshot.some((it) => !isSystemQueueItem(it) && it.status === 'paused')
-        ? 'paused'
-        : 'queued',
-      chips: item.chips,
-      attachmentCount: 0,
-      createdAt: nowIso,
-    }));
+    const { taskId, receipt, deadline } = undoQueueBatch;
+    if (performance.now() >= deadline) {
+      clearUndoQueueBatch();
+      showTransientNotice('该次移除已超过撤销时间');
+      return;
+    }
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
-    applyOptimisticQueueItems(taskId, [...snapshot, ...optimisticRestored]);
-    let latestItems: ThreadQueueItem[] | null = null;
-    let latestRev: number | null = null;
     try {
-      for (const item of batch) {
-        const res = await tasksApi.sendMessage(taskId, item.prompt, undefined, {
-          dispatchMode: 'queue',
-          ...(item.chips && item.chips.length > 0 ? { chips: item.chips } : {}),
-        });
-        if (Array.isArray(res.items)) {
-          latestItems = res.items;
-          latestRev = readQueueRevision(res);
-        }
-      }
-      if (latestItems) {
-        applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
-      } else {
-        const qRes = await tasksApi.listQueue(taskId);
-        applyAuthoritativeQueueSnapshot(taskId, qRes.items, readQueueRevision(qRes), {
-          notifyParent: true,
-        });
+      const res = await tasksApi.undoQueueRemoval(taskId, receipt.id);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), { notifyParent: true });
+      if (activeTaskIdRef.current === taskId) {
+        clearUndoQueueBatch();
+        showTransientNotice(`已恢复 ${res.restored} 条排队消息`);
       }
     } catch (err) {
-      if (latestItems !== null) {
-        applyAuthoritativeQueueSnapshot(taskId, latestItems, latestRev, { notifyParent: true });
-      } else {
-        rollbackOptimisticQueueItems(taskId, snapshot, startRev);
+      if (err instanceof ApiError && err.status === 409) {
+        if (activeTaskIdRef.current === taskId) clearUndoQueueBatch();
+        await handleRefreshComposerQueue().catch(() => {});
       }
-      setError(formatUiError(err, '撤销移除失败'));
       throw err;
     } finally {
       adjustInFlightQueueMutations(taskId, -1);
@@ -3282,22 +3351,20 @@ export function WorkbenchPage({
     const startRev = queueSyncByTaskRef.current.get(taskId)?.revision ?? null;
     const snapshot = queueItemsRef.current;
     const removed = snapshot.find((it) => it.id === itemId);
-    if (!removed) return;
+    if (!removed || removed.status === 'promotion_pending') return;
     const optimistic = snapshot.filter((it) => it.id !== itemId);
     adjustInFlightQueueMutations(taskId, 1);
     setError(null);
     applyOptimisticQueueItems(taskId, optimistic);
-    if (!isSystemQueueItem(removed)) {
-      armUndoQueueBatch(taskId, [removed]);
-    }
     try {
+      const startedAt = performance.now();
       const res = await tasksApi.deleteQueueItem(taskId, itemId);
+      if (res.undo) armUndoQueueBatch(taskId, res.undo, startedAt);
       applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
     } catch (err) {
       rollbackOptimisticQueueItems(taskId, snapshot, startRev);
-      clearUndoQueueBatch();
       setError(err instanceof Error ? err.message : '移除排队项失败');
       throw err;
     } finally {
@@ -3305,19 +3372,20 @@ export function WorkbenchPage({
     }
   }
 
-  async function handlePromoteQueueItem(itemId: string) {
+  async function handlePromoteQueueItem(itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) {
     if (!activeTask) return;
     const taskId = activeTask.id;
     adjustInFlightQueueMutations(taskId, 1);
     setBusy(true);
     setError(null);
     try {
-      const res = await tasksApi.promoteQueueItem(taskId, itemId);
-      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
+      const res = await tasksApi.promoteQueueItem(taskId, itemId, intent, expectedContent);
+      if (res.items) applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), {
         notifyParent: true,
       });
-      showTransientNotice(
-        res.mode === 'native'
+      if (activeTaskIdRef.current === taskId) showTransientNotice(
+        res.recordingIncomplete ? '宿主机已接收，队列或时间线记录暂未完成'
+          : res.mode === 'native'
           ? '已无损插队注入当前回合'
           : res.mode === 'send'
             ? '已立即发送该排队指令'
@@ -3325,10 +3393,29 @@ export function WorkbenchPage({
       );
       void onRefreshDetail().catch(() => {});
     } catch (err) {
-      setError(err instanceof Error ? err.message : '插队执行失败');
+      if (err instanceof ApiError && [0, 408, 502, 503, 504].includes(err.status)) {
+        await handleRefreshComposerQueue().catch(() => {});
+      }
+      if (!expectedContent && activeTaskIdRef.current === taskId) setError(err instanceof Error ? err.message : '插队执行失败');
       throw err;
     } finally {
       setBusy(false);
+      adjustInFlightQueueMutations(taskId, -1);
+    }
+  }
+
+  async function handleCloseUnconfirmedQueueItem(itemId: string) {
+    if (!activeTask) return;
+    const taskId = activeTask.id;
+    adjustInFlightQueueMutations(taskId, 1);
+    try {
+      const res = await tasksApi.closeUnconfirmedPromotion(taskId, itemId);
+      applyAuthoritativeQueueSnapshot(taskId, res.items, readQueueRevision(res), { notifyParent: true });
+      if (activeTaskIdRef.current === taskId) showTransientNotice('待核对已关闭，接收结果仍为未知');
+    } catch (err) {
+      await handleRefreshComposerQueue().catch(() => {});
+      throw err;
+    } finally {
       adjustInFlightQueueMutations(taskId, -1);
     }
   }
@@ -3401,59 +3488,50 @@ export function WorkbenchPage({
   }, [activeTask, olderTaskImportedByTaskId]);
 
   const handleLoadMoreTaskHistory = useCallback(async (): Promise<boolean> => {
-    if (!activeTask || !matchedDetail?.eventsPagination?.hasMore || !matchedDetail.eventsPagination.nextCursor) {
+    const pagination = matchedDetail?.eventsPagination;
+    if (taskPageBusyRef.current || !activeTask || !pagination?.hasMore || !pagination.nextCursor) {
       return false;
     }
     const taskId = activeTask.id;
+    const cursor = pagination.nextCursor;
     const reqSeq = ++taskHistoryReqSeqRef.current;
+    taskPageBusyRef.current = true;
     setTaskLoadingMore(true);
-    setTaskHistoryError(null);
     try {
-      let cursor: string | null = matchedDetail.eventsPagination.nextCursor;
-      let hasMore = Boolean(matchedDetail.eventsPagination.hasMore);
+      // One user load operation performs exactly one bounded history page request (guaranteeing >= 4 user turns).
+      const response = await tasksApi.history(taskId, {
+        before: cursor,
+        limit: 120,
+        minTurns: 4,
+      });
+      if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+      setTaskHistoryError(null);
+      const count = response.kind === 'events' ? response.events.length : response.messages.length;
+      const hasMore = Boolean(response.hasMore && response.nextCursor && response.nextCursor !== cursor && count);
+      const page = hasMore ? response : { ...response, hasMore: false, nextCursor: null };
+      onPrependTaskHistory?.(taskId, page);
+
       let addedAny = false;
       let sawVisible = false;
-
-      for (let hop = 0; hop < 3 && hasMore && cursor; hop++) {
-        const response = await tasksApi.history(taskId, { before: cursor, limit: 80 });
-        if (taskHistoryReqSeqRef.current !== reqSeq) return false;
-        const count = response.kind === 'events' ? response.events.length : response.messages.length;
-        hasMore = Boolean(response.hasMore && response.nextCursor && response.nextCursor !== cursor && count);
-        cursor = hasMore ? response.nextCursor : null;
-        const page = hasMore ? response : { ...response, hasMore, nextCursor: null };
-
-        if (page.kind === 'events') {
-          onPrependTaskHistory?.(taskId, page);
-          if (page.events.length > 0) {
-            addedAny = true;
-            if (batchHasVisibleItemsForMode(page.events, timelineMode)) {
-              sawVisible = true;
-            }
-          }
-        } else {
-          onPrependTaskHistory?.(taskId, page);
-          if (page.messages.length > 0) {
-            addedAny = true;
-            setOlderTaskImportedByTaskId((prev) => ({
-              ...prev,
-              [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
-            }));
-            if (batchHasVisibleItemsForMode(page.messages, timelineMode)) {
-              sawVisible = true;
-            }
-          }
+      if (page.kind === 'events') {
+        if (page.events.length > 0) {
+          addedAny = true;
+          sawVisible = batchHasVisibleItemsForMode(page.events, timelineMode);
         }
-        if (sawVisible || !hasMore || !cursor) {
-          break;
-        }
+      } else if (page.messages.length > 0) {
+        addedAny = true;
+        setOlderTaskImportedByTaskId((prev) => ({
+          ...prev,
+          [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
+        }));
+        sawVisible = batchHasVisibleItemsForMode(page.messages, timelineMode);
       }
 
-      if (taskHistoryReqSeqRef.current !== reqSeq) return false;
       setTaskLoadedOlderByTaskId((prev) => ({
         ...prev,
         [taskId]: (prev[taskId] ?? 0) + 1,
       }));
-      return addedAny;
+      return addedAny && sawVisible;
     } catch (err) {
       if (taskHistoryReqSeqRef.current === reqSeq) {
         setTaskHistoryError(formatUiError(err, '加载更早的历史消息失败'));
@@ -3461,10 +3539,46 @@ export function WorkbenchPage({
       return false;
     } finally {
       if (taskHistoryReqSeqRef.current === reqSeq) {
+        taskPageBusyRef.current = false;
         setTaskLoadingMore(false);
       }
     }
   }, [activeTask, matchedDetail?.eventsPagination, onPrependTaskHistory, timelineMode]);
+
+  const handleLoadTaskHistoryGap = useCallback(
+    async (gapId: string): Promise<boolean> => {
+      if (taskPageBusyRef.current || !activeTask) return false;
+      const gap = matchedDetail?.eventGaps?.find((g) => g.id === gapId);
+      if (!gap) return false;
+      const taskId = activeTask.id;
+      const reqSeq = ++taskHistoryReqSeqRef.current;
+      taskPageBusyRef.current = true;
+      setTaskLoadingMore(true);
+      try {
+        const response = await tasksApi.history(taskId, {
+          before: gap.cursor,
+          after: `ev:${gap.afterEventId}`,
+          limit: 160,
+          minTurns: 6,
+        });
+        if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+        setTaskHistoryError(null);
+        onPrependTaskHistory?.(taskId, response, { fillGapId: gap.id });
+        return response.kind === 'events' ? response.events.length > 0 : response.messages.length > 0;
+      } catch (err) {
+        if (taskHistoryReqSeqRef.current === reqSeq) {
+          setTaskHistoryError(formatUiError(err, '补齐中间历史消息失败'));
+        }
+        return false;
+      } finally {
+        if (taskHistoryReqSeqRef.current === reqSeq) {
+          taskPageBusyRef.current = false;
+          setTaskLoadingMore(false);
+        }
+      }
+    },
+    [activeTask, matchedDetail?.eventGaps, onPrependTaskHistory],
+  );
 
   const channelNameById = useMemo(
     () => new Map(modelChannels.map((c) => [c.id, c.name])),
@@ -3481,8 +3595,10 @@ export function WorkbenchPage({
     const blocks = buildTimelineBlocks({
       importedHistory,
       liveEvents,
+      eventGaps: matchedDetail?.eventGaps,
       sessions: matchedDetail?.sessions ?? [],
       activeTaskRole: activeTask.role ?? null,
+      isRunning: activeTask.status === 'running',
       channelNameById,
       approvals: matchedDetail?.approvals ?? [],
       switches: matchedDetail?.switches ?? [],
@@ -3604,6 +3720,48 @@ export function WorkbenchPage({
     });
   }, [selectedExternal, extHistory]);
 
+  // Hydrate Composer prompt history from full server turnIndex (or external preview turns)
+  useEffect(() => {
+    if (composerMode === 'task' && activeTask && matchedDetail?.turnIndex) {
+      hydrateThreadPromptHistory(`task:${activeTask.id}`, matchedDetail.turnIndex);
+    } else if (composerMode === 'external' && selectedExternal) {
+      const extTurns = externalTimelineBlocks
+        .filter(
+          (b): b is Extract<TimelineBlock, { type: 'message' }> =>
+            b.type === 'message' &&
+            b.role === 'user' &&
+            !isInternalSystemUserBlock(b) &&
+            Boolean(b.text.trim()),
+        )
+        .map((b) => ({ text: b.text, timestamp: b.timestamp ?? '' }));
+      if (extTurns.length > 0) {
+        hydrateThreadPromptHistory(`ext:${selectedExternal.id}`, extTurns);
+      }
+    }
+  }, [composerMode, activeTask, matchedDetail?.turnIndex, selectedExternal, externalTimelineBlocks]);
+
+  const turnDirectoryEntries = useMemo<TurnDirectoryEntry[]>(() => {
+    const activeBlocks = composerMode === 'task' ? taskTimelineBlocks : composerMode === 'external' ? externalTimelineBlocks : [];
+    const loadedUserIds = new Set<string>();
+    const fallbackUsers: Array<{ id: string; text: string; timestamp?: string }> = [];
+    for (const b of activeBlocks) {
+      if (b.type === 'message' && b.role === 'user' && !isInternalSystemUserBlock(b)) {
+        loadedUserIds.add(b.id);
+        fallbackUsers.push({ id: b.id, text: b.text, timestamp: b.timestamp });
+      }
+    }
+    return buildTurnDirectoryEntries({
+      turnIndex: composerMode === 'task' ? matchedDetail?.turnIndex : undefined,
+      loadedUserBlockIds: loadedUserIds,
+      fallbackUserBlocks: fallbackUsers,
+    });
+  }, [composerMode, taskTimelineBlocks, externalTimelineBlocks, matchedDetail?.turnIndex]);
+
+  const supervisorWakeCount =
+    composerMode === 'task' && activeTask?.role !== 'supervisor'
+      ? (matchedDetail?.supervisorSummary?.wakeCount ?? 0)
+      : 0;
+
   const [dismissedQuestionKeys, setDismissedQuestionKeys] = useState<Record<string, true>>({});
   const [dockedQuestionFocusSignal, setDockedQuestionFocusSignal] = useState(0);
 
@@ -3621,6 +3779,7 @@ export function WorkbenchPage({
             harness: ap.harness,
             title: ap.title,
             questions: qs,
+            onRefreshApproval: onRefreshApproval ? () => onRefreshApproval(ap.id, ap.taskId) : undefined,
           };
         }
       }
@@ -3633,7 +3792,7 @@ export function WorkbenchPage({
           b.source === 'native' &&
           (!b.resolvedAnswers || b.resolvedAnswers.length === 0)
         ) {
-          const key = `taskq:${activeTask.id}:${b.callId || b.id}`;
+          const key = managedQuestionKey(activeTask.id, b);
           if (dismissedQuestionKeys[key]) continue;
           return {
             key,
@@ -3679,10 +3838,35 @@ export function WorkbenchPage({
     composerMode,
     activeTask,
     pendingApprovals,
+    onRefreshApproval,
     taskTimelineBlocks,
     externalTimelineBlocks,
     selectedExternal,
     extPreview?.item?.activeWriting,
+    dismissedQuestionKeys,
+  ]);
+
+  const skippedQuestionBlockIds = useMemo<readonly string[]>(() => {
+    const ids: string[] = [];
+    if (composerMode === 'task' && activeTask) {
+      for (const b of taskTimelineBlocks) {
+        if (b.type !== 'question') continue;
+        if (dismissedQuestionKeys[managedQuestionKey(activeTask.id, b)]) ids.push(b.id);
+      }
+    } else if (composerMode === 'external' && selectedExternal) {
+      const prefix = `extq:${selectedExternal.id}:`;
+      for (const b of externalTimelineBlocks) {
+        if (b.type !== 'question') continue;
+        if (dismissedQuestionKeys[`${prefix}${b.callId || b.id}`]) ids.push(b.id);
+      }
+    }
+    return ids;
+  }, [
+    composerMode,
+    activeTask,
+    selectedExternal,
+    taskTimelineBlocks,
+    externalTimelineBlocks,
     dismissedQuestionKeys,
   ]);
 
@@ -3694,10 +3878,23 @@ export function WorkbenchPage({
         return;
       }
 
-      const wireText =
+      const hasSecretAnswer = payload.answersByIndex.some(
+        (row) =>
+          row.answers.some((ans) => ans.trim().length > 0 && ans.trim() !== '••••••') &&
+          Boolean(row.isSecret || desc.questions[row.index]?.isSecret),
+      );
+      const rawWireText =
         desc.harness === 'codex'
           ? formatCodexAsyncQuestionReply(desc.callId, desc.questions, payload.answersByIndex)
           : payload.summary;
+      // Persist/broadcast only the redacted visible reply; raw secret answers travel solely
+      // through the Host wire override for Codex async question replies.
+      const wireText =
+        desc.harness === 'codex' && hasSecretAnswer
+          ? formatCodexAsyncQuestionReply(desc.callId, desc.questions, payload.answersByIndex, {
+              redactSecrets: true,
+            })
+          : rawWireText;
 
       const safePreviewAnswers = payload.answersByIndex
         .map((row) =>
@@ -3723,7 +3920,12 @@ export function WorkbenchPage({
         });
         try {
           const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
-          await tasksApi.sendMessage(activeTask.id, wireText, undefined, { dispatchMode });
+          await tasksApi.sendMessage(activeTask.id, wireText, undefined, {
+            dispatchMode,
+            ...(desc.harness === 'codex' && hasSecretAnswer
+              ? { wirePromptOverride: rawWireText }
+              : {}),
+          });
           showTransientNotice(
             dispatchMode === 'steer' ? '已实时插入提问回答' : '已提交提问回答',
           );
@@ -3757,7 +3959,7 @@ export function WorkbenchPage({
             resumeEffortTouchedRef.current ||
             Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
           const confirmed = await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
-            initialPrompt: wireText,
+            initialPrompt: rawWireText,
             model: shouldSendExplicitModel ? resumeModel : undefined,
             effort: shouldSendExplicitEffort ? resumeEffort : undefined,
             permissionLevel: resumePerm,
@@ -3795,7 +3997,7 @@ export function WorkbenchPage({
         return;
       }
       setDismissedQuestionKeys((prev) => ({ ...prev, [desc.key]: true }));
-      showTransientNotice('已忽略该提问（仍可在对话流中查看）');
+      showTransientNotice('已跳过该提问（对话流中显示为已跳过）');
     },
     [onDecideApproval, showTransientNotice],
   );
@@ -5256,6 +5458,34 @@ export function WorkbenchPage({
                     <span>{checkpoints.length}</span>
                   </button>
                 )}
+                {turnDirectoryEntries.length > 0 && (
+                  <button
+                    type="button"
+                    className={`v4-header-ghost-btn mono ${turnDirectoryOpen ? 'is-active' : ''}`}
+                    data-tip={`提问历史目录（共 ${turnDirectoryEntries.length} 轮，点击一键跳转或复用提问）`}
+                    aria-label={`打开提问历史目录（共 ${turnDirectoryEntries.length} 轮）`}
+                    onClick={() => setTurnDirectoryOpen(true)}
+                  >
+                    <ClockIcon size={12} />
+                    <span>{centerWidthBand === 'tight' ? turnDirectoryEntries.length : `提问 ${turnDirectoryEntries.length}`}</span>
+                  </button>
+                )}
+                {supervisorWakeCount > 0 && (
+                  <button
+                    type="button"
+                    className={`v4-header-ghost-btn mono ${supervisorSheetOpen ? 'is-active' : ''}`}
+                    data-tip={`查看已从主对话流剥离的独立督导巡检记录（${supervisorWakeCount} 次）`}
+                    aria-label={`查看独立督导巡检记录（${supervisorWakeCount} 次）`}
+                    onClick={() => setSupervisorSheetOpen(true)}
+                  >
+                    <ShieldIcon size={12} />
+                    {centerWidthBand === 'normal' ? (
+                      <span>督导 {supervisorWakeCount}</span>
+                    ) : (
+                      <span>{supervisorWakeCount}</span>
+                    )}
+                  </button>
+                )}
                 {activeTask.watchdogEnabled && (
                   <button
                     type="button"
@@ -5277,6 +5507,7 @@ export function WorkbenchPage({
                   </Button>
                 )}
                 {activeSessionItem &&
+                  !activeSessionItem.isResident &&
                   onToggleSettleSession &&
                   (activeTask.status === 'review' ||
                     activeTask.status === 'completed' ||
@@ -5319,6 +5550,7 @@ export function WorkbenchPage({
                   </button>
                   {headerMoreOpen && (
                     <div className="v3-session-more-menu" role="menu">
+                      {activeSessionItem?.isResident && <ResidentLifecycleHint />}
                       {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
                         <button
                           type="button"
@@ -5366,6 +5598,7 @@ export function WorkbenchPage({
                           type="button"
                           className="v3-session-more-item"
                           role="menuitem"
+                          {...lifecycleControls.pin}
                           onClick={() => {
                             setHeaderMoreOpen(false);
                             onTogglePinSession(activeSessionItem);
@@ -5409,6 +5642,7 @@ export function WorkbenchPage({
                           type="button"
                           className="v3-session-more-item"
                           role="menuitem"
+                          {...lifecycleControls.settle}
                           onClick={() => {
                             setHeaderMoreOpen(false);
                             onToggleSettleSession(activeSessionItem);
@@ -5630,6 +5864,8 @@ export function WorkbenchPage({
             {(() => {
               const activeContract = matchedDetail?.handoffOverview?.asSource?.find(
                 (c) =>
+                  c.status === 'delivery_failed' ||
+                  c.status === 'dispatching' ||
                   c.status === 'armed' ||
                   c.status === 'in_review' ||
                   c.status === 'approved' ||
@@ -5647,7 +5883,12 @@ export function WorkbenchPage({
                 ? c.sourceTitle || c.sourceTaskId
                 : c.reviewerTitle || c.reviewerTaskId;
               const statusLabel =
-                c.status === 'armed'
+                c.status === 'delivery_failed'
+                  ? `送审失败（已完成 ${c.currentRound}/${c.maxRounds} 轮）：${c.deliveryError || '验收会话未收到请求'}`
+                  : c.status === 'dispatching' ? '正在投递验收请求…'
+                  : c.status === 'approved' && c.pendingApprovalId
+                    ? '验收已通过，等待人工确认提交、合并、推送及部署'
+                    : c.status === 'armed'
                   ? `已挂载完工自动验收契约（上限 ${c.maxRounds} 轮）`
                   : c.status === 'in_review'
                     ? isReviewerView
@@ -5680,6 +5921,24 @@ export function WorkbenchPage({
                       </button>
                     )}
                   </div>
+                  {!isReviewerView && c.status === 'delivery_failed' && (
+                    <button
+                      type="button"
+                      className="v3-mini-btn"
+                      onClick={async () => {
+                        try {
+                          await tasksApi.createHandoffContract(activeTask.id, {
+                            retryContractId: c.id, reviewerTaskId: c.reviewerTaskId, triggerMode: 'immediate',
+                          });
+                          await onRefreshDetail();
+                        } catch (err) {
+                          setError(formatUiError(err, '重试送审失败'));
+                        }
+                      }}
+                    >
+                      重试送审
+                    </button>
+                  )}
                   {!isReviewerView && (c.status === 'armed' || c.status === 'in_review') && (
                     <button
                       type="button"
@@ -5748,6 +6007,7 @@ export function WorkbenchPage({
             <div className="v3-timeline-area" data-workspace-area="timeline">
               <ConversationTimeline
                 blocks={taskTimelineBlocks}
+                turnIndex={matchedDetail?.turnIndex}
                 viewMode={timelineMode}
                 threadKey={threadDraftKey}
                 positions={readingPositions.current}
@@ -5766,9 +6026,11 @@ export function WorkbenchPage({
                 historyTruncatedByHost={Boolean(matchedDetail?.eventsPagination?.historyTruncatedByHost)}
                 hasLoadedOlderHistory={(taskLoadedOlderByTaskId[activeTask.id] ?? 0) > 0}
                 onLoadMoreHistory={handleLoadMoreTaskHistory}
+                onLoadHistoryGap={handleLoadTaskHistoryGap}
                 ws={ws}
                 emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
                 onDecideApproval={onDecideApproval}
+                onRefreshApproval={onRefreshApproval}
                 onAllowAndUpgradeFullAuto={onAllowAndUpgradeFullAuto}
                 canUpgradeToFullAuto={activeTask.permissionLevel !== 'full_auto'}
                 onOpenFilePath={handleOpenFileFromChat}
@@ -5832,6 +6094,7 @@ export function WorkbenchPage({
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                skippedQuestionBlockIds={skippedQuestionBlockIds}
                 onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}
@@ -5968,6 +6231,18 @@ export function WorkbenchPage({
                     />
                   </div>
                   <div className="cc-session-bar-right">
+                    {turnDirectoryEntries.length > 0 && (
+                      <button
+                        type="button"
+                        className={`v4-header-ghost-btn mono ${turnDirectoryOpen ? 'is-active' : ''}`}
+                        data-tip={`提问历史目录（共 ${turnDirectoryEntries.length} 轮，点击跳转或复用提问）`}
+                        aria-label={`打开提问历史目录（共 ${turnDirectoryEntries.length} 轮）`}
+                        onClick={() => setTurnDirectoryOpen(true)}
+                      >
+                        <ClockIcon size={12} />
+                        <span>{centerWidthBand === 'tight' ? turnDirectoryEntries.length : `提问 ${turnDirectoryEntries.length}`}</span>
+                      </button>
+                    )}
                     {renderTimelineFilterBar()}
                     {renderDockSegTrigger()}
                     <button
@@ -5993,6 +6268,7 @@ export function WorkbenchPage({
                       </button>
                       {headerMoreOpen && (
                         <div className="v3-session-more-menu" role="menu">
+                          {activeSessionItem?.isResident && <ResidentLifecycleHint />}
                           {onRenameSession && (
                             <button
                               type="button"
@@ -6013,6 +6289,7 @@ export function WorkbenchPage({
                               type="button"
                               className="v3-session-more-item"
                               role="menuitem"
+                              {...lifecycleControls.pin}
                               onClick={() => {
                                 setHeaderMoreOpen(false);
                                 onTogglePinSession(activeSessionItem);
@@ -6056,6 +6333,7 @@ export function WorkbenchPage({
                               type="button"
                               className="v3-session-more-item"
                               role="menuitem"
+                              {...lifecycleControls.settle}
                               onClick={() => {
                                 setHeaderMoreOpen(false);
                                 onToggleSettleSession(activeSessionItem);
@@ -6261,6 +6539,7 @@ export function WorkbenchPage({
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                skippedQuestionBlockIds={skippedQuestionBlockIds}
                 onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}
@@ -6918,17 +7197,20 @@ export function WorkbenchPage({
           onChangeChips={setChips}
           attachments={attachments}
           onChangeAttachments={setAttachments}
-          queueItems={queueItems}
+          queueItems={prevQueueSyncTaskIdRef.current === activeTask?.id ? queueItems : []}
+          queueReady={hasMatchedDetail}
+          onRefreshQueue={activeTask ? handleRefreshComposerQueue : undefined}
           onUpdateQueueItem={handleUpdateQueueItem}
           onReorderQueueIds={handleReorderQueueIds}
           onMergeQueueItems={handleMergeQueueItems}
           onClearQueueItems={handleClearQueueItems}
           onDeleteQueueItem={handleDeleteQueueItem}
           onPromoteQueueItem={handlePromoteQueueItem}
+          onCloseUnconfirmedQueueItem={handleCloseUnconfirmedQueueItem}
           onResumeQueue={handleResumeQueue}
           undoQueueCount={
             undoQueueBatch && activeTask && undoQueueBatch.taskId === activeTask.id
-              ? undoQueueBatch.items.length
+              ? undoQueueBatch.receipt.count
               : 0
           }
           onUndoQueueRemove={handleUndoQueueRemove}
@@ -7201,7 +7483,46 @@ export function WorkbenchPage({
                 </button>
               )}
 
+              {turnDirectoryEntries.length > 0 && (
+                <button
+                  type="button"
+                  className="cc-mobile-watchdog-bar"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    setTurnDirectoryOpen(true);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <ClockIcon size={15} />
+                    <span>提问历史目录</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    共 {turnDirectoryEntries.length} 轮 →
+                  </span>
+                </button>
+              )}
+
+              {supervisorWakeCount > 0 && (
+                <button
+                  type="button"
+                  className="cc-mobile-watchdog-bar"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    setSupervisorSheetOpen(true);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <ShieldIcon size={15} />
+                    <span>独立督导巡检记录</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    {supervisorWakeCount} 次 →
+                  </span>
+                </button>
+              )}
+
               {/* 2x4 Control-Center Icon Grid */}
+              {activeSessionItem?.isResident && <ResidentLifecycleHint />}
               <div className="v5-sheet-tile-grid-4">
                 <button
                   type="button"
@@ -7253,6 +7574,7 @@ export function WorkbenchPage({
                   type="button"
                   className={`v5-cc-tile ${activeSessionItem?.pinned ? 'accent' : ''}`}
                   disabled={!activeSessionItem || !onTogglePinSession}
+                  {...lifecycleControls.pin}
                   onClick={() => {
                     setMobileSessionSheetOpen(false);
                     if (activeSessionItem && onTogglePinSession) {
@@ -7307,6 +7629,7 @@ export function WorkbenchPage({
                   type="button"
                   className="v5-cc-tile"
                   disabled={!activeSessionItem || !onToggleSettleSession}
+                  {...lifecycleControls.settle}
                   onClick={() => {
                     setMobileSessionSheetOpen(false);
                     if (activeSessionItem && onToggleSettleSession) {
@@ -7619,6 +7942,30 @@ export function WorkbenchPage({
           </div>,
           document.body,
         )}
+      <TurnDirectorySheet
+        open={turnDirectoryOpen}
+        onClose={() => setTurnDirectoryOpen(false)}
+        items={turnDirectoryEntries}
+        loading={Boolean(detailLoading && !matchedDetail)}
+        jumpingTurnId={jumpingTurnId}
+        isMobileTouch={isMobileTouch}
+        onJumpToTurn={(turn) => handleJumpToBlock(turn.id)}
+        onReusePrompt={(text) => {
+          setPrompt(text);
+          window.requestAnimationFrame(() => {
+            composerApiRef.current?.focus();
+          });
+          showTransientNotice('已将所选历史提问填入输入框');
+        }}
+      />
+
+      <SupervisorInspectionSheet
+        open={supervisorSheetOpen}
+        onClose={() => setSupervisorSheetOpen(false)}
+        taskId={activeTask?.id ?? null}
+        wakeCount={supervisorWakeCount}
+        isMobileTouch={isMobileTouch}
+      />
     </div>
   );
 }

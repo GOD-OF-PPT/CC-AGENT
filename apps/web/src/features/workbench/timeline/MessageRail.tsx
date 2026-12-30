@@ -9,6 +9,8 @@ export interface MessageRailItem {
   replyPreview?: string;
   timeLabel?: string;
   index: number;
+  turnNumber?: number;
+  isLoaded?: boolean;
 }
 
 const MAX_RAIL_TICKS = 36;
@@ -177,14 +179,16 @@ export function MessageRail({
     >
       {ticks.map((item, tickIdx) => {
         const preview = cleanRailPreview(item.preview);
-        const ariaLabel = `#${item.index + 1} ${preview.slice(0, 60)}`;
+        const turnNo = item.turnNumber ?? item.index + 1;
+        const unloaded = item.isLoaded === false;
+        const ariaLabel = `#${turnNo} ${preview.slice(0, 60)}${unloaded ? '（云端历史，点击按需加载并定位）' : ''}`;
         const isLit = hovered ? hovered.item.id === item.id : activeId === item.id;
         return (
           <button
             key={item.id}
             type="button"
             tabIndex={item.id === effectiveRovingId ? 0 : -1}
-            className={`v3-msg-rail-tick ${isLit ? 'active' : ''}`}
+            className={`v3-msg-rail-tick ${isLit ? 'active' : ''}${unloaded ? ' is-unloaded' : ''}`}
             aria-label={ariaLabel}
             aria-current={activeId === item.id ? 'location' : undefined}
             aria-describedby={hovered?.item.id === item.id ? tooltipId : undefined}
@@ -230,7 +234,10 @@ export function MessageRail({
           role="tooltip"
         >
           <div className="v3-rail-hover-head">
-            <span className="mono">#{hovered.item.index + 1}</span>
+            <span className="mono">#{hovered.item.turnNumber ?? hovered.item.index + 1}</span>
+            {hovered.item.isLoaded === false && (
+              <span className="mono" style={{ opacity: 0.78 }}>云端历史</span>
+            )}
             {hovered.item.timeLabel && <span className="mono">{hovered.item.timeLabel}</span>}
           </div>
           {(() => {
@@ -241,11 +248,15 @@ export function MessageRail({
                 <div className="v3-rail-hover-user">
                   {userClean.length > 96 ? `${userClean.slice(0, 96)}…` : userClean}
                 </div>
-                {replyClean && (
+                {replyClean ? (
                   <div className="v3-rail-hover-reply">
                     {replyClean.length > 96 ? `${replyClean.slice(0, 96)}…` : replyClean}
                   </div>
-                )}
+                ) : hovered.item.isLoaded === false ? (
+                  <div className="v3-rail-hover-reply">
+                    点击按需加载并定位到此轮对话
+                  </div>
+                ) : null}
               </>
             );
           })()}

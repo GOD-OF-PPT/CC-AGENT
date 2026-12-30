@@ -1,8 +1,8 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SignalBarsIcon } from '../../../components/ui/icons';
-import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge } from '../../../components/ui/IconFirst';
+import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SearchIcon, SignalBarsIcon, SlidersIcon, SwapIcon } from '../../../components/ui/icons';
+import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge, HarnessGlyph } from '../../../components/ui/IconFirst';
 import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
 import type {
   HostItem,
@@ -21,7 +21,9 @@ import {
 } from '../../../lib/mobileTouch';
 import { isTopmostModalContainer, useModalFocus } from '../../../lib/useModalFocus';
 import {
+  clampEffortForModel,
   formatModelOptionLabel,
+  ModelRefreshScopeContext,
   resolveChannelModels,
   resolveHarnessModels,
 } from '../../../lib/modelCatalog';
@@ -48,10 +50,27 @@ type BrowsedTarget =
   | { kind: 'builtin'; harness: HarnessKind }
   | { kind: 'channel'; channelId: string };
 
+type ModelPickerRetryAction =
+  | { kind: 'probe_channel'; channelId: string }
+  | { kind: 'refresh_harness'; hostId: string | null | undefined; harness: HarnessKind };
+
+interface BackupCandidate {
+  key: string;
+  label: string;
+  harness: HarnessKind;
+  channelId?: string | null;
+  model: string;
+  effort: string;
+}
+
+const TOP_OVERLAY_SELECTOR =
+  '.v3-jump-backdrop, .v3-shortcuts-backdrop, .v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .v4-quota-info-popover';
+
 const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity', 'dsh'];
 const CHANNEL_CARRIER_HARNESSES: Array<'codex' | 'claude' | 'droid' | 'dsh'> = ['codex', 'claude', 'droid', 'dsh'];
 const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 const EMPTY_QUOTAS: QuotaStateItem[] = [];
+const EMPTY_PARALLEL_CHOICES: ParallelModelChoice[] = [];
 
 const HARNESS_SHORT: Record<HarnessKind, string> = {
   codex: 'Codex',
@@ -76,6 +95,7 @@ const EFFORT_SHORT_LABELS: Record<string, string> = {
 
 export interface ModelPickerProps {
   open: boolean;
+  disabled?: boolean;
   onOpenChange: (open: boolean) => void;
   composerMode: 'task' | 'external' | 'new';
   activeHost: HostItem | null;
@@ -93,9 +113,10 @@ export interface ModelPickerProps {
   anchorEl?: HTMLElement | null;
   recoveryBannerText?: string | null;
   disableMultiSelect?: boolean;
+  withinModal?: boolean;
   pendingCrossHarness: boolean;
-  parallelChoices: ParallelModelChoice[];
-  onChangeParallelChoices: (next: ParallelModelChoice[]) => void;
+  parallelChoices?: ParallelModelChoice[];
+  onChangeParallelChoices?: (next: ParallelModelChoice[]) => void;
   onSelectModel: (
     harness: HarnessKind,
     model: string,
@@ -107,6 +128,7 @@ export interface ModelPickerProps {
 
 export function ModelPicker({
   open,
+  disabled = false,
   onOpenChange,
   composerMode,
   activeHost,
@@ -124,8 +146,9 @@ export function ModelPicker({
   anchorEl = null,
   recoveryBannerText = null,
   disableMultiSelect = false,
+  withinModal = false,
   pendingCrossHarness,
-  parallelChoices,
+  parallelChoices = EMPTY_PARALLEL_CHOICES,
   onChangeParallelChoices,
   onSelectModel,
   onChangeEffort,
@@ -140,6 +163,9 @@ export function ModelPicker({
   >({});
   const [probingChannelId, setProbingChannelId] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeRetry, setProbeRetry] = useState<ModelPickerRetryAction | null>(null);
+  const [localRefreshingKeys, setLocalRefreshingKeys] = useState<Record<string, number>>({});
+  const refreshScopes = useContext(ModelRefreshScopeContext);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [draftEffortByTarget, setDraftEffortByTarget] = useState<Record<string, string>>({});
@@ -194,27 +220,63 @@ export function ModelPicker({
     (restoreFocus = false) => {
       onOpenChange(false);
       if (restoreFocus) {
-        window.requestAnimationFrame(() => (triggerRef.current ?? anchorEl)?.focus());
+        const trigger = anchorEl ?? triggerRef.current;
+        window.requestAnimationFrame(() => {
+          if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+        });
       }
     },
-    [onOpenChange, anchorEl],
+    [anchorEl, onOpenChange],
   );
 
+  // Keep hardware Tab inside the sheet without opening the soft keyboard.
+  // Escape and focus restoration also serve recovery pickers with a separate anchor.
   useModalFocus({
-    open: open && isMobileSheet,
+    open: open && (isMobileSheet || withinModal),
     containerRef: popoverRef,
-    trapTab: true,
+    initialFocusSelector: isMobileSheet ? '.v3-model-sheet-close' : '.v3-model-search-input',
     handleEscape: false,
     restoreFocus: false,
-    initialFocusSelector: '.v3-model-row.selected',
   });
-
-  useBackDismiss(open && isMobileSheet, () => closePicker(false), 'model-picker-sheet');
+  useBackDismiss(open && isMobileSheet, () => closePicker(true), 'model-picker-sheet');
 
   const enabledChannels = useMemo(
     () => modelChannels.filter((c) => c.enabled),
     [modelChannels],
   );
+
+  const targetRefreshKey = (hostId: string | null | undefined, harness: HarnessKind) =>
+    `${hostId ?? '*'}::${harness}`;
+  const isHarnessRefreshing = (harness: HarnessKind, hostId?: string | null) => {
+    const hid = hostId ?? null;
+    if (
+      refreshScopes.some(
+        (scope) =>
+          (scope.hostId == null || scope.hostId === hid) &&
+          (scope.harness == null || scope.harness === harness),
+      )
+    ) {
+      return true;
+    }
+    if ((localRefreshingKeys[targetRefreshKey(hid, harness)] ?? 0) > 0) return true;
+    // Fallback for direct renders outside App's scoped provider; never spin unrelated tabs.
+    return refreshScopes.length === 0 && modelsRefreshing && harness === effectiveHarness;
+  };
+  const beginLocalRefresh = (hostId: string | null | undefined, harness: HarnessKind) => {
+    const key = targetRefreshKey(hostId, harness);
+    setLocalRefreshingKeys((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
+    return key;
+  };
+  const endLocalRefresh = (key: string) => {
+    setLocalRefreshingKeys((prev) => {
+      const current = prev[key] ?? 0;
+      if (current <= 0) return prev;
+      if (current > 1) return { ...prev, [key]: current - 1 };
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
 
   const hasEffectiveChannel = useMemo(
     () => Boolean(effectiveChannelId && modelChannels.some((c) => c.id === effectiveChannelId)),
@@ -255,6 +317,7 @@ export function ModelPicker({
     }
     setQuery('');
     setProbeError(null);
+    setProbeRetry(null);
     setHighlightIdx(0);
     setDraftEffortByTarget({});
 
@@ -306,12 +369,13 @@ export function ModelPicker({
       const vh = vv ? Math.round(vv.height) : window.innerHeight || 800;
       const offsetTop = vv ? Math.round(vv.offsetTop) : 0;
       const margin = 12;
-      const width = Math.min(496, Math.max(240, vw - margin * 2));
-      const left = Math.max(margin, Math.min(rect.left, vw - width - margin));
+      const width = Math.min(484, Math.max(0, vw - margin * 2));
+      const offsetLeft = vv ? Math.round(vv.offsetLeft) : 0;
+      const left = Math.max(offsetLeft + margin, Math.min(rect.left, offsetLeft + vw - width - margin));
       const spaceAbove = Math.max(0, rect.top - (offsetTop + margin) - 8);
       const spaceBelow = Math.max(0, offsetTop + vh - margin - rect.bottom - 8);
       const openBelow = spaceAbove < 280 && spaceBelow > spaceAbove;
-      const maxHeight = Math.min(460, Math.max(220, Math.floor(openBelow ? spaceBelow : spaceAbove)));
+      const maxHeight = Math.min(460, Math.floor(openBelow ? spaceBelow : spaceAbove));
       if (openBelow) {
         setDesktopPos({ left, top: rect.bottom + 8, width, maxHeight });
       } else {
@@ -346,6 +410,7 @@ export function ModelPicker({
       if (
         wrapRef.current?.contains(target) ||
         popoverRef.current?.contains(target) ||
+        backdropRef.current?.contains(target) ||
         anchorEl?.contains(target)
       ) {
         return;
@@ -363,6 +428,8 @@ export function ModelPicker({
       const anchor = getLayerAnchor();
       if (anchor && !isTopmostModalContainer(anchor)) return;
       if (e.key === 'Escape') {
+        // Yield Escape to higher-priority global overlays (JumpPalette, ShortcutsHelp, confirms).
+        if (document.querySelector(TOP_OVERLAY_SELECTOR)) return;
         e.preventDefault();
         e.stopPropagation();
         closePicker(true);
@@ -391,8 +458,15 @@ export function ModelPicker({
     if (!popoverEl) return;
 
     const detachPopover = attachTouchScrollGuard(popoverEl, {
-      verticalScrollSelectors: ['.v3-model-list', '.v3-model-rail'],
-      horizontalScrollSelectors: ['.v3-model-rail', '.v3-model-effort-pills'],
+      // Tabs normally pan horizontally. A wrapped rail must still consume vertical scroll.
+      verticalScrollSelectors: [
+        '.v3-model-quota-strip',
+        '.v3-model-list',
+        '.v3-model-meta',
+        '.v3-model-rail',
+        '.v3-model-popover-body',
+      ],
+      horizontalScrollSelectors: ['.v3-model-channel-tabs', '.v3-model-engine-tabs'],
     });
     const detachBackdrop = backdropEl ? attachBackdropTouchLock(backdropEl) : undefined;
     return () => {
@@ -420,9 +494,61 @@ export function ModelPicker({
       ? browsedTarget.harness
       : effectiveHarness;
 
+  const browsedChannelIdRef = useRef<string | null>(browsedChannelId);
+  browsedChannelIdRef.current = browsedChannelId;
+  const browsedHarnessRef = useRef<HarnessKind>(browsedHarness);
+  browsedHarnessRef.current = browsedHarness;
+
   useEffect(() => {
     setProbeError(null);
+    setProbeRetry(null);
   }, [browsedChannelId, browsedHarness]);
+
+  async function runProbeChannel(channelId: string) {
+    if (!onProbeChannelModels) return;
+    setProbingChannelId(channelId);
+    setProbeError(null);
+    setProbeRetry(null);
+    try {
+      await onProbeChannelModels(channelId);
+    } catch (err) {
+      if (browsedChannelIdRef.current === channelId) {
+        setProbeError(
+          formatUiError(err, '探测渠道模型失败，请检查宿主机在线状态与渠道配置后重试'),
+        );
+        setProbeRetry({ kind: 'probe_channel', channelId });
+      }
+    } finally {
+      setProbingChannelId((cur) => (cur === channelId ? null : cur));
+    }
+  }
+
+  async function runRefreshHarness(hostId: string | null | undefined, harness: HarnessKind) {
+    if (!onRefreshModels) return;
+    const key = beginLocalRefresh(hostId, harness);
+    setProbeError(null);
+    setProbeRetry(null);
+    try {
+      await onRefreshModels(hostId, harness);
+    } catch (err) {
+      if (browsedChannelIdRef.current === null && browsedHarnessRef.current === harness) {
+        setProbeError(
+          formatUiError(err, '刷新实时模型目录失败，请检查宿主机在线状态后重试'),
+        );
+        setProbeRetry({ kind: 'refresh_harness', hostId, harness });
+      }
+    } finally {
+      endLocalRefresh(key);
+    }
+  }
+
+  function retryProbeOrRefresh() {
+    const retry = probeRetry;
+    if (!retry) return;
+    if (retry.kind === 'probe_channel') void runProbeChannel(retry.channelId);
+    else void runRefreshHarness(retry.hostId, retry.harness);
+  }
+
   const browsedLabel = browsedChannel
     ? browsedChannel.name
     : (HARNESS_SHORT[browsedHarness] ?? browsedHarness);
@@ -464,6 +590,16 @@ export function ModelPicker({
         (m.displayName && m.displayName.toLowerCase().includes(q)),
     );
   }, [browsedCatalog.models, query]);
+
+  const trimmedQuery = query.trim();
+  const customModelId = useMemo(() => {
+    if (!trimmedQuery) return null;
+    const low = trimmedQuery.toLowerCase();
+    return browsedCatalog.models.some((m) => m.id.trim().toLowerCase() === low)
+      ? null
+      : trimmedQuery;
+  }, [trimmedQuery, browsedCatalog.models]);
+  const optionCount = filteredModels.length + (customModelId ? 1 : 0);
 
   // When searching yields 0 matches in current tab, surface matches from other engines/channels for 1-click switch
   const crossTargetMatches = useMemo(() => {
@@ -516,39 +652,51 @@ export function ModelPicker({
   const isBrowsingCurrentCtx =
     (effectiveChannelId ?? null) === browsedChannelId && browsedHarness === effectiveHarness;
 
-  const effortTargetModel = useMemo(() => {
+  const effortTargetId = useMemo(() => {
     if (isBrowsingCurrentCtx && effectiveModel) {
       const activeMatch = browsedCatalog.models.find((m) => m.id === effectiveModel);
-      if (activeMatch) return activeMatch;
+      if (activeMatch) return activeMatch.id;
     }
-    if (filteredModels.length === 0) return null;
-    return filteredModels[highlightIdx] ?? filteredModels[0] ?? null;
-  }, [isBrowsingCurrentCtx, effectiveModel, browsedCatalog.models, filteredModels, highlightIdx]);
+    if (filteredModels.length === 0) return customModelId;
+    if (customModelId && highlightIdx >= filteredModels.length) return customModelId;
+    return filteredModels[highlightIdx]?.id ?? filteredModels[0]?.id ?? null;
+  }, [
+    isBrowsingCurrentCtx,
+    effectiveModel,
+    browsedCatalog.models,
+    filteredModels,
+    highlightIdx,
+    customModelId,
+  ]);
+
+  const effortTargetMeta = useMemo(
+    () => (effortTargetId ? browsedCatalog.models.find((m) => m.id === effortTargetId) ?? null : null),
+    [effortTargetId, browsedCatalog.models],
+  );
 
   const effortOptions = useMemo(() => {
-    if (!effortTargetModel) return [];
-    const list = browsedCatalog.effortsForModel(effortTargetModel.id);
+    if (!effortTargetId) return [];
+    const list = browsedCatalog.effortsForModel(effortTargetId);
     return list.filter((e) => e && e.trim().length > 0);
-  }, [browsedCatalog, effortTargetModel]);
+  }, [browsedCatalog, effortTargetId]);
 
   const activeDraftEffort = useMemo(() => {
     if (effortOptions.length === 0) return '';
-    if (currentTabDraftEffort && effortOptions.includes(currentTabDraftEffort)) {
-      return currentTabDraftEffort;
-    }
-    if (isBrowsingCurrentCtx && effectiveEffort && effortOptions.includes(effectiveEffort)) {
-      return effectiveEffort;
-    }
-    if (effortTargetModel?.defaultEffort && effortOptions.includes(effortTargetModel.defaultEffort)) {
-      return effortTargetModel.defaultEffort;
-    }
-    return effortOptions[effortOptions.length - 1] ?? '';
+    const fallback =
+      effortTargetMeta?.defaultEffort ||
+      browsedCatalog.defaultEffort ||
+      effortOptions[effortOptions.length - 1] ||
+      'high';
+    const requested =
+      currentTabDraftEffort || (isBrowsingCurrentCtx ? effectiveEffort : '') || fallback;
+    return clampEffortForModel(requested, effortOptions, fallback);
   }, [
     effortOptions,
     currentTabDraftEffort,
     isBrowsingCurrentCtx,
     effectiveEffort,
-    effortTargetModel,
+    effortTargetMeta,
+    browsedCatalog.defaultEffort,
   ]);
 
   function handlePickEffort(nextEff: string) {
@@ -559,19 +707,15 @@ export function ModelPicker({
   }
 
   function resolveEffortFor(modelId: string): string {
-    const efforts = browsedCatalog.effortsForModel(modelId);
+    const efforts = browsedCatalog
+      .effortsForModel(modelId)
+      .filter((e) => e && e.trim().length > 0);
     const meta = browsedCatalog.models.find((x) => x.id === modelId);
-    if (currentTabDraftEffort && efforts.includes(currentTabDraftEffort)) {
-      return currentTabDraftEffort;
-    }
-    if (
-      (effectiveChannelId ?? null) === browsedChannelId &&
-      browsedHarness === effectiveHarness &&
-      efforts.includes(effectiveEffort)
-    ) {
-      return effectiveEffort;
-    }
-    return meta?.defaultEffort || browsedCatalog.defaultEffort || efforts[0];
+    const fallback =
+      meta?.defaultEffort || browsedCatalog.defaultEffort || efforts[efforts.length - 1] || 'high';
+    const requested = currentTabDraftEffort || effectiveEffort || fallback;
+    if (efforts.length === 0) return requested || fallback;
+    return clampEffortForModel(requested, efforts, fallback);
   }
 
   function emitSelect(harness: HarnessKind, modelId: string, effort: string, channelId?: string | null) {
@@ -586,7 +730,7 @@ export function ModelPicker({
     const effort = resolveEffortFor(modelId);
 
     // Shift+Click multi-select in `new` mode
-    if (composerMode === 'new' && shiftKey && !disableMultiSelect) {
+    if (composerMode === 'new' && shiftKey && !disableMultiSelect && onChangeParallelChoices) {
       const baseList: ParallelModelChoice[] =
         parallelChoices.length > 0
           ? parallelChoices
@@ -636,9 +780,17 @@ export function ModelPicker({
 
     // Standard single selection
     if (parallelChoices.length > 0) {
-      onChangeParallelChoices([]);
+      onChangeParallelChoices?.([]);
     }
     emitSelect(browsedHarness, modelId, effort, browsedChannelId);
+    closePicker(true);
+  }
+
+  function handlePickBackup(backup: BackupCandidate) {
+    if (parallelChoices.length > 0) {
+      onChangeParallelChoices?.([]);
+    }
+    emitSelect(backup.harness, backup.model, backup.effort, backup.channelId ?? null);
     closePicker(true);
   }
 
@@ -678,6 +830,97 @@ export function ModelPicker({
     [effectiveChannelId, modelChannels],
   );
 
+  const browsedIsExhausted = browsedChannel
+    ? browsedIsFactorySub
+      ? Boolean(
+          browsedFactoryPools &&
+            browsedFactoryPools.standard.exhausted &&
+            browsedFactoryPools.core.exhausted,
+        )
+      : Boolean(browsedQuota?.exhausted || browsedChannel.usageSummary?.status === 'exhausted')
+    : Boolean(browsedQuota?.exhausted);
+
+  const backupCandidates = useMemo<BackupCandidate[]>(() => {
+    if (!browsedIsExhausted) return [];
+    const harnessBackups: BackupCandidate[] = [];
+    const channelBackups: BackupCandidate[] = [];
+    const buildEffort = (efforts: string[], preferredDefault?: string, catalogDefault?: string) => {
+      const clean = efforts.filter((e) => e && e.trim().length > 0);
+      const fallback = preferredDefault || catalogDefault || clean[clean.length - 1] || 'high';
+      const requested = effectiveEffort || fallback;
+      return clean.length > 0
+        ? clampEffortForModel(requested, clean, fallback)
+        : requested || fallback;
+    };
+
+    for (const h of HARNESS_ORDER) {
+      if (browsedTarget.kind === 'builtin' && browsedTarget.harness === h) continue;
+      const cliInfo = activeHost?.clis?.find((c) => c.kind === h);
+      if (cliInfo && cliInfo.installed === false) continue;
+      if (
+        h === 'antigravity' &&
+        agyPools.pools.length > 0 &&
+        agyPools.pools.every((p) => p.exhausted)
+      ) {
+        continue;
+      }
+      if (quotaByHarness.get(h)?.exhausted) continue;
+      const cat = resolveHarnessModels(modelCatalogs, activeHost?.id, h);
+      const model = cat.defaultModel || cat.models.find((m) => m.isDefault)?.id || cat.models[0]?.id || '';
+      if (!model) continue;
+      const meta = cat.models.find((m) => m.id === model);
+      const effort = buildEffort(cat.effortsForModel(model), meta?.defaultEffort, cat.defaultEffort);
+      harnessBackups.push({
+        key: `h:${h}`,
+        label: `${HARNESS_SHORT[h]} · ${model}`,
+        harness: h,
+        model,
+        effort,
+      });
+    }
+
+    for (const ch of enabledChannels) {
+      if (browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id) continue;
+      const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
+      if (cliInfo && cliInfo.installed === false) continue;
+      const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
+      if (chQuota?.exhausted || ch.usageSummary?.status === 'exhausted') continue;
+      if (ch.wireProtocol === 'factory_subscription') {
+        const pools = extractFactoryDualPools(chQuota?.quota ?? null, ch);
+        if (pools && pools.standard.exhausted && pools.core.exhausted) continue;
+      }
+      const cat = resolveChannelModels(ch, undefined, modelCatalogs, activeHost?.id);
+      const model = cat.defaultModel || cat.models.find((m) => m.isDefault)?.id || cat.models[0]?.id || '';
+      if (!model) continue;
+      const meta = cat.models.find((m) => m.id === model);
+      const effort = buildEffort(cat.effortsForModel(model), meta?.defaultEffort, cat.defaultEffort);
+      const candidateHarness: HarnessKind =
+        ch.wireProtocol === 'factory_subscription'
+          ? 'droid'
+          : (channelCarrierOverrides[ch.id] ?? ch.carrierHarness);
+      channelBackups.push({
+        key: `ch:${ch.id}`,
+        label: `${ch.name} · ${model}`,
+        harness: candidateHarness,
+        channelId: ch.id,
+        model,
+        effort,
+      });
+    }
+    return [...harnessBackups.slice(0, 3), ...channelBackups.slice(0, 2)];
+  }, [
+    browsedIsExhausted,
+    browsedTarget,
+    modelCatalogs,
+    activeHost,
+    quotas,
+    agyPools.pools,
+    quotaByHarness,
+    enabledChannels,
+    channelCarrierOverrides,
+    effectiveEffort,
+  ]);
+
   const isMulti = composerMode === 'new' && parallelChoices.length > 1;
   const triggerLabel = isMulti
     ? `并行 ${parallelChoices.length} 个模型`
@@ -701,66 +944,142 @@ export function ModelPicker({
       ?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
   }, [open, browsedTargetKey]);
 
-  const railTargets = useMemo<BrowsedTarget[]>(
-    () => [
-      ...availableHarnesses.map((h) => ({ kind: 'builtin' as const, harness: h })),
-      ...enabledChannels.map((c) => ({ kind: 'channel' as const, channelId: c.id })),
-    ],
-    [availableHarnesses, enabledChannels],
-  );
-
   const handlePopoverKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    const targetEl = e.target as HTMLElement | null;
-    const inRail = Boolean(targetEl && railRef.current?.contains(targetEl));
-
-    if (inRail) {
-      const prevKey = isMobileSheet ? 'ArrowLeft' : 'ArrowUp';
-      const nextKey = isMobileSheet ? 'ArrowRight' : 'ArrowDown';
-      if (e.key === prevKey || e.key === nextKey) {
-        e.preventDefault();
-        const curIdx = railTargets.findIndex((t) =>
-          t.kind === 'builtin'
-            ? browsedTarget.kind === 'builtin' && browsedTarget.harness === t.harness
-            : browsedTarget.kind === 'channel' && browsedTarget.channelId === t.channelId,
-        );
-        if (curIdx >= 0 && railTargets.length > 0) {
-          const delta = e.key === nextKey ? 1 : -1;
-          const nextIdx = (curIdx + delta + railTargets.length) % railTargets.length;
-          setBrowsedTarget(railTargets[nextIdx]!);
-          const btns = railRef.current?.querySelectorAll<HTMLButtonElement>('.v3-model-rail-btn');
-          btns?.[nextIdx]?.focus();
-        }
-        return;
+    const targetEl = e.target as HTMLElement;
+    // Move within the active group only. Browsing a tab never commits a model.
+    const item = targetEl.closest<HTMLButtonElement>('[role="tab"], [role="radio"]');
+    if (item) {
+      const group = item.closest('[role="tablist"], [role="radiogroup"]');
+      const buttons = Array.from(group?.querySelectorAll<HTMLButtonElement>('[role="tab"], [role="radio"]') ?? []);
+      if (!buttons.length) return;
+      let index = buttons.indexOf(item);
+      switch (e.key) {
+        case 'Home': index = 0; break;
+        case 'End': index = buttons.length - 1; break;
+        case 'ArrowLeft':
+        case 'ArrowUp': index = (index + buttons.length - 1) % buttons.length; break;
+        case 'ArrowRight':
+        case 'ArrowDown': index = (index + 1) % buttons.length; break;
+        default: return;
       }
+      e.preventDefault();
+      const next = buttons[index];
+      next?.focus();
+      next?.click();
+      return;
     }
-
+    if (targetEl.tagName === 'BUTTON' && !targetEl.matches('.v3-model-row')) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setHighlightIdx((i) => (filteredModels.length > 0 ? (i + 1) % filteredModels.length : 0));
+      setHighlightIdx((i) => (optionCount > 0 ? (i + 1) % optionCount : 0));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setHighlightIdx((i) =>
-        filteredModels.length > 0 ? (i - 1 + filteredModels.length) % filteredModels.length : 0,
-      );
+      setHighlightIdx((i) => (optionCount > 0 ? (i - 1 + optionCount) % optionCount : 0));
     } else if (e.key === 'Enter' && targetEl === searchInputRef.current) {
       e.preventDefault();
-      const picked = filteredModels[highlightIdx] ?? filteredModels[0];
-      if (picked) {
-        handlePickRow(picked.id, e.shiftKey);
+      const pickedId =
+        filteredModels[highlightIdx]?.id ??
+        (customModelId || filteredModels[0]?.id || '');
+      if (pickedId) {
+        handlePickRow(pickedId, e.shiftKey);
       }
     }
   };
 
   const isCurrentChannelProbing = Boolean(browsedChannel && probingChannelId === browsedChannel.id);
+  const currentHarnessRefreshing = isHarnessRefreshing(browsedHarness, activeHost?.id);
+  const browsedCliInfo = browsedChannel
+    ? undefined
+    : activeHost?.clis?.find((c) => c.kind === browsedHarness);
+  const browsedCliMissing = browsedCliInfo?.installed === false;
+  const exactBrowsedCatalog =
+    !browsedChannel && activeHost
+      ? modelCatalogs.find((c) => c.hostId === activeHost.id && c.harness === browsedHarness)
+      : undefined;
+  const catalogSourcePending = Boolean(
+    !browsedChannel &&
+      exactBrowsedCatalog &&
+      exactBrowsedCatalog.source === 'pending' &&
+      (exactBrowsedCatalog.models?.length ?? 0) === 0,
+  );
+  const catalogSourceUnknown = Boolean(
+    !browsedChannel &&
+      exactBrowsedCatalog &&
+      exactBrowsedCatalog.source === 'unknown' &&
+      (exactBrowsedCatalog.models?.length ?? 0) === 0,
+  );
+  const hasSyncedCatalogModels =
+    !browsedChannel &&
+    modelCatalogs.some(
+      (c) =>
+        c.harness === browsedHarness &&
+        Array.isArray(c.models) &&
+        c.models.length > 0 &&
+        c.source !== 'pending',
+    );
+  const showEmptyLoadingState =
+    !customModelId &&
+    (browsedChannel
+      ? filteredModels.length === 0 && isCurrentChannelProbing
+      : !hasSyncedCatalogModels &&
+        (currentHarnessRefreshing ||
+          catalogSourcePending ||
+          (catalogSourceUnknown && Boolean(activeHost?.online) && !browsedCliMissing)));
+
+  const backupActionRow = browsedIsExhausted ? (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        flexWrap: 'wrap',
+        width: '100%',
+        marginTop: 4,
+      }}
+    >
+      <span style={{ fontSize: 11, color: 'var(--dim)' }}>一键切换可用备选：</span>
+      {backupCandidates.length > 0 ? (
+        backupCandidates.map((b) => (
+          <button
+            key={b.key}
+            type="button"
+            className="cc-mini-btn"
+            title={`一键切换至 ${b.label}`}
+            onClick={() => handlePickBackup(b)}
+          >
+            切换至 {b.label}
+          </button>
+        ))
+      ) : (
+        <span style={{ fontSize: 11, color: 'var(--dim)' }}>暂无可用备选</span>
+      )}
+    </div>
+  ) : null;
+
+  const channelSettings = onOpenChannelSettings && (
+    <button
+      type="button"
+      className="v3-model-rail-add-btn"
+      aria-label="渠道设置"
+      title="打开设置添加或管理自定义模型渠道"
+      onClick={() => {
+        onOpenChange(false);
+        onOpenChannelSettings();
+      }}
+    >
+      <SlidersIcon size={16} />
+    </button>
+  );
 
   const popoverContent = open ? (
     <div
       ref={popoverRef}
       className={`v3-model-popover ${isMobileSheet ? 'is-mobile-sheet' : ''}${desktopPos ? ' is-fixed-clamped' : ''}`}
       role="dialog"
-      aria-modal={isMobileSheet || undefined}
+      aria-modal={isMobileSheet || withinModal || undefined}
       aria-label="执行器与模型选择器"
+      data-layout="tabs"
       onKeyDown={handlePopoverKeyDown}
       style={
         !isMobileSheet && desktopPos
@@ -779,16 +1098,16 @@ export function ModelPicker({
     >
       {isMobileSheet && (
         <div className="v3-model-sheet-head">
-          <span className="v3-model-sheet-grabber" aria-hidden="true" />
           <div className="v3-model-sheet-title-row">
-            <span className="v3-model-sheet-title">选择执行器与模型</span>
+            <span className="v3-model-sheet-title">选择模型</span>
+            {channelSettings}
             <button
               type="button"
               className="v3-model-sheet-close"
               aria-label="关闭模型选择器"
-              onClick={() => closePicker(false)}
+              onClick={() => closePicker(true)}
             >
-              <CloseIcon size={14} />
+              <CloseIcon size={18} />
             </button>
           </div>
         </div>
@@ -809,150 +1128,17 @@ export function ModelPicker({
         </div>
       )}
       <div className="v3-model-popover-body">
-        {/* Left Harness & Custom Channel Rail */}
-        <div ref={railRef} className="v3-model-rail" role="tablist" aria-label="选择执行器或模型渠道">
-          {availableHarnesses.map((h) => {
-            const countInMulti = isMulti
-              ? parallelChoices.filter((c) => !c.channelId && c.harness === h).length
-              : 0;
-            const isSelectedRail = browsedTarget.kind === 'builtin' && browsedTarget.harness === h;
-            const qMeta = getHarnessQuotaMeta(h);
-            const cliInfo = activeHost?.clis?.find((c) => c.kind === h);
-            const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
-            return (
-              <button
-                key={h}
-                type="button"
-                role="tab"
-                aria-selected={isSelectedRail}
-                className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
-                onClick={() => setBrowsedTarget({ kind: 'builtin', harness: h })}
-              >
-                <span className="v3-model-rail-name">{HARNESS_SHORT[h]}</span>
-                <span className="v3-model-rail-tags">
-                  {countInMulti > 0 && (
-                    <span className="v3-model-rail-badge mono">{countInMulti}</span>
-                  )}
-                  {notInstalled ? (
-                    <span className="v3-model-quota-tag muted">未安装</span>
-                  ) : qMeta && (qMeta.exhausted || qMeta.remainingPct !== null) ? (
-                    <span
-                      className={`v3-model-quota-tag mono ${qMeta.exhausted ? 'danger' : qMeta.warning ? 'warn' : ''}`}
-                      title={
-                        qMeta.exhausted
-                          ? `${qMeta.windowLabel}：已耗尽${qMeta.resetText ? ` · ${qMeta.resetText} 后重置` : ''}`
-                          : `${qMeta.windowLabel}：剩余 ${qMeta.remainingPct}%（已用 ${qMeta.usedPct}%）${qMeta.resetText ? ` · ${qMeta.resetText} 后重置` : ''}`
-                      }
-                    >
-                      {qMeta.shortBadgeText}
-                    </span>
-                  ) : null}
-                </span>
-              </button>
-            );
-          })}
-
-          {enabledChannels.length > 0 && (
-            <>
-              <div className="v3-model-rail-divider" aria-hidden="true">
-                自定义渠道
-              </div>
-              {enabledChannels.map((ch) => {
-                const countInMulti = isMulti
-                  ? parallelChoices.filter((c) => c.channelId === ch.id).length
-                  : 0;
-                const isSelectedRail =
-                  browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id;
-                const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
-                const chFactoryPools =
-                  ch.wireProtocol === 'factory_subscription'
-                    ? extractFactoryDualPools(chQuota?.quota ?? null, ch)
-                    : null;
-                const budgetPct = ch.usageSummary?.budgetUsedPercent ?? null;
-                const isExhausted = chFactoryPools
-                  ? chFactoryPools.standard.exhausted && chFactoryPools.core.exhausted
-                  : Boolean(chQuota?.exhausted) || ch.usageSummary?.status === 'exhausted';
-                const isWarn =
-                  !isExhausted &&
-                  (chFactoryPools
-                    ? chFactoryPools.standard.exhausted ||
-                      chFactoryPools.standard.warning ||
-                      chFactoryPools.core.warning
-                    : Boolean(chQuota?.warning) || ch.usageSummary?.status === 'warning');
-                const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
-                const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
-
-                return (
-                  <button
-                    key={`ch:${ch.id}`}
-                    type="button"
-                    role="tab"
-                    aria-selected={isSelectedRail}
-                    title={
-                      chFactoryPools
-                        ? `${ch.name} · Standard 剩余 ${chFactoryPools.standard.effectiveRemainingPct}% · Droid Core 剩余 ${chFactoryPools.core.effectiveRemainingPct}%`
-                        : `${ch.name} · 承载 CLI: ${HARNESS_SHORT[ch.carrierHarness]} · ${ch.baseUrl}`
-                    }
-                    className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
-                    onClick={() => setBrowsedTarget({ kind: 'channel', channelId: ch.id })}
-                  >
-                    <span className="v3-model-rail-name">{ch.name}</span>
-                    <span className="v3-model-rail-tags">
-                      {countInMulti > 0 && (
-                        <span className="v3-model-rail-badge mono">{countInMulti}</span>
-                      )}
-                      {notInstalled ? (
-                        <span className="v3-model-quota-tag muted">未安装</span>
-                      ) : isExhausted ? (
-                        <span className="v3-model-quota-tag mono danger">已耗尽</span>
-                      ) : chFactoryPools ? (
-                        chFactoryPools.standard.exhausted ? (
-                          <span className="v3-model-quota-tag mono warn">
-                            Core {chFactoryPools.core.effectiveRemainingPct}%
-                          </span>
-                        ) : (
-                          <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
-                            剩余 {chFactoryPools.standard.effectiveRemainingPct}%
-                          </span>
-                        )
-                      ) : budgetPct !== null ? (
-                        <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
-                          {Math.max(0, Math.round(100 - budgetPct))}%
-                        </span>
-                      ) : (
-                        <span className="v3-model-rail-carrier-tag mono">
-                          {HARNESS_SHORT[ch.carrierHarness]}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
-            </>
-          )}
-
-          {onOpenChannelSettings && (
-            <button
-              type="button"
-              className="v3-model-rail-add-btn"
-              title="打开设置添加或管理自定义模型渠道"
-              onClick={() => {
-                onOpenChange(false);
-                onOpenChannelSettings();
-              }}
-            >
-              + 渠道设置
-            </button>
-          )}
-        </div>
-
-        {/* Right Search + Model List */}
-        <div className="v3-model-pane">
-          <div className="v3-model-search-bar">
+        <div className="v3-model-search-bar">
+          <div className="v3-model-filter">
+            <SearchIcon size={16} />
             <input
               ref={searchInputRef}
               type="text"
               className="v3-model-search-input"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               value={query}
               placeholder={`搜索 ${browsedLabel} 模型…`}
               aria-label={`搜索 ${browsedLabel} 模型`}
@@ -969,249 +1155,429 @@ export function ModelPicker({
                   searchInputRef.current?.focus();
                 }}
               >
-                <CloseIcon size={11} />
+                <CloseIcon size={14} />
               </button>
             )}
-            {browsedChannel ? (
-              onProbeChannelModels && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  disabled={isCurrentChannelProbing}
-                  title={
-                    browsedIsFactorySub
-                      ? `刷新 ${browsedChannel.name} 的 Standard / Droid Core 双池配额与模型目录`
-                      : `探测并刷新 ${browsedChannel.name} 的 /models 列表`
-                  }
-                  aria-label="探测自定义渠道模型列表"
-                  onClick={async () => {
-                    const targetId = browsedChannel.id;
-                    setProbingChannelId(targetId);
-                    setProbeError(null);
-                    try {
-                      await onProbeChannelModels(targetId);
-                    } catch (err) {
-                      setProbeError(formatUiError(err, '探测渠道模型失败'));
-                    } finally {
-                      setProbingChannelId((cur) => (cur === targetId ? null : cur));
-                    }
-                  }}
-                >
-                  <RefreshIcon size={12} className={isCurrentChannelProbing ? 'v3-spin-icon' : ''} />
-                </button>
-              )
-            ) : (
-              onRefreshModels && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  disabled={modelsRefreshing}
-                  title={`实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`}
-                  aria-label="刷新实时模型列表"
-                  onClick={async () => {
-                    setProbeError(null);
-                    try {
-                      await onRefreshModels(activeHost?.id, browsedHarness);
-                    } catch (err) {
-                      setProbeError(formatUiError(err, '刷新实时模型目录失败'));
-                    }
-                  }}
-                >
-                  <RefreshIcon size={12} className={modelsRefreshing ? 'v3-spin-icon' : ''} />
-                </button>
-              )
-            )}
           </div>
-          {probeError && (
-            <div className="v3-model-quota-strip danger" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ overflowWrap: 'anywhere' }}>{probeError}</span>
+          {browsedChannel ? (
+            onProbeChannelModels && (
               <button
                 type="button"
                 className="cc-mini-btn"
-                aria-label="关闭模型提示"
-                onClick={() => setProbeError(null)}
+                disabled={isCurrentChannelProbing}
+                title={
+                  browsedIsFactorySub
+                    ? `刷新 ${browsedChannel.name} 的 Standard / Droid Core 双池配额与模型目录`
+                    : `探测并刷新 ${browsedChannel.name} 的 /models 列表`
+                }
+                aria-label="探测自定义渠道模型列表"
+                onClick={() => void runProbeChannel(browsedChannel.id)}
               >
-                <CloseIcon size={10} />
+                <RefreshIcon size={16} className={isCurrentChannelProbing ? 'v3-spin-icon' : ''} />
               </button>
-            </div>
+            )
+          ) : (
+            onRefreshModels && (
+              <button
+                type="button"
+                className="cc-mini-btn"
+                disabled={currentHarnessRefreshing}
+                title={
+                  currentHarnessRefreshing
+                    ? `正在刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录…`
+                    : `实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`
+                }
+                aria-label="刷新实时模型列表"
+                onClick={() => void runRefreshHarness(activeHost?.id, browsedHarness)}
+              >
+                <RefreshIcon size={16} className={currentHarnessRefreshing ? 'v3-spin-icon' : ''} />
+              </button>
+            )
           )}
-
-          {browsedChannel && browsedIsFactorySub ? (
-            <div
-              className={`v3-model-quota-strip mono ${
-                browsedFactoryPools?.standard.exhausted && browsedFactoryPools?.core.exhausted
-                  ? 'danger'
-                  : browsedFactoryPools?.standard.exhausted ||
-                      browsedFactoryPools?.standard.warning ||
-                      browsedFactoryPools?.core.warning
-                    ? 'warn'
-                    : ''
-              }`}
-              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
-            >
-              {browsedFactoryPools ? (
-                <>
-                  {(
-                    [
-                      {
-                        label: 'Standard（Claude/GPT）',
-                        pool: browsedFactoryPools.standard,
-                      },
-                      {
-                        label: 'Droid Core（DeepSeek/Qwen）',
-                        pool: browsedFactoryPools.core,
-                      },
-                    ] as const
-                  ).map(({ label, pool }) => {
-                    const details: string[] = [];
-                    if (pool.fiveHourUsedPct !== null) {
-                      details.push(`5h 余 ${Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%`);
-                    }
-                    if (pool.weeklyUsedPct !== null) {
-                      details.push(`周余 ${Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%`);
-                    }
-                    if (pool.monthlyUsedPct !== null) {
-                      details.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
-                    }
-                    const resetCd = formatQuotaCountdown(pool.primaryResetAt);
-                    return (
-                      <div
-                        key={label}
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          gap: 8,
-                        }}
-                      >
-                        <span>
-                          {label}：
-                          {pool.exhausted
-                            ? '已耗尽'
-                            : `剩余 ${pool.effectiveRemainingPct}%${details.length > 0 ? `（${details.join(' · ')}）` : ''}`}
-                        </span>
-                        {resetCd && resetCd !== '即将重置' && <span>{resetCd} 后重置</span>}
-                      </div>
-                    );
-                  })}
-                </>
-              ) : (
-                <span>Droid 官方订阅账号 · 点击右侧刷新同步 Standard / Droid Core 双池配额</span>
-              )}
+        </div>
+        <div className="v3-model-sources">
+          <div
+            ref={railRef}
+            className="v3-model-rail"
+            role="tablist"
+            aria-orientation="horizontal"
+            aria-label="选择执行器或模型渠道"
+          >
+            <div className="v3-model-engine-tabs" role="presentation">
+              {availableHarnesses.map((h) => {
+                const countInMulti = isMulti
+                  ? parallelChoices.filter((c) => !c.channelId && c.harness === h).length
+                  : 0;
+                const isSelectedRail = browsedTarget.kind === 'builtin' && browsedTarget.harness === h;
+                const quota = getHarnessQuotaMeta(h);
+                const notInstalled = activeHost?.clis?.find((cli) => cli.kind === h)?.installed === false;
+                const status = notInstalled
+                  ? 'missing'
+                  : quota?.exhausted
+                    ? 'exhausted'
+                    : quota?.warning
+                      ? 'warning'
+                      : undefined;
+                const quotaText = quota && (quota.exhausted || quota.remainingPct !== null)
+                  ? `${quota.windowLabel}：${quota.exhausted ? '已耗尽' : formatQuotaRemainingWithUsed(quota)}${quota.resetText ? ` · ${quota.resetText} 后重置` : ''}`
+                  : undefined;
+                const description = [
+                  notInstalled ? '未安装' : quotaText,
+                  countInMulti > 0 ? `已选 ${countInMulti} 个模型` : undefined,
+                ].filter(Boolean).join(' · ');
+                return (
+                  <button
+                    key={h}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelectedRail}
+                    aria-description={description || undefined}
+                    title={description || undefined}
+                    tabIndex={isSelectedRail ? 0 : -1}
+                    data-status={status}
+                    className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
+                    onClick={() => setBrowsedTarget({ kind: 'builtin', harness: h })}
+                  >
+                    {!isMobileSheet && <V5HarnessBadge harness={h} size="xs" />}
+                    <span className="v3-model-rail-name">{HARNESS_SHORT[h]}</span>
+                    {countInMulti > 0 && (
+                      <span className="v3-model-rail-badge mono" aria-hidden="true">{countInMulti}</span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
-          ) : browsedChannel ? (
-            <div
-              className={`v3-model-quota-strip v3-model-channel-strip mono ${
-                browsedQuota?.exhausted || browsedChannel.usageSummary?.status === 'exhausted'
-                  ? 'danger'
-                  : browsedQuota?.warning || browsedChannel.usageSummary?.status === 'warning'
-                    ? 'warn'
-                    : ''
-              }`}
-            >
-              <div className="v3-channel-carrier-row">
-                <span className="v3-channel-carrier-label">落于 Harness：</span>
-                <div className="v3-channel-carrier-pills" role="group" aria-label="选择自定义渠道落地的 Harness">
-                  {CHANNEL_CARRIER_HARNESSES.map((carrier) => {
-                    const active = browsedHarness === carrier;
-                    const carrierCli = activeHost?.clis?.find((c) => c.kind === carrier);
-                    const carrierMissing = Boolean(carrierCli && carrierCli.installed === false);
+            {enabledChannels.length > 0 && (
+              <div className="v3-model-channels" role="presentation">
+                <span className="v3-model-channel-caption" aria-hidden="true">渠道</span>
+                <div className="v3-model-channel-tabs" role="presentation">
+                  {enabledChannels.map((ch) => {
+                    const countInMulti = isMulti
+                      ? parallelChoices.filter((c) => c.channelId === ch.id).length
+                      : 0;
+                    const isSelectedRail =
+                      browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id;
+                    const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
+                    const chFactoryPools =
+                      ch.wireProtocol === 'factory_subscription'
+                        ? extractFactoryDualPools(chQuota?.quota ?? null, ch)
+                        : null;
+                    const budgetPct = ch.usageSummary?.budgetUsedPercent ?? null;
+                    const isExhausted = chFactoryPools
+                      ? chFactoryPools.standard.exhausted && chFactoryPools.core.exhausted
+                      : Boolean(chQuota?.exhausted) || ch.usageSummary?.status === 'exhausted';
+                    const isWarn =
+                      !isExhausted &&
+                      (chFactoryPools
+                        ? chFactoryPools.standard.exhausted ||
+                          chFactoryPools.standard.warning ||
+                          chFactoryPools.core.warning
+                        : Boolean(chQuota?.warning) || ch.usageSummary?.status === 'warning');
+                    const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
+                    const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
+
                     return (
                       <button
-                        key={carrier}
+                        key={`ch:${ch.id}`}
                         type="button"
-                        className={`v3-channel-carrier-pill ${active ? 'active' : ''} ${carrierMissing ? 'is-missing' : ''}`}
-                        aria-pressed={active}
+                        role="tab"
+                        aria-selected={isSelectedRail}
+                        tabIndex={isSelectedRail ? 0 : -1}
                         title={
-                          carrierMissing
-                            ? `${HARNESS_SHORT[carrier]} CLI 未在当前宿主机安装`
-                            : `由 ${HARNESS_SHORT[carrier]} CLI 承载此渠道`
+                          chFactoryPools
+                            ? `${ch.name} · Standard 剩余 ${chFactoryPools.standard.effectiveRemainingPct}% · Droid Core 剩余 ${chFactoryPools.core.effectiveRemainingPct}%`
+                            : `${ch.name} · 承载 CLI: ${HARNESS_SHORT[ch.carrierHarness]} · ${ch.baseUrl}`
                         }
-                        onClick={() => {
-                          setChannelCarrierOverrides((prev) => ({
-                            ...prev,
-                            [browsedChannel.id]: carrier,
-                          }));
-                        }}
+                        className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
+                        onClick={() => setBrowsedTarget({ kind: 'channel', channelId: ch.id })}
                       >
-                        {HARNESS_SHORT[carrier]}
-                        {carrierMissing ? ' (未装)' : ''}
+                        <span className="v3-model-rail-name" title={ch.name}>{ch.name}</span>
+                        <span className="v3-model-rail-tags">
+                          {countInMulti > 0 && (
+                            <span className="v3-model-rail-badge mono">{countInMulti}</span>
+                          )}
+                          {notInstalled ? (
+                            <span className="v3-model-quota-tag muted">未安装</span>
+                          ) : isExhausted ? (
+                            <span className="v3-model-quota-tag mono danger">已耗尽</span>
+                          ) : chFactoryPools ? (
+                            chFactoryPools.standard.exhausted ? (
+                              <span className="v3-model-quota-tag mono warn">
+                                Core {chFactoryPools.core.effectiveRemainingPct}%
+                              </span>
+                            ) : (
+                              <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
+                                剩余 {chFactoryPools.standard.effectiveRemainingPct}%
+                              </span>
+                            )
+                          ) : budgetPct !== null ? (
+                            <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
+                              {Math.max(0, Math.round(100 - budgetPct))}%
+                            </span>
+                          ) : (
+                            <span className="v3-model-rail-carrier-tag mono">
+                              {HARNESS_SHORT[ch.carrierHarness]}
+                            </span>
+                          )}
+                        </span>
                       </button>
                     );
                   })}
                 </div>
               </div>
-              <span className="v3-channel-carrier-meta">
-                {browsedQuota?.exhausted
-                  ? '触发限流/额度不足'
-                  : browsedChannel.usageSummary?.budgetUsedPercent !== null &&
-                      browsedChannel.usageSummary?.budgetUsedPercent !== undefined
-                    ? `软预算余 ${Math.max(0, Math.round(100 - browsedChannel.usageSummary.budgetUsedPercent))}%`
-                    : `${browsedChannel.models.length} 模型`}
-                {' · '}
-                {browsedChannel.wireProtocol === 'auto'
-                  ? '全协议自动'
-                  : browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}
-              </span>
-            </div>
-          ) : browsedHarness === 'antigravity' && agyPools.pools.length > 1 ? (
-            <div
-              className={`v3-model-quota-strip mono ${
-                agyPools.pools.some((p) => p.exhausted)
-                  ? 'danger'
-                  : agyPools.pools.some((p) => p.warning)
-                    ? 'warn'
-                    : ''
-              }`}
-              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
-            >
-              {agyPools.pools.map((pool) => {
-                const poolShort =
-                  pool.quota.modelKey === 'gemini-models'
-                    ? 'Gemini'
-                    : pool.quota.modelKey === 'claude-gpt-models'
-                      ? 'Claude/GPT'
-                      : pool.displayTargetLabel;
-                return (
-                  <div
-                    key={pool.quota.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: 8,
+            )}
+          </div>
+          {!isMobileSheet && channelSettings}
+        </div>
+
+        <div className="v3-model-pane">
+          <div className="v3-model-meta">
+            {probeError && (
+              <div
+                className="v3-model-quota-strip danger"
+                role="alert"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span style={{ overflowWrap: 'anywhere', flex: '1 1 140px', minWidth: 0 }}>
+                  {probeError}
+                </span>
+                <span style={{ display: 'inline-flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
+                  {probeRetry && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={retryProbeOrRefresh}
+                    >
+                      重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    aria-label="关闭模型提示"
+                    onClick={() => {
+                      setProbeError(null);
+                      setProbeRetry(null);
                     }}
                   >
-                    <span>
-                      {poolShort} {pool.windowLabel}：
-                      {pool.exhausted
-                        ? '已耗尽'
-                        : formatQuotaRemainingWithUsed(pool)}
-                    </span>
-                    {pool.resetText && <span>{pool.resetText} 后重置</span>}
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            browsedQuota &&
-            (browsedQuota.exhausted || browsedQuota.remainingPct !== null) && (
-              <div
-                className={`v3-model-quota-strip mono ${browsedQuota.exhausted ? 'danger' : browsedQuota.warning ? 'warn' : ''}`}
-              >
-                <span>
-                  {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
-                  {browsedQuota.exhausted
-                    ? '已耗尽（建议切换其他引擎或自定义渠道）'
-                    : formatQuotaRemainingWithUsed(browsedQuota)}
+                    <CloseIcon size={10} />
+                  </button>
                 </span>
-                {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
               </div>
-            )
-          )}
+            )}
 
+            {browsedChannel && browsedIsFactorySub ? (
+              <div
+                className={`v3-model-quota-strip mono ${
+                  browsedFactoryPools?.standard.exhausted && browsedFactoryPools?.core.exhausted
+                    ? 'danger'
+                    : browsedFactoryPools?.standard.exhausted ||
+                        browsedFactoryPools?.standard.warning ||
+                        browsedFactoryPools?.core.warning
+                      ? 'warn'
+                      : ''
+                }`}
+                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
+              >
+                {browsedFactoryPools ? (
+                  <>
+                    {(
+                      [
+                        {
+                          label: 'Standard（Claude/GPT）',
+                          pool: browsedFactoryPools.standard,
+                        },
+                        {
+                          label: 'Droid Core（DeepSeek/Qwen）',
+                          pool: browsedFactoryPools.core,
+                        },
+                      ] as const
+                    ).map(({ label, pool }) => {
+                      const details: string[] = [];
+                      if (pool.fiveHourUsedPct !== null) {
+                        details.push(`5h 余 ${Math.max(0, Math.round(100 - pool.fiveHourUsedPct))}%`);
+                      }
+                      if (pool.weeklyUsedPct !== null) {
+                        details.push(`周余 ${Math.max(0, Math.round(100 - pool.weeklyUsedPct))}%`);
+                      }
+                      if (pool.monthlyUsedPct !== null) {
+                        details.push(`月余 ${Math.max(0, Math.round(100 - pool.monthlyUsedPct))}%`);
+                      }
+                      const resetCd = formatQuotaCountdown(pool.primaryResetAt);
+                      return (
+                        <div
+                          key={label}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 8,
+                          }}
+                        >
+                          <span>
+                            {label}：
+                            {pool.exhausted
+                              ? '已耗尽'
+                              : `剩余 ${pool.effectiveRemainingPct}%${details.length > 0 ? `（${details.join(' · ')}）` : ''}`}
+                          </span>
+                          {resetCd && resetCd !== '即将重置' && <span>{resetCd} 后重置</span>}
+                        </div>
+                      );
+                    })}
+                  </>
+                ) : (
+                  <span>Droid 官方订阅账号 · 点击右侧刷新同步 Standard / Droid Core 双池配额</span>
+                )}
+                {backupActionRow}
+              </div>
+            ) : browsedChannel ? (
+              <div
+                className={`v3-model-quota-strip v3-model-channel-strip mono ${
+                  browsedQuota?.exhausted || browsedChannel.usageSummary?.status === 'exhausted'
+                    ? 'danger'
+                    : browsedQuota?.warning || browsedChannel.usageSummary?.status === 'warning'
+                      ? 'warn'
+                      : ''
+                }`}
+              >
+                <div className="v3-channel-carrier-row">
+                  <span className="v3-channel-carrier-label">落于 Harness：</span>
+                  <div className="v3-channel-carrier-pills" role="group" aria-label="选择自定义渠道落地的 Harness">
+                    {CHANNEL_CARRIER_HARNESSES.map((carrier) => {
+                      const active = browsedHarness === carrier;
+                      const carrierCli = activeHost?.clis?.find((c) => c.kind === carrier);
+                      const carrierMissing = Boolean(carrierCli && carrierCli.installed === false);
+                      return (
+                        <button
+                          key={carrier}
+                          type="button"
+                          className={`v3-channel-carrier-pill ${active ? 'active' : ''} ${carrierMissing ? 'is-missing' : ''}`}
+                          aria-pressed={active}
+                          title={
+                            carrierMissing
+                              ? `${HARNESS_SHORT[carrier]} CLI 未在当前宿主机安装`
+                              : `由 ${HARNESS_SHORT[carrier]} CLI 承载此渠道`
+                          }
+                          onClick={() => {
+                            setChannelCarrierOverrides((prev) => ({
+                              ...prev,
+                              [browsedChannel.id]: carrier,
+                            }));
+                          }}
+                        >
+                          {HARNESS_SHORT[carrier]}
+                          {carrierMissing ? ' (未装)' : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <span className="v3-channel-carrier-meta">
+                  {browsedQuota?.exhausted
+                    ? '触发限流/额度不足'
+                    : browsedChannel.usageSummary?.budgetUsedPercent !== null &&
+                        browsedChannel.usageSummary?.budgetUsedPercent !== undefined
+                      ? `软预算余 ${Math.max(0, Math.round(100 - browsedChannel.usageSummary.budgetUsedPercent))}%`
+                      : `${browsedChannel.models.length} 模型`}
+                  {' · '}
+                  {browsedChannel.wireProtocol === 'auto'
+                    ? '全协议自动'
+                    : browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}
+                </span>
+                {backupActionRow}
+              </div>
+            ) : browsedHarness === 'antigravity' && agyPools.pools.length > 1 ? (
+              <div
+                className={`v3-model-quota-strip mono ${
+                  agyPools.pools.some((p) => p.exhausted)
+                    ? 'danger'
+                    : agyPools.pools.some((p) => p.warning)
+                      ? 'warn'
+                      : ''
+                }`}
+                style={{ flexDirection: 'column', alignItems: 'stretch', gap: 3 }}
+              >
+                {agyPools.pools.map((pool) => {
+                  const poolShort =
+                    pool.quota.modelKey === 'gemini-models'
+                      ? 'Gemini'
+                      : pool.quota.modelKey === 'claude-gpt-models'
+                        ? 'Claude/GPT'
+                        : pool.displayTargetLabel;
+                  return (
+                    <div
+                      key={pool.quota.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      <span>
+                        {poolShort} {pool.windowLabel}：
+                        {pool.exhausted
+                          ? '已耗尽'
+                          : formatQuotaRemainingWithUsed(pool)}
+                      </span>
+                      {pool.resetText && <span>{pool.resetText} 后重置</span>}
+                    </div>
+                  );
+                })}
+                {backupActionRow}
+              </div>
+            ) : activeHost?.clis?.find((cli) => cli.kind === browsedHarness)?.installed === false ? (
+              <div className="v3-model-quota-strip muted" role="status">
+                {HARNESS_SHORT[browsedHarness]} 未安装 · {activeHost.name}
+              </div>
+            ) : (
+              browsedQuota &&
+              (browsedQuota.exhausted || browsedQuota.remainingPct !== null) && (
+                <div
+                  className={`v3-model-quota-strip mono ${browsedQuota.exhausted ? 'danger' : browsedQuota.warning ? 'warn' : ''}`}
+                  style={browsedIsExhausted ? { flexWrap: 'wrap', rowGap: 6 } : undefined}
+                >
+                  <span>
+                    {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
+                    {browsedQuota.exhausted
+                      ? '已耗尽（建议切换其他引擎或自定义渠道）'
+                      : formatQuotaRemainingWithUsed(browsedQuota)}
+                  </span>
+                  {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
+                  {backupActionRow}
+                </div>
+              )
+            )}
+
+          </div>
           <div ref={listRef} className="v3-model-list" role="listbox" aria-label="模型列表">
-            {filteredModels.length === 0 ? (
+            {showEmptyLoadingState ? (
+              <div className="v3-model-empty" role="status" aria-live="polite">
+                <RefreshIcon size={14} className="v3-spin-icon" />
+                <div style={{ marginTop: 6 }}>
+                  {browsedChannel
+                    ? `正在探测渠道「${browsedChannel.name}」模型目录…`
+                    : `正在同步 ${HARNESS_SHORT[browsedHarness]} 模型目录…`}
+                </div>
+                {!browsedChannel && onRefreshModels && !currentHarnessRefreshing && (
+                  <div style={{ marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => void runRefreshHarness(activeHost?.id, browsedHarness)}
+                    >
+                      立即刷新
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : filteredModels.length === 0 && !customModelId ? (
               <div className="v3-model-empty">
                 <div>
                   {browsedCatalog.models.length === 0
@@ -1219,7 +1585,11 @@ export function ModelPicker({
                       ? `渠道「${browsedChannel.name}」暂未配置模型`
                       : activeHost && !activeHost.online
                         ? `宿主机 ${activeHost.name} 当前离线，无法拉取 ${HARNESS_SHORT[browsedHarness]} 模型目录`
-                        : `宿主机尚未检测到 ${HARNESS_SHORT[browsedHarness]} 模型（未安装 CLI 或尚未同步目录）`
+                        : browsedCliMissing
+                          ? `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI，请安装后刷新模型目录`
+                          : exactBrowsedCatalog?.error
+                            ? `模型目录同步失败：${formatUiError(exactBrowsedCatalog.error, '请点击下方刷新重试')}`
+                            : `尚未同步到 ${HARNESS_SHORT[browsedHarness]} 模型目录，请点击下方刷新重试`
                     : `在 ${browsedLabel} 中无匹配「${query.trim()}」的模型`}
                 </div>
                 {crossTargetMatches.length > 0 && (
@@ -1230,7 +1600,11 @@ export function ModelPicker({
                         key={hit.target.kind === 'builtin' ? hit.target.harness : hit.target.channelId}
                         type="button"
                         className="cc-mini-btn"
-                        onClick={() => setBrowsedTarget(hit.target)}
+                        onClick={() => {
+                          setProbeError(null);
+                          setProbeRetry(null);
+                          setBrowsedTarget(hit.target);
+                        }}
                       >
                         {hit.label} ({hit.count})
                       </button>
@@ -1254,17 +1628,10 @@ export function ModelPicker({
                     <button
                       type="button"
                       className="cc-mini-btn"
-                      disabled={modelsRefreshing}
-                      onClick={async () => {
-                        setProbeError(null);
-                        try {
-                          await onRefreshModels(activeHost?.id, browsedHarness);
-                        } catch (err) {
-                          setProbeError(formatUiError(err, '刷新实时模型目录失败'));
-                        }
-                      }}
+                      disabled={currentHarnessRefreshing}
+                      onClick={() => void runRefreshHarness(activeHost?.id, browsedHarness)}
                     >
-                      {modelsRefreshing ? '刷新中…' : '刷新模型列表'}
+                      {currentHarnessRefreshing ? '刷新中…' : '刷新模型列表'}
                     </button>
                   )}
                   {browsedChannel && browsedCatalog.models.length === 0 && onOpenChannelSettings && (
@@ -1282,50 +1649,104 @@ export function ModelPicker({
                 </div>
               </div>
             ) : (
-              filteredModels.map((m, idx) => {
-                const isChecked = isMulti
-                  ? parallelChoices.some(
-                      (c) =>
-                        (c.channelId ?? null) === browsedChannelId &&
-                        c.harness === browsedHarness &&
-                        c.model === m.id,
-                    )
-                  : (effectiveChannelId ?? null) === browsedChannelId &&
-                    browsedHarness === effectiveHarness &&
-                    m.id === effectiveModel;
-                const rowLabel = formatModelOptionLabel(m);
-                return (
+              <>
+                {filteredModels.length === 0 && customModelId && (
+                  <div className="v3-model-empty" style={{ paddingBottom: 6 }}>
+                    <div>
+                      未在 {browsedLabel} 目录中匹配到「{query.trim()}」，可直接选用该自定义模型 ID：
+                    </div>
+                    {crossTargetMatches.length > 0 && (
+                      <div className="v3-model-cross-hits">
+                        <span className="v3-model-cross-hits-label">在其他引擎/渠道中找到：</span>
+                        {crossTargetMatches.map((hit) => (
+                          <button
+                            key={
+                              hit.target.kind === 'builtin'
+                                ? hit.target.harness
+                                : hit.target.channelId
+                            }
+                            type="button"
+                            className="cc-mini-btn"
+                            onClick={() => {
+                              setProbeError(null);
+                              setProbeRetry(null);
+                              setBrowsedTarget(hit.target);
+                            }}
+                          >
+                            {hit.label} ({hit.count})
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {filteredModels.map((m, idx) => {
+                  const isChecked = isMulti
+                    ? parallelChoices.some(
+                        (c) =>
+                          (c.channelId ?? null) === browsedChannelId &&
+                          c.harness === browsedHarness &&
+                          c.model === m.id,
+                      )
+                    : (effectiveChannelId ?? null) === browsedChannelId &&
+                      browsedHarness === effectiveHarness &&
+                      m.id === effectiveModel;
+                  const rowLabel = formatModelOptionLabel(m).replace(/^◎ /, '');
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isChecked}
+                      title={rowLabel}
+                      className={`v3-model-row ${!isMobileSheet && idx === highlightIdx ? 'focused' : ''} ${isChecked ? 'selected' : ''}`}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType === 'mouse') setHighlightIdx(idx);
+                      }}
+                      onClick={(e) => handlePickRow(m.id, e.shiftKey || touchMultiMode)}
+                    >
+                      <span className="v3-model-row-check" aria-hidden="true">
+                        {isChecked ? <CheckIcon size={16} /> : null}
+                      </span>
+                      <span className="v3-model-row-label">{rowLabel}</span>
+                      {m.isDefault && <span className="v3-model-default-tag">默认</span>}
+                    </button>
+                  );
+                })}
+                {customModelId && (
                   <button
-                    key={m.id}
+                    key="__custom_model__"
                     type="button"
                     role="option"
-                    aria-selected={isChecked}
-                    title={rowLabel}
-                    className={`v3-model-row ${!isMobileSheet && idx === highlightIdx ? 'focused' : ''} ${isChecked ? 'selected' : ''}`}
+                    aria-selected={
+                      (effectiveChannelId ?? null) === browsedChannelId &&
+                      browsedHarness === effectiveHarness &&
+                      customModelId === effectiveModel
+                    }
+                    title={`使用自定义模型 ID：${customModelId}`}
+                    className={`v3-model-row v3-model-row-custom ${
+                      !isMobileSheet && highlightIdx === filteredModels.length ? 'focused' : ''
+                    }`}
                     onPointerEnter={(e) => {
-                      if (e.pointerType === 'mouse') setHighlightIdx(idx);
+                      if (e.pointerType === 'mouse') setHighlightIdx(filteredModels.length);
                     }}
-                    onClick={(e) => handlePickRow(m.id, e.shiftKey || touchMultiMode)}
+                    onClick={(e) => handlePickRow(customModelId, e.shiftKey || touchMultiMode)}
                   >
-                    <span className="v3-model-row-check mono" aria-hidden="true">
-                      {isChecked ? <CheckIcon size={12} /> : null}
+                    <span className="v3-model-row-check" aria-hidden="true" />
+                    <span className="v3-model-row-label">
+                      {browsedCatalog.models.length === 0
+                        ? `使用自定义模型 ID：${customModelId}`
+                        : `使用自定义模型 ID：${customModelId}（未在目录中）`}
                     </span>
-                    <span className="v3-model-row-label mono">
-                      {rowLabel}
-                    </span>
-                    {m.isDefault && <span className="v3-model-default-tag">默认</span>}
                   </button>
-                );
-              })
+                )}
+              </>
             )}
           </div>
 
           {effortOptions.length > 1 && (
             <div className="v3-model-effort-bar" role="radiogroup" aria-label="推理强度 (Effort)">
-              <span className="v3-model-effort-label">
-                <SignalBarsIcon level={getEffortSignalLevel(activeDraftEffort)} size={11} />
-                <span>Effort</span>
-              </span>
+              <span className="v3-model-effort-label">推理强度</span>
               <div className="v3-model-effort-pills">
                 {effortOptions.map((eff) => {
                   const selected = eff === activeDraftEffort;
@@ -1335,7 +1756,8 @@ export function ModelPicker({
                       type="button"
                       role="radio"
                       aria-checked={selected}
-                      className={`v3-model-effort-pill mono ${selected ? 'active' : ''}`}
+                      tabIndex={selected ? 0 : -1}
+                      className={`v3-model-effort-pill ${selected ? 'active' : ''}`}
                       onClick={() => handlePickEffort(eff)}
                     >
                       {EFFORT_SHORT_LABELS[eff] ?? eff}
@@ -1346,46 +1768,49 @@ export function ModelPicker({
             </div>
           )}
 
-          <div className="v3-model-footer">
-            <span className="v3-model-footer-hint">
-              {composerMode === 'new'
-                ? isMobileSheet
-                  ? touchMultiMode
-                    ? '多选模式：点击模型可勾选并行创建'
-                    : '点击右侧「多选」可并行创建多模型会话'
-                  : 'Shift+点击可多选并行创建独立 Worktree 会话'
-                : effectiveHarness === 'droid' &&
-                    browsedHarness === 'droid' &&
-                    (!browsedChannel || browsedIsFactorySub) &&
-                    (!activeChannel || activeChannel.wireProtocol === 'factory_subscription')
-                  ? '同机 Droid 多账号共享本地会话，切换将免 Handoff 原线程无损续接'
-                  : '跨引擎选择将通过 Portable Handoff 自动交接'}
-            </span>
-            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-              {composerMode === 'new' && isMobileSheet && (
-                <button
-                  type="button"
-                  className={`cc-mini-btn ${touchMultiMode ? 'active' : ''}`}
-                  aria-pressed={touchMultiMode}
-                  onClick={() => setTouchMultiMode((v) => !v)}
-                >
-                  {touchMultiMode ? '完成多选' : '多选'}
-                </button>
-              )}
-              {isMulti && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  onClick={() => {
-                    onChangeParallelChoices([]);
-                    setTouchMultiMode(false);
-                  }}
-                >
-                  清空多选
-                </button>
-              )}
+          {(composerMode !== 'new' || !disableMultiSelect || isMulti) && (
+            <div className="v3-model-footer">
+              <span className="v3-model-footer-hint">
+                {composerMode !== 'new' && <SwapIcon size={15} />}
+                {composerMode === 'new'
+                  ? isMobileSheet
+                    ? touchMultiMode
+                      ? '多选模式：点击模型可勾选并行创建'
+                      : '点击右侧「多选」可并行创建多模型会话'
+                    : 'Shift+点击可多选并行创建独立 Worktree 会话'
+                  : effectiveHarness === 'droid' &&
+                      browsedHarness === 'droid' &&
+                      (!browsedChannel || browsedIsFactorySub) &&
+                      (!activeChannel || activeChannel.wireProtocol === 'factory_subscription')
+                    ? '同机 Droid 多账号共享本地会话，切换将免 Handoff 原线程无损续接'
+                    : '跨引擎切换时将自动交接上下文'}
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                {composerMode === 'new' && isMobileSheet && !disableMultiSelect && onChangeParallelChoices && (
+                  <button
+                    type="button"
+                    className={`cc-mini-btn ${touchMultiMode ? 'active' : ''}`}
+                    aria-pressed={touchMultiMode}
+                    onClick={() => setTouchMultiMode((v) => !v)}
+                  >
+                    {touchMultiMode ? '完成多选' : '多选'}
+                  </button>
+                )}
+                {isMulti && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => {
+                      onChangeParallelChoices?.([]);
+                      setTouchMultiMode(false);
+                    }}
+                  >
+                    清空多选
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>
@@ -1397,21 +1822,28 @@ export function ModelPicker({
         ref={triggerRef}
         type="button"
         className={`cc-inline-select v3-model-picker-trigger v5-model-pill mono ${pendingCrossHarness ? 'v3-select-pending' : ''} ${isMulti ? 'is-multi' : ''}`}
+        disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label="切换执行器与模型"
+        aria-description={effectiveEffort && !isMulti ? `${triggerLabel} · 推理 ${effectiveEffort}` : triggerLabel}
         data-tip={
           isMulti
             ? `已多选 ${parallelChoices.length} 个模型`
             : `${activeChannel ? `${activeChannel.name} (${HARNESS_SHORT[effectiveHarness]})` : HARNESS_SHORT[effectiveHarness]} · ${effectiveModel} · 推理 ${effectiveEffort}`
         }
-        data-kbd="⌘⇧M"
+        data-kbd={withinModal ? undefined : '⌘⇧M'}
         onClick={() => onOpenChange(!open)}
       >
-        <V5HarnessBadge harness={effectiveHarness} size="xs" />
+        <span className="v3-model-trigger-mark" aria-hidden="true">
+          <HarnessGlyph harness={effectiveHarness} size={17} />
+        </span>
         <span className="v3-model-trigger-text">{triggerLabel}</span>
         {effectiveEffort && !isMulti && (
-          <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={10} />
+          <span className="cc-model-effort-indicator">
+            <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
+            <span>{EFFORT_SHORT_LABELS[effectiveEffort] ?? effectiveEffort}</span>
+          </span>
         )}
         <span className="v3-model-trigger-caret" aria-hidden="true">
           <ChevronDownIcon size={11} />
@@ -1419,14 +1851,14 @@ export function ModelPicker({
       </button>
 
       {open &&
-        (isMobileSheet && typeof document !== 'undefined'
+        ((isMobileSheet || withinModal) && typeof document !== 'undefined'
           ? createPortal(
               <>
                 <div
                   ref={backdropRef}
-                  className="v3-model-sheet-backdrop is-child-sheet"
+                  className={`v3-model-sheet-backdrop is-child-sheet${isMobileSheet ? '' : ' is-anchored-picker'}`}
                   aria-hidden="true"
-                  onClick={() => closePicker(false)}
+                  onClick={() => closePicker(true)}
                 />
                 {popoverContent}
               </>,

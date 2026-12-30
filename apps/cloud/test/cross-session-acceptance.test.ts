@@ -1,9 +1,13 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { eq, inArray } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { McpOrchestrationService } from '../src/mcp/server.js';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import { tasks, teamTemplates } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { formatPromptWithChips } from '../src/sessions/service.js';
+import { DEFAULT_CODING_TEAM_ID, TeamService } from '../src/teams/routes.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -206,6 +210,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
               os: 'darwin',
               arch: 'arm64',
               version: '0.4.19',
+              lastSeq: 0,
               capabilities: [
                 'models.catalog',
                 'mcp.inject',
@@ -444,6 +449,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
                     action: p.action,
                     commitSha: 'a1b2c3d',
                     mergedHead: 'f9e8d7c',
+                    cleaned: true,
                     pushed: Boolean(p.push),
                     pushedBranch: 'main',
                     deployed: Boolean(p.deployCommand),
@@ -561,6 +567,235 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
       hostWs.close();
     }
     await server.close();
+  });
+
+  it('rejects missing team references in role resolution and task creation, including explicit executors', async () => {
+    const teams = new TeamService(server.dbHandle.db);
+    const missing = 'missing-custom-team';
+    for (const defaultRef of [undefined, null, '', '   ']) {
+      expect((await teams.getTemplate(defaultRef))?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    }
+    expect(await teams.getTemplate(missing)).toBeNull();
+    expect((await teams.getTemplate(DEFAULT_CODING_TEAM_ID))?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    expect(await teams.resolveRoleExecutor(hostId, null, 'reviewer')).toMatchObject({
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+      permissionLevel: 'read_only',
+    });
+    await expect(teams.resolveRoleExecutor(hostId, missing, 'reviewer')).rejects.toThrow('TEAM_TEMPLATE_NOT_FOUND');
+    const agents = await callHostMcp<{ teamTemplate: { id: string } | null }>('list_agents', {});
+    expect(agents.teamTemplate?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    const missingAgents = await callHostMcp<{ teamTemplate: { id: string } | null }>('list_agents', {
+      teamTemplateId: missing,
+    });
+    expect(missingAgents.teamTemplate).toBeNull();
+    expect((await apiJson(`/api/team-templates/${DEFAULT_CODING_TEAM_ID}`, { method: 'DELETE' })).status).toBe(400);
+    expect((await teams.getTemplate(DEFAULT_CODING_TEAM_ID))?.id).toBe(DEFAULT_CODING_TEAM_ID);
+    expect((await apiJson('/api/team-templates/tpl_missing_404', { method: 'DELETE' })).status).toBe(404);
+
+    for (const executor of [{}, { harness: 'codex', model: 'gpt-6.2-sol' }, { model: 'gpt-6.2-sol' }]) {
+      const result = await apiJson<{ error: string }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title: 'Missing team', teamTemplateId: missing, ...executor },
+      });
+      expect(result.status).toBe(400);
+      expect(result.data.error).toContain('TEAM_TEMPLATE_NOT_FOUND');
+    }
+    await expect(callHostMcp('create_task', {
+      projectId,
+      title: 'Missing team via MCP',
+      teamTemplateId: missing,
+    })).rejects.toThrow('TEAM_TEMPLATE_NOT_FOUND');
+
+    const plain = await apiJson<{ id: string; teamTemplateId: string | null; harness: string; role: string | null }>(
+      '/api/tasks',
+      { method: 'POST', body: { projectId, title: 'Plain session', autoStart: false } },
+    );
+    expect(plain.status).toBe(201);
+    expect(plain.data).toMatchObject({ teamTemplateId: null, harness: 'codex', role: null });
+    await server.dbHandle.db
+      .update(tasks)
+      .set({ status: 'completed', lifecycleState: 'settled' })
+      .where(eq(tasks.id, plain.data.id));
+
+    const unused = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'team-unused-delete',
+        name: '未使用团队',
+        roles: [{ role: 'implementer', label: 'Impl', harness: 'codex', model: 'gpt-6.2-sol' }],
+      },
+    });
+    expect(unused.status).toBe(201);
+    expect((await apiJson(`/api/team-templates/${unused.data.id}`, { method: 'DELETE' })).status).toBe(200);
+    expect(await teams.getTemplate(unused.data.id)).toBeNull();
+    expect((await apiJson(`/api/team-templates/${unused.data.id}`, { method: 'DELETE' })).status).toBe(404);
+  });
+
+  it('serializes competing team edits, returns the winning snapshot and keeps legacy PUT compatible', async () => {
+    const created = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug: 'team-version-check',
+        name: '版本校验',
+        roles: [{ role: 'reviewer', label: 'Review', harness: 'codex', model: 'gpt-6.2-sol' }],
+      },
+    });
+    expect(created.status).toBe(201);
+    const path = `/api/team-templates/${created.data.id}`;
+    const base = new Date(Date.now() + 60_000);
+    await server.dbHandle.db.update(teamTemplates).set({ updatedAt: base }).where(eq(teamTemplates.id, created.data.id));
+    const put = (body: unknown) => apiJson<{ updatedAt: string; name: string }>(path, { method: 'PUT', body });
+    const results = await Promise.all(['甲', '乙'].map((name) => put({ name, expectedUpdatedAt: base.toISOString() })));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    const winner = results.find((r) => r.status === 200)!.data;
+    expect(Date.parse(winner.updatedAt)).toBe(base.getTime() + 1);
+    expect(results.find((r) => r.status === 409)!.data).toEqual({
+      error: 'TEAM_TEMPLATE_VERSION_CONFLICT',
+      latest: winner,
+    });
+    const legacy = await put({ description: '旧客户端' });
+    expect(legacy.status).toBe(200);
+    expect(legacy.data).toMatchObject({ name: winner.name, description: '旧客户端', roles: [{ role: 'reviewer' }] });
+    expect(Date.parse(legacy.data.updatedAt)).toBeGreaterThan(Date.parse(winner.updatedAt));
+    expect((await apiJson(path, { method: 'DELETE' })).status).toBe(200);
+    expect((await put({ expectedUpdatedAt: legacy.data.updatedAt, name: '已删除' })).status).toBe(404);
+  });
+
+  it('guards live template references, archives history and requires explicit recovery for stale parents', async () => {
+    const db = server.dbHandle.db;
+    const slug = 'team-reference-check';
+    const name = '团队 🧩';
+    const created = await apiJson<{ id: string }>('/api/team-templates', {
+      method: 'POST',
+      body: {
+        slug,
+        name,
+        roles: [{ role: 'reviewer', label: 'Review', harness: 'codex', model: 'gpt-6.2-sol' }],
+      },
+    });
+    expect(created.status).toBe(201);
+    const { id } = created.data;
+    const parent = await apiJson<{ id: string; teamTemplateId: string; harness: string; model: string }>('/api/tasks', {
+      method: 'POST',
+      body: { projectId, title: 'Team parent', role: 'reviewer', teamTemplateId: ` ${slug} `, autoStart: false },
+    });
+    expect(parent.status).toBe(201);
+    expect(parent.data).toMatchObject({ teamTemplateId: id, harness: 'codex', model: 'gpt-6.2-sol' });
+
+    const explicitParent = await apiJson<{ id: string; teamTemplateId: string; harness: string; model: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Explicit executor team parent',
+        role: 'reviewer',
+        teamTemplateId: ` ${slug} `,
+        harness: 'claude',
+        model: 'claude-opus-4-6',
+        autoStart: false,
+      },
+    });
+    expect(explicitParent.status).toBe(201);
+    expect(explicitParent.data).toMatchObject({
+      teamTemplateId: id,
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+    });
+
+    const base = { projectId, hostId, title: 'Legacy reference', teamTemplateId: slug };
+    await db.insert(tasks).values([
+      { ...base, id: 't-live-slug', status: 'failed', teamTemplateId: ` ${slug} `, sourceRefJson: { retained: 'slug' } },
+      { ...base, id: 't-live-id', teamTemplateId: ` \t${id}\u3000 `, sourceRefJson: { retained: 'id' } },
+      { ...base, id: 't-completed', status: 'completed', sourceRefJson: { retained: '原始来源' } },
+      { ...base, id: 't-cancelled', status: 'cancelled', teamTemplateId: id },
+      { ...base, id: 't-archived', archivedAt: new Date() },
+      { ...base, id: 't-stale', teamTemplateId: 'tpl_deleted', originalHarness: 'claude' },
+    ]);
+    const validChild = await callHostMcp<{ subtaskId: string }>('dispatch', {
+      parentTaskId: 't-live-slug',
+      role: 'reviewer',
+      title: 'Valid review',
+      goal: 'Review the changes',
+    });
+    const [storedValidChild] = await db.select().from(tasks).where(eq(tasks.id, validChild.subtaskId));
+    expect(storedValidChild).toMatchObject({
+      parentTaskId: 't-live-slug',
+      teamTemplateId: id,
+      harness: 'codex',
+      model: 'gpt-6.2-sol',
+    });
+
+    const remove = () => apiJson<{ error: string; activeTaskCount: number; activeTaskIds: string[] }>(
+      `/api/team-templates/${id}`, { method: 'DELETE' },
+    );
+    const blocked = await remove();
+    expect(blocked.status).toBe(409);
+    expect(blocked.data).toMatchObject({ error: 'TEAM_TEMPLATE_IN_USE', activeTaskCount: 5 });
+    expect(blocked.data.activeTaskIds.sort()).toEqual([
+      parent.data.id,
+      explicitParent.data.id,
+      validChild.subtaskId,
+      't-live-slug',
+      't-live-id',
+    ].sort());
+    expect((await new TeamService(db).getTemplate(id))?.id).toBe(id);
+    const listed = await apiJson<{ items: Array<{ id: string }> }>('/api/team-templates');
+    expect(listed.data.items.some((tpl) => tpl.id === id)).toBe(true);
+    const [untouched] = await db.select().from(tasks).where(eq(tasks.id, 't-completed'));
+    expect(untouched.teamTemplateId).toBe(slug);
+    expect(untouched.sourceRefJson).toEqual({ retained: '原始来源' });
+
+    await db.update(tasks).set({ lifecycleState: 'settled' }).where(inArray(tasks.id, blocked.data.activeTaskIds));
+    expect((await remove()).status).toBe(200);
+    expect(await new TeamService(db).getTemplate(id)).toBeNull();
+    expect((await remove()).status).toBe(404);
+    const history = await db.select().from(tasks).where(inArray(tasks.id, [
+      parent.data.id, explicitParent.data.id, validChild.subtaskId,
+      't-live-slug', 't-live-id', 't-completed', 't-cancelled', 't-archived',
+    ]));
+    expect(history).toHaveLength(8);
+    for (const task of history) {
+      expect(task.teamTemplateId).toBeNull();
+      expect(task.sourceRefJson.archivedTeamTemplate).toEqual({ id, slug, name });
+    }
+    expect(history.find((task) => task.id === 't-completed')?.sourceRefJson.retained).toBe('原始来源');
+    expect(history.find((task) => task.id === 't-live-slug')?.sourceRefJson.retained).toBe('slug');
+    expect(history.find((task) => task.id === 't-live-id')?.sourceRefJson.retained).toBe('id');
+    const [stale] = await db.select().from(tasks).where(eq(tasks.id, 't-stale'));
+    expect(stale).toMatchObject({ teamTemplateId: 'tpl_deleted', originalHarness: 'claude' });
+    expect(stale.sourceRefJson.archivedTeamTemplate).toBeUndefined();
+
+    for (const parentTaskId of [parent.data.id, 't-stale']) {
+      const args = { parentTaskId, role: 'reviewer', title: 'Review', goal: 'Review the changes' };
+      await expect(callHostMcp('dispatch', args)).rejects.toThrow('TEAM_TEMPLATE_NOT_FOUND');
+      const child = await callHostMcp<{ subtaskId: string }>('dispatch', {
+        ...args, harness: 'codex', model: 'gpt-6.2-sol',
+      });
+      const [stored] = await db.select().from(tasks).where(eq(tasks.id, child.subtaskId));
+      expect(stored).toMatchObject({
+        parentTaskId,
+        teamTemplateId: null,
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        permissionLevel: 'read_only',
+      });
+    }
+
+    const modelOnlyChild = await callHostMcp<{ subtaskId: string }>('dispatch', {
+      parentTaskId: parent.data.id,
+      role: 'reviewer',
+      title: 'Review via explicit model',
+      goal: 'Review the changes',
+      model: 'claude-opus-4-6',
+    });
+    const [storedModelOnly] = await db.select().from(tasks).where(eq(tasks.id, modelOnlyChild.subtaskId));
+    expect(storedModelOnly).toMatchObject({
+      parentTaskId: parent.data.id,
+      teamTemplateId: null,
+      harness: 'claude',
+      model: 'claude-opus-4-6',
+      permissionLevel: 'read_only',
+    });
   });
 
   it('preserves taskId in @thread chips and formats handoff:accept chips cleanly', () => {
@@ -906,11 +1141,20 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
         {
           reviewerTaskId: revId,
           summary: `第 ${round} 轮提交验收`,
-          maxRounds: 5,
+          ...(round === 1 ? { maxRounds: 5, disposalPolicy: 'require_human_approval' } : {}),
           triggerMode: 'immediate',
         },
         { taskId: srcId },
       );
+      const overview = await apiJson<{ asSource: Array<{ currentRound: number; maxRounds: number; disposalPolicy: string }> }>(
+        `/api/tasks/${srcId}/handoff-contracts`,
+      );
+      expect(overview.data.asSource).toHaveLength(1);
+      expect(overview.data.asSource[0]).toMatchObject({ currentRound: round, maxRounds: 5, disposalPolicy: 'require_human_approval' });
+      if (round === 1) {
+        await expect(callHostMcp('request_task_acceptance', { reviewerTaskId: revId }, { taskId: srcId }))
+          .rejects.toThrow(/already in progress|in progress|contract changed/);
+      }
       const latestRev = startedSessions.filter((s) => s.taskId === revId).pop()!;
       emitHostEvent(revId, latestRev.sessionId, 'status', { status: 'idle' });
 
@@ -938,6 +1182,10 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
       } else {
         expect(verdictRes.status).toBe('escalated');
         expect(verdictRes.escalatedToHuman).toBe(true);
+        for (const reviewerTaskId of [revId, 'auto']) {
+          await expect(callHostMcp('request_task_acceptance', { reviewerTaskId }, { taskId: srcId }))
+            .rejects.toThrow(/human approval/);
+        }
         expect(verdictRes.approvalId).toBeTruthy();
       }
     }
@@ -951,6 +1199,38 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
       srcDetail.data.approvals.some((a) => a.category === 'ask_human' && a.status === 'pending'),
     ).toBe(true);
   });
+  it('keeps delivery failures retryable without charging a round or relaxing policy', async () => {
+    const makeTask = async (title: string) => (await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST', body: { projectId, title, description: title, harness: 'codex', model: 'gpt-5.4' },
+    })).data.id;
+    const srcId = await makeTask('retry source');
+    const revId = await makeTask('retry reviewer');
+    const url = '/api/tasks/' + srcId + '/handoff-contracts';
+    const send = vi.spyOn(McpOrchestrationService.prototype, 'sendPeerSessionMessage')
+      .mockRejectedValueOnce(new Error('Host send failed'));
+    try {
+      await expect(callHostMcp('request_task_acceptance', {
+        reviewerTaskId: revId, maxRounds: 2, disposalPolicy: 'require_human_approval',
+      }, { taskId: srcId })).rejects.toThrow(/Host send failed/);
+      const read = () => apiJson<{ asSource: Array<{ id: string; status: string; currentRound: number }> }>(url);
+      const original = (await read()).data.asSource[0]!;
+      expect(original).toMatchObject({ status: 'delivery_failed', currentRound: 0, deliveryError: 'Host send failed' });
+      for (const patch of [{ disposalPolicy: 'merge_push_deploy' }, { maxRounds: 5 }, { deployCommand: 'override' }]) {
+        await expect(callHostMcp('request_task_acceptance', patch, { taskId: srcId })).rejects.toThrow(/Cannot/);
+      }
+      const retried = await apiJson<{ contract: Record<string, unknown> }>(url, {
+        method: 'POST', body: { triggerMode: 'immediate', summary: 'retry' },
+      });
+      expect(retried.status).toBe(201);
+      expect(retried.data.contract).toMatchObject({
+        id: original.id, status: 'in_review', currentRound: 1, maxRounds: 2, disposalPolicy: 'require_human_approval',
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
 
   it('enforces reviewer identity, disposal policy/deployCommand anti-escalation, approval rollback on failure, and safe contract cancellation', async () => {
     const mkTask = (title: string, harness: string, model: string) =>
@@ -1083,7 +1363,7 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     await waitFor(async () => findDeliveredPrompt('确认完成后顺便输出迁移行数统计'));
     emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
 
-    // 4. Direct human reply in Composer auto-resolves pending `ask_human` card
+    // 4. Direct human reply in Composer must NOT implicitly approve pending `ask_human`; only explicit approval decision resolves it
     const ask2 = await callHostMcp<{ approvalId: string }>('ask_human', { question: '采用增量索引还是全量重建？' }, { taskId, sessionId: latestSesId() });
     emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
     const directReply = await apiJson<{ sessionId: string }>(`/api/tasks/${taskId}/messages`, {
@@ -1094,8 +1374,23 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
     await new Promise((r) => setTimeout(r, 80));
     const afterDirectReply = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string; decisionNote: string | null }> }>(`/api/tasks/${taskId}`);
-    expect(afterDirectReply.data.task.status).toBe('review');
-    expect(afterDirectReply.data.approvals.find((a) => a.id === ask2.approvalId)?.status).toBe('allowed');
+    expect(afterDirectReply.data.task.status).toBe('waiting_approval');
+    expect(afterDirectReply.data.approvals.find((a) => a.id === ask2.approvalId)?.status).toBe('pending');
+
+    const explicitAllow = await apiJson<{ ok: boolean; status: string }>(`/api/approvals/${ask2.approvalId}/decide`, {
+      method: 'POST',
+      body: { decision: 'allow_once', note: '用户确认采用 CONCURRENTLY 增量索引' },
+    });
+    expect(explicitAllow.status).toBe(200);
+    expect(explicitAllow.data.status).toBe('allowed');
+    emitHostEvent(taskId, latestSesId(), 'status', { status: 'idle' });
+    await waitFor(async () => {
+      const d = await apiJson<{ task: { status: string }; approvals: Array<{ id: string; status: string }> }>(`/api/tasks/${taskId}`);
+      return d.data.task.status === 'review' &&
+        d.data.approvals.find((a) => a.id === ask2.approvalId)?.status === 'allowed'
+        ? true
+        : null;
+    });
 
     // 5. Escalated cross-session acceptance: `deny_with_note` re-arms & wakes; pure `deny` cancels & settles to `review`
     const revRes = await apiJson<{ id: string }>('/api/tasks', {
@@ -1150,5 +1445,138 @@ describe('Cross-Session Communication & Acceptance/Disposal State Machine', () =
     ).toBe(deliveriesBeforeAbort);
     const overviewAfterAbort = await apiJson<{ asSource: Array<{ id: string; status: string }> }>(`/api/tasks/${taskId}/handoff-contracts`);
     expect(overviewAfterAbort.data.asSource.find((c) => c.id === escContractId)?.status).toBe('cancelled');
+  });
+
+  it('broadcasts task.updated to contract-linked peers and re-aggregates reviewer summaries after PATCH settings', async () => {
+    const mkTask = async (title: string, harness: string, model: string) => {
+      const res = await apiJson<{ id: string }>('/api/tasks', {
+        method: 'POST',
+        body: { projectId, title, description: title, harness, model, autoStart: false },
+      });
+      expect(res.status).toBe(201);
+      return res.data.id;
+    };
+    const sourceId = await mkTask('W4 源任务摘要联动', 'codex', 'gpt-6.2-sol');
+    const reviewerId = await mkTask('W4 审查者旧标题', 'claude', 'claude-opus-4-6');
+
+    await callHostMcp(
+      'request_task_acceptance',
+      { reviewerTaskId: reviewerId, summary: 'W4 摘要联动契约', triggerMode: 'on_turn_settle' },
+      { taskId: sourceId },
+    );
+
+    const clientWs = new WebSocket(`${server.wsUrl}/ws/client`, {
+      headers: { cookie: sessionCookie },
+    });
+    const frames: WSFrame[] = [];
+    await new Promise<void>((resolve, reject) => {
+      clientWs.once('open', () => resolve());
+      clientWs.once('error', reject);
+    });
+    clientWs.on('message', (raw) => {
+      try {
+        frames.push(JSON.parse(raw.toString()) as WSFrame);
+      } catch {
+        // ignore non-JSON frames
+      }
+    });
+
+    try {
+      const patchRes = await apiJson<{
+        ok: boolean;
+        handoffOverview?: { asReviewer?: Array<{ sourceTaskId: string }> };
+      }>(`/api/tasks/${reviewerId}/settings`, {
+        method: 'PATCH',
+        body: {
+          title: 'W4 审查者新标题',
+          harness: 'droid',
+          model: 'w4-reviewer-model-v2',
+        },
+      });
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.data.handoffOverview?.asReviewer?.some((c) => c.sourceTaskId === sourceId)).toBe(true);
+
+      const peerFrame = await waitFor(async () => {
+        return (
+          frames.find((f) => {
+            if (f.type !== 'task.updated') return false;
+            const p = (f.payload ?? {}) as Record<string, unknown>;
+            return (
+              p.taskId === sourceId &&
+              p.relatedTaskId === reviewerId &&
+              p.handoffPeerUpdated === true
+            );
+          }) ?? null
+        );
+      }, 3_000);
+      expect((peerFrame.payload as Record<string, unknown>).handoffPeerChangedFields).toEqual(
+        expect.arrayContaining(['title', 'harness', 'model']),
+      );
+
+      const sourceDetail = await apiJson<{
+        handoffOverview?: {
+          asSource: Array<{
+            reviewerTaskId: string;
+            reviewerTitle: string | null;
+            reviewerHarness: string | null;
+            reviewerModel: string | null;
+          }>;
+        };
+      }>(`/api/tasks/${sourceId}`);
+      const contract = sourceDetail.data.handoffOverview?.asSource.find(
+        (c) => c.reviewerTaskId === reviewerId,
+      );
+      expect(contract?.reviewerTitle).toBe('W4 审查者新标题');
+      expect(contract?.reviewerHarness).toBe('droid');
+      expect(contract?.reviewerModel).toBe('w4-reviewer-model-v2');
+    } finally {
+      clientWs.close();
+    }
+  });
+
+  it('quarantines a newly created task as failed with audit when handoff contract registration fails', async () => {
+    const startedBefore = startedSessions.length;
+    const res = await apiJson<{
+      error: string;
+      taskId?: string;
+      status?: string;
+      contractRegistrationFailed?: boolean;
+    }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'W4 契约登记失败隔离',
+        description: '需要登记契约但审查者不存在',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        handoffContract: {
+          reviewerTaskId: 't_missing_reviewer_w4',
+          triggerMode: 'on_turn_settle',
+        },
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(res.data.error).toBeTruthy();
+    expect(res.data.contractRegistrationFailed).toBe(true);
+    expect(res.data.status).toBe('failed');
+    const taskId = res.data.taskId!;
+    expect(taskId).toBeTruthy();
+
+    const detail = await apiJson<{
+      task: { id: string; status: string; queuedOffline: boolean };
+    }>(`/api/tasks/${taskId}`);
+    expect(detail.status).toBe(200);
+    expect(detail.data.task.status).toBe('failed');
+    expect(detail.data.task.queuedOffline).toBe(false);
+    expect(startedSessions.length).toBe(startedBefore);
+
+    const auditRes = await apiJson<{
+      items: Array<{ action: string; targetId: string }>;
+    }>('/api/audit-logs?action=task.handoff_contract.registration_failed&limit=20');
+    expect(
+      auditRes.data.items.some(
+        (item) => item.action === 'task.handoff_contract.registration_failed' && item.targetId === taskId,
+      ),
+    ).toBe(true);
   });
 });

@@ -7,6 +7,7 @@ import (
 )
 
 func TestListBranchesAndCheckpointWorktreeBase(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repo, 0o755); err != nil {

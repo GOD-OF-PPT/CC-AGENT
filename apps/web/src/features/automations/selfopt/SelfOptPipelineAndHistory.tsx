@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, type ReactNode } from 'react';
 import { Badge, Banner, Button } from '../../../components/ui/primitives';
 import { hasActiveConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import type {
@@ -7,11 +7,14 @@ import type {
 } from '../../../lib/api';
 import { hasVisibleChildPopover, isTopmostModalContainer } from '../../../lib/useModalFocus';
 import { SixRoleMiniBadges, SixRolePipelinePanel } from '../FeatureTreePipelinePanels';
+import { OptimizationGateBadges, OptimizationMergeBlocked } from './SelfOptActionInbox';
+import { getOptimizationMergeBlock, getOptimizationReviewGates, OptimizationReviewDiffContext } from './learningHelpers';
 import {
   deriveRunAiSummaryFallback,
   deriveRunEpicSliceReceipts,
   deriveRunModuleTagsFallback,
   deriveRunTouchedFilesFallback,
+  formatCompactRunHeadline,
   formatDateTimeSafe,
   formatModuleTagMeta,
   formatOptRunStatus,
@@ -88,6 +91,7 @@ export function SelfOptPipelineAndHistory({
   const prevHistoryRejectRunIdRef = useRef<string | null>(null);
   const discardConfirm = useKeyedConfirmArm(3500);
   const forceMergeConfirm = useKeyedConfirmArm(4000);
+  const reviewDiff = useContext(OptimizationReviewDiffContext);
 
   const filteredOptRuns = optimizationRuns.filter((r) => {
     if (optRunFilter === 'ui_ux') {
@@ -179,7 +183,10 @@ export function SelfOptPipelineAndHistory({
     }
     if (forceMergeConfirm.armedKey !== null) {
       const armedRunId = forceMergeConfirm.armedKey.replace(/^hmerge:/, '');
-      if (hostOffline || !visibleReviewIds.has(armedRunId)) forceMergeConfirm.disarm();
+      const armedRun = visibleOptRuns.find((run) => run.id === armedRunId && run.status === 'review_ready');
+      if (hostOffline || !armedRun || getOptimizationMergeBlock(getOptimizationReviewGates(armedRun), reviewDiff?.getBlock(armedRunId))) {
+        forceMergeConfirm.disarm();
+      }
     }
   }, [
     anyDisposeBusy,
@@ -189,6 +196,7 @@ export function SelfOptPipelineAndHistory({
     discardConfirm.disarm,
     forceMergeConfirm.armedKey,
     forceMergeConfirm.disarm,
+    reviewDiff,
   ]);
 
   const sixRoleRun =
@@ -202,13 +210,13 @@ export function SelfOptPipelineAndHistory({
 
   const latestOpt = optimizationRuns[0] ?? null;
   const showConfirmStrip =
-    selfOptStatus?.projectConfig?.disposalPolicy === 'review_card' ||
     hasActiveOptRun ||
-    pendingReviewRuns.length > 0;
+    pendingReviewRuns.length > 0 ||
+    latestOpt?.status === 'gate_failed';
 
   return (
     <div ref={rootRef} className="cc-so-stack">
-      {/* Compact 4-stage lifecycle progress bar (integrated above 6-Role Pipeline) */}
+      {/* Compact 1-line lifecycle progress stepper (hidden when completely idle — H14) */}
       {showConfirmStrip && (() => {
         const stageIdx =
           pendingReviewRuns.length > 0
@@ -232,30 +240,30 @@ export function SelfOptPipelineAndHistory({
         const failedCmd = Array.isArray(g4?.results) ? g4!.results.find((r) => !r.ok) : null;
 
         return (
-          <div className="cc-so-panel" data-testid="optimization-confirm-pipeline">
-            <div className="cc-so-flex-wrap">
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+          <div className="cc-so-panel cc-so-pipeline-card cc-so-confirm-stepper" data-testid="optimization-confirm-pipeline">
+            <div className="cc-so-flex-wrap" style={{ gap: '4px 10px' }}>
+              <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--text-2)' }}>
                 人工确认闭环流程：
               </span>
               {stages.map((st) => {
                 const isCurrent = stageIdx === st.idx;
                 const isDone = stageIdx > st.idx;
                 return (
-                  <Badge
+                  <span
                     key={st.idx}
-                    tone={isCurrent ? 'purple' : isDone ? 'green' : 'default'}
+                    className={`cc-so-confirm-step${isCurrent ? ' is-current' : isDone ? ' is-done' : ''}`}
                   >
                     {isDone ? `✓ ${st.label}` : st.label}
-                  </Badge>
+                  </span>
                 );
               })}
-              {hasActiveOptRun && <Badge tone="amber">实时轮询同步中…</Badge>}
+              {hasActiveOptRun && <Badge tone="amber">实时同步中…</Badge>}
             </div>
             {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'gate_failed' && (
               <Banner tone="amber">
                 <div className="cc-so-stack" style={{ gap: 4 }}>
                   <span>
-                    最近一次隔离巡检（{latestOpt.auditDimension}）未进入人工确认：{latestOpt.summary}
+                    最近一次隔离巡检（{latestOpt.auditDimension}）未进入人工确认：{formatCompactRunHeadline(latestOpt).headline}
                   </span>
                   {failedCmd?.excerpt && (
                     <code className="mono cc-so-code-chip">
@@ -265,11 +273,6 @@ export function SelfOptPipelineAndHistory({
                   )}
                 </div>
               </Banner>
-            )}
-            {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'clean_noop' && (
-              <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                最近一次隔离巡检（{latestOpt.auditDimension}）判定仓库健康无需修改，已置入冷却期。
-              </span>
             )}
           </div>
         );
@@ -288,9 +291,9 @@ export function SelfOptPipelineAndHistory({
       )}
 
       {/* Sandbox Execution History */}
-      <div className="cc-so-well" data-testid="optimization-runs-history">
+      <div className="cc-so-well cc-so-run-history" data-testid="optimization-runs-history">
         <div className="cc-so-flex-between">
-          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+          <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
             隔离沙箱演化与四重门禁记录 ({filteredOptRuns.length}/{optimizationRuns.length})
           </span>
           {optimizationRuns.length > 0 && (
@@ -319,10 +322,10 @@ export function SelfOptPipelineAndHistory({
         </div>
 
         {filteredOptRuns.length === 0 ? (
-          <div className="cc-so-flex-between" style={{ fontSize: 12, color: 'var(--dim)', padding: '6px 2px' }}>
+          <div className="cc-so-flex-between" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', padding: '6px 2px' }}>
             <span>
               {optimizationRuns.length === 0
-                ? '当前项目暂无隔离沙箱执行记录，点击顶部「一键启动巡检」即可开始首轮 6 角色隔离审计。'
+                ? '当前项目暂无隔离沙箱执行记录，点击顶部「启动巡检」即可开始首轮 6 角色隔离审计。'
                 : '当前筛选条件下暂无匹配的沙箱记录。'}
             </span>
             {optimizationRuns.length > 0 && (
@@ -344,6 +347,11 @@ export function SelfOptPipelineAndHistory({
               const epicSlices = deriveRunEpicSliceReceipts(run);
               const touchedFiles = deriveRunTouchedFilesFallback(run);
               const aiSummaryText = deriveRunAiSummaryFallback(run);
+              const { headline: historyHeadline, detail: historyDetail } = formatCompactRunHeadline(run);
+              const reviewGates = getOptimizationReviewGates(run);
+              const mergeBlock = run.status === 'review_ready'
+                ? getOptimizationMergeBlock(reviewGates, reviewDiff?.getBlock(run.id))
+                : undefined;
               const canViewDiff =
                 run.runKind !== 'broad_discovery' &&
                 (run.touchedFilesCount > 0 ||
@@ -361,7 +369,7 @@ export function SelfOptPipelineAndHistory({
                 passed?: boolean;
               } | null;
               const hasRiskWarning =
-                gate2?.passed === false ||
+                reviewGates.some(({ result }) => result === 'failed') ||
                 gate4?.passed === false ||
                 run.baselineSync?.status === 'diverged';
 
@@ -369,12 +377,8 @@ export function SelfOptPipelineAndHistory({
                 <div
                   key={run.id}
                   data-testid={`opt-run-row-${run.id}`}
-                  className="cc-so-panel"
-                  style={{
-                    borderColor: pendingApproval ? 'var(--amber, var(--accent))' : 'var(--hair)',
-                    fontSize: 11.5,
-                    gap: 6,
-                  }}
+                  className="cc-so-panel cc-so-run-history-row"
+                  data-pending-approval={Boolean(pendingApproval)}
                 >
                   <div className="cc-so-flex-between">
                     <div className="cc-so-flex-wrap">
@@ -385,10 +389,10 @@ export function SelfOptPipelineAndHistory({
                         </Badge>
                       )}
                       {run.featureNodeTitle && <Badge tone="blue">{run.featureNodeTitle}</Badge>}
-                      <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                         {run.auditDimension} · {run.harness}/{run.model}
                       </code>
-                      <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
+                      <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} compact />
                       {modTags.map((tag) => {
                         const tm = formatModuleTagMeta(tag);
                         return (
@@ -404,14 +408,14 @@ export function SelfOptPipelineAndHistory({
                         <Badge tone="blue">新入池 +{run.discoveredFindingsCount}</Badge>
                       )}
                       {run.touchedFilesCount > 0 && (
-                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                        <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
                           {run.touchedFilesCount} 文件 ·{' '}
                           <span style={{ color: 'var(--green)' }}>+{run.additions}</span>/
                           <span style={{ color: 'var(--red)' }}>-{run.deletions}</span>
                         </span>
                       )}
                       {run.mergedCommitSha && (
-                        <code className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                        <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                           #{run.mergedCommitSha.slice(0, 8)}
                         </code>
                       )}
@@ -465,13 +469,13 @@ export function SelfOptPipelineAndHistory({
                             data-tip={
                               hostOffline
                                 ? '宿主机当前离线，暂不可合入主分支'
-                                : hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
+                                : mergeBlock ?? (hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
                                   ? '含门禁告警或分叉，4 秒内再次点击确认合入，按 Esc 取消'
-                                  : undefined
+                                  : undefined)
                             }
                             loading={isDisposeBusy}
                             loadingLabel="合入中…"
-                            disabled={anyDisposeBusy || hostOffline}
+                            disabled={anyDisposeBusy || hostOffline || Boolean(mergeBlock)}
                             onClick={() => {
                               if (hasRiskWarning) {
                                 forceMergeConfirm.trigger(`hmerge:${run.id}`, () =>
@@ -530,7 +534,7 @@ export function SelfOptPipelineAndHistory({
 
                   {pendingApproval && (
                     <div className="cc-so-flex-between" style={{ padding: '4px 8px', borderRadius: 6, background: 'var(--well)' }}>
-                      <span style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+                      <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
                         ⚡ 等待工具权限审批：{pendingApproval.title}（已在页面顶部「待你处理」置顶）
                       </span>
                       <Button
@@ -596,16 +600,28 @@ export function SelfOptPipelineAndHistory({
                   )}
 
                   <div style={{ color: 'var(--text)', lineHeight: 1.5 }} className="cc-so-wrap">
-                    {aiSummaryText || run.summary}
+                    {historyHeadline || aiSummaryText || run.summary}
                   </div>
-                  {aiSummaryText && run.summary && !run.summary.includes(aiSummaryText.slice(0, 24)) && (
-                    <div style={{ fontSize: 11, color: 'var(--dim)' }} className="cc-so-wrap">
-                      执行状态：{run.summary}
-                    </div>
+                  {historyDetail && historyDetail !== historyHeadline && (
+                    <details style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
+                      <summary style={{ cursor: 'pointer' }}>展开完整执行诊断说明</summary>
+                      <div style={{ marginTop: 4 }} className="cc-so-wrap">
+                        {historyDetail}
+                      </div>
+                    </details>
+                  )}
+
+                  {run.runKind !== 'broad_discovery' && (
+                    <div className="cc-so-flex-wrap"><OptimizationGateBadges gates={reviewGates} /></div>
+                  )}
+                  {mergeBlock && (
+                    <OptimizationMergeBlocked message={mergeBlock} onRetry={
+                      reviewDiff && !isDiffOpen && loadingDiffRunId !== run.id ? () => reviewDiff.retry(run.id) : undefined
+                    } />
                   )}
 
                   {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
-                    <details style={{ fontSize: 11.5, color: 'var(--red)' }}>
+                    <details style={{ fontSize: 'var(--fs-meta)', color: 'var(--red)' }}>
                       <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
                         查看 Gate 2 违规明细 ({gate2!.violations.length})
                       </summary>
@@ -636,7 +652,7 @@ export function SelfOptPipelineAndHistory({
                         </code>
                       ))}
                       {touchedFiles.length > 8 && (
-                        <span style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                        <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                           +{touchedFiles.length - 8} 个文件
                         </span>
                       )}
@@ -712,7 +728,7 @@ export function SelfOptPipelineAndHistory({
         {(selfOptStatus?.latestResidentTurn ||
           (selfOptStatus?.recentRuns?.length ?? 0) > 0 ||
           Boolean(selfOptStatus?.recentSignals)) && (
-          <details style={{ fontSize: 12, color: 'var(--dim)', paddingTop: 4, borderTop: '1px dashed var(--hair)' }}>
+          <details style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', paddingTop: 4, borderTop: '1px dashed var(--hair)' }}>
             <summary style={{ cursor: 'pointer', color: 'var(--ink)', fontWeight: 500 }}>
               常驻管家最近回执与定时调度日志（72h 信号：错误 {selfOptStatus?.recentSignals?.errorCount ?? 0} · 失败任务 {selfOptStatus?.recentSignals?.failedTaskCount ?? 0} · 用户反馈/纠偏 {selfOptStatus?.recentSignals?.userCorrectionCount ?? 0} · 细节/边界遗漏 {selfOptStatus?.recentSignals?.boundaryOmissionCount ?? 0} · 累计 {selfOptStatus?.automation?.runCount ?? 0} 轮）
             </summary>
@@ -721,7 +737,7 @@ export function SelfOptPipelineAndHistory({
                 <div className="cc-so-well" style={{ gap: 4 }}>
                   <div className="cc-so-flex-between">
                     <div className="cc-so-flex-wrap">
-                      <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                      <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                         最近常驻管家巡检与修复回执
                       </span>
                       <Badge
@@ -743,10 +759,10 @@ export function SelfOptPipelineAndHistory({
                             ? '上次会话中断/失败'
                             : '已完成巡检收口'}
                       </Badge>
-                      <code className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                         {selfOptStatus.latestResidentTurn.harness}/{selfOptStatus.latestResidentTurn.model}
                       </code>
-                      <span style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                         {formatDateTimeSafe(
                           selfOptStatus.latestResidentTurn.endedAt ||
                             selfOptStatus.latestResidentTurn.startedAt,
@@ -764,7 +780,7 @@ export function SelfOptPipelineAndHistory({
                       </Button>
                     )}
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--text)', lineHeight: 1.5 }} className="cc-so-wrap">
+                  <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--text)', lineHeight: 1.5 }} className="cc-so-wrap">
                     {selfOptStatus.latestResidentTurn.summaryExcerpt ||
                       '暂无文本摘要，点击右侧进入常驻会话查看完整工具执行轨迹。'}
                   </div>
@@ -782,7 +798,7 @@ export function SelfOptPipelineAndHistory({
                         borderRadius: 6,
                         background: 'var(--well)',
                         border: '1px solid var(--hair)',
-                        fontSize: 11.5,
+                        fontSize: 'var(--fs-meta)',
                       }}
                     >
                       <div className="cc-so-flex-wrap">
@@ -801,7 +817,7 @@ export function SelfOptPipelineAndHistory({
                           {run.note || run.id}
                         </span>
                       </div>
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                      <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                         {formatDateTimeSafe(run.triggeredAt)}
                       </span>
                     </div>

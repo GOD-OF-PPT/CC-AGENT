@@ -2,6 +2,7 @@ import type { PermissionLevel } from '@cc-agent/protocol';
 import { startRegistration } from '@simplewebauthn/browser';
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  apiFetch,
   authApi,
   buildHostResumeCommand,
   hostsApi,
@@ -44,7 +45,10 @@ import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 
-const LATEST_HOST_VERSION = '0.4.37';
+// Must stay in sync with HostVersion in host/cmd/cc-host/main.go (enforced by INV-6).
+const LATEST_HOST_VERSION = '0.4.40';
+
+type PairingStatus = 'ready' | 'already_used' | 'expired' | 'pairing_retryable';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {
   if (isWindowsOs(h.os)) {
@@ -123,6 +127,8 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const [labelHint, setLabelHint] = useState('');
   const [pairingCode, setPairingCode] = useState<PairingCodeResponse | null>(null);
+  const [pairingStatus, setPairingStatus] = useState<PairingStatus>('ready');
+  const [pairingStatusError, setPairingStatusError] = useState(false);
   const [pairingOpen, setPairingOpen] = useState(() => hosts.length === 0);
   const [pairingNowMs, setPairingNowMs] = useState(() => Date.now());
   const [credentials, setCredentials] = useState<CredentialItem[]>([]);
@@ -181,7 +187,6 @@ export function SettingsPage({
   const auditSearchInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
-  const prevHostIdsRef = useRef<Set<string>>(new Set(hosts.map((h) => h.id)));
   const lastSyncedPrefsRef = useRef({
     defaultPerm: resolvedUserDefaultPerm,
     winClone: user.preferences.defaultCloneRootWindows,
@@ -247,9 +252,11 @@ export function SettingsPage({
     dndEnd !== user.preferences.dndEnd;
 
   const pairingRemainingSec = pairingCode
-    ? Math.max(0, Math.floor((Date.parse(pairingCode.expiresAt) - pairingNowMs) / 1000))
+    ? Math.max(0, Math.ceil((Date.parse(pairingCode.expiresAt) - pairingNowMs) / 1000))
     : 0;
-  const pairingExpired = Boolean(pairingCode && pairingRemainingSec <= 0);
+  const pairingUsed = pairingStatus === 'already_used';
+  const pairingExpired = pairingStatus === 'expired' || Boolean(pairingCode && pairingRemainingSec <= 0);
+  const pairingActive = Boolean(pairingCode && !pairingUsed && !pairingExpired);
 
   // Sync external preference updates when form hasn't been edited locally
   useEffect(() => {
@@ -290,9 +297,9 @@ export function SettingsPage({
   useEffect(() => {
     const dirty =
       (section === 'all' || section === 'hosts') &&
-      (isPrefsDirty || Boolean(pairingCode && !pairingExpired));
+      (isPrefsDirty || pairingActive);
     onDirtyChange?.(dirty);
-  }, [section, isPrefsDirty, pairingCode, pairingExpired, onDirtyChange]);
+  }, [section, isPrefsDirty, pairingActive, onDirtyChange]);
 
   useEffect(() => {
     return () => {
@@ -309,9 +316,9 @@ export function SettingsPage({
     return () => window.clearInterval(id);
   }, []);
 
-  // 1s live countdown while pairing code is active (stops automatically on expiry)
+  // 1s live countdown while pairing code is active (stops automatically on use/expiry)
   useEffect(() => {
-    if (!pairingCode || pairingExpired) return;
+    if (!pairingCode || !pairingActive) return;
     const expiresAtMs = Date.parse(pairingCode.expiresAt);
     const now = Date.now();
     setPairingNowMs(now);
@@ -324,23 +331,43 @@ export function SettingsPage({
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [pairingCode, pairingExpired]);
+  }, [pairingCode, pairingActive]);
 
-  // Auto-detect newly paired host appearing while pairingCode is displayed
+  const refreshPairedHostsRef = useRef(onRefreshHosts);
   useEffect(() => {
-    const prevIds = prevHostIdsRef.current;
-    if (pairingCode) {
-      const newlyPaired = hosts.find((h) => !prevIds.has(h.id) && !h.revokedAt);
-      if (newlyPaired) {
-        setPairingCode(null);
-        setPairingOpen(false);
-        const msg = `新主机「${newlyPaired.name}」已配对上线！`;
-        setNotice(msg);
-        onToast?.(msg);
+    refreshPairedHostsRef.current = onRefreshHosts;
+  }, [onRefreshHosts]);
+
+  useEffect(() => {
+    if (!pairingCode || section === 'security') return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const checkStatus = async () => {
+      try {
+        const { status } = await apiFetch<{ status: PairingStatus }>(
+          `/api/hosts/pairing-codes/${encodeURIComponent(pairingCode.id)}`,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        setPairingStatus(status);
+        setPairingStatusError(false);
+        if (status === 'already_used') {
+          void refreshPairedHostsRef.current().catch(() => {});
+          return;
+        }
+        if (status === 'expired') return;
+      } catch {
+        if (controller.signal.aborted) return;
+        setPairingStatusError(true);
       }
-    }
-    prevHostIdsRef.current = new Set(hosts.map((h) => h.id));
-  }, [hosts, pairingCode, onToast]);
+      timer = window.setTimeout(() => void checkStatus(), 2000);
+    };
+    void checkStatus();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [pairingCode, section]);
 
   useEffect(() => {
     if (error && errorBannerRef.current) {
@@ -478,6 +505,8 @@ export function SettingsPage({
       const res = await hostsApi.createPairingCode(labelHint.trim() || undefined);
       if (!mountedRef.current) return;
       setPairingNowMs(Date.now());
+      setPairingStatus('ready');
+      setPairingStatusError(false);
       setPairingCode(res);
       setPairingOpen(true);
       setLabelHint('');
@@ -851,7 +880,7 @@ export function SettingsPage({
                   <PlusIcon size={12} />{' '}
                   {pairingOpen
                     ? '收起配对'
-                    : pairingCode && !pairingExpired
+                    : pairingActive
                       ? '配对新主机（有活跃码）'
                       : '配对新主机'}
                 </Button>
@@ -1034,7 +1063,9 @@ export function SettingsPage({
 
               {pairingCode && (
                 <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', minWidth: 0, gap: 8 }}>
-                  {pairingExpired ? (
+                  {pairingUsed ? (
+                    <Banner tone="green">配对码已使用，设备已登记。配对另一台设备请生成新配对码。</Banner>
+                  ) : pairingExpired ? (
                     <Banner tone="error">
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                         <span>配对码已过期，请重新生成新配对码。</span>
@@ -1045,19 +1076,25 @@ export function SettingsPage({
                     </Banner>
                   ) : (
                     <>
+                      {pairingStatusError ? (
+                        <Banner tone="error">暂时无法确认配对码状态，正在重试查询。</Banner>
+                      ) : pairingStatus === 'pairing_retryable' && (
+                        <Banner tone="amber">上次配对失败，配对码仍可用。请在宿主机重试下方命令。</Banner>
+                      )}
                       <Banner tone={pairingRemainingSec < 60 ? 'error' : 'amber'}>
                         一次性配对码：<strong className="mono">{pairingCode.code}</strong>（剩余{' '}
                         <strong className="mono">
                           {String(Math.floor(pairingRemainingSec / 60)).padStart(2, '0')}:
                           {String(pairingRemainingSec % 60).padStart(2, '0')}
                         </strong>
-                        {pairingRemainingSec < 60 ? ' · 即将过期' : ''} · 配对成功后将自动刷新上线）
+                        {pairingRemainingSec < 60 ? ' · 即将过期' : ''} · 配对成功后自动刷新设备列表）
                       </Banner>
                       <div className="cc-code-block">{pairingCode.cliCommand}</div>
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <Button
                           type="button"
                           size="sm"
+                          disabled={pairingStatusError}
                           onClick={async () => {
                             const ok = await copyTextToClipboard(pairingCode.cliCommand);
                             if (ok) {
@@ -1074,6 +1111,7 @@ export function SettingsPage({
                           type="button"
                           size="sm"
                           variant="ghost"
+                          disabled={pairingStatusError}
                           onClick={async () => {
                             const ok = await copyTextToClipboard(pairingCode.code);
                             if (ok) {

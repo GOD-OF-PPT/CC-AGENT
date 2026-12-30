@@ -667,6 +667,77 @@ describe('AddProjectModal — Lifecycle, Deadlocks, Focus, Tablist & Touch Bound
     await act(async () => root.unmount());
   });
 
+  it('protects a path-only draft through all dismissals and keeps mobile Back armed after cancel', async () => {
+    mockViewport(375, 800, true);
+    const failedBrowse = makeDeferred<HostBrowseDirsResponse>();
+    const loadedDir = makeBrowseResponse(MAC_HOST, []);
+    vi.spyOn(hostsApi, 'listDirs')
+      .mockResolvedValueOnce(loadedDir)
+      .mockReturnValueOnce(failedBrowse.promise);
+    const onClose = vi.fn();
+    const { container, root } = mountRoot();
+    const renderHost = (host: HostItem) => act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[host]}
+          projects={[]}
+          defaultHostId={host.id}
+          onClose={onClose}
+          onProjectAdded={vi.fn()}
+        />,
+      );
+    });
+
+    await renderHost(MAC_HOST);
+    const pathInput = container.querySelector<HTMLInputElement>('.cc-ap-path-input')!;
+    const closeButton = container.querySelector<HTMLButtonElement>('.cc-ap-head [aria-label="关闭"]')!;
+    const backdrop = container.querySelector<HTMLElement>('.cc-ap-backdrop')!;
+    const draft = '/Users/gordon/work/new-project';
+    act(() => {
+      setInputValue(pathInput, '/Users/gordon/work/old-input');
+    });
+    act(() => {
+      dispatchKeyDown(pathInput, 'Enter');
+    });
+    act(() => setInputValue(pathInput, draft));
+    await act(async () => {
+      failedBrowse.reject(new Error('Directory unavailable'));
+    });
+    expect(pathInput.value).toBe(draft);
+    await renderHost({ ...MAC_HOST, online: false });
+
+    const back = () => window.dispatchEvent(new PopStateEvent('popstate'));
+    const confirmation = () => document.body.querySelector('[aria-label="放弃当前输入并关闭？"]');
+    const dismissals = [
+      () => closeButton.click(),
+      () => backdrop.click(),
+      () => dispatchKeyDown(window, 'Escape'),
+      back,
+      back,
+    ];
+    for (const dismiss of dismissals) {
+      act(() => {
+        dismiss();
+      });
+      expect(confirmation()).toBeTruthy();
+      expect(onClose).not.toHaveBeenCalled();
+      const keepEditing = Array.from(confirmation()!.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === '继续编辑',
+      )!;
+      act(() => keepEditing.click());
+      expect(confirmation()).toBeNull();
+      expect(pathInput.value).toBe(draft);
+    }
+
+    act(() => setInputValue(pathInput, loadedDir.currentPath));
+    act(() => {
+      back();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(confirmation()).toBeNull();
+  });
+
   it('implements WAI-ARIA tablist keyboard navigation (ArrowRight/ArrowLeft/Home/End + IME guard), roving tabIndex, tabpanel switch, and omits aria-controls when hosts is empty', async () => {
     vi.spyOn(hostsApi, 'listDirs').mockResolvedValue(makeBrowseResponse(MAC_HOST, []));
     vi.spyOn(githubApi, 'listRepos').mockResolvedValue({ items: [] });
@@ -1047,6 +1118,17 @@ describe('AddProjectModal — Lifecycle, Deadlocks, Focus, Tablist & Touch Bound
   });
 });
 
+async function pickCreationModel(container: HTMLElement, harnessLabel: string) {
+  const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="切换执行器与模型"]')!;
+  await act(async () => trigger.click());
+  const picker = document.querySelector('.v3-model-popover[data-layout=tabs]')!;
+  const tab = [...picker.querySelectorAll<HTMLButtonElement>('[role=tab]')]
+    .find((button) => button.querySelector('.v3-model-rail-name')?.textContent === harnessLabel)!;
+  await act(async () => tab.click());
+  const model = picker.querySelector<HTMLButtonElement>('[role=option]')!;
+  await act(async () => model.click());
+}
+
 describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boundaries', () => {
   const origInnerWidth = window.innerWidth;
   const origInnerHeight = window.innerHeight;
@@ -1156,12 +1238,7 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     expect(createSpy).not.toHaveBeenCalled();
 
     // Select Antigravity (missing CLI on WIN_HOST) -> blocks ⌘⏎ and form submit
-    const agyPill = Array.from(container.querySelectorAll<HTMLButtonElement>('.cc-new-harness-pill')).find(
-      (b) => b.textContent?.trim() === 'Antigravity',
-    )!;
-    await act(async () => {
-      agyPill.click();
-    });
+    await pickCreationModel(container, 'Antigravity');
     const cliAlert = container.querySelector<HTMLElement>('.cc-new-host-cli-alert');
     expect(cliAlert).toBeTruthy();
     expect(cliAlert?.getAttribute('role')).toBe('alert');
@@ -1180,12 +1257,7 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     expect(container.textContent).toContain('未检测到 ANTIGRAVITY CLI');
 
     // Switch back to Codex (installed) and switch to sourceMode='issue' -> form submit blocked when sourceMode !== 'manual'
-    const codexPill = Array.from(container.querySelectorAll<HTMLButtonElement>('.cc-new-harness-pill')).find(
-      (b) => b.textContent?.trim() === 'Codex',
-    )!;
-    await act(async () => {
-      codexPill.click();
-    });
+    await pickCreationModel(container, 'Codex');
     const issueBtn = Array.from(
       container.querySelectorAll<HTMLButtonElement>('.cc-nt-source-seg button'),
     ).find((b) => b.textContent?.includes('GitHub Issue'))!;
@@ -1294,13 +1366,8 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     });
 
     // Pick Antigravity (missing on WIN_HOST) in single-agent mode -> primary submit disabled
-    const agyPill = Array.from(container.querySelectorAll<HTMLButtonElement>('.cc-new-harness-pill')).find(
-      (b) => b.textContent?.trim() === 'Antigravity',
-    )!;
-    await act(async () => {
-      agyPill.click();
-    });
-    expect(container.querySelector('.cc-new-harness-panel')).toBeTruthy();
+    await pickCreationModel(container, 'Antigravity');
+    expect(container.querySelector('button[aria-label="切换执行器与模型"]')).toBeTruthy();
     expect(container.querySelector('.cc-new-host-cli-alert')).toBeTruthy();
     const submitBtn = container.querySelector<HTMLButtonElement>(
       '.cc-nt-sticky-footer button[type="submit"]',
@@ -1320,7 +1387,7 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
       teamBtn.click();
     });
 
-    expect(container.querySelector('.cc-new-harness-panel')).toBeNull();
+    expect(container.querySelector('button[aria-label="切换执行器与模型"]')).toBeNull();
     expect(container.querySelector('.cc-new-host-cli-alert')).toBeNull();
     expect(submitBtn.disabled).toBe(false);
     expect(container.querySelector('.cc-new-model-summary')?.textContent).toContain('团队编排');
@@ -1332,7 +1399,7 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     await act(async () => {
       issueBtn.click();
     });
-    expect(container.querySelector('.cc-new-harness-panel')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="切换执行器与模型"]')).toBeTruthy();
     expect(container.querySelector('.cc-new-host-cli-alert[role="alert"]')).toBeTruthy();
     const createIssueBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
       (b) => b.textContent?.trim() === '一键建任务',
@@ -1346,7 +1413,7 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     await act(async () => {
       prBtn.click();
     });
-    expect(container.querySelector('.cc-new-harness-panel')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="切换执行器与模型"]')).toBeTruthy();
     expect(container.querySelector('.cc-new-host-cli-alert[role="alert"]')).toBeTruthy();
 
     // Switch back to manual (still in Team mode) -> team submission succeeds despite missing Antigravity CLI!
@@ -1356,7 +1423,7 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     await act(async () => {
       manualBtn.click();
     });
-    expect(container.querySelector('.cc-new-harness-panel')).toBeNull();
+    expect(container.querySelector('button[aria-label="切换执行器与模型"]')).toBeNull();
     const form = container.querySelector<HTMLFormElement>('form.cc-nt-modal-form')!;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -1749,15 +1816,8 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     expect(winHostPill.disabled).toBe(false);
 
     // Verify .cc-new-host-cli-alert exposes role="alert" when target host lacks selected CLI
-    const agyPill = Array.from(
-      container.querySelectorAll<HTMLButtonElement>('[aria-label="选择会话模型来源"] button'),
-    ).find((b) => b.textContent?.trim() === 'Antigravity')!;
-    await act(async () => {
-      winHostPill.click();
-    });
-    await act(async () => {
-      agyPill.click();
-    });
+    await act(async () => winHostPill.click());
+    await pickCreationModel(container, 'Antigravity');
     const cliAlert = container.querySelector<HTMLElement>('.cc-new-host-cli-alert');
     expect(cliAlert).toBeTruthy();
     expect(cliAlert?.getAttribute('role')).toBe('alert');

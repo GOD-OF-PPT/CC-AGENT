@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import {
   FUNCTIONAL_ARCHETYPE_BASELINES,
+  neutralizeEmbeddedSlashCommands,
   redactLearningSecrets,
   type FunctionalArchetypeBaseline,
   type LearningCategory,
@@ -112,6 +113,7 @@ export interface ClusterDistillationUpdate {
   scope: LearningScope;
   category: LearningCategory;
   slug: string;
+  arcKeys: string[];
   hitCount: number;
   confidenceDelta: number;
   totalWeight: number;
@@ -207,7 +209,9 @@ export function isSystemWakeupOrProbeNoise(raw: string): boolean {
   const unwrapped = unwrapXmlTags(raw ?? '');
   if (!unwrapped) return true;
   return (
+    SYSTEM_WAKE_PREFIX_RE.test(raw) ||
     SYSTEM_WAKE_PREFIX_RE.test(unwrapped) ||
+    ORCHESTRATOR_RELAY_HEADER_RE.test(raw) ||
     ORCHESTRATOR_RELAY_HEADER_RE.test(unwrapped) ||
     PROBE_NOISE_RE.test(unwrapped)
   );
@@ -317,7 +321,7 @@ export function cleanDialogueTurns(rawTurns: ReadonlyArray<RawDialogueTurn>): {
       droppedNoiseCount++;
       continue;
     }
-    if (raw.role === 'user' && !raw.signalTypeOverride && isSystemWakeupOrProbeNoise(unwrapped)) {
+    if (raw.role === 'user' && isSystemWakeupOrProbeNoise(raw.text)) {
       droppedNoiseCount++;
       continue;
     }
@@ -819,6 +823,7 @@ export function correlateInteractionArcs(
     interface DraftArc {
       initialGoal: string;
       agentAttempt: string;
+      toolAttempt: string;
       interventions: string[];
       resolution: string;
       touchedFiles: Set<string>;
@@ -937,7 +942,7 @@ export function correlateInteractionArcs(
         iterationDepth: Math.max(1, interventionCount),
         userExcerpt: leadExcerpt,
         initialGoal: current.initialGoal.slice(0, 260),
-        agentAttemptSummary: current.agentAttempt.slice(0, 240),
+        agentAttemptSummary: (current.agentAttempt || current.toolAttempt).slice(0, 240),
         interventions: current.interventions.slice(0, 6),
         resolutionSummary: current.resolution.slice(0, 200),
         correlatedCommits: matchedCommits,
@@ -954,8 +959,14 @@ export function correlateInteractionArcs(
           for (const f of [...turn.touchedFiles, ...turn.referencedFiles]) {
             current.touchedFiles.add(f);
           }
-          if (!current.agentAttempt && turn.humanIntentText) {
-            current.agentAttempt = turn.humanIntentText.slice(0, 240);
+          // Assistant replies are the authoritative attempt summary; tool output is only
+          // a fallback when the conversation history contains no assistant reply at all.
+          if (turn.role === 'assistant') {
+            if (!current.agentAttempt && turn.humanIntentText) {
+              current.agentAttempt = turn.humanIntentText.slice(0, 240);
+            }
+          } else if (!current.toolAttempt && turn.humanIntentText) {
+            current.toolAttempt = turn.humanIntentText.slice(0, 240);
           }
           if (turn.toolError) {
             current.extraWeight = Math.min(3, current.extraWeight + 1);
@@ -1038,6 +1049,7 @@ export function correlateInteractionArcs(
         current = {
           initialGoal: turn.humanIntentText.slice(0, 260),
           agentAttempt: '',
+          toolAttempt: '',
           interventions:
             turnWeight >= 2 ? [turn.humanIntentText.slice(0, 220)] : [],
           resolution: '',
@@ -1070,11 +1082,19 @@ export function distillCorrelatedArcs(
   arcs: ReadonlyArray<CorrelatedLearningArc>,
   cleanStats: { rawTurnCount: number; cleanedTurnCount: number; droppedNoiseCount: number; secretsRedactedCount: number },
 ): DistillationPipelineResult {
+  const sanitizeHistoricalField = (value: unknown, maxLen?: number): string => {
+    const cleaned = neutralizeEmbeddedSlashCommands(String(value ?? ''))
+      .replace(/\s+/g, ' ')
+      .trim();
+    return typeof maxLen === 'number' ? cleaned.slice(0, maxLen) : cleaned;
+  };
+
   interface Bucket {
     scope: LearningScope;
     category: LearningCategory;
     slug: string;
     arcs: CorrelatedLearningArc[];
+    arcKeys: Set<string>;
     projects: Set<string>;
     commitShas: Set<string>;
     totalWeight: number;
@@ -1100,12 +1120,15 @@ export function distillCorrelatedArcs(
         category,
         slug,
         arcs: [],
+        arcKeys: new Set(),
         projects: new Set(),
         commitShas: new Set(),
         totalWeight: 0,
       };
       buckets.set(k, b);
     }
+    if (b.arcKeys.has(arc.dedupKey)) return;
+    b.arcKeys.add(arc.dedupKey);
     b.arcs.push(arc);
     b.totalWeight += arc.signalWeight;
     if (arc.projectName) b.projects.add(arc.projectName.toLowerCase());
@@ -1144,12 +1167,14 @@ export function distillCorrelatedArcs(
       seenExcerpts.add(normKey);
       evidence.push(
         sanitizePgValue({
-          arcId: a.arcId,
+          arcId: sanitizeHistoricalField(a.arcId, 80),
           sourceKind: a.sourceKind,
-          ...(a.projectName ? { projectName: a.projectName } : {}),
+          ...(a.projectName ? { projectName: sanitizeHistoricalField(a.projectName, 120) } : {}),
           taskId: a.taskId,
-          excerpt: a.userExcerpt,
-          ...(a.resolutionSummary ? { resolution: a.resolutionSummary } : {}),
+          excerpt: sanitizeHistoricalField(a.userExcerpt),
+          ...(a.resolutionSummary
+            ? { resolution: sanitizeHistoricalField(a.resolutionSummary) }
+            : {}),
           ...(a.correlatedCommits[0] ? { commitSha: a.correlatedCommits[0].sha } : {}),
           ...(a.timestamp ? { timestamp: a.timestamp } : {}),
           weight: a.signalWeight,
@@ -1167,6 +1192,7 @@ export function distillCorrelatedArcs(
       scope: b.scope,
       category: b.category,
       slug: b.slug,
+      arcKeys: [...b.arcKeys],
       hitCount,
       confidenceDelta,
       totalWeight: b.totalWeight,
@@ -1181,20 +1207,30 @@ export function distillCorrelatedArcs(
   const novelLines: string[] = [];
   if (novelArcs.length > 0) {
     novelLines.push(
-      `### 待 \`/learn\` 深度提炼的新增高权重交互因果弧 (${novelArcs.length} 条)`,
+      `### 待 \`∕learn\` 深度提炼的新增高权重交互因果弧 (${novelArcs.length} 条)`,
       '请分析以下尚未归类的高信号用户纠偏/回滚弧，判断是否需要提炼为新的全局风格（`persona_style`）、盲区护栏（`defect_guardrail`）、跨项目技能（`portable_skill`）或单项目规则，完成后调用 `record_learning` 与 `consume_learning_episodes`：',
       '',
     );
     for (const n of novelArcs.slice(0, 12)) {
       novelLines.push(
-        `- **[${n.signalType} · 权重 ${n.signalWeight} · 迭代 ${n.iterationDepth} 轮]** (\`${n.arcId}\` · 项目: ${n.projectName ?? 'unknown'}): ${n.userExcerpt}`,
+        `- **[${sanitizeHistoricalField(n.signalType, 40)} · 权重 ${n.signalWeight} · 迭代 ${n.iterationDepth} 轮]** (\`${sanitizeHistoricalField(n.arcId, 80)}\` · 项目: ${sanitizeHistoricalField(n.projectName ?? 'unknown', 120)}): ${sanitizeHistoricalField(n.userExcerpt)}`,
       );
       if (n.interventions.length > 1) {
-        novelLines.push(`  - 追问/纠偏轨迹: ${n.interventions.slice(0, 3).join(' → ')}`);
+        novelLines.push(
+          `  - 追问/纠偏轨迹: ${n.interventions
+            .slice(0, 3)
+            .map((item) => sanitizeHistoricalField(item))
+            .join(' → ')}`,
+        );
       }
       if (n.correlatedCommits.length > 0) {
         novelLines.push(
-          `  - 关联提交: ${n.correlatedCommits.map((c) => `\`${c.sha}\` ${c.subject}`).join('; ')}`,
+          `  - 关联提交: ${n.correlatedCommits
+            .map(
+              (c) =>
+                `\`${sanitizeHistoricalField(c.sha, 24)}\` ${sanitizeHistoricalField(c.subject, 160)}`,
+            )
+            .join('; ')}`,
         );
       }
     }

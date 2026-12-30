@@ -312,7 +312,7 @@ describe('Feedback Floating Trigger & CC-AGENT Self-Optimization Closed-Loop', (
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { action: payload.action, mergedHead: '998877665544' } },
+                  { ok: true, data: { action: payload.action, mergedHead: '998877665544', cleaned: true } },
                   { id: frame.id },
                 ),
               ),
@@ -366,7 +366,13 @@ describe('Feedback Floating Trigger & CC-AGENT Self-Optimization Closed-Loop', (
           }
           if (frame.id && frame.type.startsWith('git.')) {
             hostWs!.send(
-              JSON.stringify(createWSFrame('git.response', { ok: true, data: {} }, { id: frame.id })),
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: frame.type === 'git.worktree.files' ? [] : {} },
+                  { id: frame.id },
+                ),
+              ),
             );
             return;
           }

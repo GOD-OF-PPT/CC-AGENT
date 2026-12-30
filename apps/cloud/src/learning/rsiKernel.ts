@@ -279,15 +279,14 @@ export function computeGlobalSlotBudget(
   }
 
   return {
-    turn1CoreUsed:
-      Math.min(personaStyle, TURN1_CORE_SLOT_CAPS.persona_style) +
-      Math.min(expressionDefect, TURN1_CORE_SLOT_CAPS.expression_defect) +
-      Math.min(defectGuardrail, TURN1_CORE_SLOT_CAPS.defect_guardrail),
+    // Report the real persisted tier counts instead of clamping with Math.min, so legacy or
+    // bypassed over-cap rows stay visible in status/routing responses.
+    turn1CoreUsed: personaStyle + expressionDefect + defectGuardrail,
     turn1CoreMax: TURN1_CORE_TOTAL_MAX,
     byCategory: {
-      personaStyle: Math.min(personaStyle, TURN1_CORE_SLOT_CAPS.persona_style),
-      expressionDefect: Math.min(expressionDefect, TURN1_CORE_SLOT_CAPS.expression_defect),
-      defectGuardrail: Math.min(defectGuardrail, TURN1_CORE_SLOT_CAPS.defect_guardrail),
+      personaStyle,
+      expressionDefect,
+      defectGuardrail,
     },
     domainTriggeredCount,
     onDemandSkillCount,
@@ -403,9 +402,12 @@ export function compileStageAwareAssistantPreamble(
   }
 
   const injectedIds: string[] = [];
+  const safeProjectName = opts?.projectName
+    ? neutralizeEmbeddedSlashCommands(opts.projectName).replace(/\s+/g, ' ').trim()
+    : '';
   const lines: string[] = [
     `${PERSONAL_ASSISTANT_PREAMBLE_MARKER} & PROACTIVE GUARDRAILS]`,
-    `Context: Cross-project personal self-evolution foundation active${opts?.projectName ? ` for "${opts.projectName}"` : ''} (domain=${taskDomain}). Keep replies concise and action-oriented.`,
+    `Context: Cross-project personal self-evolution foundation active${safeProjectName ? ` for "${safeProjectName}"` : ''} (domain=${taskDomain}). Keep replies concise and action-oriented.`,
   ];
 
   const pushSection = (heading: string, list: StageAwareLearningInput[], maxItemChars: number, intro?: string) => {
@@ -505,6 +507,18 @@ export async function appendLearningRevision(
     actor: string;
   },
 ): Promise<LearningRevisionView> {
+  return db.transaction(async (tx) => {
+    const [current] = await tx.select().from(learningItems)
+      .where(eq(learningItems.id, params.item.id)).for('update');
+    if (!current) throw new Error('Learning item not found');
+    return appendLockedRevision(tx, { ...params, item: current });
+  });
+}
+
+async function appendLockedRevision(
+  db: AppDb,
+  params: Parameters<typeof appendLearningRevision>[1],
+): Promise<LearningRevisionView> {
   const existingRevs = await db
     .select({ id: learningRevisions.id, versionNo: learningRevisions.versionNo })
     .from(learningRevisions)
@@ -521,6 +535,12 @@ export async function appendLearningRevision(
     id: revId,
     learningItemId: params.item.id,
     parentRevisionId: params.item.currentRevisionId ?? prev?.id ?? null,
+    snapshotMetaJson: {
+      problemSummary: params.item.problemSummary,
+      rootCause: params.item.rootCause,
+      injectionTier: params.item.injectionTier,
+      triggerGlobsJson: params.item.triggerGlobsJson,
+    },
     versionNo: nextVer,
     mutationKind: params.mutationKind,
     title: params.item.title,
@@ -553,26 +573,20 @@ export async function backfillMissingInitialRevisions(db: AppDb): Promise<number
     .from(learningItems)
     .where(isNull(learningItems.currentRevisionId));
   let count = 0;
-  for (const item of missing) {
-    const existing = await db
-      .select({ id: learningRevisions.id })
-      .from(learningRevisions)
-      .where(eq(learningRevisions.learningItemId, item.id))
-      .orderBy(desc(learningRevisions.versionNo))
-      .limit(1);
-    if (existing[0]) {
-      await db
-        .update(learningItems)
-        .set({ currentRevisionId: existing[0].id })
-        .where(eq(learningItems.id, item.id));
-    } else {
-      await appendLearningRevision(db, {
+  for (const candidate of missing) {
+    const created = await db.transaction(async (tx) => {
+      const [item] = await tx.select().from(learningItems)
+        .where(eq(learningItems.id, candidate.id)).for('update');
+      if (!item || item.currentRevisionId) return false;
+      await appendLockedRevision(tx, {
         item,
         mutationKind: 'seed',
         gateReport: { backfilled: true },
         actor: 'system:revision-backfill',
       });
-    }
+      return true;
+    });
+    if (!created) continue;
     count++;
   }
   return count;
@@ -599,11 +613,18 @@ export async function rollbackLearningItemToRevision(
     actor: string;
   },
 ): Promise<{ item: LearningItemRow; revision: LearningRevisionView }> {
+  return db.transaction((tx) => rollbackLockedItem(tx, params));
+}
+
+async function rollbackLockedItem(
+  db: AppDb,
+  params: Parameters<typeof rollbackLearningItemToRevision>[1],
+) {
   const [item] = await db
     .select()
     .from(learningItems)
     .where(eq(learningItems.id, params.learningItemId))
-    .limit(1);
+    .for('update');
   if (!item) throw new Error('Learning item not found');
 
   let target: LearningRevisionRow | undefined;
@@ -634,13 +655,19 @@ export async function rollbackLearningItemToRevision(
   await db
     .update(learningItems)
     .set({
+      ...(target.snapshotMetaJson ? {
+        problemSummary: target.snapshotMetaJson.problemSummary,
+        rootCause: target.snapshotMetaJson.rootCause,
+        injectionTier: target.snapshotMetaJson.injectionTier,
+        triggerGlobsJson: target.snapshotMetaJson.triggerGlobsJson,
+      } : {}),
       title: target.title,
       fixSummary: target.fixSummary,
       contentMarkdown: target.contentMarkdown,
       declarativeCheckJson: target.declarativeCheckJson
         ? (sanitizePgValue(target.declarativeCheckJson) as Record<string, unknown>)
         : null,
-      status: item.status === 'archived' ? 'applied' : item.status,
+      status: item.status === 'archived' && !item.proposalForId ? 'applied' : item.status,
       updatedAt: now,
     })
     .where(eq(learningItems.id, item.id));
@@ -651,7 +678,7 @@ export async function rollbackLearningItemToRevision(
     .where(eq(learningItems.id, item.id))
     .limit(1);
 
-  const revision = await appendLearningRevision(db, {
+  const revision = await appendLockedRevision(db, {
     item: updated!,
     mutationKind: 'rollback',
     gateReport: { rolledBackToRevisionId: target.id, rolledBackToVersionNo: target.versionNo },

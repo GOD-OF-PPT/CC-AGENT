@@ -1152,110 +1152,111 @@ export function AppShell({
     extraCls = '',
     microLabel?: string,
     activeSurface = true,
-  ) =>
-    (onSelectThemePreset || onToggleThemePreset) && (
-      <div className="v4-rail-theme-picker" ref={activeSurface ? themeMenuRef : undefined}>
-        <button
-          ref={activeSurface ? themeTriggerRef : undefined}
-          type="button"
-          className={`v4-rail-icon-btn ${extraCls} ${activeSurface && themeMenuOpen ? 'active' : ''}`}
-          onClick={() => {
-            if (onSelectThemePreset) {
-              const next = !themeMenuOpen;
-              setThemeMenuOpen(next);
-              if (next) setHostMenuOpen(false);
-            } else {
-              onToggleThemePreset?.();
-            }
-          }}
-          aria-haspopup={onSelectThemePreset ? 'menu' : undefined}
-          aria-expanded={onSelectThemePreset ? activeSurface && themeMenuOpen : undefined}
-          data-tip={`视觉风格：${themePresetDef.name}`}
-          aria-label="切换视觉主题风格"
-        >
-          <ContrastIcon size={iconSize} />
-          {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
-        </button>
-        {activeSurface &&
-          themeMenuOpen &&
-          onSelectThemePreset &&
-          typeof document !== 'undefined' &&
-          createPortal(
-            <div
-              ref={themePopoverRef}
-              className="v4-theme-preset-popover is-fixed-portal"
-              role="menu"
-              aria-label="选择视觉主题风格"
-              data-testid="theme-preset-popover"
-              style={themePopoverStyle ?? computeThemePopoverStyle()}
-              onKeyDown={handleThemePopoverKeyDown}
-            >
-              <div className="v4-theme-preset-popover-head">
-                <span>视觉风格</span>
-                <div className="v4-theme-mode-seg" role="group" aria-label="明暗模式">
-                  <button
-                    type="button"
-                    className={`v4-theme-mode-btn ${theme === 'light' ? 'active' : ''}`}
-                    aria-pressed={theme === 'light'}
-                    aria-label="切换浅色"
-                    onClick={() => {
-                      if (theme !== 'light') onToggleTheme();
-                    }}
-                  >
-                    <SunIcon size={12} />
-                    <span>浅色</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`v4-theme-mode-btn ${theme === 'dark' ? 'active' : ''}`}
-                    aria-pressed={theme === 'dark'}
-                    aria-label="切换深色"
-                    onClick={() => {
-                      if (theme !== 'dark') onToggleTheme();
-                    }}
-                  >
-                    <MoonIcon size={12} />
-                    <span>深色</span>
-                  </button>
-                </div>
+  ) => (
+    <div className="v4-rail-theme-picker" ref={activeSurface ? themeMenuRef : undefined}>
+      <button
+        ref={activeSurface ? themeTriggerRef : undefined}
+        type="button"
+        className={`v4-rail-icon-btn ${extraCls} ${activeSurface && themeMenuOpen ? 'active' : ''}`}
+        onClick={() => {
+          if (onSelectThemePreset) {
+            const next = !themeMenuOpen;
+            setThemeMenuOpen(next);
+            if (next) setHostMenuOpen(false);
+          } else if (onToggleThemePreset) {
+            onToggleThemePreset();
+          } else {
+            onToggleTheme();
+          }
+        }}
+        aria-haspopup={onSelectThemePreset ? 'menu' : undefined}
+        aria-expanded={onSelectThemePreset ? activeSurface && themeMenuOpen : undefined}
+        data-tip={`视觉风格：${themePresetDef.name}`}
+        aria-label="切换视觉主题风格"
+      >
+        <ContrastIcon size={iconSize} />
+        {microLabel && <span className="cc-dock-micro-label">{microLabel}</span>}
+      </button>
+      {activeSurface &&
+        themeMenuOpen &&
+        onSelectThemePreset &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={themePopoverRef}
+            className="v4-theme-preset-popover is-fixed-portal"
+            role="menu"
+            aria-label="选择视觉主题风格"
+            data-testid="theme-preset-popover"
+            style={themePopoverStyle ?? computeThemePopoverStyle()}
+            onKeyDown={handleThemePopoverKeyDown}
+          >
+            <div className="v4-theme-preset-popover-head">
+              <span>视觉风格</span>
+              <div className="v4-theme-mode-seg" role="group" aria-label="明暗模式">
+                <button
+                  type="button"
+                  className={`v4-theme-mode-btn ${theme === 'light' ? 'active' : ''}`}
+                  aria-pressed={theme === 'light'}
+                  aria-label="切换浅色"
+                  onClick={() => {
+                    if (theme !== 'light') onToggleTheme();
+                  }}
+                >
+                  <SunIcon size={12} />
+                  <span>浅色</span>
+                </button>
+                <button
+                  type="button"
+                  className={`v4-theme-mode-btn ${theme === 'dark' ? 'active' : ''}`}
+                  aria-pressed={theme === 'dark'}
+                  aria-label="切换深色"
+                  onClick={() => {
+                    if (theme !== 'dark') onToggleTheme();
+                  }}
+                >
+                  <MoonIcon size={12} />
+                  <span>深色</span>
+                </button>
               </div>
-              {THEME_PRESETS.map((preset) => {
-                const isActive = preset.id === themePreset;
-                const swatches = theme === 'light' ? preset.swatches.light : preset.swatches.dark;
-                const subLabel = theme === 'light' ? preset.lightLabel : preset.darkLabel;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={isActive}
-                    className={`v4-theme-preset-option ${isActive ? 'active' : ''}`}
-                    onClick={() => {
-                      onSelectThemePreset(preset.id);
-                      setThemeMenuOpen(false);
-                      themeTriggerRef.current?.focus();
+            </div>
+            {THEME_PRESETS.map((preset) => {
+              const isActive = preset.id === themePreset;
+              const swatches = theme === 'light' ? preset.swatches.light : preset.swatches.dark;
+              const subLabel = theme === 'light' ? preset.lightLabel : preset.darkLabel;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={isActive}
+                  className={`v4-theme-preset-option ${isActive ? 'active' : ''}`}
+                  onClick={() => {
+                    onSelectThemePreset(preset.id);
+                    setThemeMenuOpen(false);
+                    themeTriggerRef.current?.focus();
+                  }}
+                >
+                  <span
+                    className="v4-theme-preset-swatch"
+                    style={{
+                      background: `linear-gradient(135deg, ${swatches[0]} 0%, ${swatches[1]} 50%, ${swatches[2]} 50%, ${swatches[2]} 100%)`,
                     }}
-                  >
-                    <span
-                      className="v4-theme-preset-swatch"
-                      style={{
-                        background: `linear-gradient(135deg, ${swatches[0]} 0%, ${swatches[1]} 50%, ${swatches[2]} 50%, ${swatches[2]} 100%)`,
-                      }}
-                      aria-hidden="true"
-                    />
-                    <span className="v4-theme-preset-meta">
-                      <span className="v4-theme-preset-name">{preset.name}</span>
-                      <span className="v4-theme-preset-sub">{subLabel}</span>
-                    </span>
-                    {isActive && <CheckIcon size={12} className="v4-theme-preset-check" />}
-                  </button>
-                );
-              })}
-            </div>,
-            document.body,
-          )}
-      </div>
-    );
+                    aria-hidden="true"
+                  />
+                  <span className="v4-theme-preset-meta">
+                    <span className="v4-theme-preset-name">{preset.name}</span>
+                    <span className="v4-theme-preset-sub">{subLabel}</span>
+                  </span>
+                  {isActive && <CheckIcon size={12} className="v4-theme-preset-check" />}
+                </button>
+              );
+            })}
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
 
   const sidebarToolsSlot = (
     <div className="session-tools" role="group" aria-label="工作台工具">

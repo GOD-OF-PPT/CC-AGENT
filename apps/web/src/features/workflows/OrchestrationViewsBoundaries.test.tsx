@@ -786,25 +786,29 @@ describe('Round 8 Orchestration Views Boundaries', () => {
       });
       expect(findRefreshBtn().textContent).toContain('确认放弃修改并刷新？');
 
-      // Blurring dep input with invalid tokens normalizes value AND surfaces depAdjustedNotes warn hint
+      // Blurring dep input with invalid tokens preserves raw input without silent stripping and blocks dispatch with warn hint
       const depInputs = container.querySelectorAll<HTMLInputElement>('.cc-plan-dep-input');
       const step2DepInput = depInputs[1]!;
       act(() => {
         step2DepInput.focus();
         setInputValue(step2DepInput, '1, invalid, 2, 99');
       });
-      expect(container.textContent).toContain('忽略非数字项：invalid');
+      expect(container.textContent).toContain('编号非法或重复：invalid');
       act(() => {
         step2DepInput.blur();
       });
-      expect(step2DepInput.value).toBe('1');
+      expect(step2DepInput.value).toBe('1, invalid, 2, 99');
+      expect(getApproveBtn().disabled).toBe(true);
       expect(
-        Array.from(container.querySelectorAll('.cc-field-hint.tone-warn')).some((n) =>
-          n.textContent?.includes('失焦已自动清理无效依赖项'),
+        Array.from(container.querySelectorAll('.cc-field-hint')).some((n) =>
+          n.textContent?.includes('编号非法或重复'),
         ),
       ).toBe(true);
 
-      // Also arm approveConfirm, then switch task.id -> arms & depAdjustedNotes must reset
+      // Fix dep input to valid '1' so approveConfirm can arm, then switch task.id -> arms must reset
+      act(() => {
+        setInputValue(step2DepInput, '1');
+      });
       act(() => {
         getApproveBtn().click();
       });
@@ -883,7 +887,11 @@ describe('Round 8 Orchestration Views Boundaries', () => {
           dispatchKeyDown(rejectTa, 'Enter', { ctrlKey: true });
           await flushPromises();
         });
-        expect(rejectSpy).toHaveBeenCalledWith('tsk_rej', '请将测试拆为独立步骤');
+        expect(rejectSpy).toHaveBeenCalledWith(
+          'tsk_rej',
+          '请将测试拆为独立步骤',
+          expect.any(String),
+        );
       } finally {
         act(() => root.unmount());
         if (origPlatform) {

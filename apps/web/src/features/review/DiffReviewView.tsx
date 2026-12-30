@@ -17,6 +17,7 @@ import {
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
+import { clippedDiffCodeStyle, clippedDiffRowStyle, getDiffPreview } from './diffPreviewBudget';
 
 const MAX_DIFF_LINES_INITIAL = 1500;
 
@@ -66,6 +67,23 @@ type SplitDiffPair = {
   left: GitDiffFile['lines'][number] | null;
   right: GitDiffFile['lines'][number] | null;
 };
+
+type DraftAnchor = {
+  filePath: string;
+  lineNumber: number;
+  endLine?: number;
+  side: 'old' | 'new';
+};
+
+function isSameDraftAnchor(a: DraftAnchor | null, b: DraftAnchor | null): boolean {
+  if (!a || !b) return false;
+  return (
+    a.filePath === b.filePath &&
+    a.lineNumber === b.lineNumber &&
+    (a.endLine ?? null) === (b.endLine ?? null) &&
+    a.side === b.side
+  );
+}
 
 function buildSplitDiffRows(lines: GitDiffFile['lines'] | undefined): SplitDiffPair[] {
   const safeLines = Array.isArray(lines) ? lines : [];
@@ -122,7 +140,7 @@ export function DiffReviewView({
   const isCompactTree = useIsMobileTouch(980);
   const [files, setFiles] = useState<GitDiffFile[]>([]);
   const [totals, setTotals] = useState({ add: 0, del: 0 });
-  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [mode, setMode] = useState<'unified' | 'split'>('unified');
   const effectiveMode = isNarrowSplit ? 'unified' : mode;
   const [fileQuery, setFileQuery] = useState('');
@@ -151,7 +169,7 @@ export function DiffReviewView({
   const [prError, setPrError] = useState<string | null>(null);
   const [discardModalOpen, setDiscardModalOpen] = useState(false);
   const [pendingFileSwitch, setPendingFileSwitch] = useState<{
-    idx: number;
+    path: string;
     fromCompactTree: boolean;
   } | null>(null);
   const loadSeqRef = useRef(0);
@@ -162,6 +180,11 @@ export function DiffReviewView({
   const hasLoadedOnceRef = useRef(false);
   hasLoadedOnceRef.current = hasLoadedOnce;
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const draftLineRef = useRef(draftLine);
+  draftLineRef.current = draftLine;
+  const draftTextRef = useRef(draftText);
+  draftTextRef.current = draftText;
+  const draftSaveInFlightRef = useRef(false);
   const mergeConfirm = useConfirmArm(3500);
   const prCloseConfirm = useConfirmArm(3500);
   const draftCancelConfirm = useConfirmArm(3000);
@@ -173,6 +196,7 @@ export function DiffReviewView({
   const draftCardRef = useRef<HTMLDivElement | null>(null);
   const draftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const retainedDraftBarRef = useRef<HTMLDivElement | null>(null);
+  const retainedDraftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const draftGuardBackdropRef = useRef<HTMLDivElement | null>(null);
   const draftGuardCardRef = useRef<HTMLDivElement | null>(null);
   const fileSearchRef = useRef<HTMLInputElement | null>(null);
@@ -295,7 +319,13 @@ export function DiffReviewView({
     try {
       const res = await tasksApi.diff(task.id);
       if (seq !== loadSeqRef.current) return;
-      setFiles(res.files ?? []);
+      const nextFiles = res.files ?? [];
+      setFiles(nextFiles);
+      setSelectedPath((current) => {
+        if (current && nextFiles.some((f) => f.path === current)) return current;
+        if (current && draftLineRef.current?.filePath === current) return current;
+        return nextFiles[0]?.path ?? null;
+      });
       setTotals({ add: res.totalAdditions ?? 0, del: res.totalDeletions ?? 0 });
       setHasLoadedOnce(true);
       setLoadFailed(false);
@@ -331,7 +361,7 @@ export function DiffReviewView({
     setHideNoise(false);
     setViewedFiles({});
     setExpandedLargeFiles({});
-    setSelectedIdx(0);
+    setSelectedPath(null);
     setPendingFileSwitch(null);
     setTreeOpen(false);
     setPrDraftOpen(false);
@@ -342,6 +372,7 @@ export function DiffReviewView({
     setDiscardModalOpen(false);
     mergeConfirm.disarm();
     prCloseConfirm.disarm();
+    draftSaveInFlightRef.current = false;
     clearDraftState();
     void loadDiff();
   }, [task.id]);
@@ -357,16 +388,37 @@ export function DiffReviewView({
   }, [files, hideNoise, fileQuery]);
 
   useEffect(() => {
-    if (selectedIdx >= filteredFiles.length && filteredFiles.length > 0) {
-      setSelectedIdx(0);
-    }
-  }, [filteredFiles.length, selectedIdx]);
-
-  useEffect(() => {
-    if (pendingFileSwitch && pendingFileSwitch.idx >= filteredFiles.length) {
+    if (!pendingFileSwitch) return;
+    if (!files.some((f) => f.path === pendingFileSwitch.path)) {
       setPendingFileSwitch(null);
     }
-  }, [pendingFileSwitch, filteredFiles.length]);
+  }, [pendingFileSwitch, files]);
+
+  const selectedFileInDiff = useMemo(
+    () => (selectedPath ? files.find((f) => f.path === selectedPath) ?? null : null),
+    [files, selectedPath],
+  );
+  const filteredSelectedFile = selectedPath
+    ? filteredFiles.find((f) => f.path === selectedPath) ?? null
+    : null;
+  const draftFileMissing = Boolean(
+    selectedPath && !selectedFileInDiff && hasUnsavedDraft && draftLine?.filePath === selectedPath,
+  );
+  const activeFile = draftFileMissing
+    ? null
+    : filteredSelectedFile ??
+      (hasUnsavedDraft
+        ? (selectedFileInDiff ?? filteredFiles[0] ?? files[0] ?? null)
+        : (filteredFiles[0] ?? null));
+  const activeFilteredIdx = activeFile
+    ? filteredFiles.findIndex((f) => f.path === activeFile.path)
+    : -1;
+
+  useEffect(() => {
+    if (!hasUnsavedDraft && activeFile && selectedPath !== activeFile.path) {
+      setSelectedPath(activeFile.path);
+    }
+  }, [activeFile, hasUnsavedDraft, selectedPath]);
 
   function clearDraftState() {
     setDraftLine(null);
@@ -384,40 +436,65 @@ export function DiffReviewView({
     });
   }
 
-  function requestSelectFile(nextIdx: number, fromCompactTree = false) {
-    if (nextIdx < 0 || nextIdx >= filteredFiles.length) return;
-    if (nextIdx === selectedIdx) {
+  function focusRetainedDraftSoon() {
+    window.requestAnimationFrame(() => {
+      retainedDraftBarRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      retainedDraftTextareaRef.current?.focus();
+    });
+  }
+
+  function requestSelectFile(nextPath: string, fromCompactTree = false) {
+    if (busy) return;
+    const target = files.find((f) => f.path === nextPath);
+    if (!target) return;
+    if (target.path === activeFile?.path) {
+      if (!hasUnsavedDraft && selectedPath !== target.path) setSelectedPath(target.path);
       if (fromCompactTree) setTreeOpen(false);
       return;
     }
     if (!hasUnsavedDraft) {
       if (draftLine !== null) clearDraftState();
-      setSelectedIdx(nextIdx);
+      setSelectedPath(target.path);
       if (fromCompactTree) setTreeOpen(false);
       return;
     }
-    if (filteredFiles[nextIdx]?.path === draftLine?.filePath) {
-      setSelectedIdx(nextIdx);
+    if (target.path === draftLine?.filePath) {
+      setSelectedPath(target.path);
       if (fromCompactTree) setTreeOpen(false);
       focusDraftSoon();
       return;
     }
-    setPendingFileSwitch({ idx: nextIdx, fromCompactTree });
+    setPendingFileSwitch({ path: target.path, fromCompactTree });
+  }
+
+  function requestStepFile(delta: number) {
+    if (filteredFiles.length === 0) return;
+    const currentPos = activeFile
+      ? filteredFiles.findIndex((f) => f.path === activeFile.path)
+      : -1;
+    const nextPos =
+      currentPos < 0
+        ? delta > 0
+          ? 0
+          : filteredFiles.length - 1
+        : (currentPos + delta + filteredFiles.length) % filteredFiles.length;
+    const target = filteredFiles[nextPos];
+    if (target) requestSelectFile(target.path);
   }
 
   function jumpToDraftLine() {
-    if (!draftLine) return;
-    const visibleIdx = filteredFiles.findIndex((f) => f.path === draftLine.filePath);
-    if (visibleIdx >= 0) {
-      if (visibleIdx !== selectedIdx) setSelectedIdx(visibleIdx);
-    } else {
-      const rawIdx = files.findIndex((f) => f.path === draftLine.filePath);
-      if (rawIdx >= 0) {
-        setFileQuery('');
-        if (isNoiseDiffFile(draftLine.filePath)) setHideNoise(false);
-        setSelectedIdx(rawIdx);
-      }
+    if (!draftLine || busy) return;
+    const targetPath = draftLine.filePath;
+    if (!files.some((f) => f.path === targetPath)) {
+      setTreeOpen(false);
+      focusRetainedDraftSoon();
+      return;
     }
+    if (!filteredFiles.some((f) => f.path === targetPath)) {
+      if (fileQuery) setFileQuery('');
+      if (hideNoise && isNoiseDiffFile(targetPath)) setHideNoise(false);
+    }
+    setSelectedPath(targetPath);
     setTreeOpen(false);
     focusDraftSoon();
   }
@@ -468,18 +545,16 @@ export function DiffReviewView({
         }
         if (filteredFiles.length <= 1) return;
         e.preventDefault();
-        const nextIdx =
-          e.key === 'ArrowDown'
-            ? (selectedIdx + 1) % filteredFiles.length
-            : (selectedIdx - 1 + filteredFiles.length) % filteredFiles.length;
-        requestSelectFile(nextIdx);
+        requestStepFile(e.key === 'ArrowDown' ? 1 : -1);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [
     filteredFiles,
-    selectedIdx,
+    activeFile,
+    files,
+    busy,
     hasUnsavedDraft,
     draftLine,
     prDraftOpen,
@@ -488,7 +563,6 @@ export function DiffReviewView({
     isCompactTree,
   ]);
 
-  const activeFile = filteredFiles[selectedIdx] ?? null;
   const viewedCount = useMemo(
     () => files.filter((f) => Boolean(viewedFiles[f.path])).length,
     [files, viewedFiles],
@@ -530,31 +604,62 @@ export function DiffReviewView({
   }, [files, comments]);
 
   async function handleSaveComment(): Promise<boolean> {
-    if (!draftLine || !draftText.trim() || busyRef.current) return false;
+    if (!draftLine || !draftText.trim() || busyRef.current || draftSaveInFlightRef.current) return false;
     const reqTaskId = task.id;
     const seq = ++actionSeqRef.current;
+    const submittedLine: DraftAnchor = { ...draftLine };
+    const submittedRaw = draftText;
+    const submittedText = submittedRaw.trim();
     busyRef.current = true;
+    draftSaveInFlightRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
+    let keptNewerDraft = false;
     try {
       await tasksApi.addComment(reqTaskId, {
-        filePath: draftLine.filePath,
-        lineNumber: draftLine.lineNumber,
-        ...(draftLine.endLine && draftLine.endLine > draftLine.lineNumber
-          ? { endLine: draftLine.endLine }
+        filePath: submittedLine.filePath,
+        lineNumber: submittedLine.lineNumber,
+        ...(submittedLine.endLine && submittedLine.endLine > submittedLine.lineNumber
+          ? { endLine: submittedLine.endLine }
           : {}),
-        side: draftLine.side,
-        body: draftText.trim(),
+        side: submittedLine.side,
+        body: submittedText,
       });
       if (taskIdRef.current !== reqTaskId) return false;
-      clearDraftState();
-      setNotice('已保存行内批注，可继续添加或点击底部「发回批注」打包提交');
+      const currentLine = draftLineRef.current;
+      const currentRaw = draftTextRef.current;
+      if (currentLine && isSameDraftAnchor(currentLine, submittedLine)) {
+        if (currentRaw.trim() === submittedText) {
+          clearDraftState();
+        } else if (submittedRaw && currentRaw.startsWith(submittedRaw)) {
+          const remainder = currentRaw.slice(submittedRaw.length);
+          if (remainder.trim()) {
+            setDraftText(remainder);
+            keptNewerDraft = true;
+          } else {
+            clearDraftState();
+          }
+        } else {
+          keptNewerDraft = true;
+        }
+      } else if (currentLine) {
+        keptNewerDraft = true;
+      }
+      setNotice(
+        keptNewerDraft
+          ? '已保存提交时的批注内容，保存期间补写的文本已保留在草稿中'
+          : '已保存行内批注，可继续添加或点击底部「发回批注」打包提交',
+      );
       try {
         await onRefresh();
       } catch {
         if (taskIdRef.current === reqTaskId) {
-          setNotice('已保存行内批注，但刷新批注列表失败，请稍后点击刷新');
+          setNotice(
+            keptNewerDraft
+              ? '已保存提交时的批注内容，但刷新批注列表失败，请稍后点击刷新'
+              : '已保存行内批注，但刷新批注列表失败，请稍后点击刷新',
+          );
         }
       }
       return true;
@@ -566,6 +671,7 @@ export function DiffReviewView({
     } finally {
       if (actionSeqRef.current === seq) {
         busyRef.current = false;
+        draftSaveInFlightRef.current = false;
         setBusy(false);
       }
     }
@@ -576,7 +682,9 @@ export function DiffReviewView({
     const target = pendingFileSwitch;
     setPendingFileSwitch(null);
     if (discard) clearDraftState();
-    setSelectedIdx(target.idx);
+    if (files.some((f) => f.path === target.path)) {
+      setSelectedPath(target.path);
+    }
     if (target.fromCompactTree) setTreeOpen(false);
   }
 
@@ -586,7 +694,9 @@ export function DiffReviewView({
     const ok = await handleSaveComment();
     setPendingFileSwitch(null);
     if (!ok) return;
-    setSelectedIdx(target.idx);
+    if (files.some((f) => f.path === target.path)) {
+      setSelectedPath(target.path);
+    }
     if (target.fromCompactTree) setTreeOpen(false);
   }
 
@@ -785,7 +895,7 @@ export function DiffReviewView({
     side: 'old' | 'new',
     shiftKey: boolean,
   ) {
-    if (lineNumber <= 0) return;
+    if (lineNumber <= 0 || busy) return;
     if (hasUnsavedDraft && draftLine && draftLine.filePath !== filePath) {
       setError(
         `当前仍保留着 ${draftLine.filePath} 的未保存批注草稿，请先在上方草稿保留条中保存或丢弃后再在当前文件新建批注。`,
@@ -804,6 +914,22 @@ export function DiffReviewView({
         endLine: range.endLine,
         side,
       });
+      return;
+    }
+    if (hasUnsavedDraft && draftLine) {
+      if (
+        draftLine.filePath === filePath &&
+        draftLine.lineNumber === lineNumber &&
+        draftLine.side === side &&
+        !draftLine.endLine
+      ) {
+        focusDraftSoon();
+        return;
+      }
+      setError(
+        `当前在 ${draftLine.filePath}:${formatDraftRangeLabel(draftLine)} 已输入未保存批注，请先保存或取消草稿后再切换批注行，避免草稿错位。`,
+      );
+      focusDraftSoon();
       return;
     }
     setDraftLine({ filePath, lineNumber, side });
@@ -827,6 +953,7 @@ export function DiffReviewView({
   }
 
   function cancelDraftComment() {
+    if (busy) return;
     if (draftText.trim()) {
       draftCancelConfirm.trigger(() => {
         clearDraftState();
@@ -855,6 +982,8 @@ export function DiffReviewView({
         <textarea
           ref={draftTextareaRef}
           autoFocus
+          disabled={busy}
+          aria-busy={busy || undefined}
           className="cc-input"
           style={{ height: 68, padding: 8, resize: 'vertical' }}
           value={draftText}
@@ -904,6 +1033,80 @@ export function DiffReviewView({
     );
   }
 
+  function renderRetainedDraftBar() {
+    if (!hasUnsavedDraft || !draftLine) return null;
+    if (activeFile && draftLine.filePath === activeFile.path) return null;
+    const draftFileExists = files.some((f) => f.path === draftLine.filePath);
+    const rangeStr = formatDraftRangeLabel(draftLine);
+    return (
+      <div ref={retainedDraftBarRef} className="cc-diff-retained-draft-bar" role="status">
+        <div className="cc-diff-retained-draft-info">
+          <span className="cc-diff-retained-draft-title mono">
+            已保留未保存批注草稿 · {draftLine.filePath}:{rangeStr} ({draftLine.side === 'old' ? '旧' : '新'})
+          </span>
+          {!draftFileExists && (
+            <span style={{ fontSize: 11.5, color: 'var(--amber)' }}>
+              原文件已不在当前 Diff 中，仍可在此继续编辑并直接保存。
+            </span>
+          )}
+          <textarea
+            ref={retainedDraftTextareaRef}
+            className="cc-input"
+            aria-label="编辑保留的批注草稿"
+            style={{ minHeight: 52, fontSize: 12, padding: 6, resize: 'vertical', marginTop: 4 }}
+            value={draftText}
+            disabled={busy}
+            aria-busy={busy || undefined}
+            onChange={(e) => {
+              setDraftText(e.target.value);
+              if (draftCancelConfirm.armed) draftCancelConfirm.disarm();
+              if (backConfirm.armed) backConfirm.disarm();
+              if (attachConfirm.armed) attachConfirm.disarm();
+              if (retainedDiscardConfirm.armed) retainedDiscardConfirm.disarm();
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && draftText.trim()) {
+                e.preventDefault();
+                void handleSaveComment();
+              } else if (e.key === 'Escape' && retainedDiscardConfirm.armed) {
+                e.preventDefault();
+                e.stopPropagation();
+                retainedDiscardConfirm.disarm();
+              }
+            }}
+            placeholder={`继续编辑草稿（${formatShortcutForOs('⌘⏎')} 保存）…`}
+          />
+        </div>
+        <div className="cc-diff-retained-draft-actions">
+          <Button type="button" size="sm" disabled={busy} onClick={jumpToDraftLine}>
+            定位到草稿
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            loading={busy}
+            loadingLabel="保存中…"
+            disabled={busy || !draftText.trim()}
+            onClick={() => void handleSaveComment()}
+          >
+            直接保存
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={retainedDiscardConfirm.armed ? 'danger' : 'ghost'}
+            disabled={busy}
+            onClick={() => retainedDiscardConfirm.trigger(clearDraftState)}
+          >
+            {retainedDiscardConfirm.armed ? '确认丢弃？' : '丢弃'}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   const initialLoading = loading && !hasLoadedOnce;
   const isInitialLoadFailed = !loading && loadFailed && !hasLoadedOnce;
   const mergeOrPrDisabledReason = isInitialLoadFailed
@@ -911,8 +1114,9 @@ export function DiffReviewView({
     : files.length === 0
       ? '当前没有未合并代码改动'
       : undefined;
-  const pendingTargetFile =
-    pendingFileSwitch !== null ? (filteredFiles[pendingFileSwitch.idx] ?? null) : null;
+  const pendingTargetFile = pendingFileSwitch
+    ? files.find((f) => f.path === pendingFileSwitch.path) ?? null
+    : null;
 
   return (
     <div ref={rootRef} className="cc-diff-review-root" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, minWidth: 0 }}>
@@ -1012,13 +1216,16 @@ export function DiffReviewView({
           onSecondaryAction={onBack ? handleRequestBack : undefined}
         />
       ) : files.length === 0 ? (
-        <StatePanel
-          variant="empty"
-          title="当前 worktree 无未合并变更"
-          description="Agent 修改代码后将自动显示在此处（支持桌面点击与移动端长按 340ms 行内评论）。"
-          actionLabel="重新检查"
-          onAction={() => void loadDiff()}
-        />
+        <div style={{ display: 'grid', gap: 12, minWidth: 0 }}>
+          <StatePanel
+            variant="empty"
+            title="当前 worktree 无未合并变更"
+            description="Agent 修改代码后将自动显示在此处（支持桌面点击与移动端长按 340ms 行内评论）。"
+            actionLabel="重新检查"
+            onAction={() => void loadDiff()}
+          />
+          {renderRetainedDraftBar()}
+        </div>
       ) : (
         <div className="cc-review-grid">
           {isCompactTree ? (
@@ -1032,7 +1239,10 @@ export function DiffReviewView({
                   {activeFile ? activeFile.path.split('/').pop() || activeFile.path : `变更文件 (${filteredFiles.length})`}
                 </span>
                 <span className="mono" style={{ fontSize: 11, color: 'var(--dim)', flexShrink: 0 }}>
-                  {filteredFiles.length > 0 ? `${selectedIdx + 1}/${filteredFiles.length}` : '0'} · {treeOpen ? '收起' : '切换文件'}
+                  {filteredFiles.length > 0
+                    ? `${activeFilteredIdx >= 0 ? activeFilteredIdx + 1 : '–'}/${filteredFiles.length}`
+                    : '0'}{' '}
+                  · {treeOpen ? '收起' : '切换文件'}
                 </span>
               </summary>
               <div style={{ display: 'grid', gap: 8, marginTop: 10 }}>
@@ -1062,14 +1272,14 @@ export function DiffReviewView({
                       无匹配变更文件
                     </div>
                   ) : (
-                    filteredFiles.map((f, idx) => {
+                    filteredFiles.map((f) => {
                       const isViewed = Boolean(viewedFiles[f.path]);
                       return (
                         <button
                           key={f.path}
                           type="button"
-                          className={`cc-nav-item ${idx === selectedIdx ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
-                          onClick={() => requestSelectFile(idx, true)}
+                          className={`cc-nav-item ${f.path === activeFile?.path ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
+                          onClick={() => requestSelectFile(f.path, true)}
                           style={{ justifyContent: 'space-between', minWidth: 0 }}
                         >
                           <span className="mono" style={{ minWidth: 0, flex: 1, display: 'inline-flex', alignItems: 'center', gap: 5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
@@ -1132,9 +1342,7 @@ export function DiffReviewView({
                       type="button"
                       className="cc-mini-btn"
                       title={`上一文件 (${formatShortcutForOs('⌥↑')})`}
-                      onClick={() =>
-                        requestSelectFile((selectedIdx - 1 + filteredFiles.length) % filteredFiles.length)
-                      }
+                      onClick={() => requestStepFile(-1)}
                     >
                       ↑ 上一
                     </button>
@@ -1142,7 +1350,7 @@ export function DiffReviewView({
                       type="button"
                       className="cc-mini-btn"
                       title={`下一文件 (${formatShortcutForOs('⌥↓')})`}
-                      onClick={() => requestSelectFile((selectedIdx + 1) % filteredFiles.length)}
+                      onClick={() => requestStepFile(1)}
                     >
                       ↓ 下一
                     </button>
@@ -1156,7 +1364,7 @@ export function DiffReviewView({
                   无匹配变更文件
                 </div>
               ) : (
-                filteredFiles.map((f, idx) => {
+                filteredFiles.map((f) => {
                   const isViewed = Boolean(viewedFiles[f.path]);
                   const baseName = f.path.split('/').pop() || f.path;
                   const dirPrefix = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
@@ -1165,8 +1373,8 @@ export function DiffReviewView({
                       key={f.path}
                       type="button"
                       title={f.path}
-                      className={`cc-nav-item ${idx === selectedIdx ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
-                      onClick={() => requestSelectFile(idx)}
+                      className={`cc-nav-item ${f.path === activeFile?.path ? 'active' : ''} ${isViewed ? 'is-viewed-file' : ''}`}
+                      onClick={() => requestSelectFile(f.path)}
                       style={{ justifyContent: 'space-between', alignItems: 'flex-start', minWidth: 0 }}
                     >
                       <span
@@ -1217,10 +1425,13 @@ export function DiffReviewView({
                       const nextVal = !viewedFiles[activeFile.path];
                       setViewedFiles((prev) => ({ ...prev, [activeFile.path]: nextVal }));
                       if (nextVal && filteredFiles.length > 1) {
-                        const nextUnviewed = filteredFiles.findIndex(
-                          (f, i) => i !== selectedIdx && !viewedFiles[f.path],
+                        const currentFilteredIdx = filteredFiles.findIndex(
+                          (f) => f.path === activeFile.path,
                         );
-                        if (nextUnviewed >= 0) requestSelectFile(nextUnviewed);
+                        const nextUnviewed = filteredFiles.find(
+                          (f, i) => i !== currentFilteredIdx && !viewedFiles[f.path],
+                        );
+                        if (nextUnviewed) requestSelectFile(nextUnviewed.path);
                       }
                     }}
                   >
@@ -1232,48 +1443,46 @@ export function DiffReviewView({
               ) : null
             }
           >
-            {hasUnsavedDraft && draftLine && (!activeFile || draftLine.filePath !== activeFile.path) && (
-              <div ref={retainedDraftBarRef} className="cc-diff-retained-draft-bar" role="status">
-                <div className="cc-diff-retained-draft-info">
-                  <span className="cc-diff-retained-draft-title mono">
-                    已保留未保存批注草稿 · {draftLine.filePath}:{formatDraftRangeLabel(draftLine)} (
-                    {draftLine.side === 'old' ? '旧' : '新'})
-                  </span>
-                  <p className="cc-diff-retained-draft-snippet">{draftText.trim()}</p>
-                </div>
-                <div className="cc-diff-retained-draft-actions">
-                  <Button type="button" size="sm" disabled={busy} onClick={jumpToDraftLine}>定位到草稿</Button>
-                  <Button type="button" size="sm" variant="primary" loading={busy} loadingLabel="保存中…" disabled={busy} onClick={() => void handleSaveComment()}>
-                    直接保存
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={retainedDiscardConfirm.armed ? 'danger' : 'ghost'}
-                    disabled={busy}
-                    onClick={() => retainedDiscardConfirm.trigger(clearDraftState)}
-                  >
-                    {retainedDiscardConfirm.armed ? '确认丢弃？' : '丢弃'}
-                  </Button>
-                </div>
-              </div>
-            )}
+            {renderRetainedDraftBar()}
 
-            {!activeFile && filteredFiles.length === 0 && (
+            {!activeFile && (
               <StatePanel
-                variant="filtered-empty"
+                variant={filteredFiles.length === 0 ? 'filtered-empty' : 'empty'}
                 compact
-                title="当前筛选条件下无匹配变更文件"
-                description="可清空文件名搜索词或取消隐藏测试/锁文件以恢复查看。"
-                actionLabel="重置筛选"
-                onAction={() => { setFileQuery(''); setHideNoise(false); }}
+                title={
+                  draftFileMissing
+                    ? '原文件已不在当前 Diff 中'
+                    : filteredFiles.length === 0
+                      ? '当前筛选条件下无匹配变更文件'
+                      : '请选择变更文件'
+                }
+                description={
+                  draftFileMissing
+                    ? '可在上方草稿保留条中继续编辑、直接保存或丢弃草稿；也可从左侧选择其他变更文件。'
+                    : '可清空文件名搜索词或取消隐藏测试/锁文件以恢复查看。'
+                }
+                actionLabel={
+                  draftFileMissing && filteredFiles.length > 0
+                    ? `查看 ${filteredFiles[0]!.path}`
+                    : '重置筛选'
+                }
+                onAction={
+                  draftFileMissing && filteredFiles.length > 0
+                    ? () => requestSelectFile(filteredFiles[0]!.path)
+                    : () => {
+                        setFileQuery('');
+                        setHideNoise(false);
+                      }
+                }
               />
             )}
 
             {activeFile && (() => {
               const rawLines = Array.isArray(activeFile.lines) ? activeFile.lines : [];
-              const isLargeFile = rawLines.length > MAX_DIFF_LINES_INITIAL && !expandedLargeFiles[activeFile.path];
-              const displayLines = isLargeFile ? rawLines.slice(0, MAX_DIFF_LINES_INITIAL) : rawLines;
+              const { lines: displayLines, clippedLine, hiddenLineCount } = getDiffPreview(rawLines, MAX_DIFF_LINES_INITIAL, {
+                expanded: expandedLargeFiles[activeFile.path],
+                split: effectiveMode === 'split',
+              });
               const draftAnchorEnd = draftLine ? (draftLine.endLine ?? draftLine.lineNumber) : 0;
               const isDraftOnActiveFile = Boolean(draftLine && draftLine.filePath === activeFile.path);
               const isDraftVisibleInline =
@@ -1300,6 +1509,20 @@ export function DiffReviewView({
               return (
               <>
               {isDraftOnActiveFile && !isDraftVisibleInline && renderInlineDraftCard()}
+              {(hiddenLineCount > 0 || clippedLine) && (
+                <div style={{ padding: '10px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                    当前预览 {displayLines.length}/{rawLines.length} 行{clippedLine ? '，末行正文已截断' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => setExpandedLargeFiles((prev) => ({ ...prev, [activeFile.path]: true }))}
+                  >
+                    展开完整 Diff
+                  </button>
+                </div>
+              )}
               <div
                 className={`cc-diff-table ${effectiveMode === 'split' ? 'is-split' : ''}`}
                 style={
@@ -1364,6 +1587,7 @@ export function DiffReviewView({
                           {leftLine ? (
                             <div
                               className={`cc-diff-row ${leftLine.kind} ${leftInSelectedRange ? 'v3-diff-row-selected' : ''}`}
+                              style={leftLine === clippedLine ? clippedDiffRowStyle : undefined}
                               onClick={(e) => handleRowClickComment(e, activeFile.path, leftLine.oldLine, 'old')}
                               onTouchStart={(e) => leftLine.oldLine > 0 && startLongPress(e, activeFile.path, leftLine.oldLine, 'old')}
                               onTouchMove={handleLongPressMove}
@@ -1375,7 +1599,7 @@ export function DiffReviewView({
                             >
                               <span className="cc-diff-ln">{leftLine.oldLine || ''}</span>
                               <span className="cc-diff-sig">{leftLine.kind === 'del' ? '−' : ' '}</span>
-                              <span className="cc-diff-code">{leftLine.text}</span>
+                              <span className="cc-diff-code" style={leftLine === clippedLine ? clippedDiffCodeStyle : undefined}>{leftLine.text}</span>
                               {leftLine.oldLine > 0 && (
                                 <button
                                   type="button"
@@ -1413,6 +1637,7 @@ export function DiffReviewView({
                           {rightLine ? (
                             <div
                               className={`cc-diff-row ${rightLine.kind} ${rightInSelectedRange ? 'v3-diff-row-selected' : ''}`}
+                              style={rightLine === clippedLine ? clippedDiffRowStyle : undefined}
                               onClick={(e) => handleRowClickComment(e, activeFile.path, rightLine.newLine, 'new')}
                               onTouchStart={(e) => rightLine.newLine > 0 && startLongPress(e, activeFile.path, rightLine.newLine, 'new')}
                               onTouchMove={handleLongPressMove}
@@ -1424,7 +1649,7 @@ export function DiffReviewView({
                             >
                               <span className="cc-diff-ln">{rightLine.newLine || ''}</span>
                               <span className="cc-diff-sig">{rightLine.kind === 'add' ? '+' : ' '}</span>
-                              <span className="cc-diff-code">{rightLine.text}</span>
+                              <span className="cc-diff-code" style={rightLine === clippedLine ? clippedDiffCodeStyle : undefined}>{rightLine.text}</span>
                               {rightLine.newLine > 0 && (
                                 <button
                                   type="button"
@@ -1487,6 +1712,7 @@ export function DiffReviewView({
                       <Fragment key={i}>
                         <div
                           className={`cc-diff-row ${line.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
+                          style={line === clippedLine ? clippedDiffRowStyle : undefined}
                           onClick={(e) => handleRowClickComment(e, activeFile.path, lineNum, side)}
                           onTouchStart={(e) => lineNum > 0 && startLongPress(e, activeFile.path, lineNum, side)}
                           onTouchMove={handleLongPressMove}
@@ -1507,7 +1733,7 @@ export function DiffReviewView({
                           <span className="cc-diff-sig">
                             {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
                           </span>
-                          <span className="cc-diff-code">{line.text}</span>
+                          <span className="cc-diff-code" style={line === clippedLine ? clippedDiffCodeStyle : undefined}>{line.text}</span>
                           {lineNum > 0 && (
                             <button
                               type="button"
@@ -1541,22 +1767,6 @@ export function DiffReviewView({
                       </Fragment>
                     );
                   })
-                )}
-                {isLargeFile && (
-                  <div style={{ padding: '10px 12px', borderTop: '1px solid var(--hair)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                      文件较大（共 {rawLines.length} 行），当前仅渲染前 {MAX_DIFF_LINES_INITIAL} 行以保持流畅
-                    </span>
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      onClick={() =>
-                        setExpandedLargeFiles((prev) => ({ ...prev, [activeFile.path]: true }))
-                      }
-                    >
-                      展开剩余 {rawLines.length - MAX_DIFF_LINES_INITIAL} 行
-                    </button>
-                  </div>
                 )}
               </div>
               </>

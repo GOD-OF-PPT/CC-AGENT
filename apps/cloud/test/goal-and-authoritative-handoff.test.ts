@@ -334,6 +334,7 @@ describe('Authoritative Handoff Skill, Task Goal Persistence & Reasoning Wire Pr
                 os: 'darwin',
                 arch: 'arm64',
                 version: '0.5.0',
+                lastSeq: 0,
                 clis: [{ kind: 'codex', installed: true, credentialPresent: true }],
               }),
             ),

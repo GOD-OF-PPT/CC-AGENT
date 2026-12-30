@@ -16,9 +16,9 @@ import {
   type ModelChannelItem,
 } from '../../lib/api';
 import { copyTextToClipboard, useBackDismiss } from '../../lib/mobileTouch';
+import { hasVisibleChildPopover, isTopmostModalContainer } from '../../lib/modalLayers';
 import { formatQuotaCountdown } from '../../lib/quotaDisplay';
 import { formatUiError } from '../../lib/uiError';
-import { isTopmostModalContainer } from '../../lib/useModalFocus';
 
 function calcRemainingPctSafe(usedPct: number): number {
   if (!Number.isFinite(usedPct)) return 100;
@@ -26,45 +26,6 @@ function calcRemainingPctSafe(usedPct: number): number {
   if (usedPct >= 100) return 0;
   const roundedUsed = Math.min(99, Math.max(1, Math.round(usedPct)));
   return 100 - roundedUsed;
-}
-
-const STANDALONE_HIGHER_OVERLAY_SELECTOR =
-  '[aria-modal="true"], .v3-modal-backdrop, .v3-shortcuts-backdrop, .v3-jump-backdrop, .v3-approval-sheet-backdrop, .v3-confirm-modal-backdrop, .v3-takeover-backdrop';
-
-function isChannelFormTopmost(el: HTMLElement | null): boolean {
-  if (!el || typeof document === 'undefined') return false;
-  const ownLayer = el.closest('.v3-settings-backdrop, .v3-modal-backdrop, [aria-modal="true"]');
-  if (ownLayer) {
-    if (!isTopmostModalContainer(el)) return false;
-    const foreignModals = Array.from(document.querySelectorAll<HTMLElement>('[aria-modal="true"]')).filter(
-      (node) => {
-        if (node === ownLayer || node.contains(el) || el.contains(node)) return false;
-        const st = window.getComputedStyle(node);
-        return st.display !== 'none' && st.visibility !== 'hidden';
-      },
-    );
-    if (foreignModals.length > 0) {
-      const ownZ = Number.parseInt(window.getComputedStyle(ownLayer).zIndex, 10) || 0;
-      const hasHigher = foreignModals.some((m) => {
-        const z = Number.parseInt(window.getComputedStyle(m).zIndex, 10) || 0;
-        if (z > ownZ) return true;
-        if (z === ownZ) {
-          return Boolean(ownLayer.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING);
-        }
-        return false;
-      });
-      if (hasHigher) return false;
-    }
-    return true;
-  }
-  const openOverlays = Array.from(
-    document.querySelectorAll<HTMLElement>(STANDALONE_HIGHER_OVERLAY_SELECTOR),
-  ).filter((node) => {
-    if (node.contains(el) || el.contains(node)) return false;
-    const st = window.getComputedStyle(node);
-    return st.display !== 'none' && st.visibility !== 'hidden';
-  });
-  return openOverlays.length === 0;
 }
 
 interface HeaderDraftRow extends ChannelHeaderEntry {
@@ -526,7 +487,7 @@ export function ModelChannelsPanel({
   }
 
   function requestCloseForm(): boolean {
-    if (saving || savingRef.current) return false;
+    if (saving || savingRef.current || discardConfirmOpen) return false;
     if (isFormDirty) {
       setDiscardConfirmOpen(true);
       return false;
@@ -542,19 +503,12 @@ export function ModelChannelsPanel({
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key !== 'Escape') return;
+      const form = formCardRef.current;
+      if (!isTopmostModalContainer(form)) return;
       if (hasActiveConfirmArm() || discardConfirmOpen) return;
-      // Yield to nested ConfirmModal, StudioSelect dropdown, or DisabledHint touch tip
-      if (
-        document.querySelector(
-          '.v3-confirm-modal-backdrop, .cc-studio-select-menu, .cc-disabled-touch-tip',
-        )
-      ) {
-        return;
-      }
-      if (!isChannelFormTopmost(formCardRef.current)) return;
+      if (hasVisibleChildPopover({ container: form })) return;
       e.preventDefault();
       e.stopPropagation();
-      if (saving || savingRef.current) return;
       requestCloseForm();
     };
     window.addEventListener('keydown', onKeyCapture, true);
@@ -981,11 +935,21 @@ export function ModelChannelsPanel({
         setNotice(msg);
         onToast?.(msg);
       } else {
-        setError(`渠道「${ch.name}」探测未通过：${res.error || '未知错误'}`);
+        setError(
+          `渠道「${ch.name}」探测未通过：${formatUiError(
+            res.error,
+            '请检查 Base URL、API Key、模型 ID 与网络连通性后重试',
+          )}`,
+        );
       }
       await onChanged();
     } catch (err) {
-      setError(formatUiError(err, '渠道探测请求失败'));
+      setError(
+        `渠道「${ch.name}」探测失败：${formatUiError(
+          err,
+          '请检查网络连接与宿主机在线状态后重试',
+        )}`,
+      );
     } finally {
       setProbingIds((prev) => {
         const next = new Set(prev);
@@ -1006,7 +970,9 @@ export function ModelChannelsPanel({
       onToast?.(msg);
       await onChanged();
     } catch (err) {
-      setError(formatUiError(err, '更新渠道状态失败'));
+      setError(
+        `更新渠道「${ch.name}」状态失败：${formatUiError(err, '请稍后重试或确认宿主机在线')}`,
+      );
     } finally {
       setTogglingIds((prev) => {
         const next = new Set(prev);
@@ -1148,7 +1114,7 @@ export function ModelChannelsPanel({
       closeFormImmediately();
       await onChanged();
     } catch (err) {
-      setError(formatUiError(err, '保存模型渠道失败'));
+      setError(formatUiError(err, '保存模型渠道失败，请检查必填项与网络连接后重试'));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -1448,7 +1414,12 @@ export function ModelChannelsPanel({
                             }
                             await onChanged();
                           } catch (err) {
-                            setError(formatUiError(err, '删除渠道失败'));
+                            setError(
+                              `删除渠道「${ch.name}」失败：${formatUiError(
+                                err,
+                                '请确认宿主机在线与权限后重试',
+                              )}`,
+                            );
                           } finally {
                             setDeletingId((cur) => (cur === ch.id ? null : cur));
                           }

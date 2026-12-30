@@ -5,6 +5,7 @@ import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ApiError,
   learningsApi,
   skillsApi,
   tasksApi,
@@ -16,7 +17,8 @@ import {
   type ThreadQueueItem,
 } from '../../../lib/api';
 import { formatShortcutForOs } from '../../../lib/shortcuts';
-import { Composer } from '../Composer';
+import { Composer, textToAttachment } from '../Composer';
+import { loadQueueEditDraft, persistQueueEditDraft } from './queueEditDraft';
 import { DEFAULT_DRAFT_GOAL_STATE, GoalHudPanel } from './GoalHudPanel';
 import { QueueTray } from './QueueTray';
 import { listThreadStashes, pushThreadStash } from './stashStore';
@@ -30,6 +32,7 @@ const MOCK_HOST: HostItem = {
   arch: 'arm64',
   version: '0.4.25',
   online: true,
+  capabilities: ['session.steer', 'session.steer.native_only'],
   lastSeenAt: NOW_ISO,
   lastAckSeq: 1,
   metrics: {},
@@ -335,7 +338,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangeChips={setChips}
             attachments={[]}
             onChangeAttachments={vi.fn()}
-            queueItems={[q1]}
+            queueItems={[{ ...q1, taskId: task.id }]}
             onUpdateQueueItem={vi.fn(async () => {})}
             onDeleteQueueItem={vi.fn(async () => {})}
             onPromoteQueueItem={vi.fn(async () => {})}
@@ -477,11 +480,12 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
       await act(async () => root600.unmount());
     });
 
-    it('preserves unsent draft into previous thread stash stack when switching threadKey mid-queue-edit', async () => {
+    it('keeps queue edit text and original draft attachments isolated across thread switches', async () => {
       mockViewport(1280, false);
       const taskA = makeTask('t_alpha', 'running');
       const taskB = makeTask('t_beta', 'review');
-      const qA = makeQueueItem('q_alpha_1', 1, '原排队指令 Alpha');
+      const qA = { ...makeQueueItem('q_alpha_1', 1, '原排队指令 Alpha'), taskId: taskA.id, attachmentCount: 2 };
+      const originalAttachment = textToAttachment('原草稿的附件');
       const draftChip: ComposerChipItem = {
         id: 'chip-app',
         kind: 'file',
@@ -525,7 +529,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangePrompt={setPrompt}
             chips={chips}
             onChangeChips={setChips}
-            attachments={[]}
+            attachments={active === 'a' ? [originalAttachment] : []}
             onChangeAttachments={vi.fn()}
             queueItems={active === 'a' ? [qA] : []}
             onUpdateQueueItem={vi.fn(async () => {})}
@@ -552,26 +556,146 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
         root.render(<SwitchHarness />);
       });
 
-      // Enter queue edit mode on thread A (saving unsent draft + chip into preQueueEditDraftRef)
-      const editBtn = container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!;
+      const input = () => container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')!;
+      input().setSelectionRange(1, 4, 'backward');
       await act(async () => {
-        editBtn.click();
+        container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!.click();
       });
-      expect(container.querySelector('.v3-composer-queue-edit-bar')).not.toBeNull();
-
-      // Switch to thread B without cancelling edit -> must preserve unsent draft in thread A's stash stack!
+      expect(input().value).toBe('原排队指令 Alpha');
+      expect(container.textContent).toContain('已有 2 个附件');
+      expect(container.querySelector('.cc-att-remove')).toBeNull();
+      const setNativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
       await act(async () => {
-        switchThread('b');
+        setNativeValue.call(input(), '编辑时写入的文字');
+        input().dispatchEvent(new Event('input', { bubbles: true }));
       });
+      await act(async () => switchThread('b'));
+      expect(input().value).toBe('不能丢失的未发草稿');
+      expect(loadQueueEditDraft('task:t_beta')).toBeNull();
+      expect(loadQueueEditDraft('task:t_alpha')?.prompt).toBe('编辑时写入的文字');
+      expect(listThreadStashes('task:t_alpha')).toHaveLength(0);
 
-      const savedA = listThreadStashes('task:t_alpha');
-      expect(savedA).toHaveLength(1);
-      expect(savedA[0]!.prompt).toBe('不能丢失的未发草稿');
-      expect(savedA[0]!.chips).toEqual([draftChip]);
-      expect(listThreadStashes('task:t_beta')).toHaveLength(0);
-      expect(onNotice).toHaveBeenCalledWith(expect.stringContaining('自动暂存至原会话暂存栈'));
+      await act(async () => switchThread('a'));
+      expect(input().value).toBe('编辑时写入的文字');
+      await act(async () => {
+        input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(container.textContent).toContain('放弃本次修改？');
+      await act(async () => {
+        Array.from(container.querySelectorAll('button')).find((button) => button.textContent === '放弃修改')!.click();
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      });
+      expect(input().value).toBe('不能丢失的未发草稿');
+      expect(container.querySelector('.cc-att-remove')).not.toBeNull();
+      expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 4, 'backward']);
+      expect(loadQueueEditDraft('task:t_alpha')).toBeNull();
+      persistQueueEditDraft('task:t_alpha', null);
 
       await act(async () => root.unmount());
+    });
+
+    it.each([
+      { label: 'later text and reference change', newText: '最后一次修改', leavesQueue: false },
+      { label: 'reference-only change', newText: '先提交的内容', leavesQueue: false },
+      { label: 'item leaves the queue', newText: '离队前又补了两句', leavesQueue: true },
+    ])('keeps a newer editor draft after an unconfirmed save with $label', async ({ newText, leavesQueue }) => {
+      mockViewport(1280, false);
+      const task = makeTask(`t_save_receipt_${leavesQueue ? 'left' : newText.length}`);
+      const key = `task:${task.id}`;
+      const other = makeTask('t_save_receipt_other');
+      const oldRef: ComposerChipItem = { id: 'original-ref', kind: 'file', label: '排队原引用', value: 'queue.md' };
+      const originalRef: ComposerChipItem = { id: 'draft-ref', kind: 'file', label: '原草稿引用', value: 'draft.md' };
+      const attachment = textToAttachment('与队列修改无关的原附件');
+      const item = { ...makeQueueItem('q_lost_save_receipt', 1, '队列原文'), taskId: task.id, chips: [oldRef] };
+      let serverQueue: ThreadQueueItem[] = [item];
+      let submittedChips: ComposerChipItem[] | undefined;
+      const save = vi.fn(async (_itemId: string, prompt: string, chips?: ComposerChipItem[]) => {
+        submittedChips = chips;
+        serverQueue = [{ ...item, prompt, chips }];
+        throw new ApiError(504, '储存成功后的回执丢失');
+      });
+      let move!: (ownThread: boolean) => void;
+      let remount!: () => void;
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      function Harness() {
+        const [own, setOwn] = useState(true);
+        const [mount, setMount] = useState(0);
+        const [rows, setRows] = useState<ThreadQueueItem[]>([item]);
+        move = setOwn;
+        remount = () => setMount((previous) => previous + 1);
+        const activeTask = own ? task : other;
+        return <Composer
+          key={mount} composerMode="task" threadKey={`task:${activeTask.id}`}
+          activeTask={activeTask} activeTaskPriorHarnesses={[]} activeHost={MOCK_HOST}
+          activeProjectId="prj_1" modelCatalogs={[]} currentHarness="codex" currentModel="gpt-5.4"
+          currentEffort="high" currentPerm="auto_in_worktree" draftMode="worktree"
+          onChangeDraftHarness={vi.fn()} onChangeModel={vi.fn()} onChangeEffort={vi.fn()}
+          onChangePerm={vi.fn()} onChangeDraftMode={vi.fn()}
+          prompt={own ? '独立原草稿' : '另一个会话的草稿'} chips={own ? [originalRef] : []}
+          attachments={own ? [attachment] : []} onChangePrompt={vi.fn()} onChangeChips={vi.fn()}
+          onChangeAttachments={vi.fn()} queueItems={own ? rows : []}
+          onRefreshQueue={async () => { setRows(serverQueue); return serverQueue; }}
+          onUpdateQueueItem={save} onDeleteQueueItem={vi.fn()} onPromoteQueueItem={vi.fn()}
+          onResumeQueue={vi.fn()} workspaceFiles={[]} recentTasks={[task, other]}
+          busy={false} canCreateNew onSubmit={vi.fn()} onImmediateSwitchHarness={vi.fn()}
+          onInterrupt={vi.fn()} onOpenDiff={vi.fn()} onOpenSwitchStrip={vi.fn()}
+          onZoomImage={vi.fn()} onError={vi.fn()} onNotice={vi.fn()}
+        />;
+      }
+
+      const button = (label: string) => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+      const textButton = (label: string) => Array.from(container.querySelectorAll('button')).find((node) => node.textContent?.trim() === label)!;
+      const input = () => container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')!;
+      const write = async (value: string) => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        await act(async () => {
+          setValue.call(input(), value);
+          input().dispatchEvent(new Event('input', { bubbles: true }));
+        });
+      };
+      try {
+        await act(async () => root.render(<Harness />));
+        await act(async () => button('编辑第 1 条排队指令').click());
+        await write('先提交的内容');
+        await act(async () => button('保存排队指令修改').click());
+        expect(submittedChips).toEqual([oldRef]);
+        expect(serverQueue[0]?.prompt).toBe('先提交的内容');
+        expect(input().readOnly).toBe(false);
+        await write(newText);
+        await act(async () => button('移除引用 排队原引用').click());
+        if (leavesQueue) serverQueue = [];
+        await act(async () => textButton('查询队列').click());
+        expect(input().value).toBe(newText);
+        expect(loadQueueEditDraft(key)).toMatchObject({
+          prompt: newText, chips: [], pendingSave: undefined,
+          ...(!leavesQueue ? { baseline: { prompt: '先提交的内容', chips: [oldRef] } } : {}),
+        });
+        expect(container.querySelector('.cc-att-remove')).toBeNull();
+        expect(JSON.parse(sessionStorage.getItem(`cc_queue_edit:${key}`)!).prompt).toBe(newText);
+
+        await act(async () => move(false));
+        expect(input().value).toBe('另一个会话的草稿');
+        await act(async () => move(true));
+        expect(input().value).toBe(newText);
+        await act(async () => remount());
+        expect(input().value).toBe(newText);
+        if (leavesQueue) {
+          await act(async () => textButton('返回原草稿').click());
+        } else {
+          await act(async () => button('取消编辑排队消息').click());
+          await act(async () => textButton('放弃修改').click());
+        }
+        expect(input().value).toBe('独立原草稿');
+        expect(container.querySelector('.cc-att-remove')).not.toBeNull();
+        expect(button('移除引用 原草稿引用')).not.toBeNull();
+      } finally {
+        await act(async () => root.unmount());
+        persistQueueEditDraft(key, null);
+        container.remove();
+      }
     });
 
     it('renders OS-adaptive Ctrl+ shortcuts on Windows/Linux and exposes QuickPicker role="option" while clearing stale quickPickerFeedback on reopen', async () => {
@@ -639,7 +763,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangeChips={vi.fn()}
             attachments={[]}
             onChangeAttachments={vi.fn()}
-            queueItems={[q1]}
+            queueItems={[{ ...q1, taskId: task.id }]}
             onDeleteQueueItem={vi.fn(async () => {})}
             onPromoteQueueItem={vi.fn(async () => {})}
             onResumeQueue={vi.fn(async () => {})}
@@ -876,7 +1000,7 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
             onChangeChips={setChips}
             attachments={[]}
             onChangeAttachments={vi.fn()}
-            queueItems={[q1]}
+            queueItems={[{ ...q1, taskId: task.id }]}
             onUpdateQueueItem={vi.fn(async () => {})}
             onDeleteQueueItem={vi.fn(async () => {})}
             onPromoteQueueItem={vi.fn(async () => {})}
@@ -901,12 +1025,28 @@ describe('Round 2 — Composer, QueueTray, GoalHudPanel & CSS Boundaries', () =>
         root.render(<MobileHarness />);
       });
 
-      const bar = () => container.querySelector<HTMLDivElement>('.cc-composer-bar')!;
+      const bar = () => container.querySelector<HTMLDivElement>('.cc-composer-bar:not(.cc-composer-parameters)')!;
 
       // 1. Running with draft -> .is-running-draft-bar
       expect(bar().classList.contains('is-running-draft-bar')).toBe(true);
       expect(bar().classList.contains('is-editing-queue-bar')).toBe(false);
       expect(bar().classList.contains('is-dictating-bar')).toBe(false);
+
+      const quickCommands = bar().querySelector<HTMLButtonElement>(
+        'button[aria-label="打开内置功能与技能面板"]',
+      )!;
+      expect(quickCommands).not.toBeNull();
+      await act(async () => quickCommands.click());
+      expect(document.querySelector('.cc-quick-picker-sheet')).not.toBeNull();
+      expect(container.querySelector('textarea.cc-composer-input')?.getAttribute('placeholder'))
+        .toBe('AI 运行中：输入后续指令…');
+      expect(container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')?.value)
+        .toBe('运行中的移动端草稿');
+      await act(async () => {
+        document.querySelector<HTMLButtonElement>(
+          '.cc-quick-picker-sheet button[aria-label="关闭技能与命令面板"]',
+        )!.click();
+      });
 
       // 2. Expand mobile collapsed QueueTray and edit item -> .is-editing-queue-bar
       await act(async () => {

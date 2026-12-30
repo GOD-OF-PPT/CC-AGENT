@@ -2,13 +2,42 @@ import { describe, expect, it } from 'vitest';
 import {
   CC_AGENT_DEFAULT_FORBIDDEN_PATTERNS,
   evaluateDeclarativeLearningChecks,
+  changedDiffPaths,
   evaluateGate2Invariants,
+  snapshotDiffHashes,
   evaluateTestTamperGuard,
   isSafeRegexPattern,
 } from '../src/learning/gateInvariants.js';
 import { isTestFilePath } from '../src/learning/projectOptimizer.js';
 
 describe('S-2 & S-5: Gate 2 Invariants, protect-tests Guard, and Declarative Learning Checks', () => {
+  it('rejects restoring an approved production edit to HEAD while leaving other edits intact', () => {
+    const a = { path: 'src/a.ts', patch: '+fixA' };
+    const b = { path: 'src/b.ts', patch: '+fixB' };
+    const approved = snapshotDiffHashes([a, b]);
+    const tested = [{ path: 'src/a.test.ts', patch: '+expect(a).toBe(true)' }, b];
+    const mutations = changedDiffPaths(approved, snapshotDiffHashes(tested))
+      .filter((path) => !isTestFilePath(path));
+    expect(mutations).toEqual([a.path]);
+    const result = evaluateGate2Invariants({
+      diffFiles: tested,
+      touchedPaths: tested.map((file) => file.path),
+      coChangePairs: [],
+      forbiddenPatterns: [],
+      needsVisibleUiGuard: false,
+      productionUiFiles: [],
+      testerMutatedProdFiles: mutations,
+      isTestFn: isTestFilePath,
+      enableProtectTests: true,
+    });
+    expect(result.passed).toBe(false);
+    expect(result.violations.join(' ')).toContain(a.path);
+    expect(changedDiffPaths(approved, snapshotDiffHashes([b, a]))).toEqual([]);
+    expect(changedDiffPaths(approved, snapshotDiffHashes([
+      { ...a, patch: '+changed' }, b, { path: 'src/c.ts', patch: '+new' },
+    ]))).toEqual([a.path, 'src/c.ts']);
+  });
+
   it('blocks deleting an existing test file, adding .skip/.only/t.Skip, or net-removing assertions while allowing additive tests', () => {
     // 1. Newly added test file must NEVER be flagged
     const addedNewTest = evaluateTestTamperGuard(

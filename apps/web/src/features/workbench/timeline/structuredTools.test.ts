@@ -5,6 +5,7 @@ import {
   extractStructuredTool,
   formatCodexAsyncQuestionReply,
   parseCodexQuestionReplyDisplay,
+  redactQuestionDecisionNoteForLocal,
 } from './structuredTools';
 
 describe('Stage 6 structuredTools: v0.3.1 canonical & legacy v0.1.0 fallback parsing', () => {
@@ -250,6 +251,97 @@ Codex 强制的可写边界只能是整个大脑实例临时目录。方案让�
     expect(claudeQuestions![0]!.multiSelect).toBe(true);
   });
 
+  const businessQuestions = [{ id: 'q1', question: 'Which data set?', options: ['A', 'B'] }];
+  const survey = { questions: businessQuestions };
+  it.each<[string, Record<string, unknown>]>([
+    ['canonical payload', { toolName: 'run_command', ...survey }],
+    ['Claude input', { tool: 'Bash', input: survey }],
+    ['named ACP rawInput', { params: { toolCall: { name: 'run_command', rawInput: survey } } }],
+    ['ACP execute kind', { params: { toolCall: { kind: 'execute', rawInput: survey } } }],
+    ['ACP args', { toolCall: { toolName: 'process_survey', args: survey } }],
+    ['ACP update', { update: { name: 'run_command', rawInput: survey } }],
+  ])('ignores business questions in %s', (_, payload) => {
+    expect(extractQuestionsFromApproval(payload)).toBeNull();
+    expect(extractStructuredTool(payload, null).kind).toBeNull();
+  });
+
+  it('checks the canonical tool identity before using top-level or nested questions', () => {
+    const rawInput = { questions: businessQuestions };
+    const extracted = extractStructuredTool({ params: { toolCall: { rawInput } } }, {
+      toolName: 'run_command',
+      category: 'command',
+      summary: 'Process a survey',
+      questions: [{ question: 'Which data set?', options: [{ label: 'A' }] }],
+    });
+    expect(extracted.kind).toBeNull();
+  });
+
+  it('extracts a credible unnamed ACP question and masks its answer using nested input flags', () => {
+    const rawQuestion = { id: 'q1', question: 'Enter a private value', sensitive: true };
+    const call = { kind: 'other', title: 'Configuration prompt', rawInput: { questions: [rawQuestion] } };
+    const approval = extractQuestionsFromApproval({ params: { toolCall: call } });
+    expect(approval).toEqual([{ id: 'q1', question: rawQuestion.question, isSecret: true, options: [] }]);
+
+    const tool = extractStructuredTool({ update: call }, {
+      toolName: call.title,
+      category: 'other',
+      summary: call.title,
+      questions: [{ id: 'q1', question: rawQuestion.question, options: [] }],
+      questionAnswers: [{ questionItemId: 'q1', answer: 'synthetic-answer-44' }],
+    });
+    expect(tool).toMatchObject({
+      kind: 'question',
+      questions: [{ id: 'q1', isSecret: true }],
+      resolvedAnswers: [{ questionItemId: 'q1', answer: '••••••', isSecret: true }],
+    });
+    const malformed = { toolCall: { rawInput: { questions: [{ question: {} }] } } };
+    expect(extractQuestionsFromApproval({ params: malformed })).toBeNull();
+  });
+
+  it('retains async delivery and secrecy on a named question inside an ACP execution envelope', () => {
+    const payload = {
+      method: 'session/request_permission',
+      params: {
+        toolCall: {
+          name: 'request_user_input_async',
+          kind: 'execute',
+          rawInput: { questions: [{ title: 'Enter a private value', is_secret: true, options: null }] },
+        },
+      },
+    };
+    expect(extractStructuredTool(payload, null)).toMatchObject({
+      kind: 'question',
+      questionDelivery: 'async',
+      questions: [{ question: 'Enter a private value', isSecret: true, options: [] }],
+    });
+  });
+
+  it('carries original sensitivity through normalized results and identifies duplicate prompts by ID', () => {
+    const marker = 'synthetic-canonical-44';
+    const questions = [
+      { id: 's', question: '同题', options: [] },
+      { id: 'p', question: '同题', options: [] },
+    ];
+    const tool = extractStructuredTool(
+      { input: { questions: [questions[1], { ...questions[0], isSecret: false, sensitive: true }] } },
+      {
+        toolName: 'request_user_input',
+        category: 'question',
+        summary: '确认',
+        questions,
+        questionAnswers: [
+          { questionItemId: 'p', question: '同题', answer: '公开' },
+          { questionItemId: 's', question: '同题', answer: marker },
+          { question: '同题', answer: marker },
+        ],
+      },
+    );
+    expect(tool.questions?.[0]?.isSecret).toBe(true);
+    expect(tool.resolvedAnswers?.map((a) => a.answer)).toEqual(['公开', '••••••', '••••••']);
+    expect(JSON.stringify(tool)).not.toContain(marker);
+    expect(questions[0]).not.toHaveProperty('isSecret');
+  });
+
   it('extracts Codex async title/options/isOther/isSecret/questionDelivery/questionAnswers and round-trips XML replies', () => {
     const asyncTool = extractStructuredTool(
       {},
@@ -300,5 +392,82 @@ Codex 强制的可写边界只能是整个大脑实例临时目录。方案让�
     expect(parsed?.callIds).toEqual(['call_async_99']);
     expect(parsed?.answers).toHaveLength(2);
     expect(parsed?.displayText).toContain('确认 v1');
+  });
+
+  it('preserves isSecret in Codex async replies and masks sensitive answers even without the original question card', () => {
+    const questions = [
+      { id: '["request_user_input_async","call_sec",0]', question: '确认发布窗口', options: [] },
+      {
+        id: '["request_user_input_async","call_sec",1]',
+        header: '密钥',
+        question: '输入发布 Token',
+        isSecret: true,
+        options: [],
+      },
+    ];
+    const rawXml = formatCodexAsyncQuestionReply('call_sec', questions, [
+      { index: 0, question: questions[0]!.question, answers: ['今晚'] },
+      { index: 1, question: questions[1]!.question, answers: ['tok-super-secret-9'], isSecret: true },
+    ]);
+    expect(rawXml).toContain('tok-super-secret-9');
+    expect(rawXml).toContain('"isSecret":true');
+    const parsedRaw = parseCodexQuestionReplyDisplay(rawXml);
+    expect(parsedRaw?.answers[1]).toMatchObject({ answer: '••••••', isSecret: true });
+    expect(parsedRaw?.displayText).toContain('••••••');
+    expect(parsedRaw?.displayText).not.toContain('tok-super-secret-9');
+
+    const visibleXml = formatCodexAsyncQuestionReply(
+      'call_sec',
+      questions,
+      [
+        { index: 0, question: questions[0]!.question, answers: ['今晚'] },
+        { index: 1, question: questions[1]!.question, answers: ['tok-super-secret-9'], isSecret: true },
+      ],
+      { redactSecrets: true },
+    );
+    expect(visibleXml).not.toContain('tok-super-secret-9');
+    expect(visibleXml).toContain('••••••');
+    expect(visibleXml).toContain('今晚');
+    expect(visibleXml).toContain('"isSecret":true');
+  });
+
+  it('redacts secret question decision notes locally for immediate approval convergence', () => {
+    const rawInput = {
+      questions: [
+        { id: 'q_env', question: '发布环境', options: [{ label: 'Staging' }] },
+        { id: 'q_sec', header: '密钥', question: '输入 Token', isSecret: true, options: [] },
+      ],
+    };
+    const note = JSON.stringify({
+      answers: { 发布环境: 'Staging', 输入Token: 'tok-local-secret' },
+      answersById: { q_env: ['Staging'], q_sec: ['tok-local-secret'] },
+      answersByIndex: [
+        { index: 0, id: 'q_env', question: '发布环境', answers: ['Staging'] },
+        { index: 1, id: 'q_sec', question: '输入 Token', answers: ['tok-local-secret'], isSecret: true },
+      ],
+      summary: '发布环境：Staging；输入 Token：tok-local-secret',
+    });
+    const redacted = redactQuestionDecisionNoteForLocal(note, rawInput);
+    expect(redacted).toBeTruthy();
+    expect(redacted).not.toContain('tok-local-secret');
+    expect(redacted).toContain('••••••');
+    expect(redacted).toContain('Staging');
+    // Non-user-question / non-secret notes stay intact
+    expect(redactQuestionDecisionNoteForLocal('等待确认', { questions: [{ question: '普通提问' }] })).toBe(
+      '等待确认',
+    );
+    // Secret flags inside the note itself still redact even when rawInputJson omits question metadata
+    const selfDescribing = redactQuestionDecisionNoteForLocal(
+      JSON.stringify({
+        answersByIndex: [
+          { index: 0, question: '输入密钥', answers: ['tok-self-desc'], isSecret: true },
+        ],
+        answers: { 输入密钥: 'tok-self-desc' },
+        summary: '输入密钥: tok-self-desc',
+      }),
+      {},
+    );
+    expect(selfDescribing).not.toContain('tok-self-desc');
+    expect(selfDescribing).toContain('••••••');
   });
 });

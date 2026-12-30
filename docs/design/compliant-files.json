@@ -17,6 +17,37 @@
     },
     {
       "path": "apps/web/src/dev/fixtures/selfopt/SelfOptimizeAB.fixtures.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/self-optimize-workspace.css",
+      "maxImportant": 1
+    },
+    {
+      "path": "apps/web/src/features/automations/FeatureTreePipelinePanels.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptimizeWorkspace.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptActionInbox.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptTreeAndBacklog.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptFindingSheet.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptPipelineAndHistory.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptPolicyAndModels.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptProjectLearnings.tsx"
+    },
+    {
+      "path": "apps/web/src/features/automations/selfopt/SelfOptOnboardingCard.tsx"
     }
   ]
 }

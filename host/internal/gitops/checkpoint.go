@@ -17,7 +17,13 @@ import (
 const checkpointRefPrefix = "refs/cc-agent/checkpoints/"
 
 func runGitWithEnv(dir string, extraEnv []string, args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+	out, err := runGitRaw(dir, extraEnv, args...)
+	return strings.TrimSpace(out), err
+}
+
+// Preserve path bytes, NUL separators and trailing patch context.
+func runGitRaw(dir string, extraEnv []string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-c", "core.quotepath=false"}, args...)...)
 	cmd.Dir = dir
 	env := append([]string{}, os.Environ()...)
 	env = append(env,
@@ -39,70 +45,64 @@ func runGitWithEnv(dir string, extraEnv []string, args ...string) (string, error
 		if msg == "" {
 			msg = err.Error()
 		}
-		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+		return "", fmt.Errorf("git %s: %s", args[0], msg)
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.String(), nil
 }
 
-// snapshotWorkingTree captures the full tracked + untracked non-ignored working tree into a Git tree SHA
-// using an isolated temporary GIT_INDEX_FILE, guaranteeing ZERO mutations to HEAD or user `.git/index`.
+func gitPaths(dir string, args ...string) ([]string, error) {
+	return gitPathsWithEnv(dir, nil, args...)
+}
+
+func gitPathsWithEnv(dir string, env []string, args ...string) ([]string, error) {
+	raw, err := runGitRaw(dir, env, append([]string{args[0], "-z"}, args[1:]...)...)
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	if !strings.HasSuffix(raw, "\x00") {
+		return nil, fmt.Errorf("git %s: incomplete NUL-delimited output", args[0])
+	}
+	return strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00"), nil
+}
+
+// snapshotWorkingTree uses an isolated index and leaves HEAD and the user's index untouched.
 func snapshotWorkingTree(absWT string) (treeSha string, baseCommit string, clean bool, err error) {
-	_ = EnsureAgentsExclude(absWT)
-
-	baseCommit, _ = runGit(absWT, "rev-parse", "--verify", "HEAD")
-	headTree := ""
-	if baseCommit != "" {
-		headTree, _ = runGit(absWT, "rev-parse", "--verify", "HEAD^{tree}")
+	baseCommit, err = runGit(absWT, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return "", "", false, err
 	}
-
-	statusOut, statusErr := runGit(absWT, "status", "--porcelain")
-	if statusErr == nil && headTree != "" {
-		dirty := false
-		for _, ln := range strings.Split(statusOut, "\n") {
-			trimmed := strings.TrimSpace(ln)
-			if trimmed == "" {
-				continue
-			}
-			// Porcelain format: XY <path>
-			pathPart := trimmed
-			if len(ln) > 3 {
-				pathPart = strings.TrimSpace(ln[3:])
-			}
-			if strings.HasPrefix(pathPart, ".agents/task/") || pathPart == ".agents/task" {
-				continue
-			}
-			dirty = true
-			break
-		}
-		if !dirty {
-			return headTree, baseCommit, true, nil
-		}
+	if err := EnsureAgentsExclude(absWT); err != nil {
+		return "", baseCommit, false, err
 	}
-
+	headTree, err := runGit(absWT, "rev-parse", "--verify", baseCommit+"^{tree}")
+	if err != nil {
+		return "", baseCommit, false, err
+	}
 	tmpDir, err := os.MkdirTemp("", "cc-ckpt-*")
 	if err != nil {
 		return "", baseCommit, false, fmt.Errorf("create temp index dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	tmpIndex := filepath.Join(tmpDir, "index")
-	env := []string{"GIT_INDEX_FILE=" + tmpIndex}
-
-	if baseCommit != "" {
-		if _, err := runGitWithEnv(absWT, env, "read-tree", "HEAD"); err != nil {
-			return "", baseCommit, false, err
-		}
-	}
-	if _, err := runGitWithEnv(absWT, env, "add", "-A", "--", "."); err != nil {
+	defer os.RemoveAll(tmpDir)
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmpDir, "index")}
+	if _, err := runGitWithEnv(absWT, env, "read-tree", headTree); err != nil {
 		return "", baseCommit, false, err
 	}
-	_, _ = runGitWithEnv(absWT, env, "rm", "-r", "--cached", "--ignore-unmatch", ".agents/task")
-
-	treeSha, err = runGitWithEnv(absWT, env, "write-tree")
+	// A tracked handoff must be removed even on a clean HEAD.
+	if _, err := runGitWithEnv(absWT, env, "rm", "-rf", "--cached", "--ignore-unmatch", "--", ":(top,icase).agents/task"); err != nil {
+		return "", baseCommit, false, err
+	}
+	// Enumerate the temporary index after removing tracked handoffs. Passing an
+	// ignored directory as an explicit pathspec makes git add fail.
+	current, err := gitPathsWithEnv(absWT, env, "ls-files", "-co", "--exclude-standard")
 	if err != nil {
 		return "", baseCommit, false, err
 	}
-	return treeSha, baseCommit, false, nil
+	spec := guardedPathspec(absWT, current)
+	if _, err := runGitWithEnv(absWT, env, append([]string{"add", "-A"}, spec...)...); err != nil {
+		return "", baseCommit, false, err
+	}
+	treeSha, err = runGitWithEnv(absWT, env, "write-tree")
+	return treeSha, baseCommit, treeSha == headTree, err
 }
 
 func checkpointRefName(taskID string, turnSeq int64) string {
@@ -112,15 +112,9 @@ func checkpointRefName(taskID string, turnSeq int64) string {
 // CaptureCheckpoint writes a hidden Git ref `refs/cc-agent/checkpoints/<taskId>/<turnSeq>`
 // without touching the user's current branch, HEAD, or staging index.
 func CaptureCheckpoint(worktreePath, taskID string, turnSeq int64, label string) (*protocol.GitCheckpointSnapshot, error) {
-	if strings.TrimSpace(worktreePath) == "" {
-		return nil, errors.New("worktreePath is required")
-	}
-	absWT, err := filepath.Abs(worktreePath)
+	absWT, err := gitWorktreeRoot(worktreePath)
 	if err != nil {
 		return nil, err
-	}
-	if _, err := runGit(absWT, "rev-parse", "--is-inside-work-tree"); err != nil {
-		return nil, fmt.Errorf("not a git repository: %w", err)
 	}
 
 	treeSha, baseCommit, clean, err := snapshotWorkingTree(absWT)
@@ -140,55 +134,61 @@ func CaptureCheckpoint(worktreePath, taskID string, turnSeq int64, label string)
 			}
 		}
 	}
-	if prevTree == "" && baseCommit != "" {
-		prevTree, _ = runGit(absWT, "rev-parse", "--verify", "HEAD^{tree}")
+	if prevTree == "" {
+		prevTree, err = runGit(absWT, "rev-parse", "--verify", baseCommit+"^{tree}")
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// Detect files modified exclusively by external pull/merge between prevBaseCommit and baseCommit
+	// Only paths changed upstream and still identical to the new HEAD are external.
 	externalSet := map[string]bool{}
-	if prevBaseCommit != "" && baseCommit != "" && prevBaseCommit != baseCommit {
-		if extOut, err := runGit(absWT, "diff", "--name-only", prevBaseCommit, baseCommit); err == nil {
-			for _, p := range strings.Split(extOut, "\n") {
-				p = strings.TrimSpace(p)
-				if p != "" {
-					externalSet[p] = true
-				}
-			}
+	if prevBaseCommit != baseCommit {
+		external, err := gitPaths(absWT, "diff", "--name-only", "--no-renames", prevBaseCommit, baseCommit)
+		if err != nil {
+			return nil, err
+		}
+		for _, rel := range external {
+			externalSet[rel] = true
+		}
+		local, err := gitPaths(absWT, "diff", "--name-only", "--no-renames", baseCommit, treeSha)
+		if err != nil {
+			return nil, err
+		}
+		for _, rel := range local {
+			delete(externalSet, rel)
 		}
 	}
 
 	authoredFiles := []string{}
 	var totalAdd, totalDel int64
-	if prevTree != "" && prevTree != treeSha {
-		numstat, _ := runGit(absWT, "diff", "--numstat", prevTree, treeSha)
-		for _, line := range strings.Split(numstat, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
+	if prevTree != treeSha {
+		records, err := gitPaths(absWT, "diff", "--numstat", "--no-textconv", "--no-ext-diff", prevTree, treeSha)
+		if err != nil {
+			return nil, err
+		}
+		for i := 0; i < len(records); i++ {
+			parts := strings.SplitN(records[i], "\t", 3)
+			if len(parts) != 3 {
+				return nil, errors.New("invalid git diff --numstat record")
 			}
-			parts := strings.Split(line, "\t")
-			if len(parts) < 3 {
-				continue
-			}
-			relPath := filepath.ToSlash(strings.TrimSpace(parts[len(parts)-1]))
-			if relPath == "" || strings.HasPrefix(relPath, ".agents/task/") {
-				continue
-			}
-			// Exclude files whose working tree content matches the external pull/merge commit untouched
-			if externalSet[relPath] {
-				treeBlob, err1 := runGit(absWT, "rev-parse", "--verify", treeSha+":"+relPath)
-				headBlob, err2 := runGit(absWT, "rev-parse", "--verify", baseCommit+":"+relPath)
-				if (err1 == nil && err2 == nil && treeBlob == headBlob) || (err1 != nil && err2 != nil) {
-					continue
+			rel := parts[2]
+			// A rename/copy has an empty path followed by separate source and destination records.
+			if rel == "" {
+				if i+2 >= len(records) {
+					return nil, errors.New("incomplete git diff --numstat rename")
 				}
+				i += 2
+				rel = records[i]
 			}
-			authoredFiles = append(authoredFiles, relPath)
-			if a, err := strconv.ParseInt(parts[0], 10, 64); err == nil {
-				totalAdd += a
+			if externalSet[rel] || protectedPath(rel) {
+				continue
 			}
-			if d, err := strconv.ParseInt(parts[1], 10, 64); err == nil {
-				totalDel += d
-			}
+			authoredFiles = append(authoredFiles, rel)
+			a, _ := strconv.ParseInt(parts[0], 10, 64)
+			d, _ := strconv.ParseInt(parts[1], 10, 64)
+			totalAdd += a
+			totalDel += d
 		}
 	}
 	sort.Strings(authoredFiles)
@@ -198,10 +198,7 @@ func CaptureCheckpoint(worktreePath, taskID string, turnSeq int64, label string)
 		msg += " (" + strings.TrimSpace(label) + ")"
 	}
 
-	commitArgs := []string{"commit-tree", treeSha, "-m", msg}
-	if baseCommit != "" {
-		commitArgs = append(commitArgs, "-p", baseCommit)
-	}
+	commitArgs := []string{"commit-tree", treeSha, "-m", msg, "-p", baseCommit}
 	commitSha, err := runGitWithEnv(absWT, nil, commitArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("commit-tree checkpoint: %w", err)
@@ -231,7 +228,7 @@ func DiffCheckpoint(worktreePath, fromRef, toRef string) (*DiffResult, error) {
 	if strings.TrimSpace(worktreePath) == "" || strings.TrimSpace(fromRef) == "" {
 		return nil, errors.New("worktreePath and fromRef are required")
 	}
-	absWT, err := filepath.Abs(worktreePath)
+	absWT, err := gitWorktreeRoot(worktreePath)
 	if err != nil {
 		return nil, err
 	}
@@ -260,28 +257,38 @@ func DiffCheckpoint(worktreePath, fromRef, toRef string) (*DiffResult, error) {
 		return &DiffResult{Files: []protocol.GitDiffFile{}, TotalAdditions: 0, TotalDeletions: 0}, nil
 	}
 
-	rawDiff, err := runGit(absWT, "diff", "--no-color", "--unified=3", fromTree, toTree)
+	files, err := gitPatch(absWT, fromTree, toTree)
 	if err != nil {
 		return nil, err
 	}
-	files := parseUnifiedDiff(rawDiff)
-	filtered := make([]protocol.GitDiffFile, 0, len(files))
-	var totalAdd, totalDel int64
-	for _, f := range files {
-		if strings.HasPrefix(f.Path, ".agents/task/") {
-			continue
-		}
-		filtered = append(filtered, f)
-		totalAdd += f.Additions
-		totalDel += f.Deletions
-	}
-	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Path < filtered[j].Path })
+	return summarizeDiff(files), nil
+}
 
-	return &DiffResult{
-		Files:          filtered,
-		TotalAdditions: totalAdd,
-		TotalDeletions: totalDel,
-	}, nil
+// A forced checkout can replace a whole directory, including ignored entries
+// absent from ls-files. Inspect those descendants before any rewind mutations.
+func checkRewindDirectory(root, rel string) error {
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	info, err := os.Lstat(full)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil || !info.IsDir() {
+		return err
+	}
+	return filepath.WalkDir(full, func(candidate string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		child, err := filepath.Rel(root, candidate)
+		if err != nil {
+			return err
+		}
+		if _, ok := worktreeFile(root, filepath.ToSlash(child)); !ok ||
+			entry.IsDir() && entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return fmt.Errorf("refusing to replace directory %q containing a protected path", rel)
+		}
+		return nil
+	})
 }
 
 // RewindCheckpoint restores working tree files to match targetRef (strictly under refs/cc-agent/checkpoints/)
@@ -294,7 +301,7 @@ func RewindCheckpoint(worktreePath, targetRef string) (map[string]any, error) {
 	if !strings.HasPrefix(cleanRef, checkpointRefPrefix) {
 		return nil, fmt.Errorf("refusing rewind to non-checkpoint ref: %s", cleanRef)
 	}
-	absWT, err := filepath.Abs(worktreePath)
+	absWT, err := gitWorktreeRoot(worktreePath)
 	if err != nil {
 		return nil, err
 	}
@@ -304,40 +311,57 @@ func RewindCheckpoint(worktreePath, targetRef string) (map[string]any, error) {
 		return nil, fmt.Errorf("resolve checkpoint ref %s: %w", cleanRef, err)
 	}
 
-	targetListRaw, err := runGit(absWT, "ls-tree", "-r", "--name-only", targetTree)
+	headCommit, err := runGit(absWT, "rev-parse", "--verify", "HEAD^{commit}")
 	if err != nil {
 		return nil, err
 	}
+	head, err := treePaths(absWT, headCommit)
+	if err != nil {
+		return nil, err
+	}
+	target, err := treePaths(absWT, targetTree)
+	if err != nil {
+		return nil, err
+	}
+	current, err := gitPaths(absWT, "ls-files", "-co", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	spec := guardedPathspec(absWT, head, target, current)
 	targetFiles := make(map[string]bool)
-	for _, rel := range strings.Split(targetListRaw, "\n") {
-		rel = filepath.ToSlash(strings.TrimSpace(rel))
-		if rel != "" {
+	for _, rel := range target {
+		if _, ok := worktreeFile(absWT, rel); ok {
+			if err := checkRewindDirectory(absWT, rel); err != nil {
+				return nil, err
+			}
 			targetFiles[rel] = true
 		}
 	}
 
-	// Remove tracked or untracked non-ignored files that did not exist in targetTree
-	currentListRaw, _ := runGit(absWT, "ls-files", "-co", "--exclude-standard")
-	for _, rel := range strings.Split(currentListRaw, "\n") {
-		rel = filepath.ToSlash(strings.TrimSpace(rel))
-		if rel == "" || strings.HasPrefix(rel, ".agents/task/") || targetFiles[rel] {
+	root, err := os.OpenRoot(absWT)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	for _, rel := range current {
+		if targetFiles[rel] {
 			continue
 		}
-		full := filepath.Join(absWT, filepath.FromSlash(rel))
-		_ = os.Remove(full)
+		if _, ok := worktreeFile(absWT, rel); !ok {
+			continue
+		}
+		// Remove the listed entry, never its resolved link target.
+		if err := root.Remove(filepath.FromSlash(rel)); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
-
-	// Restore exact snapshot contents from targetTree
 	if len(targetFiles) > 0 {
-		if _, err := runGit(absWT, "checkout", "-f", targetTree, "--", "."); err != nil {
+		if _, err := runGit(absWT, append([]string{"checkout", "-f", targetTree}, spec...)...); err != nil {
 			return nil, fmt.Errorf("checkout checkpoint tree: %w", err)
 		}
 	}
-
-	// Reset staging index back to HEAD so HEAD commit stays untouched and restored deltas remain cleanly unstaged
-	headCommit, _ := runGit(absWT, "rev-parse", "--verify", "HEAD")
-	if headCommit != "" {
-		_, _ = runGit(absWT, "reset", "--quiet", "HEAD", "--", ".")
+	if _, err := runGit(absWT, append([]string{"reset", "--quiet", headCommit}, spec...)...); err != nil {
+		return nil, err
 	}
 
 	return map[string]any{

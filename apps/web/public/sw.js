@@ -1,4 +1,6 @@
-const CACHE_NAME = 'cc-agent-shell-v42';
+const CACHE_VERSION = 43;
+const CACHE_NAME = `cc-agent-shell-v${CACHE_VERSION}`;
+const HTML_TYPES = ['text/html'];
 const SHELL_URLS = [
   '/manifest.webmanifest',
   '/icon.svg?v=2',
@@ -8,20 +10,101 @@ const SHELL_URLS = [
   '/fonts/geist-mono-latin.v1.woff2',
 ];
 
+const JAVASCRIPT_TYPES = ['application/javascript', 'text/javascript'];
+const ASSET_TYPES = new Map([
+  ['js', JAVASCRIPT_TYPES],
+  ['mjs', JAVASCRIPT_TYPES],
+  ['css', ['text/css']],
+  ['json', ['application/json']],
+  ['map', ['application/json']],
+  ['webmanifest', ['application/manifest+json', 'application/json']],
+  ['wasm', ['application/wasm']],
+  ['woff2', ['font/woff2']],
+  ['woff', ['font/woff', 'application/font-woff']],
+  ['ttf', ['font/ttf']],
+  ['svg', ['image/svg+xml']],
+  ['png', ['image/png']],
+  ['webp', ['image/webp']],
+  ['jpg', ['image/jpeg']],
+  ['jpeg', ['image/jpeg']],
+  ['ico', ['image/x-icon', 'image/vnd.microsoft.icon']],
+]);
+
+function assetTypes(pathname) {
+  if (!/^\/(?:assets|fonts|icons|vendor)\//.test(pathname) &&
+      !['/icon.svg', '/favicon.ico', '/manifest.webmanifest'].includes(pathname)) {
+    return undefined;
+  }
+  return ASSET_TYPES.get(pathname.split('.').pop().toLowerCase());
+}
+
+function isUsable(response, types) {
+  if (!response?.ok || response.status === 206 ||
+      (response.url && new URL(response.url).origin !== self.location.origin)) {
+    return false;
+  }
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  return types ? types.includes(contentType) : !HTML_TYPES.includes(contentType);
+}
+
+async function matchCurrentCache(request, types) {
+  const response = await caches.match(request, { cacheName: CACHE_NAME }).catch(() => undefined);
+  return isUsable(response, types) ? response : undefined;
+}
+
+function saveResponse(event, request, response) {
+  const copy = response.clone();
+  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {}));
+}
+
+async function precacheAsset(cache, path) {
+  const url = new URL(path, self.location.origin);
+  const types = assetTypes(url.pathname);
+  if (!types) return false;
+  try {
+    if (isUsable(await cache.match(url.href), types)) return true;
+    const response = await fetch(url.href);
+    if (!isUsable(response, types)) return false;
+    await cache.put(url.href, response);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function cacheHome(cache, response) {
+  // Cache the Vite entry assets before the HTML that depends on them.
+  const html = await response.clone().text();
+  const paths = new Set(Array.from(
+    html.matchAll(/<(?:script|link)\b[^>]*?\s(?:src|href)="(\/assets\/[^"<>]+)"/g),
+    ([, path]) => path,
+  ));
+  const cached = await Promise.all(Array.from(paths, (path) => precacheAsset(cache, path)));
+  if (cached.length && cached.every(Boolean)) await cache.put('/', response);
+}
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_URLS)).catch(() => {}),
-  );
-  self.skipWaiting();
+  event.waitUntil(caches.open(CACHE_NAME)
+    .then((cache) => Promise.all([
+      fetch('/', { cache: 'no-store' }).then((response) => {
+        if (isUsable(response, HTML_TYPES)) return cacheHome(cache, response);
+      }).catch(() => {}),
+      ...SHELL_URLS.map((path) => precacheAsset(cache, path)),
+    ]))
+    .catch(() => {})
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))),
-    ),
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((key) => {
+        const version = /^cc-agent-shell-v(\d+)$/.exec(key);
+        if (version && Number(version[1]) < CACHE_VERSION) return caches.delete(key);
+      })))
+      .catch(() => {})
+      .then(() => self.clients.claim()),
   );
-  self.clients.claim();
 });
 
 self.addEventListener('message', (event) => {
@@ -32,29 +115,38 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  if (req.method !== 'GET') return;
+  if (req.method !== 'GET' || req.headers.has('range')) return;
   const url = new URL(req.url);
-  if (url.pathname === '/sw.js' || url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/')) {
+  if (url.origin !== self.location.origin || /^\/(?:api|ws)(?:\/|$)/.test(url.pathname) ||
+      url.pathname === '/sw.js') {
     return;
   }
-  const isNavigationOrHtml =
-    req.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html');
-  if (isNavigationOrHtml) {
+  if (req.mode === 'navigate' || req.destination === 'document') {
     event.respondWith(
-      fetch(new Request(req, { cache: 'no-store' }))
-        .then((res) => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy)).catch(() => {});
+      fetch(req, { cache: 'no-store' }).then(
+        (response) => {
+          if (url.pathname === '/' && !url.search && isUsable(response, HTML_TYPES)) {
+            const copy = response.clone();
+            event.waitUntil(caches.open(CACHE_NAME).then((cache) => cacheHome(cache, copy)).catch(() => {}));
           }
-          return res;
-        })
-        .catch(() => caches.match(req).then((hit) => hit || caches.match('/'))),
+          return response;
+        },
+        async () => (await matchCurrentCache(req, HTML_TYPES)) ||
+          (await matchCurrentCache('/', HTML_TYPES)) || Response.error(),
+      ),
     );
     return;
   }
+
+  const types = assetTypes(url.pathname);
+  const fallback = async () => (await matchCurrentCache(req, types)) || Response.error();
   event.respondWith(
-    fetch(req).catch(() => caches.match(req).then((hit) => hit || caches.match('/'))),
+    fetch(req).then((response) => {
+      if (!types) return response;
+      if (!isUsable(response, types)) return fallback();
+      saveResponse(event, req, response);
+      return response;
+    }, fallback),
   );
 });
 

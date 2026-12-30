@@ -1,12 +1,14 @@
+import { once } from 'node:events';
 import {
   createWSFrame,
   type CapabilitiesReportPayload,
+  type QuotaSnapshotItem,
   type SessionStartCommand,
   type WorkspaceSnapshotPayload,
   type WSFrame,
 } from '@cc-agent/protocol';
 import { and, eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import {
@@ -804,11 +806,32 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
   });
 
   it('Package 3: auto-switches on terminal quota error and returns in silent standby mode (zero tokens) when idle with empty queue', async () => {
-    // Mark codex exhausted, claude normal
-    await apiJson('/api/quotas/state', {
-      method: 'PUT',
-      body: { hostId, harness: 'codex', modelKey: 'gpt-6.2-sol', usedPercent: 100, status: 'exhausted' },
-    });
+    const client = new WebSocket(`${server.wsUrl}/ws/client`, { headers: { Cookie: sessionCookie } });
+    const frames: WSFrame[] = [];
+    client.on('message', (raw) => frames.push(JSON.parse(String(raw)) as WSFrame));
+    await once(client, 'open');
+    const report = async (item: QuotaSnapshotItem) => {
+      const start = frames.length;
+      hostWs!.send(JSON.stringify(createWSFrame('quota.report', { items: [item] })));
+      return vi.waitFor(() => {
+        const frame = frames.slice(start).find((f) => f.type === 'quota.report' &&
+          (f.payload as { item?: QuotaSnapshotItem }).item?.modelKey === 'codex-account');
+        expect(frame).toBeDefined();
+        return (frame!.payload as { item: QuotaSnapshotItem }).item;
+      }, { timeout: 5000 });
+    };
+    const waitForEvent = (seq: number) => vi.waitFor(() => {
+      expect(frames.some((f) => f.type === 'host.event' && (f.payload as { seq: number }).seq === seq)).toBe(true);
+    }, { timeout: 5000 });
+    const paid = {
+      harness: 'codex' as const,
+      modelKey: 'gpt-6.2-sol',
+      status: 'normal' as const,
+      usedPercent: 37,
+      source: 'active_push',
+      detail: { planType: 'plus', sampledAt: new Date().toISOString(), windowDurationMins: 10080 },
+    };
+    expect(await report(paid)).toMatchObject({ detail: paid.detail });
     await apiJson('/api/quotas/state', {
       method: 'PUT',
       body: { hostId, harness: 'claude', modelKey: 'claude-opus-4-6', usedPercent: 10, status: 'normal' },
@@ -832,31 +855,43 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
     const codexSes = receivedStarts[receivedStarts.length - 1]!.sessionId;
 
     // Emit a terminal `error` event mentioning 429 quota exhaustion (NOT `rate_limit` eventType!)
-    sendHostEvent(taskId, codexSes, 'error', { message: 'HTTP 429: usage limit exceeded for codex' });
+    const resetAt = new Date(Date.now() + 3600_000).toISOString();
+    sendHostEvent(taskId, codexSes, 'error', { message: 'HTTP 429: usage limit exceeded for codex', resetAt });
+    await waitForEvent(nextHostSeq - 1);
+    const fallback = receivedStarts.at(-1)!;
+    expect(fallback.harness).not.toBe('codex');
+    const fallbackSesId = fallback.sessionId;
 
-    // Wait for auto-switch to fallback harness (claude/antigravity/droid)
-    const waitDeadline = Date.now() + 5_000;
-    let switchedHarness = 'codex';
-    let fallbackSesId = '';
-    while (Date.now() < waitDeadline) {
-      const [row] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-      if (row && row.harness !== 'codex') {
-        switchedHarness = row.harness;
-        const [ses] = await server.dbHandle.db.select().from(sessions).where(eq(sessions.taskId, taskId)).limit(5);
-        fallbackSesId = receivedStarts[receivedStarts.length - 1]!.sessionId;
-        void ses;
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    expect(switchedHarness).not.toBe('codex');
+    const guarded = await report({
+      ...paid,
+      source: 'active_rpc',
+      usedPercent: 5,
+      detail: { ...paid.detail, planType: 'free', accountMetaSampledAt: new Date().toISOString() },
+    });
+    const [stored] = await server.dbHandle.db.select().from(quotaStates).where(and(
+      eq(quotaStates.hostId, hostId), eq(quotaStates.harness, 'codex'), eq(quotaStates.modelKey, 'codex-account'),
+    ));
+    expect(guarded).toMatchObject({
+      status: 'exhausted', source: 'passive_event', usedPercent: 100, resetAt,
+      detail: { ...paid.detail, rpcMismatch: { ignoredPlanType: 'free' } },
+    });
+    expect(stored).toMatchObject({
+      status: guarded.status, source: guarded.source, usedPercent: guarded.usedPercent,
+      resetAt: new Date(resetAt), detailJson: guarded.detail,
+    });
+    const startsBeforeReturn = receivedStarts.length;
+    sendHostEvent(taskId, fallbackSesId, 'status', { status: 'idle' });
+    await waitForEvent(nextHostSeq - 1);
+    const [blocked] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, taskId));
+    expect(blocked).toMatchObject({ harness: fallback.harness, originalHarness: 'codex', stagedSwitchJson: null });
+    expect(receivedStarts.length).toBe(startsBeforeReturn);
+    client.close();
 
     // Recover codex quota -> emit status=idle on fallback session -> safe-point return MUST use `stage` (0 new session.start calls!)
     await apiJson('/api/quotas/state', {
       method: 'PUT',
       body: { hostId, harness: 'codex', modelKey: 'gpt-6.2-sol', usedPercent: 5, status: 'normal' },
     });
-    const startsBeforeReturn = receivedStarts.length;
     sendHostEvent(taskId, fallbackSesId, 'status', { status: 'idle' });
 
     const returnDeadline = Date.now() + 5_000;
@@ -1278,7 +1313,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
             name: 'takeover_external_session',
             arguments: {
               externalId: '01a252fd-4dfd-7910-85d3-eed25d8087d1',
-              cwd: 'C:\\work\\tuilan-wt-39',
+              cwd: 'C:\\work\\repo\\tuilan-wt-39',
               prompt: '请在 Antigravity 上继续完成第 39 项修复与验收',
             },
           },
@@ -1290,7 +1325,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
       expect(takeoverRes.data.result?.structuredContent?.harness).toBe('antigravity');
       const [child39Row] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, child39Id!)).limit(1);
       expect(child39Row?.parentTaskId).toBe(parentTaskId);
-      expect(child39Row?.worktreePath).toBe('C:\\work\\tuilan-wt-39');
+      expect(child39Row?.worktreePath).toBe('C:\\work\\repo\\tuilan-wt-39');
 
       // 4c. dispatch without explicit harness -> MUST inherit parent's antigravity harness & bridged MCPs/skills!
       const dispatchRes = await apiJson<{
@@ -2087,7 +2122,7 @@ describe('ACP v0.4.14 Extended Turn, Prior-Session Teardown, Reconnect Cleanup &
           method: 'tools/call',
           params: {
             name: 'dispatch',
-            arguments: { role: 'coder', title: '子任务 A', goal: '完成 A', worktreeMode: 'main_dir' },
+            arguments: { role: 'implementer', title: '子任务 A', goal: '完成 A', worktreeMode: 'main_dir' },
           },
         },
       },

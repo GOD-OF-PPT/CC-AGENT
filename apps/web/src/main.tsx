@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles/theme.css';
 import './styles/dharma-light.css';
 import './styles/session-rail.css';
+import './styles/composer.css';
 import { App } from './App';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { initPwaInstallPrompt } from './features/pwa/installPrompt';
@@ -17,7 +18,7 @@ if (import.meta.hot) {
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('/sw.js?v=29', { updateViaCache: 'none' })
+      .register('/sw.js?v=30', { updateViaCache: 'none' })
       .then((reg) => {
         void reg.update().catch(() => {});
         let lastCheckMs = Date.now();

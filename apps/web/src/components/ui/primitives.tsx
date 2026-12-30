@@ -577,36 +577,35 @@ export function StudioSelect({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchQueryRef = useRef('');
   const typeaheadRef = useRef<{ buf: string; timer: number | null }>({ buf: '', timer: null });
-  const backdropSwallowCleanupRef = useRef<(() => void) | null>(null);
+  const swallowClickRef = useRef<((ev: MouseEvent) => void) | null>(null);
+  const swallowTimerRef = useRef<number | null>(null);
   const listboxId = useId();
 
-  const armBackdropClickSwallow = useCallback((armedBackdrop: Element) => {
-    backdropSwallowCleanupRef.current?.();
-    let timer: number | null = null;
-    const cleanup = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-      document.removeEventListener('click', swallowOnce, true);
-      if (backdropSwallowCleanupRef.current === cleanup) {
-        backdropSwallowCleanupRef.current = null;
-      }
-    };
-    const swallowOnce = (clickEvt: MouseEvent) => {
-      if (clickEvt.target === armedBackdrop) {
-        clickEvt.preventDefault();
-        clickEvt.stopPropagation();
-        clickEvt.stopImmediatePropagation();
-      }
-      cleanup();
-    };
-    document.addEventListener('click', swallowOnce, true);
-    timer = window.setTimeout(cleanup, 400);
-    backdropSwallowCleanupRef.current = cleanup;
-  }, []);
+  const cleanupSwallowClick = () => {
+    if (swallowClickRef.current) {
+      document.removeEventListener('click', swallowClickRef.current, true);
+      swallowClickRef.current = null;
+    }
+    if (swallowTimerRef.current !== null) {
+      window.clearTimeout(swallowTimerRef.current);
+      swallowTimerRef.current = null;
+    }
+  };
 
-  useEffect(() => () => backdropSwallowCleanupRef.current?.(), []);
+  const swallowNextClick = () => {
+    cleanupSwallowClick();
+    const handler = (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      cleanupSwallowClick();
+    };
+    swallowClickRef.current = handler;
+    document.addEventListener('click', handler, true);
+    swallowTimerRef.current = window.setTimeout(() => {
+      cleanupSwallowClick();
+    }, 600);
+  };
 
   const isSearchEnabled = searchable === true || (searchable !== false && options.length >= 10);
 
@@ -849,6 +848,7 @@ export function StudioSelect({
       if (typeaheadRef.current.timer !== null) {
         window.clearTimeout(typeaheadRef.current.timer);
       }
+      cleanupSwallowClick();
     };
   }, []);
 
@@ -875,10 +875,10 @@ export function StudioSelect({
       if (!target) return;
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
       if (triggerRef.current && !isTopmostModalContainer(triggerRef.current)) return;
-      if (target instanceof Element && target.matches('.v3-modal-backdrop')) {
-        armBackdropClickSwallow(target);
-      }
       setOpen(false);
+      // Dismissing the dropdown must not let the same gesture click through to a parent
+      // modal backdrop (closing it) or another control underneath.
+      swallowNextClick();
     };
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;

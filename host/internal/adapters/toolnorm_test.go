@@ -79,6 +79,26 @@ func TestNormalizeCodexJSExecInput(t *testing.T) {
 	if !ok || normWaitCell.Category != "wait" || normWaitCell.Summary != "已等待聊天" {
 		t.Fatalf("expected humanized wait cell_id, got %+v", normWaitCell)
 	}
+
+	normViewImg, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_img","type":"customToolCall","name":"exec","input":"await tools.view_image({ path: \"/Users/demo/.agents/task/design-v1.png\" });"}}`))
+	if !ok || normViewImg.Category != "read" || normViewImg.Summary != "查看图片 · design-v1.png" || normViewImg.FilePath != "/Users/demo/.agents/task/design-v1.png" {
+		t.Fatalf("expected humanized view_image, got %+v", normViewImg)
+	}
+
+	normStdinPoll, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_poll","type":"customToolCall","name":"exec","input":"await tools.write_stdin({ session_id: 42, chars: \"\" });"}}`))
+	if !ok || normStdinPoll.Category != "wait" || normStdinPoll.Summary != "等待终端命令输出" {
+		t.Fatalf("expected humanized write_stdin poll, got %+v", normStdinPoll)
+	}
+
+	normToolSearch, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_js_ts","type":"customToolCall","name":"exec","input":"console.log(ALL_TOOLS.filter(t => t.name.includes('image')));"}}`))
+	if !ok || normToolSearch.Category != "search" || normToolSearch.Summary != "检索可用工具" {
+		t.Fatalf("expected humanized ALL_TOOLS search, got %+v", normToolSearch)
+	}
+
+	normRtkPy, ok := NormalizeCodexItem(json.RawMessage(`{"item":{"id":"call_rtk_py","type":"commandExecution","command":"/opt/homebrew/bin/rtk proxy python3 - <<'PY'\nimport json\nprint(123)\nPY"}}`))
+	if !ok || normRtkPy.Category != "command" || normRtkPy.Summary != "执行 Python 内联脚本" {
+		t.Fatalf("expected humanized rtk python heredoc, got %+v", normRtkPy)
+	}
 }
 
 func TestNormalizeStructuredClaudeAndCodexFileChange(t *testing.T) {

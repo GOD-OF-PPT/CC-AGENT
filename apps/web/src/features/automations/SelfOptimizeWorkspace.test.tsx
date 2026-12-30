@@ -940,7 +940,7 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     expect(summaryEl).toBeTruthy();
     expect(summaryEl.textContent).toContain('高优 2');
     expect(summaryEl.textContent).toContain('低优 2');
-    expect(summaryEl.textContent).toContain('卡住项（≥3次失败）1');
+    expect(summaryEl.querySelector('[aria-label="卡住项（≥3次失败） 1"]')).toBeTruthy();
 
     // 2. Search input clears on Escape without leaking to parent modal
     const modalEscapeSpy = vi.fn();
@@ -962,6 +962,9 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
       expect(container.querySelectorAll('[data-testid^="opt-finding-"]')).toHaveLength(5);
 
       // 3. Selecting all 5 enables 批量沙箱修复 (5) cleanly under the 50-finding single-worktree Mega-Batch cap
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>('.cc-so-filter-toggle')!.click();
+      });
       const selectAllCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="全选当前筛选问题"]')!;
       await act(async () => {
         selectAllCheckbox.click();
@@ -1336,6 +1339,9 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     // 1. Idle delegate bar shows eligible count (5 open - 1 poisoned = 4) & mode switcher
     const delPanel = container.querySelector('[data-testid="findings-delegate-panel"]')!;
     expect(delPanel).toBeTruthy();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('.cc-so-filter-toggle')!.click();
+    });
     const par3Btn = Array.from(delPanel.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('并行 (3路极速)'),
     ) as HTMLButtonElement;
@@ -1345,9 +1351,7 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
 
     // Next refresh after delegate returns activeDrainSo
     getSelfOptSpy.mockResolvedValue(activeDrainSo);
-    const delegateBtn = Array.from(delPanel.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('一键委托管家处理全部待修 (4)'),
-    ) as HTMLButtonElement;
+    const delegateBtn = delPanel.querySelector<HTMLButtonElement>('button[aria-label="委托清池，可修复 4 项"]')!;
     expect(delegateBtn).toBeTruthy();
     await act(async () => {
       delegateBtn.click();
@@ -2015,5 +2019,318 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     ) as HTMLButtonElement;
     expect(repair51Btn.disabled).toBe(true);
     expect(repair51Btn.getAttribute('data-tip')).toContain('最多认领 50 项');
+  });
+
+  it('enforces Information Diet (H12-H15): summarizes machine error headlines, collapses 100%-passed settled Mega-Batch shards & config diff by default, hides idle confirm strip, and avoids false 修复中 header when 0 runs are active', async () => {
+    const { formatCompactRunHeadline } = await import('./selfopt/types');
+    const rawHoldRun = {
+      id: 'por_hold_test',
+      projectId: 'proj_cc',
+      hostId: 'host_mac',
+      candidateTaskId: 't_hold_1',
+      sessionId: 'ses_hold_1',
+      auditDimension: 'host-adapters-safety',
+      branchName: 'evo/hold-1',
+      worktreePath: '/tmp/wt-hold-1',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-5.4',
+      usedFallback: true,
+      status: 'review_ready',
+      disposalPolicy: 'review_card' as const,
+      touchedFilesCount: 68,
+      additions: 14707,
+      deletions: 1360,
+      gateReport: {},
+      summary:
+        '已完成 10/10 个大合并并行修复分片（共 50 项，68 文件），但在阶段 tester 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：验证器执行基础设施异常 (command_error:go -C host test -timeout 150s ./cmd/cc-host ./internal/adapters)',
+      stages: [
+        { role: 'scanner' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4', usedFallback: true },
+        { role: 'architect' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'implementer' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'reviewer' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'tester' as const, status: 'rework' as const, round: 1, harness: 'codex', model: 'gpt-5.4' },
+        { role: 'evolver' as const, status: 'passed' as const, round: 1, harness: 'codex', model: 'gpt-5.4' },
+      ],
+      megaBatch: {
+        enabled: true as const,
+        findingCount: 50,
+        inWorktreeConcurrency: 2,
+        batchSize: 50,
+        batchIndex: 24,
+        totalPlannedBatches: 25,
+        manifestPath: '.agents/task/mega-batch-findings.md',
+      },
+      megaBatchShards: [
+        {
+          shardIndex: 0,
+          shardId: 'W1',
+          title: 'Cloud 认领回收分片',
+          goal: '修复 25 项',
+          findingIds: ['f1'],
+          allowedFiles: ['apps/cloud/src/learning/projectOptimizer.ts'],
+          targetedTests: [],
+          status: 'passed' as const,
+          touchedFiles: ['apps/cloud/src/learning/projectOptimizer.ts'],
+        },
+        {
+          shardIndex: 1,
+          shardId: 'W2',
+          title: 'Web 密度治理分片',
+          goal: '修复 25 项',
+          findingIds: ['f2'],
+          allowedFiles: ['apps/web/src/features/automations/self-optimize-workspace.css'],
+          targetedTests: [],
+          status: 'passed' as const,
+          touchedFiles: ['apps/web/src/features/automations/self-optimize-workspace.css'],
+        },
+      ],
+      mergedCommitSha: null,
+      createdAt: '2026-12-29T10:00:00Z',
+      completedAt: '2026-12-29T10:20:00Z',
+    };
+
+    const parsed = formatCompactRunHeadline(rawHoldRun);
+    expect(parsed.headline).toContain('大合并修复 (10/10 分片 · 50 项)');
+    expect(parsed.headline).not.toContain('command_error:');
+    expect(parsed.detail).toContain('command_error:go -C host test');
+
+    const so = makeBaseSelfOpt({
+      projectConfig: {
+        ...makeBaseSelfOpt().projectConfig!,
+        updatedAt: '2026-12-30T01:00:00Z',
+        roleExecutors: {
+          scanner: { hostId: 'host_mac', harness: 'codex', channelId: null, model: 'gpt-6.2-sol', effort: 'high' },
+        },
+      },
+      optimizationRuns: [rawHoldRun],
+      optimizationFindings: [
+        {
+          id: 'pof_locked_1',
+          projectId: 'proj_cc',
+          canonicalRepoKey: 'cc-agent',
+          sourceRunId: 'run_d',
+          auditDimension: 'ui-ux',
+          surface: 'ui_ux',
+          severity: 'high',
+          title: '提案已锁定的问题项',
+          description: 'desc',
+          evidence: 'ev',
+          filePaths: ['apps/web/src/App.tsx'],
+          disposalTrack: 'ui_review_card',
+          status: 'in_progress',
+          claimedRunId: 'por_hold_test',
+          resolvedRunId: null,
+          resolvedCommitSha: null,
+          attemptCount: 1,
+          lastError: null,
+          createdAt: '2026-12-29T09:00:00Z',
+          updatedAt: '2026-12-29T09:00:00Z',
+        },
+      ],
+      findingsSummary: {
+        total: 194,
+        open: 44,
+        inProgress: 150,
+        activeInProgress: 0,
+        pendingReview: 150,
+        resolved: 0,
+        dismissed: 0,
+        openBySurface: { ui_ux: 44, cloud: 0, host: 0, tests: 0, boundary: 0 },
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    // Collapsed proposal header uses concise human headline without raw CLI string
+    const headStrong = container.querySelector(
+      '[data-testid="opt-proposal-card-por_hold_test"] .cc-so-review-head strong',
+    )!;
+    expect(headStrong.textContent).toContain('大合并修复 (10/10 分片 · 50 项)');
+    expect(headStrong.textContent).not.toContain('command_error:');
+
+    // Settled 100%-passed Mega-Batch shards and config-diff details are collapsed (<details> not open) by default
+    const megaDetails = container.querySelector<HTMLDetailsElement>(
+      'details[data-testid="six-role-mega-shards-strip"]',
+    )!;
+    expect(megaDetails).toBeTruthy();
+    expect(megaDetails.open).toBe(false);
+
+    const cfgDetails = container.querySelector<HTMLDetailsElement>(
+      '[data-testid="six-role-current-config-diff"] details',
+    )!;
+    expect(cfgDetails).toBeTruthy();
+    expect(cfgDetails.open).toBe(false);
+
+    // Explore tab: Problem Pool header must NOT falsely claim "修复中 150" when activeInProgress === 0
+    const exploreTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('功能树与问题池')) as HTMLButtonElement;
+    await act(async () => {
+      exploreTab.click();
+    });
+    const backlogHead = container.querySelector('.cc-so-backlog-head')!;
+    expect(backlogHead.textContent).not.toContain('修复中 150');
+  });
+
+  it('enforces Vertical Rail Discipline (H16-H17): keeps narrow-rail FeatureTree nodes collapsed as compact directory rows even when child L3 slices are running, expanding details only on click', async () => {
+    const { FeatureTreePanel } = await import('./FeatureTreePipelinePanels');
+    const runningTree = {
+      projectId: 'proj_cc',
+      summary: {
+        sourceKind: 'builtin' as const,
+        totalDomains: 1,
+        totalModules: 2,
+        totalNodes: 4,
+        coveredNodes: 2,
+        unscannedNodes: 2,
+        healthyCooldownNodes: 0,
+        needsAttentionNodes: 1,
+        consolidateArchNodes: 0,
+        runningNodes: 1,
+        totalMicroSpecs: 2,
+        verifiedMicroSpecs: 1,
+        coveragePercent: 50,
+        recommendedNextNodeKey: 'workspace.sidebar',
+        recommendedNextNodeTitle: 'V6 三层侧栏',
+        recommendedReason: '冷区优先',
+      },
+      domains: [
+        {
+          domainKey: 'workspace',
+          domainTitle: '1. 工作台与高频对话交互',
+          domainOrder: 1,
+          totalNodes: 4,
+          coveredNodes: 2,
+          healthyCooldownNodes: 0,
+          needsAttentionNodes: 1,
+          consolidateArchNodes: 0,
+          runningNodes: 1,
+          openFindingsCount: 2,
+          recentErrorSignals: 1,
+          nodes: [
+            {
+              id: 'fn_1',
+              projectId: 'proj_cc',
+              nodeKey: 'workspace.sidebar',
+              domainKey: 'workspace',
+              domainTitle: '1. 工作台与高频对话交互',
+              domainOrder: 1,
+              nodeOrder: 1,
+              title: 'V6 三层侧栏、项目树与移动端 5 槽导航',
+              description: '长描述文本在默认目录态应折叠收纳',
+              sourceKind: 'builtin' as const,
+              defaultTrack: 'ui_review_card' as const,
+              webPaths: ['apps/web/src/features/workbench/ThreadSidebar.tsx'],
+              cloudPaths: [],
+              hostPaths: [],
+              testSuites: [],
+              userScenarios: [],
+              healthStatus: 'running' as const,
+              healthScore: 90,
+              scanCount: 1,
+              repairCount: 0,
+              consecPatchCount: 0,
+              openFindingsCount: 0,
+              recentErrorSignals: 1,
+              cooldownUntil: null,
+              inCooldown: false,
+              lastScannedAt: null,
+              lastRunId: null,
+              lastSummary: '超长历史结论段落不应在默认目录态把左栏撑成数千像素长卷',
+              updatedAt: '2026-12-30T00:00:00Z',
+              children: [
+                {
+                  id: 'fn_1_1',
+                  projectId: 'proj_cc',
+                  nodeKey: 'workspace.sidebar.s1',
+                  parentNodeKey: 'workspace.sidebar',
+                  depth: 3 as const,
+                  domainKey: 'workspace',
+                  domainTitle: '1. 工作台与高频对话交互',
+                  domainOrder: 1,
+                  nodeOrder: 1,
+                  title: '子切片 S1',
+                  description: 'L3 描述',
+                  sourceKind: 'builtin' as const,
+                  defaultTrack: 'ui_review_card' as const,
+                  webPaths: [],
+                  cloudPaths: [],
+                  hostPaths: [],
+                  testSuites: [],
+                  userScenarios: [],
+                  healthStatus: 'running' as const,
+                  healthScore: 90,
+                  scanCount: 1,
+                  repairCount: 0,
+                  consecPatchCount: 0,
+                  openFindingsCount: 0,
+                  recentErrorSignals: 0,
+                  cooldownUntil: null,
+                  inCooldown: false,
+                  lastScannedAt: null,
+                  lastRunId: null,
+                  lastSummary: '',
+                  updatedAt: '2026-12-30T00:00:00Z',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(
+        <FeatureTreePanel
+          featureTree={runningTree}
+          busyKey={null}
+          hasActiveRun
+          onRunNextAuto={vi.fn().mockResolvedValue(undefined)}
+          onRunDomain={vi.fn().mockResolvedValue(undefined)}
+          onRunNode={vi.fn().mockResolvedValue(undefined)}
+          onSyncTree={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+    });
+
+    const nodeEl = container.querySelector('[data-testid="feature-node-workspace.sidebar"]')!;
+    expect(nodeEl.getAttribute('data-running')).toBe('true');
+    const detailsEl = nodeEl.querySelector<HTMLDetailsElement>('details.cc-so-tree-node-details')!;
+    // Must stay closed by default even while running, showing inline "运行中" pill on summary
+    expect(detailsEl.open).toBe(false);
+    expect(container.querySelector('[data-testid="feature-sub-slices-workspace.sidebar"]')).toBeNull();
+    expect(detailsEl.querySelector('summary')?.textContent).toContain('运行中');
+
+    // Clicking summary expands details on demand; clicking again collapses cleanly
+    const summaryEl = detailsEl.querySelector<HTMLElement>('summary.cc-so-tree-node-summary')!;
+    await act(async () => {
+      summaryEl.click();
+    });
+    expect(detailsEl.open).toBe(true);
+    await act(async () => {
+      summaryEl.click();
+    });
+    expect(detailsEl.open).toBe(false);
   });
 });

@@ -250,10 +250,16 @@ export function parseCodexConfigTomlDefaults(raw: string): { model?: string; eff
   return { model, effort };
 }
 
+type CatalogStatus = 'ready' | 'loading' | 'error' | 'empty';
+
 export class ModelCatalogService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
-  private readonly refreshingHosts = new Set<string>();
+  private readonly refreshingHosts = new Map<string, Map<string, Promise<HarnessModelCatalog[]>>>();
+  private readonly failedScopes = new Map<string, Set<string>>();
+  private readonly hostWrites = new Map<string, Promise<void>>();
+  private readonly applied = new Map<string, Map<string, number>>();
+  private nextProbe = 0;
   private readonly lastSelfHealAtMs = new Map<string, number>();
 
   constructor(db: AppDb, hub: HostHub) {
@@ -274,7 +280,31 @@ export class ModelCatalogService {
     }
   }
 
-  async upsertCatalogs(hostId: string, catalogs: HarnessModelCatalog[]): Promise<void> {
+  // Polls and unsolicited reports share the same write path. Only serialize
+  // persistence within one host, leaving RPCs and unrelated hosts independent.
+  async upsertCatalogs(
+    hostId: string,
+    catalogs: HarnessModelCatalog[],
+    generation = ++this.nextProbe,
+  ): Promise<void> {
+    const previous = this.hostWrites.get(hostId);
+    const write = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const applied = this.applied.get(hostId) ?? new Map<string, number>();
+      this.applied.set(hostId, applied);
+      const current = catalogs.filter((cat) => cat?.harness && (applied.get(cat.harness) ?? 0) < generation);
+      if (!current.length) return;
+      await this.persistCatalogs(hostId, current);
+      for (const cat of current) applied.set(cat.harness, generation);
+    });
+    this.hostWrites.set(hostId, write);
+    try {
+      await write;
+    } finally {
+      if (this.hostWrites.get(hostId) === write) this.hostWrites.delete(hostId);
+    }
+  }
+
+  private async persistCatalogs(hostId: string, catalogs: HarnessModelCatalog[]): Promise<void> {
     const now = new Date();
     const sanitized: HarnessModelCatalog[] = [];
     for (const cat of catalogs) {
@@ -430,6 +460,9 @@ export class ModelCatalogService {
     const nowIso = new Date().toISOString();
     const out: HarnessModelCatalog[] = [];
 
+    const probeAuthenticated = (cli: CLIProbeInfo | undefined): boolean | undefined =>
+      typeof cli?.credentialPresent === 'boolean' ? cli.credentialPresent : undefined;
+
     for (const harness of targets) {
       const cli = cliByKind.get(harness);
       const installed = Boolean(cli?.installed);
@@ -472,7 +505,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'codex',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: models.length > 0 ? 'local_cache' : 'local_config',
           defaultModel: cfgDefaults.model ?? models.find((m) => m.isDefault)?.id ?? models[0]?.id,
           defaultEffort: cfgDefaults.effort ?? models.find((m) => m.isDefault)?.defaultEffort ?? 'xhigh',
@@ -578,7 +611,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'claude',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: configuredDefault ?? models.find((m) => m.isDefault)?.id ?? 'opus',
           defaultEffort: 'high',
@@ -644,7 +677,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'droid',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: configuredDefault ?? builtinFallback[0].id,
           defaultEffort: configuredEffort ?? 'high',
@@ -655,7 +688,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'antigravity',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: 'gemini-4-neon',
           defaultEffort: 'high',
@@ -675,7 +708,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'dsh',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: 'deepseek-official/deepseek-v4-flash',
           defaultEffort: 'high',
@@ -693,43 +726,70 @@ export class ModelCatalogService {
     return out;
   }
 
-  async refreshHostModels(
+  refreshHostModels(
     hostId: string,
     opts: { harness?: HarnessKind; force?: boolean } = {},
   ): Promise<HarnessModelCatalog[]> {
-    if (!this.hub.isHostOnline(hostId)) return [];
-    if (this.refreshingHosts.has(hostId) && !opts.force) return [];
-    this.refreshingHosts.add(hostId);
-    try {
-      const supportsNative = this.hub.hasHostCapability(hostId, 'models.catalog');
-      if (supportsNative) {
-        try {
-          const resp = await this.hub.requestHost<ModelsReportPayload>(
-            hostId,
-            createWSFrame<ModelsPollCommand>('models.poll', {
-              harness: opts.harness,
-              force: opts.force,
-            }),
-            30_000,
-          );
-          const catalogs = Array.isArray(resp?.catalogs) ? resp.catalogs : [];
-          if (catalogs.length > 0) {
-            await this.upsertCatalogs(hostId, catalogs);
-            return catalogs;
-          }
-        } catch {
-          // Fall through to legacy cache reader on timeout/failure
-        }
-      }
+    const scope = opts.harness ?? '*';
+    const flights = this.refreshingHosts.get(hostId) ?? new Map<string, Promise<HarnessModelCatalog[]>>();
+    const pending = flights.get(scope);
+    if (pending) return pending;
+    if (!this.hub.isHostOnline(hostId)) return Promise.resolve([]);
+    const generation = ++this.nextProbe;
+    const refresh = this.pollHost(hostId, opts, generation).then((catalogs) => {
+      const failed = this.failedScopes.get(hostId);
+      failed?.delete(scope);
+      if (scope === '*' || !failed?.size) this.failedScopes.delete(hostId);
+      return catalogs;
+    }).catch((err) => {
+      const failed = this.failedScopes.get(hostId) ?? new Set<string>();
+      failed.add(scope);
+      this.failedScopes.set(hostId, failed);
+      throw err;
+    }).finally(() => {
+      flights.delete(scope);
+      if (!flights.size) this.refreshingHosts.delete(hostId);
+    });
+    flights.set(scope, refresh);
+    this.refreshingHosts.set(hostId, flights);
+    return refresh;
+  }
 
-      const legacy = await this.probeLegacyHostModels(hostId, opts.harness);
-      if (legacy.length > 0) {
-        await this.upsertCatalogs(hostId, legacy);
+  private async pollHost(
+    hostId: string,
+    opts: { harness?: HarnessKind; force?: boolean },
+    generation: number,
+  ): Promise<HarnessModelCatalog[]> {
+    let catalogs: HarnessModelCatalog[] = [];
+    if (this.hub.hasHostCapability(hostId, 'models.catalog')) {
+      let resp: ModelsReportPayload | undefined;
+      try {
+        resp = await this.hub.requestHost<ModelsReportPayload>(
+          hostId,
+          createWSFrame<ModelsPollCommand>('models.poll', opts),
+          30_000,
+        );
+      } catch {
+        // A disconnected host can fail before the RPC is queued.
       }
-      return legacy;
-    } finally {
-      this.refreshingHosts.delete(hostId);
+      if (Array.isArray(resp?.catalogs)) {
+        catalogs = resp.catalogs.filter((cat) => cat?.harness && (!opts.harness || cat.harness === opts.harness));
+      } else {
+        // A transport failure must not replace a working native catalog with
+        // legacy "not installed" entries or built-in defaults.
+        const cached = await this.listCatalogs(hostId);
+        if (cached.some((cat) => (!opts.harness || cat.harness === opts.harness) && cat.models.length)) {
+          throw new Error('Model catalog probe failed');
+        }
+        catalogs = await this.probeLegacyHostModels(hostId, opts.harness);
+        catalogs = catalogs.filter((cat) => cat.models.length > 0);
+        if (!catalogs.length) throw new Error('Model catalog probe failed');
+      }
+    } else {
+      catalogs = await this.probeLegacyHostModels(hostId, opts.harness);
     }
+    if (catalogs.length) await this.upsertCatalogs(hostId, catalogs, generation);
+    return catalogs;
   }
 
   async listCatalogs(hostId?: string): Promise<StoredHarnessCatalog[]> {
@@ -744,48 +804,64 @@ export class ModelCatalogService {
     return rows.map((r) => deserializeCatalog(r.hostId, r.harness, r.modelsJson, r.updatedAt));
   }
 
-  async ensureOnlineHostsPopulated(targetHostId?: string): Promise<void> {
+  async catalogResponse(hostIds: string[], hostId?: string, harness?: HarnessKind) {
+    const all = await this.listCatalogs(hostId);
+    const items = harness ? all.filter((cat) => cat.harness === harness) : all;
+    const byHost = new Map<string, StoredHarnessCatalog[]>();
+    for (const item of items) {
+      const group = byHost.get(item.hostId) ?? [];
+      group.push(item);
+      byHost.set(item.hostId, group);
+    }
+    const hostStates: Record<string, CatalogStatus> = Object.create(null);
+    for (const id of new Set([...hostIds, ...byHost.keys()])) {
+      const rows = byHost.get(id) ?? [];
+      const flights = this.refreshingHosts.get(id);
+      const failures = this.failedScopes.get(id);
+      if (rows.some((cat) => cat.models.length > 0)) hostStates[id] = 'ready';
+      else if (flights && (!harness || flights.has('*') || flights.has(harness))) hostStates[id] = 'loading';
+      else if (
+        (failures && (!harness || failures.has('*') || failures.has(harness))) ||
+        rows.some((cat) => cat.source === 'error' || cat.error)
+      ) hostStates[id] = 'error';
+      else hostStates[id] = 'empty';
+    }
+    const states = Object.values(hostStates);
+    const status = states.includes('ready') ? 'ready'
+      : states.includes('loading') ? 'loading'
+      : states.includes('error') ? 'error' : 'empty';
+    return { items, status, hostStates };
+  }
+
+  async ensureOnlineHostsPopulated(targetHostId?: string): Promise<string[]> {
     const allHosts = targetHostId
       ? await this.db.select().from(hosts).where(eq(hosts.id, targetHostId))
       : await this.db.select().from(hosts);
     const nowMs = Date.now();
-    for (const h of allHosts) {
-      if (h.revokedAt || !this.hub.isHostOnline(h.id)) continue;
-      const existing = await this.db
-        .select({
-          id: modelCatalogs.id,
-          harness: modelCatalogs.harness,
-          modelsJson: modelCatalogs.modelsJson,
-          updatedAt: modelCatalogs.updatedAt,
-        })
-        .from(modelCatalogs)
-        .where(eq(modelCatalogs.hostId, h.id));
-      if (existing.length === 0) {
-        await this.refreshHostModels(h.id).catch(() => {});
-        continue;
+    const online = allHosts.filter((h) => !h.revokedAt && this.hub.isHostOnline(h.id));
+    await Promise.allSettled(online.map(async (h) => {
+      const existing = await this.listCatalogs(h.id);
+      const fullProbe = this.refreshingHosts.get(h.id)?.get('*');
+      if (fullProbe) {
+        if (!existing.some((cat) => cat.models.length)) await fullProbe;
+        return;
       }
-      const stuckHarnesses: HarnessKind[] = [];
-      for (const row of existing) {
-        const cat = deserializeCatalog(
-          h.id,
-          row.harness,
-          Array.isArray(row.modelsJson) ? row.modelsJson : [],
-          row.updatedAt,
-        );
-        if (cat.installed && (cat.source === 'error' || cat.models.length === 0)) {
-          stuckHarnesses.push(cat.harness as HarnessKind);
-        }
+      if (!existing.length) {
+        await this.refreshHostModels(h.id);
+        return;
       }
+      const stuckHarnesses = existing.filter((cat) => cat.installed && (cat.source === 'error' || !cat.models.length));
       if (stuckHarnesses.length > 0) {
         const lastTry = this.lastSelfHealAtMs.get(h.id) ?? 0;
         if (nowMs - lastTry >= 60_000) {
           this.lastSelfHealAtMs.set(h.id, nowMs);
-          for (const stuck of stuckHarnesses) {
-            await this.refreshHostModels(h.id, { harness: stuck, force: true }).catch(() => {});
-          }
+          await Promise.allSettled(stuckHarnesses.map((cat) =>
+            this.refreshHostModels(h.id, { harness: cat.harness, force: true }),
+          ));
         }
       }
-    }
+    }));
+    return online.map((h) => h.id);
   }
 }
 
@@ -799,9 +875,10 @@ export function createModelRoutes(db: AppDb, hub: HostHub, modelService: ModelCa
 
   router.get('/', async (c) => {
     const hostId = c.req.query('hostId')?.trim() || undefined;
-    await modelService.ensureOnlineHostsPopulated(hostId);
-    const items = await modelService.listCatalogs(hostId);
-    return c.json({ items });
+    const harness = z.enum(HARNESS_KINDS).optional().safeParse(c.req.query('harness'));
+    if (!harness.success) return c.json({ error: 'Invalid harness' }, 400);
+    const online = await modelService.ensureOnlineHostsPopulated(hostId);
+    return c.json(await modelService.catalogResponse(online, hostId, harness.data));
   });
 
   router.post('/refresh', async (c) => {
@@ -815,18 +892,14 @@ export function createModelRoutes(db: AppDb, hub: HostHub, modelService: ModelCa
       ? await db.select().from(hosts).where(eq(hosts.id, parsed.data.hostId))
       : await db.select().from(hosts);
 
-    let refreshedHosts = 0;
-    for (const h of targetHosts) {
-      if (h.revokedAt || !hub.isHostOnline(h.id)) continue;
-      await modelService.refreshHostModels(h.id, {
-        harness: parsed.data.harness,
-        force: true,
-      });
-      refreshedHosts++;
-    }
-
-    const items = await modelService.listCatalogs(parsed.data.hostId);
-    return c.json({ ok: true, refreshedHosts, items });
+    const online = targetHosts.filter((h) => !h.revokedAt && hub.isHostOnline(h.id)).map((h) => h.id);
+    const results = await Promise.allSettled(online.map((id) =>
+      modelService.refreshHostModels(id, { harness: parsed.data.harness, force: true }),
+    ));
+    const failedHosts = online.filter((_, i) => results[i].status === 'rejected');
+    const refreshedHosts = online.length - failedHosts.length;
+    const response = await modelService.catalogResponse(online, parsed.data.hostId);
+    return c.json({ ok: true, refreshedHosts, failedHosts, ...response });
   });
 
   return router;

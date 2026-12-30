@@ -1,9 +1,11 @@
 import type { HarnessKind, PermissionLevel, WorktreeMode } from '@cc-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  ArrowUpIcon,
   ChevronRightIcon,
   CloseIcon,
   FolderIcon,
+  MicIcon,
   NewChatIcon,
   PlusIcon,
   ServerIcon,
@@ -14,6 +16,7 @@ import {
   attachTouchScrollGuard,
   isFinePointerDevice,
   useBackDismiss,
+  useIsMobileTouch,
 } from '../../lib/mobileTouch';
 import {
   formatHostOsShort,
@@ -28,15 +31,13 @@ import {
   type HostItem,
   type ModelChannelItem,
   type ProjectItem,
+  type QuotaStateItem,
   type StoredHarnessCatalogItem,
   type TaskItem,
   type TeamTemplateItem,
 } from '../../lib/api';
 import {
-  EFFORT_LABELS,
   EMERGENCY_BASELINES,
-  formatModelOptionLabel,
-  resolveChannelModels,
   resolveHarnessModels,
 } from '../../lib/modelCatalog';
 import { Banner, Button, FieldHint, StudioSelect } from '../../components/ui/primitives';
@@ -47,6 +48,8 @@ import {
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { useModalFocus } from '../../lib/useModalFocus';
+import { LocalPermissionPicker } from '../workbench/composer/LocalPermissionPicker';
+import { ModelPicker } from '../workbench/composer/ModelPicker';
 
 interface NewTaskModalProps {
   open: boolean;
@@ -55,8 +58,10 @@ interface NewTaskModalProps {
   projects: ProjectItem[];
   modelCatalogs?: StoredHarnessCatalogItem[];
   modelChannels?: ModelChannelItem[];
+  quotas?: QuotaStateItem[];
   modelsRefreshing?: boolean;
   onRefreshModels?: (hostId?: string | null, harness?: HarnessKind) => Promise<void>;
+  onProbeChannelModels?: (channelId: string) => Promise<void>;
   defaultHostId: string | null;
   defaultProjectId?: string | null;
   /** External project selection injected after creating a project via AddProjectModal from inside this modal. */
@@ -68,12 +73,11 @@ interface NewTaskModalProps {
   onTaskCreated: (t: TaskItem) => void;
 }
 
-const BUILTIN_HARNESS_TARGETS: Array<{ kind: HarnessKind; label: string }> = [
-  { kind: 'codex', label: 'Codex' },
-  { kind: 'claude', label: 'Claude' },
-  { kind: 'droid', label: 'Droid' },
-  { kind: 'antigravity', label: 'Antigravity' },
-  { kind: 'dsh', label: 'DSH' },
+const CREATION_PERMISSIONS: readonly PermissionLevel[] = [
+  'approve_writes',
+  'auto_in_worktree',
+  'full_auto',
+  'read_only',
 ];
 
 export function NewTaskModal({
@@ -83,8 +87,10 @@ export function NewTaskModal({
   projects,
   modelCatalogs = [],
   modelChannels = [],
+  quotas,
   modelsRefreshing = false,
   onRefreshModels,
+  onProbeChannelModels,
   defaultHostId,
   defaultProjectId,
   injectedProjectSelection = null,
@@ -125,6 +131,8 @@ export function NewTaskModal({
   const [teamTemplateId, setTeamTemplateId] = useState<string>('tpl_default_coding_team');
   const [harness, setHarness] = useState<HarnessKind>('codex');
   const [channelId, setChannelId] = useState<string | null>(null);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const isMobileTouch = useIsMobileTouch();
   const [model, setModel] = useState(EMERGENCY_BASELINES.codex.model);
   const [effort, setEffort] = useState(EMERGENCY_BASELINES.codex.effort);
   const [mode, setMode] = useState<WorktreeMode>('worktree');
@@ -151,9 +159,9 @@ export function NewTaskModal({
   const lastInjectedSeqRef = useRef(0);
 
   const requestClose = useCallback(() => {
-    if (busy || submitInFlightRef.current) return;
+    if (busy || submitInFlightRef.current || modelPickerOpen) return;
     onClose();
-  }, [busy, onClose]);
+  }, [busy, modelPickerOpen, onClose]);
 
   useBackDismiss(open, requestClose, 'new-task-modal');
   useModalFocus({
@@ -221,6 +229,7 @@ export function NewTaskModal({
       submitInFlightRef.current = false;
       setBusy(false);
       setBusyActionKey(null);
+      setModelPickerOpen(false);
       setSourceLoading(false);
       setSourceError(null);
       setPrCommentsError(null);
@@ -383,19 +392,28 @@ export function NewTaskModal({
     };
   }, [open, sourceMode, projectId, sourceReloadSeq]);
 
-  const enabledChannels = modelChannels.filter((c) => c.enabled);
   const selectedChannel = channelId ? modelChannels.find((c) => c.id === channelId) ?? null : null;
-  const resolvedCatalog = selectedChannel
-    ? resolveChannelModels(selectedChannel, model, modelCatalogs, hostId)
-    : resolveHarnessModels(modelCatalogs, hostId, harness, model);
-  const supportedEfforts = resolvedCatalog.effortsForModel(model);
 
   if (!open) return null;
 
   const selectedHost = activeHosts.find((h) => h.id === hostId) ?? null;
   const selectedProject = projectId ? hostProjects.find((p) => p.id === projectId) ?? null : null;
   const isFreeChat = !selectedProject;
+  const permissionDefault = resolveEffectivePermissionDefault({
+    projectDefault: selectedProject?.defaultPermissionLevel,
+    userDefault: user?.preferences?.defaultPermissionLevel,
+  });
   const showModelPanel = sourceMode !== 'manual' || dispatchMode === 'single';
+  const selectedTeamTemplate = teamTemplates.find((t) => t.id === teamTemplateId);
+  const teamOrchestratorBinding = [...(selectedTeamTemplate?.roles ?? [])]
+    .reverse()
+    .find((r) => r.role === 'orchestrator');
+  const teamOrchestratorPermission =
+    teamOrchestratorBinding?.permissionLevel ?? 'auto_in_worktree';
+  const effectivePermissionLevel =
+    sourceMode === 'manual' && dispatchMode === 'team'
+      ? teamOrchestratorPermission
+      : permissionLevel;
   const selectedHostCli = !selectedChannel
     ? (selectedHost?.clis ?? []).find((c) => c.kind === harness)
     : undefined;
@@ -415,25 +433,12 @@ export function NewTaskModal({
     }
   }
 
-  function handleSelectBuiltinHarness(next: HarnessKind) {
-    setChannelId(null);
-    setHarness(next);
-    const nextCat = resolveHarnessModels(modelCatalogs, hostId, next);
-    setModel(nextCat.defaultModel);
-    setEffort(nextCat.defaultEffort);
-  }
-
-  function handleSelectChannel(ch: ModelChannelItem) {
-    const keepCarrier =
-      channelId === ch.id &&
-      (harness === 'codex' || harness === 'claude' || harness === 'droid' || harness === 'dsh')
-        ? harness
-        : ch.carrierHarness;
-    setChannelId(ch.id);
-    setHarness(keepCarrier);
-    const nextCat = resolveChannelModels(ch, undefined, modelCatalogs, hostId);
-    setModel(nextCat.defaultModel);
-    setEffort(nextCat.defaultEffort);
+  function handleSelectModel(nextHarness: HarnessKind, nextModel: string, nextEffort: string, nextChannelId?: string | null) {
+    setHarness(nextHarness);
+    setChannelId(nextChannelId ?? null);
+    setModel(nextModel);
+    setEffort(nextEffort);
+    setError(null);
   }
 
   function triggerVoiceInput() {
@@ -637,7 +642,7 @@ export function NewTaskModal({
               title: title.trim() || description.trim().slice(0, 48) || '团队协同编码任务',
               description: description.trim(),
               mode,
-              permissionLevel,
+              permissionLevel: teamOrchestratorPermission,
               teamTemplateId,
               role: 'orchestrator',
               watchdogEnabled,
@@ -865,161 +870,122 @@ export function NewTaskModal({
               </div>
             </div>
 
-            {/* Layer 1B: Primary Prompt Input (Front & Center on Mobile and Desktop!) */}
-            {sourceMode === 'manual' && (
-              <label className="cc-field">
-                <span className="cc-label cc-nt-label-row">
-                  <span>任务目标 / 初始消息（选填）</span>
-                  <button
-                    type="button"
-                    className={`cc-mini-btn${listening ? ' active' : ''}`}
-                    aria-pressed={listening}
-                    onClick={triggerVoiceInput}
-                  >
-                    {listening ? '停止听写…' : '语音'}
-                  </button>
-                </span>
-                <textarea
-                  ref={promptRef}
-                  className="cc-input cc-nt-prompt-input"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (
-                      (e.metaKey || e.ctrlKey) &&
-                      e.key === 'Enter' &&
-                      !busy &&
-                      !submitInFlightRef.current &&
-                      sourceMode === 'manual' &&
-                      !effectiveMissingCli
-                    ) {
-                      e.preventDefault();
-                      formRef.current?.requestSubmit();
-                    }
-                  }}
-                  placeholder={`留空直接进入会话；或输入你的任务目标（${formatShortcutForOs('⌘⏎')} 快速创建）…`}
-                />
-              </label>
-            )}
-
-            {/* Layer 1C: Primary Model & Harness Selection (also visible in Issue/PR import so user sees target model) */}
-            {showModelPanel && (
-              <div className="cc-new-harness-panel">
-                <div className="cc-new-harness-row">
-                  <span className="cc-new-harness-label">模型来源</span>
-                  <div className="cc-new-harness-pills" role="group" aria-label="选择会话模型来源">
-                    {BUILTIN_HARNESS_TARGETS.map((t) => {
-                      const active = !channelId && harness === t.kind;
-                      return (
-                        <button
-                          key={t.kind}
-                          type="button"
-                          className={`cc-new-harness-pill ${active ? 'active' : ''}`}
-                          aria-pressed={active}
-                          onClick={() => handleSelectBuiltinHarness(t.kind)}
-                        >
-                          <V5HarnessBadge harness={t.kind} size="xs" />
-                          <span>{t.label}</span>
-                        </button>
-                      );
-                    })}
-                    {enabledChannels.map((ch) => {
-                      const active = channelId === ch.id;
-                      return (
-                        <button
-                          key={`ch:${ch.id}`}
-                          type="button"
-                          className={`cc-new-harness-pill is-channel ${active ? 'active' : ''}`}
-                          aria-pressed={active}
-                          onClick={() => handleSelectChannel(ch)}
-                        >
-                          <V5HarnessBadge harness={active ? harness : ch.carrierHarness} size="xs" />
-                          <span>{ch.name}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {selectedChannel && (
-                  <div className="cc-new-harness-row">
-                    <span className="cc-new-harness-label">承载 CLI</span>
-                    <div className="cc-new-harness-pills" role="group" aria-label="选择承载 CLI">
-                      {(['codex', 'claude', 'droid', 'dsh'] as const).map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          className={`cc-new-harness-pill compact ${harness === c ? 'active' : ''}`}
-                          aria-pressed={harness === c}
-                          onClick={() => setHarness(c)}
-                        >
-                          <span>{c.toUpperCase()}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="cc-nt-grid-2">
-                  <div className="cc-field">
-                    <span className="cc-label cc-nt-label-row">
-                      <span>
-                        模型{!resolvedCatalog.installed ? (selectedChannel ? ' (渠道已停用)' : ' (未安装 CLI)') : ''}
-                      </span>
-                      {onRefreshModels && !selectedChannel && (
-                        <button
-                          type="button"
-                          className="cc-mini-btn"
-                          disabled={modelsRefreshing}
-                          onClick={() => void onRefreshModels(hostId, harness)}
-                          title="从宿主机实时刷新模型目录"
-                        >
-                          {modelsRefreshing ? '刷新中…' : '↻ 刷新'}
-                        </button>
+            <div className="cc-ide-composer cc-nt-composer">
+              <div className="cc-composer-pod">
+                <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
+                    <div className="cc-composer-exec-group">
+                      {showModelPanel && (
+                        <ModelPicker
+                          open={modelPickerOpen}
+                          onOpenChange={setModelPickerOpen}
+                          composerMode="new"
+                          activeHost={selectedHost}
+                          modelCatalogs={modelCatalogs}
+                          modelChannels={modelChannels}
+                          quotas={quotas}
+                          modelsRefreshing={modelsRefreshing}
+                          onRefreshModels={onRefreshModels}
+                          onProbeChannelModels={onProbeChannelModels}
+                          effectiveHarness={harness}
+                          effectiveChannelId={channelId}
+                          effectiveModel={model}
+                          effectiveEffort={effort}
+                          disableMultiSelect
+                          withinModal
+                          pendingCrossHarness={false}
+                          onSelectModel={handleSelectModel}
+                          onChangeEffort={setEffort}
+                        />
                       )}
-                    </span>
-                    <StudioSelect
-                      ariaLabel="选择模型"
-                      mono
-                      value={model}
-                      disabled={!resolvedCatalog.installed && resolvedCatalog.models.length === 0}
-                      placeholder={`宿主机未安装 ${harness} CLI`}
-                      onChange={(nextM) => {
-                        setModel(nextM);
-                        const effs = resolvedCatalog.effortsForModel(nextM);
-                        if (effs.length > 0 && !effs.includes(effort)) {
-                          setEffort(resolvedCatalog.models.find((x) => x.id === nextM)?.defaultEffort || effs[0]);
-                        }
-                      }}
-                      options={resolvedCatalog.models.map((m) => ({
-                        value: m.id,
-                        label: formatModelOptionLabel(m),
-                        mono: true,
-                      }))}
-                    />
-                  </div>
-                  <div className="cc-field">
-                    <span className="cc-label">推理强度</span>
-                    <StudioSelect
-                      ariaLabel="选择推理强度"
-                      value={effort}
-                      onChange={setEffort}
-                      options={(supportedEfforts.includes(effort) ? supportedEfforts : [effort, ...supportedEfforts]).map((eff) => ({
-                        value: eff,
-                        label: EFFORT_LABELS[eff] ?? eff,
-                      }))}
-                    />
-                  </div>
+                      {sourceMode === 'manual' && (
+                        <LocalPermissionPicker
+                          value={effectivePermissionLevel}
+                          supportedModes={CREATION_PERMISSIONS}
+                          defaultSettingLevel={permissionDefault.level}
+                          defaultSettingSource={permissionDefault.source === 'project' ? 'project' : 'settings'}
+                          userGlobalDefault={resolveEffectivePermissionDefault({ userDefault: user?.preferences?.defaultPermissionLevel }).level}
+                          compact={isMobileTouch}
+                          withinModal
+                          disabled={dispatchMode === 'team'}
+                          disabledReason={
+                            dispatchMode === 'team'
+                              ? '团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。'
+                              : undefined
+                          }
+                          onChange={(next) => {
+                            permTouchedRef.current = true;
+                            setPermissionLevel(next);
+                          }}
+                        />
+                      )}
+                    </div>
                 </div>
-
-                {effectiveMissingCli && selectedHost && (
-                  <div className="cc-new-host-cli-alert" role="alert">
-                    目标宿主机 {selectedHost.name} 未检测到 {harness.toUpperCase()} CLI，请切换宿主机或模型来源。
-                  </div>
+                {sourceMode === 'manual' && (
+                  <textarea
+                    ref={promptRef}
+                    className="cc-composer-input cc-nt-prompt-input"
+                    aria-label="任务目标或初始消息（选填）"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && !submitInFlightRef.current && !effectiveMissingCli) {
+                        e.preventDefault();
+                        formRef.current?.requestSubmit();
+                      }
+                    }}
+                    placeholder="描述你想做的事…"
+                    aria-describedby="cc-nt-composer-help"
+                  />
                 )}
+                <div className={`cc-composer-bar${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
+                  <div className="cc-composer-left">
+                    {sourceMode === 'manual' && (
+                      <button
+                        type="button"
+                        className={`cc-mini-btn v5-icon-pill-btn${listening ? ' is-recording' : ''}`}
+                        aria-label={listening ? '停止听写' : '语音听写'}
+                        aria-pressed={listening}
+                        onClick={triggerVoiceInput}
+                      >
+                        <MicIcon size={16} />
+                      </button>
+                    )}
+
+                  </div>
+                  {sourceMode === 'manual' && (
+                    <div className="cc-composer-right">
+                      <button
+                        type="button"
+                        className={`v5-composer-icon-cta primary v5-composer-labeled-cta${description.trim() ? '' : ' is-empty'}`}
+                        aria-label="发送首条消息"
+                        disabled={!description.trim() || busy || !hostId || effectiveMissingCli || (dispatchMode === 'team' && isFreeChat)}
+                        onClick={() => formRef.current?.requestSubmit()}
+                      >
+                        <span>发送</span>
+                        <ArrowUpIcon size={16} />
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
+              {sourceMode === 'manual' && (
+                <div className="cc-composer-hint-strip" id="cc-nt-composer-help">
+                  <span>留空可直接进入会话</span>
+                  {!isMobileTouch && <span><kbd>{formatShortcutForOs('⌘⏎')}</kbd> 创建</span>}
+                </div>
+              )}
+              {effectiveMissingCli && selectedHost && (
+                <div className="cc-new-host-cli-alert" role="alert">
+                  目标宿主机 {selectedHost.name} 未检测到 {harness.toUpperCase()} CLI，请切换宿主机或模型来源。
+                </div>
+              )}
+              {sourceMode === 'manual' && permissionLevel === 'full_auto' && (
+                <FieldHint tone="warn">
+                  极速模式将无限制自动运行提交、推送与部署命令（仍硬拦截关机/重启），请确保目标仓库有 Git 备份。
+                </FieldHint>
+              )}
+            </div>
 
             {/* Layer 2: Progressive Disclosure for Source Import, Team Mode, Isolation, Permission & Watchdog */}
             <details
@@ -1035,7 +1001,7 @@ export function NewTaskModal({
                 <span className="cc-nt-advanced-pills mono">
                   {sourceMode === 'manual' && dispatchMode === 'team' ? '5 角色团队' : '单执行器'}
                   {!isFreeChat ? ` · ${mode === 'worktree' ? 'Worktree' : '主目录'}` : ''}
-                  {` · ${getLocalPermissionLabel(permissionLevel)}`}
+                  {` · ${getLocalPermissionLabel(effectivePermissionLevel)}`}
                   {watchdogEnabled ? ' · 24h 守护' : ''}
                 </span>
               </summary>
@@ -1380,10 +1346,13 @@ export function NewTaskModal({
                             </span>
                           ))}
                         </div>
+                        <FieldHint tone="muted">
+                          团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。
+                        </FieldHint>
                       </div>
                     )}
 
-                    <div className={isFreeChat ? 'cc-nt-grid-2' : 'cc-nt-grid-3'}>
+                    <div className={isFreeChat ? 'cc-field' : 'cc-nt-grid-2'}>
                       <label className="cc-field">
                         <span className="cc-label">会话标题（选填）</span>
                         <input
@@ -1412,28 +1381,6 @@ export function NewTaskModal({
                           />
                         </div>
                       )}
-                      <div className="cc-field">
-                        <span className="cc-label">本地权限</span>
-                        <StudioSelect
-                          ariaLabel="选择权限档位"
-                          value={permissionLevel}
-                          onChange={(val) => {
-                            permTouchedRef.current = true;
-                            setPermissionLevel(val as PermissionLevel);
-                          }}
-                          options={[
-                            { value: 'approve_writes', label: '请求审查（敏感操作前先询问）' },
-                            { value: 'auto_in_worktree', label: '自动（工作区内自动运行）' },
-                            { value: 'full_auto', label: '极速（无限制运行所有命令；仍拦截关机）' },
-                            { value: 'read_only', label: '只读（仅检索与只读命令）' },
-                          ]}
-                        />
-                        {permissionLevel === 'full_auto' && (
-                          <FieldHint tone="warn">
-                            极速模式将无限制自动运行提交、推送与部署命令（仍硬拦截关机/重启），请确保目标仓库有 Git 备份。
-                          </FieldHint>
-                        )}
-                      </div>
                     </div>
 
                     <label className={`cc-nt-watchdog-toggle ${watchdogEnabled ? 'is-active' : ''}`}>

@@ -6,7 +6,7 @@ import {
   type HarnessKind,
   type WorktreeReadFileCommand,
 } from '@cc-agent/protocol';
-import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { ContextService } from '../context/service.js';
 import type { AppDb } from '../db/index.js';
@@ -92,6 +92,18 @@ function appendGoalHistory(
   return [...history.slice(-19), entry];
 }
 
+type GoalVerifyResult = Omit<Awaited<ReturnType<TaskService['verifyWorktreeCommand']>>, 'exitCode'> & {
+  exitCode: number | null;
+};
+
+const VERIFY_HOST_OFFLINE = '验证门禁等待宿主机恢复在线';
+const clearedVerification = {
+  lastVerifiedAt: null,
+  lastVerifyOk: null,
+  lastVerifyOutput: null,
+  lastVerifyFailureHash: null,
+};
+
 export class GoalEngine {
   private readonly deps: GoalEngineDeps;
   private readonly settleDelayMs: number;
@@ -99,6 +111,7 @@ export class GoalEngine {
   private readonly activeEvaluations = new Set<string>();
   private readonly activeVerifications = new Set<string>();
   private readonly pendingTimers = new Map<string, NodeJS.Timeout>();
+  private readonly pendingReevaluations = new Map<string, TaskTurnSettledInfo>();
   private sweepTimer: NodeJS.Timeout | null = null;
   private stopped = false;
 
@@ -142,6 +155,7 @@ export class GoalEngine {
       clearTimeout(timer);
     }
     this.pendingTimers.clear();
+    this.pendingReevaluations.clear();
   }
 
   private scheduleTurnEvaluation(info: TaskTurnSettledInfo): void {
@@ -277,6 +291,7 @@ export class GoalEngine {
       timelineSummary?: string;
       timelineStatus?: string;
       disableWatchdog?: boolean;
+      expectedGoal?: TaskGoalContract | null;
     },
   ): Promise<TaskRow> {
     const now = new Date();
@@ -287,7 +302,17 @@ export class GoalEngine {
     if (opts?.disableWatchdog) {
       updates.watchdogEnabled = false;
     }
-    await this.deps.db.update(tasks).set(updates).where(eq(tasks.id, task.id));
+    const expected = opts?.expectedGoal;
+    const goalUnchanged = expected === undefined ? undefined : and(
+      eq(tasks.status, task.status),
+      isNull(tasks.archivedAt),
+      expected
+        ? sql`${tasks.goalJson}->>'status' = ${expected.status} and ${tasks.goalJson}->>'updatedAt' = ${expected.updatedAt}`
+        : isNull(tasks.goalJson),
+    );
+    const [updated] = await this.deps.db.update(tasks).set(updates)
+      .where(and(eq(tasks.id, task.id), goalUnchanged)).returning({ id: tasks.id });
+    if (!updated) throw new Error('目标状态已变化，请重新验证');
 
     if (opts?.disableWatchdog) {
       await this.deps.db
@@ -342,6 +367,7 @@ export class GoalEngine {
         .catch(() => {});
       this.deps.hub.broadcastToClients(
         createWSFrame('host.event', {
+          id: evId,
           seq: virtualSeq,
           hostId: task.hostId,
           taskId: task.id,
@@ -546,53 +572,39 @@ export class GoalEngine {
       if (!cmd) {
         throw new Error('请先配置验证命令（如 pnpm test 或 go test ./...）');
       }
+      if (this.activeEvaluations.has(task.id) || this.activeVerifications.has(task.id)) {
+        throw new Error('目标正在判定或验证，请稍后重试');
+      }
+      if (existing && task.status === 'review' && cmd === existing.verifyCommand?.trim()) {
+        const retry = await this.evaluateSettledTurn({ taskId: task.id, hostId: task.hostId, status: 'idle' }, cmd);
+        if (retry) return { ok: true, goal: retry.goal, verifyResult: { ...retry.result } };
+      }
       const baseGoal: TaskGoalContract =
         existing ??
         createInitialGoalContract({
           objective: input.objective?.trim() || task.description?.trim() || task.title,
           verifyCommand: cmd,
         });
-      const verifyingGoal: TaskGoalContract = {
-        ...baseGoal,
-        verifyCommand: cmd,
-        status: 'verifying',
-        lastDecisionReason: `正在宿主机执行验证命令：${cmd}`,
-        updatedAt: nowIso,
-      };
-      await this.persistAndBroadcastGoal(task, verifyingGoal, { syncArtifact: false });
-
-      let verifyRes: { ok: boolean; exitCode: number; timedOut?: boolean; durationMs?: number; output: string };
-      this.activeVerifications.add(task.id);
-      try {
-        verifyRes = await this.deps.taskService.verifyWorktreeCommand(task, cmd, 180);
-      } catch (err) {
-        verifyRes = {
-          ok: false,
-          exitCode: 1,
-          output: err instanceof Error ? err.message : String(err),
-        };
-      } finally {
-        this.activeVerifications.delete(task.id);
-      }
-      const passed = Boolean(verifyRes.ok && verifyRes.exitCode === 0);
-      const nextStatus = existing ? existing.status : 'active';
+      const attempt = await this.runGoalVerification(task, { ...baseGoal, verifyCommand: cmd }, cmd);
+      const { goal: verifiedGoal, result } = attempt;
+      const commandChanged = cmd !== existing?.verifyCommand?.trim();
+      const nextStatus = baseGoal.status === 'completed' && (
+        !verifiedGoal.lastVerifyOk || commandChanged || baseGoal.history.at(-1)?.verifyExitCode !== 0
+      )
+        ? 'blocked'
+        : baseGoal.status === 'verifying' ? 'active' : baseGoal.status;
       const afterGoal: TaskGoalContract = {
-        ...verifyingGoal,
-        status: nextStatus === 'verifying' ? 'active' : nextStatus,
-        lastVerifiedAt: new Date().toISOString(),
-        lastVerifyOk: passed,
-        lastVerifyOutput: (verifyRes.output ?? '').slice(-3000),
-        lastDecisionReason: passed
-          ? `验证命令通过（exit 0）：${cmd}`
-          : `验证命令失败（exit ${verifyRes.exitCode}）：${cmd}`,
-        updatedAt: new Date().toISOString(),
+        ...verifiedGoal,
+        status: nextStatus,
+        completedAt: nextStatus === 'completed' ? baseGoal.completedAt : null,
       };
       await this.persistAndBroadcastGoal(task, afterGoal, {
+        expectedGoal: attempt.verifying,
         syncArtifact: true,
-        timelineStatus: passed ? 'verified' : 'verify_failed',
-        timelineSummary: afterGoal.lastDecisionReason ?? '',
+        timelineStatus: afterGoal.lastVerifyOk ? 'verified' : 'verify_failed',
+        timelineSummary: afterGoal.lastDecisionReason ?? undefined,
       });
-      return { ok: true, goal: afterGoal, verifyResult: verifyRes };
+      return { ok: true, goal: afterGoal, verifyResult: { ...result } };
     }
 
     // arm / update / resume
@@ -683,6 +695,15 @@ export class GoalEngine {
         lastDecisionReason: nextReason,
         updatedAt: nowIso,
       };
+      if (nextGoal.verifyCommand !== (existing.verifyCommand?.trim() || null)) {
+        nextGoal = {
+          ...nextGoal,
+          ...clearedVerification,
+          status: nextGoal.status === 'completed' || nextGoal.status === 'verifying' ? 'active' : nextGoal.status,
+          completedAt: null,
+          lastDecisionReason: nextGoal.verifyCommand ? '验证命令已更新，等待验证' : '验证命令已移除',
+        };
+      }
     }
 
     const updatedTask = await this.persistAndBroadcastGoal(task, nextGoal, {
@@ -797,9 +818,82 @@ export class GoalEngine {
     return shortHash(raw);
   }
 
-  async evaluateSettledTurn(info: TaskTurnSettledInfo): Promise<void> {
+  private async runGoalVerification(task: TaskRow, goal: TaskGoalContract, command: string) {
+    if (this.activeVerifications.has(task.id)) throw new Error('目标正在验证，请稍后重试');
+    this.activeVerifications.add(task.id);
+    const verifying: TaskGoalContract = {
+      ...goal,
+      ...clearedVerification,
+      status: 'verifying',
+      completedAt: null,
+      lastDecisionReason: `正在宿主机执行验证命令：${command}`,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      await this.persistAndBroadcastGoal(task, verifying, {
+        expectedGoal: (task.goalJson as TaskGoalContract | null) ?? null,
+        syncArtifact: false,
+      });
+      let blockedReason = !this.deps.hub.isHostOnline(task.hostId)
+        ? VERIFY_HOST_OFFLINE
+        : !this.deps.hub.hasHostCapability(task.hostId, 'git.worktree.verify')
+          ? '当前宿主机缺少验证能力，请升级 cc-host 后重试验证'
+          : null;
+      let result: GoalVerifyResult;
+      if (blockedReason) {
+        result = { ok: false, exitCode: null, output: blockedReason };
+      } else {
+        try {
+          result = await this.deps.taskService.verifyWorktreeCommand(task, command, 180);
+        } catch (err) {
+          const output = err instanceof Error ? err.message : String(err);
+          result = { ok: false, exitCode: null, output };
+          blockedReason = /\b(?:timed?\s*out|timeout)\b/i.test(output)
+            ? '验证门禁请求超时，请重试验证'
+            : '验证门禁执行失败，请查看错误后重试验证';
+        }
+      }
+      const passed = result.ok && result.exitCode === 0 && !result.timedOut;
+      const offline = !passed && (
+        blockedReason === VERIFY_HOST_OFFLINE || !this.deps.hub.isHostOnline(task.hostId) ||
+        (result.exitCode === null && /\b(?:host .* disconnected|offline|not connected|cannot reach host)\b/i.test(result.output))
+      );
+      if (offline) blockedReason = VERIFY_HOST_OFFLINE;
+      else if (result.timedOut) blockedReason = `验证命令执行超时（exit ${result.exitCode}），请重试验证`;
+      const output = (result.output ?? '').slice(-3000);
+      const updatedAt = new Date().toISOString();
+      return {
+        result,
+        blockedReason,
+        offline,
+        verifying,
+        goal: {
+          ...verifying,
+          status: 'active',
+          lastVerifiedAt: updatedAt,
+          lastVerifyOk: passed,
+          lastVerifyOutput: output,
+          lastVerifyFailureHash: passed ? null : shortHash(output.slice(0, 500)),
+          lastDecisionReason: passed
+            ? `验证命令通过（exit 0）：${command}`
+            : blockedReason ?? `验证命令失败（exit ${result.exitCode}）：${command}`,
+          updatedAt,
+        } satisfies TaskGoalContract,
+      };
+    } finally {
+      this.activeVerifications.delete(task.id);
+    }
+  }
+
+  async evaluateSettledTurn(
+    info: TaskTurnSettledInfo,
+    manualCommand?: string,
+  ): Promise<{ goal: TaskGoalContract; result: GoalVerifyResult } | undefined> {
     if (this.stopped) return;
-    if (this.activeEvaluations.has(info.taskId)) return;
+    if (this.activeEvaluations.has(info.taskId) || this.activeVerifications.has(info.taskId)) {
+      this.pendingReevaluations.set(info.taskId, info);
+      return;
+    }
     this.activeEvaluations.add(info.taskId);
 
     try {
@@ -813,7 +907,8 @@ export class GoalEngine {
       const rawGoal = task.goalJson as TaskGoalContract | null | undefined;
       const isOrphanedVerifying =
         rawGoal?.status === 'verifying' && !this.activeVerifications.has(task.id);
-      if (!rawGoal || (rawGoal.status !== 'active' && !isOrphanedVerifying)) return;
+      const mayRetry = manualCommand && (rawGoal?.status === 'blocked' || rawGoal?.status === 'completed');
+      if (!rawGoal || (rawGoal.status !== 'active' && !isOrphanedVerifying && !mayRetry)) return;
       const goal: TaskGoalContract = isOrphanedVerifying
         ? { ...rawGoal, status: 'active', updatedAt: new Date().toISOString() }
         : rawGoal;
@@ -866,6 +961,7 @@ export class GoalEngine {
         task.status === 'waiting_approval' ||
         task.status === 'plan_review'
       ) {
+        if (manualCommand) return;
         const pausedReason = '等待人工审批或计划确认，确认后自动继续推进';
         if (goal.lastDecisionReason !== pausedReason) {
           await this.persistAndBroadcastGoal(
@@ -899,6 +995,7 @@ export class GoalEngine {
           statusPayload.reason === 'host_offline' ||
           statusPayload.reason === 'startup_host_offline';
         if (!isInfraInterrupt) {
+          if (manualCommand) return;
           const pausedGoal: TaskGoalContract = {
             ...goal,
             status: 'paused',
@@ -916,6 +1013,7 @@ export class GoalEngine {
 
       // Guard 3.5: Failed primary turn (quota 429 / upstream 5xx / auth / CLI error)
       if (latestPrimary?.status === 'failed' || task.status === 'failed' || (!latestPrimary && info.status === 'failed')) {
+        if (manualCommand) return;
         const recentFailEvents = latestPrimary
           ? await this.deps.db
               .select({ eventType: hostEvents.eventType, payloadJson: hostEvents.payloadJson })
@@ -1042,13 +1140,26 @@ export class GoalEngine {
       }
 
       // Guard 5: Host must be online to evaluate/continue
-      if (!this.deps.hub.isHostOnline(task.hostId)) {
+      if (!manualCommand && !this.deps.hub.isHostOnline(task.hostId)) {
+        if (goal.verifyCommand?.trim() && goal.lastDecisionReason !== VERIFY_HOST_OFFLINE) {
+          await this.persistAndBroadcastGoal(task, {
+            ...goal,
+            ...clearedVerification,
+            status: 'active',
+            lastVerifyOk: false,
+            lastDecisionReason: VERIFY_HOST_OFFLINE,
+            updatedAt: new Date().toISOString(),
+          }, { expectedGoal: rawGoal, syncArtifact: false });
+        }
         return;
       }
 
       // Sync `.agents/task/goal.json` from worktree with Anthropic Test-Ratchet
       const ratchetMerged = await this.readAndMergeWorktreeGoalJson(task, goal);
       let workingGoal = ratchetMerged.contract;
+      if (!manualCommand && workingGoal.lastVerifyOk === true) {
+        workingGoal = { ...workingGoal, ...clearedVerification };
+      }
       const rejectedEmptyEvidenceIds = ratchetMerged.rejectedEmptyEvidenceIds;
 
       // Inspect ONLY the latest turn's assistant text for completion sentinel
@@ -1066,6 +1177,7 @@ export class GoalEngine {
       let reasonCode: 'missing_sentinel' | 'unchecked_ac' | 'verify_failed' = 'missing_sentinel';
       let verifyOutputForFollowup: string | undefined;
       let verifyExitCodeForFollowup: number | null | undefined;
+      let verificationSnapshot: TaskGoalContract | undefined;
 
       if (sentinelFound) {
         // Free-chat single-criterion convenience when worktree/MCP isn't used
@@ -1092,67 +1204,29 @@ export class GoalEngine {
         const unchecked = workingGoal.acceptanceCriteria.filter((c) => !c.passes);
         if (unchecked.length > 0 || rejectedEmptyEvidenceIds.length > 0) {
           reasonCode = 'unchecked_ac';
-        } else if (
-          workingGoal.verifyCommand?.trim() &&
-          this.deps.hub.hasHostCapability(task.hostId, 'git.worktree.verify')
-        ) {
-          // Deterministic Programmatic Verification Gate (Cursor / Symphony pattern)
+        } else if (workingGoal.verifyCommand?.trim()) {
           const verifyCmd = workingGoal.verifyCommand.trim();
-          const verifyingState: TaskGoalContract = {
-            ...workingGoal,
-            status: 'verifying',
-            lastDecisionReason: `正在宿主机运行验证门禁：${verifyCmd}`,
-            updatedAt: new Date().toISOString(),
-          };
-          await this.persistAndBroadcastGoal(task, verifyingState, { syncArtifact: false });
-
-          let verifyRes: { ok: boolean; exitCode: number; output: string };
-          this.activeVerifications.add(task.id);
-          try {
-            verifyRes = await this.deps.taskService.verifyWorktreeCommand(task, verifyCmd, 180);
-          } catch (err) {
-            verifyRes = {
-              ok: false,
-              exitCode: 1,
-              output: err instanceof Error ? err.message : String(err),
-            };
-          } finally {
-            this.activeVerifications.delete(task.id);
-          }
-
-          const rawVerifyOut = verifyRes.output ?? '';
-          const verifyOk = Boolean(verifyRes.ok && verifyRes.exitCode === 0);
-          if (
-            !verifyOk &&
-            (!this.deps.hub.isHostOnline(task.hostId) ||
-              /\b(?:host .* disconnected|offline|not connected|cannot reach host)\b/i.test(
-                rawVerifyOut,
-              ))
-          ) {
-            const holdGoal: TaskGoalContract = {
-              ...workingGoal,
-              status: 'active',
-              lastDecisionReason: '验证门禁执行期间宿主机离线断连，待宿主机恢复在线后自动重新验证',
-              updatedAt: new Date().toISOString(),
-            };
-            await this.persistAndBroadcastGoal(task, holdGoal, { syncArtifact: false });
-            return;
-          }
-
-          const clippedOut = rawVerifyOut.slice(-3000);
-          workingGoal = {
-            ...workingGoal,
-            status: 'active',
-            lastVerifiedAt: new Date().toISOString(),
-            lastVerifyOk: verifyOk,
-            lastVerifyOutput: clippedOut,
-            lastVerifyFailureHash: verifyOk ? null : shortHash(clippedOut.slice(0, 500)),
-          };
-
-          if (!verifyOk) {
+          if (manualCommand && manualCommand !== verifyCmd) return;
+          const attempt = await this.runGoalVerification(task, workingGoal, verifyCmd);
+          workingGoal = attempt.goal;
+          verificationSnapshot = attempt.verifying;
+          if (!workingGoal.lastVerifyOk) {
+            if (attempt.blockedReason || manualCommand) {
+              const holdGoal: TaskGoalContract = {
+                ...workingGoal,
+                status: attempt.offline && rawGoal.status !== 'completed' ? 'active' : 'blocked',
+              };
+              await this.persistAndBroadcastGoal(task, holdGoal, {
+                expectedGoal: verificationSnapshot,
+                syncArtifact: !attempt.offline,
+                timelineStatus: 'verify_failed',
+                timelineSummary: holdGoal.lastDecisionReason ?? undefined,
+              });
+              return manualCommand ? { goal: holdGoal, result: attempt.result } : undefined;
+            }
             reasonCode = 'verify_failed';
-            verifyOutputForFollowup = clippedOut;
-            verifyExitCodeForFollowup = verifyRes.exitCode;
+            verifyOutputForFollowup = workingGoal.lastVerifyOutput ?? '';
+            verifyExitCodeForFollowup = attempt.result.exitCode;
           } else {
             // All ACs passed + deterministic verifyCommand exited 0 => COMPLETED!
             const completedAt = new Date().toISOString();
@@ -1172,12 +1246,13 @@ export class GoalEngine {
               }),
             };
             await this.persistAndBroadcastGoal(task, completedGoal, {
+              expectedGoal: verificationSnapshot,
               syncArtifact: true,
               disableWatchdog: true,
               timelineStatus: 'completed',
               timelineSummary: completedGoal.lastDecisionReason ?? '目标已达成',
             });
-            await this.deps.pushService
+            if (rawGoal.status !== 'completed') await this.deps.pushService
               ?.notifyOwner({
                 title: `🎯 目标达成：${task.title}`,
                 body: completedGoal.lastDecisionReason ?? '全部验收项与验证门禁均已通过',
@@ -1185,9 +1260,10 @@ export class GoalEngine {
                 url: `/?taskId=${task.id}`,
               })
               .catch(() => {});
-            return;
+            return manualCommand ? { goal: completedGoal, result: attempt.result } : undefined;
           }
         } else {
+          if (manualCommand) return;
           // No verifyCommand configured & all ACs passed with evidence + sentinel => COMPLETED!
           const completedAt = new Date().toISOString();
           const completedGoal: TaskGoalContract = {
@@ -1205,6 +1281,7 @@ export class GoalEngine {
             }),
           };
           await this.persistAndBroadcastGoal(task, completedGoal, {
+            expectedGoal: rawGoal,
             syncArtifact: true,
             disableWatchdog: true,
             timelineStatus: 'completed',
@@ -1222,7 +1299,10 @@ export class GoalEngine {
         }
       }
 
+      if (manualCommand) return;
+
       // Not completed yet -> Anti-Thrash & Max-Iterations checks
+      const verifyFailurePrefix = reasonCode === 'verify_failed' ? `${workingGoal.lastDecisionReason}。` : '';
       const passedCount = workingGoal.acceptanceCriteria.filter((c) => c.passes).length;
       const diffFingerprint = await this.computeDiffFingerprint(
         task,
@@ -1246,7 +1326,7 @@ export class GoalEngine {
           status: 'blocked',
           consecutiveNoProgress: nextConsecutiveNoProgress,
           lastDiffFingerprint: diffFingerprint,
-          lastDecisionReason: `已达到最大自治轮次上限 (${workingGoal.maxIterations}/${workingGoal.maxIterations})，已自动熔断等待人工确认`,
+          lastDecisionReason: `${verifyFailurePrefix}已达到最大自治轮次上限 (${workingGoal.maxIterations}/${workingGoal.maxIterations})，已自动熔断等待人工确认`,
           history: appendGoalHistory(workingGoal.history, {
             round: workingGoal.currentIteration,
             ts: blockedAt,
@@ -1258,6 +1338,7 @@ export class GoalEngine {
           updatedAt: blockedAt,
         };
         await this.persistAndBroadcastGoal(task, blockedGoal, {
+          expectedGoal: verificationSnapshot,
           syncArtifact: true,
           timelineStatus: 'blocked',
           timelineSummary: blockedGoal.lastDecisionReason ?? '',
@@ -1272,7 +1353,7 @@ export class GoalEngine {
           status: 'blocked',
           consecutiveNoProgress: nextConsecutiveNoProgress,
           lastDiffFingerprint: diffFingerprint,
-          lastDecisionReason: '连续 3 轮无代码变更或验收进展（疑似环境阻塞或死循环），已自动熔断暂停',
+          lastDecisionReason: `${verifyFailurePrefix}连续 3 轮无代码变更或验收进展（疑似环境阻塞或死循环），已自动熔断暂停`,
           history: appendGoalHistory(workingGoal.history, {
             round: workingGoal.currentIteration,
             ts: blockedAt,
@@ -1284,6 +1365,7 @@ export class GoalEngine {
           updatedAt: blockedAt,
         };
         await this.persistAndBroadcastGoal(task, blockedGoal, {
+          expectedGoal: verificationSnapshot,
           syncArtifact: true,
           timelineStatus: 'blocked',
           timelineSummary: blockedGoal.lastDecisionReason ?? '',
@@ -1327,7 +1409,7 @@ export class GoalEngine {
       });
 
       const finalReason = shouldRotateContext && ctxUsage
-        ? `上下文达 ${ctxUsage.percent}%（阈值 ${provisionalGoal.contextRotatePercent}%），已自动通过便携 Handoff 换新会话接力第 ${nextRound}/${provisionalGoal.maxIterations} 轮`
+        ? `${verifyFailurePrefix}上下文达 ${ctxUsage.percent}%（阈值 ${provisionalGoal.contextRotatePercent}%），已自动通过便携 Handoff 换新会话接力第 ${nextRound}/${provisionalGoal.maxIterations} 轮`
         : built.decisionSummary;
 
       const updatedGoal: TaskGoalContract = {
@@ -1346,6 +1428,7 @@ export class GoalEngine {
       };
 
       const persistedTask = await this.persistAndBroadcastGoal(task, updatedGoal, {
+        expectedGoal: verificationSnapshot,
         syncArtifact: true,
         ...(shouldRotateContext
           ? {
@@ -1382,6 +1465,13 @@ export class GoalEngine {
       }
     } finally {
       this.activeEvaluations.delete(info.taskId);
+      const pendingNext = this.pendingReevaluations.get(info.taskId);
+      if (pendingNext) {
+        this.pendingReevaluations.delete(info.taskId);
+        if (!this.stopped) {
+          this.scheduleTurnEvaluation(pendingNext);
+        }
+      }
     }
   }
 }

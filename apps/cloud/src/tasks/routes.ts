@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES, type HarnessKind } from '@cc-agent/protocol';
-import { and, asc, desc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -16,6 +16,8 @@ import {
   hostEvents,
   projects,
   sessions,
+  supervisorNotes,
+  taskHandoffContracts,
   tasks,
   type PreparedHandoffRecord,
   type StagedSwitchState,
@@ -26,17 +28,23 @@ import type { ContextService } from '../context/service.js';
 import type { ExternalSessionService } from '../external/routes.js';
 import type { GithubService } from '../github/routes.js';
 import { buildRawImageResponse } from '../lib/workspaceFilePath.js';
+import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import { handoffContractInputSchema, mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
 import {
   classifySessionError,
+  QueueDispatchError,
+  requiresQueuedSteer,
   formatPromptWithChips,
   type SessionService,
 } from '../sessions/service.js';
 import {
   buildLazyEventDetail,
   coalesceTaskEventsForWire,
+  collectCodexQuestionReplySecretAnswers,
+  sanitizeCodexQuestionReplySecrets,
   sortAndFilterTaskEvents,
+  unwrapRealUserPromptText,
   type WireTaskEvent,
 } from '../sessions/wireProjection.js';
 import type { GoalEngine } from '../goals/engine.js';
@@ -54,52 +62,305 @@ import {
 import { mountSupervisorRoutes, type SupervisorEngine } from '../supervisor/engine.js';
 import type { TaskService } from './service.js';
 
-async function loadTaskDetailWireEvents(
+type AcceptanceSummary = {
+  id: string;
+  sourceTaskId: string;
+  reviewerTaskId: string;
+  reviewerTitle: string | null;
+  reviewerHarness: string | null;
+  reviewerModel: string | null;
+  reviewerStatus: string | null;
+  correlationId: string;
+  triggerMode: string;
+  criteria: string;
+  disposalPolicy: string;
+  deployCommand: string | null;
+  reworkPolicy: string;
+  maxRounds: number;
+  currentRound: number;
+  autoCreatedReviewer: boolean;
+  status: string;
+  lastSummary: string | null;
+  verdictSummary: string | null;
+  findings: unknown[];
+  disposalResult: Record<string, unknown>;
+  pendingApprovalId: string | null;
+  escalationReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+type TaskLite = {
+  id: string;
+  title: string;
+  harness: string;
+  model: string;
+  status: string;
+};
+
+function acceptanceEscalationReason(status: string, verdictSummary: string | null, lastSummary: string | null): string | null {
+  if (status !== 'escalated') return null;
+  return verdictSummary || lastSummary || null;
+}
+
+function acceptanceSummaryFromHandoffOverview(
+  raw: Record<string, unknown>,
+): AcceptanceSummary | null {
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  const sourceTaskId = typeof raw.sourceTaskId === 'string' ? raw.sourceTaskId : '';
+  const reviewerTaskId = typeof raw.reviewerTaskId === 'string' ? raw.reviewerTaskId : '';
+  if (!id || !sourceTaskId || !reviewerTaskId) return null;
+  const status = typeof raw.status === 'string' ? raw.status : 'armed';
+  const verdictSummary = typeof raw.verdictSummary === 'string' ? raw.verdictSummary : null;
+  const lastSummary = typeof raw.lastSummary === 'string' ? raw.lastSummary : null;
+  const rawEscalation =
+    typeof raw.escalationReason === 'string' ? raw.escalationReason : null;
+  return {
+    id,
+    sourceTaskId,
+    reviewerTaskId,
+    reviewerTitle: typeof raw.reviewerTitle === 'string' ? raw.reviewerTitle : null,
+    reviewerHarness: typeof raw.reviewerHarness === 'string' ? raw.reviewerHarness : null,
+    reviewerModel: typeof raw.reviewerModel === 'string' ? raw.reviewerModel : null,
+    reviewerStatus: typeof raw.reviewerStatus === 'string' ? raw.reviewerStatus : null,
+    correlationId: typeof raw.correlationId === 'string' ? raw.correlationId : '',
+    triggerMode: typeof raw.triggerMode === 'string' ? raw.triggerMode : 'on_turn_settle',
+    criteria: typeof raw.criteria === 'string' ? raw.criteria : '',
+    disposalPolicy: typeof raw.disposalPolicy === 'string' ? raw.disposalPolicy : 'merge_push_deploy',
+    deployCommand: typeof raw.deployCommand === 'string' ? raw.deployCommand : null,
+    reworkPolicy: typeof raw.reworkPolicy === 'string' ? raw.reworkPolicy : 'auto_return',
+    maxRounds: typeof raw.maxRounds === 'number' ? raw.maxRounds : 5,
+    currentRound: typeof raw.currentRound === 'number' ? raw.currentRound : 0,
+    autoCreatedReviewer: raw.autoCreatedReviewer === true,
+    status,
+    lastSummary,
+    verdictSummary,
+    findings: Array.isArray(raw.findings) ? raw.findings : [],
+    disposalResult:
+      raw.disposalResult && typeof raw.disposalResult === 'object' && !Array.isArray(raw.disposalResult)
+        ? (raw.disposalResult as Record<string, unknown>)
+        : {},
+    pendingApprovalId: typeof raw.pendingApprovalId === 'string' ? raw.pendingApprovalId : null,
+    escalationReason:
+      rawEscalation ?? acceptanceEscalationReason(status, verdictSummary, lastSummary),
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+  };
+}
+
+async function loadAcceptanceSummariesByTaskIds(
+  db: AppDb,
+  taskRows: ReadonlyArray<TaskLite>,
+): Promise<Map<string, AcceptanceSummary>> {
+  const result = new Map<string, AcceptanceSummary>();
+  if (taskRows.length === 0) return result;
+  const ids = taskRows.map((t) => t.id);
+  const contracts = await db
+    .select()
+    .from(taskHandoffContracts)
+    .where(inArray(taskHandoffContracts.sourceTaskId, ids))
+    .orderBy(desc(taskHandoffContracts.updatedAt));
+  if (contracts.length === 0) return result;
+
+  // latest contract per source task (ordered by updatedAt DESC)
+  const latestBySource = new Map<string, (typeof contracts)[number]>();
+  for (const contract of contracts) {
+    if (!latestBySource.has(contract.sourceTaskId)) {
+      latestBySource.set(contract.sourceTaskId, contract);
+    }
+  }
+
+  const taskById = new Map<string, TaskLite>();
+  for (const row of taskRows) {
+    taskById.set(row.id, {
+      id: row.id,
+      title: row.title,
+      harness: row.harness,
+      model: row.model,
+      status: row.status,
+    });
+  }
+  const missingReviewerIds = Array.from(
+    new Set(
+      Array.from(latestBySource.values())
+        .map((c) => c.reviewerTaskId)
+        .filter((rid) => !taskById.has(rid)),
+    ),
+  );
+  if (missingReviewerIds.length > 0) {
+    const extraReviewers = await db
+      .select({
+        id: tasks.id,
+        title: tasks.title,
+        harness: tasks.harness,
+        model: tasks.model,
+        status: tasks.status,
+      })
+      .from(tasks)
+      .where(inArray(tasks.id, missingReviewerIds));
+    for (const reviewer of extraReviewers) {
+      taskById.set(reviewer.id, reviewer);
+    }
+  }
+
+  for (const [sourceTaskId, c] of latestBySource) {
+    const reviewer = taskById.get(c.reviewerTaskId);
+    result.set(sourceTaskId, {
+      id: c.id,
+      sourceTaskId: c.sourceTaskId,
+      reviewerTaskId: c.reviewerTaskId,
+      reviewerTitle: reviewer?.title ?? null,
+      reviewerHarness: reviewer?.harness ?? null,
+      reviewerModel: reviewer?.model ?? null,
+      reviewerStatus: reviewer?.status ?? null,
+      correlationId: c.correlationId,
+      triggerMode: c.triggerMode,
+      criteria: c.criteria,
+      disposalPolicy: c.disposalPolicy,
+      deployCommand: c.deployCommand ?? null,
+      reworkPolicy: c.reworkPolicy,
+      maxRounds: c.maxRounds,
+      currentRound: c.currentRound,
+      autoCreatedReviewer: c.autoCreatedReviewer,
+      status: c.status,
+      lastSummary: c.lastSummary ?? null,
+      verdictSummary: c.verdictSummary ?? null,
+      findings: Array.isArray(c.findingsJson) ? c.findingsJson : [],
+      disposalResult:
+        c.disposalResultJson && typeof c.disposalResultJson === 'object' && !Array.isArray(c.disposalResultJson)
+          ? (c.disposalResultJson as Record<string, unknown>)
+          : {},
+      pendingApprovalId: c.pendingApprovalId ?? null,
+      escalationReason: acceptanceEscalationReason(c.status, c.verdictSummary ?? null, c.lastSummary ?? null),
+      createdAt: c.createdAt instanceof Date ? c.createdAt.toISOString() : String(c.createdAt),
+      updatedAt: c.updatedAt instanceof Date ? c.updatedAt.toISOString() : String(c.updatedAt),
+    });
+  }
+  return result;
+}
+
+interface TaskEventCursorKey {
+  createdAt: Date | string;
+  seq: number | bigint;
+}
+
+const WIRE_FULL_TOTAL_COALESCE_LIMIT = 4000;
+const EVENT_KEYSET_BATCH_SIZE = 4500;
+const EVENT_KEYSET_MAX_BATCHES = 12;
+const INITIAL_MIN_DIALOGUE_TURNS = 12;
+const INITIAL_MIN_WIRE_EVENTS = 160;
+const INITIAL_MAX_WIRE_EVENTS = 900;
+
+function hostEventTsMs(value: Date | string): number {
+  if (value instanceof Date) return value.getTime();
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function buildTaskEventBeforeCondition(
+  taskId: string,
+  anchor: TaskEventCursorKey,
+): SQL | undefined {
+  const anchorMs = hostEventTsMs(anchor.createdAt);
+  const floorDate = new Date(anchorMs);
+  const ceilDate = new Date(anchorMs + 1);
+  return and(
+    eq(hostEvents.taskId, taskId),
+    lt(hostEvents.createdAt, ceilDate),
+    or(lt(hostEvents.createdAt, floorDate), lt(hostEvents.seq, Number(anchor.seq))),
+  );
+}
+
+export interface TaskTurnIndexItem {
+  id: string;
+  seq: number;
+  turnNumber: number;
+  preview: string;
+  text: string;
+  timestamp: string;
+  source: 'live' | 'imported';
+}
+
+export interface TaskSupervisorSummary {
+  sessionCount: number;
+  wakeCount: number;
+}
+
+export interface TaskSearchHitItem {
+  id: string;
+  role: 'user' | 'assistant';
+  snippet: string;
+  timestamp: string;
+  turnId: string | null;
+  turnNumber: number | null;
+  source: 'live' | 'imported';
+}
+
+function cleanUserPromptDisplayText(raw: string): string {
+  return raw
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, ' ')
+    .replace(/<\/?image\b[^>]*>/gi, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function isRealUserWireEvent(ev: WireTaskEvent): boolean {
+  if (ev.eventType !== 'message' || !ev.payload || typeof ev.payload !== 'object') return false;
+  const p = ev.payload as Record<string, unknown>;
+  if (p.role !== 'user') return false;
+  const text = typeof p.text === 'string' ? p.text : '';
+  if (unwrapRealUserPromptText(text) !== null) return true;
+  if (!text.trim() && Array.isArray(p.attachments) && p.attachments.length > 0) return true;
+  return false;
+}
+
+function hasRealUserBoundaryBefore(events: readonly WireTaskEvent[], endExclusive: number): boolean {
+  const cap = Math.min(events.length, Math.max(0, endExclusive));
+  for (let i = cap - 1; i >= 0; i--) {
+    if (isRealUserWireEvent(events[i]!)) return true;
+  }
+  return false;
+}
+
+function resolveTaskSupervisorFilter(
+  task: TaskRow,
+  taskSessions: ReadonlyArray<typeof sessions.$inferSelect>,
+  includeSupervisor?: boolean,
+): {
+  supervisorSessions: Array<typeof sessions.$inferSelect>;
+  supervisorSessionIds: Set<string>;
+  excludeSessionIds: Set<string>;
+  keepErrorSessionIds: Set<string>;
+} {
+  const supervisorSessions = taskSessions.filter((s) => s.role === 'supervisor');
+  const supervisorSessionIds = new Set(supervisorSessions.map((s) => s.id));
+  if (task.role === 'supervisor' || includeSupervisor) {
+    return {
+      supervisorSessions,
+      supervisorSessionIds,
+      excludeSessionIds: new Set<string>(),
+      keepErrorSessionIds: new Set<string>(),
+    };
+  }
+  const latestSup = supervisorSessions[supervisorSessions.length - 1];
+  const keepErrorSessionIds =
+    latestSup && latestSup.status === 'failed'
+      ? new Set<string>([latestSup.id])
+      : new Set<string>();
+  return {
+    supervisorSessions,
+    supervisorSessionIds,
+    excludeSessionIds: supervisorSessionIds,
+    keepErrorSessionIds,
+  };
+}
+
+async function fetchTaskReadySeqMap(
   db: AppDb,
   taskId: string,
-  harness: string,
-  eventsLimit: number,
-): Promise<{
-  pageEvents: WireTaskEvent[];
-  hasMoreEvents: boolean;
-  totalEvents: number;
-}> {
-  if (eventsLimit <= 0) {
-    const events = await db
-      .select()
-      .from(hostEvents)
-      .where(eq(hostEvents.taskId, taskId))
-      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
-    const orderedEvents = sortAndFilterTaskEvents(events, harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
-    return {
-      pageEvents: allWireEvents,
-      hasMoreEvents: false,
-      totalEvents: allWireEvents.length,
-    };
-  }
-
-  const tailCap = Math.max(4000, eventsLimit * 60);
-  const tailDesc = await db
-    .select()
-    .from(hostEvents)
-    .where(eq(hostEvents.taskId, taskId))
-    .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
-    .limit(tailCap);
-
-  if (tailDesc.length < tailCap) {
-    const eventsAsc = tailDesc.reverse();
-    const orderedEvents = sortAndFilterTaskEvents(eventsAsc, harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
-    const startIdx = Math.max(0, allWireEvents.length - eventsLimit);
-    return {
-      pageEvents: allWireEvents.slice(startIdx),
-      hasMoreEvents: startIdx > 0,
-      totalEvents: allWireEvents.length,
-    };
-  }
-
-  // Tail window reached cap: fetch lightweight status events across the task for exact ACP pre-ready filtering
+  taskHarness: string,
+): Promise<Map<string, number>> {
   const statusRows = await db
     .select({
       sessionId: hostEvents.sessionId,
@@ -118,50 +379,365 @@ async function loadTaskDetailWireEvents(
         ? (row.payloadJson as Record<string, unknown>)
         : null;
     if (!p || p.status !== 'ready') continue;
-    const h = typeof p.harness === 'string' ? p.harness.toLowerCase() : harness.toLowerCase();
+    const h = typeof p.harness === 'string' ? p.harness.toLowerCase() : taskHarness.toLowerCase();
     if (h !== 'droid' && h !== 'antigravity' && h !== 'dsh') continue;
     const prev = readySeqBySession.get(row.sessionId);
     if (prev === undefined || seqNum < prev) {
       readySeqBySession.set(row.sessionId, seqNum);
     }
   }
+  return readySeqBySession;
+}
 
-  const tailAsc = tailDesc.reverse();
-  const filteredTail =
-    readySeqBySession.size === 0
-      ? tailAsc
-      : tailAsc.filter((row) => {
-          const seqNum = Number(row.seq);
-          if (seqNum <= 0 || !row.sessionId) return true;
-          const readySeq = readySeqBySession.get(row.sessionId);
-          return readySeq === undefined || seqNum >= readySeq;
-        });
-
-  const orderedTail = sortAndFilterTaskEvents(filteredTail, harness);
-  const coalescedTail = coalesceTaskEventsForWire(orderedTail);
-
-  if (coalescedTail.length > eventsLimit) {
-    const startIdx = coalescedTail.length - eventsLimit;
-    return {
-      pageEvents: coalescedTail.slice(startIdx),
-      hasMoreEvents: true,
-      totalEvents: coalescedTail.length,
-    };
-  }
-
-  // Fallback for extreme single-message delta runs exceeding tailCap
-  const events = await db
+async function getBoundedTotalWireEvents(
+  db: AppDb,
+  taskId: string,
+  harness: string,
+  opts?: {
+    excludeSessionIds?: ReadonlySet<string>;
+    keepErrorSessionIds?: ReadonlySet<string>;
+  },
+  fullScanLimit = WIRE_FULL_TOTAL_COALESCE_LIMIT,
+): Promise<number | null> {
+  const [countRow] = await db
+    .select({ count: sql<number | string>`count(*)` })
+    .from(hostEvents)
+    .where(eq(hostEvents.taskId, taskId))
+    .limit(1);
+  const rawCount = Number(countRow?.count ?? 0);
+  if (!Number.isFinite(rawCount)) return null;
+  if (rawCount === 0) return 0;
+  if (rawCount > fullScanLimit) return null;
+  const rows = await db
     .select()
     .from(hostEvents)
     .where(eq(hostEvents.taskId, taskId))
-    .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
-  const orderedEvents = sortAndFilterTaskEvents(events, harness);
-  const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
-  const startIdx = Math.max(0, allWireEvents.length - eventsLimit);
+    .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq))
+    .limit(fullScanLimit);
+  const ordered = sortAndFilterTaskEvents(rows, harness, {
+    excludeSessionIds: opts?.excludeSessionIds,
+    keepErrorSessionIds: opts?.keepErrorSessionIds,
+  });
+  return coalesceTaskEventsForWire(ordered, { compactUsage: true }).length;
+}
+
+function computeDynamicDialogueStartIdx(
+  coalesced: readonly WireTaskEvent[],
+  minTurns: number,
+  minWireEvents: number,
+  maxWireEvents: number,
+  endExclusive: number = coalesced.length,
+): { startIdx: number; turnCount: number } {
+  if (endExclusive <= 0) return { startIdx: 0, turnCount: 0 };
+  let turnCount = 0;
+  let wireCount = 0;
+  let idx = endExclusive;
+  while (idx > 0) {
+    idx--;
+    wireCount++;
+    if (isRealUserWireEvent(coalesced[idx]!)) {
+      turnCount++;
+    }
+    if (wireCount >= maxWireEvents) {
+      break;
+    }
+    if (turnCount >= minTurns && wireCount >= minWireEvents) {
+      // Snap backward up to 40 events if we haven't landed cleanly on the turn's opening user prompt
+      if (!isRealUserWireEvent(coalesced[idx]!)) {
+        const snapLimit = Math.max(0, idx - Math.min(40, maxWireEvents - wireCount));
+        for (let s = idx - 1; s >= snapLimit; s--) {
+          if (isRealUserWireEvent(coalesced[s]!)) {
+            turnCount++;
+            idx = s;
+            break;
+          }
+        }
+      }
+      break;
+    }
+  }
+  return { startIdx: idx, turnCount };
+}
+
+async function loadTaskDetailWireEvents(
+  db: AppDb,
+  taskId: string,
+  harness: string,
+  opts: {
+    eventsLimit: number;
+    dynamicDialogueTail: boolean;
+    excludeSessionIds?: ReadonlySet<string>;
+    keepErrorSessionIds?: ReadonlySet<string>;
+  },
+): Promise<{
+  pageEvents: WireTaskEvent[];
+  hasMoreEvents: boolean;
+  totalEvents: number;
+}> {
+  const { eventsLimit, dynamicDialogueTail, excludeSessionIds, keepErrorSessionIds } = opts;
+
+  if (!dynamicDialogueTail && eventsLimit <= 0) {
+    const events = await db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.taskId, taskId))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+    const orderedEvents = sortAndFilterTaskEvents(events, harness, {
+      excludeSessionIds,
+      keepErrorSessionIds,
+    });
+    const allWireEvents = coalesceTaskEventsForWire(orderedEvents, { compactUsage: true });
+    return {
+      pageEvents: allWireEvents,
+      hasMoreEvents: false,
+      totalEvents: allWireEvents.length,
+    };
+  }
+
+  let rawAsc: Array<typeof hostEvents.$inferSelect> = [];
+  let oldestRow: TaskEventCursorKey | null = null;
+  let hasMoreDbBefore = true;
+  let readySeqMap: Map<string, number> | undefined;
+  let coalesced: WireTaskEvent[] = [];
+  let hasAnyUserPromptInTask: boolean | undefined;
+  const boundedTailCap = Math.max(4000, eventsLimit * 60);
+  const boundedMaxRawRows = boundedTailCap * 2;
+  const dialogueMaxRawRows = EVENT_KEYSET_BATCH_SIZE * EVENT_KEYSET_MAX_BATCHES;
+
+  for (let batch = 0; batch < EVENT_KEYSET_MAX_BATCHES && hasMoreDbBefore; batch++) {
+    const currentCap =
+      dynamicDialogueTail && hasAnyUserPromptInTask !== false
+        ? dialogueMaxRawRows
+        : boundedMaxRawRows;
+    const remainingBudget = currentCap - rawAsc.length;
+    if (remainingBudget <= 0) {
+      break;
+    }
+    const batchLimit = Math.min(
+      remainingBudget,
+      dynamicDialogueTail && hasAnyUserPromptInTask !== false
+        ? EVENT_KEYSET_BATCH_SIZE
+        : batch === 0
+          ? boundedTailCap
+          : Math.max(1000, Math.min(boundedTailCap, eventsLimit * 20)),
+    );
+    const whereClause: SQL | undefined = oldestRow
+      ? buildTaskEventBeforeCondition(taskId, oldestRow)
+      : eq(hostEvents.taskId, taskId);
+
+    const rowsDesc: Array<typeof hostEvents.$inferSelect> = await db
+      .select()
+      .from(hostEvents)
+      .where(whereClause)
+      .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+      .limit(batchLimit);
+
+    if (rowsDesc.length < batchLimit) {
+      hasMoreDbBefore = false;
+    }
+    if (rowsDesc.length > 0) {
+      oldestRow = rowsDesc[rowsDesc.length - 1]!;
+      const batchAsc = rowsDesc.reverse();
+      rawAsc = rawAsc.length === 0 ? batchAsc : [...batchAsc, ...rawAsc];
+    }
+
+    if (hasMoreDbBefore && !readySeqMap) {
+      readySeqMap = await fetchTaskReadySeqMap(db, taskId, harness);
+    }
+
+    const ordered = sortAndFilterTaskEvents(rawAsc, harness, {
+      excludeSessionIds,
+      keepErrorSessionIds,
+      readySeqBySessionOverride: readySeqMap,
+    });
+    coalesced = coalesceTaskEventsForWire(ordered, { compactUsage: true });
+
+    if (!hasMoreDbBefore) break;
+
+    let useDialogueExpansion = dynamicDialogueTail;
+    if (useDialogueExpansion && !coalesced.some(isRealUserWireEvent)) {
+      if (hasAnyUserPromptInTask === undefined) {
+        const [userProbe] = await db
+          .select({ id: hostEvents.id })
+          .from(hostEvents)
+          .where(
+            and(
+              eq(hostEvents.taskId, taskId),
+              eq(hostEvents.eventType, 'message'),
+              sql`${hostEvents.payloadJson}->>'role' = 'user'`,
+            ),
+          )
+          .limit(1);
+        hasAnyUserPromptInTask = Boolean(userProbe);
+      }
+      if (!hasAnyUserPromptInTask) {
+        useDialogueExpansion = false;
+      }
+    }
+
+    if (!useDialogueExpansion) {
+      if (rawAsc.length >= boundedMaxRawRows) {
+        break;
+      }
+      const tentativeStart = Math.max(0, coalesced.length - eventsLimit);
+      if (
+        coalesced.length > eventsLimit + 1 &&
+        (hasRealUserBoundaryBefore(coalesced, tentativeStart) || coalesced.length >= eventsLimit + 24)
+      ) {
+        break;
+      }
+    } else {
+      const { startIdx, turnCount } = computeDynamicDialogueStartIdx(
+        coalesced,
+        INITIAL_MIN_DIALOGUE_TURNS,
+        INITIAL_MIN_WIRE_EVENTS,
+        INITIAL_MAX_WIRE_EVENTS,
+      );
+      const satisfied =
+        (turnCount >= INITIAL_MIN_DIALOGUE_TURNS &&
+          coalesced.length - startIdx >= INITIAL_MIN_WIRE_EVENTS) ||
+        coalesced.length - startIdx >= INITIAL_MAX_WIRE_EVENTS;
+      if (
+        satisfied &&
+        startIdx > 0 &&
+        (hasRealUserBoundaryBefore(coalesced, startIdx) || startIdx >= 12)
+      ) {
+        break;
+      }
+    }
+  }
+
+  let olderExistsBeyondBudget = false;
+  if (hasMoreDbBefore && oldestRow) {
+    const olderProbe = await db
+      .select({ id: hostEvents.id })
+      .from(hostEvents)
+      .where(buildTaskEventBeforeCondition(taskId, oldestRow))
+      .limit(1);
+    olderExistsBeyondBudget = olderProbe.length > 0;
+  } else {
+    hasMoreDbBefore = false;
+  }
+
+  const effectiveDialogueTail =
+    dynamicDialogueTail && (coalesced.some(isRealUserWireEvent) || Boolean(hasAnyUserPromptInTask));
+  const startIdx = effectiveDialogueTail
+    ? computeDynamicDialogueStartIdx(
+        coalesced,
+        INITIAL_MIN_DIALOGUE_TURNS,
+        INITIAL_MIN_WIRE_EVENTS,
+        INITIAL_MAX_WIRE_EVENTS,
+      ).startIdx
+    : Math.max(0, coalesced.length - eventsLimit);
+
+  const pageEvents = coalesced.slice(startIdx);
+  const hasMoreEvents = olderExistsBeyondBudget || startIdx > 0;
+  const totalEvents = olderExistsBeyondBudget
+    ? Math.max(coalesced.length, pageEvents.length + 1)
+    : coalesced.length;
+
   return {
-    pageEvents: allWireEvents.slice(startIdx),
-    hasMoreEvents: startIdx > 0,
-    totalEvents: allWireEvents.length,
+    pageEvents,
+    hasMoreEvents,
+    totalEvents,
+  };
+}
+
+async function buildTaskTurnIndexAndSupervisorSummary(
+  db: AppDb,
+  task: TaskRow,
+  supervisorSessions: ReadonlyArray<typeof sessions.$inferSelect>,
+  supervisorSessionIds: ReadonlySet<string>,
+): Promise<{
+  turnIndex: TaskTurnIndexItem[];
+  supervisorSummary: TaskSupervisorSummary;
+}> {
+  const userRows = await db
+    .select({
+      id: hostEvents.id,
+      seq: hostEvents.seq,
+      sessionId: hostEvents.sessionId,
+      createdAt: hostEvents.createdAt,
+      text: sql<string | null>`LEFT(${hostEvents.payloadJson}->>'text', 4000)`,
+      hasAttachments: sql<boolean>`jsonb_typeof(${hostEvents.payloadJson}->'attachments') = 'array' AND jsonb_array_length(${hostEvents.payloadJson}->'attachments') > 0`,
+    })
+    .from(hostEvents)
+    .where(
+      and(
+        eq(hostEvents.taskId, task.id),
+        eq(hostEvents.eventType, 'message'),
+        sql`${hostEvents.payloadJson}->>'role' = 'user'`,
+      ),
+    )
+    .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+
+  const items: TaskTurnIndexItem[] = [];
+  let wakeCount = 0;
+
+  // Include pre-takeover imported real user turns when present in sourceRefJson
+  const sr =
+    task.sourceRefJson && typeof task.sourceRefJson === 'object'
+      ? (task.sourceRefJson as Record<string, unknown>)
+      : null;
+  const importedRaw = Array.isArray(sr?.importedMessages) ? sr!.importedMessages : [];
+  for (let i = 0; i < importedRaw.length; i++) {
+    const m = importedRaw[i];
+    if (!m || typeof m !== 'object') continue;
+    const rec = m as Record<string, unknown>;
+    if (rec.role !== 'user') continue;
+    const rawText = typeof rec.text === 'string' ? rec.text : '';
+    const unwrapped = unwrapRealUserPromptText(rawText);
+    if (!unwrapped) continue;
+    const cleaned = cleanUserPromptDisplayText(unwrapped);
+    const display = cleaned || '[图片附件]';
+    const oneLine = display.replace(/\s+/g, ' ').trim();
+    const rawImpId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : String(i);
+    const canonicalImpId = rawImpId.startsWith('hist-m-') ? rawImpId : `hist-m-${rawImpId}`;
+    items.push({
+      id: canonicalImpId,
+      seq: -(importedRaw.length - i),
+      turnNumber: items.length + 1,
+      preview: oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine,
+      text: cleaned.slice(0, 2000),
+      timestamp:
+        typeof rec.timestamp === 'string' && rec.timestamp
+          ? rec.timestamp
+          : task.createdAt instanceof Date
+            ? task.createdAt.toISOString()
+            : String(task.createdAt),
+      source: 'imported',
+    });
+  }
+
+  for (const row of userRows) {
+    const rawText = row.text ?? '';
+    const isSupSession = Boolean(row.sessionId && supervisorSessionIds.has(row.sessionId));
+    if (isSupSession || /^\s*\[SUPERVISOR_WAKE\]/i.test(rawText)) {
+      wakeCount++;
+      if (task.role !== 'supervisor') continue;
+    }
+    const unwrapped = unwrapRealUserPromptText(rawText);
+    if (!unwrapped && !row.hasAttachments) continue;
+    const cleaned = unwrapped ? cleanUserPromptDisplayText(unwrapped) : '';
+    const display = cleaned || '[图片附件]';
+    const oneLine = display.replace(/\s+/g, ' ').trim();
+    items.push({
+      id: row.id,
+      seq: Number(row.seq),
+      turnNumber: items.length + 1,
+      preview: oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine,
+      text: cleaned.slice(0, 2000),
+      timestamp: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+      source: 'live',
+    });
+  }
+
+  return {
+    turnIndex: items,
+    supervisorSummary: {
+      sessionCount: supervisorSessions.length,
+      wakeCount,
+    },
   };
 }
 
@@ -204,9 +780,14 @@ const putGoalSchema = z.object({
   reviveNow: z.boolean().optional(),
 });
 
+const steerIntentSchema = z.enum(['native_only', 'interrupt_and_resume']);
+
 const sendMessageSchema = z.object({
   prompt: z.string().min(1).max(200_000),
+  /** Raw Host wire prompt when `prompt` is a redacted visible event (e.g. Codex secret question replies). */
+  wirePromptOverride: z.string().min(1).max(200_000).optional(),
   dispatchMode: z.enum(['auto', 'queue', 'steer']).optional(),
+  steerIntent: steerIntentSchema.optional(),
   chips: z.array(composerChipSchema).max(24).optional(),
   targetHarness: z.enum(HARNESS_KINDS).optional(),
   targetChannelId: z.string().max(80).nullable().optional(),
@@ -226,7 +807,13 @@ const sendMessageSchema = z.object({
     .optional(),
 });
 
+const queueItemContentSchema = z.object({
+  prompt: z.string().max(200_000),
+  chips: z.array(composerChipSchema).max(24),
+});
+
 const patchQueueItemSchema = z.object({
+  expectedContent: queueItemContentSchema.optional(),
   prompt: z.string().min(1).max(200_000).optional(),
   position: z.number().int().min(1).optional(),
   chips: z.array(composerChipSchema).max(24).optional(),
@@ -286,6 +873,7 @@ const resetContextSchema = z.object({
 
 const forkTaskSchema = z.object({
   fromEventId: z.string().min(1).max(120).optional(),
+  fromSeq: z.number().int().optional(),
   title: z.string().min(1).max(200).optional(),
 });
 
@@ -423,7 +1011,7 @@ const implementImageSchema = z.object({
   prompt: z.string().max(10_000).optional(),
 });
 
-function formatTask(t: TaskRow) {
+function formatTask(t: TaskRow, acceptance?: AcceptanceSummary | null) {
   return {
     id: t.id,
     projectId: t.projectId,
@@ -431,6 +1019,18 @@ function formatTask(t: TaskRow) {
     title: t.title,
     description: t.description,
     status: t.status,
+    ...(acceptance
+      ? {
+          acceptance,
+          handoffContractId: acceptance.id,
+          handoffStatus: acceptance.status,
+          currentRound: acceptance.currentRound,
+          maxRounds: acceptance.maxRounds,
+          reviewerTaskId: acceptance.reviewerTaskId,
+          verdictSummary: acceptance.verdictSummary,
+          escalationReason: acceptance.escalationReason,
+        }
+      : {}),
     mode: t.mode,
     branchName: t.branchName,
     worktreePath: t.worktreePath,
@@ -574,7 +1174,10 @@ export function createTaskRoutes(
       return true;
     });
 
-    return c.json({ items: filtered.map(formatTask) });
+    const acceptanceByTaskId = await loadAcceptanceSummariesByTaskIds(db, filtered);
+    return c.json({
+      items: filtered.map((t) => formatTask(t, acceptanceByTaskId.get(t.id) ?? null)),
+    });
   });
 
   router.post('/', async (c) => {
@@ -630,19 +1233,101 @@ export function createTaskRoutes(
       }
 
       if (parsed.data.handoffContract && mcpService) {
-        await mcpService.requestTaskAcceptance({
-          sourceTaskId: task.id,
-          reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? undefined,
-          reviewerHarness: parsed.data.handoffContract.reviewerHarness,
-          reviewerModel: parsed.data.handoffContract.reviewerModel,
-          summary: parsed.data.handoffContract.summary,
-          criteria: parsed.data.handoffContract.criteria,
-          disposalPolicy: parsed.data.handoffContract.disposalPolicy,
-          deployCommand: parsed.data.handoffContract.deployCommand ?? undefined,
-          maxRounds: parsed.data.handoffContract.maxRounds,
-          triggerMode: 'on_turn_settle',
-          actor: auth.user.username,
-        });
+        try {
+          await mcpService.requestTaskAcceptance({
+            sourceTaskId: task.id,
+            reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? undefined,
+            reviewerHarness: parsed.data.handoffContract.reviewerHarness,
+            reviewerModel: parsed.data.handoffContract.reviewerModel,
+            summary: parsed.data.handoffContract.summary,
+            criteria: parsed.data.handoffContract.criteria,
+            disposalPolicy: parsed.data.handoffContract.disposalPolicy,
+            deployCommand: parsed.data.handoffContract.deployCommand ?? undefined,
+            maxRounds: parsed.data.handoffContract.maxRounds,
+            triggerMode: 'on_turn_settle',
+            actor: auth.user.username,
+          });
+        } catch (contractErr) {
+          const contractError =
+            contractErr instanceof Error ? contractErr.message : String(contractErr ?? '契约登记失败');
+          const [current] = await db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+          const prevSourceRef =
+            current?.sourceRefJson && typeof current.sourceRefJson === 'object'
+              ? (current.sourceRefJson as Record<string, unknown>)
+              : task.sourceRefJson && typeof task.sourceRefJson === 'object'
+                ? (task.sourceRefJson as Record<string, unknown>)
+                : {};
+          const failedAt = new Date().toISOString();
+          const contractFailure = {
+            error: contractError.slice(0, 500),
+            message: contractError.slice(0, 500),
+            reviewerTaskId: parsed.data.handoffContract.reviewerTaskId ?? null,
+            reviewerHarness: parsed.data.handoffContract.reviewerHarness ?? null,
+            reviewerModel: parsed.data.handoffContract.reviewerModel ?? null,
+            failedAt,
+          };
+          if (
+            sessionService &&
+            current &&
+            (current.status === 'running' || current.status === 'waiting_approval')
+          ) {
+            // interruptTask may flip the row back to `review`; mark it failed afterwards.
+            await sessionService.interruptTask(current, auth.user.username).catch(() => {});
+          }
+          // Remove the freshly inserted task from the dispatchable queue so a reconnect or
+          // freed concurrency slot can never auto-dispatch a task whose contract failed.
+          await db
+            .update(tasks)
+            .set({
+              status: 'failed',
+              queuedOffline: false,
+              sourceRefJson: sanitizePgValue({
+                ...prevSourceRef,
+                contractRegistrationError: contractFailure,
+              }) as Record<string, unknown>,
+              updatedAt: new Date(),
+            })
+            .where(eq(tasks.id, task.id));
+          if (sessionService && current) {
+            void sessionService
+              .releaseTaskSession(
+                current,
+                auth.user.username,
+                'task_cancelled',
+                getClientIp(c),
+                c.req.header('user-agent'),
+              )
+              .catch(() => {});
+          }
+          await recordAudit(db, {
+            actor: auth.user.username,
+            action: 'task.handoff_contract.registration_failed',
+            targetType: 'task',
+            targetId: task.id,
+            detail: {
+              ...contractFailure,
+              previousStatus: current?.status ?? task.status,
+              status: 'failed',
+            },
+            ip: getClientIp(c),
+            userAgent: c.req.header('user-agent'),
+          }).catch(() => {});
+          taskService.notifyTaskUpdated(task.id, {
+            status: 'failed',
+            queuedOffline: false,
+            contractRegistrationFailed: true,
+            contractRegistrationError: contractError.slice(0, 500),
+          });
+          return c.json(
+            {
+              error: contractError,
+              taskId: task.id,
+              status: 'failed',
+              contractRegistrationFailed: true,
+            },
+            400,
+          );
+        }
       }
 
       if (shouldDeferAutoStart && sessionService && task.worktreePath && task.status !== 'queued') {
@@ -710,6 +1395,8 @@ export function createTaskRoutes(
     }
 
     const rawEventsLimit = c.req.query('eventsLimit');
+    const includeSupervisor = c.req.query('includeSupervisor') === '1';
+    const dynamicDialogueTail = rawEventsLimit === undefined;
     let eventsLimit = 120;
     if (rawEventsLimit !== undefined) {
       const parsedLimit = Number(rawEventsLimit);
@@ -718,9 +1405,16 @@ export function createTaskRoutes(
       }
     }
 
+    const taskSessions = await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, id))
+      .orderBy(asc(sessions.startedAt));
+    const supFilter = resolveTaskSupervisorFilter(task, taskSessions, includeSupervisor);
+
     const [
-      taskSessions,
       wireEventsRes,
+      turnIndexRes,
       taskApprovals,
       comments,
       taskArtifacts,
@@ -729,8 +1423,18 @@ export function createTaskRoutes(
       checkpoints,
       handoffOverview,
     ] = await Promise.all([
-      db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
-      loadTaskDetailWireEvents(db, id, task.harness, eventsLimit),
+      loadTaskDetailWireEvents(db, id, task.harness, {
+        eventsLimit,
+        dynamicDialogueTail,
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+      }),
+      buildTaskTurnIndexAndSupervisorSummary(
+        db,
+        task,
+        supFilter.supervisorSessions,
+        supFilter.supervisorSessionIds,
+      ),
       db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
       db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
       db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
@@ -744,22 +1448,37 @@ export function createTaskRoutes(
 
     const { pageEvents, hasMoreEvents, totalEvents } = wireEventsRes;
     const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
-    const nextCursor = hasMoreEvents
-      ? `ev:${pageEvents[0]!.id}`
-      : canLoadExternalHistory
-        ? 'ext:initial'
+    const nextCursor =
+      hasMoreEvents && pageEvents.length > 0
+        ? `ev:${pageEvents[0]!.id}`
+        : canLoadExternalHistory
+          ? 'ext:initial'
+          : null;
+    const overviewFirst =
+      handoffOverview &&
+      Array.isArray(handoffOverview.asSource) &&
+      handoffOverview.asSource[0] &&
+      typeof handoffOverview.asSource[0] === 'object'
+        ? (handoffOverview.asSource[0] as Record<string, unknown>)
         : null;
+    let acceptance = overviewFirst ? acceptanceSummaryFromHandoffOverview(overviewFirst) : null;
+    if (!acceptance) {
+      const fallbackMap = await loadAcceptanceSummariesByTaskIds(db, [task]);
+      acceptance = fallbackMap.get(task.id) ?? null;
+    }
 
     return c.json({
-      task: formatTask(task),
+      task: formatTask(task, acceptance),
       sessions: taskSessions,
       events: pageEvents,
       eventsPagination: {
-        hasMore: hasMoreEvents || canLoadExternalHistory,
+        hasMore: Boolean(nextCursor),
         nextCursor,
         totalEvents,
         historyTruncatedByHost: false,
       },
+      turnIndex: turnIndexRes.turnIndex,
+      supervisorSummary: turnIndexRes.supervisorSummary,
       approvals: taskApprovals,
       comments,
       artifacts: taskArtifacts,
@@ -774,8 +1493,14 @@ export function createTaskRoutes(
   router.get('/:id/history', async (c) => {
     const id = c.req.param('id');
     const before = c.req.query('before')?.trim() || '';
+    const after = c.req.query('after')?.trim() || '';
+    const anchor = c.req.query('anchor')?.trim() || '';
+    const includeSupervisor = c.req.query('includeSupervisor') === '1';
     const rawLimit = Number(c.req.query('limit') ?? 80);
-    const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(200, Math.floor(rawLimit))) : 80;
+    const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(320, Math.floor(rawLimit))) : 80;
+    const rawMinTurns = Number(c.req.query('minTurns') ?? 0);
+    const minTurns =
+      Number.isFinite(rawMinTurns) && rawMinTurns > 0 ? Math.min(20, Math.floor(rawMinTurns)) : 0;
     const rawMaxBytes = c.req.query('maxBytes');
     const parsedMaxBytes = rawMaxBytes !== undefined ? Number(rawMaxBytes) : undefined;
     const maxBytes =
@@ -811,61 +1536,661 @@ export function createTaskRoutes(
       });
     }
 
-    const events = await db
+    const taskSessions = await db
       .select()
-      .from(hostEvents)
-      .where(eq(hostEvents.taskId, id))
-      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
-    const orderedEvents = sortAndFilterTaskEvents(events, task.harness);
-    const allWireEvents = coalesceTaskEventsForWire(orderedEvents);
+      .from(sessions)
+      .where(eq(sessions.taskId, id))
+      .orderBy(asc(sessions.startedAt));
+    const supFilter = resolveTaskSupervisorFilter(task, taskSessions, includeSupervisor);
     const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
 
-    const anchorId = before.startsWith('ev:') ? before.slice(3) : '';
-    const anchorIdx = anchorId
-      ? allWireEvents.findIndex((e) => e.id === anchorId)
-      : allWireEvents.length;
+    // Anchor jump mode (`anchor=ev:<eventId>` or `anchor=<eventId>`) for instant turn-directory jump
+    if (anchor) {
+      const targetId = anchor.startsWith('ev:') ? anchor.slice(3) : anchor;
+      const [targetRow] = await db
+        .select({
+          id: hostEvents.id,
+          seq: hostEvents.seq,
+          createdAt: hostEvents.createdAt,
+        })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.taskId, id), eq(hostEvents.id, targetId)))
+        .limit(1);
 
-    if (anchorIdx <= 0) {
-      if (canLoadExternalHistory && externalService) {
-        const extRes = await externalService.getTaskPreTakeoverHistory(task, {
-          before: 'initial',
-          limit,
-          maxBytes,
-        });
-        return c.json({
-          kind: 'imported' as const,
-          messages: extRes.messages,
-          hasMore: extRes.hasMore,
-          nextCursor: extRes.nextCursor ? `ext:${extRes.nextCursor}` : null,
-          historyTruncatedByHost: extRes.historyTruncatedByHost,
-        });
+      if (!targetRow) {
+        return c.json({ error: 'Anchor event not found' }, 404);
       }
+
+      const targetTs =
+        targetRow.createdAt instanceof Date
+          ? targetRow.createdAt
+          : new Date(String(targetRow.createdAt));
+      const windowStart = new Date(targetTs.getTime() - 5_000);
+
+      const [forwardRows, earlierProbe, readySeqMap] = await Promise.all([
+        db
+          .select()
+          .from(hostEvents)
+          .where(and(eq(hostEvents.taskId, id), gte(hostEvents.createdAt, windowStart)))
+          .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq))
+          .limit(EVENT_KEYSET_BATCH_SIZE),
+        db
+          .select({ id: hostEvents.id })
+          .from(hostEvents)
+          .where(and(eq(hostEvents.taskId, id), lt(hostEvents.createdAt, windowStart)))
+          .limit(1),
+        fetchTaskReadySeqMap(db, id, task.harness),
+      ]);
+
+      const ordered = sortAndFilterTaskEvents(forwardRows, task.harness, {
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+        readySeqBySessionOverride: readySeqMap,
+      });
+      const coalesced = coalesceTaskEventsForWire(ordered, { compactUsage: true });
+      const targetSeq = Number(targetRow.seq);
+      let targetIdx = coalesced.findIndex((e) => e.id === targetId);
+      if (targetIdx < 0 && targetSeq > 0) {
+        targetIdx = coalesced.findIndex((e) => e.seq >= targetSeq);
+      }
+      if (targetIdx < 0) targetIdx = 0;
+
+      // Slice forward covering ~4 user turns (min `limit` wire events, max 280 wire events)
+      const desiredTurns = Math.max(3, minTurns || 4);
+      let sliceEnd = targetIdx;
+      let seenTurns = 0;
+      while (sliceEnd < coalesced.length && sliceEnd - targetIdx < 280) {
+        const ev = coalesced[sliceEnd]!;
+        if (sliceEnd > targetIdx && isRealUserWireEvent(ev)) {
+          seenTurns++;
+          if (seenTurns >= desiredTurns && sliceEnd - targetIdx >= Math.min(limit, 40)) {
+            break;
+          }
+        }
+        sliceEnd++;
+      }
+      if (sliceEnd <= targetIdx) {
+        sliceEnd = Math.min(coalesced.length, targetIdx + Math.max(20, limit));
+      }
+
+      const page = coalesced.slice(targetIdx, sliceEnd);
+      const hasMoreLiveBefore = targetIdx > 0 || earlierProbe.length > 0;
+      const hasGapAfter =
+        sliceEnd < coalesced.length || forwardRows.length === EVENT_KEYSET_BATCH_SIZE;
+      const gapAfterCursor =
+        sliceEnd < coalesced.length
+          ? `ev:${coalesced[sliceEnd]!.id}`
+          : page.length > 0
+            ? `ev:${page[page.length - 1]!.id}`
+            : null;
+      const nextCursor =
+        hasMoreLiveBefore && page.length > 0
+          ? `ev:${page[0]!.id}`
+          : canLoadExternalHistory
+            ? 'ext:initial'
+            : null;
+
+      return c.json({
+        kind: 'events' as const,
+        mode: 'anchor' as const,
+        anchorEventId: coalesced[targetIdx]?.id ?? targetId,
+        events: page,
+        hasMore: Boolean(nextCursor),
+        nextCursor,
+        hasGapAfter,
+        gapAfterCursor: hasGapAfter ? gapAfterCursor : null,
+        totalEvents: coalesced.length,
+        historyTruncatedByHost: false,
+      });
+    }
+
+    const anchorId = before.startsWith('ev:') ? before.slice(3) : before;
+    const afterId = after.startsWith('ev:') ? after.slice(3) : after;
+
+    let anchorRow: (TaskEventCursorKey & { id: string }) | null = null;
+    if (anchorId) {
+      const [found] = await db
+        .select({
+          id: hostEvents.id,
+          createdAt: hostEvents.createdAt,
+          seq: hostEvents.seq,
+        })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.taskId, id), eq(hostEvents.id, anchorId)))
+        .limit(1);
+      if (found) anchorRow = found;
+    }
+
+    if (anchorId && !anchorRow) {
+      // Unknown cursor must never be mistaken for reaching the start (which would jump to external history).
+      const totalEvents = await getBoundedTotalWireEvents(db, id, task.harness, {
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+      });
       return c.json({
         kind: 'events' as const,
         events: [],
         hasMore: false,
         nextCursor: null,
-        totalEvents: allWireEvents.length,
+        totalEvents: totalEvents ?? 0,
         historyTruncatedByHost: false,
       });
     }
 
-    const sliceStart = Math.max(0, anchorIdx - limit);
-    const page = allWireEvents.slice(sliceStart, anchorIdx);
-    const hasMoreLive = sliceStart > 0;
-    const nextCursor = hasMoreLive
-      ? `ev:${page[0]!.id}`
-      : canLoadExternalHistory
-        ? 'ext:initial'
-        : null;
+    if (!anchorRow && !afterId && minTurns === 0) {
+      const tailRes = await loadTaskDetailWireEvents(db, id, task.harness, {
+        eventsLimit: limit,
+        dynamicDialogueTail: false,
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+      });
+      const nextCursor =
+        tailRes.hasMoreEvents && tailRes.pageEvents.length > 0
+          ? `ev:${tailRes.pageEvents[0]!.id}`
+          : canLoadExternalHistory
+            ? 'ext:initial'
+            : null;
+      return c.json({
+        kind: 'events' as const,
+        events: tailRes.pageEvents,
+        hasMore: Boolean(nextCursor),
+        nextCursor,
+        gapFilled: false,
+        totalEvents: tailRes.totalEvents,
+        historyTruncatedByHost: false,
+      });
+    }
+
+    const rawBudget =
+      minTurns > 0 || Boolean(afterId)
+        ? EVENT_KEYSET_BATCH_SIZE * 8
+        : Math.min(12_000, Math.max(4_000, limit * 60));
+
+    let rawAsc: Array<typeof hostEvents.$inferSelect> = [];
+    let cursorKey: TaskEventCursorKey | null = anchorRow;
+    let reachedBeginning = false;
+    let readySeqMap: Map<string, number> | undefined;
+    let allWireEvents: WireTaskEvent[] = [];
+    let rawIdToWireIndex = new Map<string, number>();
+
+    while (rawAsc.length < rawBudget && !reachedBeginning) {
+      const chunkLimit = Math.min(
+        rawBudget - rawAsc.length,
+        minTurns > 0 || Boolean(afterId)
+          ? EVENT_KEYSET_BATCH_SIZE
+          : Math.max(1000, limit * 20),
+      );
+      const whereClause: SQL | undefined = cursorKey
+        ? buildTaskEventBeforeCondition(id, cursorKey)
+        : eq(hostEvents.taskId, id);
+
+      const rowsDesc: Array<typeof hostEvents.$inferSelect> = await db
+        .select()
+        .from(hostEvents)
+        .where(whereClause)
+        .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+        .limit(chunkLimit);
+
+      if (rowsDesc.length === 0) {
+        reachedBeginning = true;
+        break;
+      }
+      if (rowsDesc.length < chunkLimit) {
+        reachedBeginning = true;
+      }
+      const batchAsc = rowsDesc.reverse();
+      rawAsc = rawAsc.length === 0 ? batchAsc : [...batchAsc, ...rawAsc];
+      cursorKey = rawAsc[0]!;
+
+      if (!reachedBeginning && !readySeqMap) {
+        readySeqMap = await fetchTaskReadySeqMap(db, id, task.harness);
+      }
+
+      const ordered = sortAndFilterTaskEvents(rawAsc, task.harness, {
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+        readySeqBySessionOverride: readySeqMap,
+      });
+      rawIdToWireIndex = new Map<string, number>();
+      allWireEvents = coalesceTaskEventsForWire(ordered, {
+        compactUsage: true,
+        rawIdToWireIndex,
+      });
+
+      if (reachedBeginning) break;
+
+      const curEnd = allWireEvents.length;
+      if (afterId) {
+        const afterFoundIdx =
+          allWireEvents.findIndex((e) => e.id === afterId) >= 0
+            ? allWireEvents.findIndex((e) => e.id === afterId)
+            : (rawIdToWireIndex.get(afterId) ?? -1);
+        if (afterFoundIdx >= 0 && afterFoundIdx < curEnd && curEnd - afterFoundIdx <= 480) {
+          break;
+        }
+      }
+
+      if (minTurns > 0) {
+        const { startIdx, turnCount } = computeDynamicDialogueStartIdx(
+          allWireEvents,
+          minTurns,
+          limit,
+          480,
+          curEnd,
+        );
+        const satisfied =
+          (turnCount >= minTurns && curEnd - startIdx >= limit) ||
+          curEnd - startIdx >= 480;
+        if (
+          satisfied &&
+          startIdx > 0 &&
+          (hasRealUserBoundaryBefore(allWireEvents, startIdx) || startIdx >= 12)
+        ) {
+          break;
+        }
+      } else {
+        const tentativeStart = Math.max(0, curEnd - limit);
+        if (
+          curEnd > limit + 1 &&
+          (hasRealUserBoundaryBefore(allWireEvents, tentativeStart) || tentativeStart >= 24)
+        ) {
+          break;
+        }
+      }
+    }
+
+    let olderBeyondBudget = false;
+    if (!reachedBeginning && rawAsc[0]) {
+      const olderProbe = await db
+        .select({ id: hostEvents.id })
+        .from(hostEvents)
+        .where(buildTaskEventBeforeCondition(id, rawAsc[0]))
+        .limit(1);
+      olderBeyondBudget = olderProbe.length > 0;
+    }
+
+    const safeAnchorEnd = allWireEvents.length;
+    let sliceStart =
+      minTurns > 0
+        ? computeDynamicDialogueStartIdx(allWireEvents, minTurns, limit, 480, safeAnchorEnd).startIdx
+        : Math.max(0, safeAnchorEnd - limit);
+
+    let gapFilled = false;
+    if (afterId) {
+      let afterIdx = allWireEvents.findIndex((e) => e.id === afterId);
+      if (afterIdx < 0) {
+        afterIdx = rawIdToWireIndex.get(afterId) ?? -1;
+      }
+      if (afterIdx >= 0 && afterIdx < safeAnchorEnd && sliceStart <= afterIdx + 1) {
+        sliceStart = afterIdx + 1;
+        gapFilled = true;
+      }
+    }
+
+    const page = allWireEvents.slice(sliceStart, safeAnchorEnd);
+    const hasMoreLive = olderBeyondBudget || sliceStart > 0;
+    const nextCursorEventId =
+      page.length > 0 ? page[0]!.id : hasMoreLive ? (rawAsc[0]?.id ?? null) : null;
+    const nextCursor =
+      hasMoreLive && nextCursorEventId
+        ? `ev:${nextCursorEventId}`
+        : canLoadExternalHistory
+          ? 'ext:initial'
+          : null;
+    const exactTotal = await getBoundedTotalWireEvents(db, id, task.harness, {
+      excludeSessionIds: supFilter.excludeSessionIds,
+      keepErrorSessionIds: supFilter.keepErrorSessionIds,
+    });
 
     return c.json({
       kind: 'events' as const,
       events: page,
-      hasMore: hasMoreLive || canLoadExternalHistory,
+      hasMore: Boolean(nextCursor),
       nextCursor,
-      totalEvents: allWireEvents.length,
+      gapFilled,
+      totalEvents:
+        exactTotal ??
+        (olderBeyondBudget
+          ? Math.max(allWireEvents.length, page.length + 1)
+          : allWireEvents.length),
       historyTruncatedByHost: false,
+    });
+  });
+
+  router.get('/:id/search', async (c) => {
+    const id = c.req.param('id');
+    const q = c.req.query('q')?.trim() ?? '';
+    const rawLimit = Number(c.req.query('limit') ?? 40);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 40;
+    const includeSupervisor = c.req.query('includeSupervisor') === '1';
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) {
+      return c.json({ error: 'Task not found' }, 404);
+    }
+    if (!q) {
+      return c.json({ items: [] as TaskSearchHitItem[], totalMatches: 0 });
+    }
+
+    const taskSessions = await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, id))
+      .orderBy(asc(sessions.startedAt));
+    const supFilter = resolveTaskSupervisorFilter(task, taskSessions, includeSupervisor);
+
+    const [msgRows, readySeqMap] = await Promise.all([
+      db
+        .select({
+          id: hostEvents.id,
+          seq: hostEvents.seq,
+          sessionId: hostEvents.sessionId,
+          createdAt: hostEvents.createdAt,
+          role: sql<string | null>`${hostEvents.payloadJson}->>'role'`,
+          delta: sql<string | null>`${hostEvents.payloadJson}->>'delta'`,
+          itemId: sql<string | null>`${hostEvents.payloadJson}->>'itemId'`,
+          phase: sql<string | null>`${hostEvents.payloadJson}->>'phase'`,
+          text: sql<string | null>`LEFT(${hostEvents.payloadJson}->>'text', 32000)`,
+        })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.taskId, id), eq(hostEvents.eventType, 'message')))
+        .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq)),
+      fetchTaskReadySeqMap(db, id, task.harness),
+    ]);
+
+    interface SearchableDialogueMsg {
+      id: string;
+      role: 'user' | 'assistant';
+      text: string;
+      timestamp: string;
+      turnId: string | null;
+      turnNumber: number | null;
+      source: 'live' | 'imported';
+      sessionId: string | null;
+      seq: number;
+      delta: boolean;
+      itemId: string | null;
+      phase: string | null;
+    }
+
+    const dialogue: SearchableDialogueMsg[] = [];
+    let currentTurnId: string | null = null;
+    let currentTurnNumber = 0;
+
+    const sr =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    const importedRaw = Array.isArray(sr?.importedMessages) ? sr!.importedMessages : [];
+    for (let i = 0; i < importedRaw.length; i++) {
+      const m = importedRaw[i];
+      if (!m || typeof m !== 'object') continue;
+      const rec = m as Record<string, unknown>;
+      const role = rec.role === 'user' ? 'user' : 'assistant';
+      const rawText = typeof rec.text === 'string' ? rec.text : '';
+      const rawImpId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : String(i);
+      const msgId = rawImpId.startsWith('hist-m-') ? rawImpId : `hist-m-${rawImpId}`;
+      const ts =
+        typeof rec.timestamp === 'string' && rec.timestamp
+          ? rec.timestamp
+          : task.createdAt instanceof Date
+            ? task.createdAt.toISOString()
+            : String(task.createdAt);
+      if (role === 'user') {
+        const unwrapped = unwrapRealUserPromptText(rawText);
+        if (!unwrapped) continue;
+        const cleaned = cleanUserPromptDisplayText(unwrapped);
+        currentTurnNumber++;
+        currentTurnId = msgId;
+        dialogue.push({
+          id: msgId,
+          role: 'user',
+          text: cleaned,
+          timestamp: ts,
+          turnId: currentTurnId,
+          turnNumber: currentTurnNumber,
+          source: 'imported',
+          sessionId: null,
+          seq: -(importedRaw.length - i),
+          delta: false,
+          itemId: null,
+          phase: null,
+        });
+      } else if (rawText.trim()) {
+        dialogue.push({
+          id: msgId,
+          role: 'assistant',
+          text: rawText,
+          timestamp: ts,
+          turnId: currentTurnId,
+          turnNumber: currentTurnNumber > 0 ? currentTurnNumber : null,
+          source: 'imported',
+          sessionId: null,
+          seq: -(importedRaw.length - i),
+          delta: false,
+          itemId: null,
+          phase: null,
+        });
+      }
+    }
+
+    for (const row of msgRows) {
+      if (row.sessionId && supFilter.excludeSessionIds.has(row.sessionId)) continue;
+      const seqNum = Number(row.seq);
+      if (seqNum > 0 && row.sessionId) {
+        const readySeq = readySeqMap.get(row.sessionId);
+        if (readySeq !== undefined && seqNum < readySeq) continue;
+      }
+      const role = row.role === 'user' ? 'user' : 'assistant';
+      const rawText = row.text ?? '';
+      const ts = row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt);
+      const isDelta = row.delta === 'true';
+
+      if (role === 'user') {
+        const unwrapped = unwrapRealUserPromptText(rawText);
+        if (!unwrapped) continue;
+        const cleaned = cleanUserPromptDisplayText(unwrapped);
+        currentTurnNumber++;
+        currentTurnId = row.id;
+        dialogue.push({
+          id: row.id,
+          role: 'user',
+          text: cleaned,
+          timestamp: ts,
+          turnId: currentTurnId,
+          turnNumber: currentTurnNumber,
+          source: 'live',
+          sessionId: row.sessionId,
+          seq: seqNum,
+          delta: false,
+          itemId: null,
+          phase: null,
+        });
+        continue;
+      }
+
+      const prev = dialogue[dialogue.length - 1];
+      const itemId = row.itemId?.trim() || null;
+      const phase = row.phase?.trim() || null;
+      if (
+        prev &&
+        prev.source === 'live' &&
+        prev.role === 'assistant' &&
+        prev.sessionId === row.sessionId &&
+        ((prev.seq > 0 && seqNum > 0) || (prev.seq <= 0 && seqNum <= 0)) &&
+        isDelta &&
+        (!prev.itemId || !itemId || prev.itemId === itemId) &&
+        (!prev.phase || !phase || prev.phase === phase)
+      ) {
+        if (prev.text.length < 64_000) {
+          prev.text += rawText;
+        }
+        prev.seq = seqNum;
+        if (itemId) prev.itemId = itemId;
+        if (phase) prev.phase = phase;
+        continue;
+      }
+
+      dialogue.push({
+        id: row.id,
+        role: 'assistant',
+        text: rawText,
+        timestamp: ts,
+        turnId: currentTurnId,
+        turnNumber: currentTurnNumber > 0 ? currentTurnNumber : null,
+        source: 'live',
+        sessionId: row.sessionId,
+        seq: seqNum,
+        delta: isDelta,
+        itemId,
+        phase,
+      });
+    }
+
+    const needle = q.toLowerCase();
+    const hits: TaskSearchHitItem[] = [];
+    let totalMatches = 0;
+
+    for (const msg of dialogue) {
+      if (!msg.text) continue;
+      const hay = msg.text.toLowerCase();
+      const hitPos = hay.indexOf(needle);
+      if (hitPos < 0) continue;
+      totalMatches++;
+      if (hits.length >= limit) continue;
+
+      const compact = msg.text.replace(/\s+/g, ' ');
+      const compactLower = compact.toLowerCase();
+      const cIdx = Math.max(0, compactLower.indexOf(needle));
+      const start = Math.max(0, cIdx - 42);
+      const end = Math.min(compact.length, cIdx + needle.length + 78);
+      const prefix = start > 0 ? '…' : '';
+      const suffix = end < compact.length ? '…' : '';
+
+      hits.push({
+        id: msg.id,
+        role: msg.role,
+        snippet: `${prefix}${compact.slice(start, end)}${suffix}`,
+        timestamp: msg.timestamp,
+        turnId: msg.turnId,
+        turnNumber: msg.turnNumber,
+        source: msg.source,
+      });
+    }
+
+    return c.json({ items: hits, totalMatches });
+  });
+
+  router.get('/:id/supervisor-events', async (c) => {
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) {
+      return c.json({ error: 'Task not found' }, 404);
+    }
+
+    const [taskSessions, notes] = await Promise.all([
+      db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
+      db.select().from(supervisorNotes).where(eq(supervisorNotes.taskId, id)).orderBy(desc(supervisorNotes.createdAt)),
+    ]);
+
+    const supSessions = taskSessions.filter((s) => s.role === 'supervisor');
+    if (supSessions.length === 0) {
+      return c.json({ sessions: [], items: [], notes });
+    }
+
+    const supById = new Map(supSessions.map((s) => [s.id, s]));
+    const supIds = supSessions.map((s) => s.id);
+    const rawEvents = await db
+      .select()
+      .from(hostEvents)
+      .where(and(eq(hostEvents.taskId, id), inArray(hostEvents.sessionId, supIds)))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+
+    const ordered = sortAndFilterTaskEvents(rawEvents, task.harness);
+    const coalesced = coalesceTaskEventsForWire(ordered, { compactUsage: true });
+
+    interface SupervisorInspectionEntry {
+      id: string;
+      sessionId: string;
+      wakeAt: string;
+      reason: string;
+      note?: string;
+      replyText: string;
+      toolCount: number;
+      errorMessage?: string;
+      harness: string;
+      model: string;
+      status: string;
+    }
+
+    const entries: SupervisorInspectionEntry[] = [];
+    let current: SupervisorInspectionEntry | null = null;
+
+    const ensureEntry = (ev: WireTaskEvent): SupervisorInspectionEntry => {
+      if (current && current.sessionId === (ev.sessionId ?? '')) {
+        return current;
+      }
+      const ses = ev.sessionId ? supById.get(ev.sessionId) : undefined;
+      const created: SupervisorInspectionEntry = {
+        id: ev.id,
+        sessionId: ev.sessionId ?? '',
+        wakeAt: ev.createdAt,
+        reason: 'periodic',
+        replyText: '',
+        toolCount: 0,
+        harness: ses?.harness ?? task.harness,
+        model: ses?.model ?? task.model,
+        status: ses?.status ?? 'ended',
+      };
+      entries.push(created);
+      current = created;
+      return created;
+    };
+
+    for (const ev of coalesced) {
+      const p = ev.payload && typeof ev.payload === 'object' ? (ev.payload as Record<string, unknown>) : {};
+      if (ev.eventType === 'message' && p.role === 'user') {
+        const rawText = typeof p.text === 'string' ? p.text : '';
+        const reasonMatch = rawText.match(/\[SUPERVISOR_WAKE\]\s*reason=([a-z0-9_-]+)/i);
+        const noteMatch = rawText.match(/\bnote="([^"]+)"/i);
+        const ses = ev.sessionId ? supById.get(ev.sessionId) : undefined;
+        current = {
+          id: ev.id,
+          sessionId: ev.sessionId ?? '',
+          wakeAt: ev.createdAt,
+          reason: reasonMatch?.[1] ?? 'periodic',
+          ...(noteMatch?.[1] ? { note: noteMatch[1] } : {}),
+          replyText: '',
+          toolCount: 0,
+          harness: ses?.harness ?? task.harness,
+          model: ses?.model ?? task.model,
+          status: ses?.status ?? 'ended',
+        };
+        entries.push(current);
+      } else if (ev.eventType === 'message' && p.role !== 'user') {
+        const text = typeof p.text === 'string' ? p.text.trim() : '';
+        if (!text) continue;
+        const entry = ensureEntry(ev);
+        entry.replyText = entry.replyText ? `${entry.replyText}\n\n${text}` : text;
+      } else if (ev.eventType === 'tool_call') {
+        const entry = ensureEntry(ev);
+        entry.toolCount++;
+      } else if (ev.eventType === 'error' && p.willRetry !== true && p.will_retry !== true) {
+        const entry = ensureEntry(ev);
+        const errMsg =
+          typeof p.message === 'string'
+            ? p.message
+            : typeof p.error === 'string'
+              ? p.error
+              : '督导巡检执行异常';
+        entry.errorMessage = errMsg;
+      }
+    }
+
+    return c.json({
+      sessions: supSessions,
+      items: entries.reverse(),
+      notes,
     });
   });
 
@@ -895,51 +2220,43 @@ export function createTaskRoutes(
       return c.json({ error: 'Invalid lifecycle payload', details: parsed.error.flatten() }, 400);
     }
 
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
-    if (!task) return c.json({ error: 'Task not found' }, 404);
+    const receipt = await db.transaction(async (tx) => {
+      const [task] = await tx.select().from(tasks).where(eq(tasks.id, id)).for('update');
+      if (!task) return null;
 
-    const updates: Partial<typeof tasks.$inferInsert> = {};
-    let shouldNotify = false;
-    const protectResident = isResidentEvolutionTask(task) && !parsed.data.forceResidentOverride;
-    const effectiveLifecycleState =
-      protectResident && parsed.data.lifecycleState === 'settled'
-        ? 'active'
-        : parsed.data.lifecycleState;
-
-    if (effectiveLifecycleState !== undefined) {
-      updates.lifecycleState = effectiveLifecycleState;
-      if (effectiveLifecycleState === 'active') {
+      const updates: Partial<typeof tasks.$inferInsert> = {};
+      const protectResident = isResidentEvolutionTask(task) && !parsed.data.forceResidentOverride;
+      const lifecycle = parsed.data.lifecycleState;
+      const lifecycleChanged = lifecycle !== undefined && lifecycle !== task.lifecycleState
+        && !(protectResident && lifecycle === 'settled');
+      const settled = lifecycleChanged && lifecycle === 'settled';
+      if (lifecycleChanged) updates.lifecycleState = lifecycle;
+      const restoring = lifecycle === 'active' && (lifecycleChanged || task.archivedAt !== null);
+      if (restoring) {
         updates.archivedAt = null;
         updates.updatedAt = new Date();
       }
-      shouldNotify = true;
-    }
-    if (parsed.data.pinned !== undefined) {
-      if (protectResident && !parsed.data.pinned) {
-        updates.pinnedAt = task.pinnedAt ?? new Date();
-        updates.pinOrder = task.pinOrder ?? -1;
-      } else {
-        updates.pinnedAt = parsed.data.pinned ? new Date() : null;
-        if (!parsed.data.pinned) {
-          updates.pinOrder = null;
-        }
+
+      const pinned = parsed.data.pinned;
+      const canUnpin = pinned === false && !protectResident;
+      if (pinned === true && !task.pinnedAt) updates.pinnedAt = new Date();
+      if (canUnpin && task.pinnedAt) updates.pinnedAt = null;
+      const pinOrder = parsed.data.pinOrder !== undefined ? parsed.data.pinOrder : canUnpin ? null : undefined;
+      if (pinOrder !== undefined && pinOrder !== task.pinOrder) updates.pinOrder = pinOrder;
+
+      const shouldNotify = Object.keys(updates).length > 0;
+      if (parsed.data.markVisited) {
+        // Marking a thread read clears unread without reordering it.
+        updates.lastVisitedAt = new Date();
       }
-      shouldNotify = true;
-    }
-    if (parsed.data.pinOrder !== undefined) {
-      updates.pinOrder = parsed.data.pinOrder;
-      shouldNotify = true;
-    }
-    if (parsed.data.markVisited === true) {
-      // Do NOT bump updatedAt so marking a thread read clears unread without reordering
-      updates.lastVisitedAt = new Date();
-    }
+      if (!Object.keys(updates).length) return { task, updated: task, settled, shouldNotify };
+      const [updated] = await tx.update(tasks).set(updates).where(eq(tasks.id, id)).returning();
+      return { task, updated, settled, shouldNotify };
+    });
+    if (!receipt) return c.json({ error: 'Task not found' }, 404);
+    const { task, updated, settled, shouldNotify } = receipt;
 
-    if (Object.keys(updates).length > 0) {
-      await db.update(tasks).set(updates).where(eq(tasks.id, id));
-    }
-
-    if (effectiveLifecycleState === 'settled' && sessionService) {
+    if (settled && sessionService) {
       if (task.status === 'running') {
         await sessionService.interruptTask(task, c.get('auth').user.username).catch(() => {});
       }
@@ -947,7 +2264,7 @@ export function createTaskRoutes(
         .releaseTaskSession(task, c.get('auth').user.username, 'task_settled', getClientIp(c), c.req.header('user-agent'))
         .catch(() => {});
     }
-    if (effectiveLifecycleState === 'settled' && automationScheduler && task.watchdogEnabled) {
+    if (settled && automationScheduler && task.watchdogEnabled) {
       await automationScheduler
         .syncTaskWatchdog(id, {
           enabled: false,
@@ -957,20 +2274,24 @@ export function createTaskRoutes(
         })
         .catch(() => {});
     }
-    if (effectiveLifecycleState === 'settled' && learningService && !protectResident) {
+    if (settled && learningService) {
       void learningService
         .scheduleAutoDistillationIfReady(id, { immediate: true, notifyResident: false })
         .catch(() => {});
     }
 
-    const [updated] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    // Settlement can also interrupt a turn or turn off its watchdog.
+    const current = settled
+      ? (await db.select().from(tasks).where(eq(tasks.id, id)).limit(1))[0] ?? updated
+      : updated;
     if (shouldNotify) {
       taskService.notifyTaskUpdated(id, {
-        lifecycleState: updated.lifecycleState,
-        pinnedAt: updated.pinnedAt instanceof Date ? updated.pinnedAt.toISOString() : updated.pinnedAt,
+        lifecycleState: current.lifecycleState,
+        pinnedAt: current.pinnedAt instanceof Date ? current.pinnedAt.toISOString() : current.pinnedAt,
+        pinOrder: current.pinOrder,
       });
     }
-    return c.json(formatTask(updated));
+    return c.json(formatTask(current));
   });
 
   router.patch('/:id/watchdog', async (c) => {
@@ -1191,6 +2512,40 @@ export function createTaskRoutes(
     if (!task) return c.json({ error: 'Task not found' }, 404);
 
     try {
+      // Codex async secret replies separate the redacted visible prompt persisted/broadcast to clients
+      // from the raw Host wire prompt (`wirePromptOverride`). Older clients that still send raw
+      // `<send_user_message_question_reply>` XML are sanitized here as well.
+      const sanitizedIncomingPrompt = sanitizeCodexQuestionReplySecrets(parsed.data.prompt);
+      let visiblePromptBase = sanitizedIncomingPrompt.text;
+      const wirePromptOverride =
+        parsed.data.wirePromptOverride?.trim() ||
+        (sanitizedIncomingPrompt.changed ? parsed.data.prompt : undefined);
+      if (wirePromptOverride && visiblePromptBase !== wirePromptOverride) {
+        for (const secret of collectCodexQuestionReplySecretAnswers(wirePromptOverride)) {
+          if (secret) visiblePromptBase = visiblePromptBase.split(secret).join('••••••');
+        }
+      }
+
+      const { steerIntent } = parsed.data;
+      const msgGoalSlash = extractGoalSlashCommand(visiblePromptBase);
+      const strippedPrompt =
+        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : visiblePromptBase;
+      if (steerIntent && (parsed.data.dispatchMode !== 'steer' || wirePromptOverride ||
+          (parsed.data.targetHarness !== undefined && parsed.data.targetHarness !== task.harness) ||
+          (parsed.data.targetChannelId !== undefined && parsed.data.targetChannelId !== (task.channelId ?? null)) ||
+          requiresQueuedSteer(strippedPrompt, parsed.data.chips) ||
+          requiresQueuedSteer(formatPromptWithChips(strippedPrompt, parsed.data.chips, task.harness as HarnessKind), parsed.data.chips))) {
+        throw new QueueDispatchError('dispatch_rejected', '该消息不能按指定插队方式发送，草稿已保留');
+      }
+
+      const wantsMsgGoal = Boolean(
+        parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
+      );
+      // Reject stale steering before registering a goal or review contract, then pin the same session for delivery.
+      const steerSessionId = steerIntent && ((wantsMsgGoal && goalEngine) || (parsed.data.handoffContract && mcpService))
+        ? (await sessionService.checkExplicitSteer(task, steerIntent)).id
+        : undefined;
+
       let contractPromptSuffix = '';
       if (parsed.data.handoffContract && mcpService) {
         const armed = await mcpService.requestTaskAcceptance({
@@ -1219,15 +2574,11 @@ export function createTaskRoutes(
       }
 
       let activeTask = task;
-      const msgGoalSlash = extractGoalSlashCommand(parsed.data.prompt);
-      const wantsMsgGoal = Boolean(
-        parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
-      );
       if (wantsMsgGoal && goalEngine) {
         const objectiveText =
           parsed.data.goal?.objective?.trim() ||
           msgGoalSlash.objective ||
-          parsed.data.prompt.trim();
+          visiblePromptBase.trim();
         await goalEngine.configureGoal(activeTask.id, {
           action: 'arm',
           objective: objectiveText,
@@ -1246,9 +2597,28 @@ export function createTaskRoutes(
         if (reloaded) activeTask = reloaded;
       }
 
-      const strippedPrompt =
-        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : parsed.data.prompt;
       const effectiveRawPrompt = `${strippedPrompt}${contractPromptSuffix}`;
+      if (steerIntent) {
+        if (requiresQueuedSteer(effectiveRawPrompt, parsed.data.chips)) {
+          throw new QueueDispatchError('dispatch_rejected', '该消息不能按指定插队方式发送，草稿已保留');
+        }
+        if (activeTask.harness !== task.harness || (activeTask.channelId ?? null) !== (task.channelId ?? null) ||
+            activeTask.hostId !== task.hostId) {
+          throw new QueueDispatchError('dispatch_rejected', '当前会话已切换，请核对后重试');
+        }
+        return c.json(await sessionService.steerMessage(
+          activeTask,
+          effectiveRawPrompt,
+          parsed.data.attachments,
+          parsed.data.chips,
+          auth.user.username,
+          getClientIp(c),
+          c.req.header('user-agent'),
+          parsed.data.collaborationMode,
+          steerIntent,
+          steerSessionId,
+        ));
+      }
 
       // Timing ①: explicit `/handoff [focus]` while running interrupts the active session & pauses Goal Mode first
       const explicitHandoffInv = extractHandoffSkillInvocation(effectiveRawPrompt, parsed.data.chips);
@@ -1300,6 +2670,12 @@ export function createTaskRoutes(
       }
 
       if (parsed.data.dispatchMode === 'queue') {
+        if (wirePromptOverride) {
+          return c.json(
+            { error: '包含敏感回答的消息必须立即投递给 Host，不支持排队发送' },
+            400,
+          );
+        }
         const queued = await sessionService.enqueueMessage(
           activeTask.id,
           effectiveRawPrompt,
@@ -1309,7 +2685,11 @@ export function createTaskRoutes(
         return c.json(queued, 202);
       }
 
-      if (parsed.data.dispatchMode === 'steer' && !interruptedRunningForExplicitHandoff) {
+      if (
+        parsed.data.dispatchMode === 'steer' &&
+        !interruptedRunningForExplicitHandoff &&
+        !wirePromptOverride
+      ) {
         const steered = await sessionService.steerMessage(
           activeTask,
           effectiveRawPrompt,
@@ -1328,6 +2708,11 @@ export function createTaskRoutes(
         parsed.data.chips,
         activeTask.harness as HarnessKind,
       );
+      const wireOverrideWithSuffix = wirePromptOverride
+        ? contractPromptSuffix && !wirePromptOverride.endsWith(contractPromptSuffix)
+          ? `${wirePromptOverride}${contractPromptSuffix}`
+          : wirePromptOverride
+        : undefined;
       const res = await sessionService.sendMessage(
         activeTask,
         composedPrompt,
@@ -1337,9 +2722,14 @@ export function createTaskRoutes(
         c.req.header('user-agent'),
         parsed.data.chips,
         parsed.data.collaborationMode,
+        undefined,
+        wireOverrideWithSuffix ? { wirePromptOverride: wireOverrideWithSuffix } : undefined,
       );
       return c.json(res);
     } catch (err) {
+      if (err instanceof QueueDispatchError) {
+        return c.json({ error: err.message, code: err.code }, err.code === 'delivery_unconfirmed' ? 504 : 409);
+      }
       const classified = classifySessionError(err);
       return c.json({ error: classified.message }, classified.status);
     }
@@ -1361,11 +2751,24 @@ export function createTaskRoutes(
     if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
     const id = c.req.param('id');
     const parsed = z
-      .object({ orderedIds: z.array(z.string().min(1)).min(1).max(100) })
+      .object({
+        orderedIds: z.array(z.string().min(1)).min(1).max(100),
+        expectedRevision: z.number().int().nonnegative().optional(),
+      })
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Invalid queue reorder payload' }, 400);
-    const res = await sessionService.reorderQueueItems(id, parsed.data.orderedIds);
+    const res = await sessionService.reorderQueueItems(id, parsed.data.orderedIds, parsed.data.expectedRevision);
+    if (res.conflict) return c.json({ ...res, error: '队列已有更新，请核对最新顺序' }, 409);
     return c.json(res);
+  });
+
+  router.post('/:id/queue/undo-remove', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const parsed = z.object({ removalId: z.string().uuid() }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid queue removal receipt' }, 400);
+    const result = await sessionService.undoQueueRemoval(c.req.param('id'), parsed.data.removalId);
+    if (!result.restored) return c.json({ ...result, error: '该次移除已撤销、过期或不属于当前会话' }, 409);
+    return c.json(result);
   });
 
   router.delete('/:id/queue', async (c) => {
@@ -1382,6 +2785,7 @@ export function createTaskRoutes(
     const parsed = patchQueueItemSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Invalid queue item update' }, 400);
     const res = await sessionService.updateQueueItem(id, itemId, parsed.data);
+    if (res.conflict) return c.json({ ...res, error: res.conflict }, 409);
     return c.json(res);
   });
 
@@ -1400,6 +2804,12 @@ export function createTaskRoutes(
     const itemId = c.req.param('itemId');
     const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
     if (!task) return c.json({ error: 'Task not found' }, 404);
+    const parsed = z.object({
+      expectedContent: queueItemContentSchema.optional(),
+      intent: z.enum(['native_only', 'interrupt_and_resume', 'send_when_idle']).optional(),
+    })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid queue item comparison' }, 400);
     try {
       const res = await sessionService.promoteQueueItem(
         task,
@@ -1407,11 +2817,25 @@ export function createTaskRoutes(
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),
+        parsed.data.expectedContent,
+        parsed.data.intent,
       );
       return c.json(res);
     } catch (err) {
+      if (err instanceof QueueDispatchError) {
+        return c.json({ error: err.message, code: err.code }, err.code === 'delivery_unconfirmed' ? 504 : 409);
+      }
       return c.json({ error: (err as Error).message }, 400);
     }
+  });
+
+  router.post('/:id/queue/:itemId/close-unconfirmed', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const result = await sessionService.closeUnconfirmedPromotion(
+      c.req.param('id'), c.req.param('itemId'), c.get('auth').user.username,
+    );
+    if (!result.closed) return c.json({ ...result, error: '该条消息当前无法关闭待核对记录' }, 409);
+    return c.json(result);
   });
 
   router.post('/:id/queue/resume', async (c) => {
@@ -1527,15 +2951,67 @@ export function createTaskRoutes(
 
     await db.update(tasks).set(updates).where(eq(tasks.id, id));
     const broadcastPatch: Record<string, unknown> = {};
-    if (parsed.data.title) broadcastPatch.title = parsed.data.title;
+    const changedProfileFields: string[] = [];
+    if (parsed.data.title) {
+      broadcastPatch.title = parsed.data.title;
+      if (parsed.data.title !== task.title) changedProfileFields.push('title');
+    }
     if (parsed.data.description !== undefined) broadcastPatch.description = updates.description;
-    if (parsed.data.harness) broadcastPatch.harness = parsed.data.harness;
+    if (parsed.data.harness) {
+      broadcastPatch.harness = parsed.data.harness;
+      if (parsed.data.harness !== task.harness) changedProfileFields.push('harness');
+    }
     if (parsed.data.channelId !== undefined) broadcastPatch.channelId = parsed.data.channelId;
-    if (parsed.data.model) broadcastPatch.model = parsed.data.model;
+    if (parsed.data.model) {
+      broadcastPatch.model = parsed.data.model;
+      if (parsed.data.model !== task.model) changedProfileFields.push('model');
+    }
     if (parsed.data.effort) broadcastPatch.effort = parsed.data.effort;
     if (parsed.data.permissionLevel) broadcastPatch.permissionLevel = parsed.data.permissionLevel;
+    if (parsed.data.autoSwitchEnabled !== undefined) {
+      broadcastPatch.autoSwitchEnabled = parsed.data.autoSwitchEnabled;
+    }
+    if (parsed.data.safeReturnEnabled !== undefined) {
+      broadcastPatch.safeReturnEnabled = parsed.data.safeReturnEnabled;
+    }
+    if (parsed.data.imageBudgetLimit !== undefined) {
+      broadcastPatch.imageBudgetLimit = parsed.data.imageBudgetLimit;
+    }
+    if (updates.stagedSwitchJson !== undefined) {
+      broadcastPatch.stagedSwitch = updates.stagedSwitchJson;
+    }
     if (Object.keys(broadcastPatch).length > 0) {
       taskService.notifyTaskUpdated(id, broadcastPatch);
+    }
+
+    if (changedProfileFields.length > 0) {
+      // Handoff overview summaries are re-aggregated from peer task rows; notify every peer
+      // linked through task_handoff_contracts so open source/reviewer views refresh promptly.
+      const linkedContracts = await db
+        .select({
+          sourceTaskId: taskHandoffContracts.sourceTaskId,
+          reviewerTaskId: taskHandoffContracts.reviewerTaskId,
+        })
+        .from(taskHandoffContracts)
+        .where(
+          or(
+            eq(taskHandoffContracts.sourceTaskId, id),
+            eq(taskHandoffContracts.reviewerTaskId, id),
+          ),
+        );
+      const peerTaskIds = new Set<string>();
+      for (const contract of linkedContracts) {
+        if (contract.sourceTaskId === id) peerTaskIds.add(contract.reviewerTaskId);
+        if (contract.reviewerTaskId === id) peerTaskIds.add(contract.sourceTaskId);
+      }
+      peerTaskIds.delete(id);
+      for (const peerTaskId of peerTaskIds) {
+        taskService.notifyTaskUpdated(peerTaskId, {
+          relatedTaskId: id,
+          handoffPeerUpdated: true,
+          handoffPeerChangedFields: changedProfileFields,
+        });
+      }
     }
 
     if (parsed.data.description !== undefined) {
@@ -1578,12 +3054,16 @@ export function createTaskRoutes(
       ip: getClientIp(c),
       userAgent: c.req.header('user-agent'),
     });
+    const handoffOverview = mcpService
+      ? await mcpService.getTaskHandoffOverview(id).catch(() => null)
+      : null;
     return c.json({
       ok: true,
       id,
       forwarded,
       ...parsed.data,
       ...(parsed.data.description !== undefined ? { description: updates.description } : {}),
+      ...(handoffOverview ? { handoffOverview } : {}),
     });
   });
 
@@ -1818,6 +3298,7 @@ export function createTaskRoutes(
     try {
       const forked = await sessionService.forkTask(task, taskService, {
         fromEventId: parsed.data.fromEventId,
+        fromSeq: parsed.data.fromSeq,
         title: parsed.data.title,
         actor: auth.user.username,
         ip: getClientIp(c),

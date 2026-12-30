@@ -108,6 +108,8 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
 
   const allNodes = [root, ...Array.from(root.querySelectorAll('*'))];
   const overflowElements = [];
+  const siblingCollisions = [];
+  const verticalImbalanceViolations = [];
   const truncatedSamples = [];
   const smallTouchTargets = [];
   const contrastViolations = [];
@@ -116,6 +118,83 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
   const nonV0FontSizes = {};
   let maxBorderNestingDepth = 0;
   let primaryCtaCount = 0;
+
+  function isFloatingOverlay(el) {
+    return Boolean(
+      el.closest(
+        '[role="menu"], [role="listbox"], [role="dialog"], .cc-studio-select-menu, .cc-so-split-menu',
+      ),
+    );
+  }
+
+  function hasClippingAncestorBetween(el, ancestor) {
+    let p = el.parentElement;
+    while (p && p !== ancestor) {
+      const pcs = window.getComputedStyle(p);
+      if (
+        pcs.overflowX === 'auto' ||
+        pcs.overflowX === 'scroll' ||
+        pcs.overflowX === 'hidden' ||
+        pcs.overflowX === 'clip'
+      ) {
+        return true;
+      }
+      p = p.parentElement;
+    }
+    return false;
+  }
+
+  function findNearestBoundedColumn(el) {
+    let cur = el.parentElement;
+    while (cur && cur !== root && root.contains(cur)) {
+      if (
+        cur.matches(
+          '.cc-so-tree-rail, .cc-so-backlog, .cc-so-panel, .cc-so-proposal-card, .cc-so-delegate-bar, .cc-so-tree-domain, .cc-so-tree-node',
+        )
+      ) {
+        return cur;
+      }
+      const parent = cur.parentElement;
+      if (parent && root.contains(parent)) {
+        const pcs = window.getComputedStyle(parent);
+        if (pcs.display === 'grid' || pcs.display === 'inline-grid') {
+          const tracks = (pcs.gridTemplateColumns || '').trim().split(/\s+/).filter(Boolean);
+          if (tracks.length >= 2) return cur;
+        }
+      }
+      cur = parent;
+    }
+    return null;
+  }
+
+  function computeVisualInkBounds(containerEl) {
+    const base = containerEl.getBoundingClientRect();
+    let left = base.left;
+    let right = base.right;
+    let top = base.top;
+    let bottom = base.bottom;
+    const ccs = window.getComputedStyle(containerEl);
+    if (
+      ccs.overflowX === 'hidden' ||
+      ccs.overflowX === 'clip' ||
+      ccs.overflowX === 'auto' ||
+      ccs.overflowX === 'scroll'
+    ) {
+      return { left, right, top, bottom };
+    }
+    const descendants = containerEl.querySelectorAll('*');
+    for (const d of descendants) {
+      if (!(d instanceof HTMLElement) || !isVisible(d)) continue;
+      if (isFloatingOverlay(d)) continue;
+      if (hasClippingAncestorBetween(d, containerEl)) continue;
+      const r = d.getBoundingClientRect();
+      if (r.left < left) left = r.left;
+      if (r.right > right) right = r.right;
+      if (r.top < top) top = r.top;
+      if (r.bottom > bottom) bottom = r.bottom;
+    }
+    return { left, right, top, bottom };
+  }
 
   const rootRect = root.getBoundingClientRect();
   if (isVisible(root) && root.scrollWidth > Math.max(root.clientWidth, Math.ceil(rootRect.width)) + 2) {
@@ -136,6 +215,16 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     const cs = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
 
+    // Adjacent panels can overlap without contributing to page-level horizontal scroll.
+    if (el.hasAttribute('data-visual-overflow-boundary') &&
+        el.scrollWidth > el.clientWidth + 2 && overflowElements.length < 15) {
+      overflowElements.push({
+        el: describeEl(el),
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      });
+    }
+
     // Primary CTA count
     if (
       (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') &&
@@ -146,31 +235,111 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       primaryCtaCount++;
     }
 
-    // Horizontal overflow check (unintentional overflow bleeding past root right edge)
+    // Horizontal overflow check (root boundary + intra-column / bounded panel boundary)
     if (
-      rect.right > rootRect.right + 2 &&
+      !isFloatingOverlay(el) &&
       !el.closest('[style*="overflow-x: auto"], .session-filters')
     ) {
-      let scrollableAncestor = false;
-      let p = el.parentElement;
-      while (p && p !== root.parentElement) {
-        const pcs = window.getComputedStyle(p);
-        if (
-          pcs.overflowX === 'auto' ||
-          pcs.overflowX === 'scroll' ||
-          pcs.overflowX === 'hidden' ||
-          pcs.overflowX === 'clip'
-        ) {
-          scrollableAncestor = true;
-          break;
+      if (rect.right > rootRect.right + 2 && !hasClippingAncestorBetween(el, root.parentElement)) {
+        if (overflowElements.length < 20) {
+          overflowElements.push({
+            el: describeEl(el),
+            kind: 'root_overflow',
+            rightOverflowPx: Math.round(rect.right - rootRect.right),
+          });
         }
-        p = p.parentElement;
+      } else {
+        const boundedCol = findNearestBoundedColumn(el);
+        if (boundedCol && isVisible(boundedCol) && !hasClippingAncestorBetween(el, boundedCol)) {
+          const bcs = window.getComputedStyle(boundedCol);
+          const colClips =
+            bcs.overflowX === 'hidden' ||
+            bcs.overflowX === 'clip' ||
+            bcs.overflowX === 'auto' ||
+            bcs.overflowX === 'scroll';
+          if (!colClips) {
+            const colRect = boundedCol.getBoundingClientRect();
+            if (rect.right > colRect.right + 2 && overflowElements.length < 20) {
+              overflowElements.push({
+                el: describeEl(el),
+                kind: 'column_overflow',
+                container: describeEl(boundedCol),
+                rightOverflowPx: Math.round(rect.right - colRect.right),
+              });
+            }
+          }
+        }
       }
-      if (!scrollableAncestor && overflowElements.length < 15) {
-        overflowElements.push({
-          el: describeEl(el),
-          rightOverflowPx: Math.round(rect.right - rootRect.right),
-        });
+    }
+
+    // Sibling multi-column ink collision check on CSS Grid / Flex-row containers
+    if (
+      (cs.display === 'grid' ||
+        cs.display === 'inline-grid' ||
+        (cs.display === 'flex' && !cs.flexDirection.startsWith('column'))) &&
+      el.children.length >= 2
+    ) {
+      const visChildren = Array.from(el.children).filter(
+        (c) => c instanceof HTMLElement && isVisible(c) && !isFloatingOverlay(c),
+      );
+      if (visChildren.length >= 2 && visChildren.length <= 12) {
+        const childBounds = visChildren.map((c) => ({
+          el: c,
+          box: c.getBoundingClientRect(),
+          ink: computeVisualInkBounds(c),
+        }));
+        for (let i = 0; i < childBounds.length; i++) {
+          for (let j = i + 1; j < childBounds.length; j++) {
+            const a = childBounds[i];
+            const b = childBounds[j];
+            const [leftItem, rightItem] = a.box.left <= b.box.left ? [a, b] : [b, a];
+            // Must be side-by-side columns (distinct x origins) sharing vertical row space
+            if (rightItem.box.left - leftItem.box.left < 12) continue;
+            const vOverlap =
+              Math.min(leftItem.box.bottom, rightItem.box.bottom) -
+              Math.max(leftItem.box.top, rightItem.box.top);
+            if (vOverlap <= 6) continue;
+            const hInkOverlap = leftItem.ink.right - rightItem.ink.left;
+            if (hInkOverlap > 2 && siblingCollisions.length < 15) {
+              siblingCollisions.push({
+                container: describeEl(el),
+                leftCol: describeEl(leftItem.el),
+                rightCol: describeEl(rightItem.el),
+                overlapPx: Math.round(hInkOverlap),
+              });
+            }
+
+            // Vertical rail runaway check (H16): narrow auxiliary rail (<= 320px) stretching > 840px
+            // without its own bounded scroll container while sibling primary column is much shorter.
+            if (!isMobileViewport && verticalImbalanceViolations.length < 10) {
+              const leftW = leftItem.box.width;
+              const rightW = rightItem.box.width;
+              const isNarrowLeftRail = leftW >= 160 && leftW <= 320 && rightW >= 380;
+              const isNarrowRightRail = rightW >= 160 && rightW <= 320 && leftW >= 380;
+              if (isNarrowLeftRail || isNarrowRightRail) {
+                const railItem = isNarrowLeftRail ? leftItem : rightItem;
+                const mainItem = isNarrowLeftRail ? rightItem : leftItem;
+                const rcs = window.getComputedStyle(railItem.el);
+                const hasBoundedRailScroll =
+                  (rcs.overflowY === 'auto' || rcs.overflowY === 'scroll') &&
+                  rcs.maxHeight !== 'none';
+                if (
+                  !hasBoundedRailScroll &&
+                  railItem.box.height > Math.max(window.innerHeight * 0.95, 840) &&
+                  railItem.box.height > mainItem.box.height + 320
+                ) {
+                  verticalImbalanceViolations.push({
+                    container: describeEl(el),
+                    rail: describeEl(railItem.el),
+                    railHeightPx: Math.round(railItem.box.height),
+                    mainHeightPx: Math.round(mainItem.box.height),
+                    viewportHeightPx: window.innerHeight,
+                  });
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -274,8 +443,12 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     isMobileViewport,
     theme: document.documentElement.getAttribute('data-theme'),
     preset: document.documentElement.getAttribute('data-theme-preset'),
-    horizontalOverflowCount: overflowElements.length,
+    horizontalOverflowCount: overflowElements.length + siblingCollisions.length,
     overflowElements,
+    siblingCollisionCount: siblingCollisions.length,
+    siblingCollisions,
+    verticalImbalanceCount: verticalImbalanceViolations.length,
+    verticalImbalanceViolations,
     truncatedTextCount: truncatedSamples.length,
     truncatedSamples,
     smallTouchTargetsCount: smallTouchTargets.length,

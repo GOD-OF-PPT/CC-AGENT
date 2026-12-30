@@ -1,4 +1,4 @@
-import type { ComposerChipItem } from '../../../lib/api';
+import type { ComposerChipItem, TaskTurnIndexItem } from '../../../lib/api';
 
 export const PROMPT_HISTORY_STORAGE_KEY = 'cc_prompt_history_v1';
 export const PROMPT_HISTORY_MAX_ITEMS = 200;
@@ -8,6 +8,55 @@ export interface PromptHistoryEntry {
   prompt: string;
   chips: ComposerChipItem[];
   at: number;
+}
+
+const hydratedServerHistoryByThread = new Map<string, PromptHistoryEntry[]>();
+
+function cleanHydratedPromptText(raw: string): string {
+  return raw
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, ' ')
+    .replace(/<\/?image\b[^>]*>/gi, ' ')
+    .trim();
+}
+
+/**
+ * Hydrates in-memory per-thread prompt history from authoritative server `turnIndex`
+ * (or external preview user turns) so `↑` / `↓` and `Esc×2` recall all historical questions
+ * across devices and long sessions even when `localStorage` was evicted or cleared.
+ */
+export function hydrateThreadPromptHistory(
+  threadKey: string,
+  turns: ReadonlyArray<Pick<TaskTurnIndexItem, 'text' | 'timestamp'>> | null | undefined,
+): void {
+  if (!threadKey) return;
+  if (!turns || turns.length === 0) {
+    hydratedServerHistoryByThread.delete(threadKey);
+    return;
+  }
+  const list: PromptHistoryEntry[] = [];
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i]!;
+    const cleaned = cleanHydratedPromptText(t.text ?? '');
+    if (!cleaned) continue;
+    const parsedTs = t.timestamp ? Date.parse(t.timestamp) : Number.NaN;
+    const at = Number.isFinite(parsedTs) ? parsedTs : i + 1;
+    const prev = list[list.length - 1];
+    if (prev && prev.prompt === cleaned) {
+      prev.at = at;
+      continue;
+    }
+    list.push({
+      threadKey,
+      prompt: cleaned,
+      chips: [],
+      at,
+    });
+  }
+  hydratedServerHistoryByThread.set(threadKey, list.slice(-PROMPT_HISTORY_MAX_ITEMS));
+}
+
+export function clearHydratedThreadPromptHistory(): void {
+  hydratedServerHistoryByThread.clear();
 }
 
 export function loadPromptHistory(): PromptHistoryEntry[] {
@@ -83,8 +132,30 @@ export function getHistoryForThread(
   threadKey: string,
   allEntries: PromptHistoryEntry[] = loadPromptHistory(),
 ): PromptHistoryEntry[] {
-  const threadSpecific = allEntries.filter((e) => e.threadKey === threadKey);
-  if (threadSpecific.length > 0) return threadSpecific;
+  const localForThread = allEntries.filter((e) => e.threadKey === threadKey);
+  const serverForThread = hydratedServerHistoryByThread.get(threadKey) ?? [];
+  if (serverForThread.length > 0 || localForThread.length > 0) {
+    if (serverForThread.length === 0) return localForThread;
+    if (localForThread.length === 0) return serverForThread;
+    const merged: PromptHistoryEntry[] = [...serverForThread];
+    const serverPrompts = new Set(serverForThread.map((e) => e.prompt.trim()));
+    for (const loc of localForThread) {
+      const trimmed = loc.prompt.trim();
+      if (trimmed && serverPrompts.has(trimmed) && loc.chips.length === 0) {
+        continue;
+      }
+      const last = merged[merged.length - 1];
+      if (
+        last &&
+        last.prompt.trim() === trimmed &&
+        JSON.stringify(last.chips) === JSON.stringify(loc.chips)
+      ) {
+        continue;
+      }
+      merged.push(loc);
+    }
+    return merged.slice(-PROMPT_HISTORY_MAX_ITEMS);
+  }
   return allEntries
     .map((e) => ({
       ...e,

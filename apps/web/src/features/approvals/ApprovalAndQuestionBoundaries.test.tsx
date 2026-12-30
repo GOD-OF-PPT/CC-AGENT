@@ -4,6 +4,7 @@ import path from 'node:path';
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../../lib/api';
 import { useBackDismiss } from '../../lib/mobileTouch';
 import {
   DockedQuestionTray,
@@ -768,6 +769,38 @@ describe('Round 4 Approval, Question & Back-Dismiss Boundaries', () => {
   });
 
   describe('ApprovalSheet & ApprovalCard body lock, stepper swipe, code bar & inline Escape', () => {
+    it.each(['sheet', 'inline'])('keeps in-flight decisions retryable and replaces terminal actions with readback in %s', async (surface) => {
+      const container = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(container);
+      const approval = makeApproval();
+      const decide = vi.fn()
+        .mockRejectedValueOnce(new ApiError(409, 'HTTP 409', { code: 'approval_in_flight' }))
+        .mockRejectedValueOnce(new ApiError(409, 'HTTP 409', { code: 'approval_not_pending' }));
+      const refresh = vi.fn()
+        .mockRejectedValueOnce(new Error('同步暂不可用'))
+        .mockResolvedValueOnce(undefined);
+      const close = vi.fn();
+      await act(async () => root.render(surface === 'sheet'
+        ? <ApprovalSheet approval={approval} onDecide={decide} onClose={close} onRefreshApproval={refresh} />
+        : <ApprovalCard approval={approval} onDecide={decide} onRefreshApproval={refresh} />));
+      const find = (text: string) => Array.from(container.querySelectorAll('button'))
+        .find((button) => button.textContent?.includes(text));
+      await act(async () => { find('允许本次')!.click(); });
+      expect(container.textContent).toContain('另一端正在提交');
+      expect(find('允许本次')?.disabled).toBe(false);
+      expect(find('刷新状态')).toBeTruthy();
+      await act(async () => { find('允许本次')!.click(); });
+      expect(find('允许本次')).toBeUndefined();
+      expect(container.textContent).toContain('已在远端处理');
+      await act(async () => { find('刷新状态')!.click(); });
+      expect(container.textContent).toContain('同步暂不可用');
+      await act(async () => { find('重试刷新状态')!.click(); });
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(decide).toHaveBeenCalledTimes(2);
+      expect(close).not.toHaveBeenCalled();
+      act(() => root.unmount());
+    });
+
     it('acquires body.v3-model-sheet-open on open, releases on close/unmount, and allows horizontal touch swipe on .v3-q-stepper', () => {
       const questionApproval = makeApproval({
         id: 'apr_q_sheet',

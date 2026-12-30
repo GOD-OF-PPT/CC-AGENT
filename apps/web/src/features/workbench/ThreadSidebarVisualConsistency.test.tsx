@@ -127,8 +127,10 @@ describe('ThreadSidebar Design Language v0 & Batch 2/3 Consistency', () => {
     const row = container.querySelector('.v3-thread-row') as HTMLElement;
     expect(row).toBeTruthy();
 
-    // 1. Inline snooze menu has all 3 presets
-    const inlineSnoozeBtn = row.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement;
+    // 1. Explicit thread actions expose all three snooze presets
+    const card = row.parentElement!;
+    act(() => card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
+    const inlineSnoozeBtn = card.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement;
     act(() => {
       inlineSnoozeBtn.click();
     });
@@ -263,7 +265,7 @@ describe('ThreadSidebar Design Language v0 & Batch 2/3 Consistency', () => {
     expect(remountedHead.getAttribute('aria-expanded')).toBe('true');
   });
 
-  it('surfaces pending inbox count when filter panel is collapsed, refresh error retry when rows exist, and inert when sidebar is collapsed (B5, B6, C4)', async () => {
+  it('omits deprecated pending inbox controls, keeps refresh error retry when rows exist, and marks sidebar inert when collapsed (B6, C4)', async () => {
     const attentionItem = makeItem({
       key: 'task:att',
       id: 'att',
@@ -291,10 +293,10 @@ describe('ThreadSidebar Design Language v0 & Batch 2/3 Consistency', () => {
       );
     });
 
-    // B5: Pending inbox badge is visible while filter disclosure is collapsed
-    const inboxBadge = container.querySelector('.cc-sidebar-inbox-badge') as HTMLButtonElement;
-    expect(inboxBadge).toBeTruthy();
-    expect(inboxBadge.textContent).toContain('待处理 1');
+    // Deprecated Pending Inbox badge/triage bar are absent while needs_you bucket still surfaces attention sessions
+    expect(container.querySelector('.cc-sidebar-inbox-badge')).toBeNull();
+    expect(container.querySelector('.v3-inbox-triage-bar')).toBeNull();
+    expect(container.querySelectorAll('.sec-needs_you .v3-thread-row')).toHaveLength(1);
 
     // B6: Refresh error retry button is shown in count slot even though rows already exist
     const retryBtn = container.querySelector('.cc-sidebar-refresh-error-btn') as HTMLButtonElement;
@@ -305,11 +307,13 @@ describe('ThreadSidebar Design Language v0 & Batch 2/3 Consistency', () => {
     });
     expect(onRetrySessions).toHaveBeenCalledTimes(1);
 
-    // Clicking inbox badge expands the filter panel
+    // Filter disclosure toggle expands the filter panel without rendering pending inbox triage controls
+    const filterToggle = container.querySelector('.cc-desktop-filter-toggle') as HTMLButtonElement;
     act(() => {
-      inboxBadge.click();
+      filterToggle.click();
     });
     expect(container.querySelector('.session-filters')?.hasAttribute('hidden')).toBe(false);
+    expect(container.querySelector('.v3-inbox-triage-bar')).toBeNull();
 
     // C4: Collapsed sidebar sets aria-hidden and inert
     act(() => {

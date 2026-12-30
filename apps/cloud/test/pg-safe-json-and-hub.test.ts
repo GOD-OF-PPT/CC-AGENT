@@ -1,16 +1,18 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { consumeChallenge } from '../src/auth/passkey.js';
 import { sha256Hex } from '../src/auth/session.js';
 import { patchPgQueryable, wrapPgPoolForSafeParams } from '../src/db/index.js';
 import {
+  auditLogs,
   authSessions,
   approvals,
   hostEvents,
   hosts,
   pairingCodes,
   projects,
+  sessions,
   tasks,
   users,
   webauthnChallenges,
@@ -467,48 +469,24 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
         .limit(1);
       expect(Number(updatedHost?.lastAckSeq)).toBe(1566921);
 
-      // Burst concurrent out-of-order host.event frames (higher seq first, lower seq second):
-      // lastAckSeq and emitted cloud.ack must remain strictly monotonic and never regress.
-      ws.send(
-        JSON.stringify({
-          type: 'host.event',
-          seq: 1566925,
-          ts: new Date().toISOString(),
-          payload: { seq: 1566925, hostId, eventType: 'status', payload: { status: 'running' } },
-        }),
-      );
-      ws.send(
-        JSON.stringify({
-          type: 'host.event',
-          seq: 1566923,
-          ts: new Date().toISOString(),
-          payload: { seq: 1566923, hostId, eventType: 'status', payload: { status: 'running' } },
-        }),
-      );
-      ws.send(
-        JSON.stringify({
-          type: 'host.event',
-          seq: 1566924,
-          ts: new Date().toISOString(),
-          payload: { seq: 1566924, hostId, eventType: 'status', payload: { status: 'running' } },
-        }),
-      );
+      const sendEvent = (seq: unknown, envelopeSeq = seq) => ws.send(JSON.stringify({
+        type: 'host.event',
+        seq: envelopeSeq,
+        ts: new Date().toISOString(),
+        payload: { seq, hostId, eventType: 'status', payload: { status: 'running' } },
+      }));
+      const acks = () => received.filter((f) => f.type === 'cloud.ack').map((f) => f.payload?.ackSeq);
 
-      const burstDeadline = Date.now() + 4000;
-      while (Date.now() < burstDeadline) {
-        const ackCount = received.filter(
-          (f) => f.type === 'cloud.ack' && Number(f.payload?.ackSeq) >= 1566923,
-        ).length;
-        if (ackCount >= 3) break;
-        await new Promise((r) => setTimeout(r, 30));
+      for (const invalid of [1566922.5, '1566922', null, -1, 0, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER + 1]) {
+        sendEvent(invalid);
       }
+      sendEvent(1566922, 1566923);
+      for (const seq of [1566925, 1566923, 1566924, 1566921]) sendEvent(seq);
+      await expect.poll(acks).toEqual([1566921, 1566921]);
+      expect(await server.dbHandle.db.select().from(hostEvents).where(eq(hostEvents.hostId, hostId))).toHaveLength(1);
 
-      const burstAcks = received
-        .filter((f) => f.type === 'cloud.ack')
-        .map((f) => Number(f.payload?.ackSeq));
-      for (let i = 1; i < burstAcks.length; i += 1) {
-        expect(burstAcks[i]).toBeGreaterThanOrEqual(burstAcks[i - 1]!);
-      }
+      sendEvent(1566922);
+      await expect.poll(acks).toEqual([1566921, 1566921, 1566922, 1566923, 1566924, 1566925]);
       const [hostAfterBurst] = await server.dbHandle.db
         .select()
         .from(hosts)
@@ -520,6 +498,86 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('rolls back events when their watermark cannot persist and resumes on a replacement socket', async () => {
+    const server = await startCloudServer({ port: 0, databaseUrl: 'pglite://memory' });
+    runningServers.push(server);
+    const db = server.dbHandle.db;
+    const hostId = 'hst_replay_rollback';
+    const token = crypto.randomUUID();
+    await db.insert(hosts).values({
+      id: hostId, tokenHash: sha256Hex(token), name: 'TEST', os: 'windows', arch: 'amd64', version: 'test',
+    });
+    const connect = () => new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`${server.wsUrl}/ws/host`, { headers: { Authorization: `Bearer ${token}` } });
+      ws.once('open', () => resolve(ws));
+      ws.once('error', reject);
+    });
+    const send = (ws: WebSocket, type: string, payload: object) =>
+      ws.send(JSON.stringify({ type, payload, ts: new Date().toISOString() }));
+    const persisted = () => db.select().from(hostEvents).where(eq(hostEvents.hostId, hostId));
+    const processStarts = () => db.select({ detail: auditLogs.detailJson }).from(auditLogs).where(and(
+      eq(auditLogs.targetId, hostId), eq(auditLogs.action, 'host.process_started'),
+    ));
+
+    const invalid = await connect();
+    const invalidClosed = new Promise((resolve) => invalid.once('close', resolve));
+    send(invalid, 'host.hello', { hostId, lastSeq: '1' });
+    expect(await invalidClosed).toBe(1008);
+
+    await db.execute(sql`ALTER TABLE hosts ADD CONSTRAINT test_reject_ack CHECK (last_ack_seq <> 1)`);
+    const first = await connect();
+    const firstClosed = new Promise((resolve) => first.once('close', resolve));
+    const firstTypes: string[] = [];
+    first.on('message', (raw) => firstTypes.push(JSON.parse(raw.toString()).type));
+    send(first, 'host.hello', { hostId, lastSeq: 1, processStartId: 'boot_first' });
+    send(first, 'host.event', { hostId, seq: 1, eventType: 'status' });
+    expect(await firstClosed).toBe(1011);
+    expect(firstTypes).toContain('cloud.welcome');
+    expect(firstTypes).not.toContain('cloud.ack');
+    expect(await persisted()).toEqual([]);
+    expect(await processStarts()).toEqual([{ detail: { processStartId: 'boot_first' } }]);
+    await db.execute(sql`ALTER TABLE hosts DROP CONSTRAINT test_reject_ack`);
+
+    const restarts: boolean[] = [];
+    server.hub.onHostOnline((_hostId, meta) => { restarts.push(Boolean(meta?.processRestarted)); });
+    const replayed = await connect();
+    const acks: number[] = [];
+    replayed.on('message', (raw) => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'cloud.ack') acks.push(frame.payload.ackSeq);
+    });
+    send(replayed, 'host.hello', { hostId, lastSeq: 1, processStartId: 'boot_first' });
+    send(replayed, 'host.event', {
+      hostId, seq: 1, eventType: 'status', payload: { event: 'host_started' },
+    });
+    await expect.poll(() => acks).toEqual([1]);
+    expect(await persisted()).toHaveLength(1);
+    send(replayed, 'host.event', { hostId, seq: 3, eventType: 'status', payload: { source: 'replaced' } });
+    send(replayed, 'host.event', { hostId, seq: 1, eventType: 'status' });
+    await expect.poll(() => acks).toEqual([1, 1]);
+
+    const sameProcess = await connect();
+    send(sameProcess, 'host.hello', { hostId, lastSeq: 3, processStartId: 'boot_first' });
+    await expect.poll(() => restarts).toEqual([false, false]);
+
+    // A new process can report the same lastSeq as the old process's persisted watermark.
+    const restarted = await connect();
+    const newAcks: number[] = [];
+    restarted.on('message', (raw) => {
+      const frame = JSON.parse(raw.toString());
+      if (frame.type === 'cloud.ack') newAcks.push(frame.payload.ackSeq);
+    });
+    send(restarted, 'host.hello', { hostId, lastSeq: 1, processStartId: 'boot_second' });
+    send(restarted, 'host.event', {
+      hostId, seq: 2, eventType: 'status', payload: { event: 'host_started' },
+    });
+    await expect.poll(() => newAcks).toEqual([2]);
+    expect(restarts).toEqual([false, false, true]);
+    expect((await persisted()).map((ev) => ev.seq).sort()).toEqual([1, 2]);
+    expect(await processStarts()).toHaveLength(2);
+    restarted.close();
   });
 
   it('tolerates unrelated malformed percent-encoded browser cookies during /ws/client upgrade', async () => {
@@ -571,6 +629,7 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
     ]);
     await server.dbHandle.db.insert(projects).values({ id: 'prj_replay_a', hostId: hostA, name: 'replay-repo', repoPath: '/tmp/replay-repo' });
     await server.dbHandle.db.insert(tasks).values({ id: 't_replay_a', projectId: 'prj_replay_a', hostId: hostA, title: 'Replay Task', status: 'running', harness: 'codex', model: 'gpt-6.2-sol' });
+    await server.dbHandle.db.insert(sessions).values({ id: 'ses_replay_a', taskId: 't_replay_a', hostId: hostA, harness: 'codex', model: 'gpt-6.2-sol', status: 'running' });
     await server.dbHandle.db.insert(users).values({ id: 'usr_replay', username: 'replay_owner', displayName: 'Replay Owner' });
     const clientTok = 'tok_client_replay_test';
     await server.dbHandle.db.insert(authSessions).values({ id: sha256Hex(clientTok), userId: 'usr_replay', csrfToken: 'csrf_replay', expiresAt: new Date(Date.now() + 3_600_000) });
@@ -800,5 +859,240 @@ describe('PostgreSQL NUL / surrogate sanitization & HostHub poison-pill resilien
       }),
     ).toBe(false);
     clientsMap.delete('cli_throw_direct');
+  });
+
+  it('does not ack, advance lastAckSeq, or wire-broadcast a host.event whose listener throws, and reprocesses the replay once', async () => {
+    const server = await startCloudServer({ port: 0, databaseUrl: 'pglite://memory' });
+    runningServers.push(server);
+
+    const hostId = 'hst_listener_retry';
+    const token = 'tok_listener_retry_123456';
+    await server.dbHandle.db.insert(hosts).values({
+      id: hostId,
+      name: 'LISTENER-RETRY-HOST',
+      os: 'linux',
+      arch: 'x64',
+      version: '0.4.25',
+      tokenHash: sha256Hex(token),
+      online: false,
+      lastAckSeq: 40,
+    });
+
+    const broadcasts: Array<{ type?: string; payload?: Record<string, unknown> }> = [];
+    const originalBroadcast = server.hub.broadcastToClients.bind(server.hub);
+    server.hub.broadcastToClients = (frame) => {
+      broadcasts.push(frame as unknown as { type?: string; payload?: Record<string, unknown> });
+      originalBroadcast(frame);
+    };
+
+    let failOnce = true;
+    const seenSeqs: number[] = [];
+    server.hub.onHostEvent(async (_hid, env) => {
+      if (env.seq !== 41) return;
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('simulated approval listener failure');
+      }
+      seenSeqs.push(env.seq);
+    });
+
+    const frames: Array<{ type?: string; payload?: Record<string, unknown> }> = [];
+    const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+      headers: { Authorization: `Bearer ${token}`, 'X-Host-ID': hostId },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    ws.on('message', (data) => {
+      try {
+        frames.push(JSON.parse(data.toString()) as { type?: string; payload?: Record<string, unknown> });
+      } catch {
+        // ignore
+      }
+    });
+    ws.send(JSON.stringify({
+      type: 'host.hello',
+      ts: new Date().toISOString(),
+      payload: { hostId, name: 'LISTENER-RETRY-HOST', os: 'linux', arch: 'x64', version: '0.4.25', lastSeq: 40, clis: [], capabilities: [] },
+    }));
+    const welcomeDeadline = Date.now() + 3_000;
+    while (Date.now() < welcomeDeadline && !frames.some((f) => f.type === 'cloud.welcome')) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(frames.some((f) => f.type === 'cloud.welcome')).toBe(true);
+
+    const eventFrame = JSON.stringify({
+      type: 'host.event',
+      seq: 41,
+      ts: new Date().toISOString(),
+      payload: {
+        seq: 41,
+        hostId,
+        eventType: 'status',
+        payload: { status: 'running' },
+      },
+    });
+    ws.send(eventFrame);
+    await new Promise((r) => setTimeout(r, 350));
+
+    const acksAfterFailure = frames
+      .filter((f) => f.type === 'cloud.ack')
+      .map((f) => Number(f.payload?.ackSeq));
+    expect(acksAfterFailure).not.toContain(41);
+    expect(seenSeqs).toEqual([]);
+    expect(broadcasts.some((f) => f.type === 'host.event' && (f.payload as { seq?: number })?.seq === 41)).toBe(false);
+    const [hostAfterFailure] = await server.dbHandle.db
+      .select()
+      .from(hosts)
+      .where(eq(hosts.id, hostId))
+      .limit(1);
+    expect(Number(hostAfterFailure?.lastAckSeq)).toBe(40);
+    const persistedBeforeReplay = await server.dbHandle.db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.hostId, hostId));
+    expect(persistedBeforeReplay.filter((e) => Number(e.seq) === 41)).toHaveLength(1);
+
+    // Replaying the same unacknowledged seq retries listeners without duplicating persistence.
+    ws.send(eventFrame);
+    const replayDeadline = Date.now() + 4_000;
+    while (
+      Date.now() < replayDeadline &&
+      !(
+        frames.some((f) => f.type === 'cloud.ack' && Number(f.payload?.ackSeq) === 41) &&
+        seenSeqs.length === 1 &&
+        broadcasts.some((f) => f.type === 'host.event' && (f.payload as { seq?: number })?.seq === 41)
+      )
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(seenSeqs).toEqual([41]);
+    expect(
+      frames.filter((f) => f.type === 'cloud.ack' && Number(f.payload?.ackSeq) === 41),
+    ).toHaveLength(1);
+    expect(
+      broadcasts.filter((f) => f.type === 'host.event' && (f.payload as { seq?: number })?.seq === 41),
+    ).toHaveLength(1);
+    const [hostAfterReplay] = await server.dbHandle.db
+      .select()
+      .from(hosts)
+      .where(eq(hosts.id, hostId))
+      .limit(1);
+    expect(Number(hostAfterReplay?.lastAckSeq)).toBe(41);
+    const persistedAfterReplay = await server.dbHandle.db
+      .select()
+      .from(hostEvents)
+      .where(eq(hostEvents.hostId, hostId));
+    expect(persistedAfterReplay.filter((e) => Number(e.seq) === 41)).toHaveLength(1);
+
+    ws.close();
+  });
+
+  it('does not ack or advance lastAckSeq when hostEvents persistence throws, and replays successfully after DB recovers', async () => {
+    const server = await startCloudServer({ port: 0, databaseUrl: 'pglite://memory' });
+    runningServers.push(server);
+
+    const hostId = 'hst_persist_retry';
+    const token = 'tok_persist_retry_123456';
+    await server.dbHandle.db.insert(hosts).values({
+      id: hostId,
+      name: 'PERSIST-RETRY-HOST',
+      os: 'linux',
+      arch: 'x64',
+      version: '0.4.25',
+      tokenHash: sha256Hex(token),
+      online: false,
+      lastAckSeq: 50,
+    });
+
+    const dbAny = server.dbHandle.db as unknown as { insert: (table: unknown) => unknown };
+    const hadOwnInsert = Object.prototype.hasOwnProperty.call(dbAny, 'insert');
+    const originalInsert = dbAny.insert;
+    let failOnce = true;
+    dbAny.insert = function patchedInsert(this: unknown, table: unknown) {
+      if (table === hostEvents && failOnce) {
+        failOnce = false;
+        throw new Error('simulated transient hostEvents insert failure');
+      }
+      return (originalInsert as (this: unknown, t: unknown) => unknown).call(this, table);
+    };
+    try {
+      const frames: Array<{ type?: string; payload?: Record<string, unknown> }> = [];
+      const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
+        headers: { Authorization: `Bearer ${token}`, 'X-Host-ID': hostId },
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      ws.on('message', (data) => {
+        try {
+          frames.push(JSON.parse(data.toString()) as { type?: string; payload?: Record<string, unknown> });
+        } catch {
+          // ignore
+        }
+      });
+      ws.send(JSON.stringify({
+        type: 'host.hello',
+        ts: new Date().toISOString(),
+        payload: { hostId, name: 'PERSIST-RETRY-HOST', os: 'linux', arch: 'x64', version: '0.4.25', lastSeq: 50, clis: [], capabilities: [] },
+      }));
+      const welcomeDeadline = Date.now() + 3_000;
+      while (Date.now() < welcomeDeadline && !frames.some((f) => f.type === 'cloud.welcome')) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(frames.some((f) => f.type === 'cloud.welcome')).toBe(true);
+
+      const eventFrame = JSON.stringify({
+        type: 'host.event',
+        seq: 51,
+        ts: new Date().toISOString(),
+        payload: { seq: 51, hostId, eventType: 'status', payload: { status: 'running' } },
+      });
+      ws.send(eventFrame);
+      await new Promise((r) => setTimeout(r, 300));
+
+      expect(
+        frames.filter((f) => f.type === 'cloud.ack').map((f) => Number(f.payload?.ackSeq)),
+      ).not.toContain(51);
+      const [hostAfterFailure] = await server.dbHandle.db
+        .select()
+        .from(hosts)
+        .where(eq(hosts.id, hostId))
+        .limit(1);
+      expect(Number(hostAfterFailure?.lastAckSeq)).toBe(50);
+      expect(
+        await server.dbHandle.db.select().from(hostEvents).where(eq(hostEvents.hostId, hostId)),
+      ).toHaveLength(0);
+
+      ws.send(eventFrame);
+      const replayDeadline = Date.now() + 4_000;
+      while (
+        Date.now() < replayDeadline &&
+        !frames.some((f) => f.type === 'cloud.ack' && Number(f.payload?.ackSeq) === 51)
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(
+        frames.filter((f) => f.type === 'cloud.ack' && Number(f.payload?.ackSeq) === 51),
+      ).toHaveLength(1);
+      const [hostAfterReplay] = await server.dbHandle.db
+        .select()
+        .from(hosts)
+        .where(eq(hosts.id, hostId))
+        .limit(1);
+      expect(Number(hostAfterReplay?.lastAckSeq)).toBe(51);
+      expect(
+        await server.dbHandle.db.select().from(hostEvents).where(eq(hostEvents.hostId, hostId)),
+      ).toHaveLength(1);
+      ws.close();
+    } finally {
+      if (hadOwnInsert) {
+        dbAny.insert = originalInsert;
+      } else {
+        delete (dbAny as { insert?: unknown }).insert;
+      }
+    }
   });
 });

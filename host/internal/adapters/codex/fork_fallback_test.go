@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -134,6 +135,19 @@ func runMockCodexAppServer() {
 				"result": map[string]any{
 					"turn": map[string]any{"id": "turn-1"},
 				},
+			})
+		case "turn/steer":
+			if os.Getenv("CC_TEST_MOCK_STEER_OUTCOME") == "unconfirmed" {
+				continue
+			}
+			code := -32602
+			if os.Getenv("CC_TEST_MOCK_STEER_OUTCOME") == "internal_error" {
+				code = -32603
+			}
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   map[string]any{"code": code, "message": "turn has already finished"},
 			})
 		case "thread/unsubscribe":
 			_ = enc.Encode(map[string]any{
@@ -266,5 +280,56 @@ func TestStartSessionForkGetsIndependentTimeoutBudget(t *testing.T) {
 
 	if got := handle.ExternalThreadID(); got != "forked-thread-2" {
 		t.Fatalf("expected forked-thread-2, got %q", got)
+	}
+}
+
+func TestCodexStrictNativeSteerNeverRunsFallback(t *testing.T) {
+	for _, outcome := range []string{"rejected", "unconfirmed", "internal_error", "no_turn"} {
+		t.Run(outcome, func(t *testing.T) {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "steer.log")
+			t.Setenv("CC_BIN_CODEX", exe)
+			t.Setenv("CC_TEST_MOCK_CODEX_SERVER", "1")
+			t.Setenv("CC_TEST_MOCK_CODEX_LOG", logPath)
+			t.Setenv("CC_TEST_MOCK_STEER_OUTCOME", outcome)
+			initialPrompt := "start the existing turn"
+			if outcome == "no_turn" {
+				initialPrompt = ""
+			}
+			h, err := New().StartSession(context.Background(), adapters.StartParams{
+				SessionID: "ses_steer", TaskID: "t_steer", WorktreePath: dir,
+				Model: "gpt-6.2-sol", PermissionLevel: protocol.PermissionLevelAutoInWorktree,
+				ResumeThreadID: "locked-thread-1", InitialPrompt: initialPrompt,
+			}, adapters.SessionCallbacks{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			err = h.(adapters.NativeSteerableHandle).SteerNative(ctx, "inject without interrupt", nil)
+			if err == nil || errors.Is(err, adapters.ErrNativeSteerUnconfirmed) != (outcome == "unconfirmed" || outcome == "internal_error") {
+				t.Fatalf("outcome %s: error = %v", outcome, err)
+			}
+			raw, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			log := string(raw)
+			if outcome == "no_turn" {
+				if strings.Contains(log, "turn/") {
+					t.Fatalf("no turn should emit no turn RPCs:\n%s", log)
+				}
+				return
+			}
+			if !strings.Contains(log, `"expectedTurnId":"turn-1"`) ||
+				strings.Count(log, "turn/start ") != 1 || strings.Contains(log, "turn/interrupt ") {
+				t.Fatalf("strict steer used the wrong turn or fell through:\n%s", log)
+			}
+		})
 	}
 }

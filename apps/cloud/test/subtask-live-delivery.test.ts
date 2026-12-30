@@ -8,7 +8,9 @@ import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
-import { sessionMessages, tasks, threadQueueItems } from '../src/db/schema.js';
+import { sessionMessages, sessions, tasks, threadQueueItems } from '../src/db/schema.js';
+import type { HostHub } from '../src/hosts/hub.js';
+import { SessionService } from '../src/sessions/service.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -273,6 +275,96 @@ describe('Subtask Live Mid-Turn Delivery & User Queue Isolation', () => {
     await server?.close();
   });
 
+  function reconnectService(requestHost?: (id: string, frame: WSFrame) => Promise<unknown>) {
+    let reconnect!: (id: string, meta: { processRestarted: boolean }) => void;
+    const service = new SessionService(server.dbHandle.db, {
+      onHostEvent() {}, onHostOffline() {},
+      onHostOnline(fn: typeof reconnect) { reconnect = fn; },
+      isHostOnline: () => true,
+      hasHostCapability: () => false,
+      broadcastToClients() {},
+      requestHost,
+    } as unknown as HostHub);
+    return { service, reconnect };
+  }
+
+  it.each([false, true])('retries a failed queued receipt on reconnect without a live session (restart=%s)', async (processRestarted) => {
+    const db = server.dbHandle.db;
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: { projectId, title: '重连回执', mode: 'worktree', harness: 'codex', model: 'gpt-5.4', autoStart: false },
+    });
+    const taskId = parent.data.id;
+    const { service, reconnect } = reconnectService();
+    const send = vi.spyOn(service, 'sendMessage')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ sessionId: 'retry-receipt' });
+    try {
+      const { item: user } = await service.enqueueMessage(taskId, 'user draft');
+      const { item } = await service.enqueueMessage(taskId, '[SUBTASK_EVENT] retry', undefined, undefined, { systemEvent: true });
+      const read = async () => (await db.select().from(threadQueueItems).where(eq(threadQueueItems.taskId, taskId)));
+      await expect(service.drainNextQueuedItem(taskId)).rejects.toThrow('offline');
+      const failed = (await read()).find((r) => r.id === item.id)!;
+      expect(failed.status).toBe('queued');
+      reconnect(hostId, { processRestarted });
+      await vi.waitFor(async () => {
+        const rows = await read();
+        expect(rows.find((r) => r.id === item.id)?.status).toBe('dispatched');
+        expect(rows.find((r) => r.id === user.id)?.status).toBe('queued');
+        expect(rows).toHaveLength(2);
+      }, { timeout: 3000 });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls.map((call) => call[1])).toEqual([item.prompt, item.prompt]);
+      const [retried] = await db.select().from(threadQueueItems).where(eq(threadQueueItems.id, item.id));
+      expect(retried?.metaJson.claimId).not.toBe(failed.metaJson.claimId);
+    } finally {
+      service.stop();
+    }
+  });
+
+  it('reattaches a pre-restart idle thread and confirms the same queued event only after Host ACK', async () => {
+    const db = server.dbHandle.db;
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: { projectId, title: '空闲父任务重启回执', mode: 'worktree', harness: 'codex', model: 'gpt-5.4', autoStart: false },
+    });
+    const taskId = parent.data.id;
+    const oldId = 'old_idle_parent';
+    await db.insert(sessions).values({
+      id: oldId, taskId, hostId, harness: 'codex', status: 'idle',
+      externalThreadId: 'parent-thread', startedAt: new Date(Date.now() - 60_000),
+    });
+    let acknowledge!: () => void;
+    const ack = new Promise<void>((resolve) => { acknowledge = resolve; });
+    const requestHost = vi.fn(async (_id: string, frame: WSFrame) => {
+      if (frame.type !== 'session.start') throw new Error('session is not active');
+      const cmd = frame.payload as SessionStartCommand;
+      await ack;
+      return { sessionId: cmd.sessionId, externalThreadId: cmd.resumeThreadId };
+    });
+    const { service, reconnect } = reconnectService(requestHost);
+    try {
+      const { item } = await service.enqueueMessage(taskId, '[SUBTASK_EVENT] reconnect', undefined, undefined, { systemEvent: true });
+      const read = () => db.select().from(threadQueueItems).where(eq(threadQueueItems.taskId, taskId));
+      reconnect(hostId, { processRestarted: true });
+      await vi.waitFor(() => expect(requestHost).toHaveBeenCalledOnce(), { timeout: 3000 });
+      const frame = requestHost.mock.calls[0]![1];
+      expect(frame.type).toBe('session.start');
+      expect(frame.payload).toMatchObject({ taskId, resumeThreadId: 'parent-thread', initialPrompt: item.prompt });
+      expect((frame.payload as SessionStartCommand).sessionId).not.toBe(oldId);
+      expect(await read()).toMatchObject([{ id: item.id, status: 'dispatching', metaJson: { systemEvent: true } }]);
+      acknowledge();
+      await vi.waitFor(async () => expect(await read()).toMatchObject([{ id: item.id, status: 'dispatched' }]));
+      const [old] = await db.select().from(sessions).where(eq(sessions.id, oldId));
+      expect(old?.status).toBe('released');
+      expect(old?.endedAt).toBeInstanceOf(Date);
+      expect(requestHost).toHaveBeenCalledOnce();
+    } finally {
+      acknowledge();
+      service.stop();
+    }
+  });
+
   it('delivers child [SUBTASK_EVENT] live mid-turn via native session.steer on Codex without interrupting or blocking in thread_queue_items', async () => {
     const parent = await apiJson<{ id: string }>('/api/tasks', {
       method: 'POST',
@@ -484,7 +576,7 @@ describe('Subtask Live Mid-Turn Delivery & User Queue Isolation', () => {
     const mcpCall1 = await apiJson<{
       result?: {
         content?: Array<{ type: string; text?: string }>;
-        structuredContent?: { pendingSubtaskEvents?: string[] };
+        structuredContent?: { pendingSubtaskEvents?: string[]; subtaskReceipt: { eventIds: string[]; claimId: string } };
       };
     }>('/api/mcp', {
       method: 'POST',
@@ -505,7 +597,20 @@ describe('Subtask Live Mid-Turn Delivery & User Queue Isolation', () => {
     expect(piggybacked.join('\n')).toContain('[SUBTASK_EVENT]');
     expect(piggybacked.join('\n')).toContain(childId);
 
-    // Second MCP call must NOT re-deliver the already-dispatched [SUBTASK_EVENT]
+    // Simulate losing the response in transport. Reclaiming fences the first receipt.
+    const receipt = mcpCall1.data.result!.structuredContent!.subtaskReceipt;
+    expect(receipt.eventIds).toEqual([sysRow!.id]);
+    const rpc = (method: string, params: unknown, taskId = parentId) =>
+      apiJson<{ result?: { acknowledged?: string[]; structuredContent?: { subtaskReceipt: typeof receipt } }; error?: unknown }>(
+        '/api/mcp', { method: 'POST', headers: { 'x-cc-task-id': taskId }, body: { jsonrpc: '2.0', id: 203, method, params } },
+      );
+    const replay = await rpc('tools/call', { name: 'list_tasks', arguments: {} });
+    const latest = replay.data.result!.structuredContent!.subtaskReceipt;
+    expect(latest.eventIds).toEqual(receipt.eventIds);
+    expect((await rpc('cc/ackSubtaskEvents', latest, childId)).data.error).toBeDefined();
+    expect((await rpc('cc/ackSubtaskEvents', receipt)).data.result?.acknowledged).toEqual([]);
+    expect((await rpc('cc/ackSubtaskEvents', latest)).data.result?.acknowledged).toEqual(latest.eventIds);
+    expect((await rpc('cc/ackSubtaskEvents', latest)).data.result?.acknowledged).toEqual([]);
     const mcpCall2 = await apiJson<{
       result?: { structuredContent?: { pendingSubtaskEvents?: string[] } };
     }>('/api/mcp', {

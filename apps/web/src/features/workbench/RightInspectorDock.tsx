@@ -1,5 +1,6 @@
 import type { GitDiffFile, HarnessKind } from '@cc-agent/protocol';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { highlightCodeHtml } from '../../components/ui/CodeHighlight';
 import {
   ArrowLeftIcon,
@@ -28,8 +29,14 @@ import { MarkdownContent } from '../../components/ui/MarkdownContent';
 import { Badge, Banner, Button, HarnessBadge, StatePanel, StatusDot, StudioSelect } from '../../components/ui/primitives';
 import { EFFORT_LABELS } from '../../lib/modelCatalog';
 import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { CHILD_DISMISSIBLE_POPOVER_SELECTOR } from '../../lib/useModalFocus';
-import { isFinePointerDevice, useBackDismiss, useIsMobileTouch } from '../../lib/mobileTouch';
+import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from '../../lib/useModalFocus';
+import {
+  attachBackdropTouchLock,
+  attachTouchScrollGuard,
+  isFinePointerDevice,
+  useBackDismiss,
+  useIsMobileTouch,
+} from '../../lib/mobileTouch';
 import { formatShortcutForOs, useCopyFeedback } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import {
@@ -47,6 +54,7 @@ import {
 import type { ThemePreset } from '../../lib/theme';
 import type { CloudWSClient } from '../../lib/ws';
 import { DesignGalleryView } from '../artifacts/DesignGalleryView';
+import { clippedDiffCodeStyle, clippedDiffRowStyle, getDiffPreview } from '../review/diffPreviewBudget';
 import { TerminalView } from '../terminal/TerminalView';
 
 export type InspectorTab = 'files' | 'diff' | 'artifacts' | 'subtasks' | 'details' | 'terminal';
@@ -217,6 +225,68 @@ export function formatFileRangeChip(
   };
 }
 
+export function normalizeRelativeAssetPath(baseDir: string, relAsset: string): string | null {
+  const stack = baseDir
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean);
+  const parts = relAsset.replace(/\\/g, '/').split('/');
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack.length > 0 ? stack.join('/') : null;
+}
+
+export function extractRelativeHtmlImagePaths(rawHtml: string, baseDir: string): string[] {
+  if (!rawHtml) return [];
+  const found = new Set<string>();
+  const imgRe = /<img\b[^>]*?\bsrc=(["'])([^"']+)\1/gi;
+  let m: RegExpExecArray | null;
+  while ((m = imgRe.exec(rawHtml)) !== null) {
+    const trimmed = (m[2] ?? '').trim();
+    if (
+      !trimmed ||
+      /^(?:https?:|data:|blob:|mailto:|javascript:|\/\/|#)/i.test(trimmed) ||
+      !/\.(?:png|jpe?g|gif|webp|svg|bmp|ico)(?:[?#].*)?$/i.test(trimmed)
+    ) {
+      continue;
+    }
+    const cleanRel = trimmed.replace(/[?#].*$/, '');
+    const normalized = normalizeRelativeAssetPath(baseDir, cleanRel);
+    if (normalized) found.add(normalized);
+  }
+  return Array.from(found).slice(0, 16);
+}
+
+export function buildSandboxedHtmlPreviewDoc(
+  rawHtml: string,
+  resolveRelativeImageUrl?: (relPath: string) => string | null,
+): string {
+  if (!rawHtml || !resolveRelativeImageUrl) return rawHtml;
+  return rawHtml.replace(
+    /(<img\b[^>]*?\bsrc=)(["'])([^"']+)\2/gi,
+    (full, prefix: string, quote: string, srcVal: string) => {
+      const trimmed = srcVal.trim();
+      if (
+        !trimmed ||
+        /^(?:https?:|data:|blob:|mailto:|javascript:|\/\/|#)/i.test(trimmed) ||
+        !/\.(?:png|jpe?g|gif|webp|svg|bmp|ico)(?:[?#].*)?$/i.test(trimmed)
+      ) {
+        return full;
+      }
+      const cleanRel = trimmed.replace(/[?#].*$/, '');
+      const resolved = resolveRelativeImageUrl(cleanRel);
+      return resolved ? `${prefix}${quote}${resolved}${quote}` : full;
+    },
+  );
+}
+
 export function inferHighlightLang(filePath: string): string {
   const clean = filePath.replace(/\\/g, '/').trim();
   const base = (clean.split('/').pop() || '').toLowerCase();
@@ -340,6 +410,29 @@ function normalizeSubEntries(items: ProjectFileEntry[], reqSub: string): Project
     }
     return { ...item, path: `${prefix}${norm.replace(/^\/+/, '')}` };
   });
+}
+
+type DiffDraftRange = {
+  filePath: string;
+  startLine: number;
+  endLine?: number;
+  side: 'old' | 'new';
+};
+
+function formatDiffDraftRangeLabel(range: { startLine: number; endLine?: number }): string {
+  return range.endLine && range.endLine > range.startLine
+    ? `L${range.startLine}–L${range.endLine}`
+    : `L${range.startLine}`;
+}
+
+function isSameDiffDraftRange(a: DiffDraftRange | null, b: DiffDraftRange | null): boolean {
+  if (!a || !b) return false;
+  return (
+    a.filePath === b.filePath &&
+    a.startLine === b.startLine &&
+    (a.endLine ?? null) === (b.endLine ?? null) &&
+    a.side === b.side
+  );
 }
 
 export interface RightInspectorDockProps {
@@ -488,6 +581,7 @@ export function RightInspectorDock({
   const [remoteSearching, setRemoteSearching] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<{
+    attempt: number;
     path: string;
     content: string;
     size: number;
@@ -497,6 +591,7 @@ export function RightInspectorDock({
   } | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [failedImageAttempt, setFailedImageAttempt] = useState<number | null>(null);
   const [renderMd, setRenderMd] = useState(true);
   const [codeWrap, setCodeWrap] = useState(true);
   const fileCopy = useCopyFeedback(1600);
@@ -569,15 +664,23 @@ export function RightInspectorDock({
   const mergeConfirm = useConfirmArm(3500);
   const draftCancelConfirm = useConfirmArm(3000);
   const deleteNoteConfirm = useKeyedConfirmArm(3500);
+  const retainedDraftDiscardConfirm = useConfirmArm(3000);
   const diffCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const draftBoxRef = useRef<HTMLDivElement | null>(null);
-  const [draftRange, setDraftRange] = useState<{
-    filePath: string;
-    startLine: number;
-    endLine?: number;
-    side: 'old' | 'new';
-  } | null>(null);
+  const draftGuardBackdropRef = useRef<HTMLDivElement | null>(null);
+  const draftGuardCardRef = useRef<HTMLDivElement | null>(null);
+  const retainedDraftBarRef = useRef<HTMLDivElement | null>(null);
+  const retainedDraftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const inlineDraftInputRef = useRef<HTMLInputElement | null>(null);
+  const [draftRange, setDraftRange] = useState<DiffDraftRange | null>(null);
   const [draftCommentBody, setDraftCommentBody] = useState('');
+  const [pendingDraftSwitch, setPendingDraftSwitch] = useState<{
+    nextRange: DiffDraftRange;
+  } | null>(null);
+  const draftRangeRef = useRef<DiffDraftRange | null>(draftRange);
+  draftRangeRef.current = draftRange;
+  const draftCommentBodyRef = useRef(draftCommentBody);
+  draftCommentBodyRef.current = draftCommentBody;
   const [diffActionBusy, setDiffActionBusy] = useState(false);
   const [draftingPr, setDraftingPr] = useState(false);
   const [pendingCommentIds, setPendingCommentIds] = useState<Record<string, boolean>>({});
@@ -835,6 +938,40 @@ export function RightInspectorDock({
     };
   }, [hidden, activeTab, rewindOpen, confirmRewindTarget, gitMenuOpen, diffActionBusy]);
 
+  useBackDismiss(
+    pendingDraftSwitch !== null,
+    () => {
+      if (diffActionBusyRef.current) return false;
+      cancelPendingDraftSwitch();
+      return true;
+    },
+    'inspector-draft-guard-modal',
+  );
+  useModalFocus({
+    open: pendingDraftSwitch !== null,
+    containerRef: draftGuardCardRef,
+    canClose: !diffActionBusy,
+    onClose: cancelPendingDraftSwitch,
+  });
+
+  useEffect(() => {
+    if (!pendingDraftSwitch) return;
+    const cleanups: Array<() => void> = [];
+    if (draftGuardBackdropRef.current) {
+      cleanups.push(attachBackdropTouchLock(draftGuardBackdropRef.current));
+    }
+    if (draftGuardCardRef.current) {
+      cleanups.push(
+        attachTouchScrollGuard(draftGuardCardRef.current, {
+          verticalScrollSelectors: ['.v3-confirm-modal-body'],
+        }),
+      );
+    }
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [pendingDraftSwitch !== null]);
+
   const loadDirectory = useCallback(
     async (nextSubPath: string) => {
       const reqSeq = ++dirReqSeqRef.current;
@@ -902,6 +1039,7 @@ export function RightInspectorDock({
   const loadFile = useCallback(
     async (relPath: string) => {
       const reqSeq = ++fileReqSeqRef.current;
+      const isCurrent = () => fileReqSeqRef.current === reqSeq && targetKeyRef.current === targetKey;
       const workspaceRoot = workspaceRootRef.current;
       const immediateLoc = resolvePreviewFileLocation(relPath, workspaceRoot);
       setSelectedFile(immediateLoc.isExternal ? immediateLoc.fullPath : relPath);
@@ -940,6 +1078,7 @@ export function RightInspectorDock({
           setFileRootPathLabel(null);
         }
         setFileContent({
+          attempt: reqSeq,
           path: res.path,
           content: res.content,
           size: res.size,
@@ -952,21 +1091,21 @@ export function RightInspectorDock({
       try {
         if (targetKind === 'task' && targetTaskId) {
           const res = await tasksApi.readFile(targetTaskId, relPath);
-          if (fileReqSeqRef.current !== reqSeq) return;
+          if (!isCurrent()) return;
           applyLoadedFile(res);
         } else if (targetKind === 'external' && targetExtId) {
           const res = await externalApi.readFile(targetExtId, relPath);
-          if (fileReqSeqRef.current !== reqSeq) return;
+          if (!isCurrent()) return;
           applyLoadedFile(res);
         } else if (targetProjectId) {
           const res = await projectsApi.readFile(targetProjectId, relPath);
-          if (fileReqSeqRef.current !== reqSeq) return;
+          if (!isCurrent()) return;
           applyLoadedFile(res);
         } else {
           setFileError('当前会话未绑定可读取的宿主机或项目，无法预览文件');
         }
       } catch (err) {
-        if (fileReqSeqRef.current !== reqSeq) return;
+        if (!isCurrent()) return;
         setFileContent(null);
         const formatted = formatUiError(err, `读取文件失败：${relPath}`);
         const rawDetail = err instanceof Error ? err.message.trim() : '';
@@ -976,12 +1115,12 @@ export function RightInspectorDock({
             : formatted;
         setFileError(displayMsg);
       } finally {
-        if (fileReqSeqRef.current === reqSeq) {
+        if (isCurrent()) {
           setFileLoading(false);
         }
       }
     },
-    [targetKind, targetTaskId, targetProjectId, targetExtId, fileCopy.reset],
+    [targetKind, targetTaskId, targetProjectId, targetExtId, targetKey, fileCopy.reset],
   );
 
   const loadDiffNow = useCallback(
@@ -1091,6 +1230,7 @@ export function RightInspectorDock({
     setCodeSelectRange(null);
     setDraftRange(null);
     setDraftCommentBody('');
+    setPendingDraftSwitch(null);
     setDiffFileQuery('');
     setDiffFileQueryFocused(false);
     setViewedFiles({});
@@ -1118,6 +1258,7 @@ export function RightInspectorDock({
     mergeConfirm.disarm();
     draftCancelConfirm.disarm();
     deleteNoteConfirm.disarm();
+    retainedDraftDiscardConfirm.disarm();
     setCommitDrawerOpen(false);
     setCommitMessage('');
     setPrDrawerOpen(false);
@@ -1353,6 +1494,13 @@ export function RightInspectorDock({
     }
   }
 
+  function clearInspectorDraftState() {
+    draftCancelConfirm.disarm();
+    retainedDraftDiscardConfirm.disarm();
+    setDraftRange(null);
+    setDraftCommentBody('');
+  }
+
   function requestDiscardDraft(afterDiscard?: () => void): boolean {
     if (diffActionBusyRef.current || diffActionBusy) return false;
     if (draftCommentBody.trim().length > 0) {
@@ -1360,15 +1508,11 @@ export function RightInspectorDock({
         draftCancelConfirm.arm();
         return false;
       }
-      draftCancelConfirm.disarm();
-      setDraftRange(null);
-      setDraftCommentBody('');
+      clearInspectorDraftState();
       afterDiscard?.();
       return true;
     }
-    draftCancelConfirm.disarm();
-    setDraftRange(null);
-    setDraftCommentBody('');
+    clearInspectorDraftState();
     afterDiscard?.();
     return true;
   }
@@ -1379,7 +1523,7 @@ export function RightInspectorDock({
     side: 'old' | 'new',
     shiftKey: boolean,
   ) {
-    if (lineNum <= 0 || diffActionBusyRef.current) return;
+    if (lineNum <= 0 || diffActionBusyRef.current || pendingDraftSwitch) return;
     if (!shiftKey && typeof window !== 'undefined' && window.getSelection()?.toString().trim()) {
       return;
     }
@@ -1387,15 +1531,23 @@ export function RightInspectorDock({
       !isFinePointerDevice() &&
       draftRange &&
       draftRange.filePath === filePath &&
+      draftRange.side === side &&
       !draftRange.endLine &&
       draftRange.startLine !== lineNum;
-    if ((shiftKey || touchRangeExtend) && draftRange && draftRange.filePath === filePath) {
+    if (
+      (shiftKey || touchRangeExtend) &&
+      draftRange &&
+      draftRange.filePath === filePath &&
+      draftRange.side === side
+    ) {
       if (shiftKey && typeof window !== 'undefined') {
         window.getSelection()?.removeAllRanges();
       }
       const norm = normalizeLineRange(draftRange.startLine, lineNum);
       setDraftRange({ filePath, startLine: norm.startLine, endLine: norm.endLine, side });
-    } else if (
+      return;
+    }
+    if (
       draftRange &&
       draftRange.filePath === filePath &&
       draftRange.startLine === lineNum &&
@@ -1403,15 +1555,93 @@ export function RightInspectorDock({
       draftRange.side === side
     ) {
       return;
-    } else if (draftRange && draftCommentBody.trim().length > 0) {
-      requestDiscardDraft(() => {
-        setDraftRange({ filePath, startLine: lineNum, side });
-      });
-    } else {
-      draftCancelConfirm.disarm();
-      setDraftRange({ filePath, startLine: lineNum, side });
-      setDraftCommentBody('');
     }
+    const nextRange: DiffDraftRange = { filePath, startLine: lineNum, side };
+    if (draftRange && draftCommentBody.trim()) {
+      if (draftRange.filePath === filePath && !draftAnchorHidden) {
+        requestDiscardDraft(() => {
+          setDraftRange(nextRange);
+        });
+      } else {
+        draftCancelConfirm.disarm();
+        setPendingDraftSwitch({ nextRange });
+      }
+      return;
+    }
+    draftCancelConfirm.disarm();
+    retainedDraftDiscardConfirm.disarm();
+    setDraftRange(nextRange);
+    setDraftCommentBody('');
+  }
+
+  function cancelPendingDraftSwitch() {
+    if (diffActionBusyRef.current) return;
+    setPendingDraftSwitch(null);
+    window.requestAnimationFrame(() => {
+      if (inlineDraftInputRef.current) {
+        inlineDraftInputRef.current.focus();
+      } else {
+        retainedDraftTextareaRef.current?.focus();
+      }
+    });
+  }
+
+  function discardDraftAndSwitchPending() {
+    if (!pendingDraftSwitch || diffActionBusyRef.current) return;
+    const nextRange = pendingDraftSwitch.nextRange;
+    setPendingDraftSwitch(null);
+    setDraftCommentBody('');
+    draftCancelConfirm.disarm();
+    retainedDraftDiscardConfirm.disarm();
+    const targetExists = diffFilesRef.current.some((f) => f.path === nextRange.filePath);
+    setDraftRange(targetExists ? nextRange : null);
+  }
+
+  async function saveDraftAndSwitchPending() {
+    if (!pendingDraftSwitch || diffActionBusyRef.current) return;
+    const target = pendingDraftSwitch;
+    const result = await saveDraftComment();
+    setPendingDraftSwitch(null);
+    if (!result.ok || !result.cleared) return;
+    if (!diffFilesRef.current.some((f) => f.path === target.nextRange.filePath)) return;
+    setDraftRange(target.nextRange);
+    setDraftCommentBody('');
+  }
+
+  function jumpToDockDraftLine() {
+    if (!draftRange || diffActionBusyRef.current) return;
+    const targetPath = draftRange.filePath;
+    const anchorLine = draftRange.endLine ?? draftRange.startLine;
+    const existsInDiff = diffFilesRef.current.some((f) => f.path === targetPath);
+    if (!existsInDiff) {
+      window.requestAnimationFrame(() => {
+        retainedDraftBarRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+        retainedDraftTextareaRef.current?.focus();
+      });
+      return;
+    }
+    const q = diffFileQuery.trim().toLowerCase();
+    if (q && !targetPath.toLowerCase().includes(q)) setDiffFileQuery('');
+    if (hideNoiseFiles && isNoiseDiffFile(targetPath)) setHideNoiseFiles(false);
+    setCollapsedFiles((prev) => ({ ...prev, [targetPath]: false }));
+    const file = diffFilesRef.current.find((f) => f.path === targetPath);
+    const safeLines = Array.isArray(file?.lines) ? file!.lines : [];
+    const preview = getDiffPreview(safeLines, DEFAULT_DIFF_VISIBLE_LINES);
+    const anchorInFirstWindow = preview.lines.some((ln) =>
+      (ln.newLine || ln.oldLine) === anchorLine && (ln.kind === 'del' ? 'old' : 'new') === draftRange.side,
+    );
+    if (!anchorInFirstWindow && preview.hiddenLineCount > 0) {
+      setExpandedDiffLines((prev) => ({ ...prev, [targetPath]: true }));
+    }
+    window.requestAnimationFrame(() => {
+      const card = diffCardRefs.current[targetPath];
+      card?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+      if (inlineDraftInputRef.current) {
+        inlineDraftInputRef.current.focus();
+      } else {
+        retainedDraftTextareaRef.current?.focus();
+      }
+    });
   }
 
   async function refreshAfterDiffWrite(
@@ -1431,8 +1661,13 @@ export function RightInspectorDock({
     setDiffNotice(!detailOk || !diffOk ? partialRefreshMsg : successMsg);
   }
 
-  async function saveDraftComment() {
-    if (!activeTask || !draftRange || !draftCommentBody.trim() || diffActionBusyRef.current) return;
+  async function saveDraftComment(): Promise<{ ok: boolean; cleared: boolean }> {
+    if (!activeTask || !draftRange || !draftCommentBody.trim() || diffActionBusyRef.current) {
+      return { ok: false, cleared: false };
+    }
+    const submittedRange: DiffDraftRange = { ...draftRange };
+    const submittedRaw = draftCommentBody;
+    const submittedBody = submittedRaw.trim();
     const reqTaskId = activeTask.id;
     const actionSeq = ++diffActionSeqRef.current;
     diffActionBusyRef.current = true;
@@ -1441,27 +1676,59 @@ export function RightInspectorDock({
     setDiffNotice(null);
     try {
       await tasksApi.addComment(reqTaskId, {
-        filePath: draftRange.filePath,
-        lineNumber: draftRange.startLine,
-        ...(draftRange.endLine ? { endLine: draftRange.endLine } : {}),
-        side: draftRange.side,
-        body: draftCommentBody.trim(),
+        filePath: submittedRange.filePath,
+        lineNumber: submittedRange.startLine,
+        ...(submittedRange.endLine ? { endLine: submittedRange.endLine } : {}),
+        side: submittedRange.side,
+        body: submittedBody,
       });
-      if (activeTaskIdRef.current !== reqTaskId) return;
+      if (activeTaskIdRef.current !== reqTaskId) return { ok: false, cleared: false };
       draftCancelConfirm.disarm();
-      setDraftRange(null);
-      setDraftCommentBody('');
+      let cleared = false;
+      let keptNewerDraft = false;
+      const currentRange = draftRangeRef.current;
+      const currentRaw = draftCommentBodyRef.current;
+      if (currentRange && isSameDiffDraftRange(currentRange, submittedRange)) {
+        if (currentRaw.trim() === submittedBody) {
+          clearInspectorDraftState();
+          cleared = true;
+        } else if (submittedRaw && currentRaw.startsWith(submittedRaw)) {
+          const remainder = currentRaw.slice(submittedRaw.length);
+          if (remainder.trim()) {
+            setDraftCommentBody(remainder);
+            keptNewerDraft = true;
+          } else {
+            clearInspectorDraftState();
+            cleared = true;
+          }
+        } else {
+          keptNewerDraft = true;
+        }
+      } else if (!currentRange) {
+        cleared = true;
+      } else {
+        keptNewerDraft = true;
+      }
+      if (keptNewerDraft) {
+        setDiffNotice('已保存提交时的批注内容，保存期间补写的文本已保留在草稿中');
+      }
       try {
         await onRefreshDetail();
       } catch {
         if (activeTaskIdRef.current === reqTaskId) {
-          setDiffNotice('批注已保存，但刷新详情失败，请稍后手动刷新');
+          setDiffNotice(
+            keptNewerDraft
+              ? '已保存提交时的批注内容，但刷新详情失败，请稍后手动刷新'
+              : '批注已保存，但刷新详情失败，请稍后手动刷新',
+          );
         }
       }
+      return { ok: true, cleared };
     } catch (err) {
       if (activeTaskIdRef.current === reqTaskId) {
         setDiffActionError(formatUiError(err, '保存批注失败'));
       }
+      return { ok: false, cleared: false };
     } finally {
       if (diffActionSeqRef.current === actionSeq) {
         diffActionBusyRef.current = false;
@@ -1702,6 +1969,7 @@ export function RightInspectorDock({
 
   const isMarkdownFile = Boolean(selectedFile && /\.md$/i.test(selectedFile));
   const isSvgFile = Boolean(selectedFile && /\.svg$/i.test(selectedFile));
+  const isHtmlFile = Boolean(selectedFile && /\.html?$/i.test(selectedFile));
   const isBinaryImageFile = Boolean(
     fileContent?.isBase64 &&
       (fileContent.mimeType?.startsWith('image/') ||
@@ -1713,14 +1981,79 @@ export function RightInspectorDock({
       ? `data:image/svg+xml;utf8,${encodeURIComponent(fileContent.content)}`
       : null;
 
+  const [htmlInlineImgMap, setHtmlInlineImgMap] = useState<Record<string, string>>({});
+
+  const selectedHtmlBaseDir = useMemo(() => {
+    const curSlash = (selectedFile ?? '').replace(/\\/g, '/');
+    const lastSlash = curSlash.lastIndexOf('/');
+    return lastSlash >= 0 ? curSlash.slice(0, lastSlash) : '';
+  }, [selectedFile]);
+
+  // Preload relative `<img src="...">` assets via authenticated parent `readFile` into inline `data:` URLs
+  // so `<iframe sandbox="allow-scripts">` keeps a strict opaque origin without hitting SameSite=Lax 401s.
+  useEffect(() => {
+    if (!isHtmlFile || !renderMd || !fileContent || fileContent.isBase64) {
+      setHtmlInlineImgMap({});
+      return;
+    }
+    const relPaths = extractRelativeHtmlImagePaths(fileContent.content, selectedHtmlBaseDir);
+    if (relPaths.length === 0) {
+      setHtmlInlineImgMap({});
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      relPaths.map(async (relPath) => {
+        try {
+          const fileRes =
+            target.kind === 'task'
+              ? await tasksApi.readFile(target.task.id, relPath)
+              : target.kind === 'external'
+                ? await externalApi.readFile(target.session.id, relPath)
+                : target.project
+                  ? await projectsApi.readFile(target.project.id, relPath)
+                  : null;
+          if (!fileRes) return null;
+          if (fileRes.isBase64) {
+            return [relPath, `data:${fileRes.mimeType || 'image/png'};base64,${fileRes.content}`] as const;
+          }
+          if (/\.svg$/i.test(relPath)) {
+            return [relPath, `data:image/svg+xml;utf8,${encodeURIComponent(fileRes.content)}`] as const;
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((pairs) => {
+      if (cancelled) return;
+      const next: Record<string, string> = {};
+      for (const p of pairs) {
+        if (p) next[p[0]] = p[1];
+      }
+      setHtmlInlineImgMap(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHtmlFile, renderMd, fileContent, selectedHtmlBaseDir, target]);
+
+  const htmlPreviewSrcDoc = useMemo(() => {
+    if (!isHtmlFile || !renderMd || !fileContent || fileContent.isBase64) return '';
+    return buildSandboxedHtmlPreviewDoc(fileContent.content, (relImg) => {
+      const normalized = normalizeRelativeAssetPath(selectedHtmlBaseDir, relImg);
+      return (normalized && htmlInlineImgMap[normalized]) || null;
+    });
+  }, [isHtmlFile, renderMd, fileContent, selectedHtmlBaseDir, htmlInlineImgMap]);
+
   const highlightedFileLines = useMemo<string[] | null>(() => {
     if (!fileContent || fileContent.isBase64 || isBinaryImageFile) return null;
-    if ((isMarkdownFile || isSvgFile) && renderMd) return null;
+    if ((isMarkdownFile || isSvgFile || isHtmlFile) && renderMd) return null;
     const lang = inferHighlightLang(fileContent.path);
     if (!lang) return null;
     const html = highlightCodeHtml(fileContent.content, lang);
     return html ? splitHighlightedHtmlLines(html) : null;
-  }, [fileContent, isBinaryImageFile, isMarkdownFile, isSvgFile, renderMd]);
+  }, [fileContent, isBinaryImageFile, isMarkdownFile, isSvgFile, isHtmlFile, renderMd]);
 
   const rawFileLines = useMemo(
     () => (fileContent && !fileContent.isBase64 ? (fileContent.content || '（空文件）').split('\n') : []),
@@ -1767,6 +2100,7 @@ export function RightInspectorDock({
       activeTab !== 'diff' ||
       !draftRange ||
       !isDraftFileMounted ||
+      pendingDraftSwitch !== null ||
       gitMenuOpen ||
       (rewindOpen && confirmRewindTarget) ||
       deleteNoteConfirm.armedKey !== null
@@ -1786,9 +2120,7 @@ export function RightInspectorDock({
         e.preventDefault();
         e.stopPropagation();
         if (!diffActionBusy && !diffActionBusyRef.current) {
-          draftCancelConfirm.disarm();
-          setDraftRange(null);
-          setDraftCommentBody('');
+          clearInspectorDraftState();
         }
       }
     };
@@ -1799,12 +2131,14 @@ export function RightInspectorDock({
     activeTab,
     draftRange,
     isDraftFileMounted,
+    pendingDraftSwitch,
     gitMenuOpen,
     rewindOpen,
     confirmRewindTarget,
     deleteNoteConfirm.armedKey,
     diffActionBusy,
     draftCancelConfirm.disarm,
+    retainedDraftDiscardConfirm.disarm,
   ]);
 
   // Busy-aware, IME-safe capture Escape dismissal for Diff inline drawers (lower priority than ConfirmArm, gitMenu, confirmRewindTarget, draftRange)
@@ -1813,6 +2147,7 @@ export function RightInspectorDock({
       hidden ||
       activeTab !== 'diff' ||
       !(commitDrawerOpen || prDrawerOpen || (rewindOpen && !confirmRewindTarget)) ||
+      pendingDraftSwitch !== null ||
       gitMenuOpen ||
       (draftRange && isDraftFileMounted) ||
       deleteNoteConfirm.armedKey !== null
@@ -1887,6 +2222,27 @@ export function RightInspectorDock({
   const viewedDiffCount = useMemo(
     () => diffFiles.filter((f) => Boolean(viewedFiles[f.path])).length,
     [diffFiles, viewedFiles],
+  );
+
+  const draftAnchorHidden = Boolean(
+    draftRange &&
+      draftCommentBody.trim() &&
+      (() => {
+        const visibleFile = visibleDiffFiles.find((f) => f.path === draftRange.filePath);
+        if (!visibleFile) return true;
+        if (collapsedFiles[visibleFile.path]) return true;
+        const anchorLine = draftRange.endLine ?? draftRange.startLine;
+        const safeLines = Array.isArray(visibleFile.lines) ? visibleFile.lines : [];
+        const shown = getDiffPreview(safeLines, DEFAULT_DIFF_VISIBLE_LINES, {
+          expanded: expandedDiffLines[visibleFile.path],
+        }).lines;
+        return !shown.some((ln) =>
+          (ln.newLine || ln.oldLine) === anchorLine && (ln.kind === 'del' ? 'old' : 'new') === draftRange.side,
+        );
+      })(),
+  );
+  const draftFileStillInDiff = Boolean(
+    draftRange && diffFiles.some((f) => f.path === draftRange.filePath),
   );
 
   const handleCodeLineClick = (lineNum: number, shiftKey: boolean) => {
@@ -2522,7 +2878,7 @@ export function RightInspectorDock({
                           {formatBytes(fileContent.size)}
                         </span>
                       )}
-                      {(isMarkdownFile || isSvgFile) && (
+                      {(isMarkdownFile || isSvgFile || isHtmlFile) && (
                         <button
                           type="button"
                           className={`cc-mini-btn v5-icon-pill-btn ${!renderMd ? 'active' : ''}`}
@@ -2556,7 +2912,7 @@ export function RightInspectorDock({
                           </button>
                         </>
                       )}
-                      {fileContent && !isBinaryImageFile && !(isMarkdownFile && renderMd) && !(isSvgFile && renderMd) && (
+                      {fileContent && !isBinaryImageFile && !((isMarkdownFile || isSvgFile || isHtmlFile) && renderMd) && (
                         <button
                           type="button"
                           className={`cc-mini-btn ${codeWrap ? 'active' : ''}`}
@@ -2641,23 +2997,46 @@ export function RightInspectorDock({
                           </div>
                         )}
                         {previewImageDataUrl && (isBinaryImageFile || renderMd) ? (
-                          <div className="cc-img-preview-stage">
-                            <button
-                              type="button"
-                              className="cc-img-preview-btn"
-                              onClick={() => onZoomImage?.(previewImageDataUrl, selectedFile ?? undefined)}
-                              title="点击全屏放大查看"
-                            >
-                              <img
-                                src={previewImageDataUrl}
-                                alt={selectedFile ?? 'image'}
-                                className="cc-img-preview-el"
-                              />
-                            </button>
-                            <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                              {fileContent.mimeType || (isSvgFile ? 'image/svg+xml' : 'image')} · {formatBytes(fileContent.size)}（点击放大）
+                          fileContent.attempt === failedImageAttempt ? (
+                            <div style={{ padding: 12, display: 'grid', gap: 8 }}>
+                              <Banner tone="error">图片数据损坏或格式不支持预览</Banner>
+                              <button type="button" className="cc-mini-btn" onClick={() => void loadFile(selectedFile)}>
+                                重新读取图片
+                              </button>
                             </div>
-                          </div>
+                          ) : (
+                            <div className="cc-img-preview-stage">
+                              <button
+                                type="button"
+                                className="cc-img-preview-btn"
+                                onClick={() => onZoomImage?.(previewImageDataUrl, selectedFile ?? undefined)}
+                                title="点击全屏放大查看"
+                              >
+                                <img
+                                  key={fileContent.attempt}
+                                  src={previewImageDataUrl}
+                                  alt={selectedFile ?? 'image'}
+                                  className="cc-img-preview-el"
+                                  onError={() => {
+                                    if (fileReqSeqRef.current === fileContent.attempt && targetKeyRef.current === targetKey) {
+                                      setFailedImageAttempt(fileContent.attempt);
+                                    }
+                                  }}
+                                />
+                              </button>
+                              <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                                {fileContent.mimeType || (isSvgFile ? 'image/svg+xml' : 'image')} · {formatBytes(fileContent.size)}（点击放大）
+                              </div>
+                            </div>
+                          )
+                        ) : isHtmlFile && renderMd && !fileContent.isBase64 ? (
+                          <iframe
+                            className="cc-html-preview-frame"
+                            sandbox="allow-scripts"
+                            referrerPolicy="no-referrer"
+                            srcDoc={htmlPreviewSrcDoc}
+                            title={selectedFile ?? 'HTML 设计稿预览'}
+                          />
                         ) : isMarkdownFile && renderMd ? (
                           <div style={{ padding: '12px 14px' }}>
                             <MarkdownContent
@@ -3395,6 +3774,78 @@ export function RightInspectorDock({
                   )}
                 </div>
               )}
+              {draftAnchorHidden && draftRange && (
+                <div ref={retainedDraftBarRef} className="cc-diff-retained-draft-bar" role="status">
+                  <div className="cc-diff-retained-draft-info">
+                    <span className="cc-diff-retained-draft-title mono">
+                      已保留未保存批注草稿 · {draftRange.filePath}:{formatDiffDraftRangeLabel(draftRange)} (
+                      {draftRange.side === 'old' ? '旧' : '新'})
+                    </span>
+                    {!draftFileStillInDiff && (
+                      <span style={{ fontSize: 11.5, color: 'var(--amber)' }}>
+                        原文件已不在当前 Diff 中，仍可在此继续编辑并直接保存。
+                      </span>
+                    )}
+                    <textarea
+                      ref={retainedDraftTextareaRef}
+                      className="cc-input"
+                      aria-label="编辑保留的批注草稿"
+                      style={{ minHeight: 52, fontSize: 12, padding: 6, resize: 'vertical', marginTop: 4 }}
+                      value={draftCommentBody}
+                      disabled={diffActionBusy}
+                      aria-busy={diffActionBusy || undefined}
+                      onChange={(e) => {
+                        setDraftCommentBody(e.target.value);
+                        if (draftCancelConfirm.armed) draftCancelConfirm.disarm();
+                        if (retainedDraftDiscardConfirm.armed) retainedDraftDiscardConfirm.disarm();
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === 'Escape' && retainedDraftDiscardConfirm.armed) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          retainedDraftDiscardConfirm.disarm();
+                        } else if (
+                          e.key === 'Enter' &&
+                          (isFinePointerDevice() || e.metaKey || e.ctrlKey) &&
+                          !diffActionBusyRef.current &&
+                          !diffActionBusy &&
+                          draftCommentBody.trim()
+                        ) {
+                          e.preventDefault();
+                          void saveDraftComment();
+                        }
+                      }}
+                      placeholder="继续编辑草稿（Enter 保存）…"
+                    />
+                  </div>
+                  <div className="cc-diff-retained-draft-actions">
+                    <Button type="button" size="sm" disabled={diffActionBusy} onClick={jumpToDockDraftLine}>
+                      定位到草稿
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      loading={diffActionBusy}
+                      loadingLabel="保存中…"
+                      disabled={diffActionBusy || !draftCommentBody.trim()}
+                      onClick={() => void saveDraftComment()}
+                    >
+                      直接保存
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={retainedDraftDiscardConfirm.armed ? 'danger' : 'ghost'}
+                      disabled={diffActionBusy}
+                      onClick={() => retainedDraftDiscardConfirm.trigger(clearInspectorDraftState)}
+                    >
+                      {retainedDraftDiscardConfirm.armed ? '确认丢弃？' : '丢弃'}
+                    </Button>
+                  </div>
+                </div>
+              )}
               {isBlockingLoading ? (
                 <div style={{ fontSize: 12, color: 'var(--dim)', display: 'inline-flex', alignItems: 'center', gap: 6 }} role="status">
                   <span className="cc-btn-spinner" aria-hidden="true" />
@@ -3485,10 +3936,9 @@ export function RightInspectorDock({
                     const isCollapsed = Boolean(collapsedFiles[f.path]);
                     const isExpandedAll = Boolean(expandedDiffLines[f.path]);
                     const safeLines = Array.isArray(f.lines) ? f.lines : [];
-                    const shownLines = isExpandedAll
-                      ? safeLines
-                      : safeLines.slice(0, DEFAULT_DIFF_VISIBLE_LINES);
-                    const hiddenLineCount = safeLines.length - shownLines.length;
+                    const { lines: shownLines, clippedLine, hiddenLineCount } = getDiffPreview(safeLines, DEFAULT_DIFF_VISIBLE_LINES, {
+                      expanded: isExpandedAll,
+                    });
                     return (
                       <div
                         key={f.path}
@@ -3553,23 +4003,38 @@ export function RightInspectorDock({
                             </button>
                           </div>
                         </div>
+                        {!isCollapsed && (hiddenLineCount > 0 || clippedLine) && (
+                          <button
+                            type="button"
+                            className="v3-diff-expand-btn"
+                            onClick={() => setExpandedDiffLines((prev) => ({ ...prev, [f.path]: true }))}
+                          >
+                            {clippedLine ? '末行正文已截断，展开完整 Diff' : `展开剩余 ${hiddenLineCount} 行 Diff（共 ${safeLines.length} 行）`}
+                          </button>
+                        )}
                         {!isCollapsed && (
                           <div className={`cc-diff-table cc-dock-diff-table ${isExpandedAll ? 'is-expanded' : ''}`}>
                             {shownLines.map((ln, idx) => {
                               const lineNum = ln.newLine || ln.oldLine || 0;
                               const side: 'old' | 'new' = ln.kind === 'del' ? 'old' : 'new';
                               const lineNotes = lineNum
-                                ? fileComments.filter((c) => (c.endLine ?? c.lineNumber) === lineNum)
+                                ? fileComments.filter(
+                                    (c) =>
+                                      (c.side === 'old' ? 'old' : 'new') === side &&
+                                      (c.endLine ?? c.lineNumber) === lineNum,
+                                  )
                                 : [];
                               const inSelectedRange = Boolean(
                                 draftRange &&
                                   draftRange.filePath === f.path &&
+                                  draftRange.side === side &&
                                   lineNum >= draftRange.startLine &&
                                   lineNum <= (draftRange.endLine ?? draftRange.startLine),
                               );
                               const isDraftAnchorEnd = Boolean(
                                 draftRange &&
                                   draftRange.filePath === f.path &&
+                                  draftRange.side === side &&
                                   lineNum === (draftRange.endLine ?? draftRange.startLine) &&
                                   lineNum > 0,
                               );
@@ -3577,7 +4042,7 @@ export function RightInspectorDock({
                                 <Fragment key={idx}>
                                   <div
                                     className={`cc-diff-row ${ln.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
-                                    style={{ cursor: lineNum > 0 ? 'pointer' : 'default' }}
+                                    style={{ cursor: lineNum > 0 ? 'pointer' : 'default', ...(ln === clippedLine ? clippedDiffRowStyle : undefined) }}
                                     title={
                                       lineNum > 0
                                         ? `点击标注 L${lineNum}（按住 Shift 点击可框选多行范围）`
@@ -3589,7 +4054,7 @@ export function RightInspectorDock({
                                     <span className="cc-diff-sig">
                                       {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
                                     </span>
-                                    <span className="cc-diff-code">{ln.text}</span>
+                                    <span className="cc-diff-code" style={ln === clippedLine ? clippedDiffCodeStyle : undefined}>{ln.text}</span>
                                     {lineNum > 0 && (
                                       <button
                                         type="button"
@@ -3720,13 +4185,19 @@ export function RightInspectorDock({
                                             : `单行批注 L${draftRange.startLine}（Shift+点击其他行可扩展范围）`}
                                       </div>
                                       <input
+                                        ref={inlineDraftInputRef}
                                         autoFocus={isFinePointerDevice()}
+                                        disabled={diffActionBusy}
+                                        aria-busy={diffActionBusy || undefined}
                                         className="cc-input v3-dock-compact-input"
                                         aria-label="行内批注内容"
                                         value={draftCommentBody}
                                         onChange={(e) => {
                                           setDraftCommentBody(e.target.value);
                                           if (draftCancelConfirm.armed) draftCancelConfirm.disarm();
+                                          if (retainedDraftDiscardConfirm.armed) {
+                                            retainedDraftDiscardConfirm.disarm();
+                                          }
                                         }}
                                         placeholder={isMobileTouch ? '输入审查意见，点击保存批注…' : '输入审查意见（Enter 保存）…'}
                                         onKeyDown={(e) => {
@@ -3742,9 +4213,7 @@ export function RightInspectorDock({
                                             e.preventDefault();
                                             e.stopPropagation();
                                             if (!diffActionBusyRef.current && !diffActionBusy) {
-                                              draftCancelConfirm.disarm();
-                                              setDraftRange(null);
-                                              setDraftCommentBody('');
+                                              clearInspectorDraftState();
                                             }
                                           } else if (
                                             e.key === 'Enter' &&
@@ -3784,17 +4253,6 @@ export function RightInspectorDock({
                                 </Fragment>
                               );
                             })}
-                            {hiddenLineCount > 0 && (
-                              <button
-                                type="button"
-                                className="v3-diff-expand-btn"
-                                onClick={() =>
-                                  setExpandedDiffLines((prev) => ({ ...prev, [f.path]: true }))
-                                }
-                              >
-                                展开剩余 {hiddenLineCount} 行 Diff（共 {safeLines.length} 行）
-                              </button>
-                            )}
                           </div>
                         )}
                       </div>
@@ -4692,6 +5150,71 @@ export function RightInspectorDock({
           />
         </div>
       )}
+
+      {pendingDraftSwitch && draftRange && draftCommentBody.trim() && (() => {
+        const modalNode = (
+          <div
+            ref={draftGuardBackdropRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="未保存的行内批注草稿"
+            className="v3-modal-backdrop v3-confirm-modal-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !diffActionBusy) cancelPendingDraftSwitch();
+            }}
+          >
+            <div
+              ref={draftGuardCardRef}
+              tabIndex={-1}
+              className="v3-modal-card v3-confirm-modal-card v3-diff-draft-guard-card"
+            >
+              <div className="v3-modal-head">
+                <strong style={{ fontSize: 14, color: 'var(--ink)' }}>未保存的行内批注草稿</strong>
+                <button
+                  type="button"
+                  className="v3-modal-close-btn"
+                  aria-label="关闭草稿提示框"
+                  title="继续编辑 (Esc)"
+                  disabled={diffActionBusy}
+                  onClick={cancelPendingDraftSwitch}
+                >
+                  <CloseIcon size={15} />
+                </button>
+              </div>
+              <div className="v3-confirm-modal-body">
+                <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.55, color: 'var(--ink)' }}>
+                  当前在 <code className="mono">{draftRange.filePath}:{formatDiffDraftRangeLabel(draftRange)}</code> 输入的行内批注尚未保存，即将切换至{' '}
+                  <code className="mono">{pendingDraftSwitch.nextRange.filePath}:{formatDiffDraftRangeLabel(pendingDraftSwitch.nextRange)}</code>
+                  。请选择保存批注或丢弃草稿后切换：
+                </p>
+                <div className="cc-diff-draft-preview mono">{draftCommentBody.trim()}</div>
+              </div>
+              <div className="v3-confirm-modal-foot cc-diff-draft-guard-foot">
+                <Button type="button" size="sm" variant="ghost" disabled={diffActionBusy} onClick={cancelPendingDraftSwitch}>
+                  继续编辑
+                </Button>
+                <div className="cc-diff-draft-guard-foot-right">
+                  <Button type="button" size="sm" variant="danger" disabled={diffActionBusy} onClick={discardDraftAndSwitchPending}>
+                    丢弃草稿并切换
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    loading={diffActionBusy}
+                    loadingLabel="保存中…"
+                    disabled={diffActionBusy}
+                    onClick={() => void saveDraftAndSwitchPending()}
+                  >
+                    保存批注并切换
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+        return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
+      })()}
     </aside>
   );
 }

@@ -84,7 +84,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     expect(getThemeColorMeta('dark', 'monochrome')).toBe('#111111');
     expect(getThemeColorMeta('light', 'classic')).toBe('#fcf9f2');
     expect(getThemeColorMeta('light', 'song_zen')).toBe('#faf9f5');
-    expect(getThemeColorMeta('dark', 'classic')).toBe('#111318');
+    expect(getThemeColorMeta('dark', 'classic')).toBe('#14120f');
     expect(getThemeColorMeta('dark', 'song_zen')).toBe('#111318');
   });
 
@@ -105,6 +105,11 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     expect(monoSection).toContain('--primary: #0a0a0a;');
     expect(monoSection).toContain('--primary: #fafafa;');
     expect(monoSection).toContain('background-image: none;');
+    expect(monoSection).not.toMatch(/\.v3-thread-row\.is-idle:not\(:hover\):not\(\.selected\)/);
+    expect(monoSection).toMatch(/\.v3-thread-row \.v3-thread-sub\s*\{\s*min-block-size:\s*17px;/);
+    expect(monoSection).toMatch(
+      /\.v3-thread-row\.selected:not\(\.unread\) \.v3-thread-title\s*\{\s*font-weight:\s*400;/,
+    );
 
     // Guard against short user bubble action wrapping/overlap & enforce modal close icon styling
     expect(css).toMatch(/\.v3-msg-user-foot\s*\{[^}]*width:\s*max-content;/s);
@@ -797,9 +802,45 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
         expect(ratio, `${preset}/${mode} ${selector} on --well (${ratio.toFixed(2)}:1)`).toBeGreaterThanOrEqual(4.5);
       }
 
-      // Empty Kanban column (.cc-kanban-col.is-empty: 58% --surface over .v3-modal-card --bg)
       const modalCardProps = resolvePropsForTailSelectors(mode, preset, new Set(['.v3-modal-card']));
       const modalBg = parseColor(modalCardProps.background!, tokens);
+
+      const kanbanEmptyPanel = resolvePropsForTailSelectors(mode, preset, new Set(['.v4-kanban-all-empty']));
+      const filterSurfaces = {
+        toolbar: modalBg,
+        emptyPanel: compositeOver(parseColor(kanbanEmptyPanel.background!, tokens), modalBg),
+      };
+      const chip = '.v4-kanban-filter-chip';
+      const selectedChip = `${chip}.active`;
+      const desktopMedia = (media: string | null) => media === null || media === '(hover: hover)';
+      const filterStates = [
+        ['selected', [], desktopMedia],
+        ['hovered', [':hover'], desktopMedia],
+        ['focused', [':focus-visible'], desktopMedia],
+        ['pressed', [':hover', ':active'], desktopMedia],
+        ['touch-selected', [], matchesTouchMedia],
+        ['touch-pressed', [':active'], matchesTouchMedia],
+      ] as const;
+      for (const [state, pseudos, mediaFilter] of filterStates) {
+        const selectors = new Set([chip, selectedChip]);
+        for (const pseudo of pseudos) {
+          selectors.add(`${chip}${pseudo}`);
+          selectors.add(`${selectedChip}${pseudo}`);
+        }
+        const props = resolvePropsForTailSelectors(mode, preset, selectors, mediaFilter);
+        expect(Number(props.opacity ?? 1)).toBe(1);
+        const fg = parseColor(props.color!, tokens);
+        for (const [location, surface] of Object.entries(filterSurfaces)) {
+          const bg = compositeOver(parseColor(props.background!, tokens), surface);
+          const ratio = contrastRatio(fg, bg);
+          expect(
+            ratio,
+            `${preset}/${mode} Kanban ${location} filter ${state} (${ratio.toFixed(2)}:1)`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+
+      // Empty Kanban column (.cc-kanban-col.is-empty: 58% --surface over .v3-modal-card --bg)
       const emptyColProps = resolvePropsForTailSelectors(
         mode,
         preset,

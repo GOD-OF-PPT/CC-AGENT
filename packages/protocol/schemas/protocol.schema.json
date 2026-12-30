@@ -211,6 +211,7 @@
         { "name": "arch", "type": "string", "required": true },
         { "name": "version", "type": "string", "required": true },
         { "name": "defaultCloneRoot", "type": "string", "required": false },
+        { "name": "processStartId", "type": "string", "required": false },
         { "name": "lastSeq", "type": "integer", "required": true },
         { "name": "clis", "type": "CLIProbeInfo[]", "required": true },
         { "name": "capabilities", "type": "string[]", "required": false }
@@ -757,13 +758,14 @@
       ]
     },
     "SessionSteerCommand": {
-      "description": "Steer an actively running turn in-place (or trigger interrupt-and-resume fallback).",
+      "description": "Steer a turn, optionally requiring in-place delivery without fallback.",
       "fields": [
         { "name": "sessionId", "type": "string", "required": true },
         { "name": "taskId", "type": "string", "required": true },
         { "name": "prompt", "type": "string", "required": true },
         { "name": "attachments", "type": "AttachmentPayload[]", "required": false },
-        { "name": "collaborationMode", "type": "string", "required": false }
+        { "name": "collaborationMode", "type": "string", "required": false },
+        { "name": "nativeOnly", "type": "boolean", "required": false }
       ]
     },
     "WorktreeSearchFilesCommand": {
@@ -830,6 +832,7 @@
         { "name": "prompt", "type": "string", "required": true },
         { "name": "status", "type": "string", "required": true },
         { "name": "chips", "type": "ComposerChipPayload[]", "required": false },
+        { "name": "canCloseUnconfirmed", "type": "boolean", "required": false },
         { "name": "attachmentCount", "type": "integer", "required": false },
         { "name": "createdAt", "type": "string", "required": true }
       ]

@@ -2,8 +2,15 @@
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConversationTimeline, type TimelineBlock } from '../ConversationTimeline';
-import { captureReadingAnchor, computeNewlyAppendedIds, restoreReadingAnchor } from './useTimelineFollow';
+import { buildTimelineBlocks, ConversationTimeline, type TimelineBlock } from '../ConversationTimeline';
+import { insertLiveEvent, liveEventId, mergeTimelineEvents, type TaskEventItem } from './timelineModel';
+import {
+  captureReadingAnchor,
+  computeNewlyAppendedIds,
+  isInnerScrollableHandlingGesture,
+  restoreReadingAnchor,
+  TimelineHydrationContext,
+} from './useTimelineFollow';
 
 function makePair(turn: number): TimelineBlock[] {
   return [
@@ -36,8 +43,54 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     document.body.innerHTML = '';
+  });
+
+  it('locks wheel and button pagination immediately and shows loading only after 150 ms', async () => {
+    vi.useFakeTimers();
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    let finish!: (added: boolean) => void;
+    const load = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    act(() => root.render(
+      <ConversationTimeline
+        blocks={makePair(5)}
+        viewMode="zen"
+        threadKey="history-delay"
+        harness="claude"
+        emptyText="empty"
+        hasMoreHistory
+        historyError="读页失败"
+        onLoadMoreHistory={load}
+        onOpenFilePath={vi.fn()}
+        onZoomImage={vi.fn()}
+      />,
+    ));
+    const button = () => container.querySelector<HTMLButtonElement>('.v3-history-btn')!;
+    const scroll = container.querySelector('.v3-timeline-scroll')!;
+    const loading = () => container.querySelector('.v3-history-bar.is-loading');
+    act(() => {
+      button().click();
+      scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }));
+      button().click();
+    });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(button().disabled).toBe(true);
+    act(() => { vi.advanceTimersByTime(149); });
+    expect(loading()).toBeNull();
+    await act(async () => { finish(false); });
+    expect(button().disabled).toBe(false);
+    expect(button().textContent).toBe('重试加载');
+    expect(loading()).toBeNull();
+
+    act(() => { button().click(); });
+    act(() => { vi.advanceTimersByTime(150); });
+    expect(loading()?.textContent).toContain('正在加载更早的历史消息');
+    await act(async () => { finish(false); });
+    expect(loading()).toBeNull();
+    act(() => root.unmount());
   });
 
   it('computeNewlyAppendedIds ignores prepended historical IDs and detects only tail appends', () => {
@@ -201,6 +254,142 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
     act(() => root.unmount());
   });
 
+  it('treats expanded WorkSpan reasoning scroll body as an inner scroller for follow and pagination gestures', () => {
+    const root = document.createElement('div');
+    const scrollBody = document.createElement('div');
+    scrollBody.className = 'v3-reasoning-body-scroll';
+    const paragraph = document.createElement('p');
+    scrollBody.appendChild(paragraph);
+    root.appendChild(scrollBody);
+
+    Object.defineProperties(scrollBody, {
+      scrollHeight: { configurable: true, value: 700 },
+      clientHeight: { configurable: true, value: 340 },
+      scrollTop: { configurable: true, writable: true, value: 120 },
+    });
+
+    expect(isInnerScrollableHandlingGesture(paragraph, root, 0, 40)).toBe(true);
+    expect(isInnerScrollableHandlingGesture(paragraph, root, 0, -40)).toBe(true);
+
+    scrollBody.scrollTop = 0;
+    expect(isInnerScrollableHandlingGesture(paragraph, root, 0, 40)).toBe(false);
+  });
+
+  it('moves the unread marker through a late first delta and hydration without counting either twice', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const delta = (seq: number, text: string): TaskEventItem => ({
+      id: liveEventId('ses_1', seq),
+      sessionId: 'ses_1',
+      eventType: 'message',
+      seq,
+      payload: { role: 'assistant', text, delta: true },
+      createdAt: '2026-12-09T01:00:14.000Z',
+    });
+    const late = delta(11, '甲');
+    const firstArrival = delta(12, '乙');
+    const render = (events: TaskEventItem[], aliases?: ReadonlyMap<string, string>, prepend = false) => {
+      const blocks = buildTimelineBlocks({ liveEvents: events, harness: 'codex' });
+      act(() => root.render(
+        <TimelineHydrationContext.Provider value={aliases}>
+          <ConversationTimeline
+            blocks={[...(prepend ? makePair(4) : []), ...makePair(5), ...blocks]}
+            viewMode="showAll"
+            threadKey="task:stream"
+            harness="codex"
+            emptyText="empty"
+            onOpenFilePath={vi.fn()}
+            onZoomImage={vi.fn()}
+          />
+        </TimelineHydrationContext.Provider>,
+      ));
+    };
+    const markerBody = () => container.querySelector('.v3-unread-marker')?.parentElement?.querySelector('[data-msg-body]');
+    const pill = () => container.querySelector('.v3-jump-bottom-btn')?.textContent;
+    render([]);
+    const scroll = container.querySelector('.v3-timeline-scroll') as HTMLDivElement;
+    Object.defineProperties(scroll, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } });
+    act(() => {
+      scroll.scrollTop = 100;
+      scroll.dispatchEvent(new Event('scroll'));
+    });
+    render([firstArrival]);
+    expect(pill()).toContain('1 条新消息');
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(firstArrival.id);
+    const filled = insertLiveEvent([firstArrival], late);
+    render(filled.events, filled.hydratedIds);
+    expect(pill()).toContain('1 条新消息');
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(late.id);
+    expect(markerBody()?.textContent).toBe('甲乙');
+    expect(scroll.scrollTop).toBe(100);
+    const hydrated = mergeTimelineEvents(filled.events, [{
+      ...firstArrival,
+      id: 'hev_answer',
+      payload: { role: 'assistant', text: '甲乙', streamChunkCount: 2 },
+    }], filled.hydratedIds);
+    render(hydrated.events, hydrated.hydratedIds, true);
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe('hev_answer');
+    expect(pill()).toContain('1 条新消息');
+    expect(scroll.scrollTop).toBe(100);
+    render([...hydrated.events, delta(13, '丙')], hydrated.hydratedIds, true);
+    expect(markerBody()?.textContent).toBe('甲乙丙');
+    expect(pill()).toContain('1 条新消息');
+    act(() => root.unmount());
+  });
+
+  it('traverses a batched chain of late first deltas in one render without inflating unread count', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const delta = (seq: number, text: string): TaskEventItem => ({
+      id: liveEventId('ses_1', seq),
+      sessionId: 'ses_1',
+      eventType: 'message',
+      seq,
+      payload: { role: 'assistant', text, delta: true },
+      createdAt: '2026-12-09T01:00:14.000Z',
+    });
+    const render = (events: TaskEventItem[], aliases?: ReadonlyMap<string, string>) => {
+      const blocks = buildTimelineBlocks({ liveEvents: events, harness: 'codex' });
+      act(() => root.render(
+        <TimelineHydrationContext.Provider value={aliases}>
+          <ConversationTimeline
+            blocks={[...makePair(5), ...blocks]}
+            viewMode="showAll"
+            threadKey="task:stream-batched"
+            harness="codex"
+            emptyText="empty"
+            onOpenFilePath={vi.fn()}
+            onZoomImage={vi.fn()}
+          />
+        </TimelineHydrationContext.Provider>,
+      ));
+    };
+    const markerBody = () => container.querySelector('.v3-unread-marker')?.parentElement?.querySelector('[data-msg-body]');
+    const pill = () => container.querySelector('.v3-jump-bottom-btn')?.textContent;
+    render([]);
+    const scroll = container.querySelector('.v3-timeline-scroll') as HTMLDivElement;
+    Object.defineProperties(scroll, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } });
+    act(() => {
+      scroll.scrollTop = 100;
+      scroll.dispatchEvent(new Event('scroll'));
+    });
+    const firstArrival = delta(12, '乙');
+    render([firstArrival]);
+    expect(pill()).toContain('1 条新消息');
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(firstArrival.id);
+    // Two earlier deltas arriving in the same React batch form ws_12 -> ws_11 -> ws_10.
+    const late11 = insertLiveEvent([firstArrival], delta(11, '甲'));
+    const late10 = insertLiveEvent(late11.events, delta(10, '零'), late11.hydratedIds);
+    render(late10.events, late10.hydratedIds);
+    expect(markerBody()?.getAttribute('data-msg-body')).toBe(liveEventId('ses_1', 10));
+    expect(markerBody()?.textContent).toBe('零甲乙');
+    expect(pill()).toContain('1 条新消息');
+    expect(scroll.scrollTop).toBe(100);
+    act(() => root.unmount());
+  });
+
   it('triggers onLoadMoreHistory on upward scroll/wheel/button, preserves scrollTop anchor without unread false alarm, and still tracks tail appends', async () => {
     let mockScrollHeight = 600;
     const mockClientHeight = 300;
@@ -339,6 +528,242 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
     });
 
     expect(loadSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('keeps the prepend reading anchor when streaming tail blocks arrive before the history page resolves', async () => {
+    let mockScrollHeight = 600;
+    let appendTail!: () => void;
+    let resolveLoad!: (value: boolean) => void;
+
+    function Harness() {
+      const [blocks, setBlocks] = useState<TimelineBlock[]>(() => [...makePair(4), ...makePair(5)]);
+      const [hasMore, setHasMore] = useState(true);
+      appendTail = () => {
+        setBlocks((prev) => [...prev, ...makePair(6)]);
+      };
+      const onLoadMore = () =>
+        new Promise<boolean>((resolve) => {
+          resolveLoad = (value) => {
+            mockScrollHeight += 500;
+            setBlocks((prev) => [...makePair(2), ...makePair(3), ...prev]);
+            setHasMore(false);
+            resolve(value);
+          };
+        });
+      return (
+        <ConversationTimeline
+          blocks={blocks}
+          viewMode="showAll"
+          threadKey="ext:demo-pending-anchor"
+          harness="codex"
+          emptyText="empty"
+          hasMoreHistory={hasMore}
+          onLoadMoreHistory={onLoadMore}
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
+        />
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => {
+      root.render(<Harness />);
+    });
+    const scrollEl = container.querySelector('.v3-timeline-scroll') as HTMLDivElement;
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => mockScrollHeight });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => 300 });
+    scrollEl.scrollTop = 40;
+
+    await act(async () => {
+      (container.querySelector('.v3-history-btn') as HTMLButtonElement).click();
+      await Promise.resolve();
+    });
+
+    // Streaming message arrives at the tail while the older history request is still pending.
+    await act(async () => {
+      appendTail();
+      await Promise.resolve();
+    });
+    expect(scrollEl.scrollTop).toBe(40);
+
+    await act(async () => {
+      resolveLoad(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Anchor must still be consumed by the actual prepend (+500px height delta).
+    expect(scrollEl.scrollTop).toBe(540);
+    expect(container.textContent).toContain('用户问题 #2');
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('releases follow suspension via RAF even when a streaming commit re-renders before the frame', async () => {
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let rafSeq = 0;
+    vi.mocked(window.requestAnimationFrame).mockImplementation((cb: FrameRequestCallback) => {
+      const id = ++rafSeq;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    vi.mocked(window.cancelAnimationFrame).mockImplementation((id: number) => {
+      rafQueue.delete(id);
+    });
+    const flushRafs = () => {
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of entries) cb(16);
+    };
+
+    let mockScrollHeight = 600;
+    let appendTail!: () => void;
+    const loadSpy = vi.fn();
+
+    function Harness() {
+      const [blocks, setBlocks] = useState<TimelineBlock[]>(() => makePair(5));
+      appendTail = () => {
+        setBlocks((prev) => [...prev, ...makePair(6)]);
+      };
+      const onLoadMore = async () => {
+        loadSpy();
+        if (loadSpy.mock.calls.length === 1) {
+          mockScrollHeight += 500;
+          setBlocks((prev) => [...makePair(3), ...makePair(4), ...prev]);
+          return true;
+        }
+        return false;
+      };
+      return (
+        <ConversationTimeline
+          blocks={blocks}
+          viewMode="showAll"
+          threadKey="ext:demo-raf-release"
+          harness="codex"
+          emptyText="empty"
+          hasMoreHistory={true}
+          onLoadMoreHistory={onLoadMore}
+          onOpenFilePath={vi.fn()}
+          onZoomImage={vi.fn()}
+        />
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    act(() => {
+      root.render(<Harness />);
+    });
+    const scrollEl = container.querySelector('.v3-timeline-scroll') as HTMLDivElement;
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => mockScrollHeight });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => 300 });
+    act(() => {
+      flushRafs();
+    });
+
+    await act(async () => {
+      (container.querySelector('.v3-history-btn') as HTMLButtonElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(rafQueue.size).toBeGreaterThan(0);
+
+    // Same-frame streaming commit after anchor restore: must not cancel the release RAF.
+    await act(async () => {
+      appendTail();
+      await Promise.resolve();
+    });
+    expect(rafQueue.size).toBeGreaterThan(0);
+    act(() => {
+      flushRafs();
+    });
+
+    // After the throttle window, upward scroll must trigger the next history page again.
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    scrollEl.scrollTop = 0;
+    await act(async () => {
+      scrollEl.dispatchEvent(new Event('scroll'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(loadSpy).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      root.unmount();
+    });
+  });
+
+  it('renders skipped async questions as skipped receipts instead of reopening answer controls', () => {
+    const blocks = buildTimelineBlocks({
+      harness: 'codex',
+      liveEvents: [
+        {
+          id: 'ev-user-skip',
+          seq: 1,
+          sessionId: 's1',
+          eventType: 'message',
+          payload: { role: 'user', text: '请确认是否继续' },
+          createdAt: '2026-12-09T01:00:00Z',
+        },
+        {
+          id: 'ev-q-skip',
+          seq: 2,
+          sessionId: 's1',
+          eventType: 'tool_call',
+          payload: {
+            toolName: 'AskUserQuestion',
+            category: 'question',
+            summary: 'AskUserQuestion',
+            callId: 'call-q-skip',
+            questionDelivery: 'async',
+            questions: [
+              { header: '确认', question: '继续执行？', options: [{ label: '继续' }, { label: '停止' }] },
+            ],
+          },
+          createdAt: '2026-12-09T01:00:01Z',
+        },
+      ],
+    });
+    const questionBlock = blocks.find((b) => b.type === 'question');
+    expect(questionBlock).toBeTruthy();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const renderWith = (skipped: readonly string[]) => {
+      act(() => {
+        root.render(
+          <ConversationTimeline
+            blocks={blocks}
+            viewMode="showAll"
+            threadKey="task:skip-question"
+            harness="codex"
+            emptyText="empty"
+            skippedQuestionBlockIds={skipped}
+            onSendDirect={vi.fn(async () => {})}
+            onOpenFilePath={vi.fn()}
+            onZoomImage={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderWith([]);
+    expect(container.textContent).toContain('提交回答');
+    renderWith([questionBlock!.id]);
+
+    expect(container.querySelector('.v3-question-receipt.status-skipped')?.textContent).toContain('已跳过');
+    expect(container.textContent).not.toContain('提交回答');
 
     act(() => {
       root.unmount();

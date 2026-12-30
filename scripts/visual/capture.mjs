@@ -36,6 +36,7 @@ const ALL_THEMES = [
 
 const VIEWPORT_SPECS = {
   desktop: { width: 1280, height: 800, isMobile: false, hasTouch: false },
+  '1024': { width: 1024, height: 800, isMobile: false, hasTouch: false },
   '375': { width: 375, height: 812, isMobile: true, hasTouch: true },
   '320': { width: 320, height: 568, isMobile: true, hasTouch: true },
 };
@@ -58,7 +59,7 @@ function parseArgs(argv) {
   const args = {
     fixture: null,
     states: null,
-    viewports: ['desktop', '375', '320'],
+    viewports: ['desktop', '1024', '375', '320'],
     themes: [
       { theme: 'dark', preset: 'song_zen' },
       { theme: 'light', preset: 'song_zen' },
@@ -95,7 +96,7 @@ function parseArgs(argv) {
 
   if (!args.fixture) {
     console.error(
-      'Usage: capture.mjs --fixture <fixture-id|all> [--states a,b] [--viewports desktop,375,320] [--themes all|dark:song_zen] [--out <dir>] [--compare-before <dir>] [--reuse-build]',
+      'Usage: capture.mjs --fixture <fixture-id|all> [--states a,b] [--viewports desktop,1024,375,320] [--themes all|dark:song_zen] [--out <dir>] [--compare-before <dir>] [--reuse-build]',
     );
     process.exit(1);
   }
@@ -792,7 +793,7 @@ function renderReportHtml(report) {
         <header>
           <strong>${escapeHtml(c.fixtureId)} / ${escapeHtml(c.stateTitle)}</strong>
           <span>${escapeHtml(c.viewport)} · ${escapeHtml(c.preset)}-${escapeHtml(c.theme)}</span>
-          <span class="pill ${(c.audit?.horizontalOverflowCount || 0) === 0 ? 'ok' : 'bad'}">溢出 ${c.audit?.horizontalOverflowCount ?? 0} · 热区&lt;44: ${c.audit?.smallTouchTargetsCount ?? 0} · 对比度违规: ${c.audit?.contrastViolationsCount ?? 0} · 边框层深: ${c.audit?.maxBorderNestingDepth ?? 0}</span>
+          <span class="pill ${(c.audit?.horizontalOverflowCount || 0) === 0 && (c.audit?.verticalImbalanceCount || 0) === 0 ? 'ok' : 'bad'}">溢出/碰撞 ${c.audit?.horizontalOverflowCount ?? 0}${c.audit?.siblingCollisionCount ? ` (跨列碰撞 ${c.audit.siblingCollisionCount})` : ''} · 纵向失衡 ${c.audit?.verticalImbalanceCount ?? 0} · 热区&lt;44: ${c.audit?.smallTouchTargetsCount ?? 0} · 对比度违规: ${c.audit?.contrastViolationsCount ?? 0} · 边框层深: ${c.audit?.maxBorderNestingDepth ?? 0}</span>
         </header>
         <img src="${escapeHtml(c.image)}" loading="lazy" />
       </section>`,

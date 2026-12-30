@@ -7,7 +7,7 @@ import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { formatPromptWithChips } from '../src/sessions/service.js';
-import { projectEventPayloadForWire } from '../src/sessions/wireProjection.js';
+import { projectEventPayloadForWire, sortAndFilterTaskEvents } from '../src/sessions/wireProjection.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -77,6 +77,41 @@ describe('P0/P1 Stage 1: Chronology, Fork, Context Reset, Chips, Branches & Stru
       expect(projected.additions).toBe(12);
       expect(projected.deletions).toBe(4);
       expect(projected.outputOmitted).toBe(true);
+    });
+
+    it('deduplicates id/session-seq duplicates and keeps positive seq monotonic across mid-stream Steer events', () => {
+      const base = { eventType: 'message', payloadJson: { role: 'assistant', delta: true } };
+      const rows = [
+        {
+          ...base,
+          id: 'u1',
+          seq: -1700000001000,
+          sessionId: 'ses_1',
+          payloadJson: { role: 'user', text: 'start' },
+          createdAt: new Date('2026-12-08T12:38:00.000Z'),
+        },
+        { ...base, id: 'd3', seq: 3, sessionId: 'ses_1', payloadJson: { role: 'assistant', delta: true, text: '3' }, createdAt: new Date('2026-12-08T12:38:01.002Z') },
+        { ...base, id: 'd1', seq: 1, sessionId: 'ses_1', payloadJson: { role: 'assistant', delta: true, text: '1' }, createdAt: new Date('2026-12-08T12:38:01.001Z') },
+        { ...base, id: 'd1', seq: 1, sessionId: 'ses_1', payloadJson: { role: 'assistant', delta: true, text: '1' }, createdAt: new Date('2026-12-08T12:38:01.001Z') },
+        { ...base, id: 'd1-dup', seq: 1, sessionId: 'ses_1', payloadJson: { role: 'assistant', delta: true, text: '1' }, createdAt: new Date('2026-12-08T12:38:01.001Z') },
+        { ...base, id: 'steer', seq: -1700000001500, sessionId: 'ses_1', payloadJson: { role: 'user', steer: true, text: 'steer' }, createdAt: new Date('2026-12-08T12:38:01.003Z') },
+        { ...base, id: 'd2', seq: 2, sessionId: 'ses_1', payloadJson: { role: 'assistant', delta: true, text: '2' }, createdAt: new Date('2026-12-08T12:38:01.004Z') },
+        { ...base, id: 'd4', seq: 4, sessionId: 'ses_1', payloadJson: { role: 'assistant', delta: true, text: '4' }, createdAt: new Date('2026-12-08T12:38:01.005Z') },
+        { ...base, id: 'd2', seq: 99, sessionId: 'ses_1', payloadJson: { role: 'assistant', text: 'dup-id' }, createdAt: new Date('2026-12-08T12:38:01.006Z') },
+        { ...base, id: 'other-d2', seq: 2, sessionId: 'ses_2', payloadJson: { role: 'assistant', text: 'other' }, createdAt: new Date('2026-12-08T12:38:01.007Z') },
+      ];
+      const ordered = sortAndFilterTaskEvents(rows, 'codex');
+      expect(ordered.map((row) => row.id)).toEqual(['u1', 'd1', 'd2', 'steer', 'd3', 'd4', 'other-d2']);
+      expect(ordered.filter((row) => row.seq > 0 && row.sessionId === 'ses_1').map((row) => Number(row.seq))).toEqual([1, 2, 3, 4]);
+      expect(sortAndFilterTaskEvents(ordered, 'codex').map((row) => row.id)).toEqual([
+        'u1',
+        'd1',
+        'd2',
+        'steer',
+        'd3',
+        'd4',
+        'other-d2',
+      ]);
     });
   });
 

@@ -433,6 +433,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
   it('expires non-mcp_ approvals and converges waiting_approval tasks across offline grace, cc-host restart, manual interrupt & quota exhaustion while protecting mcp_ gates', async () => {
     const { hostId, deviceToken } = await pairHost('Waiting-Approval-Reconcile-Host');
 
+    let pendingRpc: WSFrame | undefined;
     const connectHost = async (lastSeq: number) => {
       const ws = new WebSocket(`${server.wsUrl}/ws/host`, {
         headers: { Authorization: `Bearer ${deviceToken}` },
@@ -444,6 +445,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       ws.on('message', (raw) => {
         try {
           const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'session.approve') pendingRpc = frame;
           if (
             frame.id &&
             (frame.type === 'session.interrupt' || frame.type === 'session.close')
@@ -625,7 +627,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
           hostId,
           taskId: 't_wait_restart_1',
           sessionId: 'ses_wait_restart_1',
-          seq: 5,
+          seq: 1,
           eventType: 'approval_request',
           timestamp: new Date().toISOString(),
           payload: {
@@ -646,7 +648,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       return ap?.status === 'pending' ? ap : null;
     });
 
-    // Reconnect immediately as a fresh cc-host OS process (lastSeq = 0 < lastAckSeq = 5) BEFORE grace timer fires
+    // Reconnect immediately as a legacy cc-host process (lastSeq = 0 < lastAckSeq = 1) before grace expires.
     hostWs.close();
     await waitFor(async () => (!server.hub.isHostOnline(hostId) ? true : null));
     hostWs = await connectHost(0);
@@ -666,7 +668,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       .select()
       .from(approvals)
       .where(eq(approvals.rpcRequestId, 'rpc_restart_cli_1'));
-    expect(restartedAp?.decisionNote).toBe('已失效（宿主机中断）');
+    expect(restartedAp?.decisionNote).toBe('已失效（宿主机进程已重启）');
     // Stateless mcp_ gate on the same host STILL untouched!
     const [stillPendingMcp] = await server.dbHandle.db
       .select()
@@ -763,7 +765,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
           hostId,
           taskId: 't_wait_quota_1',
           sessionId: 'ses_wait_quota_1',
-          seq: 6,
+          seq: 2,
           eventType: 'rate_limit',
           timestamp: new Date().toISOString(),
           payload: {
@@ -790,6 +792,40 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       .where(eq(approvals.id, 'apr_cli_quota_1'));
     expect(quotaAp?.decisionNote).toBe('已失效（会话配额耗尽已终止）');
 
+    // A release wins over a late RPC timeout. The stale response cannot restore the approval.
+    const { db } = server.dbHandle;
+    const taskId = 't_wait_release_1';
+    const sessionId = 'ses_wait_release_1';
+    const approvalId = 'apr_cli_release_1';
+    await db.insert(tasks).values({
+      id: taskId, projectId: 'prj_wait_apr_1', hostId, title: 'Release during approval',
+      status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4',
+    });
+    await db.insert(sessions).values({
+      id: sessionId, taskId, hostId, harness: 'codex', model: 'gpt-5.4', status: 'waiting_approval',
+    });
+    await db.insert(approvals).values({
+      id: approvalId, taskId, sessionId, hostId, harness: 'codex', rpcRequestId: 'rpc_cli_release_1',
+      category: 'tool_permission', title: 'Release during approval', status: 'pending',
+    });
+    const decision = apiJson<{ code: string }>(`/api/approvals/${approvalId}/decide`, {
+      method: 'POST', body: { decision: 'deny_with_note', note: '请先检查' },
+    });
+    const rpc = await waitFor(async () => pendingRpc);
+    const release = await apiJson(`/api/tasks/${taskId}/release-lock`, { method: 'POST' });
+    expect(release.status).toBe(200);
+    const [expired] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
+    expect(expired).toMatchObject({ status: 'denied', decisionNote: '已失效（宿主机会话已释放）' });
+    const [releasedTask] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+    expect(releasedTask?.status).toBe('review');
+    hostWs.send(JSON.stringify({
+      ...createWSFrame('session.response', { ok: false, error: 'Host RPC timed out' }),
+      id: rpc.id,
+    }));
+    expect(await decision).toMatchObject({ status: 409, data: { code: 'session_inactive' } });
+    const [afterTimeout] = await db.select().from(approvals).where(eq(approvals.id, approvalId));
+    expect(afterTimeout).toEqual(expired);
+
     hostWs.close();
   });
 
@@ -797,38 +833,78 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
     const macHost = await pairHost('MAC-BOUND-HOST');
     const winHost = await pairHost('WIN-OTHER-HOST');
 
-    const projRes = await apiJson<{ id: string; hostId: string }>('/api/projects', {
-      method: 'POST',
-      body: {
-        hostId: macHost.hostId,
-        name: 'CC-AGENT',
-        repoPath: '/Users/gordon/githome/CC-AGENT',
-      },
+    const macWs = new WebSocket(`${server.wsUrl}/ws/host`, {
+      headers: { authorization: `Bearer ${macHost.deviceToken}` },
     });
-    expect(projRes.status).toBe(201);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        macWs.once('open', () => {
+          macWs.send(
+            JSON.stringify(
+              createWSFrame('host.hello', {
+                name: 'MAC-BOUND-HOST',
+                os: 'darwin',
+                arch: 'arm64',
+                version: '0.4.38',
+                lastSeq: 0,
+                capabilities: ['git.worktree.verify'],
+                clis: [],
+              }),
+            ),
+          );
+        });
+        macWs.on('message', (raw) => {
+          const frame = JSON.parse(String(raw)) as WSFrame;
+          if (frame.type === 'cloud.welcome') {
+            resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            macWs.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
+          }
+        });
+        macWs.once('error', reject);
+      });
 
-    const mismatchRes = await apiJson<{ error: string }>('/api/tasks', {
-      method: 'POST',
-      body: {
-        projectId: projRes.data.id,
-        hostId: winHost.hostId,
-        title: '跨机器冲突会话',
-        description: '不应静默忽略 hostId',
-      },
-    });
-    expect(mismatchRes.status).toBe(400);
-    expect(mismatchRes.data.error).toContain('不能落盘到宿主机');
+      const projRes = await apiJson<{ id: string; hostId: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId: macHost.hostId,
+          name: 'CC-AGENT',
+          repoPath: '/Users/gordon/githome/CC-AGENT',
+        },
+      });
+      expect(projRes.status).toBe(201);
 
-    const matchRes = await apiJson<{ id: string; hostId: string; projectId: string }>('/api/tasks', {
-      method: 'POST',
-      body: {
-        projectId: projRes.data.id,
-        hostId: macHost.hostId,
-        title: '同机器正常会话',
-      },
-    });
-    expect(matchRes.status).toBe(201);
-    expect(matchRes.data.hostId).toBe(macHost.hostId);
-    expect(matchRes.data.projectId).toBe(projRes.data.id);
+      // Disconnect macHost before creating the offline-queued matchRes task below.
+      macWs.close();
+      await waitFor(async () => (!server.hub.isHostOnline(macHost.hostId) ? true : null));
+
+      const mismatchRes = await apiJson<{ error: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId: projRes.data.id,
+          hostId: winHost.hostId,
+          title: '跨机器冲突会话',
+          description: '不应静默忽略 hostId',
+        },
+      });
+      expect(mismatchRes.status).toBe(400);
+      expect(mismatchRes.data.error).toContain('不能落盘到宿主机');
+
+      const matchRes = await apiJson<{ id: string; hostId: string; projectId: string }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId: projRes.data.id,
+          hostId: macHost.hostId,
+          title: '同机器正常会话',
+        },
+      });
+      expect(matchRes.status).toBe(201);
+      expect(matchRes.data.hostId).toBe(macHost.hostId);
+      expect(matchRes.data.projectId).toBe(projRes.data.id);
+    } finally {
+      macWs.close();
+    }
   });
 });

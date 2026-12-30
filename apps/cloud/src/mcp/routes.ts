@@ -8,8 +8,7 @@ import type { AppDb } from '../db/index.js';
 import { hosts } from '../db/schema.js';
 import { STANDARD_ROLES } from '../teams/routes.js';
 import {
-  DEFAULT_HANDOFF_DISPOSAL_POLICY,
-  DEFAULT_HANDOFF_MAX_ROUNDS,
+  validatePlanGraph,
   HANDOFF_DISPOSAL_POLICIES,
   MCP_TOOL_DEFINITIONS,
   type McpOrchestrationService,
@@ -30,23 +29,26 @@ const planStepSchema = z.object({
   status: z.enum(['pending', 'dispatched', 'completed', 'failed']).optional(),
 });
 
-const updatePlanSchema = z.object({
+const planVersionSchema = z.object({ expectedUpdatedAt: z.string().datetime() });
+
+const updatePlanSchema = planVersionSchema.extend({
   steps: z.array(planStepSchema).min(1),
 });
 
-const rejectPlanSchema = z.object({
+const rejectPlanSchema = planVersionSchema.extend({
   feedbackNote: z.string().min(1).max(4000),
 });
 
 export const handoffContractInputSchema = z.object({
+  retryContractId: z.string().min(1).max(120).optional(),
   reviewerTaskId: z.string().max(120).nullable().optional(),
   reviewerHarness: z.enum(HARNESS_KINDS).optional(),
   reviewerModel: z.string().max(120).optional(),
   summary: z.string().max(20_000).optional(),
   criteria: z.string().max(10_000).optional(),
-  disposalPolicy: z.enum(HANDOFF_DISPOSAL_POLICIES).default(DEFAULT_HANDOFF_DISPOSAL_POLICY),
+  disposalPolicy: z.enum(HANDOFF_DISPOSAL_POLICIES).optional(),
   deployCommand: z.string().max(1000).nullable().optional(),
-  maxRounds: z.number().int().min(1).max(20).default(DEFAULT_HANDOFF_MAX_ROUNDS),
+  maxRounds: z.number().int().min(1).max(20).optional(),
   triggerMode: z.enum(['immediate', 'on_turn_settle']).default('on_turn_settle'),
 });
 
@@ -187,26 +189,30 @@ export function mountPlanRoutes(router: Hono<AuthEnv>, mcpService: McpOrchestrat
       return c.json({ error: 'Invalid plan steps payload', details: parsed.error.flatten() }, 400);
     }
     try {
-      const updated = await mcpService.updatePlan(id, parsed.data.steps, auth.user.username);
-      return c.json({ ok: true, id: updated.plan.id, status: updated.plan.status, steps: updated.steps });
+      validatePlanGraph(parsed.data.steps);
+      const updated = await mcpService.updatePlan(id, parsed.data.steps, parsed.data.expectedUpdatedAt, auth.user.username);
+      return c.json({ ok: true, updatedAt: updated.plan.updatedAt.toISOString(), id: updated.plan.id, status: updated.plan.status, steps: updated.steps });
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 400);
+      return c.json({ error: (err as Error).message }, (err as Error).message.startsWith('PLAN_CONFLICT') ? 409 : 400);
     }
   });
 
   router.post('/:id/plan/approve', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
+    const parsed = planVersionSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'expectedUpdatedAt is required' }, 400);
     try {
       const res = await mcpService.approvePlan(
         id,
+        parsed.data.expectedUpdatedAt,
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),
       );
       return c.json(res);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 400);
+      return c.json({ error: (err as Error).message }, (err as Error).message.startsWith('PLAN_CONFLICT') ? 409 : 400);
     }
   });
 
@@ -221,13 +227,14 @@ export function mountPlanRoutes(router: Hono<AuthEnv>, mcpService: McpOrchestrat
       const res = await mcpService.rejectPlan(
         id,
         parsed.data.feedbackNote,
+        parsed.data.expectedUpdatedAt,
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),
       );
       return c.json(res);
     } catch (err) {
-      return c.json({ error: (err as Error).message }, 400);
+      return c.json({ error: (err as Error).message }, (err as Error).message.startsWith('PLAN_CONFLICT') ? 409 : 400);
     }
   });
 
@@ -248,13 +255,14 @@ export function mountPlanRoutes(router: Hono<AuthEnv>, mcpService: McpOrchestrat
     try {
       const res = await mcpService.requestTaskAcceptance({
         sourceTaskId: id,
+        retryContractId: parsed.data.retryContractId,
         reviewerTaskId: parsed.data.reviewerTaskId ?? undefined,
         reviewerHarness: parsed.data.reviewerHarness,
         reviewerModel: parsed.data.reviewerModel,
         summary: parsed.data.summary,
         criteria: parsed.data.criteria,
         disposalPolicy: parsed.data.disposalPolicy,
-        deployCommand: parsed.data.deployCommand ?? undefined,
+        deployCommand: parsed.data.deployCommand,
         maxRounds: parsed.data.maxRounds,
         triggerMode: parsed.data.triggerMode,
         actor: auth.user.username,

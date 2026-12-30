@@ -58,10 +58,12 @@ import { AssistantMessageActions, UserMessageActions } from './timeline/MessageA
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
 import { SelectionToolbar } from './timeline/SelectionToolbar';
 import {
+  ApprovalReadback,
   classifyApprovalResolution,
   ErrorRecoveryCard,
   ProposedPlanCard,
   QuestionCard,
+  safeQuestionReceipt,
   TodoCard,
   TurnRollupCard,
   type ErrorQuickFallbackOption,
@@ -74,6 +76,8 @@ import {
   extractMarkdownQuestions,
   extractQuestionsFromApproval,
   extractStructuredTool,
+  inheritQuestionSensitivity,
+  maskQuestionAnswer,
   parseCodexQuestionReplyDisplay,
   type InteractiveQuestionItem,
 } from './timeline/structuredTools';
@@ -183,7 +187,7 @@ export type TimelineBlock =
   | {
       type: 'approval';
       id: string;
-      approval: TaskDetailResponse['approvals'][number];
+      approval: ApprovalItem;
       timestamp?: string;
     }
   | {
@@ -209,6 +213,7 @@ export type TimelineBlock =
       type: 'question';
       id: string;
       callId?: string;
+      sessionId?: string | null;
       questions: InteractiveQuestionItem[];
       questionDelivery?: 'blocking' | 'async';
       resolvedAnswers?: ToolQuestionAnswerItem[];
@@ -447,16 +452,27 @@ const STANDARD_ROLE_LABELS: Record<string, string> = {
   supervisor: '监督者',
 };
 
+function approvalQuestionCallId(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const input = raw as Record<string, unknown>;
+  for (const id of [input.itemId, input.callId, input.toolUseId, input.toolUseID, input.tool_use_id]) {
+    if (typeof id === 'string' && id) return id;
+  }
+  return approvalQuestionCallId(input.params ?? input.toolCall ?? input.input);
+}
+
 /**
  * Normalizes imported/external preview messages + live task events into semantic blocks.
  */
 export function buildTimelineBlocks(params: {
   importedHistory?: ExternalPreviewMessage[];
   liveEvents?: TaskDetailResponse['events'];
+  eventGaps?: TaskDetailResponse['eventGaps'];
   sessions?: TaskDetailResponse['sessions'];
   activeTaskRole?: string | null;
+  isRunning?: boolean;
   channelNameById?: ReadonlyMap<string, string>;
-  approvals?: TaskDetailResponse['approvals'];
+  approvals?: ApprovalItem[];
   switches?: TaskDetailResponse['switches'];
   checkpoints?: ThreadCheckpointItem[];
   harness: HarnessKind;
@@ -464,9 +480,78 @@ export function buildTimelineBlocks(params: {
   showHistoryDivider?: boolean;
 }): TimelineBlock[] {
   const raw: RawTimelineEntry[] = [];
+
+  function displayQuestionReply(text: string, indexByCallId: Map<string, number>, sessionId?: string | null): string {
+    const reply = parseCodexQuestionReplyDisplay(text);
+    if (!reply) return text;
+
+    // Apply the same mask to the receipt and user message, including imported history.
+    const answers = reply.answers.map((answer) => {
+      const callId = extractAsyncCallIdFromQuestionItemId(answer.questionItemId);
+      const targetIndex = callId ? indexByCallId.get(sessionId === undefined ? callId : JSON.stringify([sessionId, callId])) : undefined;
+      let target = targetIndex !== undefined ? raw[targetIndex] : undefined;
+      if (target?.type !== 'question') {
+        let byLabel: RawTimelineEntry | undefined;
+        for (let i = raw.length - 1; i >= 0; i--) {
+          const entry = raw[i];
+          if (entry?.type !== 'question' || (sessionId != null && entry.sessionId !== sessionId)) continue;
+          if ((callId && entry.callId === callId) ||
+              (answer.questionItemId && entry.questions.some((q) => q.id === answer.questionItemId))) {
+            target = entry;
+            break;
+          }
+          if (!byLabel && !callId && answer.question && entry.questions.some(
+            (q) => q.question === answer.question && (!answer.questionItemId || !q.id),
+          )) {
+            byLabel = entry;
+          }
+        }
+        target ??= byLabel;
+      }
+      if (target?.type !== 'question') {
+        // A resumed session can display an earlier reply without owning that question's receipt.
+        for (const entry of raw) {
+          if (entry.type !== 'question') continue;
+          if ((callId && entry.callId === callId) || entry.questions.some((q) =>
+            (answer.questionItemId && q.id === answer.questionItemId) || q.question === answer.question,
+          )) {
+            const safe = maskQuestionAnswer(entry.questions, answer);
+            if (safe.isSecret) return safe;
+          }
+        }
+        return maskQuestionAnswer([], answer);
+      }
+      const safe = maskQuestionAnswer(target.questions, answer);
+      const merged = target.resolvedAnswers ?? [];
+      const duplicate = merged.some((item) => safe.questionItemId
+        ? item.questionItemId === safe.questionItemId
+        : item.question === safe.question && item.answer === safe.answer);
+      if (!duplicate) target.resolvedAnswers = [...merged, safe];
+      return safe;
+    });
+    return answers.length === 1
+      ? `已回答提问：${answers[0]!.answer}`
+      : `已回答提问：\n${answers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
+  }
   const exactUsageTokensByUserId = new Map<string, number>();
   const streamDecodeByUserId = new Map<string, { decodeTokens: number; decodeMs: number }>();
   const sessionById = new Map((params.sessions ?? []).map((s) => [s.id, s]));
+  const explicitPhaseByBlockId = new Set<string>();
+  const streamMetaByBlockId = new Map<
+    string,
+    { sessionId: string | null; itemId: string | null; phase: string | null; coalesced: boolean }
+  >();
+
+  const isolateSupervisor = (params.activeTaskRole ?? null) !== 'supervisor';
+  const supervisorSessions = (params.sessions ?? []).filter((s) => s.role === 'supervisor');
+  const excludedSupervisorSessionIds = isolateSupervisor
+    ? new Set(supervisorSessions.map((s) => s.id))
+    : new Set<string>();
+  const latestSupervisorSession = supervisorSessions[supervisorSessions.length - 1];
+  const keepFailedSupervisorSessionId =
+    isolateSupervisor && latestSupervisorSession && latestSupervisorSession.status === 'failed'
+      ? latestSupervisorSession.id
+      : null;
 
   const appendExternal = (msgs: ExternalPreviewMessage[], prefix: string) => {
     const extToolIndexByCallId = new Map<string, number>();
@@ -534,17 +619,16 @@ export function buildTimelineBlocks(params: {
             callId && extStructuredIndexByCallId.has(callId)
               ? raw[extStructuredIndexByCallId.get(callId)!]
               : undefined;
-          const prevAnswers = prevEntry?.type === 'question' ? prevEntry.resolvedAnswers : undefined;
+          const previous = prevEntry?.type === 'question' ? prevEntry : undefined;
+          const questions = inheritQuestionSensitivity(structuredExt.questions, previous?.questions);
+          const answers = structuredExt.resolvedAnswers ?? previous?.resolvedAnswers;
           const nextEntry: RawTimelineEntry = {
             type: 'question',
             id: `${prefix}-q-${stableKey}`,
             callId,
-            questions: structuredExt.questions,
+            questions,
             questionDelivery: structuredExt.questionDelivery,
-            resolvedAnswers:
-              structuredExt.resolvedAnswers && structuredExt.resolvedAnswers.length > 0
-                ? structuredExt.resolvedAnswers
-                : prevAnswers,
+            resolvedAnswers: answers?.map((answer) => maskQuestionAnswer(questions, answer)),
             source: 'native',
             timestamp: m.timestamp,
           };
@@ -657,68 +741,7 @@ export function buildTimelineBlocks(params: {
       const delegated = extractClientCodexDelegation(m.text);
       let finalText = delegated ? delegated.formatted : m.text;
       if (m.role === 'user' && finalText) {
-        const parsedReply = parseCodexQuestionReplyDisplay(finalText);
-        if (parsedReply) {
-          const maskedAnswers: ToolQuestionAnswerItem[] = parsedReply.answers.map((a) => ({ ...a }));
-          const applyToQuestionEntry = (entry: Extract<RawTimelineEntry, { type: 'question' }>, subset: ToolQuestionAnswerItem[]) => {
-            const normalized = subset.map((ans) => {
-              const matchedQ = entry.questions.find(
-                (q) =>
-                  (ans.questionItemId && q.id === ans.questionItemId) ||
-                  (ans.question && q.question === ans.question),
-              );
-              if (matchedQ?.isSecret) {
-                ans.answer = '••••••';
-                ans.isSecret = true;
-              }
-              return { ...ans };
-            });
-            const merged = [...(entry.resolvedAnswers ?? [])];
-            for (const item of normalized) {
-              if (
-                !merged.some(
-                  (x) =>
-                    (item.questionItemId && x.questionItemId === item.questionItemId) ||
-                    (item.question && x.question === item.question && x.answer === item.answer),
-                )
-              ) {
-                merged.push(item);
-              }
-            }
-            entry.resolvedAnswers = merged;
-          };
-          let matchedAny = false;
-          for (const cid of parsedReply.callIds) {
-            const qIdx = extStructuredIndexByCallId.get(cid);
-            const target = qIdx !== undefined ? raw[qIdx] : undefined;
-            if (target?.type === 'question') {
-              const sub = maskedAnswers.filter(
-                (a) => !a.questionItemId || extractAsyncCallIdFromQuestionItemId(a.questionItemId) === cid,
-              );
-              applyToQuestionEntry(target, sub.length > 0 ? sub : maskedAnswers);
-              matchedAny = true;
-            }
-          }
-          if (!matchedAny) {
-            for (let ri = raw.length - 1; ri >= 0; ri--) {
-              const cand = raw[ri];
-              if (cand?.type !== 'question') continue;
-              if (cand.resolvedAnswers && cand.resolvedAnswers.length > 0) continue;
-              if (
-                maskedAnswers.some(
-                  (a) => a.question && cand.questions.some((q) => q.question === a.question),
-                )
-              ) {
-                applyToQuestionEntry(cand, maskedAnswers);
-                break;
-              }
-            }
-          }
-          finalText =
-            maskedAnswers.length === 1
-              ? `已回答提问：${maskedAnswers[0]!.answer}`
-              : `已回答提问：\n${maskedAnswers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
-        }
+        finalText = displayQuestionReply(finalText, extStructuredIndexByCallId);
       }
       if (m.role === 'user' && finalText) {
         const legacyHandoff = parseLegacySyntheticHandoffUserText(finalText);
@@ -739,13 +762,22 @@ export function buildTimelineBlocks(params: {
         }
       }
       const isDelegated = Boolean(delegated) || /^\s*>\s*\*\*主控委托任务\*\*/.test(finalText);
+      const extPhase =
+        m.role !== 'user' && (m.phase === 'commentary' || m.phase === 'final_answer')
+          ? m.phase
+          : undefined;
+      const extBlockId = `${prefix}-m-${stableKey}`;
+      if (extPhase) {
+        explicitPhaseByBlockId.add(extBlockId);
+      }
       raw.push({
         type: 'message',
-        id: `${prefix}-m-${stableKey}`,
+        id: extBlockId,
         role: m.role === 'user' ? 'user' : 'assistant',
         text: finalText,
         timestamp: m.timestamp,
         harness: m.role === 'assistant' ? params.harness : undefined,
+        ...(extPhase ? { phase: extPhase } : {}),
         isDelegated,
         images: m.images,
       });
@@ -765,12 +797,47 @@ export function buildTimelineBlocks(params: {
 
   if (params.liveEvents && params.liveEvents.length > 0) {
     const orderedEvents = sortEventsChronologically(params.liveEvents);
+    const gapByBeforeEventId = new Map(
+      (params.eventGaps ?? []).map((g) => [g.beforeEventId, g]),
+    );
+    const emittedGapIds = new Set<string>();
     const toolIndexByCallId = new Map<string, number>();
     const structuredIndexByCallId = new Map<string, number>();
     let currentTurnUserId = '__pre_user__';
 
     for (const ev of orderedEvents) {
+      const pendingGap = gapByBeforeEventId.get(ev.id);
+      if (pendingGap && !emittedGapIds.has(pendingGap.id)) {
+        emittedGapIds.add(pendingGap.id);
+        raw.push({
+          type: 'divider',
+          id: pendingGap.id,
+          label: '此处省略了中间历史消息',
+          gapKey: pendingGap.id,
+          canLoadGap: true,
+          timestamp: ev.createdAt,
+        });
+      }
       const p = (ev.payload ?? {}) as Record<string, unknown>;
+      if (ev.sessionId && excludedSupervisorSessionIds.has(ev.sessionId)) {
+        const keepFailedErr =
+          ev.eventType === 'error' &&
+          ev.sessionId === keepFailedSupervisorSessionId &&
+          p.willRetry !== true &&
+          p.will_retry !== true;
+        if (!keepFailedErr) {
+          continue;
+        }
+      }
+      if (
+        isolateSupervisor &&
+        ev.eventType === 'message' &&
+        p.role === 'user' &&
+        typeof p.text === 'string' &&
+        isSupervisorWakeText(p.text)
+      ) {
+        continue;
+      }
       if (ev.eventType === 'message') {
         const role = p.role === 'user' ? 'user' : 'assistant';
         if (role === 'user') {
@@ -778,72 +845,7 @@ export function buildTimelineBlocks(params: {
         }
         let text = String(p.text ?? '');
         if (role === 'user' && text) {
-          const parsedReply = parseCodexQuestionReplyDisplay(text);
-          if (parsedReply) {
-            const maskedAnswers: ToolQuestionAnswerItem[] = parsedReply.answers.map((a) => ({ ...a }));
-            const applyToQuestionEntry = (
-              entry: Extract<RawTimelineEntry, { type: 'question' }>,
-              subset: ToolQuestionAnswerItem[],
-            ) => {
-              const normalized = subset.map((ans) => {
-                const matchedQ = entry.questions.find(
-                  (q) =>
-                    (ans.questionItemId && q.id === ans.questionItemId) ||
-                    (ans.question && q.question === ans.question),
-                );
-                if (matchedQ?.isSecret) {
-                  ans.answer = '••••••';
-                  ans.isSecret = true;
-                }
-                return { ...ans };
-              });
-              const merged = [...(entry.resolvedAnswers ?? [])];
-              for (const item of normalized) {
-                if (
-                  !merged.some(
-                    (x) =>
-                      (item.questionItemId && x.questionItemId === item.questionItemId) ||
-                      (item.question && x.question === item.question && x.answer === item.answer),
-                  )
-                ) {
-                  merged.push(item);
-                }
-              }
-              entry.resolvedAnswers = merged;
-            };
-            let matchedAny = false;
-            for (const cid of parsedReply.callIds) {
-              const qIdx = structuredIndexByCallId.get(cid);
-              const target = qIdx !== undefined ? raw[qIdx] : undefined;
-              if (target?.type === 'question') {
-                const sub = maskedAnswers.filter(
-                  (a) => !a.questionItemId || extractAsyncCallIdFromQuestionItemId(a.questionItemId) === cid,
-                );
-                applyToQuestionEntry(target, sub.length > 0 ? sub : maskedAnswers);
-                matchedAny = true;
-              }
-            }
-            if (!matchedAny) {
-              for (let ri = raw.length - 1; ri >= 0; ri--) {
-                const cand = raw[ri];
-                if (cand?.type !== 'question') continue;
-                if (cand.resolvedAnswers && cand.resolvedAnswers.length > 0) continue;
-                const callIdMatch =
-                  Boolean(cand.callId) && parsedReply.callIds.includes(cand.callId!);
-                const textMatch = maskedAnswers.some(
-                  (a) => a.question && cand.questions.some((q) => q.question === a.question),
-                );
-                if (callIdMatch || textMatch) {
-                  applyToQuestionEntry(cand, maskedAnswers);
-                  break;
-                }
-              }
-            }
-            text =
-              maskedAnswers.length === 1
-                ? `已回答提问：${maskedAnswers[0]!.answer}`
-                : `已回答提问：\n${maskedAnswers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
-          }
+          text = displayQuestionReply(text, structuredIndexByCallId, ev.sessionId);
         }
         if (role === 'user' && text) {
           const legacyHandoff = parseLegacySyntheticHandoffUserText(text);
@@ -892,18 +894,50 @@ export function buildTimelineBlocks(params: {
           p.crossSession && typeof p.crossSession === 'object'
             ? (p.crossSession as CrossSessionEventMeta)
             : undefined;
+        const explicitPhase =
+          role === 'assistant' && (p.phase === 'commentary' || p.phase === 'final_answer')
+            ? p.phase
+            : undefined;
+        const nextItemId =
+          typeof p.itemId === 'string' && p.itemId.trim() ? p.itemId.trim() : null;
+        const nextPhase = explicitPhase ?? null;
+        const isCoalescedWire = p.coalesced === true;
+        const evSessionId = ev.sessionId ?? null;
         const last = raw[raw.length - 1];
-        if (
+        const lastMeta =
+          last && last.type === 'message' ? streamMetaByBlockId.get(last.id) : undefined;
+        const canMergeLiveDelta =
           role === 'assistant' &&
-          p.delta &&
-          last &&
-          last.type === 'message' &&
-          last.role === 'assistant' &&
-          !crossMeta
-        ) {
+          Boolean(p.delta) &&
+          !isCoalescedWire &&
+          Boolean(last && last.type === 'message' && last.role === 'assistant' && !last.crossSession) &&
+          !crossMeta &&
+          Boolean(lastMeta && !lastMeta.coalesced) &&
+          lastMeta!.sessionId === evSessionId &&
+          (!lastMeta!.itemId || !nextItemId || lastMeta!.itemId === nextItemId) &&
+          (!lastMeta!.phase || !nextPhase || lastMeta!.phase === nextPhase);
+
+        if (canMergeLiveDelta && last && last.type === 'message') {
           last.text += text;
           if (ev.createdAt) last.timestamp = ev.createdAt;
+          if (explicitPhase && !last.phase) {
+            last.phase = explicitPhase;
+            explicitPhaseByBlockId.add(last.id);
+          }
+          if (lastMeta) {
+            if (nextItemId && !lastMeta.itemId) lastMeta.itemId = nextItemId;
+            if (nextPhase && !lastMeta.phase) lastMeta.phase = nextPhase;
+          }
         } else {
+          if (explicitPhase) {
+            explicitPhaseByBlockId.add(ev.id);
+          }
+          streamMetaByBlockId.set(ev.id, {
+            sessionId: evSessionId,
+            itemId: nextItemId,
+            phase: nextPhase,
+            coalesced: isCoalescedWire,
+          });
           raw.push({
             type: 'message',
             id: ev.id,
@@ -912,6 +946,7 @@ export function buildTimelineBlocks(params: {
             timestamp: ev.createdAt,
             harness: role === 'assistant' ? params.harness : undefined,
             model: role === 'assistant' ? params.model : undefined,
+            ...(explicitPhase ? { phase: explicitPhase } : {}),
             isSteer: role === 'user' ? Boolean(p.steer) : undefined,
             ...(crossMeta ? { crossSession: crossMeta } : {}),
             chips: role === 'user' && Array.isArray(p.chips) ? (p.chips as ComposerChipItem[]) : undefined,
@@ -970,7 +1005,8 @@ export function buildTimelineBlocks(params: {
           ...(structured.deletions !== undefined ? { deletions: structured.deletions } : {}),
         };
 
-        // Dedicated structured interactive cards (`todo`, `question`, `plan`), deduped by callId
+        const callKey = norm.callId ? JSON.stringify([ev.sessionId, norm.callId]) : undefined;
+        // Call IDs are scoped to their originating session.
         if (structured.kind === 'todo' && structured.todos) {
           const nextEntry: RawTimelineEntry = {
             type: 'todo',
@@ -979,42 +1015,42 @@ export function buildTimelineBlocks(params: {
             todos: structured.todos,
             timestamp: ev.createdAt,
           };
-          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
-            const idx = structuredIndexByCallId.get(norm.callId)!;
+          if (callKey && structuredIndexByCallId.has(callKey)) {
+            const idx = structuredIndexByCallId.get(callKey)!;
             raw[idx] = nextEntry;
           } else {
             const nextIdx = raw.length;
             raw.push(nextEntry);
-            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+            if (callKey) structuredIndexByCallId.set(callKey, nextIdx);
           }
           continue;
         }
         if (structured.kind === 'question' && structured.questions) {
           const prevEntry =
-            norm.callId && structuredIndexByCallId.has(norm.callId)
-              ? raw[structuredIndexByCallId.get(norm.callId)!]
+            callKey && structuredIndexByCallId.has(callKey)
+              ? raw[structuredIndexByCallId.get(callKey)!]
               : undefined;
-          const prevAnswers = prevEntry?.type === 'question' ? prevEntry.resolvedAnswers : undefined;
+          const previous = prevEntry?.type === 'question' ? prevEntry : undefined;
+          const questions = inheritQuestionSensitivity(structured.questions, previous?.questions);
+          const answers = structured.resolvedAnswers ?? previous?.resolvedAnswers;
           const nextEntry: RawTimelineEntry = {
             type: 'question',
-            id: `q-${ev.id}`,
+            id: previous?.id ?? `q-${ev.id}`,
             callId: norm.callId,
-            questions: structured.questions,
-            questionDelivery: structured.questionDelivery,
-            resolvedAnswers:
-              structured.resolvedAnswers && structured.resolvedAnswers.length > 0
-                ? structured.resolvedAnswers
-                : prevAnswers,
+            sessionId: ev.sessionId,
+            questions,
+            questionDelivery: structured.questionDelivery ?? previous?.questionDelivery,
+            resolvedAnswers: answers?.map((answer) => maskQuestionAnswer(questions, answer)),
             source: 'native',
             timestamp: ev.createdAt,
           };
-          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
-            const idx = structuredIndexByCallId.get(norm.callId)!;
+          if (callKey && structuredIndexByCallId.has(callKey)) {
+            const idx = structuredIndexByCallId.get(callKey)!;
             raw[idx] = nextEntry;
           } else {
             const nextIdx = raw.length;
             raw.push(nextEntry);
-            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+            if (callKey) structuredIndexByCallId.set(callKey, nextIdx);
           }
           continue;
         }
@@ -1026,19 +1062,19 @@ export function buildTimelineBlocks(params: {
             planMarkdown: structured.planMarkdown,
             timestamp: ev.createdAt,
           };
-          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
-            const idx = structuredIndexByCallId.get(norm.callId)!;
+          if (callKey && structuredIndexByCallId.has(callKey)) {
+            const idx = structuredIndexByCallId.get(callKey)!;
             raw[idx] = nextEntry;
           } else {
             const nextIdx = raw.length;
             raw.push(nextEntry);
-            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+            if (callKey) structuredIndexByCallId.set(callKey, nextIdx);
           }
           continue;
         }
 
         // If an earlier event with the same callId already created a structured card, skip noisy raw result
-        if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
+        if (callKey && structuredIndexByCallId.has(callKey)) {
           continue;
         }
 
@@ -1254,9 +1290,15 @@ export function buildTimelineBlocks(params: {
   if (Array.isArray(params.approvals)) {
     for (const ap of params.approvals) {
       const ts = Date.parse(ap.requestedAt);
+      const questions = ap.decisionNote && ap.status === 'allowed'
+        ? extractQuestionsFromApproval(ap.rawInputJson)
+        : null;
+      const approval = questions
+        ? { ...ap, decisionNote: safeQuestionReceipt(ap.decisionNote, questions) }
+        : ap;
       auxEntries.push({
         ts: Number.isFinite(ts) ? ts : Number.MAX_SAFE_INTEGER,
-        entry: { type: 'approval', id: `ap-${ap.id}`, approval: ap, timestamp: ap.requestedAt },
+        entry: { type: 'approval', id: `ap-${ap.id}`, approval, timestamp: ap.requestedAt },
       });
     }
   }
@@ -1402,23 +1444,49 @@ export function buildTimelineBlocks(params: {
       return `${formatTpsNumber(rate)} tok/s`;
     };
 
-    if (assistantMsgs.length === 1) {
-      const only = assistantMsgs[0]!;
-      only.phase = 'final_answer';
-      const dur = formatDurationBetween(turnUserMsg?.timestamp, only.timestamp);
-      if (dur) only.turnDuration = dur;
-      const tpsStr = computeSliceTurnTps(only);
-      if (tpsStr) only.turnTps = tpsStr;
-    } else if (assistantMsgs.length > 1) {
-      for (let ai = 0; ai < assistantMsgs.length - 1; ai++) {
-        assistantMsgs[ai]!.phase = 'commentary';
-      }
+    if (assistantMsgs.length > 0) {
+      const isActiveRunningTurn = Boolean(params.isRunning) && turnEnd === dedupedRaw.length;
       const lastAsst = assistantMsgs[assistantMsgs.length - 1]!;
-      lastAsst.phase = 'final_answer';
-      const dur = formatDurationBetween(turnUserMsg?.timestamp, lastAsst.timestamp);
-      if (dur) lastAsst.turnDuration = dur;
-      const tpsStr = computeSliceTurnTps(lastAsst);
-      if (tpsStr) lastAsst.turnTps = tpsStr;
+      const lastAsstSliceIdx = slice.lastIndexOf(lastAsst);
+      const hasTrailingErrorOrInterrupt =
+        lastAsstSliceIdx >= 0 &&
+        slice.slice(lastAsstSliceIdx + 1).some(
+          (e) =>
+            e.type === 'error' ||
+            (e.type === 'divider' && e.id.startsWith('host-int-')),
+        );
+      const hasTrailingToolsWhileRunning =
+        isActiveRunningTurn &&
+        lastAsstSliceIdx >= 0 &&
+        slice.slice(lastAsstSliceIdx + 1).some((e) => e.type === 'tool_raw');
+
+      for (let ai = 0; ai < assistantMsgs.length; ai++) {
+        const msg = assistantMsgs[ai]!;
+        if (explicitPhaseByBlockId.has(msg.id) && msg.phase) {
+          continue;
+        }
+        if (ai < assistantMsgs.length - 1) {
+          msg.phase = 'commentary';
+        } else if (hasTrailingErrorOrInterrupt || hasTrailingToolsWhileRunning) {
+          msg.phase = 'commentary';
+        } else {
+          msg.phase = 'final_answer';
+        }
+      }
+
+      let finalDeliverable: Extract<TimelineBlock, { type: 'message' }> | null = null;
+      for (let ai = assistantMsgs.length - 1; ai >= 0; ai--) {
+        if (assistantMsgs[ai]!.phase === 'final_answer') {
+          finalDeliverable = assistantMsgs[ai]!;
+          break;
+        }
+      }
+      if (finalDeliverable) {
+        const dur = formatDurationBetween(turnUserMsg?.timestamp, finalDeliverable.timestamp);
+        if (dur) finalDeliverable.turnDuration = dur;
+        const tpsStr = computeSliceTurnTps(finalDeliverable);
+        if (tpsStr) finalDeliverable.turnTps = tpsStr;
+      }
     }
 
     for (const asst of assistantMsgs) {
@@ -1442,17 +1510,27 @@ export function buildTimelineBlocks(params: {
       };
     }
 
-    const hasApprovalQuestion = slice.some(
-      (e) =>
-        e.type === 'approval' &&
-        (e.approval.category === 'user_question' ||
-          Boolean(extractQuestionsFromApproval(e.approval.rawInputJson))),
-    );
-    const hasAnyNativeQuestion =
-      hasApprovalQuestion || slice.some((e) => e.type === 'question');
+    const approvalQuestions = slice.flatMap((entry) => {
+      if (entry.type !== 'approval') return [];
+      const questions = extractQuestionsFromApproval(entry.approval.rawInputJson);
+      return entry.approval.category === 'user_question' || questions
+        ? [{ sessionId: entry.approval.sessionId, callId: approvalQuestionCallId(entry.approval.rawInputJson), questions }]
+        : [];
+    });
+    const hasAnyNativeQuestion = approvalQuestions.length > 0 || slice.some((e) => e.type === 'question');
 
     for (const entry of slice) {
-      if (hasApprovalQuestion && entry.type === 'question') {
+      if (entry.type === 'question' && approvalQuestions.some((approval) => {
+        if (approval.sessionId !== entry.sessionId) return false;
+        if (approval.callId && entry.callId) return approval.callId === entry.callId;
+        if (entry.questionDelivery === 'async' || approval.questions?.length !== entry.questions.length) return false;
+        return approval.questions.every((question, i) => {
+          const native = entry.questions[i]!;
+          return (!question.id || !native.id || question.id === native.id) &&
+            question.question === native.question &&
+            JSON.stringify(question.options.map((o) => o.label)) === JSON.stringify(native.options.map((o) => o.label));
+        });
+      })) {
         continue;
       }
       enrichedRaw.push(entry);
@@ -1490,10 +1568,41 @@ export function filterTimelineBlocks(
 ): TimelineBlock[] {
   if (mode === 'showAll') return blocks;
 
+  // In `hideAll` (精简视图), determine which user turns already have a `final_answer`
+  // so intermediate `commentary` blurbs fold away cleanly while active turns with only
+  // commentary stay visible until a final answer arrives.
+  const turnFinalAnswerIds = new Set<string>();
+  if (mode === 'hideAll') {
+    let ts = 0;
+    while (ts < blocks.length) {
+      let te = ts + 1;
+      while (te < blocks.length) {
+        const nb = blocks[te]!;
+        if (nb.type === 'message' && nb.role === 'user') break;
+        te++;
+      }
+      const turnSlice = blocks.slice(ts, te);
+      const hasFinal = turnSlice.some(
+        (x) => x.type === 'message' && x.role === 'assistant' && x.phase === 'final_answer',
+      );
+      if (hasFinal) {
+        for (const x of turnSlice) {
+          if (x.type === 'message' && x.role === 'assistant' && x.phase === 'commentary') {
+            turnFinalAnswerIds.add(x.id);
+          }
+        }
+      }
+      ts = te;
+    }
+  }
+
   const out: TimelineBlock[] = [];
   for (const b of blocks) {
     if (b.type === 'message') {
       if (mode === 'zen' && b.role === 'assistant' && b.phase === 'commentary') {
+        continue;
+      }
+      if (mode === 'hideAll' && turnFinalAnswerIds.has(b.id)) {
         continue;
       }
       out.push(b);
@@ -1511,7 +1620,7 @@ export function filterTimelineBlocks(
       continue;
     }
     if (b.type === 'approval') {
-      if (b.approval.status === 'pending' || mode !== 'zen') {
+      if (b.approval.status === 'pending' || b.approval.readbackPending || mode !== 'zen') {
         out.push(b);
       }
       continue;
@@ -1619,7 +1728,8 @@ function ToolStepRow({
     Boolean(meta?.command) ||
     (meta?.category !== 'wait' && meta?.category !== 'collab' && /^[\x20-\x7E…]+$/.test(summary));
   const detailSeq = meta?.detailEventSeq ?? item.eventSeq;
-  const needsLazyFetch = Boolean(isExpanded && meta?.outputOmitted && taskId && detailSeq !== undefined && !lazyDetail);
+  // Never auto-fetch 256 KiB lazy tool outputs on `forceExpand` (Cmd+F); only fetch on explicit user click (`expanded`)
+  const needsLazyFetch = Boolean(expanded && meta?.outputOmitted && taskId && detailSeq !== undefined && !lazyDetail);
 
   // Lazy-fetch full tool output on expand with a 200ms delayed spinner (no flicker)
   useEffect(() => {
@@ -1649,9 +1759,9 @@ function ToolStepRow({
     };
   }, [needsLazyFetch, taskId, detailSeq, lazyRetrySeq]);
 
-  // Subscribe to 100ms-coalesced side-channel stdout/stderr while expanded & running (capped at 256 KiB tail)
+  // Subscribe to 100ms-coalesced side-channel stdout/stderr while explicitly expanded & running (capped at 256 KiB tail)
   useEffect(() => {
-    if (!isExpanded || !isRunning || !ws || !taskId || !meta?.callId) return;
+    if (!expanded || !isRunning || !ws || !taskId || !meta?.callId) return;
     const MAX_LIVE_CHARS = 256 * 1024;
     const unsub = ws.subscribeCommandOutput(taskId, meta.callId, (delta) => {
       if (!delta.chunk) return;
@@ -2095,7 +2205,6 @@ function SemanticToolGroup({
               isRunning={isRunning}
               onOpenFilePath={onOpenFilePath}
               onToggleExpand={onToggleExpand}
-              forceExpand={forceExpand}
             />
           ))}
         </div>
@@ -2552,7 +2661,6 @@ function WorkSpanGroup({
               isRunning={isRunning}
               onOpenFilePath={onOpenFilePath}
               onToggleExpand={onToggleExpand}
-              forceExpand={forceExpand}
             />
           ))}
           {unit.resolvedApprovals.map((apBlock) => (
@@ -2746,6 +2854,158 @@ function summarizeGoalContinue(text: string): string {
   return firstLine.replace(/^\[GOAL_CONTINUE[^\]]*\]\s*/i, '').trim() || '目标模式自动续跑';
 }
 
+export function classifySystemFoldedUserBlock(
+  text: string,
+): { tagLabel: string; summary: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (isGoalContinueText(trimmed) || /^\s*\[GOAL_MODE_CONTRACT\b/i.test(trimmed)) {
+    return {
+      tagLabel: '🎯 目标自治续跑',
+      summary: summarizeGoalContinue(trimmed),
+    };
+  }
+  if (isSupervisorWakeText(trimmed)) {
+    return {
+      tagLabel: '督导巡检唤醒',
+      summary: summarizeSupervisorWake(trimmed),
+    };
+  }
+  if (/^\s*\[SUBTASK_(?:EVENT|RESULT)\]/i.test(trimmed)) {
+    const titles = Array.from(trimmed.matchAll(/\btitle="([^"]+)"/g)).map((m) => m[1]!.trim());
+    const statusMatch = trimmed.match(/\bstatus=([a-z0-9_-]+)/i);
+    const statusLabel = statusMatch?.[1] === 'failed' ? '执行失败' : '已完成';
+    if (titles.length > 1) {
+      return {
+        tagLabel: '子任务完工回执',
+        summary: `${titles.length} 个子任务状态更新（${titles[0]} 等）`,
+      };
+    }
+    if (titles.length === 1) {
+      return {
+        tagLabel: '子任务完工回执',
+        summary: `「${titles[0]}」${statusLabel}`,
+      };
+    }
+    const cleanFirst = trimmed
+      .replace(/^\s*\[SUBTASK_(?:EVENT|RESULT)\]\s*/i, '')
+      .split(/\r?\n/)[0]
+      ?.trim();
+    return {
+      tagLabel: '子任务完工回执',
+      summary: cleanFirst ? (cleanFirst.length > 72 ? `${cleanFirst.slice(0, 72)}…` : cleanFirst) : '子任务状态已回传',
+    };
+  }
+  if (/^\s*\[PLAN_APPROVED\]/i.test(trimmed)) {
+    const line = trimmed.replace(/^\s*\[PLAN_APPROVED\]\s*/i, '').split(/\r?\n/)[0]?.trim();
+    return {
+      tagLabel: '执行计划已确认',
+      summary: line ? (line.length > 72 ? `${line.slice(0, 72)}…` : line) : '已确认计划并派发子任务',
+    };
+  }
+  if (/^\s*\[SUPERVISOR_REQUEST_CHANGES\]/i.test(trimmed)) {
+    const line = trimmed.replace(/^\s*\[SUPERVISOR_REQUEST_CHANGES\]\s*/i, '').split(/\r?\n/).find((l) => l.trim())?.trim();
+    return {
+      tagLabel: '督导纠偏建议',
+      summary: line ? (line.length > 72 ? `${line.slice(0, 72)}…` : line) : '查看督导纠偏详情',
+    };
+  }
+  if (
+    /^\s*(?:\[(?:TEAM_ORCHESTRATOR|WORKFLOW_[A-Z0-9_]+|系统自动续接|云端|人工确认回执)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>)/i.test(
+      trimmed,
+    )
+  ) {
+    const line = trimmed
+      .replace(/^\s*(?:\[[^\]]+\]|【[^】]+】|<SYSTEM_MESSAGE>)\s*/i, '')
+      .split(/\r?\n/)
+      .find((l) => l.trim())
+      ?.trim();
+    return {
+      tagLabel: '系统自动调度',
+      summary: line ? (line.length > 72 ? `${line.slice(0, 72)}…` : line) : '系统后台触发指令',
+    };
+  }
+  return null;
+}
+
+const CROSS_SESSION_ENVELOPE_HEAD_RE =
+  /^\[(?:CROSS_SESSION_MESSAGE|ACCEPTANCE_REQUEST|ACCEPTANCE_CHANGES_REQUESTED|ACCEPTANCE_APPROVED_AND_DISPOSED)\b[^\]]*\]\s*$/i;
+
+export function hasCrossSessionEnvelopeHeader(rawText: string): boolean {
+  const firstLine = (rawText ?? '').trimStart().split(/\r?\n/, 1)[0]?.trim() ?? '';
+  return CROSS_SESSION_ENVELOPE_HEAD_RE.test(firstLine);
+}
+
+export function unwrapCrossSessionDisplayBody(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+  const lines = trimmed.split(/\r?\n/);
+  let idx = 0;
+  if (CROSS_SESSION_ENVELOPE_HEAD_RE.test(lines[0]!.trim())) {
+    idx++;
+    while (idx < lines.length) {
+      const ln = lines[idx]!.trim();
+      if (
+        ln.startsWith('- **发件会话**:') ||
+        ln.startsWith('- **发件分支 / 目录**:') ||
+        ln.startsWith('- **发件会话当前变更**:') ||
+        ln.startsWith('- **回信方式**:')
+      ) {
+        idx++;
+        continue;
+      }
+      if (ln === '') {
+        idx++;
+        break;
+      }
+      break;
+    }
+  }
+  let rest = lines.slice(idx).join('\n').trim();
+  // Strip verbose MCP acceptance protocol instructions appended to `[ACCEPTANCE_REQUEST]` & `[ACCEPTANCE_CHANGES_REQUESTED]`
+  const sopIdx = rest.indexOf('## 你的验收与处置操作规程');
+  if (sopIdx > 0) {
+    rest = rest.slice(0, sopIdx).trim();
+  }
+  rest = rest
+    .replace(
+      /\n+请逐项修复上述问题并在本地运行测试验证。修复完成并结束本回合后[\s\S]*?request_task_acceptance[\s\S]*$/,
+      '',
+    )
+    .trim();
+  return rest || trimmed;
+}
+
+export function extractEmbeddedCodexImageTags(rawText: string): {
+  cleanText: string;
+  imagePaths: string[];
+} {
+  if (!rawText || !/<image\b/i.test(rawText)) {
+    return { cleanText: rawText, imagePaths: [] };
+  }
+  const imagePaths: string[] = [];
+  const seen = new Set<string>();
+  const withExtracted = rawText.replace(
+    /<image\b([^>]*)>[\s\S]*?<\/image>|<image\b([^>]*)\/?>/gi,
+    (_full, attrs1?: string, attrs2?: string) => {
+      const attrs = attrs1 ?? attrs2 ?? '';
+      const pathMatch = attrs.match(/\bpath=(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+      const p = (pathMatch?.[1] ?? pathMatch?.[2] ?? pathMatch?.[3] ?? '').trim();
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        imagePaths.push(p);
+      }
+      return ' ';
+    },
+  );
+  const cleanText = withExtracted
+    .replace(/<\/image>/gi, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { cleanText, imagePaths };
+}
+
 function summarizeSupervisorWake(text: string): string {
   const noteMatch = text.match(/\bnote="([^"]+)"/);
   if (noteMatch?.[1]) return noteMatch[1];
@@ -2830,6 +3090,63 @@ function DelegatedUserBlock({
   );
 }
 
+function CollapsibleCommentaryBody({
+  blockId,
+  text,
+  forceExpand,
+  onOpenFilePath,
+  onZoomImage,
+  resolveLocalImageUrl,
+  onRunCommandInTerminal,
+  onToggleExpand,
+}: {
+  blockId: string;
+  text: string;
+  forceExpand: boolean;
+  onOpenFilePath: (filePath: string, line?: number) => void;
+  onZoomImage: (src: string, alt?: string, filePath?: string) => void;
+  resolveLocalImageUrl?: (filePath: string) => string | null;
+  onRunCommandInTerminal?: (command: string) => void;
+  onToggleExpand?: () => void;
+}) {
+  const lineCount = text.split('\n').length;
+  const shouldFold = text.length > 260 || lineCount > 4;
+  const [expanded, setExpanded] = useState(false);
+  const isCollapsed = shouldFold && !expanded && !forceExpand;
+
+  return (
+    <div className="v3-commentary-body-wrap">
+      <div
+        data-msg-body={blockId}
+        className={isCollapsed ? 'v3-commentary-collapsed' : undefined}
+      >
+        <MarkdownContent
+          text={text}
+          onOpenFilePath={onOpenFilePath}
+          onZoomImage={onZoomImage}
+          resolveLocalImageUrl={resolveLocalImageUrl}
+          onRunCommandInTerminal={onRunCommandInTerminal}
+        />
+      </div>
+      {shouldFold && !forceExpand && (
+        <div className="v3-commentary-fold-bar">
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleExpand?.();
+              setExpanded((v) => !v);
+            }}
+          >
+            {expanded ? '收起过程说明' : '展开过程说明'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CollapsibleUserBody({
   blockId,
   text,
@@ -2892,9 +3209,11 @@ function CollapsibleUserBody({
 
 const LOAD_MORE_TOP_THRESHOLD_PX = 160;
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+const HISTORY_LOADING_DELAY_MS = 150;
 
 export interface ConversationTimelineProps {
   blocks: TimelineBlock[];
+  turnIndex?: TaskDetailResponse['turnIndex'];
   viewMode: TimelineViewMode;
   threadKey?: string;
   positions?: Map<string, TimelinePosition>;
@@ -2918,6 +3237,7 @@ export interface ConversationTimelineProps {
   onLoadHistoryGap?: (key: string) => Promise<boolean>;
   onRefreshHistory?: () => void;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onRefreshApproval?: (id: string, taskId: string) => Promise<void>;
   onAllowAndUpgradeFullAuto?: (approval: ApprovalItem) => Promise<void>;
   canUpgradeToFullAuto?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
@@ -2948,6 +3268,8 @@ export interface ConversationTimelineProps {
   onRunCommandInTerminal?: (command: string) => void;
   onJumpToBlock?: (blockId: string) => void;
   activeDockedQuestionBlockId?: string | null;
+  /** Question blocks the user explicitly skipped from the docked tray; rendered as skipped receipts. */
+  skippedQuestionBlockIds?: readonly string[];
   onFocusDockedQuestion?: () => void;
   findOpen?: boolean;
   onFindOpenChange?: (open: boolean) => void;
@@ -3046,6 +3368,7 @@ function CrossSessionBanner({
 
 export function ConversationTimeline({
   blocks,
+  turnIndex,
   viewMode,
   threadKey = 'default',
   positions,
@@ -3069,6 +3392,7 @@ export function ConversationTimeline({
   onLoadHistoryGap,
   onRefreshHistory,
   onDecideApproval,
+  onRefreshApproval,
   onAllowAndUpgradeFullAuto,
   canUpgradeToFullAuto = true,
   onOpenFilePath,
@@ -3090,6 +3414,7 @@ export function ConversationTimeline({
   onRunCommandInTerminal,
   onJumpToBlock,
   activeDockedQuestionBlockId = null,
+  skippedQuestionBlockIds = [],
   onFocusDockedQuestion,
   findOpen: controlledFindOpen,
   onFindOpenChange,
@@ -3111,7 +3436,16 @@ export function ConversationTimeline({
   const scrollRef = externalScrollRef ?? internalScrollRef;
   const innerRef = useRef<HTMLDivElement | null>(null);
   const suspendFollowRef = useRef(false);
+  const releaseFollowRafRef = useRef<number | null>(null);
   const loadLockRef = useRef<object | null>(null);
+  const [localHistoryLoad, setLocalHistoryLoad] = useState<{ threadKey: string; startedAt: number } | null>(null);
+  const historyLoad = localHistoryLoad?.threadKey === threadKey
+    ? localHistoryLoad
+    : loadingMoreHistory ? threadKey : null;
+  const [visibleHistoryLoad, setVisibleHistoryLoad] = useState<typeof historyLoad>(null);
+  const historyBusy = historyLoad !== null;
+  const showHistoryLoader = historyBusy && visibleHistoryLoad === historyLoad;
+  const retryHistoryGapRef = useRef<string | undefined>(undefined);
   const lastLoadDoneAtRef = useRef(0);
   const hasSettledThreadRef = useRef(false);
   const prependSnapshotRef = useRef<{
@@ -3134,6 +3468,10 @@ export function ConversationTimeline({
   );
   const visibleBlocksRef = useRef(visibleBlocks);
   visibleBlocksRef.current = visibleBlocks;
+  const skippedQuestionBlockIdSet = useMemo(
+    () => new Set(skippedQuestionBlockIds),
+    [skippedQuestionBlockIds],
+  );
 
   const firstBlockId = visibleBlocks[0]?.id ?? null;
   const lastBlock = visibleBlocks[visibleBlocks.length - 1];
@@ -3195,14 +3533,44 @@ export function ConversationTimeline({
     if (jumpMissTimerRef.current !== null) window.clearTimeout(jumpMissTimerRef.current);
     hasSettledThreadRef.current = false;
     prependSnapshotRef.current = null;
+    if (releaseFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(releaseFollowRafRef.current);
+      releaseFollowRafRef.current = null;
+    }
     suspendFollowRef.current = false;
     loadLockRef.current = null;
     lastLoadDoneAtRef.current = 0;
+    retryHistoryGapRef.current = undefined;
+    setLocalHistoryLoad(null);
     return () => {
       loadLockRef.current = null;
       prependSnapshotRef.current = null;
     };
   }, [threadKey]);
+
+  useEffect(() => {
+    if (historyLoad === null) {
+      setVisibleHistoryLoad(null);
+      return;
+    }
+    const elapsed = typeof historyLoad === 'object' ? Date.now() - historyLoad.startedAt : 0;
+    if (elapsed >= HISTORY_LOADING_DELAY_MS) {
+      setVisibleHistoryLoad(historyLoad);
+      return;
+    }
+    const timer = window.setTimeout(() => setVisibleHistoryLoad(historyLoad), HISTORY_LOADING_DELAY_MS - elapsed);
+    return () => window.clearTimeout(timer);
+  }, [historyLoad]);
+
+  useEffect(
+    () => () => {
+      if (releaseFollowRafRef.current !== null) {
+        window.cancelAnimationFrame(releaseFollowRafRef.current);
+        releaseFollowRafRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (loading || hasSettledThreadRef.current) return;
@@ -3223,6 +3591,8 @@ export function ConversationTimeline({
       }
       const request = {};
       loadLockRef.current = request;
+      retryHistoryGapRef.current = gapKey;
+      setLocalHistoryLoad({ threadKey, startedAt: Date.now() });
       suspendFollowRef.current = true;
       detachFollow();
 
@@ -3250,6 +3620,7 @@ export function ConversationTimeline({
       } finally {
         if (loadLockRef.current !== request) return;
         loadLockRef.current = null;
+        setLocalHistoryLoad(null);
         lastLoadDoneAtRef.current = Date.now();
         if (failedOrEmpty) {
           if (prependSnapshotRef.current === capturedSnap) {
@@ -3280,13 +3651,18 @@ export function ConversationTimeline({
     if (!snap) return;
     if (snap.threadKey !== threadKey) {
       prependSnapshotRef.current = null;
+      if (releaseFollowRafRef.current !== null) {
+        window.cancelAnimationFrame(releaseFollowRafRef.current);
+        releaseFollowRafRef.current = null;
+      }
       suspendFollowRef.current = false;
       return;
     }
     const curFirstId = visibleBlocks[0]?.id ?? null;
-    // A live tail arrival is not a page prepend. Keep the request's anchor until the head changes.
-    if (curFirstId === snap.prevFirstBlockId && (!snap.gapKey || loadingMoreHistory)) {
-      if (loadingMoreHistory && scrollRef.current) {
+    // A live tail arrival is not a page prepend. Keep the request's anchor until the head changes
+    // (or until an in-flight middle-gap fill finishes).
+    if (curFirstId === snap.prevFirstBlockId && (!snap.gapKey || historyBusy)) {
+      if (historyBusy && scrollRef.current) {
         restoreReadingAnchor(scrollRef.current, snap.anchor);
       }
       return;
@@ -3301,11 +3677,16 @@ export function ConversationTimeline({
         }
       }
     }
-    const frame = window.requestAnimationFrame(() => {
+    // Keep the release RAF outside React's effect cleanup: a streaming commit in the same frame
+    // re-runs this effect with snapshot already cleared and must not cancel the follow release.
+    if (releaseFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(releaseFollowRafRef.current);
+    }
+    releaseFollowRafRef.current = window.requestAnimationFrame(() => {
+      releaseFollowRafRef.current = null;
       if (!prependSnapshotRef.current) suspendFollowRef.current = false;
     });
-    return () => window.cancelAnimationFrame(frame);
-  }, [visibleBlocks, threadKey, scrollRef, loadingMoreHistory]);
+  }, [visibleBlocks, threadKey, scrollRef, historyBusy, showHistoryLoader]);
 
   // Trigger older history loading when user scrolls near top, or wheels/pulls up while already at top
   useEffect(() => {
@@ -3442,30 +3823,75 @@ export function ConversationTimeline({
   );
 
   const railItems = useMemo<MessageRailItem[]>(() => {
-    const list: MessageRailItem[] = [];
+    const isInternalUserText = (txt: string): boolean =>
+      isSupervisorWakeText(txt) ||
+      isGoalContinueText(txt) ||
+      /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|PLAN_APPROVED|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|WORKFLOW_[A-Z0-9_]+|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|人工确认回执|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>|<codex_delegation\b|>\s*\*\*主控委托任务\*\*)/i.test(
+        txt,
+      );
+
+    const loadedReplyByUserId = new Map<string, string | undefined>();
+    const loadedUserIds = new Set<string>();
+    const visibleRealUsers: Array<{
+      id: string;
+      preview: string;
+      replyPreview?: string;
+      timeLabel?: string;
+    }> = [];
+
     for (let i = 0; i < visibleBlocks.length; i++) {
       const b = visibleBlocks[i]!;
       if (b.type === 'message' && b.role === 'user') {
+        if (b.isDelegated || b.crossSession || isInternalUserText(b.text)) {
+          continue;
+        }
         let replyPreview: string | undefined;
         for (let j = i + 1; j < visibleBlocks.length; j++) {
           const nb = visibleBlocks[j]!;
-          if (nb.type === 'message' && nb.role === 'user') break;
+          if (nb.type === 'message' && nb.role === 'user' && !nb.isDelegated && !nb.crossSession && !isInternalUserText(nb.text)) {
+            break;
+          }
           if (nb.type === 'message' && nb.role === 'assistant' && nb.text.trim()) {
             replyPreview = stripMarkdownForPreview(nb.text).slice(0, 120);
           }
         }
+        loadedUserIds.add(b.id);
+        loadedReplyByUserId.set(b.id, replyPreview);
         const dayTime = formatDayAwareTime(b.timestamp);
-        list.push({
+        visibleRealUsers.push({
           id: b.id,
           preview: stripMarkdownForPreview(b.text) || '（附件消息）',
           replyPreview,
           timeLabel: dayTime?.short,
-          index: list.length,
         });
       }
     }
-    return list;
-  }, [visibleBlocks]);
+
+    if (turnIndex && turnIndex.length > 0) {
+      return turnIndex.map((t, idx) => {
+        const importedDomId = t.id.startsWith('hist-m-') ? t.id : `hist-m-${t.id}`;
+        const domId = t.source === 'imported' ? importedDomId : t.id;
+        const isLoaded = loadedUserIds.has(domId) || loadedUserIds.has(t.id);
+        const dayTime = formatDayAwareTime(t.timestamp);
+        return {
+          id: domId,
+          preview: stripMarkdownForPreview(t.preview || t.text) || '（附件消息）',
+          replyPreview: loadedReplyByUserId.get(domId) ?? loadedReplyByUserId.get(t.id),
+          timeLabel: dayTime?.short,
+          index: idx,
+          turnNumber: t.turnNumber,
+          isLoaded,
+        };
+      });
+    }
+
+    return visibleRealUsers.map((u, idx) => ({
+      ...u,
+      index: idx,
+      turnNumber: idx + 1,
+      isLoaded: true,
+    }));
+  }, [visibleBlocks, turnIndex]);
 
   const { latestReasoningText, lastUserMessageTs } = useMemo(() => {
     let lastReasoning: string | null = null;
@@ -3506,12 +3932,13 @@ export function ConversationTimeline({
       const b = visibleBlocks[i]!;
       if (b.type === 'message' && b.role === 'user') return null;
       if (b.type === 'question') {
+        if (skippedQuestionBlockIdSet.has(b.id)) continue;
         if (b.resolvedAnswers && b.resolvedAnswers.length > 0) return null;
         return b.id;
       }
     }
     return null;
-  }, [visibleBlocks, onSendDirect]);
+  }, [visibleBlocks, onSendDirect, skippedQuestionBlockIdSet]);
 
   const scrollBlockToTop = useCallback(
     (blockId: string) => {
@@ -3534,15 +3961,17 @@ export function ConversationTimeline({
         onOpenChange={setFindOpen}
         containerRef={innerRef}
         contentVersion={visibleBlocks.length}
+        taskId={taskId}
+        onJumpToServerHit={handleJumpInternal}
         canLoadEarlier={hasMoreHistory && Boolean(onLoadMoreHistory)}
         onLoadEarlier={() => void triggerLoadMore('button')}
-        loadingEarlier={loadingMoreHistory}
+        loadingEarlier={showHistoryLoader}
       />
 
       <div ref={scrollRef} className={`v3-timeline-scroll ${effectiveViewMode === 'zen' ? 'zen' : ''}`}>
         <div ref={innerRef} className="v3-timeline-inner">
           {!loading &&
-            (loadingMoreHistory ? (
+            (showHistoryLoader ? (
               <div className="v3-history-bar is-loading" role="status" aria-live="polite">
                 <span className="v3-spinner" />
                 <span>正在加载更早的历史消息…</span>
@@ -3550,11 +3979,12 @@ export function ConversationTimeline({
             ) : historyError ? (
               <div className="v3-history-bar is-error" role="alert">
                 <span>{historyError}</span>
-                {onLoadMoreHistory && (
+                {(retryHistoryGapRef.current ? onLoadHistoryGap : onLoadMoreHistory) && (
                   <button
                     type="button"
                     className="v3-history-btn"
-                    onClick={() => void triggerLoadMore('button')}
+                    disabled={historyBusy}
+                    onClick={() => void triggerLoadMore('button', retryHistoryGapRef.current)}
                   >
                     重试加载
                   </button>
@@ -3565,6 +3995,7 @@ export function ConversationTimeline({
                 <button
                   type="button"
                   className="v3-history-btn"
+                  disabled={historyBusy}
                   onClick={() => void triggerLoadMore('button')}
                 >
                   ↑ 加载更早的历史消息
@@ -3690,13 +4121,13 @@ export function ConversationTimeline({
                       <button
                         type="button"
                         className="v3-history-btn"
-                        disabled={loadingMoreHistory}
+                        disabled={historyBusy}
                         onClick={() => {
                           if (block.canLoadGap) void triggerLoadMore('button', block.gapKey);
                           else onRefreshHistory?.();
                         }}
                       >
-                        {loadingMoreHistory ? '加载中…' : block.canLoadGap ? '加载缺页' : '重新同步'}
+                        {showHistoryLoader ? '加载中…' : block.canLoadGap ? '加载缺页' : '重新同步'}
                       </button>
                     )}
                   </div>
@@ -3737,6 +4168,7 @@ export function ConversationTimeline({
 
               if (block.type === 'approval') {
                 const ap = block.approval;
+                const refreshApproval = onRefreshApproval ? () => onRefreshApproval(ap.id, ap.taskId) : undefined;
                 const apQuestions = extractQuestionsFromApproval(ap.rawInputJson);
                 if (apQuestions && apQuestions.length > 0) {
                   if (ap.status === 'pending' && block.id === activeDockedQuestionBlockId) {
@@ -3781,6 +4213,9 @@ export function ConversationTimeline({
                         }
                         stepped={apQuestions.length > 1}
                         resolvedNote={ap.decisionNote}
+                        approvalRequest
+                        readbackPending={ap.readbackPending}
+                        onRefreshApproval={refreshApproval}
                         forceExpand={findOpen}
                         onOpenFilePath={onOpenFilePath}
                         onSubmitStructured={
@@ -3808,6 +4243,7 @@ export function ConversationTimeline({
                         <ApprovalCard
                           approval={ap}
                           onDecide={onDecideApproval}
+                          onRefreshApproval={onRefreshApproval}
                           onAllowAndUpgradeFullAuto={onAllowAndUpgradeFullAuto}
                           canUpgradeToFullAuto={canUpgradeToFullAuto}
                         />
@@ -3827,6 +4263,7 @@ export function ConversationTimeline({
                       onToggleExpand={detachFollow}
                       forceExpand={findOpen}
                     />
+                    {ap.readbackPending && refreshApproval && <ApprovalReadback onRefresh={refreshApproval} />}
                   </div>
                 );
               }
@@ -3882,7 +4319,8 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'question') {
-                const isDocked = block.id === activeDockedQuestionBlockId;
+                const isSkipped = skippedQuestionBlockIdSet.has(block.id);
+                const isDocked = !isSkipped && block.id === activeDockedQuestionBlockId;
                 if (isDocked) {
                   const previewLabel = (
                     block.questions[0]?.header ||
@@ -3909,19 +4347,22 @@ export function ConversationTimeline({
                     </div>
                   );
                 }
-                const isActiveQuestion = block.id === interactiveQuestionBlockId;
+                const isActiveQuestion = !isSkipped && block.id === interactiveQuestionBlockId;
                 return (
                   <div data-block-id={block.id}>
                     <QuestionCard
                       questions={block.questions}
                       interactive={isActiveQuestion}
                       resolvedStatus={
-                        isActiveQuestion
-                          ? 'pending'
-                          : block.resolvedAnswers && block.resolvedAnswers.length > 0
-                            ? 'allowed'
-                            : 'expired'
+                        isSkipped
+                          ? 'denied'
+                          : isActiveQuestion
+                            ? 'pending'
+                            : block.resolvedAnswers && block.resolvedAnswers.length > 0
+                              ? 'allowed'
+                              : 'expired'
                       }
+                      resolvedNote={isSkipped ? '用户跳过提问' : undefined}
                       resolvedAnswers={block.resolvedAnswers}
                       disabledReason={
                         isRunning && isActiveQuestion && block.questionDelivery !== 'async'
@@ -3973,10 +4414,11 @@ export function ConversationTimeline({
               const dayTime = formatDayAwareTime(block.timestamp);
 
               if (block.role === 'user') {
-                const isWake = isSupervisorWakeText(block.text);
-                const isGoalCont = isGoalContinueText(block.text);
+                const systemFold = !block.crossSession
+                  ? classifySystemFoldedUserBlock(block.text)
+                  : null;
                 if (
-                  (block.isDelegated || isWake || isGoalCont) &&
+                  (block.isDelegated || systemFold !== null) &&
                   !block.crossSession &&
                   !block.chips?.length &&
                   !block.images?.length &&
@@ -3986,14 +4428,8 @@ export function ConversationTimeline({
                     <DelegatedUserBlock
                       blockId={block.id}
                       text={block.text}
-                      tagLabel={isGoalCont ? '🎯 目标自治续跑' : isWake ? '督导巡检唤醒' : '主控委托任务'}
-                      customSummary={
-                        isGoalCont
-                          ? summarizeGoalContinue(block.text)
-                          : isWake
-                            ? summarizeSupervisorWake(block.text)
-                            : undefined
-                      }
+                      tagLabel={systemFold?.tagLabel ?? '主控委托任务'}
+                      customSummary={systemFold?.summary}
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
@@ -4003,6 +4439,23 @@ export function ConversationTimeline({
                     />
                   );
                 }
+
+                const { cleanText: cleanedUserText, imagePaths: embeddedImgPaths } =
+                  extractEmbeddedCodexImageTags(block.text);
+                const displayUserText =
+                  block.crossSession || hasCrossSessionEnvelopeHeader(cleanedUserText)
+                    ? unwrapCrossSessionDisplayBody(cleanedUserText)
+                    : cleanedUserText;
+                const hasExplicitImages =
+                  (Array.isArray(block.images) && block.images.length > 0) ||
+                  (Array.isArray(block.attachments) && block.attachments.some((a) => Boolean(a.dataUrl)));
+                const resolvedEmbeddedImages = !hasExplicitImages
+                  ? embeddedImgPaths.map((p) => ({
+                      filePath: p,
+                      url: resolveLocalImageUrl ? resolveLocalImageUrl(p) : null,
+                      name: p.replace(/\\/g, '/').split('/').pop() || p,
+                    }))
+                  : [];
 
                 const userActionsRevealed = tappedActionBlockId === block.id;
                 return (
@@ -4119,10 +4572,10 @@ export function ConversationTimeline({
                       })}
                     </div>
                   )}
-                  {block.text && (
+                  {displayUserText && (
                     <CollapsibleUserBody
                       blockId={block.id}
-                      text={block.text}
+                      text={displayUserText}
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
@@ -4130,6 +4583,42 @@ export function ConversationTimeline({
                       onRunCommandInTerminal={onRunCommandInTerminal}
                       onToggleExpand={detachFollow}
                     />
+                  )}
+                  {resolvedEmbeddedImages.length > 0 && (
+                    <div className="cc-msg-images">
+                      {resolvedEmbeddedImages.map((em, ei) => {
+                        const imgKey = `${block.id}:emimg:${ei}`;
+                        return em.url && !brokenImgKeys[imgKey] ? (
+                          <button
+                            key={ei}
+                            type="button"
+                            className="cc-msg-img-card"
+                            onClick={() => onZoomImage(em.url!, em.name, em.filePath)}
+                            title={`点击放大查看：${em.name}`}
+                          >
+                            <img
+                              src={em.url}
+                              alt={em.name}
+                              onError={() =>
+                                setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))
+                              }
+                            />
+                            <span className="cc-msg-img-name mono">{em.name}</span>
+                          </button>
+                        ) : (
+                          <button
+                            key={ei}
+                            type="button"
+                            className="v3-msg-chip clickable mono"
+                            title={`查看图片文件：${em.filePath}`}
+                            onClick={() => onOpenFilePath(em.filePath)}
+                          >
+                            <PaperclipIcon size={12} />
+                            <span>{em.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
                     <div className="cc-msg-images">
@@ -4240,6 +4729,10 @@ export function ConversationTimeline({
               const isCommentary = block.phase === 'commentary';
               const isStreamingTail = isRunning && block.id === latestAssistantBlockId;
               const assistantActionsRevealed = tappedActionBlockId === block.id;
+              const displayAssistantText =
+                block.text && (block.crossSession || hasCrossSessionEnvelopeHeader(block.text))
+                  ? unwrapCrossSessionDisplayBody(block.text)
+                  : block.text;
 
               return (
                 <article
@@ -4261,7 +4754,7 @@ export function ConversationTimeline({
                       {block.model && <span className="mono">{block.model}</span>}
                     </div>
                   )}
-                  {block.text && (
+                  {displayAssistantText && (
                     <>
                       {!isCommentary && (
                         <div className="v3-msg-assistant-head">
@@ -4269,15 +4762,28 @@ export function ConversationTimeline({
                           {block.model && <span className="v3-msg-model">{block.model}</span>}
                         </div>
                       )}
-                      <div data-msg-body={block.id}>
-                        <MarkdownContent
-                          text={block.text}
+                      {isCommentary ? (
+                        <CollapsibleCommentaryBody
+                          blockId={block.id}
+                          text={displayAssistantText}
+                          forceExpand={findOpen}
                           onOpenFilePath={onOpenFilePath}
                           onZoomImage={onZoomImage}
                           resolveLocalImageUrl={resolveLocalImageUrl}
                           onRunCommandInTerminal={onRunCommandInTerminal}
+                          onToggleExpand={detachFollow}
                         />
-                      </div>
+                      ) : (
+                        <div data-msg-body={block.id}>
+                          <MarkdownContent
+                            text={displayAssistantText}
+                            onOpenFilePath={onOpenFilePath}
+                            onZoomImage={onZoomImage}
+                            resolveLocalImageUrl={resolveLocalImageUrl}
+                            onRunCommandInTerminal={onRunCommandInTerminal}
+                          />
+                        </div>
+                      )}
                     </>
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
@@ -4336,7 +4842,8 @@ export function ConversationTimeline({
 
               const slotRole =
                 block.type === 'message' && block.role === 'user'
-                  ? (block.isDelegated || isSupervisorWakeText(block.text) || isGoalContinueText(block.text)) &&
+                  ? (block.isDelegated ||
+                      (!block.crossSession && classifySystemFoldedUserBlock(block.text) !== null)) &&
                     !block.chips?.length &&
                     !block.images?.length &&
                     !block.attachments?.length

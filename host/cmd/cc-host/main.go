@@ -40,7 +40,7 @@ import (
 	"cc-agent/host/internal/transport"
 )
 
-const HostVersion = "0.4.37"
+const HostVersion = "0.4.40"
 
 var HostCapabilities = []string{
 	"models.catalog",
@@ -54,6 +54,7 @@ var HostCapabilities = []string{
 	"git.search_files",
 	"skills.catalog",
 	"session.steer",
+	"session.steer.native_only",
 	"git.checkpoints",
 	"worktree.config",
 	"git.branches",
@@ -265,12 +266,17 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 	var ptyMgr *hostpty.Manager
 	var adapterMgr *adapters.Manager
 	externalReadSem := make(chan struct{}, 3)
+	sendEvent := func(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any) {
+		if _, err := client.SendEvent(loopCtx, sessionID, taskID, eventType, payload); err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintf(os.Stderr, "[cc-host] failed to enqueue %s event: %s\n", eventType, redact.String(err.Error()))
+		}
+	}
 
 	adapterMgr = adapters.NewManager(
 		inhibitor,
 		func(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any) {
 			if client != nil {
-				_, _ = client.SendEvent(sessionID, taskID, eventType, payload)
+				sendEvent(sessionID, taskID, eventType, payload)
 			}
 		},
 		func(item protocol.QuotaSnapshotItem) {
@@ -661,7 +667,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 	})
 
 	// Emit startup status event into replay buffer (verified end-to-end via seq/ack_seq)
-	_, _ = client.SendEvent("", "", protocol.UnifiedEventTypeStatus, map[string]any{
+	sendEvent("", "", protocol.UnifiedEventTypeStatus, map[string]any{
 		"event":   "host_started",
 		"version": HostVersion,
 		"os":      runtime.GOOS,
@@ -677,11 +683,11 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 				n := 0
 				for {
 					select {
-					case <-ctx.Done():
+					case <-loopCtx.Done():
 						return
 					case <-ticker.C:
 						n++
-						_, _ = client.SendEvent("", "", protocol.UnifiedEventTypeStatus, map[string]any{
+						sendEvent("", "", protocol.UnifiedEventTypeStatus, map[string]any{
 							"event": "test_tick",
 							"tick":  n,
 						})
@@ -693,6 +699,7 @@ func runAgentLoop(ctx context.Context, cfg *config.HostConfig, cfgPath string) e
 
 	fmt.Printf("[cc-host] starting outbound WSS loop hostId=%s cloud=%s\n", cfg.HostID, cfg.CloudURL)
 	err := client.Run(loopCtx)
+	cancelLoop()
 	if errors.Is(err, transport.ErrTokenRevoked) {
 		fmt.Fprintln(os.Stderr, "[cc-host] device token revoked; exiting cleanly.")
 		return err
@@ -1005,6 +1012,15 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 			return
 		}
 		err := mgr.Steer(cmd)
+		if cmd.NativeOnly && err != nil {
+			outcome := "rejected"
+			if errors.Is(err, adapters.ErrNativeSteerUnconfirmed) {
+				outcome = "unconfirmed"
+			}
+			// An adapter may lose its acknowledgement even after the Host received the RPC.
+			sendResp(true, map[string]any{"steered": false, "outcome": outcome}, nil)
+			return
+		}
 		sendResp(err == nil, map[string]any{"steered": true}, err)
 
 	case protocol.WSFrameTypeSessionInterrupt:
@@ -1033,8 +1049,12 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 			sendResp(false, nil, err)
 			return
 		}
-		err := mgr.ResolveApproval(cmd)
-		sendResp(err == nil, map[string]any{"resolved": true}, err)
+		if err := mgr.ResolveApproval(cmd); err != nil {
+			// Never attach resolved:true alongside ok:false when the decision was not accepted.
+			sendResp(false, nil, err)
+			return
+		}
+		sendResp(true, map[string]any{"resolved": true}, nil)
 
 	case protocol.WSFrameTypeSessionSetModel:
 		var cmd protocol.SessionSetModelCommand

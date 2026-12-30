@@ -808,8 +808,8 @@ function runAcp(harness) {
         if (text.includes('[WORKFLOW_REVIEW]')) {
           const fixedExists = fs.existsSync(path.join(process.cwd(), 'workflow_fixed.txt'));
           const verdict = fixedExists
-            ? 'All findings addressed cleanly. VERDICT: PASS'
-            : 'Missing regression check. VERDICT: NEEDS_CHANGES';
+            ? 'All findings addressed cleanly.\nVERDICT: PASS'
+            : 'Missing regression check.\nVERDICT: NEEDS_CHANGES';
           finishPrompt(`${harness} review result: ${verdict}`);
           return;
         }
