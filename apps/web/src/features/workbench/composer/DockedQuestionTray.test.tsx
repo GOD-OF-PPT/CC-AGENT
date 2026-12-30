@@ -735,4 +735,201 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
     ]);
     expect(uBlock && uBlock.type === 'message' ? uBlock.text : '').toBe('已回答提问：确认继续');
   });
+
+  it('never overwrites hand-picked multi-select/custom answers when applying recommendations', async () => {
+    const onSubmit = vi.fn<
+      (payload: StructuredQuestionAnswerPayload, summary: string) => Promise<void>
+    >(async () => {});
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    act(() => {
+      root.render(
+        <QuestionCard
+          questions={[
+            {
+              id: 'q_scope',
+              header: '范围',
+              question: '选择范围',
+              multiSelect: true,
+              options: [{ label: 'A（推荐）' }, { label: 'B' }],
+            },
+            { id: 'q_note', header: '说明', question: '补充说明', options: [] },
+          ]}
+          interactive
+          onSubmitStructured={onSubmit}
+        />,
+      );
+    });
+    const options = () =>
+      Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+    const inputs = () =>
+      Array.from(container.querySelectorAll<HTMLInputElement>('.v3-question-other-input'));
+    const setVal = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const btn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes(label),
+      );
+
+    // Hand-pick B + custom text; fill the free-text question manually.
+    act(() => {
+      options()[1]!.click();
+    });
+    act(() => {
+      setVal(inputs()[0]!, '手选补充');
+      setVal(inputs()[1]!, '已填说明');
+    });
+    act(() => {
+      btn('一键选建议项')!.click();
+    });
+    expect(options()[0]!.checked).toBe(false);
+    expect(options()[1]!.checked).toBe(true);
+    expect(inputs()[0]!.value).toBe('手选补充');
+    expect(inputs()[1]!.value).toBe('已填说明');
+    expect(container.textContent).toContain('不会覆盖');
+    expect(btn('撤销填入')).toBeUndefined();
+
+    act(() => {
+      btn('提交回答')!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]![0].answersById.q_scope).toEqual(['B', '手选补充']);
+    expect(onSubmit.mock.calls[0]![0].answersById.q_note).toEqual(['已填说明']);
+    act(() => root.unmount());
+  });
+
+  it('fills only unanswered recommended questions and supports undo without clearing custom text', () => {
+    const onSubmit = vi.fn<
+      (payload: StructuredQuestionAnswerPayload, summary: string) => Promise<void>
+    >(async () => {});
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    act(() => {
+      root.render(
+        <QuestionCard
+          questions={[
+            {
+              id: 'q_scope',
+              header: '范围',
+              question: '选择范围',
+              options: [{ label: 'A（推荐）' }, { label: 'B' }],
+            },
+            { id: 'q_note', header: '说明', question: '补充说明', options: [] },
+          ]}
+          interactive
+          onSubmitStructured={onSubmit}
+        />,
+      );
+    });
+    const radios = () =>
+      Array.from(container.querySelectorAll<HTMLInputElement>('input[type="radio"]'));
+    const inputs = () =>
+      Array.from(container.querySelectorAll<HTMLInputElement>('.v3-question-other-input'));
+    const setVal = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const btn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes(label),
+      );
+
+    act(() => {
+      setVal(inputs()[1]!, '保留说明');
+    });
+    act(() => {
+      btn('一键选建议项')!.click();
+    });
+    expect(radios()[0]!.checked).toBe(true);
+    expect(inputs()[1]!.value).toBe('保留说明');
+    expect(container.textContent).toContain('已为 1 道未作答');
+    const undoBtn = btn('撤销填入');
+    expect(undoBtn).toBeTruthy();
+    act(() => {
+      undoBtn!.click();
+    });
+    expect(radios()[0]!.checked).toBe(false);
+    expect(inputs()[1]!.value).toBe('保留说明');
+    act(() => root.unmount());
+  });
+
+  it('shows Chinese inline validation when submitting blank or whitespace-only free-text answers via Enter or submit', async () => {
+    const onSubmit = vi.fn<
+      (payload: StructuredQuestionAnswerPayload, summary: string) => Promise<void>
+    >(async () => {});
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    act(() => {
+      root.render(
+        <QuestionCard
+          questions={[{ id: 'q_free', header: '补充', question: '请描述本次变更范围', options: [] }]}
+          interactive
+          onSubmitStructured={onSubmit}
+        />,
+      );
+    });
+    const input = () => container.querySelector<HTMLInputElement>('.v3-question-other-input')!;
+    const setVal = (value: string) => {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+          input(),
+          value,
+        );
+        input().dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    const key = (name: string) =>
+      new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true });
+    const btn = (label: string) =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+        b.textContent?.includes(label),
+      )!;
+
+    // Blank Enter: never silently swallowed; surfaces inline Chinese validation + focuses input.
+    const blankEnter = key('Enter');
+    act(() => {
+      input().dispatchEvent(blankEnter);
+    });
+    expect(blankEnter.defaultPrevented).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+    const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? '';
+    expect(alertText()).toContain('请填写回答内容');
+    expect(alertText()).toContain('空格');
+    expect(input().getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(input());
+
+    // Whitespace-only enter also validates and keeps the draft untouched.
+    setVal('   ');
+    act(() => {
+      input().dispatchEvent(key('Enter'));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(alertText()).toContain('请填写回答内容');
+    expect(input().value).toBe('   ');
+
+    // Clicking submit while blank surfaces the same inline validation instead of doing nothing.
+    setVal('');
+    act(() => {
+      btn('提交回答').click();
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(alertText()).toContain('不能为空');
+
+    // Valid text clears validation and submits via Enter.
+    setVal('完整回答');
+    act(() => {
+      input().dispatchEvent(key('Enter'));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]![0].answersById.q_free).toEqual(['完整回答']);
+    act(() => root.unmount());
+  });
 });

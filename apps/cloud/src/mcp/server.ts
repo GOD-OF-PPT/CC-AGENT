@@ -148,6 +148,7 @@ export type HandoffDisposalPolicy = (typeof HANDOFF_DISPOSAL_POLICIES)[number];
 
 export const DEFAULT_HANDOFF_DISPOSAL_POLICY: HandoffDisposalPolicy = 'merge_push_deploy';
 export const DEFAULT_HANDOFF_MAX_ROUNDS = 5;
+const MAX_SETTLE_DEDUP_KEYS = 512;
 
 const DISPOSAL_POLICY_PRIVILEGE: Record<HandoffDisposalPolicy, number> = {
   report_only: 0,
@@ -1167,6 +1168,16 @@ export class McpOrchestrationService {
   private learningService: LearningAndEvolutionService | null = null;
   private readonly settledSubtaskKeys = new Set<string>();
   private readonly settledHandoffKeys = new Set<string>();
+
+  private rememberSettledKey(set: Set<string>, key: string): void {
+    set.delete(key);
+    set.add(key);
+    while (set.size > MAX_SETTLE_DEDUP_KEYS) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
   private readonly activeVerdictContracts = new Set<string>();
   private readonly parentWakeChains = new Map<string, Promise<unknown>>();
 
@@ -1456,7 +1467,13 @@ export class McpOrchestrationService {
           }
         }
 
-        const tplId = typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined;
+        const explicitTplId =
+          typeof args.teamTemplateId === 'string' && args.teamTemplateId.trim()
+            ? args.teamTemplateId.trim()
+            : undefined;
+        const tplId =
+          explicitTplId ??
+          (selfTask?.teamTemplateId?.trim() ? selfTask.teamTemplateId.trim() : undefined);
         const [{ subscriptions, nativeCatalogs, enrichedCustomChannels, quotas }, tpl] = await Promise.all([
           this.readAgentCatalogs(targetHost, selfTask),
           this.deps.teamService.getTemplate(tplId),
@@ -4861,46 +4878,60 @@ export class McpOrchestrationService {
     const dedupKey = `${info.taskId}:${info.sessionId ?? 'none'}:${info.status}`;
     if (this.settledSubtaskKeys.has(dedupKey)) return;
     this.settledSubtaskKeys.add(dedupKey);
-
-    const { db } = this.deps;
-    const [child] = await db.select().from(tasks).where(eq(tasks.id, info.taskId)).limit(1);
-    if (!child || !child.parentTaskId) return;
-
-    const [parent] = await db.select().from(tasks).where(eq(tasks.id, child.parentTaskId)).limit(1);
-    if (!parent) return;
-
-    // 1. Update parent plan step & auto-dispatch newly unblocked dependent steps
-    const [plan] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, parent.id)).limit(1);
-    let newlyDispatched: string[] = [];
-    if (plan?.status === 'approved') {
-      const matched = await this.mutateApprovedSteps(plan.id, steps => {
-        const step = steps.find(st => st.subtaskId === child.id);
-        if (!step || step.status === 'completed' || step.status === 'failed') return;
-        delete step.reservedAt;
-        delete step.dispatchError;
-        step.status = info.status === 'failed' ? 'failed' : 'completed';
-        return true;
-      });
-      if (matched) this.deps.hub.broadcastToClients(createWSFrame('task.updated', {
-        taskId: parent.id, planStatus: plan.status, settledSubtaskId: child.id,
-      }));
-      if (matched && info.status === 'idle') {
-        newlyDispatched = (await this.dispatchReadySteps(plan, 'plan-dag-scheduler')).dispatched;
+    let confirmed = false;
+    try {
+      const { db } = this.deps;
+      const [child] = await db.select().from(tasks).where(eq(tasks.id, info.taskId)).limit(1);
+      if (!child || !child.parentTaskId) {
+        confirmed = true;
+        return;
       }
-    }
 
-    // 2. Statelessly wake parent Orchestrator via resume (FR-ORC-10, D39),
-    //    attaching the child's latest coalesced assistant reply so read-only subtasks
-    //    (which do not write `.agents/task/*.md` files) still hand back full findings.
-    const childSummary = await this.getLatestAssistantOutput(child.id, child.harness, 3000).catch(() => null);
-    const msg =
-      `[SUBTASK_EVENT] subtaskId=${child.id} role=${child.role ?? 'worker'} ` +
-      `status=${info.status === 'failed' ? 'failed' : 'completed'} title="${child.title}"` +
-      (newlyDispatched.length > 0 ? ` newlyDispatched=${newlyDispatched.join(',')}` : '') +
-      (childSummary ? `\n\n## 子任务最终回复摘要\n${childSummary}` : '');
-    const delivered = await this.wakeParentOrchestrator(parent, msg, 'subtask-wakeup').catch(() => null);
-    if (!delivered) {
-      await this.deps.sessionService.enqueueMessage(parent.id, msg, undefined, undefined, { forceQueued: true });
+      const [parent] = await db.select().from(tasks).where(eq(tasks.id, child.parentTaskId)).limit(1);
+      if (!parent) {
+        confirmed = true;
+        return;
+      }
+
+      // 1. Update parent plan step & auto-dispatch newly unblocked dependent steps
+      const [plan] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, parent.id)).limit(1);
+      let newlyDispatched: string[] = [];
+      if (plan?.status === 'approved') {
+        const matched = await this.mutateApprovedSteps(plan.id, steps => {
+          const step = steps.find(st => st.subtaskId === child.id);
+          if (!step || step.status === 'completed' || step.status === 'failed') return;
+          delete step.reservedAt;
+          delete step.dispatchError;
+          step.status = info.status === 'failed' ? 'failed' : 'completed';
+          return true;
+        });
+        if (matched) this.deps.hub.broadcastToClients?.(createWSFrame('task.updated', {
+          taskId: parent.id, planStatus: plan.status, settledSubtaskId: child.id,
+        }));
+        if (matched && info.status === 'idle') {
+          newlyDispatched = (await this.dispatchReadySteps(plan, 'plan-dag-scheduler')).dispatched;
+        }
+      }
+
+      // 2. Statelessly wake parent Orchestrator via resume (FR-ORC-10, D39),
+      //    attaching the child's latest coalesced assistant reply so read-only subtasks
+      //    (which do not write `.agents/task/*.md` files) still hand back full findings.
+      const childSummary = await this.getLatestAssistantOutput(child.id, child.harness, 3000).catch(() => null);
+      const msg =
+        `[SUBTASK_EVENT] subtaskId=${child.id} role=${child.role ?? 'worker'} ` +
+        `status=${info.status === 'failed' ? 'failed' : 'completed'} title="${child.title}"` +
+        (newlyDispatched.length > 0 ? ` newlyDispatched=${newlyDispatched.join(',')}` : '') +
+        (childSummary ? `\n\n## 子任务最终回复摘要\n${childSummary}` : '');
+      const delivered = await this.wakeParentOrchestrator(parent, msg, 'subtask-wakeup').catch(() => null);
+      if (!delivered && typeof this.deps.sessionService.enqueueMessage === 'function') {
+        await this.deps.sessionService
+          .enqueueMessage(parent.id, msg, undefined, undefined, { forceQueued: true })
+          .catch(() => {});
+      }
+      confirmed = true;
+    } finally {
+      if (confirmed) this.rememberSettledKey(this.settledSubtaskKeys, dedupKey);
+      else this.settledSubtaskKeys.delete(dedupKey);
     }
   }
 
@@ -5531,6 +5562,135 @@ export class McpOrchestrationService {
     };
   }
 
+  private async resolveAutoReviewerExecutor(
+    sourceTask: TaskRow,
+    roleResolved: Awaited<ReturnType<TeamService['resolveTemplateRole']>>,
+    opts: {
+      reviewerHarness?: HarnessKind;
+      reviewerChannelId?: string;
+      reviewerModel?: string;
+    },
+  ): Promise<{
+    harness: HarnessKind;
+    channelId: string | null;
+    model: string;
+    effort: string;
+  }> {
+    const explicitChannelId = opts.reviewerChannelId?.trim() || '';
+    const explicitHarness = opts.reviewerHarness;
+    const explicitModel = opts.reviewerModel?.trim() || '';
+
+    // Honor explicit reviewer overrides without silently substituting the team binding.
+    if (explicitChannelId) {
+      const chRef = await this.resolveChannelReference(explicitChannelId);
+      if (chRef.kind === 'channel') {
+        const isFactorySub = chRef.row.wireProtocol === 'factory_subscription';
+        const chosenHarness: HarnessKind = isFactorySub
+          ? 'droid'
+          : explicitHarness && SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(explicitHarness)
+            ? explicitHarness
+            : chRef.carrierHarness;
+        return {
+          harness: chosenHarness,
+          channelId: chRef.row.id,
+          model: explicitModel || chRef.defaultModel || 'default',
+          effort: chRef.defaultEffort || 'high',
+        };
+      }
+      const nativeHarness =
+        explicitHarness ??
+        (chRef.kind === 'native' ? chRef.nativeHarness : undefined) ??
+        roleResolved.harness;
+      const reqModel =
+        explicitModel ||
+        (nativeHarness === roleResolved.harness && !roleResolved.channelId
+          ? roleResolved.model
+          : '');
+      const reqEffort =
+        nativeHarness === roleResolved.harness ? roleResolved.effort : 'high';
+      const live =
+        nativeHarness === 'pty'
+          ? { model: reqModel || '', effort: reqEffort }
+          : await resolveLiveHarnessModel(
+              this.deps.db,
+              sourceTask.hostId,
+              nativeHarness,
+              reqModel,
+              reqEffort,
+            ).catch(() => ({ model: reqModel, effort: reqEffort }));
+      return {
+        harness: nativeHarness,
+        channelId: null,
+        model: live.model || reqModel || 'default',
+        effort: live.effort || reqEffort,
+      };
+    }
+
+    if (explicitHarness) {
+      const reqModel =
+        explicitModel ||
+        (explicitHarness === roleResolved.harness && !roleResolved.channelId
+          ? roleResolved.model
+          : '');
+      const reqEffort =
+        explicitHarness === roleResolved.harness ? roleResolved.effort : 'high';
+      if (explicitModel) {
+        // Explicit model selection is preserved verbatim; never substitute a catalog default silently.
+        return {
+          harness: explicitHarness,
+          channelId: null,
+          model: explicitModel,
+          effort: reqEffort,
+        };
+      }
+      const live =
+        explicitHarness === 'pty'
+          ? { model: reqModel || '', effort: reqEffort }
+          : await resolveLiveHarnessModel(
+              this.deps.db,
+              sourceTask.hostId,
+              explicitHarness,
+              reqModel,
+              reqEffort,
+            ).catch(() => ({ model: reqModel, effort: reqEffort }));
+      return {
+        harness: explicitHarness,
+        channelId: null,
+        model: live.model || reqModel || 'default',
+        effort: live.effort || reqEffort,
+      };
+    }
+
+    if (explicitModel) {
+      const inferred = await this.inferSubscriptionFromModel(
+        sourceTask.hostId,
+        explicitModel,
+      );
+      if (inferred) {
+        return {
+          harness: inferred.harness,
+          channelId: inferred.channelId,
+          model: inferred.model,
+          effort: inferred.effort,
+        };
+      }
+      // Keep the requested model verbatim instead of replacing it with a catalog default.
+      return {
+        harness: roleResolved.harness,
+        channelId: null,
+        model: explicitModel,
+        effort: roleResolved.effort || 'high',
+      };
+    }
+
+    return {
+      harness: roleResolved.harness,
+      channelId: roleResolved.channelId ?? null,
+      model: roleResolved.model,
+      effort: roleResolved.effort,
+    };
+  }
+
   private async resolveOrCreateReviewerTask(
     sourceTask: TaskRow,
     reviewerTaskIdArg: string | undefined,
@@ -5550,13 +5710,19 @@ export class McpOrchestrationService {
       return { reviewerTask: resolved, autoCreated: false };
     }
 
-    // Auto-create an independent cross-family reviewer session (User Policy #3: Allowed)
-    const picked = await this.pickCrossFamilyReviewerExecutor(
-      sourceTask,
-      opts.reviewerHarness,
-      opts.reviewerModel,
-      opts.reviewerChannelId,
+    // Auto-create an independent reviewer session bound to the source task's team reviewer role
+    // (or the default team's reviewer binding when the source has no team affiliation).
+    const templateRef = sourceTask.teamTemplateId?.trim() || null;
+    const template = templateRef
+      ? await this.deps.teamService.getTemplate(templateRef)
+      : await this.deps.teamService.getTemplate(null);
+    if (templateRef && !template) throw new TeamTemplateNotFoundError(templateRef);
+    const resolvedRole = await this.deps.teamService.resolveTemplateRole(
+      sourceTask.hostId,
+      template,
+      'reviewer',
     );
+    const picked = await this.resolveAutoReviewerExecutor(sourceTask, resolvedRole, opts);
     const created = await this.deps.taskService.createTask({
       projectId: sourceTask.projectId,
       title: `验收 · ${sourceTask.title.slice(0, 120)}`,
@@ -5567,16 +5733,26 @@ export class McpOrchestrationService {
       channelId: picked.channelId,
       model: picked.model,
       effort: picked.effort,
-      permissionLevel: sourceTask.permissionLevel === 'full_auto' ? 'full_auto' : 'auto_in_worktree',
+      permissionLevel: resolvedRole.permissionLevel,
       role: 'reviewer',
+      teamTemplateId: template?.id ?? null,
       autoStart: false,
+      queueAutoStart: true,
       source: 'auto_reviewer',
       sourceRefJson: {
         autoReviewerForTaskId: sourceTask.id,
         sourceHarness: sourceTask.harness,
+        reviewerRoleResolution: {
+          via: resolvedRole.via,
+          usedFallback: resolvedRole.usedFallback,
+          teamTemplateId: template?.id ?? null,
+        },
       },
       actor: opts.actor,
     });
+    if (created.id === sourceTask.id) {
+      throw new Error('验收会话不能与被验收的源会话相同（禁止自审自批）');
+    }
     return { reviewerTask: created, autoCreated: true };
   }
 
@@ -5675,7 +5851,13 @@ export class McpOrchestrationService {
 
     const hostOnline = this.deps.hub.isHostOnline(targetTask.hostId);
     const targetBusy = await this.deps.sessionService.isTaskActivelyBusy(targetTask.id);
-    const shouldQueue = opts.deliveryMode === 'queue' || !hostOnline || targetBusy;
+    const targetDispatching = this.deps.taskService.isTaskDispatching(targetTask.id);
+    const targetWorkspaceReady =
+      Boolean(targetTask.worktreePath?.trim()) &&
+      targetTask.status !== 'queued' &&
+      !targetDispatching;
+    const shouldQueue =
+      opts.deliveryMode === 'queue' || !hostOnline || !targetWorkspaceReady || targetBusy;
 
     await db.insert(sessionMessages).values({
       id: messageId,
@@ -5693,7 +5875,7 @@ export class McpOrchestrationService {
       deliveryStatus: 'sending',
     });
 
-    if (opts.deliveryMode !== 'queue' && hostOnline && targetBusy) {
+    if (opts.deliveryMode !== 'queue' && hostOnline && targetWorkspaceReady && targetBusy) {
       const latestTargetSes = await this.deps.sessionService.getLatestSession(targetTask.id);
       if (
         latestTargetSes &&
@@ -5767,7 +5949,8 @@ export class McpOrchestrationService {
           (meta.crossSession as CrossSessionMessageMeta | undefined)?.messageId === messageId);
         if (persisted) return persisted.id;
         await db.update(sessionMessages).set({ deliveryStatus: 'failed' })
-          .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.deliveryStatus, 'sending')));
+          .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.deliveryStatus, 'sending')))
+          .catch(() => {});
         throw err;
       });
       await opts.onAccepted?.(messageId);
@@ -5787,7 +5970,17 @@ export class McpOrchestrationService {
           kind,
           roundNo,
           queueItemId,
-          reason: !hostOnline ? 'host_offline' : targetBusy ? 'target_busy' : 'explicit_queue',
+          reason: !hostOnline
+            ? 'host_offline'
+            : !targetWorkspaceReady
+              ? targetDispatching
+                ? 'target_dispatching'
+                : targetTask.status === 'queued'
+                  ? 'target_queued'
+                  : 'target_workspace_not_ready'
+              : targetBusy
+                ? 'target_busy'
+                : 'explicit_queue',
         },
       }).catch(() => {});
 
@@ -5798,6 +5991,30 @@ export class McpOrchestrationService {
           messageId,
         }),
       );
+
+      // Close the narrow race where the target finished worktree dispatch between our
+      // initial readiness check and enqueueMessage (missing onTaskDispatched's drain).
+      if (
+        opts.deliveryMode !== 'queue' &&
+        !targetWorkspaceReady &&
+        this.deps.hub.isHostOnline(targetTask.hostId) &&
+        !this.deps.taskService.isTaskDispatching(targetTask.id)
+      ) {
+        const [freshTarget] = await db
+          .select({ status: tasks.status, worktreePath: tasks.worktreePath })
+          .from(tasks)
+          .where(eq(tasks.id, targetTask.id))
+          .limit(1);
+        if (
+          freshTarget?.worktreePath?.trim() &&
+          freshTarget.status !== 'queued' &&
+          !(await this.deps.sessionService.isTaskActivelyBusy(targetTask.id).catch(() => true))
+        ) {
+          void this.deps.sessionService
+            .drainNextQueuedItem(targetTask.id, 'system:queued_acceptance')
+            .catch(() => {});
+        }
+      }
 
       return {
         ok: true,
@@ -5824,7 +6041,8 @@ export class McpOrchestrationService {
       crossMeta,
     ).catch(async err => {
       await db.update(sessionMessages).set({ deliveryStatus: 'failed' })
-        .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.deliveryStatus, 'sending')));
+        .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.deliveryStatus, 'sending')))
+        .catch(() => {});
       throw err;
     });
     await opts.onAccepted?.(messageId);
@@ -6375,18 +6593,24 @@ export class McpOrchestrationService {
       db.select().from(tasks).where(eq(tasks.id, contract.sourceTaskId)).limit(1),
       db.select().from(tasks).where(eq(tasks.id, contract.reviewerTaskId)).limit(1),
     ]);
-    if (!sourceTask || !reviewerTask) return;
+    if (!sourceTask || !reviewerTask) {
+      this.rememberSettledKey(this.settledHandoffKeys, roundSessionKey);
+      return;
+    }
 
-    await this.dispatchAcceptanceRound(
-      contract,
-      sourceTask,
-      reviewerTask,
-      undefined,
-      'handoff-turn-settled',
-      info.sessionId ?? null,
-    ).catch(() => {
+    try {
+      await this.dispatchAcceptanceRound(
+        contract,
+        sourceTask,
+        reviewerTask,
+        undefined,
+        'handoff-turn-settled',
+        info.sessionId ?? null,
+      );
+      this.rememberSettledKey(this.settledHandoffKeys, roundSessionKey);
+    } catch {
       this.settledHandoffKeys.delete(roundSessionKey);
-    });
+    }
   }
 
   async submitAcceptanceVerdict(opts: {

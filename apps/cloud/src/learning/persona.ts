@@ -684,13 +684,32 @@ export const GLOBAL_FOUNDATIONAL_LEARNINGS: ReadonlyArray<GlobalFoundationalLear
  * Neutralizes embedded slash-command tokens (e.g. `/handoff`, `/plan`, `/learn`, `/grill-me`)
  * inside historical excerpts or rule summaries injected into prompts, so downstream CLIs
  * (Factory Droid, Claude Code, Codex) never misinterpret quoted text as an active skill invocation.
- * Preserves Unix file paths (`/Users/gordon/...`, `apps/web/...`) and URLs (`https://...`).
+ * Handles half-width `/` and full-width `／` commands, including full-width/CJK punctuation
+ * prefixes such as `复核：/handoff`, while preserving Unix file paths and URLs (`https://...`).
  */
 export function neutralizeEmbeddedSlashCommands(raw: string): string {
   if (!raw) return '';
-  return raw.replace(
-    /(^|[\s(（【「“"'`、])\/([a-zA-Z][a-zA-Z0-9_-]{1,32})(?![/.\w])/g,
-    '$1／$2',
+  return (
+    raw
+      // Neutralize already full-width commands so downstream Unicode normalization cannot turn
+      // them back into live commands. U+2215 DIVISION SLASH is not normalized to ASCII `/`.
+      .replace(/／([a-zA-Z][a-zA-Z0-9_-]{1,32})(?![/／\w])/g, '∕$1')
+      // Neutralize half-width commands unless the slash belongs to a path, URL, or word token.
+      .replace(
+        /(^|[^\w./\\])\/([a-zA-Z][a-zA-Z0-9_-]{1,32})(?![/／\w])/g,
+        (match, prefix: string, command: string, offset: number, full: string) => {
+          // Keep Windows drive-root paths such as `C:/learn` intact.
+          if (
+            prefix === ':' &&
+            offset >= 1 &&
+            /[A-Za-z]/.test(full[offset - 1] ?? '') &&
+            (offset < 2 || !/\w/.test(full[offset - 2] ?? ''))
+          ) {
+            return match;
+          }
+          return `${prefix}／${command}`;
+        },
+      )
   );
 }
 
@@ -752,9 +771,12 @@ export function buildPersonalAssistantWirePreamble(
     return '';
   }
 
+  const safeProjectName = opts?.projectName
+    ? neutralizeEmbeddedSlashCommands(opts.projectName).replace(/\s+/g, ' ').trim()
+    : '';
   const lines: string[] = [
     `${PERSONAL_ASSISTANT_PREAMBLE_MARKER} & PROACTIVE GUARDRAILS]`,
-    `Context: Cross-project personal self-evolution foundation active${opts?.projectName ? ` for "${opts.projectName}"` : ''}. Keep replies concise and action-oriented.`,
+    `Context: Cross-project personal self-evolution foundation active${safeProjectName ? ` for "${safeProjectName}"` : ''}. Keep replies concise and action-oriented.`,
   ];
 
   if (styles.length > 0) {

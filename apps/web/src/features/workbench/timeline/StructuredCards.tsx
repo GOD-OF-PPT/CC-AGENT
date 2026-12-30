@@ -669,6 +669,8 @@ export function QuestionCard({
 
   const updateDraft = (updater: (prev: QuestionDraftState) => QuestionDraftState) => {
     if (isLocked()) return;
+    setValidationError(null);
+    setValidationQi(null);
     if (onChangeDraft) {
       onChangeDraft(updater);
     } else {
@@ -686,12 +688,22 @@ export function QuestionCard({
   const [localSkipped, setLocalSkipped] = useState(false);
   const [receiptOpen, setReceiptOpen] = useState(false);
   const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
+  const [recommendFeedback, setRecommendFeedback] = useState<{
+    message: string;
+    undo?: {
+      selectedByIdx: Record<number, string[]>;
+      customByIdx: Record<number, string>;
+    };
+  } | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [validationQi, setValidationQi] = useState<number | null>(null);
   const skipConfirm = useConfirmArm(3500);
   const disarmSkipConfirm = skipConfirm.disarm;
   const tabsBaseId = useId();
   const advanceTimerRef = useRef<number | null>(null);
   const freeInputRef = useRef<HTMLInputElement | null>(null);
   const stepperRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
 
@@ -714,6 +726,9 @@ export function QuestionCard({
     setLocalSubmission(null);
     setReceiptOpen(false);
     setLocalResolvedByIdx({});
+    setRecommendFeedback(null);
+    setValidationError(null);
+    setValidationQi(null);
     if (!controlledDraft) {
       setInternalDraft(createEmptyQuestionDraft());
     }
@@ -770,6 +785,21 @@ export function QuestionCard({
     return () => window.clearTimeout(id);
   }, [variant, interactive, submitted, submitting, activeFreeTextFocusKey]);
 
+  // Focus and reveal the question flagged by empty-answer inline validation.
+  useEffect(() => {
+    if (!validationError || validationQi === null) return;
+    const item = cardRef.current?.querySelector<HTMLElement>(
+      `.v3-question-item[data-question-index="${validationQi}"]`,
+    );
+    const input = item?.querySelector<HTMLInputElement>('.v3-question-other-input');
+    const option = item?.querySelector<HTMLInputElement>(
+      'input[type="radio"], input[type="checkbox"]',
+    );
+    const target = input ?? option;
+    target?.focus?.();
+    target?.scrollIntoView?.({ block: 'nearest' });
+  }, [validationError, validationQi, activeQ]);
+
   const recommendedByIdx = useMemo(() => {
     const map: Record<number, string> = {};
     questions.forEach((q, qi) => {
@@ -784,6 +814,17 @@ export function QuestionCard({
   }, [questions]);
 
   const recommendedCount = Object.keys(recommendedByIdx).length;
+  const pendingRecommendedCount = useMemo(
+    () =>
+      Object.keys(recommendedByIdx).filter((qiStr) => {
+        const qi = Number(qiStr);
+        return (
+          (selectedByIdx[qi] ?? []).length === 0 &&
+          !(customByIdx[qi] ?? '').trim()
+        );
+      }).length,
+    [recommendedByIdx, customByIdx, selectedByIdx],
+  );
 
   const { resolvedSummary, answerByIndex, noteHasSecret } = useMemo(() => {
     const fromNote = parseResolvedNoteToAnswerMap(resolvedNote, questions);
@@ -914,12 +955,50 @@ export function QuestionCard({
   function setActiveQ(nextIdx: number) {
     cancelAdvance();
     const clamped = Math.max(0, Math.min(nextIdx, Math.max(0, questions.length - 1)));
+    if (clamped === activeQ) return;
     updateDraft((prev) => ({ ...prev, activeQ: clamped }));
+  }
+
+  function hasAnswerForIndex(qIdx: number): boolean {
+    return (
+      (selectedByIdx[qIdx] ?? []).length > 0 ||
+      Boolean((customByIdx[qIdx] ?? '').trim())
+    );
+  }
+
+  function emptyAnswerMessage(qIdx: number): string {
+    const q = questions[qIdx];
+    const prefix =
+      questions.length > 1 ? `${q?.header?.trim() || `第 ${qIdx + 1} 题`}：` : '';
+    if (q?.isSecret) {
+      return `${prefix}请填写敏感凭证后再提交（不能为空或只输入空格）。`;
+    }
+    if (q && q.options.length > 0) {
+      return `${prefix}请先选择一项或填写自定义回答后再提交。`;
+    }
+    return `${prefix}请填写回答内容后再提交（不能为空或只输入空格）。`;
+  }
+
+  function showQuestionValidation(qIdx: number) {
+    const safeIdx = Math.max(0, Math.min(qIdx, Math.max(0, questions.length - 1)));
+    if (safeIdx !== activeQ) setActiveQ(safeIdx);
+    setValidationQi(safeIdx);
+    setValidationError(emptyAnswerMessage(safeIdx));
+  }
+
+  function showEmptyAnswerValidation() {
+    let target = activeQ;
+    if (hasAnswerForIndex(activeQ)) {
+      const firstUnanswered = questions.findIndex((_, idx) => !hasAnswerForIndex(idx));
+      if (firstUnanswered >= 0) target = firstUnanswered;
+    }
+    showQuestionValidation(target);
   }
 
   function toggleOption(qIdx: number, label: string, multiSelect: boolean) {
     if (isLocked()) return;
     if (failure) replaceSubmission(failure, null);
+    setRecommendFeedback(null);
     let deselected = false;
     updateDraft((prev) => {
       const cur = prev.selectedByIdx[qIdx] ?? [];
@@ -964,26 +1043,56 @@ export function QuestionCard({
   function applyRecommendedOptions() {
     if (isLocked()) return;
     if (failure) replaceSubmission(failure, null);
+    const pendingEntries = Object.entries(recommendedByIdx).filter(([qiStr]) =>
+      !hasAnswerForIndex(Number(qiStr)),
+    );
+    if (pendingEntries.length === 0) {
+      setRecommendFeedback((prev) => ({
+        message: '推荐题均已作答，已保留你的手选与自定义输入，不会覆盖现有答案。',
+        ...(prev?.undo ? { undo: prev.undo } : {}),
+      }));
+      return;
+    }
+    const pendingMap = new Map<number, string>();
+    const undo: {
+      selectedByIdx: Record<number, string[]>;
+      customByIdx: Record<number, string>;
+    } = { selectedByIdx: {}, customByIdx: {} };
+    for (const [qiStr, label] of pendingEntries) {
+      const qi = Number(qiStr);
+      pendingMap.set(qi, label);
+      undo.selectedByIdx[qi] = [...(selectedByIdx[qi] ?? [])];
+      undo.customByIdx[qi] = customByIdx[qi] ?? '';
+    }
     updateDraft((prev) => {
       const nextSel = { ...prev.selectedByIdx };
       const nextCustom = { ...prev.customByIdx };
-      const hasUnansweredRecommended = Object.keys(recommendedByIdx).some((qiStr) => {
-        const qi = Number(qiStr);
-        return (prev.selectedByIdx[qi] ?? []).length === 0 && !(prev.customByIdx[qi] ?? '').trim();
-      });
-      for (const [qiStr, label] of Object.entries(recommendedByIdx)) {
-        const qi = Number(qiStr);
-        const alreadyFilled =
-          (prev.selectedByIdx[qi] ?? []).length > 0 || Boolean((prev.customByIdx[qi] ?? '').trim());
-        // Preserve existing custom/selected answers when filling remaining unanswered items
-        if (hasUnansweredRecommended && alreadyFilled) continue;
+      for (const [qi, label] of pendingMap) {
+        const stillUnanswered =
+          (prev.selectedByIdx[qi] ?? []).length === 0 &&
+          !(prev.customByIdx[qi] ?? '').trim();
+        if (!stillUnanswered) continue;
         nextSel[qi] = [label];
-        if (!questions[qi]?.multiSelect) {
-          nextCustom[qi] = '';
-        }
+        // Never clear hand-picked multi-select options or custom text.
+        nextCustom[qi] = prev.customByIdx[qi] ?? '';
       }
       return { ...prev, selectedByIdx: nextSel, customByIdx: nextCustom };
     });
+    setRecommendFeedback({
+      message: `已为 ${pendingMap.size} 道未作答的推荐题填入建议项，已有手选/自定义答案已保留。`,
+      undo,
+    });
+  }
+
+  function undoRecommendedOptions() {
+    const snapshot = recommendFeedback?.undo;
+    if (!snapshot || isLocked()) return;
+    updateDraft((prev) => ({
+      ...prev,
+      selectedByIdx: { ...prev.selectedByIdx, ...snapshot.selectedByIdx },
+      customByIdx: { ...prev.customByIdx, ...snapshot.customByIdx },
+    }));
+    setRecommendFeedback(null);
   }
 
   function buildAnswerPayload(): StructuredQuestionAnswerPayload {
@@ -1031,7 +1140,17 @@ export function QuestionCard({
 
   async function runAction(action: QuestionAction) {
     if (isLocked() || disabledReason || submitted) return;
-    if (action === 'submit' ? !canSubmit || !hasAnyAnswer : !onSkip) return;
+    if (action === 'submit') {
+      if (!canSubmit) return;
+      if (!hasAnyAnswer) {
+        showEmptyAnswerValidation();
+        return;
+      }
+    } else if (!onSkip) {
+      return;
+    }
+    setValidationError(null);
+    setValidationQi(null);
     if (hasSecret) updateDraft((prev) => ({ ...prev, revealedByIdx: {} }));
     const request: PendingQuestionAction = { status: 'pending', action, startedAt: Date.now() };
     if (!replaceSubmission(submission, request)) return;
@@ -1096,6 +1215,7 @@ export function QuestionCard({
 
   return (
     <div
+      ref={cardRef}
       className={`v3-struct-card v3-question-card ${variant === 'docked' ? 'is-docked' : ''}`}
       role="region"
       aria-label="需要你确认的问题"
@@ -1140,11 +1260,14 @@ export function QuestionCard({
           return;
         }
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-          if (hasAnyAnswer && canSubmit) {
-            e.preventDefault();
-            e.stopPropagation();
-            void runAction('submit');
+          e.preventDefault();
+          e.stopPropagation();
+          if (!canSubmit) return;
+          if (!hasAnyAnswer) {
+            showEmptyAnswerValidation();
+            return;
           }
+          void runAction('submit');
           return;
         }
         const inTextInput =
@@ -1210,9 +1333,17 @@ export function QuestionCard({
               className="cc-mini-btn"
               disabled={submitting}
               onClick={applyRecommendedOptions}
-              title={`为 ${recommendedCount} 道含建议项的问题一键填入推荐答案`}
+              title={
+                pendingRecommendedCount > 0
+                  ? `仅为 ${pendingRecommendedCount} 道尚未作答的推荐题填入建议项；已有手选/自定义答案将保留`
+                  : '推荐题均已作答，点击不会覆盖现有手选或自定义答案'
+              }
             >
-              一键选建议项（{recommendedCount}）
+              {pendingRecommendedCount === recommendedCount
+                ? `一键选建议项（${recommendedCount}）`
+                : pendingRecommendedCount > 0
+                  ? `一键选建议项（${pendingRecommendedCount}/${recommendedCount} 未答）`
+                  : '一键选建议项（已保留手选）'}
             </button>
           )}
           <span className="v3-struct-card-meta mono v3-kbd-only">
@@ -1225,6 +1356,34 @@ export function QuestionCard({
       </div>
 
       {bannerNotice && <div className="v3-q-banner-notice">{bannerNotice}</div>}
+
+      {recommendFeedback && (
+        <div
+          className="v3-q-recommend-feedback"
+          role="status"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 8,
+            margin: '0 12px 8px',
+            fontSize: 12,
+            color: 'var(--dim)',
+          }}
+        >
+          <span>{recommendFeedback.message}</span>
+          {recommendFeedback.undo && (
+            <button
+              type="button"
+              className="cc-mini-btn"
+              disabled={submitting}
+              onClick={undoRecommendedOptions}
+            >
+              撤销填入
+            </button>
+          )}
+        </div>
+      )}
 
       {isStepped && questions.length > 1 && (
         <div ref={stepperRef} className="v3-q-stepper" role="tablist" aria-label="问题步骤">
@@ -1286,12 +1445,13 @@ export function QuestionCard({
           return (
             <div
               key={qi}
+              data-question-index={qi}
               id={isStepped && questions.length > 1 ? `${tabsBaseId}-panel-${qi}` : undefined}
               role={isStepped && questions.length > 1 ? 'tabpanel' : undefined}
               aria-labelledby={
                 isStepped && questions.length > 1 ? `${tabsBaseId}-tab-${qi}` : undefined
               }
-              className={`v3-question-item ${isCurrent ? 'is-active' : ''}`}
+              className={`v3-question-item ${isCurrent ? 'is-active' : ''} ${validationQi === qi ? 'is-invalid' : ''}`}
               onClick={submitting ? undefined : () => setActiveQ(qi)}
             >
               {((!isStepped && q.header) || isMulti || isSecret) && (
@@ -1365,6 +1525,8 @@ export function QuestionCard({
                     className="v3-question-other-input"
                     value={customByIdx[qi] ?? ''}
                     disabled={submitting}
+                    aria-invalid={validationQi === qi ? true : undefined}
+                    aria-describedby={validationQi === qi ? 'v3-q-validation-error' : undefined}
                     autoComplete={isSecret ? 'off' : undefined}
                     spellCheck={isSecret ? false : undefined}
                     placeholder={
@@ -1380,6 +1542,10 @@ export function QuestionCard({
                       if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
                         e.preventDefault();
                         e.stopPropagation();
+                        if (!hasAnswerForIndex(qi)) {
+                          showQuestionValidation(qi);
+                          return;
+                        }
                         if (isStepped && qi < questions.length - 1) {
                           let nextUnanswered = -1;
                           for (let i = qi + 1; i < questions.length; i++) {
@@ -1404,6 +1570,7 @@ export function QuestionCard({
                     onChange={(e) => {
                       const val = e.target.value;
                       if (failure) replaceSubmission(failure, null);
+                      setRecommendFeedback(null);
                       updateDraft((prev) => ({
                         ...prev,
                         customByIdx: { ...prev.customByIdx, [qi]: val },
@@ -1435,6 +1602,16 @@ export function QuestionCard({
           );
         })}
       </div>
+
+      {validationError && (
+        <div
+          id="v3-q-validation-error"
+          className="v3-q-submit-error v3-q-validation-error"
+          role="alert"
+        >
+          <span className="v3-q-submit-error-text">{validationError}</span>
+        </div>
+      )}
 
       {failure && (
         <div className="v3-q-submit-error" role="alert">
@@ -1510,7 +1687,7 @@ export function QuestionCard({
             type="button"
             size="sm"
             variant="primary"
-            disabled={submitting || !hasAnyAnswer || !canSubmit}
+            disabled={submitting || !canSubmit}
             onClick={() => void runAction('submit')}
           >
             {loadingAction === 'submit'

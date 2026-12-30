@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -297,8 +298,11 @@ func WriteLearningFile(repoPath, relPath, content string, syncRuleTargets []stri
 		return nil, err
 	}
 	data := []byte(content)
-	if err := os.WriteFile(target, data, 0o644); err != nil {
-		return nil, err
+	existing, readErr := os.ReadFile(target)
+	if readErr != nil || !bytes.Equal(existing, data) {
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return nil, err
+		}
 	}
 
 	var syncedFiles []string
@@ -307,13 +311,17 @@ func WriteLearningFile(repoPath, relPath, content string, syncRuleTargets []stri
 		targets = []string{"CLAUDE.md", "GEMINI.md"}
 	}
 	if len(targets) > 0 {
+		// Reconcile derived targets even when the source file was already up to date so
+		// a retry after a partial derived-sync failure repairs missing or stale files.
 		if _, statErr := os.Stat(filepath.Join(absRepo, "AGENTS.md")); statErr == nil {
 			syncRes, syncErr := SyncAgentsMd(absRepo, targets, true)
 			if syncErr != nil {
 				return nil, fmt.Errorf("sync AGENTS.md targets: %w", syncErr)
 			}
 			for _, f := range syncRes.Files {
-				syncedFiles = append(syncedFiles, f.TargetFile)
+				if f.Changed {
+					syncedFiles = append(syncedFiles, f.TargetFile)
+				}
 			}
 		}
 	}

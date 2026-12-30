@@ -20,7 +20,7 @@ function hydratedBlockId(id: string, aliases: ReadonlyMap<string, string> | unde
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 const INNER_SCROLLABLE_SELECTOR =
-  '.v3-tool-pre, .v3-inline-diff-lines, .cc-md-pre, .cc-md-table-wrap, .v3-text-modal-pre, .v3-mermaid-svg';
+  '.v3-tool-pre, .v3-inline-diff-lines, .cc-md-pre, .cc-md-table-wrap, .v3-text-modal-pre, .v3-mermaid-svg, .v3-reasoning-body-scroll';
 
 export function isInnerScrollableHandlingGesture(
   target: EventTarget | null,

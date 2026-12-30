@@ -30,7 +30,7 @@ import {
 import type { HostHub } from '../hosts/hub.js';
 import type { PushService } from '../push/service.js';
 import { DEFAULT_MODEL_GROUPS, type ModelGroupMember } from '../quotas/routes.js';
-import type { SessionService } from '../sessions/service.js';
+import { SessionHandoffAbortedError, type SessionService } from '../sessions/service.js';
 import type { TaskService } from '../tasks/service.js';
 import {
   resolveLiveHarnessModel,
@@ -481,6 +481,30 @@ export class WorkflowEngine {
   private readonly pendingLaunches: Set<string>;
   private readonly switchingTasks = new Set<string>();
   private readonly handledAutoSwitchSessions = new Set<string>();
+  private readonly runHandoffChains = new Map<string, Promise<unknown>>();
+  private readonly cancellingRuns = new Set<string>();
+
+  /** Serializes auto-switch handoffs and cancellation for the same workflow run. */
+  private withRunHandoff<T>(runId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.runHandoffChains.get(runId) ?? Promise.resolve();
+    const chained = previous.catch(() => {}).then(fn);
+    this.runHandoffChains.set(runId, chained);
+    return chained.finally(() => {
+      if (this.runHandoffChains.get(runId) === chained) {
+        this.runHandoffChains.delete(runId);
+      }
+    });
+  }
+
+  private async isWorkflowRunCancelled(runId: string): Promise<boolean> {
+    if (this.cancellingRuns.has(runId)) return true;
+    const [run] = await this.db
+      .select({ status: workflowRuns.status })
+      .from(workflowRuns)
+      .where(eq(workflowRuns.id, runId))
+      .limit(1);
+    return !run || run.status === 'cancelled';
+  }
 
   constructor(
     db: AppDb,
@@ -509,7 +533,8 @@ export class WorkflowEngine {
     });
     this.sessionService.onSoftBudgetExceeded(({ taskId, sessionId }) => {
       void (async () => {
-        const switched = await this.maybeAutoSwitch(taskId, sessionId);
+        const trackerBefore = sessionId ? this.activeStepsBySession.get(sessionId) : undefined;
+        const switched = await this.maybeAutoSwitch(taskId, sessionId, trackerBefore?.workflowRunId);
         if (!switched && sessionId) {
           const tracker = this.activeStepsBySession.get(sessionId);
           if (tracker && await this.ownsStep(tracker)) {
@@ -1654,60 +1679,76 @@ export class WorkflowEngine {
     runId: string,
     opts: { actor: string; ip?: string; userAgent?: string },
   ): Promise<{ ok: true; id: string; status: string }> {
-    const [run] = await this.db.select().from(workflowRuns).where(eq(workflowRuns.id, runId)).limit(1);
-    if (!run) {
-      throw new Error('Workflow run not found');
-    }
-    if (run.status !== 'running' && run.status !== 'queued' && run.status !== 'paused') {
-      return { ok: true, id: runId, status: run.status };
-    }
-
-    // Claim the terminal state before any host RPC. Late settlement must lose the same row lock.
-    const [cancelled] = await this.db.update(workflowRuns).set({ status: 'cancelled', endedAt: new Date() })
-      .where(and(eq(workflowRuns.id, runId), inArray(workflowRuns.status, ['running', 'paused', 'queued'])))
-      .returning();
-    if (!cancelled) {
-      const [current] = await this.db.select().from(workflowRuns).where(eq(workflowRuns.id, runId));
-      return { ok: true, id: runId, status: current.status };
-    }
-
-    // Detach active trackers first so trailing session stop events never advance to the next step
-    for (const [sid, tracker] of this.activeStepsBySession.entries()) {
-      if (tracker.workflowRunId === runId) {
-        this.activeStepsBySession.delete(sid);
+    // Mark cancellation intent before any await so an in-flight auto-switch cannot slip
+    // through its pre-session guard while the cancellation transaction is being committed.
+    this.cancellingRuns.add(runId);
+    try {
+      const [run] = await this.db.select().from(workflowRuns).where(eq(workflowRuns.id, runId)).limit(1);
+      if (!run) {
+        throw new Error('Workflow run not found');
       }
-    }
-
-    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
-    if (task) {
-      const latest = await this.sessionService.getLatestSession(task.id);
-      const [attempt] = await this.db.select().from(stepRuns).where(and(
-        eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running'),
-      )).limit(1);
-      if (attempt?.sessionId && attempt.sessionId === latest?.id) {
-        await this.sessionService.interruptTask(task, opts.actor, latest.id).catch(() => {});
+      if (run.status !== 'running' && run.status !== 'queued' && run.status !== 'paused') {
+        return { ok: true, id: runId, status: run.status };
       }
+
+      // Claim the terminal state before awaiting the per-run handoff lock or any host RPC.
+      // Late settlement and in-flight auto-switches both lose against this row transition.
+      const cancelledAt = new Date();
+      const [cancelled] = await this.db
+        .update(workflowRuns)
+        .set({ status: 'cancelled', endedAt: cancelledAt })
+        .where(and(
+          eq(workflowRuns.id, runId),
+          inArray(workflowRuns.status, ['running', 'queued', 'paused']),
+        ))
+        .returning();
+      if (!cancelled) {
+        const [current] = await this.db.select().from(workflowRuns).where(eq(workflowRuns.id, runId));
+        return { ok: true, id: runId, status: current?.status ?? run.status };
+      }
+
+      // Detach active trackers first so trailing session stop events never advance to the next step
+      for (const [sid, tracker] of this.activeStepsBySession.entries()) {
+        if (tracker.workflowRunId === runId) {
+          this.activeStepsBySession.delete(sid);
+        }
+      }
+
+      await this.withRunHandoff(runId, async () => {
+        const [task] = await this.db.select().from(tasks).where(eq(tasks.id, run.taskId)).limit(1);
+        if (task) {
+          const latest = await this.sessionService.getLatestSession(task.id);
+          const [attempt] = await this.db.select().from(stepRuns).where(and(
+            eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running'),
+          )).limit(1);
+          if (attempt?.sessionId && attempt.sessionId === latest?.id) {
+            await this.sessionService.interruptTask(task, opts.actor, latest.id).catch(() => {});
+          }
+        }
+
+        const now = new Date();
+        await this.db
+          .update(stepRuns)
+          .set({ status: 'cancelled', endedAt: now })
+          .where(and(eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running')));
+
+        await this.publishTerminalStatus(runId, run.taskId, 'cancelled', now);
+
+        await recordAudit(this.db, {
+          actor: opts.actor,
+          action: 'workflow.run.cancelled',
+          targetType: 'workflow_run',
+          targetId: runId,
+          detail: { taskId: run.taskId, workflowId: run.workflowId },
+          ip: opts.ip,
+          userAgent: opts.userAgent,
+        });
+      });
+
+      return { ok: true, id: runId, status: 'cancelled' };
+    } finally {
+      this.cancellingRuns.delete(runId);
     }
-
-    const now = new Date();
-    await this.db
-      .update(stepRuns)
-      .set({ status: 'cancelled', endedAt: now })
-      .where(and(eq(stepRuns.workflowRunId, runId), eq(stepRuns.status, 'running')));
-
-    await this.publishTerminalStatus(runId, run.taskId, 'cancelled', now);
-
-    await recordAudit(this.db, {
-      actor: opts.actor,
-      action: 'workflow.run.cancelled',
-      targetType: 'workflow_run',
-      targetId: runId,
-      detail: { taskId: run.taskId, workflowId: run.workflowId },
-      ip: opts.ip,
-      userAgent: opts.userAgent,
-    });
-
-    return { ok: true, id: runId, status: 'cancelled' };
   }
 
   async resumeWorkflowRun(
@@ -2267,7 +2308,8 @@ export class WorkflowEngine {
       if (task) {
         await this.markPassiveQuotaExhausted(_hostId || task.hostId, task, env.sessionId, p);
       }
-      const switched = await this.maybeAutoSwitch(env.taskId, env.sessionId);
+      const quotaTracker = env.sessionId ? this.activeStepsBySession.get(env.sessionId) : undefined;
+      const switched = await this.maybeAutoSwitch(env.taskId, env.sessionId, quotaTracker?.workflowRunId);
       if (!switched && env.sessionId) {
         const tracker = this.activeStepsBySession.get(env.sessionId);
         if (tracker && await this.ownsStep(tracker)) {
@@ -2481,15 +2523,22 @@ export class WorkflowEngine {
     reason: string,
     stepRunId?: string,
   ): Promise<void> {
-    const [paused] = await this.db.update(workflowRuns).set({ status: 'paused' })
-      .where(and(eq(workflowRuns.id, workflowRunId), eq(workflowRuns.status, 'running'))).returning();
-    if (!paused) return;
+    if (this.cancellingRuns.has(workflowRunId)) return;
+    const now = new Date();
+    const transitioned = await this.db
+      .update(workflowRuns)
+      .set({ status: 'paused' })
+      .where(and(
+        eq(workflowRuns.id, workflowRunId),
+        eq(workflowRuns.status, 'running'),
+      ))
+      .returning({ id: workflowRuns.id });
+    if (transitioned.length === 0) return;
     for (const [sid, tracker] of this.activeStepsBySession.entries()) {
       if (tracker.workflowRunId === workflowRunId) {
         this.activeStepsBySession.delete(sid);
       }
     }
-    const now = new Date();
     if (stepRunId) {
       await this.db
         .update(stepRuns)
@@ -2531,7 +2580,11 @@ export class WorkflowEngine {
       .catch(() => {});
   }
 
-  private async maybeAutoSwitch(taskId: string, failedSessionId?: string): Promise<boolean> {
+  private async maybeAutoSwitch(
+    taskId: string,
+    failedSessionId?: string,
+    workflowRunIdOverride?: string,
+  ): Promise<boolean> {
     if (this.switchingTasks.has(taskId)) return true;
     if (failedSessionId && this.handledAutoSwitchSessions.has(failedSessionId)) return true;
 
@@ -2555,131 +2608,186 @@ export class WorkflowEngine {
         await this.channelService.pollFactorySubscriptionQuotas().catch(() => {});
       }
 
-      const activeTracker = failedSessionId
-        ? this.activeStepsBySession.get(failedSessionId)
-        : Array.from(this.activeStepsBySession.values()).find(t => t.taskId === taskId);
-      if (activeTracker && !await this.ownsStep(activeTracker)) return true;
-      if (!activeTracker) {
-        const [workflow] = await this.db.select({ id: workflowRuns.id }).from(workflowRuns)
-          .where(eq(workflowRuns.taskId, taskId)).limit(1);
+      const activeTracker =
+        (failedSessionId ? this.activeStepsBySession.get(failedSessionId) : undefined) ??
+        Array.from(this.activeStepsBySession.values()).find((t) => t.taskId === taskId);
+      if (activeTracker && !(await this.ownsStep(activeTracker))) return true;
+      if (!activeTracker && !workflowRunIdOverride) {
+        const [workflow] = await this.db
+          .select({ id: workflowRuns.id })
+          .from(workflowRuns)
+          .where(eq(workflowRuns.taskId, taskId))
+          .limit(1);
         if (workflow) return true;
+      }
+      const workflowRunId = workflowRunIdOverride ?? activeTracker?.workflowRunId;
+      if (workflowRunId) {
+        if (await this.isWorkflowRunCancelled(workflowRunId)) {
+          if (failedSessionId) this.handledAutoSwitchSessions.add(failedSessionId);
+          return true;
+        }
+        if (!activeTracker) {
+          const [activeRun] = await this.db
+            .select({ status: workflowRuns.status })
+            .from(workflowRuns)
+            .where(eq(workflowRuns.id, workflowRunId))
+            .limit(1);
+          if (!activeRun || activeRun.status !== 'running') {
+            if (failedSessionId) this.handledAutoSwitchSessions.add(failedSessionId);
+            return true;
+          }
+        }
       }
       const activeStep = activeTracker?.steps[activeTracker.stepIndex];
 
-      const candidates = await this.collectFallbackCandidates(
-        task.hostId,
-        task.harness,
-        task.model,
-        task.channelId ?? null,
-        {
-          stepFallbacks: activeStep?.fallbacks ?? null,
-          teamTemplateId: task.teamTemplateId,
-          role: activeStep?.role ?? task.role,
-        },
-      );
-      if (candidates.length === 0) return false;
-
-      // Score candidates within the highest-priority fallback tier (step_fallback > role_fallback > equivalence > fallback_chain > any_available)
-      // through capability preflight so we prefer a 0-warning target without letting lower tiers jump ahead.
-      const primaryTier = candidates[0]!.via.split(':')[0] || candidates[0]!.via;
-      const tierCandidates = candidates.filter((c) => (c.via.split(':')[0] || c.via) === primaryTier);
-
-      let target = tierCandidates[0]!;
-      let chosenBridgeMcps: string[] | undefined;
-      let chosenBridgeSkills: string[] | undefined;
-      let bestWarningCount = Number.POSITIVE_INFINITY;
-      for (const cand of tierCandidates.slice(0, 5)) {
-        const pf = await this.sessionService
-          .evaluateTaskSwitchPreflight(task, {
-            targetHarness: cand.harness,
-            targetChannelId: cand.channelId,
-            targetModel: cand.model,
-          })
-          .catch(() => null);
-        if (pf?.status === 'blocked') continue;
-        const warnCount = pf ? pf.warnings.length : 0;
-        if (warnCount < bestWarningCount) {
-          bestWarningCount = warnCount;
-          target = cand;
-          chosenBridgeMcps = pf?.autoBridgeMcps;
-          chosenBridgeSkills = pf?.autoBridgeSkills;
+      const performSwitch = async (): Promise<boolean> => {
+        if (workflowRunId && (await this.isWorkflowRunCancelled(workflowRunId))) {
+          return true;
         }
-        if (warnCount === 0) break;
-      }
+        const candidates = await this.collectFallbackCandidates(
+          task.hostId,
+          task.harness,
+          task.model,
+          task.channelId ?? null,
+          {
+            stepFallbacks: activeStep?.fallbacks ?? null,
+            teamTemplateId: task.teamTemplateId,
+            role: activeStep?.role ?? task.role,
+          },
+        );
+        if (candidates.length === 0) return false;
 
-      if (failedSessionId) {
-        this.handledAutoSwitchSessions.add(failedSessionId);
-        markedSessionHandled = true;
-      }
+        // Score candidates within the highest-priority fallback tier (step_fallback > role_fallback > equivalence > fallback_chain > any_available)
+        // through capability preflight so we prefer a 0-warning target without letting lower tiers jump ahead.
+        const primaryTier = candidates[0]!.via.split(':')[0] || candidates[0]!.via;
+        const tierCandidates = candidates.filter((c) => (c.via.split(':')[0] || c.via) === primaryTier);
 
-      // Preserve original primary executor so safe-point return (FR-QUO-06) knows where to return
-      if (!task.originalHarness) {
-        await this.db
-          .update(tasks)
-          .set({
-            originalHarness: task.harness,
-            originalChannelId: task.channelId ?? null,
-            originalModel: task.model,
-            updatedAt: new Date(),
-          })
-          .where(eq(tasks.id, task.id));
-      }
+        let target = tierCandidates[0]!;
+        let chosenBridgeMcps: string[] | undefined;
+        let chosenBridgeSkills: string[] | undefined;
+        let bestWarningCount = Number.POSITIVE_INFINITY;
+        for (const cand of tierCandidates.slice(0, 5)) {
+          const pf = await this.sessionService
+            .evaluateTaskSwitchPreflight(task, {
+              targetHarness: cand.harness,
+              targetChannelId: cand.channelId,
+              targetModel: cand.model,
+            })
+            .catch(() => null);
+          if (pf?.status === 'blocked') continue;
+          const warnCount = pf ? pf.warnings.length : 0;
+          if (warnCount < bestWarningCount) {
+            bestWarningCount = warnCount;
+            target = cand;
+            chosenBridgeMcps = pf?.autoBridgeMcps;
+            chosenBridgeSkills = pf?.autoBridgeSkills;
+          }
+          if (warnCount === 0) break;
+        }
 
-      if (activeTracker && !await this.ownsStep(activeTracker)) return true;
-      let migrated: ActiveStepTracker | undefined;
+        if (failedSessionId) {
+          this.handledAutoSwitchSessions.add(failedSessionId);
+          markedSessionHandled = true;
+        }
+
+        // Preserve original primary executor so safe-point return (FR-QUO-06) knows where to return
+        if (!task.originalHarness) {
+          await this.db
+            .update(tasks)
+            .set({
+              originalHarness: task.harness,
+              originalChannelId: task.channelId ?? null,
+              originalModel: task.model,
+              updatedAt: new Date(),
+            })
+            .where(eq(tasks.id, task.id));
+        }
+
+        if (activeTracker && !(await this.ownsStep(activeTracker))) return true;
+        let migrated: ActiveStepTracker | undefined;
+        try {
+          await this.sessionService.switchExecutor(task, this.taskService, {
+            expectedSessionId: failedSessionId,
+            beforeStart: async (sessionId) => {
+              if (!activeTracker) return;
+              const [claimed] = await this.db.transaction(async (tx) => {
+                const [owner] = await tx
+                  .select()
+                  .from(workflowRuns)
+                  .where(this.runFilter(activeTracker))
+                  .for('update');
+                if (!owner) return [];
+                return tx
+                  .update(stepRuns)
+                  .set({
+                    sessionId,
+                    harness: target.harness,
+                    channelId: target.channelId,
+                    model: target.model,
+                  })
+                  .where(this.attemptFilter(activeTracker))
+                  .returning();
+              });
+              if (!claimed) throw new Error('步骤已失效，取消切换');
+              migrated = { ...activeTracker, sessionId, collectedText: [] };
+              this.activeStepsBySession.delete(activeTracker.sessionId);
+              this.activeStepsBySession.set(sessionId, migrated);
+            },
+            assertOwner: async (sessionId) => {
+              if (migrated && (migrated.sessionId !== sessionId || !(await this.ownsStep(migrated)))) {
+                throw new Error('切换所属步骤已失效');
+              }
+            },
+            targetHarness: target.harness,
+            targetChannelId: target.channelId,
+            targetModel: target.model,
+            targetEffort: target.effort,
+            executionMode: 'resume_interrupted',
+            ...(chosenBridgeMcps ? { bridgeMcpNames: chosenBridgeMcps } : {}),
+            ...(chosenBridgeSkills ? { bridgeSkillSlugs: chosenBridgeSkills } : {}),
+            shouldAbortSessionStart: workflowRunId
+              ? () => this.isWorkflowRunCancelled(workflowRunId)
+              : undefined,
+            reason: `额度自动切换 (${target.via})`,
+            actor: 'system:auto_switch',
+          });
+        } catch (err) {
+          if (err instanceof SessionHandoffAbortedError) return true;
+          if (migrated) {
+            this.activeStepsBySession.delete(migrated.sessionId);
+            await this.pauseAttempt(migrated, 'SWITCH_FAILED');
+            return true;
+          }
+          if (activeTracker) {
+            await this.pauseAttempt(activeTracker, 'SWITCH_FAILED');
+            return true;
+          }
+          throw err;
+        }
+
+        // If cancellation arrived while the switch was in flight, leave teardown/finalization to cancelWorkflowRun.
+        if (workflowRunId && (await this.isWorkflowRunCancelled(workflowRunId))) {
+          return true;
+        }
+
+        await this.push.notifyOwner({
+          title: `已自动切换执行器：${task.harness} → ${target.harness}`,
+          body: `任务「${task.title}」因额度耗尽自动切换至 ${target.harness} (${target.model})，沿用同一 worktree。`,
+          url: `/?task=${encodeURIComponent(task.id)}`,
+          tag: `autoswitch-${task.id}`,
+          urgent: true,
+        }).catch(() => {});
+        return true;
+      };
+
       try {
-        await this.sessionService.switchExecutor(task, this.taskService, {
-          expectedSessionId: failedSessionId,
-          beforeStart: async sessionId => {
-            if (!activeTracker) return;
-            const [claimed] = await this.db.transaction(async tx => {
-              const [owner] = await tx.select().from(workflowRuns).where(this.runFilter(activeTracker)).for('update');
-              if (!owner) return [];
-              return tx.update(stepRuns).set({
-                sessionId, harness: target.harness, channelId: target.channelId, model: target.model,
-              }).where(this.attemptFilter(activeTracker)).returning();
-            });
-            if (!claimed) throw new Error('步骤已失效，取消切换');
-            migrated = { ...activeTracker, sessionId, collectedText: [] };
-            this.activeStepsBySession.delete(activeTracker.sessionId);
-            this.activeStepsBySession.set(sessionId, migrated);
-          },
-          assertOwner: async sessionId => {
-            if (migrated && (migrated.sessionId !== sessionId || !(await this.ownsStep(migrated)))) {
-              throw new Error('切换所属步骤已失效');
-            }
-          },
-          targetHarness: target.harness,
-          targetChannelId: target.channelId,
-          targetModel: target.model,
-          targetEffort: target.effort,
-          executionMode: 'resume_interrupted',
-          ...(chosenBridgeMcps ? { bridgeMcpNames: chosenBridgeMcps } : {}),
-          ...(chosenBridgeSkills ? { bridgeSkillSlugs: chosenBridgeSkills } : {}),
-          reason: `额度自动切换 (${target.via})`,
-          actor: 'system:auto_switch',
-        });
-      } catch (err) {
-        if (migrated) {
-          this.activeStepsBySession.delete(migrated.sessionId);
-          await this.pauseAttempt(migrated, 'SWITCH_FAILED');
-          return true;
-        }
-        if (activeTracker) {
-          await this.pauseAttempt(activeTracker, 'SWITCH_FAILED');
-          return true;
-        }
-        throw err;
+        return workflowRunId
+          ? await this.withRunHandoff(workflowRunId, performSwitch)
+          : await performSwitch();
+      } catch (abortErr) {
+        if (abortErr instanceof SessionHandoffAbortedError) return true;
+        throw abortErr;
       }
-
-      await this.push.notifyOwner({
-        title: `已自动切换执行器：${task.harness} → ${target.harness}`,
-        body: `任务「${task.title}」因额度耗尽自动切换至 ${target.harness} (${target.model})，沿用同一 worktree。`,
-        url: `/?task=${encodeURIComponent(task.id)}`,
-        tag: `autoswitch-${task.id}`,
-        urgent: true,
-      }).catch(() => {});
-      return true;
     } catch (err) {
       if (markedSessionHandled && failedSessionId) {
         this.handledAutoSwitchSessions.delete(failedSessionId);

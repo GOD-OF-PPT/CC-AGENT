@@ -1190,6 +1190,15 @@ export class LearningAndEvolutionService {
     string,
     Promise<{ syncedCount: number; syncedPaths: string[]; skillsRefreshed: boolean }>
   >();
+  private readonly pendingDerivedSyncRepairs = new Set<string>();
+  private readonly recentAiDistillBatches = new Map<
+    string,
+    {
+      state: ActiveAiDistillState;
+      settling: boolean;
+      settledAt: number;
+    }
+  >();
   private readonly distillTimers = new Map<string, NodeJS.Timeout>();
   private readonly autoBootstrappedProjectIds = new Set<string>();
   private foundationLoopTimer: NodeJS.Timeout | null = null;
@@ -5204,14 +5213,14 @@ export class LearningAndEvolutionService {
       .filter((l) => l.scope === 'global' && l.status !== 'archived')
       .map(
         (l) =>
-          `- [global/${l.category}/${l.kind}] \`${l.slug}\` (id=${l.id}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
+          `- [global/${cleanText(l.category, 32)}/${cleanText(l.kind, 16)}] \`${cleanText(l.slug, 80)}\` (id=${cleanText(l.id, 64)}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
       )
       .join('\n');
     const existingProject = opts.existingLearnings
       .filter((l) => l.scope === 'project' && l.status !== 'archived')
       .map(
         (l) =>
-          `- [project/${l.category}/${l.kind}] \`${l.slug}\` (id=${l.id}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
+          `- [project/${cleanText(l.category, 32)}/${cleanText(l.kind, 16)}] \`${cleanText(l.slug, 80)}\` (id=${cleanText(l.id, 64)}) — ${cleanText(l.title, 70)}：${cleanText(l.fixSummary, 110)}`,
       )
       .join('\n');
 
@@ -5221,7 +5230,11 @@ export class LearningAndEvolutionService {
           string,
           unknown
         >;
-        const proj = typeof arc.projectName === 'string' && arc.projectName ? arc.projectName : ep.projectId || 'unknown';
+        const rawProject =
+          typeof arc.projectName === 'string' && arc.projectName
+            ? arc.projectName
+            : ep.projectId || 'unknown';
+        const proj = cleanText(rawProject, 120);
         const initialGoal = cleanText(
           typeof arc.initialGoal === 'string' ? arc.initialGoal : ep.userExcerpt,
           180,
@@ -5238,7 +5251,10 @@ export class LearningAndEvolutionService {
               .slice(0, 2)
           : [];
         const files = Array.isArray(arc.touchedFiles)
-          ? (arc.touchedFiles as unknown[]).map((x) => String(x)).slice(0, 4)
+          ? (arc.touchedFiles as unknown[])
+              .map((x) => cleanText(String(x), 180))
+              .filter(Boolean)
+              .slice(0, 4)
           : [];
         const candObj =
           arc.candidateLesson && typeof arc.candidateLesson === 'object'
@@ -5246,11 +5262,15 @@ export class LearningAndEvolutionService {
             : null;
         const candRule =
           typeof candObj?.strippedRule === 'string' ? cleanText(candObj.strippedRule, 160) : '';
+        const boundaryDimension =
+          typeof candObj?.boundaryDimension === 'string'
+            ? cleanText(candObj.boundaryDimension, 60)
+            : '';
         return [
-          `### Episode ${idx + 1}: \`${ep.id}\` (project=${proj}, scopeHint=${ep.scopeHint}, signal=${ep.signalType}, weight=${ep.signalWeight}, depth=${ep.iterationDepth})`,
+          `### Episode ${idx + 1}: \`${cleanText(ep.id, 64)}\` (project=${proj}, scopeHint=${cleanText(String(ep.scopeHint ?? ''), 32)}, signal=${cleanText(String(ep.signalType ?? ''), 32)}, weight=${ep.signalWeight}, depth=${ep.iterationDepth})`,
           `- 初始诉求/摘录: ${initialGoal}`,
           ...(interventions.length > 0 ? [`- 用户纠偏/追问: ${interventions.join(' ｜ ')}`] : []),
-          ...(candRule ? [`- Solver 轨迹末微反思候选: [${String(candObj?.boundaryDimension ?? '')}] ${candRule}`] : []),
+          ...(candRule ? [`- Solver 轨迹末微反思候选: [${boundaryDimension}] ${candRule}`] : []),
           ...(resolution ? [`- 收尾状态: ${resolution}`] : []),
           ...(commits.length > 0 ? [`- 关联提交: ${commits.join('; ')}`] : []),
           ...(files.length > 0 ? [`- 涉及文件: ${files.join(', ')}`] : []),
@@ -5568,6 +5588,50 @@ export class LearningAndEvolutionService {
       : null;
   }
 
+  private aiDistillBatchKey(taskId?: string | null, sessionId?: string | null): string | null {
+    if (!taskId || !sessionId) return null;
+    return `${taskId}::${sessionId}`;
+  }
+
+  private rememberAiDistillBatch(state: ActiveAiDistillState, settling: boolean): void {
+    const key = this.aiDistillBatchKey(state.taskId, state.sessionId);
+    if (!key) return;
+    const existing = this.recentAiDistillBatches.get(key);
+    if (existing && existing.state === state) {
+      existing.settling = settling;
+      existing.settledAt = Date.now();
+      this.recentAiDistillBatches.delete(key);
+      this.recentAiDistillBatches.set(key, existing);
+    } else {
+      this.recentAiDistillBatches.set(key, { state, settling, settledAt: Date.now() });
+    }
+    while (this.recentAiDistillBatches.size > 16) {
+      const oldest = this.recentAiDistillBatches.keys().next().value;
+      if (!oldest) break;
+      this.recentAiDistillBatches.delete(oldest);
+    }
+  }
+
+  private findAiDistillBatchForTrustedMcp(source: {
+    actor?: string | null;
+    sourceTaskId?: string | null;
+    sourceSessionId?: string | null;
+    ip?: string | null;
+  }): {
+    state: ActiveAiDistillState;
+    phase: 'active' | 'settling' | 'settled';
+  } | null {
+    const actor = (source.actor ?? '').trim();
+    if (!/^host:.+$/i.test(actor)) return null;
+    if (typeof source.ip === 'string' && source.ip.trim()) return null;
+    const active = this.activeDistillForTrustedMcp(source);
+    if (active) return { state: active, phase: 'active' };
+    const key = this.aiDistillBatchKey(source.sourceTaskId, source.sourceSessionId);
+    const recent = key ? this.recentAiDistillBatches.get(key) : undefined;
+    if (!recent) return null;
+    return { state: recent.state, phase: recent.settling ? 'settling' : 'settled' };
+  }
+
   private handleAiDistillTurnSettled(info: {
     hostId: string;
     taskId: string;
@@ -5590,131 +5654,143 @@ export class LearningAndEvolutionService {
         state.hostId !== info.hostId || (info.sessionRole && info.sessionRole !== 'learning_distiller')) return;
 
     this.activeAiDistillState = null;
-    // Accepted in-session MCP writes may still be finishing their DB mutation when a settle
-    // event or stale-timeout reconcile arrives; await them (bounded) before summarizing progress.
-    await this.waitForDistillWrites(state);
-    const now = new Date();
+    // Keep recognizing this batch while settlement is running (and briefly after) so late
+    // same-session MCP marks remain pending-gated, batch-scoped and idempotent.
+    this.rememberAiDistillBatch(state, true);
+    try {
+      // Accepted in-session MCP writes may still be finishing their DB mutation when a settle
+      // event or stale-timeout reconcile arrives; await them (bounded) before summarizing progress.
+      await this.waitForDistillWrites(state);
+      const now = new Date();
 
-    // Only this session's MCP writes establish progress. Other callers may also change the queue.
-    const explicitlyTriaged = state.triagedEpisodeIds.size;
-    const pending = await this.db
-      .select({ id: learningEpisodes.id })
-      .from(learningEpisodes)
-      .where(and(inArray(learningEpisodes.id, state.episodeIds), eq(learningEpisodes.status, 'pending')));
-    const progress = `已处理 ${explicitlyTriaged}/${state.episodeIds.length} 条物料，保留待炼 ${pending.length} 条`;
-    const detail = {
-      batchId: state.batchId,
-      sessionId: state.sessionId,
-      episodeCount: state.episodeIds.length,
-      explicitlyTriaged,
-      remainingPending: pending.length,
-      mcpWriteCount: state.mcpWriteCount,
-      executor: state.actualExecutor,
-    };
-
-    const isZeroToolNoOp =
-      info.status === 'idle' &&
-      state.episodeIds.length > 0 &&
-      explicitlyTriaged === 0 &&
-      state.mcpWriteCount === 0;
-
-    if ((info.status === 'failed' || isZeroToolNoOp) && pending.length && state.retryCount < state.maxRetries) {
-      const excludedKeys = new Set(state.excludedKeys);
-      excludedKeys.add(this.distillationKey(state.actualExecutor, state.hostId));
-      const retry = await this.startDistillationBatch({
+      const pending = await this.db
+        .select({ id: learningEpisodes.id })
+        .from(learningEpisodes)
+        .where(and(inArray(learningEpisodes.id, state.episodeIds), eq(learningEpisodes.status, 'pending')));
+      // Re-read progress after the pending query so late same-batch marks accepted during the
+      // settlement window still count toward this batch's receipt.
+      const explicitlyTriaged = state.triagedEpisodeIds.size;
+      const mcpWriteCount = state.mcpWriteCount;
+      // Receipt is now finalized; mark batch settled before launching any retry or next batch so
+      // late calls from this session can never race against a follow-up batch.
+      this.rememberAiDistillBatch(state, false);
+      const progress = `已处理 ${explicitlyTriaged}/${state.episodeIds.length} 条物料，保留待炼 ${pending.length} 条`;
+      const detail = {
         batchId: state.batchId,
-        episodeIds: pending.map((episode) => episode.id),
-        projectId: state.projectId,
-        executorOverride: state.requestedExecutor,
-        batchSize: state.batchSize,
-        maxBatches: state.remainingBatches + 1,
-        excludedKeys,
-        retryCount: state.retryCount + 1,
-        actor: state.actor,
-      }).catch((err) => {
-        Object.assign(detail, { retryFailure: redactLearningSecrets(String(err)).text.slice(0, 240) });
-        return null;
-      });
-      if (retry?.triggered) {
+        sessionId: state.sessionId,
+        episodeCount: state.episodeIds.length,
+        explicitlyTriaged,
+        remainingPending: pending.length,
+        mcpWriteCount,
+        executor: state.actualExecutor,
+      };
+
+      const isZeroToolNoOp =
+        info.status === 'idle' &&
+        state.episodeIds.length > 0 &&
+        explicitlyTriaged === 0 &&
+        mcpWriteCount === 0;
+
+      if ((info.status === 'failed' || isZeroToolNoOp) && pending.length && state.retryCount < state.maxRetries) {
+        const excludedKeys = new Set(state.excludedKeys);
+        excludedKeys.add(this.distillationKey(state.actualExecutor, state.hostId));
+        const retry = await this.startDistillationBatch({
+          batchId: state.batchId,
+          episodeIds: pending.map((episode) => episode.id),
+          projectId: state.projectId,
+          executorOverride: state.requestedExecutor,
+          batchSize: state.batchSize,
+          maxBatches: state.remainingBatches + 1,
+          excludedKeys,
+          retryCount: state.retryCount + 1,
+          actor: state.actor,
+        }).catch((err) => {
+          Object.assign(detail, { retryFailure: redactLearningSecrets(String(err)).text.slice(0, 240) });
+          return null;
+        });
+        if (retry?.triggered) {
+          await recordAudit(this.db, {
+            actor: state.actor,
+            action: isZeroToolNoOp ? 'learning.ai_distill_noop_preserved' : 'learning.ai_distill_retry_fallback',
+            targetType: 'session',
+            targetId: state.sessionId,
+            detail: {
+              ...detail,
+              retryCount: state.retryCount + 1,
+              nextExecutor: retry.executor,
+              nextSessionId: retry.sessionId,
+              preservedPending: true,
+            },
+          });
+          return;
+        }
+        Object.assign(detail, { retryOutcome: retry?.reason ?? 'failed', preservedPending: true });
+      }
+
+      if (isZeroToolNoOp) {
+        const note = `${state.actualExecutor.harness}/${state.actualExecutor.model} 未调用有效 MCP 落库/消费工具，${progress}`;
+        this.lastAiDistillMeta = {
+          lastRunAt: now.toISOString(),
+          lastStatus: 'failed',
+          lastExecutor: state.actualExecutor,
+        };
+        await this.db
+          .update(selfEvolutionConfig)
+          .set({
+            lastRefinedAt: now,
+            lastRefineStatus: 'failed',
+            lastRefineNote: note,
+            updatedAt: now,
+          })
+          .where(eq(selfEvolutionConfig.id, 'default'))
+          .catch(() => {});
         await recordAudit(this.db, {
           actor: state.actor,
-          action: isZeroToolNoOp ? 'learning.ai_distill_noop_preserved' : 'learning.ai_distill_retry_fallback',
+          action: 'learning.ai_distill_noop_preserved',
           targetType: 'session',
           targetId: state.sessionId,
-          detail: {
-            ...detail,
-            retryCount: state.retryCount + 1,
-            nextExecutor: retry.executor,
-            nextSessionId: retry.sessionId,
-            preservedPending: true,
-          },
+          detail: { ...detail, preservedPending: true },
         });
         return;
       }
-      Object.assign(detail, { retryOutcome: retry?.reason ?? 'failed', preservedPending: true });
-    }
 
-    if (isZeroToolNoOp) {
-      const note = `${state.actualExecutor.harness}/${state.actualExecutor.model} 未调用有效 MCP 落库/消费工具，${progress}`;
       this.lastAiDistillMeta = {
         lastRunAt: now.toISOString(),
-        lastStatus: 'failed',
+        lastStatus: info.status === 'idle' ? 'completed' : 'failed',
         lastExecutor: state.actualExecutor,
       };
       await this.db
         .update(selfEvolutionConfig)
         .set({
           lastRefinedAt: now,
-          lastRefineStatus: 'failed',
-          lastRefineNote: note,
+          lastRefineStatus: info.status === 'idle' ? 'completed' : 'failed',
+          lastRefineNote: `${state.actualExecutor.harness}/${state.actualExecutor.model} (${progress})`,
           updatedAt: now,
         })
         .where(eq(selfEvolutionConfig.id, 'default'))
         .catch(() => {});
+
       await recordAudit(this.db, {
         actor: state.actor,
-        action: 'learning.ai_distill_noop_preserved',
+        action: info.status === 'idle' ? 'learning.ai_distill_completed' : 'learning.ai_distill_failed',
         targetType: 'session',
         targetId: state.sessionId,
-        detail: { ...detail, preservedPending: true },
+        detail: { ...detail, status: info.status },
       });
-      return;
-    }
 
-    this.lastAiDistillMeta = {
-      lastRunAt: now.toISOString(),
-      lastStatus: info.status === 'idle' ? 'completed' : 'failed',
-      lastExecutor: state.actualExecutor,
-    };
-    await this.db
-      .update(selfEvolutionConfig)
-      .set({
-        lastRefinedAt: now,
-        lastRefineStatus: info.status === 'idle' ? 'completed' : 'failed',
-        lastRefineNote: `${state.actualExecutor.harness}/${state.actualExecutor.model} (${progress})`,
-        updatedAt: now,
-      })
-      .where(eq(selfEvolutionConfig.id, 'default'))
-      .catch(() => {});
-
-    await recordAudit(this.db, {
-      actor: state.actor,
-      action: info.status === 'idle' ? 'learning.ai_distill_completed' : 'learning.ai_distill_failed',
-      targetType: 'session',
-      targetId: state.sessionId,
-      detail: { ...detail, status: info.status },
-    });
-
-    if (info.status === 'idle' && explicitlyTriaged > 0 && state.remainingBatches > 0) {
-      await this.startDistillationBatch({
-        projectId: state.projectId,
-        executorOverride: state.requestedExecutor,
-        batchSize: state.batchSize,
-        maxBatches: state.remainingBatches,
-        excludedKeys: state.excludedKeys,
-        retryCount: 0,
-        actor: state.actor,
-      }).catch(() => {});
+      if (info.status === 'idle' && explicitlyTriaged > 0 && state.remainingBatches > 0) {
+        await this.startDistillationBatch({
+          projectId: state.projectId,
+          executorOverride: state.requestedExecutor,
+          batchSize: state.batchSize,
+          maxBatches: state.remainingBatches,
+          excludedKeys: state.excludedKeys,
+          retryCount: 0,
+          actor: state.actor,
+        }).catch(() => {});
+      }
+    } finally {
+      this.rememberAiDistillBatch(state, false);
     }
   }
 
@@ -6696,17 +6772,21 @@ export class LearningAndEvolutionService {
   }
 
   async consumeLearningEpisodes(opts: ConsumeLearningEpisodesOptions) {
-    const distillState =
+    const batchMatch =
       opts.action === 'mark'
-        ? this.activeDistillForTrustedMcp({
+        ? this.findAiDistillBatchForTrustedMcp({
             actor: opts.actor,
             sourceTaskId: opts.sourceTaskId,
             sourceSessionId: opts.sourceSessionId,
           })
         : null;
-    const release = distillState ? this.beginDistillWrite(distillState) : null;
+    const trackedState =
+      batchMatch && (batchMatch.phase === 'active' || batchMatch.phase === 'settling')
+        ? batchMatch.state
+        : null;
+    const release = trackedState ? this.beginDistillWrite(trackedState) : null;
     try {
-      return await this.consumeLearningEpisodesTracked(opts, distillState);
+      return await this.consumeLearningEpisodesTracked(opts, batchMatch);
     } finally {
       release?.();
     }
@@ -6714,7 +6794,10 @@ export class LearningAndEvolutionService {
 
   private async consumeLearningEpisodesTracked(
     opts: ConsumeLearningEpisodesOptions,
-    distillState: ActiveAiDistillState | null,
+    batchMatch: {
+      state: ActiveAiDistillState;
+      phase: 'active' | 'settling' | 'settled';
+    } | null,
   ) {
     if (opts.action === 'list') {
       return this.listEpisodes({ status: 'pending', limit: opts.limit ?? 30 });
@@ -6746,86 +6829,122 @@ export class LearningAndEvolutionService {
       }
     }
 
-    const state = distillState;
-    if (!state && opts.sourceSessionId) {
+    const batchState = batchMatch?.state ?? null;
+    if (!batchState && opts.sourceSessionId) {
       const [source] = await this.db
         .select({ role: sessions.role })
         .from(sessions)
         .where(eq(sessions.id, opts.sourceSessionId));
       if (source?.role === 'learning_distiller') {
-        return { ok: true, updatedCount: 0, status: nextStatus, counts: await this.countEpisodes() };
-      }
-    }
-    const episodeRows = await this.db.transaction(async (tx) => {
-      const changedEpisodes = await tx
-        .update(learningEpisodes)
-        .set({
+        return {
+          ok: true,
+          updatedCount: 0,
           status: nextStatus,
-          ...(Array.isArray(opts.learningItemIds) ? { learningItemIdsJson: canonicalLearningIds } : {}),
-          distilledAt: now,
-        })
-        .where(
-          and(
-            inArray(learningEpisodes.id, ids),
-            state ? eq(learningEpisodes.status, 'pending') : undefined,
-          ),
-        )
-        .returning();
-
-      if (nextStatus === 'distilled' && matchedLearningRows.length > 0 && changedEpisodes.length > 0) {
-        const incomingEvidence: LearningEvidenceItem[] = changedEpisodes.map((ep) => {
-          const arcObj =
-            ep.arcJson && typeof ep.arcJson === 'object' ? (ep.arcJson as Record<string, unknown>) : {};
-          return {
-            arcId: ep.dedupKey || ep.id,
-            sourceKind: (ep.sourceKind as EpisodeSourceKind) || 'live_session',
-            projectName: typeof arcObj.projectName === 'string' ? arcObj.projectName : undefined,
-            excerpt: ep.userExcerpt.slice(0, 220),
-            weight: ep.signalWeight ?? 2,
-            timestamp: ep.createdAt instanceof Date ? ep.createdAt.toISOString() : String(ep.createdAt),
-          };
-        });
-        const locked = await tx.select().from(learningItems)
-          .where(inArray(learningItems.id, canonicalLearningIds)).orderBy(asc(learningItems.id)).for('update');
-        for (const item of locked) {
-          const credits = await tx.insert(learningArcCredits)
-            .values(changedEpisodes.map((ep) => ({ arcKey: ep.dedupKey, learningItemId: item.id })))
-            .onConflictDoNothing().returning();
-          if (!credits.length) continue;
-          const keys = new Set(credits.map((entry) => entry.arcKey));
-          const existingEv = Array.isArray(item.evidenceJson)
-            ? (item.evidenceJson as LearningEvidenceItem[])
-            : [];
-          const merged = mergeEvidenceLists(existingEv, incomingEvidence.filter((e) => e.arcId && keys.has(e.arcId)), 8);
-          await tx
-            .update(learningItems)
-            .set({
-              hitCount: item.hitCount + credits.length,
-              evidenceJson: merged,
-              updatedAt: now,
-            })
-            .where(eq(learningItems.id, item.id));
-        }
+          counts: await this.countEpisodes(),
+          idempotent: true,
+        };
       }
+    }
+    const batchEpisodeIds = batchState ? new Set(batchState.episodeIds) : null;
+    const scopedIds = batchEpisodeIds ? ids.filter((id) => batchEpisodeIds.has(id)) : ids;
+    const ignoredOutOfBatchCount = batchEpisodeIds ? ids.length - scopedIds.length : 0;
 
-      return changedEpisodes;
-    });
-    if (state) {
-      const triaged = episodeRows.filter((ep) => state.episodeIds.includes(ep.id));
-      for (const ep of triaged) state.triagedEpisodeIds.add(ep.id);
-      if (triaged.length > 0) state.mcpWriteCount += 1;
+    let episodeRows: LearningEpisodeRow[] = [];
+    if (batchMatch?.phase === 'settled') {
+      // A settled learning_distiller session must never mutate DB rows (neither already-processed
+      // episodes nor pending episodes handed off to a retry); respond idempotently.
+      episodeRows = [];
+    } else if (scopedIds.length > 0) {
+      episodeRows = await this.db.transaction(async (tx) => {
+        const changedEpisodes = await tx
+          .update(learningEpisodes)
+          .set({
+            status: nextStatus,
+            ...(Array.isArray(opts.learningItemIds)
+              ? { learningItemIdsJson: canonicalLearningIds }
+              : {}),
+            distilledAt: now,
+          })
+          .where(
+            and(
+              inArray(learningEpisodes.id, scopedIds),
+              batchState ? eq(learningEpisodes.status, 'pending') : undefined,
+            ),
+          )
+          .returning();
+
+        if (nextStatus === 'distilled' && matchedLearningRows.length > 0 && changedEpisodes.length > 0) {
+          const incomingEvidence: LearningEvidenceItem[] = changedEpisodes.map((ep) => {
+            const arcObj =
+              ep.arcJson && typeof ep.arcJson === 'object' ? (ep.arcJson as Record<string, unknown>) : {};
+            return {
+              arcId: ep.dedupKey || ep.id,
+              sourceKind: (ep.sourceKind as EpisodeSourceKind) || 'live_session',
+              projectName: typeof arcObj.projectName === 'string' ? arcObj.projectName : undefined,
+              excerpt: ep.userExcerpt.slice(0, 220),
+              weight: ep.signalWeight ?? 2,
+              timestamp: ep.createdAt instanceof Date ? ep.createdAt.toISOString() : String(ep.createdAt),
+            };
+          });
+          const locked = await tx.select().from(learningItems)
+            .where(inArray(learningItems.id, canonicalLearningIds)).orderBy(asc(learningItems.id)).for('update');
+          for (const item of locked) {
+            const credits = await tx.insert(learningArcCredits)
+              .values(changedEpisodes.map((ep) => ({ arcKey: ep.dedupKey, learningItemId: item.id })))
+              .onConflictDoNothing().returning();
+            if (!credits.length) continue;
+            const keys = new Set(credits.map((entry) => entry.arcKey));
+            const existingEv = Array.isArray(item.evidenceJson)
+              ? (item.evidenceJson as LearningEvidenceItem[])
+              : [];
+            const merged = mergeEvidenceLists(existingEv, incomingEvidence.filter((e) => e.arcId && keys.has(e.arcId)), 8);
+            await tx
+              .update(learningItems)
+              .set({
+                hitCount: item.hitCount + credits.length,
+                evidenceJson: merged,
+                updatedAt: now,
+              })
+              .where(eq(learningItems.id, item.id));
+          }
+        }
+
+        return changedEpisodes;
+      });
     }
 
+    if (batchState && (batchMatch?.phase === 'active' || batchMatch?.phase === 'settling')) {
+      const triaged = episodeRows.filter((ep) => batchState.episodeIds.includes(ep.id));
+      for (const ep of triaged) batchState.triagedEpisodeIds.add(ep.id);
+      if (triaged.length > 0) batchState.mcpWriteCount += 1;
+    }
+
+    const idempotentNoOp =
+      Boolean(batchState) && scopedIds.length > 0 && episodeRows.length === 0;
     await recordAudit(this.db, {
       actor: opts.actor,
       action: 'learning.episodes_consumed',
       targetType: 'learning_episode',
       targetId: ids[0] ?? 'batch',
-      detail: { count: episodeRows.length, status: nextStatus, learningItemIds: canonicalLearningIds },
+      detail: {
+        count: episodeRows.length,
+        status: nextStatus,
+        learningItemIds: canonicalLearningIds,
+        ...(ignoredOutOfBatchCount > 0 ? { ignoredOutOfBatchCount } : {}),
+        ...(idempotentNoOp ? { idempotent: true } : {}),
+      },
     });
 
     const counts = await this.countEpisodes();
-    return { ok: true, updatedCount: episodeRows.length, status: nextStatus, counts };
+    return {
+      ok: true,
+      updatedCount: episodeRows.length,
+      status: nextStatus,
+      counts,
+      ...(batchState ? { batchScoped: true } : {}),
+      ...(ignoredOutOfBatchCount > 0 ? { ignoredOutOfBatchCount } : {}),
+      ...(idempotentNoOp ? { idempotent: true } : {}),
+    };
   }
 
   private buildPersonalProjectAgentsMd(projectName: string, globalItems: LearningItemView[]): string {
@@ -6837,7 +6956,7 @@ export class LearningAndEvolutionService {
     const lines: string[] = [
       PERSONAL_AUTO_BOOTSTRAP_MARKER,
       '',
-      `# ${projectName} — Personal Engineering Rules & Assistant Profile`,
+      `# ${neutralizeEmbeddedSlashCommands(projectName)} — Personal Engineering Rules & Assistant Profile`,
       '',
       'Bootstrapped automatically by CC-AGENT Self-Evolution Foundation (`AGENTS.md` is Single Source of Truth; synced automatically to `CLAUDE.md` and `GEMINI.md`).',
       '',
@@ -7289,7 +7408,7 @@ export class LearningAndEvolutionService {
     const totalDims = SELF_EVOLUTION_AUDIT_DIMENSIONS.length;
     const lines: string[] = [
       `### CC-AGENT 自优化遥测摘要（System 2 · 基于自进化底座驱动 · 窗口 72 小时 · 第 #${automationRunCount + 1} 轮巡检）`,
-      `- **目标项目**: ${signals.projectName ?? 'CC-AGENT'} (\`${signals.projectId ?? 'auto'}\`)`,
+      `- **目标项目**: ${neutralizeEmbeddedSlashCommands(signals.projectName ?? 'CC-AGENT')} (\`${neutralizeEmbeddedSlashCommands(signals.projectId ?? 'auto')}\`)`,
       `- **本轮轮换审计维度 [${signals.auditDimension.index + 1}/${totalDims}]**: ${neutralizeEmbeddedSlashCommands(signals.auditDimension.title)}`,
       `  - ${neutralizeEmbeddedSlashCommands(signals.auditDimension.focusHint)}`,
       `- **自进化底座统计 (System 1)**: 全局记忆 ${signals.globalCounts.total} 条（个人风格 ${signals.globalCounts.personaStyle} · 人类表达转译 ${signals.globalCounts.expressionDefect} · 工程盲区护栏 ${signals.globalCounts.defectGuardrail} · 跨项目技能 ${signals.globalCounts.portableSkill}）· 待洗炼物料 ${signals.episodeCounts.pending} 条`,
@@ -7394,6 +7513,13 @@ export class LearningAndEvolutionService {
     }
   }
 
+  private derivedSyncRepairKey(
+    project: Pick<ProjectRow, 'hostId' | 'id' | 'repoPath'>,
+    targetPath: string,
+  ): string {
+    return `${project.hostId}::${project.id}::${project.repoPath}::${targetPath}`;
+  }
+
   private async syncLearningToHost(
     project: ProjectRow,
     targetPath: string,
@@ -7444,15 +7570,22 @@ export class LearningAndEvolutionService {
         const existingOnDisk = agentsSnapshot ?? '';
         const merged = mergeLearningFragmentIntoAgentsMd(existingOnDisk, normalizedInput);
         if (!merged.changed) {
-          return {
-            writtenToHost: false,
-            syncedFiles: [],
-            skillsRefreshed: false,
-            diskContentSnapshot: existingOnDisk,
-            note: 'AGENTS.md already contains this fragment; no write performed',
-          };
+          const repairKey = this.derivedSyncRepairKey(project, targetPath);
+          if (!this.pendingDerivedSyncRepairs.has(repairKey)) {
+            return {
+              writtenToHost: false,
+              syncedFiles: [],
+              skillsRefreshed: false,
+              diskContentSnapshot: existingOnDisk,
+              note: 'AGENTS.md already contains this fragment; no write performed',
+            };
+          }
+          // Retry after a partial derived-sync failure: AGENTS.md is already converged, so
+          // resend it and let the host fill only missing/stale CLAUDE.md/GEMINI.md targets.
+          contentToWrite = merged.content;
+        } else {
+          contentToWrite = merged.content;
         }
-        contentToWrite = merged.content;
       } else if (isPointerStub || (isSkillTarget && !hasValidSkillFrontmatter(normalizedInput))) {
         // Never overwrite a curated `.agents/rules/*.md` or `.agents/skills/*/SKILL.md` file with
         // a 1-line pointer stub or a frontmatter-less skill fragment.
@@ -7513,25 +7646,33 @@ export class LearningAndEvolutionService {
       if (agentsSnapshot !== undefined && (await this.readAgentsSnapshot(project)) !== agentsSnapshot) {
         return { writtenToHost: false, syncedFiles: [], skillsRefreshed: false, note: 'AGENTS.md changed before write' };
       }
-      const writeRes = await this.hub.requestHost<{
-        path: string;
-        relPath: string;
-        size: number;
-        syncedFiles?: string[];
-      }>(
-        project.hostId,
-        createWSFrame<GitLearningWriteCommand>('git.learning.write', {
-          scope: 'project',
-          repoPath: project.repoPath,
-          relPath: targetPath,
-          content: contentToWrite,
-          ...(targetPath === 'AGENTS.md' ? { syncRuleTargets: ['CLAUDE.md', 'GEMINI.md'] } : {}),
-        }),
-        15_000,
-      );
-      writtenToHost = true;
-      if (Array.isArray(writeRes?.syncedFiles)) {
-        syncedFiles.push(...writeRes.syncedFiles);
+      const repairKey =
+        targetPath === 'AGENTS.md' ? this.derivedSyncRepairKey(project, targetPath) : null;
+      try {
+        const writeRes = await this.hub.requestHost<{
+          path: string;
+          relPath: string;
+          size: number;
+          syncedFiles?: string[];
+        }>(
+          project.hostId,
+          createWSFrame<GitLearningWriteCommand>('git.learning.write', {
+            scope: 'project',
+            repoPath: project.repoPath,
+            relPath: targetPath,
+            content: contentToWrite,
+            ...(targetPath === 'AGENTS.md' ? { syncRuleTargets: ['CLAUDE.md', 'GEMINI.md'] } : {}),
+          }),
+          15_000,
+        );
+        writtenToHost = true;
+        if (repairKey) this.pendingDerivedSyncRepairs.delete(repairKey);
+        if (Array.isArray(writeRes?.syncedFiles)) {
+          syncedFiles.push(...writeRes.syncedFiles);
+        }
+      } catch (err) {
+        if (repairKey) this.pendingDerivedSyncRepairs.add(repairKey);
+        throw err;
       }
     } else {
       const readRes = await this.hub
@@ -8106,6 +8247,9 @@ export class LearningAndEvolutionService {
         nextContentMarkdown = unescapedExisting;
       }
       await activate(nextContentMarkdown);
+      // Approving a proposed global rule must enforce the 4/5/5 Turn-1 core slot budget,
+      // demoting overflow items to domain_triggered before syncing/status reporting.
+      await enforceGlobalTurn1SlotCompaction(this.db).catch(() => {});
       this.hostGlobalSyncDigest.clear();
       const res = await this.syncGlobalLearningsToAllOnlineHosts({ force: true });
       syncOutcome = {
@@ -8193,6 +8337,9 @@ export class LearningAndEvolutionService {
       .where(eq(learningItems.id, id));
 
     const isGlobal = existing.scope === 'global' || !existing.projectId;
+    if (isGlobal && status === 'applied') {
+      await enforceGlobalTurn1SlotCompaction(this.db).catch(() => {});
+    }
     const cleanedHosts: string[] = [];
     if (isGlobal) {
       this.hostGlobalSyncDigest.clear();

@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SearchIcon, SignalBarsIcon, SlidersIcon, SwapIcon } from '../../../components/ui/icons';
 import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge } from '../../../components/ui/IconFirst';
@@ -20,7 +20,9 @@ import {
 } from '../../../lib/mobileTouch';
 import { useModalFocus } from '../../../lib/useModalFocus';
 import {
+  clampEffortForModel,
   formatModelOptionLabel,
+  ModelRefreshScopeContext,
   resolveChannelModels,
   resolveHarnessModels,
 } from '../../../lib/modelCatalog';
@@ -46,6 +48,22 @@ export interface ParallelModelChoice {
 type BrowsedTarget =
   | { kind: 'builtin'; harness: HarnessKind }
   | { kind: 'channel'; channelId: string };
+
+type ModelPickerRetryAction =
+  | { kind: 'probe_channel'; channelId: string }
+  | { kind: 'refresh_harness'; hostId: string | null | undefined; harness: HarnessKind };
+
+interface BackupCandidate {
+  key: string;
+  label: string;
+  harness: HarnessKind;
+  channelId?: string | null;
+  model: string;
+  effort: string;
+}
+
+const TOP_OVERLAY_SELECTOR =
+  '.v3-jump-backdrop, .v3-shortcuts-backdrop, .v3-confirm-modal-backdrop, .v3-approval-sheet-backdrop, .v3-takeover-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .v4-quota-info-popover';
 
 const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity', 'dsh'];
 const CHANNEL_CARRIER_HARNESSES: Array<'codex' | 'claude' | 'droid' | 'dsh'> = ['codex', 'claude', 'droid', 'dsh'];
@@ -139,6 +157,9 @@ export function ModelPicker({
   >({});
   const [probingChannelId, setProbingChannelId] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [probeRetry, setProbeRetry] = useState<ModelPickerRetryAction | null>(null);
+  const [localRefreshingKeys, setLocalRefreshingKeys] = useState<Record<string, number>>({});
+  const refreshScopes = useContext(ModelRefreshScopeContext);
   const [query, setQuery] = useState('');
   const [highlightIdx, setHighlightIdx] = useState(0);
   const [draftEffortByTarget, setDraftEffortByTarget] = useState<Record<string, string>>({});
@@ -189,6 +210,39 @@ export function ModelPicker({
     [modelChannels],
   );
 
+  const targetRefreshKey = (hostId: string | null | undefined, harness: HarnessKind) =>
+    `${hostId ?? '*'}::${harness}`;
+  const isHarnessRefreshing = (harness: HarnessKind, hostId?: string | null) => {
+    const hid = hostId ?? null;
+    if (
+      refreshScopes.some(
+        (scope) =>
+          (scope.hostId == null || scope.hostId === hid) &&
+          (scope.harness == null || scope.harness === harness),
+      )
+    ) {
+      return true;
+    }
+    if ((localRefreshingKeys[targetRefreshKey(hid, harness)] ?? 0) > 0) return true;
+    // Fallback for direct renders outside App's scoped provider; never spin unrelated tabs.
+    return refreshScopes.length === 0 && modelsRefreshing && harness === effectiveHarness;
+  };
+  const beginLocalRefresh = (hostId: string | null | undefined, harness: HarnessKind) => {
+    const key = targetRefreshKey(hostId, harness);
+    setLocalRefreshingKeys((prev) => ({ ...prev, [key]: (prev[key] ?? 0) + 1 }));
+    return key;
+  };
+  const endLocalRefresh = (key: string) => {
+    setLocalRefreshingKeys((prev) => {
+      const current = prev[key] ?? 0;
+      if (current <= 0) return prev;
+      if (current > 1) return { ...prev, [key]: current - 1 };
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
   const hasEffectiveChannel = useMemo(
     () => Boolean(effectiveChannelId && modelChannels.some((c) => c.id === effectiveChannelId)),
     [effectiveChannelId, modelChannels],
@@ -228,6 +282,7 @@ export function ModelPicker({
     }
     setQuery('');
     setProbeError(null);
+    setProbeRetry(null);
     setHighlightIdx(0);
     setDraftEffortByTarget({});
 
@@ -327,6 +382,8 @@ export function ModelPicker({
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        // Yield Escape to higher-priority global overlays (JumpPalette, ShortcutsHelp, confirms).
+        if (document.querySelector(TOP_OVERLAY_SELECTOR)) return;
         e.preventDefault();
         e.stopPropagation();
         closePicker(true);
@@ -391,9 +448,61 @@ export function ModelPicker({
       ? browsedTarget.harness
       : effectiveHarness;
 
+  const browsedChannelIdRef = useRef<string | null>(browsedChannelId);
+  browsedChannelIdRef.current = browsedChannelId;
+  const browsedHarnessRef = useRef<HarnessKind>(browsedHarness);
+  browsedHarnessRef.current = browsedHarness;
+
   useEffect(() => {
     setProbeError(null);
+    setProbeRetry(null);
   }, [browsedChannelId, browsedHarness]);
+
+  async function runProbeChannel(channelId: string) {
+    if (!onProbeChannelModels) return;
+    setProbingChannelId(channelId);
+    setProbeError(null);
+    setProbeRetry(null);
+    try {
+      await onProbeChannelModels(channelId);
+    } catch (err) {
+      if (browsedChannelIdRef.current === channelId) {
+        setProbeError(
+          formatUiError(err, '探测渠道模型失败，请检查宿主机在线状态与渠道配置后重试'),
+        );
+        setProbeRetry({ kind: 'probe_channel', channelId });
+      }
+    } finally {
+      setProbingChannelId((cur) => (cur === channelId ? null : cur));
+    }
+  }
+
+  async function runRefreshHarness(hostId: string | null | undefined, harness: HarnessKind) {
+    if (!onRefreshModels) return;
+    const key = beginLocalRefresh(hostId, harness);
+    setProbeError(null);
+    setProbeRetry(null);
+    try {
+      await onRefreshModels(hostId, harness);
+    } catch (err) {
+      if (browsedChannelIdRef.current === null && browsedHarnessRef.current === harness) {
+        setProbeError(
+          formatUiError(err, '刷新实时模型目录失败，请检查宿主机在线状态后重试'),
+        );
+        setProbeRetry({ kind: 'refresh_harness', hostId, harness });
+      }
+    } finally {
+      endLocalRefresh(key);
+    }
+  }
+
+  function retryProbeOrRefresh() {
+    const retry = probeRetry;
+    if (!retry) return;
+    if (retry.kind === 'probe_channel') void runProbeChannel(retry.channelId);
+    else void runRefreshHarness(retry.hostId, retry.harness);
+  }
+
   const browsedLabel = browsedChannel
     ? browsedChannel.name
     : (HARNESS_SHORT[browsedHarness] ?? browsedHarness);
@@ -435,6 +544,16 @@ export function ModelPicker({
         (m.displayName && m.displayName.toLowerCase().includes(q)),
     );
   }, [browsedCatalog.models, query]);
+
+  const trimmedQuery = query.trim();
+  const customModelId = useMemo(() => {
+    if (!trimmedQuery) return null;
+    const low = trimmedQuery.toLowerCase();
+    return browsedCatalog.models.some((m) => m.id.trim().toLowerCase() === low)
+      ? null
+      : trimmedQuery;
+  }, [trimmedQuery, browsedCatalog.models]);
+  const optionCount = filteredModels.length + (customModelId ? 1 : 0);
 
   // When searching yields 0 matches in current tab, surface matches from other engines/channels for 1-click switch
   const crossTargetMatches = useMemo(() => {
@@ -487,39 +606,51 @@ export function ModelPicker({
   const isBrowsingCurrentCtx =
     (effectiveChannelId ?? null) === browsedChannelId && browsedHarness === effectiveHarness;
 
-  const effortTargetModel = useMemo(() => {
+  const effortTargetId = useMemo(() => {
     if (isBrowsingCurrentCtx && effectiveModel) {
       const activeMatch = browsedCatalog.models.find((m) => m.id === effectiveModel);
-      if (activeMatch) return activeMatch;
+      if (activeMatch) return activeMatch.id;
     }
-    if (filteredModels.length === 0) return null;
-    return filteredModels[highlightIdx] ?? filteredModels[0] ?? null;
-  }, [isBrowsingCurrentCtx, effectiveModel, browsedCatalog.models, filteredModels, highlightIdx]);
+    if (filteredModels.length === 0) return customModelId;
+    if (customModelId && highlightIdx >= filteredModels.length) return customModelId;
+    return filteredModels[highlightIdx]?.id ?? filteredModels[0]?.id ?? null;
+  }, [
+    isBrowsingCurrentCtx,
+    effectiveModel,
+    browsedCatalog.models,
+    filteredModels,
+    highlightIdx,
+    customModelId,
+  ]);
+
+  const effortTargetMeta = useMemo(
+    () => (effortTargetId ? browsedCatalog.models.find((m) => m.id === effortTargetId) ?? null : null),
+    [effortTargetId, browsedCatalog.models],
+  );
 
   const effortOptions = useMemo(() => {
-    if (!effortTargetModel) return [];
-    const list = browsedCatalog.effortsForModel(effortTargetModel.id);
+    if (!effortTargetId) return [];
+    const list = browsedCatalog.effortsForModel(effortTargetId);
     return list.filter((e) => e && e.trim().length > 0);
-  }, [browsedCatalog, effortTargetModel]);
+  }, [browsedCatalog, effortTargetId]);
 
   const activeDraftEffort = useMemo(() => {
     if (effortOptions.length === 0) return '';
-    if (currentTabDraftEffort && effortOptions.includes(currentTabDraftEffort)) {
-      return currentTabDraftEffort;
-    }
-    if (isBrowsingCurrentCtx && effectiveEffort && effortOptions.includes(effectiveEffort)) {
-      return effectiveEffort;
-    }
-    if (effortTargetModel?.defaultEffort && effortOptions.includes(effortTargetModel.defaultEffort)) {
-      return effortTargetModel.defaultEffort;
-    }
-    return effortOptions[effortOptions.length - 1] ?? '';
+    const fallback =
+      effortTargetMeta?.defaultEffort ||
+      browsedCatalog.defaultEffort ||
+      effortOptions[effortOptions.length - 1] ||
+      'high';
+    const requested =
+      currentTabDraftEffort || (isBrowsingCurrentCtx ? effectiveEffort : '') || fallback;
+    return clampEffortForModel(requested, effortOptions, fallback);
   }, [
     effortOptions,
     currentTabDraftEffort,
     isBrowsingCurrentCtx,
     effectiveEffort,
-    effortTargetModel,
+    effortTargetMeta,
+    browsedCatalog.defaultEffort,
   ]);
 
   function handlePickEffort(nextEff: string) {
@@ -530,19 +661,15 @@ export function ModelPicker({
   }
 
   function resolveEffortFor(modelId: string): string {
-    const efforts = browsedCatalog.effortsForModel(modelId);
+    const efforts = browsedCatalog
+      .effortsForModel(modelId)
+      .filter((e) => e && e.trim().length > 0);
     const meta = browsedCatalog.models.find((x) => x.id === modelId);
-    if (currentTabDraftEffort && efforts.includes(currentTabDraftEffort)) {
-      return currentTabDraftEffort;
-    }
-    if (
-      (effectiveChannelId ?? null) === browsedChannelId &&
-      browsedHarness === effectiveHarness &&
-      efforts.includes(effectiveEffort)
-    ) {
-      return effectiveEffort;
-    }
-    return meta?.defaultEffort || browsedCatalog.defaultEffort || efforts[0];
+    const fallback =
+      meta?.defaultEffort || browsedCatalog.defaultEffort || efforts[efforts.length - 1] || 'high';
+    const requested = currentTabDraftEffort || effectiveEffort || fallback;
+    if (efforts.length === 0) return requested || fallback;
+    return clampEffortForModel(requested, efforts, fallback);
   }
 
   function emitSelect(harness: HarnessKind, modelId: string, effort: string, channelId?: string | null) {
@@ -613,6 +740,14 @@ export function ModelPicker({
     closePicker(true);
   }
 
+  function handlePickBackup(backup: BackupCandidate) {
+    if (parallelChoices.length > 0) {
+      onChangeParallelChoices([]);
+    }
+    emitSelect(backup.harness, backup.model, backup.effort, backup.channelId ?? null);
+    closePicker(true);
+  }
+
   const quotaByHarness = useMemo(() => {
     const map = new Map<HarnessKind, ResolvedQuotaDisplay>();
     for (const disp of selectHostQuotasByHarness(quotas, activeHost?.id)) {
@@ -648,6 +783,97 @@ export function ModelPicker({
     () => (effectiveChannelId ? modelChannels.find((c) => c.id === effectiveChannelId) ?? null : null),
     [effectiveChannelId, modelChannels],
   );
+
+  const browsedIsExhausted = browsedChannel
+    ? browsedIsFactorySub
+      ? Boolean(
+          browsedFactoryPools &&
+            browsedFactoryPools.standard.exhausted &&
+            browsedFactoryPools.core.exhausted,
+        )
+      : Boolean(browsedQuota?.exhausted || browsedChannel.usageSummary?.status === 'exhausted')
+    : Boolean(browsedQuota?.exhausted);
+
+  const backupCandidates = useMemo<BackupCandidate[]>(() => {
+    if (!browsedIsExhausted) return [];
+    const harnessBackups: BackupCandidate[] = [];
+    const channelBackups: BackupCandidate[] = [];
+    const buildEffort = (efforts: string[], preferredDefault?: string, catalogDefault?: string) => {
+      const clean = efforts.filter((e) => e && e.trim().length > 0);
+      const fallback = preferredDefault || catalogDefault || clean[clean.length - 1] || 'high';
+      const requested = effectiveEffort || fallback;
+      return clean.length > 0
+        ? clampEffortForModel(requested, clean, fallback)
+        : requested || fallback;
+    };
+
+    for (const h of HARNESS_ORDER) {
+      if (browsedTarget.kind === 'builtin' && browsedTarget.harness === h) continue;
+      const cliInfo = activeHost?.clis?.find((c) => c.kind === h);
+      if (cliInfo && cliInfo.installed === false) continue;
+      if (
+        h === 'antigravity' &&
+        agyPools.pools.length > 0 &&
+        agyPools.pools.every((p) => p.exhausted)
+      ) {
+        continue;
+      }
+      if (quotaByHarness.get(h)?.exhausted) continue;
+      const cat = resolveHarnessModels(modelCatalogs, activeHost?.id, h);
+      const model = cat.defaultModel || cat.models.find((m) => m.isDefault)?.id || cat.models[0]?.id || '';
+      if (!model) continue;
+      const meta = cat.models.find((m) => m.id === model);
+      const effort = buildEffort(cat.effortsForModel(model), meta?.defaultEffort, cat.defaultEffort);
+      harnessBackups.push({
+        key: `h:${h}`,
+        label: `${HARNESS_SHORT[h]} · ${model}`,
+        harness: h,
+        model,
+        effort,
+      });
+    }
+
+    for (const ch of enabledChannels) {
+      if (browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id) continue;
+      const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
+      if (cliInfo && cliInfo.installed === false) continue;
+      const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
+      if (chQuota?.exhausted || ch.usageSummary?.status === 'exhausted') continue;
+      if (ch.wireProtocol === 'factory_subscription') {
+        const pools = extractFactoryDualPools(chQuota?.quota ?? null, ch);
+        if (pools && pools.standard.exhausted && pools.core.exhausted) continue;
+      }
+      const cat = resolveChannelModels(ch, undefined, modelCatalogs, activeHost?.id);
+      const model = cat.defaultModel || cat.models.find((m) => m.isDefault)?.id || cat.models[0]?.id || '';
+      if (!model) continue;
+      const meta = cat.models.find((m) => m.id === model);
+      const effort = buildEffort(cat.effortsForModel(model), meta?.defaultEffort, cat.defaultEffort);
+      const candidateHarness: HarnessKind =
+        ch.wireProtocol === 'factory_subscription'
+          ? 'droid'
+          : (channelCarrierOverrides[ch.id] ?? ch.carrierHarness);
+      channelBackups.push({
+        key: `ch:${ch.id}`,
+        label: `${ch.name} · ${model}`,
+        harness: candidateHarness,
+        channelId: ch.id,
+        model,
+        effort,
+      });
+    }
+    return [...harnessBackups.slice(0, 3), ...channelBackups.slice(0, 2)];
+  }, [
+    browsedIsExhausted,
+    browsedTarget,
+    modelCatalogs,
+    activeHost,
+    quotas,
+    agyPools.pools,
+    quotaByHarness,
+    enabledChannels,
+    channelCarrierOverrides,
+    effectiveEffort,
+  ]);
 
   const isMulti = composerMode === 'new' && parallelChoices.length > 1;
   const triggerLabel = isMulti
@@ -700,22 +926,90 @@ export function ModelPicker({
     if (targetEl.tagName === 'BUTTON' && !targetEl.matches('.v3-model-row')) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setHighlightIdx((i) => (filteredModels.length > 0 ? (i + 1) % filteredModels.length : 0));
+      setHighlightIdx((i) => (optionCount > 0 ? (i + 1) % optionCount : 0));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setHighlightIdx((i) =>
-        filteredModels.length > 0 ? (i - 1 + filteredModels.length) % filteredModels.length : 0,
-      );
+      setHighlightIdx((i) => (optionCount > 0 ? (i - 1 + optionCount) % optionCount : 0));
     } else if (e.key === 'Enter' && targetEl === searchInputRef.current) {
       e.preventDefault();
-      const picked = filteredModels[highlightIdx] ?? filteredModels[0];
-      if (picked) {
-        handlePickRow(picked.id, e.shiftKey);
+      const pickedId =
+        filteredModels[highlightIdx]?.id ??
+        (customModelId || filteredModels[0]?.id || '');
+      if (pickedId) {
+        handlePickRow(pickedId, e.shiftKey);
       }
     }
   };
 
   const isCurrentChannelProbing = Boolean(browsedChannel && probingChannelId === browsedChannel.id);
+  const currentHarnessRefreshing = isHarnessRefreshing(browsedHarness, activeHost?.id);
+  const browsedCliInfo = browsedChannel
+    ? undefined
+    : activeHost?.clis?.find((c) => c.kind === browsedHarness);
+  const browsedCliMissing = browsedCliInfo?.installed === false;
+  const exactBrowsedCatalog =
+    !browsedChannel && activeHost
+      ? modelCatalogs.find((c) => c.hostId === activeHost.id && c.harness === browsedHarness)
+      : undefined;
+  const catalogSourcePending = Boolean(
+    !browsedChannel &&
+      exactBrowsedCatalog &&
+      exactBrowsedCatalog.source === 'pending' &&
+      (exactBrowsedCatalog.models?.length ?? 0) === 0,
+  );
+  const catalogSourceUnknown = Boolean(
+    !browsedChannel &&
+      exactBrowsedCatalog &&
+      exactBrowsedCatalog.source === 'unknown' &&
+      (exactBrowsedCatalog.models?.length ?? 0) === 0,
+  );
+  const hasSyncedCatalogModels =
+    !browsedChannel &&
+    modelCatalogs.some(
+      (c) =>
+        c.harness === browsedHarness &&
+        Array.isArray(c.models) &&
+        c.models.length > 0 &&
+        c.source !== 'pending',
+    );
+  const showEmptyLoadingState =
+    !customModelId &&
+    (browsedChannel
+      ? filteredModels.length === 0 && isCurrentChannelProbing
+      : !hasSyncedCatalogModels &&
+        (currentHarnessRefreshing ||
+          catalogSourcePending ||
+          (catalogSourceUnknown && Boolean(activeHost?.online) && !browsedCliMissing)));
+
+  const backupActionRow = browsedIsExhausted ? (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 6,
+        flexWrap: 'wrap',
+        width: '100%',
+        marginTop: 4,
+      }}
+    >
+      <span style={{ fontSize: 11, color: 'var(--dim)' }}>一键切换可用备选：</span>
+      {backupCandidates.length > 0 ? (
+        backupCandidates.map((b) => (
+          <button
+            key={b.key}
+            type="button"
+            className="cc-mini-btn"
+            title={`一键切换至 ${b.label}`}
+            onClick={() => handlePickBackup(b)}
+          >
+            切换至 {b.label}
+          </button>
+        ))
+      ) : (
+        <span style={{ fontSize: 11, color: 'var(--dim)' }}>暂无可用备选</span>
+      )}
+    </div>
+  ) : null;
 
   const channelSettings = onOpenChannelSettings && (
     <button
@@ -831,18 +1125,7 @@ export function ModelPicker({
                     : `探测并刷新 ${browsedChannel.name} 的 /models 列表`
                 }
                 aria-label="探测自定义渠道模型列表"
-                onClick={async () => {
-                  const targetId = browsedChannel.id;
-                  setProbingChannelId(targetId);
-                  setProbeError(null);
-                  try {
-                    await onProbeChannelModels(targetId);
-                  } catch (err) {
-                    setProbeError(formatUiError(err, '探测渠道模型失败'));
-                  } finally {
-                    setProbingChannelId((cur) => (cur === targetId ? null : cur));
-                  }
-                }}
+                onClick={() => void runProbeChannel(browsedChannel.id)}
               >
                 <RefreshIcon size={16} className={isCurrentChannelProbing ? 'v3-spin-icon' : ''} />
               </button>
@@ -852,19 +1135,16 @@ export function ModelPicker({
               <button
                 type="button"
                 className="cc-mini-btn"
-                disabled={modelsRefreshing}
-                title={`实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`}
+                disabled={currentHarnessRefreshing}
+                title={
+                  currentHarnessRefreshing
+                    ? `正在刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录…`
+                    : `实时刷新 ${HARNESS_SHORT[browsedHarness]} 模型目录`
+                }
                 aria-label="刷新实时模型列表"
-                onClick={async () => {
-                  setProbeError(null);
-                  try {
-                    await onRefreshModels(activeHost?.id, browsedHarness);
-                  } catch (err) {
-                    setProbeError(formatUiError(err, '刷新实时模型目录失败'));
-                  }
-                }}
+                onClick={() => void runRefreshHarness(activeHost?.id, browsedHarness)}
               >
-                <RefreshIcon size={16} className={modelsRefreshing ? 'v3-spin-icon' : ''} />
+                <RefreshIcon size={16} className={currentHarnessRefreshing ? 'v3-spin-icon' : ''} />
               </button>
             )
           )}
@@ -1007,16 +1287,42 @@ export function ModelPicker({
         <div className="v3-model-pane">
           <div className="v3-model-meta">
             {probeError && (
-              <div className="v3-model-quota-strip danger" role="alert" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <span style={{ overflowWrap: 'anywhere' }}>{probeError}</span>
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  aria-label="关闭模型提示"
-                  onClick={() => setProbeError(null)}
-                >
-                  <CloseIcon size={10} />
-                </button>
+              <div
+                className="v3-model-quota-strip danger"
+                role="alert"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span style={{ overflowWrap: 'anywhere', flex: '1 1 140px', minWidth: 0 }}>
+                  {probeError}
+                </span>
+                <span style={{ display: 'inline-flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
+                  {probeRetry && (
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={retryProbeOrRefresh}
+                    >
+                      重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    aria-label="关闭模型提示"
+                    onClick={() => {
+                      setProbeError(null);
+                      setProbeRetry(null);
+                    }}
+                  >
+                    <CloseIcon size={10} />
+                  </button>
+                </span>
               </div>
             )}
 
@@ -1082,6 +1388,7 @@ export function ModelPicker({
                 ) : (
                   <span>Droid 官方订阅账号 · 点击右侧刷新同步 Standard / Droid Core 双池配额</span>
                 )}
+                {backupActionRow}
               </div>
             ) : browsedChannel ? (
               <div
@@ -1137,6 +1444,7 @@ export function ModelPicker({
                     ? '全协议自动'
                     : browsedChannel.wireProtocol.replace('openai_', '').replace('anthropic_', '')}
                 </span>
+                {backupActionRow}
               </div>
             ) : browsedHarness === 'antigravity' && agyPools.pools.length > 1 ? (
               <div
@@ -1176,12 +1484,14 @@ export function ModelPicker({
                     </div>
                   );
                 })}
+                {backupActionRow}
               </div>
             ) : (
               browsedQuota &&
               (browsedQuota.exhausted || browsedQuota.remainingPct !== null) && (
                 <div
                   className={`v3-model-quota-strip mono ${browsedQuota.exhausted ? 'danger' : browsedQuota.warning ? 'warn' : ''}`}
+                  style={browsedIsExhausted ? { flexWrap: 'wrap', rowGap: 6 } : undefined}
                 >
                   <span>
                     {HARNESS_SHORT[browsedHarness]} {browsedQuota.windowLabel}：
@@ -1190,13 +1500,34 @@ export function ModelPicker({
                       : formatQuotaRemainingWithUsed(browsedQuota)}
                   </span>
                   {browsedQuota.resetText && <span>{browsedQuota.resetText} 后重置</span>}
+                  {backupActionRow}
                 </div>
               )
             )}
 
           </div>
           <div ref={listRef} className="v3-model-list" role="listbox" aria-label="模型列表">
-            {filteredModels.length === 0 ? (
+            {showEmptyLoadingState ? (
+              <div className="v3-model-empty" role="status" aria-live="polite">
+                <RefreshIcon size={14} className="v3-spin-icon" />
+                <div style={{ marginTop: 6 }}>
+                  {browsedChannel
+                    ? `正在探测渠道「${browsedChannel.name}」模型目录…`
+                    : `正在同步 ${HARNESS_SHORT[browsedHarness]} 模型目录…`}
+                </div>
+                {!browsedChannel && onRefreshModels && !currentHarnessRefreshing && (
+                  <div style={{ marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="cc-mini-btn"
+                      onClick={() => void runRefreshHarness(activeHost?.id, browsedHarness)}
+                    >
+                      立即刷新
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : filteredModels.length === 0 && !customModelId ? (
               <div className="v3-model-empty">
                 <div>
                   {browsedCatalog.models.length === 0
@@ -1204,7 +1535,11 @@ export function ModelPicker({
                       ? `渠道「${browsedChannel.name}」暂未配置模型`
                       : activeHost && !activeHost.online
                         ? `宿主机 ${activeHost.name} 当前离线，无法拉取 ${HARNESS_SHORT[browsedHarness]} 模型目录`
-                        : `宿主机尚未检测到 ${HARNESS_SHORT[browsedHarness]} 模型（未安装 CLI 或尚未同步目录）`
+                        : browsedCliMissing
+                          ? `宿主机未安装 ${HARNESS_SHORT[browsedHarness]} CLI，请安装后刷新模型目录`
+                          : exactBrowsedCatalog?.error
+                            ? `模型目录同步失败：${formatUiError(exactBrowsedCatalog.error, '请点击下方刷新重试')}`
+                            : `尚未同步到 ${HARNESS_SHORT[browsedHarness]} 模型目录，请点击下方刷新重试`
                     : `在 ${browsedLabel} 中无匹配「${query.trim()}」的模型`}
                 </div>
                 {crossTargetMatches.length > 0 && (
@@ -1215,7 +1550,11 @@ export function ModelPicker({
                         key={hit.target.kind === 'builtin' ? hit.target.harness : hit.target.channelId}
                         type="button"
                         className="cc-mini-btn"
-                        onClick={() => setBrowsedTarget(hit.target)}
+                        onClick={() => {
+                          setProbeError(null);
+                          setProbeRetry(null);
+                          setBrowsedTarget(hit.target);
+                        }}
                       >
                         {hit.label} ({hit.count})
                       </button>
@@ -1239,17 +1578,10 @@ export function ModelPicker({
                     <button
                       type="button"
                       className="cc-mini-btn"
-                      disabled={modelsRefreshing}
-                      onClick={async () => {
-                        setProbeError(null);
-                        try {
-                          await onRefreshModels(activeHost?.id, browsedHarness);
-                        } catch (err) {
-                          setProbeError(formatUiError(err, '刷新实时模型目录失败'));
-                        }
-                      }}
+                      disabled={currentHarnessRefreshing}
+                      onClick={() => void runRefreshHarness(activeHost?.id, browsedHarness)}
                     >
-                      {modelsRefreshing ? '刷新中…' : '刷新模型列表'}
+                      {currentHarnessRefreshing ? '刷新中…' : '刷新模型列表'}
                     </button>
                   )}
                   {browsedChannel && browsedCatalog.models.length === 0 && onOpenChannelSettings && (
@@ -1267,39 +1599,98 @@ export function ModelPicker({
                 </div>
               </div>
             ) : (
-              filteredModels.map((m, idx) => {
-                const isChecked = isMulti
-                  ? parallelChoices.some(
-                      (c) =>
-                        (c.channelId ?? null) === browsedChannelId &&
-                        c.harness === browsedHarness &&
-                        c.model === m.id,
-                    )
-                  : (effectiveChannelId ?? null) === browsedChannelId &&
-                    browsedHarness === effectiveHarness &&
-                    m.id === effectiveModel;
-                const rowLabel = formatModelOptionLabel(m).replace(/^◎ /, '');
-                return (
+              <>
+                {filteredModels.length === 0 && customModelId && (
+                  <div className="v3-model-empty" style={{ paddingBottom: 6 }}>
+                    <div>
+                      未在 {browsedLabel} 目录中匹配到「{query.trim()}」，可直接选用该自定义模型 ID：
+                    </div>
+                    {crossTargetMatches.length > 0 && (
+                      <div className="v3-model-cross-hits">
+                        <span className="v3-model-cross-hits-label">在其他引擎/渠道中找到：</span>
+                        {crossTargetMatches.map((hit) => (
+                          <button
+                            key={
+                              hit.target.kind === 'builtin'
+                                ? hit.target.harness
+                                : hit.target.channelId
+                            }
+                            type="button"
+                            className="cc-mini-btn"
+                            onClick={() => {
+                              setProbeError(null);
+                              setProbeRetry(null);
+                              setBrowsedTarget(hit.target);
+                            }}
+                          >
+                            {hit.label} ({hit.count})
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {filteredModels.map((m, idx) => {
+                  const isChecked = isMulti
+                    ? parallelChoices.some(
+                        (c) =>
+                          (c.channelId ?? null) === browsedChannelId &&
+                          c.harness === browsedHarness &&
+                          c.model === m.id,
+                      )
+                    : (effectiveChannelId ?? null) === browsedChannelId &&
+                      browsedHarness === effectiveHarness &&
+                      m.id === effectiveModel;
+                  const rowLabel = formatModelOptionLabel(m).replace(/^◎ /, '');
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isChecked}
+                      title={rowLabel}
+                      className={`v3-model-row ${!isMobileSheet && idx === highlightIdx ? 'focused' : ''} ${isChecked ? 'selected' : ''}`}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType === 'mouse') setHighlightIdx(idx);
+                      }}
+                      onClick={(e) => handlePickRow(m.id, e.shiftKey || touchMultiMode)}
+                    >
+                      <span className="v3-model-row-check" aria-hidden="true">
+                        {isChecked ? <CheckIcon size={16} /> : null}
+                      </span>
+                      <span className="v3-model-row-label">{rowLabel}</span>
+                      {m.isDefault && <span className="v3-model-default-tag">默认</span>}
+                    </button>
+                  );
+                })}
+                {customModelId && (
                   <button
-                    key={m.id}
+                    key="__custom_model__"
                     type="button"
                     role="option"
-                    aria-selected={isChecked}
-                    title={rowLabel}
-                    className={`v3-model-row ${!isMobileSheet && idx === highlightIdx ? 'focused' : ''} ${isChecked ? 'selected' : ''}`}
+                    aria-selected={
+                      (effectiveChannelId ?? null) === browsedChannelId &&
+                      browsedHarness === effectiveHarness &&
+                      customModelId === effectiveModel
+                    }
+                    title={`使用自定义模型 ID：${customModelId}`}
+                    className={`v3-model-row v3-model-row-custom ${
+                      !isMobileSheet && highlightIdx === filteredModels.length ? 'focused' : ''
+                    }`}
                     onPointerEnter={(e) => {
-                      if (e.pointerType === 'mouse') setHighlightIdx(idx);
+                      if (e.pointerType === 'mouse') setHighlightIdx(filteredModels.length);
                     }}
-                    onClick={(e) => handlePickRow(m.id, e.shiftKey || touchMultiMode)}
+                    onClick={(e) => handlePickRow(customModelId, e.shiftKey || touchMultiMode)}
                   >
-                    <span className="v3-model-row-check" aria-hidden="true">
-                      {isChecked ? <CheckIcon size={16} /> : null}
+                    <span className="v3-model-row-check" aria-hidden="true" />
+                    <span className="v3-model-row-label">
+                      {browsedCatalog.models.length === 0
+                        ? `使用自定义模型 ID：${customModelId}`
+                        : `使用自定义模型 ID：${customModelId}（未在目录中）`}
                     </span>
-                    <span className="v3-model-row-label">{rowLabel}</span>
-                    {m.isDefault && <span className="v3-model-default-tag">默认</span>}
                   </button>
-                );
-              })
+                )}
+              </>
             )}
           </div>
 

@@ -279,15 +279,14 @@ export function computeGlobalSlotBudget(
   }
 
   return {
-    turn1CoreUsed:
-      Math.min(personaStyle, TURN1_CORE_SLOT_CAPS.persona_style) +
-      Math.min(expressionDefect, TURN1_CORE_SLOT_CAPS.expression_defect) +
-      Math.min(defectGuardrail, TURN1_CORE_SLOT_CAPS.defect_guardrail),
+    // Report the real persisted tier counts instead of clamping with Math.min, so legacy or
+    // bypassed over-cap rows stay visible in status/routing responses.
+    turn1CoreUsed: personaStyle + expressionDefect + defectGuardrail,
     turn1CoreMax: TURN1_CORE_TOTAL_MAX,
     byCategory: {
-      personaStyle: Math.min(personaStyle, TURN1_CORE_SLOT_CAPS.persona_style),
-      expressionDefect: Math.min(expressionDefect, TURN1_CORE_SLOT_CAPS.expression_defect),
-      defectGuardrail: Math.min(defectGuardrail, TURN1_CORE_SLOT_CAPS.defect_guardrail),
+      personaStyle,
+      expressionDefect,
+      defectGuardrail,
     },
     domainTriggeredCount,
     onDemandSkillCount,
@@ -403,9 +402,12 @@ export function compileStageAwareAssistantPreamble(
   }
 
   const injectedIds: string[] = [];
+  const safeProjectName = opts?.projectName
+    ? neutralizeEmbeddedSlashCommands(opts.projectName).replace(/\s+/g, ' ').trim()
+    : '';
   const lines: string[] = [
     `${PERSONAL_ASSISTANT_PREAMBLE_MARKER} & PROACTIVE GUARDRAILS]`,
-    `Context: Cross-project personal self-evolution foundation active${opts?.projectName ? ` for "${opts.projectName}"` : ''} (domain=${taskDomain}). Keep replies concise and action-oriented.`,
+    `Context: Cross-project personal self-evolution foundation active${safeProjectName ? ` for "${safeProjectName}"` : ''} (domain=${taskDomain}). Keep replies concise and action-oriented.`,
   ];
 
   const pushSection = (heading: string, list: StageAwareLearningInput[], maxItemChars: number, intro?: string) => {

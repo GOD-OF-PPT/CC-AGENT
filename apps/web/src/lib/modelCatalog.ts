@@ -1,5 +1,13 @@
 import type { CanonicalToolEventPayload, HarnessKind, ModelCatalogEntry } from '@cc-agent/protocol';
+import { createContext } from 'react';
 import type { ModelChannelItem, StoredHarnessCatalogItem } from './api';
+
+export interface ModelRefreshScope {
+  hostId?: string | null;
+  harness?: HarnessKind | null;
+}
+
+export const ModelRefreshScopeContext = createContext<readonly ModelRefreshScope[]>([]);
 
 export const EMERGENCY_BASELINES: Record<HarnessKind, { model: string; effort: string }> = {
   codex: { model: 'gpt-6.2-sol', effort: 'xhigh' },
@@ -111,6 +119,77 @@ function pickPreferredEffort(efforts: string[], preferred = 'high'): string {
   if (efforts.includes('high')) return 'high';
   if (efforts.includes('medium')) return 'medium';
   return efforts[efforts.length - 1] ?? preferred;
+}
+
+const EFFORT_RANK: Record<string, number> = {
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  med: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+};
+
+function normalizeEffortToken(raw: string | undefined | null): string {
+  const token = (raw ?? '').trim().toLowerCase();
+  if (!token) return '';
+  return token === 'med' ? 'medium' : token;
+}
+
+/**
+ * Semantically clamps a requested reasoning effort to the nearest tier supported by the target
+ * model, keeping cross-harness switches (e.g. xhigh <-> max, none <-> off) lossless and valid.
+ */
+export function clampEffortForModel(
+  requestedEffort: string | undefined | null,
+  supportedEfforts: readonly string[] | undefined | null,
+  fallbackDefault?: string,
+): string {
+  const reqNorm = normalizeEffortToken(requestedEffort);
+  const defNorm = normalizeEffortToken(fallbackDefault) || 'high';
+  const cleanSupported = Array.isArray(supportedEfforts)
+    ? supportedEfforts.map((e) => String(e).trim()).filter(Boolean)
+    : [];
+
+  if (cleanSupported.length === 0) {
+    return reqNorm || defNorm;
+  }
+
+  const target = reqNorm || defNorm;
+  const exact = cleanSupported.find((e) => normalizeEffortToken(e) === target);
+  if (exact) return exact;
+
+  const targetRank = EFFORT_RANK[target];
+  if (targetRank === undefined) {
+    const defMatch = cleanSupported.find((e) => normalizeEffortToken(e) === defNorm);
+    return defMatch ?? cleanSupported[0]!;
+  }
+
+  let best = cleanSupported[0]!;
+  let bestDist = Number.POSITIVE_INFINITY;
+  let bestRank = EFFORT_RANK[normalizeEffortToken(best)] ?? 3;
+
+  for (const cand of cleanSupported) {
+    const candRank = EFFORT_RANK[normalizeEffortToken(cand)];
+    if (candRank === undefined) continue;
+    const dist = Math.abs(candRank - targetRank);
+    // On tie, prefer the higher tier (e.g. `xhigh` -> `max` over `high` when `['low','medium','high','max']`)
+    // except when the user explicitly asked for `off`/`none` (prefer the lowest available tier).
+    const preferCand =
+      dist < bestDist ||
+      (dist === bestDist && (targetRank === 0 ? candRank < bestRank : candRank > bestRank));
+    if (preferCand) {
+      best = cand;
+      bestDist = dist;
+      bestRank = candRank;
+    }
+  }
+
+  return best;
 }
 
 function matchCatalogEntryById(

@@ -587,15 +587,39 @@ func requireWorktreeDirectory(path string) error {
 }
 
 func detachWorktreeReparsePoints(root string) error {
+	_, err := detachWorktreeReparsePointsChecked(root)
+	return err
+}
+
+// detachWorktreeReparsePointsChecked reports whether the root existed before detachment.
+// Callers use that observation to detect a directory that was recreated during cleanup.
+func detachWorktreeReparsePointsChecked(root string) (bool, error) {
 	cleanRoot := filepath.Clean(root)
 	if cleanRoot == "." {
-		return errors.New("invalid worktree root for reparse point detachment")
+		return false, errors.New("invalid worktree root for reparse point detachment")
 	}
 	info, err := inspectWorktreeRoot(cleanRoot)
-	if err != nil || info == nil {
-		return err
+	if err != nil {
+		return false, err
 	}
-	return detachWorktreeEntry(cleanRoot, info)
+	if info == nil {
+		return false, nil
+	}
+	if err := detachWorktreeEntry(cleanRoot, info); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func inspectCleanupWorktreeRoot(wt string, existedBeforeDetach bool) (fs.FileInfo, error) {
+	root, err := inspectWorktreeRoot(wt)
+	if err != nil {
+		return nil, err
+	}
+	if !existedBeforeDetach && root != nil {
+		return nil, fmt.Errorf("worktree cleanup blocked: directory reappeared during cleanup: %s", wt)
+	}
+	return root, nil
 }
 
 func detachWorktreeEntry(path string, info fs.FileInfo) error {
@@ -683,10 +707,17 @@ func cleanupIsolatedWorktreeFailClosed(repo, wt string, opts FinishWorktreeOptio
 	if root != nil && !registered {
 		return fmt.Errorf("refusing worktree cleanup: %q is not a registered git worktree of %q", wt, repo)
 	}
+	existedBeforeDetach := false
 	if registered && root != nil {
-		if err := detachWorktreeReparsePoints(wt); err != nil {
+		existedBeforeDetach, err = detachWorktreeReparsePointsChecked(wt)
+		if err != nil {
 			return fmt.Errorf("worktree cleanup blocked: %w", err)
 		}
+	}
+	// Detect a missing worktree directory that reappeared during cleanup so we never
+	// remove a freshly recreated directory.
+	if _, err := inspectCleanupWorktreeRoot(wt, existedBeforeDetach); err != nil {
+		return err
 	}
 	// A retry can find a missing directory with a still-registered Git worktree.
 	// Only remove that registration, never prune unrelated worktrees.

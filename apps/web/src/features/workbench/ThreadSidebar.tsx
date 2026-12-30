@@ -896,6 +896,12 @@ export function ThreadSidebar({
     });
     for (const grp of list) {
       grp.rows.sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (a.pinned && b.pinned) {
+          const pa = a.pinOrder ?? Number.MAX_SAFE_INTEGER;
+          const pb = b.pinOrder ?? Number.MAX_SAFE_INTEGER;
+          if (pa !== pb) return pa - pb;
+        }
         const aRun = a.status === 'running' || Boolean(a.activeWriting) ? 1 : 0;
         const bRun = b.status === 'running' || Boolean(b.activeWriting) ? 1 : 0;
         if (aRun !== bRun) return bRun - aRun;

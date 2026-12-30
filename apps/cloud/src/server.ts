@@ -242,6 +242,18 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
       await mcpService.resumeQueuedSubtaskSession(task, project);
       return;
     }
+    // A queued cross-session acceptance request already carries the full reviewer prompt;
+    // deliver it as the initial turn now that the workspace is ready instead of burning a
+    // generic description turn first.
+    if (await sessionService.hasQueuedAcceptanceRequest(task.id).catch(() => false)) {
+      const delivered = await sessionService
+        .drainNextQueuedItem(task.id, 'system:queued_acceptance')
+        .catch(() => false);
+      if (delivered) return;
+    }
+    if (task.source === 'auto_reviewer') {
+      return;
+    }
     if (task.description && task.description.trim() !== '') {
       const collaborationMode =
         ref?.collaborationMode === 'plan' || ref?.collaborationMode === 'default'

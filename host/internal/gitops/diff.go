@@ -412,6 +412,9 @@ func isSkippedDirEntry(fullPath string, d fs.DirEntry) bool {
 
 // ListFiles returns read-only workspace files (skipping .git & node_modules).
 func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
+	if strings.TrimSpace(worktreePath) == "" {
+		return nil, errors.New("worktreePath is required")
+	}
 	absWT, err := filepath.Abs(worktreePath)
 	if err != nil {
 		return nil, err
@@ -424,43 +427,57 @@ func ListFiles(worktreePath, subPath string) ([]FileEntry, error) {
 		}
 		root = cand
 	}
+	// Reject missing or non-directory roots instead of returning an empty listing,
+	// so cloud-side project registration can validate remote directories strictly.
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return nil, fmt.Errorf("directory not found: %w", err)
+	}
+	if !rootInfo.IsDir() {
+		return nil, fmt.Errorf("not a directory: %s", root)
+	}
 
 	out := make([]FileEntry, 0, 64)
 	seen := make(map[string]bool, 64)
 
 	// Add immediate children first so top-level folders/files are never truncated by the 500-entry cap.
-	if topEntries, rerr := os.ReadDir(root); rerr == nil {
-		for _, d := range topEntries {
-			name := d.Name()
-			full := filepath.Join(root, name)
-			if isSkippedDirEntry(full, d) {
-				continue
+	topEntries, rerr := os.ReadDir(root)
+	if rerr != nil {
+		return nil, rerr
+	}
+	for _, d := range topEntries {
+		name := d.Name()
+		full := filepath.Join(root, name)
+		if isSkippedDirEntry(full, d) {
+			continue
+		}
+		rel, relErr := filepath.Rel(absWT, full)
+		if relErr != nil {
+			continue
+		}
+		slashRel := filepath.ToSlash(rel)
+		seen[slashRel] = true
+		var sz int64
+		if !d.IsDir() {
+			if info, ierr := d.Info(); ierr == nil {
+				sz = info.Size()
 			}
-			rel, relErr := filepath.Rel(absWT, full)
-			if relErr != nil {
-				continue
-			}
-			slashRel := filepath.ToSlash(rel)
-			seen[slashRel] = true
-			var sz int64
-			if !d.IsDir() {
-				if info, ierr := d.Info(); ierr == nil {
-					sz = info.Size()
-				}
-			}
-			out = append(out, FileEntry{
-				Path:  slashRel,
-				IsDir: d.IsDir(),
-				Size:  sz,
-			})
-			if len(out) >= 500 {
-				return out, nil
-			}
+		}
+		out = append(out, FileEntry{
+			Path:  slashRel,
+			IsDir: d.IsDir(),
+			Size:  sz,
+		})
+		if len(out) >= 500 {
+			return out, nil
 		}
 	}
 
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if p == root {
+				return walkErr
+			}
 			return nil
 		}
 		if p == root {

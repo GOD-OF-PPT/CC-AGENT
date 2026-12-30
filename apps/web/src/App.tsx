@@ -114,6 +114,7 @@ import {
 import { WsSupervisor, type WsPhaseSnapshot } from './lib/wsSupervisor';
 import { getLocalPermissionLabel } from './lib/localPermissions';
 import { useLiveModelTps } from './lib/useLiveModelTps';
+import { ModelRefreshScopeContext, type ModelRefreshScope } from './lib/modelCatalog';
 import { formatUiError } from './lib/uiError';
 import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from './lib/useModalFocus';
 import {
@@ -269,6 +270,10 @@ export function App() {
     Record<string, WorktreeSetupProgressItem>
   >({});
   const [modelsRefreshing, setModelsRefreshing] = useState(false);
+  const [modelRefreshScopes, setModelRefreshScopes] = useState<
+    ReadonlyArray<ModelRefreshScope & { token: number }>
+  >([]);
+  const modelRefreshScopeTokenRef = useRef(1);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [selection, setSelection] = useState<WorkbenchSelection>({ kind: 'new', projectId: null });
   const [taskDetail, setTaskDetail] = useState<TimelineDetail | null>(null);
@@ -327,6 +332,8 @@ export function App() {
   const [addProjectFromNewSession, setAddProjectFromNewSession] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsModalTab>('hosts');
+  const settingsRequestCloseRef = useRef<(() => void) | null>(null);
+  const closeSettingsModal = useCallback(() => setSettingsOpen(false), []);
   const [jumpOpen, setJumpOpen] = useState(false);
   const [jumpMode, setJumpMode] = useState<JumpPaletteMode>('all');
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
@@ -1034,7 +1041,12 @@ export function App() {
       } else if (mod && e.key === ',') {
         if (hasSecurityDialog) return;
         e.preventDefault();
-        setSettingsOpen((v) => !v);
+        if (settingsOpen) {
+          // Route through SettingsModal's dirty-state guard so unsaved drafts are never dropped.
+          settingsRequestCloseRef.current?.();
+        } else {
+          setSettingsOpen(true);
+        }
       } else if (
         mod &&
         key === 'z' &&
@@ -2112,6 +2124,7 @@ export function App() {
 
   const handleProbeChannelModels = useCallback(
     async (channelId: string) => {
+      let probeFailureMessage: string | null = null;
       try {
         const current = modelChannels.find((c) => c.id === channelId);
         const preferredHostId =
@@ -2142,10 +2155,22 @@ export function App() {
         if (rep.ok) {
           showToast(`已刷新渠道模型目录（共发现 ${discovered.length} 个模型 · ${rep.latencyMs}ms）`);
         } else {
-          showToast(`渠道探测失败：${rep.error || '未知错误'}`);
+          probeFailureMessage = formatUiError(
+            rep.error,
+            '请检查 Base URL、API Key、模型 ID 与宿主机网络连通性后重试',
+          );
         }
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '渠道探测失败');
+        const friendly = formatUiError(
+          err,
+          '渠道探测失败，请检查宿主机在线状态、Base URL 与 API Key 后重试',
+        );
+        showToast(`渠道探测失败：${friendly}`, { tone: 'error' });
+        throw err;
+      }
+      if (probeFailureMessage) {
+        showToast(`渠道探测失败：${probeFailureMessage}`, { tone: 'error' });
+        throw new Error(probeFailureMessage);
       }
     },
     [modelChannels, hosts, selectedHostId, handleRefreshChannels, showToast],
@@ -2153,6 +2178,13 @@ export function App() {
 
   const handleRefreshModels = useCallback(
     async (hostId?: string | null, harness?: HarnessKind) => {
+      const scopeToken = modelRefreshScopeTokenRef.current++;
+      const scope: ModelRefreshScope & { token: number } = {
+        token: scopeToken,
+        hostId: hostId ?? null,
+        harness: harness ?? null,
+      };
+      setModelRefreshScopes((prev) => [...prev, scope]);
       setModelsRefreshing(true);
       try {
         const res = await modelsApi.refresh({
@@ -2172,8 +2204,11 @@ export function App() {
           );
         }
       } catch (err) {
-        showToast(err instanceof Error ? `刷新模型目录失败：${err.message}` : '刷新模型目录失败');
+        const friendly = formatUiError(err, '刷新模型目录失败，请检查宿主机在线状态后重试');
+        showToast(`刷新模型目录失败：${friendly}`, { tone: 'error' });
+        throw err;
       } finally {
+        setModelRefreshScopes((prev) => prev.filter((s) => s.token !== scopeToken));
         setModelsRefreshing(false);
       }
     },
@@ -2725,7 +2760,13 @@ export function App() {
   }
 
   function openApprovalFile(filePath: string, line?: number) {
-    if (!activeApproval || decidingApprovalId === activeApproval.id) return;
+    if (
+      !activeApproval ||
+      activeApproval.status !== 'pending' ||
+      decidingApprovalId === activeApproval.id
+    ) {
+      return;
+    }
     setActiveApprovalId(null);
     if (secondaryView === 'board') requestCloseSecondaryView();
     if (selectedTaskId !== activeApproval.taskId) {
@@ -3006,6 +3047,7 @@ export function App() {
         onToggleTheme={toggleTheme}
         onLogout={handleLogout}
       >
+        <ModelRefreshScopeContext.Provider value={modelRefreshScopes}>
         <WorkbenchPage
           user={user}
           onUserUpdated={setUser}
@@ -3118,6 +3160,7 @@ export function App() {
             }
           }}
         />
+        </ModelRefreshScopeContext.Provider>
       </AppShell>
 
       {/* Independent Orca-style Settings Modal (⌘,) */}
@@ -3125,7 +3168,8 @@ export function App() {
         open={settingsOpen}
         tab={settingsTab}
         onTabChange={setSettingsTab}
-        onClose={() => setSettingsOpen(false)}
+        onClose={closeSettingsModal}
+        closeRequestRef={settingsRequestCloseRef}
         user={user}
         hosts={hosts}
         quotas={quotas}

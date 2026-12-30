@@ -424,12 +424,17 @@ function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>
   const stringList = (value: unknown) =>
     Array.isArray(value) && value.every((entry) => typeof entry === 'string');
   switch (tagName.toUpperCase()) {
-    case 'SCAN_REPORT_JSON':
+    case 'SCAN_REPORT_JSON': {
+      const verdict = typeof obj.verdict === 'string' ? obj.verdict.trim().toUpperCase() : '';
+      const hasKnownVerdict =
+        verdict === 'HEALTHY_NOOP' ||
+        verdict === 'NEEDS_OPTIMIZATION' ||
+        verdict === 'NEEDS_ARCH_CONSOLIDATION';
       return (
-        typeof obj.verdict === 'string' &&
-        /^(HEALTHY_NOOP|NEEDS_OPTIMIZATION|NEEDS_ARCH_CONSOLIDATION)$/i.test(obj.verdict.trim()) &&
+        hasKnownVerdict &&
         (Array.isArray(obj.findings) || typeof obj.healthScore === 'number')
       );
+    }
     case 'PLAN_SPEC_JSON':
       return (
         (Array.isArray(obj.allowedFiles) ||
@@ -554,7 +559,7 @@ function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
 function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
   if (!raw) return null;
   // 1. XML tags (closed or unclosed at EOF), markdown fenced ```TAG_NAME ... ```, or label + ```json
-  const candidatePatterns = [
+  const candidatePatterns: RegExp[] = [
     new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'),
     new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'),
     new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'),
@@ -567,7 +572,10 @@ function extractTaggedJsonObject(raw: string, tagName: string): Record<string, u
     const match = raw.match(re);
     if (!match) continue;
     const parsed = parseJsonObjectBody(match[1] ?? '');
-    // An explicit invalid artifact must not be replaced by an unrelated fenced example.
+    // Closed tags, quote repairs, and trailing-delimiter repairs MUST all pass structural
+    // validation so empty objects like `<SCAN_REPORT_JSON>{}</SCAN_REPORT_JSON>` can never be
+    // defaulted into NEEDS_OPTIMIZATION, and an explicit invalid artifact must not be replaced
+    // by an unrelated fenced example.
     return parsed && matchesTaggedObjectSchema(tagName, parsed) ? parsed : null;
   }
 

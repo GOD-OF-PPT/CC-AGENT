@@ -454,7 +454,7 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
     // Offline host is never queried for directories and the path/name derive from its own clone root.
     expect(listDirsSpy).not.toHaveBeenCalled();
     expect(container.textContent).toContain(
-      '宿主机 OFFLINE-NB 当前离线，无法实时浏览文件夹；你仍可手动输入路径登记。',
+      '宿主机 OFFLINE-NB 当前离线，无法校验远程目录；请先恢复宿主机在线后再提交登记（已保留当前路径与项目名草稿）。',
     );
     const pathInput = container.querySelector<HTMLInputElement>(
       'input[aria-label="宿主机目录路径"]',
@@ -481,7 +481,7 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
     });
     expect(discoverSpy).not.toHaveBeenCalled();
 
-    // Manual path registration still works; a 503 keeps the draft intact with the failure reason.
+    // While offline, submitting is blocked locally so no doomed RPC fires before reconnect.
     const browseTab = Array.from(
       container.querySelectorAll<HTMLButtonElement>('button[role="tab"]'),
     ).find((b) => b.textContent?.includes('浏览本机目录'));
@@ -489,6 +489,30 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
       browseTab!.click();
     });
     const form = container.querySelector('form')!;
+    const submitBtn = container.querySelector<HTMLButtonElement>('.cc-ap-confirm-actions button[type="submit"]')!;
+    expect(submitBtn.disabled).toBe(true);
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(createSpy).not.toHaveBeenCalled();
+
+    // Once the host comes online, drafts stay intact; a transient 503 preserves the form for retry.
+    await act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[{ ...OFFLINE_HOST, online: true }]}
+          projects={PROJECTS}
+          defaultHostId="hst_offline"
+          onClose={onClose}
+          onSelectHost={vi.fn()}
+          onProjectAdded={onProjectAdded}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listDirsSpy).toHaveBeenCalledWith('hst_offline', 'E:/githome/offline-repo');
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
@@ -1156,6 +1180,279 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
       { openNewChat: true },
     );
     expect(onClose).toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('preserves path and project-name drafts across host online/name refreshes and blocks submit while offline or unvalidated', async () => {
+    const offlineHost: HostItem = { ...MAC_HOST, name: 'MAC-OFFLINE', online: false };
+    const listDirsSpy = vi.spyOn(hostsApi, 'listDirs').mockImplementation(async (hid, p) => ({
+      hostId: hid,
+      hostName: 'MAC-DEV',
+      os: 'darwin',
+      currentPath: p || '/Users/gordon/githome',
+      parentPath: '/Users/gordon',
+      currentRegisteredProjectId: null,
+      currentMarkers: [],
+      quickRoots: [{ label: '托管根目录', path: '/Users/gordon/githome' }],
+      entries: [],
+    }));
+    const createSpy = vi.spyOn(projectsApi, 'create').mockResolvedValue({
+      id: 'prj_draft',
+      hostId: 'hst_mac',
+      name: '离线草稿项目',
+      repoPath: '/Users/gordon/githome/offline-draft',
+      githubRepo: null,
+      defaultBranch: 'main',
+      safeCommands: [],
+      createdAt: '2026-12-18T14:45:00Z',
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const renderWith = async (host: HostItem) => {
+      await act(async () => {
+        root.render(
+          <AddProjectModal
+            open
+            hosts={[host, WIN_HOST]}
+            projects={PROJECTS}
+            defaultHostId="hst_mac"
+            onClose={vi.fn()}
+            onProjectAdded={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+    };
+
+    await renderWith(offlineHost);
+    expect(listDirsSpy).not.toHaveBeenCalled();
+
+    const pathInput = container.querySelector<HTMLInputElement>('input[aria-label="宿主机目录路径"]')!;
+    const nameInput = container.querySelector<HTMLInputElement>('.cc-ap-name-field input')!;
+    const setInput = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    act(() => {
+      setInput(pathInput, '/Users/gordon/githome/offline-draft');
+      setInput(nameInput, '离线草稿项目');
+    });
+    const submitBtn = () =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('.cc-ap-confirm-actions button')).find(
+        (b) => b.type === 'submit',
+      )!;
+    expect(submitBtn().disabled).toBe(true);
+    expect(container.textContent).toContain('宿主机离线');
+
+    // Host reconnects (online false -> true) and metadata name changes: drafts must stay untouched.
+    await renderWith({ ...MAC_HOST, name: 'MAC-DEV' });
+    expect(listDirsSpy).toHaveBeenCalledWith('hst_mac', '/Users/gordon/githome/offline-draft');
+    expect(pathInput.value).toBe('/Users/gordon/githome/offline-draft');
+    expect(nameInput.value).toBe('离线草稿项目');
+    expect(submitBtn().disabled).toBe(false);
+
+    // Editing is interrupted by a transient disconnect: drafts still survive and submit locks.
+    await renderWith({ ...MAC_HOST, name: 'MAC-DEV', online: false });
+    expect(pathInput.value).toBe('/Users/gordon/githome/offline-draft');
+    expect(nameInput.value).toBe('离线草稿项目');
+    expect(submitBtn().disabled).toBe(true);
+    expect(container.querySelector('.cc-ap-pinned-footer')?.textContent).toContain('宿主机离线');
+    expect(createSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('focuses and highlights the failing field on 400/409 and keeps the error banner inside the sticky footer on 5xx', async () => {
+    vi.spyOn(hostsApi, 'listDirs').mockResolvedValue({
+      hostId: 'hst_mac',
+      hostName: 'MAC-DEV',
+      os: 'darwin',
+      currentPath: '/Users/gordon/githome',
+      parentPath: '/Users/gordon',
+      currentRegisteredProjectId: null,
+      currentMarkers: [],
+      quickRoots: [{ label: '托管根目录', path: '/Users/gordon/githome' }],
+      entries: [],
+    });
+    const createSpy = vi
+      .spyOn(projectsApi, 'create')
+      .mockRejectedValueOnce(
+        new ApiError(409, '该目录已在当前宿主机登记为项目，请更换路径或直接选择已有项目。'),
+      )
+      .mockRejectedValueOnce(new ApiError(400, '项目名称无效：名称包含非法字符'))
+      .mockRejectedValueOnce(new ApiError(500, 'HTTP 500'));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[MAC_HOST, WIN_HOST]}
+          projects={PROJECTS}
+          defaultHostId="hst_mac"
+          onClose={vi.fn()}
+          onProjectAdded={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const pathInput = container.querySelector<HTMLInputElement>('input[aria-label="宿主机目录路径"]')!;
+    const nameInput = container.querySelector<HTMLInputElement>('.cc-ap-name-field input')!;
+    const form = container.querySelector<HTMLFormElement>('.cc-ap-confirm-bar')!;
+    const submitBtn = () =>
+      Array.from(container.querySelectorAll<HTMLButtonElement>('.cc-ap-confirm-actions button')).find(
+        (b) => b.type === 'submit',
+      )!;
+    const setInput = (el: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    act(() => setInput(nameInput, '保留表单名称'));
+    expect(submitBtn().disabled).toBe(false);
+
+    // 409 duplicate path: form preserved, footer banner mounted, path highlighted + focused.
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(createSpy).toHaveBeenNthCalledWith(1, {
+      hostId: 'hst_mac',
+      name: '保留表单名称',
+      repoPath: '/Users/gordon/githome',
+    });
+    expect(pathInput.value).toBe('/Users/gordon/githome');
+    expect(nameInput.value).toBe('保留表单名称');
+    expect(pathInput.getAttribute('aria-invalid')).toBe('true');
+    expect(pathInput.className).toContain('is-invalid');
+    expect(document.activeElement).toBe(pathInput);
+    const footerBanner = container.querySelector('.cc-ap-pinned-footer .cc-ap-footer-error');
+    expect(footerBanner).not.toBeNull();
+    expect(footerBanner?.textContent).toContain('已');
+    expect(container.querySelectorAll('.cc-ap-footer-error')).toHaveLength(1);
+
+    // 400 name validation: name field highlighted + focused instead.
+    act(() => setInput(nameInput, '另一名称'));
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+    expect(nameInput.className).toContain('is-invalid');
+    expect(pathInput.getAttribute('aria-invalid')).toBeNull();
+    expect(document.activeElement).toBe(nameInput);
+    expect(container.querySelector('.cc-ap-footer-error')?.textContent).toContain('项目名称无效');
+
+    // 5xx: keep form, show footer banner and move focus to the alert container.
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pathInput.getAttribute('aria-invalid')).toBeNull();
+    expect(nameInput.getAttribute('aria-invalid')).toBeNull();
+    expect(pathInput.value).toBe('/Users/gordon/githome');
+    expect(nameInput.value).toBe('另一名称');
+    const alertWrap = container.querySelector<HTMLElement>('.cc-ap-footer-error');
+    expect(alertWrap?.textContent).toContain('服务端暂时不可用');
+    expect(document.activeElement).toBe(alertWrap);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('blocks submitting a manually edited path that failed remote validation', async () => {
+    const listDirsSpy = vi.spyOn(hostsApi, 'listDirs').mockImplementation(async (hid, p) => {
+      if (p === '/Users/gordon/githome/bad-dir') {
+        throw new ApiError(400, '目录不存在');
+      }
+      return {
+        hostId: hid,
+        hostName: 'MAC-DEV',
+        os: 'darwin',
+        currentPath: p || '/Users/gordon/githome',
+        parentPath: '/Users/gordon',
+        currentRegisteredProjectId: null,
+        currentMarkers: [],
+        quickRoots: [{ label: '托管根目录', path: '/Users/gordon/githome' }],
+        entries: [],
+      };
+    });
+    const createSpy = vi.spyOn(projectsApi, 'create').mockResolvedValue({
+      id: 'prj_unused',
+      hostId: 'hst_mac',
+      name: 'bad-dir',
+      repoPath: '/Users/gordon/githome/bad-dir',
+      githubRepo: null,
+      defaultBranch: 'main',
+      safeCommands: [],
+      createdAt: '2026-12-18T14:45:00Z',
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[MAC_HOST, WIN_HOST]}
+          projects={PROJECTS}
+          defaultHostId="hst_mac"
+          onClose={vi.fn()}
+          onProjectAdded={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const pathInput = container.querySelector<HTMLInputElement>('input[aria-label="宿主机目录路径"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        pathInput,
+        '/Users/gordon/githome/bad-dir',
+      );
+      pathInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const goBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) => b.textContent?.trim() === '前往',
+    )!;
+    await act(async () => {
+      goBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listDirsSpy).toHaveBeenCalledWith('hst_mac', '/Users/gordon/githome/bad-dir');
+    expect(pathInput.value).toBe('/Users/gordon/githome/bad-dir');
+    const submitBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.cc-ap-confirm-actions button'),
+    ).find((b) => b.type === 'submit')!;
+    expect(submitBtn.disabled).toBe(true);
+    expect(container.querySelector('.cc-ap-pinned-footer')?.textContent).toContain('未通过远程校验');
+
+    const form = container.querySelector<HTMLFormElement>('.cc-ap-confirm-bar')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(pathInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(pathInput);
 
     await act(async () => {
       root.unmount();

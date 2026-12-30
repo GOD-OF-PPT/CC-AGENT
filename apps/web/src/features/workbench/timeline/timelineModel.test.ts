@@ -175,6 +175,43 @@ describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolati
     ]);
   });
 
+  it('idempotently deduplicates events by id and (sessionId, seq)', () => {
+    const events = [
+      { id: 'u1', seq: -1700000001000, sessionId: 'ses_1', createdAt: '2026-12-08T10:00:00.000Z' },
+      { id: 'd2', seq: 2, sessionId: 'ses_1', createdAt: '2026-12-08T10:02:00.000Z' },
+      { id: 'd1', seq: 1, sessionId: 'ses_1', createdAt: '2026-12-08T10:03:00.000Z' },
+      { id: 'd1', seq: 1, sessionId: 'ses_1', createdAt: '2026-12-08T10:03:00.000Z' },
+      { id: 'd1-copy', seq: 1, sessionId: 'ses_1', createdAt: '2026-12-08T10:03:00.000Z' },
+      { id: 'd2', seq: 99, sessionId: 'ses_1', createdAt: '2026-12-08T10:04:00.000Z' },
+      { id: 'other2', seq: 2, sessionId: 'ses_2', createdAt: '2026-12-08T10:02:00.000Z' },
+    ];
+    const sorted = sortEventsChronologically(events);
+    expect(sorted.map((e) => e.id)).toEqual(['u1', 'd1', 'd2', 'other2']);
+    expect(sortEventsChronologically(sorted).map((e) => e.id)).toEqual(['u1', 'd1', 'd2', 'other2']);
+  });
+
+  it('keeps a streamed reply monotonic by seq across a mid-stream Steer negative event with jittered timestamps', () => {
+    const events = [
+      { id: 'u1', seq: -1700000001000, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:00.000Z' },
+      { id: 'd1', seq: 1, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.001Z' },
+      { id: 'd3', seq: 3, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.002Z' },
+      { id: 'steer', seq: -1700000001500, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.003Z' },
+      { id: 'd2', seq: 2, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.004Z' },
+      { id: 'd4', seq: 4, sessionId: 'ses_1', createdAt: '2026-12-08T12:38:01.005Z' },
+    ];
+    const sorted = sortEventsChronologically(events);
+    expect(sorted.map((e) => e.id)).toEqual(['u1', 'd1', 'd2', 'steer', 'd3', 'd4']);
+    expect(sorted.filter((e) => e.seq > 0).map((e) => e.seq)).toEqual([1, 2, 3, 4]);
+    expect(sortEventsChronologically(sorted).map((e) => e.id)).toEqual([
+      'u1',
+      'd1',
+      'd2',
+      'steer',
+      'd3',
+      'd4',
+    ]);
+  });
+
   it('parses :line, :line:col, and #Lline file references while rejecting URLs and non-files', () => {
     expect(parseFileLineRef('src/index.ts:42')).toEqual({ path: 'src/index.ts', line: 42 });
     expect(parseFileLineRef('src/index.ts:42:7')).toEqual({ path: 'src/index.ts', line: 42 });

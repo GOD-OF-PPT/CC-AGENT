@@ -26,6 +26,7 @@ import {
   WorkspacePathForbiddenError,
 } from '../lib/workspaceFilePath.js';
 import type { TaskGoalContract } from '../goals/types.js';
+import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import { readWorkspaceFileWithFallback } from '../skills/routes.js';
 import { TeamService, TeamTemplateNotFoundError } from '../teams/routes.js';
 
@@ -203,6 +204,10 @@ export class TaskService {
     this.hub.broadcastToClients(createWSFrame('task.updated', { taskId, ...(extra ?? {}) }));
   }
 
+  isTaskDispatching(taskId: string): boolean {
+    return this.dispatchingTasks.has(taskId);
+  }
+
   async hasConcurrencyCapacity(hostId: string, projectId: string): Promise<boolean> {
     const [[host], [project]] = await Promise.all([
       this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1),
@@ -309,13 +314,209 @@ export class TaskService {
     return resolveScopedWorkspaceDirectory(cwd, project.repoPath, worktrees.map((tree) => tree.root));
   }
 
-  async rollbackRejectedSubtask(taskId: string): Promise<void> {
+  async rollbackRejectedSubtask(
+    taskId: string,
+    opts?: { reason?: string },
+  ): Promise<{ deleted: boolean; retained: boolean; cleanup?: Record<string, unknown> }> {
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task) return { deleted: false, retained: false };
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    const worktreePath = task.worktreePath?.trim() || '';
+    const projectRepoPath = project?.repoPath?.trim() || '';
+    const isolatedWorktree =
+      task.mode === 'worktree' &&
+      Boolean(worktreePath) &&
+      (!projectRepoPath ||
+        normalizeComparablePath(worktreePath) !== normalizeComparablePath(projectRepoPath));
+
+    const deleteTaskRows = async () => {
+      await this.db.transaction(async (tx) => {
+        const sessionIds = tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.taskId, taskId));
+        await tx.delete(hostEvents).where(or(eq(hostEvents.taskId, taskId), inArray(hostEvents.sessionId, sessionIds)));
+        // The task foreign key cascades to sessions and their dependent rows.
+        await tx.delete(tasks).where(eq(tasks.id, taskId));
+      });
+    };
+
+    if (!isolatedWorktree) {
+      // main_dir/customCwd rollbacks never created a host-side isolated worktree.
+      await deleteTaskRows();
+      return { deleted: true, retained: false };
+    }
+
+    const reason = opts?.reason?.trim() || 'startup_rollback';
+    const branchName = task.branchName?.trim() || '';
+    const baseBranch = task.baseBranch?.trim() || project?.defaultBranch || 'main';
+    const previousSourceRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : {};
+    const [hostRow] = await this.db
+      .select({ os: hosts.os, version: hosts.version })
+      .from(hosts)
+      .where(eq(hosts.id, task.hostId))
+      .limit(1);
+
+    let hostState = 'unknown';
+    let cleanupError: string | null = null;
+    const hostOnline = this.hub.isHostOnline(task.hostId);
+    const hasVerify = this.hub.hasHostCapability(task.hostId, 'git.worktree.verify');
+    const canGuardedRootCheck =
+      hostOnline && Boolean(projectRepoPath) && !isHostVersionBelow(hostRow?.version, '0.4.30');
+
+    const verifyHostWorktreeState = async (): Promise<void> => {
+      if (!hostOnline || !hasVerify) {
+        cleanupError = cleanupError ?? 'host worktree verification capability unavailable';
+        return;
+      }
+      try {
+        const verifyRes = await this.hub.requestHost<{
+          ok?: boolean;
+          exitCode?: number;
+          timedOut?: boolean;
+          output?: string;
+        }>(
+          task.hostId,
+          createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+            worktreePath,
+            command: 'git status --porcelain',
+            safeCommands: ['git status'],
+            timeoutSeconds: 15,
+          }),
+          20_000,
+        );
+        if (verifyRes?.ok === true && verifyRes.exitCode === 0 && !verifyRes.timedOut) {
+          hostState = (verifyRes.output ?? '').trim() ? 'dirty' : 'clean';
+        } else {
+          cleanupError =
+            cleanupError ??
+            `host worktree inspection failed (exitCode=${verifyRes?.exitCode ?? 'unknown'})`;
+        }
+      } catch (err) {
+        cleanupError =
+          cleanupError ?? `host worktree inspection failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    };
+
+    if (canGuardedRootCheck) {
+      try {
+        const checkRes = await this.hub.requestHost<{ rootExists?: boolean }>(
+          task.hostId,
+          createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
+            repoPath: projectRepoPath,
+            worktreePath,
+            branchName,
+            baseBranch,
+            action: 'guarded_check_root',
+          }),
+          10_000,
+        );
+        if (checkRes?.rootExists === false) {
+          hostState = 'absent';
+        } else if (checkRes?.rootExists === true) {
+          await verifyHostWorktreeState();
+        } else {
+          cleanupError = 'host did not confirm worktree root inspection';
+        }
+      } catch (err) {
+        cleanupError = `host worktree root check failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } else if (hostOnline && hasVerify) {
+      await verifyHostWorktreeState();
+    } else if (!hostOnline) {
+      cleanupError = 'host offline';
+    } else {
+      cleanupError = 'host worktree verification capability unavailable';
+    }
+
+    let cleaned = false;
+    if (
+      hostOnline &&
+      project &&
+      projectRepoPath &&
+      (hostState === 'clean' || hostState === 'absent')
+    ) {
+      const isWindowsTarget =
+        /^[a-zA-Z]:[\\/]/.test(worktreePath) || /^win/i.test((hostRow?.os ?? '').trim());
+      if (!isWindowsTarget || !isHostVersionBelow(hostRow?.version, '0.4.30')) {
+        try {
+          const finishRes = await this.finishTask(task, 'discard', undefined, 'system:rollback');
+          if (finishRes?.result?.cleaned === true) {
+            cleaned = true;
+          } else {
+            cleanupError = 'host did not confirm worktree cleanup (cleaned=true required)';
+          }
+        } catch (err) {
+          cleanupError = `worktree cleanup failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      } else {
+        cleanupError = 'host version too old for safe Windows worktree cleanup';
+      }
+    }
+
+    const checkedAt = new Date().toISOString();
+    const cleanupRecord: Record<string, unknown> = {
+      reason,
+      worktreePath,
+      branchName,
+      baseBranch,
+      hostState,
+      cleaned,
+      ...(cleanupError ? { cleanupError: cleanupError.slice(0, 400) } : {}),
+      checkedAt,
+    };
+
+    if (cleaned) {
+      await recordAudit(this.db, {
+        actor: 'system',
+        action: 'task.rollback.worktree_cleaned',
+        targetType: 'task',
+        targetId: taskId,
+        detail: cleanupRecord,
+      }).catch(() => {});
+      await deleteTaskRows();
+      return { deleted: true, retained: false, cleanup: cleanupRecord };
+    }
+
+    // Host could not confirm a clean removal: retain the task row + worktree/branch association
+    // and diagnostics so modified worktrees are never discarded or orphaned silently.
     await this.db.transaction(async (tx) => {
       const sessionIds = tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.taskId, taskId));
-      await tx.delete(hostEvents).where(or(eq(hostEvents.taskId, taskId), inArray(hostEvents.sessionId, sessionIds)));
-      // The task foreign key cascades to sessions and their dependent rows.
-      await tx.delete(tasks).where(eq(tasks.id, taskId));
+      await tx
+        .delete(hostEvents)
+        .where(or(eq(hostEvents.taskId, taskId), inArray(hostEvents.sessionId, sessionIds)));
+      await tx.delete(sessions).where(eq(sessions.taskId, taskId));
+      await tx
+        .update(tasks)
+        .set({
+          status: 'failed',
+          sourceRefJson: sanitizePgValue({
+            ...previousSourceRef,
+            worktreeRollback: cleanupRecord,
+          }) as Record<string, unknown>,
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, taskId));
     });
+    await recordAudit(this.db, {
+      actor: 'system',
+      action: 'task.rollback.worktree_retained',
+      targetType: 'task',
+      targetId: taskId,
+      detail: cleanupRecord,
+    }).catch(() => {});
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId,
+        status: 'failed',
+        worktreeRollback: cleanupRecord,
+      }),
+    );
+    return { deleted: false, retained: true, cleanup: cleanupRecord };
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskRow> {
@@ -503,7 +704,23 @@ export class TaskService {
         });
       } catch (dispatchErr) {
         // Avoid leaving dead ghost rows in `queued` status when immediate dispatch fails
-        await this.db.delete(tasks).where(and(eq(tasks.id, taskId), eq(tasks.status, 'queued'))).catch(() => {});
+        const [staleRow] = await this.db
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, taskId))
+          .limit(1);
+        if (
+          staleRow &&
+          staleRow.status === 'queued' &&
+          staleRow.mode === 'worktree' &&
+          staleRow.worktreePath?.trim()
+        ) {
+          await this.rollbackRejectedSubtask(taskId, {
+            reason: dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr),
+          }).catch(() => {});
+        } else {
+          await this.db.delete(tasks).where(and(eq(tasks.id, taskId), eq(tasks.status, 'queued'))).catch(() => {});
+        }
         throw dispatchErr;
       }
     } finally {
@@ -643,7 +860,7 @@ export class TaskService {
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err ?? '启动会话失败');
           if (updated.parentTaskId && errMsg.includes('WORKSPACE_PATH_FORBIDDEN')) {
-            await this.rollbackRejectedSubtask(updated.id);
+            await this.rollbackRejectedSubtask(updated.id, { reason: errMsg });
             throw err;
           }
           const errSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
@@ -771,11 +988,60 @@ export class TaskService {
   }
 
   async reorderQueue(taskIds: string[]): Promise<void> {
-    for (let i = 0; i < taskIds.length; i++) {
-      await this.db
-        .update(tasks)
-        .set({ queueOrder: i + 1, updatedAt: new Date() })
-        .where(eq(tasks.id, taskIds[i]));
+    const requestedIds = Array.from(
+      new Set(taskIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean)),
+    );
+    if (requestedIds.length === 0) return;
+
+    const changed: Array<{ taskId: string; queueOrder: number }> = [];
+    await this.db.transaction(async (tx) => {
+      const requestedRows = await tx
+        .select({ id: tasks.id, hostId: tasks.hostId, status: tasks.status })
+        .from(tasks)
+        .where(inArray(tasks.id, requestedIds));
+      const requestedQueued = requestedRows.filter((r) => r.status === 'queued');
+      if (requestedQueued.length === 0) return;
+
+      const affectedHostIds = Array.from(new Set(requestedQueued.map((r) => r.hostId)));
+      const now = new Date();
+      for (const hostId of affectedHostIds) {
+        const queuedRows = await tx
+          .select({ id: tasks.id, queueOrder: tasks.queueOrder, createdAt: tasks.createdAt })
+          .from(tasks)
+          .where(and(eq(tasks.hostId, hostId), eq(tasks.status, 'queued')))
+          .orderBy(asc(tasks.queueOrder), asc(tasks.createdAt), asc(tasks.id));
+        const queuedIds = new Set(queuedRows.map((r) => r.id));
+        const requestedForHost = requestedIds.filter((id) => queuedIds.has(id));
+        const requestedSet = new Set(requestedForHost);
+        const orderedIds = [
+          ...requestedForHost,
+          ...queuedRows.map((r) => r.id).filter((id) => !requestedSet.has(id)),
+        ];
+        const currentById = new Map(queuedRows.map((r) => [r.id, r.queueOrder]));
+        for (let i = 0; i < orderedIds.length; i++) {
+          const id = orderedIds[i]!;
+          const nextOrder = i + 1;
+          if (currentById.get(id) === nextOrder) continue;
+          const updated = await tx
+            .update(tasks)
+            .set({ queueOrder: nextOrder, updatedAt: now })
+            .where(and(eq(tasks.id, id), eq(tasks.status, 'queued')))
+            .returning({ id: tasks.id });
+          if (updated.length > 0) {
+            changed.push({ taskId: id, queueOrder: nextOrder });
+          }
+        }
+      }
+    });
+
+    for (const item of changed) {
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: item.taskId,
+          queueOrder: item.queueOrder,
+          queueReordered: true,
+        }),
+      );
     }
   }
 

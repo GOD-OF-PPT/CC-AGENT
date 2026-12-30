@@ -401,6 +401,16 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
                 ),
               ),
             );
+          } else if (p.worktreePath?.toLowerCase().includes('missing-dir')) {
+            hostWs!.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: false, error: 'directory not found: no such file or directory' },
+                  { id: frame.id },
+                ),
+              ),
+            );
           } else {
             hostWs!.send(
               JSON.stringify(
@@ -574,18 +584,22 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       expect(alphaEntry?.projectId).toBe(alphaProject.id);
       expect(hiddenEntry?.hidden).toBe(true);
 
-      // Registering an already-registered path on the same host (different slash style / case on Windows) is idempotent
-      const dupCreate = await apiJson<{ id: string; alreadyExisted?: boolean }>('/api/projects', {
-        method: 'POST',
-        body: {
-          hostId,
-          name: 'alpha-repo-duplicate',
-          repoPath: 'e:/githome/alpha-repo/',
+      // Registering an already-registered path on the same host (different slash style / case on Windows)
+      // is rejected with 409 conflict semantics and preserves the existing project id.
+      const dupCreate = await apiJson<{ id?: string; error?: string; existingProjectId?: string }>(
+        '/api/projects',
+        {
+          method: 'POST',
+          body: {
+            hostId,
+            name: 'alpha-repo-duplicate',
+            repoPath: 'e:/githome/alpha-repo/',
+          },
         },
-      });
-      expect(dupCreate.status).toBe(200);
-      expect(dupCreate.data.id).toBe(alphaProject.id);
-      expect(dupCreate.data.alreadyExisted).toBe(true);
+      );
+      expect(dupCreate.status).toBe(409);
+      expect(dupCreate.data.existingProjectId).toBe(alphaProject.id);
+      expect(dupCreate.data.error).toContain('已');
     });
 
     it('returns explicit 503 offline / 404 missing failures for one-click project discovery', async () => {
@@ -724,52 +738,142 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
       const alpha = onlineProjects.data.items.find((p) => p.repoPath.endsWith('alpha-repo'));
       expect(alpha).toBeDefined();
 
-      // The same canonical repo path registered on a different host must create an
-      // independent project row instead of reusing the first host's project.
-      const crossHostCreate = await apiJson<{
-        id: string;
-        hostId: string;
-        repoPath: string;
-        alreadyExisted?: boolean;
-      }>('/api/projects', {
+      // Pair and bring a second host online so remote repo path validation succeeds on host #2.
+      const secondPairCode = await apiJson<{ code: string }>('/api/hosts/pairing-codes', {
+        method: 'POST',
+        body: { labelHint: 'SECOND-ONLINE-HOST' },
+      });
+      const pairedSecond = await apiJson<{ hostId: string; deviceToken: string }>('/api/hosts/pair', {
         method: 'POST',
         body: {
-          hostId: offlineHostId,
-          name: 'alpha-repo',
-          repoPath: 'E:/githome/alpha-repo',
+          code: secondPairCode.data.code,
+          name: 'SECOND-ONLINE-HOST',
+          os: 'windows',
+          arch: 'amd64',
+          version: '0.4.0',
+          defaultCloneRoot: 'E:/githome',
         },
       });
-      expect(crossHostCreate.status).toBe(201);
-      expect(crossHostCreate.data.id).not.toBe(alpha!.id);
-      expect(crossHostCreate.data.hostId).toBe(offlineHostId);
-      expect(crossHostCreate.data.alreadyExisted).toBeUndefined();
+      const secondHostId = pairedSecond.data.hostId;
+      const wsUrl = server.url.replace(/^http/, 'ws') + '/ws/host';
+      const secondWs = new WebSocket(wsUrl, {
+        headers: { authorization: `Bearer ${pairedSecond.data.deviceToken}` },
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          secondWs.on('open', () => {
+            secondWs.send(
+              JSON.stringify(
+                createWSFrame('host.hello', {
+                  name: 'SECOND-ONLINE-HOST',
+                  os: 'windows',
+                  arch: 'amd64',
+                  version: '0.4.0',
+                  lastSeq: 0,
+                  defaultCloneRoot: 'E:/githome',
+                  clis: [],
+                }),
+              ),
+            );
+            resolve();
+          });
+          secondWs.on('error', reject);
+        });
+        secondWs.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as WSFrame;
+          if (frame.type === 'external.scan') {
+            secondWs.send(JSON.stringify(createWSFrame('external.report', { items: [] }, { id: frame.id })));
+          } else if (frame.type === 'git.worktree.files') {
+            secondWs.send(
+              JSON.stringify(
+                createWSFrame(
+                  'git.response',
+                  { ok: true, data: [{ path: 'README.md', isDir: false, size: 12 }] },
+                  { id: frame.id },
+                ),
+              ),
+            );
+          }
+        });
+        await waitFor(async () => {
+          const hostsRes = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
+          return hostsRes.data.items.find((h) => h.id === secondHostId && h.online) ?? null;
+        });
 
-      // Re-registering the path on the same second host stays idempotent and never
-      // touches the first host's project.
-      const sameHostAgain = await apiJson<{ id: string; alreadyExisted?: boolean }>(
-        '/api/projects',
-        {
+        // The same canonical repo path registered on a different host must create an
+        // independent project row instead of reusing the first host's project.
+        const crossHostCreate = await apiJson<{
+          id: string;
+          hostId: string;
+          repoPath: string;
+        }>('/api/projects', {
           method: 'POST',
           body: {
-            hostId: offlineHostId,
-            name: 'alpha-repo-duplicate',
-            repoPath: 'E:/githome/alpha-repo/',
+            hostId: secondHostId,
+            name: 'alpha-repo',
+            repoPath: 'E:/githome/alpha-repo',
           },
-        },
-      );
-      expect(sameHostAgain.status).toBe(200);
-      expect(sameHostAgain.data.id).toBe(crossHostCreate.data.id);
-      expect(sameHostAgain.data.alreadyExisted).toBe(true);
+        });
+        expect(crossHostCreate.status).toBe(201);
+        expect(crossHostCreate.data.id).not.toBe(alpha!.id);
+        expect(crossHostCreate.data.hostId).toBe(secondHostId);
 
-      const offlineProjects = await apiJson<{ items: Array<{ id: string; hostId: string }> }>(
-        `/api/projects?hostId=${offlineHostId}`,
-      );
-      expect(offlineProjects.data.items.map((p) => p.id)).toEqual([crossHostCreate.data.id]);
-      const onlineAgain = await apiJson<{ items: Array<{ id: string; hostId: string }> }>(
-        `/api/projects?hostId=${hostId}`,
-      );
-      expect(onlineAgain.data.items.some((p) => p.id === crossHostCreate.data.id)).toBe(false);
-      expect(onlineAgain.data.items.find((p) => p.id === alpha!.id)?.hostId).toBe(hostId);
+        // Re-registering the path on the same second host returns 409 conflict pointing to host #2's project.
+        const sameHostAgain = await apiJson<{ existingProjectId?: string; error?: string }>(
+          '/api/projects',
+          {
+            method: 'POST',
+            body: {
+              hostId: secondHostId,
+              name: 'alpha-repo-duplicate',
+              repoPath: 'E:/githome/alpha-repo/',
+            },
+          },
+        );
+        expect(sameHostAgain.status).toBe(409);
+        expect(sameHostAgain.data.existingProjectId).toBe(crossHostCreate.data.id);
+
+        const secondHostProjects = await apiJson<{ items: Array<{ id: string; hostId: string }> }>(
+          `/api/projects?hostId=${secondHostId}`,
+        );
+        expect(secondHostProjects.data.items.map((p) => p.id)).toEqual([crossHostCreate.data.id]);
+        const onlineAgain = await apiJson<{ items: Array<{ id: string; hostId: string }> }>(
+          `/api/projects?hostId=${hostId}`,
+        );
+        expect(onlineAgain.data.items.some((p) => p.id === crossHostCreate.data.id)).toBe(false);
+        expect(onlineAgain.data.items.find((p) => p.id === alpha!.id)?.hostId).toBe(hostId);
+      } finally {
+        secondWs.close();
+      }
+    });
+
+    it('rejects invalid directories with 400 and offline hosts with 503', async () => {
+      const invalid = await apiJson<{ error?: string; code?: string }>('/api/projects', {
+        method: 'POST',
+        body: {
+          hostId,
+          name: 'missing-dir',
+          repoPath: 'E:/githome/missing-dir',
+        },
+      });
+      expect(invalid.status).toBe(400);
+      expect(invalid.data.code).toBe('invalid_repo_path');
+      expect(invalid.data.error).toContain('目录');
+
+      hostWs!.close();
+      const offline = await waitFor(async () => {
+        const res = await apiJson<{ error?: string; code?: string }>('/api/projects', {
+          method: 'POST',
+          body: {
+            hostId,
+            name: 'beta-tool',
+            repoPath: 'E:/githome/beta-tool',
+          },
+        });
+        return res.status === 503 ? res : null;
+      });
+      expect(offline.data.code).toBe('host_offline');
+      expect(offline.data.error).toContain('离线');
     });
   });
 });

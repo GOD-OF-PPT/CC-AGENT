@@ -1334,10 +1334,10 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         );
       await mark(batchIds.slice(0, 2), 'distilled');
       await mark([batchIds[2]!, batchIds[0]!], 'skipped');
-      // A still-pending out-of-batch episode marked by the active session updates the ledger
-      // but must NOT be attributed as triaged or increment this session's mcpWriteCount.
+      // Out-of-batch episodes MUST be strictly ignored by an active distiller batch (strict batch scoping).
       const outsideMark = await mark([outsidePendingId, 'missing-episode'], 'skipped');
-      expect(outsideMark.updatedCount).toBe(1);
+      expect(outsideMark.updatedCount).toBe(0);
+      expect(outsideMark.ignoredOutOfBatchCount).toBe(2);
       const completed = await settleDistiller(half.data.sessionId, 'learning.ai_distill_completed');
       expect(completed).toMatchObject({ explicitlyTriaged: 3, mcpWriteCount: 2, remainingPending: 3 });
       const rows = await server.dbHandle.db
@@ -1353,7 +1353,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         .select()
         .from(learningEpisodes)
         .where(eq(learningEpisodes.id, outsidePendingId));
-      expect(outsideRow?.status).toBe('skipped');
+      expect(outsideRow?.status).toBe('pending');
 
       const nextSession = await vi.waitFor(async () => {
         const res = await apiJson<{ aiRefinement: { sessionId: string | null } }>('/api/learnings/foundation');

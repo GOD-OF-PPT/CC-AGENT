@@ -49,6 +49,23 @@ function writeWrapper(binDir: string, name: string, scriptPath: string, modeArg?
   return writeCrossPlatformCliWrapper(binDir, `mock-${name}`, scriptPath, modeArg ? [modeArg] : []);
 }
 
+// cc-host tears down nested mock CLI processes asynchronously after exit; on Windows
+// their worktree handles can outlive the shared 1.5s rmSync retry window.
+async function removeTempDirWithRetry(dir: string): Promise<void> {
+  if (!dir || !fs.existsSync(dir)) return;
+  const retryable = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? '';
+      if (attempt === 19 || !retryable.has(code)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+}
+
 describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, Plan Approval, Supervisor & Concurrency Slots', () => {
   let server: RunningCloudServer;
   let tmpDir: string;
@@ -216,9 +233,7 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
   afterAll(async () => {
     await stopHost();
     await server?.close();
-    if (tmpDir && fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 16, retryDelay: 120 });
-    }
+    await removeTempDirWithRetry(tmpDir);
   });
 
   it('Section 14.1 Scenario 1: Claude Opus 5.5 quota warning -> 429 rate-limit -> opus-5.5 equivalence group switch to Droid in same worktree with handoff.md -> safe-point return', async () => {

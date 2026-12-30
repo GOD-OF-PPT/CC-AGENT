@@ -632,6 +632,7 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
   it('SettingsModal resets content scrollTop on tab switch and guards unsaved Preferences edits on close', async () => {
     mockViewport(1440, false);
     const onClose = vi.fn();
+    const closeRequestRef: { current: (() => void) | null } = { current: null };
     let currentTab: 'hosts' | 'models' | 'quotas' | 'security' | 'appearance' = 'appearance';
 
     const container = document.createElement('div');
@@ -649,6 +650,7 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
               void renderModal();
             }}
             onClose={onClose}
+            closeRequestRef={closeRequestRef}
             user={MOCK_USER}
             hosts={[MOCK_HOST]}
             quotas={[]}
@@ -704,6 +706,21 @@ describe('Composer & Settings Fine-Grained Interaction Regressions', () => {
     await act(async () => {
       dndCheckbox!.click();
     });
+
+    // Global shortcut close requests must pass through the same dirty guard (⌘, delegates here).
+    await act(async () => {
+      closeRequestRef.current?.();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('放弃当前未保存的设置？');
+    const stayBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('留在此页'),
+    )!;
+    await act(async () => {
+      stayBtn.click();
+    });
+    expect(document.body.textContent).not.toContain('放弃当前未保存的设置？');
+
     const closeBtn = document.body.querySelector<HTMLButtonElement>('.v3-modal-close-btn')!;
     await act(async () => {
       closeBtn.click();

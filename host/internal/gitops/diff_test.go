@@ -497,3 +497,30 @@ func TestRewindRejectsProtectedDirectoryBeforeDeletion(t *testing.T) {
 		}
 	}
 }
+
+func TestListFilesRejectsMissingAndNonDirectoryRoots(t *testing.T) {
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "plain.txt")
+	if err := os.WriteFile(plain, []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ListFiles("", ""); err == nil {
+		t.Fatal("expected blank worktreePath to fail")
+	}
+	if _, err := ListFiles(filepath.Join(dir, "missing"), ""); err == nil {
+		t.Fatal("expected missing directory root to fail")
+	}
+	if _, err := ListFiles(plain, ""); err == nil {
+		t.Fatal("expected file root to fail")
+	}
+	if _, err := ListFiles(dir, "missing-sub"); err == nil {
+		t.Fatal("expected missing subPath to fail")
+	}
+	files, err := ListFiles(dir, "")
+	if err != nil {
+		t.Fatalf("ListFiles valid dir: %v", err)
+	}
+	if len(files) != 1 || files[0].Path != "plain.txt" || files[0].IsDir {
+		t.Fatalf("unexpected valid listing: %+v", files)
+	}
+}

@@ -329,6 +329,10 @@ describe('Unified Harness Switch & Handoff (1.A Hybrid Standby + Explicit /hando
               createWSFrame('session.response', { ok: true, data: { closed: true } }, { id: frame.id }),
             ),
           );
+        } else if (frame.type === 'git.worktree.files') {
+          hostWs!.send(
+            JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })),
+          );
         } else if (frame.id) {
           hostWs!.send(
             JSON.stringify(createWSFrame('git.response', { ok: true, data: {} }, { id: frame.id })),

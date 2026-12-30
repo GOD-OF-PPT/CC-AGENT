@@ -9,6 +9,7 @@ import {
   executorSwitches,
   hostEvents,
   hosts,
+  projects,
   quotaStates,
   sessions,
   stepRuns,
@@ -399,11 +400,17 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     });
     projectId = p1.data.id;
 
-    const p2 = await apiJson<{ id: string }>('/api/projects', {
-      method: 'POST',
-      body: { hostId: offlineHostId, name: 'offline-app', repoPath: 'E:/repos/offline-app', defaultBranch: 'main' },
+    // Offline project fixture: POST /api/projects now rejects offline hosts with 503,
+    // so seed the row directly to exercise offline workflow/supervisor guards.
+    const db = server.dbHandle.db;
+    offlineProjectId = 'prj_wf_offline_app';
+    await db.insert(projects).values({
+      id: offlineProjectId,
+      hostId: offlineHostId,
+      name: 'offline-app',
+      repoPath: 'E:/repos/offline-app',
+      defaultBranch: 'main',
     });
-    offlineProjectId = p2.data.id;
   });
 
   afterAll(async () => {

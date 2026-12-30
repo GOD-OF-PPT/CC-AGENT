@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import {
   FUNCTIONAL_ARCHETYPE_BASELINES,
+  neutralizeEmbeddedSlashCommands,
   redactLearningSecrets,
   type FunctionalArchetypeBaseline,
   type LearningCategory,
@@ -1081,6 +1082,13 @@ export function distillCorrelatedArcs(
   arcs: ReadonlyArray<CorrelatedLearningArc>,
   cleanStats: { rawTurnCount: number; cleanedTurnCount: number; droppedNoiseCount: number; secretsRedactedCount: number },
 ): DistillationPipelineResult {
+  const sanitizeHistoricalField = (value: unknown, maxLen?: number): string => {
+    const cleaned = neutralizeEmbeddedSlashCommands(String(value ?? ''))
+      .replace(/\s+/g, ' ')
+      .trim();
+    return typeof maxLen === 'number' ? cleaned.slice(0, maxLen) : cleaned;
+  };
+
   interface Bucket {
     scope: LearningScope;
     category: LearningCategory;
@@ -1159,12 +1167,14 @@ export function distillCorrelatedArcs(
       seenExcerpts.add(normKey);
       evidence.push(
         sanitizePgValue({
-          arcId: a.arcId,
+          arcId: sanitizeHistoricalField(a.arcId, 80),
           sourceKind: a.sourceKind,
-          ...(a.projectName ? { projectName: a.projectName } : {}),
+          ...(a.projectName ? { projectName: sanitizeHistoricalField(a.projectName, 120) } : {}),
           taskId: a.taskId,
-          excerpt: a.userExcerpt,
-          ...(a.resolutionSummary ? { resolution: a.resolutionSummary } : {}),
+          excerpt: sanitizeHistoricalField(a.userExcerpt),
+          ...(a.resolutionSummary
+            ? { resolution: sanitizeHistoricalField(a.resolutionSummary) }
+            : {}),
           ...(a.correlatedCommits[0] ? { commitSha: a.correlatedCommits[0].sha } : {}),
           ...(a.timestamp ? { timestamp: a.timestamp } : {}),
           weight: a.signalWeight,
@@ -1197,20 +1207,30 @@ export function distillCorrelatedArcs(
   const novelLines: string[] = [];
   if (novelArcs.length > 0) {
     novelLines.push(
-      `### 待 \`/learn\` 深度提炼的新增高权重交互因果弧 (${novelArcs.length} 条)`,
+      `### 待 \`∕learn\` 深度提炼的新增高权重交互因果弧 (${novelArcs.length} 条)`,
       '请分析以下尚未归类的高信号用户纠偏/回滚弧，判断是否需要提炼为新的全局风格（`persona_style`）、盲区护栏（`defect_guardrail`）、跨项目技能（`portable_skill`）或单项目规则，完成后调用 `record_learning` 与 `consume_learning_episodes`：',
       '',
     );
     for (const n of novelArcs.slice(0, 12)) {
       novelLines.push(
-        `- **[${n.signalType} · 权重 ${n.signalWeight} · 迭代 ${n.iterationDepth} 轮]** (\`${n.arcId}\` · 项目: ${n.projectName ?? 'unknown'}): ${n.userExcerpt}`,
+        `- **[${sanitizeHistoricalField(n.signalType, 40)} · 权重 ${n.signalWeight} · 迭代 ${n.iterationDepth} 轮]** (\`${sanitizeHistoricalField(n.arcId, 80)}\` · 项目: ${sanitizeHistoricalField(n.projectName ?? 'unknown', 120)}): ${sanitizeHistoricalField(n.userExcerpt)}`,
       );
       if (n.interventions.length > 1) {
-        novelLines.push(`  - 追问/纠偏轨迹: ${n.interventions.slice(0, 3).join(' → ')}`);
+        novelLines.push(
+          `  - 追问/纠偏轨迹: ${n.interventions
+            .slice(0, 3)
+            .map((item) => sanitizeHistoricalField(item))
+            .join(' → ')}`,
+        );
       }
       if (n.correlatedCommits.length > 0) {
         novelLines.push(
-          `  - 关联提交: ${n.correlatedCommits.map((c) => `\`${c.sha}\` ${c.subject}`).join('; ')}`,
+          `  - 关联提交: ${n.correlatedCommits
+            .map(
+              (c) =>
+                `\`${sanitizeHistoricalField(c.sha, 24)}\` ${sanitizeHistoricalField(c.subject, 160)}`,
+            )
+            .join('; ')}`,
         );
       }
     }

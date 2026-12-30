@@ -1835,4 +1835,173 @@ describe('RightInspectorDock confirm-arm timer expiry (fake timers)', () => {
     expect(finishSpy).toHaveBeenCalledTimes(1);
     expect(finishSpy).toHaveBeenCalledWith(task.id, 'merge');
   });
+
+  it('resets ledger goal edit state and draft on task switch so Task A drafts cannot overwrite Task B', async () => {
+    const taskA = makeDiffTask({ id: 'task_goal_a', title: 'Task A', description: 'Task A 目标' });
+    const taskB = makeDiffTask({ id: 'task_goal_b', title: 'Task B', description: 'Task B 目标' });
+    const renderDock = (task: TaskItem) =>
+      root.render(
+        <RightInspectorDock
+          activeTab="artifacts"
+          onTabChange={vi.fn()}
+          onCollapse={vi.fn()}
+          target={{
+            kind: 'task',
+            task,
+            detail: makeDiffDetail(task),
+            project: DEMO_PROJECT,
+          }}
+          hosts={[]}
+          selectedHostId="host_win"
+          tasks={[]}
+          ws={null}
+          theme="dark"
+          onSelectHost={vi.fn()}
+          onRefreshDetail={async () => {}}
+          onOpenFullDiff={vi.fn()}
+          onSelectTask={vi.fn()}
+        />,
+      );
+    const goalTextarea = () =>
+      container.querySelector<HTMLTextAreaElement>(
+        'textarea[placeholder^="输入任务目标"]',
+      );
+
+    await act(async () => {
+      renderDock(taskA);
+      await Promise.resolve();
+    });
+    act(() => {
+      findBtn(container, '编辑目标')!.click();
+    });
+    expect(goalTextarea()?.value).toBe('Task A 目标');
+    const textarea = goalTextarea()!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
+        textarea,
+        'Task A 未保存草稿',
+      );
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(goalTextarea()?.value).toBe('Task A 未保存草稿');
+
+    // Switch to Task B: goal editor must close and discard Task A's draft.
+    await act(async () => {
+      renderDock(taskB);
+      await Promise.resolve();
+    });
+    expect(goalTextarea()).toBeNull();
+    act(() => {
+      findBtn(container, '编辑目标')!.click();
+    });
+    expect(goalTextarea()?.value).toBe('Task B 目标');
+    expect(container.textContent).not.toContain('Task A 未保存草稿');
+  });
+
+  it('isolates inline diff notes and draft boxes by old/new side when both sides share the same line number', async () => {
+    const sideFiles: GitDiffFile[] = [
+      {
+        path: 'src/side.ts',
+        status: 'modified',
+        additions: 1,
+        deletions: 1,
+        lines: [
+          { kind: 'del', oldLine: 5, newLine: 0, text: 'old side line' },
+          { kind: 'add', oldLine: 0, newLine: 5, text: 'new side line' },
+        ],
+      },
+    ];
+    const diffSpy = vi.spyOn(tasksApi, 'diff').mockResolvedValue({
+      files: sideFiles,
+      totalAdditions: 1,
+      totalDeletions: 1,
+    });
+    const task = makeDiffTask({ id: 'task_side_isolation' });
+    const detail = makeDiffDetail(task, {
+      comments: [
+        {
+          id: 'cmt_old_side',
+          taskId: task.id,
+          filePath: 'src/side.ts',
+          lineNumber: 5,
+          endLine: null,
+          side: 'old',
+          body: '旧行批注',
+          sentToAgent: false,
+          resolvedAt: null,
+          createdAt: DIFF_NOW_ISO,
+        },
+        {
+          id: 'cmt_new_side',
+          taskId: task.id,
+          filePath: 'src/side.ts',
+          lineNumber: 5,
+          endLine: null,
+          side: 'new',
+          body: '新行批注',
+          sentToAgent: false,
+          resolvedAt: null,
+          createdAt: DIFF_NOW_ISO,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(
+        <RightInspectorDock
+          activeTab="diff"
+          onTabChange={vi.fn()}
+          onCollapse={vi.fn()}
+          target={{ kind: 'task', task, detail, project: DEMO_PROJECT }}
+          hosts={[]}
+          selectedHostId="host_win"
+          tasks={[]}
+          ws={null}
+          theme="dark"
+          onSelectHost={vi.fn()}
+          onRefreshDetail={async () => {}}
+          onOpenFullDiff={vi.fn()}
+          onSelectTask={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(diffSpy).toHaveBeenCalled();
+    expect(container.textContent).toContain('old side line');
+    expect(container.textContent).toContain('new side line');
+    expect(container.querySelectorAll('.v3-diff-note')).toHaveLength(2);
+    const oldRow = container.querySelector<HTMLDivElement>('.cc-diff-row.del')!;
+    const newRow = container.querySelector<HTMLDivElement>('.cc-diff-row.add')!;
+    const followingItems = (row: Element) => {
+      const items: Element[] = [];
+      let cur = row.nextElementSibling;
+      while (cur && !cur.classList.contains('cc-diff-row')) {
+        items.push(cur);
+        cur = cur.nextElementSibling;
+      }
+      return items;
+    };
+    const oldNotes = followingItems(oldRow).map((el) => el.textContent ?? '').join(' ');
+    const newNotes = followingItems(newRow).map((el) => el.textContent ?? '').join(' ');
+    expect(oldNotes).toContain('旧行批注');
+    expect(oldNotes).not.toContain('新行批注');
+    expect(newNotes).toContain('新行批注');
+    expect(newNotes).not.toContain('旧行批注');
+
+    act(() => {
+      oldRow.click();
+    });
+    expect(container.querySelectorAll('.v3-diff-draft-box')).toHaveLength(1);
+    expect(followingItems(oldRow).some((el) => el.classList.contains('v3-diff-draft-box'))).toBe(true);
+    expect(followingItems(newRow).some((el) => el.classList.contains('v3-diff-draft-box'))).toBe(false);
+
+    act(() => {
+      newRow.click();
+    });
+    expect(container.querySelectorAll('.v3-diff-draft-box')).toHaveLength(1);
+    expect(followingItems(newRow).some((el) => el.classList.contains('v3-diff-draft-box'))).toBe(true);
+    expect(followingItems(oldRow).some((el) => el.classList.contains('v3-diff-draft-box'))).toBe(false);
+  });
 });

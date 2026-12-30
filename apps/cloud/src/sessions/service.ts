@@ -573,6 +573,13 @@ export function isCodexResumeOrForkTimeoutError(errMsg: string): boolean {
 
 export { isExhaustedRateLimitEventPayload };
 
+export class SessionHandoffAbortedError extends Error {
+  constructor(reason = 'SESSION_HANDOFF_ABORTED') {
+    super(reason);
+    this.name = 'SessionHandoffAbortedError';
+  }
+}
+
 export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -3405,6 +3412,27 @@ export class SessionService {
     return this.withTaskQueueLock(taskId, () => this.listQueueLocked(taskId, opts));
   }
 
+  async hasQueuedAcceptanceRequest(taskId: string): Promise<boolean> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const rows = await this.db
+        .select({ metaJson: threadQueueItems.metaJson })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
+      return rows.some((row) => {
+        const meta =
+          row.metaJson && typeof row.metaJson === 'object'
+            ? (row.metaJson as Record<string, unknown>)
+            : null;
+        const cross = meta?.crossSession;
+        return (
+          Boolean(cross) &&
+          typeof cross === 'object' &&
+          (cross as Record<string, unknown>).kind === 'acceptance_request'
+        );
+      });
+    });
+  }
+
   private pendingBlockingApprovalQuery(taskId: string, excludeApprovalId?: string) {
     return this.db
       .select({ id: approvals.id })
@@ -5337,6 +5365,8 @@ export class SessionService {
       beforeStart?: (sessionId: string) => Promise<void>;
       assertOwner?: (sessionId: string) => Promise<void>;
       interruptConflictingTasks?: boolean;
+      /** Re-checked immediately before launching the new session; returns true to abort without starting it. */
+      shouldAbortSessionStart?: () => Promise<boolean> | boolean;
       actor: string;
       ip?: string;
       userAgent?: string;
@@ -5359,6 +5389,9 @@ export class SessionService {
   }> {
     if (!task.worktreePath) {
       throw new Error('Task worktree is not initialized');
+    }
+    if (opts.shouldAbortSessionStart && (await opts.shouldAbortSessionStart())) {
+      throw new SessionHandoffAbortedError('SESSION_HANDOFF_ABORTED: workflow run cancelled before handoff');
     }
     const worktreePath = task.worktreePath;
     const [project] = await this.db
@@ -6287,6 +6320,10 @@ export class SessionService {
           .where(eq(tasks.id, task.id))
           .catch(() => {});
       }
+    }
+
+    if (opts.shouldAbortSessionStart && (await opts.shouldAbortSessionStart())) {
+      throw new SessionHandoffAbortedError('SESSION_HANDOFF_ABORTED: workflow run cancelled before session start');
     }
 
     let newSession: SessionRow;
