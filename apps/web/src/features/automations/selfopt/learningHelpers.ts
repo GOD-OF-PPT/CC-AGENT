@@ -1,4 +1,44 @@
-import type { LearningItem } from '../../../lib/api';
+import { createContext } from 'react';
+import type { LearningItem, ProjectOptimizationRunItem } from '../../../lib/api';
+
+const REVIEW_GATES = [
+  { key: 'gate1Diff', label: 'Gate 1 敏感文件' },
+  { key: 'gate2Invariants', label: 'Gate 2 不变量与测试保护' },
+  { key: 'gate3Budget', label: 'Gate 3 改动规模预算' },
+] as const;
+
+export const OptimizationReviewDiffContext = createContext<{
+  getBlock: (runId: string) => string | undefined;
+  retry: (runId: string) => void;
+} | null>(null);
+
+export function getOptimizationReviewGates(run: ProjectOptimizationRunItem) {
+  return REVIEW_GATES.map(({ key, label }) => {
+    const raw = run.gateReport?.[key];
+    const receipt = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    const error = typeof receipt?.error === 'string' ? receipt.error : undefined;
+    const result = receipt?.infraError === true || receipt?.missingWorktree === true || error
+      ? 'error'
+      : receipt?.passed === true
+        ? 'passed'
+        : receipt?.passed === false
+          ? 'failed'
+          : 'missing';
+    return { key, label, result, error, receipt } as const;
+  });
+}
+
+export function getOptimizationMergeBlock(
+  gates: ReturnType<typeof getOptimizationReviewGates>,
+  diffBlock?: string,
+): string | undefined {
+  const gate = gates.find(({ result }) => result === 'error') ??
+    gates.find(({ result }) => result === 'missing');
+  if (gate?.result === 'error') {
+    return `${gate.label}验证异常${gate.error ? `（${gate.error}）` : ''}，等待服务端门禁回执。`;
+  }
+  return diffBlock ?? (gate ? `${gate.label}未执行或缺少回执，等待服务端门禁回执。` : undefined);
+}
 
 /**
  * Extracts a concise, human-scannable preview from a learning item's markdown body

@@ -1583,6 +1583,45 @@ describe('Round 12 Self-Optimize Workspace & Backlog/Diff Review UI Boundaries',
   });
 
   describe('3. FeatureTreePipelinePanels.tsx boundaries', () => {
+    it('auto-expands an unset running module and preserves explicit choices across polls and projects', async () => {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = mountRoot(container);
+      const handlers = {
+        busyKey: null,
+        hasActiveRun: true,
+        onRunNextAuto: vi.fn(),
+        onRunDomain: vi.fn(),
+        onRunNode: vi.fn(),
+        onSyncTree: vi.fn(),
+      };
+      const renderPoll = async (projectId: string, healthStatus: ProjectFeatureNodeItem['healthStatus']) => {
+        const tree = makeFeatureTree(projectId, [makeFeatureDomain({
+          nodes: [makeFeatureNode({
+            nodeKey: 'module_shared',
+            children: [makeFeatureNode({ nodeKey: 'slice_shared', healthStatus })],
+          })],
+        })]);
+        await act(async () => root.render(<FeatureTreePanel featureTree={tree} {...handlers} />));
+      };
+      const toggle = () => container.querySelector<HTMLButtonElement>('[data-testid="toggle-sub-slices-module_shared"]')!;
+
+      await renderPoll('proj_a', 'unscanned');
+      expect(toggle().getAttribute('aria-expanded')).toBe('false');
+      await renderPoll('proj_a', 'running');
+      expect(toggle().getAttribute('aria-expanded')).toBe('true');
+      await act(async () => toggle().click());
+      await renderPoll('proj_a', 'running');
+      expect(toggle().getAttribute('aria-expanded')).toBe('false');
+      await renderPoll('proj_b', 'consolidate_arch');
+      expect(toggle().getAttribute('aria-expanded')).toBe('true');
+      await renderPoll('proj_a', 'consolidate_arch');
+      expect(toggle().getAttribute('aria-expanded')).toBe('false');
+      await act(async () => toggle().click());
+      await renderPoll('proj_a', 'unscanned');
+      expect(toggle().getAttribute('aria-expanded')).toBe('true');
+    });
+
     it('supports roving tabIndex, consecutive ArrowRight/ArrowDown/ArrowLeft/ArrowUp/Home/End focus stepping, and IME 229 guard on 6-Role step cards', async () => {
       const container = document.createElement('div');
       document.body.appendChild(container);

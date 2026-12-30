@@ -13623,7 +13623,7 @@ select.cc-input.v4-kanban-select {
 .v4-kanban-filter-chip.active {
   background: var(--accent-soft);
   border-color: var(--accent-border);
-  color: var(--accent);
+  color: var(--text-1);
 }
 
 .cc-kanban-grid {
@@ -16040,13 +16040,14 @@ article.cc-kanban-card button:focus-visible {
   background: var(--ink);
 }
 
-/* Keep the project and branch visible while browsing idle history. */
-@media (hover: hover) and (pointer: fine) {
-  [data-theme-preset='monochrome'] .v3-thread-row.is-idle:not(:hover):not(.selected) {
-    padding-top: 5px;
-    padding-bottom: 5px;
-  }
+/* Reserve the metadata line through hover, focus and selection. */
+[data-theme-preset='monochrome'] .v3-thread-row .v3-thread-sub {
+  min-block-size: 17px;
+}
 
+/* Selection keeps the title's wrap points. The bookmark and ink mark it. */
+[data-theme-preset='monochrome'] .session-rail .v3-thread-row.selected:not(.unread) .v3-thread-title {
+  font-weight: 400;
 }
 
 [data-theme-preset='monochrome'] .v3-thread-row.is-idle .v3-thread-title {
@@ -26025,11 +26026,6 @@ html[data-kb-open='1'] .v3-channel-form-footer {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-}
-
-/* Monochrome Sidebar Row Stable Height (Zero Hover Layout Jump) */
-[data-theme-preset='monochrome'] .v3-thread-row.is-idle .v3-thread-sub {
-  min-height: 15px;
 }
 
 @media (max-width: 860px) {

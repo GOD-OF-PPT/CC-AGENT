@@ -45,7 +45,9 @@ import {
   type UsageSummaryResponse,
 } from '../../lib/api';
 import { FoundationLearningsList } from './selfopt/FoundationLearningsList';
+import { FeatureModuleExpansionContext } from './FeatureTreePipelinePanels';
 import { SelfOptimizeWorkspace } from './selfopt/SelfOptimizeWorkspace';
+import { getOptimizationMergeBlock, getOptimizationReviewGates, OptimizationReviewDiffContext } from './selfopt/learningHelpers';
 import {
   EMPTY_SELF_OPT_BUSY,
   deriveRunEpicSliceReceipts,
@@ -88,6 +90,26 @@ interface AutomationsUsagePageProps {
 }
 
 type CreateAutomationMode = 'task' | 'watchdog_task' | 'wake_task' | 'backlog_drain';
+type ScheduleFields = Pick<AutomationItem, 'cronExpr' | 'prompt'>;
+type ScheduleDraft = ScheduleFields & { id: string; original: ScheduleFields };
+
+type OptimizationDiffRead = {
+  loading?: boolean;
+  data?: ProjectOptimizationRunDiffResponse;
+  error?: string;
+  statusError?: string;
+};
+
+function getOptimizationDiffBlock(read?: OptimizationDiffRead): string | undefined {
+  if (read?.loading) return '正在重读 Diff 或刷新门禁回执。';
+  if (read?.error) return read.error;
+  if (read?.statusError) return read.statusError;
+  const diff = read?.data;
+  if (diff?.offlineHost) return '宿主机离线，暂时无法读取沙箱 Diff。';
+  if (diff && (diff.cleaned || diff.source === 'snapshot' || diff.source === 'commit' || !diff.files.length)) {
+    return '当前缺少可供合入审查的实时沙箱 Diff。';
+  }
+}
 
 const DEFAULT_CRON_BY_MODE: Record<CreateAutomationMode, string> = {
   task: '0 9 * * *',
@@ -620,9 +642,13 @@ export function AutomationsUsagePage({
     : '';
   const [expandedDiffRunId, setExpandedDiffRunId] = useState<string | null>(null);
   const [diffSliceFilterByRunId, setDiffSliceFilterByRunId] = useState<Record<string, string>>({});
-  const [runDiffsById, setRunDiffsById] = useState<Record<string, ProjectOptimizationRunDiffResponse>>({});
-  const [loadingDiffRunId, setLoadingDiffRunId] = useState<string | null>(null);
-  const [diffErrorByRunId, setDiffErrorByRunId] = useState<Record<string, string>>({});
+  const [diffReadsByRunId, setDiffReadsByRunId] = useState<Record<string, OptimizationDiffRead>>({});
+  const diffRequestsRef = useRef(new Set<string>());
+  const reviewRefreshesRef = useRef(new Map<string, Promise<boolean>>());
+  const loadingDiffRunId = expandedDiffRunId && diffReadsByRunId[expandedDiffRunId]?.loading
+    ? expandedDiffRunId
+    : null;
+  const moduleExpansion = useState<Record<string, Record<string, boolean>>>({});
   const [rejectNoteByRunId, setRejectNoteByRunId] = useState<Record<string, string>>({});
   const [showRejectNoteRunId, setShowRejectNoteRunId] = useState<string | null>(null);
   const [showHistoryRejectNoteRunId, setShowHistoryRejectNoteRunId] = useState<string | null>(null);
@@ -711,6 +737,10 @@ export function AutomationsUsagePage({
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const hostById = useMemo(() => new Map(activeHosts.map((h) => [h.id, h])), [activeHosts]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [scheduleDraft, setScheduleDraft] = useState<ScheduleDraft | null>(null);
+  const [scheduleEditError, setScheduleEditError] = useState<string | null>(null);
+  const [savingScheduleId, setSavingScheduleId] = useState<string | null>(null);
+  const scheduleSaveInFlight = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -769,13 +799,17 @@ export function AutomationsUsagePage({
     if (quickFeedback.trim().length > 0) return true;
     return Object.values(rejectNoteByRunId).some((v) => v.trim().length > 0);
   }, [roleDraftDirty, quickFeedback, rejectNoteByRunId]);
+  const scheduleDirty = Boolean(scheduleDraft && (
+    scheduleDraft.cronExpr.trim() !== scheduleDraft.original.cronExpr.trim() ||
+    scheduleDraft.prompt.trim() !== scheduleDraft.original.prompt.trim()
+  ));
 
   useEffect(() => {
-    onDirtyChange?.(hasUnsavedSelfOptDraft);
+    onDirtyChange?.(hasUnsavedSelfOptDraft || scheduleDirty);
     return () => {
       onDirtyChange?.(false);
     };
-  }, [hasUnsavedSelfOptDraft, onDirtyChange]);
+  }, [hasUnsavedSelfOptDraft, onDirtyChange, scheduleDirty]);
 
   function requireOptProjectId(): string | null {
     if (!optProjectAvailable || !activeOptProjectId) return null;
@@ -1172,8 +1206,6 @@ export function AutomationsUsagePage({
     setOptStatusError(null);
     setOptStatusLoading(true);
     setExpandedDiffRunId(null);
-    setRunDiffsById({});
-    setDiffErrorByRunId({});
     setShowRejectNoteRunId(null);
     setShowHistoryRejectNoteRunId(null);
     setPollErrorCount(0);
@@ -1186,6 +1218,22 @@ export function AutomationsUsagePage({
     void refresh(false, trimmed);
   }
 
+  const refreshOptimizationSnapshot = useCallback(async (isCurrent: () => boolean = () => true) => {
+    const targetPid = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim();
+    const reqSeq = ++selfOptFetchSeqRef.current;
+    const snapshot = await learningsApi.getSelfOptimization(targetPid || undefined);
+    const selectedNow = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim();
+    if (!isCurrent() || reqSeq !== selfOptFetchSeqRef.current || selectedNow !== targetPid) return false;
+    if (!snapshot || (targetPid && snapshot.project?.id && snapshot.project.id !== targetPid)) {
+      throw new Error('未收到当前项目的自优化回执');
+    }
+    setSelfOptStatusRaw(snapshot);
+    setOptSnapshotProjectIdState(snapshot.project?.id || targetPid || null);
+    setOptStatusError(null);
+    setPollErrorCount(0);
+    return true;
+  }, [selectedOptProjectId]);
+
   // Bounded live progress polling while an isolated optimization sandbox is running or verifying
   // Uses monotonic selfOptFetchSeqRef + surfaces degraded state after >= 2 consecutive errors
   useEffect(() => {
@@ -1196,24 +1244,9 @@ export function AutomationsUsagePage({
     let cancelled = false;
     let inFlight = false;
     const timer = window.setInterval(() => {
-      if (cancelled || inFlight) return;
+      if (cancelled || inFlight || reviewRefreshesRef.current.has(selectedOptProjectIdRef.current)) return;
       inFlight = true;
-      const reqSeq = ++selfOptFetchSeqRef.current;
-      const targetOptPid = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim() || undefined;
-      void learningsApi
-        .getSelfOptimization(targetOptPid)
-        .then((soRes) => {
-          if (cancelled || !soRes || reqSeq !== selfOptFetchSeqRef.current) return;
-          const selectedNow = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim();
-          if (targetOptPid && selectedNow !== targetOptPid) return;
-          if (targetOptPid && soRes.project?.id && soRes.project.id !== targetOptPid) return;
-          const responsePid = (soRes.project?.id || targetOptPid || '').trim();
-          if (selectedNow && responsePid && selectedNow !== responsePid) return;
-          setSelfOptStatusRaw(soRes);
-          setOptSnapshotProjectIdState(responsePid || null);
-          setOptStatusError(null);
-          setPollErrorCount(0);
-        })
+      void refreshOptimizationSnapshot(() => !cancelled)
         .catch(() => {
           if (!cancelled) {
             setPollErrorCount((prev) => prev + 1);
@@ -1227,54 +1260,59 @@ export function AutomationsUsagePage({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeTab, hasActiveOptRun, selectedOptProjectId, optProjectAvailable]);
+  }, [activeTab, hasActiveOptRun, refreshOptimizationSnapshot, optProjectAvailable]);
 
   async function toggleOptimizationRunDiff(runId: string, forceReload = false) {
     if (!forceReload && expandedDiffRunId === runId) {
       setExpandedDiffRunId(null);
-      // Never keep transient offline host misses in the page cache: reopening after the host
-      // reconnects must re-query the live Commit Diff instead of showing the stale offline card.
-      setRunDiffsById((prev) => {
-        if (!prev[runId]?.offlineHost) return prev;
-        const next = { ...prev };
-        delete next[runId];
-        return next;
-      });
       return;
     }
     setExpandedDiffRunId(runId);
-    if (!forceReload && runDiffsById[runId] && !runDiffsById[runId]?.offlineHost) return;
-    if (!forceReload && runDiffsById[runId]?.offlineHost) {
-      setRunDiffsById((prev) => {
-        const next = { ...prev };
-        delete next[runId];
-        return next;
-      });
-    }
-    setLoadingDiffRunId(runId);
-    setDiffErrorByRunId((prev) => {
-      const next = { ...prev };
-      delete next[runId];
-      return next;
-    });
+    const previous = diffReadsByRunId[runId];
+    const run = optimizationRuns.find((item) => item.id === runId);
+    const isReview = run?.status === 'review_ready';
+    const pid = selectedOptProjectIdRef.current;
+    if (!forceReload && previous?.data && !previous.data.offlineHost && !previous.error &&
+        !previous.statusError && (!isReview || !getOptimizationDiffBlock(previous))) return;
+    if (diffRequestsRef.current.has(runId)) return;
+    diffRequestsRef.current.add(runId);
+    setDiffReadsByRunId((prev) => ({ ...prev, [runId]: { loading: true } }));
+    let read: OptimizationDiffRead;
     try {
       const diff = await learningsApi.getOptimizationRunDiff(runId);
-      setRunDiffsById((prev) => ({ ...prev, [runId]: diff }));
+      if (diff.runId !== runId || (run?.projectId && diff.projectId !== run.projectId)) {
+        throw new Error('服务端返回了其他运行的 Diff');
+      }
+      read = { data: diff };
+      if (isReview && !getOptimizationDiffBlock(read)) {
+        try {
+          if (selectedOptProjectIdRef.current !== pid) {
+            read.statusError = '门禁回执刷新未完成，请重试。';
+          } else {
+            let refreshRequest = reviewRefreshesRef.current.get(pid);
+            if (!refreshRequest) {
+              refreshRequest = refreshOptimizationSnapshot().finally(() => reviewRefreshesRef.current.delete(pid));
+              reviewRefreshesRef.current.set(pid, refreshRequest);
+            }
+            if (!(await refreshRequest)) read.statusError = '门禁回执刷新未完成，请重试。';
+          }
+        } catch (err) {
+          read.statusError = formatUiError(err, '刷新门禁回执失败');
+        }
+      }
     } catch (err) {
-      setDiffErrorByRunId((prev) => ({
-        ...prev,
-        [runId]: formatUiError(err, '加载沙箱代码 Diff 失败'),
-      }));
+      read = { error: formatUiError(err, '加载沙箱代码 Diff 失败') };
     } finally {
-      setLoadingDiffRunId((prev) => (prev === runId ? null : prev));
+      diffRequestsRef.current.delete(runId);
     }
+    setDiffReadsByRunId((prev) => ({ ...prev, [runId]: read }));
   }
 
   function focusOptimizationRunDiffSlice(runId: string, sliceId: string) {
     setDiffSliceFilterByRunId((prev) => ({ ...prev, [runId]: sliceId }));
     if (expandedDiffRunId !== runId) {
       void toggleOptimizationRunDiff(runId, true);
-    } else if (!runDiffsById[runId] && loadingDiffRunId !== runId) {
+    } else if (!diffReadsByRunId[runId]?.data && !diffRequestsRef.current.has(runId)) {
       void toggleOptimizationRunDiff(runId, true);
     }
   }
@@ -1632,9 +1670,12 @@ export function AutomationsUsagePage({
   }
 
   function renderOptimizationDiffBox(runId: string) {
-    const diffData = runDiffsById[runId];
-    const diffErr = diffErrorByRunId[runId];
+    const read = diffReadsByRunId[runId];
+    const diffData = read?.data;
+    const diffErr = read?.error;
     const matchedRun = optimizationRuns.find((r) => r.id === runId) ?? null;
+    const needsReviewRetry = matchedRun?.status === 'review_ready' && !read?.loading && !diffErr &&
+      !diffData?.offlineHost && getOptimizationMergeBlock(getOptimizationReviewGates(matchedRun), getOptimizationDiffBlock(read));
     const epicSlices = deriveRunEpicSliceReceipts(matchedRun);
     const activeSliceId = diffSliceFilterByRunId[runId] || 'all';
     const activeSliceObj =
@@ -1667,7 +1708,14 @@ export function AutomationsUsagePage({
           overflow: 'hidden',
         }}
       >
-        {loadingDiffRunId === runId ? (
+        {needsReviewRetry && (
+          <div>
+            <Button type="button" size="sm" onClick={() => void toggleOptimizationRunDiff(runId, true)}>
+              重读 Diff 并刷新状态
+            </Button>
+          </div>
+        )}
+        {read?.loading ? (
           <span style={{ fontSize: 12, color: 'var(--dim)' }}>
             正在加载变更 Unified Diff…
           </span>
@@ -1884,6 +1932,16 @@ export function AutomationsUsagePage({
     if (!pid) {
       setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
       return;
+    }
+    if (action === 'merge') {
+      const latestRun = optimizationRuns.find((item) => item.id === run.id);
+      const block = latestRun?.status === 'review_ready'
+        ? getOptimizationMergeBlock(getOptimizationReviewGates(latestRun), getOptimizationDiffBlock(diffReadsByRunId[run.id]))
+        : '该运行当前不在待审查状态，请刷新后重试。';
+      if (block || diffRequestsRef.current.has(run.id)) {
+        setError(block || '正在刷新 Diff 与门禁回执，请稍候。');
+        return;
+      }
     }
     patchSelfOptBusy({ disposeRun: run.id });
     setError(null);
@@ -2322,13 +2380,16 @@ export function AutomationsUsagePage({
     createSubmittingRef.current = true;
     setBusyKey('create');
     try {
-      const selectedCh = channelId ? channelById.get(channelId) : undefined;
-      const targetProjHostId = projects.find((p) => p.id === pid)?.hostId ?? null;
-      const resolvedCreateCat = selectedCh
-        ? resolveChannelModels(selectedCh, autoModel || undefined, effectiveCatalogs, targetProjHostId)
-        : resolveHarnessModels(effectiveCatalogs, targetProjHostId, harness, autoModel || undefined);
-      const resolvedModel = autoModel.trim() || resolvedCreateCat.defaultModel;
-      const resolvedEffort = autoEffort.trim() || resolvedCreateCat.defaultEffort || 'high';
+      const executor = mode === 'task' ? (() => {
+        const selectedCh = channelId ? channelById.get(channelId) : undefined;
+        const targetProjHostId = projects.find((p) => p.id === pid)?.hostId ?? null;
+        const catalog = selectedCh
+          ? resolveChannelModels(selectedCh, autoModel || undefined, effectiveCatalogs, targetProjHostId)
+          : resolveHarnessModels(effectiveCatalogs, targetProjHostId, harness, autoModel || undefined);
+        const model = autoModel.trim() || catalog.defaultModel;
+        const effort = autoEffort.trim() || catalog.defaultEffort || 'high';
+        return { harness, ...(channelId ? { channelId } : {}), ...(model ? { model, effort } : {}) };
+      })() : {};
       const delaySec = Math.max(1, Math.round(parsedDelayMins * 60));
       const parsedDrain =
         drainPreset === 'serial:1'
@@ -2351,13 +2412,7 @@ export function AutomationsUsagePage({
             }),
         timezone: 'Asia/Shanghai',
         prompt: prompt.trim() || name.trim(),
-        ...(isBacklogDrainMode
-          ? parsedDrain
-          : {
-              harness,
-              ...(channelId ? { channelId } : {}),
-              ...(resolvedModel ? { model: resolvedModel, effort: resolvedEffort } : {}),
-            }),
+        ...(isBacklogDrainMode ? parsedDrain : executor),
         offlinePolicy,
       });
       setName('');
@@ -2380,6 +2435,56 @@ export function AutomationsUsagePage({
     } finally {
       createSubmittingRef.current = false;
       setBusyKey(null);
+    }
+  }
+
+  function startScheduleEdit(automation: AutomationItem) {
+    deleteConfirm.disarm();
+    const original = {
+      cronExpr: automation.cronExpr,
+      prompt: automation.mode === 'backlog_drain'
+        ? automation.prompt.replace(/\s*\[drain:(?:serial|parallel)(?::\d+)?\]\s*/gi, ' ').trim()
+        : automation.prompt,
+    };
+    setScheduleDraft({ id: automation.id, ...original, original });
+    setScheduleEditError(null);
+  }
+
+  async function saveScheduleEdit(automation: AutomationItem, draft: ScheduleDraft) {
+    if (scheduleSaveInFlight.current || !scheduleDirty || draft.id !== automation.id) return;
+    const nextCron = draft.cronExpr.trim();
+    const nextPrompt = draft.prompt.trim();
+    const isRecurring = draft.original.cronExpr !== '@once';
+    const cronChanged = isRecurring && nextCron !== draft.original.cronExpr.trim();
+    const promptChanged = nextPrompt !== draft.original.prompt.trim();
+    if (cronChanged && (nextCron.length > 80 || !isValidFiveFieldCron(nextCron))) {
+      setScheduleEditError('请输入有效的 5 段 Cron 表达式，例如 0 9 * * *。');
+      return;
+    }
+    if (nextPrompt.length > 20_000) {
+      setScheduleEditError('触发指令最多可填写 20,000 个字符。');
+      return;
+    }
+    const drain = promptChanged && automation.mode === 'backlog_drain' ? parseBacklogDrainSpecClient(automation) : null;
+    scheduleSaveInFlight.current = true;
+    setSavingScheduleId(automation.id);
+    setScheduleEditError(null);
+    setError(null);
+    setNotice(null);
+    try {
+      await automationsApi.update(automation.id, {
+        ...(cronChanged ? { cronExpr: nextCron } : {}),
+        ...(promptChanged ? { prompt: nextPrompt } : {}),
+        ...(drain ? { drainMode: drain.mode, maxConcurrency: drain.maxConcurrency } : {}),
+      });
+      setScheduleDraft(null);
+      setNotice(`已更新「${automation.name}」的定时规则`);
+      await refresh(false);
+    } catch (err) {
+      setScheduleEditError(formatUiError(err, '保存定时规则失败'));
+    } finally {
+      scheduleSaveInFlight.current = false;
+      setSavingScheduleId(null);
     }
   }
 
@@ -4378,6 +4483,11 @@ export function AutomationsUsagePage({
                 {findingsPageError}
               </Banner>
             )}
+            <FeatureModuleExpansionContext.Provider value={moduleExpansion}>
+            <OptimizationReviewDiffContext.Provider value={{
+              getBlock: (runId) => getOptimizationDiffBlock(diffReadsByRunId[runId]),
+              retry: (runId) => void toggleOptimizationRunDiff(runId, true),
+            }}>
             <SelfOptimizeWorkspace
             selfOptStatus={effectiveSelfOptStatus}
             residentStatus={residentStatus}
@@ -4872,6 +4982,8 @@ export function AutomationsUsagePage({
             onOpenFoundationTab={() => handleSelectSectionTab('evolution')}
             onOpenTask={onOpenTask}
           />
+            </OptimizationReviewDiffContext.Provider>
+            </FeatureModuleExpansionContext.Provider>
             {selfOptSubView === 'explore' && (findingsPageLoading || findingsHasMore) && (
               <div
                 style={{
@@ -5019,10 +5131,11 @@ export function AutomationsUsagePage({
                             if (!name.trim()) {
                               const picked = tasks.find((t) => t.id === val);
                               if (picked) {
+                                const title = (picked.title?.trim() || picked.id).slice(0, 32);
                                 setName(
                                   mode === 'watchdog_task'
-                                    ? `${picked.title.slice(0, 32)} · 防停守护`
-                                    : `${picked.title.slice(0, 32)} · 定时唤醒`,
+                                    ? `${title} · 防停守护`
+                                    : `${title} · 定时唤醒`,
                                 );
                               }
                             }
@@ -5036,7 +5149,7 @@ export function AutomationsUsagePage({
                             .slice(0, 60)
                             .map((t) => ({
                               value: t.id,
-                              label: `${t.title.slice(0, 36)} · ${t.harness.toUpperCase()} · ${t.id}`,
+                              label: [t.title?.trim().slice(0, 36), t.harness.toUpperCase(), t.id].filter(Boolean).join(' · '),
                             }))}
                         />
                       )}
@@ -5071,21 +5184,23 @@ export function AutomationsUsagePage({
                     placeholder="任务名称（如每日巡检依赖）"
                   />
                 </label>
-                <div className="cc-field">
-                  <span className="cc-label">触发方式</span>
-                  <StudioSelect
-                    ariaLabel="选择触发方式"
-                    value={triggerKind}
-                    onChange={(raw) => {
-                      setTriggerKind(raw as 'cron' | 'delay');
-                      setFormError(null);
-                    }}
-                    options={[
-                      { value: 'cron', label: '周期 Cron' },
-                      { value: 'delay', label: '单次倒计时 (分钟)' },
-                    ]}
-                  />
-                </div>
+                {mode !== 'watchdog_task' && (
+                  <div className="cc-field">
+                    <span className="cc-label">触发方式</span>
+                    <StudioSelect
+                      ariaLabel="选择触发方式"
+                      value={triggerKind}
+                      onChange={(raw) => {
+                        setTriggerKind(raw as 'cron' | 'delay');
+                        setFormError(null);
+                      }}
+                      options={[
+                        { value: 'cron', label: '周期 Cron' },
+                        { value: 'delay', label: '单次倒计时 (分钟)' },
+                      ]}
+                    />
+                  </div>
+                )}
                 <label className="cc-field">
                   <span className="cc-label">{triggerKind === 'cron' ? 'Cron 表达式 (上海时区)' : '倒计时分钟数'}</span>
                   {triggerKind === 'cron' ? (
@@ -5134,7 +5249,7 @@ export function AutomationsUsagePage({
                     />
                     <FieldHint>将自动沿用目标项目「策略与模型」已保存的 6 角色模型与备选轮转链</FieldHint>
                   </div>
-                ) : (() => {
+                ) : mode === 'task' ? (() => {
                   const createHostId = projects.find((p) => p.id === (projectId || projects[0]?.id))?.hostId ?? null;
                   const createCh = channelId ? channelById.get(channelId) : undefined;
                   const createCat = createCh
@@ -5231,19 +5346,21 @@ export function AutomationsUsagePage({
                       </div>
                     </>
                   );
-                })()}
-                <div className="cc-field">
-                  <span className="cc-label">宿主机离线策略</span>
-                  <StudioSelect
-                    ariaLabel="选择主机离线策略"
-                    value={offlinePolicy}
-                    onChange={(val) => setOfflinePolicy(val as 'queue' | 'skip')}
-                    options={[
-                      { value: 'queue', label: '入离线队列，上线后补跑' },
-                      { value: 'skip', label: '跳过本次触发' },
-                    ]}
-                  />
-                </div>
+                })() : <FieldHint>沿用目标会话的执行器和模型</FieldHint>}
+                {mode !== 'watchdog_task' && (
+                  <div className="cc-field">
+                    <span className="cc-label">宿主机离线策略</span>
+                    <StudioSelect
+                      ariaLabel="选择主机离线策略"
+                      value={offlinePolicy}
+                      onChange={(val) => setOfflinePolicy(val as 'queue' | 'skip')}
+                      options={[
+                        { value: 'queue', label: '入离线队列，上线后补跑' },
+                        { value: 'skip', label: '跳过本次触发' },
+                      ]}
+                    />
+                  </div>
+                )}
               </div>
 
               <label className="cc-field">
@@ -5305,7 +5422,12 @@ export function AutomationsUsagePage({
                   const toggleKey = `toggle:${a.id}`;
                   const triggerKey = `trigger:${a.id}`;
                   const delKey = `delete:${a.id}`;
-                  const rowBusy = busyKey === toggleKey || busyKey === triggerKey || busyKey === delKey;
+                  const draft = scheduleDraft?.id === a.id ? scheduleDraft : null;
+                  const saving = savingScheduleId === a.id;
+                  const rowBusy = busyKey === toggleKey || busyKey === triggerKey || busyKey === delKey || saving;
+                  const targetId = a.targetTaskId;
+                  const targetTitle = tasks.find((task) => task.id === targetId)?.title?.trim();
+                  const usesTargetExecutor = a.mode === 'watchdog_task' || a.mode === 'wake_task';
                   const drainSpec = a.mode === 'backlog_drain' ? parseBacklogDrainSpecClient(a) : null;
                   const projName =
                     selfOptStatus?.managedProjects?.find((mp) => mp.projectId === a.projectId)?.projectName ||
@@ -5352,24 +5474,27 @@ export function AutomationsUsagePage({
                           {' · '}
                           {a.mode === 'backlog_drain'
                             ? `${projName ? `${projName} · ` : ''}沿用项目 6 角色模型与轮转链`
-                            : a.channelId
+                            : usesTargetExecutor
+                              ? '沿用目标会话执行器'
+                              : a.channelId
                               ? `${channelById.get(a.channelId)?.name ?? a.channelId} (${a.harness})`
                               : a.harness}
                           {' · '}离线：{a.offlinePolicy === 'skip' ? '跳过' : '排队补跑'}
                           {a.lastRunAt ? ` · 上次：${formatDateTimeSafe(a.lastRunAt)}` : ''}
                         </div>
-                        {a.targetTaskId && (
+                        {targetId && (
                           <div style={{ marginTop: 4 }}>
-                            {a.targetTaskId.startsWith('t-foundation-') ? (
+                            {targetId.startsWith('t-foundation-') ? (
                               <Badge tone="purple">内部只读洗炼载体</Badge>
                             ) : (
                               <Button
                                 type="button"
                                 size="sm"
                                 variant="ghost"
-                                onClick={() => onOpenTask(a.targetTaskId!)}
+                                style={{ maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' }}
+                                onClick={() => onOpenTask(targetId)}
                               >
-                                目标会话：{a.targetTaskId} →
+                                目标会话：{targetTitle || targetId} →
                               </Button>
                             )}
                           </div>
@@ -5380,9 +5505,20 @@ export function AutomationsUsagePage({
                           type="button"
                           size="sm"
                           variant="ghost"
+                          aria-label={`编辑定时规则 ${a.name}`}
+                          aria-expanded={Boolean(draft)}
+                          disabled={rowBusy || scheduleDraft !== null || savingScheduleId !== null}
+                          onClick={() => startScheduleEdit(a)}
+                        >
+                          编辑定时规则
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
                           loading={busyKey === toggleKey}
                           loadingLabel={a.enabled ? '暂停中…' : '启用中…'}
-                          disabled={rowBusy}
+                          disabled={rowBusy || Boolean(draft)}
                           onClick={async () => {
                             setBusyKey(toggleKey);
                             setError(null);
@@ -5406,7 +5542,7 @@ export function AutomationsUsagePage({
                           variant="default"
                           loading={busyKey === triggerKey}
                           loadingLabel="触发中…"
-                          disabled={rowBusy}
+                          disabled={rowBusy || Boolean(draft)}
                           onClick={async () => {
                             setBusyKey(triggerKey);
                             setError(null);
@@ -5432,7 +5568,7 @@ export function AutomationsUsagePage({
                           data-tip={deleteConfirm.armedKey === a.id ? '3.5 秒内再次点击确认，按 Esc 取消' : undefined}
                           loading={busyKey === delKey}
                           loadingLabel="删除中…"
-                          disabled={rowBusy}
+                          disabled={rowBusy || Boolean(draft)}
                           onClick={() =>
                             deleteConfirm.trigger(a.id, async () => {
                               setBusyKey(delKey);
@@ -5453,6 +5589,58 @@ export function AutomationsUsagePage({
                           {deleteConfirm.armedKey === a.id ? '确认删除？' : '删除'}
                         </Button>
                       </div>
+                      {draft && (
+                        <form
+                          aria-label={`编辑定时规则 ${a.name}`}
+                          className="cc-so-stack"
+                          style={{ flex: '1 1 100%', minWidth: 0 }}
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            void saveScheduleEdit(a, draft);
+                          }}
+                        >
+                          {draft.original.cronExpr !== '@once' && (
+                            <label className="cc-field">
+                              <span className="cc-label">Cron 表达式 ({a.timezone || 'Asia/Shanghai'})</span>
+                              <input
+                                className="cc-input mono"
+                                value={draft.cronExpr}
+                                disabled={saving}
+                                onKeyDown={guardImeEnterKeyDown}
+                                onChange={(event) => {
+                                  setScheduleDraft({ ...draft, cronExpr: event.target.value });
+                                  setScheduleEditError(null);
+                                }}
+                              />
+                              <FieldHint>5 段格式（分 时 日 月 周）</FieldHint>
+                            </label>
+                          )}
+                          <label className="cc-field">
+                            <span className="cc-label">触发指令</span>
+                            <textarea
+                              className="cc-input"
+                              rows={3}
+                              style={{ resize: 'vertical' }}
+                              value={draft.prompt}
+                              disabled={saving}
+                              onChange={(event) => {
+                                setScheduleDraft({ ...draft, prompt: event.target.value });
+                                setScheduleEditError(null);
+                              }}
+                            />
+                          </label>
+                          {scheduleEditError && <div role="alert"><FieldHint tone="error">{scheduleEditError}</FieldHint></div>}
+                          <div className="cc-so-flex-wrap">
+                            <Button type="submit" size="sm" variant="primary" disabled={!scheduleDirty || rowBusy}
+                              loading={saving} loadingLabel="保存中…">
+                              保存定时规则
+                            </Button>
+                            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setScheduleDraft(null)}>
+                              取消编辑
+                            </Button>
+                          </div>
+                        </form>
+                      )}
                     </div>
                   );
                 })}

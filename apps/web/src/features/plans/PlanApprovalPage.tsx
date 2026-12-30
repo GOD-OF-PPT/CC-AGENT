@@ -632,11 +632,16 @@ interface PlanApprovalPageProps {
   onBack?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
   onOpenSubtask: (taskId: string) => void;
-  onPlanChanged: () => Promise<void>;
+  onPlanChanged: (reads: readonly PlanWorkspaceRead[]) => Promise<void | PlanWorkspaceReadResult[]>;
+  onWorkspaceSyncPendingChange?: (pending: boolean) => void;
   onUnsavedDraftChange?: (dirty: boolean) => void;
   onBusyChange?: (busy: boolean) => void;
   discardPromptOpen?: boolean;
 }
+
+type PlanWorkspaceRead = 'list' | 'detail';
+type PlanWorkspaceReadResult = { read: PlanWorkspaceRead; error: string | null };
+const planWorkspaceReads: readonly PlanWorkspaceRead[] = ['list', 'detail'];
 
 // A retry resumes at the failed request, including reads after a successful write.
 const actionErrors = {
@@ -666,6 +671,7 @@ function TaskPlanApproval({
   onDirtyChange,
   onOpenSubtask,
   onPlanChanged,
+  onWorkspaceSyncPendingChange,
   onUnsavedDraftChange,
   onBusyChange,
   discardPromptOpen,
@@ -686,8 +692,9 @@ function TaskPlanApproval({
   const [savedSnapshot, setSavedSnapshot] = useState('[]');
   const [copiedSubtaskId, setCopiedSubtaskId] = useState<string | null>(null);
   const inFlightActionRef = useRef<symbol | null>(null);
-  const callbacks = useRef({ onPlanChanged, onDirtyChange, onUnsavedDraftChange, onBusyChange });
-  callbacks.current = { onPlanChanged, onDirtyChange, onUnsavedDraftChange, onBusyChange };
+  const callbacks = useRef({ onPlanChanged, onWorkspaceSyncPendingChange, onDirtyChange, onUnsavedDraftChange, onBusyChange });
+  const pendingWorkspaceReads = useRef(planWorkspaceReads);
+  callbacks.current = { onPlanChanged, onWorkspaceSyncPendingChange, onDirtyChange, onUnsavedDraftChange, onBusyChange };
   const confirm = useKeyedConfirmArm(4000);
   const { disarm } = confirm;
   const copyFb = useCopyFeedback(1600);
@@ -866,12 +873,25 @@ function TaskPlanApproval({
         setDepDrafts(nextSteps.map((st) => st.dependsOn.join(', ')));
         if (changed) disarm();
         if (phase !== 'reload' && phase !== 'sync_saved') setFeedback('');
-        if (phase === 'sync' || phase === 'sync_saved') phase = 'notify';
+        if (phase === 'sync' || phase === 'sync_saved') {
+          pendingWorkspaceReads.current = planWorkspaceReads;
+          phase = 'notify';
+        }
       }
-      if (phase === 'notify') await callbacks.current.onPlanChanged();
+      if (phase === 'notify') {
+        callbacks.current.onWorkspaceSyncPendingChange?.(true);
+        const results = await callbacks.current.onPlanChanged(pendingWorkspaceReads.current);
+        if (inFlightActionRef.current !== request) return;
+        const failures = results?.filter((result) => result.error) ?? [];
+        pendingWorkspaceReads.current = failures.map(({ read }) => read);
+        if (failures.length > 0) {
+          throw new Error(failures.map(({ read, error }) => `${read === 'list' ? '列表' : '会话详情'}：${error}`).join('；'));
+        }
+        callbacks.current.onWorkspaceSyncPendingChange?.(false);
+      }
     } catch (err) {
       if (inFlightActionRef.current !== request) return;
-      if (err instanceof ApiError && err.status === 409) {
+      if (phase !== 'notify' && err instanceof ApiError && err.status === 409) {
         setError({ message: '计划已变更，刷新后核对新版步骤再操作。', retry: 'load' });
         return;
       }
@@ -1130,7 +1150,7 @@ function TaskPlanApproval({
       {error && data && (
         <Banner
           tone="error"
-          onDismiss={error.retry === 'sync' ? undefined : () => setError(null)}
+          onDismiss={error.retry === 'sync' || error.retry === 'notify' ? undefined : () => setError(null)}
           action={<Button type="button" size="sm" disabled={busy || discardPromptOpen} onClick={() => submit(error.retry)}>重试</Button>}
         >
           {error.message}

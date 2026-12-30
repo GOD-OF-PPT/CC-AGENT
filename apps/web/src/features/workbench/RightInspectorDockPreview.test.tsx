@@ -67,6 +67,51 @@ describe('RightInspectorDock external file preview & path isolation', () => {
     vi.restoreAllMocks();
   });
 
+  it('rereads a broken task image in place and ignores the old decode and read results', async () => {
+    const path = 'assets/chart.png';
+    const reply = { path, content: 'YnJva2Vu', size: 6, truncated: false, isBase64: true, mimeType: 'image/png' };
+    const oldRead = createDeferred<typeof reply>();
+    const read = vi.spyOn(tasksApi, 'readFile')
+      .mockResolvedValueOnce(reply)
+      .mockReturnValueOnce(oldRead.promise)
+      .mockResolvedValueOnce({ ...reply, content: 'bmV3' });
+    vi.spyOn(tasksApi, 'files').mockResolvedValue({ items: [] });
+    const render = (task: TaskItem) => root.render(
+      <RightInspectorDock
+        activeTab="files"
+        onTabChange={vi.fn()}
+        onCollapse={vi.fn()}
+        target={{ kind: 'task', task, detail: makeDiffDetail(task), project: DEMO_PROJECT }}
+        requestedPreview={{ path }}
+        hosts={[]}
+        selectedHostId="host_win"
+        tasks={[]}
+        ws={null}
+        theme="light"
+        onSelectHost={vi.fn()}
+        onRefreshDetail={async () => {}}
+        onOpenFullDiff={vi.fn()}
+        onSelectTask={vi.fn()}
+      />,
+    );
+    const taskA = makeDiffTask({ id: 'task_image_a' });
+    const taskB = makeDiffTask({ id: 'task_image_b' });
+    await act(async () => render(taskA));
+    const broken = container.querySelector('img.cc-img-preview-el')!;
+    act(() => broken.dispatchEvent(new Event('error')));
+    expect(container.textContent).toContain('图片数据损坏');
+    act(() => findBtn(container, '重新读取图片')!.click());
+    expect(read).toHaveBeenNthCalledWith(2, taskA.id, path);
+    expect(container.textContent).toContain('正在从宿主机读取文件');
+
+    await act(async () => render(taskB));
+    expect(read).toHaveBeenNthCalledWith(3, taskB.id, path);
+    await act(async () => oldRead.resolve(reply));
+    act(() => broken.dispatchEvent(new Event('error')));
+    expect(container.querySelector('img.cc-img-preview-el')?.getAttribute('src')).toContain('bmV3');
+    expect(container.textContent).not.toContain('图片数据损坏');
+  });
+
   it('shows external parent directory immediately while loading, resists concurrent loadDirectory overwrite, preserves full external path on refresh, and restores workspace root on < 目录', async () => {
     const dirDeferred = createDeferred<{
       sessionId: string;
@@ -385,6 +430,40 @@ describe('RightInspectorDock Diff load-error vs action-error isolation & guards'
     });
     container.remove();
     vi.restoreAllMocks();
+  });
+
+  it('bounds an Inspector Diff line and keeps its original line and note after expansion', async () => {
+    const task = makeDiffTask();
+    const text = 'a'.repeat(3600) + 'hidden tail';
+    const file = { ...SAMPLE_DIFF_FILES[0]!, lines: [{ kind: 'add', oldLine: 0, newLine: 44, text }] };
+    vi.spyOn(tasksApi, 'diff').mockResolvedValue({ files: [file], totalAdditions: 1, totalDeletions: 0 });
+    const detail = makeDiffDetail(task, { comments: [{
+      id: 'comment-long-line', taskId: task.id, filePath: file.path, lineNumber: 44, side: 'new',
+      body: '原行批注', sentToAgent: false, resolvedAt: null, createdAt: DIFF_NOW_ISO,
+    }] });
+    await act(async () => root.render(
+      <RightInspectorDock
+        activeTab="diff"
+        onTabChange={vi.fn()}
+        onCollapse={vi.fn()}
+        target={{ kind: 'task', task, detail, project: DEMO_PROJECT }}
+        hosts={[]}
+        selectedHostId="host_win"
+        tasks={[]}
+        ws={null}
+        theme="light"
+        onSelectHost={vi.fn()}
+        onRefreshDetail={async () => {}}
+        onOpenFullDiff={vi.fn()}
+        onSelectTask={vi.fn()}
+      />,
+    ));
+    expect(container.querySelector('.cc-diff-code')?.textContent?.length).toBe(3600);
+    expect(container.querySelector('.cc-diff-ln')?.textContent).toBe('44');
+    expect(container.textContent).toContain('原行批注');
+    act(() => findBtn(container, '展开完整 Diff')!.click());
+    expect(container.querySelector('.cc-diff-code')?.textContent).toBe(text);
+    expect(container.textContent).toContain('原行批注');
   });
 
   it('shows non-dismissable load error StatePanel instead of empty state for both working & turn scopes, deduplicates in-flight same-scope refresh, and recovers on retry', async () => {

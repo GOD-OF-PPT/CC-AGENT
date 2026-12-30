@@ -21,6 +21,7 @@ import {
   type ProjectItem,
   type ProjectOptimizationRunDiffResponse,
   type ProjectOptimizationRunItem,
+  type TaskItem,
 } from '../../lib/api';
 import {
   CHILD_DISMISSIBLE_POPOVER_SELECTOR,
@@ -1667,6 +1668,125 @@ describe('Round 13 Milestone 5 Kickoff: Schedules, History, Learnings & Modal St
   // 4. AutomationsUsagePage.tsx boundaries (WS5 + B2 + N2)
   // =========================================================================
   describe('4. AutomationsUsagePage.tsx boundaries', () => {
+    it('shares gate receipts across review and history and only unlocks after the authoritative refresh', async () => {
+      const verified = makeOptimizationRun();
+      const incomplete = makeBaseSelfOpt({ optimizationRuns: [{
+        ...verified,
+        gateReport: {
+          gate1Diff: { passed: false, infraError: true, error: 'Host Diff timed out' },
+          gate2Invariants: { passed: false },
+        },
+      }] });
+      mockAutomationsPageApis({ selfOpt: incomplete });
+      const nextStatus = makeDeferred<CcAgentSelfOptimizationStatus>();
+      const status = vi.mocked(learningsApi.getSelfOptimization)
+        .mockResolvedValueOnce(incomplete)
+        .mockReturnValueOnce(nextStatus.promise)
+        .mockResolvedValue(makeBaseSelfOpt({ optimizationRuns: [verified] }));
+      const diff = vi.spyOn(learningsApi, 'getOptimizationRunDiff')
+        .mockRejectedValueOnce(new Error('Diff transport failed'))
+        .mockResolvedValue({
+          runId: verified.id, projectId: verified.projectId, status: verified.status,
+          branchName: verified.branchName, source: 'worktree', totalAdditions: 1, totalDeletions: 0,
+          files: [{ path: 'apps/web/src/App.tsx', additions: 1, deletions: 0, patch: '+change' }],
+        });
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = mountRoot(container);
+      await act(async () => root.render(
+        <AutomationsUsagePage projects={[makeProject()]} hosts={[makeHost()]} initialTab="self_optimize" onOpenTask={vi.fn()} />,
+      ));
+      const history = () => container.querySelector<HTMLElement>('[data-testid="opt-run-row-run_1"]')!;
+      const proposal = () => container.querySelector<HTMLElement>('[data-testid="opt-proposal-card-run_1"]')!;
+      const button = (scope: HTMLElement, text: string) => Array.from(scope.querySelectorAll('button'))
+        .find((element) => element.textContent?.includes(text))!;
+      await act(async () => button(proposal(), '查看验收').click());
+      for (const card of [proposal(), history()]) {
+        expect(card.textContent).toContain('Gate 1 敏感文件 · 验证异常');
+        expect(card.textContent).toContain('Gate 2 不变量与测试保护 · 未通过');
+        expect(card.textContent).toContain('Gate 3 改动规模预算 · 未执行 / 缺少回执');
+      }
+      expect(button(proposal(), '仍批准合入').disabled).toBe(true);
+      expect(button(history(), '一键合入主分支').disabled).toBe(true);
+      await act(async () => button(history(), '重读 Diff 并刷新状态').click());
+      expect(history().textContent).toContain('加载沙箱代码 Diff 失败');
+      await act(async () => button(history(), '重试加载 Diff').click());
+      expect(status).toHaveBeenCalledTimes(2);
+      expect(button(history(), '一键合入主分支').disabled).toBe(true);
+      await act(async () => nextStatus.resolve(incomplete));
+      expect(history().textContent).toContain('apps/web/src/App.tsx');
+      expect(button(history(), '一键合入主分支').disabled).toBe(true);
+      await act(async () => button(history(), '重读 Diff 并刷新状态').click());
+      expect(diff).toHaveBeenCalledTimes(3);
+      expect(proposal().textContent).toContain('Gate 3 改动规模预算 · 已通过');
+      expect(button(proposal(), '批准并合入主分支').disabled).toBe(false);
+      expect(button(history(), '一键合入主分支').disabled).toBe(false);
+    });
+
+    it('validates and saves inline schedule edits once, keeps rejected drafts, and opens titled targets', async () => {
+      const auto = makeAutomation({ mode: 'watchdog_task', targetTaskId: 't-existing' });
+      const task: TaskItem = {
+        id: 't-existing', title: '夜间巡检会话', projectId: auto.projectId, hostId: auto.hostId,
+        status: 'running', description: '', mode: 'worktree', branchName: null, worktreePath: null,
+        baseBranch: 'main', harness: 'claude', model: 'example-model', effort: 'high',
+        permissionLevel: 'approve_writes', queueOrder: 0, queuedOffline: false, createdAt: NOW_ISO, updatedAt: NOW_ISO,
+      };
+      mockAutomationsPageApis({ autos: [auto] });
+      const patch = makeDeferred<{ ok: true; id: string }>();
+      const update = vi.spyOn(automationsApi, 'update').mockReturnValueOnce(patch.promise)
+        .mockResolvedValue({ ok: true, id: auto.id });
+      const onOpenTask = vi.fn();
+      const onDirtyChange = vi.fn();
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = mountRoot(container);
+      await act(async () => root.render(
+        <AutomationsUsagePage projects={[makeProject()]} tasks={[task]} onOpenTask={onOpenTask} onDirtyChange={onDirtyChange} />,
+      ));
+      const targetLink = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('目标会话：夜间巡检会话'))!;
+      await act(async () => targetLink.click());
+      expect(onOpenTask).toHaveBeenCalledWith(task.id);
+      await act(async () => container.querySelector<HTMLButtonElement>(`button[aria-label="编辑定时规则 ${auto.name}"]`)!.click());
+      const form = container.querySelector<HTMLFormElement>(`form[aria-label="编辑定时规则 ${auto.name}"]`)!;
+      const cron = form.querySelector('input')!;
+      const instruction = form.querySelector('textarea')!;
+      const submit = () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await act(async () => setInputValue(cron, '73 9 * * *'));
+      await act(async () => submit());
+      expect(form.textContent).toContain('请输入有效的 5 段 Cron');
+      expect(update).not.toHaveBeenCalled();
+      await act(async () => {
+        setInputValue(cron, '15 9 * * *');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(instruction, '复核巡检记录');
+        instruction.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+      await act(async () => { submit(); submit(); });
+      expect(update).toHaveBeenCalledExactlyOnceWith(auto.id, { cronExpr: '15 9 * * *', prompt: '复核巡检记录' });
+      await act(async () => patch.reject(new Error('暂时无法保存')));
+      expect(form.textContent).toContain('暂时无法保存');
+      expect(cron.value).toBe('15 9 * * *');
+      expect(instruction.value).toBe('复核巡检记录');
+      vi.mocked(automationsApi.list).mockResolvedValue({
+        items: [{ ...auto, cronExpr: cron.value, prompt: instruction.value }], recentRuns: [],
+      });
+      await act(async () => submit());
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(automationsApi.list).toHaveBeenCalledTimes(2);
+      expect(container.contains(form)).toBe(false);
+      expect(container.textContent).toContain('15 9 * * *');
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="选择自动化模式"]')!.click());
+      const watchdog = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+        .find((option) => option.textContent?.includes('防停守护已有会话'))!;
+      await act(async () => watchdog.click());
+      expect(container.querySelector('[aria-label="选择执行器或自定义渠道"]')).toBeNull();
+      expect(container.querySelector('[aria-label="选择定时任务执行模型"]')).toBeNull();
+      expect(container.querySelector('[aria-label="选择触发方式"]')).toBeNull();
+      expect(container.querySelector('[aria-label="选择主机离线策略"]')).toBeNull();
+    });
+
     it('supports roving tabIndex, ArrowRight/ArrowLeft/Home/End focus & tab switching (standalone & embedded), IME guards, ARIA tab/tabpanel wiring, N2 flexWrap, and scopes .cc-so-root outside subscriptions/usage', async () => {
       mockAutomationsPageApis();
       const container = document.createElement('div');
@@ -1864,6 +1984,9 @@ describe('Round 13 Milestone 5 Kickoff: Schedules, History, Learnings & Modal St
 
       const targetInput = container.querySelector<HTMLInputElement>('input[aria-label="目标会话 ID"]')!;
       expect(targetInput).toBeTruthy();
+      expect(form.querySelector('[aria-label="选择执行器或自定义渠道"]')).toBeNull();
+      expect(form.querySelector('[aria-label="选择定时任务执行模型"]')).toBeNull();
+      expect(form.querySelector('[aria-label="选择定时任务思考档位"]')).toBeNull();
 
       const cronInput = container.querySelector<HTMLInputElement>('input[placeholder="0 9 * * *"]')!;
       expect(cronInput).toBeTruthy();
@@ -1913,6 +2036,11 @@ describe('Round 13 Milestone 5 Kickoff: Schedules, History, Learnings & Modal St
         form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
       });
       expect(createSpy).toHaveBeenCalledTimes(1);
+      const payload = createSpy.mock.calls[0]![0];
+      expect(payload).toMatchObject({ mode: 'wake_task', targetTaskId: 't-target-99' });
+      for (const field of ['harness', 'channelId', 'model', 'effort']) {
+        expect(payload).not.toHaveProperty(field);
+      }
 
       await act(async () => {
         deferredCreate.resolve(makeAutomation({ id: 'auto_created', name: '倒计时复查任务' }));

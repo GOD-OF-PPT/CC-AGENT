@@ -43,8 +43,54 @@ describe('Timeline upward history loading, scroll anchoring & prepend-safe follo
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     document.body.innerHTML = '';
+  });
+
+  it('locks wheel and button pagination immediately and shows loading only after 150 ms', async () => {
+    vi.useFakeTimers();
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    let finish!: (added: boolean) => void;
+    const load = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    act(() => root.render(
+      <ConversationTimeline
+        blocks={makePair(5)}
+        viewMode="zen"
+        threadKey="history-delay"
+        harness="claude"
+        emptyText="empty"
+        hasMoreHistory
+        historyError="读页失败"
+        onLoadMoreHistory={load}
+        onOpenFilePath={vi.fn()}
+        onZoomImage={vi.fn()}
+      />,
+    ));
+    const button = () => container.querySelector<HTMLButtonElement>('.v3-history-btn')!;
+    const scroll = container.querySelector('.v3-timeline-scroll')!;
+    const loading = () => container.querySelector('.v3-history-bar.is-loading');
+    act(() => {
+      button().click();
+      scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -40 }));
+      button().click();
+    });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(button().disabled).toBe(true);
+    act(() => { vi.advanceTimersByTime(149); });
+    expect(loading()).toBeNull();
+    await act(async () => { finish(false); });
+    expect(button().disabled).toBe(false);
+    expect(button().textContent).toBe('重试加载');
+    expect(loading()).toBeNull();
+
+    act(() => { button().click(); });
+    act(() => { vi.advanceTimersByTime(150); });
+    expect(loading()?.textContent).toContain('正在加载更早的历史消息');
+    await act(async () => { finish(false); });
+    expect(loading()).toBeNull();
+    act(() => root.unmount());
   });
 
   it('computeNewlyAppendedIds ignores prepended historical IDs and detects only tail appends', () => {

@@ -204,7 +204,55 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
     render(other);
     expect(input().value).toBe('新线程草稿');
     render();
-    expect(input().value).toBe('');
+    expect(input()).toBeNull();
+    expect(container.textContent).toContain('已跳过');
+    act(() => root.unmount());
+  });
+
+  it.each(['submit', 'skip'] as const)('keeps the %s receipt when the original request completes after remount', async (action) => {
+    let complete!: () => void;
+    const request = new Promise<void>((resolve) => { complete = resolve; });
+    const onSubmit = vi.fn(() => request);
+    const onSkip = vi.fn(() => request);
+    const { container, root, render, button, input, type } = mountTray(`remount-${action}`, onSubmit, onSkip);
+
+    if (action === 'submit') {
+      type('这份草稿已提交');
+      act(() => button('提交已答').click());
+    } else {
+      act(() => button('跳过提问').click());
+    }
+    render(null);
+    render();
+    expect(button('跳过提问').disabled).toBe(true);
+    await act(async () => { complete(); });
+    expect(input()).toBeNull();
+    expect(container.textContent).toContain(action === 'submit' ? '这份草稿已提交' : '已跳过');
+    expect(action === 'submit' ? onSubmit : onSkip).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+  });
+
+  it('keeps the draft through in-flight 409 and reopens terminal 409 as a read-only receipt', async () => {
+    const onSubmit = vi.fn()
+      .mockRejectedValueOnce(new ApiError(409, 'HTTP 409', { code: 'approval_in_flight' }))
+      .mockRejectedValueOnce(new ApiError(409, 'HTTP 409', { code: 'session_inactive' }));
+    const refresh = vi.fn(async () => {});
+    const { container, root, question, render, button, input, type } = mountTray('approval-conflict', onSubmit);
+    const descriptor = { ...question, onRefreshApproval: refresh };
+    render(descriptor);
+    type('原位重试草稿');
+    await act(async () => { button('提交已答').click(); });
+    expect(container.textContent).toContain('另一端正在提交');
+    expect(input().value).toBe('原位重试草稿');
+    expect(button('刷新状态')).toBeTruthy();
+    await act(async () => { button('重试提交').click(); });
+    render(null);
+    render(descriptor);
+    expect(input()).toBeNull();
+    expect(container.textContent).toContain('已失效');
+    await act(async () => { button('刷新状态').click(); });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledTimes(2);
     act(() => root.unmount());
   });
 
@@ -217,7 +265,7 @@ describe('Codex-style DockedQuestionTray & upgraded QuestionCard', () => {
     const onOpenFilePath = vi.fn();
 
     const desc: DockedQuestionDescriptor = {
-      key: 'ap:apr_1',
+      key: `ap:apr_1:${flag}`,
       blockId: 'ap-apr_1',
       source: 'approval',
       approvalId: 'apr_1',

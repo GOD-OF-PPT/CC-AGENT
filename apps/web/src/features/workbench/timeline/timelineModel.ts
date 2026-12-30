@@ -190,10 +190,9 @@ export function mergeTimelineEvents(previous: TaskEventItem[], fresh: TaskEventI
  * session's positive host events (`seq > 0`) strictly monotonic by `seq`.
  * Duplicate events are removed by `id` and `(sessionId, seq)` before ordering.
  *
- * Synthetic negative-seq user messages (`seq <= 0`, including mid-stream Steer)
- * keep their chronological rank among positive slots but never become sort-run
- * boundaries, so sub-millisecond DB insert jitter cannot invert or split a
- * streamed reply's chunks.
+ * Chronological slots retain their session and any virtual event (`seq <= 0`,
+ * including mid-stream Steer). Positive events can move between their own
+ * session's slots to correct timestamp jitter.
  */
 export function sortEventsChronologically<
   T extends { createdAt: string; seq: number; sessionId?: string | null; id?: string | null },
@@ -229,43 +228,40 @@ export function sortEventsChronologically<
     });
   });
 
-  // 1. Chronological skeleton positions negative virtual events and session appearance order.
+  // Lay out virtual events and the interleaved positive slots by timestamp.
   const chronological = unique.slice().sort((a, b) => {
     if (a.ts !== b.ts) return a.ts - b.ts;
     if (a.seq !== b.seq) return a.seq - b.seq;
     return a.index - b.index;
   });
 
-  // 2. Sort every positive host event globally per session by monotonic seq.
-  const sessionOrder = new Map<string, number>();
-  for (const item of chronological) {
-    if (item.seq <= 0) continue;
-    if (!sessionOrder.has(item.sessionKey)) {
-      sessionOrder.set(item.sessionKey, sessionOrder.size);
+  const slotsBySession = new Map<string, number[]>();
+  chronological.forEach((item, slot) => {
+    if (item.seq > 0) {
+      const slots = slotsBySession.get(item.sessionKey) ?? [];
+      slots.push(slot);
+      slotsBySession.set(item.sessionKey, slots);
     }
-  }
-  const positives = chronological
-    .filter((item) => item.seq > 0)
-    .sort((a, b) => {
-      const sa = sessionOrder.get(a.sessionKey) ?? 0;
-      const sb = sessionOrder.get(b.sessionKey) ?? 0;
-      if (sa !== sb) return sa - sb;
-      if (a.seq !== b.seq) return a.seq - b.seq;
-      return a.index - b.index;
-    });
+  });
 
-  // 3. Replay the chronological slot skeleton: negative events keep their slot,
-  //    positive slots are filled from the seq-sorted stream.
-  const out: T[] = [];
-  let positiveCursor = 0;
-  for (const item of chronological) {
-    if (item.seq <= 0) {
-      out.push(item.ev);
-    } else {
-      out.push(positives[positiveCursor++]!.ev);
-    }
+  const ordered = chronological.slice();
+  for (const slots of slotsBySession.values()) {
+    const session = slots.map((slot) => chronological[slot]!).sort((a, b) => a.seq - b.seq);
+    slots.forEach((slot, index) => {
+      ordered[slot] = session[index]!;
+    });
   }
-  return out;
+
+  // Repeated sorts should keep an existing order across identical slots even
+  // when a different event now occupies the slot that originally broke the tie.
+  const assignedSlots: number[] = [];
+  ordered.forEach((item, slot) => { assignedSlots[item.index] = slot; });
+  const alreadyOrdered = unique.every((item, index) => {
+    const assigned = chronological[assignedSlots[item.index]!]!;
+    const current = chronological[index]!;
+    return assigned.ts === current.ts && assigned.seq === current.seq;
+  });
+  return (alreadyOrdered ? unique : ordered).map((item) => item.ev);
 }
 
 const FILE_EXT_RE =

@@ -38,6 +38,35 @@ describe('W6 Kanban acceptance & cancel semantics', () => {
     vi.unstubAllGlobals();
   });
 
+  it('expands a legacy blocker with an unknown role and can open the task', () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const onOpenTask = vi.fn();
+    const tasks = [
+      makeTask({ id: 'parent' }),
+      makeTask({ id: 'known', parentTaskId: 'parent', status: 'waiting_approval', role: 'reviewer' }),
+      makeTask({ id: 'unmarked', parentTaskId: 'parent', status: 'waiting_approval' }),
+      makeTask({
+        id: 'legacy', title: '历史审批任务', parentTaskId: 'parent', status: 'plan_review',
+        role: 'tester' as TaskItem['role'],
+      }),
+    ];
+    act(() => root.render(
+      <KanbanBoardPage hosts={[]} projects={[]} tasks={tasks} onOpenTask={onOpenTask} onOpenNewTask={vi.fn()} />,
+    ));
+    const blockers = container.querySelector('.v4-kanban-blockers')!;
+    expect(blockers.textContent).toContain('审查者');
+    expect(blockers.textContent).toContain('未标角色');
+    expect(blockers.textContent).not.toContain('历史审批任务');
+    act(() => blockers.querySelector<HTMLButtonElement>('[aria-expanded="false"]')!.click());
+    const legacy = [...blockers.querySelectorAll('button')].find((button) => button.textContent?.includes('历史审批任务'))!;
+    expect(legacy.textContent).toContain('未知角色');
+    expect(legacy.textContent).toContain('计划待确认');
+    act(() => legacy.click());
+    expect(onOpenTask).toHaveBeenCalledWith('legacy');
+    act(() => root.unmount());
+  });
+
   it('separates real acceptance review from released sessions and cancelled tasks, and renders acceptance details', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ChevronDownIcon, FileTextIcon } from '../../../components/ui/icons';
 import { Badge, Banner, Button } from '../../../components/ui/primitives';
 import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
@@ -8,7 +8,38 @@ import {
   isTopmostModalContainer,
 } from '../../../lib/useModalFocus';
 import { SixRoleMiniBadges } from '../FeatureTreePipelinePanels';
+import { getOptimizationMergeBlock, getOptimizationReviewGates, OptimizationReviewDiffContext } from './learningHelpers';
 import { deriveRunEpicSliceReceipts, formatCompactRunHeadline, type SelfOptBusyScopes } from './types';
+
+const GATE_RESULT_BADGES = {
+  missing: { tone: 'default', label: '未执行 / 缺少回执' },
+  failed: { tone: 'red', label: '未通过' },
+  error: { tone: 'amber', label: '验证异常' },
+  passed: { tone: 'green', label: '已通过' },
+} as const;
+
+export function OptimizationGateBadges({ gates }: { gates: ReturnType<typeof getOptimizationReviewGates> }) {
+  return gates.map(({ key, label, result, receipt }) => {
+    const { tone, label: status } = GATE_RESULT_BADGES[result];
+    const checks = receipt?.declarativeChecksRun;
+    return (
+      <Badge key={key} tone={tone}>
+        {label} · {status}
+        {key === 'gate2Invariants' && typeof checks === 'number' && checks > 0 && ` (${checks} 条学习门禁)`}
+      </Badge>
+    );
+  });
+}
+
+export function OptimizationMergeBlocked({ message, onRetry }: { message: string; onRetry?: () => void }) {
+  return (
+    <Banner tone="amber" action={onRetry && (
+      <Button type="button" size="sm" onClick={onRetry}>重读 Diff 并刷新状态</Button>
+    )}>
+      <span className="cc-so-wrap">{message}</span>
+    </Banner>
+  );
+}
 
 function isElementVisible(el: HTMLElement): boolean {
   if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
@@ -138,6 +169,7 @@ export function SelfOptActionInbox({
   const batchDiscardConfirm = useConfirmArm(4000);
 
   const anyDisposeBusy = Boolean(busyScopes.disposeRun);
+  const reviewDiff = useContext(OptimizationReviewDiffContext);
   const activeRejectBoxVisible =
     !compactReviewSummary &&
     Boolean(showRejectNoteRunId && pendingReviewRuns.some((r) => r.id === showRejectNoteRunId));
@@ -209,7 +241,10 @@ export function SelfOptActionInbox({
     }
     if (forceMergeConfirm.armedKey !== null) {
       const armedRunId = forceMergeConfirm.armedKey.replace(/^merge:/, '');
-      if (hostOffline || !runIds.has(armedRunId)) forceMergeConfirm.disarm();
+      const armedRun = pendingReviewRuns.find((run) => run.id === armedRunId);
+      if (hostOffline || !armedRun || getOptimizationMergeBlock(getOptimizationReviewGates(armedRun), reviewDiff?.getBlock(armedRunId))) {
+        forceMergeConfirm.disarm();
+      }
     }
   }, [
     compactReviewSummary,
@@ -220,6 +255,7 @@ export function SelfOptActionInbox({
     discardConfirm.disarm,
     forceMergeConfirm.armedKey,
     forceMergeConfirm.disarm,
+    reviewDiff,
     batchDiscardConfirm.armed,
     batchDiscardConfirm.disarm,
   ]);
@@ -373,7 +409,8 @@ export function SelfOptActionInbox({
               violations?: string[];
               declarativeChecksRun?: number;
             } | null;
-            const gate3 = (report.gate3Budget ?? null) as { passed?: boolean } | null;
+            const reviewGates = getOptimizationReviewGates(run);
+            const mergeBlock = getOptimizationMergeBlock(reviewGates, reviewDiff?.getBlock(run.id));
             const gate4 = (report.gate4Verifiers ?? null) as {
               passed?: boolean;
               reason?: string | null;
@@ -395,7 +432,7 @@ export function SelfOptActionInbox({
             const reviewToggleId = `${reviewBodyId}-toggle`;
             const rejectNoteVal = rejectNoteByRunId[run.id] ?? '';
             const hasRiskWarning =
-              gate2?.passed === false ||
+              reviewGates.some(({ result }) => result === 'failed') ||
               gate4?.passed === false ||
               run.baselineSync?.status === 'diverged';
             const epicSlices = deriveRunEpicSliceReceipts(run);
@@ -404,12 +441,12 @@ export function SelfOptActionInbox({
             const isEpicPartialHold = Boolean(report.epicPartialHold);
             const activeSliceFilter = activeDiffSliceByRunId?.[run.id] || 'all';
             const { headline: reviewHeadline } = formatCompactRunHeadline(run);
-            const mergeDisabled = anyDisposeBusy || hostOffline;
+            const mergeDisabled = anyDisposeBusy || hostOffline || Boolean(mergeBlock);
             const mergeDisabledTip = hostOffline
               ? '宿主机当前离线，暂不可合入主分支（上线后可操作）'
-              : hasRiskWarning && forceMergeConfirm.armedKey === `merge:${run.id}`
+              : mergeBlock ?? (hasRiskWarning && forceMergeConfirm.armedKey === `merge:${run.id}`
                 ? '检测到门禁告警或分支分叉，4 秒内再次点击确认强制合入，按 Esc 取消'
-                : undefined;
+                : undefined);
 
             function closeReview() {
               setOpenReviewRunId(null);
@@ -639,18 +676,7 @@ export function SelfOptActionInbox({
                   )}
 
                   <div className="cc-so-flex-wrap">
-                    <Badge tone={gate1?.passed === false ? 'red' : 'green'}>
-                      {gate1?.passed === false ? '✗' : '✓'} Gate 1 敏感文件
-                    </Badge>
-                    <Badge tone={gate2?.passed === false ? 'red' : 'green'}>
-                      {gate2?.passed === false ? '✗' : '✓'} Gate 2 不变量与测试保护
-                      {typeof gate2?.declarativeChecksRun === 'number' && gate2.declarativeChecksRun > 0
-                        ? ` (${gate2.declarativeChecksRun} 条学习门禁)`
-                        : ''}
-                    </Badge>
-                    <Badge tone={gate3?.passed === false ? 'amber' : 'green'}>
-                      {gate3?.passed === false ? '!' : '✓'} Gate 3 改动规模预算
-                    </Badge>
+                    <OptimizationGateBadges gates={reviewGates} />
                     <Badge
                       tone={
                         gate4?.passed
@@ -677,6 +703,12 @@ export function SelfOptActionInbox({
                         </code>
                       ))}
                   </div>
+
+                  {mergeBlock && (
+                    <OptimizationMergeBlocked message={mergeBlock} onRetry={
+                      reviewDiff && !isDiffOpen && loadingDiffRunId !== run.id ? () => reviewDiff.retry(run.id) : undefined
+                    } />
+                  )}
 
                   {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (
                     <details style={{ fontSize: 'var(--fs-num)', color: 'var(--red)' }}>

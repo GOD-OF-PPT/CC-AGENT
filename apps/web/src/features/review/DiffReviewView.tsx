@@ -17,6 +17,7 @@ import {
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { isTopmostModalContainer, useModalFocus } from '../../lib/useModalFocus';
+import { clippedDiffCodeStyle, clippedDiffRowStyle, getDiffPreview } from './diffPreviewBudget';
 
 const MAX_DIFF_LINES_INITIAL = 1500;
 
@@ -1478,8 +1479,10 @@ export function DiffReviewView({
 
             {activeFile && (() => {
               const rawLines = Array.isArray(activeFile.lines) ? activeFile.lines : [];
-              const isLargeFile = rawLines.length > MAX_DIFF_LINES_INITIAL && !expandedLargeFiles[activeFile.path];
-              const displayLines = isLargeFile ? rawLines.slice(0, MAX_DIFF_LINES_INITIAL) : rawLines;
+              const { lines: displayLines, clippedLine, hiddenLineCount } = getDiffPreview(rawLines, MAX_DIFF_LINES_INITIAL, {
+                expanded: expandedLargeFiles[activeFile.path],
+                split: effectiveMode === 'split',
+              });
               const draftAnchorEnd = draftLine ? (draftLine.endLine ?? draftLine.lineNumber) : 0;
               const isDraftOnActiveFile = Boolean(draftLine && draftLine.filePath === activeFile.path);
               const isDraftVisibleInline =
@@ -1506,6 +1509,20 @@ export function DiffReviewView({
               return (
               <>
               {isDraftOnActiveFile && !isDraftVisibleInline && renderInlineDraftCard()}
+              {(hiddenLineCount > 0 || clippedLine) && (
+                <div style={{ padding: '10px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                    当前预览 {displayLines.length}/{rawLines.length} 行{clippedLine ? '，末行正文已截断' : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => setExpandedLargeFiles((prev) => ({ ...prev, [activeFile.path]: true }))}
+                  >
+                    展开完整 Diff
+                  </button>
+                </div>
+              )}
               <div
                 className={`cc-diff-table ${effectiveMode === 'split' ? 'is-split' : ''}`}
                 style={
@@ -1570,6 +1587,7 @@ export function DiffReviewView({
                           {leftLine ? (
                             <div
                               className={`cc-diff-row ${leftLine.kind} ${leftInSelectedRange ? 'v3-diff-row-selected' : ''}`}
+                              style={leftLine === clippedLine ? clippedDiffRowStyle : undefined}
                               onClick={(e) => handleRowClickComment(e, activeFile.path, leftLine.oldLine, 'old')}
                               onTouchStart={(e) => leftLine.oldLine > 0 && startLongPress(e, activeFile.path, leftLine.oldLine, 'old')}
                               onTouchMove={handleLongPressMove}
@@ -1581,7 +1599,7 @@ export function DiffReviewView({
                             >
                               <span className="cc-diff-ln">{leftLine.oldLine || ''}</span>
                               <span className="cc-diff-sig">{leftLine.kind === 'del' ? '−' : ' '}</span>
-                              <span className="cc-diff-code">{leftLine.text}</span>
+                              <span className="cc-diff-code" style={leftLine === clippedLine ? clippedDiffCodeStyle : undefined}>{leftLine.text}</span>
                               {leftLine.oldLine > 0 && (
                                 <button
                                   type="button"
@@ -1619,6 +1637,7 @@ export function DiffReviewView({
                           {rightLine ? (
                             <div
                               className={`cc-diff-row ${rightLine.kind} ${rightInSelectedRange ? 'v3-diff-row-selected' : ''}`}
+                              style={rightLine === clippedLine ? clippedDiffRowStyle : undefined}
                               onClick={(e) => handleRowClickComment(e, activeFile.path, rightLine.newLine, 'new')}
                               onTouchStart={(e) => rightLine.newLine > 0 && startLongPress(e, activeFile.path, rightLine.newLine, 'new')}
                               onTouchMove={handleLongPressMove}
@@ -1630,7 +1649,7 @@ export function DiffReviewView({
                             >
                               <span className="cc-diff-ln">{rightLine.newLine || ''}</span>
                               <span className="cc-diff-sig">{rightLine.kind === 'add' ? '+' : ' '}</span>
-                              <span className="cc-diff-code">{rightLine.text}</span>
+                              <span className="cc-diff-code" style={rightLine === clippedLine ? clippedDiffCodeStyle : undefined}>{rightLine.text}</span>
                               {rightLine.newLine > 0 && (
                                 <button
                                   type="button"
@@ -1693,6 +1712,7 @@ export function DiffReviewView({
                       <Fragment key={i}>
                         <div
                           className={`cc-diff-row ${line.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
+                          style={line === clippedLine ? clippedDiffRowStyle : undefined}
                           onClick={(e) => handleRowClickComment(e, activeFile.path, lineNum, side)}
                           onTouchStart={(e) => lineNum > 0 && startLongPress(e, activeFile.path, lineNum, side)}
                           onTouchMove={handleLongPressMove}
@@ -1713,7 +1733,7 @@ export function DiffReviewView({
                           <span className="cc-diff-sig">
                             {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
                           </span>
-                          <span className="cc-diff-code">{line.text}</span>
+                          <span className="cc-diff-code" style={line === clippedLine ? clippedDiffCodeStyle : undefined}>{line.text}</span>
                           {lineNum > 0 && (
                             <button
                               type="button"
@@ -1747,22 +1767,6 @@ export function DiffReviewView({
                       </Fragment>
                     );
                   })
-                )}
-                {isLargeFile && (
-                  <div style={{ padding: '10px 12px', borderTop: '1px solid var(--hair)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-                      文件较大（共 {rawLines.length} 行），当前仅渲染前 {MAX_DIFF_LINES_INITIAL} 行以保持流畅
-                    </span>
-                    <button
-                      type="button"
-                      className="cc-mini-btn"
-                      onClick={() =>
-                        setExpandedLargeFiles((prev) => ({ ...prev, [activeFile.path]: true }))
-                      }
-                    >
-                      展开剩余 {rawLines.length - MAX_DIFF_LINES_INITIAL} 行
-                    </button>
-                  </div>
                 )}
               </div>
               </>

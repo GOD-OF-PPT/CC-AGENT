@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import { Badge, Banner, Button, StudioSelect } from '../../components/ui/primitives';
 import type {
@@ -971,6 +971,12 @@ export function SixRolePipelinePanel({
   );
 }
 
+type ModuleExpansion = Record<string, Record<string, boolean>>;
+
+export const FeatureModuleExpansionContext = createContext<
+  [ModuleExpansion, Dispatch<SetStateAction<ModuleExpansion>>] | null
+>(null);
+
 export function FeatureTreePanel({
   featureTree,
   latestRun,
@@ -995,7 +1001,11 @@ export function FeatureTreePanel({
   onJumpToFindings?: (nodeKey: string) => void;
 }) {
   const [expandedDomains, setExpandedDomains] = useState<Record<string, boolean>>({});
-  const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
+  const localModuleExpansion = useState<ModuleExpansion>({});
+  const [moduleExpansion, setModuleExpansion] =
+    useContext(FeatureModuleExpansionContext) ?? localModuleExpansion;
+  const { projectId } = featureTree;
+  const expandedModules = moduleExpansion[projectId];
   const [expandedSpecBatches, setExpandedSpecBatches] = useState<Record<string, boolean>>({});
   const [expandedSliceSpecs, setExpandedSliceSpecs] = useState<Record<string, boolean>>({});
   const [treeSearch, setTreeSearch] = useState('');
@@ -1035,7 +1045,6 @@ export function FeatureTreePanel({
       setTreeSearch('');
       setTreeSearchFocused(false);
       setTreeStatusFilter('all');
-      setExpandedModules({});
       setExpandedSpecBatches({});
       setExpandedSliceSpecs({});
       setExpandedDomains(getPriorityDomainMap());
@@ -1104,25 +1113,25 @@ export function FeatureTreePanel({
   }, [featureTree.domains, treeSearch, treeStatusFilter]);
 
   useEffect(() => {
-    setExpandedModules((prev) => {
-      const next = { ...prev };
-      let changed = false;
+    setModuleExpansion((prev) => {
+      const current = prev[projectId];
+      let next: Record<string, boolean> | undefined;
       for (const dom of featureTree.domains) {
         for (const mod of dom.nodes) {
           const children = mod.children ?? [];
           if (
             children.length > 0 &&
             children.some((c) => c.healthStatus === 'running' || c.healthStatus === 'consolidate_arch') &&
-            !next[mod.nodeKey]
+            current?.[mod.nodeKey] === undefined
           ) {
+            next ??= { ...current };
             next[mod.nodeKey] = true;
-            changed = true;
           }
         }
       }
-      return changed ? next : prev;
+      return next ? { ...prev, [projectId]: next } : prev;
     });
-  }, [featureTree]);
+  }, [featureTree.domains, projectId, setModuleExpansion]);
 
   const allExpanded =
     featureTree.domains.length > 0 &&
@@ -1390,7 +1399,7 @@ export function FeatureTreePanel({
                     const children = node.children ?? [];
                     const specBatch = node.microSpecBatch ?? (node.microSpec ? [node.microSpec] : []);
                     const hasChildren = children.length > 0;
-                    const slicesOpen = Boolean(expandedModules[node.nodeKey]);
+                    const slicesOpen = Boolean(expandedModules?.[node.nodeKey]);
                     const batchOpen = Boolean(expandedSpecBatches[node.nodeKey]);
                     const childByKey = new Map(children.map((c) => [c.nodeKey, c]));
 
@@ -1464,9 +1473,12 @@ export function FeatureTreePanel({
                                 aria-expanded={slicesOpen}
                                 data-testid={`toggle-sub-slices-${node.nodeKey}`}
                                 onClick={() =>
-                                  setExpandedModules((prev) => ({
+                                  setModuleExpansion((prev) => ({
                                     ...prev,
-                                    [node.nodeKey]: !prev[node.nodeKey],
+                                    [projectId]: {
+                                      ...prev[projectId],
+                                      [node.nodeKey]: !prev[projectId]?.[node.nodeKey],
+                                    },
                                   }))
                                 }
                               >

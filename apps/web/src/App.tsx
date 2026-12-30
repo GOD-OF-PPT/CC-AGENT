@@ -49,7 +49,7 @@ import {
   RESIDENT_LIFECYCLE_REASON,
   SidebarLifecycleContext,
 } from './features/workbench/ThreadSidebar';
-import { isApprovalConflictOrGoneError } from './features/workbench/timeline/StructuredCards';
+import { approvalDecisionConflict } from './features/workbench/timeline/StructuredCards';
 import { redactQuestionDecisionNoteForLocal } from './features/workbench/timeline/structuredTools';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
 import {
@@ -200,7 +200,20 @@ function selectionMatchesSession(selection: WorkbenchSelection, item: UnifiedSes
   return selection.kind === item.kind && selection.id === item.id;
 }
 
-export type TimelineDetail = TaskDetailResponse & { hydratedIds?: ReadonlyMap<string, string> };
+export type TimelineDetail = TaskDetailResponse & {
+  approvals: ApprovalItem[];
+  hydratedIds?: ReadonlyMap<string, string>;
+};
+
+type ApprovalPatch = Pick<ApprovalItem, 'status'> &
+  Partial<Pick<ApprovalItem, 'decisionNote' | 'resolvedAt' | 'readbackPending'>>;
+type ApprovalOverride = {
+  patch: ApprovalPatch;
+  taskId?: string | null;
+  awaitingList: boolean;
+  awaitingDetail: boolean;
+  gone?: boolean;
+};
 
 const LIVE_INTERNAL_USER_PROMPT_RE =
   /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_WAKE|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|PLAN_APPROVED|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|GOAL_CONTINUE|WORKFLOW_[A-Z0-9_]+|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|人工确认回执|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>|<codex_delegation\b|>\s*\*\*主控委托任务\*\*)/i;
@@ -607,6 +620,7 @@ export function App() {
   const [queuedPlanRefresh, setQueuedPlanRefresh] = useState<{ taskId: string } | null>(null);
   const [checkedPlanRefresh, setCheckedPlanRefresh] = useState<{ taskId: string } | null>(null);
   const [planRefreshCount, setPlanRefreshCount] = useState(0);
+  const [planNotifyPending, setPlanNotifyPending] = useState(false);
   const [secondaryDirty, setSecondaryDirty] = useState(false);
   const [pendingSecondaryView, setPendingSecondaryView] = useState<{ target: SecondaryModalView } | null>(null);
   const [secondaryBusy, setSecondaryBusy] = useState(false);
@@ -681,14 +695,10 @@ export function App() {
   const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
   const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
   const bufferedEventsRef = useRef(new Map<string, TaskEventItem[]>());
-  const approvalOverridesRef = useRef(
-    new Map<
-      string,
-      { status: 'allowed' | 'denied'; decisionNote?: string | null; resolvedAt?: string | null }
-    >(),
-  );
+  const approvalOverridesRef = useRef(new Map<string, ApprovalOverride>());
   const knownSupervisorSessionIdsRef = useRef<Set<string>>(new Set());
-  const inFlightDetailRef = useRef(new Map<string, { promise: Promise<void>; pending: boolean }>());
+  const inFlightDetailRef = useRef(new Map<string, { promise: Promise<string | null>; pending: boolean }>());
+  const gapRecoveryRef = useRef<{ taskId: string; attempts: number } | null>(null);
   const trailingDetailTimerRef = useRef<number | null>(null);
   const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number; gapOnly: boolean } | null>(null);
   const workspaceRefreshTimerRef = useRef<number | null>(null);
@@ -715,45 +725,10 @@ export function App() {
     });
   }, []);
 
-  const applyApprovalOverrides = useCallback(
-    <
-      T extends {
-        id: string;
-        status: string;
-        decisionNote?: string | null;
-        resolvedAt?: string | null;
-      },
-    >(
-      items: T[],
-    ): T[] => {
-      const overrides = approvalOverridesRef.current;
-      if (overrides.size === 0) return items;
-      let changed = false;
-      const out = items.map((item) => {
-        const override = overrides.get(item.id);
-        if (!override) return item;
-        if (item.status !== 'pending') {
-          // Server refresh has converged on the terminal state; authoritative payload wins.
-          overrides.delete(item.id);
-          return item;
-        }
-        changed = true;
-        return {
-          ...item,
-          status: override.status,
-          ...(override.decisionNote !== undefined ? { decisionNote: override.decisionNote } : {}),
-          ...(override.resolvedAt !== undefined ? { resolvedAt: override.resolvedAt } : {}),
-        };
-      });
-      return changed ? out : items;
-    },
-    [],
-  );
-
   const patchApprovalLocally = useCallback(
     (
       approvalId: string,
-      patch: { status: 'allowed' | 'denied'; decisionNote?: string | null; resolvedAt?: string | null },
+      patch: ApprovalPatch,
       taskId?: string | null,
     ) => {
       const applyToDetail = (detail: TimelineDetail | undefined, detailTaskId: string) => {
@@ -778,6 +753,53 @@ export function App() {
     },
     [cacheTaskDetail],
   );
+
+  const recordApprovalOverride = useCallback((
+    id: string, patch: ApprovalPatch, taskId?: string | null, gone = false,
+  ) => {
+    const existing = approvalOverridesRef.current.get(id);
+    const record = {
+      patch: { ...existing?.patch, ...patch },
+      taskId: taskId ?? existing?.taskId,
+      awaitingList: true,
+      awaitingDetail: true,
+      gone,
+    };
+    approvalOverridesRef.current.set(id, record);
+    patchApprovalLocally(id, record.patch, record.taskId);
+  }, [patchApprovalLocally]);
+
+  const applyApprovalOverrides = useCallback((items: ApprovalItem[], detailTaskId?: string) => {
+    const overrides = approvalOverridesRef.current;
+    if (overrides.size === 0) return items;
+    const byId = new Map(items.map((item) => [item.id, item]));
+    for (const [id, override] of overrides) {
+      const item = byId.get(id);
+      if (detailTaskId && detailTaskId !== (override.taskId ?? item?.taskId)) continue;
+      const converged = item ? item.status !== 'pending' : Boolean(override.gone);
+      if (detailTaskId) override.awaitingDetail = !converged;
+      else override.awaitingList = !converged;
+      if (item && converged) {
+        override.taskId ??= item.taskId;
+        override.patch = {
+          ...override.patch, status: item.status, decisionNote: item.decisionNote, resolvedAt: item.resolvedAt,
+        };
+      }
+      if (!override.awaitingList && !override.awaitingDetail) {
+        overrides.delete(id);
+        if (override.patch.readbackPending) {
+          patchApprovalLocally(id, { ...override.patch, readbackPending: false }, override.taskId);
+        }
+      }
+    }
+    return items.map((item) => {
+      const override = overrides.get(item.id);
+      if (!override) return item;
+      return item.status === 'pending'
+        ? { ...item, ...override.patch }
+        : { ...item, readbackPending: override.patch.readbackPending };
+    });
+  }, [patchApprovalLocally]);
 
   const applyTaskUpdate = useCallback((id: string, patch: Partial<TaskItem>) => {
     if (Object.keys(patch).length === 0) return;
@@ -1139,6 +1161,7 @@ export function App() {
     setSecondaryDirty(false);
     setQueuedPlanRefresh(null);
     setCheckedPlanRefresh(null);
+    setPlanNotifyPending(false);
     setPendingSecondaryView(null);
     if (next !== 'automations') {
       setAutomationsHasUnsavedDraft(false);
@@ -1163,21 +1186,22 @@ export function App() {
       pendingWorkflowsLeaveTarget ||
       next === secondaryView
     ) {
-      return;
+      return false;
     }
     if (secondaryGuardRef.current.dirty) {
       setPendingSecondaryView({ target: next });
-      return;
+      return false;
     }
     if (secondaryView === 'automations' && next !== 'automations' && automationsHasUnsavedDraft) {
       setPendingAutomationsLeaveTarget(next ?? '__close__');
-      return;
+      return false;
     }
     if (secondaryView === 'workflows' && next !== 'workflows' && workflowsHasUnsavedDraft) {
       setPendingWorkflowsLeaveTarget(next ?? '__close__');
-      return;
+      return false;
     }
     commitSecondaryView(next);
+    return true;
   }, [
     secondaryView,
     pendingSecondaryView,
@@ -1207,7 +1231,7 @@ export function App() {
 
   useEffect(() => {
     if (secondaryView !== 'plan' || !queuedPlanRefresh || queuedPlanRefresh.taskId !== openPlanTaskIdRef.current
-      || secondaryGuardRef.current.busy || pendingSecondaryView) return;
+      || secondaryGuardRef.current.busy || pendingSecondaryView || planNotifyPending) return;
     if (secondaryGuardRef.current.dirty) {
       // Fetch the new version without replacing the editor's current draft or its write precondition.
       let current = true;
@@ -1219,7 +1243,7 @@ export function App() {
     setQueuedPlanRefresh(null);
     setCheckedPlanRefresh(null);
     setPlanRefreshCount((count) => count + 1);
-  }, [secondaryView, queuedPlanRefresh, secondaryDirty, secondaryBusy, pendingSecondaryView]);
+  }, [secondaryView, queuedPlanRefresh, secondaryDirty, secondaryBusy, pendingSecondaryView, planNotifyPending]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1318,11 +1342,11 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen, requestCloseSecondaryView]);
 
-  const approvalRefreshSeqRef = useRef(0);
+  const workspaceRefreshSeqRef = useRef(0);
   const appliedWorkspaceRefreshSeqRef = useRef(0);
 
-  const refreshWorkspace = useCallback(async () => {
-    const approvalRefreshSeq = ++approvalRefreshSeqRef.current;
+  const readWorkspace = useCallback(async (): Promise<string | null> => {
+    const workspaceRefreshSeq = ++workspaceRefreshSeqRef.current;
     const externalRefreshSeq = ++externalRefreshSeqRef.current;
     const lifecycleAtStart = lifecycleVersionRef.current;
     try {
@@ -1336,8 +1360,8 @@ export function App() {
         quotasApi.get().catch(() => null),
         modelChannelsApi.list().catch(() => null),
       ]);
-      if (approvalRefreshSeq < appliedWorkspaceRefreshSeqRef.current) return;
-      appliedWorkspaceRefreshSeqRef.current = approvalRefreshSeq;
+      if (workspaceRefreshSeq < appliedWorkspaceRefreshSeqRef.current) return null;
+      appliedWorkspaceRefreshSeqRef.current = workspaceRefreshSeq;
       setWorkspaceInit('ready');
       setAuthExpiredNotice(false);
       const mergedTasks = tRes.items.map((t) => reconcileLifecycle(t, `task:${t.id}`, lifecycleAtStart));
@@ -1345,9 +1369,7 @@ export function App() {
       setHosts(hRes.items);
       setProjects(pRes.items);
       setTasks(mergedTasks);
-      if (approvalRefreshSeq === approvalRefreshSeqRef.current) {
-        setApprovals(applyApprovalOverrides(aRes.items));
-      }
+      setApprovals(applyApprovalOverrides(aRes.items));
       if (externalRefreshSeq >= appliedExternalRefreshSeqRef.current) {
         appliedExternalRefreshSeqRef.current = externalRefreshSeq;
         setExternalSessions(mergedExts);
@@ -1378,12 +1400,17 @@ export function App() {
           );
         }
       }
+      return null;
     } catch (err) {
       // Never tear down healthy WS on transient HTTP error, but surface initial load failure clearly
+      if (workspaceRefreshSeq < appliedWorkspaceRefreshSeqRef.current) return null;
       const error = formatUiError(err, '工作区初始化数据加载失败，请检查网络后重试');
       setWorkspaceInit((prev) => prev === 'ready' ? prev : { error });
+      return error;
     }
   }, [applyApprovalOverrides, reconcileLifecycle, updateSelection]);
+
+  const refreshWorkspace = useCallback(async () => { await readWorkspace(); }, [readWorkspace]);
 
   const scheduleWorkspaceRefresh = useCallback((delayMs = 400) => {
     if (workspaceRefreshTimerRef.current !== null) return;
@@ -1424,13 +1451,21 @@ export function App() {
       trailingDetailTimerRef.current = null;
       trailingDetailTargetRef.current = null;
       if (selectedTaskIdRef.current !== id) return;
-      if (gapOnly && !hasLiveGap(taskDetailCacheRef.current.get(id)?.events ?? [])) return;
+      if (gapOnly) {
+        if (!hasLiveGap(taskDetailCacheRef.current.get(id)?.events ?? [])) return;
+        const previous = gapRecoveryRef.current;
+        const attempts = previous?.taskId === id ? previous.attempts : 0;
+        if (attempts >= 2) return;
+        if (inFlightDetailRef.current.has(id)) return; // The active read will recheck the gap.
+        gapRecoveryRef.current = { taskId: id, attempts: attempts + 1 };
+      }
       void refreshTaskDetailRef.current(id);
     }, delayMs);
   }, []);
 
-  const refreshTaskDetail = useCallback(async (id: string | null) => {
-    if (trailingDetailTimerRef.current !== null) {
+  const readTaskDetail = useCallback(async (id: string | null, fresh = false): Promise<string | null> => {
+    const scheduled = trailingDetailTargetRef.current;
+    if (trailingDetailTimerRef.current !== null && scheduled?.taskId === id && !scheduled.gapOnly) {
       window.clearTimeout(trailingDetailTimerRef.current);
       trailingDetailTimerRef.current = null;
       trailingDetailTargetRef.current = null;
@@ -1438,21 +1473,25 @@ export function App() {
     if (!id) {
       setTaskDetail(null);
       setDetailLoading(false);
-      return;
+      return null;
     }
     const inFlight = inFlightDetailRef.current.get(id);
     if (inFlight) {
+      if (fresh) {
+        await inFlight.promise;
+        return readTaskDetail(id, true);
+      }
       inFlight.pending = true;
       return inFlight.promise;
     }
 
-    if (!taskDetailCacheRef.current.has(id)) {
+    if (selectedTaskIdRef.current === id && !taskDetailCacheRef.current.has(id)) {
       setDetailLoading(true);
     }
 
     const entry = {
       pending: false,
-      promise: Promise.resolve(),
+      promise: Promise.resolve<string | null>(null),
     };
     const reqQueueEpoch = queueSyncByTaskRef.current.get(id)?.epoch ?? 0;
     const reqCpEpoch = checkpointEpochByTaskRef.current.get(id) ?? 0;
@@ -1463,7 +1502,7 @@ export function App() {
         const rawDetail = await tasksApi.detail(id);
         const d = {
           ...rawDetail,
-          approvals: applyApprovalOverrides(rawDetail.approvals),
+          approvals: applyApprovalOverrides(rawDetail.approvals, id),
           task: reconcileLifecycle(rawDetail.task, lifecycleKey, lifecycleAtStart),
         };
         const existing = taskDetailCacheRef.current.get(id);
@@ -1495,19 +1534,18 @@ export function App() {
         if (selectedTaskIdRef.current === id) {
           setTaskDetail(reconciled);
           setDetailError(null);
-          if (hasLiveGap(reconciled.events) && !hasLiveGap(existing?.events ?? [])) {
-            scheduleDetailRefresh(id, 1500, true);
-          }
         }
+        return null;
       } catch (err) {
+        const msg = formatUiError(err, '加载会话详情失败，请稍后重试');
         if (selectedTaskIdRef.current === id) {
-          const msg = formatUiError(err, '加载会话详情失败，请稍后重试');
           if (!taskDetailCacheRef.current.has(id)) {
             setDetailError(msg);
           } else {
             showToast(`会话最新状态同步失败：${msg}`, { tone: 'warning' });
           }
         }
+        return msg;
       } finally {
         if (selectedTaskIdRef.current === id) {
           setDetailLoading(false);
@@ -1516,11 +1554,21 @@ export function App() {
         if (entry.pending && selectedTaskIdRef.current === id) {
           scheduleDetailRefresh(id, 220);
         }
+        if (selectedTaskIdRef.current === id) {
+          if (hasLiveGap(taskDetailCacheRef.current.get(id)?.events ?? [])) {
+            const recovery = gapRecoveryRef.current;
+            if (recovery?.taskId !== id || recovery.attempts < 2) scheduleDetailRefresh(id, 1500, true);
+          } else {
+            gapRecoveryRef.current = null;
+          }
+        }
       }
     })();
     inFlightDetailRef.current.set(id, entry);
     return entry.promise;
   }, [applyApprovalOverrides, cacheTaskDetail, reconcileLifecycle, scheduleDetailRefresh, setQueueSyncRecord, showToast]);
+
+  const refreshTaskDetail = useCallback(async (id: string | null) => { await readTaskDetail(id); }, [readTaskDetail]);
 
   const handlePrependTaskHistory = useCallback(
     (taskId: string, page: TaskHistoryPageResponse, meta?: { fillGapId?: string }) => {
@@ -1846,8 +1894,7 @@ export function App() {
             resolvedAt: string;
           } = { status: p.status, resolvedAt };
           if (decisionNote !== undefined) patch.decisionNote = decisionNote ?? null;
-          approvalOverridesRef.current.set(p.approvalId, patch);
-          patchApprovalLocally(p.approvalId, patch, p.taskId ?? null);
+          recordApprovalOverride(p.approvalId, patch, p.taskId);
         }
         scheduleWorkspaceRefresh(350);
         if (selectedTaskIdRef.current && (!p.taskId || p.taskId === selectedTaskIdRef.current)) {
@@ -2047,7 +2094,10 @@ export function App() {
                 }
               : prev,
           );
-          if (gap) scheduleDetailRefresh(id, 1500, true);
+          if (gap) {
+            if (!hasLiveGap(cached?.events ?? [])) gapRecoveryRef.current = null;
+            scheduleDetailRefresh(id, 1500, true);
+          }
         } else {
           bufferedEventsRef.current.set(id, events);
         }
@@ -2087,7 +2137,7 @@ export function App() {
     cacheTaskDetail,
     applyTaskUpdate,
     applyAuthoritativeQueueForTask,
-    patchApprovalLocally,
+    recordApprovalOverride,
   ]);
 
   useEffect(() => {
@@ -3126,6 +3176,15 @@ export function App() {
     setWorkspaceCommandReq({ kind: 'open_file', path: filePath, line, seq: Date.now() });
   }
 
+  const refreshApprovalState = useCallback(async (id: string, taskId: string) => {
+    const errors = await Promise.all([readWorkspace(), readTaskDetail(taskId, true)]);
+    const failed = errors.filter(Boolean);
+    if (failed.length > 0) throw new Error(failed.join('；'));
+    if (approvalOverridesRef.current.get(id)?.patch.readbackPending) {
+      throw new Error('审批状态仍在同步，请稍后重试。');
+    }
+  }, [readWorkspace, readTaskDetail]);
+
   async function handleDecideApproval(id: string, decision: ApprovalDecisionKind, note?: string) {
     const localApproval =
       approvals.find((a) => a.id === id) ??
@@ -3134,6 +3193,10 @@ export function App() {
         .flatMap((detail) => detail.approvals ?? [])
         .find((a) => a.id === id) ??
       null;
+    if (approvalOverridesRef.current.has(id) || (localApproval && localApproval.status !== 'pending')) {
+      throw new Error('该审批已处理，请刷新查看最新状态。');
+    }
+    const detailTaskId = localApproval?.taskId ?? selectedTaskIdRef.current;
     try {
       const res = await approvalsApi.decide(id, decision, note);
       const status = res?.status;
@@ -3150,40 +3213,39 @@ export function App() {
           resolvedAt: string;
         } = { status, resolvedAt };
         if (localNote !== undefined) patch.decisionNote = localNote;
-        approvalOverridesRef.current.set(id, patch);
-        patchApprovalLocally(id, patch, localApproval?.taskId ?? null);
+        recordApprovalOverride(id, patch, detailTaskId);
       }
     } catch (err) {
-      if (isApprovalConflictOrGoneError(err)) {
-        await refreshWorkspace();
-        if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+      const conflict = approvalDecisionConflict(err);
+      if (conflict === 'remote' || conflict === 'expired') {
+        if (!approvalOverridesRef.current.has(id)) {
+          recordApprovalOverride(id, {
+            status: 'denied',
+            decisionNote: conflict === 'remote' ? '已在远端/桌面端处理' : '已失效',
+            readbackPending: true,
+          }, detailTaskId, conflict === 'expired');
+        }
+        void refreshWorkspace();
+        if (detailTaskId) void refreshTaskDetail(detailTaskId);
       }
       throw err;
     }
-    await refreshWorkspace();
-    if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
+    void refreshWorkspace();
+    if (detailTaskId) void refreshTaskDetail(detailTaskId);
   }
 
   async function handleAllowAndUpgradeFullAuto(ap: ApprovalItem) {
+    if (ap.status !== 'pending' || approvalOverridesRef.current.has(ap.id)) {
+      throw new Error('该审批已处理，请刷新查看最新状态。');
+    }
     const prevPerm =
       tasks.find((t) => t.id === ap.taskId)?.permissionLevel ?? 'auto_in_worktree';
     // Step 1: Switch session permission to `full_auto` FIRST so `session.set_permission` lands on Host
     // before the currently paused command resumes—and if this fails, the approval remains pending (no 409 on retry).
     await tasksApi.updateSettings(ap.taskId, { permissionLevel: 'full_auto' });
     try {
-      const res = await approvalsApi.decide(ap.id, 'allow_once');
-      const status = res?.status;
-      if (status === 'allowed' || status === 'denied') {
-        setApprovals((prev) =>
-          prev.map((a) => (a.id === ap.id && a.status === 'pending' ? { ...a, status } : a)),
-        );
-      }
+      await handleDecideApproval(ap.id, 'allow_once');
     } catch (error) {
-      if (isApprovalConflictOrGoneError(error)) {
-        await refreshWorkspace();
-        if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
-        return;
-      }
       // Roll back `permissionLevel` if `decide` failed (e.g. 503 host offline / 504 timeout)
       // so the pending approval card remains honest and retryable in-place.
       if (prevPerm !== 'full_auto') {
@@ -3199,8 +3261,6 @@ export function App() {
       `已允许本次操作，并将当前会话切换为「${getLocalPermissionLabel('full_auto')}」模式`,
       { tone: 'success' },
     );
-    await refreshWorkspace();
-    if (selectedTaskIdRef.current) await refreshTaskDetail(selectedTaskIdRef.current);
   }
 
   async function handleSheetDecision(id: string, decision: ApprovalDecisionKind, note?: string) {
@@ -3274,6 +3334,7 @@ export function App() {
       setHosts([]);
       setTasks([]);
       setApprovals([]);
+      approvalOverridesRef.current.clear();
       setActiveApprovalId(null);
       hasAutoSelectedRef.current = false;
     } catch (err) {
@@ -3458,6 +3519,7 @@ export function App() {
           onSyncTaskQueue={applyAuthoritativeQueueForTask}
           onPrependTaskHistory={handlePrependTaskHistory}
           onDecideApproval={handleDecideApproval}
+          onRefreshApproval={refreshApprovalState}
           onTakeoverExternal={(ext, opts, onConfirmed) => handleTakeoverExternal(ext, false, opts, onConfirmed)}
           onTaskCreated={(t) => {
             setTasks((prev) => [t, ...prev.filter((x) => x.id !== t.id)]);
@@ -3780,15 +3842,19 @@ export function App() {
                   onDirtyChange={onSecondaryDraftChange}
                   onUnsavedDraftChange={onSecondaryDraftChange}
                   onBusyChange={onSecondaryBusyChange}
+                  onWorkspaceSyncPendingChange={setPlanNotifyPending}
                   onBack={() => commitSecondaryView(null)}
                   onOpenSubtask={(subId) => {
                     if (secondaryGuardRef.current.busy) return;
                     commitSecondaryView(null);
                     handleSelectSession({ kind: 'task', id: subId });
                   }}
-                  onPlanChanged={async () => {
-                    await refreshWorkspace();
-                    await refreshTaskDetail(displayedPlanTask.id);
+                  onPlanChanged={async (reads) => {
+                    const results = await Promise.all(reads.map(async (read) => ({
+                      read,
+                      error: await (read === 'list' ? readWorkspace() : readTaskDetail(displayedPlanTask.id, true)),
+                    })));
+                    return results;
                   }}
                 />
                 </>
@@ -4009,6 +4075,7 @@ export function App() {
         approval={activeApproval}
         onClose={() => setActiveApprovalId((id) => (id === activeApprovalId ? null : id))}
         onDecide={handleSheetDecision}
+        onRefreshApproval={refreshApprovalState}
         onAllowAndUpgradeFullAuto={handleSheetAllowAndUpgradeFullAuto}
         canUpgradeToFullAuto={
           activeApproval

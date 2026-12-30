@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTimelineBlocks } from '../ConversationTimeline';
+import { buildTimelineBlocks, groupTimelineRenderUnits } from '../ConversationTimeline';
 import {
   clearThreadFullDraft,
   loadThreadAttachments,
@@ -35,7 +35,7 @@ describe('Live timeline reconciliation', () => {
     const last = stream(3);
     const fresh = { ...first, seq: 2, payload: { ...first.payload, text: '12', streamChunkCount: 2 } };
     const merged = mergeTimelineEvents([history, first, stream(2), last, other], [fresh]);
-    expect(merged.events).toMatchObject([history, fresh, last, other]);
+    expect(merged.events).toMatchObject([history, fresh, other, last]);
     expect(merged.preservedOlderPrefix).toBe(true);
     expect(merged.hydratedIds.get(liveEventId('a', 2))).toBe(first.id);
     expect(hasLiveGap(merged.events)).toBe(false);
@@ -186,8 +186,58 @@ describe('Stage 2 P0 pure helpers: chronology, file:line parsing & draft isolati
       { id: 'other2', seq: 2, sessionId: 'ses_2', createdAt: '2026-12-08T10:02:00.000Z' },
     ];
     const sorted = sortEventsChronologically(events);
-    expect(sorted.map((e) => e.id)).toEqual(['u1', 'd1', 'd2', 'other2']);
-    expect(sortEventsChronologically(sorted).map((e) => e.id)).toEqual(['u1', 'd1', 'd2', 'other2']);
+    expect(sorted.map((e) => e.id)).toEqual(['u1', 'd1', 'other2', 'd2']);
+    expect(sortEventsChronologically(sorted)).toEqual(sorted);
+  });
+
+  it('repairs sequence order only within each session’s chronological slots', () => {
+    const events = [
+      { ...stream(12), createdAt: '2026-12-08T10:00:01.000Z' },
+      { ...stream(10, 'review'), createdAt: '2026-12-08T10:00:02.000Z' },
+      { ...stream(-1, null), createdAt: '2026-12-08T10:00:03.000Z' },
+      { ...stream(10), createdAt: '2026-12-08T10:00:04.000Z' },
+      { ...stream(4, 'review'), createdAt: '2026-12-08T10:00:05.000Z' },
+    ];
+    const sorted = sortEventsChronologically(events);
+    expect(sorted).toEqual([events[3], events[4], events[2], events[0], events[1]]);
+    expect(sortEventsChronologically(sorted)).toEqual(sorted);
+  });
+
+  it('keeps input order for exact time and sequence ties even when a tied slot is refilled', () => {
+    const firstSlot = stream(12, 'review');
+    const secondSlot = stream(12);
+    const late = { ...stream(11, 'review'), createdAt: '2026-12-08T10:00:01.000Z' };
+    expect(sortEventsChronologically([firstSlot, secondSlot])).toEqual([firstSlot, secondSlot]);
+    const sorted = sortEventsChronologically([firstSlot, secondSlot, late]);
+    expect(sorted).toEqual([late, secondSlot, firstSlot]);
+    expect(sortEventsChronologically(sorted)).toEqual(sorted);
+  });
+
+  it('keeps a review error between the main session’s work spans', () => {
+    const events: TaskEventItem[] = [
+      { ...stream(-1), payload: { role: 'user', text: 'Review the change' } },
+      {
+        ...stream(10),
+        eventType: 'tool_call',
+        payload: { tool: 'Bash', input: { command: 'git status' } },
+        createdAt: '2026-12-08T10:00:01.000Z',
+      },
+      {
+        ...stream(11, 'review'),
+        eventType: 'error',
+        payload: { message: 'Review failed' },
+        createdAt: '2026-12-08T10:00:02.000Z',
+      },
+      {
+        ...stream(12),
+        eventType: 'tool_call',
+        payload: { tool: 'Bash', input: { command: 'git diff' } },
+        createdAt: '2026-12-08T10:00:03.000Z',
+      },
+    ];
+    const units = groupTimelineRenderUnits(buildTimelineBlocks({ liveEvents: events, harness: 'codex' }));
+    expect(units.map((unit) => unit.kind === 'block' ? unit.block.type : unit.kind))
+      .toEqual(['message', 'work_span', 'error', 'work_span']);
   });
 
   it('keeps a streamed reply monotonic by seq across a mid-stream Steer negative event with jittered timestamps', () => {

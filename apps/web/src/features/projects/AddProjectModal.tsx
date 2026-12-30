@@ -153,6 +153,7 @@ export function AddProjectModal({
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [pathInput, setPathInput] = useState('');
+  const [pathDraftBaseline, setPathDraftBaseline] = useState<string | null>(null);
   const [nameInput, setNameInput] = useState('');
   const [nameTouched, setNameTouched] = useState(false);
   const [dirFilter, setDirFilter] = useState('');
@@ -189,6 +190,7 @@ export function AddProjectModal({
   const errorBannerRef = useRef<HTMLDivElement | null>(null);
   const errorFocusRef = useRef<'path' | 'name' | 'banner' | null>(null);
   const browseReqSeqRef = useRef(0);
+  const pathEditRevisionRef = useRef(0);
   const ghReqSeqRef = useRef(0);
   const discoverReqSeqRef = useRef(0);
   const submitInFlightRef = useRef(false);
@@ -205,15 +207,20 @@ export function AddProjectModal({
   const loadedHostKeyRef = useRef<string | null>(null);
   const lastHostOnlineRef = useRef<boolean | null>(null);
 
-  const isDirty = Boolean(nameTouched || manualCloneInput.trim());
-  const requestClose = useCallback(() => {
-    if (busyKey || discoverBusy || submitInFlightRef.current) return;
+  const isActionBusy = Boolean(busyKey) || discoverBusy;
+  const trimmedPath = pathInput.trim();
+  const hasPathDraft =
+    pathDraftBaseline !== null && trimmedPath !== (browseData?.currentPath ?? pathDraftBaseline);
+  const isDirty = hasPathDraft || nameTouched || Boolean(manualCloneInput.trim());
+  const requestClose = useCallback((): boolean => {
+    if (isActionBusy || submitInFlightRef.current || discardOpen) return false;
     if (isDirty) {
       setDiscardOpen(true);
-      return;
+      return false;
     }
     onClose();
-  }, [busyKey, discoverBusy, isDirty, onClose]);
+    return true;
+  }, [discardOpen, isActionBusy, isDirty, onClose]);
 
   const selectTab = useCallback((next: AddProjectTab, focusTab = false) => {
     setTab(next);
@@ -231,7 +238,7 @@ export function AddProjectModal({
   useModalFocus({
     open,
     containerRef: cardRef,
-    canClose: !busyKey && !discoverBusy,
+    canClose: !isActionBusy,
     onClose: requestClose,
   });
 
@@ -343,6 +350,7 @@ export function AddProjectModal({
       if (!targetHostId) return;
       const preserveDrafts = Boolean(options?.preserveDrafts);
       const reqSeq = ++browseReqSeqRef.current;
+      const pathEditRevision = pathEditRevisionRef.current;
       setBrowseLoading(true);
       setBrowseError(null);
       setError(null);
@@ -350,8 +358,9 @@ export function AddProjectModal({
         const res = await hostsApi.listDirs(targetHostId, targetPath);
         if (browseReqSeqRef.current !== reqSeq) return;
         setBrowseData(res);
-        if (!preserveDrafts) {
+        if (!preserveDrafts && pathEditRevisionRef.current === pathEditRevision) {
           setPathInput(res.currentPath);
+          setPathDraftBaseline(null);
           setDirFilter('');
           setNameTouched(false);
           setNameInput(deriveProjectNameFromPath(res.currentPath));
@@ -361,7 +370,7 @@ export function AddProjectModal({
         if (browseReqSeqRef.current !== reqSeq) return;
         const msg = formatUiError(err, '无法读取宿主机目录');
         setBrowseError(msg);
-        if (targetPath) {
+        if (!preserveDrafts && targetPath && pathEditRevisionRef.current === pathEditRevision) {
           setPathInput(targetPath);
         }
       } finally {
@@ -402,6 +411,7 @@ export function AddProjectModal({
     setGhQuery('');
     setGhQueryFocused(false);
     setPathInput(selectedHost.cloneRoot ?? '');
+    setPathDraftBaseline(null);
     setNameInput(deriveProjectNameFromPath(selectedHost.cloneRoot ?? ''));
     setNameTouched(false);
     setDiscoverNotice(null);
@@ -525,7 +535,6 @@ export function AddProjectModal({
     );
   }, [ghRepos, ghQuery]);
 
-  const trimmedPath = pathInput.trim();
   const trimmedName = nameInput.trim();
   const pathMatchesLoadedDir = Boolean(browseData && trimmedPath && trimmedPath === browseData.currentPath);
   const currentDirValid = Boolean(
@@ -781,7 +790,6 @@ export function AddProjectModal({
     await handleCloneRepo(parsed, 'manual-clone');
   }
 
-  const isActionBusy = Boolean(busyKey) || discoverBusy;
   const currentIsAlreadyRegistered = Boolean(
     browseData?.currentRegisteredProjectId && pathMatchesLoadedDir,
   );
@@ -794,7 +802,7 @@ export function AddProjectModal({
       aria-label="新建项目"
       className="v3-modal-backdrop cc-ap-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !isActionBusy && !submitInFlightRef.current) requestClose();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div ref={cardRef} className="v3-modal-card wide cc-ap-card" tabIndex={-1}>
@@ -1005,6 +1013,8 @@ export function AddProjectModal({
                   value={pathInput}
                   onChange={(e) => {
                     const next = e.target.value;
+                    pathEditRevisionRef.current += 1;
+                    setPathDraftBaseline((baseline) => baseline ?? trimmedPath);
                     setPathInput(next);
                     if (fieldError === 'path') setFieldError(null);
                     if (!nameTouched) {
@@ -1574,7 +1584,7 @@ export function AddProjectModal({
       <ConfirmModal
         open={discardOpen}
         title="放弃当前输入并关闭？"
-        description="您已手动修改项目名称或填写了 Git 克隆地址，关闭后这些输入不会保留。"
+        description="您已手动修改目录路径、项目名称或 Git 克隆地址，关闭后这些输入不会保留。"
         confirmLabel="放弃并关闭"
         cancelLabel="继续编辑"
         danger={false}

@@ -8,6 +8,39 @@ import {
 } from './ConversationTimeline';
 
 describe('ConversationTimeline semantic tool grouping & 4-tier Zen filtering', () => {
+  it('deduplicates an approval only against the matching question and session in the same turn', () => {
+    const requestedAt = '2026-12-08T06:00:05Z';
+    const questionEvent = (seq: number, sessionId: string, callId: string, question: string, async = false) => ({
+      id: `event-${seq}`, seq, sessionId, createdAt: requestedAt, eventType: 'tool_call',
+      payload: {
+        toolName: async ? 'request_user_input_async' : 'request_user_input',
+        category: 'question', summary: question, callId,
+        questionDelivery: async ? 'async' : 'blocking',
+        questions: [{ id: 'scope', question, options: [] }],
+      },
+    });
+    for (const status of ['pending', 'allowed'] as const) {
+      const blocks = buildTimelineBlocks({
+        harness: 'codex',
+        approvals: [{
+          id: 'blocking', taskId: 'task', sessionId: 'primary', hostId: 'host', harness: 'codex',
+          category: 'user_question', title: '阻塞审批', commandText: null, filePath: null,
+          status, requestedAt, resolvedAt: null, decisionNote: null,
+          rawInputJson: { itemId: 'blocking-call', questions: [{ id: 'scope', question: '是否确认执行？' }] },
+        }],
+        liveEvents: [
+          questionEvent(1, 'primary', 'async-call', '应采用哪个目录？', true),
+          questionEvent(2, 'secondary', 'blocking-call', '是否确认执行？'),
+          questionEvent(3, 'primary', 'blocking-call', '是否确认执行？'),
+        ],
+      });
+      expect(blocks.filter((block) => block.type === 'question').map((block) => block.id))
+        .toEqual(['q-event-1', 'q-event-2']);
+      expect(blocks.filter((block) => block.type === 'approval').map((block) => block.id))
+        .toEqual(['ap-blocking']);
+    }
+  });
+
   it('projects a legacy mixed receipt before indexing or replaying an approval', () => {
     const marker = 'synthetic-summary-44';
     const decisionNote = JSON.stringify({

@@ -355,7 +355,7 @@ describe('PlanApprovalPage: Subscriptions, Model/Effort Pickers, Save & Approved
       },
     ];
 
-    vi.spyOn(tasksApi, 'getPlan').mockImplementation(async () => ({
+    const readPlan = vi.spyOn(tasksApi, 'getPlan').mockImplementation(async () => ({
       plan: {
         id: 'pln_approved',
         taskId: 't-9f37907b',
@@ -374,7 +374,9 @@ describe('PlanApprovalPage: Subscriptions, Model/Effort Pickers, Save & Approved
       >;
     });
     const switchExecSpy = vi.spyOn(tasksApi, 'switchExecutor').mockResolvedValue({ ok: true } as never);
-    const onPlanChanged = vi.fn(async () => {});
+    const onPlanChanged = vi.fn()
+      .mockResolvedValueOnce([{ read: 'list', error: null }, { read: 'detail', error: '读取会话超时' }])
+      .mockResolvedValueOnce([{ read: 'detail', error: null }]);
 
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -446,6 +448,17 @@ describe('PlanApprovalPage: Subscriptions, Model/Effort Pickers, Save & Approved
       }),
     );
     expect(onPlanChanged).toHaveBeenCalledTimes(1);
+    expect(onPlanChanged).toHaveBeenLastCalledWith(['list', 'detail']);
+    expect(container.textContent).toContain('会话详情：读取会话超时');
+    const readsBeforeRetry = readPlan.mock.calls.length;
+    const retry = Array.from(container.querySelectorAll('button')).find((button) => button.textContent === '重试')!;
+    await act(async () => { retry.click(); });
+    expect(onPlanChanged).toHaveBeenLastCalledWith(['detail']);
+    expect(onPlanChanged).toHaveBeenCalledTimes(2);
+    expect(updatePlanSpy).toHaveBeenCalledTimes(1);
+    expect(switchExecSpy).toHaveBeenCalledTimes(1);
+    expect(readPlan).toHaveBeenCalledTimes(readsBeforeRetry);
+    expect(container.textContent).not.toContain('读取会话超时');
 
     act(() => root.unmount());
   });

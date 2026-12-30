@@ -115,8 +115,9 @@ function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefine
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
-    const question = String(obj.question ?? obj.prompt ?? obj.title ?? obj.text ?? '').trim();
-    if (!question) continue;
+    const prompt = obj.question ?? obj.prompt ?? obj.title ?? obj.text;
+    if (typeof prompt !== 'string' || !prompt.trim()) continue;
+    const question = prompt.trim();
     const options: ToolQuestionOption[] = [];
     if (Array.isArray(obj.options)) {
       for (const opt of obj.options) {
@@ -445,32 +446,74 @@ export function redactQuestionDecisionNoteForLocal(
   return didRedact ? JSON.stringify(clone) : note;
 }
 
-/**
- * Extracts structured questions from an approval item's `rawInputJson` payload
- * (supports Claude `AskUserQuestion`, Codex `item/tool/requestUserInput`, and ACP nested shapes).
- */
-export function extractQuestionsFromApproval(rawInputJson: unknown): InteractiveQuestionItem[] | null {
-  if (!rawInputJson || typeof rawInputJson !== 'object') return null;
-  const obj = rawInputJson as Record<string, unknown>;
-  const inputObj =
-    obj.input && typeof obj.input === 'object' ? (obj.input as Record<string, unknown>) : null;
-  const toolCallObj =
-    obj.toolCall && typeof obj.toolCall === 'object'
-      ? (obj.toolCall as Record<string, unknown>)
-      : null;
-  const toolCallRawInput =
-    toolCallObj?.rawInput && typeof toolCallObj.rawInput === 'object'
-      ? (toolCallObj.rawInput as Record<string, unknown>)
-      : null;
-  const paramsObj =
-    obj.params && typeof obj.params === 'object' ? (obj.params as Record<string, unknown>) : null;
+const QUESTION_TOOL_NAMES = new Set([
+  'askuserquestion', 'ask_user_question', 'ask_question', 'askuser', 'ask_user',
+  'requestuserinput', 'request_user_input', 'item/tool/requestuserinput',
+  'requestuserinputasync', 'request_user_input_async',
+]);
+const GENERIC_TOOL_NAMES = new Set(['', 'other', 'tool', 'tool_call', 'tool_result', 'tool_call_update']);
+const EXECUTION_KINDS = new Set(['execute', 'command', 'commandexecution', 'command_execution']);
 
-  const found =
-    parseQuestionsArray(obj.questions) ??
-    parseQuestionsArray(inputObj?.questions) ??
-    parseQuestionsArray(toolCallRawInput?.questions) ??
-    parseQuestionsArray(paramsObj?.questions);
-  return found && found.length > 0 ? found : null;
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function normalizeToolName(value: unknown): string {
+  return typeof value === 'string'
+    ? value.trim().toLowerCase().replace(/^(?:mcp__codex_app__|codex_app[.:/]|default_api:)/, '')
+    : '';
+}
+
+function readToolQuestions(raw: Record<string, unknown>, norm?: CanonicalToolEventPayload | null) {
+  const params = asRecord(raw.params);
+  const acpEnvelopes = [raw, params].flatMap((parent) => [asRecord(parent?.toolCall), asRecord(parent?.update)]);
+  const envelopes = [raw, params, ...acpEnvelopes, asRecord(raw.item), asRecord(params?.item)]
+    .filter((envelope) => envelope !== undefined);
+
+  const names = envelopes.flatMap(({ toolName, tool_name, tool, name }) =>
+    [toolName, tool_name, tool, name].map(normalizeToolName));
+  const canonicalName = normalizeToolName(norm?.toolName);
+  // ACP normalizers can use a display title or kind when the tool has no name.
+  const inferredAcpName = acpEnvelopes.some((envelope) =>
+    canonicalName === normalizeToolName(envelope?.title) || canonicalName === normalizeToolName(envelope?.kind));
+  if (!inferredAcpName || QUESTION_TOOL_NAMES.has(canonicalName)) names.push(canonicalName);
+  if (names.some((name) => !GENERIC_TOOL_NAMES.has(name) && !QUESTION_TOOL_NAMES.has(name))) return undefined;
+
+  const isQuestion = names.some((name) => QUESTION_TOOL_NAMES.has(name)) || norm?.category === 'question' ||
+    envelopes.some(({ method, category }) => normalizeToolName(method) === 'item/tool/requestuserinput' ||
+      category === 'question' || category === 'user_question');
+  const isExecution = EXECUTION_KINDS.has(normalizeToolName(norm?.category)) || envelopes.some(({ category, kind, type }) =>
+    [category, kind, type].some((value) => EXECUTION_KINDS.has(normalizeToolName(value))));
+  if (!isQuestion && isExecution) return undefined;
+
+  const inputs = envelopes.flatMap((envelope) => [
+    envelope, asRecord(envelope.input), asRecord(envelope.rawInput),
+    asRecord(envelope.args), asRecord(envelope.arguments),
+  ]).filter((input) => input !== undefined);
+
+  let questions = parseQuestionsArray(norm?.questions);
+  for (const input of inputs) {
+    const original = parseQuestionsArray(input.questions);
+    questions = questions ? inheritQuestionSensitivity(questions, original) : original;
+  }
+  if (!questions) return undefined;
+
+  const delivery = norm?.questionDelivery ?? inputs.find(({ questionDelivery }) =>
+    questionDelivery === 'async' || questionDelivery === 'blocking')?.questionDelivery;
+  const isAsync =
+    names.some((name) => name === 'request_user_input_async' || name === 'requestuserinputasync') ||
+    inputs.some(({ isBlocking, is_blocking }) => isBlocking === false || is_blocking === false);
+  const questionDelivery: StructuredToolExtraction['questionDelivery'] =
+    delivery === 'async' || delivery === 'blocking' ? delivery : isAsync ? 'async' : undefined;
+  return { questions, questionDelivery };
+}
+
+/** Extracts question items from Claude, Codex, and ACP approval payloads. */
+export function extractQuestionsFromApproval(rawInputJson: unknown): InteractiveQuestionItem[] | null {
+  const raw = asRecord(rawInputJson);
+  return (raw && readToolQuestions(raw)?.questions) ?? null;
 }
 
 const EXPLICIT_Q_HEADING_RE =
@@ -909,20 +952,9 @@ export function extractStructuredTool(
   }
 
   // 2. AskUserQuestion / Codex request_user_input(_async)
-  const original = parseQuestionsArray(rawInput.questions) ?? extractQuestionsFromApproval(raw) ?? undefined;
-  const parsed = parseQuestionsArray(norm?.questions) ?? parseQuestionsArray(raw.questions) ?? original;
-  if (parsed?.length) {
-    const questions = inheritQuestionSensitivity(parsed, original);
-    const rawDelivery = norm?.questionDelivery ?? raw.questionDelivery;
-    const questionDelivery: 'blocking' | 'async' | undefined =
-      rawDelivery === 'async' ||
-      rawDelivery === 'blocking'
-        ? rawDelivery
-        : toolLower === 'request_user_input_async' ||
-            raw.isBlocking === false ||
-            rawInput.isBlocking === false
-          ? 'async'
-          : undefined;
+  const questionInput = readToolQuestions(raw, norm);
+  if (questionInput) {
+    const { questions, questionDelivery } = questionInput;
     const resolvedAnswers =
       parseQuestionAnswersArray(norm?.questionAnswers) ??
       parseQuestionAnswersArray(raw.questionAnswers);

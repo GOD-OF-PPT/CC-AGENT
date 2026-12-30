@@ -96,6 +96,11 @@ function isIsoFutureOrUnknown(iso?: string | null): boolean {
   return !Number.isFinite(ts) || ts > Date.now();
 }
 
+function futureQuotaReset(value: unknown, nowMs: number): Date | null {
+  const reset = typeof value === 'string' ? new Date(value) : value;
+  return reset instanceof Date && reset.getTime() > nowMs ? reset : null;
+}
+
 export interface ExecutorAvailabilityResult {
   available: boolean;
   exhausted: boolean;
@@ -2423,18 +2428,17 @@ export class WorkflowEngine {
       modelKey = model || `${harness}-account`;
     }
 
-    let resetAt: Date | null = null;
-    const rawReset = payload.resetAt ?? payload.reset_at;
-    if (typeof rawReset === 'string' && rawReset.trim()) {
-      const ts = Date.parse(rawReset);
-      if (Number.isFinite(ts) && ts > Date.now()) resetAt = new Date(ts);
-    } else if (typeof payload.retryAfter === 'number' && payload.retryAfter > 0) {
-      resetAt = new Date(Date.now() + payload.retryAfter * 1000);
-    } else if (typeof payload.retry_after === 'number' && payload.retry_after > 0) {
-      resetAt = new Date(Date.now() + payload.retry_after * 1000);
-    }
-
     const now = new Date();
+    const observedAtMs = now.getTime();
+    let reportedResetAt = futureQuotaReset(payload.resetAt, observedAtMs) ??
+      futureQuotaReset(payload.reset_at, observedAtMs);
+    if (!reportedResetAt) {
+      for (const delay of [payload.retryAfter, payload.retry_after]) {
+        if (typeof delay !== 'number' || !Number.isFinite(delay) || delay <= 0) continue;
+        reportedResetAt = futureQuotaReset(new Date(observedAtMs + delay * 1000), observedAtMs);
+        if (reportedResetAt) break;
+      }
+    }
     const reasonText = String(payload.message ?? payload.error ?? payload.reason ?? 'rate_limit').slice(0, 240);
     const target = [quotaStates.hostId, quotaStates.harness, quotaStates.modelKey];
 
@@ -2463,6 +2467,8 @@ export class WorkflowEngine {
         taskId: task.id,
         ...(sessionId ? { sessionId } : {}),
       };
+      const nowMs = Date.now();
+      let resetAt = reportedResetAt;
       if (channelId && prevDetail.factoryPools && typeof prevDetail.factoryPools === 'object') {
         const fp = { ...(prevDetail.factoryPools as Record<string, unknown>) };
         const poolKey = isDroidCoreModel(model) ? 'core' : 'standard';
@@ -2470,8 +2476,14 @@ export class WorkflowEngine {
           fp[poolKey] && typeof fp[poolKey] === 'object'
             ? { ...(fp[poolKey] as Record<string, unknown>) }
             : {};
-        fp[poolKey] = { ...prevPool, exhausted: true, effectiveRemainingPct: 0 };
+        resetAt ??= futureQuotaReset(prevPool.primaryResetAt ?? prevPool.resetAt, nowMs);
+        const poolResetIso = resetAt?.toISOString() ?? null;
+        fp[poolKey] = {
+          ...prevPool, exhausted: true, effectiveRemainingPct: 0, primaryResetAt: poolResetIso, resetAt: poolResetIso,
+        };
         nextDetail.factoryPools = fp;
+      } else {
+        resetAt ??= futureQuotaReset(existing?.resetAt, nowMs);
       }
 
       if (existing) {
@@ -2481,7 +2493,7 @@ export class WorkflowEngine {
             usedPercent: 100,
             status: 'exhausted',
             source: 'passive_event',
-            resetAt: resetAt ?? existing.resetAt ?? null,
+            resetAt,
             detailJson: nextDetail,
             updatedAt: now,
           })
@@ -2881,7 +2893,8 @@ export class WorkflowEngine {
         const poolResetIso =
           pool.primaryResetAt ??
           pool.resetAt ??
-          (factoryRow.resetAt instanceof Date ? factoryRow.resetAt.toISOString() : null);
+          // A passive report writes the row-level reset for whichever pool triggered the 429.
+          (factoryRow.source === 'passive_event' ? null : factoryRow.resetAt?.toISOString());
         const poolResetTs = poolResetIso ? Date.parse(poolResetIso) : Number.NaN;
         const poolResetPassed = Number.isFinite(poolResetTs) && poolResetTs <= nowMs;
         recovered = !Boolean((pool.exhausted || pool.warning) && !poolResetPassed);

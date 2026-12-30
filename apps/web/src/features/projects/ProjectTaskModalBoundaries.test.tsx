@@ -667,6 +667,77 @@ describe('AddProjectModal — Lifecycle, Deadlocks, Focus, Tablist & Touch Bound
     await act(async () => root.unmount());
   });
 
+  it('protects a path-only draft through all dismissals and keeps mobile Back armed after cancel', async () => {
+    mockViewport(375, 800, true);
+    const failedBrowse = makeDeferred<HostBrowseDirsResponse>();
+    const loadedDir = makeBrowseResponse(MAC_HOST, []);
+    vi.spyOn(hostsApi, 'listDirs')
+      .mockResolvedValueOnce(loadedDir)
+      .mockReturnValueOnce(failedBrowse.promise);
+    const onClose = vi.fn();
+    const { container, root } = mountRoot();
+    const renderHost = (host: HostItem) => act(async () => {
+      root.render(
+        <AddProjectModal
+          open
+          hosts={[host]}
+          projects={[]}
+          defaultHostId={host.id}
+          onClose={onClose}
+          onProjectAdded={vi.fn()}
+        />,
+      );
+    });
+
+    await renderHost(MAC_HOST);
+    const pathInput = container.querySelector<HTMLInputElement>('.cc-ap-path-input')!;
+    const closeButton = container.querySelector<HTMLButtonElement>('.cc-ap-head [aria-label="关闭"]')!;
+    const backdrop = container.querySelector<HTMLElement>('.cc-ap-backdrop')!;
+    const draft = '/Users/gordon/work/new-project';
+    act(() => {
+      setInputValue(pathInput, '/Users/gordon/work/old-input');
+    });
+    act(() => {
+      dispatchKeyDown(pathInput, 'Enter');
+    });
+    act(() => setInputValue(pathInput, draft));
+    await act(async () => {
+      failedBrowse.reject(new Error('Directory unavailable'));
+    });
+    expect(pathInput.value).toBe(draft);
+    await renderHost({ ...MAC_HOST, online: false });
+
+    const back = () => window.dispatchEvent(new PopStateEvent('popstate'));
+    const confirmation = () => document.body.querySelector('[aria-label="放弃当前输入并关闭？"]');
+    const dismissals = [
+      () => closeButton.click(),
+      () => backdrop.click(),
+      () => dispatchKeyDown(window, 'Escape'),
+      back,
+      back,
+    ];
+    for (const dismiss of dismissals) {
+      act(() => {
+        dismiss();
+      });
+      expect(confirmation()).toBeTruthy();
+      expect(onClose).not.toHaveBeenCalled();
+      const keepEditing = Array.from(confirmation()!.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === '继续编辑',
+      )!;
+      act(() => keepEditing.click());
+      expect(confirmation()).toBeNull();
+      expect(pathInput.value).toBe(draft);
+    }
+
+    act(() => setInputValue(pathInput, loadedDir.currentPath));
+    act(() => {
+      back();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(confirmation()).toBeNull();
+  });
+
   it('implements WAI-ARIA tablist keyboard navigation (ArrowRight/ArrowLeft/Home/End + IME guard), roving tabIndex, tabpanel switch, and omits aria-controls when hosts is empty', async () => {
     vi.spyOn(hostsApi, 'listDirs').mockResolvedValue(makeBrowseResponse(MAC_HOST, []));
     vi.spyOn(githubApi, 'listRepos').mockResolvedValue({ items: [] });
