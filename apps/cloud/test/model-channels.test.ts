@@ -707,10 +707,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
       ),
     );
 
-    // Wait for async auto-fallback handoff
-    await new Promise((r) => setTimeout(r, 180));
-
-    expect(receivedStarts.length).toBe(2);
+    await expect.poll(() => receivedStarts.length, { timeout: 5_000, interval: 25 }).toBe(2);
     expect(receivedStarts[1]?.harness).toBe('claude');
     expect(receivedStarts[1]?.channel?.channelId).toBe(channelB);
     expect(receivedStarts[1]?.model).toBe('glm-4.7');

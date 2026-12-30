@@ -3564,8 +3564,10 @@ export function App() {
         projects={projects}
         modelCatalogs={modelCatalogs}
         modelChannels={modelChannels}
+        quotas={quotas}
         modelsRefreshing={modelsRefreshing}
         onRefreshModels={handleRefreshModels}
+        onProbeChannelModels={handleProbeChannelModels}
         defaultHostId={selectedHostId}
         defaultProjectId={newTaskDefaultProjectId}
         injectedProjectSelection={injectedProjectSelection}

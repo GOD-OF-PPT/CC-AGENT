@@ -39,6 +39,7 @@ export interface LocalPermissionPickerProps {
   userGlobalDefault?: PermissionLevel;
   compact?: boolean;
   ultraCompact?: boolean;
+  withinModal?: boolean;
   disabled?: boolean;
   disabledReason?: string;
   onChange: (next: PermissionLevel) => void;
@@ -76,6 +77,7 @@ export function LocalPermissionPicker({
   userGlobalDefault = 'auto_in_worktree',
   compact = false,
   ultraCompact = false,
+  withinModal = false,
   disabled = false,
   disabledReason,
   onChange,
@@ -138,7 +140,7 @@ export function LocalPermissionPicker({
   }, [isEffectivelyDisabled, open]);
 
   useModalFocus({
-    open: open && isMobileTouch,
+    open: open && (isMobileTouch || withinModal),
     containerRef: popoverRef,
     canClose: !savingDefault,
     handleEscape: false,
@@ -227,7 +229,7 @@ export function LocalPermissionPicker({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.defaultPrevented || hasActiveConfirmArm()) return;
-      const anchor = isMobileTouch
+      const anchor = isMobileTouch || withinModal
         ? popoverRef.current
         : (triggerRef.current ?? popoverRef.current);
       if (!isTopmostModalContainer(anchor)) return;
@@ -270,7 +272,7 @@ export function LocalPermissionPicker({
     };
 
     const onPointerDown = (e: MouseEvent | TouchEvent) => {
-      if (isMobileTouch) return;
+      if (isMobileTouch || withinModal) return;
       const target = e.target as Node | null;
       if (!target) return;
       if (popoverRef.current?.contains(target) || triggerRef.current?.contains(target)) {
@@ -288,7 +290,7 @@ export function LocalPermissionPicker({
       window.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('mousedown', onPointerDown, true);
     };
-  }, [open, isMobileTouch, closeMenu]);
+  }, [open, isMobileTouch, closeMenu, withinModal]);
 
   async function handleSaveAsDefault() {
     if (!onSaveGlobalDefault || savingDefaultRef.current) return;
@@ -336,7 +338,7 @@ export function LocalPermissionPicker({
       ref={popoverRef}
       data-escape-trap="true"
       role="dialog"
-      aria-modal={isMobileTouch ? 'true' : undefined}
+      aria-modal={isMobileTouch || withinModal || undefined}
       aria-label="本地权限"
       className={`cc-local-perm-popover ${isMobileTouch ? 'is-mobile-sheet' : 'is-desktop-popover'}`}
       style={
@@ -353,7 +355,7 @@ export function LocalPermissionPicker({
       <div className="cc-local-perm-head">
         <span className="cc-local-perm-title">本地权限</span>
         <div className="cc-local-perm-head-right">
-          {!isMobileTouch && (
+          {!isMobileTouch && !withinModal && (
             <span className="v3-kbd" aria-hidden="true">
               {formatShortcutForOs('⌘⇧A')}
             </span>
@@ -487,7 +489,7 @@ export function LocalPermissionPicker({
         aria-expanded={open}
         aria-label={`本地权限：${activeMeta.label}`}
         data-tip={!open ? triggerTip : undefined}
-        data-kbd={!open && !isMobileTouch && !isEffectivelyDisabled ? formatShortcutForOs('⌘⇧A') : undefined}
+        data-kbd={!open && !withinModal && !isMobileTouch && !isEffectivelyDisabled ? formatShortcutForOs('⌘⇧A') : undefined}
         className={`cc-mini-btn cc-local-perm-trigger tone-${activeMeta.tone}${open ? ' active' : ''}${ultraCompact ? ' is-icon-only' : ''}`}
         onClick={() => {
           if (isEffectivelyDisabled) return;
@@ -507,11 +509,11 @@ export function LocalPermissionPicker({
       {open &&
         typeof document !== 'undefined' &&
         createPortal(
-          isMobileTouch ? (
+          isMobileTouch || withinModal ? (
             <>
               <div
                 ref={backdropRef}
-                className="v3-model-sheet-backdrop"
+                className={`v3-model-sheet-backdrop${withinModal ? ' is-child-sheet' : ''}${!isMobileTouch ? ' is-anchored-picker' : ''}`}
                 aria-hidden="true"
                 onClick={() => closeMenu(true)}
               />

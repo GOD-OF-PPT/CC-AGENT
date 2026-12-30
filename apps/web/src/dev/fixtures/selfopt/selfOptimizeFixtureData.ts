@@ -1,0 +1,555 @@
+import type {
+  CcAgentSelfOptimizationStatus,
+  FeatureMicroSpecCardItem,
+  LearningItem,
+  OptimizationStageRecord,
+  ProjectFeatureDomainItem,
+  ProjectFeatureNodeItem,
+  ProjectFeatureTreeView,
+  ProjectOptimizationFindingItem,
+  ProjectOptimizationRunItem,
+} from '../../../lib/api';
+
+const NOW_ISO = '2026-12-29T09:30:00+08:00';
+
+function makeMicroSpec(cardId: string, sliceNodeKey: string, title: string): FeatureMicroSpecCardItem {
+  return {
+    cardId,
+    batchId: 'batch-1',
+    sliceNodeKey,
+    title,
+    surfaceKind: 'fullstack_ui',
+    scenarios: ['UC-1 键盘与触控交互'],
+    nonGoals: ['不引入破坏性变更'],
+    thresholdsAndErrors: ['离线只读降级'],
+    sevenStateMatrix: {
+      empty: '空态引导',
+      loading: '骨架加载',
+      ready: '常规稳态',
+      streaming: '实时同步',
+      offlineQueued: '离线只读',
+      errorRecoverable: '错误可重试',
+      guardedDisabled: '禁用带原因',
+    },
+    zeroStubControls: ['全部按钮有真实处理器'],
+    siblingInvariants: ['同批不破坏 Escape 分层'],
+    tier1VerifyCommands: ['pnpm --filter @cc-agent/web test'],
+    source: 'builtin',
+  };
+}
+
+function makeFeatureNode(overrides: Partial<ProjectFeatureNodeItem> = {}): ProjectFeatureNodeItem {
+  const nodeKey = overrides.nodeKey ?? 'node_1';
+  const domainKey = overrides.domainKey ?? 'dom_1';
+  return {
+    id: `fn_${nodeKey}`,
+    projectId: overrides.projectId ?? 'proj_cc',
+    nodeKey,
+    domainKey,
+    domainTitle: overrides.domainTitle ?? '核心域 1',
+    domainOrder: overrides.domainOrder ?? 1,
+    nodeOrder: overrides.nodeOrder ?? 1,
+    title: overrides.title ?? `功能节点 ${nodeKey}`,
+    description: overrides.description ?? '端到端功能描述',
+    sourceKind: 'builtin',
+    defaultTrack: 'ui_review_card',
+    webPaths: ['apps/web/src/App.tsx'],
+    cloudPaths: [],
+    hostPaths: [],
+    testSuites: ['apps/web/src/App.test.tsx'],
+    userScenarios: ['常规操作'],
+    healthStatus: 'unscanned',
+    healthScore: 80,
+    scanCount: 0,
+    repairCount: 0,
+    consecPatchCount: 0,
+    openFindingsCount: 0,
+    recentErrorSignals: 0,
+    cooldownUntil: null,
+    inCooldown: false,
+    lastScannedAt: null,
+    lastRunId: null,
+    lastSummary: '',
+    updatedAt: NOW_ISO,
+    ...overrides,
+  };
+}
+
+function makeFeatureDomain(
+  overrides: Partial<ProjectFeatureDomainItem> = {},
+): ProjectFeatureDomainItem {
+  const domainKey = overrides.domainKey ?? 'dom_1';
+  return {
+    domainKey,
+    domainTitle: overrides.domainTitle ?? `功能域 ${domainKey}`,
+    domainOrder: overrides.domainOrder ?? 1,
+    totalModules: overrides.nodes?.length ?? 1,
+    totalNodes: overrides.nodes?.reduce((count, node) => count + (node.children?.length ?? 1), 0) ?? 1,
+    coveredNodes: 0,
+    healthyCooldownNodes: 0,
+    needsAttentionNodes: 0,
+    consolidateArchNodes: 0,
+    runningNodes: 0,
+    openFindingsCount: 0,
+    recentErrorSignals: 0,
+    nodes: overrides.nodes ?? [makeFeatureNode({ domainKey })],
+    ...overrides,
+  };
+}
+
+function makeFeatureTree(projectId: string, domains: ProjectFeatureDomainItem[]): ProjectFeatureTreeView {
+  return {
+    projectId,
+    summary: {
+      sourceKind: 'builtin',
+      totalDomains: domains.length,
+      totalModules: domains.reduce((acc, d) => acc + d.nodes.length, 0),
+      totalNodes: domains.reduce((acc, d) => acc + d.totalNodes, 0),
+      coveredNodes: domains.reduce((acc, d) => acc + d.coveredNodes, 0),
+      unscannedNodes: 2,
+      healthyCooldownNodes: 1,
+      needsAttentionNodes: 1,
+      consolidateArchNodes: 1,
+      runningNodes: domains.reduce((acc, d) => acc + d.runningNodes, 0),
+      totalMicroSpecs: 2,
+      verifiedMicroSpecs: 1,
+      coveragePercent: Math.round(100 * domains.reduce((acc, d) => acc + d.coveredNodes, 0) / Math.max(1, domains.reduce((acc, d) => acc + d.totalNodes, 0))),
+      recommendedNextNodeKey: domains[0]?.nodes[0]?.nodeKey ?? null,
+      recommendedNextNodeTitle: domains[0]?.nodes[0]?.title ?? null,
+      recommendedReason: '优先覆盖冷区',
+    },
+    domains,
+  };
+}
+
+function makeOptimizationRun(
+  overrides: Partial<ProjectOptimizationRunItem> = {},
+): ProjectOptimizationRunItem {
+  return {
+    id: overrides.id ?? 'run_1',
+    projectId: 'proj_cc',
+    hostId: 'host_mac',
+    candidateTaskId: 't-sb-1',
+    sessionId: 's-sb-1',
+    auditDimension: 'ui-ux',
+    branchName: 'cc-opt/r12-boundary',
+    worktreePath: '/tmp/wt-r12',
+    harness: 'codex',
+    channelId: null,
+    model: 'gpt-5.4',
+    usedFallback: false,
+    status: 'review_ready',
+    disposalPolicy: 'review_card',
+    touchedFilesCount: 2,
+    additions: 24,
+    deletions: 6,
+    gateReport: {
+      gate1Diff: { passed: true, touchedFiles: ['apps/web/src/App.tsx'] },
+      gate2Invariants: { passed: true, violations: [] },
+      gate3Budget: { passed: true },
+      gate4Verifiers: { passed: true, results: [] },
+    },
+    summary: 'Round 12 边界验证提案',
+    mergedCommitSha: null,
+    createdAt: NOW_ISO,
+    completedAt: NOW_ISO,
+    ...overrides,
+  };
+}
+
+function makeFinding(
+  overrides: Partial<ProjectOptimizationFindingItem> = {},
+): ProjectOptimizationFindingItem {
+  const id = overrides.id ?? 'f_1';
+  return {
+    id,
+    projectId: 'proj_cc',
+    canonicalRepoKey: 'cc-agent',
+    auditDimension: 'ui-ux',
+    featureNodeKey: 'node_1',
+    surface: 'ui_ux',
+    disposalTrack: 'ui_review_card',
+    severity: 'high',
+    title: `问题 ${id}`,
+    description: `描述 ${id}`,
+    evidence: 'SelfOptimizeWorkspace.tsx:100',
+    filePaths: ['apps/web/src/features/automations/selfopt/SelfOptimizeWorkspace.tsx'],
+    status: 'open',
+    claimedRunId: null,
+    sourceRunId: 'run_disc',
+    resolvedRunId: null,
+    resolvedCommitSha: null,
+    attemptCount: 0,
+    lastError: null,
+    createdAt: NOW_ISO,
+    updatedAt: NOW_ISO,
+    ...overrides,
+  };
+}
+
+function makeBaseSelfOpt(
+  overrides: Partial<CcAgentSelfOptimizationStatus> = {},
+): CcAgentSelfOptimizationStatus {
+  return {
+    provisioned: true,
+    project: {
+      id: 'proj_cc',
+      hostId: 'host_mac',
+      hostName: 'MacBook-Pro',
+      hostOnline: true,
+      name: 'CC-AGENT',
+      repoPath: '/repos/CC-AGENT',
+    },
+    task: {
+      id: 't-evo-1',
+      projectId: 'proj_cc',
+      hostId: 'host_mac',
+      hostName: 'MacBook-Pro',
+      hostOnline: true,
+      title: 'CC-AGENT 问题反馈与自优化管家',
+      status: 'idle',
+      harness: 'codex',
+      channelId: null,
+      channelName: null,
+      model: 'gpt-5.4',
+      effort: 'high',
+      effectiveHarness: 'codex',
+      effectiveChannelId: null,
+      effectiveModel: 'gpt-5.4',
+      effectiveEffort: 'high',
+      hasStagedSwitch: false,
+      pinnedAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    },
+    automation: {
+      id: 'auto_1',
+      name: 'CC-AGENT 6 维巡检',
+      cronExpr: '0 */6 * * *',
+      timezone: 'Asia/Shanghai',
+      enabled: true,
+      runCount: 3,
+      lastRunAt: NOW_ISO,
+      lastRunStatus: 'woken',
+      lastRunNote: 'ok',
+    },
+    rotationChain: {
+      fallbackExecutors: [],
+      autoPoolFallbackEnabled: true,
+      slots: [],
+      effectiveNext: null,
+    },
+    recentRuns: [],
+    nextAuditDimension: {
+      index: 0,
+      slug: 'ui-ux',
+      title: '显性界面交互',
+      focusHint: 'UI',
+    },
+    auditDimensions: [
+      { index: 0, slug: 'ui-ux', title: '显性界面交互', focusHint: 'UI', isNext: true },
+    ],
+    projectLearningCounts: { applied: 1, proposed: 0, archived: 0, total: 1 },
+    foundationDependency: {
+      active: true,
+      personaStyleCount: 1,
+      expressionDefectCount: 1,
+      defectGuardrailCount: 1,
+      portableSkillCount: 1,
+      totalFoundationCount: 4,
+      pendingCcAgentFrictionCount: 0,
+    },
+    recentSignals: {
+      errorCount: 0,
+      failedTaskCount: 0,
+      userCorrectionCount: 0,
+      boundaryOmissionCount: 0,
+      acceptanceRejectionCount: 0,
+    },
+    projectConfig: {
+      projectId: 'proj_cc',
+      projectName: 'CC-AGENT',
+      hostId: 'host_mac',
+      hostOnline: true,
+      enabled: true,
+      residentTaskId: 't-evo-1',
+      automationId: 'auto_1',
+      cronExpr: '0 */6 * * *',
+      executionMode: 'isolated_worktree',
+      disposalPolicy: 'review_card',
+      uiDisposalPolicy: 'review_card',
+      pipelineMode: 'multi_agent_6role',
+      syncRemoteBeforeRun: true,
+      primaryExecutor: {
+        hostId: 'host_mac',
+        harness: 'codex',
+        channelId: null,
+        model: 'gpt-5.4',
+        effort: 'high',
+      },
+      fallbackExecutors: [],
+      roleExecutors: {},
+      autoPoolFallbackEnabled: true,
+      verifyCommands: ['pnpm lint:invariants'],
+      invariants: {
+        coChangePairs: [],
+        forbiddenPatterns: [],
+        budget: { maxTouchedFiles: 5, maxNetAdditions: 400 },
+      },
+      hotspotSummary: {
+        commitsAnalyzed: 10,
+        topDirectories: [],
+        topFiles: [],
+        synthesizedAt: null,
+      },
+      failureBlacklistCount: 0,
+      rotationCursor: 0,
+      lastSynthesizedAt: null,
+      updatedAt: NOW_ISO,
+    },
+    featureTree: null,
+    optimizationRuns: [],
+    optimizationFindings: [],
+    findingsSummary: {
+      total: 0,
+      open: 0,
+      inProgress: 0,
+      resolved: 0,
+      dismissed: 0,
+      openBySurface: { ui_ux: 0, cloud: 0, host: 0, tests: 0, boundary: 0 },
+      openBySeverity: { high: 0, medium: 0, low: 0 },
+      openPoisonedCount: 0,
+    },
+    managedProjects: [
+      {
+        projectId: 'proj_cc',
+        projectName: 'CC-AGENT',
+        repoPath: '/repos/CC-AGENT',
+        hostId: 'host_mac',
+        hostName: 'MacBook-Pro',
+        hostOnline: true,
+        enabled: true,
+        disposalPolicy: 'review_card',
+        executionMode: 'isolated_worktree',
+        verifyCommandsCount: 1,
+        lastRunStatus: null,
+        lastRunAt: null,
+        autoMergedCount: 0,
+        reviewReadyCount: 0,
+      },
+      {
+        projectId: 'proj_pay',
+        projectName: 'payments-service',
+        repoPath: '/repos/payments-service',
+        hostId: 'host_mac',
+        hostName: 'MacBook-Pro',
+        hostOnline: true,
+        enabled: true,
+        disposalPolicy: 'review_card',
+        executionMode: 'isolated_worktree',
+        verifyCommandsCount: 1,
+        lastRunStatus: null,
+        lastRunAt: null,
+        autoMergedCount: 0,
+        reviewReadyCount: 0,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+
+const sampleFindings = [
+  {
+    id: 'f-1',
+    title: '问题池顶部 5 行筛选与长按钮在 320px 窄屏挤压首屏阅读空间',
+    node: 'ui.automations.self-opt',
+    files: ['SelfOptTreeAndBacklog.tsx', 'self-optimize.css'],
+  },
+  {
+    id: 'f-2',
+    title: '上下文顶栏并排 3 枚长句彩色徽章，淹没运行状态主焦点',
+    node: 'ui.automations.context-bar',
+    files: ['SelfOptimizeWorkspace.tsx'],
+  },
+  {
+    id: 'f-3',
+    title: '验收卡支持展示 3 视口 Before / After 视觉对比与只增不减回执',
+    node: 'ui.automations.inbox',
+    files: ['SelfOptActionInbox.tsx'],
+  },
+  {
+    id: 'f-4',
+    title: '6 角色模型配置区表单说明统一收敛至 FieldHint 次级灰阶',
+    node: 'ui.automations.policy',
+    files: ['SelfOptPolicyAndModels.tsx'],
+  },
+];
+
+export const findings = [
+  ...sampleFindings.map((item, index) => makeFinding({
+    id: item.id,
+    title: item.title,
+    featureNodeKey: item.node,
+    severity: index === 0 ? 'high' : index === 3 ? 'low' : 'medium',
+    status: index === 2 ? 'in_progress' : 'open',
+    filePaths: item.files,
+    description: [
+      '筛选和批量操作分占多行，第一条待修问题落在首屏之外。',
+      '同时展示周期、宿主机和 System 2 徽章，运行状态难以辨认。',
+      '将六主题截图与交互清单附在同一张验收卡。',
+      '统一说明文字的字号与颜色，保持模型表单标签对齐。',
+    ][index],
+    attemptCount: index === 1 ? 3 : 0,
+    lastError: index === 1 ? '上次验证未覆盖 320px。' : null,
+    evidence: 'Chromium · 1280 / 375 / 320',
+  })),
+  makeFinding({ id: 'f-5', title: '宿主机恢复连接时保留待处理状态', surface: 'host', severity: 'medium', featureNodeKey: 'host.reconnect' }),
+  makeFinding({ id: 'f-6', title: '轮询降级提示提供重试入口', severity: 'low', status: 'resolved' }),
+  makeFinding({ id: 'f-7', title: '合并重复的窄屏分拣报告', severity: 'low', status: 'dismissed' }),
+];
+
+const uiTitle = '界面与交互';
+const uiNodes = sampleFindings.map((item, order) => {
+  const sliceKey = item.node + '.narrow';
+  const microSpec = makeMicroSpec('S-' + (order + 1), sliceKey, '窄屏键盘与触控');
+  return makeFeatureNode({
+    domainKey: 'ui',
+    domainTitle: uiTitle,
+    nodeKey: item.node,
+    nodeOrder: order,
+    title: ['自优化工作区', '上下文顶栏', '待办收件箱', '调度与模型'][order],
+    webPaths: item.files,
+    openFindingsCount: 1,
+    children: [makeFeatureNode({ nodeKey: sliceKey, title: '窄屏交互', parentNodeKey: item.node, depth: 3, microSpec })],
+    microSpecBatch: [microSpec],
+  });
+});
+
+const hostNode = makeFeatureNode({ nodeKey: 'host.reconnect', domainKey: 'host', title: '断线恢复', openFindingsCount: 1 });
+
+export const featureTree = makeFeatureTree('proj_cc', [
+  makeFeatureDomain({ domainKey: 'ui', domainTitle: uiTitle, nodes: uiNodes, coveredNodes: 2, totalMicroSpecs: 4, verifiedMicroSpecs: 1, openFindingsCount: 4 }),
+  makeFeatureDomain({ domainKey: 'host', domainTitle: '宿主机', nodes: [hostNode], openFindingsCount: 1 }),
+]);
+
+const stageRoles = ['scanner', 'architect', 'implementer', 'reviewer', 'tester', 'evolver'] as const;
+const stages = (active: number): OptimizationStageRecord[] => stageRoles.map((role, index) => ({
+  role,
+  status: index < active ? 'passed' : index === active ? 'running' : 'pending',
+  round: 1,
+  harness: 'codex',
+  model: 'gpt-5.4',
+  durationMs: index < active ? 36000 + index * 8000 : null,
+  summary: ['覆盖三个视口的分拣动线', '收纳筛选和批量操作', '调整标题与筛选布局', '复核交互基线', '回归六主题', '归档验证证据'][index],
+}));
+
+const slices = ['问题池筛选', '窄屏热区'].map((title, sliceIndex) => ({
+  sliceId: 'S-' + (sliceIndex + 1),
+  sliceIndex,
+  title,
+  goal: title,
+  status: 'passed' as const,
+  coreLoopChecklist: ['触屏筛选与键盘回退'],
+  coreLoopCompleteOk: true,
+  allowedFiles: ['apps/web/src/features/automations/self-optimize.css'],
+  touchedFiles: ['apps/web/src/features/automations/self-optimize.css'],
+  additions: 12,
+  deletions: 3,
+  reviewSummary: '交互清单已核对',
+  testSummary: '1280 / 375 / 320',
+}));
+
+export const review = makeOptimizationRun({
+  id: 'review-layout',
+  summary: '收纳问题池筛选，恢复窄屏首屏阅读空间',
+  changeKind: 'ui_ux',
+  featureNodeKey: uiNodes[0].nodeKey,
+  featureNodeTitle: uiNodes[0].title,
+  stages: stages(6),
+  epicSliceReceipts: slices,
+  totalEpicSlices: slices.length,
+});
+export const secondReview = makeOptimizationRun({
+  id: 'review-focus',
+  summary: '配置修改后归还键盘焦点',
+  changeKind: 'ui_ux',
+  stages: stages(6),
+});
+export const live = makeOptimizationRun({
+  id: 'live',
+  status: 'running',
+  pipelineStage: 'implementing',
+  summary: '修复配置表单的窄屏溢出',
+  stages: stages(2),
+  baselineSync: { status: 'synced', localAhead: 0, remoteAhead: 0 },
+  completedAt: null,
+  megaBatchShards: [
+    { shardIndex: 0, shardId: 'layout', title: '布局', goal: '收纳表单', findingIds: ['f-4'], allowedFiles: [], targetedTests: [], status: 'passed', touchedFiles: [] },
+    { shardIndex: 1, shardId: 'interaction', title: '交互', goal: '保持焦点', findingIds: ['f-3'], allowedFiles: [], targetedTests: [], status: 'running', touchedFiles: [] },
+  ],
+});
+export const approval = {
+  ...live,
+  pendingToolApproval: {
+    approvalId: 'fixture-permission',
+    title: '执行界面定向测试',
+    category: 'command',
+    commandText: 'pnpm --filter @cc-agent/web test SelfOptimizeWorkspace',
+    taskId: 'fixture-run',
+    createdAt: NOW_ISO,
+  },
+};
+export const failed = makeOptimizationRun({
+  id: 'gate-failed',
+  status: 'gate_failed',
+  summary: '测试门禁未通过',
+  stages: stages(4).map((stage) => stage.role === 'tester' ? { ...stage, status: 'failed' } : stage),
+  gateReport: { gate4Verifiers: { passed: false, results: [] } },
+});
+export const history = [
+  failed,
+  makeOptimizationRun({ id: 'merged', status: 'merged_manual', summary: '修正 320px 配置表单对齐', mergedCommitSha: '3b6c8975f', stages: stages(6), changeKind: 'ui_ux' }),
+  makeOptimizationRun({ id: 'discovery', status: 'clean_noop', runKind: 'broad_discovery', summary: '全仓扫描发现 4 条待修问题', discoveredFindingsCount: 4 }),
+  ...Array.from({ length: 5 }, (_, index) => makeOptimizationRun({ id: 'done-' + index, status: 'clean_noop', summary: '定时巡检完成' })),
+];
+
+const learningSeeds: Pick<LearningItem, 'id' | 'kind' | 'status' | 'title'>[] = [
+  { id: 'rule-touch', kind: 'rule', status: 'proposed', title: '先核对窄屏触控热区' },
+  { id: 'rule-focus', kind: 'rule', status: 'applied', title: '嵌套面板关闭后归还焦点' },
+  { id: 'skill-matrix', kind: 'skill', status: 'applied', title: '六主题三视口截图复核' },
+];
+export const learnings: LearningItem[] = learningSeeds.map((item) => ({
+  projectId: 'proj_cc', hostId: 'host_mac', sourceTaskId: null, sourceSessionId: null,
+  scope: 'project', slug: item.id, targetPath: '.agents/' + item.id + '.md',
+  problemSummary: '窄屏操作与主题变化需要同批复核。',
+  rootCause: '单视口验证无法发现触控热区和焦点回退问题。',
+  fixSummary: '使用相同内容分别验证 1280、375 和 320px。',
+  contentMarkdown: '三视口检查触控热区与焦点回退。',
+  appliedAt: item.status === 'applied' ? NOW_ISO : null,
+  createdAt: NOW_ISO, updatedAt: NOW_ISO, ...item,
+}));
+
+const dimensions = [
+  ['ui-ux', '显性界面交互', '检查窄屏、触控与键盘路径'],
+  ['interaction', '功能流程', '跟踪用户操作的完整生命周期'],
+  ['data', '数据与状态', '核对空态与并发写入'],
+  ['host', '宿主机与恢复', '检查断线及恢复'],
+  ['boundary', '安全与边界', '核对作用域与确认'],
+  ['verification', '测试与验收', '复核定向测试与验收回执'],
+].map(([slug, title, focusHint], index) => ({ slug, title, focusHint, index, isNext: index === 0 }));
+
+const base = makeBaseSelfOpt();
+export const drain = {
+  active: true, mode: 'parallel' as const, maxConcurrency: 2, batchSize: 4,
+  totalPlannedBatches: 2, currentBatchIndex: 1, startedAt: NOW_ISO, startedBy: 'owner',
+  initialEligibleCount: 4, processedRunsCount: 1, resolvedCount: 0, reviewReadyCount: 1,
+  consecutiveFailures: 0, lastRunId: live.id, lastEventAt: NOW_ISO, pausedReason: null, pausedNote: null,
+};
+
+export const statusSeed: CcAgentSelfOptimizationStatus = {
+  ...base,
+  auditDimensions: dimensions,
+  nextAuditDimension: dimensions[0],
+  featureTree,
+  projectLearningCounts: { total: 3, proposed: 1, applied: 2, archived: 0 },
+};

@@ -4405,7 +4405,7 @@ describe('Internalized /learn, /feedback Slash Action, Resident Sidebar Tag & Ev
       await Promise.resolve();
     });
     const nextRepairBtn = Array.from(backlogEl.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('立即沙箱修复'),
+      b.textContent?.trim() === '沙箱修复',
     ) as HTMLButtonElement;
     expect(nextRepairBtn).toBeTruthy();
     await act(async () => {

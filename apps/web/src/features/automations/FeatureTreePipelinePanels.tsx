@@ -232,7 +232,7 @@ function MicroSpecCardBody({
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
           <Badge tone="purple">{card.cardId}</Badge>
-          <strong style={{ fontSize: 11.5, color: 'var(--ink)', overflowWrap: 'anywhere' }}>
+          <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)', overflowWrap: 'anywhere' }}>
             {card.title}
           </strong>
           <Badge tone="default">{surfaceLabel}</Badge>
@@ -291,7 +291,7 @@ function MicroSpecCardBody({
         }}
       >
         {SEVEN_STATE_LABELS.map(({ key, label }) => (
-          <div key={key} style={{ fontSize: 10.5, lineHeight: 1.4, overflowWrap: 'anywhere', minWidth: 0 }}>
+          <div key={key} style={{ fontSize: 'var(--fs-meta)', lineHeight: 1.4, overflowWrap: 'anywhere', minWidth: 0 }}>
             <span style={{ fontWeight: 600, color: 'var(--ink)' }}>{label}：</span>
             <span style={{ color: 'var(--dim)' }}>{card.sevenStateMatrix[key]}</span>
           </div>
@@ -314,13 +314,13 @@ function MicroSpecCardBody({
 
       {card.tier1VerifyCommands.length > 0 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, alignItems: 'center' }}>
-          <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--ink)' }}>Tier-1 快测 (&lt;10s)：</span>
+          <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>Tier-1 快测 (&lt;10s)：</span>
           {card.tier1VerifyCommands.map((cmd, idx) => (
             <code
               key={idx}
               className="mono"
               style={{
-                fontSize: 10,
+                fontSize: 'var(--fs-meta)',
                 padding: '1px 5px',
                 borderRadius: 4,
                 background: 'var(--well)',
@@ -464,7 +464,7 @@ export function SixRolePipelinePanel({
   return (
     <div
       data-testid="optimization-six-role-pipeline"
-      className="cc-so-panel"
+      className="cc-so-panel cc-so-pipeline-card"
     >
       <div
         style={{
@@ -476,7 +476,7 @@ export function SixRolePipelinePanel({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+          <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
             6 角色多 Agent 关注点分离流水线
           </span>
           {isLiveRun ? (
@@ -547,7 +547,7 @@ export function SixRolePipelinePanel({
           <div className="cc-so-flex-between">
             <div className="cc-so-flex-wrap">
               <Badge tone="blue">当前已保存 6 角色配置（下轮运行生效）</Badge>
-              <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+              <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
                 {configUpdatedAfterRun && anyStageUsedFallback
                   ? `下方为 ${runCreatedText} 历史快照（当时曾触发额度/异常回退）；你在 ${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的最新配置将在下一次沙箱运行生效。`
                   : configUpdatedAfterRun
@@ -587,7 +587,7 @@ export function SixRolePipelinePanel({
           }}
         >
           <div className="cc-so-flex-between">
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+            <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
               单 Worktree 同沙箱并行修复分片（合并 {megaBatch.findingCount} 项 · 并行 {megaBatch.inWorktreeConcurrency} 路 · 已完成 {passedMegaCount}/{megaShards.length} 片）
             </span>
             {isLiveRun && runningMegaCount > 0 && (
@@ -636,17 +636,17 @@ export function SixRolePipelinePanel({
                   <div className="cc-so-flex-between">
                     <div className="cc-so-flex-wrap">
                       <Badge tone={tone}>{statusText}</Badge>
-                      <code className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
                         {sh.shardId}
                       </code>
                     </div>
-                    <span style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                    <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                       {sh.findingIds.length} 项
                     </span>
                   </div>
                   <div
                     style={{
-                      fontSize: 11.5,
+                      fontSize: 'var(--fs-meta)',
                       fontWeight: 600,
                       color: 'var(--ink)',
                       overflowWrap: 'anywhere',
@@ -658,7 +658,7 @@ export function SixRolePipelinePanel({
                     <div
                       className="mono"
                       style={{
-                        fontSize: 10.5,
+                        fontSize: 'var(--fs-meta)',
                         color: 'var(--quiet)',
                         overflowWrap: 'anywhere',
                       }}
@@ -689,7 +689,7 @@ export function SixRolePipelinePanel({
           }}
         >
           <div className="cc-so-flex-between">
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+            <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
               同沙箱子功能纵深交付链（已完成 {passedEpicCount}/{epicSlices.length} 片 · 汇总生成单张完整验收卡）
             </span>
             {typeof run.activeEpicSliceIndex === 'number' && isLiveRun && (
@@ -738,12 +738,12 @@ export function SixRolePipelinePanel({
                   <div className="cc-so-flex-between">
                     <div className="cc-so-flex-wrap">
                       <Badge tone={tone}>{statusText}</Badge>
-                      <code className="mono" style={{ fontSize: 11, fontWeight: 600, color: 'var(--ink)' }}>
+                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                         {sl.sliceId}
                       </code>
                     </div>
                     {(sl.additions > 0 || sl.deletions > 0) && (
-                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+                      <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
                         <span style={{ color: 'var(--green)' }}>+{sl.additions}</span>/
                         <span style={{ color: 'var(--red)' }}>-{sl.deletions}</span>
                       </span>
@@ -751,14 +751,14 @@ export function SixRolePipelinePanel({
                   </div>
                   <div
                     className="cc-so-wrap"
-                    style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text)', lineHeight: 1.4 }}
+                    style={{ fontSize: 'var(--fs-meta)', fontWeight: 500, color: 'var(--text)', lineHeight: 1.4 }}
                   >
                     {sl.title}
                   </div>
                   {sl.coreLoopChecklist.length > 0 && (
                     <div
                       className="cc-so-wrap"
-                      style={{ fontSize: 11, color: 'var(--quiet)', lineHeight: 1.35 }}
+                      style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)', lineHeight: 1.35 }}
                     >
                       主闭环：{sl.coreLoopChecklist.slice(0, 2).join('；')}
                     </div>
@@ -829,7 +829,7 @@ export function SixRolePipelinePanel({
               }}
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                   {formatStageGlyph(st)} {SIX_ROLE_DISPLAY[role].shortLabel}
                 </span>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -837,7 +837,7 @@ export function SixRolePipelinePanel({
                     <span className="cc-so-fallback-pill">回退</span>
                   )}
                   {dur && (
-                    <span className="mono" style={{ fontSize: 10, color: 'var(--quiet)' }}>
+                    <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                       {dur}
                     </span>
                   )}
@@ -846,7 +846,7 @@ export function SixRolePipelinePanel({
               <div
                 className="mono"
                 style={{
-                  fontSize: 10,
+                  fontSize: 'var(--fs-meta)',
                   color: 'var(--dim)',
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
@@ -856,7 +856,7 @@ export function SixRolePipelinePanel({
                 {rec?.model ? `${rec.harness || ''}/${rec.model}` : st === 'skipped' ? '已跳过' : '待执行'}
               </div>
               {rec?.verdict && (
-                <div style={{ fontSize: 10, color: 'var(--quiet)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {rec.verdict}
                 </div>
               )}
@@ -873,7 +873,7 @@ export function SixRolePipelinePanel({
             borderRadius: 6,
             background: 'var(--well)',
             border: '1px solid var(--hair)',
-            fontSize: 11.5,
+            fontSize: 'var(--fs-meta)',
           }}
         >
           <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--ink)' }}>
@@ -888,29 +888,20 @@ export function SixRolePipelinePanel({
       {activeRec && (
         <div
           data-testid="six-role-stage-detail"
-          style={{
-            display: 'grid',
-            gap: 5,
-            padding: '8px 10px',
-            borderRadius: 6,
-            background: 'var(--well)',
-            border: '1px solid var(--hair)',
-            fontSize: 11.5,
-            minWidth: 0,
-          }}
+          className="cc-so-stage-detail"
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <strong style={{ color: 'var(--ink)' }}>{SIX_ROLE_DISPLAY[selectedRole].fullLabel}</strong>
               <Badge tone={formatStageTone(activeRec.status)}>{activeRec.verdict || activeRec.status}</Badge>
               {activeRec.model && (
-                <code className="mono" style={{ fontSize: 10.5, color: 'var(--quiet)' }}>
+                <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                   {activeRec.harness}/{activeRec.model}
                   {activeRec.usedFallback ? ' · 备选兜底' : ''}
                 </code>
               )}
             </div>
-            <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+            <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
               {SIX_ROLE_DISPLAY[selectedRole].hint}
             </span>
           </div>
@@ -929,7 +920,7 @@ export function SixRolePipelinePanel({
           </div>
           {activeRec.artifactJson && Object.keys(activeRec.artifactJson).length > 0 && (
             <details style={{ marginTop: 2 }}>
-              <summary style={{ cursor: 'pointer', fontSize: 11, color: 'var(--dim)' }}>
+              <summary style={{ cursor: 'pointer', fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
                 展开结构化角色产物 JSON
               </summary>
               <pre
@@ -940,7 +931,7 @@ export function SixRolePipelinePanel({
                   borderRadius: 5,
                   background: 'var(--raised)',
                   border: '1px solid var(--hair)',
-                  fontSize: 10.5,
+                  fontSize: 'var(--fs-meta)',
                   lineHeight: 1.45,
                   maxHeight: 200,
                   overflow: 'auto',
@@ -1125,8 +1116,7 @@ export function FeatureTreePanel({
   return (
     <div
       data-testid="optimization-feature-tree"
-      className="cc-so-panel"
-      style={{ gap: 10 }}
+      className="cc-so-panel cc-so-tree-panel"
     >
       <div
         style={{
@@ -1137,9 +1127,10 @@ export function FeatureTreePanel({
           gap: 8,
         }}
       >
-        <div style={{ display: 'grid', gap: 4, minWidth: 0 }}>
+        <div className="cc-so-tree-overview">
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: 12.5, color: 'var(--ink)' }}>
+            <h3 className="cc-so-tree-heading">功能树</h3>
+            <span className="cc-sr-only">
               {hasThreeLevels
                 ? summary.sourceKind === 'builtin'
                   ? `全栈三级功能树与整批微规格卡入口（${summary.totalDomains} 大域 · ${summary.totalModules} 模块 · ${summary.totalNodes} 原子切片）`
@@ -1147,7 +1138,7 @@ export function FeatureTreePanel({
                 : summary.sourceKind === 'builtin'
                   ? `全栈功能树扫描入口（${summary.totalDomains} 大域 · ${summary.totalNodes} 垂直功能节点）`
                   : `自动推导项目功能树（${summary.totalDomains} 大域 · ${summary.totalNodes} 模块节点）`}
-            </strong>
+            </span>
             <Badge tone="blue">
               覆盖率 {summary.coveredNodes}/{summary.totalNodes} ({summary.coveragePercent}%)
             </Badge>
@@ -1171,7 +1162,7 @@ export function FeatureTreePanel({
             )}
           </div>
           {summary.recommendedNextNodeTitle && (
-            <div style={{ fontSize: 11.5, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+            <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', overflowWrap: 'anywhere' }}>
               下一自动轮巡推荐：<strong style={{ color: 'var(--ink)' }}>{summary.recommendedNextNodeTitle}</strong>
               {summary.recommendedReason ? `（${summary.recommendedReason}）` : ''}
             </div>
@@ -1300,7 +1291,7 @@ export function FeatureTreePanel({
 
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8, minWidth: 0 }}>
         {filteredDomains.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--dim)', padding: '8px 4px' }}>
+          <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', padding: '8px 4px' }}>
             当前筛选条件下无匹配功能节点，可清空关键词或切回「全部」。
           </div>
         ) : (
@@ -1313,15 +1304,7 @@ export function FeatureTreePanel({
             <div
               key={dom.domainKey}
               data-testid={`feature-domain-${dom.domainKey}`}
-              style={{
-                display: 'grid',
-                gap: 6,
-                padding: '8px 10px',
-                borderRadius: 7,
-                background: 'var(--well)',
-                border: '1px solid var(--hair)',
-                minWidth: 0,
-              }}
+              className="cc-so-tree-domain"
             >
               <div
                 style={{
@@ -1343,8 +1326,8 @@ export function FeatureTreePanel({
                     }))
                   }
                 >
-                  <span style={{ fontSize: 11, color: 'var(--dim)' }}>{isOpen ? '▾' : '▸'}</span>
-                  <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{dom.domainTitle}</strong>
+                  <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>{isOpen ? '▾' : '▸'}</span>
+                  <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>{dom.domainTitle}</strong>
                   <Badge tone="default">
                     已覆盖 {dom.coveredNodes}/{dom.totalNodes}
                   </Badge>
@@ -1376,7 +1359,7 @@ export function FeatureTreePanel({
               </div>
 
               {isOpen && (
-                <div style={{ display: 'grid', gap: 6, paddingTop: 2 }}>
+                <div className="cc-so-tree-nodes">
                   {dom.nodes.map((node) => {
                     const healthMeta = formatNodeHealthMeta(node);
                     const children = node.children ?? [];
@@ -1390,18 +1373,8 @@ export function FeatureTreePanel({
                       <div
                         key={node.nodeKey}
                         data-testid={`feature-node-${node.nodeKey}`}
-                        style={{
-                          display: 'grid',
-                          gap: 6,
-                          padding: '8px 10px',
-                          borderRadius: 6,
-                          background: 'var(--raised)',
-                          border:
-                            node.healthStatus === 'running'
-                              ? '1.5px solid var(--accent)'
-                              : '1px solid var(--hair)',
-                          minWidth: 0,
-                        }}
+                        className="cc-so-tree-node"
+                        data-running={node.healthStatus === 'running'}
                       >
                         <div
                           style={{
@@ -1413,7 +1386,7 @@ export function FeatureTreePanel({
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', minWidth: 0 }}>
-                            <strong style={{ fontSize: 12, color: 'var(--ink)' }}>{node.title}</strong>
+                            <strong className="cc-so-tree-node-title">{node.title}</strong>
                             <Badge tone={healthMeta.tone}>{healthMeta.label}</Badge>
                             <Badge tone={node.defaultTrack === 'ui_review_card' ? 'purple' : 'default'}>
                               {node.defaultTrack === 'ui_review_card' ? 'UI 预览卡' : '底层自动合入'}
@@ -1491,12 +1464,12 @@ export function FeatureTreePanel({
                         </div>
 
                         {node.description && (
-                          <div style={{ fontSize: 11.5, color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+                          <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--text)', lineHeight: 1.45, overflowWrap: 'anywhere' }}>
                             {node.description}
                           </div>
                         )}
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 10.5, color: 'var(--dim)' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
                           <code className="mono">{node.nodeKey}</code>
                           <span>
                             Web {node.webPaths.length} · Cloud {node.cloudPaths.length} · Host {node.hostPaths.length} · 单测 {node.testSuites.length}
@@ -1507,7 +1480,7 @@ export function FeatureTreePanel({
                         </div>
 
                         {node.lastSummary && (
-                          <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+                          <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', overflowWrap: 'anywhere' }}>
                             最近结论：{node.lastSummary}
                           </div>
                         )}
@@ -1534,7 +1507,7 @@ export function FeatureTreePanel({
                                 gap: 6,
                               }}
                             >
-                              <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink)' }}>
+                              <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                                 整批七态 Zero-Stub 微规格卡（{specBatch.length} 张 · 先对齐跨卡边界再逐切片快测推进 · 禁逐卡慢速浏览器 E2E）
                               </span>
                             </div>
@@ -1606,7 +1579,7 @@ export function FeatureTreePanel({
                                       {child.microSpec && (
                                         <Badge tone="purple">{child.microSpec.cardId}</Badge>
                                       )}
-                                      <strong style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+                                      <strong style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
                                         {child.title}
                                       </strong>
                                       <Badge tone={childHealth.tone}>{childHealth.label}</Badge>
@@ -1647,7 +1620,7 @@ export function FeatureTreePanel({
                                       </Button>
                                     </div>
                                   </div>
-                                  <div style={{ fontSize: 11, color: 'var(--dim)', overflowWrap: 'anywhere' }}>
+                                  <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)', overflowWrap: 'anywhere' }}>
                                     <code className="mono">{child.nodeKey}</code>
                                     {' · '}
                                     Web {child.webPaths.length} · Cloud {child.cloudPaths.length} · Host {child.hostPaths.length} · 单测 {child.testSuites.length}
@@ -1953,7 +1926,7 @@ export function RoleExecutorsOverridePanel({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+          <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
             按角色单独指定模型（6 角色关注点分离）
           </span>
           <Badge tone={customCount > 0 ? 'purple' : 'default'}>
@@ -1962,7 +1935,7 @@ export function RoleExecutorsOverridePanel({
           {isDirty && (
             <Badge tone="amber">有未保存修改</Badge>
           )}
-          <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+          <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
             修改需点击「保存 6 角色模型分配」生效；未指定角色继续继承主/备轮转链并在 429 时自动兜底
           </span>
         </div>
@@ -2051,10 +2024,10 @@ export function RoleExecutorsOverridePanel({
               >
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: 11.5, color: 'var(--ink)' }}>
+                    <strong style={{ fontSize: 'var(--fs-num)', color: 'var(--ink)' }}>
                       {SIX_ROLE_DISPLAY[role].fullLabel}
                     </strong>
-                    <span style={{ fontSize: 11, color: 'var(--dim)' }}>
+                    <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
                       {SIX_ROLE_DISPLAY[role].hint}
                     </span>
                   </div>
@@ -2183,7 +2156,7 @@ export function RoleExecutorsOverridePanel({
 
           {isDirty && (
             <div className="cc-so-dirty-bar" data-testid="role-executors-dirty-bar">
-              <span style={{ fontSize: 11.5, color: 'var(--ink)', fontWeight: 500 }}>
+              <span style={{ fontSize: 'var(--fs-num)', color: 'var(--ink)', fontWeight: 500 }}>
                 6 角色模型分配有未保存修改（与上方主模型/备选链不同，需点击右侧按钮显式保存生效）
               </span>
               <Button

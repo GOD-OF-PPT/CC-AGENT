@@ -2,7 +2,7 @@ import type { HarnessKind } from '@cc-agent/protocol';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SearchIcon, SignalBarsIcon, SlidersIcon, SwapIcon } from '../../../components/ui/icons';
-import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge } from '../../../components/ui/IconFirst';
+import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge, HarnessGlyph } from '../../../components/ui/IconFirst';
 import type {
   HostItem,
   ModelChannelItem,
@@ -69,6 +69,7 @@ const HARNESS_ORDER: HarnessKind[] = ['codex', 'claude', 'droid', 'antigravity',
 const CHANNEL_CARRIER_HARNESSES: Array<'codex' | 'claude' | 'droid' | 'dsh'> = ['codex', 'claude', 'droid', 'dsh'];
 const EMPTY_MODEL_CHANNELS: ModelChannelItem[] = [];
 const EMPTY_QUOTAS: QuotaStateItem[] = [];
+const EMPTY_PARALLEL_CHOICES: ParallelModelChoice[] = [];
 
 const HARNESS_SHORT: Record<HarnessKind, string> = {
   codex: 'Codex',
@@ -110,9 +111,10 @@ export interface ModelPickerProps {
   anchorEl?: HTMLElement | null;
   recoveryBannerText?: string | null;
   disableMultiSelect?: boolean;
+  withinModal?: boolean;
   pendingCrossHarness: boolean;
-  parallelChoices: ParallelModelChoice[];
-  onChangeParallelChoices: (next: ParallelModelChoice[]) => void;
+  parallelChoices?: ParallelModelChoice[];
+  onChangeParallelChoices?: (next: ParallelModelChoice[]) => void;
   onSelectModel: (
     harness: HarnessKind,
     model: string,
@@ -141,8 +143,9 @@ export function ModelPicker({
   anchorEl = null,
   recoveryBannerText = null,
   disableMultiSelect = false,
+  withinModal = false,
   pendingCrossHarness,
-  parallelChoices,
+  parallelChoices = EMPTY_PARALLEL_CHOICES,
   onChangeParallelChoices,
   onSelectModel,
   onChangeEffort,
@@ -197,9 +200,9 @@ export function ModelPicker({
   // Keep hardware Tab inside the sheet without opening the soft keyboard.
   // Escape and focus restoration also serve recovery pickers with a separate anchor.
   useModalFocus({
-    open: open && isMobileSheet,
+    open: open && (isMobileSheet || withinModal),
     containerRef: popoverRef,
-    initialFocusSelector: '.v3-model-sheet-close',
+    initialFocusSelector: isMobileSheet ? '.v3-model-sheet-close' : '.v3-model-search-input',
     handleEscape: false,
     restoreFocus: false,
   });
@@ -373,6 +376,7 @@ export function ModelPicker({
       if (
         wrapRef.current?.contains(target) ||
         popoverRef.current?.contains(target) ||
+        backdropRef.current?.contains(target) ||
         anchorEl?.contains(target)
       ) {
         return;
@@ -420,7 +424,7 @@ export function ModelPicker({
         '.v3-model-rail',
         '.v3-model-popover-body',
       ],
-      horizontalScrollSelectors: ['.v3-model-rail'],
+      horizontalScrollSelectors: ['.v3-model-channel-tabs', '.v3-model-engine-tabs'],
     });
     const detachBackdrop = backdropEl ? attachBackdropTouchLock(backdropEl) : undefined;
     return () => {
@@ -684,7 +688,7 @@ export function ModelPicker({
     const effort = resolveEffortFor(modelId);
 
     // Shift+Click multi-select in `new` mode
-    if (composerMode === 'new' && shiftKey && !disableMultiSelect) {
+    if (composerMode === 'new' && shiftKey && !disableMultiSelect && onChangeParallelChoices) {
       const baseList: ParallelModelChoice[] =
         parallelChoices.length > 0
           ? parallelChoices
@@ -734,7 +738,7 @@ export function ModelPicker({
 
     // Standard single selection
     if (parallelChoices.length > 0) {
-      onChangeParallelChoices([]);
+      onChangeParallelChoices?.([]);
     }
     emitSelect(browsedHarness, modelId, effort, browsedChannelId);
     closePicker(true);
@@ -742,7 +746,7 @@ export function ModelPicker({
 
   function handlePickBackup(backup: BackupCandidate) {
     if (parallelChoices.length > 0) {
-      onChangeParallelChoices([]);
+      onChangeParallelChoices?.([]);
     }
     emitSelect(backup.harness, backup.model, backup.effort, backup.channelId ?? null);
     closePicker(true);
@@ -1031,7 +1035,7 @@ export function ModelPicker({
       ref={popoverRef}
       className={`v3-model-popover ${isMobileSheet ? 'is-mobile-sheet' : ''}${desktopPos ? ' is-fixed-clamped' : ''}`}
       role="dialog"
-      aria-modal={isMobileSheet || undefined}
+      aria-modal={isMobileSheet || withinModal || undefined}
       aria-label="执行器与模型选择器"
       data-layout="tabs"
       onKeyDown={handlePopoverKeyDown}
@@ -1157,129 +1161,129 @@ export function ModelPicker({
             aria-orientation="horizontal"
             aria-label="选择执行器或模型渠道"
           >
-            {availableHarnesses.map((h) => {
-              const countInMulti = isMulti
-                ? parallelChoices.filter((c) => !c.channelId && c.harness === h).length
-                : 0;
-              const isSelectedRail = browsedTarget.kind === 'builtin' && browsedTarget.harness === h;
-              const qMeta = getHarnessQuotaMeta(h);
-              const cliInfo = activeHost?.clis?.find((c) => c.kind === h);
-              const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
-              return (
-                <button
-                  key={h}
-                  type="button"
-                  role="tab"
-                  aria-selected={isSelectedRail}
-                  tabIndex={isSelectedRail ? 0 : -1}
-                  className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
-                  onClick={() => setBrowsedTarget({ kind: 'builtin', harness: h })}
-                >
-                  {!isMobileSheet && <V5HarnessBadge harness={h} size="xs" />}
-                  <span className="v3-model-rail-name">{HARNESS_SHORT[h]}</span>
-                  <span className="v3-model-rail-tags">
+            <div className="v3-model-engine-tabs" role="presentation">
+              {availableHarnesses.map((h) => {
+                const countInMulti = isMulti
+                  ? parallelChoices.filter((c) => !c.channelId && c.harness === h).length
+                  : 0;
+                const isSelectedRail = browsedTarget.kind === 'builtin' && browsedTarget.harness === h;
+                const quota = getHarnessQuotaMeta(h);
+                const notInstalled = activeHost?.clis?.find((cli) => cli.kind === h)?.installed === false;
+                const status = notInstalled
+                  ? 'missing'
+                  : quota?.exhausted
+                    ? 'exhausted'
+                    : quota?.warning
+                      ? 'warning'
+                      : undefined;
+                const quotaText = quota && (quota.exhausted || quota.remainingPct !== null)
+                  ? `${quota.windowLabel}：${quota.exhausted ? '已耗尽' : formatQuotaRemainingWithUsed(quota)}${quota.resetText ? ` · ${quota.resetText} 后重置` : ''}`
+                  : undefined;
+                const description = [
+                  notInstalled ? '未安装' : quotaText,
+                  countInMulti > 0 ? `已选 ${countInMulti} 个模型` : undefined,
+                ].filter(Boolean).join(' · ');
+                return (
+                  <button
+                    key={h}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelectedRail}
+                    aria-description={description || undefined}
+                    title={description || undefined}
+                    tabIndex={isSelectedRail ? 0 : -1}
+                    data-status={status}
+                    className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
+                    onClick={() => setBrowsedTarget({ kind: 'builtin', harness: h })}
+                  >
+                    {!isMobileSheet && <V5HarnessBadge harness={h} size="xs" />}
+                    <span className="v3-model-rail-name">{HARNESS_SHORT[h]}</span>
                     {countInMulti > 0 && (
-                      <span className="v3-model-rail-badge mono">{countInMulti}</span>
+                      <span className="v3-model-rail-badge mono" aria-hidden="true">{countInMulti}</span>
                     )}
-                    {notInstalled ? (
-                      <span className="v3-model-quota-tag muted">未安装</span>
-                    ) : qMeta && (qMeta.exhausted || qMeta.remainingPct !== null) ? (
-                      <span
-                        className={`v3-model-quota-tag mono ${qMeta.exhausted ? 'danger' : qMeta.warning ? 'warn' : ''}`}
-                        title={
-                          qMeta.exhausted
-                            ? `${qMeta.windowLabel}：已耗尽${qMeta.resetText ? ` · ${qMeta.resetText} 后重置` : ''}`
-                            : `${qMeta.windowLabel}：剩余 ${qMeta.remainingPct}%（已用 ${qMeta.usedPct}%）${qMeta.resetText ? ` · ${qMeta.resetText} 后重置` : ''}`
-                        }
-                      >
-                        {qMeta.shortBadgeText}
-                      </span>
-                    ) : null}
-                  </span>
-                </button>
-              );
-            })}
-
+                  </button>
+                );
+              })}
+            </div>
             {enabledChannels.length > 0 && (
-              <>
-                <div className="v3-model-rail-divider" aria-hidden="true">
-                  自定义渠道
-                </div>
-                {enabledChannels.map((ch) => {
-                  const countInMulti = isMulti
-                    ? parallelChoices.filter((c) => c.channelId === ch.id).length
-                    : 0;
-                  const isSelectedRail =
-                    browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id;
-                  const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
-                  const chFactoryPools =
-                    ch.wireProtocol === 'factory_subscription'
-                      ? extractFactoryDualPools(chQuota?.quota ?? null, ch)
-                      : null;
-                  const budgetPct = ch.usageSummary?.budgetUsedPercent ?? null;
-                  const isExhausted = chFactoryPools
-                    ? chFactoryPools.standard.exhausted && chFactoryPools.core.exhausted
-                    : Boolean(chQuota?.exhausted) || ch.usageSummary?.status === 'exhausted';
-                  const isWarn =
-                    !isExhausted &&
-                    (chFactoryPools
-                      ? chFactoryPools.standard.exhausted ||
-                        chFactoryPools.standard.warning ||
-                        chFactoryPools.core.warning
-                      : Boolean(chQuota?.warning) || ch.usageSummary?.status === 'warning');
-                  const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
-                  const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
+              <div className="v3-model-channels" role="presentation">
+                <span className="v3-model-channel-caption" aria-hidden="true">渠道</span>
+                <div className="v3-model-channel-tabs" role="presentation">
+                  {enabledChannels.map((ch) => {
+                    const countInMulti = isMulti
+                      ? parallelChoices.filter((c) => c.channelId === ch.id).length
+                      : 0;
+                    const isSelectedRail =
+                      browsedTarget.kind === 'channel' && browsedTarget.channelId === ch.id;
+                    const chQuota = selectChannelQuotaDisplay(quotas, ch.id, activeHost?.id);
+                    const chFactoryPools =
+                      ch.wireProtocol === 'factory_subscription'
+                        ? extractFactoryDualPools(chQuota?.quota ?? null, ch)
+                        : null;
+                    const budgetPct = ch.usageSummary?.budgetUsedPercent ?? null;
+                    const isExhausted = chFactoryPools
+                      ? chFactoryPools.standard.exhausted && chFactoryPools.core.exhausted
+                      : Boolean(chQuota?.exhausted) || ch.usageSummary?.status === 'exhausted';
+                    const isWarn =
+                      !isExhausted &&
+                      (chFactoryPools
+                        ? chFactoryPools.standard.exhausted ||
+                          chFactoryPools.standard.warning ||
+                          chFactoryPools.core.warning
+                        : Boolean(chQuota?.warning) || ch.usageSummary?.status === 'warning');
+                    const cliInfo = activeHost?.clis?.find((c) => c.kind === ch.carrierHarness);
+                    const notInstalled = Boolean(cliInfo && cliInfo.installed === false);
 
-                  return (
-                    <button
-                      key={`ch:${ch.id}`}
-                      type="button"
-                      role="tab"
-                      aria-selected={isSelectedRail}
-                      tabIndex={isSelectedRail ? 0 : -1}
-                      title={
-                        chFactoryPools
-                          ? `${ch.name} · Standard 剩余 ${chFactoryPools.standard.effectiveRemainingPct}% · Droid Core 剩余 ${chFactoryPools.core.effectiveRemainingPct}%`
-                          : `${ch.name} · 承载 CLI: ${HARNESS_SHORT[ch.carrierHarness]} · ${ch.baseUrl}`
-                      }
-                      className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
-                      onClick={() => setBrowsedTarget({ kind: 'channel', channelId: ch.id })}
-                    >
-                      <span className="v3-model-rail-name" title={ch.name}>{ch.name}</span>
-                      <span className="v3-model-rail-tags">
-                        {countInMulti > 0 && (
-                          <span className="v3-model-rail-badge mono">{countInMulti}</span>
-                        )}
-                        {notInstalled ? (
-                          <span className="v3-model-quota-tag muted">未安装</span>
-                        ) : isExhausted ? (
-                          <span className="v3-model-quota-tag mono danger">已耗尽</span>
-                        ) : chFactoryPools ? (
-                          chFactoryPools.standard.exhausted ? (
-                            <span className="v3-model-quota-tag mono warn">
-                              Core {chFactoryPools.core.effectiveRemainingPct}%
+                    return (
+                      <button
+                        key={`ch:${ch.id}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelectedRail}
+                        tabIndex={isSelectedRail ? 0 : -1}
+                        title={
+                          chFactoryPools
+                            ? `${ch.name} · Standard 剩余 ${chFactoryPools.standard.effectiveRemainingPct}% · Droid Core 剩余 ${chFactoryPools.core.effectiveRemainingPct}%`
+                            : `${ch.name} · 承载 CLI: ${HARNESS_SHORT[ch.carrierHarness]} · ${ch.baseUrl}`
+                        }
+                        className={`v3-model-rail-btn ${isSelectedRail ? 'active' : ''} ${notInstalled ? 'is-missing' : ''}`}
+                        onClick={() => setBrowsedTarget({ kind: 'channel', channelId: ch.id })}
+                      >
+                        <span className="v3-model-rail-name" title={ch.name}>{ch.name}</span>
+                        <span className="v3-model-rail-tags">
+                          {countInMulti > 0 && (
+                            <span className="v3-model-rail-badge mono">{countInMulti}</span>
+                          )}
+                          {notInstalled ? (
+                            <span className="v3-model-quota-tag muted">未安装</span>
+                          ) : isExhausted ? (
+                            <span className="v3-model-quota-tag mono danger">已耗尽</span>
+                          ) : chFactoryPools ? (
+                            chFactoryPools.standard.exhausted ? (
+                              <span className="v3-model-quota-tag mono warn">
+                                Core {chFactoryPools.core.effectiveRemainingPct}%
+                              </span>
+                            ) : (
+                              <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
+                                剩余 {chFactoryPools.standard.effectiveRemainingPct}%
+                              </span>
+                            )
+                          ) : budgetPct !== null ? (
+                            <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
+                              {Math.max(0, Math.round(100 - budgetPct))}%
                             </span>
                           ) : (
-                            <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
-                              剩余 {chFactoryPools.standard.effectiveRemainingPct}%
+                            <span className="v3-model-rail-carrier-tag mono">
+                              {HARNESS_SHORT[ch.carrierHarness]}
                             </span>
-                          )
-                        ) : budgetPct !== null ? (
-                          <span className={`v3-model-quota-tag mono ${isWarn ? 'warn' : ''}`}>
-                            {Math.max(0, Math.round(100 - budgetPct))}%
-                          </span>
-                        ) : (
-                          <span className="v3-model-rail-carrier-tag mono">
-                            {HARNESS_SHORT[ch.carrierHarness]}
-                          </span>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </>
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             )}
-
           </div>
           {!isMobileSheet && channelSettings}
         </div>
@@ -1485,6 +1489,10 @@ export function ModelPicker({
                   );
                 })}
                 {backupActionRow}
+              </div>
+            ) : activeHost?.clis?.find((cli) => cli.kind === browsedHarness)?.installed === false ? (
+              <div className="v3-model-quota-strip muted" role="status">
+                {HARNESS_SHORT[browsedHarness]} 未安装 · {activeHost.name}
               </div>
             ) : (
               browsedQuota &&
@@ -1718,47 +1726,49 @@ export function ModelPicker({
             </div>
           )}
 
-          <div className="v3-model-footer">
-            <span className="v3-model-footer-hint">
-              {composerMode !== 'new' && <SwapIcon size={15} />}
-              {composerMode === 'new'
-                ? isMobileSheet
-                  ? touchMultiMode
-                    ? '多选模式：点击模型可勾选并行创建'
-                    : '点击右侧「多选」可并行创建多模型会话'
-                  : 'Shift+点击可多选并行创建独立 Worktree 会话'
-                : effectiveHarness === 'droid' &&
-                    browsedHarness === 'droid' &&
-                    (!browsedChannel || browsedIsFactorySub) &&
-                    (!activeChannel || activeChannel.wireProtocol === 'factory_subscription')
-                  ? '同机 Droid 多账号共享本地会话，切换将免 Handoff 原线程无损续接'
-                  : '跨引擎切换时将自动交接上下文'}
-            </span>
-            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-              {composerMode === 'new' && isMobileSheet && (
-                <button
-                  type="button"
-                  className={`cc-mini-btn ${touchMultiMode ? 'active' : ''}`}
-                  aria-pressed={touchMultiMode}
-                  onClick={() => setTouchMultiMode((v) => !v)}
-                >
-                  {touchMultiMode ? '完成多选' : '多选'}
-                </button>
-              )}
-              {isMulti && (
-                <button
-                  type="button"
-                  className="cc-mini-btn"
-                  onClick={() => {
-                    onChangeParallelChoices([]);
-                    setTouchMultiMode(false);
-                  }}
-                >
-                  清空多选
-                </button>
-              )}
+          {(composerMode !== 'new' || !disableMultiSelect || isMulti) && (
+            <div className="v3-model-footer">
+              <span className="v3-model-footer-hint">
+                {composerMode !== 'new' && <SwapIcon size={15} />}
+                {composerMode === 'new'
+                  ? isMobileSheet
+                    ? touchMultiMode
+                      ? '多选模式：点击模型可勾选并行创建'
+                      : '点击右侧「多选」可并行创建多模型会话'
+                    : 'Shift+点击可多选并行创建独立 Worktree 会话'
+                  : effectiveHarness === 'droid' &&
+                      browsedHarness === 'droid' &&
+                      (!browsedChannel || browsedIsFactorySub) &&
+                      (!activeChannel || activeChannel.wireProtocol === 'factory_subscription')
+                    ? '同机 Droid 多账号共享本地会话，切换将免 Handoff 原线程无损续接'
+                    : '跨引擎切换时将自动交接上下文'}
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                {composerMode === 'new' && isMobileSheet && !disableMultiSelect && onChangeParallelChoices && (
+                  <button
+                    type="button"
+                    className={`cc-mini-btn ${touchMultiMode ? 'active' : ''}`}
+                    aria-pressed={touchMultiMode}
+                    onClick={() => setTouchMultiMode((v) => !v)}
+                  >
+                    {touchMultiMode ? '完成多选' : '多选'}
+                  </button>
+                )}
+                {isMulti && (
+                  <button
+                    type="button"
+                    className="cc-mini-btn"
+                    onClick={() => {
+                      onChangeParallelChoices?.([]);
+                      setTouchMultiMode(false);
+                    }}
+                  >
+                    清空多选
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>
@@ -1779,10 +1789,12 @@ export function ModelPicker({
             ? `已多选 ${parallelChoices.length} 个模型`
             : `${activeChannel ? `${activeChannel.name} (${HARNESS_SHORT[effectiveHarness]})` : HARNESS_SHORT[effectiveHarness]} · ${effectiveModel} · 推理 ${effectiveEffort}`
         }
-        data-kbd="⌘⇧M"
+        data-kbd={withinModal ? undefined : '⌘⇧M'}
         onClick={() => onOpenChange(!open)}
       >
-        <V5HarnessBadge harness={effectiveHarness} size="xs" />
+        <span className="v3-model-trigger-mark" aria-hidden="true">
+          <HarnessGlyph harness={effectiveHarness} size={17} />
+        </span>
         <span className="v3-model-trigger-text">{triggerLabel}</span>
         {effectiveEffort && !isMulti && (
           <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
@@ -1793,12 +1805,12 @@ export function ModelPicker({
       </button>
 
       {open &&
-        (isMobileSheet && typeof document !== 'undefined'
+        ((isMobileSheet || withinModal) && typeof document !== 'undefined'
           ? createPortal(
               <>
                 <div
                   ref={backdropRef}
-                  className="v3-model-sheet-backdrop is-child-sheet"
+                  className={`v3-model-sheet-backdrop is-child-sheet${isMobileSheet ? '' : ' is-anchored-picker'}`}
                   aria-hidden="true"
                   onClick={() => closePicker(true)}
                 />

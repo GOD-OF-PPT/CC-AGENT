@@ -230,9 +230,9 @@ export function SelfOptProjectLearnings({
     <Card
       title={`${currentProjectName} 平台自优化规范与专属诊断技能库 (${activeLearnings.length})`}
     >
-      <div className="cc-so-stack">
+      <div className="cc-so-stack cc-so-learnings">
         <div className="cc-so-flex-between">
-          <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+          <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
             沉淀于仓库自身的工程规范（<code className="mono">AGENTS.md / .agents/rules/</code>，同步 CLAUDE/GEMINI）与专属诊断技能
           </span>
           <div className="cc-so-flex-wrap">
@@ -297,7 +297,7 @@ export function SelfOptProjectLearnings({
         {proposedCount > 0 && (
           <div className="cc-so-triage-banner is-amber" data-testid="project-learnings-triage-banner">
             <div className="cc-so-flex-between">
-              <span style={{ fontSize: 12, color: 'var(--ink)' }}>
+              <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
                 有 <strong>{proposedCount}</strong> 条项目规范提案等待审批（L5 后台巡检默认只提议，经确认后写入仓库）。
               </span>
               <div className="cc-so-flex-wrap">
@@ -394,7 +394,7 @@ export function SelfOptProjectLearnings({
 
             {selectedAllIds.length > 0 && (
               <div className="cc-so-batch-actions">
-                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+                <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                   已选 {selectedAllIds.length} 条
                   {hiddenSelectedCount > 0 ? `（含其他筛选 ${hiddenSelectedCount} 条）` : ''}
                 </span>
@@ -573,7 +573,7 @@ export function SelfOptProjectLearnings({
                   </div>
 
                   {Array.isArray(item.evidence) && item.evidence.length > 0 && (
-                    <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                    <details style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
                       <summary style={{ cursor: 'pointer' }}>
                         关联实证摘录 ({item.evidence.length} 条真实历史操作弧)
                       </summary>
@@ -587,7 +587,7 @@ export function SelfOptProjectLearnings({
                               borderRadius: 6,
                               background: 'var(--raised)',
                               border: '1px solid var(--hair)',
-                              fontSize: 11.5,
+                              fontSize: 'var(--fs-num)',
                             }}
                           >
                             <span style={{ color: 'var(--quiet)', marginRight: 6 }}>
@@ -602,7 +602,7 @@ export function SelfOptProjectLearnings({
                   )}
 
                   {item.contentMarkdown && (
-                    <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                    <details style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
                       <summary style={{ cursor: 'pointer' }}>
                         {truncated ? '展开查看完整沉淀正文' : '查看沉淀正文'}
                       </summary>
@@ -617,7 +617,7 @@ export function SelfOptProjectLearnings({
                           overflowX: 'auto',
                           whiteSpace: 'pre-wrap',
                           overflowWrap: 'anywhere',
-                          fontSize: 11,
+                          fontSize: 'var(--fs-meta)',
                         }}
                       >
                         {item.contentMarkdown}

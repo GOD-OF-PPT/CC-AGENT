@@ -136,6 +136,16 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     const cs = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
 
+    // Adjacent panels can overlap without contributing to page-level horizontal scroll.
+    if (el.hasAttribute('data-visual-overflow-boundary') &&
+        el.scrollWidth > el.clientWidth + 2 && overflowElements.length < 15) {
+      overflowElements.push({
+        el: describeEl(el),
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      });
+    }
+
     // Primary CTA count
     if (
       (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') &&

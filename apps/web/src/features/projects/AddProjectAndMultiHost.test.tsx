@@ -657,23 +657,23 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
       await Promise.resolve();
     });
 
-    // Single mode starts at the form default, and the form can be switched to full_auto.
+    // Single mode starts at the form default, and the form can be switched to full_auto via LocalPermissionPicker.
     const permTrigger = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="选择权限档位"]',
+      'button[aria-label^="本地权限："]',
     )!;
     expect(permTrigger).toBeTruthy();
     await act(async () => {
       permTrigger.click();
     });
     const fullAutoOpt = Array.from(
-      document.body.querySelectorAll<HTMLElement>('.cc-studio-select-opt'),
+      document.body.querySelectorAll<HTMLElement>('button[role="radio"]'),
     ).find((el) => el.textContent?.includes('极速'));
     expect(fullAutoOpt).toBeTruthy();
     await act(async () => {
       fullAutoOpt!.click();
     });
     expect(
-      container.querySelector<HTMLButtonElement>('button[aria-label="选择权限档位"]')!.textContent,
+      container.querySelector<HTMLButtonElement>('button[aria-label^="本地权限："]')!.textContent,
     ).toContain('极速');
 
     const teamBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
@@ -689,7 +689,7 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
       '团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。',
     );
     const teamPermTrigger = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="选择权限档位"]',
+      'button[aria-label^="本地权限："]',
     )!;
     expect(teamPermTrigger.disabled).toBe(true);
     expect(teamPermTrigger.textContent).toContain('只读');
@@ -870,14 +870,18 @@ describe('AddProjectModal & Multi-Host Target Selection', () => {
     });
     expect(onOpenAddProject).toHaveBeenCalledWith('hst_mac');
 
-    // Select Antigravity harness & verify WIN_HOST shows missing CLI badge while MAC_HOST submits cleanly
-    const agyPill = Array.from(container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Antigravity',
-    );
-    expect(agyPill).toBeTruthy();
-    await act(async () => {
-      agyPill!.click();
-    });
+    // Browse the Antigravity catalog, then confirm a model from the same picker used in a session.
+    const modelTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="切换执行器与模型"]')!;
+    await act(async () => modelTrigger.click());
+    const popup = document.querySelector('.v3-model-popover[data-layout=tabs]')!;
+    const agyTab = Array.from(popup.querySelectorAll<HTMLButtonElement>('[role=tab]'))
+      .find((button) => button.querySelector('.v3-model-rail-name')?.textContent === 'Antigravity')!;
+    await act(async () => agyTab.click());
+    expect(agyTab.getAttribute('aria-selected')).toBe('true');
+    const chosen = popup.querySelector<HTMLButtonElement>('[role=option]')!;
+    expect(chosen).toBeTruthy();
+    await act(async () => chosen.click());
+    expect(document.querySelector('.v3-model-popover')).toBeNull();
     expect(container.textContent).toContain('未装CLI');
     expect(container.textContent).toContain('ANTIGRAVITY');
 
