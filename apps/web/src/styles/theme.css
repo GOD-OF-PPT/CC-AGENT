@@ -4188,29 +4188,6 @@ a.cc-md-file-chip {
   cursor: default;
 }
 
-.v3-thread-actions {
-  margin-left: auto;
-  flex-basis: 100%;
-  justify-content: flex-end;
-  display: none;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 0 0;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .v3-thread-row:hover .v3-thread-actions {
-    display: inline-flex;
-  }
-  .v3-thread-row:focus-within .v3-thread-actions {
-    display: inline-flex;
-  }
-}
-
-.v3-thread-row.has-open-actions .v3-thread-actions {
-  display: inline-flex;
-}
-
 .v3-thread-action-btn {
   width: 20px;
   height: 20px;
@@ -10267,10 +10244,6 @@ html[data-kb-open='1'] .v3-goal-hud-drawer {
   font-size: 12px;
   font-family: inherit;
   outline: none;
-}
-
-.v3-thread-actions.open {
-  display: inline-flex;
 }
 
 .v3-thread-action-btn.active {
@@ -19731,11 +19704,6 @@ html[data-kb-open='1'] .cc-ide-composer {
   font-size: 11px;
 }
 
-/* Touch-only sidebar thread overflow trigger (hidden on desktop fine hover) */
-.v3-thread-touch-more-btn {
-  display: none;
-}
-
 /* Portaled Mobile Thread Action Sheet */
 .v3-mobile-sheet-backdrop {
   position: fixed;
@@ -21028,32 +20996,6 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
 
 /* Guarantee zero hover-reveal double-tap traps, 16px anti-zoom, 44px touch targets & tactile :active feedback on touch / coarse-pointer devices (incl. Pro Max landscape & iPad) */
 @media (hover: none), (pointer: coarse) {
-  .v3-thread-actions:not(.open) {
-    display: none !important;
-  }
-
-  .v3-thread-touch-more-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 44px;
-    height: 44px;
-    flex-shrink: 0;
-    margin: -6px -6px -6px 0;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--dim);
-    cursor: pointer;
-    touch-action: manipulation;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  .v3-thread-touch-more-btn:active {
-    background: var(--hover);
-    color: var(--ink);
-  }
-
   .v3-jump-mode-hint,
   .v3-kbd:not(.v3-trigger-glyph),
   .v3-kbd-only,
@@ -26806,23 +26748,6 @@ html[data-kb-open='1'] .v3-channel-form-footer {
 
 /* UX-04, UX-12, UX-14, UX-20, UX-23, UX-24: Mobile Ergonomics, Zero-Collision Composer & >=40-44px Touch Targets */
 @media (max-width: 768px) {
-  /* Make thread row more-actions button available on ALL mobile viewports */
-  .v3-thread-touch-more-btn {
-    display: inline-flex !important;
-    align-items: center;
-    justify-content: center;
-    width: 44px;
-    height: 44px;
-    flex-shrink: 0;
-    margin: -6px -6px -6px 0;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--dim);
-    cursor: pointer;
-    touch-action: manipulation;
-  }
-
   /* Mobile header actions retain a full touch target. */
   .v5-mob-icon-btn {
     width: 44px !important;
@@ -27375,7 +27300,6 @@ html[data-kb-open='1'] .cc-diff-footer-bar {
 .v3-rail-section-head:focus-visible,
 .v3-rail-batch-btn:focus-visible,
 .v3-thread-action-btn:focus-visible,
-.v3-thread-touch-more-btn:focus-visible,
 .v3-restart-chip:focus-visible,
 .v3-thread-children-toggle:focus-visible,
 .v4-sidebar-more-btn:focus-visible,
