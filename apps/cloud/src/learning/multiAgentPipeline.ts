@@ -47,6 +47,8 @@ export interface ScanReportFinding {
   filePaths: string[];
   evidence: string;
   description: string;
+  /** Set by Cloud when a cross-slice scan finding is linked to an already-claimed feedback record. */
+  linkedClaimedFindingId?: string;
 }
 
 export interface ScanReportArtifact {

@@ -430,6 +430,9 @@ export class ModelCatalogService {
     const nowIso = new Date().toISOString();
     const out: HarnessModelCatalog[] = [];
 
+    const probeAuthenticated = (cli: CLIProbeInfo | undefined): boolean | undefined =>
+      typeof cli?.credentialPresent === 'boolean' ? cli.credentialPresent : undefined;
+
     for (const harness of targets) {
       const cli = cliByKind.get(harness);
       const installed = Boolean(cli?.installed);
@@ -472,7 +475,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'codex',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: models.length > 0 ? 'local_cache' : 'local_config',
           defaultModel: cfgDefaults.model ?? models.find((m) => m.isDefault)?.id ?? models[0]?.id,
           defaultEffort: cfgDefaults.effort ?? models.find((m) => m.isDefault)?.defaultEffort ?? 'xhigh',
@@ -578,7 +581,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'claude',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: configuredDefault ?? models.find((m) => m.isDefault)?.id ?? 'opus',
           defaultEffort: 'high',
@@ -644,7 +647,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'droid',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: configuredDefault ?? builtinFallback[0].id,
           defaultEffort: configuredEffort ?? 'high',
@@ -655,7 +658,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'antigravity',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: 'gemini-4-neon',
           defaultEffort: 'high',
@@ -675,7 +678,7 @@ export class ModelCatalogService {
         out.push({
           harness: 'dsh',
           installed: true,
-          authenticated: Boolean(cli?.credentialPresent),
+          authenticated: probeAuthenticated(cli),
           source: 'local_config',
           defaultModel: 'deepseek-official/deepseek-v4-flash',
           defaultEffort: 'high',

@@ -159,6 +159,7 @@ export function AddProjectModal({
   // Discover tab state
   const [discoverBusy, setDiscoverBusy] = useState(false);
   const [discoverNotice, setDiscoverNotice] = useState<string | null>(null);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
 
   // GitHub clone tab state
   const [ghRepos, setGhRepos] = useState<GithubRepoItem[]>([]);
@@ -228,6 +229,7 @@ export function AddProjectModal({
     setBrowseError(null);
     setGhError(null);
     setDiscoverNotice(null);
+    setDiscoverError(null);
     setDiscardOpen(false);
     setDirFilter('');
     setNameTouched(false);
@@ -300,6 +302,7 @@ export function AddProjectModal({
     setNameInput(deriveProjectNameFromPath(selectedHost.cloneRoot ?? ''));
     setNameTouched(false);
     setDiscoverNotice(null);
+    setDiscoverError(null);
     if (selectedHost.online) {
       void loadDirectory(selectedHost.id);
     } else {
@@ -443,9 +446,16 @@ export function AddProjectModal({
     setDiscoverBusy(true);
     setError(null);
     setDiscoverNotice(null);
+    setDiscoverError(null);
     try {
       const res = await projectsApi.discover(targetHostId);
       if (discoverReqSeqRef.current !== reqSeq) return;
+      const resState = res as { ok?: boolean; error?: string; syncedHosts?: number };
+      if (resState.ok === false || (resState.syncedHosts ?? 1) < 1) {
+        throw new Error(
+          resState.error || `宿主机 ${targetHostName} 未返回扫描结果，可能当前离线或连接超时`,
+        );
+      }
       if (onWorkspaceDiscovered) {
         await onWorkspaceDiscovered();
       }
@@ -458,7 +468,11 @@ export function AddProjectModal({
       }
     } catch (err) {
       if (discoverReqSeqRef.current !== reqSeq) return;
-      setError(formatUiError(err, '扫描宿主机项目失败'));
+      const reason = formatUiError(err, '扫描宿主机项目失败').replace(/[。.！!]+$/, '');
+      setDiscoverNotice(null);
+      setDiscoverError(
+        `扫描失败：${reason}。请确认 ${targetHostName} 在线且连接正常后，点击「立即扫描 ${targetHostName}」重试。`,
+      );
     } finally {
       if (discoverReqSeqRef.current === reqSeq) {
         setDiscoverBusy(false);
@@ -597,6 +611,7 @@ export function AddProjectModal({
               onClick={() => {
                 setTab('browse');
                 setError(null);
+                setDiscoverError(null);
               }}
             >
               <FolderIcon size={13} />
@@ -610,6 +625,7 @@ export function AddProjectModal({
               onClick={() => {
                 setTab('discover');
                 setError(null);
+                setDiscoverError(null);
               }}
             >
               <ZapIcon size={13} />
@@ -623,6 +639,7 @@ export function AddProjectModal({
               onClick={() => {
                 setTab('github');
                 setError(null);
+                setDiscoverError(null);
               }}
             >
               <GlobeIcon size={13} />
@@ -897,6 +914,11 @@ export function AddProjectModal({
                 </Button>
               </div>
 
+              {discoverError && (
+                <div style={{ marginBottom: 10 }}>
+                  <Banner tone="error">{discoverError}</Banner>
+                </div>
+              )}
               {discoverNotice && <Banner tone="info">{discoverNotice}</Banner>}
 
               <div className="cc-ap-existing-section">

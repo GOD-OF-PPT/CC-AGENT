@@ -652,17 +652,28 @@ func (m *Manager) ResolveApproval(cmd protocol.ApprovalDecisionCommand) error {
 	if !ok {
 		return fmt.Errorf("session %s not active", cmd.SessionID)
 	}
+	// Ownership lookup and decision delivery must happen under the same lock:
+	// teardown/remote-resolution can otherwise fill the 1-slot channel after we
+	// release the lock and we would wrongly report resolved:true.
 	as.approvalMu.Lock()
+	defer as.approvalMu.Unlock()
+	as.stateMu.Lock()
+	closed := as.closed
+	as.stateMu.Unlock()
+	if closed {
+		return fmt.Errorf("session %s not active: approval decision conflict (session closed)", cmd.SessionID)
+	}
 	pa, found := as.approvals[cmd.RpcRequestId]
-	as.approvalMu.Unlock()
 	if !found {
-		return fmt.Errorf("approval request %s not pending", cmd.RpcRequestId)
+		return fmt.Errorf("approval request %s not pending: decision conflict (already resolved or session closed)", cmd.RpcRequestId)
 	}
 	select {
 	case pa.ch <- ApprovalResolution{Decision: cmd.Decision, Note: cmd.Note}:
+		delete(as.approvals, cmd.RpcRequestId)
+		return nil
 	default:
+		return fmt.Errorf("approval request %s not pending: decision conflict (channel already resolved or full)", cmd.RpcRequestId)
 	}
-	return nil
 }
 
 func (m *Manager) CloseSession(sessionID string) {

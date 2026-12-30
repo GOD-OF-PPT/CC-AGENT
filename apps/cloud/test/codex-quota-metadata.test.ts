@@ -1,8 +1,10 @@
 import { createWSFrame, type QuotaSnapshotItem, type WSFrame } from '@cc-agent/protocol';
 import { eq } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { evaluateSwitchPreflight } from '../src/context/preflight.js';
+import type { ContextService } from '../src/context/service.js';
 import { createDb, type DbHandle } from '../src/db/index.js';
-import { hosts, quotaStates } from '../src/db/schema.js';
+import { hosts, modelCatalogs, projects, quotaStates, tasks } from '../src/db/schema.js';
 import {
   codexRateLimitsToQuotaSnapshot,
   inspectTranscriptLiveState,
@@ -14,6 +16,26 @@ import {
   mergeQuotaDetailWithStickyMeta,
   QuotaService,
 } from '../src/quotas/routes.js';
+import type { SessionService } from '../src/sessions/service.js';
+import type { TaskService } from '../src/tasks/service.js';
+import { WorkflowEngine } from '../src/workflows/engine.js';
+
+function deferQueryAfter<T>(query: T, gate: Promise<unknown>): T {
+  return new Proxy(query as object, {
+    get(target, prop) {
+      if (prop === 'then') {
+        return (resolve: (value: unknown) => void, reject: (reason: unknown) => void) => {
+          gate.then(() => Promise.resolve(target)).then(resolve, reject);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      if (typeof value === 'function') {
+        return (...args: unknown[]) => deferQueryAfter(value.apply(target, args), gate);
+      }
+      return value;
+    },
+  }) as T;
+}
 
 describe('Codex quota account & reset-card metadata retention', () => {
   it('extracts credits and individual_limit from local Codex JSONL transcripts', () => {
@@ -581,6 +603,132 @@ describe('Codex account Free RPC admission', () => {
     });
   });
 
+  it('re-reads and merges whitelist provider_meta when a paid first report wins the insert race', async () => {
+    const paidSampledAt = new Date(now - 60_000).toISOString();
+    const paidSnapshot: QuotaSnapshotItem = {
+      ...paid,
+      detail: { ...(paid.detail as Record<string, unknown>), sampledAt: paidSampledAt },
+    };
+    const providerMeta: QuotaSnapshotItem = {
+      harness: 'codex',
+      modelKey: 'codex-account',
+      status: 'normal',
+      source: 'provider_meta',
+      detail: {
+        providerMode: 'custom',
+        accountMetaSampledAt: new Date(now).toISOString(),
+        sampledAt: new Date(now + 60_000).toISOString(),
+        customProvider: {
+          id: 'custom',
+          name: 'OpenAI',
+          baseUrlHost: 'https://aihub.seasungame.com',
+          wireApi: 'responses',
+        },
+        localChatgptAuth: {
+          email: 'personal-free@example.com',
+          planType: 'free',
+          accountType: 'chatgpt',
+        },
+      },
+    };
+    const originalInsert = handle.db.insert.bind(handle.db);
+    let paidReport: Promise<void> | undefined;
+    vi.spyOn(handle.db, 'insert').mockImplementation(((table: Parameters<typeof handle.db.insert>[0]) => {
+      const realInsert = originalInsert(table);
+      if (!paidReport && table === quotaStates) {
+        paidReport = report(paidSnapshot);
+        return deferQueryAfter(realInsert, paidReport);
+      }
+      return realInsert;
+    }) as typeof handle.db.insert);
+
+    await report(providerMeta);
+    expect(paidReport).toBeDefined();
+    await paidReport;
+
+    const saved = await row();
+    expect(saved).toMatchObject({
+      status: 'normal',
+      source: 'active_push',
+      usedPercent: 41,
+      resetAt: new Date(now + day),
+      detailJson: {
+        planType: 'plus',
+        sampledAt: paidSampledAt,
+        providerMode: 'custom',
+        accountMetaSampledAt: new Date(now).toISOString(),
+        customProvider: expect.objectContaining({
+          id: 'custom',
+          baseUrlHost: 'https://aihub.seasungame.com',
+        }),
+        localChatgptAuth: expect.objectContaining({ email: 'personal-free@example.com' }),
+      },
+    });
+    expect(saved?.detailJson.rpcMismatch).toBeUndefined();
+  });
+
+  it('preserves provider_meta when a paid first report conflicts with an earlier provider_meta insert', async () => {
+    const paidSampledAt = new Date(now - 60_000).toISOString();
+    const paidSnapshot: QuotaSnapshotItem = {
+      ...paid,
+      detail: { ...(paid.detail as Record<string, unknown>), sampledAt: paidSampledAt },
+    };
+    const providerMeta: QuotaSnapshotItem = {
+      harness: 'codex',
+      modelKey: 'codex-account',
+      status: 'normal',
+      source: 'provider_meta',
+      detail: {
+        providerMode: 'custom',
+        accountMetaSampledAt: new Date(now).toISOString(),
+        customProvider: {
+          id: 'custom',
+          name: 'OpenAI',
+          baseUrlHost: 'https://aihub.seasungame.com',
+          wireApi: 'responses',
+        },
+        localChatgptAuth: {
+          email: 'personal-free@example.com',
+          planType: 'free',
+          accountType: 'chatgpt',
+        },
+      },
+    };
+    const originalInsert = handle.db.insert.bind(handle.db);
+    let metaReport: Promise<void> | undefined;
+    vi.spyOn(handle.db, 'insert').mockImplementation(((table: Parameters<typeof handle.db.insert>[0]) => {
+      const realInsert = originalInsert(table);
+      if (!metaReport && table === quotaStates) {
+        metaReport = report(providerMeta);
+        return deferQueryAfter(realInsert, metaReport);
+      }
+      return realInsert;
+    }) as typeof handle.db.insert);
+
+    await report(paidSnapshot);
+    expect(metaReport).toBeDefined();
+    await metaReport;
+
+    const saved = await row();
+    expect(saved).toMatchObject({
+      status: 'normal',
+      source: 'active_push',
+      usedPercent: 41,
+      resetAt: new Date(now + day),
+      detailJson: {
+        planType: 'plus',
+        sampledAt: paidSampledAt,
+        providerMode: 'custom',
+        accountMetaSampledAt: new Date(now).toISOString(),
+        customProvider: expect.objectContaining({
+          id: 'custom',
+          baseUrlHost: 'https://aihub.seasungame.com',
+        }),
+        localChatgptAuth: expect.objectContaining({ email: 'personal-free@example.com' }),
+      },
+    });
+  });
+
   it('evaluates contradiction boundaries directly for normalized codex-account Free RPCs', () => {
     const detail = { planType: 'plus' };
     const freeDetail = { planType: 'free' };
@@ -599,5 +747,259 @@ describe('Codex account Free RPC admission', () => {
     expect(isContradictoryFreeCodexRpc('active_push', detail, at, free, freeDetail, at + day)).toBe(true);
     expect(isContradictoryFreeCodexRpc('active_rpc', { planType: 'plus', providerMode: 'custom' }, at - 2 * day, free, freeDetail, at)).toBe(true);
     expect(isContradictoryFreeCodexRpc('passive_event', detail, at, free, freeDetail, at, { status: 'normal', resetAt: null })).toBe(false);
+  });
+});
+
+describe('Switch preflight channel quota isolation', () => {
+  it('does not mark a native carrier harness exhausted or lower its remaining quota from channel: rows', async () => {
+    const dbHandle = await createDb('pglite://memory');
+    await dbHandle.ensureSchema();
+    try {
+      const hostId = 'host_preflight_channel_1';
+      await dbHandle.db.insert(hosts).values({
+        id: hostId,
+        name: 'PF-CH',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.4.21',
+        tokenHash: 'hash',
+        online: true,
+      });
+      await dbHandle.db.insert(modelCatalogs).values([
+        {
+          id: 'cat_pf_agy',
+          hostId,
+          harness: 'antigravity',
+          modelsJson: [{ id: 'gemini-4-neon', isDefault: true, defaultEffort: 'high' }],
+        },
+        {
+          id: 'cat_pf_claude',
+          hostId,
+          harness: 'claude',
+          modelsJson: [{ id: 'opus', isDefault: true, defaultEffort: 'high' }],
+        },
+        {
+          id: 'cat_pf_droid',
+          hostId,
+          harness: 'droid',
+          modelsJson: [{ id: 'claude-opus-5-5', isDefault: true, defaultEffort: 'high' }],
+        },
+      ]);
+      await dbHandle.db.insert(quotaStates).values([
+        {
+          id: 'q_pf_channel_exhausted',
+          hostId,
+          harness: 'antigravity',
+          modelKey: 'channel:ch_custom',
+          usedPercent: 100,
+          status: 'exhausted',
+          source: 'provider_meta',
+        },
+        {
+          id: 'q_pf_native_agy',
+          hostId,
+          harness: 'antigravity',
+          modelKey: 'gemini-models',
+          usedPercent: 10,
+          status: 'normal',
+          source: 'active_rpc',
+        },
+        {
+          id: 'q_pf_native_claude_exhausted',
+          hostId,
+          harness: 'claude',
+          modelKey: 'claude-account',
+          usedPercent: 100,
+          status: 'exhausted',
+          source: 'passive_event',
+        },
+        {
+          id: 'q_pf_droid_channel',
+          hostId,
+          harness: 'droid',
+          modelKey: 'channel:ch_other',
+          usedPercent: 5,
+          status: 'normal',
+          source: 'provider_meta',
+        },
+      ]);
+
+      const hub = {
+        isHostOnline: () => true,
+        hasHostCapability: () => true,
+        requestHost: async () => ({
+          hostId,
+          worktreePath: 'E:/repo',
+          mcpServers: [],
+          skills: [],
+          plugins: [],
+          ruleFiles: [],
+        }),
+      } as unknown as HostHub;
+
+      const res = await evaluateSwitchPreflight(dbHandle.db, hub, {
+        hostId,
+        worktreePath: 'E:/repo',
+        sourceHarness: 'codex',
+        targetHarness: 'codex',
+        events: [],
+        importedEvents: [],
+      });
+      const byHarness = new Map(res.recommendedAlternatives.map((alt) => [alt.harness, alt]));
+
+      expect(byHarness.get('antigravity')).toMatchObject({ model: 'gemini-4-neon', remainingPercent: 90 });
+      expect(byHarness.has('claude')).toBe(false);
+      expect(byHarness.get('droid')).toMatchObject({ remainingPercent: null });
+    } finally {
+      await dbHandle.close();
+    }
+  });
+});
+
+describe('Workflow passive 429 vs quota.report first-report concurrency', () => {
+  const hostId = 'wf-quota-host';
+  const taskId = 'task_wf_quota_1';
+  const now = Date.parse('2026-12-27T00:00:00Z');
+  const day = 24 * 60 * 60 * 1000;
+  const free: QuotaSnapshotItem = {
+    harness: 'codex',
+    modelKey: 'codex-account',
+    status: 'normal',
+    usedPercent: 7,
+    source: 'active_rpc',
+    resetAt: new Date(now + 2 * day).toISOString(),
+    detail: {
+      planType: 'free',
+      accountMetaSampledAt: new Date(now).toISOString(),
+      windowDurationMins: 10080,
+    },
+  };
+
+  let handle: DbHandle;
+  let receive: HostFrameHandler;
+  const report = (item: QuotaSnapshotItem) =>
+    receive(hostId, createWSFrame('quota.report', { items: [item] }));
+  const row = async () => {
+    const [saved] = await handle.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId));
+    return saved;
+  };
+  const makeEngine = () =>
+    new WorkflowEngine(
+      handle.db,
+      { onHostEvent() {}, broadcastToClients() {} } as unknown as HostHub,
+      {} as unknown as TaskService,
+      { onSoftBudgetExceeded() {} } as unknown as SessionService,
+      {} as unknown as ContextService,
+      { async notifyOwner() {} } as unknown as PushService,
+    );
+  const dispatchRateLimitEvent = (engine: WorkflowEngine) =>
+    (
+      engine as unknown as {
+        handleHostEvent: (hostId: string, env: unknown) => Promise<void>;
+      }
+    ).handleHostEvent(hostId, {
+      seq: 1,
+      hostId,
+      taskId,
+      eventType: 'rate_limit',
+      ts: new Date(now).toISOString(),
+      payload: { message: 'HTTP 429 Too Many Requests: quota exceeded', retryAfter: 3600 },
+    });
+
+  beforeAll(async () => {
+    handle = await createDb('pglite://memory');
+    await handle.ensureSchema();
+    await handle.db.insert(hosts).values({
+      id: hostId,
+      name: 'WF-HOST',
+      os: 'windows',
+      arch: 'amd64',
+      version: '0.4.21',
+      tokenHash: 'hash',
+      online: true,
+    });
+    await handle.db.insert(projects).values({
+      id: 'prj_wf_quota_1',
+      hostId,
+      name: 'wf-quota-demo',
+      repoPath: 'E:/wf-quota-demo',
+    });
+    await handle.db.insert(tasks).values({
+      id: taskId,
+      projectId: 'prj_wf_quota_1',
+      hostId,
+      title: 'Workflow quota task',
+      status: 'running',
+      harness: 'codex',
+      model: 'gpt-6.2-sol',
+    });
+    const hub = {
+      setHostFrameHandler(handler: HostFrameHandler) {
+        receive = handler;
+      },
+      broadcastToClients() {},
+    } as unknown as HostHub;
+    new QuotaService(handle.db, hub, { async notifyOwner() {} } as unknown as PushService);
+  });
+
+  beforeEach(async () => {
+    await handle.db.delete(quotaStates);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await handle.close();
+  });
+
+  it('re-reads and merges the Free first report when the workflow 429 insert conflicts', async () => {
+    const originalInsert = handle.db.insert.bind(handle.db);
+    let freeReport: Promise<void> | undefined;
+    vi.spyOn(handle.db, 'insert').mockImplementation(((table: Parameters<typeof handle.db.insert>[0]) => {
+      const realInsert = originalInsert(table);
+      if (!freeReport && table === quotaStates) {
+        freeReport = report(free);
+        return deferQueryAfter(realInsert, freeReport);
+      }
+      return realInsert;
+    }) as typeof handle.db.insert);
+
+    await dispatchRateLimitEvent(makeEngine());
+    expect(freeReport).toBeDefined();
+    await freeReport;
+
+    const saved = await row();
+    expect(saved).toMatchObject({
+      status: 'exhausted',
+      source: 'passive_event',
+      usedPercent: 100,
+      resetAt: new Date(now + 3_600_000),
+      detailJson: {
+        reason: 'HTTP 429 Too Many Requests: quota exceeded',
+        taskId,
+        planType: 'free',
+        accountMetaSampledAt: new Date(now).toISOString(),
+        sampledAt: new Date(now).toISOString(),
+        windowDurationMins: 10080,
+      },
+    });
+  });
+
+  it('propagates workflow quota write failures instead of swallowing them', async () => {
+    const originalInsert = handle.db.insert.bind(handle.db);
+    vi.spyOn(handle.db, 'insert').mockImplementation(((table: Parameters<typeof handle.db.insert>[0]) => {
+      if (table === quotaStates) {
+        throw new Error('quota write failed');
+      }
+      return originalInsert(table);
+    }) as typeof handle.db.insert);
+
+    await expect(dispatchRateLimitEvent(makeEngine())).rejects.toThrow('quota write failed');
+    expect(await row()).toBeUndefined();
   });
 });

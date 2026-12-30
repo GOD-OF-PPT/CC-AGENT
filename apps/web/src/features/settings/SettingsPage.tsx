@@ -28,6 +28,7 @@ import { ConfirmModal, useKeyedConfirmArm } from '../../components/ui/ConfirmArm
 import { copyTextToClipboard } from '../../lib/mobileTouch';
 import { formatUiError, formatWebAuthnUiError } from '../../lib/uiError';
 
+// Must stay in sync with HostVersion in host/cmd/cc-host/main.go (enforced by INV-6).
 const LATEST_HOST_VERSION = '0.4.35';
 
 function buildHostUpgradeCommand(h: Pick<HostItem, 'os' | 'arch'>, origin: string): string {

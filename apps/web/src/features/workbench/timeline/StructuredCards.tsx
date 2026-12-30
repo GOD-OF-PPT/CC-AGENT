@@ -296,14 +296,21 @@ function stripMarkdownLinksPlain(text: string): string {
 function parseResolvedNoteToAnswerMap(
   note?: string | null,
   questions?: readonly InteractiveQuestionItem[],
-): { summary: string | null; byIndex: Record<number, string> } {
+): { summary: string | null; byIndex: Record<number, string>; hasSecret: boolean } {
   const byIndex: Record<number, string> = {};
-  if (!note || !note.trim()) return { summary: null, byIndex };
+  if (!note || !note.trim()) return { summary: null, byIndex, hasSecret: false };
   const trimmed = note.trim();
   if (trimmed.startsWith('{')) {
     try {
       const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      let hasSecret = false;
       const rawSecrets = new Set<string>();
+      const secretIds = new Set<string>();
+      const isQuestionSecret = (q?: InteractiveQuestionItem | null) =>
+        Boolean(q && (q.isSecret === true || (q as unknown as Record<string, unknown>).is_secret === true));
+      const rememberSecretAnswer = (value: string) => {
+        if (value && value !== '••••••') rawSecrets.add(value);
+      };
       if (Array.isArray(obj.answersByIndex)) {
         for (const entry of obj.answersByIndex) {
           if (!entry || typeof entry !== 'object') continue;
@@ -312,14 +319,51 @@ function parseResolvedNoteToAnswerMap(
           const ansList = Array.isArray(e.answers)
             ? e.answers.map((x) => String(x ?? '').trim()).filter(Boolean)
             : [];
-          if (idx >= 0 && ansList.length > 0) {
-            const isSec = Boolean(e.isSecret || questions?.[idx]?.isSecret);
-            if (isSec) {
-              for (const rawAns of ansList) {
-                if (rawAns && rawAns !== '••••••') rawSecrets.add(rawAns);
-              }
-            }
-            byIndex[idx] = isSec ? '••••••' : ansList.join('、');
+          const entryId = typeof e.id === 'string' && e.id.trim() ? e.id.trim() : '';
+          const entryQuestion = typeof e.question === 'string' ? e.question.trim() : '';
+          const matchedIdx =
+            idx >= 0
+              ? idx
+              : questions
+                ? questions.findIndex(
+                    (q) =>
+                      (entryId && q.id === entryId) ||
+                      (entryQuestion && q.question === entryQuestion),
+                  )
+                : -1;
+          const isSec = Boolean(
+            e.isSecret === true ||
+              e.is_secret === true ||
+              (matchedIdx >= 0 && isQuestionSecret(questions?.[matchedIdx])),
+          );
+          if (isSec) {
+            hasSecret = true;
+            if (entryId) secretIds.add(entryId);
+            for (const rawAns of ansList) rememberSecretAnswer(rawAns);
+          }
+          if (matchedIdx >= 0 && ansList.length > 0) {
+            byIndex[matchedIdx] = isSec ? '••••••' : ansList.join('、');
+          }
+        }
+      }
+      if (obj.answersById && typeof obj.answersById === 'object' && !Array.isArray(obj.answersById)) {
+        for (const [k, v] of Object.entries(obj.answersById as Record<string, unknown>)) {
+          const rawVals = Array.isArray(v)
+            ? v.map((x) => String(x ?? '').trim()).filter(Boolean)
+            : [String(v ?? '').trim()].filter(Boolean);
+          const qIdx = questions
+            ? questions.findIndex((q) => q.id === k || q.question === k || q.header === k)
+            : -1;
+          const isSec =
+            secretIds.has(k) ||
+            (qIdx >= 0 && isQuestionSecret(questions?.[qIdx])) ||
+            rawVals.some((val) => rawSecrets.has(val));
+          if (isSec) {
+            hasSecret = true;
+            for (const rawAns of rawVals) rememberSecretAnswer(rawAns);
+          }
+          if (qIdx >= 0 && rawVals.length > 0 && byIndex[qIdx] === undefined) {
+            byIndex[qIdx] = isSec ? '••••••' : rawVals.join('、');
           }
         }
       }
@@ -327,15 +371,21 @@ function parseResolvedNoteToAnswerMap(
       if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
         for (const [k, v] of Object.entries(obj.answers as Record<string, unknown>)) {
           const rawVal = String(v ?? '').trim();
-          const qIdx =
-            questions?.findIndex(
-              (q) => q.question === k || q.id === k || q.header === k,
-            ) ?? -1;
-          const isSec = qIdx >= 0 && Boolean(questions?.[qIdx]?.isSecret);
-          if (isSec && rawVal && rawVal !== '••••••') {
-            rawSecrets.add(rawVal);
+          const qIdx = questions
+            ? questions.findIndex((q) => q.question === k || q.id === k || q.header === k)
+            : -1;
+          const isSec =
+            (qIdx >= 0 && isQuestionSecret(questions?.[qIdx])) || rawSecrets.has(rawVal);
+          if (isSec) {
+            hasSecret = true;
+            rememberSecretAnswer(rawVal);
           }
-          const safeVal = isSec ? '••••••' : rawVal;
+          let safeVal = isSec ? '••••••' : rawVal;
+          if (!isSec && rawSecrets.size > 0) {
+            for (const secret of rawSecrets) {
+              safeVal = safeVal.split(secret).join('••••••');
+            }
+          }
           if (qIdx >= 0 && byIndex[qIdx] === undefined && safeVal) {
             byIndex[qIdx] = safeVal;
           }
@@ -347,16 +397,17 @@ function parseResolvedNoteToAnswerMap(
         for (const secret of rawSecrets) {
           safeSummary = safeSummary.split(secret).join('••••••');
         }
-        return { summary: safeSummary, byIndex };
+        return { summary: safeSummary, byIndex, hasSecret };
       }
       if (answerLines.length > 0) {
-        return { summary: answerLines.join('\n'), byIndex };
+        return { summary: answerLines.join('\n'), byIndex, hasSecret };
       }
+      return { summary: null, byIndex, hasSecret };
     } catch {
       // fall through to plain text
     }
   }
-  return { summary: trimmed, byIndex };
+  return { summary: trimmed, byIndex, hasSecret: false };
 }
 
 export function TodoCard({ todos }: { todos: ToolTodoItem[] }) {
@@ -744,7 +795,7 @@ export function QuestionCard({
 
   const recommendedCount = Object.keys(recommendedByIdx).length;
 
-  const { resolvedSummary, answerByIndex } = useMemo(() => {
+  const { resolvedSummary, answerByIndex, noteHasSecret } = useMemo(() => {
     const fromNote = parseResolvedNoteToAnswerMap(resolvedNote, questions);
     const mergedByIndex: Record<number, string> = { ...localResolvedByIdx, ...fromNote.byIndex };
     if (resolvedAnswers && resolvedAnswers.length > 0) {
@@ -768,6 +819,7 @@ export function QuestionCard({
     return {
       resolvedSummary: fromNote.summary,
       answerByIndex: mergedByIndex,
+      noteHasSecret: fromNote.hasSecret,
     };
   }, [resolvedNote, resolvedAnswers, questions, localResolvedByIdx]);
 
@@ -863,7 +915,8 @@ export function QuestionCard({
                   className="cc-code-block"
                   style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
                 >
-                  {questions.some((q) => q.isSecret) && !resolvedSummary.includes('••••••')
+                  {(questions.some((q) => q.isSecret) || noteHasSecret) &&
+                  !resolvedSummary.includes('••••••')
                     ? '••••••'
                     : resolvedSummary}
                 </pre>

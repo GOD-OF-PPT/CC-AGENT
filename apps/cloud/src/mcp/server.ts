@@ -44,6 +44,7 @@ import {
   type CrossSessionMessageMeta,
   type HarnessThreadAnchor,
   type ModelChannelRow,
+  type ProjectRow,
   type SessionMessageRow,
   type TaskHandoffContractRow,
   type TaskPlanRow,
@@ -62,10 +63,12 @@ import { isSideChannelSessionRole, lookupHarnessAnchor, type SessionService } fr
 import { coalesceTaskEventsForWire, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
 import {
+  dedupeRoleBindings,
   isHarnessInstalledOnHost,
   resolveLiveHarnessModel,
   STANDARD_ROLES,
   TeamTemplateNotFoundError,
+  type RoleBinding,
   type StandardRole,
   type TeamService,
 } from '../teams/routes.js';
@@ -1368,8 +1371,16 @@ export class McpOrchestrationService {
         }
         const targetHost = allHosts.find((h) => h.id === resolvedHostId);
         if (resolvedHostId && !targetHost) throw new Error('RESOURCE_NOT_FOUND: Host not found');
-        if (resolvedHostId && this.deps.modelService) {
-          await this.deps.modelService.ensureOnlineHostsPopulated(resolvedHostId).catch(() => {});
+        const targetHostOnline = Boolean(targetHost && this.deps.hub.isHostOnline(targetHost.id));
+        let catalogRefreshError: string | null = null;
+        if (resolvedHostId && targetHostOnline && this.deps.modelService) {
+          try {
+            await this.deps.modelService.ensureOnlineHostsPopulated(resolvedHostId);
+          } catch (err) {
+            catalogRefreshError = redactSecrets(
+              err instanceof Error ? err.message : String(err ?? 'catalog refresh failed'),
+            ).slice(0, 400);
+          }
         }
 
         const tplId = typeof args.teamTemplateId === 'string' ? args.teamTemplateId : undefined;
@@ -1377,8 +1388,23 @@ export class McpOrchestrationService {
           this.readAgentCatalogs(targetHost, selfTask),
           this.deps.teamService.getTemplate(tplId),
         ]);
+        const dedupedTeam = tpl
+          ? dedupeRoleBindings((tpl.rolesJson ?? []) as RoleBinding[])
+          : null;
+        const staleRefresh = Boolean(catalogRefreshError);
+        const exposedSubscriptions = staleRefresh
+          ? subscriptions.map((s) => ({ ...s, available: false, stale: true }))
+          : subscriptions;
+        const exposedNativeCatalogs = staleRefresh
+          ? nativeCatalogs.map((c) => ({ ...c, available: false, stale: true }))
+          : nativeCatalogs;
+        const exposedCustomChannels = staleRefresh
+          ? enrichedCustomChannels.map((c) => ({ ...c, available: false, stale: true }))
+          : enrichedCustomChannels;
         return {
           hostId: resolvedHostId ?? null,
+          hostOnline: targetHostOnline,
+          ...(catalogRefreshError ? { catalogRefreshError } : {}),
           currentSession: selfTask
             ? {
                 taskId: selfTask.id,
@@ -1390,11 +1416,21 @@ export class McpOrchestrationService {
                 effort: selfTask.effort,
               }
             : null,
-          subscriptions,
-          nativeCatalogs,
+          subscriptions: exposedSubscriptions,
+          nativeCatalogs: exposedNativeCatalogs,
           harnesses: HARNESS_KINDS.filter((h) => h !== 'pty'),
-          customChannels: enrichedCustomChannels,
-          teamTemplate: tpl ? { id: tpl.id, name: tpl.name, roles: tpl.rolesJson } : null,
+          customChannels: exposedCustomChannels,
+          teamTemplate:
+            tpl && dedupedTeam
+              ? {
+                  id: tpl.id,
+                  name: tpl.name,
+                  roles: dedupedTeam.roles,
+                  ...(dedupedTeam.duplicateRoles.length > 0
+                    ? { duplicateRoles: dedupedTeam.duplicateRoles }
+                    : {}),
+                }
+              : null,
           quotas: quotas.map((q) => {
             const meta = extractSafeQuotaAccountMeta(q.detailJson);
             return {
@@ -1481,7 +1517,12 @@ export class McpOrchestrationService {
         let effortArg: string | undefined = explicitEffort || undefined;
         let permissionLevelArg: PermissionLevel | undefined;
 
-        if (callerTask?.permissionLevel === 'full_auto' && roleArg !== 'supervisor') {
+        if (
+          !teamTemplateIdArg &&
+          callerTask?.permissionLevel === 'full_auto' &&
+          roleArg !== 'supervisor' &&
+          roleArg !== 'reviewer'
+        ) {
           permissionLevelArg = 'full_auto';
         }
 
@@ -1557,6 +1598,17 @@ export class McpOrchestrationService {
         }
 
         this.assertHostOnline(targetHostId);
+        if (
+          harnessArg &&
+          !explicitModel &&
+          (channelRef.kind === 'channel' || channelRef.kind === 'native' || explicitHarness !== undefined)
+        ) {
+          await this.assertDispatchSubscriptionAvailable(
+            targetHostId,
+            harnessArg,
+            channelIdArg ?? null,
+          );
+        }
         const created = await this.deps.taskService.createTask({
           projectId,
           title,
@@ -2305,11 +2357,11 @@ export class McpOrchestrationService {
           );
         }
         const rawPolicy = typeof args.disposalPolicy === 'string' ? args.disposalPolicy.trim() : '';
-        const disposalPolicy: HandoffDisposalPolicy = (
+        const disposalPolicy: HandoffDisposalPolicy | undefined = (
           HANDOFF_DISPOSAL_POLICIES as readonly string[]
         ).includes(rawPolicy)
           ? (rawPolicy as HandoffDisposalPolicy)
-          : DEFAULT_HANDOFF_DISPOSAL_POLICY;
+          : undefined;
         const rawTrigger = typeof args.triggerMode === 'string' ? args.triggerMode.trim() : '';
         const triggerMode: 'immediate' | 'on_turn_settle' =
           rawTrigger === 'on_turn_settle' ? 'on_turn_settle' : 'immediate';
@@ -2342,7 +2394,7 @@ export class McpOrchestrationService {
           maxRounds:
             typeof args.maxRounds === 'number' && Number.isFinite(args.maxRounds)
               ? Math.max(1, Math.min(20, Math.floor(args.maxRounds)))
-              : DEFAULT_HANDOFF_MAX_ROUNDS,
+              : undefined,
           triggerMode,
           actor,
         });
@@ -2784,6 +2836,7 @@ export class McpOrchestrationService {
   private async readAgentCatalogs(targetHost: typeof hosts.$inferSelect | undefined, selfTask?: TaskRow) {
     const { db } = this.deps;
     const resolvedHostId = targetHost?.id;
+    const hostOnline = Boolean(targetHost && this.deps.hub.isHostOnline(targetHost.id));
     const [catalogRows, quotas, channels] = await Promise.all([
       resolvedHostId
         ? db.select().from(modelCatalogs).where(eq(modelCatalogs.hostId, resolvedHostId))
@@ -2864,13 +2917,17 @@ export class McpOrchestrationService {
         (q) => q.harness.toLowerCase() === harness && !q.modelKey.startsWith('channel:'),
       );
       const { quota, account } = summarizeQuotas(nativeQuotas);
+      const cliInstalled = cli ? cli.installed !== false : undefined;
       const installed = cat
-        ? Boolean(cat.installed)
+        ? Boolean(cat.installed) && (cliInstalled ?? true)
         : cli
-          ? cli.installed !== false
+          ? cliInstalled === true
           : nativeQuotas.length > 0;
-      const authenticated =
+      let authenticated =
         cat?.authenticated ?? cli?.credentialPresent ?? (nativeQuotas.length > 0 ? true : undefined);
+      if (cat?.authenticated === false || cli?.credentialPresent === false) {
+        authenticated = false;
+      }
       const models =
         cat && cat.models.length > 0
           ? cat.models
@@ -2892,13 +2949,22 @@ export class McpOrchestrationService {
       const isCurrentSubscription = Boolean(
         selfTask && !selfTask.channelId && selfTask.harness.toLowerCase() === harness,
       );
-      const available = installed && quota?.status !== 'exhausted';
+      const catalogSource = cat?.source ?? (installed ? 'host_probe' : 'not_installed');
+      const verifiedOnHost = !cat || cat.source !== 'cross_host_cache';
+      const available =
+        hostOnline &&
+        installed &&
+        authenticated !== false &&
+        quota?.status !== 'exhausted' &&
+        verifiedOnHost;
 
       nativeCatalogs.push({
         harness,
         installed,
         authenticated: authenticated ?? null,
-        source: cat?.source ?? (installed ? 'host_probe' : 'not_installed'),
+        source: catalogSource,
+        verifiedOnHost,
+        available,
         defaultModel,
         defaultEffort,
         models,
@@ -2915,6 +2981,9 @@ export class McpOrchestrationService {
           channelId: null,
           installed,
           authenticated: authenticated ?? null,
+          catalogSource,
+          verifiedOnHost,
+          online: hostOnline,
           available,
           isCurrentSubscription,
           defaultModel,
@@ -2934,8 +3003,12 @@ export class McpOrchestrationService {
       const isFactorySub = ch.wireProtocol === 'factory_subscription';
       const effectiveHarness = (isFactorySub ? 'droid' : ch.carrierHarness) as HarnessKind;
       let chModels: ChannelModelDef[] = Array.isArray(ch.modelsJson) ? ch.modelsJson : [];
+      let modelsVerifiedOnHost = true;
       if (isFactorySub && chModels.length === 0) {
         if (droidNativeModels.length > 0) {
+          if (catalogByHarness.get('droid')?.source === 'cross_host_cache') {
+            modelsVerifiedOnHost = false;
+          }
           chModels = droidNativeModels.map((m) => ({
             id: m.id,
             displayName: m.displayName,
@@ -2970,9 +3043,13 @@ export class McpOrchestrationService {
       const { quota, account } = summarizeQuotas(chQuotas);
       const carrierInstalled = targetHost
         ? isHarnessInstalledOnHost(targetHost.clisJson, effectiveHarness)
-        : true;
+        : false;
       const isCurrentSubscription = Boolean(selfTask && selfTask.channelId === ch.id);
-      const available = carrierInstalled && quota?.status !== 'exhausted';
+      const available =
+        hostOnline &&
+        carrierInstalled &&
+        quota?.status !== 'exhausted' &&
+        modelsVerifiedOnHost;
 
       enrichedCustomChannels.push({
         id: ch.id,
@@ -2983,6 +3060,8 @@ export class McpOrchestrationService {
         defaultModel,
         defaultEffort,
         models: chModels,
+        verifiedOnHost: modelsVerifiedOnHost,
+        online: hostOnline,
         available,
         isCurrentSubscription,
         ...(account ? { account } : {}),
@@ -2999,6 +3078,8 @@ export class McpOrchestrationService {
         wireProtocol: ch.wireProtocol,
         installed: carrierInstalled,
         authenticated: true,
+        verifiedOnHost: modelsVerifiedOnHost,
+        online: hostOnline,
         available,
         isCurrentSubscription,
         defaultModel,
@@ -3025,24 +3106,44 @@ export class McpOrchestrationService {
     const { subscriptions } = await this.readAgentCatalogs(host);
     const matches = subscriptions.filter((s) => s.models.some((entry) => entry.id === model));
     const native = matches.filter((s) => !s.channelId);
-    let selected: (typeof subscriptions)[number] | undefined;
+    let candidates: Array<(typeof subscriptions)[number]> = [];
     if (channel.kind === 'channel') {
       const canOverride = harness && channel.row.wireProtocol !== 'factory_subscription' &&
         SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness);
-      selected = matches.find((s) => s.channelId === channel.row.id && (!harness || s.harness === harness || canOverride));
+      candidates = matches.filter((s) => s.channelId === channel.row.id && (!harness || s.harness === harness || canOverride));
     } else if (channel.kind === 'native') {
       const target = channel.nativeHarness ?? harness ?? source?.harness ?? 'codex';
-      selected = native.find((s) => s.harness === target && (!harness || harness === target));
+      candidates = native.filter((s) => s.harness === target && (!harness || harness === target));
     } else if (harness) {
-      selected = matches.find((s) => s.harness === harness && s.channelId === source?.channelId)
-        ?? native.find((s) => s.harness === harness);
+      const exactChannel = matches.filter((s) => s.harness === harness && s.channelId === source?.channelId);
+      const nativeHarness = native.filter((s) => s.harness === harness);
+      candidates = exactChannel.length > 0 ? [...exactChannel, ...nativeHarness] : nativeHarness;
     } else {
-      const candidates = [...native, ...matches.filter((s) => s.channelId)];
-      selected = native.find((s) => s.available && s.harness === source?.harness)
-        ?? candidates.find((s) => s.available) ?? candidates[0];
+      const preferredNative = native.find((s) => s.available && s.harness === source?.harness);
+      if (preferredNative) {
+        candidates = [preferredNative];
+      } else {
+        candidates = [...native, ...matches.filter((s) => s.channelId)];
+      }
     }
+    const selected = candidates.find((s) => s.available) ?? candidates[0];
     if (!selected) {
       throw new Error('MODEL_NOT_FOUND: model ID is absent from the target subscription. Call list_agents.');
+    }
+    if (!selected.available || selected.verifiedOnHost === false) {
+      const reason =
+        selected.online === false
+          ? 'host offline'
+          : selected.installed === false
+            ? 'subscription not installed'
+            : selected.authenticated === false
+              ? 'subscription not authenticated'
+              : selected.verifiedOnHost === false
+                ? 'model catalog only cross-host cached, not verified on target host'
+                : 'quota exhausted or subscription unavailable';
+      throw new Error(
+        `SUBSCRIPTION_UNAVAILABLE: MODEL_NOT_FOUND: model "${model}" on ${String(selected.subscriptionId ?? selected.channelId ?? selected.harness)} is unavailable (${reason}). Call list_agents.`,
+      );
     }
     const entry = selected.models.find((m) => m.id === model)!;
     return {
@@ -3257,7 +3358,7 @@ export class McpOrchestrationService {
         Array.isArray(row.modelsJson) ? row.modelsJson : [],
         row.updatedAt,
       );
-      if (!cat.installed) continue;
+      if (!cat.installed || cat.authenticated === false || cat.source === 'cross_host_cache') continue;
       const matched = cat.models.find((m) => {
         const lid = m.id.trim().toLowerCase();
         if (lid === norm) return true;
@@ -3334,6 +3435,8 @@ export class McpOrchestrationService {
     for (const ch of channels) {
       const isFactorySub = ch.wireProtocol === 'factory_subscription';
       const carrierHarness = (isFactorySub ? 'droid' : ch.carrierHarness) as HarnessKind;
+      if (exhaustedChannels.has(ch.id)) continue;
+      if (hostRows[0] && !isHarnessInstalledOnHost(hostRows[0].clisJson, carrierHarness)) continue;
       let models: ChannelModelDef[] = Array.isArray(ch.modelsJson) ? ch.modelsJson : [];
       if (isFactorySub && models.length === 0 && this.deps.channelService) {
         models = await this.deps.channelService.resolveDroidCatalogModels().catch(() => []);
@@ -3371,6 +3474,61 @@ export class McpOrchestrationService {
     return null;
   }
 
+  private async assertDispatchSubscriptionAvailable(
+    hostId: string,
+    harness: HarnessKind,
+    channelId: string | null,
+  ): Promise<void> {
+    if (!channelId && harness === 'pty') return;
+    if (!this.deps.hub.isHostOnline(hostId)) {
+      throw new Error(`HOST_OFFLINE: host ${hostId} is offline; cannot dispatch`);
+    }
+    const [host] = await this.deps.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+    if (!host || host.revokedAt) throw new Error('RESOURCE_NOT_FOUND: Host not found');
+    const { subscriptions, nativeCatalogs } = await this.readAgentCatalogs(host);
+    if (channelId) {
+      const sub = subscriptions.find((s) => s.channelId === channelId);
+      if (!sub) {
+        throw new Error(
+          `SUBSCRIPTION_UNAVAILABLE: channel ${channelId} is unavailable on host ${hostId}. Call list_agents.`,
+        );
+      }
+      if (sub.available === false) {
+        throw new Error(
+          `SUBSCRIPTION_UNAVAILABLE: channel ${channelId} for harness ${harness} is unavailable on host ${hostId}. Call list_agents.`,
+        );
+      }
+      return;
+    }
+    const sub = subscriptions.find((s) => !s.channelId && s.harness === harness);
+    if (sub && sub.available === false) {
+      throw new Error(
+        `SUBSCRIPTION_UNAVAILABLE: native subscription ${harness} is unavailable on host ${hostId}. Call list_agents.`,
+      );
+    }
+    const cat = nativeCatalogs.find((c) => c.harness === harness);
+    if (
+      cat &&
+      (cat.installed === false || cat.verifiedOnHost === false || cat.authenticated === false)
+    ) {
+      throw new Error(
+        `SUBSCRIPTION_UNAVAILABLE: native subscription ${harness} is not installed, unverified, or unauthenticated on host ${hostId}. Call list_agents.`,
+      );
+    }
+    const clis = Array.isArray(host.clisJson) ? host.clisJson : [];
+    const cliEntry = clis.find(
+      (c) =>
+        c &&
+        typeof c === 'object' &&
+        String((c as { kind?: unknown }).kind ?? '').toLowerCase() === harness.toLowerCase(),
+    ) as { installed?: unknown; credentialPresent?: unknown } | undefined;
+    if (cliEntry && (cliEntry.installed === false || cliEntry.credentialPresent === false)) {
+      throw new Error(
+        `SUBSCRIPTION_UNAVAILABLE: native subscription ${harness} is not installed or not authenticated on host ${hostId}. Call list_agents.`,
+      );
+    }
+  }
+
   private async resolveChildExecutor(
     parent: TaskRow,
     role: StandardRole,
@@ -3399,12 +3557,19 @@ export class McpOrchestrationService {
       : await this.deps.teamService.resolveTemplateRole(parent.hostId, template, role);
     const sw = await this.isParentCrossHarnessSwitched(parent);
     const context = { originHarness: sw.originHarness, teamTemplateId: templateRef ? template?.id ?? null : null };
-    const inheritedFullAuto = parent.permissionLevel === 'full_auto' && role !== 'supervisor';
-    const defaultPerm: PermissionLevel = inheritedFullAuto
-      ? 'full_auto'
-      : role === 'reviewer' || role === 'supervisor'
-        ? 'read_only'
-        : (roleResolved?.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
+    const hasExplicitTemplate = Boolean(templateRef || archived?.id);
+    const inheritedFullAuto =
+      parent.permissionLevel === 'full_auto' && role !== 'supervisor' && role !== 'reviewer';
+    const defaultPerm: PermissionLevel = hasExplicitTemplate
+      ? (roleResolved?.permissionLevel ??
+          (role === 'reviewer' || role === 'supervisor'
+            ? 'read_only'
+            : ((parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree')))
+      : inheritedFullAuto
+        ? 'full_auto'
+        : role === 'reviewer' || role === 'supervisor'
+          ? 'read_only'
+          : (roleResolved?.permissionLevel ?? (parent.permissionLevel as PermissionLevel) ?? 'auto_in_worktree');
 
     const channelRef = await this.resolveChannelReference(explicit.channelId);
     const explicitHarness =
@@ -3427,6 +3592,9 @@ export class McpOrchestrationService {
         : explicitHarness && SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(explicitHarness)
           ? explicitHarness
           : channelRef.carrierHarness;
+      if (explicit.mcp) {
+        await this.assertDispatchSubscriptionAvailable(parent.hostId, chosenHarness, channelRef.row.id);
+      }
       const sameChannel = parent.channelId === channelRef.row.id;
       const chosenModel =
         explicitModel ||
@@ -3460,6 +3628,9 @@ export class McpOrchestrationService {
           explicitModel,
         );
         const inheritedChannelId = switchToNative ? null : (parent.channelId ?? null);
+        if (explicit.mcp) {
+          await this.assertDispatchSubscriptionAvailable(parent.hostId, targetHarness, inheritedChannelId);
+        }
         const reqModel = explicitModel || parent.model;
         const reqEffort = explicitEffort || parent.effort || 'high';
         const live =
@@ -3482,6 +3653,9 @@ export class McpOrchestrationService {
         };
       }
 
+      if (explicit.mcp) {
+        await this.assertDispatchSubscriptionAvailable(parent.hostId, targetHarness, null);
+      }
       const reqEffort =
         explicitEffort ||
         (roleResolved?.harness === targetHarness ? roleResolved.effort : '') ||
@@ -3537,6 +3711,9 @@ export class McpOrchestrationService {
     if (sw.switched) {
       const inheritedHarness = parent.harness as HarnessKind;
       const inheritedChannelId = parent.channelId ?? null;
+      if (explicit.mcp) {
+        await this.assertDispatchSubscriptionAvailable(parent.hostId, inheritedHarness, inheritedChannelId);
+      }
       const reqModel = explicitModel || parent.model;
       const reqEffort = explicitEffort || parent.effort || 'high';
       const live =
@@ -3559,12 +3736,19 @@ export class McpOrchestrationService {
       };
     }
 
+    if (explicit.mcp) {
+      await this.assertDispatchSubscriptionAvailable(
+        parent.hostId,
+        roleResolved.harness,
+        roleResolved.channelId,
+      );
+    }
     return {
       harness: roleResolved.harness,
       channelId: roleResolved.channelId,
       model: explicitModel || roleResolved.model,
       effort: explicitEffort || roleResolved.effort,
-      permissionLevel: inheritedFullAuto ? 'full_auto' : roleResolved.permissionLevel,
+      permissionLevel: defaultPerm,
       ...context,
     };
   }
@@ -3984,7 +4168,9 @@ export class McpOrchestrationService {
     const chosenPerm = resolved.permissionLevel;
     const effectiveMode: WorktreeMode = opts.cwd !== undefined ? 'main_dir' : (opts.worktreeMode ?? 'worktree');
 
-    // Create child task without auto-starting default session so we can attach multimodal design images if needed
+    // Create child task without auto-starting default session so we can attach multimodal design images if needed.
+    // The dispatch metadata survives queueing so drainConcurrencyQueue restores role prompts,
+    // design attachments, and inherited bridge capabilities.
     if (opts.mcp) this.assertHostOnline(proj.hostId);
     const child = await this.deps.taskService.createTask({
       projectId: parent.projectId,
@@ -4002,6 +4188,15 @@ export class McpOrchestrationService {
       role: opts.role,
       teamTemplateId: resolved.teamTemplateId,
       autoStart: false,
+      queueAutoStart: true,
+      sourceRefJson: {
+        subtaskDispatch: {
+          role: opts.role,
+          ...(opts.designArtifactId ? { designArtifactId: opts.designArtifactId } : {}),
+          ...(opts.stepNo !== undefined ? { stepNo: opts.stepNo } : {}),
+          ...(resolved.originHarness ? { originHarness: resolved.originHarness } : {}),
+        },
+      },
       actor: opts.actor,
     });
 
@@ -4010,18 +4205,63 @@ export class McpOrchestrationService {
       throw new Error('WORKSPACE_PATH_FORBIDDEN: missing worktree directory');
     }
 
+    let sessionId: string | null = null;
+    const attachmentBundle = await this.buildSubtaskAttachmentBundle(
+      parent,
+      opts.role,
+      opts.designArtifactId,
+    );
+    let attachedImagePath: string | null = attachmentBundle.attachedImagePath;
+    if (child.worktreePath && child.status !== 'queued') {
+      const started = await this.startSubtaskSession(child, proj, {
+        parent,
+        role: opts.role,
+        designArtifactId: opts.designArtifactId,
+        originHarness: resolved.originHarness,
+        attachmentBundle,
+      }).catch(async (err: unknown) => {
+        if (err instanceof Error && err.message.includes('WORKSPACE_PATH_FORBIDDEN')) {
+          await this.deps.taskService.rollbackRejectedSubtask(child.id);
+        }
+        throw err;
+      });
+      sessionId = started.sessionId;
+      attachedImagePath = started.attachedImagePath;
+    }
+
+    const [freshChild] = await db.select().from(tasks).where(eq(tasks.id, child.id)).limit(1);
+    return {
+      subtaskId: child.id,
+      parentTaskId: parent.id,
+      sessionId,
+      role: opts.role,
+      harness: chosenHarness,
+      channelId: chosenChannelId,
+      model: chosenModel,
+      effort: chosenEffort,
+      status: freshChild?.status ?? child.status,
+      branchName: freshChild?.branchName ?? child.branchName,
+      attachedImagePath,
+    };
+  }
+
+  private async buildSubtaskAttachmentBundle(
+    parent: TaskRow | undefined,
+    role: StandardRole,
+    designArtifactId?: string,
+  ): Promise<{ attachments?: AttachmentPayload[]; attachedImagePath: string | null }> {
+    const { db } = this.deps;
     let attachments: AttachmentPayload[] | undefined;
     let attachedImagePath: string | null = null;
-
-    if (opts.role === 'implementer' || opts.designArtifactId) {
+    if (parent && (role === 'implementer' || designArtifactId)) {
       const parentArts = await db
         .select()
         .from(artifacts)
         .where(and(eq(artifacts.taskId, parent.id), eq(artifacts.kind, 'image')))
         .orderBy(desc(artifacts.createdAt));
 
-      const chosenArt = opts.designArtifactId
-        ? parentArts.find((a) => a.id === opts.designArtifactId)
+      const chosenArt = designArtifactId
+        ? parentArts.find((a) => a.id === designArtifactId)
         : parentArts.find((a) => (a.metaJson as Record<string, unknown>)?.status === 'adopted');
 
       if (chosenArt && chosenArt.filePath) {
@@ -4049,63 +4289,105 @@ export class McpOrchestrationService {
         }
       }
     }
+    return { attachments, attachedImagePath };
+  }
 
-    let sessionId: string | null = null;
-    if (child.worktreePath && child.status !== 'queued') {
-      const inheritedBridge = await this.resolveInheritedBridgeCapabilities(
-        parent,
-        chosenHarness,
-        chosenChannelId,
-        child.worktreePath,
-        resolved.originHarness,
-      );
-      const workspaceHint =
-        effectiveMode === 'main_dir' ? `当前目录（${child.worktreePath}）` : '当前隔离 worktree';
-      const prompt = attachedImagePath
-        ? `[ROLE:${opts.role.toUpperCase()}] 请参照附带的设计稿图片（${attachedImagePath}）在${workspaceHint}中完成以下子任务：\n\n${opts.goal}`
-        : `[ROLE:${opts.role.toUpperCase()}] 请在${workspaceHint}中完成以下子任务：\n\n${opts.goal}`;
-
-      const ses = await this.deps.sessionService.startSessionForTask(child, proj, {
-        harness: chosenHarness,
-        channelId: chosenChannelId,
-        role: opts.role,
-        model: chosenModel,
-        effort: chosenEffort,
-        permissionLevel: chosenPerm,
-        initialPrompt: prompt,
-        attachments,
-        // Recording an image preview writes to the workspace. Wait for Host validation.
-        skipInitialUserEvent: Boolean(attachments),
-        bridgeMcpNames: inheritedBridge.bridgeMcpNames,
-        bridgeSkillSlugs: inheritedBridge.bridgeSkillSlugs,
-      }).catch(async (err: unknown) => {
-        if (err instanceof Error && err.message.includes('WORKSPACE_PATH_FORBIDDEN')) {
-          await this.deps.taskService.rollbackRejectedSubtask(child.id);
-        }
-        throw err;
-      });
-      sessionId = ses.id;
-      if (attachments) {
-        await this.deps.sessionService['recordUserMessageEvent'](
-          child.hostId, child.id, sessionId, prompt, attachments, { worktreePath: child.worktreePath },
-        );
-      }
+  private async startSubtaskSession(
+    task: TaskRow,
+    project: ProjectRow,
+    opts: {
+      parent?: TaskRow;
+      role: StandardRole;
+      designArtifactId?: string;
+      originHarness?: string | null;
+      attachmentBundle?: { attachments?: AttachmentPayload[]; attachedImagePath: string | null };
+    },
+  ): Promise<{ sessionId: string | null; attachedImagePath: string | null }> {
+    const { db } = this.deps;
+    if (!task.worktreePath?.trim()) {
+      return { sessionId: null, attachedImagePath: null };
     }
+    const parent =
+      opts.parent ??
+      (task.parentTaskId
+        ? (await db.select().from(tasks).where(eq(tasks.id, task.parentTaskId)).limit(1))[0]
+        : undefined);
+    const attachmentBundle =
+      opts.attachmentBundle ??
+      (await this.buildSubtaskAttachmentBundle(parent, opts.role, opts.designArtifactId));
+    const { attachments, attachedImagePath } = attachmentBundle;
 
-    const [freshChild] = await db.select().from(tasks).where(eq(tasks.id, child.id)).limit(1);
-    return {
-      subtaskId: child.id,
-      parentTaskId: parent.id,
-      sessionId,
+    const inheritedBridge = parent
+      ? await this.resolveInheritedBridgeCapabilities(
+          parent,
+          task.harness as HarnessKind,
+          task.channelId ?? null,
+          task.worktreePath,
+          opts.originHarness ?? null,
+        )
+      : {};
+    const workspaceHint =
+      task.mode === 'main_dir' ? `当前目录（${task.worktreePath}）` : '当前隔离 worktree';
+    const goal = task.description?.trim() || task.title;
+    const prompt = attachedImagePath
+      ? `[ROLE:${opts.role.toUpperCase()}] 请参照附带的设计稿图片（${attachedImagePath}）在${workspaceHint}中完成以下子任务：\n\n${goal}`
+      : `[ROLE:${opts.role.toUpperCase()}] 请在${workspaceHint}中完成以下子任务：\n\n${goal}`;
+
+    const ses = await this.deps.sessionService.startSessionForTask(task, project, {
+      harness: task.harness as HarnessKind,
+      channelId: task.channelId ?? null,
       role: opts.role,
-      harness: chosenHarness,
-      channelId: chosenChannelId,
-      model: chosenModel,
-      effort: chosenEffort,
-      status: freshChild?.status ?? child.status,
-      branchName: freshChild?.branchName ?? child.branchName,
-      attachedImagePath,
-    };
+      model: task.model,
+      effort: task.effort,
+      permissionLevel: task.permissionLevel as PermissionLevel,
+      initialPrompt: prompt,
+      attachments,
+      // Recording an image preview writes to the workspace. Wait for Host validation.
+      skipInitialUserEvent: Boolean(attachments),
+      bridgeMcpNames: inheritedBridge.bridgeMcpNames,
+      bridgeSkillSlugs: inheritedBridge.bridgeSkillSlugs,
+    });
+    const sessionId = ses.id;
+    if (attachments && sessionId) {
+      await this.deps.sessionService['recordUserMessageEvent'](
+        task.hostId, task.id, sessionId, prompt, attachments, { worktreePath: task.worktreePath },
+      );
+    }
+    return { sessionId, attachedImagePath };
+  }
+
+  async resumeQueuedSubtaskSession(
+    task: TaskRow,
+    project: ProjectRow,
+  ): Promise<{ sessionId: string | null }> {
+    const ref =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    const meta =
+      ref?.subtaskDispatch && typeof ref.subtaskDispatch === 'object'
+        ? (ref.subtaskDispatch as Record<string, unknown>)
+        : {};
+    const roleCandidate =
+      typeof meta.role === 'string' && (STANDARD_ROLES as readonly string[]).includes(meta.role)
+        ? (meta.role as StandardRole)
+        : task.role && (STANDARD_ROLES as readonly string[]).includes(task.role)
+          ? (task.role as StandardRole)
+          : 'implementer';
+    const designArtifactId =
+      typeof meta.designArtifactId === 'string' && meta.designArtifactId.trim()
+        ? meta.designArtifactId.trim()
+        : undefined;
+    const originHarness =
+      typeof meta.originHarness === 'string' && meta.originHarness.trim()
+        ? meta.originHarness.trim()
+        : null;
+    const res = await this.startSubtaskSession(task, project, {
+      role: roleCandidate,
+      designArtifactId,
+      originHarness,
+    });
+    return { sessionId: res.sessionId };
   }
 
   /**
@@ -4680,7 +4962,13 @@ export class McpOrchestrationService {
       includeDiff
         ? this.deps.taskService
             .getDiff(targetTask)
-            .catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 }))
+            .then((value) => ({ ok: true as const, value }))
+            .catch((err: unknown) => ({
+              ok: false as const,
+              error: redactSecrets(
+                err instanceof Error ? err.message : String(err ?? '读取 Diff 失败'),
+              ).slice(0, 400),
+            }))
         : Promise.resolve(null),
       includeLedger && targetTask.worktreePath
         ? this.deps.contextService
@@ -4747,11 +5035,27 @@ export class McpOrchestrationService {
       recentMessages: dialogue.slice(-msgLimit),
       ...(diffRes
         ? {
-            diff: {
-              totalAdditions: diffRes.totalAdditions,
-              totalDeletions: diffRes.totalDeletions,
-              files: Array.isArray(diffRes.files) ? diffRes.files.slice(0, 40) : [],
-            },
+            diff: diffRes.ok
+              ? {
+                  totalAdditions: diffRes.value.totalAdditions,
+                  totalDeletions: diffRes.value.totalDeletions,
+                  files: Array.isArray(diffRes.value.files) ? diffRes.value.files.slice(0, 40) : [],
+                  ...('noGitWorkspace' in diffRes.value && diffRes.value.noGitWorkspace
+                    ? {
+                        noGitWorkspace: true,
+                        ...('noGitReason' in diffRes.value && diffRes.value.noGitReason
+                          ? { noGitReason: diffRes.value.noGitReason }
+                          : {}),
+                      }
+                    : {}),
+                }
+              : {
+                  totalAdditions: 0,
+                  totalDeletions: 0,
+                  files: [],
+                  readFailed: true,
+                  error: diffRes.error,
+                },
           }
         : {}),
       ...(ledgerRes?.exists ? { ledgerMarkdown: redactSecrets(ledgerRes.content).slice(0, 12_000) } : {}),
@@ -5324,16 +5628,19 @@ export class McpOrchestrationService {
       )
       .orderBy(desc(taskHandoffContracts.updatedAt));
 
-    let existing: TaskHandoffContractRow | undefined = existingContracts[0];
-    let reviewerTask: TaskRow;
+    const existing: TaskHandoffContractRow | undefined = existingContracts[0];
+    let reviewerTask: TaskRow | undefined;
     let autoCreated = false;
+    const requestedReviewer = (opts.reviewerTaskId ?? '').trim();
+    const isAutoOrNew =
+      !requestedReviewer ||
+      requestedReviewer.toLowerCase() === 'auto' ||
+      requestedReviewer.toLowerCase() === 'new';
+    const wantsExistingReviewer = Boolean(
+      existing && (isAutoOrNew || requestedReviewer === existing.reviewerTaskId),
+    );
 
-    if (
-      existing &&
-      (!opts.reviewerTaskId ||
-        opts.reviewerTaskId === 'auto' ||
-        opts.reviewerTaskId === existing.reviewerTaskId)
-    ) {
+    if (existing && wantsExistingReviewer) {
       const [rev] = await db
         .select()
         .from(tasks)
@@ -5342,34 +5649,29 @@ export class McpOrchestrationService {
       if (rev) {
         reviewerTask = rev;
         autoCreated = existing.autoCreatedReviewer;
-      } else {
-        const resolved = await this.resolveOrCreateReviewerTask(sourceTask, opts.reviewerTaskId, {
+      }
+    }
+    if (!reviewerTask) {
+      // Resolve or create the replacement reviewer BEFORE touching active contracts.
+      // A failed resolution must leave the original reviewer/contract untouched.
+      const resolved = await this.resolveOrCreateReviewerTask(
+        sourceTask,
+        existing && wantsExistingReviewer && !isAutoOrNew
+          ? existing.reviewerTaskId
+          : opts.reviewerTaskId,
+        {
           reviewerHarness: opts.reviewerHarness,
           reviewerChannelId: opts.reviewerChannelId,
           reviewerModel: opts.reviewerModel,
           actor: opts.actor,
-        });
-        reviewerTask = resolved.reviewerTask;
-        autoCreated = resolved.autoCreated;
-        existing = undefined;
-      }
-    } else {
-      // Cancel older uncompleted contracts if switching to a new reviewer
-      for (const old of existingContracts) {
-        await db
-          .update(taskHandoffContracts)
-          .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(taskHandoffContracts.id, old.id));
-      }
-      const resolved = await this.resolveOrCreateReviewerTask(sourceTask, opts.reviewerTaskId, {
-        reviewerHarness: opts.reviewerHarness,
-        reviewerChannelId: opts.reviewerChannelId,
-        reviewerModel: opts.reviewerModel,
-        actor: opts.actor,
-      });
+        },
+      );
       reviewerTask = resolved.reviewerTask;
       autoCreated = resolved.autoCreated;
-      existing = undefined;
+    }
+    const activeReviewer = reviewerTask;
+    if (!activeReviewer) {
+      throw new Error('Failed to resolve acceptance reviewer task');
     }
 
     const now = new Date();
@@ -5382,26 +5684,37 @@ export class McpOrchestrationService {
 
     let contract: TaskHandoffContractRow;
     if (existing) {
-      await db
-        .update(taskHandoffContracts)
-        .set({
-          reviewerTaskId: reviewerTask.id,
-          triggerMode,
-          criteria,
-          disposalPolicy,
-          deployCommand,
-          maxRounds,
-          ...(opts.summary ? { lastSummary: opts.summary } : {}),
-          ...(triggerMode === 'on_turn_settle' ? { status: 'armed' } : {}),
-          updatedAt: now,
-        })
-        .where(eq(taskHandoffContracts.id, existing.id));
+      await db.transaction(async (tx) => {
+        for (const old of existingContracts) {
+          if (old.id === existing.id) continue;
+          await tx
+            .update(taskHandoffContracts)
+            .set({ status: 'cancelled', updatedAt: now })
+            .where(eq(taskHandoffContracts.id, old.id));
+        }
+        await tx
+          .update(taskHandoffContracts)
+          .set({
+            reviewerTaskId: activeReviewer.id,
+            autoCreatedReviewer: autoCreated,
+            triggerMode,
+            criteria,
+            disposalPolicy,
+            deployCommand,
+            maxRounds,
+            ...(opts.summary ? { lastSummary: opts.summary } : {}),
+            ...(triggerMode === 'on_turn_settle' ? { status: 'armed' } : {}),
+            updatedAt: now,
+          })
+          .where(eq(taskHandoffContracts.id, existing.id));
+      });
       const [refreshed] = await db
         .select()
         .from(taskHandoffContracts)
         .where(eq(taskHandoffContracts.id, existing.id))
         .limit(1);
-      contract = refreshed!;
+      if (!refreshed) throw new Error(`Handoff contract ${existing.id} disappeared during reviewer switch`);
+      contract = refreshed;
     } else {
       const contractId = `hc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       const correlationId = `corr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -5410,7 +5723,7 @@ export class McpOrchestrationService {
         projectId: sourceTask.projectId,
         hostId: sourceTask.hostId,
         sourceTaskId: sourceTask.id,
-        reviewerTaskId: reviewerTask.id,
+        reviewerTaskId: activeReviewer.id,
         correlationId,
         triggerMode,
         criteria,
@@ -5430,7 +5743,8 @@ export class McpOrchestrationService {
         .from(taskHandoffContracts)
         .where(eq(taskHandoffContracts.id, contractId))
         .limit(1);
-      contract = inserted!;
+      if (!inserted) throw new Error(`Failed to create handoff contract ${contractId}`);
+      contract = inserted;
     }
 
     await recordAudit(db, {
@@ -5443,8 +5757,8 @@ export class McpOrchestrationService {
       targetId: sourceTask.id,
       detail: {
         contractId: contract.id,
-        reviewerTaskId: reviewerTask.id,
-        reviewerHarness: reviewerTask.harness,
+        reviewerTaskId: activeReviewer.id,
+        reviewerHarness: activeReviewer.harness,
         autoCreatedReviewer: autoCreated,
         triggerMode,
         disposalPolicy,
@@ -5457,7 +5771,7 @@ export class McpOrchestrationService {
         taskId: sourceTask.id,
         handoffContractId: contract.id,
         handoffStatus: contract.status,
-        reviewerTaskId: reviewerTask.id,
+        reviewerTaskId: activeReviewer.id,
       }),
     );
 
@@ -5466,10 +5780,10 @@ export class McpOrchestrationService {
         ok: true,
         contract: this.formatContractSummary(contract),
         reviewerTask: {
-          taskId: reviewerTask.id,
-          title: reviewerTask.title,
-          harness: reviewerTask.harness,
-          model: reviewerTask.model,
+          taskId: activeReviewer.id,
+          title: activeReviewer.title,
+          harness: activeReviewer.harness,
+          model: activeReviewer.model,
           autoCreated,
         },
         delivery: 'armed_on_turn_settle',
@@ -5479,7 +5793,7 @@ export class McpOrchestrationService {
     const dispatched = await this.dispatchAcceptanceRound(
       contract,
       sourceTask,
-      reviewerTask,
+      activeReviewer,
       opts.summary,
       opts.actor,
       opts.sourceSessionId,
@@ -5499,10 +5813,14 @@ export class McpOrchestrationService {
     const nextRound = contract.currentRound + 1;
     const now = new Date();
 
-    const [diff, latestReply, ledgerFile] = await Promise.all([
+    const [diffOutcome, latestReply, ledgerFile] = await Promise.all([
       this.deps.taskService
         .getDiff(sourceTask)
-        .catch(() => ({ files: [], totalAdditions: 0, totalDeletions: 0 })),
+        .then((value) => ({ ok: true as const, value }))
+        .catch((err: unknown) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : String(err ?? '读取 Diff 失败'),
+        })),
       this.getLatestAssistantOutput(sourceTask.id, sourceTask.harness, 3500).catch(() => null),
       sourceTask.worktreePath
         ? this.deps.contextService
@@ -5510,6 +5828,12 @@ export class McpOrchestrationService {
             .catch(() => ({ exists: false, content: '' }))
         : Promise.resolve({ exists: false, content: '' }),
     ]);
+    const diffResult = diffOutcome.ok ? diffOutcome.value : null;
+    const diffReadError = diffOutcome.ok
+      ? null
+      : redactSecrets(diffOutcome.error).slice(0, 400);
+    const diff = diffResult ?? { files: [], totalAdditions: 0, totalDeletions: 0 };
+    const noGitWorkspace = Boolean(diffResult && 'noGitWorkspace' in diffResult && diffResult.noGitWorkspace);
 
     const summaryText =
       explicitSummary?.trim() ||
@@ -5520,13 +5844,31 @@ export class McpOrchestrationService {
     const changedFiles = Array.isArray(diff.files)
       ? (diff.files as Array<{ path?: string; additions?: number; deletions?: number }>)
       : [];
-    const fileLines =
-      changedFiles.length > 0
-        ? changedFiles
-            .slice(0, 30)
-            .map((f) => `- \`${f.path ?? 'unknown'}\` (+${f.additions ?? 0} / -${f.deletions ?? 0})`)
-            .join('\n')
-        : '- （当前未检测到未提交文件变更，请结合分支最近提交记录与源码核查）';
+    const diffStatus = diffReadError
+      ? 'failed'
+      : noGitWorkspace
+        ? 'no_git_workspace'
+        : changedFiles.length > 0
+          ? 'files'
+          : 'empty';
+    const diffSummaryHeader = diffReadError
+      ? '## ⚠ 当前变更文件读取失败'
+      : noGitWorkspace
+        ? '## 当前变更文件摘要（无 Git 工作区，无 Git Diff 可比对）'
+        : `## 当前变更文件摘要 (+${diff.totalAdditions} / -${diff.totalDeletions})`;
+    const fileLines = diffReadError
+      ? [
+          `- **Diff 读取失败**: ${diffReadError}`,
+          `- **重要**: 读取失败不代表工作树干净或无变更。请先调用 \`get_diff(taskId="${sourceTask.id}")\` 重新核查，并确认宿主机在线与工作树路径有效后再作验收结论。`,
+        ].join('\n')
+      : noGitWorkspace
+        ? `- 该任务绑定的是无 Git 工作区（${diffResult && 'noGitReason' in diffResult && diffResult.noGitReason === 'free_chat' ? '自由对话' : '非 Git 目录回退'}），不会产生 Git Diff；请通过 \`read_task_context(taskId="${sourceTask.id}", filePaths=[...])\` 直接核查工作目录文件。`
+        : changedFiles.length > 0
+          ? changedFiles
+              .slice(0, 30)
+              .map((f) => `- \`${f.path ?? 'unknown'}\` (+${f.additions ?? 0} / -${f.deletions ?? 0})`)
+              .join('\n')
+          : '- （当前工作树干净：Diff 读取成功且无未提交文件变更，请结合分支最近提交记录与源码核查）';
 
     await db
       .update(taskHandoffContracts)
@@ -5552,7 +5894,7 @@ export class McpOrchestrationService {
       '## 实施方交接说明 / 最新总结',
       summaryText,
       '',
-      `## 当前变更文件摘要 (+${diff.totalAdditions} / -${diff.totalDeletions})`,
+      diffSummaryHeader,
       fileLines,
       ledgerFile.exists && ledgerFile.content.trim()
         ? `\n## 任务进度账本摘录 (.agents/task/ledger.md)\n${redactSecrets(ledgerFile.content).slice(0, 3500)}`
@@ -5585,6 +5927,11 @@ export class McpOrchestrationService {
         diffAdditions: diff.totalAdditions,
         diffDeletions: diff.totalDeletions,
         changedFileCount: changedFiles.length,
+        diffStatus,
+        ...(diffReadError ? { diffError: diffReadError } : {}),
+        ...(noGitWorkspace && diffResult && 'noGitReason' in diffResult && diffResult.noGitReason
+          ? { noGitReason: diffResult.noGitReason }
+          : {}),
       },
       actor,
     });

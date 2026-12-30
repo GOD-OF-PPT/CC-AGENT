@@ -5,6 +5,7 @@ import {
   extractStructuredTool,
   formatCodexAsyncQuestionReply,
   parseCodexQuestionReplyDisplay,
+  redactQuestionDecisionNoteForLocal,
 } from './structuredTools';
 
 describe('Stage 6 structuredTools: v0.3.1 canonical & legacy v0.1.0 fallback parsing', () => {
@@ -300,5 +301,82 @@ Codex 强制的可写边界只能是整个大脑实例临时目录。方案让�
     expect(parsed?.callIds).toEqual(['call_async_99']);
     expect(parsed?.answers).toHaveLength(2);
     expect(parsed?.displayText).toContain('确认 v1');
+  });
+
+  it('preserves isSecret in Codex async replies and masks sensitive answers even without the original question card', () => {
+    const questions = [
+      { id: '["request_user_input_async","call_sec",0]', question: '确认发布窗口', options: [] },
+      {
+        id: '["request_user_input_async","call_sec",1]',
+        header: '密钥',
+        question: '输入发布 Token',
+        isSecret: true,
+        options: [],
+      },
+    ];
+    const rawXml = formatCodexAsyncQuestionReply('call_sec', questions, [
+      { index: 0, question: questions[0]!.question, answers: ['今晚'] },
+      { index: 1, question: questions[1]!.question, answers: ['tok-super-secret-9'], isSecret: true },
+    ]);
+    expect(rawXml).toContain('tok-super-secret-9');
+    expect(rawXml).toContain('"isSecret":true');
+    const parsedRaw = parseCodexQuestionReplyDisplay(rawXml);
+    expect(parsedRaw?.answers[1]).toMatchObject({ answer: '••••••', isSecret: true });
+    expect(parsedRaw?.displayText).toContain('••••••');
+    expect(parsedRaw?.displayText).not.toContain('tok-super-secret-9');
+
+    const visibleXml = formatCodexAsyncQuestionReply(
+      'call_sec',
+      questions,
+      [
+        { index: 0, question: questions[0]!.question, answers: ['今晚'] },
+        { index: 1, question: questions[1]!.question, answers: ['tok-super-secret-9'], isSecret: true },
+      ],
+      { redactSecrets: true },
+    );
+    expect(visibleXml).not.toContain('tok-super-secret-9');
+    expect(visibleXml).toContain('••••••');
+    expect(visibleXml).toContain('今晚');
+    expect(visibleXml).toContain('"isSecret":true');
+  });
+
+  it('redacts secret question decision notes locally for immediate approval convergence', () => {
+    const rawInput = {
+      questions: [
+        { id: 'q_env', question: '发布环境', options: [{ label: 'Staging' }] },
+        { id: 'q_sec', header: '密钥', question: '输入 Token', isSecret: true, options: [] },
+      ],
+    };
+    const note = JSON.stringify({
+      answers: { 发布环境: 'Staging', 输入Token: 'tok-local-secret' },
+      answersById: { q_env: ['Staging'], q_sec: ['tok-local-secret'] },
+      answersByIndex: [
+        { index: 0, id: 'q_env', question: '发布环境', answers: ['Staging'] },
+        { index: 1, id: 'q_sec', question: '输入 Token', answers: ['tok-local-secret'], isSecret: true },
+      ],
+      summary: '发布环境：Staging；输入 Token：tok-local-secret',
+    });
+    const redacted = redactQuestionDecisionNoteForLocal(note, rawInput);
+    expect(redacted).toBeTruthy();
+    expect(redacted).not.toContain('tok-local-secret');
+    expect(redacted).toContain('••••••');
+    expect(redacted).toContain('Staging');
+    // Non-user-question / non-secret notes stay intact
+    expect(redactQuestionDecisionNoteForLocal('等待确认', { questions: [{ question: '普通提问' }] })).toBe(
+      '等待确认',
+    );
+    // Secret flags inside the note itself still redact even when rawInputJson omits question metadata
+    const selfDescribing = redactQuestionDecisionNoteForLocal(
+      JSON.stringify({
+        answersByIndex: [
+          { index: 0, question: '输入密钥', answers: ['tok-self-desc'], isSecret: true },
+        ],
+        answers: { 输入密钥: 'tok-self-desc' },
+        summary: '输入密钥: tok-self-desc',
+      }),
+      {},
+    );
+    expect(selfDescribing).not.toContain('tok-self-desc');
+    expect(selfDescribing).toContain('••••••');
   });
 });

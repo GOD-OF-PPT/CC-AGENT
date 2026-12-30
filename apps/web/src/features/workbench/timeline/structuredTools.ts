@@ -132,7 +132,7 @@ function parseQuestionAnswersArray(raw: unknown): ToolQuestionAnswerItem[] | und
         : undefined;
     const question =
       typeof o.question === 'string' && o.question.trim() ? o.question.trim() : undefined;
-    const isSecret = o.isSecret === true;
+    const isSecret = o.isSecret === true || o.is_secret === true;
     items.push({
       ...(questionItemId ? { questionItemId } : {}),
       ...(question ? { question } : {}),
@@ -159,19 +159,32 @@ export function extractAsyncCallIdFromQuestionItemId(questionItemId?: string): s
 export function formatCodexAsyncQuestionReply(
   callId: string | undefined,
   questions: readonly InteractiveQuestionItem[],
-  answersByIndex: ReadonlyArray<{ index: number; question: string; answers: string[] }>,
+  answersByIndex: ReadonlyArray<{
+    index: number;
+    question: string;
+    answers: string[];
+    isSecret?: boolean;
+  }>,
+  options?: { redactSecrets?: boolean },
 ): string {
-  const entries: Array<{ questionItemId?: string; question: string; answer: string }> = [];
+  const entries: Array<{
+    questionItemId?: string;
+    question: string;
+    answer: string;
+    isSecret?: boolean;
+  }> = [];
   questions.forEach((q, idx) => {
     const row = answersByIndex.find((r) => r.index === idx);
     const ans = (row?.answers ?? []).map((x) => x.trim()).filter(Boolean).join('、');
     if (!ans) return;
+    const isSecret = Boolean(q.isSecret || row?.isSecret);
     const questionItemId =
       q.id || (callId ? JSON.stringify(['request_user_input_async', callId, idx]) : undefined);
     entries.push({
       ...(questionItemId ? { questionItemId } : {}),
       question: q.question,
-      answer: ans,
+      answer: isSecret && options?.redactSecrets ? '••••••' : ans,
+      ...(isSecret ? { isSecret: true } : {}),
     });
   });
   return `<send_user_message_question_reply>\n${JSON.stringify(entries)}\n</send_user_message_question_reply>`;
@@ -222,7 +235,7 @@ export function parseCodexQuestionReplyDisplay(rawText: string): ParsedClientQue
             ? String(o.answer).trim()
             : '';
     if (!answer) continue;
-    const isSecret = o.isSecret === true;
+    const isSecret = o.isSecret === true || o.is_secret === true;
     if (questionItemId) {
       const cid = extractAsyncCallIdFromQuestionItemId(questionItemId);
       if (cid) callIdSet.add(cid);
@@ -250,6 +263,142 @@ export function parseCodexQuestionReplyDisplay(rawText: string): ParsedClientQue
     callIds: Array.from(callIdSet),
     displayText: parts.join('\n\n').trim(),
   };
+}
+
+/**
+ * Mirrors the server-side `user_question` decision-note redaction so the Web client can
+ * converge approval receipts locally when detail refresh fails after a successful decision.
+ */
+export function redactQuestionDecisionNoteForLocal(
+  note: string | undefined,
+  rawInputJson: unknown,
+): string | null {
+  if (!note) return note ?? null;
+  const questions = extractQuestionsFromApproval(rawInputJson) ?? [];
+  const secretIndices = new Set<number>();
+  const secretIds = new Set<string>();
+  const secretLabels = new Set<string>();
+  questions.forEach((q, idx) => {
+    if (!q.isSecret) return;
+    secretIndices.add(idx);
+    if (q.id) secretIds.add(q.id);
+    if (q.question) secretLabels.add(q.question);
+    if (q.header) secretLabels.add(q.header);
+  });
+  const trimmed = note.trim();
+  if (!trimmed) return note;
+  if (!trimmed.startsWith('{')) return secretIndices.size > 0 ? '••••••' : note;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return secretIndices.size > 0 ? '••••••' : note;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return secretIndices.size > 0 ? '••••••' : note;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const clone: Record<string, unknown> = { ...obj };
+  const rawSecrets = new Set<string>();
+  let didRedact = false;
+  const rememberSecret = (value: unknown) => {
+    const s = String(value ?? '').trim();
+    if (s && s !== '••••••') rawSecrets.add(s);
+  };
+  if (Array.isArray(clone.answersByIndex)) {
+    clone.answersByIndex = clone.answersByIndex.map((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+      const item = { ...(entry as Record<string, unknown>) };
+      const itemIndex = typeof item.index === 'number' ? item.index : idx;
+      const itemId = typeof item.id === 'string' ? item.id : '';
+      const itemLabel =
+        typeof item.question === 'string'
+          ? item.question
+          : typeof item.header === 'string'
+            ? item.header
+            : '';
+      const isSecret =
+        item.isSecret === true ||
+        item.is_secret === true ||
+        secretIndices.has(itemIndex) ||
+        (itemId !== '' && secretIds.has(itemId)) ||
+        (itemLabel !== '' && secretLabels.has(itemLabel));
+      if (isSecret) {
+        if (Array.isArray(item.answers)) {
+          for (const ans of item.answers) rememberSecret(ans);
+        } else {
+          rememberSecret(item.answer);
+        }
+        const alreadyMasked =
+          (item.answer === undefined || item.answer === '••••••') &&
+          (!Array.isArray(item.answers) ||
+            item.answers.every((ans) => String(ans ?? '').trim() === '••••••'));
+        if (!alreadyMasked) didRedact = true;
+        item.answers = ['••••••'];
+        item.answer = '••••••';
+        item.isSecret = true;
+      }
+      return item;
+    });
+  }
+  if (
+    clone.answersById &&
+    typeof clone.answersById === 'object' &&
+    !Array.isArray(clone.answersById)
+  ) {
+    const nextById: Record<string, unknown> = {
+      ...(clone.answersById as Record<string, unknown>),
+    };
+    for (const key of Object.keys(nextById)) {
+      const value = nextById[key];
+      const values = Array.isArray(value) ? value : [value];
+      const isSec =
+        secretIds.has(key) ||
+        values.some((v) => rawSecrets.has(String(v ?? '').trim()));
+      if (!isSec) continue;
+      for (const v of values) rememberSecret(v);
+      nextById[key] = ['••••••'];
+      didRedact = true;
+    }
+    clone.answersById = nextById;
+  }
+  if (clone.answers && typeof clone.answers === 'object' && !Array.isArray(clone.answers)) {
+    const nextAnswers: Record<string, unknown> = {
+      ...(clone.answers as Record<string, unknown>),
+    };
+    for (const key of Object.keys(nextAnswers)) {
+      const value = nextAnswers[key];
+      const rawVal = String(value ?? '').trim();
+      if (secretLabels.has(key) || (rawVal !== '' && rawSecrets.has(rawVal))) {
+        rememberSecret(value);
+        nextAnswers[key] = '••••••';
+        didRedact = true;
+        continue;
+      }
+      if (typeof value === 'string' && rawSecrets.size > 0) {
+        let replaced = value;
+        for (const secret of rawSecrets) {
+          replaced = replaced.split(secret).join('••••••');
+        }
+        if (replaced !== value) {
+          nextAnswers[key] = replaced;
+          didRedact = true;
+        }
+      }
+    }
+    clone.answers = nextAnswers;
+  }
+  if (typeof clone.summary === 'string') {
+    let safeSummary = clone.summary;
+    for (const secret of rawSecrets) {
+      safeSummary = safeSummary.split(secret).join('••••••');
+    }
+    if (safeSummary !== clone.summary) {
+      clone.summary = safeSummary;
+      didRedact = true;
+    }
+  }
+  return didRedact ? JSON.stringify(clone) : note;
 }
 
 /**

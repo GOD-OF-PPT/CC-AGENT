@@ -11,16 +11,29 @@ export const LEARNED_INVARIANTS_HEADING = '## Learned Invariants (appended by re
 
 const CLOSING_GUIDELINES_TAG = '</coding_guidelines>';
 
-/** A full document starts with an opening wrapper tag, YAML frontmatter, a bootstrap marker, or an H1. */
+/**
+ * A fragment may start with a comment marker, divider, single H1, or an opening wrapper tag,
+ * so none of those prefixes alone proves the payload is a complete document. Require either a
+ * closed wrapper, complete YAML frontmatter with a key-value pair, or document-scale headings
+ * (H1 plus a section heading) before allowing a whole-file overwrite.
+ */
 export function isFullAgentsMdDocument(content: string): boolean {
-  const trimmed = (content ?? '').trim();
-  if (!trimmed) return false;
-  return (
-    /^<coding_guidelines>/i.test(trimmed) ||
-    /^<!--/.test(trimmed) ||
-    /^---\r?\n/.test(trimmed) ||
-    /^#\s/.test(trimmed)
-  );
+  const normalized = (content ?? '').replace(/\r\n/g, '\n').trim();
+  if (!normalized) return false;
+
+  const hasOpeningWrapper = /<coding_guidelines(?:\s[^>]*)?>/i.test(normalized);
+  const hasClosingWrapper = /<\/coding_guidelines>/i.test(normalized);
+  if (hasOpeningWrapper && hasClosingWrapper) return true;
+
+  const frontmatter = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (frontmatter && /(?:^|\n)[A-Za-z0-9_-]+:\s*\S/.test(frontmatter[1] ?? '')) {
+    return true;
+  }
+
+  const headings = normalized.match(/^#{1,6}\s+\S.*$/gm) ?? [];
+  const hasH1 = headings.some((line) => /^#\s+\S/.test(line));
+  const hasSectionHeading = headings.some((line) => /^#{2,6}\s+\S/.test(line));
+  return hasH1 && hasSectionHeading;
 }
 
 export interface AgentsMdMergeResult {

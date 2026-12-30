@@ -748,6 +748,42 @@ export interface GoalActionPayload extends Omit<GoalConfigInput, 'enabled'> {
   reviveNow?: boolean;
 }
 
+export interface TaskAcceptanceSummary {
+  id: string;
+  sourceTaskId: string;
+  reviewerTaskId: string;
+  reviewerTitle?: string | null;
+  reviewerHarness?: HarnessKind | null;
+  reviewerModel?: string | null;
+  reviewerStatus?: string | null;
+  correlationId?: string;
+  triggerMode?: 'immediate' | 'on_turn_settle' | string;
+  criteria?: string;
+  disposalPolicy?: HandoffDisposalPolicy | string;
+  deployCommand?: string | null;
+  reworkPolicy?: string;
+  maxRounds?: number;
+  currentRound?: number;
+  autoCreatedReviewer?: boolean;
+  status?:
+    | 'armed'
+    | 'in_review'
+    | 'changes_requested'
+    | 'approved'
+    | 'disposed'
+    | 'escalated'
+    | 'cancelled'
+    | string;
+  lastSummary?: string | null;
+  verdictSummary?: string | null;
+  findings?: unknown[];
+  disposalResult?: Record<string, unknown>;
+  pendingApprovalId?: string | null;
+  escalationReason?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface TaskItem {
   id: string;
   projectId: string;
@@ -755,6 +791,15 @@ export interface TaskItem {
   title: string;
   description: string;
   status: TaskStatus;
+  acceptance?: TaskAcceptanceSummary | null;
+  handoffContractId?: string | null;
+  handoffStatus?: string | null;
+  currentRound?: number | null;
+  maxRounds?: number | null;
+  reviewerTaskId?: string | null;
+  verdict?: string | null;
+  verdictSummary?: string | null;
+  escalationReason?: string | null;
   mode: WorktreeMode;
   branchName: string | null;
   worktreePath: string | null;
@@ -1149,6 +1194,8 @@ export const tasksApi = {
     options?: {
       chips?: ComposerChipItem[];
       dispatchMode?: 'auto' | 'queue' | 'steer';
+      /** Raw Host wire prompt while `prompt` stays the redacted visible event text. */
+      wirePromptOverride?: string;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       targetModel?: string;
@@ -1172,6 +1219,7 @@ export const tasksApi = {
       body: JSON.stringify({
         prompt,
         attachments,
+        ...(options?.wirePromptOverride ? { wirePromptOverride: options.wirePromptOverride } : {}),
         ...(options?.chips && options.chips.length > 0 ? { chips: options.chips } : {}),
         ...(options?.dispatchMode ? { dispatchMode: options.dispatchMode } : {}),
         ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),

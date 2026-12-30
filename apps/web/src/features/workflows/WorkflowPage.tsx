@@ -453,7 +453,7 @@ function pickRecommendedFallbackForStep(
 
   // 1. Team Role configured fallbacks
   if (step.role) {
-    const rb = rolesDraft.find((r) => r.role === step.role);
+    const rb = [...rolesDraft].reverse().find((r) => r.role === step.role);
     const roleFbHit = tryFallbackList(rb?.fallbacks);
     if (roleFbHit) return roleFbHit;
   }
@@ -613,6 +613,16 @@ function pickAvailableBuiltinTarget(
   };
 }
 
+function dedupeTeamRoles(roles: RoleBindingItem[]): RoleBindingItem[] {
+  const byRole = new Map<StandardRole, RoleBindingItem>();
+  for (const role of roles) {
+    if (!role?.role) continue;
+    // Last binding wins, matching Cloud TeamService.resolveTemplateRole.
+    byRole.set(role.role as StandardRole, role);
+  }
+  return Array.from(byRole.values());
+}
+
 function buildEffectiveLaunchSteps(
   wf: WorkflowItem | null,
   useTeamBindings: boolean,
@@ -624,6 +634,8 @@ function buildEffectiveLaunchSteps(
   if (!wf) return [];
   const roleByKey = new Map(teamRoles.map((r) => [r.role, r]));
   return wf.steps.map((step) => {
+    const roleBindForPermission =
+      useTeamBindings && step.role ? roleByKey.get(step.role as StandardRole) : undefined;
     const roleBind =
       useTeamBindings && step.role && !step.channelId
         ? roleByKey.get(step.role as StandardRole)
@@ -654,7 +666,11 @@ function buildEffectiveLaunchSteps(
       model,
       effort,
       fallbacks: inheritedFallbacks,
-      permissionLevel: step.permissionLevel ?? roleBind?.permissionLevel ?? 'auto_in_worktree',
+      permissionLevel:
+        roleBindForPermission?.permissionLevel ??
+        step.permissionLevel ??
+        roleBind?.permissionLevel ??
+        'auto_in_worktree',
     };
   });
 }
@@ -1434,7 +1450,7 @@ export function WorkflowPage({
   const activeTeam = teamTemplates.find((t) => t.id === selectedTeamId);
   const teamName = activeTeam?.name ?? roleDraft?.name;
   const rolesDraft = useMemo(
-    () => roleDraft?.roles ?? activeTeam?.roles ?? [],
+    () => dedupeTeamRoles(roleDraft?.roles ?? activeTeam?.roles ?? []),
     [roleDraft, activeTeam],
   );
   const isRolesDirty = roleDraft !== null;
@@ -1538,7 +1554,10 @@ export function WorkflowPage({
     [rolesDraft, targetHost, channelById, quotas, autoSwitch, modelCatalogs, enabledChannels],
   );
   const orchestratorRoleIdx = useMemo(() => {
-    const idx = rolesDraft.findIndex((r) => r.role === 'orchestrator');
+    let idx = -1;
+    rolesDraft.forEach((r, i) => {
+      if (r.role === 'orchestrator') idx = i;
+    });
     return idx >= 0 ? idx : 0;
   }, [rolesDraft]);
   const orchestratorIssue = rolesDraft.length > 0 ? (roleIssues[orchestratorRoleIdx] ?? null) : null;

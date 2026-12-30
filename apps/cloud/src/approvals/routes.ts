@@ -5,7 +5,7 @@ import {
   type ApprovalDecisionCommand,
   type SequencedEventEnvelope,
 } from '@cc-agent/protocol';
-import { and, desc, eq, inArray, isNotNull, ne, notExists, notLike, or, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, ne, notExists, notInArray, notLike, or, type SQL } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -13,7 +13,7 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { approvals, sessions, tasks } from '../db/schema.js';
-import type { HostHub } from '../hosts/hub.js';
+import { HostRpcError, type HostHub } from '../hosts/hub.js';
 import type { LearningAndEvolutionService } from '../learning/service.js';
 import type { PushService } from '../push/service.js';
 
@@ -191,6 +191,7 @@ export class ApprovalDecisionError extends Error {
 
 type HostApproveRpcFailure =
   | { kind: 'offline'; httpStatus: 503; code: 'host_offline'; message: string }
+  | { kind: 'unconfirmed'; httpStatus: 503; code: 'host_ack_interrupted'; message: string }
   | { kind: 'timeout'; httpStatus: 504; code: 'host_rpc_timeout'; message: string }
   | {
       kind: 'remote_resolved';
@@ -226,6 +227,7 @@ const remoteResolution = {
 
 const activeSessionStatuses = ['starting', 'running', 'waiting_approval'];
 const terminalSessionStatuses = ['interrupted', 'released', 'completed', 'failed'];
+const terminalTaskStatuses = ['cancelled', 'completed', 'failed'];
 
 function resolveRemoteSettledTaskStatus(session?: { status: string; endedAt: Date | null }) {
   if (session?.status === 'failed') return 'failed';
@@ -265,9 +267,21 @@ function classifyHostApproveRpcFailure(
       message: '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。',
     };
   }
+  const disconnectedAfterSend =
+    err instanceof HostRpcError
+      ? err.delivered
+      : /\bdisconnected\b|server shutting down/i.test(raw);
+  if (disconnectedAfterSend) {
+    return {
+      kind: 'unconfirmed',
+      httpStatus: 503,
+      code: 'host_ack_interrupted',
+      message: '审批已发送，但在宿主机确认前连接中断，未收到宿主机确认；审批可能已送达，请刷新卡片状态或稍后原位重试。',
+    };
+  }
   if (
     !hostOnline ||
-    /\b(?:offline|not connected)\b|disconnected|server shutting down|cannot reach host/i.test(raw)
+    /\b(?:offline|not connected)\b|cannot reach host/i.test(raw)
   ) {
     return {
       kind: 'offline',
@@ -383,6 +397,7 @@ export class ApprovalService {
         await this.settleRemoteApprovals(
           env.sessionId,
           targetRpcId ? eq(approvals.rpcRequestId, targetRpcId) : undefined,
+          env.taskId,
         );
       }
       return;
@@ -397,30 +412,147 @@ export class ApprovalService {
     const title = String(p.title ?? '请求执行高危操作');
     const commandText = typeof p.commandText === 'string' ? p.commandText : null;
     const filePath = typeof p.filePath === 'string' ? p.filePath : null;
+    const now = new Date();
 
-    await this.db.insert(approvals).values({
-      id: approvalId,
-      taskId: env.taskId,
-      sessionId: env.sessionId,
-      hostId,
-      harness,
-      rpcRequestId,
-      category,
-      title,
-      commandText,
-      filePath,
-      rawInputJson: p.rawInput ?? {},
-      status: 'pending',
-    });
+    const [task] = await this.db
+      .select({
+        id: tasks.id,
+        hostId: tasks.hostId,
+        status: tasks.status,
+        archivedAt: tasks.archivedAt,
+      })
+      .from(tasks)
+      .where(eq(tasks.id, env.taskId))
+      .limit(1);
+    const [session] = await this.db
+      .select({
+        id: sessions.id,
+        taskId: sessions.taskId,
+        status: sessions.status,
+        endedAt: sessions.endedAt,
+      })
+      .from(sessions)
+      .where(eq(sessions.id, env.sessionId))
+      .limit(1);
+    const [existing] = await this.db
+      .select()
+      .from(approvals)
+      .where(and(
+        eq(approvals.hostId, hostId),
+        eq(approvals.sessionId, env.sessionId),
+        eq(approvals.rpcRequestId, rpcRequestId),
+      ))
+      .limit(1);
 
-    await this.db
+    const taskTerminal =
+      !task ||
+      task.hostId !== hostId ||
+      task.archivedAt != null ||
+      terminalTaskStatuses.includes(task.status);
+    const sessionTerminal =
+      !session ||
+      session.taskId !== env.taskId ||
+      session.endedAt != null ||
+      terminalSessionStatuses.includes(session.status);
+    if (taskTerminal || sessionTerminal) {
+      if (existing?.status === 'pending') {
+        const expired = await this.db
+          .update(approvals)
+          .set({
+            status: 'denied',
+            decisionNote: '已失效（任务或会话已终止）',
+            resolvedAt: now,
+          })
+          .where(and(eq(approvals.id, existing.id), eq(approvals.status, 'pending')))
+          .returning({ id: approvals.id });
+        if (expired.length) {
+          const note = '已失效（任务或会话已终止）';
+          this.hub.broadcastToClients(
+            createWSFrame('approval.updated', {
+              approvalId: existing.id,
+              taskId: existing.taskId,
+              sessionId: existing.sessionId,
+              status: 'denied',
+              decision: 'deny',
+              note,
+              decisionNote: note,
+            }),
+          );
+        }
+      }
+      return;
+    }
+
+    if (existing && existing.status !== 'pending') {
+      // Replayed stale approval_request after a decision must never reopen the gate.
+      return;
+    }
+
+    let created = false;
+    const approvalRowId = existing?.id ?? approvalId;
+    if (!existing) {
+      await this.db.insert(approvals).values({
+        id: approvalId,
+        taskId: env.taskId,
+        sessionId: env.sessionId,
+        hostId,
+        harness,
+        rpcRequestId,
+        category,
+        title,
+        commandText,
+        filePath,
+        rawInputJson: p.rawInput ?? {},
+        status: 'pending',
+      });
+      created = true;
+    }
+
+    const taskChanged = await this.db
       .update(tasks)
-      .set({ status: 'waiting_approval', updatedAt: new Date() })
-      .where(eq(tasks.id, env.taskId));
+      .set({ status: 'waiting_approval', updatedAt: now })
+      .where(and(
+        eq(tasks.id, env.taskId),
+        isNull(tasks.archivedAt),
+        notInArray(tasks.status, terminalTaskStatuses),
+      ))
+      .returning({ id: tasks.id });
+    if (!taskChanged.length) {
+      if (created) {
+        await this.db
+          .delete(approvals)
+          .where(and(eq(approvals.id, approvalRowId), eq(approvals.status, 'pending')));
+      } else {
+        const expired = await this.db
+          .update(approvals)
+          .set({
+            status: 'denied',
+            decisionNote: '已失效（任务或会话已终止）',
+            resolvedAt: now,
+          })
+          .where(and(eq(approvals.id, approvalRowId), eq(approvals.status, 'pending')))
+          .returning({ id: approvals.id });
+        if (expired.length) {
+          const note = '已失效（任务或会话已终止）';
+          this.hub.broadcastToClients(
+            createWSFrame('approval.updated', {
+              approvalId: approvalRowId,
+              taskId: env.taskId,
+              sessionId: env.sessionId,
+              status: 'denied',
+              decision: 'deny',
+              note,
+              decisionNote: note,
+            }),
+          );
+        }
+      }
+      return;
+    }
 
     this.hub.broadcastToClients(
       createWSFrame('approval.updated', {
-        approvalId,
+        approvalId: approvalRowId,
         taskId: env.taskId,
         sessionId: env.sessionId,
         status: 'pending',
@@ -432,19 +564,26 @@ export class ApprovalService {
         harness,
       }),
     );
+    if (task.status !== 'waiting_approval') {
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', { taskId: env.taskId, status: 'waiting_approval' }),
+      );
+    }
 
-    await this.push.notifyOwner({
-      title: category === 'user_question' ? `待回答：${title}` : `待审批：${title}`,
-      body:
-        commandText ||
-        filePath ||
-        (category === 'user_question'
-          ? `${harness} 需要你确认交互式问题`
-          : `${harness} 请求执行高危操作`),
-      url: `/?task=${encodeURIComponent(env.taskId)}&approval=${encodeURIComponent(approvalId)}`,
-      tag: `approval-${approvalId}`,
-      urgent: true,
-    });
+    await this.push
+      .notifyOwner({
+        title: category === 'user_question' ? `待回答：${title}` : `待审批：${title}`,
+        body:
+          commandText ||
+          filePath ||
+          (category === 'user_question'
+            ? `${harness} 需要你确认交互式问题`
+            : `${harness} 请求执行高危操作`),
+        url: `/?task=${encodeURIComponent(env.taskId)}&approval=${encodeURIComponent(approvalRowId)}`,
+        tag: `approval-${approvalRowId}`,
+        urgent: true,
+      })
+      .catch(() => {});
   }
 
   async decide(
@@ -584,28 +723,73 @@ export class ApprovalService {
     return { ok: true, id: approvalId, status: nextStatus, decision };
   }
 
-  private async settleRemoteApprovals(sessionId: string, target?: SQL) {
+  private async settleRemoteApprovals(sessionId: string, target?: SQL, fallbackTaskId?: string) {
     const now = new Date();
-    const claimed = await this.db
-      .update(approvals)
-      .set({ status: 'denied', decisionNote: remoteResolution.persistedNote, resolvedAt: now })
-      .where(and(
-        eq(approvals.sessionId, sessionId),
-        eq(approvals.status, 'pending'),
-        notLike(approvals.rpcRequestId, 'mcp\\_%'),
-        target,
-      ))
-      .returning({
-        id: approvals.id,
-        taskId: approvals.taskId,
-        sessionId: approvals.sessionId,
-        decisionNote: approvals.decisionNote,
-      });
-    if (!claimed.length) return;
+    const outcome = await this.db.transaction(async (tx) => {
+      const claimed = await tx
+        .update(approvals)
+        .set({ status: 'denied', decisionNote: remoteResolution.persistedNote, resolvedAt: now })
+        .where(and(
+          eq(approvals.sessionId, sessionId),
+          eq(approvals.status, 'pending'),
+          notLike(approvals.rpcRequestId, 'mcp\\_%'),
+          target,
+        ))
+        .returning({
+          id: approvals.id,
+          taskId: approvals.taskId,
+          sessionId: approvals.sessionId,
+          decisionNote: approvals.decisionNote,
+        });
+      const taskChanges: Array<{ taskId: string; status: 'running' | 'review' | 'failed' }> = [];
+      let taskIdsToSettle = new Set(claimed.map((row) => row.taskId));
+      if (!claimed.length) {
+        if (!fallbackTaskId) return { claimed, taskChanges };
+        const [alreadyRemoteResolved] = await tx
+          .select({ id: approvals.id })
+          .from(approvals)
+          .where(and(
+            eq(approvals.sessionId, sessionId),
+            eq(approvals.taskId, fallbackTaskId),
+            eq(approvals.status, 'denied'),
+            eq(approvals.decisionNote, remoteResolution.persistedNote),
+            target,
+          ))
+          .limit(1);
+        if (!alreadyRemoteResolved) return { claimed, taskChanges };
+        taskIdsToSettle = new Set([fallbackTaskId]);
+      }
 
-    const touchedTaskIds = new Set<string>();
-    for (const row of claimed) {
-      touchedTaskIds.add(row.taskId);
+      const [session] = await tx
+        .select({ status: sessions.status, endedAt: sessions.endedAt })
+        .from(sessions)
+        .where(eq(sessions.id, sessionId))
+        .limit(1);
+      const nextStatus = resolveRemoteSettledTaskStatus(session);
+      for (const taskId of taskIdsToSettle) {
+        const blocking = tx.select({ id: approvals.id }).from(approvals).where(and(
+          eq(approvals.taskId, taskId),
+          eq(approvals.status, 'pending'),
+          ne(approvals.category, 'optimization_review'),
+        ));
+        const changed = await tx
+          .update(tasks)
+          .set({ status: nextStatus, updatedAt: now })
+          .where(and(
+            eq(tasks.id, taskId),
+            eq(tasks.status, 'waiting_approval'),
+            notExists(blocking),
+          ))
+          .returning({ id: tasks.id });
+        if (changed.length) {
+          taskChanges.push({ taskId, status: nextStatus });
+        }
+      }
+      return { claimed, taskChanges };
+    });
+    if (!outcome.claimed.length && !outcome.taskChanges.length) return;
+
+    for (const row of outcome.claimed) {
       this.hub.broadcastToClients(
         createWSFrame('approval.updated', {
           approvalId: row.id,
@@ -618,15 +802,10 @@ export class ApprovalService {
         }),
       );
     }
-
-    const [session] = await this.db
-      .select({ status: sessions.status, endedAt: sessions.endedAt })
-      .from(sessions)
-      .where(eq(sessions.id, sessionId))
-      .limit(1);
-    const nextStatus = resolveRemoteSettledTaskStatus(session);
-    for (const taskId of touchedTaskIds) {
-      await settleWaitingApprovalTask(this.db, this.hub, taskId, nextStatus, now);
+    for (const change of outcome.taskChanges) {
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', { taskId: change.taskId, status: change.status }),
+      );
     }
   }
 
@@ -671,7 +850,7 @@ export class ApprovalService {
       const nextStatus = latest.sessionStatus === 'failed' ? 'failed' : 'review';
       await settleWaitingApprovalTask(this.db, this.hub, row.taskId, nextStatus, now);
     } else {
-      await this.settleRemoteApprovals(row.sessionId, eq(approvals.id, row.id));
+      await this.settleRemoteApprovals(row.sessionId, eq(approvals.id, row.id), row.taskId);
     }
 
     throw new ApprovalDecisionError(failure.httpStatus, failure.message, failure.code);

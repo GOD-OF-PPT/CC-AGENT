@@ -72,6 +72,26 @@ func (s *Session) touchActivity() {
 	s.lastActivityNano.Store(time.Now().UnixNano())
 }
 
+func procExited(proc *rpc.Process) bool {
+	if proc == nil {
+		return true
+	}
+	select {
+	case <-proc.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Session) markReloadOnProcessExit() {
+	s.mu.Lock()
+	if s.acpSessionID != "" {
+		s.reloadOnNextTurn = true
+	}
+	s.mu.Unlock()
+}
+
 var mcpReadyFileSeq atomic.Uint64
 
 func allocateMCPReadyFile(sessionID string) string {
@@ -1015,7 +1035,9 @@ func (s *Session) reloadForModelLocked() error {
 
 func (s *Session) Send(_ context.Context, prompt string, files []adapters.StagedFile) error {
 	s.mu.Lock()
-	if s.reloadOnNextTurn && s.acpSessionID != "" {
+	if s.acpSessionID != "" && (s.reloadOnNextTurn || procExited(s.proc)) {
+		// Keep the flag set until reload succeeds so transient failures stay retryable.
+		s.reloadOnNextTurn = true
 		if err := s.reloadForModelLocked(); err != nil {
 			s.mu.Unlock()
 			return fmt.Errorf("%s acp reload with model %s: %w", s.cfg.Harness, s.model, err)
@@ -1148,6 +1170,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 							timedOutReason.Store("idle_timeout")
 						}
 						_ = proc.Notify("session/cancel", map[string]any{"sessionId": s.acpSessionID})
+						s.markReloadOnProcessExit()
 						_ = proc.Close()
 						cancel()
 						return
@@ -1162,6 +1185,7 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 			select {
 			case <-readyCh:
 			case <-proc.Done():
+				s.markReloadOnProcessExit()
 				if s.ctx.Err() == nil && s.cb.Emit != nil {
 					msg := fmt.Sprintf("%s acp process exited before prompt dispatch", s.cfg.Harness)
 					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeError, map[string]any{
@@ -1198,6 +1222,9 @@ func (s *Session) Send(_ context.Context, prompt string, files []adapters.Staged
 			"prompt":    blocks,
 		})
 		if err != nil {
+			if s.ctx.Err() == nil && procExited(proc) {
+				s.markReloadOnProcessExit()
+			}
 			if s.ctx.Err() != nil {
 				return
 			}

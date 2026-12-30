@@ -960,6 +960,9 @@ export async function evaluateSwitchPreflight(
 
   const quotaByHarness = new Map<string, { exhausted: boolean; remainingPercent: number | null }>();
   for (const q of quotaRows) {
+    // `channel:<id>` rows belong to custom/multi-subscription channels and must not mark their
+    // carrier harness's native CLI pool as exhausted (cross-subscription quota isolation).
+    if (q.modelKey.startsWith('channel:')) continue;
     const key = q.harness.toLowerCase();
     const cur = quotaByHarness.get(key) ?? { exhausted: false, remainingPercent: null };
     if (q.status === 'exhausted') cur.exhausted = true;

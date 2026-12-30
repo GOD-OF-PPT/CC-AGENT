@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import {
   buildTaskProgressLedger,
@@ -8,9 +9,14 @@ import {
 } from '../src/context/ledger.js';
 import {
   buildDynamicPortableHandoff,
+  ContextService,
   convertImportedMessagesToHandoffEvents,
 } from '../src/context/service.js';
-import type { TaskRow } from '../src/db/schema.js';
+import { createDb, type AppDb } from '../src/db/index.js';
+import { artifacts, hosts, projects, tasks, type TaskRow } from '../src/db/schema.js';
+import type { HostHub } from '../src/hosts/hub.js';
+import type { SessionService } from '../src/sessions/service.js';
+import type { TaskService } from '../src/tasks/service.js';
 
 describe('Structured Task Progress Ledger (.agents/task/ledger.md)', () => {
   const sampleTask = {
@@ -199,5 +205,303 @@ describe('Structured Task Progress Ledger (.agents/task/ledger.md)', () => {
       ledgerPath: LEDGER_FILE_PATH,
     });
     expect(handoff.markdown).toContain('`.agents/task/ledger.md`');
+  });
+
+  it('preserves trailing task goal, objective and acceptance clauses in the ledger under long requirements', () => {
+    const longDescription = `背景信息：${'前置需求说明。'.repeat(1200)}\n末尾验收条款：LEDGER_DESC_TAIL_CLAUSE 必须保留`;
+    const longObjective = `完整目标说明：${'目标细节描述。'.repeat(1000)}\n目标末尾验收：LEDGER_OBJ_TAIL_CLAUSE 必须保留`;
+    const criteria = Array.from({ length: 24 }, (_, idx) => ({
+      id: `ac-${idx + 1}`,
+      title:
+        idx === 23
+          ? 'LEDGER_CRITERIA_TAIL_CLAUSE 最终验收条款必须执行'
+          : `第 ${idx + 1} 项验收 ${'验收细则说明。'.repeat(40)}`,
+      passes: false,
+      evidence: idx === 23 ? 'LEDGER_EVIDENCE_TAIL' : `验证证据 ${'详细验证记录。'.repeat(10)}`,
+    }));
+    const task = {
+      ...sampleTask,
+      description: longDescription,
+      goalJson: {
+        version: 2,
+        status: 'active',
+        objective: longObjective,
+        acceptanceCriteria: criteria,
+        verifyCommand: 'pnpm test',
+        completionPromise: 'GOAL_COMPLETE',
+        currentIteration: 3,
+        maxIterations: 20,
+        autoRotateContext: true,
+        contextRotatePercent: 75,
+        consecutiveNoProgress: 0,
+        history: [],
+        createdAt: '2026-12-15T01:00:00Z',
+        updatedAt: '2026-12-15T01:30:00Z',
+      },
+    } as unknown as TaskRow;
+
+    const ledger = buildTaskProgressLedger({
+      task,
+      events: [],
+      explicitNotes: '- 人工固定备忘 PINNED_LEDGER_NOTE',
+      trigger: 'turn_completed',
+    });
+
+    expect(ledger.markdown).toContain('LEDGER_DESC_TAIL_CLAUSE');
+    expect(ledger.markdown).toContain('LEDGER_OBJ_TAIL_CLAUSE');
+    expect(ledger.markdown).toContain('LEDGER_CRITERIA_TAIL_CLAUSE');
+    expect(ledger.markdown).toContain('PINNED_LEDGER_NOTE');
+    expect(ledger.byteLength).toBeLessThanOrEqual(12_000);
+  });
+
+  it('keeps current task goal and trailing acceptance clauses in portable handoff even under a long follow-up prompt', () => {
+    const longDescription = `任务背景：${'长背景描述。'.repeat(4000)}\n末尾验收：HANDOFF_DESC_TAIL_CLAUSE 必须保留`;
+    const longObjective = `目标详述：${'长目标描述。'.repeat(3000)}\n目标末尾：HANDOFF_OBJ_TAIL_CLAUSE 必须保留`;
+    const criteria = Array.from({ length: 24 }, (_, idx) => ({
+      id: `ac-${idx + 1}`,
+      title:
+        idx === 23
+          ? 'HANDOFF_CRITERIA_TAIL_CLAUSE 必须保留'
+          : `第 ${idx + 1} 项 ${'验收规则说明。'.repeat(40)}`,
+      passes: idx < 22,
+      evidence: `证据 ${idx + 1}`,
+    }));
+    const task = {
+      ...sampleTask,
+      description: longDescription,
+      goalJson: {
+        version: 2,
+        status: 'active',
+        objective: longObjective,
+        acceptanceCriteria: criteria,
+        verifyCommand: 'pnpm test',
+        completionPromise: 'GOAL_COMPLETE',
+        currentIteration: 2,
+        maxIterations: 15,
+        autoRotateContext: true,
+        contextRotatePercent: 75,
+        consecutiveNoProgress: 0,
+        history: [],
+        createdAt: '2026-12-15T01:00:00Z',
+        updatedAt: '2026-12-15T01:30:00Z',
+      },
+    } as unknown as TaskRow;
+    const longFollowUp = `接手指令：${'继续补充执行细节。'.repeat(6000)}\n接手指令末尾：HANDOFF_FOLLOWUP_TAIL 仍需保留`;
+
+    for (const ledgerPath of ['.agents/task/ledger.md', undefined]) {
+      const handoff = buildDynamicPortableHandoff({
+        task,
+        fromHarness: 'codex',
+        toHarness: 'droid',
+        targetModel: 'gpt-6.2-sol',
+        events: [],
+        priorSessions: [],
+        diffFiles: [],
+        ledgerPath,
+        followUpPrompt: longFollowUp,
+      });
+      expect(handoff.byteLength).toBeLessThanOrEqual(handoff.maxBudgetBytes);
+      expect(handoff.markdown).toContain('## 任务目标与约束');
+      expect(handoff.markdown).toContain('## Next Session Focus');
+      expect(handoff.markdown).toContain('HANDOFF_DESC_TAIL_CLAUSE');
+      expect(handoff.markdown).toContain('HANDOFF_OBJ_TAIL_CLAUSE');
+      expect(handoff.markdown).toContain('HANDOFF_CRITERIA_TAIL_CLAUSE');
+      expect(handoff.markdown).toContain('HANDOFF_FOLLOWUP_TAIL');
+    }
+  });
+
+  function setupLedgerContext(
+    db: AppDb,
+    opts: {
+      getDiff: () => Promise<{
+        files: Array<{ path?: string; additions?: number; deletions?: number }>;
+        totalAdditions: number;
+        totalDeletions: number;
+      }>;
+    },
+  ) {
+    const diskLedger = new Map<string, string>();
+    const hub = {
+      onHostEvent: () => {},
+      isHostOnline: () => true,
+      broadcastToClients: () => {},
+      requestHost: async (_hostId: string, frame: { type: string; payload?: unknown }) => {
+        const p = (frame.payload ?? {}) as { relPath?: string; content?: string };
+        if (frame.type === 'git.artifact.read') {
+          const content = diskLedger.get(p.relPath ?? '');
+          return {
+            path: `/wt/${p.relPath}`,
+            relPath: p.relPath ?? '',
+            exists: Boolean(content),
+            content: content ?? '',
+            size: content?.length ?? 0,
+            isBase64: false,
+          };
+        }
+        if (frame.type === 'git.artifact.write') {
+          diskLedger.set(p.relPath ?? '', p.content ?? '');
+          return { path: `/wt/${p.relPath}`, relPath: p.relPath ?? '' };
+        }
+        return {};
+      },
+    } as unknown as HostHub;
+    let settled:
+      | ((info: { taskId: string; sessionId: string | null; status: string; sessionRole?: string | null }) => void)
+      | undefined;
+    const sessionService = {
+      onTaskTurnSettled: (cb: typeof settled) => {
+        settled = cb;
+      },
+    } as unknown as SessionService;
+    const taskService = { getDiff: opts.getDiff } as unknown as TaskService;
+    const contextService = new ContextService(db, hub, taskService, sessionService);
+    return {
+      contextService,
+      diskLedger,
+      triggerTurnSettled: (taskId: string, status = 'completed') =>
+        settled?.({ taskId, sessionId: 'ses_ledger_sf', status, sessionRole: null }),
+    };
+  }
+
+  it('serializes turn-end refresh and manual notes update so a late stale snapshot cannot erase pinned notes', async () => {
+    const dbHandle = await createDb('memory://');
+    await dbHandle.ensureSchema();
+    try {
+      const db = dbHandle.db;
+      await db.insert(hosts).values({
+        id: 'hst_ledger_sf',
+        name: 'LedgerHost',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.5.0',
+        tokenHash: 'hash',
+      });
+      await db.insert(projects).values({
+        id: 'prj_ledger_sf',
+        hostId: 'hst_ledger_sf',
+        name: 'demo',
+        repoPath: 'E:\\repo',
+      });
+      await db.insert(tasks).values({
+        id: 'tsk_ledger_sf',
+        projectId: 'prj_ledger_sf',
+        hostId: 'hst_ledger_sf',
+        title: 'Ledger Single Flight',
+        description: 'Preserve pinned decisions',
+        status: 'running',
+        mode: 'worktree',
+        worktreePath: 'E:\\repo\\.worktrees\\ledger',
+        branchName: 'feat/ledger',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'xhigh',
+        permissionLevel: 'auto_in_worktree',
+      });
+      const [taskRow] = await db.select().from(tasks).where(eq(tasks.id, 'tsk_ledger_sf'));
+
+      let firstDiffStarted!: () => void;
+      const firstDiffStartedPromise = new Promise<void>((resolve) => {
+        firstDiffStarted = resolve;
+      });
+      let releaseFirstDiff!: () => void;
+      const firstDiffGate = new Promise<void>((resolve) => {
+        releaseFirstDiff = resolve;
+      });
+      let diffCall = 0;
+      const { contextService, diskLedger, triggerTurnSettled } = setupLedgerContext(db, {
+        getDiff: async () => {
+          diffCall++;
+          if (diffCall === 1) {
+            firstDiffStarted();
+            await firstDiffGate;
+          }
+          return { files: [], totalAdditions: 0, totalDeletions: 0 };
+        },
+      });
+
+      triggerTurnSettled('tsk_ledger_sf');
+      await firstDiffStartedPromise;
+      const notesPromise = contextService.updateTaskLedgerNotes(
+        taskRow!,
+        '- 固定决策：PINNED_NOTE_MUST_SURVIVE',
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      releaseFirstDiff();
+      await notesPromise;
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(diskLedger.get('ledger.md') ?? '').toContain('PINNED_NOTE_MUST_SURVIVE');
+      const ledgerArts = (
+        await db.select().from(artifacts).where(eq(artifacts.taskId, 'tsk_ledger_sf'))
+      ).filter((a) => a.kind === 'ledger');
+      expect(ledgerArts.length).toBe(1);
+      expect(ledgerArts[0]?.contentText ?? '').toContain('PINNED_NOTE_MUST_SURVIVE');
+      const got = await contextService.getTaskLedger(taskRow!);
+      expect(got.preservedNotes).toContain('PINNED_NOTE_MUST_SURVIVE');
+    } finally {
+      await dbHandle.close();
+    }
+  });
+
+  it('single-flights concurrent first ledger read and refresh so only one ledger artifact row is created', async () => {
+    const dbHandle = await createDb('memory://');
+    await dbHandle.ensureSchema();
+    try {
+      const db = dbHandle.db;
+      await db.insert(hosts).values({
+        id: 'hst_ledger_dup',
+        name: 'LedgerHostDup',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.5.0',
+        tokenHash: 'hash',
+      });
+      await db.insert(projects).values({
+        id: 'prj_ledger_dup',
+        hostId: 'hst_ledger_dup',
+        name: 'demo',
+        repoPath: 'E:\\repo',
+      });
+      await db.insert(tasks).values({
+        id: 'tsk_ledger_dup',
+        projectId: 'prj_ledger_dup',
+        hostId: 'hst_ledger_dup',
+        title: 'Ledger Dedup',
+        description: 'Concurrent init',
+        status: 'running',
+        mode: 'worktree',
+        worktreePath: 'E:\\repo\\.worktrees\\dup',
+        branchName: 'feat/dup',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'xhigh',
+        permissionLevel: 'auto_in_worktree',
+      });
+      const [taskRow] = await db.select().from(tasks).where(eq(tasks.id, 'tsk_ledger_dup'));
+      const { contextService } = setupLedgerContext(db, {
+        getDiff: async () => {
+          await new Promise((r) => setTimeout(r, 25));
+          return { files: [], totalAdditions: 0, totalDeletions: 0 };
+        },
+      });
+
+      const [firstRead, manualRefresh] = await Promise.all([
+        contextService.getTaskLedger(taskRow!),
+        contextService.refreshTaskLedger(taskRow!, { trigger: 'manual_refresh' }),
+        (async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          return contextService.refreshTaskLedger(taskRow!, { trigger: 'turn_completed' });
+        })(),
+      ]);
+
+      expect(firstRead.exists).toBe(true);
+      expect(manualRefresh.artifactId).toBeTruthy();
+      const ledgerArts = (
+        await db.select().from(artifacts).where(eq(artifacts.taskId, 'tsk_ledger_dup'))
+      ).filter((a) => a.kind === 'ledger');
+      expect(ledgerArts.length).toBe(1);
+    } finally {
+      await dbHandle.close();
+    }
   });
 });

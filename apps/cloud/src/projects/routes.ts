@@ -90,8 +90,44 @@ export function createProjectRoutes(
     }
     const body = (await c.req.json().catch(() => ({}))) as { hostId?: string };
     const hostId = body.hostId?.trim() || undefined;
-    const res = await externalService.syncAllOnlineHosts(hostId);
-    return c.json({ ok: true, ...res });
+    try {
+      const res = await externalService.syncAllOnlineHosts(hostId);
+      if (res.ok === false) {
+        const status = res.status ?? 503;
+        return c.json(
+          {
+            ok: false,
+            error: res.error ?? '扫描宿主机项目失败，请稍后重试',
+            code: res.code ?? 'scan_failed',
+            retryable: res.retryable ?? true,
+            syncedHosts: res.syncedHosts,
+            totalDiscovered: res.totalDiscovered,
+            projectsDiscovered: res.projectsDiscovered,
+            ...(res.failures && res.failures.length > 0 ? { failures: res.failures } : {}),
+          },
+          status,
+        );
+      }
+      return c.json({
+        ok: true,
+        syncedHosts: res.syncedHosts,
+        totalDiscovered: res.totalDiscovered,
+        projectsDiscovered: res.projectsDiscovered,
+      });
+    } catch {
+      return c.json(
+        {
+          ok: false,
+          error: '扫描宿主机项目失败，请检查宿主机连接后重试',
+          code: 'scan_failed',
+          retryable: true,
+          syncedHosts: 0,
+          totalDiscovered: 0,
+          projectsDiscovered: 0,
+        },
+        500,
+      );
+    }
   });
 
   router.post('/', async (c) => {

@@ -3423,10 +3423,23 @@ export function WorkbenchPage({
         return;
       }
 
-      const wireText =
+      const hasSecretAnswer = payload.answersByIndex.some(
+        (row) =>
+          row.answers.some((ans) => ans.trim().length > 0 && ans.trim() !== '••••••') &&
+          Boolean(row.isSecret || desc.questions[row.index]?.isSecret),
+      );
+      const rawWireText =
         desc.harness === 'codex'
           ? formatCodexAsyncQuestionReply(desc.callId, desc.questions, payload.answersByIndex)
           : payload.summary;
+      // Persist/broadcast only the redacted visible reply; raw secret answers travel solely
+      // through the Host wire override for Codex async question replies.
+      const wireText =
+        desc.harness === 'codex' && hasSecretAnswer
+          ? formatCodexAsyncQuestionReply(desc.callId, desc.questions, payload.answersByIndex, {
+              redactSecrets: true,
+            })
+          : rawWireText;
 
       const safePreviewAnswers = payload.answersByIndex
         .map((row) =>
@@ -3452,7 +3465,12 @@ export function WorkbenchPage({
         });
         try {
           const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
-          await tasksApi.sendMessage(activeTask.id, wireText, undefined, { dispatchMode });
+          await tasksApi.sendMessage(activeTask.id, wireText, undefined, {
+            dispatchMode,
+            ...(desc.harness === 'codex' && hasSecretAnswer
+              ? { wirePromptOverride: rawWireText }
+              : {}),
+          });
           showTransientNotice(
             dispatchMode === 'steer' ? '已实时插入提问回答' : '已提交提问回答',
           );
@@ -3486,7 +3504,7 @@ export function WorkbenchPage({
             resumeEffortTouchedRef.current ||
             Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
           await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
-            initialPrompt: wireText,
+            initialPrompt: rawWireText,
             model: shouldSendExplicitModel ? resumeModel : undefined,
             effort: shouldSendExplicitEffort ? resumeEffort : undefined,
             permissionLevel: resumePerm,

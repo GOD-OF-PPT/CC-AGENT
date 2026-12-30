@@ -1167,6 +1167,31 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
       expect(update).not.toHaveBeenCalled();
     });
 
+    it('dedupes legacy duplicate role bindings deterministically (last wins) after refresh', async () => {
+      const update = vi.spyOn(teamsApi, 'update');
+      await click('团队与流水线库');
+      await click('自定义团队');
+      const dupCustom: TeamTemplateItem = {
+        ...custom,
+        updatedAt: '2026-12-23T03:10:00.000Z',
+        roles: [
+          ...custom.roles,
+          { ...custom.roles[0]!, label: '旧编排', model: 'opus', permissionLevel: 'full_auto' },
+          { ...custom.roles[0]!, label: '新编排', model: 'sonnet', permissionLevel: 'read_only' },
+        ],
+      };
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, dupCustom] });
+      await click('刷新列表');
+
+      const cards = document.querySelectorAll('[data-testid^="team-role-card-"]');
+      expect(cards).toHaveLength(custom.roles.length);
+      const orchCard = document.querySelector('[data-testid="team-role-card-orchestrator"]')!;
+      expect(orchCard.textContent).toContain('新编排');
+      expect(orchCard.textContent).not.toContain('旧编排');
+      expect(input('新编排 权限级别').textContent).toContain('只读独立会话');
+      expect(update).not.toHaveBeenCalled();
+    });
+
     it('只改第二步 Prompt 后刷新并另存，保留库内 sonnet 草稿与流水线 Prompt', async () => {
       const step = document.querySelector('[data-testid="workflow-step-1"]')!;
       await act(async () => step.querySelector<HTMLButtonElement>('[aria-expanded]')!.click());

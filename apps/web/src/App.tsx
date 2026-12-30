@@ -44,6 +44,7 @@ import {
 } from './features/workbench/sessionGrouping';
 import { RESIDENT_LIFECYCLE_REASON } from './features/workbench/ThreadSidebar';
 import { isApprovalConflictOrGoneError } from './features/workbench/timeline/StructuredCards';
+import { redactQuestionDecisionNoteForLocal } from './features/workbench/timeline/structuredTools';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
 import {
   hasLiveGap,
@@ -366,6 +367,12 @@ export function App() {
   const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
   const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
   const bufferedEventsRef = useRef(new Map<string, TaskEventItem[]>());
+  const approvalOverridesRef = useRef(
+    new Map<
+      string,
+      { status: 'allowed' | 'denied'; decisionNote?: string | null; resolvedAt?: string | null }
+    >(),
+  );
   const inFlightDetailRef = useRef(new Map<string, { promise: Promise<void>; pending: boolean }>());
   const trailingDetailTimerRef = useRef<number | null>(null);
   const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number; gapOnly: boolean } | null>(null);
@@ -381,6 +388,70 @@ export function App() {
       if (oldestKey) cache.delete(oldestKey);
     }
   }, []);
+
+  const applyApprovalOverrides = useCallback(
+    <
+      T extends {
+        id: string;
+        status: string;
+        decisionNote?: string | null;
+        resolvedAt?: string | null;
+      },
+    >(
+      items: T[],
+    ): T[] => {
+      const overrides = approvalOverridesRef.current;
+      if (overrides.size === 0) return items;
+      let changed = false;
+      const out = items.map((item) => {
+        const override = overrides.get(item.id);
+        if (!override) return item;
+        if (item.status !== 'pending') {
+          // Server refresh has converged on the terminal state; authoritative payload wins.
+          overrides.delete(item.id);
+          return item;
+        }
+        changed = true;
+        return {
+          ...item,
+          status: override.status,
+          ...(override.decisionNote !== undefined ? { decisionNote: override.decisionNote } : {}),
+          ...(override.resolvedAt !== undefined ? { resolvedAt: override.resolvedAt } : {}),
+        };
+      });
+      return changed ? out : items;
+    },
+    [],
+  );
+
+  const patchApprovalLocally = useCallback(
+    (
+      approvalId: string,
+      patch: { status: 'allowed' | 'denied'; decisionNote?: string | null; resolvedAt?: string | null },
+      taskId?: string | null,
+    ) => {
+      const applyToDetail = (detail: TimelineDetail | undefined, detailTaskId: string) => {
+        if (!detail || (taskId && detailTaskId !== taskId)) return detail;
+        if (!detail.approvals?.some((a) => a.id === approvalId)) return detail;
+        return {
+          ...detail,
+          approvals: detail.approvals.map((a) => (a.id === approvalId ? { ...a, ...patch } : a)),
+        };
+      };
+      setApprovals((prev) => prev.map((a) => (a.id === approvalId ? { ...a, ...patch } : a)));
+      const cache = taskDetailCacheRef.current;
+      for (const [tid, detail] of Array.from(cache.entries())) {
+        if (taskId && tid !== taskId) continue;
+        const next = applyToDetail(detail, tid);
+        if (next && next !== detail) cacheTaskDetail(next);
+      }
+      setTaskDetail((prev) => {
+        if (!prev) return prev;
+        return applyToDetail(prev, prev.task.id) ?? prev;
+      });
+    },
+    [cacheTaskDetail],
+  );
 
   const applyTaskUpdate = useCallback((id: string, patch: Partial<TaskItem>) => {
     if (Object.keys(patch).length === 0) return;
@@ -880,7 +951,9 @@ export function App() {
       setHosts(hRes.items);
       setProjects(pRes.items);
       setTasks(mergedTasks);
-      if (approvalRefreshSeq === approvalRefreshSeqRef.current) setApprovals(aRes.items);
+      if (approvalRefreshSeq === approvalRefreshSeqRef.current) {
+        setApprovals(applyApprovalOverrides(aRes.items));
+      }
       setExternalSessions(mergedExts);
       if (mRes) setModelCatalogs(mRes.items);
       if (qRes) setQuotas(qRes.items);
@@ -914,7 +987,7 @@ export function App() {
         setWorkspaceError(formatUiError(err, '工作区初始化数据加载失败，请检查网络后重试'));
       }
     }
-  }, [reconcileLifecycle, updateSelection]);
+  }, [applyApprovalOverrides, reconcileLifecycle, updateSelection]);
 
   const scheduleWorkspaceRefresh = useCallback((delayMs = 400) => {
     if (workspaceRefreshTimerRef.current !== null) return;
@@ -992,7 +1065,11 @@ export function App() {
     entry.promise = (async () => {
       try {
         const rawDetail = await tasksApi.detail(id);
-        const d = { ...rawDetail, task: reconcileLifecycle(rawDetail.task, lifecycleAtStart) };
+        const d = {
+          ...rawDetail,
+          approvals: applyApprovalOverrides(rawDetail.approvals),
+          task: reconcileLifecycle(rawDetail.task, lifecycleAtStart),
+        };
         const existing = taskDetailCacheRef.current.get(id);
         const buffered = bufferedEventsRef.current.get(id) ?? [];
         const merged = mergeRefreshedTaskDetail(existing, d, buffered);
@@ -1047,7 +1124,7 @@ export function App() {
     })();
     inFlightDetailRef.current.set(id, entry);
     return entry.promise;
-  }, [cacheTaskDetail, reconcileLifecycle, scheduleDetailRefresh, setQueueSyncRecord, showToast]);
+  }, [applyApprovalOverrides, cacheTaskDetail, reconcileLifecycle, scheduleDetailRefresh, setQueueSyncRecord, showToast]);
 
   const handlePrependTaskHistory = useCallback(
     (taskId: string, page: TaskHistoryPageResponse) => {
@@ -1233,6 +1310,14 @@ export function App() {
           goal?: TaskItem['goal'];
           stagedSwitch?: TaskItem['stagedSwitch'];
           preparedHandoff?: TaskItem['preparedHandoff'];
+          handoffContractId?: string | null;
+          handoffStatus?: string | null;
+          currentRound?: number | null;
+          maxRounds?: number | null;
+          reviewerTaskId?: string | null;
+          verdict?: string | null;
+          verdictSummary?: string | null;
+          escalationReason?: string | null;
         };
         const hasGoalField = Object.prototype.hasOwnProperty.call(p, 'goal');
         const hasStagedSwitchField = Object.prototype.hasOwnProperty.call(p, 'stagedSwitch');
@@ -1258,6 +1343,28 @@ export function App() {
             ...(hasGoalField ? { goal: p.goal ?? null } : {}),
             ...(hasStagedSwitchField ? { stagedSwitch: p.stagedSwitch ?? null } : {}),
             ...(hasPreparedHandoffField ? { preparedHandoff: p.preparedHandoff ?? null } : {}),
+            ...(p.handoffContractId === null || typeof p.handoffContractId === 'string'
+              ? { handoffContractId: p.handoffContractId }
+              : {}),
+            ...(p.handoffStatus === null || typeof p.handoffStatus === 'string'
+              ? { handoffStatus: p.handoffStatus }
+              : {}),
+            ...(p.currentRound === null || typeof p.currentRound === 'number'
+              ? { currentRound: p.currentRound }
+              : {}),
+            ...(p.maxRounds === null || typeof p.maxRounds === 'number'
+              ? { maxRounds: p.maxRounds }
+              : {}),
+            ...(p.reviewerTaskId === null || typeof p.reviewerTaskId === 'string'
+              ? { reviewerTaskId: p.reviewerTaskId }
+              : {}),
+            ...(p.verdict === null || typeof p.verdict === 'string' ? { verdict: p.verdict } : {}),
+            ...(p.verdictSummary === null || typeof p.verdictSummary === 'string'
+              ? { verdictSummary: p.verdictSummary }
+              : {}),
+            ...(p.escalationReason === null || typeof p.escalationReason === 'string'
+              ? { escalationReason: p.escalationReason }
+              : {}),
           });
         }
         if (
@@ -1273,7 +1380,26 @@ export function App() {
         }
       }
       if (frame.type === 'approval.updated') {
-        const p = (frame.payload ?? {}) as { taskId?: string };
+        const p = (frame.payload ?? {}) as {
+          approvalId?: string;
+          taskId?: string;
+          status?: string;
+          decision?: string;
+          note?: string | null;
+          decisionNote?: string | null;
+        };
+        if (p.approvalId && (p.status === 'allowed' || p.status === 'denied')) {
+          const resolvedAt = new Date().toISOString();
+          const decisionNote = p.note ?? p.decisionNote;
+          const patch: {
+            status: 'allowed' | 'denied';
+            decisionNote?: string | null;
+            resolvedAt: string;
+          } = { status: p.status, resolvedAt };
+          if (decisionNote !== undefined) patch.decisionNote = decisionNote ?? null;
+          approvalOverridesRef.current.set(p.approvalId, patch);
+          patchApprovalLocally(p.approvalId, patch, p.taskId ?? null);
+        }
         scheduleWorkspaceRefresh(350);
         if (selectedTaskIdRef.current && (!p.taskId || p.taskId === selectedTaskIdRef.current)) {
           void refreshTaskDetailRef.current(selectedTaskIdRef.current);
@@ -1394,6 +1520,7 @@ export function App() {
     cacheTaskDetail,
     applyTaskUpdate,
     applyAuthoritativeQueueForTask,
+    patchApprovalLocally,
   ]);
 
   useEffect(() => {
@@ -2260,13 +2387,30 @@ export function App() {
   }
 
   async function handleDecideApproval(id: string, decision: ApprovalDecisionKind, note?: string) {
+    const localApproval =
+      approvals.find((a) => a.id === id) ??
+      taskDetail?.approvals?.find((a) => a.id === id) ??
+      Array.from(taskDetailCacheRef.current.values())
+        .flatMap((detail) => detail.approvals ?? [])
+        .find((a) => a.id === id) ??
+      null;
     try {
       const { status } = await approvalsApi.decide(id, decision, note);
       if (status === 'allowed' || status === 'denied') {
-        // Keep the confirmed decision even if the workspace refresh fails.
-        setApprovals((prev) =>
-          prev.map((a) => a.id === id && a.status === 'pending' ? { ...a, status } : a),
-        );
+        // Converge globally and in cached task detail immediately; detail refresh may fail later.
+        const resolvedAt = new Date().toISOString();
+        const localNote =
+          localApproval?.category === 'user_question'
+            ? redactQuestionDecisionNoteForLocal(note, localApproval.rawInputJson)
+            : note;
+        const patch: {
+          status: 'allowed' | 'denied';
+          decisionNote?: string | null;
+          resolvedAt: string;
+        } = { status, resolvedAt };
+        if (localNote !== undefined) patch.decisionNote = localNote;
+        approvalOverridesRef.current.set(id, patch);
+        patchApprovalLocally(id, patch, localApproval?.taskId ?? null);
       }
     } catch (err) {
       if (isApprovalConflictOrGoneError(err)) {

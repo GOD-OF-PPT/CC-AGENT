@@ -10,6 +10,7 @@ import { clampEffortForModel } from '../context/preflight.js';
 import type { AppDb } from '../db/index.js';
 import { hosts, modelCatalogs, modelChannels, quotaStates, tasks, teamTemplates, type TeamTemplateRow } from '../db/schema.js';
 import { sanitizePgValue } from '../lib/pgSafeJson.js';
+import { deserializeCatalog } from '../models/routes.js';
 
 export const STANDARD_ROLES = [
   'orchestrator',
@@ -56,6 +57,37 @@ export interface OrchestratorWorkflowBlueprint {
   steps?: Array<{ name: string; role?: string }>;
 }
 
+export function dedupeRoleBindings<T extends { role: string }>(rawRoles: readonly T[]): {
+  roles: T[];
+  duplicateRoles: StandardRole[];
+} {
+  const byRole = new Map<StandardRole, T>();
+  const duplicateSet = new Set<StandardRole>();
+  for (const binding of rawRoles) {
+    if (!binding || typeof binding.role !== 'string') continue;
+    if (!STANDARD_ROLES.includes(binding.role as StandardRole)) continue;
+    const role = binding.role as StandardRole;
+    if (byRole.has(role)) duplicateSet.add(role);
+    // Last binding wins, matching the Web workflow studio Map semantics.
+    byRole.set(role, binding);
+  }
+  return {
+    roles: Array.from(byRole.values()),
+    duplicateRoles: Array.from(duplicateSet),
+  };
+}
+
+function findDuplicateRoleNames(roles: readonly { role: string }[]): string[] {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const binding of roles) {
+    if (!binding?.role) continue;
+    if (seen.has(binding.role)) duplicates.add(binding.role);
+    seen.add(binding.role);
+  }
+  return Array.from(duplicates);
+}
+
 export async function buildTeamOrchestratorInitialPrompt(
   teamService: TeamService | null | undefined,
   task: { id: string; teamTemplateId?: string | null },
@@ -64,15 +96,18 @@ export async function buildTeamOrchestratorInitialPrompt(
 ): Promise<string> {
   const tpl = teamService ? await teamService.getTemplate(task.teamTemplateId).catch(() => null) : null;
   const rosterLines = Array.isArray(tpl?.rolesJson)
-    ? (
+    ? dedupeRoleBindings(
         tpl.rolesJson as Array<{
-          role: string;
+          role: StandardRole;
           label?: string;
-          harness: string;
+          harness: HarnessKind;
           channelId?: string | null;
           model: string;
-        }>
-      )
+          effort: string;
+          permissionLevel: PermissionLevel;
+          fallbacks: RoleFallbackTarget[];
+        }>,
+      ).roles
         .map(
           (r) =>
             `- ${r.role}${r.label ? ` (${r.label})` : ''}: ${r.harness}/${r.model}${r.channelId ? ` [channel:${r.channelId}]` : ''}`,
@@ -263,7 +298,13 @@ export async function resolveLiveHarnessModel(
     .from(modelCatalogs)
     .where(eq(modelCatalogs.harness, harness));
   const row = catalogs.find((c) => c.hostId === hostId);
-  const rawItems: unknown[] = Array.isArray(row?.modelsJson) ? row.modelsJson : [];
+  let rawItems: unknown[] = [];
+  if (row && Array.isArray(row.modelsJson)) {
+    const parsedRow = deserializeCatalog(row.hostId, row.harness, row.modelsJson, row.updatedAt);
+    if (parsedRow.source !== 'cross_host_cache') {
+      rawItems = row.modelsJson;
+    }
+  }
   const parseEntries = (items: unknown[]): LiveCatalogEntry[] =>
     items.filter(
       (m): m is LiveCatalogEntry =>
@@ -383,12 +424,14 @@ export async function resolveLiveHarnessModel(
 }
 
 export function formatTeamTemplate(row: TeamTemplateRow) {
+  const { roles, duplicateRoles } = dedupeRoleBindings((row.rolesJson ?? []) as RoleBinding[]);
   return {
     id: row.id,
     slug: row.slug,
     name: row.name,
     description: row.description,
-    roles: (row.rolesJson ?? []) as RoleBinding[],
+    roles,
+    ...(duplicateRoles.length > 0 ? { duplicateRoles } : {}),
     isDefault: row.isDefault,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
     updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
@@ -461,18 +504,42 @@ export class TeamService {
       ? roleInput
       : 'implementer') as StandardRole;
 
-    const bindings = (tpl?.rolesJson ?? DEFAULT_CODING_TEAM_ROLES) as RoleBinding[];
+    const bindings = dedupeRoleBindings((tpl?.rolesJson ?? DEFAULT_CODING_TEAM_ROLES) as RoleBinding[]).roles;
     const binding =
       bindings.find((r) => r.role === role) ??
       DEFAULT_CODING_TEAM_ROLES.find((r) => r.role === role) ??
       DEFAULT_CODING_TEAM_ROLES[2];
 
-    const [quotas, [hostRow], allChannels] = await Promise.all([
+    const [quotas, [hostRow], allChannels, catalogRows] = await Promise.all([
       this.db.select().from(quotaStates).where(eq(quotaStates.hostId, hostId)),
       this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1),
       this.db.select().from(modelChannels),
+      this.db.select().from(modelCatalogs).where(eq(modelCatalogs.hostId, hostId)),
     ]);
     const channelsById = new Map(allChannels.map((c) => [c.id, c]));
+    const hostClis = Array.isArray(hostRow?.clisJson) ? hostRow.clisJson : [];
+    const isHostCredentialMissing = (harness: string) => {
+      if (hostClis.length === 0) return false;
+      const entry = hostClis.find(
+        (c) =>
+          c &&
+          typeof c === 'object' &&
+          String((c as { kind?: unknown }).kind ?? '').toLowerCase() === harness.toLowerCase(),
+      ) as { installed?: unknown; credentialPresent?: unknown } | undefined;
+      if (!entry) return false;
+      return entry.installed === false || entry.credentialPresent === false;
+    };
+    const isNativeCatalogUnavailable = (harness: string) => {
+      const row = catalogRows.find((r) => r.harness.toLowerCase() === harness.toLowerCase());
+      if (!row) return false;
+      const cat = deserializeCatalog(
+        row.hostId,
+        row.harness,
+        Array.isArray(row.modelsJson) ? row.modelsJson : [],
+        row.updatedAt,
+      );
+      return cat.installed === false || cat.authenticated === false || cat.source === 'cross_host_cache';
+    };
     const isUnavailable = (harness: string, channelId?: string | null) => {
       const cid = channelId?.trim() ? channelId.trim() : null;
       if (cid) {
@@ -482,6 +549,7 @@ export class TeamService {
         return quotas.some((q) => q.modelKey === `channel:${cid}` && q.status === 'exhausted');
       }
       if (!isHarnessInstalledOnHost(hostRow?.clisJson, harness)) return true;
+      if (isHostCredentialMissing(harness) || isNativeCatalogUnavailable(harness)) return true;
       return quotas.some(
         (q) => q.harness === harness && !q.modelKey.startsWith('channel:') && q.status === 'exhausted',
       );
@@ -597,6 +665,17 @@ export function createTeamRoutes(db: AppDb, teamService: TeamService): Hono<Auth
     if (!parsed.success) {
       return c.json({ error: 'Invalid team template payload', details: parsed.error.flatten() }, 400);
     }
+    const duplicateRoles = findDuplicateRoleNames(parsed.data.roles);
+    if (duplicateRoles.length > 0) {
+      return c.json(
+        {
+          error: `TEAM_TEMPLATE_DUPLICATE_ROLE: duplicate roles / 重复角色: ${duplicateRoles.join(', ')}`,
+          code: 'TEAM_TEMPLATE_DUPLICATE_ROLE',
+          duplicates: duplicateRoles,
+        },
+        400,
+      );
+    }
 
     const id = `tpl_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date();
@@ -638,6 +717,19 @@ export function createTeamRoutes(db: AppDb, teamService: TeamService): Hono<Auth
     }
 
     const { expectedUpdatedAt, name, description, roles } = parsed.data;
+    if (roles) {
+      const duplicateRoles = findDuplicateRoleNames(roles);
+      if (duplicateRoles.length > 0) {
+        return c.json(
+          {
+            error: `TEAM_TEMPLATE_DUPLICATE_ROLE: duplicate roles / 重复角色: ${duplicateRoles.join(', ')}`,
+            code: 'TEAM_TEMPLATE_DUPLICATE_ROLE',
+            duplicates: duplicateRoles,
+          },
+          400,
+        );
+      }
+    }
     return db.transaction(async (tx) => {
       const [existing] = await tx.select().from(teamTemplates).where(eq(teamTemplates.id, id)).for('update');
       if (!existing) return c.json({ error: 'Team template not found' }, 404);
@@ -645,12 +737,14 @@ export function createTeamRoutes(db: AppDb, teamService: TeamService): Hono<Auth
       if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== latest.updatedAt) {
         return c.json({ error: 'TEAM_TEMPLATE_VERSION_CONFLICT', latest }, 409);
       }
+      const existingDedup = dedupeRoleBindings((existing.rolesJson ?? []) as RoleBinding[]);
+      const rolesToStore = roles ?? (existingDedup.duplicateRoles.length > 0 ? existingDedup.roles : undefined);
 
       const [updated] = await tx.update(teamTemplates)
         .set({
           name,
           description,
-          rolesJson: roles,
+          rolesJson: rolesToStore,
           updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
         })
         .where(eq(teamTemplates.id, id))
@@ -660,7 +754,7 @@ export function createTeamRoutes(db: AppDb, teamService: TeamService): Hono<Auth
         action: 'team_template.updated',
         targetType: 'team_template',
         targetId: id,
-        detail: { name, rolesCount: roles?.length },
+        detail: { name, rolesCount: rolesToStore?.length ?? existingDedup.roles.length },
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),
       });

@@ -9,7 +9,7 @@ import {
   redactSecretQuestionNote,
 } from '../src/approvals/routes.js';
 import { createDb } from '../src/db/index.js';
-import { approvals, auditLogs, hostEvents, hosts, projects, sessions, tasks } from '../src/db/schema.js';
+import { approvals, auditLogs, hostEvents, hosts, projects, sessions, taskHandoffContracts, tasks } from '../src/db/schema.js';
 import {
   parseCodexQuestionReplyTag,
   parseExternalTranscript,
@@ -2296,6 +2296,280 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       }
     } finally {
       svc.stop();
+      await dbHandle.close();
+    }
+  });
+
+  it('ignores late approval_request for cancelled/completed tasks or ended sessions, and idempotently replays a persisted approval', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    try {
+      const hostId = 'host_late_guard';
+      await db.insert(hosts).values({
+        id: hostId, name: 'Late Guard Host', os: 'linux', arch: 'x64', version: '0.4.25',
+        tokenHash: 'hash_late_guard', online: true,
+      });
+      await db.insert(projects).values({
+        id: 'proj_late_guard', hostId, name: 'proj', repoPath: '/repo/late', defaultBranch: 'main',
+      });
+      await db.insert(tasks).values([
+        { id: 't_late_cancelled', projectId: 'proj_late_guard', hostId, title: 'Cancelled', status: 'cancelled', harness: 'codex', model: 'gpt-5.4' },
+        { id: 't_late_completed', projectId: 'proj_late_guard', hostId, title: 'Completed', status: 'completed', harness: 'codex', model: 'gpt-5.4' },
+        { id: 't_late_ended', projectId: 'proj_late_guard', hostId, title: 'Ended Session', status: 'running', harness: 'codex', model: 'gpt-5.4' },
+        { id: 't_late_ok', projectId: 'proj_late_guard', hostId, title: 'Valid', status: 'running', harness: 'codex', model: 'gpt-5.4' },
+      ]);
+      await db.insert(sessions).values([
+        { id: 'ses_late_cancelled', taskId: 't_late_cancelled', hostId, harness: 'codex', model: 'gpt-5.4', status: 'running' },
+        { id: 'ses_late_completed', taskId: 't_late_completed', hostId, harness: 'codex', model: 'gpt-5.4', status: 'running' },
+        { id: 'ses_late_ended', taskId: 't_late_ended', hostId, harness: 'codex', model: 'gpt-5.4', status: 'interrupted', endedAt: new Date() },
+        { id: 'ses_late_ok', taskId: 't_late_ok', hostId, harness: 'codex', model: 'gpt-5.4', status: 'running' },
+      ]);
+
+      let listener: ((hostId: string, env: SequencedEventEnvelope) => Promise<void> | void) | null = null;
+      const broadcasts: WSFrame[] = [];
+      const fakeHub = {
+        onHostEvent(fn: (hostId: string, env: SequencedEventEnvelope) => Promise<void> | void) { listener = fn; },
+        broadcastToClients(frame: WSFrame) { broadcasts.push(frame); },
+        async requestHost() { return { ok: true }; },
+      } as unknown as HostHub;
+      const svc = new ApprovalService(db, fakeHub, { async notifyOwner() {} } as unknown as PushService);
+      const emit = async (
+        taskId: string,
+        sessionId: string,
+        seq: number,
+        rpcRequestId: string,
+      ) => {
+        await listener!(hostId, {
+          hostId,
+          taskId,
+          sessionId,
+          seq,
+          eventType: 'approval_request',
+          ts: new Date().toISOString(),
+          payload: {
+            rpcRequestId,
+            harness: 'codex',
+            category: 'tool_permission',
+            title: '迟到审批',
+            commandText: 'echo late',
+          },
+        });
+      };
+
+      await emit('t_late_cancelled', 'ses_late_cancelled', 1, 'rpc_late_cancelled');
+      await emit('t_late_completed', 'ses_late_completed', 2, 'rpc_late_completed');
+      await emit('t_late_ended', 'ses_late_ended', 3, 'rpc_late_ended');
+      expect(await db.select().from(approvals)).toHaveLength(0);
+      expect((await db.select().from(tasks).where(eq(tasks.id, 't_late_cancelled')))[0]?.status).toBe('cancelled');
+      expect((await db.select().from(tasks).where(eq(tasks.id, 't_late_completed')))[0]?.status).toBe('completed');
+      expect((await db.select().from(tasks).where(eq(tasks.id, 't_late_ended')))[0]?.status).toBe('running');
+      expect(broadcasts).toHaveLength(0);
+
+      await emit('t_late_ok', 'ses_late_ok', 4, 'rpc_late_ok');
+      expect(await db.select().from(approvals)).toHaveLength(1);
+      expect((await db.select().from(tasks).where(eq(tasks.id, 't_late_ok')))[0]?.status).toBe('waiting_approval');
+      expect(broadcasts.some((f) => f.type === 'task.updated' && (f.payload as { status?: string })?.status === 'waiting_approval')).toBe(true);
+
+      // Replayed event after partial failure must not duplicate the card or resurrect another approval.
+      broadcasts.length = 0;
+      await emit('t_late_ok', 'ses_late_ok', 5, 'rpc_late_ok');
+      expect(await db.select().from(approvals)).toHaveLength(1);
+      expect((await db.select().from(tasks).where(eq(tasks.id, 't_late_ok')))[0]?.status).toBe('waiting_approval');
+      void svc;
+    } finally {
+      await dbHandle.close();
+    }
+  });
+
+  it('task_cancelled cleanup invalidates every pending approval for the task across sessions and categories', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    const hostId = 'host_cancel_sweep';
+    const broadcasts: WSFrame[] = [];
+    const fakeHub = {
+      onHostEvent() {},
+      onHostOnline() {},
+      onHostOffline() {},
+      isHostOnline() { return false; },
+      hasHostCapability() { return false; },
+      broadcastToClients(frame: WSFrame) { broadcasts.push(frame); },
+      async requestHost() { return { ok: true }; },
+    } as unknown as HostHub;
+    const svc = new SessionService(db, fakeHub);
+    try {
+      await db.insert(hosts).values({
+        id: hostId, name: 'Cancel Sweep Host', os: 'linux', arch: 'x64', version: '0.4.25',
+        tokenHash: 'hash_cancel_sweep', online: false,
+      });
+      await db.insert(projects).values({
+        id: 'proj_cancel_sweep', hostId, name: 'proj', repoPath: '/repo/cancel', defaultBranch: 'main',
+      });
+      await db.insert(tasks).values({
+        id: 't_cancel_sweep', projectId: 'proj_cancel_sweep', hostId, title: 'Cancelled Sweep',
+        status: 'cancelled', harness: 'codex', model: 'gpt-5.4',
+      });
+      await db.insert(sessions).values([
+        { id: 'ses_cancel_old', taskId: 't_cancel_sweep', hostId, harness: 'codex', model: 'gpt-5.4', status: 'running', startedAt: new Date(1000) },
+        { id: 'ses_cancel_new', taskId: 't_cancel_sweep', hostId, harness: 'codex', model: 'gpt-5.4', status: 'running', startedAt: new Date(2000) },
+      ]);
+      await db.insert(approvals).values([
+        { id: 'apr_cancel_old', taskId: 't_cancel_sweep', sessionId: 'ses_cancel_old', hostId, harness: 'codex', rpcRequestId: 'rpc_cancel_old', category: 'tool_permission', title: 'old', status: 'pending' },
+        { id: 'apr_cancel_new', taskId: 't_cancel_sweep', sessionId: 'ses_cancel_new', hostId, harness: 'codex', rpcRequestId: 'rpc_cancel_new', category: 'tool_permission', title: 'new', status: 'pending' },
+        { id: 'apr_cancel_mcp', taskId: 't_cancel_sweep', sessionId: 'ses_cancel_new', hostId, harness: 'codex', rpcRequestId: 'mcp_cancel_keep', category: 'ask_human', title: 'mcp', status: 'pending' },
+      ]);
+      const [taskRow] = await db.select().from(tasks).where(eq(tasks.id, 't_cancel_sweep'));
+      await svc.releaseTaskSession(taskRow!, 'owner', 'task_cancelled');
+      expect((await db.select().from(approvals).where(eq(approvals.id, 'apr_cancel_old')))[0]?.status).toBe('denied');
+      expect((await db.select().from(approvals).where(eq(approvals.id, 'apr_cancel_new')))[0]?.status).toBe('denied');
+      expect((await db.select().from(approvals).where(eq(approvals.id, 'apr_cancel_mcp')))[0]?.status).toBe('denied');
+      expect((await db.select().from(tasks).where(eq(tasks.id, 't_cancel_sweep')))[0]?.status).toBe('cancelled');
+      expect(
+        broadcasts.filter(
+          (f) => f.type === 'approval.updated' && (f.payload as { status?: string })?.status === 'denied',
+        ).map((f) => (f.payload as { approvalId?: string })?.approvalId).sort(),
+      ).toEqual(['apr_cancel_mcp', 'apr_cancel_new', 'apr_cancel_old']);
+    } finally {
+      svc.stop();
+      await dbHandle.close();
+    }
+  });
+
+  it('ordinary direct chat replies never auto-resolve mcp ask_human cards or reset escalated handoff contracts', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    const hostId = 'host_direct_reply_guard';
+    const fakeHub = {
+      onHostEvent() {},
+      onHostOnline() {},
+      onHostOffline() {},
+      isHostOnline() { return true; },
+      hasHostCapability() { return false; },
+      broadcastToClients() {},
+      async requestHost() { return { ok: true }; },
+    } as unknown as HostHub;
+    const svc = new SessionService(db, fakeHub);
+    try {
+      await db.insert(hosts).values({
+        id: hostId, name: 'Direct Reply Guard Host', os: 'linux', arch: 'x64', version: '0.4.25',
+        tokenHash: 'hash_direct_reply_guard', online: true,
+      });
+      await db.insert(projects).values({
+        id: 'proj_direct_reply_guard', hostId, name: 'proj', repoPath: '/repo/direct', defaultBranch: 'main',
+      });
+      await db.insert(tasks).values([
+        { id: 't_direct_reply_guard', projectId: 'proj_direct_reply_guard', hostId, title: 'Source', status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4' },
+        { id: 't_direct_reviewer', projectId: 'proj_direct_reply_guard', hostId, title: 'Reviewer', status: 'running', harness: 'claude', model: 'opus' },
+      ]);
+      await db.insert(sessions).values([
+        { id: 'ses_direct_reply_guard', taskId: 't_direct_reply_guard', hostId, harness: 'codex', model: 'gpt-5.4', status: 'running' },
+      ]);
+      await db.insert(taskHandoffContracts).values({
+        id: 'hc_direct_reply', projectId: 'proj_direct_reply_guard', hostId,
+        sourceTaskId: 't_direct_reply_guard', reviewerTaskId: 't_direct_reviewer',
+        correlationId: 'corr_direct_reply', criteria: 'verify', maxRounds: 3, currentRound: 3,
+        status: 'escalated', pendingApprovalId: 'apr_direct_escalate',
+      });
+      await db.insert(approvals).values([
+        {
+          id: 'apr_direct_biz', taskId: 't_direct_reply_guard', sessionId: 'ses_direct_reply_guard', hostId,
+          harness: 'codex', rpcRequestId: 'mcp_direct_biz', category: 'ask_human', title: '业务提问',
+          rawInputJson: { source: 'mcp.ask_human', question: '业务问题？' }, status: 'pending',
+        },
+        {
+          id: 'apr_direct_escalate', taskId: 't_direct_reply_guard', sessionId: 'ses_direct_reply_guard', hostId,
+          harness: 'codex', rpcRequestId: 'mcp_escalate_direct', category: 'ask_human', title: '验收升级',
+          rawInputJson: { source: 'mcp.acceptance_escalated', contractId: 'hc_direct_reply', roundNo: 3, maxRounds: 3 },
+          status: 'pending',
+        },
+      ]);
+
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, 't_direct_reply_guard'));
+      await svc.sendMessage(task!, '普通业务回复：先处理这个问题', undefined, 'owner');
+
+      expect((await db.select().from(approvals).where(eq(approvals.id, 'apr_direct_biz')))[0]?.status).toBe('pending');
+      expect((await db.select().from(approvals).where(eq(approvals.id, 'apr_direct_escalate')))[0]?.status).toBe('pending');
+      const [contract] = await db.select().from(taskHandoffContracts).where(eq(taskHandoffContracts.id, 'hc_direct_reply'));
+      expect(contract).toMatchObject({
+        status: 'escalated',
+        maxRounds: 3,
+        currentRound: 3,
+        pendingApprovalId: 'apr_direct_escalate',
+      });
+    } finally {
+      svc.stop();
+      await dbHandle.close();
+    }
+  });
+
+  it('distinguishes pre-send offline 503 from post-delivery unconfirmed 503 wording', async () => {
+    const dbHandle = await createDb();
+    await dbHandle.ensureSchema();
+    const { db } = dbHandle;
+    try {
+      await db.insert(hosts).values({
+        id: 'host_503_wording', name: '503 Wording Host', os: 'linux', arch: 'x64', version: '0.4.25',
+        tokenHash: 'hash_503_wording', online: true,
+      });
+      await db.insert(projects).values({
+        id: 'proj_503_wording', hostId: 'host_503_wording', name: 'proj', repoPath: '/repo/503', defaultBranch: 'main',
+      });
+      await db.insert(tasks).values({
+        id: 't_503_wording', projectId: 'proj_503_wording', hostId: 'host_503_wording',
+        title: '503', status: 'waiting_approval', harness: 'codex', model: 'gpt-5.4',
+      });
+      await db.insert(sessions).values({
+        id: 'ses_503_wording', taskId: 't_503_wording', hostId: 'host_503_wording',
+        harness: 'codex', model: 'gpt-5.4', status: 'waiting_approval',
+      });
+      await db.insert(approvals).values({
+        id: 'apr_503_wording', taskId: 't_503_wording', sessionId: 'ses_503_wording',
+        hostId: 'host_503_wording', harness: 'codex', rpcRequestId: 'rpc_503_wording',
+        category: 'tool_permission', title: '503', status: 'pending',
+      });
+
+      let online = true;
+      let rpcError: Error = new Error('Host host_503_wording disconnected (socket_close)');
+      const fakeHub = {
+        onHostEvent() {},
+        isHostOnline() { return online; },
+        broadcastToClients() {},
+        async requestHost() { throw rpcError; },
+      } as unknown as HostHub;
+      const svc = new ApprovalService(db, fakeHub, { async notifyOwner() {} } as unknown as PushService);
+      const app = new Hono();
+      app.use('*', async (c, next) => {
+        c.set('auth' as never, { user: { id: 'u1', username: 'owner' } } as never);
+        await next();
+      });
+      app.route('/api/approvals', createApprovalRoutes(db, svc));
+
+      const disconnectRes = await app.request('/api/approvals/apr_503_wording/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow_once' }),
+      });
+      expect(disconnectRes.status).toBe(503);
+      const disconnectBody = (await disconnectRes.json()) as { code?: string; error?: string };
+      expect(disconnectBody.code).toBe('host_ack_interrupted');
+      expect(disconnectBody.error).toContain('未收到宿主机确认');
+      expect(disconnectBody.error).not.toContain('尚未投递');
+
+      online = false;
+      rpcError = new Error('Host host_503_wording is offline');
+      const offlineRes = await app.request('/api/approvals/apr_503_wording/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow_once' }),
+      });
+      expect(offlineRes.status).toBe(503);
+      const offlineBody = (await offlineRes.json()) as { code?: string; error?: string };
+      expect(offlineBody.code).toBe('host_offline');
+      expect(offlineBody.error).toContain('尚未投递');
+      expect((await db.select().from(approvals).where(eq(approvals.id, 'apr_503_wording')))[0]?.status).toBe('pending');
+    } finally {
       await dbHandle.close();
     }
   });

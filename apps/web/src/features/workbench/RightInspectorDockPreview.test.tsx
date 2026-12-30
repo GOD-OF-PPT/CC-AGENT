@@ -335,6 +335,11 @@ function setInputVal(el: HTMLInputElement, value: string) {
   el.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+function setTextareaVal(el: HTMLTextAreaElement, value: string) {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 function findBtn(root: ParentNode, text: string): HTMLButtonElement | undefined {
   return Array.from(root.querySelectorAll('button')).find((b) => b.textContent?.includes(text));
 }
@@ -1422,6 +1427,280 @@ describe('RightInspectorDock Diff load-error vs action-error isolation & guards'
       container.querySelectorAll<HTMLDivElement>('.cc-diff-row')[0]!.click();
     });
     expect(container.querySelector('.v3-diff-draft-box')).not.toBeNull();
+  });
+
+  it('guards cross-file diff line clicks with unsaved draft text, isolates Escape, and supports discard-and-switch and save-and-switch', async () => {
+    const restoreMedia = mockMatchMedia((q) => q.includes('pointer: fine') || q.includes('hover: hover'));
+    vi.spyOn(tasksApi, 'diff').mockResolvedValue({
+      files: SAMPLE_DIFF_FILES,
+      totalAdditions: 3,
+      totalDeletions: 0,
+    });
+    const addCommentSpy = vi.spyOn(tasksApi, 'addComment').mockResolvedValue({} as never);
+    const parentEscapeSpy = vi.fn();
+    const onParentEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
+        parentEscapeSpy();
+      }
+    };
+    window.addEventListener('keydown', onParentEscape);
+    const task = makeDiffTask();
+
+    try {
+      await act(async () => {
+        root.render(
+          <RightInspectorDock
+            activeTab="diff"
+            onTabChange={vi.fn()}
+            onCollapse={vi.fn()}
+            target={{ kind: 'task', task, detail: makeDiffDetail(task), project: DEMO_PROJECT }}
+            hosts={[]}
+            selectedHostId="host_win"
+            tasks={[]}
+            ws={null}
+            theme="dark"
+            onSelectHost={vi.fn()}
+            onRefreshDetail={async () => {}}
+            onOpenFullDiff={vi.fn()}
+            onSelectTask={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const cardFor = (name: string) =>
+        Array.from(container.querySelectorAll<HTMLDivElement>('.v3-diff-file-card')).find((c) =>
+          c.textContent?.includes(name),
+        )!;
+      const draftInput = () =>
+        container.querySelector<HTMLInputElement>('.v3-diff-draft-box input.cc-input')!;
+      const guard = () => document.querySelector('[aria-label="未保存的行内批注草稿"]');
+
+      const alphaRow = cardFor('alpha.ts').querySelector<HTMLDivElement>('.cc-diff-row')!;
+      act(() => alphaRow.click());
+      act(() => setInputVal(draftInput(), 'alpha 待保存草稿'));
+
+      const betaRow = cardFor('beta.ts').querySelector<HTMLDivElement>('.cc-diff-row')!;
+      act(() => betaRow.click());
+      expect(guard()).toBeTruthy();
+      expect(guard()?.textContent).toContain('src/beta.ts:L1');
+      expect(draftInput().value).toBe('alpha 待保存草稿');
+
+      // Escape cancels the guard without discarding draft or leaking to parent handlers.
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(guard()).toBeNull();
+      expect(draftInput().value).toBe('alpha 待保存草稿');
+      expect(parentEscapeSpy).not.toHaveBeenCalled();
+
+      // Discard-and-switch moves the draft anchor to the clicked file with an empty body.
+      act(() => betaRow.click());
+      act(() => findBtn(document.body, '丢弃草稿并切换')!.click());
+      expect(guard()).toBeNull();
+      expect(cardFor('beta.ts').querySelector('.v3-diff-draft-box')).not.toBeNull();
+      expect(draftInput().value).toBe('');
+
+      // Save-and-switch submits the beta draft snapshot and moves the box to the clicked alpha line.
+      act(() => setInputVal(draftInput(), 'beta 保存后切换'));
+      act(() => alphaRow.click());
+      expect(guard()).toBeTruthy();
+      await act(async () => {
+        findBtn(document.body, '保存批注并切换')!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(addCommentSpy).toHaveBeenCalledWith(task.id, {
+        filePath: 'src/beta.ts',
+        lineNumber: 1,
+        side: 'new',
+        body: 'beta 保存后切换',
+      });
+      expect(guard()).toBeNull();
+      expect(cardFor('alpha.ts').querySelector('.v3-diff-draft-box')).not.toBeNull();
+      expect(draftInput().value).toBe('');
+    } finally {
+      window.removeEventListener('keydown', onParentEscape);
+      restoreMedia();
+    }
+  });
+
+  it('locks the inline diff comment input while saving and clears only the submitted snapshot text', async () => {
+    const restoreMedia = mockMatchMedia((q) => q.includes('pointer: fine') || q.includes('hover: hover'));
+    const saveDeferred = createDeferred<unknown>();
+    vi.spyOn(tasksApi, 'diff').mockResolvedValue({
+      files: SAMPLE_DIFF_FILES,
+      totalAdditions: 3,
+      totalDeletions: 0,
+    });
+    const addCommentSpy = vi
+      .spyOn(tasksApi, 'addComment')
+      .mockImplementationOnce(() => saveDeferred.promise as never);
+    const task = makeDiffTask();
+
+    try {
+      await act(async () => {
+        root.render(
+          <RightInspectorDock
+            activeTab="diff"
+            onTabChange={vi.fn()}
+            onCollapse={vi.fn()}
+            target={{ kind: 'task', task, detail: makeDiffDetail(task), project: DEMO_PROJECT }}
+            hosts={[]}
+            selectedHostId="host_win"
+            tasks={[]}
+            ws={null}
+            theme="dark"
+            onSelectHost={vi.fn()}
+            onRefreshDetail={async () => {}}
+            onOpenFullDiff={vi.fn()}
+            onSelectTask={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      act(() => {
+        container.querySelectorAll<HTMLDivElement>('.cc-diff-row')[0]!.click();
+      });
+      const draftInput = () =>
+        container.querySelector<HTMLInputElement>('.v3-diff-draft-box input.cc-input')!;
+      act(() => setInputVal(draftInput(), '第一版行内批注'));
+      act(() => findBtn(container.querySelector('.v3-diff-draft-box')!, '保存批注')!.click());
+
+      expect(addCommentSpy).toHaveBeenCalledTimes(1);
+      expect(addCommentSpy).toHaveBeenCalledWith(task.id, {
+        filePath: 'src/alpha.ts',
+        lineNumber: 1,
+        side: 'new',
+        body: '第一版行内批注',
+      });
+      expect(draftInput().disabled).toBe(true);
+      expect(findBtn(container.querySelector('.v3-diff-draft-box')!, '保存中')?.disabled).toBe(true);
+
+      act(() => setInputVal(draftInput(), '第一版行内批注补充说明'));
+      await act(async () => {
+        saveDeferred.resolve({} as never);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(draftInput().value).toBe('补充说明');
+      expect(draftInput().disabled).toBe(false);
+      expect(container.textContent).toContain('保存期间补写的文本已保留在草稿中');
+    } finally {
+      restoreMedia();
+    }
+  });
+
+  it('shows an editable retained draft bar when filtering hides the draft file or refresh returns zero files, and saves directly from it', async () => {
+    const restoreMedia = mockMatchMedia((q) => q.includes('pointer: fine') || q.includes('hover: hover'));
+    const diffSpy = vi.spyOn(tasksApi, 'diff').mockResolvedValue({
+      files: SAMPLE_DIFF_FILES,
+      totalAdditions: 3,
+      totalDeletions: 0,
+    });
+    const addCommentSpy = vi.spyOn(tasksApi, 'addComment').mockResolvedValue({} as never);
+    const task = makeDiffTask();
+
+    try {
+      await act(async () => {
+        root.render(
+          <RightInspectorDock
+            activeTab="diff"
+            onTabChange={vi.fn()}
+            onCollapse={vi.fn()}
+            target={{ kind: 'task', task, detail: makeDiffDetail(task), project: DEMO_PROJECT }}
+            hosts={[]}
+            selectedHostId="host_win"
+            tasks={[]}
+            ws={null}
+            theme="dark"
+            onSelectHost={vi.fn()}
+            onRefreshDetail={async () => {}}
+            onOpenFullDiff={vi.fn()}
+            onSelectTask={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      act(() => {
+        container.querySelectorAll<HTMLDivElement>('.cc-diff-row')[0]!.click();
+      });
+      const inlineDraftInput = () =>
+        container.querySelector<HTMLInputElement>('.v3-diff-draft-box input.cc-input')!;
+      act(() => setInputVal(inlineDraftInput(), 'alpha 过滤前草稿'));
+
+      // Filter hides the alpha card: draft must stay accessible via retained bar and line clicks still guard.
+      const filterInput = container.querySelector<HTMLInputElement>('input[aria-label="筛选变更文件"]')!;
+      act(() => setInputVal(filterInput, 'beta'));
+      expect(container.querySelector('.v3-diff-draft-box')).toBeNull();
+      const retainedBar = () => container.querySelector<HTMLDivElement>('.cc-diff-retained-draft-bar')!;
+      expect(retainedBar()).toBeTruthy();
+      expect(retainedBar().textContent).toContain('src/alpha.ts:L1');
+      const retainedTextarea = () =>
+        retainedBar().querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑保留的批注草稿"]')!;
+      expect(retainedTextarea().value).toBe('alpha 过滤前草稿');
+      expect(retainedTextarea().disabled).toBe(false);
+
+      const betaRow = Array.from(
+        container.querySelectorAll<HTMLDivElement>('.v3-diff-file-card'),
+      )
+        .find((c) => c.textContent?.includes('beta.ts'))!
+        .querySelector<HTMLDivElement>('.cc-diff-row')!;
+      act(() => betaRow.click());
+      const guard = document.querySelector('[aria-label="未保存的行内批注草稿"]');
+      expect(guard).toBeTruthy();
+      expect(guard?.textContent).toContain('src/alpha.ts:L1');
+      act(() => findBtn(document.body, '继续编辑')!.click());
+      expect(document.querySelector('[aria-label="未保存的行内批注草稿"]')).toBeNull();
+      expect(retainedTextarea().value).toBe('alpha 过滤前草稿');
+
+      act(() => setTextareaVal(retainedTextarea(), 'alpha 过滤期间继续编辑'));
+      act(() => container.querySelector<HTMLButtonElement>('button[aria-label="清空文件筛选"]')!.click());
+      expect(container.querySelector('.cc-diff-retained-draft-bar')).toBeNull();
+      expect(inlineDraftInput().value).toBe('alpha 过滤期间继续编辑');
+
+      // Refresh to zero files: retained bar remains editable, locates, and saves directly.
+      diffSpy.mockResolvedValueOnce({ files: [], totalAdditions: 0, totalDeletions: 0 });
+      const gitBtn = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.getAttribute('aria-haspopup') === 'menu' && b.textContent?.includes('Git'),
+      )!;
+      act(() => gitBtn.click());
+      await act(async () => {
+        findBtn(container, '刷新实时 Diff')!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(diffSpy).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain('当前 worktree 暂无未提交改动');
+      expect(retainedBar()).toBeTruthy();
+      expect(retainedBar().textContent).toContain('原文件已不在当前 Diff 中');
+      expect(retainedTextarea().value).toBe('alpha 过滤期间继续编辑');
+
+      act(() => setTextareaVal(retainedTextarea(), '零文件保留条直接保存'));
+      act(() => findBtn(retainedBar(), '定位到草稿')!.click());
+      expect(retainedTextarea().value).toBe('零文件保留条直接保存');
+      await act(async () => {
+        findBtn(retainedBar(), '直接保存')!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(addCommentSpy).toHaveBeenCalledWith(task.id, {
+        filePath: 'src/alpha.ts',
+        lineNumber: 1,
+        side: 'new',
+        body: '零文件保留条直接保存',
+      });
+      expect(container.querySelector('.cc-diff-retained-draft-bar')).toBeNull();
+      expect(container.textContent).toContain('当前 worktree 暂无未提交改动');
+    } finally {
+      restoreMedia();
+    }
   });
 });
 

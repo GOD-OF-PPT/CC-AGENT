@@ -225,11 +225,20 @@ export async function startCloudServer(options: CloudServerOptions = {}): Promis
       await workflowEngine.resumeQueuedWorkflowForTask(task);
       return;
     }
+    const ref =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    if (
+      task.parentTaskId &&
+      ref?.subtaskDispatch &&
+      typeof ref.subtaskDispatch === 'object' &&
+      mcpService
+    ) {
+      await mcpService.resumeQueuedSubtaskSession(task, project);
+      return;
+    }
     if (task.description && task.description.trim() !== '') {
-      const ref =
-        task.sourceRefJson && typeof task.sourceRefJson === 'object'
-          ? (task.sourceRefJson as Record<string, unknown>)
-          : null;
       const collaborationMode =
         ref?.collaborationMode === 'plan' || ref?.collaborationMode === 'default'
           ? ref.collaborationMode

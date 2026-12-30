@@ -9,11 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"cc-agent/host/internal/guard"
@@ -495,6 +497,7 @@ type FinishWorktreeOptions struct {
 	CommitMessage string
 	Push          bool
 	DeployCommand string
+	Mode          string
 }
 
 const verifyGitGlobalFlagsRe = `(?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--(?:git-dir|work-tree|namespace|super-prefix|config-env)(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\S+))|--(?:bare|no-pager|paginate)|-[pP]))*`
@@ -622,29 +625,71 @@ func detachWorktreeEntry(path string, info fs.FileInfo) error {
 	return nil
 }
 
-func cleanupIsolatedWorktreeFailClosed(repo, wt string, opts FinishWorktreeOptions, deleteFlag string) error {
-	if err := detachWorktreeReparsePoints(wt); err != nil {
-		return fmt.Errorf("worktree cleanup blocked: %w", err)
+func normalizedPathKey(path string) string {
+	clean := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
 	}
-	// A retry can find a missing directory with a still-registered Git worktree.
-	// Only remove that registration, never prune unrelated worktrees.
+	return clean
+}
+
+func sameNormalizedPath(a, b string) bool {
+	return normalizedPathKey(a) == normalizedPathKey(b)
+}
+
+func isPathWithin(parent, child string) bool {
+	rel, err := filepath.Rel(normalizedPathKey(parent), normalizedPathKey(child))
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// Only paths explicitly registered in this repository's `git worktree list`
+// may be removed by cleanup. A project subdirectory is never a worktree.
+func registeredWorktreePaths(repo string) (map[string]bool, error) {
+	list, err := runGit(repo, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return nil, err
+	}
+	registered := make(map[string]bool)
+	for _, field := range strings.Split(list, "\x00") {
+		if name, ok := strings.CutPrefix(field, "worktree "); ok {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			if !filepath.IsAbs(name) {
+				name = filepath.Join(repo, name)
+			}
+			registered[normalizedPathKey(name)] = true
+		}
+	}
+	return registered, nil
+}
+
+func cleanupIsolatedWorktreeFailClosed(repo, wt string, opts FinishWorktreeOptions, deleteFlag string) error {
 	root, err := inspectWorktreeRoot(wt)
 	if err != nil {
 		return err
 	}
-	registered := root != nil
-	if !registered {
-		list, err := runGit(repo, "worktree", "list", "--porcelain", "-z")
-		if err != nil {
-			return err
-		}
-		for _, field := range strings.Split(list, "\x00") {
-			if name, ok := strings.CutPrefix(field, "worktree "); ok && filepath.Clean(name) == wt {
-				registered = true
-				break
-			}
+	registeredPaths, err := registeredWorktreePaths(repo)
+	if err != nil {
+		return err
+	}
+	registered := registeredPaths[normalizedPathKey(wt)]
+	// Never traverse a directory that Git does not own as a registered worktree;
+	// this prevents recursive junction detachment inside the main repository.
+	if root != nil && !registered {
+		return fmt.Errorf("refusing worktree cleanup: %q is not a registered git worktree of %q", wt, repo)
+	}
+	if registered && root != nil {
+		if err := detachWorktreeReparsePoints(wt); err != nil {
+			return fmt.Errorf("worktree cleanup blocked: %w", err)
 		}
 	}
+	// A retry can find a missing directory with a still-registered Git worktree.
+	// Only remove that registration, never prune unrelated worktrees.
 	if registered {
 		if _, err := runGit(repo, "worktree", "remove", "--force", wt); err != nil {
 			return fmt.Errorf("worktree cleanup failed: %w", err)
@@ -693,7 +738,8 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 	if err != nil {
 		return nil, err
 	}
-	isMainDir := filepath.Clean(absRepo) == filepath.Clean(absWT)
+	sameRoot := sameNormalizedPath(absRepo, absWT)
+	isMainDir := strings.EqualFold(strings.TrimSpace(opts.Mode), "main_dir") || sameRoot
 
 	baseAction := strings.TrimSpace(opts.Action)
 	doPush := opts.Push
@@ -720,6 +766,45 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 			baseAction = action
 		default:
 			return nil, fmt.Errorf("unsupported finish action: %s", opts.Action)
+		}
+	}
+
+	if !sameRoot {
+		rootInfo, rootErr := inspectWorktreeRoot(absWT)
+		if rootErr != nil {
+			return nil, rootErr
+		}
+		registeredPaths, regErr := registeredWorktreePaths(absRepo)
+		isRegisteredWorktree := regErr == nil && registeredPaths[normalizedPathKey(absWT)]
+		insideRepo := isPathWithin(absRepo, absWT)
+		insideRegisteredWorktree := false
+		if !insideRepo && regErr == nil {
+			for root := range registeredPaths {
+				if isPathWithin(root, absWT) {
+					insideRegisteredWorktree = true
+					break
+				}
+			}
+		}
+		if !isMainDir && !isRegisteredWorktree && insideRepo {
+			// A customCwd task may point at a plain project subdirectory. That is
+			// main_dir-like and must never enter the recursive worktree cleanup path.
+			isMainDir = true
+		}
+		if isMainDir {
+			if !insideRepo && !insideRegisteredWorktree && !isRegisteredWorktree {
+				return nil, fmt.Errorf("refusing worktree operation: %q is outside repository %q", absWT, absRepo)
+			}
+		} else if !isRegisteredWorktree {
+			if rootInfo == nil {
+				if baseAction == "discard" {
+					// Idempotent retry of an already-removed worktree / stale registration.
+				} else {
+					return nil, fmt.Errorf("worktree directory does not exist: %s", absWT)
+				}
+			} else {
+				return nil, fmt.Errorf("refusing worktree operation: %q is not a registered git worktree of %q", absWT, absRepo)
+			}
 		}
 	}
 
@@ -938,40 +1023,439 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 	}
 }
 
-func matchesVerifyPrefix(segment string, allowlist []string) bool {
-	low := strings.ToLower(strings.TrimSpace(segment))
+func isExecNamed(token, name string) bool {
+	base := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(token), "\\", "/"))
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSuffix(base, ".exe")
+	base = strings.TrimSuffix(base, ".cmd")
+	return base == name
+}
+
+func isGitVerifyExecutable(token string) bool {
+	return isExecNamed(token, "git")
+}
+
+func isPnpmVerifyExecutable(token string) bool {
+	return isExecNamed(token, "pnpm")
+}
+
+var allowedGitVerifySubcommands = map[string]bool{
+	"status":       true,
+	"diff":         true,
+	"log":          true,
+	"show":         true,
+	"rev-parse":    true,
+	"ls-files":     true,
+	"ls-tree":      true,
+	"cat-file":     true,
+	"merge-base":   true,
+	"describe":     true,
+	"blame":        true,
+	"grep":         true,
+	"shortlog":     true,
+	"name-rev":     true,
+	"for-each-ref": true,
+}
+
+// parseGitVerifyInvocation skips Git global flags so a quoted/escaped global
+// option cannot hide a mutating subcommand or a write option from validation.
+func parseGitVerifyInvocation(tokens []string) (subcommand string, args []string, ok bool) {
+	if len(tokens) == 0 || !isGitVerifyExecutable(tokens[0]) {
+		return "", nil, false
+	}
+	i := 1
+	for i < len(tokens) {
+		tok := strings.ToLower(tokens[i])
+		if tok == "--" {
+			i++
+			break
+		}
+		switch tok {
+		case "-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path", "--html-path":
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok, "--git-dir=") || strings.HasPrefix(tok, "--work-tree=") ||
+			strings.HasPrefix(tok, "--namespace=") || strings.HasPrefix(tok, "--super-prefix=") ||
+			strings.HasPrefix(tok, "--config-env=") || strings.HasPrefix(tok, "--exec-path=") ||
+			(strings.HasPrefix(tok, "-c") && len(tok) > 2) ||
+			(strings.HasPrefix(tok, "-C") && len(tok) > 2) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(tokens) {
+		return "", nil, false
+	}
+	return strings.ToLower(tokens[i]), tokens[i+1:], true
+}
+
+func isGitWriteOption(arg string) bool {
+	low := strings.ToLower(strings.TrimSpace(arg))
 	if low == "" {
 		return false
 	}
-	if strings.HasPrefix(low, "git diff ") || strings.HasPrefix(low, "git diff\t") ||
-		strings.HasPrefix(low, "git log ") || strings.HasPrefix(low, "git log\t") ||
-		strings.HasPrefix(low, "git show ") || strings.HasPrefix(low, "git show\t") {
-		for _, f := range strings.Fields(low) {
-			if f == "--output" || strings.HasPrefix(f, "--output=") {
-				return false
-			}
-		}
+	if low == "--output" || strings.HasPrefix(low, "--output=") || low == "--ext-diff" || strings.HasPrefix(low, "--ext-diff=") {
+		return true
 	}
-	for _, entry := range allowlist {
-		e := strings.ToLower(strings.TrimSpace(entry))
-		if e == "" {
+	name := low
+	if idx := strings.IndexByte(name, '='); idx >= 0 {
+		name = name[:idx]
+	}
+	if name == "--o" || name == "--ou" || name == "--out" || name == "--outp" || name == "--outpu" || name == "--output" {
+		return true
+	}
+	return strings.HasPrefix(name, "--output-")
+}
+
+func isSafePnpmScript(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "test", "typecheck", "protocol:check", "check", "lint", "build":
+		return true
+	default:
+		return false
+	}
+}
+
+// validatePnpmFilteredCommand constrains what may run after `pnpm --filter/-F`.
+// Previously the bare `pnpm --filter ` prefix permitted `exec`, `dlx`, `add`, etc.
+func validatePnpmFilteredCommand(tokens []string) (filtered bool, err error) {
+	if len(tokens) == 0 || !isPnpmVerifyExecutable(tokens[0]) {
+		return false, nil
+	}
+	i := 1
+	hasFilter := false
+	for i < len(tokens) {
+		tok := strings.ToLower(tokens[i])
+		if tok == "--" {
+			i++
 			continue
 		}
-		if low == e || strings.HasPrefix(low, e+" ") {
+		if tok == "--filter" || tok == "-f" {
+			hasFilter = true
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok, "--filter=") || (strings.HasPrefix(tok, "-f") && len(tok) > 2 && !strings.HasPrefix(tok, "--")) {
+			hasFilter = true
+			i++
+			continue
+		}
+		switch tok {
+		case "--dir", "-c", "--workspace-concurrency", "--reporter", "--loglevel", "--store-dir", "--virtual-store-dir", "--registry":
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			i++
+			continue
+		}
+		cmdTokens := tokens[i:]
+		if !hasFilter {
+			return false, nil
+		}
+		if len(cmdTokens) == 0 {
+			break
+		}
+		sub := strings.ToLower(cmdTokens[0])
+		if isSafePnpmScript(sub) {
+			return true, nil
+		}
+		if sub == "run" || sub == "run-script" {
+			if len(cmdTokens) < 2 || !isSafePnpmScript(cmdTokens[1]) {
+				return true, errors.New("pnpm --filter run must target an allowlisted verification script")
+			}
+			return true, nil
+		}
+		return true, fmt.Errorf("pnpm --filter subcommand %q is not allowed for verification", cmdTokens[0])
+	}
+	if hasFilter {
+		return true, errors.New("pnpm --filter requires an allowlisted verification script (test/typecheck/lint/build/check/protocol:check)")
+	}
+	return false, nil
+}
+
+func matchesTokenPrefix(tokensLower []string, entry string) bool {
+	fields := strings.Fields(strings.ToLower(strings.TrimSpace(entry)))
+	if len(fields) == 0 || len(tokensLower) < len(fields) {
+		return false
+	}
+	for i := range fields {
+		if tokensLower[i] != fields[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesVerifyTokens(tokens []string, allowlist []string) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	low := make([]string, len(tokens))
+	for i, tok := range tokens {
+		low[i] = strings.ToLower(tok)
+	}
+	for _, entry := range allowlist {
+		if matchesTokenPrefix(low, entry) {
 			return true
 		}
 	}
-	for _, pref := range defaultSafeVerifyPrefixes {
-		p := strings.ToLower(strings.TrimSpace(pref))
-		if strings.HasSuffix(pref, " ") {
-			if strings.HasPrefix(low, p+" ") {
-				return true
-			}
-		} else if low == p || strings.HasPrefix(low, p+" ") {
+	for _, entry := range defaultSafeVerifyPrefixes {
+		if matchesTokenPrefix(low, entry) {
 			return true
 		}
 	}
 	return false
+}
+
+// splitVerifyCommandSegments performs shell-level tokenization (quotes and
+// backslash/Windows-caret escapes) before allowlist checks, so quoted or escaped
+// arguments are validated using the argv the child shell actually receives.
+func splitVerifyCommandSegments(input string) ([][]string, error) {
+	var segments [][]string
+	var currentTokens []string
+	var token strings.Builder
+	inToken := false
+	var quote byte
+	escaped := false
+
+	flushToken := func() {
+		if inToken {
+			currentTokens = append(currentTokens, token.String())
+			token.Reset()
+			inToken = false
+		}
+	}
+	flushSegment := func() {
+		flushToken()
+		if len(currentTokens) > 0 {
+			segments = append(segments, currentTokens)
+			currentTokens = nil
+		}
+	}
+
+	for i := 0; i < len(input); i++ {
+		ch := input[i]
+		if quote == '\'' {
+			if ch == '\'' {
+				quote = 0
+			} else {
+				token.WriteByte(ch)
+			}
+			inToken = true
+			continue
+		}
+		if escaped {
+			if ch == '\n' || ch == '\r' {
+				return nil, errors.New("verification command cannot contain multi-line scripts")
+			}
+			token.WriteByte(ch)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if quote == '"' {
+			switch ch {
+			case '\\', '^':
+				escaped = true
+			case '"':
+				quote = 0
+			case '`', '$':
+				return nil, errors.New("verification command cannot contain shell variable expansion or subshells")
+			default:
+				token.WriteByte(ch)
+			}
+			inToken = true
+			continue
+		}
+		switch ch {
+		case '\'':
+			quote = '\''
+			inToken = true
+		case '"':
+			quote = '"'
+			inToken = true
+		case '\\', '^':
+			escaped = true
+			inToken = true
+		case ' ', '\t':
+			flushToken()
+		case ';':
+			flushSegment()
+		case '&':
+			if i+1 < len(input) && input[i+1] == '&' {
+				i++
+				flushSegment()
+			} else {
+				return nil, errors.New("verification command cannot contain background & operators")
+			}
+		case '|':
+			return nil, errors.New("verification command cannot contain pipes or || fallbacks")
+		case '>', '<':
+			return nil, errors.New("verification command cannot contain redirections")
+		case '`':
+			return nil, errors.New("verification command cannot contain subshells")
+		case '$':
+			return nil, errors.New("verification command cannot contain shell variable expansion or subshells")
+		case '\n', '\r':
+			return nil, errors.New("verification command cannot contain multi-line scripts")
+		default:
+			token.WriteByte(ch)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return nil, errors.New("verification command has an unclosed quote")
+	}
+	if escaped {
+		return nil, errors.New("verification command has a dangling escape")
+	}
+	flushSegment()
+	return segments, nil
+}
+
+func validateVerifySegment(tokens []string, safeCommands []string) error {
+	if len(tokens) == 0 {
+		return nil
+	}
+	normalized := strings.ToLower(strings.Join(tokens, " "))
+	if dec := guard.CheckArgv(tokens); !dec.Allowed {
+		return fmt.Errorf("command blocked by power guard: %s", dec.Reason)
+	}
+	if reVerifyBlocked.MatchString(normalized) {
+		return fmt.Errorf("verification command %q contains blocked mutating or privileged operations", normalized)
+	}
+	if isGitVerifyExecutable(tokens[0]) {
+		if sub, args, ok := parseGitVerifyInvocation(tokens); ok {
+			if !allowedGitVerifySubcommands[sub] {
+				return fmt.Errorf("git subcommand %q is not allowed for verification", sub)
+			}
+			for _, arg := range args {
+				if isGitWriteOption(arg) {
+					return fmt.Errorf("git %s option %q can write files or execute external diff tools and is blocked", sub, arg)
+				}
+			}
+		}
+	}
+	filtered, err := validatePnpmFilteredCommand(tokens)
+	if filtered {
+		return err
+	}
+	if !matchesVerifyTokens(tokens, safeCommands) {
+		return fmt.Errorf("command %q is not in project safeCommands or standard test/lint/build verification allowlist", strings.Join(tokens, " "))
+	}
+	return nil
+}
+
+func matchesVerifyPrefix(segment string, allowlist []string) bool {
+	segments, err := splitVerifyCommandSegments(strings.TrimSpace(segment))
+	if err != nil {
+		return false
+	}
+	validSegs := 0
+	for _, tokens := range segments {
+		if len(tokens) == 0 {
+			continue
+		}
+		if err := validateVerifySegment(tokens, allowlist); err != nil {
+			return false
+		}
+		validSegs++
+	}
+	return validSegs > 0
+}
+
+type verifyTailBuffer struct {
+	mu        sync.Mutex
+	max       int
+	buf       []byte
+	truncated bool
+}
+
+func (b *verifyTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		b.max = 12000
+	}
+	if len(p) >= b.max {
+		b.truncated = true
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if len(b.buf)+len(p) > b.max {
+		drop := len(b.buf) + len(p) - b.max
+		if drop >= len(b.buf) {
+			copy(b.buf, b.buf[:0])
+		} else {
+			copy(b.buf, b.buf[drop:])
+			b.buf = b.buf[:len(b.buf)-drop]
+		}
+		b.truncated = true
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *verifyTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(bytes.TrimSpace(b.buf))
+}
+
+func (b *verifyTailBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
+}
+
+func configureVerifyProcessTree(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	attr := reflect.ValueOf(cmd.SysProcAttr)
+	if attr.Kind() != reflect.Pointer || attr.IsNil() {
+		return
+	}
+	elem := attr.Elem()
+	if runtime.GOOS == "windows" {
+		if field := elem.FieldByName("CreationFlags"); field.IsValid() && field.CanSet() && field.Kind() == reflect.Uint32 {
+			field.SetUint(field.Uint() | 0x00000200) // CREATE_NEW_PROCESS_GROUP
+		}
+		return
+	}
+	if field := elem.FieldByName("Setpgid"); field.IsValid() && field.CanSet() && field.Kind() == reflect.Bool {
+		field.SetBool(true)
+	}
+}
+
+func terminateVerifyProcessTree(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	if pid <= 0 {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(pid)).Run()
+		_ = cmd.Process.Kill()
+		return
+	}
+	// Setpgid makes the child its own process group leader (pgid == pid).
+	_ = exec.Command("kill", "-KILL", "--", "-"+strconv.Itoa(pid)).Run()
+	_ = cmd.Process.Kill()
 }
 
 // VerifyWorktreeCommand runs a strictly allowlisted, non-destructive verification command
@@ -999,23 +1483,17 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 		return nil, errors.New("verification command contains blocked mutating or privileged operations")
 	}
 
-	// Split chained commands on && / ; and verify every segment matches allowlist
-	normalized := strings.ReplaceAll(trimmed, "&&", ";")
-	if strings.Contains(normalized, "||") || strings.Contains(normalized, "|") {
-		return nil, errors.New("verification command cannot contain pipes or || fallbacks")
+	segments, err := splitVerifyCommandSegments(trimmed)
+	if err != nil {
+		return nil, err
 	}
-	if strings.Contains(normalized, "&") {
-		return nil, errors.New("verification command cannot contain background & operators")
-	}
-	segments := strings.Split(normalized, ";")
 	validSegs := 0
-	for _, seg := range segments {
-		s := strings.TrimSpace(seg)
-		if s == "" {
+	for _, tokens := range segments {
+		if len(tokens) == 0 {
 			continue
 		}
-		if !matchesVerifyPrefix(s, safeCommands) {
-			return nil, fmt.Errorf("command %q is not in project safeCommands or standard test/lint/build verification allowlist", s)
+		if err := validateVerifySegment(tokens, safeCommands); err != nil {
+			return nil, err
 		}
 		validSegs++
 	}
@@ -1045,14 +1523,23 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 		execCmd = exec.CommandContext(ctx, "sh", "-c", trimmed)
 	}
 	execCmd.Dir = absWT
-	var outBuf bytes.Buffer
-	execCmd.Stdout = &outBuf
-	execCmd.Stderr = &outBuf
+	configureVerifyProcessTree(execCmd)
+	execCmd.Cancel = func() error {
+		terminateVerifyProcessTree(execCmd)
+		return nil
+	}
+	execCmd.WaitDelay = 2 * time.Second
+	outBuf := &verifyTailBuffer{max: 12000}
+	execCmd.Stdout = outBuf
+	execCmd.Stderr = outBuf
 	runErr := execCmd.Run()
 	durationMs := time.Since(start).Milliseconds()
 
 	exitCode := 0
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	if timedOut || errors.Is(runErr, exec.ErrWaitDelay) {
+		terminateVerifyProcessTree(execCmd)
+	}
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
@@ -1061,9 +1548,9 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 			exitCode = 1
 		}
 	}
-	output := strings.TrimSpace(outBuf.String())
-	if len(output) > 12000 {
-		output = "…(truncated head)\n" + output[len(output)-12000:]
+	output := outBuf.String()
+	if outBuf.Truncated() {
+		output = "…(truncated head)\n" + output
 	}
 
 	return map[string]any{
