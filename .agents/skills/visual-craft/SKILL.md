@@ -31,15 +31,22 @@ Every iteration MUST simultaneously satisfy all three pillars defined in `docs/d
 
 ## 1. Six-Step Iteration Workflow (`S0` → `S6`)
 
-### S0 — Scope Identification, Lock & Triage
-Classify the target into one of 4 scope levels and enforce file/line budgets (log out-of-scope defects via `<DEFERRED_FINDINGS_JSON>` or backlog notes):
-- **Element (`L1` Micro-Polish, `<= 3` files / `<= 150` net lines)**: Spacing, typography token alignment, single-control overflow, or single-theme contrast fix. Skip S2/S3, but render the full fixture (all sibling states) in S5.
-- **Section (`L2` Section Redesign, `<= 6` files / `<= 400` net lines)**: Single panel/tab/card hierarchy, 7-state completion, information density & control reorganization. Respect the parent feature's skeleton.
-- **Feature (`L2+` Full Feature / Tab Redesign, sliced `<= 3` prod files per slice, `<= 12` files / `<= 800` lines per batch)**: Full page/modal containing multiple sections/tabs. Follow the two-tier **Feature Skeleton → Section Specs** workflow, **mandatory A/B candidate review**, and batched delivery.
-- **Pattern / Primitive (`<= 3` prod files)**: Shared component in `apps/web/src/components/ui/`. Capture Before/After across all fixtures consuming it.
+### S0 — Feature-Tree Lookup, Multi-Tab Alignment & Scope Triage
+1. **Mandatory Feature-Tree & `tablist` Reverse Lookup (Zero-Guesswork Scope Map)**:
+   - First, search `apps/cloud/src/learning/featureTree.ts` by the user's target keywords and the target component's `webPaths` (e.g., `AutomationsUsagePage.tsx` maps to 3 sibling modules across Cron Schedules, System 1 Memory, and System 2 Self-Optimize), and check `docs/design/compliant-files.json` to identify already-compliant subtrees.
+   - Next, check the target container's direct `role="tablist"` tabs (since a single `featureTree.ts` slice like `S-4.1.2` Settings may wrap multiple UI tabs). Unpack **one tab level at a time**—do not pre-crawl deep nested sub-tabs inside sibling tabs until their batch arrives.
+2. **Ban Silent Tab Narrowing (Multi-Tab Parent Entry Rule)**:
+   - When the user points to a multi-tab page/modal spanning `>= 2` non-compliant sibling tabs or `featureTree.ts` modules, **NEVER silently optimize only the default active tab while ignoring sibling tabs and shared navigation chrome**:
+     - **Interactive (`@视觉`)**: Right at S0—**before** building fixtures or A/B candidates—list the matched sibling tabs/modules (marking any `compliant-files.json` tabs) in `<= 5` lines and confirm with the user whether to proceed with **Batch 1 = `Slice 0` (Shared Multi-Tab Header / Navigation Skeleton) + Tab 1** (with remaining tabs queued as Batch 2..N), or only a specific leaf tab. Always include `Slice 0` + the `Batch 1..N` roadmap when presenting S3 A/B candidates for a multi-tab feature.
+     - **Async (`feedback` / `feature_tree`)**: Execute `Slice 0` (if shared shell is noisy) + the anchored tab/slice in Batch 1, and log remaining sibling tabs via `<DEFERRED_FINDINGS_JSON>`.
+3. **Classify Scope Level & Budget** (log out-of-scope defects via `<DEFERRED_FINDINGS_JSON>` or backlog notes):
+   - **Element (`L1` Micro-Polish, `<= 3` files / `<= 150` net lines)**: Spacing, typography token alignment, single-control overflow, or single-theme contrast fix. Skip S2/S3, but render the full fixture (all sibling states) in S5.
+   - **Section (`L2` Section Redesign, `<= 6` files / `<= 400` net lines)**: Single panel/tab/card hierarchy, 7-state completion, information density & control reorganization. Respect the parent feature's skeleton.
+   - **Feature (`L2+` Full Feature / Tab Redesign, sliced `<= 3` prod files per slice, `<= 12` files / `<= 800` lines per batch)**: Full page/modal containing multiple sections/tabs. Follow **Slice 0 Feature Skeleton → Section Specs**, **mandatory A/B candidate review**, and batched delivery (1 core tab or up to 3 sections per batch).
+   - **Pattern / Primitive (`<= 3` prod files)**: Shared component in `apps/web/src/components/ui/`. Capture Before/After across all fixtures consuming it.
 
 ### S1 — Dual-Source Decomposition, High-Entropy Fuzz Fixture & Baseline Capture
-1. **Source Audit**: Inspect JSX branches, event handlers, timers, ARIA attributes, **all sibling tabs sharing the same CSS stylesheet**, and existing tests to produce an explicit **Existing States & Actions Checklist** ("只增不减" baseline) and **Interaction Spec Table**.
+1. **Feature-Tree Micro-Spec Seed + JSX Source Audit**: Seed the **"只增不减" Baseline**, **7-State Matrix**, **Sibling Non-Goals**, and **S5 `testSuites`** directly from the matched node(s) in `apps/cloud/src/learning/featureTree.ts` (`zeroStubControls`, `sevenStateMatrix`, `nonGoals`, `testSuites`), then audit the actual JSX branches, event handlers, timers, ARIA attributes, and **all sibling tabs sharing the same CSS stylesheet** to produce the complete **Existing States & Actions Checklist** and **Interaction Spec Table**.
 2. **Mandatory High-Entropy Stress Fixture (Ban Toy-Only Data!)**:
    - Create or update `<Component>.fixtures.tsx` covering all 7 states, **every sibling tab/sub-view in that container**, AND **at least one `stress` state (`stress: true` / `id: 'stress-*'`)** built with `apps/web/src/dev/fixtures/fuzz.ts` (`fuzzList(..., 24)`, `FUZZ_LONG_CJK_TITLE`, `FUZZ_UNBROKEN_MODEL_TOKEN`, `FUZZ_RAW_CLI_DIAGNOSTIC`, `FUZZ_MARKDOWN_DOCUMENT`) or real production API snapshot JSON. Never test a list or rail with only 2–3 short toy items!
    - Capture the unmodified Before baseline (pass `--baseline` so pre-existing legacy violations are recorded without aborting S1):
