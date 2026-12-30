@@ -245,7 +245,7 @@ describe('Send button feedback & Archive session regressions', () => {
     });
 
     const textarea = container.querySelector('textarea.cc-composer-input') as HTMLTextAreaElement;
-    const sendBtn = container.querySelector('button.v5-composer-icon-cta.primary.round') as HTMLButtonElement;
+    const sendBtn = container.querySelector('button.v5-composer-icon-cta.primary.v5-composer-labeled-cta') as HTMLButtonElement;
     expect(textarea).toBeTruthy();
     expect(sendBtn).toBeTruthy();
 
@@ -327,7 +327,7 @@ describe('Send button feedback & Archive session regressions', () => {
       );
     });
 
-    const sendBtn = container.querySelector('button.v5-composer-icon-cta.primary.round') as HTMLButtonElement;
+    const sendBtn = container.querySelector('button.v5-composer-icon-cta.primary.v5-composer-labeled-cta') as HTMLButtonElement;
     expect(sendBtn.classList.contains('is-empty')).toBe(true);
 
     await act(async () => {
@@ -590,7 +590,7 @@ describe('Send button feedback & Archive session regressions', () => {
     act(() => root.unmount());
   });
 
-  it('restores the failed message without replacing an attachment added after optimistic clear', async () => {
+  it('keeps an unconfirmed message snapshot and preserves an attachment changed while away', async () => {
     mockWorkspace();
     const first = { ...TASK_A, id: 'draft-send', status: 'completed' as const };
     const other = { ...TASK_B, id: 'other-send' };
@@ -616,7 +616,7 @@ describe('Send button feedback & Archive session regressions', () => {
     const click = async (selector: string) => act(async () => container.querySelector<HTMLElement>(selector)!.click());
     await click('button[aria-label="发送"]');
     expect(send).toHaveBeenCalledTimes(1);
-    expect(await loadThreadAttachments(keyA)).toEqual([]);
+    expect(await loadThreadAttachments(keyA)).toEqual([original]);
     await click('.v5-mobile-menu-btn');
     await click('.v3-thread-row[aria-label*="Beta 活跃会话"]');
     saveThreadAttachmentsDebounced(keyA, [replacement]);

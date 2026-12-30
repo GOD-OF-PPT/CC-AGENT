@@ -88,6 +88,7 @@ const HOST: HostItem = {
   arch: 'arm64',
   version: '0.4.21',
   online: true,
+  capabilities: ['session.steer', 'session.steer.native_only'],
   lastSeenAt: NOW_ISO,
   lastAckSeq: 1,
   metrics: {},
@@ -249,7 +250,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     vi.spyOn(modelChannelsApi, 'list').mockResolvedValue({ items: [] });
     vi.spyOn(tasksApi, 'list').mockResolvedValue({ items: [TASK_RUNNING] });
 
-    const qUser = makeUserQueueItem();
+    const qUser = makeUserQueueItem({ attachmentCount: 1 });
     let detailCallIdx = 0;
     let resolveSlowDetail1: ((d: TaskDetailResponse) => void) | null = null;
     let resolveSlowDetail2: ((d: TaskDetailResponse) => void) | null = null;
@@ -269,7 +270,10 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       });
     });
 
-    const deleteSpy = vi.spyOn(tasksApi, 'deleteQueueItem').mockResolvedValue({ items: [] });
+    const removalReceipt = { id: 'receipt-a', count: 1, expiresAt: Date.now() - 60_000, remainingMs: 5500 };
+    const deleteSpy = vi.spyOn(tasksApi, 'deleteQueueItem').mockResolvedValue({
+      items: [], queueRevision: 2, undo: removalReceipt,
+    });
 
     const root = createRoot(container);
     await act(async () => {
@@ -338,11 +342,10 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     });
     expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(0);
 
-    // 1-click Undo re-enqueues the removed item cleanly
-    const sendSpy = vi.spyOn(tasksApi, 'sendMessage').mockResolvedValue({
-      queued: true,
-      items: [qUser],
-    } as never);
+    const sendSpy = vi.spyOn(tasksApi, 'sendMessage');
+    const undoSpy = vi.spyOn(tasksApi, 'undoQueueRemoval').mockResolvedValue({
+      restored: 1, items: [qUser], queueRevision: 3,
+    });
     const undoBtn = container.querySelector<HTMLButtonElement>('.v3-queue-undo-btn');
     expect(undoBtn).not.toBeNull();
     await act(async () => {
@@ -350,13 +353,65 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(sendSpy).toHaveBeenCalledWith(
-      TASK_RUNNING.id,
-      qUser.prompt,
-      undefined,
-      expect.objectContaining({ dispatchMode: 'queue' }),
-    );
+    expect(undoSpy).toHaveBeenCalledWith(TASK_RUNNING.id, removalReceipt.id);
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-queue-id="q_user_1"]')?.textContent).toContain('1 个附件');
     expect(container.querySelector('.v3-queue-tray')?.textContent).toContain(qUser.prompt);
+
+    // A client clock offset cannot hide a live receipt or extend a delayed receipt.
+    const qSecond = makeUserQueueItem({ id: 'q_second', position: 2 });
+    const publish = async (items: ThreadQueueItem[], revision: number) => act(async () => {
+      activeWs!.emitFrame('thread.queue.updated', { taskId: TASK_RUNNING.id, revision, items });
+    });
+    const realMonotonic = performance.now.bind(performance);
+    let elapsed = 0;
+    const monotonic = vi.spyOn(performance, 'now').mockImplementation(() => realMonotonic() + elapsed);
+    try {
+      const expiredInTransit = { id: 'late-receipt', count: 1, expiresAt: Date.now() + 60_000, remainingMs: 100 };
+      deleteSpy.mockImplementationOnce(async () => {
+        elapsed += 150;
+        return { items: [], queueRevision: 4, undo: expiredInTransit };
+      });
+      await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="移除第 1 条"]')!.click());
+      expect(container.querySelector('.v3-queue-undo-btn')).toBeNull();
+
+      await publish([qUser, qSecond], 5);
+      const clear = () => Array.from(container.querySelectorAll<HTMLButtonElement>('button'))
+        .find((button) => button.textContent?.trim() === '清空队列')!;
+      const clearSpy = vi.spyOn(tasksApi, 'clearQueue').mockImplementationOnce(async () => {
+        elapsed += 150;
+        return { items: [], queueRevision: 6, undo: { ...expiredInTransit, count: 2 } };
+      });
+      await act(async () => clear().click());
+      expect(container.querySelector('.v3-queue-undo-btn')).toBeNull();
+      expect(undoSpy).toHaveBeenCalledTimes(1);
+
+      await publish([qUser, qSecond], 7);
+      clearSpy.mockResolvedValueOnce({ items: [], queueRevision: 8, undo: { ...removalReceipt, id: 'clear-a', count: 2 } });
+      undoSpy.mockResolvedValueOnce({ items: [qUser, qSecond], queueRevision: 9, restored: 2 });
+      await act(async () => clear().click());
+      await act(async () => container.querySelector<HTMLButtonElement>('.v3-queue-undo-btn')!.click());
+      expect(undoSpy).toHaveBeenLastCalledWith(TASK_RUNNING.id, 'clear-a');
+      expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(2);
+
+      const holding = { ...qUser, status: 'promotion_pending' };
+      await publish([holding], 10);
+      const closeAction = () => container.querySelector<HTMLButtonElement>('button[aria-label="关闭第 1 条待核对记录"]');
+      expect(closeAction()).toBeNull();
+      await publish([{ ...holding, canCloseUnconfirmed: true }], 11);
+      const closeSpy = vi.spyOn(tasksApi, 'closeUnconfirmedPromotion').mockResolvedValue({
+        closed: true, items: [], queueRevision: 12,
+      });
+      await act(async () => closeAction()!.click());
+      expect(closeSpy).not.toHaveBeenCalled();
+      expect(closeAction()?.textContent).toBe('确认关闭');
+      await act(async () => closeAction()!.click());
+      expect(closeSpy).toHaveBeenCalledWith(TASK_RUNNING.id, qUser.id);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(container.querySelector('[data-queue-id="q_user_1"]')).toBeNull();
+    } finally {
+      monotonic.mockRestore();
+    }
 
     act(() => root.unmount());
   });
@@ -890,7 +945,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
         />,
       );
     });
-    expect(container.querySelector('.v3-queue-title')?.textContent).toContain('待发队列 · 1 条');
+    expect(container.querySelector('.v3-queue-title')?.textContent).toContain('排队 1');
     expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(1);
     expect(container.textContent).toContain(qUser.prompt);
     expect(container.textContent).not.toContain('[SUBTASK_EVENT]');
@@ -943,7 +998,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     act(() => root.unmount());
   });
 
-  it('docks QueueTray inside .cc-composer-pod, keeps metadata operable while busy=true, pulls edits into main Composer preserving prior draft, and supports drag reorder', async () => {
+  it('shows QueueTray immediately above .cc-composer-pod, keeps metadata operable while busy=true, pulls edits into main Composer preserving prior draft, and supports drag reorder', async () => {
     mockViewport(1280, false);
 
     const q1 = makeUserQueueItem({ id: 'q_1', position: 1, prompt: '第一条排队任务' });
@@ -1019,8 +1074,8 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
 
     renderComposer(true);
 
-    // 1. QueueTray is docked directly inside .cc-composer-pod
-    const dockedTray = container.querySelector('.cc-composer-pod > .v3-queue-tray');
+    // 1. QueueTray is a separate card immediately above the composer
+    const dockedTray = container.querySelector('.v3-queue-tray:has(+ .cc-composer-pod)');
     expect(dockedTray).not.toBeNull();
 
     // 2. While busy=true: clear, edit, delete remain operable; steer is disabled with clear tooltip
@@ -1042,8 +1097,8 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     });
     const mainTa = container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input');
     expect(mainTa?.value).toBe('第一条排队任务');
-    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('正在编辑排队消息 #1');
-    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存保护');
+    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('编辑排队第 1 条');
+    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存');
     expect(container.querySelector('.v3-queue-row.is-editing-slot')).not.toBeNull();
     expect(container.querySelector('.v3-queue-inline-textarea')).toBeNull();
 
@@ -1071,7 +1126,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(onUpdateQueueItem).toHaveBeenCalledWith(q1.id, '修改后的排队指令', []);
+    expect(onUpdateQueueItem).toHaveBeenCalledWith(q1.id, '修改后的排队指令', [], { prompt: q1.prompt, chips: [] });
     expect(onError).toHaveBeenCalledWith(expect.stringContaining('网络错误'));
     expect(container.querySelector('.v3-composer-queue-edit-bar')).not.toBeNull();
 
@@ -1116,7 +1171,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
 
     const q1 = makeUserQueueItem({ id: 'q_head', position: 1, prompt: '第一条待发任务' });
     const q2 = makeUserQueueItem({ id: 'q_tail', position: 2, prompt: '/compact' });
-    const onSubmit = vi.fn(async () => true);
+    const onSubmit = vi.fn(async (_options: unknown) => true);
     const onPromoteQueueItem = vi.fn(async () => {});
     const onReorderQueueIds = vi.fn(async () => {});
     const onNotice = vi.fn();
@@ -1204,7 +1259,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       await Promise.resolve();
     });
     expect(onPromoteQueueItem).toHaveBeenCalledTimes(1);
-    expect(onPromoteQueueItem).toHaveBeenCalledWith(q1.id);
+    expect(onPromoteQueueItem).toHaveBeenCalledWith(q1.id, 'native_only');
     expect(onSubmit).not.toHaveBeenCalled();
     expect(prompt).toBe('正在撰写的草稿');
 
@@ -1251,6 +1306,43 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     expect(onPromoteQueueItem).toHaveBeenCalledTimes(2);
     expect(onNotice).not.toHaveBeenCalledWith(expect.stringContaining('请先输入'));
 
+    prompt = '直接输入并无损插队';
+    renderWith({});
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="立即插队"]')!.click());
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({
+      dispatchMode: 'steer', steerIntent: 'native_only', promptOverride: prompt,
+    }));
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!.click());
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="保存修改并插队"]')!.click());
+    expect(onPromoteQueueItem).toHaveBeenLastCalledWith(q1.id, 'native_only', { prompt: q1.prompt, chips: [] });
+
+    const legacyHost = { ...HOST, capabilities: ['session.steer'] };
+    renderWith({ host: legacyHost });
+    expect(container.textContent).toContain('暂不支持插队');
+    const legacySubmissions = onSubmit.mock.calls.length;
+    const legacyPromotions = onPromoteQueueItem.mock.calls.length;
+    await act(async () => {
+      for (const shiftKey of [true, false]) {
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, shiftKey, bubbles: true, cancelable: true }));
+      }
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(legacySubmissions);
+    expect(onPromoteQueueItem).toHaveBeenCalledTimes(legacyPromotions);
+    expect(container.querySelector('button[aria-label="立即插队"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="中断当前回合并发送"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="插队发送第 1 条"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="中断当前回合并发送第 1 条"]')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!.click());
+    expect(container.querySelector('button[aria-label="保存修改并插队"]')).toBeNull();
+    await act(async () => ta.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true,
+    })));
+    expect(container.querySelector('.v3-composer-queue-edit-bar')).toBeNull();
+    expect(onPromoteQueueItem).toHaveBeenCalledTimes(legacyPromotions);
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="加入排队"]')!.click());
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({ dispatchMode: 'queue' }));
+    expect(onSubmit.mock.lastCall?.[0]).not.toHaveProperty('steerIntent');
+
     // 6. 1-item queue hides redundant header 清空队列 button; non-steer harness shows honest 中断发送; idle task shows 发送
     renderWith({
       task: { ...TASK_RUNNING, harness: 'antigravity', status: 'running' },
@@ -1277,6 +1369,21 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     expect(
       container.querySelector<HTMLButtonElement>('button[aria-label="中断当前回合并发送第 1 条"]')?.textContent,
     ).toContain('中断发送');
+
+    const interrupt = container.querySelector<HTMLButtonElement>('button[aria-label="中断当前回合并发送"]')!;
+    const submissionsBeforeConfirm = onSubmit.mock.calls.length;
+    await act(async () => interrupt.click());
+    expect(onSubmit).toHaveBeenCalledTimes(submissionsBeforeConfirm);
+    await act(async () => interrupt.click());
+    expect(onSubmit).toHaveBeenLastCalledWith(expect.objectContaining({
+      dispatchMode: 'steer', steerIntent: 'interrupt_and_resume',
+    }));
+    const rowInterrupt = container.querySelector<HTMLButtonElement>('button[aria-label="中断当前回合并发送第 1 条"]')!;
+    const promotionsBeforeConfirm = onPromoteQueueItem.mock.calls.length;
+    await act(async () => rowInterrupt.click());
+    expect(onPromoteQueueItem).toHaveBeenCalledTimes(promotionsBeforeConfirm);
+    await act(async () => rowInterrupt.click());
+    expect(onPromoteQueueItem).toHaveBeenLastCalledWith(q1.id, 'interrupt_and_resume');
 
     renderWith({
       task: { ...TASK_RUNNING, status: 'completed' },
@@ -1323,10 +1430,10 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     };
 
     renderTray([q1, q2]);
-    // Mobile defaults to a single-line collapsed summary with first-item preview and zero rows
+    // Mobile defaults to a single-line collapsed summary with queue policy and zero rows
     expect(container.querySelector('.v3-queue-tray.is-collapsed-bar')).not.toBeNull();
-    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('队列 2');
-    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('移动端第一条');
+    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('排队 2');
+    expect(container.querySelector('.v3-queue-collapse-summary')?.textContent).toContain('按顺序发送');
     expect(container.querySelectorAll('.v3-queue-row')).toHaveLength(0);
 
     // Tap summary expands all rows and exposes touch reorder controls
@@ -1870,7 +1977,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       container.querySelector<HTMLButtonElement>('button[aria-label="编辑第 1 条排队指令"]')!.click();
     });
     expect(ta.value).toBe('原始排队项一');
-    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存保护');
+    expect(container.querySelector('.v3-composer-queue-edit-bar')?.textContent).toContain('原草稿已暂存');
     act(() => {
       setter.call(ta, '编辑后的排队项一');
       ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1883,6 +1990,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
     expect(updateSpy).toHaveBeenCalledWith(TASK_RUNNING.id, q1.id, {
       prompt: '编辑后的排队项一',
       chips: [],
+      expectedContent: { prompt: q1.prompt, chips: [] },
     });
     expect(container.querySelector('.cc-composer-feedback-strip.is-error')?.textContent).toContain(
       '更新排队项网络失败',
@@ -1933,7 +2041,7 @@ describe('QueueTray stability, stale detail protection & system wakeup separatio
       });
     };
     await dragRow(0, 1);
-    expect(reorderSpy).toHaveBeenCalledWith(TASK_RUNNING.id, [q2.id, q1.id]);
+    expect(reorderSpy).toHaveBeenCalledWith(TASK_RUNNING.id, [q2.id, q1.id], 11);
     expect(container.querySelector('.cc-composer-feedback-strip.is-error')?.textContent).toContain(
       '重排队列网络失败',
     );

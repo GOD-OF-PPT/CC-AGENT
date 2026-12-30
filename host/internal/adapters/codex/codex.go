@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -207,14 +208,14 @@ func readCodexModelsCache(defaultModel, defaultEffort string) ([]adapters.ModelI
 	}
 	var parsed struct {
 		Models []struct {
-			Slug                      string `json:"slug"`
-			ID                        string `json:"id"`
-			DisplayName               string `json:"display_name"`
-			Description               string `json:"description"`
-			Visibility                string `json:"visibility"`
-			DefaultReasoningLevel     string `json:"default_reasoning_level"`
-			SupportedReasoningLevels  []any  `json:"supported_reasoning_levels"`
-			InputModalities           []string `json:"input_modalities"`
+			Slug                     string   `json:"slug"`
+			ID                       string   `json:"id"`
+			DisplayName              string   `json:"display_name"`
+			Description              string   `json:"description"`
+			Visibility               string   `json:"visibility"`
+			DefaultReasoningLevel    string   `json:"default_reasoning_level"`
+			SupportedReasoningLevels []any    `json:"supported_reasoning_levels"`
+			InputModalities          []string `json:"input_modalities"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -2879,36 +2880,49 @@ func (s *codexSession) Interrupt(ctx context.Context) error {
 }
 
 func (s *codexSession) Steer(ctx context.Context, prompt string, files []adapters.StagedFile) error {
-	s.mu.Lock()
-	tid := s.threadID
-	turnID := s.turnID
-	s.mu.Unlock()
-
-	if tid != "" && turnID != "" {
-		inputs := make([]map[string]any, 0, len(files)+1)
-		text := prompt
-		for _, f := range files {
-			if strings.HasPrefix(f.MimeType, "image/") {
-				inputs = append(inputs, map[string]any{"type": "localImage", "path": f.Path})
-			} else {
-				text = fmt.Sprintf("%s\n\n[Attached file: %s]", text, f.Path)
-			}
-		}
-		inputs = append(inputs, map[string]any{"type": "text", "text": text})
-		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		if _, err := s.proc.Call(callCtx, "turn/steer", map[string]any{
-			"threadId":       tid,
-			"expectedTurnId": turnID,
-			"input":          inputs,
-		}); err == nil {
-			return nil
-		}
+	if err := s.SteerNative(ctx, prompt, files); err == nil || errors.Is(err, adapters.ErrNativeSteerUnconfirmed) {
+		return err
 	}
-
-	// Fallback cleanly to interrupt + next turn send if turn/steer is unavailable on this Codex version
 	_ = s.Interrupt(ctx)
 	return s.Send(ctx, prompt, files)
+}
+
+func (s *codexSession) SteerNative(ctx context.Context, prompt string, files []adapters.StagedFile) error {
+	s.mu.Lock()
+	tid, turnID, active := s.threadID, s.turnID, s.turnActive && !s.closed
+	s.mu.Unlock()
+	if !active || tid == "" || turnID == "" {
+		return errors.New("no active Codex turn for native steer")
+	}
+
+	inputs := make([]map[string]any, 0, len(files)+1)
+	for _, f := range files {
+		if strings.HasPrefix(f.MimeType, "image/") {
+			inputs = append(inputs, map[string]any{"type": "localImage", "path": f.Path})
+		} else {
+			prompt = fmt.Sprintf("%s\n\n[Attached file: %s]", prompt, f.Path)
+		}
+	}
+	inputs = append(inputs, map[string]any{"type": "text", "text": prompt})
+	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	response, err := s.proc.Call(callCtx, "turn/steer", map[string]any{
+		"threadId": tid, "expectedTurnId": turnID, "input": inputs,
+	})
+	if err == nil {
+		return nil
+	}
+	// Only a protocol-level rejection proves the adapter did not accept the input.
+	var rejection struct {
+		Code int `json:"code"`
+	}
+	if json.Unmarshal(response.Error, &rejection) == nil {
+		switch rejection.Code {
+		case -32600, -32601, -32602:
+			return err
+		}
+	}
+	return fmt.Errorf("%w: %v", adapters.ErrNativeSteerUnconfirmed, err)
 }
 
 func (s *codexSession) SetModel(model, effort string) error {

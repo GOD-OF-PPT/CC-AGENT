@@ -110,7 +110,7 @@ import {
   type ThreadCheckpointRow,
   type ThreadQueueItemRow,
 } from '../db/schema.js';
-import type { HostHub } from '../hosts/hub.js';
+import { HostRpcError, type HostHub } from '../hosts/hub.js';
 import { serializeCatalog } from '../models/routes.js';
 import { searchHostWorkspaceFiles } from '../skills/routes.js';
 import type { TaskService } from '../tasks/service.js';
@@ -473,7 +473,48 @@ export function isSystemWakeupQueueRow(row: { prompt: string; metaJson?: unknown
   return hasSystemMeta;
 }
 
-function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
+export type SteerIntent = 'native_only' | 'interrupt_and_resume';
+export type QueuePromotionIntent = SteerIntent | 'send_when_idle';
+
+export class QueueDispatchError extends Error {
+  constructor(readonly code: 'dispatch_rejected' | 'delivery_unconfirmed', message: string) {
+    super(message);
+  }
+}
+
+function unconfirmedSteer(): QueueDispatchError {
+  return new QueueDispatchError('delivery_unconfirmed', '宿主机接收状态待核对，请先查阅队列与时间线');
+}
+
+export function requiresQueuedSteer(prompt: string, chips?: ComposerChipPayload[]): boolean {
+  const goal = extractGoalSlashCommand(prompt);
+  return [prompt, goal.objective].some((text) =>
+    extractHandoffSkillInvocation(text, chips).invoked ||
+    /^[/／](?:compact|clear|fork|review|context|init)(?:\s|$)/i.test(text.trimStart()),
+  );
+}
+
+function explicitRpcError(error: unknown): QueueDispatchError {
+  return error instanceof HostRpcError && !error.delivered
+    ? new QueueDispatchError('dispatch_rejected', '宿主机未接收请求，请检查连接后重试')
+    : unconfirmedSteer();
+}
+
+const QUEUE_UNDO_WINDOW_MS = 5500;
+
+type QueueRemovalReceipt = { id: string; expiresAt: number; remainingMs: number; count: number };
+type QueueRemovalMarker = { id: string; expiresAt: number; priorStatus: 'queued' | 'paused'; clear: boolean };
+
+type QueueItemContent = { prompt: string; chips: ComposerChipPayload[] };
+
+function queueContentMatches(row: ThreadQueueItemRow, expected: QueueItemContent): boolean {
+  const chips = (list: ComposerChipPayload[]) =>
+    list.map(({ id, kind, label, value, snippet }) => [id, kind, label, value, snippet]);
+  return row.prompt === expected.prompt &&
+    JSON.stringify(chips(Array.isArray(row.chipsJson) ? row.chipsJson as ComposerChipPayload[] : [])) === JSON.stringify(chips(expected.chips));
+}
+
+function formatQueueRow(row: ThreadQueueItemRow, canCloseUnconfirmed = false): ThreadQueueItemPayload {
   const chips = Array.isArray(row.chipsJson) ? (row.chipsJson as ComposerChipPayload[]) : undefined;
   const atts = Array.isArray(row.attachmentsJson) ? row.attachmentsJson : [];
   return {
@@ -481,7 +522,8 @@ function formatQueueRow(row: ThreadQueueItemRow): ThreadQueueItemPayload {
     taskId: row.taskId,
     position: row.position,
     prompt: row.prompt,
-    status: row.status,
+    status: row.status === 'promoted' && row.metaJson.promotionPending ? 'promotion_pending' : row.status,
+    ...(canCloseUnconfirmed ? { canCloseUnconfirmed: true } : {}),
     ...(chips && chips.length > 0 ? { chips } : {}),
     attachmentCount: atts.length,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
@@ -599,6 +641,7 @@ export class SessionService {
   private readonly hostEventChains = new Map<string, Promise<void>>();
   private readonly anchorUpdateLocks = new Map<string, Promise<void>>();
   private readonly queueOpLocks = new Map<string, Promise<void>>();
+  private readonly inFlightQueuePromotions = new Set<string>();
   private readonly queueRevisionByTask = new Map<string, number>();
   private readonly lastSessionActivity = new Map<
     string,
@@ -3360,12 +3403,13 @@ export class SessionService {
       .where(
         and(
           eq(threadQueueItems.taskId, taskId),
-          inArray(threadQueueItems.status, ['queued', 'paused']),
+          sql`(${threadQueueItems.status} in ('queued', 'paused') or
+            (${threadQueueItems.status} = 'promoted' and jsonb_exists(${threadQueueItems.metaJson}, 'promotionPending')))`,
         ),
       )
       .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
     const filtered = opts?.includeSystem ? rows : rows.filter((r) => !isSystemWakeupQueueRow(r));
-    return filtered.map(formatQueueRow);
+    return filtered.map((row) => formatQueueRow(row, this.canCloseUnconfirmedPromotion(row)));
   }
 
   private async readQueueSnapshotLocked(
@@ -3590,21 +3634,37 @@ export class SessionService {
   async updateQueueItem(
     taskId: string,
     itemId: string,
-    patch: { prompt?: string; position?: number; chips?: ComposerChipPayload[]; status?: 'queued' | 'paused' },
+    patch: {
+      prompt?: string;
+      position?: number;
+      chips?: ComposerChipPayload[];
+      status?: 'queued' | 'paused';
+      expectedContent?: QueueItemContent;
+    },
   ): Promise<{
     item: ThreadQueueItemPayload | null;
+    conflict?: 'changed' | 'left_queue';
     items: ThreadQueueItemPayload[];
     queueRevision: number;
   }> {
     return this.withTaskQueueLock(taskId, async () => {
+      const target = and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId));
+      const pending = inArray(threadQueueItems.status, ['queued', 'paused']);
       const [existing] = await this.db
         .select()
         .from(threadQueueItems)
-        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)))
+        .where(and(target, pending))
         .limit(1);
-      if (!existing || !['queued', 'paused'].includes(existing.status) || isSystemWakeupQueueRow(existing)) {
+      const editable = existing && !isSystemWakeupQueueRow(existing) &&
+        (existing.status === 'queued' || existing.status === 'paused');
+      if (!editable || (patch.expectedContent && !queueContentMatches(existing, patch.expectedContent))) {
         const snap = await this.readQueueSnapshotLocked(taskId);
-        return { item: null, items: snap.items, queueRevision: snap.queueRevision };
+        return {
+          item: null,
+          items: snap.items,
+          queueRevision: snap.queueRevision,
+          ...(patch.expectedContent ? { conflict: editable ? 'changed' as const : 'left_queue' as const } : {}),
+        };
       }
 
       const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
@@ -3622,11 +3682,25 @@ export class SessionService {
         updates.status = patch.status;
       }
 
-      await this.db
+      const [updated] = await this.db
         .update(threadQueueItems)
         .set(updates)
-        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId),
-          eq(threadQueueItems.status, existing.status)));
+        .where(and(
+          target,
+          eq(threadQueueItems.status, existing.status),
+          patch.expectedContent ? eq(threadQueueItems.prompt, existing.prompt) : undefined,
+          patch.expectedContent ? eq(threadQueueItems.chipsJson, existing.chipsJson) : undefined,
+        ))
+        .returning({ id: threadQueueItems.id });
+      if (!updated && patch.expectedContent) {
+        const snap = await this.readQueueSnapshotLocked(taskId);
+        return {
+          item: null,
+          items: snap.items,
+          queueRevision: snap.queueRevision,
+          conflict: snap.items.some((item) => item.id === itemId) ? 'changed' : 'left_queue',
+        };
+      }
 
       const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
       return {
@@ -3671,28 +3745,117 @@ export class SessionService {
     return queued.some((r) => isSystemWakeupQueueRow(r));
   }
 
-  async deleteQueueItem(
+  async deleteQueueItem(taskId: string, itemId: string) {
+    return this.removeUserQueueItems(taskId, itemId);
+  }
+
+  async clearUserQueueItems(taskId: string) {
+    return this.removeUserQueueItems(taskId);
+  }
+
+  private async removeUserQueueItems(
     taskId: string,
-    itemId: string,
-  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
+    itemId?: string,
+  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number; undo?: QueueRemovalReceipt }> {
     return this.withTaskQueueLock(taskId, async () => {
-      const [existing] = await this.db
-        .select()
-        .from(threadQueueItems)
-        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)))
-        .limit(1);
-      if (!existing || !['queued', 'paused'].includes(existing.status) || isSystemWakeupQueueRow(existing)) {
-        const snap = await this.readQueueSnapshotLocked(taskId);
-        return { items: snap.items, queueRevision: snap.queueRevision };
-      }
+      const pending = and(
+        eq(threadQueueItems.taskId, taskId),
+        inArray(threadQueueItems.status, ['queued', 'paused']),
+      );
+      const rows = await this.db.select({
+        id: threadQueueItems.id, prompt: threadQueueItems.prompt, metaJson: threadQueueItems.metaJson,
+      }).from(threadQueueItems)
+        .where(and(pending, itemId === undefined ? undefined : eq(threadQueueItems.id, itemId)));
+      const userIds = rows.filter((row) => !isSystemWakeupQueueRow(row)).map((row) => row.id);
+      if (!userIds.length) return this.readQueueSnapshotLocked(taskId);
       const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
-      await this.db
-        .update(threadQueueItems)
-        .set({ status: 'cancelled', updatedAt: now })
-        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId),
-          eq(threadQueueItems.status, existing.status)));
+      const id = crypto.randomUUID();
+      const expiresAt = Date.now() + QUEUE_UNDO_WINDOW_MS;
+      const changed = await this.db.update(threadQueueItems)
+        .set({
+          status: 'cancelled',
+          updatedAt: now,
+          metaJson: sql`${threadQueueItems.metaJson} || jsonb_build_object('queueRemoval', jsonb_build_object(
+            'id', ${id}::text, 'expiresAt', ${expiresAt}::bigint, 'priorStatus', ${threadQueueItems.status},
+            'clear', ${itemId === undefined}::boolean
+          ))`,
+        })
+        .where(and(pending, inArray(threadQueueItems.id, userIds)))
+        .returning({ id: threadQueueItems.id });
+      if (!changed.length) return this.readQueueSnapshotLocked(taskId);
       const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
-      return { items: snapshot.items, queueRevision: snapshot.queueRevision };
+      return {
+        ...snapshot,
+        undo: { id, expiresAt, remainingMs: Math.max(0, expiresAt - Date.now()), count: changed.length },
+      };
+    });
+  }
+
+  async undoQueueRemoval(
+    taskId: string,
+    removalId: string,
+  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number; restored: number }> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const batch = and(
+        eq(threadQueueItems.taskId, taskId),
+        sql`${threadQueueItems.metaJson}->'queueRemoval'->>'id' = ${removalId}`,
+      );
+      const restored = await this.db.transaction(async (tx) => {
+        const columns = {
+          id: threadQueueItems.id,
+          prompt: threadQueueItems.prompt,
+          position: threadQueueItems.position,
+          status: threadQueueItems.status,
+          metaJson: threadQueueItems.metaJson,
+        };
+        const rows = await tx.select(columns).from(threadQueueItems).where(batch)
+          .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt), asc(threadQueueItems.id))
+          .for('update');
+        const removed = rows.map((row) => ({
+          ...row, removal: row.metaJson.queueRemoval as QueueRemovalMarker,
+        }));
+        if (!removed.length || removed.some((row) => row.status !== 'cancelled' ||
+            isSystemWakeupQueueRow(row) || row.removal.expiresAt <= Date.now() ||
+            !['queued', 'paused'].includes(row.removal.priorStatus))) return 0;
+
+        const active = (await tx.select(columns).from(threadQueueItems).where(and(
+          eq(threadQueueItems.taskId, taskId),
+          inArray(threadQueueItems.status, ['queued', 'paused']),
+        )).orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt), asc(threadQueueItems.id))
+          .for('update')).filter((row) => !isSystemWakeupQueueRow(row));
+        const paused = active.some((row) => row.status === 'paused');
+        const removedById = new Map(removed.map((row) => [row.id, row]));
+        // Insert into the latest order without reverting changes to surviving items.
+        const ordered = [...active];
+        for (const row of removed) {
+          const at = row.removal.clear
+            ? ordered.findIndex((entry) => !removedById.has(entry.id))
+            : ordered.findIndex((entry) => entry.position >= row.position);
+          ordered.splice(at === -1 ? ordered.length : at, 0, row);
+        }
+        const { now } = await this.advanceQueueRevisionLocked(taskId);
+        for (const [index, row] of ordered.entries()) {
+          const position = index + 1;
+          const original = removedById.get(row.id);
+          if (original) {
+            const { queueRemoval: _, ...metaJson } = original.metaJson;
+            await tx.update(threadQueueItems).set({
+              status: paused ? 'paused' : original.removal.priorStatus,
+              position, updatedAt: now, metaJson,
+            }).where(and(batch, eq(threadQueueItems.id, row.id), eq(threadQueueItems.status, 'cancelled')));
+          } else if (row.position !== position) {
+            await tx.update(threadQueueItems).set({ position, updatedAt: now }).where(and(
+              eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.id, row.id),
+              inArray(threadQueueItems.status, ['queued', 'paused']),
+            ));
+          }
+        }
+        return removed.length;
+      });
+      const snapshot = restored
+        ? await this.broadcastQueueUpdateLocked(taskId, await this.ensureQueueRevisionLocked(taskId))
+        : await this.readQueueSnapshotLocked(taskId);
+      return { ...snapshot, restored };
     });
   }
 
@@ -3723,8 +3886,12 @@ export class SessionService {
   async reorderQueueItems(
     taskId: string,
     orderedIds: string[],
-  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
+    expectedRevision?: number,
+  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number; conflict?: true }> {
     return this.withTaskQueueLock(taskId, async () => {
+      if (expectedRevision !== undefined && expectedRevision !== await this.ensureQueueRevisionLocked(taskId)) {
+        return { ...await this.readQueueSnapshotLocked(taskId), conflict: true };
+      }
       const activeRows = await this.db
         .select()
         .from(threadQueueItems)
@@ -3773,38 +3940,6 @@ export class SessionService {
           .set({ position: nextPos, updatedAt: now })
           .where(and(eq(threadQueueItems.id, row.id), eq(threadQueueItems.taskId, taskId)));
       }
-      const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
-      return { items: snapshot.items, queueRevision: snapshot.queueRevision };
-    });
-  }
-
-  async clearUserQueueItems(
-    taskId: string,
-  ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
-    return this.withTaskQueueLock(taskId, async () => {
-      const activeRows = await this.db
-        .select({
-          id: threadQueueItems.id,
-          prompt: threadQueueItems.prompt,
-          metaJson: threadQueueItems.metaJson,
-        })
-        .from(threadQueueItems)
-        .where(
-          and(
-            eq(threadQueueItems.taskId, taskId),
-            inArray(threadQueueItems.status, ['queued', 'paused']),
-          ),
-        );
-      const userIds = activeRows.filter((r) => !isSystemWakeupQueueRow(r)).map((r) => r.id);
-      if (userIds.length === 0) {
-        const snap = await this.readQueueSnapshotLocked(taskId);
-        return { items: snap.items, queueRevision: snap.queueRevision };
-      }
-      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
-      await this.db
-        .update(threadQueueItems)
-        .set({ status: 'cancelled', updatedAt: now })
-        .where(and(inArray(threadQueueItems.id, userIds), inArray(threadQueueItems.status, ['queued', 'paused'])));
       const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
       return { items: snapshot.items, queueRevision: snapshot.queueRevision };
     });
@@ -4236,6 +4371,40 @@ export class SessionService {
     return claimed.map((r) => ({ id: r.id, prompt: r.prompt }));
   }
 
+  async checkExplicitSteer(task: TaskRow, intent: SteerIntent, sessionId?: string) {
+    const [[current], latest] = await Promise.all([
+      this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1),
+      this.getLatestSession(task.id),
+    ]);
+    if (current?.status === 'waiting_approval' || current?.status === 'plan_review' ||
+        latest?.status === 'waiting_approval') {
+      throw new QueueDispatchError('dispatch_rejected', '当前会话等待审批，请处理后再操作');
+    }
+    if (!current || current.status !== 'running' || current.archivedAt ||
+        current.hostId !== task.hostId || current.harness !== task.harness ||
+        (current.channelId ?? null) !== (task.channelId ?? null) ||
+        !latest || latest.status !== 'running' || latest.endedAt ||
+        latest.hostId !== current.hostId || latest.harness !== current.harness ||
+        (latest.channelId ?? null) !== (current.channelId ?? null) ||
+        (sessionId && latest.id !== sessionId)) {
+      throw new QueueDispatchError('dispatch_rejected', '当前回合已结束或切换，请核对会话后重试');
+    }
+    if ((current.stagedSwitchJson as StagedSwitchState | null)?.targetHarness) {
+      throw new QueueDispatchError('dispatch_rejected', '会话已有待命切换，请先处理切换');
+    }
+    const native = await this.harnessSupportsActiveSteer(current.hostId, current.harness);
+    if (await this.hasPendingBlockingApproval(task.id)) {
+      throw new QueueDispatchError('dispatch_rejected', '当前会话等待审批，请处理后再操作');
+    }
+    if (intent === 'native_only' && (!native || !this.hub.hasHostCapability(current.hostId, 'session.steer.native_only'))) {
+      throw new QueueDispatchError('dispatch_rejected', '当前宿主机或执行器不支持无损插队，请先核对能力');
+    }
+    if (intent === 'interrupt_and_resume' && native) {
+      throw new QueueDispatchError('dispatch_rejected', '执行器能力已变更，请重新选择发送方式');
+    }
+    return latest;
+  }
+
   async steerMessage(
     task: TaskRow,
     prompt: string,
@@ -4245,7 +4414,10 @@ export class SessionService {
     ip?: string,
     userAgent?: string,
     collaborationMode?: 'plan' | 'default',
-  ): Promise<{ sessionId: string; steered: true; mode: 'native' | 'interrupt_and_resume' }> {
+    intent?: SteerIntent,
+    expectedSessionId?: string,
+  ): Promise<{ sessionId: string; steered: true; mode: 'native' | 'interrupt_and_resume'; recordingIncomplete?: boolean }> {
+    const explicitSession = intent ? await this.checkExplicitSteer(task, intent, expectedSessionId) : null;
     const [project] = await this.db
       .select()
       .from(projects)
@@ -4253,11 +4425,11 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
-    await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
+    if (!intent) await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
     // If a cross-harness switch was staged in standby mode (待命模式), consume it via Steer too!
     const staged = task.stagedSwitchJson as StagedSwitchState | null | undefined;
-    if (staged && staged.targetHarness) {
+    if (!intent && staged && staged.targetHarness) {
       const switched = await this.switchExecutor(task, undefined, {
         targetHarness: staged.targetHarness as HarnessKind,
         targetChannelId: staged.targetChannelId ?? null,
@@ -4293,7 +4465,10 @@ export class SessionService {
     const steerLearnInv = !steerHandoffInv.invoked
       ? extractLearnSkillInvocation(composedPrompt, chips)
       : { invoked: false, focusArgs: '', displayPrompt: composedPrompt };
-    if (!steerHandoffInv.invoked) {
+    if (intent && (requiresQueuedSteer(prompt, chips) || requiresQueuedSteer(composedPrompt, chips))) {
+      throw new QueueDispatchError('dispatch_rejected', '该命令需要排队或等当前回合结束后发送');
+    }
+    if (!intent && !steerHandoffInv.invoked) {
       await this.clearPreparedHandoffIfAny(task).catch(() => {});
     }
     const steerGoalSlash =
@@ -4331,27 +4506,21 @@ export class SessionService {
       : steerLearnInv.invoked
         ? steerLearnInv.displayPrompt
         : composedPrompt;
-    const latest = await this.getLatestSession(task.id);
+    const latest = intent
+      ? await this.checkExplicitSteer(task, intent, explicitSession?.id)
+      : await this.getLatestSession(task.id);
 
-    if (
-      latest &&
-      (latest.status === 'running' || latest.status === 'starting' || latest.status === 'idle') &&
-      (await this.harnessSupportsActiveSteer(task.hostId, task.harness))
-    ) {
+    if (latest && (intent === 'native_only' || (!intent &&
+        (latest.status === 'running' || latest.status === 'starting' || latest.status === 'idle') &&
+        await this.harnessSupportsActiveSteer(task.hostId, task.harness)))) {
+      let accepted = false;
       try {
-        this.cancelIdleAcpReleaseTimer(latest.id);
-        this.cancelExtendedAcpTurnWatcher(latest.id);
-        const prevSteerAct = this.lastSessionActivity.get(latest.id);
-        if (prevSteerAct) {
-          prevSteerAct.idleSinceAt = undefined;
-          prevSteerAct.postIdleLiveEvents = 0;
-        }
         if (steerHandoffInv.invoked) {
           await this.markPendingExplicitHandoff(task.id, latest.id, task.harness, steerHandoffInv.focusArgs).catch(
             () => {},
           );
         }
-        await this.hub.requestHost(
+        const receipt = await this.hub.requestHost<{ steered?: boolean; outcome?: string }>(
           task.hostId,
           createWSFrame<SessionSteerCommand>('session.steer', {
             sessionId: latest.id,
@@ -4359,75 +4528,121 @@ export class SessionService {
             prompt: wireSteerPrompt,
             attachments,
             ...(collaborationMode ? { collaborationMode } : {}),
+            ...(intent === 'native_only' ? { nativeOnly: true } : {}),
           }),
           20_000,
         );
-        await this.recordUserMessageEvent(task.hostId, task.id, latest.id, visibleSteerPrompt, attachments, {
-          steer: true,
-          chips,
-          worktreePath: task.worktreePath,
-        });
-        await this.db
-          .update(sessions)
-          .set({ status: 'running' })
-          .where(eq(sessions.id, latest.id));
-        await this.db
-          .update(tasks)
-          .set({ status: 'running', updatedAt: new Date() })
-          .where(eq(tasks.id, task.id));
-        this.hub.broadcastToClients(
-          createWSFrame('task.updated', { taskId: task.id, status: 'running' }),
-        );
-        await recordAudit(this.db, {
-          actor,
-          action: 'session.steered',
-          targetType: 'task',
-          targetId: task.id,
-          detail: { sessionId: latest.id, mode: 'native' },
-          ip,
-          userAgent,
-        });
-        if (visibleSteerPrompt?.trim()) {
-          void this.learningService
-            ?.ingestLiveOperationSignal({
-              projectId: task.projectId,
-              projectName: project.name,
-              hostId: task.hostId,
-              taskId: task.id,
-              sessionId: latest.id,
-              harness: task.harness,
-              model: task.model,
-              text: visibleSteerPrompt,
-              signalTypeOverride: 'mid_turn_steer',
-            })
-            .catch(() => {});
+        if (intent === 'native_only' && receipt?.steered !== true) {
+          if (receipt?.outcome === 'rejected') {
+            throw new QueueDispatchError('dispatch_rejected', '宿主机拒绝无损插队，消息仍可保留');
+          }
+          throw unconfirmedSteer();
+        }
+        accepted = true;
+      } catch (err) {
+        if (err instanceof QueueDispatchError) throw err;
+        if (intent || (err instanceof HostRpcError && err.delivered)) throw explicitRpcError(err);
+      }
+
+      if (accepted) {
+        this.cancelIdleAcpReleaseTimer(latest.id);
+        this.cancelExtendedAcpTurnWatcher(latest.id);
+        const prevSteerAct = this.lastSessionActivity.get(latest.id);
+        if (prevSteerAct) {
+          prevSteerAct.idleSinceAt = undefined;
+          prevSteerAct.postIdleLiveEvents = 0;
+        }
+        try {
+          await this.recordUserMessageEvent(task.hostId, task.id, latest.id, visibleSteerPrompt, attachments, {
+            steer: true,
+            chips,
+            worktreePath: task.worktreePath,
+          });
+          if (!intent) {
+            await this.db
+              .update(sessions)
+              .set({ status: 'running' })
+              .where(eq(sessions.id, latest.id));
+            await this.db
+              .update(tasks)
+              .set({ status: 'running', updatedAt: new Date() })
+              .where(eq(tasks.id, task.id));
+            this.hub.broadcastToClients(
+              createWSFrame('task.updated', { taskId: task.id, status: 'running' }),
+            );
+          }
+          await recordAudit(this.db, {
+            actor,
+            action: 'session.steered',
+            targetType: 'task',
+            targetId: task.id,
+            detail: { sessionId: latest.id, mode: 'native' },
+            ip,
+            userAgent,
+          });
+          if (visibleSteerPrompt?.trim()) {
+            void this.learningService
+              ?.ingestLiveOperationSignal({
+                projectId: task.projectId,
+                projectName: project.name,
+                hostId: task.hostId,
+                taskId: task.id,
+                sessionId: latest.id,
+                harness: task.harness,
+                model: task.model,
+                text: visibleSteerPrompt,
+                signalTypeOverride: 'mid_turn_steer',
+              })
+              .catch(() => {});
+          }
+        } catch {
+          return { sessionId: latest.id, steered: true, mode: 'native', recordingIncomplete: true };
         }
         return { sessionId: latest.id, steered: true, mode: 'native' };
-      } catch {
-        // Fall through to standard interrupt_and_resume chain
       }
     }
 
+    if (intent === 'native_only') throw new QueueDispatchError('dispatch_rejected', '当前回合无法无损插队');
+
     // Standard interrupt_and_resume fallback chain (<= 5s interrupt settle)
     if (latest && (latest.status === 'running' || latest.status === 'starting' || latest.status === 'waiting_approval')) {
-      await this.hub
-        .requestHost(
+      try {
+        await this.hub.requestHost(
           task.hostId,
           createWSFrame<SessionInterruptCommand>('session.interrupt', {
             sessionId: latest.id,
             taskId: task.id,
           }),
           5_000,
-        )
-        .catch(() => {});
+        );
+      } catch (err) {
+        if (intent) throw explicitRpcError(err);
+      }
       await this.db
         .update(sessions)
         .set({ status: 'interrupted', endedAt: new Date() })
         .where(eq(sessions.id, latest.id));
-      await expirePendingCliApprovals(
-        this.db, this.hub, { taskId: task.id, sessionId: latest.id }, '已失效（会话已中断）',
-      );
+      if (!intent) {
+        await expirePendingCliApprovals(
+          this.db, this.hub, { taskId: task.id, sessionId: latest.id }, '已失效（会话已中断）',
+        );
+      }
       await this.recordSessionWatermark(task.id, latest.id);
+    }
+
+    if (intent) {
+      const [[current], blockingApproval] = await Promise.all([
+        this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1),
+        this.hasPendingBlockingApproval(task.id),
+      ]);
+      if (blockingApproval || current?.status === 'waiting_approval' || current?.status === 'plan_review') {
+        throw new QueueDispatchError('dispatch_rejected', '回合已中断，当前会话等待审批。消息已保留。');
+      }
+      if (!current || current.archivedAt || current.status === 'cancelled' || current.harness !== task.harness ||
+          (current.channelId ?? null) !== (task.channelId ?? null) ||
+          (current.stagedSwitchJson as StagedSwitchState | null)?.targetHarness) {
+        throw new QueueDispatchError('dispatch_rejected', '回合已中断，会话配置已有变化。消息已保留。');
+      }
     }
 
     const resumed = await this.startSessionForTask(task, project, {
@@ -4440,19 +4655,64 @@ export class SessionService {
       chips,
       collaborationMode,
       explicitHandoffFocusArgs: steerHandoffInv.invoked ? steerHandoffInv.focusArgs : undefined,
+    }).catch((err) => {
+      if (intent) throw explicitRpcError(err);
+      throw err;
     });
 
-    await recordAudit(this.db, {
-      actor,
-      action: 'session.steered',
-      targetType: 'task',
-      targetId: task.id,
-      detail: { sessionId: resumed.id, mode: 'interrupt_and_resume' },
-      ip,
-      userAgent,
-    });
+    try {
+      await recordAudit(this.db, {
+        actor,
+        action: 'session.steered',
+        targetType: 'task',
+        targetId: task.id,
+        detail: { sessionId: resumed.id, mode: 'interrupt_and_resume' },
+        ip,
+        userAgent,
+      });
+    } catch (err) {
+      if (!intent) throw err;
+      return { sessionId: resumed.id, steered: true, mode: 'interrupt_and_resume', recordingIncomplete: true };
+    }
 
     return { sessionId: resumed.id, steered: true, mode: 'interrupt_and_resume' };
+  }
+
+  private canCloseUnconfirmedPromotion(row: ThreadQueueItemRow): boolean {
+    const claimId = row.metaJson.promotionPending;
+    return row.status === 'promoted' && typeof claimId === 'string' &&
+      !this.inFlightQueuePromotions.has(claimId) && !isSystemWakeupQueueRow(row);
+  }
+
+  async closeUnconfirmedPromotion(taskId: string, itemId: string, actor: string) {
+    return this.withTaskQueueLock(taskId, async () => {
+      const target = and(
+        eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.id, itemId),
+        eq(threadQueueItems.status, 'promoted'),
+      );
+      const [row] = await this.db.select().from(threadQueueItems).where(target).limit(1);
+      if (!row || !this.canCloseUnconfirmedPromotion(row)) {
+        return { ...await this.readQueueSnapshotLocked(taskId), closed: false };
+      }
+      const { promotionPending, ...metaJson } = row.metaJson;
+      const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      const [updated] = await this.db.update(threadQueueItems)
+        .set({
+          status: 'promotion_closed',
+          updatedAt: now,
+          metaJson: {
+            ...metaJson,
+            promotionReview: { id: promotionPending, closedBy: actor, closedAt: now.toISOString(), delivery: 'unknown' },
+          },
+        })
+        .where(and(target, sql`${threadQueueItems.metaJson}->>'promotionPending' = ${promotionPending}`))
+        .returning({ id: threadQueueItems.id });
+      const closed = Boolean(updated);
+      return {
+        ...(closed ? await this.broadcastQueueUpdateLocked(taskId, revision) : await this.readQueueSnapshotLocked(taskId)),
+        closed,
+      };
+    });
   }
 
   async promoteQueueItem(
@@ -4461,32 +4721,52 @@ export class SessionService {
     actor: string,
     ip?: string,
     userAgent?: string,
+    expectedContent?: QueueItemContent,
+    intent?: QueuePromotionIntent,
   ): Promise<{
     sessionId: string;
     steered: boolean;
     mode: 'native' | 'interrupt_and_resume' | 'send';
-    items: ThreadQueueItemPayload[];
-    queueRevision: number;
+    items?: ThreadQueueItemPayload[];
+    queueRevision?: number;
+    recordingIncomplete?: boolean;
   }> {
+    const promotionId = intent ? crypto.randomUUID() : undefined;
     const promoted = await this.withTaskQueueLock(task.id, async () => {
+      const target = and(
+        eq(threadQueueItems.id, itemId),
+        eq(threadQueueItems.taskId, task.id),
+        inArray(threadQueueItems.status, ['queued', 'paused']),
+      );
       const [row] = await this.db
         .select()
         .from(threadQueueItems)
-        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, task.id)))
+        .where(target)
         .limit(1);
-      if (!row || !['queued', 'paused'].includes(row.status) || isSystemWakeupQueueRow(row)) {
+      if (!row || isSystemWakeupQueueRow(row)) {
         throw new Error('队列项已被领取或由系统管理');
       }
+      if (expectedContent && !queueContentMatches(row, expectedContent)) throw new Error('Queue item has changed');
 
       const priorStatus = row.status;
       const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
-      const [owned] = await this.db
+      const [claimed] = await this.db
         .update(threadQueueItems)
-        .set({ status: 'promoted', updatedAt: now })
-        .where(and(eq(threadQueueItems.id, row.id), eq(threadQueueItems.status, row.status)))
-        .returning();
-      if (!owned) throw new Error('队列项已被领取');
-      await this.broadcastQueueUpdateLocked(task.id, revision);
+        .set({
+          status: 'promoted',
+          updatedAt: now,
+          ...(promotionId ? { metaJson: { ...row.metaJson, promotionPending: promotionId } } : {}),
+        })
+        .where(and(
+          target,
+          eq(threadQueueItems.status, row.status),
+          expectedContent ? eq(threadQueueItems.prompt, row.prompt) : undefined,
+          expectedContent ? eq(threadQueueItems.chipsJson, row.chipsJson) : undefined,
+        ))
+        .returning({ id: threadQueueItems.id });
+      if (!claimed) throw new Error('队列项已被领取或内容已有更新');
+      if (promotionId) this.inFlightQueuePromotions.add(promotionId);
+      await this.broadcastQueueUpdateLocked(task.id, revision).catch(() => {});
       return { row, priorStatus };
     });
 
@@ -4496,53 +4776,81 @@ export class SessionService {
       ? (row.attachmentsJson as AttachmentPayload[])
       : undefined;
 
-    try {
-      const [freshTask] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
-      const effectiveTask = freshTask ?? task;
-      const isActiveTurn =
-        effectiveTask.status === 'running' || effectiveTask.status === 'waiting_approval';
+    const ownsClaim = and(
+      eq(threadQueueItems.id, row.id),
+      eq(threadQueueItems.taskId, task.id),
+      eq(threadQueueItems.status, 'promoted'),
+      promotionId ? sql`${threadQueueItems.metaJson}->>'promotionPending' = ${promotionId}` : undefined,
+    );
 
-      if (isActiveTurn) {
-        const steered = await this.steerMessage(
-          effectiveTask,
-          row.prompt,
-          attachments,
-          chips,
-          actor,
-          ip,
-          userAgent,
-        );
-        const snap = await this.getQueueSnapshot(task.id);
-        return { ...steered, items: snap.items, queueRevision: snap.queueRevision };
+    let delivery: {
+      sessionId: string;
+      steered: boolean;
+      mode: 'native' | 'interrupt_and_resume' | 'send';
+      recordingIncomplete?: boolean;
+    };
+    try {
+      const [effectiveTask] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+      if (!effectiveTask || effectiveTask.archivedAt || effectiveTask.status === 'cancelled') {
+        throw new QueueDispatchError('dispatch_rejected', '会话已归档、取消或不存在，消息已保留');
+      }
+      const isActiveTurn = effectiveTask.status === 'running' || effectiveTask.status === 'waiting_approval';
+      if (intent || expectedContent) {
+        if (effectiveTask.status === 'waiting_approval' || effectiveTask.status === 'plan_review' ||
+            await this.hasPendingBlockingApproval(task.id)) {
+          throw new QueueDispatchError('dispatch_rejected', '当前会话等待审批，请处理后再操作');
+        }
       }
 
-      const sent = await this.sendMessage(
-        effectiveTask,
-        row.prompt,
-        attachments,
-        actor,
-        ip,
-        userAgent,
-        chips,
-      );
-      const snap = await this.getQueueSnapshot(task.id);
-      return {
-        sessionId: sent.sessionId ?? '',
-        steered: false,
-        mode: 'send',
-        items: snap.items,
-        queueRevision: snap.queueRevision,
-      };
+      if (intent === 'send_when_idle') {
+        if (isActiveTurn || await this.isTaskActivelyBusy(task.id)) {
+          throw new QueueDispatchError('dispatch_rejected', '会话已开始新回合，请重新选择发送方式');
+        }
+      }
+
+      if ((intent && intent !== 'send_when_idle') || (!intent && isActiveTurn)) {
+        delivery = await this.steerMessage(
+          effectiveTask, row.prompt, attachments, chips, actor, ip, userAgent, undefined, intent,
+        );
+      } else {
+        const sent = await this.sendMessage(effectiveTask, row.prompt, attachments, actor, ip, userAgent, chips)
+          .catch((err) => {
+            if (intent) throw explicitRpcError(err);
+            throw err;
+          });
+        delivery = { sessionId: sent.sessionId ?? '', steered: false, mode: 'send' };
+      }
     } catch (err) {
+      // The original claim is the durable receipt for any delivery that may have reached the Host.
+      const unconfirmed = err instanceof QueueDispatchError && err.code === 'delivery_unconfirmed';
       await this.withTaskQueueLock(task.id, async () => {
+        if (promotionId) this.inFlightQueuePromotions.delete(promotionId);
+        if (unconfirmed && !promotionId) return;
         const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
-        await this.db
-          .update(threadQueueItems)
-          .set({ status: priorStatus, updatedAt: now })
-          .where(and(eq(threadQueueItems.id, row.id), eq(threadQueueItems.status, 'promoted')));
+        await this.db.update(threadQueueItems)
+          .set(unconfirmed ? { updatedAt: now } : { status: priorStatus, updatedAt: now, metaJson: row.metaJson })
+          .where(ownsClaim);
         await this.broadcastQueueUpdateLocked(task.id, revision);
       }).catch(() => {});
       throw err;
+    }
+
+    // Failures after acceptance must never reopen the item for a second delivery.
+    try {
+      const snapshot = promotionId
+        ? await this.withTaskQueueLock(task.id, async () => {
+            const { revision, now } = await this.advanceQueueRevisionLocked(task.id);
+            await this.db.update(threadQueueItems)
+              .set({ status: 'dispatched', updatedAt: now, metaJson: row.metaJson })
+              .where(ownsClaim);
+            return this.broadcastQueueUpdateLocked(task.id, revision);
+          })
+        : await this.getQueueSnapshot(task.id);
+      return { ...delivery, items: snapshot.items, queueRevision: snapshot.queueRevision };
+    } catch {
+      return { ...delivery, recordingIncomplete: true };
+    } finally {
+      if (promotionId) this.inFlightQueuePromotions.delete(promotionId);
     }
   }
 

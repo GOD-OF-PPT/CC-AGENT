@@ -94,6 +94,7 @@ const EFFORT_SHORT_LABELS: Record<string, string> = {
 
 export interface ModelPickerProps {
   open: boolean;
+  disabled?: boolean;
   onOpenChange: (open: boolean) => void;
   composerMode: 'task' | 'external' | 'new';
   activeHost: HostItem | null;
@@ -126,6 +127,7 @@ export interface ModelPickerProps {
 
 export function ModelPicker({
   open,
+  disabled = false,
   onOpenChange,
   composerMode,
   activeHost,
@@ -1780,6 +1782,7 @@ export function ModelPicker({
         ref={triggerRef}
         type="button"
         className={`cc-inline-select v3-model-picker-trigger v5-model-pill mono ${pendingCrossHarness ? 'v3-select-pending' : ''} ${isMulti ? 'is-multi' : ''}`}
+        disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label="切换执行器与模型"
@@ -1797,7 +1800,10 @@ export function ModelPicker({
         </span>
         <span className="v3-model-trigger-text">{triggerLabel}</span>
         {effectiveEffort && !isMulti && (
-          <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
+          <span className="cc-model-effort-indicator">
+            <SignalBarsIcon level={getEffortSignalLevel(effectiveEffort)} size={13} />
+            <span>{EFFORT_SHORT_LABELS[effectiveEffort] ?? effectiveEffort}</span>
+          </span>
         )}
         <span className="v3-model-trigger-caret" aria-hidden="true">
           <ChevronDownIcon size={11} />

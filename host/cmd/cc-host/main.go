@@ -54,6 +54,7 @@ var HostCapabilities = []string{
 	"git.search_files",
 	"skills.catalog",
 	"session.steer",
+	"session.steer.native_only",
 	"git.checkpoints",
 	"worktree.config",
 	"git.branches",
@@ -1011,6 +1012,15 @@ func handleSessionCommand(client *transport.Client, mgr *adapters.Manager, frame
 			return
 		}
 		err := mgr.Steer(cmd)
+		if cmd.NativeOnly && err != nil {
+			outcome := "rejected"
+			if errors.Is(err, adapters.ErrNativeSteerUnconfirmed) {
+				outcome = "unconfirmed"
+			}
+			// An adapter may lose its acknowledgement even after the Host received the RPC.
+			sendResp(true, map[string]any{"steered": false, "outcome": outcome}, nil)
+			return
+		}
 		sendResp(err == nil, map[string]any{"steered": true}, err)
 
 	case protocol.WSFrameTypeSessionInterrupt:

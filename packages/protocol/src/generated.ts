@@ -575,13 +575,14 @@ export interface McpToolResultPayload {
   error?: string;
 }
 
-/** Steer an actively running turn in-place (or trigger interrupt-and-resume fallback). */
+/** Steer a turn, optionally requiring in-place delivery without fallback. */
 export interface SessionSteerCommand {
   sessionId: string;
   taskId: string;
   prompt: string;
   attachments?: AttachmentPayload[];
   collaborationMode?: string;
+  nativeOnly?: boolean;
 }
 
 /** Fast fuzzy file search inside a worktree or repository for @ mentions. */
@@ -641,6 +642,7 @@ export interface ThreadQueueItemPayload {
   prompt: string;
   status: string;
   chips?: ComposerChipPayload[];
+  canCloseUnconfirmed?: boolean;
   attachmentCount?: number;
   createdAt: string;
 }

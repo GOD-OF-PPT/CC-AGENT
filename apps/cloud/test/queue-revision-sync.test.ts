@@ -1,10 +1,13 @@
 import type { ThreadQueueItemPayload, WSFrame } from '@cc-agent/protocol';
+import { eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import type { AuthEnv } from '../src/auth/middleware.js';
 import { createDb } from '../src/db/index.js';
-import { hosts, projects, tasks } from '../src/db/schema.js';
-import { HostHub } from '../src/hosts/hub.js';
+import { hostEvents, hosts, projects, sessions, tasks, threadQueueItems } from '../src/db/schema.js';
+import type { GoalEngine } from '../src/goals/engine.js';
+import { HostHub, HostRpcError } from '../src/hosts/hub.js';
+import type { McpOrchestrationService } from '../src/mcp/server.js';
 import { SessionService } from '../src/sessions/service.js';
 import { createTaskRoutes } from '../src/tasks/routes.js';
 import { TaskService } from '../src/tasks/service.js';
@@ -28,7 +31,11 @@ function snapshotSignature(items: ThreadQueueItemPayload[]): string {
   );
 }
 
-async function createQueueTestHarness(suffix: string) {
+async function createQueueTestHarness(
+  suffix: string,
+  goalEngine?: GoalEngine,
+  mcpService?: McpOrchestrationService,
+) {
   const dbHandle = await createDb('memory://');
   await dbHandle.ensureSchema();
   const hub = new HostHub(dbHandle.db);
@@ -90,7 +97,8 @@ async function createQueueTestHarness(suffix: string) {
     } as never);
     await next();
   });
-  app.route('/api/tasks', createTaskRoutes(dbHandle.db, taskService, sessionService));
+  app.route('/api/tasks', createTaskRoutes(dbHandle.db, taskService, sessionService,
+    undefined, undefined, undefined, mcpService, undefined, undefined, undefined, goalEngine));
 
   async function reqJson<T>(path: string, init?: RequestInit): Promise<{ status: number; data: T }> {
     const res = await app.request(`http://localhost${path}`, {
@@ -109,6 +117,7 @@ async function createQueueTestHarness(suffix: string) {
     hub,
     sessionService,
     taskId,
+    hostId,
     broadcasts,
     reqJson,
     async close() {
@@ -336,6 +345,347 @@ describe('Cloud monotonic queueRevision synchronization', () => {
         expect(enqAfterRestart.items).toHaveLength(1);
       } finally {
         restartedService.stop();
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('guards content edits per item while preserving queue order and attachments', async () => {
+    const ctx = await createQueueTestHarness('conditional-edit');
+    try {
+      const base = `/api/tasks/${ctx.taskId}`;
+      const citation = { id: 'ref-1', kind: 'file', label: 'README', value: 'README.md' };
+      const original = await ctx.reqJson<{ item: ThreadQueueItemPayload }>(`${base}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: 'Original',
+          chips: [citation],
+          attachments: [{ name: 'draft.txt', mimeType: 'text/plain', dataBase64: 'dGVzdA==' }],
+          dispatchMode: 'queue',
+        }),
+      });
+      const other = await ctx.reqJson<{ item: ThreadQueueItemPayload }>(`${base}/messages`, {
+        method: 'POST', body: JSON.stringify({ prompt: 'Other', dispatchMode: 'queue' }),
+      });
+      const target = `${base}/queue/${original.data.item.id}`;
+      const patch = (prompt: string) => ctx.reqJson<{
+        item: ThreadQueueItemPayload | null;
+        items: ThreadQueueItemPayload[];
+        queueRevision: number;
+        conflict?: string;
+      }>(target, {
+        method: 'PATCH',
+        body: JSON.stringify({ prompt, chips: [], expectedContent: { prompt: 'Original', chips: [citation] } }),
+      });
+
+      await ctx.reqJson(`${base}/queue/reorder`, {
+        method: 'POST',
+        body: JSON.stringify({ orderedIds: [other.data.item.id, original.data.item.id] }),
+      });
+      const edits = await Promise.all([patch('First edit'), patch('Second edit')]);
+      const saved = edits.find((response) => response.status === 200);
+      const conflict = edits.find((response) => response.status === 409);
+      expect(saved?.data.item).toMatchObject({ position: 2, attachmentCount: 1 });
+      expect(saved?.data.item?.chips ?? []).toEqual([]);
+      expect(conflict?.data.conflict).toBe('changed');
+      expect(conflict?.data.queueRevision).toBe(saved?.data.queueRevision);
+      expect(conflict?.data.items[1]?.prompt).toBe(saved?.data.item?.prompt);
+
+      await ctx.reqJson(target, { method: 'DELETE' });
+      const absent = await patch('Do not overwrite');
+      expect(absent.status).toBe(409);
+      expect(absent.data.conflict).toBe('left_queue');
+      expect(absent.data.items.map((item) => item.id)).toEqual([other.data.item.id]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('validates normalized commands before dispatching an explicit steer or arming a goal', async () => {
+    const configureGoal = vi.fn();
+    const requestTaskAcceptance = vi.fn(async () => ({ reviewerTask: null, contract: null }));
+    const ctx = await createQueueTestHarness(
+      'normalized-steer',
+      { configureGoal } as unknown as GoalEngine,
+      { requestTaskAcceptance } as unknown as McpOrchestrationService,
+    );
+    try {
+      const sid = 'ses_normalized_steer';
+      const db = ctx.dbHandle.db;
+      await db.insert(sessions).values({
+        id: sid, taskId: ctx.taskId, hostId: ctx.hostId, harness: 'codex', status: 'running',
+      });
+      vi.spyOn(ctx.hub, 'hasHostCapability').mockReturnValue(true);
+      const native = vi.spyOn(ctx.sessionService, 'steerMessage').mockResolvedValue({
+        sessionId: 'native-receipt', mode: 'native', steered: true,
+      });
+      const interrupt = vi.spyOn(ctx.sessionService, 'interruptTask').mockRejectedValue(new Error('unexpected interrupt'));
+      const ordinary = vi.spyOn(ctx.sessionService, 'sendMessage').mockRejectedValue(new Error('unexpected send'));
+      const send = (prompt: string, withContract = false) => ctx.reqJson<{ code?: string }>(`/api/tasks/${ctx.taskId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt, dispatchMode: 'steer', steerIntent: 'native_only',
+          ...(withContract ? { handoffContract: { summary: 'Review after the turn' } } : {}),
+        }),
+      });
+      expect((await send('/goal /handoff', true)).status).toBe(409);
+      expect((await send('/goal /compact')).data.code).toBe('dispatch_rejected');
+      expect((await send('/goal /goal /handoff', true)).status).toBe(409);
+      for (const status of ['idle', 'waiting_approval']) {
+        await db.update(sessions).set({ status }).where(eq(sessions.id, sid));
+        expect(await send('/goal verify the fix', true)).toMatchObject({
+          status: 409, data: { code: 'dispatch_rejected' },
+        });
+      }
+      await db.update(sessions).set({ status: 'running' }).where(eq(sessions.id, sid));
+      const pendingApproval = vi.spyOn(ctx.sessionService, 'hasPendingBlockingApproval').mockResolvedValue(true);
+      expect(await send('/goal verify the fix', true)).toMatchObject({
+        status: 409, data: { code: 'dispatch_rejected' },
+      });
+      pendingApproval.mockRestore();
+      expect(configureGoal).not.toHaveBeenCalled();
+      expect(requestTaskAcceptance).not.toHaveBeenCalled();
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(ordinary).not.toHaveBeenCalled();
+      expect(native).not.toHaveBeenCalled();
+      expect((await send('/goal verify the fix', true)).status).toBe(200);
+      expect(configureGoal).toHaveBeenCalledTimes(1);
+      expect(native).toHaveBeenCalledTimes(1);
+      expect(native.mock.calls[0]?.[1]).toBe('verify the fix');
+      expect(native.mock.calls[0]?.[8]).toBe('native_only');
+      expect(native.mock.calls[0]?.[9]).toBe(sid);
+      expect(requestTaskAcceptance).toHaveBeenCalledTimes(1);
+      expect(interrupt).not.toHaveBeenCalled();
+      expect(ordinary).not.toHaveBeenCalled();
+
+      native.mockRestore();
+      const rpc = vi.spyOn(ctx.hub, 'requestHost');
+      configureGoal.mockImplementationOnce(async () => {
+        await db.update(sessions).set({ status: 'idle' }).where(eq(sessions.id, sid));
+        await db.insert(sessions).values({
+          id: 'new_turn_session',
+          taskId: ctx.taskId,
+          hostId: ctx.hostId,
+          harness: 'codex',
+          status: 'running',
+          startedAt: new Date(Date.now() + 1000),
+        });
+      });
+      expect((await send('/goal verify the next patch')).status).toBe(409);
+      expect(rpc).not.toHaveBeenCalled();
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('rejects strict steering when the turn, approval, staged switch or Host capability changed', async () => {
+    const ctx = await createQueueTestHarness('strict-steer');
+    try {
+      const db = ctx.dbHandle.db;
+      const sid = 'ses_strict_steer';
+      await db.insert(sessions).values({ id: sid, taskId: ctx.taskId, hostId: ctx.hostId, harness: 'codex', status: 'running' });
+      const hostRpc = vi.spyOn(ctx.hub, 'requestHost').mockResolvedValue({ steered: false, outcome: 'rejected' });
+      const capability = vi.spyOn(ctx.hub, 'hasHostCapability').mockImplementation((_id, flag) => flag === 'session.steer');
+      const send = (prompt = 'native message') => ctx.reqJson<{ code: string }>(`/api/tasks/${ctx.taskId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ prompt, dispatchMode: 'steer', steerIntent: 'native_only' }),
+      });
+      expect((await send()).status).toBe(409);
+      capability.mockReturnValue(true);
+      await db.update(tasks).set({ stagedSwitchJson: {
+        fromHarness: 'codex', targetHarness: 'claude', targetChannelId: null, targetModel: 'claude-sonnet',
+        targetEffort: 'high', collaborationMode: 'default', bridgeMcpNames: [], bridgeSkillSlugs: [],
+        stagedAt: new Date().toISOString(),
+      } }).where(eq(tasks.id, ctx.taskId));
+      expect((await send()).status).toBe(409);
+      await db.update(tasks).set({ stagedSwitchJson: null }).where(eq(tasks.id, ctx.taskId));
+      await db.update(sessions).set({ status: 'idle' }).where(eq(sessions.id, sid));
+      expect((await send()).status).toBe(409);
+      await db.update(sessions).set({ status: 'running' }).where(eq(sessions.id, sid));
+      expect((await send('/handoff continue')).status).toBe(409);
+      const approval = vi.spyOn(ctx.sessionService, 'hasPendingBlockingApproval').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      expect((await send()).status).toBe(409);
+      expect(hostRpc).not.toHaveBeenCalled();
+      approval.mockRestore();
+
+      expect((await send()).data.code).toBe('dispatch_rejected');
+      hostRpc.mockRejectedValueOnce(new HostRpcError('socket disconnected without acknowledgement', true));
+      expect((await send()).data.code).toBe('delivery_unconfirmed');
+      expect(hostRpc.mock.calls.map(([, frame]) => frame.type)).toEqual(['session.steer', 'session.steer']);
+      expect(hostRpc.mock.calls[0]?.[1].payload).toMatchObject({ sessionId: sid, nativeOnly: true });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('only interrupts with a confirmed intent and never resumes after an ambiguous interrupt or new approval', async () => {
+    const ctx = await createQueueTestHarness('interrupt-intent');
+    try {
+      const db = ctx.dbHandle.db;
+      await db.update(tasks).set({ harness: 'droid' }).where(eq(tasks.id, ctx.taskId));
+      await db.insert(sessions).values({
+        id: 'ses_confirmed_interrupt', taskId: ctx.taskId, hostId: ctx.hostId, harness: 'droid', status: 'running',
+      });
+      const rpc = vi.spyOn(ctx.hub, 'requestHost');
+      const send = (steerIntent: string) => ctx.reqJson<{ code: string }>(`/api/tasks/${ctx.taskId}/messages`, {
+        method: 'POST', body: JSON.stringify({ prompt: 'interrupt only when confirmed', dispatchMode: 'steer', steerIntent }),
+      });
+      expect((await send('native_only')).status).toBe(409);
+      expect(rpc).not.toHaveBeenCalled();
+      rpc.mockRejectedValueOnce(new HostRpcError('interrupt outcome unconfirmed', true));
+      expect((await send('interrupt_and_resume')).status).toBe(504);
+
+      const approval = vi.spyOn(ctx.sessionService, 'hasPendingBlockingApproval').mockResolvedValue(false);
+      rpc.mockImplementationOnce(async () => {
+        approval.mockResolvedValue(true);
+        return {};
+      });
+      expect((await send('interrupt_and_resume')).status).toBe(409);
+      expect(rpc.mock.calls.map(([, frame]) => frame.type)).toEqual(['session.interrupt', 'session.interrupt']);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('restores a definite rejection, holds an ambiguous promotion and never reopens an acknowledged item', async () => {
+    const ctx = await createQueueTestHarness('promotion-receipts');
+    try {
+      const db = ctx.dbHandle.db;
+      await db.insert(sessions).values({
+        id: 'ses_promotion', taskId: ctx.taskId, hostId: ctx.hostId, harness: 'codex', status: 'running',
+      });
+      vi.spyOn(ctx.hub, 'hasHostCapability').mockReturnValue(true);
+      const rpc = vi.spyOn(ctx.hub, 'requestHost');
+      const attachment = { name: 'proof.txt', mimeType: 'text/plain', dataBase64: 'b3JpZ2luYWw=' };
+      const first = await ctx.sessionService.enqueueMessage(ctx.taskId, 'First', [attachment]);
+      const second = await ctx.sessionService.enqueueMessage(ctx.taskId, 'Second');
+      const promote = (id: string) => ctx.reqJson<{ code?: string; mode?: string; recordingIncomplete?: boolean }>(
+        `/api/tasks/${ctx.taskId}/queue/${id}/promote`,
+        { method: 'POST', body: JSON.stringify({ intent: 'native_only' }) },
+      );
+      rpc.mockResolvedValueOnce({ steered: false, outcome: 'rejected' });
+      expect((await promote(first.item.id)).status).toBe(409);
+      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items[0]?.status).toBe('queued');
+
+      const close = () => ctx.reqJson<{ closed: boolean }>(
+        `/api/tasks/${ctx.taskId}/queue/${first.item.id}/close-unconfirmed`, { method: 'POST' },
+      );
+      let notifyRpcStarted!: () => void;
+      const started = new Promise<void>((resolve) => { notifyRpcStarted = resolve; });
+      let loseReceipt!: (err: Error) => void;
+      const receipt = new Promise<never>((_resolve, reject) => { loseReceipt = reject; });
+      rpc.mockImplementationOnce(() => { notifyRpcStarted(); return receipt; });
+      const inFlight = promote(first.item.id);
+      await started;
+      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items[0]?.canCloseUnconfirmed).toBeUndefined();
+      expect((await close()).status).toBe(409);
+      loseReceipt(new HostRpcError('host timed out after write', true));
+      expect((await inFlight).status).toBe(504);
+      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items[0]).toMatchObject({
+        status: 'promotion_pending', canCloseUnconfirmed: true,
+      });
+      expect((await promote(first.item.id)).status).toBe(400);
+      expect((await close()).data.closed).toBe(true);
+      expect((await close()).status).toBe(409);
+      expect((await promote(first.item.id)).status).toBe(400);
+      const [reviewed] = await db.select().from(threadQueueItems).where(eq(threadQueueItems.id, first.item.id));
+      expect(reviewed).toMatchObject({
+        status: 'promotion_closed', attachmentsJson: [attachment],
+        metaJson: { promotionReview: { delivery: 'unknown', closedBy: 'gordon' } },
+      });
+
+      rpc.mockResolvedValueOnce({ steered: true });
+      const originalInsert = db.insert.bind(db);
+      const insert = vi.spyOn(db, 'insert').mockImplementation((table) => {
+        if (table === hostEvents) throw new Error('fixture: timeline writing failed');
+        return originalInsert(table);
+      });
+      const accepted = await promote(second.item.id);
+      insert.mockRestore();
+      expect(accepted).toMatchObject({ status: 200, data: { mode: 'native', recordingIncomplete: true } });
+      expect((await promote(second.item.id)).status).toBe(400);
+      expect(rpc.mock.calls.map(([, frame]) => frame.type)).toEqual(['session.steer', 'session.steer', 'session.steer']);
+      expect((await ctx.sessionService.getQueueSnapshot(ctx.taskId)).items).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it('undoes exactly the cancelled rows alongside newer queue operations, preserving payload and pause state', async () => {
+    const ctx = await createQueueTestHarness('undo-removal');
+    try {
+      const path = `/api/tasks/${ctx.taskId}/queue`;
+      const attachment = { name: 'original.txt', mimeType: 'text/plain', dataBase64: 'b3JpZ2luYWw=' };
+      const cite = { id: 'cite', kind: 'file', label: 'README', value: 'README.md' };
+      const a = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'Alpha')).item;
+      const b = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'Beta', [attachment], [cite])).item;
+      const c = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'Gamma')).item;
+      const remove = (id?: string) => ctx.reqJson<{ undo?: { id: string; count: number; remainingMs: number }; queueRevision: number }>(
+        id ? `${path}/${id}` : path, { method: 'DELETE' },
+      );
+      const undo = (id: string, task = ctx.taskId) => ctx.reqJson<{
+        restored: number; queueRevision: number; items: ThreadQueueItemPayload[];
+      }>(`/api/tasks/${task}/queue/undo-remove`, { method: 'POST', body: JSON.stringify({ removalId: id }) });
+
+      await ctx.sessionService.pauseQueuedItems(ctx.taskId);
+      const deleted = await remove(b.id);
+      expect(deleted.data.undo?.count).toBe(1);
+      expect(deleted.data.undo?.remainingMs).toBeGreaterThan(0);
+      expect(deleted.data.undo?.remainingMs).toBeLessThanOrEqual(5500);
+      expect(JSON.stringify(deleted.data)).not.toContain(attachment.dataBase64);
+      const id = deleted.data.undo!.id;
+      expect((await undo(id, 'foreign-task')).status).toBe(409);
+      const reordered = await ctx.sessionService.reorderQueueItems(ctx.taskId, [c.id, a.id]);
+      const concurrent = await Promise.all([undo(id), undo(id)]);
+      expect(concurrent.map((response) => response.status).sort()).toEqual([200, 409]);
+      const restored = concurrent.find((response) => response.status === 200)!;
+      expect(restored.data.queueRevision).toBeGreaterThan(reordered.queueRevision);
+      expect(restored.data.items.map((item) => item.id)).toEqual([c.id, b.id, a.id]);
+      expect(restored.data.items[1]).toMatchObject({ attachmentCount: 1, chips: [cite], status: 'paused' });
+      const staleOrder = await ctx.reqJson(`${path}/reorder`, {
+        method: 'POST', body: JSON.stringify({ orderedIds: [a.id, c.id], expectedRevision: reordered.queueRevision }),
+      });
+      expect(staleOrder.status).toBe(409);
+      expect((await undo(id)).status).toBe(409);
+
+      const system = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'system callback',
+        undefined, undefined, { systemEvent: true })).item;
+      expect((await remove(system.id)).data.undo).toBeUndefined();
+      const cleared = await remove();
+      expect(cleared.data.undo?.count).toBe(3);
+      expect((await ctx.sessionService.listQueue(ctx.taskId, { includeSystem: true })).map((row) => row.id))
+        .toEqual([system.id]);
+      expect((await undo(id)).status).toBe(409);
+      const d = (await ctx.sessionService.enqueueMessage(ctx.taskId, 'New message')).item;
+      const recovered = await undo(cleared.data.undo!.id);
+      expect(recovered.data.items.map((item) => item.id)).toEqual([c.id, b.id, a.id, d.id]);
+      const [preserved] = await ctx.dbHandle.db.select().from(threadQueueItems).where(eq(threadQueueItems.id, b.id));
+      expect(preserved?.attachmentsJson).toEqual([attachment]);
+      expect(preserved?.chipsJson).toEqual([cite]);
+
+      const expires = (await remove(a.id)).data.undo!;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6000);
+      try {
+        expect((await undo(expires.id)).status).toBe(409);
+      } finally {
+        clock.mockRestore();
+      }
+      await ctx.sessionService.markQueueItemDispatched(ctx.taskId, d.id);
+      expect((await remove(d.id)).data.undo).toBeUndefined();
+      for (const itemId of [b.id, undefined]) {
+        const clock = vi.spyOn(Date, 'now');
+        const expireAfterWrite = Date.now() + 6000;
+        vi.mocked(ctx.hub.broadcastToClients).mockImplementationOnce(() => {
+          clock.mockReturnValue(expireAfterWrite);
+        });
+        try {
+          const late = await remove(itemId);
+          expect(late.data.undo?.remainingMs).toBe(0);
+          expect((await undo(late.data.undo!.id)).status).toBe(409);
+        } finally {
+          clock.mockRestore();
+        }
       }
     } finally {
       await ctx.close();

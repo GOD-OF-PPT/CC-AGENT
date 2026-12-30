@@ -27,6 +27,11 @@ import type {
 import type { ThemePreset } from './theme';
 
 export type ComposerChipItem = ComposerChipPayload;
+export type QueueItemContent = { prompt: string; chips: ComposerChipItem[] };
+export type SteerIntent = 'native_only' | 'interrupt_and_resume';
+export type QueuePromotionIntent = SteerIntent | 'send_when_idle';
+export type QueueRemovalReceipt = { id: string; expiresAt: number; remainingMs?: number; count: number };
+type QueueRemovalResponse = { items: ThreadQueueItem[]; queueRevision?: number; undo?: QueueRemovalReceipt };
 export type ThreadQueueItem = ThreadQueueItemPayload;
 export type SkillCatalogItem = SkillCatalogEntry;
 export type FileSearchMatch = WorktreeFileMatch;
@@ -143,18 +148,20 @@ export class ApiError extends Error {
   readonly body: unknown;
   readonly isTimeout?: boolean;
   readonly isNetwork?: boolean;
+  readonly retryAfterMs?: number;
 
   constructor(
     status: number,
     message: string,
     body?: unknown,
-    opts?: { isTimeout?: boolean; isNetwork?: boolean },
+    opts?: { isTimeout?: boolean; isNetwork?: boolean; retryAfterMs?: number },
   ) {
     super(message);
     this.status = status;
     this.body = body;
     this.isTimeout = opts?.isTimeout;
     this.isNetwork = opts?.isNetwork;
+    this.retryAfterMs = opts?.retryAfterMs;
   }
 }
 
@@ -245,7 +252,11 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
       typeof data === 'object' && data !== null && 'error' in data && typeof (data as { error: unknown }).error === 'string'
         ? (data as { error: string }).error
         : `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg, data);
+    const retryAfter = res.status === 429 ? res.headers.get('retry-after') : null;
+    const delay = retryAfter === null ? NaN : /^\d+$/.test(retryAfter)
+      ? Number(retryAfter) * 1000
+      : Date.parse(retryAfter) - Date.now();
+    throw new ApiError(res.status, msg, data, Number.isFinite(delay) ? { retryAfterMs: Math.max(0, delay) } : undefined);
   }
 
   return data as T;
@@ -1322,6 +1333,7 @@ export const tasksApi = {
     options?: {
       chips?: ComposerChipItem[];
       dispatchMode?: 'auto' | 'queue' | 'steer';
+      steerIntent?: SteerIntent;
       /** Raw Host wire prompt while `prompt` stays the redacted visible event text. */
       wirePromptOverride?: string;
       targetHarness?: HarnessKind;
@@ -1335,9 +1347,12 @@ export const tasksApi = {
   ) {
     return apiFetch<{
       sessionId?: string;
+      queued?: boolean;
       item?: ThreadQueueItem;
       items?: ThreadQueueItem[];
+      queueRevision?: number;
       steered?: boolean;
+      recordingIncomplete?: boolean;
       mode?: string;
       switched?: boolean;
       handoffMode?: string;
@@ -1350,6 +1365,7 @@ export const tasksApi = {
         ...(options?.wirePromptOverride ? { wirePromptOverride: options.wirePromptOverride } : {}),
         ...(options?.chips && options.chips.length > 0 ? { chips: options.chips } : {}),
         ...(options?.dispatchMode ? { dispatchMode: options.dispatchMode } : {}),
+        ...(options?.steerIntent ? { steerIntent: options.steerIntent } : {}),
         ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),
         ...(options?.targetChannelId !== undefined ? { targetChannelId: options.targetChannelId } : {}),
         ...(options?.targetModel ? { targetModel: options.targetModel } : {}),
@@ -1361,16 +1377,16 @@ export const tasksApi = {
     });
   },
   listQueue(id: string) {
-    return apiFetch<{ items: ThreadQueueItem[]; paused: boolean }>(
+    return apiFetch<{ items: ThreadQueueItem[]; paused: boolean; queueRevision?: number }>(
       `/api/threads/${encodeURIComponent(id)}/queue`,
     );
   },
   updateQueueItem(
     id: string,
     itemId: string,
-    patch: { prompt?: string; chips?: ComposerChipItem[]; position?: number },
+    patch: { prompt?: string; chips?: ComposerChipItem[]; position?: number; expectedContent?: QueueItemContent },
   ) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<{ item?: ThreadQueueItem | null; items: ThreadQueueItem[]; queueRevision?: number }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
       {
         method: 'PATCH',
@@ -1379,33 +1395,48 @@ export const tasksApi = {
     );
   },
   deleteQueueItem(id: string, itemId: string) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<QueueRemovalResponse>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}`,
       { method: 'DELETE' },
     );
   },
-  reorderQueue(id: string, orderedIds: string[]) {
+  reorderQueue(id: string, orderedIds: string[], expectedRevision?: number) {
     return apiFetch<{ items: ThreadQueueItem[] }>(
       `/api/threads/${encodeURIComponent(id)}/queue/reorder`,
       {
         method: 'POST',
-        body: JSON.stringify({ orderedIds }),
+        body: JSON.stringify({ orderedIds, expectedRevision }),
       },
     );
   },
   clearQueue(id: string) {
-    return apiFetch<{ items: ThreadQueueItem[] }>(
+    return apiFetch<QueueRemovalResponse>(
       `/api/threads/${encodeURIComponent(id)}/queue`,
       { method: 'DELETE' },
     );
   },
-  promoteQueueItem(id: string, itemId: string) {
-    return apiFetch<{ sessionId: string; steered: boolean; mode: string; items: ThreadQueueItem[] }>(
+  undoQueueRemoval(id: string, removalId: string) {
+    return apiFetch<{ restored: number; items: ThreadQueueItem[]; queueRevision?: number }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/undo-remove`,
+      { method: 'POST', body: JSON.stringify({ removalId }) },
+    );
+  },
+  promoteQueueItem(id: string, itemId: string, intent: QueuePromotionIntent, expectedContent?: QueueItemContent) {
+    return apiFetch<{
+      sessionId: string; steered: boolean; mode: string; items?: ThreadQueueItem[];
+      queueRevision?: number; recordingIncomplete?: boolean;
+    }>(
       `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/promote`,
       {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify({ intent, expectedContent }),
       },
+    );
+  },
+  closeUnconfirmedPromotion(id: string, itemId: string) {
+    return apiFetch<{ closed: boolean; items: ThreadQueueItem[]; queueRevision: number }>(
+      `/api/threads/${encodeURIComponent(id)}/queue/${encodeURIComponent(itemId)}/close-unconfirmed`,
+      { method: 'POST' },
     );
   },
   resumeQueue(id: string) {

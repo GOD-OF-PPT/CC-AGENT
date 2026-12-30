@@ -473,7 +473,7 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     act(() => root.unmount());
   });
 
-  it('structures Composer into execution/tools clusters, concise placeholder, labeled Plan button, and structured +工具 menu', async () => {
+  it('places Composer parameters above the input and tools below, with running action controls', async () => {
     mockViewport(1440, false);
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -506,7 +506,7 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
             updatedAt: NOW_ISO,
           }}
           activeTaskPriorHarnesses={[]}
-          activeHost={HOSTS[0]!}
+          activeHost={{ ...HOSTS[0]!, capabilities: ['session.steer', 'session.steer.native_only'] }}
           activeProjectId="prj_1"
           modelCatalogs={[]}
           modelChannels={[]}
@@ -554,14 +554,21 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(textarea.placeholder).toContain('AI 运行中：输入后续指令');
     expect(textarea.placeholder).not.toContain('Esc×2');
 
-    expect(container.querySelector('.cc-composer-exec-group')).toBeTruthy();
-    expect(container.querySelector('.cc-composer-sep')).toBeTruthy();
-    expect(container.querySelector('.cc-composer-tools-group')).toBeTruthy();
-    expect(container.querySelector('.cc-composer-plan-pill')?.textContent).toContain('计划');
-    expect(container.querySelector('.cc-composer-hint-strip')?.textContent).toContain('@ 引用');
+    const pod = textarea.closest('.cc-composer-pod')!;
+    const parameters = pod.querySelector(':scope > .cc-composer-parameters');
+    const tools = pod.querySelector('.cc-composer-tools-group');
+    expect(parameters).not.toBeNull();
+    expect(tools).not.toBeNull();
+    expect(parameters!.querySelector('.cc-composer-exec-group')).not.toBeNull();
+    expect(parameters!.querySelector('.cc-composer-plan-pill')?.textContent).toContain('计划');
+    expect(parameters!.compareDocumentPosition(textarea)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(textarea.compareDocumentPosition(tools!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(tools!.querySelector('button[aria-label="引用目录、文件与会话"]')).not.toBeNull();
+    expect(container.querySelector('.cc-composer-hint-strip')?.textContent).toContain('$ 技能');
+    expect(container.querySelector('.cc-composer-hint-strip')?.textContent).toContain('! 终端');
 
     // Open structured '+ 工具' popover
-    const toolsTrigger = container.querySelector('.cc-composer-tools-trigger') as HTMLButtonElement;
+    const toolsTrigger = tools!.querySelector<HTMLButtonElement>('.cc-composer-tools-trigger')!;
     expect(toolsTrigger.textContent).toContain('工具');
     act(() => {
       toolsTrigger.click();
@@ -572,7 +579,8 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(menuPopover.textContent).toContain('插入本地 Skill');
     expect(menuPopover.textContent).toContain('宿主机终端命令模式');
     expect(menuPopover.textContent).toContain('AI 运行时按 ⏎');
-    // Codex host with native session.steer -> honest verb is 插队 (non-steer harnesses render 中断发送)
+    // The Host advertises strict native steering.
+    expect(menuPopover.textContent).toContain('排队');
     expect(menuPopover.textContent).toContain('插队');
     expect(menuPopover.textContent).not.toContain('中断发送');
 

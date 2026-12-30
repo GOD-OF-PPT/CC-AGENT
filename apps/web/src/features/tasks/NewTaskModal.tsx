@@ -159,9 +159,9 @@ export function NewTaskModal({
   const lastInjectedSeqRef = useRef(0);
 
   const requestClose = useCallback(() => {
-    if (busy || submitInFlightRef.current) return;
+    if (busy || submitInFlightRef.current || modelPickerOpen) return;
     onClose();
-  }, [busy, onClose]);
+  }, [busy, modelPickerOpen, onClose]);
 
   useBackDismiss(open, requestClose, 'new-task-modal');
   useModalFocus({
@@ -872,37 +872,7 @@ export function NewTaskModal({
 
             <div className="cc-ide-composer cc-nt-composer">
               <div className="cc-composer-pod">
-                {sourceMode === 'manual' && (
-                  <textarea
-                    ref={promptRef}
-                    className="cc-composer-input cc-nt-prompt-input"
-                    aria-label="任务目标或初始消息（选填）"
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && !submitInFlightRef.current && !effectiveMissingCli) {
-                        e.preventDefault();
-                        formRef.current?.requestSubmit();
-                      }
-                    }}
-                    placeholder="描述你想做的事…"
-                    aria-describedby="cc-nt-composer-help"
-                  />
-                )}
-                <div className={`cc-composer-bar${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
-                  <div className="cc-composer-left">
-                    {sourceMode === 'manual' && (
-                      <button
-                        type="button"
-                        className={`cc-mini-btn v5-icon-pill-btn${listening ? ' is-recording' : ''}`}
-                        aria-label={listening ? '停止听写' : '语音听写'}
-                        aria-pressed={listening}
-                        onClick={triggerVoiceInput}
-                      >
-                        <MicIcon size={16} />
-                      </button>
-                    )}
+                <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
                     <div className="cc-composer-exec-group">
                       {showModelPanel && (
                         <ModelPicker
@@ -949,17 +919,51 @@ export function NewTaskModal({
                         />
                       )}
                     </div>
+                </div>
+                {sourceMode === 'manual' && (
+                  <textarea
+                    ref={promptRef}
+                    className="cc-composer-input cc-nt-prompt-input"
+                    aria-label="任务目标或初始消息（选填）"
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && !submitInFlightRef.current && !effectiveMissingCli) {
+                        e.preventDefault();
+                        formRef.current?.requestSubmit();
+                      }
+                    }}
+                    placeholder="描述你想做的事…"
+                    aria-describedby="cc-nt-composer-help"
+                  />
+                )}
+                <div className={`cc-composer-bar${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
+                  <div className="cc-composer-left">
+                    {sourceMode === 'manual' && (
+                      <button
+                        type="button"
+                        className={`cc-mini-btn v5-icon-pill-btn${listening ? ' is-recording' : ''}`}
+                        aria-label={listening ? '停止听写' : '语音听写'}
+                        aria-pressed={listening}
+                        onClick={triggerVoiceInput}
+                      >
+                        <MicIcon size={16} />
+                      </button>
+                    )}
+
                   </div>
                   {sourceMode === 'manual' && (
                     <div className="cc-composer-right">
                       <button
                         type="button"
-                        className={`v5-composer-icon-cta primary round${description.trim() ? '' : ' is-empty'}`}
+                        className={`v5-composer-icon-cta primary v5-composer-labeled-cta${description.trim() ? '' : ' is-empty'}`}
                         aria-label="发送首条消息"
                         disabled={!description.trim() || busy || !hostId || effectiveMissingCli || (dispatchMode === 'team' && isFreeChat)}
                         onClick={() => formRef.current?.requestSubmit()}
                       >
-                        <ArrowUpIcon size={19} />
+                        <span>发送</span>
+                        <ArrowUpIcon size={16} />
                       </button>
                     </div>
                   )}

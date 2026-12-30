@@ -286,6 +286,24 @@ func (a *steerableFakeAdapter) ListModels(_ context.Context, _ string) ([]ModelI
 	return nil, nil
 }
 
+func TestManagerStrictSteerRejectsLegacyHandleWithoutInvokingIt(t *testing.T) {
+	handle := &steerableFakeHandle{}
+	mgr := NewManager(nil, nil, nil)
+	mgr.Register(&steerableFakeAdapter{kind: protocol.HarnessKindCodex, handle: handle})
+	defer mgr.CloseAll()
+	if _, err := mgr.StartSession(protocol.SessionStartCommand{
+		SessionID: "legacy-steer", Harness: protocol.HarnessKindCodex, WorktreePath: t.TempDir(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Steer(protocol.SessionSteerCommand{SessionID: "legacy-steer", NativeOnly: true}); err == nil {
+		t.Fatal("legacy handle accepted strict steer")
+	}
+	if handle.steerCalls.Load() != 0 || handle.interrupts.Load() != 0 || handle.sendCalls.Load() != 0 {
+		t.Fatal("strict steer invoked the legacy handle")
+	}
+}
+
 func TestManagerBlocksSteerableSendAndSteerAfterScratchRedirect(t *testing.T) {
 	repo, outside := t.TempDir(), t.TempDir()
 	handle := &steerableFakeHandle{closed: &atomic.Bool{}}

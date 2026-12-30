@@ -33,6 +33,8 @@ import { handoffContractInputSchema, mountPlanRoutes } from '../mcp/routes.js';
 import type { McpOrchestrationService } from '../mcp/server.js';
 import {
   classifySessionError,
+  QueueDispatchError,
+  requiresQueuedSteer,
   formatPromptWithChips,
   type SessionService,
 } from '../sessions/service.js';
@@ -778,11 +780,14 @@ const putGoalSchema = z.object({
   reviveNow: z.boolean().optional(),
 });
 
+const steerIntentSchema = z.enum(['native_only', 'interrupt_and_resume']);
+
 const sendMessageSchema = z.object({
   prompt: z.string().min(1).max(200_000),
   /** Raw Host wire prompt when `prompt` is a redacted visible event (e.g. Codex secret question replies). */
   wirePromptOverride: z.string().min(1).max(200_000).optional(),
   dispatchMode: z.enum(['auto', 'queue', 'steer']).optional(),
+  steerIntent: steerIntentSchema.optional(),
   chips: z.array(composerChipSchema).max(24).optional(),
   targetHarness: z.enum(HARNESS_KINDS).optional(),
   targetChannelId: z.string().max(80).nullable().optional(),
@@ -802,7 +807,13 @@ const sendMessageSchema = z.object({
     .optional(),
 });
 
+const queueItemContentSchema = z.object({
+  prompt: z.string().max(200_000),
+  chips: z.array(composerChipSchema).max(24),
+});
+
 const patchQueueItemSchema = z.object({
+  expectedContent: queueItemContentSchema.optional(),
   prompt: z.string().min(1).max(200_000).optional(),
   position: z.number().int().min(1).optional(),
   chips: z.array(composerChipSchema).max(24).optional(),
@@ -2515,6 +2526,26 @@ export function createTaskRoutes(
         }
       }
 
+      const { steerIntent } = parsed.data;
+      const msgGoalSlash = extractGoalSlashCommand(visiblePromptBase);
+      const strippedPrompt =
+        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : visiblePromptBase;
+      if (steerIntent && (parsed.data.dispatchMode !== 'steer' || wirePromptOverride ||
+          (parsed.data.targetHarness !== undefined && parsed.data.targetHarness !== task.harness) ||
+          (parsed.data.targetChannelId !== undefined && parsed.data.targetChannelId !== (task.channelId ?? null)) ||
+          requiresQueuedSteer(strippedPrompt, parsed.data.chips) ||
+          requiresQueuedSteer(formatPromptWithChips(strippedPrompt, parsed.data.chips, task.harness as HarnessKind), parsed.data.chips))) {
+        throw new QueueDispatchError('dispatch_rejected', '该消息不能按指定插队方式发送，草稿已保留');
+      }
+
+      const wantsMsgGoal = Boolean(
+        parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
+      );
+      // Reject stale steering before registering a goal or review contract, then pin the same session for delivery.
+      const steerSessionId = steerIntent && ((wantsMsgGoal && goalEngine) || (parsed.data.handoffContract && mcpService))
+        ? (await sessionService.checkExplicitSteer(task, steerIntent)).id
+        : undefined;
+
       let contractPromptSuffix = '';
       if (parsed.data.handoffContract && mcpService) {
         const armed = await mcpService.requestTaskAcceptance({
@@ -2543,10 +2574,6 @@ export function createTaskRoutes(
       }
 
       let activeTask = task;
-      const msgGoalSlash = extractGoalSlashCommand(visiblePromptBase);
-      const wantsMsgGoal = Boolean(
-        parsed.data.goal?.enabled || (msgGoalSlash.invoked && msgGoalSlash.objective),
-      );
       if (wantsMsgGoal && goalEngine) {
         const objectiveText =
           parsed.data.goal?.objective?.trim() ||
@@ -2570,9 +2597,28 @@ export function createTaskRoutes(
         if (reloaded) activeTask = reloaded;
       }
 
-      const strippedPrompt =
-        msgGoalSlash.invoked && msgGoalSlash.objective ? msgGoalSlash.objective : visiblePromptBase;
       const effectiveRawPrompt = `${strippedPrompt}${contractPromptSuffix}`;
+      if (steerIntent) {
+        if (requiresQueuedSteer(effectiveRawPrompt, parsed.data.chips)) {
+          throw new QueueDispatchError('dispatch_rejected', '该消息不能按指定插队方式发送，草稿已保留');
+        }
+        if (activeTask.harness !== task.harness || (activeTask.channelId ?? null) !== (task.channelId ?? null) ||
+            activeTask.hostId !== task.hostId) {
+          throw new QueueDispatchError('dispatch_rejected', '当前会话已切换，请核对后重试');
+        }
+        return c.json(await sessionService.steerMessage(
+          activeTask,
+          effectiveRawPrompt,
+          parsed.data.attachments,
+          parsed.data.chips,
+          auth.user.username,
+          getClientIp(c),
+          c.req.header('user-agent'),
+          parsed.data.collaborationMode,
+          steerIntent,
+          steerSessionId,
+        ));
+      }
 
       // Timing ①: explicit `/handoff [focus]` while running interrupts the active session & pauses Goal Mode first
       const explicitHandoffInv = extractHandoffSkillInvocation(effectiveRawPrompt, parsed.data.chips);
@@ -2681,6 +2727,9 @@ export function createTaskRoutes(
       );
       return c.json(res);
     } catch (err) {
+      if (err instanceof QueueDispatchError) {
+        return c.json({ error: err.message, code: err.code }, err.code === 'delivery_unconfirmed' ? 504 : 409);
+      }
       const classified = classifySessionError(err);
       return c.json({ error: classified.message }, classified.status);
     }
@@ -2702,11 +2751,24 @@ export function createTaskRoutes(
     if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
     const id = c.req.param('id');
     const parsed = z
-      .object({ orderedIds: z.array(z.string().min(1)).min(1).max(100) })
+      .object({
+        orderedIds: z.array(z.string().min(1)).min(1).max(100),
+        expectedRevision: z.number().int().nonnegative().optional(),
+      })
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Invalid queue reorder payload' }, 400);
-    const res = await sessionService.reorderQueueItems(id, parsed.data.orderedIds);
+    const res = await sessionService.reorderQueueItems(id, parsed.data.orderedIds, parsed.data.expectedRevision);
+    if (res.conflict) return c.json({ ...res, error: '队列已有更新，请核对最新顺序' }, 409);
     return c.json(res);
+  });
+
+  router.post('/:id/queue/undo-remove', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const parsed = z.object({ removalId: z.string().uuid() }).safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: 'Invalid queue removal receipt' }, 400);
+    const result = await sessionService.undoQueueRemoval(c.req.param('id'), parsed.data.removalId);
+    if (!result.restored) return c.json({ ...result, error: '该次移除已撤销、过期或不属于当前会话' }, 409);
+    return c.json(result);
   });
 
   router.delete('/:id/queue', async (c) => {
@@ -2723,6 +2785,7 @@ export function createTaskRoutes(
     const parsed = patchQueueItemSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: 'Invalid queue item update' }, 400);
     const res = await sessionService.updateQueueItem(id, itemId, parsed.data);
+    if (res.conflict) return c.json({ ...res, error: res.conflict }, 409);
     return c.json(res);
   });
 
@@ -2741,6 +2804,12 @@ export function createTaskRoutes(
     const itemId = c.req.param('itemId');
     const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
     if (!task) return c.json({ error: 'Task not found' }, 404);
+    const parsed = z.object({
+      expectedContent: queueItemContentSchema.optional(),
+      intent: z.enum(['native_only', 'interrupt_and_resume', 'send_when_idle']).optional(),
+    })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: 'Invalid queue item comparison' }, 400);
     try {
       const res = await sessionService.promoteQueueItem(
         task,
@@ -2748,11 +2817,25 @@ export function createTaskRoutes(
         auth.user.username,
         getClientIp(c),
         c.req.header('user-agent'),
+        parsed.data.expectedContent,
+        parsed.data.intent,
       );
       return c.json(res);
     } catch (err) {
+      if (err instanceof QueueDispatchError) {
+        return c.json({ error: err.message, code: err.code }, err.code === 'delivery_unconfirmed' ? 504 : 409);
+      }
       return c.json({ error: (err as Error).message }, 400);
     }
+  });
+
+  router.post('/:id/queue/:itemId/close-unconfirmed', async (c) => {
+    if (!sessionService) return c.json({ error: 'Session service not configured' }, 500);
+    const result = await sessionService.closeUnconfirmedPromotion(
+      c.req.param('id'), c.req.param('itemId'), c.get('auth').user.username,
+    );
+    if (!result.closed) return c.json({ ...result, error: '该条消息当前无法关闭待核对记录' }, 409);
+    return c.json(result);
   });
 
   router.post('/:id/queue/resume', async (c) => {

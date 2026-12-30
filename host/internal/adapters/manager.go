@@ -426,7 +426,7 @@ func (m *Manager) StartSession(cmd protocol.SessionStartCommand) (map[string]any
 				onCmdOut(delta)
 			}
 		},
-		EvaluatePolicy:  policyFn,
+		EvaluatePolicy: policyFn,
 		OnQuotaUpdate: func(item protocol.QuotaSnapshotItem) {
 			if cmd.Channel != nil && strings.TrimSpace(cmd.Channel.ChannelId) != "" {
 				item.ModelKey = "channel:" + strings.TrimSpace(cmd.Channel.ChannelId)
@@ -601,9 +601,18 @@ func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
 	if !ok {
 		return fmt.Errorf("session %s is not active", cmd.SessionID)
 	}
+	var steer func(context.Context, string, []StagedFile) error
+	if cmd.NativeOnly {
+		native, supported := as.handle.(NativeSteerableHandle)
+		if !supported {
+			return fmt.Errorf("harness %s does not support strict native steer", as.harness)
+		}
+		steer = native.SteerNative
+	} else if steerable, supported := as.handle.(SteerableHandle); supported {
+		steer = steerable.Steer
+	}
 	as.cancelIdleTimer()
-	steerable, ok := as.handle.(SteerableHandle)
-	if !ok {
+	if steer == nil {
 		if err := checkSessionWorkspace(as.worktree); err != nil {
 			m.maybeArmIdleTimer(as)
 			return err
@@ -619,7 +628,11 @@ func (m *Manager) Steer(cmd protocol.SessionSteerCommand) error {
 	if ch, ok := as.handle.(CollaborationModeHandle); ok && cmd.CollaborationMode != "" {
 		ch.SetCollaborationMode(cmd.CollaborationMode)
 	}
-	return steerable.Steer(context.Background(), cmd.Prompt, staged)
+	if err := steer(context.Background(), cmd.Prompt, staged); err != nil {
+		m.maybeArmIdleTimer(as)
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) Interrupt(cmd protocol.SessionInterruptCommand) error {
