@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { createWSFrame, type HarnessKind } from '@cc-agent/protocol';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -130,13 +130,30 @@ export class SupervisorEngine implements SupervisorToolHandler {
 
   private async runPeriodicAndStallSweep(): Promise<void> {
     const { db } = this.deps;
-    const allTasks = await db.select().from(tasks);
-    const activeTeamRoots = allTasks.filter(
-      (t) =>
-        !t.parentTaskId &&
-        Boolean(t.teamTemplateId) &&
-        (t.status === 'running' || t.status === 'waiting_approval' || t.status === 'plan_review'),
-    );
+    const activeTeamRoots = await db
+      .select()
+      .from(tasks)
+      .where(
+        and(
+          isNull(tasks.parentTaskId),
+          isNotNull(tasks.teamTemplateId),
+          isNull(tasks.archivedAt),
+          inArray(tasks.status, ['running', 'waiting_approval', 'plan_review']),
+        ),
+      );
+
+    // Prune completed/archived task tracking state to keep long-lived memory bounded
+    const activeIds = new Set(activeTeamRoots.map((t) => t.id));
+    for (const tid of this.lastCheckedSeqByTask.keys()) {
+      if (!activeIds.has(tid) && !this.activeWakes.has(tid)) {
+        this.lastCheckedSeqByTask.delete(tid);
+      }
+    }
+    for (const tid of this.lastWakeAtByTask.keys()) {
+      if (!activeIds.has(tid) && !this.activeWakes.has(tid)) {
+        this.lastWakeAtByTask.delete(tid);
+      }
+    }
 
     const now = Date.now();
     for (const root of activeTeamRoots) {
@@ -145,7 +162,7 @@ export class SupervisorEngine implements SupervisorToolHandler {
         .select({ seq: hostEvents.seq, createdAt: hostEvents.createdAt })
         .from(hostEvents)
         .where(eq(hostEvents.taskId, root.id))
-        .orderBy(desc(hostEvents.createdAt))
+        .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
         .limit(1);
 
       const latestSeq = Number(evs[0]?.seq ?? 0);

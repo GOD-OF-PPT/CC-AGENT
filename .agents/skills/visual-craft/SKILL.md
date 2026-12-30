@@ -1,6 +1,6 @@
 ---
 name: visual-craft
-description: Optimize CC-AGENT UI, typography, information hierarchy, and interaction boundaries using Design Language v0, fixture matrices, DOM audits, and mandatory A/B feature design reviews.
+description: Optimize CC-AGENT UI, typography, hierarchy, and interaction boundaries via Design Language v0, fixtures, DOM audits, and A/B reviews. Use when refining UI.
 argument-hint: "需要优化哪个功能、区块或界面元素？（例如：自动化 > CC-AGENT自优化）"
 ---
 
@@ -49,7 +49,7 @@ Classify the target into one of 4 scope levels and enforce file/line budgets (lo
 - **HARD INVARIANT FOR FEATURE-LEVEL (`L2+`) ITERATIONS**:
   - You **MUST** produce **two substantively distinct candidate designs (`方案 A` and `方案 B`)**—differing in information layering, layout structure, or progressive disclosure strategy (never a superficial color swap).
   - Both A and B must obey `docs/design/design-language.md` and cover all required states.
-  - **STOP and present A vs B (with screenshots, DOM audit metrics, hierarchy comparison, and your recommendation) to the user for review.** Do NOT modify production feature files (S4) until the user selects A, B, or a hybrid ("A 的骨架 + B 的区块").
+  - **STOP and present A vs B (with screenshots, DOM audit metrics, hierarchy comparison, and your recommendation) to the user for review.** When presenting or revisiting an A/B decision, always display the exact original A and B candidate images/links directly rather than substituting summaries or newer captures. Do NOT modify production feature files (S4) until the user selects A, B, or a hybrid ("A 的骨架 + B 的区块").
 
 ### S4 — Implementation Hardening
 - Apply the user-selected design in clean slices (`Slice 0` shared skeleton/shell across all sections so batched delivery never looks half-old/half-new, followed by `Slice 1..N` section slices).

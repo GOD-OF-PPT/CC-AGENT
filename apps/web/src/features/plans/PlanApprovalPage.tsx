@@ -42,7 +42,7 @@ import {
 } from '../../lib/quotaDisplay';
 import { formatShortcutForOs, useCopyFeedback } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
-import { ROLE_META } from '../board/KanbanBoardPage';
+import { ROLE_META } from '../../lib/roleMeta';
 
 const STEP_STATUS_LABELS: Record<string, string> = {
   pending: '待派发',

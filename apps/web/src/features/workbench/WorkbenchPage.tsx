@@ -62,9 +62,13 @@ import {
 import { DharmaLotusBuddhaBackdrop } from '../../components/dharma/DharmaLotusBuddhaBackdrop';
 import { DharmaWoodenFishWidget } from '../../components/dharma/DharmaWoodenFishWidget';
 import { Banner, Badge, Button, StatePanel, StatusDot, StudioSelect } from '../../components/ui/primitives';
-import { useConfirmArm } from '../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useConfirmArm } from '../../components/ui/ConfirmArm';
 import { formatUiError } from '../../lib/uiError';
-import { useModalFocus } from '../../lib/useModalFocus';
+import {
+  hasVisibleChildPopover,
+  isTopmostModalContainer,
+  useModalFocus,
+} from '../../lib/useModalFocus';
 import {
   getDharmaVariant,
   isDharmaLightTheme,
@@ -996,9 +1000,12 @@ export function WorkbenchPage({
     const onKeyCapture = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || hasActiveConfirmArm()) return;
+        const popover = headerMoreOpen ? headerMoreRef.current : viewFilterRef.current;
+        if (popover && !isTopmostModalContainer(popover)) return;
+        if (hasVisibleChildPopover({ exclude: popover })) return;
         e.preventDefault();
         e.stopPropagation();
-        const popover = headerMoreOpen ? headerMoreRef.current : viewFilterRef.current;
         popover?.querySelector<HTMLButtonElement>('[aria-expanded]')?.focus();
         setHeaderMoreOpen(false);
         setViewFilterOpen(false);
@@ -1048,12 +1055,12 @@ export function WorkbenchPage({
     if (!inspectorOpen || !isMobileDockViewport || typeof document === 'undefined') return;
     document.body.classList.add('v3-mobile-dock-open');
     const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || hasActiveConfirmArm()) return;
       if (
         e.key === 'Escape' &&
-        !document.querySelector(
-          '.v3-modal-backdrop, .v3-approval-sheet-backdrop, .v3-model-sheet-backdrop, .v3-mobile-sheet-backdrop, .v3-terminal-shell.is-fullscreen, .dharma-sutra-popover, .v3-diff-git-popover, .v3-rewind-confirm',
-        )
+        isTopmostModalContainer(workspaceRef.current) &&
+        !hasVisibleChildPopover() &&
+        !document.querySelector('.v3-terminal-shell.is-fullscreen')
       ) {
         e.preventDefault();
         setInspectorOpen(false);
@@ -6534,24 +6541,30 @@ export function WorkbenchPage({
                         <div className="cc-new-harness-pills" role="group" aria-label="选择会话落盘宿主机">
                           {activeHosts.map((h) => {
                             const isTarget = activeHost?.id === h.id;
+                            const isLockedByProject = Boolean(
+                              draftProject && draftProject.hostId !== h.id,
+                            );
                             const hCli = !activeDraftCh
                               ? (h.clis ?? []).find((c) => c.kind === draftHarness)
                               : undefined;
-                            const missingCli = Boolean(hCli && !hCli.installed);
+                            const missingCli =
+                              !isLockedByProject && Boolean(hCli && !hCli.installed);
                             const osShort = formatHostOsShort(h.os);
                             return (
                               <button
                                 key={h.id}
                                 type="button"
-                                className={`cc-new-harness-pill ${isTarget ? 'active' : ''}`}
+                                disabled={isLockedByProject}
+                                className={`cc-new-harness-pill ${isTarget ? 'active' : ''}${isLockedByProject ? ' is-locked' : ''}`}
                                 aria-pressed={isTarget}
-                                title={`${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`}
+                                title={
+                                  isLockedByProject
+                                    ? `${h.name} (${h.os}/${h.arch}) · 已锁定：当前项目「${draftProject!.name}」绑定在 ${activeHost?.name ?? draftProject!.hostId}，请先切回「自由对话」后再切换宿主机`
+                                    : `${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`
+                                }
                                 onClick={() => {
+                                  if (isLockedByProject) return;
                                   onSelectHost(h.id);
-                                  if (draftProject && draftProject.hostId !== h.id) {
-                                    setDraftProjectId('');
-                                    onSelectSession({ kind: 'new', projectId: null });
-                                  }
                                   if (!draftChannelId) {
                                     const cat = resolveHarnessModels(modelCatalogs, h.id, draftHarness);
                                     setDraftModel(cat.defaultModel);
@@ -6562,6 +6575,7 @@ export function WorkbenchPage({
                                 <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
                                 <span>{h.name}</span>
                                 <span className="cc-new-host-os mono">{osShort}</span>
+                                {isLockedByProject && <span className="cc-new-host-lock">已锁定</span>}
                                 {missingCli && <span className="cc-new-host-warn">未装CLI</span>}
                               </button>
                             );
@@ -6575,6 +6589,11 @@ export function WorkbenchPage({
                           {' · '}
                           {activeDraftCh ? `${activeDraftCh.name} → ${draftHarness.toUpperCase()}` : draftHarness.toUpperCase()}
                         </span>
+                        {draftProject && (
+                          <span className="cc-new-host-lock-note">
+                            已随项目锁定宿主机；先点上方「自由对话」即可切换机器
+                          </span>
+                        )}
                       </div>
                       {selectedHostMissingCli && activeHost && (
                         <div className="cc-new-host-cli-alert">

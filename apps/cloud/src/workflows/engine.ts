@@ -2460,33 +2460,49 @@ export class WorkflowEngine {
       );
       if (candidates.length === 0) return false;
 
-      // Score candidates within the highest-priority fallback tier (step_fallback > role_fallback > equivalence > fallback_chain > any_available)
-      // through capability preflight so we prefer a 0-warning target without letting lower tiers jump ahead.
-      const primaryTier = candidates[0]!.via.split(':')[0] || candidates[0]!.via;
-      const tierCandidates = candidates.filter((c) => (c.via.split(':')[0] || c.via) === primaryTier);
+      // Score candidates tier-by-tier in priority order (step_fallback > role_fallback > equivalence > fallback_chain > any_available)
+      // through capability preflight so we prefer a 0-warning target without letting lower tiers jump ahead,
+      // while cascading to the next tier (or cleanly returning false) if every candidate in a tier is blocked.
+      const tierOrder: string[] = [];
+      const byTier = new Map<string, typeof candidates>();
+      for (const cand of candidates) {
+        const tierKey = cand.via.split(':')[0] || cand.via;
+        let bucket = byTier.get(tierKey);
+        if (!bucket) {
+          bucket = [];
+          byTier.set(tierKey, bucket);
+          tierOrder.push(tierKey);
+        }
+        bucket.push(cand);
+      }
 
-      let target = tierCandidates[0]!;
+      let target: (typeof candidates)[number] | null = null;
       let chosenBridgeMcps: string[] | undefined;
       let chosenBridgeSkills: string[] | undefined;
-      let bestWarningCount = Number.POSITIVE_INFINITY;
-      for (const cand of tierCandidates.slice(0, 5)) {
-        const pf = await this.sessionService
-          .evaluateTaskSwitchPreflight(task, {
-            targetHarness: cand.harness,
-            targetChannelId: cand.channelId,
-            targetModel: cand.model,
-          })
-          .catch(() => null);
-        if (pf?.status === 'blocked') continue;
-        const warnCount = pf ? pf.warnings.length : 0;
-        if (warnCount < bestWarningCount) {
-          bestWarningCount = warnCount;
-          target = cand;
-          chosenBridgeMcps = pf?.autoBridgeMcps;
-          chosenBridgeSkills = pf?.autoBridgeSkills;
+      for (const tierKey of tierOrder) {
+        const tierCandidates = byTier.get(tierKey) ?? [];
+        let bestWarningCount = Number.POSITIVE_INFINITY;
+        for (const cand of tierCandidates.slice(0, 5)) {
+          const pf = await this.sessionService
+            .evaluateTaskSwitchPreflight(task, {
+              targetHarness: cand.harness,
+              targetChannelId: cand.channelId,
+              targetModel: cand.model,
+            })
+            .catch(() => null);
+          if (pf?.status === 'blocked') continue;
+          const warnCount = pf ? pf.warnings.length : 0;
+          if (warnCount < bestWarningCount) {
+            bestWarningCount = warnCount;
+            target = cand;
+            chosenBridgeMcps = pf?.autoBridgeMcps;
+            chosenBridgeSkills = pf?.autoBridgeSkills;
+          }
+          if (warnCount === 0) break;
         }
-        if (warnCount === 0) break;
+        if (target) break;
       }
+      if (!target) return false;
 
       if (failedSessionId) {
         this.handledAutoSwitchSessions.add(failedSessionId);
@@ -2606,6 +2622,29 @@ export class WorkflowEngine {
 
     let recovered = false;
     if (origCh) {
+      const [origChannelRow] = await this.db
+        .select()
+        .from(modelChannels)
+        .where(eq(modelChannels.id, origCh))
+        .limit(1);
+      if (!origChannelRow) {
+        // Original channel was deleted while on fallback: clear stale markers so future turns do not retry forever.
+        await this.db
+          .update(tasks)
+          .set({
+            originalHarness: null,
+            originalChannelId: null,
+            originalModel: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(tasks.id, task.id));
+        return;
+      }
+      if (!origChannelRow.enabled) {
+        // Channel is currently disabled: skip safe-point return cleanly without throwing.
+        return;
+      }
+
       const qRows = allHostQuotas.filter((q) => q.modelKey === `channel:${origCh}`);
       const factoryRow = qRows.find((q) => {
         const fp = (q.detailJson as Record<string, unknown> | null | undefined)?.factoryPools as
@@ -2638,6 +2677,14 @@ export class WorkflowEngine {
         recovered = !Boolean((pool.exhausted || pool.warning) && !poolResetPassed);
       } else {
         recovered = evalStandardRows(qRows);
+        // Never ping-pong back into a custom channel whose own cost/token budget is still exhausted or warning
+        if (recovered && this.channelService) {
+          const pubList = await this.channelService.listPublicChannels().catch(() => []);
+          const pub = pubList.find((c) => c.id === origCh);
+          if (pub && (pub.usageSummary.status === 'exhausted' || pub.usageSummary.status === 'warning')) {
+            recovered = false;
+          }
+        }
       }
     } else {
       const harnessRows = allHostQuotas.filter(

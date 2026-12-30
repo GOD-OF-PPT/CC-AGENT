@@ -570,3 +570,48 @@ rl.on('line', (line) => {
 		t.Fatalf("expected session/set_mode(auto-high) after mid-session SetPermission, got:\n%s", string(rawModesLog))
 	}
 }
+
+func TestPickACPPermissionOptionPrefersPerCallEvenWhenAlwaysListedFirst(t *testing.T) {
+	// ACP servers frequently advertise `allow_always` / `reject_always` before `allow_once` / `reject_once`.
+	// Selecting `always` would break mid-session permission downgrades/upgrades.
+	alwaysFirst := []acpPermissionOption{
+		{OptionID: "opt_allow_always", Kind: "allow_always", Name: "Always allow"},
+		{OptionID: "opt_allow_once", Kind: "allow_once", Name: "Allow once"},
+		{OptionID: "opt_reject_always", Kind: "reject_always", Name: "Always deny"},
+		{OptionID: "opt_reject_once", Kind: "reject_once", Name: "Reject once"},
+	}
+
+	rawAllow, _ := json.Marshal(pickACPPermissionOption(alwaysFirst, true))
+	if !strings.Contains(string(rawAllow), `"optionId":"opt_allow_once"`) {
+		t.Fatalf("expected allow to pick opt_allow_once over leading allow_always, got %s", string(rawAllow))
+	}
+	rawReject, _ := json.Marshal(pickACPPermissionOption(alwaysFirst, false))
+	if !strings.Contains(string(rawReject), `"optionId":"opt_reject_once"`) {
+		t.Fatalf("expected reject to pick opt_reject_once over leading reject_always, got %s", string(rawReject))
+	}
+
+	// Non-kind-tagged custom options still avoid "always" when a non-always option exists
+	labelOnly := []acpPermissionOption{
+		{OptionID: "always_allow", Name: "Always Allow"},
+		{OptionID: "allow_this", Name: "Allow This Call"},
+	}
+	rawLabel, _ := json.Marshal(pickACPPermissionOption(labelOnly, true))
+	if !strings.Contains(string(rawLabel), `"optionId":"allow_this"`) {
+		t.Fatalf("expected non-always allow option to win over always_allow, got %s", string(rawLabel))
+	}
+
+	// Fallback to allow_always ONLY when server provides no per-call allow option
+	onlyAlways := []acpPermissionOption{
+		{OptionID: "only_always", Kind: "allow_always", Name: "Always allow"},
+	}
+	rawFallback, _ := json.Marshal(pickACPPermissionOption(onlyAlways, true))
+	if !strings.Contains(string(rawFallback), `"optionId":"only_always"`) {
+		t.Fatalf("expected fallback to only_always when no allow_once exists, got %s", string(rawFallback))
+	}
+
+	// Empty options cancel cleanly on deny
+	rawCancel, _ := json.Marshal(pickACPPermissionOption(nil, false))
+	if !strings.Contains(string(rawCancel), `"outcome":"cancelled"`) {
+		t.Fatalf("expected cancelled outcome on empty options, got %s", string(rawCancel))
+	}
+}

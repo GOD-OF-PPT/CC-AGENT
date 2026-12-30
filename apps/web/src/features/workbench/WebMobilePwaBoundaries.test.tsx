@@ -1379,4 +1379,309 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     expect(css).toContain('.v3-secondary-modal-body .v3-segmented {\n  max-width: 100%;\n  flex-wrap: wrap;');
     expect(autoSrc).toContain('className="v3-segmented cc-auto-section-tabs"');
   });
+
+  it('traps Tab in mobile ModelPicker sheet, yields Escape/Mod+Shift+M to higher stacked modals, and swallows single backdrop click on desktop', () => {
+    // 1. Mobile bottom sheet (375px): Tab stays trapped inside .v3-model-popover.is-mobile-sheet
+    mockViewport(375, 667, true);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onOpenChange = vi.fn();
+    const catalogs: StoredHarnessCatalogItem[] = [
+      {
+        hostId: 'h1',
+        harness: 'codex',
+        installed: true,
+        models: [
+          { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', efforts: ['low', 'high'], defaultEffort: 'high', isDefault: true },
+          { id: 'gpt-5-mini', displayName: 'GPT-5 Mini', efforts: ['low'], defaultEffort: 'low', isDefault: false },
+        ],
+        source: 'cli_live',
+        probedAt: NOW_ISO,
+        updatedAt: NOW_ISO,
+      },
+    ];
+
+    const renderPicker = (opts: { open: boolean; higherModal?: boolean; inParentModal?: boolean; onParentBackdropClick?: () => void }) => {
+      const inner = (
+        <ModelPicker
+          open={opts.open}
+          onOpenChange={onOpenChange}
+          composerMode="new"
+          activeHost={makeHost()}
+          modelCatalogs={catalogs}
+          effectiveHarness="codex"
+          effectiveModel="gpt-6.2-sol"
+          effectiveEffort="high"
+          pendingCrossHarness={false}
+          parallelChoices={[]}
+          onChangeParallelChoices={vi.fn()}
+          onSelectModel={vi.fn()}
+        />
+      );
+      return (
+        <>
+          <button type="button" data-testid="bg-outside-btn">背景按钮</button>
+          {opts.inParentModal ? (
+            <div className="v3-modal-backdrop" data-testid="parent-backdrop" onClick={opts.onParentBackdropClick}>
+              <div className="v3-modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+                {inner}
+              </div>
+            </div>
+          ) : (
+            inner
+          )}
+          {opts.higherModal && (
+            <div className="v3-modal-backdrop v3-shortcuts-backdrop" style={{ zIndex: 200 }}>
+              <div role="dialog" aria-modal="true" tabIndex={-1} data-testid="higher-modal">
+                <button type="button" data-testid="higher-modal-btn">高层弹窗按钮</button>
+              </div>
+            </div>
+          )}
+        </>
+      );
+    };
+
+    try {
+      act(() => {
+        root.render(renderPicker({ open: true }));
+      });
+      const sheet = document.body.querySelector<HTMLElement>('.v3-model-popover.is-mobile-sheet');
+      expect(sheet).toBeTruthy();
+
+      // Move focus to last focusable button inside mobile sheet and press Tab -> wraps to first focusable inside sheet
+      const focusables = Array.from(
+        sheet!.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'),
+      );
+      expect(focusables.length).toBeGreaterThan(2);
+      const firstFocusable = focusables[0]!;
+      const lastFocusable = focusables[focusables.length - 1]!;
+      act(() => {
+        lastFocusable.focus();
+      });
+      const tabEvt = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      act(() => {
+        window.dispatchEvent(tabEvt);
+      });
+      expect(tabEvt.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(firstFocusable);
+
+      // 2. When a higher stacked modal opens above ModelPicker, Escape & Cmd+Shift+M yield to higher modal
+      act(() => {
+        root.render(renderPicker({ open: true, higherModal: true }));
+      });
+      const higherBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="higher-modal-btn"]')!;
+      act(() => {
+        higherBtn.focus();
+      });
+      onOpenChange.mockClear();
+      const escEvt = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      act(() => {
+        window.dispatchEvent(escEvt);
+      });
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(escEvt.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(higherBtn);
+
+      const toggleEvt = new KeyboardEvent('keydown', {
+        key: 'm',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        window.dispatchEvent(toggleEvt);
+      });
+      expect(onOpenChange).not.toHaveBeenCalled();
+
+      // 3. Desktop popover inside parent modal: clicking .v3-modal-backdrop closes ONLY ModelPicker (1-layer swallow)
+      mockViewport(1280, 800, false);
+      const onParentBackdropClick = vi.fn();
+      act(() => {
+        root.render(renderPicker({ open: true, inParentModal: true, onParentBackdropClick }));
+      });
+      const parentBackdrop = container.querySelector<HTMLElement>('[data-testid="parent-backdrop"]')!;
+      onOpenChange.mockClear();
+      act(() => {
+        parentBackdrop.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+        parentBackdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+      expect(onParentBackdropClick).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it('keeps StudioSelect Escape & outside-pointerdown isolated behind higher modals and swallows single parent backdrop clicks', () => {
+    mockViewport(1280, 800, false);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onParentBackdropClick = vi.fn();
+    const onChange = vi.fn();
+
+    const renderSelect = (higherModal: boolean) => (
+      <>
+        <div className="v3-modal-backdrop" data-testid="select-parent-backdrop" onClick={onParentBackdropClick}>
+          <div className="v3-modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <StudioSelect
+              value="a"
+              ariaLabel="测试选择器"
+              options={[
+                { value: 'a', label: '选项 A' },
+                { value: 'b', label: '选项 B' },
+              ]}
+              onChange={onChange}
+            />
+          </div>
+        </div>
+        {higherModal && (
+          <div className="v3-modal-backdrop v3-confirm-modal-backdrop" style={{ zIndex: 200 }}>
+            <div role="dialog" aria-modal="true" tabIndex={-1}>
+              <button type="button" data-testid="top-confirm-btn">高层确认弹窗</button>
+            </div>
+          </div>
+        )}
+      </>
+    );
+
+    try {
+      act(() => {
+        root.render(renderSelect(false));
+      });
+      const trigger = container.querySelector<HTMLButtonElement>('.cc-studio-select')!;
+      act(() => {
+        trigger.click();
+      });
+      expect(document.body.querySelector('.cc-studio-select-menu')).toBeTruthy();
+
+      // Open higher modal on top -> Escape must NOT close StudioSelect or steal focus from higher modal
+      act(() => {
+        root.render(renderSelect(true));
+      });
+      const topBtn = container.querySelector<HTMLButtonElement>('[data-testid="top-confirm-btn"]')!;
+      act(() => {
+        topBtn.focus();
+      });
+      const escEvt = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      act(() => {
+        window.dispatchEvent(escEvt);
+      });
+      expect(escEvt.defaultPrevented).toBe(false);
+      expect(document.body.querySelector('.cc-studio-select-menu')).toBeTruthy();
+      expect(document.activeElement).toBe(topBtn);
+
+      // Remove higher modal -> clicking parent modal backdrop closes ONLY StudioSelect (swallowing backdrop click)
+      act(() => {
+        root.render(renderSelect(false));
+      });
+      const backdrop = container.querySelector<HTMLElement>('[data-testid="select-parent-backdrop"]')!;
+      act(() => {
+        backdrop.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+        backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(document.body.querySelector('.cc-studio-select-menu')).toBeNull();
+      expect(onParentBackdropClick).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it('blocks AppShell mobile right-swipe drawer gesture while a modal dialog overlay is open and enforces 44px LocalPermissionPicker mobile buttons', () => {
+    mockViewport(375, 667, true);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    try {
+      act(() => {
+        root.render(
+          <AppShell
+            user={{
+              id: 'u1',
+              username: 'gordon',
+              displayName: 'Gordon',
+              preferences: {
+                theme: 'light',
+                themePreset: 'song_zen',
+                defaultCloneRootWindows: 'E:/githome',
+                defaultCloneRootMac: '~/githome',
+                dndEnabled: false,
+                dndStart: '23:00',
+                dndEnd: '08:00',
+              },
+              createdAt: NOW_ISO,
+            }}
+            theme="light"
+            themePreset="song_zen"
+            wsSnapshot={{ connected: true, phase: 'connected', rttMs: 22, attempt: 0, degraded: false }}
+            hosts={[makeHost()]}
+            projects={[]}
+            unifiedSessions={[]}
+            pendingApprovalCount={0}
+            selectedHostId="h1"
+            selection={{ kind: 'new', projectId: null }}
+            onSelectHost={vi.fn()}
+            onSelectSession={vi.fn()}
+            onTogglePin={vi.fn()}
+            onToggleSettle={vi.fn()}
+            onOpenNewTask={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenJumpPalette={vi.fn()}
+            onOpenSecondaryView={vi.fn()}
+            onProbeOrReconnect={vi.fn()}
+            onToggleTheme={vi.fn()}
+            onSelectThemePreset={vi.fn()}
+            onLogout={vi.fn()}
+          >
+            <div data-testid="swipe-surface">workspace</div>
+          </AppShell>,
+        );
+      });
+
+      const sidebar = container.querySelector<HTMLElement>('aside.v3-sidebar')!;
+      const surface = container.querySelector<HTMLElement>('[data-testid="swipe-surface"]')!;
+      expect(sidebar.className).toContain('collapsed');
+
+      // Mount a portaled modal sheet overlay on document.body -> right-swipe on main MUST NOT open drawer
+      const overlay = document.createElement('div');
+      overlay.className = 'cc-local-perm-popover is-mobile-sheet';
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      document.body.appendChild(overlay);
+
+      const fireTouch = (type: string, clientX: number, clientY: number) => {
+        const evt = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+        Object.defineProperty(evt, 'touches', { value: [{ clientX, clientY }] });
+        surface.dispatchEvent(evt);
+      };
+
+      try {
+        act(() => {
+          fireTouch('touchstart', 36, 220);
+          fireTouch('touchmove', 120, 224);
+          fireTouch('touchend', 120, 224);
+        });
+        expect(sidebar.className).toContain('collapsed');
+      } finally {
+        overlay.remove();
+      }
+
+      // After overlay closes, right-swipe from x=36 -> x=120 opens mobile drawer normally
+      act(() => {
+        fireTouch('touchstart', 36, 220);
+        fireTouch('touchmove', 120, 224);
+        fireTouch('touchend', 120, 224);
+      });
+      expect(sidebar.className).not.toContain('collapsed');
+    } finally {
+      act(() => root.unmount());
+    }
+
+    // Verify coarse-pointer 44px touch target floor on LocalPermissionPicker footer/error buttons
+    const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
+    expect(css).toMatch(/\.cc-local-perm-footer \.cc-mini-btn,\s*\.cc-local-perm-error \.cc-mini-btn\s*\{[^}]*min-height:\s*44px\s*!important;/s);
+  });
 });

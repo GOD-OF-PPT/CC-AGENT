@@ -30,6 +30,26 @@ export class PtyRelay {
   attach(): void {
     this.hub.setClientFrameHandler((client, frame) => this.handleClientFrame(client, frame));
     this.hub.setHostFrameHandler((hostId, frame) => this.handleHostFrame(hostId, frame));
+    if (typeof this.hub.onHostOffline === 'function') {
+      this.hub.onHostOffline((hostId) => this.handleHostOffline(hostId));
+    }
+  }
+
+  private handleHostOffline(hostId: string): void {
+    for (const [ptyId, entry] of Array.from(this.routes.entries())) {
+      if (entry.hostId !== hostId) continue;
+      this.routes.delete(ptyId);
+      const closedFrame = createWSFrame<PtyOutputEvent>('pty.output', {
+        ptyId,
+        hostId,
+        closed: true,
+        error: 'Target host disconnected',
+      });
+      const sent = this.hub.sendToClient(entry.clientId, closedFrame);
+      if (!sent) {
+        this.hub.broadcastToClients(closedFrame);
+      }
+    }
   }
 
   private async handleClientFrame(client: ClientConnection, frame: WSFrame): Promise<void> {
@@ -65,6 +85,21 @@ export class PtyRelay {
           username: client.username,
         });
 
+        const sent = this.hub.sendToHost(hostId, frame);
+        if (!sent) {
+          this.routes.delete(ptyId);
+          this.hub.sendToClient(
+            client.id,
+            createWSFrame<PtyOutputEvent>('pty.output', {
+              ptyId,
+              hostId,
+              closed: true,
+              error: 'Target host is offline',
+            }),
+          );
+          return;
+        }
+
         await recordAudit(this.db, {
           actor: client.username,
           action: 'pty.opened',
@@ -73,9 +108,9 @@ export class PtyRelay {
           detail: { ptyId, cwd: payload.cwd ?? null, cols: payload.cols ?? 80, rows: payload.rows ?? 24 },
           ip: client.ip,
           userAgent: client.userAgent,
+        }).catch((err) => {
+          console.error(`[cc-cloud] pty.opened audit failed (ptyId=${ptyId}):`, err);
         });
-
-        this.hub.sendToHost(hostId, frame);
         return;
       }
 
@@ -117,6 +152,8 @@ export class PtyRelay {
             detail: { ptyId: ptyId ?? null },
             ip: client.ip,
             userAgent: client.userAgent,
+          }).catch((err) => {
+            console.error(`[cc-cloud] pty.closed audit failed (ptyId=${ptyId ?? 'unknown'}):`, err);
           });
         }
         return;
@@ -134,6 +171,10 @@ export class PtyRelay {
     const entry = ptyId ? this.routes.get(ptyId) : undefined;
 
     if (entry) {
+      if (entry.hostId !== hostId) {
+        // Strict cross-host isolation: ignore spoofed pty.output from a different host
+        return;
+      }
       const sent = this.hub.sendToClient(entry.clientId, frame);
       if (!sent) {
         this.hub.broadcastToClients(frame);

@@ -282,7 +282,23 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
       fallbackBtn.click();
     });
     expect(onToggleThemePreset).toHaveBeenCalledTimes(1);
-    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
+    expect(container.querySelector('.session-tools .v4-brand-btn')).toBeNull();
+
+    // Collapsed desktop mini-rail retains the brand emblem trigger
+    act(() => {
+      root.render(
+        <AppShell
+          {...baseProps}
+          sidebarCollapsed
+          onSelectThemePreset={undefined}
+          theme="light"
+          themePreset="monochrome"
+        >
+          <div>workspace</div>
+        </AppShell>,
+      );
+    });
+    expect(container.querySelector('.v5-mini-rail-brand img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
 
     act(() => {
       root.unmount();

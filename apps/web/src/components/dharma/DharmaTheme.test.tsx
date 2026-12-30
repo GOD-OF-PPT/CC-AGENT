@@ -5,6 +5,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppShell } from '../layout/AppShell';
+import { isDharmaLightTheme } from '../../lib/theme';
 import { DharmaLotusBuddhaBackdrop } from './DharmaLotusBuddhaBackdrop';
 import {
   DHARMA_COLLAPSED_KEY,
@@ -243,49 +244,56 @@ describe('Dharma Zen Bright Mode Dual Themes (方案 A 敦煌金泥 × 方案 B 
       onLogout: vi.fn(),
     };
 
-    // Scheme A (classic + light) => Ru-kiln Lotus Seal brand mark + Dunhuang subtitle
+    // Scheme A (classic + light) => Dharma light active, no extra brand logo inside expanded filter tools
     act(() => {
       root.render(
-        <AppShell {...baseProps} theme="light" themePreset="classic">
+        <AppShell {...baseProps} onToggleThemePreset={vi.fn()} theme="light" themePreset="classic">
           <div>workspace</div>
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
-    expect(container.querySelector('.dharma-brand-subtitle')?.textContent).toContain('敦煌金泥');
+    expect(isDharmaLightTheme('light', 'classic')).toBe(true);
+    expect(container.querySelector('.session-tools .v4-brand-btn')).toBeNull();
+    expect(container.querySelector('button[aria-label="切换视觉主题风格"]')?.getAttribute('data-tip')).toContain('敦煌金泥');
+    expect(container.querySelector('button[aria-label="切换泥金夜读"]')).toBeTruthy();
 
-    // Scheme B (song_zen + light) => Ru-kiln Lotus Seal brand mark + Song Zen subtitle
+    // Scheme B (song_zen + light) => Dharma light active, Song Zen preset labels
     act(() => {
       root.render(
-        <AppShell {...baseProps} theme="light" themePreset="song_zen">
+        <AppShell {...baseProps} onToggleThemePreset={vi.fn()} theme="light" themePreset="song_zen">
           <div>workspace</div>
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
-    expect(container.querySelector('.dharma-brand-subtitle')?.textContent).toContain('宋韵禅院');
+    expect(isDharmaLightTheme('light', 'song_zen')).toBe(true);
+    expect(container.querySelector('.session-tools .v4-brand-btn')).toBeNull();
+    expect(container.querySelector('button[aria-label="切换视觉主题风格"]')?.getAttribute('data-tip')).toContain('宋韵禅院');
+    expect(container.querySelector('button[aria-label="切换玄漆夜读"]')).toBeTruthy();
 
-    // Dark mode (classic or song_zen) => unified Ru-kiln Lotus Seal, no Dharma light subtitle
+    // Dark mode (classic or song_zen) => Dharma light inactive, collapsed mini-rail keeps brand icon
     act(() => {
       root.render(
-        <AppShell {...baseProps} theme="dark" themePreset="song_zen">
+        <AppShell {...baseProps} sidebarCollapsed onToggleThemePreset={vi.fn()} theme="dark" themePreset="song_zen">
           <div>workspace</div>
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
-    expect(container.querySelector('.dharma-brand-subtitle')).toBeNull();
+    expect(isDharmaLightTheme('dark', 'song_zen')).toBe(false);
+    expect(container.querySelector('.v5-mini-rail-brand img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="切换宋韵水墨"]')).toBeTruthy();
 
-    // Monochrome + light => unified Ru-kiln Lotus Seal, no Dharma light subtitle
+    // Monochrome + light => Dharma light inactive, Monochrome preset labels
     act(() => {
       root.render(
-        <AppShell {...baseProps} theme="light" themePreset="monochrome">
+        <AppShell {...baseProps} onToggleThemePreset={vi.fn()} theme="light" themePreset="monochrome">
           <div>workspace</div>
         </AppShell>,
       );
     });
-    expect(container.querySelector('.v4-brand-mark[data-brand-emblem="ru-kiln-lotus-seal"] img[src="/icons/icon-192.v2.png"]')).toBeTruthy();
-    expect(container.querySelector('.dharma-brand-subtitle')).toBeNull();
+    expect(isDharmaLightTheme('light', 'monochrome')).toBe(false);
+    expect(container.querySelector('.session-tools .v4-brand-btn')).toBeNull();
+    expect(container.querySelector('button[aria-label="切换视觉主题风格"]')?.getAttribute('data-tip')).toContain('精密单色');
+    expect(container.querySelector('button[aria-label="切换单色纯炭"]')).toBeTruthy();
 
     act(() => {
       root.unmount();

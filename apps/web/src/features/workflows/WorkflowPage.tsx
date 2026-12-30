@@ -69,7 +69,7 @@ import {
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import { isTopmostModalContainer } from '../../lib/useModalFocus';
-import { ROLE_META } from '../board/KanbanBoardPage';
+import { ROLE_META } from '../../lib/roleMeta';
 
 const STANDALONE_HIGHER_OVERLAY_SELECTOR =
   '[aria-modal="true"], .v3-modal-backdrop, .v3-shortcuts-backdrop, .v3-jump-backdrop, .v3-approval-sheet-backdrop, .v3-confirm-modal-backdrop, .v3-takeover-backdrop, .v3-switch-preflight-backdrop, .v3-text-modal-backdrop, .cc-lightbox-backdrop, .cc-feedback-backdrop, .cc-feedback-lightbox, .cc-ap-backdrop, .v4-quota-info-sheet-backdrop, .v5-mobile-control-sheet, .v3-stash-popover.is-mobile-sheet, .v3-mobile-sheet-backdrop, .v3-model-sheet-backdrop';

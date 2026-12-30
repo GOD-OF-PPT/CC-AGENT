@@ -6,9 +6,18 @@ import {
   isHarnessInternalBuiltinSkill,
   isHarnessInternalBuiltinSkillSlug,
 } from '../src/context/preflight.js';
+import { ModelChannelService } from '../src/channels/service.js';
 import { ContextService } from '../src/context/service.js';
 import { createDb } from '../src/db/index.js';
-import { externalSessions, hosts, projects, quotaStates, sessions, tasks } from '../src/db/schema.js';
+import {
+  externalSessions,
+  hosts,
+  modelChannels,
+  projects,
+  quotaStates,
+  sessions,
+  tasks,
+} from '../src/db/schema.js';
 import { createExternalSessionRoutes, ExternalSessionService } from '../src/external/routes.js';
 import { HostHub } from '../src/hosts/hub.js';
 import { PushService } from '../src/push/service.js';
@@ -366,6 +375,223 @@ describe('Codex return resilience: rate_limit telemetry, builtin skill stripping
       const orphan2 = body.items.find((i) => i.id === 'ext_orphan_fork_2');
       expect(orphan2?.takenOverTaskId).toBe('t_fork_fb');
       expect(orphan2?.activeWriting).toBe(false);
+    } finally {
+      await dbHandle.close();
+    }
+  });
+
+  it('cascades maybeAutoSwitch past blocked higher-priority tiers and returns false when every fallback tier is blocked', async () => {
+    const dbHandle = await createDb('memory://');
+    await dbHandle.ensureSchema();
+    try {
+      const hub = new HostHub(dbHandle.db);
+      const taskService = new TaskService(dbHandle.db, hub);
+      const sessionService = new SessionService(dbHandle.db, hub);
+      const contextService = new ContextService(dbHandle.db, hub);
+      const push = new PushService(dbHandle.db, 'http://localhost:8787');
+      const engine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, push);
+
+      await dbHandle.db.insert(hosts).values({
+        id: 'hst_cascade',
+        name: 'MAC-CASCADE',
+        os: 'darwin',
+        arch: 'arm64',
+        version: '0.4.37',
+        tokenHash: 'hash',
+        online: true,
+        capabilitiesJson: [],
+      });
+      await dbHandle.db.insert(projects).values({
+        id: 'prj_cascade',
+        hostId: 'hst_cascade',
+        name: 'CascadeProj',
+        repoPath: '/tmp/cascade',
+      });
+      await dbHandle.db.insert(tasks).values({
+        id: 't_cascade',
+        projectId: 'prj_cascade',
+        hostId: 'hst_cascade',
+        title: 'Cascade Test',
+        description: 'test',
+        status: 'running',
+        mode: 'worktree',
+        worktreePath: '/tmp/cascade-wt',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'high',
+        autoSwitchEnabled: true,
+      });
+
+      vi.spyOn(
+        engine as unknown as { collectFallbackCandidates: (...args: unknown[]) => Promise<unknown[]> },
+        'collectFallbackCandidates',
+      ).mockResolvedValue([
+        { harness: 'claude', channelId: null, model: 'claude-opus-4-6', effort: 'high', via: 'step_fallback:1' },
+        { harness: 'droid', channelId: null, model: 'gpt-6.2-sol', effort: 'high', via: 'fallback_chain:2' },
+      ]);
+
+      // 1. Tier 1 (`step_fallback`) is blocked -> must cascade to Tier 2 (`fallback_chain`: droid) instead of calling switchExecutor on blocked claude
+      const preflightSpy = vi.spyOn(sessionService, 'evaluateTaskSwitchPreflight').mockImplementation(async (_t, req) => ({
+        status: req.targetHarness === 'claude' ? 'blocked' : 'ready',
+        warnings: [],
+        autoBridgeMcps: [],
+        autoBridgeSkills: [],
+      }) as never);
+      const switchSpy = vi.spyOn(sessionService, 'switchExecutor').mockResolvedValue({ sessionId: 'ses_switched_1' } as never);
+      vi.spyOn(push, 'notifyOwner').mockResolvedValue(undefined as never);
+
+      const switched = await (
+        engine as unknown as { maybeAutoSwitch: (taskId: string, sid?: string) => Promise<boolean> }
+      ).maybeAutoSwitch('t_cascade', 'ses_failed_1');
+
+      expect(switched).toBe(true);
+      expect(switchSpy).toHaveBeenCalledTimes(1);
+      expect(switchSpy.mock.calls[0]?.[2]?.targetHarness).toBe('droid');
+
+      // 2. When ALL tiers are blocked -> must return false cleanly without invoking switchExecutor
+      preflightSpy.mockResolvedValue({
+        status: 'blocked',
+        warnings: [],
+        autoBridgeMcps: [],
+        autoBridgeSkills: [],
+      } as never);
+      switchSpy.mockClear();
+
+      const switchedWhenAllBlocked = await (
+        engine as unknown as { maybeAutoSwitch: (taskId: string, sid?: string) => Promise<boolean> }
+      ).maybeAutoSwitch('t_cascade', 'ses_failed_2');
+
+      expect(switchedWhenAllBlocked).toBe(false);
+      expect(switchSpy).not.toHaveBeenCalled();
+    } finally {
+      await dbHandle.close();
+    }
+  });
+
+  it('guards maybeSafePointReturn against disabled/deleted/over-budget channels and clears expired resetAt quota status in ModelChannelService', async () => {
+    const dbHandle = await createDb('memory://');
+    await dbHandle.ensureSchema();
+    try {
+      const hub = new HostHub(dbHandle.db);
+      const taskService = new TaskService(dbHandle.db, hub);
+      const sessionService = new SessionService(dbHandle.db, hub);
+      const contextService = new ContextService(dbHandle.db, hub);
+      const push = new PushService(dbHandle.db, 'http://localhost:8787');
+      const channelService = new ModelChannelService(dbHandle.db, hub, 'test-secret');
+      const engine = new WorkflowEngine(dbHandle.db, hub, taskService, sessionService, contextService, push);
+      engine.setChannelService(channelService);
+
+      await dbHandle.db.insert(hosts).values({
+        id: 'hst_ch_ret',
+        name: 'MAC-CH-RET',
+        os: 'darwin',
+        arch: 'arm64',
+        version: '0.4.37',
+        tokenHash: 'hash',
+        online: true,
+        capabilitiesJson: [],
+      });
+      await dbHandle.db.insert(projects).values({
+        id: 'prj_ch_ret',
+        hostId: 'hst_ch_ret',
+        name: 'ChannelReturnProj',
+        repoPath: '/tmp/ch-ret',
+      });
+
+      // 1. Custom channel with an EXPIRED passive 429 quota row (resetAt in past) -> usageSummary.status must recover to 'normal'
+      await dbHandle.db.insert(modelChannels).values({
+        id: 'ch_expired_429',
+        slug: 'ch-expired-429',
+        name: 'Expired 429 Channel',
+        enabled: true,
+        wireProtocol: 'openai_responses',
+        carrierHarness: 'codex',
+        authMode: 'bearer',
+        baseUrl: 'https://relay.example.com/v1',
+        modelsJson: [{ id: 'gpt-6.2-sol', isDefault: true }],
+        budgetJson: { period: 'monthly', maxTokens: 1_000_000 },
+      });
+      await dbHandle.db.insert(quotaStates).values({
+        id: 'quo_exp_1',
+        hostId: 'hst_ch_ret',
+        harness: 'codex',
+        modelKey: 'channel:ch_expired_429',
+        usedPercent: 100,
+        status: 'exhausted',
+        source: 'passive_event',
+        resetAt: new Date(Date.now() - 60_000),
+      });
+      const listed1 = await channelService.listPublicChannels();
+      expect(listed1.find((c) => c.id === 'ch_expired_429')?.usageSummary.status).toBe('normal');
+
+      // 2. Active future resetAt still keeps status 'exhausted'
+      await dbHandle.db
+        .update(quotaStates)
+        .set({ resetAt: new Date(Date.now() + 3_600_000) })
+        .where(eq(quotaStates.id, 'quo_exp_1'));
+      const listed2 = await channelService.listPublicChannels();
+      expect(listed2.find((c) => c.id === 'ch_expired_429')?.usageSummary.status).toBe('exhausted');
+
+      // Restore expired resetAt, then add a session exceeding maxTokens budget -> maybeSafePointReturn MUST NOT ping-pong back!
+      await dbHandle.db
+        .update(quotaStates)
+        .set({ status: 'normal', usedPercent: 0, resetAt: null })
+        .where(eq(quotaStates.id, 'quo_exp_1'));
+      await dbHandle.db.insert(tasks).values({
+        id: 't_ch_ret',
+        projectId: 'prj_ch_ret',
+        hostId: 'hst_ch_ret',
+        title: 'Channel Return Guard',
+        description: 'test',
+        status: 'review',
+        mode: 'worktree',
+        worktreePath: '/tmp/ch-ret-wt',
+        harness: 'claude',
+        channelId: null,
+        model: 'claude-opus-4-6',
+        effort: 'high',
+        originalHarness: 'codex',
+        originalChannelId: 'ch_expired_429',
+        originalModel: 'gpt-6.2-sol',
+        safeReturnEnabled: true,
+      });
+      await dbHandle.db.insert(sessions).values({
+        id: 'ses_over_budget',
+        taskId: 't_ch_ret',
+        hostId: 'hst_ch_ret',
+        harness: 'codex',
+        channelId: 'ch_expired_429',
+        model: 'gpt-6.2-sol',
+        status: 'completed',
+        tokenUsageJson: { inputTokens: 800_000, outputTokens: 300_000 },
+      });
+
+      const switchSpy = vi.spyOn(sessionService, 'switchExecutor').mockResolvedValue({ sessionId: 'ses_ret_1' } as never);
+      const callReturn = () =>
+        (engine as unknown as { maybeSafePointReturn: (taskId: string) => Promise<void> }).maybeSafePointReturn('t_ch_ret');
+
+      await callReturn();
+      expect(switchSpy).not.toHaveBeenCalled();
+
+      // 3. Disabled original channel -> skips cleanly without throwing or wiping markers
+      await dbHandle.db.delete(sessions).where(eq(sessions.id, 'ses_over_budget'));
+      await dbHandle.db
+        .update(modelChannels)
+        .set({ enabled: false })
+        .where(eq(modelChannels.id, 'ch_expired_429'));
+      await callReturn();
+      expect(switchSpy).not.toHaveBeenCalled();
+      const [taskAfterDisabled] = await dbHandle.db.select().from(tasks).where(eq(tasks.id, 't_ch_ret'));
+      expect(taskAfterDisabled?.originalChannelId).toBe('ch_expired_429');
+
+      // 4. Deleted original channel -> clears stale return markers so future turns never retry forever
+      await dbHandle.db.delete(modelChannels).where(eq(modelChannels.id, 'ch_expired_429'));
+      await callReturn();
+      expect(switchSpy).not.toHaveBeenCalled();
+      const [taskAfterDeleted] = await dbHandle.db.select().from(tasks).where(eq(tasks.id, 't_ch_ret'));
+      expect(taskAfterDeleted?.originalChannelId).toBeNull();
+      expect(taskAfterDeleted?.originalHarness).toBeNull();
+      expect(taskAfterDeleted?.originalModel).toBeNull();
     } finally {
       await dbHandle.close();
     }

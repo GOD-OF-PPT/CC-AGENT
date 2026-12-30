@@ -386,14 +386,8 @@ test.describe.serial('CC-AGENT Full UI, Theme, Kanban, Plan, Timeline & Touch Ge
     await page.getByRole('button', { name: /打包评论发回 agent/ }).click();
     await expect(page.getByText(/已打包 1 条行内评论发回/)).toBeVisible();
 
-    // 7-Column Kanban Board
-    await page.getByRole('button', { name: '任务看板 (7列)' }).click();
-    for (const col of ['queued', 'plan_review', 'running', 'waiting_approval', 'review', 'completed', 'failed']) {
-      await expect(page.getByTestId(`kanban-col-${col}`)).toBeVisible();
-    }
-
-    // Click plan_review card -> opens Manager Plan Approval -> edit & approve
-    await page.getByTestId('kanban-col-plan_review').getByRole('button', { name: /PW Team Plan/ }).click();
+    // Select plan_review session directly -> opens Manager Plan Approval -> edit & approve
+    await page.getByRole('button', { name: /PW Team Plan/ }).first().click();
     await expect(page.getByRole('heading', { name: /经理计划确认 · PW Team Plan/ })).toBeVisible();
     await page.getByRole('button', { name: '确认并派发', exact: true }).click();
     await expect(page.getByText(/计划已确认/)).toBeVisible();

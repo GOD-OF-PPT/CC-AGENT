@@ -94,7 +94,13 @@ export function NewTaskModal({
   onTaskCreated,
 }: NewTaskModalProps) {
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
-  const [hostId, setHostId] = useState(defaultHostId || activeHosts[0]?.id || '');
+  const [hostId, setHostId] = useState(() => {
+    if (defaultProjectId) {
+      const bound = projects.find((p) => p.id === defaultProjectId && !isScratchChatProject(p));
+      if (bound?.hostId) return bound.hostId;
+    }
+    return defaultHostId || activeHosts[0]?.id || '';
+  });
   const hostProjects = useMemo(
     () => projects.filter((p) => !isScratchChatProject(p) && (!hostId || p.hostId === hostId)),
     [projects, hostId],
@@ -397,14 +403,11 @@ export function NewTaskModal({
   const effectiveMissingCli = showModelPanel && selectedHostMissingCli;
 
   function handleSelectHost(nextHostId: string) {
+    if (selectedProject && selectedProject.hostId !== nextHostId) {
+      return;
+    }
     setHostId(nextHostId);
     onSelectHost?.(nextHostId);
-    if (projectId) {
-      const curProj = projects.find((p) => p.id === projectId);
-      if (curProj && curProj.hostId !== nextHostId) {
-        setProjectId('');
-      }
-    }
     if (!channelId) {
       const nextCat = resolveHarnessModels(modelCatalogs, nextHostId, harness);
       setModel(nextCat.defaultModel);
@@ -609,6 +612,10 @@ export function NewTaskModal({
       return;
     }
     const pid = selectedProject?.id ?? null;
+    if (selectedProject && hostId && selectedProject.hostId !== hostId) {
+      setError(`项目「${selectedProject.name}」仅绑定在所属宿主机，请先将「会话上下文」切回自由对话后再切换宿主机。`);
+      return;
+    }
     if (!pid && !hostId) {
       setError('请先选择一台宿主机，或在「设置」中配对宿主机。');
       return;
@@ -626,6 +633,7 @@ export function NewTaskModal({
         dispatchMode === 'team'
           ? {
               projectId: pid!,
+              hostId: selectedProject!.hostId,
               title: title.trim() || description.trim().slice(0, 48) || '团队协同编码任务',
               description: description.trim(),
               mode,
@@ -636,7 +644,7 @@ export function NewTaskModal({
               asyncStart: true,
             }
           : {
-              ...(pid ? { projectId: pid } : { hostId, chatOnly: true }),
+              ...(pid ? { projectId: pid, hostId: selectedProject!.hostId } : { hostId, chatOnly: true }),
               title: title.trim() || description.trim().slice(0, 48) || (pid ? '新会话' : '自由对话'),
               description: description.trim(),
               mode: pid ? mode : 'main_dir',
@@ -763,35 +771,53 @@ export function NewTaskModal({
                   </span>
                 </span>
                 {activeHosts.length > 1 ? (
-                  <div className="cc-new-harness-pills" role="group" aria-label="选择会话落盘宿主机">
-                    {activeHosts.map((h) => {
-                      const active = hostId === h.id;
-                      const hCli = !selectedChannel
-                        ? (h.clis ?? []).find((c) => c.kind === harness)
-                        : undefined;
-                      const missingCli = showModelPanel && Boolean(hCli && !hCli.installed);
-                      const osShort = formatHostOsShort(h.os);
-                      return (
-                        <button
-                          key={h.id}
-                          type="button"
-                          className={`cc-new-harness-pill ${active ? 'active' : ''}`}
-                          aria-pressed={active}
-                          title={`${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`}
-                          onClick={() => handleSelectHost(h.id)}
-                        >
-                          <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
-                          <span>{h.name}</span>
-                          <span className="cc-new-host-os mono">{osShort}</span>
-                          {missingCli && <span className="cc-new-host-warn">未装CLI</span>}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <>
+                    <div className="cc-new-harness-pills" role="group" aria-label="选择会话落盘宿主机">
+                      {activeHosts.map((h) => {
+                        const active = hostId === h.id;
+                        const isLockedByProject = Boolean(
+                          selectedProject && selectedProject.hostId !== h.id,
+                        );
+                        const hCli = !selectedChannel
+                          ? (h.clis ?? []).find((c) => c.kind === harness)
+                          : undefined;
+                        const missingCli =
+                          !isLockedByProject && showModelPanel && Boolean(hCli && !hCli.installed);
+                        const osShort = formatHostOsShort(h.os);
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            disabled={isLockedByProject}
+                            className={`cc-new-harness-pill ${active ? 'active' : ''}${isLockedByProject ? ' is-locked' : ''}`}
+                            aria-pressed={active}
+                            title={
+                              isLockedByProject
+                                ? `${h.name} (${h.os}/${h.arch}) · 已锁定：当前项目「${selectedProject!.name}」绑定在 ${selectedHost?.name ?? selectedProject!.hostId}，请先将「会话上下文」切回自由对话后再切换宿主机`
+                                : `${h.name} (${h.os}/${h.arch}) · ${h.online ? '在线' : '离线'}${h.cloneRoot ? ` · ${h.cloneRoot}` : ''}`
+                            }
+                            onClick={() => handleSelectHost(h.id)}
+                          >
+                            <span className={`cc-dot ${h.online ? 'online' : 'offline'}`} />
+                            <span>{h.name}</span>
+                            <span className="cc-new-host-os mono">{osShort}</span>
+                            {isLockedByProject && <span className="cc-new-host-lock">已锁定</span>}
+                            {missingCli && <span className="cc-new-host-warn">未装CLI</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {selectedProject && (
+                      <FieldHint>
+                        已绑定项目「{selectedProject.name}」所属宿主机；需先将下方「会话上下文」切回自由对话才能切换机器。
+                      </FieldHint>
+                    )}
+                  </>
                 ) : (
                   <StudioSelect
                     ariaLabel="选择宿主机"
                     value={hostId}
+                    disabled={Boolean(selectedProject)}
                     onChange={handleSelectHost}
                     placeholder="暂无已配对宿主机（请先在设置中配对）"
                     options={activeHosts.map((h) => ({

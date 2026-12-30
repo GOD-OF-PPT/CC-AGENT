@@ -1568,7 +1568,7 @@ describe('Round 10 Observability Boundaries (Terminal, Usage Analytics & Task Ti
 
   // ── WS4: 6-Theme Chart Tokens & Post-L26700 CSS Contracts ──
   it('WS4: theme.css defines --chart-s1..s7 across all 6 themes (distinct Monochrome s1/s2) and places post-L26700 touch, fullscreen, kb-open & timeline-search rules before reduced-motion', () => {
-    const cssPath = resolve(process.cwd(), 'src/styles/theme.css');
+    const cssPath = resolve(__dirname, '../../styles/theme.css');
     const css = readFileSync(cssPath, 'utf8');
     const lines = css.split('\n');
 

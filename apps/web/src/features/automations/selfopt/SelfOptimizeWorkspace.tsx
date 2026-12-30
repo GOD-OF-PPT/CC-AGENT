@@ -1027,7 +1027,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
       {subView === 'explore' && (
         <SelfOptTreeAndBacklog
           selfOptStatus={selfOptStatus}
-          latestRun={optimizationRuns[0] ?? null}
+          latestRun={activeRun ?? optimizationRuns[0] ?? null}
           optimizationFindings={optimizationFindings}
           findingStatusFilter={props.findingStatusFilter}
           findingSurfaceFilter={props.findingSurfaceFilter}
@@ -1049,6 +1049,7 @@ export function SelfOptimizeWorkspace(props: SelfOptimizeWorkspaceProps) {
           onDedupeFindings={props.onDedupeFindings}
           onDelegateAllFindings={props.onDelegateAllFindings}
           onPauseDelegateAllFindings={props.onPauseDelegateAllFindings}
+          onOpenReviewInbox={() => handleSwitchSubView('overview')}
           onTriggerDimensionScan={props.onTriggerDimensionScan}
         />
       )}

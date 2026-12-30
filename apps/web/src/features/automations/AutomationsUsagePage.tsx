@@ -650,6 +650,7 @@ export function AutomationsUsagePage({
   const channelById = new Map(effectiveChannels.map((c) => [c.id, c]));
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const hostById = useMemo(() => new Map(activeHosts.map((h) => [h.id, h])), [activeHosts]);
+  const autoById = useMemo(() => new Map(autos.map((a) => [a.id, a])), [autos]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1968,6 +1969,16 @@ export function AutomationsUsagePage({
       createSubmittingRef.current = false;
       setBusyKey(null);
     }
+  }
+
+  function handleOpenBacklogForProject(targetProjectId: string) {
+    const cleanPid = targetProjectId.trim();
+    if (cleanPid && cleanPid !== selectedOptProjectId) {
+      setSelectedOptProjectId(cleanPid);
+      void refresh(false, cleanPid);
+    }
+    setSelfOptSubView('explore');
+    handleSelectSectionTab('self_optimize');
   }
 
   function renderModeBadge(autoMode: AutomationItem['mode']) {
@@ -4382,7 +4393,15 @@ export function AutomationsUsagePage({
                         setTriggerKind('cron');
                         if (wasDefaultCron) setCronExpr(DEFAULT_CRON_BY_MODE.backlog_drain);
                         setOfflinePolicy('queue');
-                        const defaultOptPid = selectedOptProjectId || selfOptStatus?.project?.id;
+                        const nonChatFallback = projects.find((p) => !p.id.startsWith('proj_chat_'))?.id;
+                        const defaultOptPid =
+                          (selectedOptProjectId && !selectedOptProjectId.startsWith('proj_chat_')
+                            ? selectedOptProjectId
+                            : null) ||
+                          (selfOptStatus?.project?.id && !selfOptStatus.project.id.startsWith('proj_chat_')
+                            ? selfOptStatus.project.id
+                            : null) ||
+                          nonChatFallback;
                         if (defaultOptPid) setProjectId(defaultOptPid);
                         if (!name.trim()) setName('每日凌晨并发修复功能树与问题池全部待修');
                       } else {
@@ -4424,7 +4443,11 @@ export function AutomationsUsagePage({
                                 )
                                 .map((p) => ({ value: p.id, label: p.name, group: '其他项目' })),
                             ]
-                          : projects.map((p) => ({ value: p.id, label: p.name }))
+                          : mode === 'backlog_drain'
+                            ? projects
+                                .filter((p) => !p.id.startsWith('proj_chat_'))
+                                .map((p) => ({ value: p.id, label: p.name }))
+                            : projects.map((p) => ({ value: p.id, label: p.name }))
                       }
                     />
                   ) : (
@@ -4552,8 +4575,8 @@ export function AutomationsUsagePage({
                       value={drainPreset}
                       onChange={(raw) => setDrainPreset(raw as 'parallel:2' | 'parallel:3' | 'serial:1')}
                       options={[
-                        { value: 'parallel:2', label: '并行 2 路（推荐 · 跨模块互斥防冲突）' },
-                        { value: 'parallel:3', label: '并行 3 路（高速 · 跨模块互斥防冲突）' },
+                        { value: 'parallel:2', label: '并行 2 路（推荐 · 单 Worktree 内文件互斥）' },
+                        { value: 'parallel:3', label: '并行 3 路（高速 · 单 Worktree 内文件互斥）' },
                         { value: 'serial:1', label: '串行 1 路（稳健单通道）' },
                       ]}
                     />
@@ -4732,6 +4755,8 @@ export function AutomationsUsagePage({
                   const delKey = `delete:${a.id}`;
                   const rowBusy = busyKey === toggleKey || busyKey === triggerKey || busyKey === delKey;
                   const drainSpec = a.mode === 'backlog_drain' ? parseBacklogDrainSpecClient(a) : null;
+                  const targetHost = hostById.get(a.hostId) ?? null;
+                  const isTargetHostOffline = Boolean(targetHost && !targetHost.online);
                   const projName =
                     selfOptStatus?.managedProjects?.find((mp) => mp.projectId === a.projectId)?.projectName ||
                     projects.find((p) => p.id === a.projectId)?.name ||
@@ -4764,6 +4789,7 @@ export function AutomationsUsagePage({
                             </Badge>
                           )}
                           <Badge tone={a.enabled ? 'green' : 'default'}>{a.enabled ? '运行中' : '已暂停'}</Badge>
+                          {isTargetHostOffline && <Badge tone="amber">宿主机离线</Badge>}
                           {(a.maxRuns != null || (a.runCount ?? 0) > 0) && (
                             <Badge tone="blue">
                               {a.maxRuns != null ? `${a.runCount ?? 0}/${a.maxRuns} 次` : `已执行 ${a.runCount ?? 0} 次`}
@@ -4783,7 +4809,7 @@ export function AutomationsUsagePage({
                           {' · '}离线：{a.offlinePolicy === 'skip' ? '跳过' : '排队补跑'}
                           {a.lastRunAt ? ` · 上次：${formatDateTimeSafe(a.lastRunAt)}` : ''}
                         </div>
-                        {a.targetTaskId && (
+                        {a.targetTaskId ? (
                           <div style={{ marginTop: 4 }}>
                             {a.targetTaskId.startsWith('t-foundation-') ? (
                               <Badge tone="purple">内部只读洗炼载体</Badge>
@@ -4798,7 +4824,19 @@ export function AutomationsUsagePage({
                               </Button>
                             )}
                           </div>
-                        )}
+                        ) : a.mode === 'backlog_drain' ? (
+                          <div style={{ marginTop: 4 }}>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`open-backlog-for-${a.id}`}
+                              onClick={() => handleOpenBacklogForProject(a.projectId)}
+                            >
+                              查看问题池与清池进度 →
+                            </Button>
+                          </div>
+                        ) : null}
                       </div>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         <Button
@@ -4888,54 +4926,76 @@ export function AutomationsUsagePage({
           {runs.length > 0 && (
             <Card title={`近期触发记录 (${runs.length})`}>
               <div style={{ display: 'grid', gap: 6 }}>
-                {visibleRuns.map((r) => (
-                  <div
-                    key={r.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: 8,
-                      padding: '7px 10px',
-                      borderRadius: 6,
-                      background: 'var(--well)',
-                      border: '1px solid var(--hair)',
-                      fontSize: 12,
-                      minWidth: 0,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 180px', overflowWrap: 'anywhere' }}>
-                      <Badge
-                        tone={
-                          r.status === 'dispatched' ||
-                          r.status === 'revived' ||
-                          r.status === 'woken' ||
-                          r.status === 'healthy_running'
-                            ? 'green'
-                            : r.status === 'queued_offline'
-                              ? 'amber'
-                              : r.status === 'failed' || r.status === 'error'
-                                ? 'red'
-                                : 'default'
-                        }
-                      >
-                        {formatRunStatus(r.status)}
-                      </Badge>
-                      <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
-                        {r.note || r.automationId}
-                      </span>
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
-                        {formatDateTimeSafe(r.triggeredAt)}
-                      </span>
+                {visibleRuns.map((r) => {
+                  const ownerAuto = autoById.get(r.automationId) ?? null;
+                  const runTone: 'green' | 'amber' | 'blue' | 'red' | 'default' =
+                    r.status === 'dispatched' ||
+                    r.status === 'revived' ||
+                    r.status === 'woken' ||
+                    r.status === 'healthy_running' ||
+                    r.status === 'completed_target'
+                      ? 'green'
+                      : r.status === 'queued_offline' ||
+                          r.status === 'skipped_offline' ||
+                          r.status === 'skipped_waiting_human' ||
+                          r.status === 'skipped_backoff'
+                        ? 'amber'
+                        : r.status === 'skipped_busy' || r.status === 'healthy_waiting_subtasks'
+                          ? 'blue'
+                          : r.status === 'failed' || r.status === 'error'
+                            ? 'red'
+                            : 'default';
+                  return (
+                    <div
+                      key={r.id}
+                      data-testid={`automation-run-row-${r.id}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        padding: '7px 10px',
+                        borderRadius: 6,
+                        background: 'var(--well)',
+                        border: '1px solid var(--hair)',
+                        fontSize: 12,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: '1 1 180px', overflowWrap: 'anywhere' }}>
+                        <Badge tone={runTone}>
+                          {formatRunStatus(r.status)}
+                        </Badge>
+                        {ownerAuto && (
+                          <strong className="cc-auto-run-name">
+                            {ownerAuto.name}
+                          </strong>
+                        )}
+                        <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
+                          {r.note || (ownerAuto ? '' : r.automationId)}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--quiet)' }}>
+                          {formatDateTimeSafe(r.triggeredAt)}
+                        </span>
+                      </div>
+                      {r.taskId && !r.taskId.startsWith('t-foundation-') ? (
+                        <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId!)}>
+                          打开任务 →
+                        </Button>
+                      ) : ownerAuto?.mode === 'backlog_drain' ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => handleOpenBacklogForProject(ownerAuto.projectId)}
+                        >
+                          查看问题池 →
+                        </Button>
+                      ) : null}
                     </div>
-                    {r.taskId && !r.taskId.startsWith('t-foundation-') && (
-                      <Button type="button" size="sm" variant="ghost" onClick={() => onOpenTask(r.taskId!)}>
-                        打开任务 →
-                      </Button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
                 {runs.length > 12 && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 4 }}>
                     <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>

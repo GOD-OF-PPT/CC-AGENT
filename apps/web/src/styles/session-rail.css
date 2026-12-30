@@ -735,7 +735,7 @@
 }
 .session-rail .v5-host-chip small { font-size: 12px; color: var(--red); }
 .session-rail .session-filters[hidden] { display: none; }
-.session-rail .session-tools :is(.cc-rail-sub-board-btn,.v4-brand-btn,.cc-rail-view-btn) {
+.session-rail .session-tools :is(.cc-rail-sub-board-btn,.cc-rail-view-btn) {
   display: flex;
   width: 100%;
   min-width: 0;

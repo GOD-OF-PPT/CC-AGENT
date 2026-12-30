@@ -334,9 +334,10 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(container.querySelector('.cc-sidebar-filter-reset')).toBeNull();
 
     // five-slot desktop footer
-    expect(container.querySelector('.cc-rail-views-grid')?.textContent).toContain('看板');
+    expect(container.querySelector('.cc-rail-views-grid')?.textContent).not.toContain('看板');
     expect(container.querySelector('.cc-rail-views-grid')?.textContent).toContain('工作流');
     expect(container.querySelector('.cc-rail-views-grid')?.textContent).toContain('自动化');
+    expect(container.querySelector('.cc-rail-views-grid')?.textContent).toContain('额度');
     expect(container.querySelector('.cc-rail-settings-btn')?.textContent).toContain('设置');
 
     // Mobile 5-item labeled dock keeps exact 5 direct children
@@ -378,7 +379,8 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
 
     const dockChildren = container.querySelectorAll('.v5-mobile-icon-dock > *');
     expect(dockChildren).toHaveLength(5);
-    expect(container.querySelector('.v5-mobile-icon-dock')?.textContent).toContain('看板');
+    expect(container.querySelector('.v5-mobile-icon-dock')?.textContent).not.toContain('看板');
+    expect(container.querySelector('.v5-mobile-icon-dock')?.textContent).toContain('额度');
     expect(container.querySelector('.v5-mobile-icon-dock')?.textContent).toContain('设置');
 
     act(() => mobileRoot.unmount());

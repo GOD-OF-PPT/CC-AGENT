@@ -629,7 +629,7 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     description: 'MCP list_agents/dispatch/inspect 跨订阅派发、子任务完成实时 steer 父会话与团队模板',
     sourceKind: 'builtin',
     defaultTrack: 'auto_fix',
-    webPaths: ['apps/web/src/features/board/'],
+    webPaths: ['apps/web/src/lib/roleMeta.ts', 'apps/web/src/features/workflows/WorkflowPage.tsx'],
     cloudPaths: ['apps/cloud/src/mcp/', 'apps/cloud/src/teams/', 'apps/cloud/src/supervisor/'],
     hostPaths: ['host/internal/bridge/', 'host/internal/rpc/'],
     testSuites: [
@@ -638,7 +638,7 @@ export const CC_AGENT_BUILTIN_FEATURE_TREE: readonly FeatureNodeDefinition[] = [
     userScenarios: [
       '子任务完成事件经 [SUBTASK_EVENT] 实时 steer 父会话且不污染人类纠偏挖掘',
       'MCP 派发遵守宿主机与目录边界，多跳权限审批能正常透传',
-      '团队看板清晰呈现多角色协作状态与阻塞审批',
+      '5 角色团队模板与跨会话交接验收契约清晰闭环并直达审批',
     ],
   },
   {
@@ -1587,7 +1587,7 @@ export const CC_AGENT_BUILTIN_L3_ATOMIC_SLICES: readonly FeatureNodeDefinition[]
       '跨订阅派发前经 list_agents 发现真实可用宿主与模型，拒绝臆造不存在模型 ID',
       '严格校验宿主机在线与项目目录边界，越权路径与离线宿主机返回清晰错误',
     ],
-    nonGoals: ['不改动子任务 steer 唤醒推送（S-3.1.2）', '不改动前端团队看板 UI（S-3.1.3）'],
+    nonGoals: ['不改动子任务 steer 唤醒推送（S-3.1.2）', '不改动前端团队角色模板 UI（S-3.1.3）'],
     thresholdsAndErrors: [
       '跨机派发保留源项目 canonical 约束，不泄漏凭证',
       '单次 MCP 调用超时清晰返回结构化 error JSON',
@@ -1622,24 +1622,24 @@ export const CC_AGENT_BUILTIN_L3_ATOMIC_SLICES: readonly FeatureNodeDefinition[]
     nodeOrder: 3,
     slug: 'team-board-contracts',
     cardId: 'S-3.1.3',
-    title: '团队角色模板、交接验收契约与多角色看板状态同步',
-    description: '团队模板编排、跨会话交接验收契约（taskHandoffContracts）与看板多角色状态及审批直达',
+    title: '团队角色模板、交接验收契约与多角色协作同步',
+    description: '5 角色团队模板编排（WorkflowPage/roleMeta）与跨会话交接验收契约（taskHandoffContracts）闭环',
     surfaceKind: 'fullstack_ui',
-    webPaths: ['apps/web/src/features/board/'],
+    webPaths: ['apps/web/src/lib/roleMeta.ts', 'apps/web/src/features/workflows/WorkflowPage.tsx'],
     cloudPaths: ['apps/cloud/src/teams/'],
     testSuites: [
       'pnpm --filter @cc-agent/cloud exec vitest run test/cross-session-acceptance.test.ts',
     ],
     scenarios: [
       '团队角色模板可创建/编辑/应用，交接验收契约按最大轮次闭环流转',
-      '任务看板按状态分列展示运行/阻塞审批/待验收卡片，移动端可顺畅切换',
+      '5 角色团队模板在桌面与移动端工作流视图中可顺畅创建、编辑与启动',
     ],
     nonGoals: ['不改动底层 MCP RPC 通道（S-3.1.1）', '不改动 steer 事件队列（S-3.1.2）'],
     thresholdsAndErrors: [
       '交接契约达 maxRounds 自动升级人工决策（escalated），绝不死循环互踢',
       '模板删除/编辑失败回滚 UI 状态并提示错误',
     ],
-    zeroStubControls: ['新建/编辑/删除团队模板与看板进入任务/审批按钮全部接通真实 API'],
+    zeroStubControls: ['新建/编辑/删除团队模板与启动团队协作按钮全部接通真实 API'],
     keyInvariant: '跨会话交接契约严格受 maxRounds 上限约束并可平滑升级人工',
   },
   {

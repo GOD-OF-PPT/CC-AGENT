@@ -792,4 +792,43 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
 
     hostWs.close();
   });
+
+  it('rejects POST /api/tasks with 400 when explicit hostId conflicts with bound project.hostId', async () => {
+    const macHost = await pairHost('MAC-BOUND-HOST');
+    const winHost = await pairHost('WIN-OTHER-HOST');
+
+    const projRes = await apiJson<{ id: string; hostId: string }>('/api/projects', {
+      method: 'POST',
+      body: {
+        hostId: macHost.hostId,
+        name: 'CC-AGENT',
+        repoPath: '/Users/gordon/githome/CC-AGENT',
+      },
+    });
+    expect(projRes.status).toBe(201);
+
+    const mismatchRes = await apiJson<{ error: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId: projRes.data.id,
+        hostId: winHost.hostId,
+        title: '跨机器冲突会话',
+        description: '不应静默忽略 hostId',
+      },
+    });
+    expect(mismatchRes.status).toBe(400);
+    expect(mismatchRes.data.error).toContain('不能落盘到宿主机');
+
+    const matchRes = await apiJson<{ id: string; hostId: string; projectId: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId: projRes.data.id,
+        hostId: macHost.hostId,
+        title: '同机器正常会话',
+      },
+    });
+    expect(matchRes.status).toBe(201);
+    expect(matchRes.data.hostId).toBe(macHost.hostId);
+    expect(matchRes.data.projectId).toBe(projRes.data.id);
+  });
 });

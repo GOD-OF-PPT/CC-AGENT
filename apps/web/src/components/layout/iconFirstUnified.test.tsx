@@ -116,7 +116,7 @@ function makeBaseShellProps() {
 function expectVectorDock(dock: Element) {
   const buttons = Array.from(dock.querySelectorAll('button'));
   expect(buttons.map((button) => button.querySelector('.cc-dock-micro-label')?.textContent))
-    .toEqual(['看板', '工作流', '自动化', '风格', '设置']);
+    .toEqual(['工作流', '自动化', '额度', '风格', '设置']);
   for (const button of buttons) {
     expect(button.querySelectorAll('svg[aria-hidden="true"]')).toHaveLength(1);
     expect(button.getAttribute('aria-label')).toBeTruthy();

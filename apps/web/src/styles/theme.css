@@ -23026,6 +23026,30 @@ html[data-kb-open='1'] .v3-docked-question-tray .v3-question-footer {
   color: var(--ink);
 }
 
+.cc-new-harness-pill:disabled,
+.cc-new-harness-pill.is-locked {
+  opacity: 0.56;
+  cursor: not-allowed;
+  background: var(--well);
+  color: var(--dim);
+  border-color: var(--hair);
+}
+
+.cc-new-host-lock {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--hair);
+  color: var(--dim);
+  font-weight: 500;
+}
+
+.cc-new-host-lock-note {
+  font-size: 11px;
+  color: var(--dim);
+}
+
 .cc-new-host-warn {
   font-size: 10px;
   padding: 1px 5px;
@@ -32831,7 +32855,7 @@ button.cc-card:focus-visible,
 
   .cc-local-perm-footer .cc-mini-btn,
   .cc-local-perm-error .cc-mini-btn {
-    min-height: 40px !important;
+    min-height: 44px !important;
     height: auto !important;
     padding: 4px 10px;
     touch-action: manipulation;

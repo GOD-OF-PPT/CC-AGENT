@@ -173,6 +173,8 @@ func isSensitiveSecretPath(candidate string) bool {
 	if base == "remote-connection.txt" || base == "id_rsa" || base == "id_ed25519" ||
 		base == "id_ecdsa" || base == "id_dsa" ||
 		base == ".netrc" || base == ".npmrc" || base == ".pypirc" ||
+		base == ".git-credentials" || base == ".claude.json" ||
+		base == ".vault-token" || base == ".dockercfg" ||
 		base == "secrets.json" || base == "secrets.yaml" || base == "secrets.yml" || base == "secrets.toml" {
 		return true
 	}
@@ -180,12 +182,16 @@ func isSensitiveSecretPath(candidate string) bool {
 		return true
 	}
 	if strings.HasSuffix(base, ".pem") || strings.HasSuffix(base, ".key") ||
-		strings.HasSuffix(base, ".p12") || strings.HasSuffix(base, ".pfx") {
+		strings.HasSuffix(base, ".p12") || strings.HasSuffix(base, ".pfx") ||
+		strings.HasSuffix(base, ".kubeconfig") {
 		return true
 	}
 	for _, marker := range []string{
 		"/.ssh/",
+		"/.gnupg/",
 		"/.aws/credentials",
+		"/.kube/config",
+		"/.docker/config.json",
 		"/.codex/auth.json",
 		"/.claude/.credentials.json",
 		"/.gemini/oauth_creds.json",

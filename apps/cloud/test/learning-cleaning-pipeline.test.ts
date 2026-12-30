@@ -115,6 +115,20 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
     expect(
       correlateInteractionArcs(cleanedRelay.turns, { sourceKind: 'external_transcript' }),
     ).toHaveLength(0);
+
+    // Pure terse deploy/push acks ("推送部署" / "部署更新" / "推送并部署" / "更新部署") must not emit standalone user_correction arcs
+    const cleanedDeployAcks = cleanDialogueTurns([
+      { role: 'user', text: '推送部署', taskId: 't_dep_1', projectName: 'CC-AGENT' },
+      { role: 'user', text: '推送并部署！', taskId: 't_dep_2', projectName: 'CC-AGENT' },
+      { role: 'user', text: '更新部署', taskId: 't_dep_3', projectName: 'CC-AGENT' },
+      { role: 'user', text: '部署更新', taskId: 't_dep_4', projectName: 'CC-AGENT' },
+      { role: 'user', text: '部署上线', taskId: 't_dep_5', projectName: 'CC-AGENT' },
+      { role: 'user', text: '推送更新', taskId: 't_dep_6', projectName: 'CC-AGENT' },
+    ]);
+    expect(cleanedDeployAcks.turns.every((t) => t.isAckOrDeploy)).toBe(true);
+    expect(
+      correlateInteractionArcs(cleanedDeployAcks.turns, { sourceKind: 'live_session' }),
+    ).toHaveLength(0);
   });
 
   it('canonicalizes multi-host copies of the same repository into one key so cross-project promotion never self-promotes', () => {

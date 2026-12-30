@@ -711,20 +711,36 @@ export class ModelChannelService {
       }
     }
 
+    const nowMs = Date.now();
+    const isQuotaStillActive = (q: typeof quotaStates.$inferSelect, target: 'exhausted' | 'warning') => {
+      if (q.status !== target) return false;
+      if (q.resetAt) {
+        const ts = q.resetAt instanceof Date ? q.resetAt.getTime() : Date.parse(String(q.resetAt));
+        if (Number.isFinite(ts) && ts <= nowMs) return false;
+      }
+      return true;
+    };
+    const isPoolResetPassed = (pool: { primaryResetAt?: string | null; resetAt?: string | null }) => {
+      const iso = pool.primaryResetAt ?? pool.resetAt ?? null;
+      if (!iso) return false;
+      const ts = Date.parse(iso);
+      return Number.isFinite(ts) && ts <= nowMs;
+    };
+
     let status: 'normal' | 'warning' | 'exhausted' = 'normal';
     if (factoryPools) {
-      if (factoryPools.standard.exhausted && factoryPools.core.exhausted) {
+      const stdExhausted = Boolean(factoryPools.standard.exhausted && !isPoolResetPassed(factoryPools.standard));
+      const stdWarning = Boolean(factoryPools.standard.warning && !isPoolResetPassed(factoryPools.standard));
+      const coreExhausted = Boolean(factoryPools.core.exhausted && !isPoolResetPassed(factoryPools.core));
+      const coreWarning = Boolean(factoryPools.core.warning && !isPoolResetPassed(factoryPools.core));
+      if (stdExhausted && coreExhausted) {
         status = 'exhausted';
-      } else if (
-        factoryPools.standard.exhausted ||
-        factoryPools.standard.warning ||
-        factoryPools.core.warning
-      ) {
+      } else if (stdExhausted || stdWarning || coreExhausted || coreWarning) {
         status = 'warning';
       }
-    } else if (channelQuotas.some((q) => q.status === 'exhausted') || (pct !== null && pct >= 100)) {
+    } else if (channelQuotas.some((q) => isQuotaStillActive(q, 'exhausted')) || (pct !== null && pct >= 100)) {
       status = 'exhausted';
-    } else if (channelQuotas.some((q) => q.status === 'warning') || (pct !== null && pct >= warnAt)) {
+    } else if (channelQuotas.some((q) => isQuotaStillActive(q, 'warning')) || (pct !== null && pct >= warnAt)) {
       status = 'warning';
     }
 

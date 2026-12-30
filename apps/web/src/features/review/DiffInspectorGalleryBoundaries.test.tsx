@@ -26,7 +26,7 @@ import { DiffReviewView } from './DiffReviewView';
 const NOW_ISO = '2026-12-28T12:00:00.000Z';
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const THEME_CSS_PATH = path.resolve(process.cwd(), 'src/styles/theme.css');
+const THEME_CSS_PATH = path.resolve(__dirname, '../../styles/theme.css');
 
 function readThemeCss(): string {
   return fs.readFileSync(THEME_CSS_PATH, 'utf8');

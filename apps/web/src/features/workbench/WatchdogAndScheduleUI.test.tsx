@@ -322,4 +322,125 @@ describe('Watchdog toggle & one-shot countdown UI', () => {
       }),
     );
   });
+
+  it('surfaces offline host badge, schedule names, semantic run tones, backlog jump CTAs, and excludes proj_chat_* from backlog_drain project options', async () => {
+    vi.spyOn(automationsApi, 'list').mockResolvedValue({
+      items: [
+        {
+          id: 'auto_drain_offline',
+          projectId: 'prj_cc',
+          hostId: 'hst_off',
+          name: '凌晨全仓并发清池',
+          cronExpr: '30 0 * * *',
+          timezone: 'Asia/Shanghai',
+          mode: 'backlog_drain',
+          workflowId: null,
+          targetTaskId: null,
+          prompt: '并发修复 [drain:parallel:2]',
+          drainMode: 'parallel',
+          maxConcurrency: 2,
+          harness: 'codex',
+          model: 'gpt-6.2-sol',
+          effort: 'high',
+          offlinePolicy: 'queue',
+          enabled: true,
+          lastRunAt: null,
+          runCount: 2,
+        },
+      ],
+      recentRuns: [
+        {
+          id: 'arun_cap',
+          automationId: 'auto_drain_offline',
+          taskId: null,
+          status: 'skipped_waiting_human',
+          note: '待确认提案已达上限',
+          triggeredAt: '2026-12-29T00:30:00.000Z',
+        },
+        {
+          id: 'arun_busy',
+          automationId: 'auto_drain_offline',
+          taskId: null,
+          status: 'skipped_busy',
+          note: '当前在跑沙箱结束后将自动串行接力下一批',
+          triggeredAt: '2026-12-29T01:30:00.000Z',
+        },
+      ],
+    });
+    vi.spyOn(usageApi, 'summary').mockResolvedValue({
+      disclaimer: 'est',
+      totals: { sessions: 0, inputTokens: 0, outputTokens: 0, imageCalls: 0, rateLimits: 0 },
+      byHarness: [],
+    } as never);
+
+    const projects: ProjectItem[] = [
+      {
+        id: 'proj_chat_default',
+        hostId: 'hst_off',
+        name: '直接对话',
+        repoPath: '/tmp/chat',
+        defaultBranch: 'main',
+      } as ProjectItem,
+      {
+        id: 'prj_cc',
+        hostId: 'hst_off',
+        name: 'cc-agent',
+        repoPath: '/tmp/cc-agent',
+        defaultBranch: 'main',
+      } as ProjectItem,
+    ];
+    const hosts = [
+      {
+        id: 'hst_off',
+        name: 'WIN-OFFLINE',
+        os: 'windows',
+        arch: 'amd64',
+        version: '0.4.37',
+        online: false,
+        lastAckSeq: 0,
+        clis: [],
+      },
+    ];
+
+    await act(async () => {
+      root.render(<AutomationsUsagePage projects={projects} hosts={hosts as never} onOpenTask={() => {}} />);
+    });
+
+    // Offline host badge + direct backlog jump CTA on schedule card
+    expect(container.textContent).toContain('宿主机离线');
+    expect(container.querySelector('[data-testid="open-backlog-for-auto_drain_offline"]')).not.toBeNull();
+
+    // Run rows show schedule name, semantic tones (amber for waiting_human, blue for busy), and backlog jump CTA
+    const capRow = container.querySelector('[data-testid="automation-run-row-arun_cap"]')!;
+    expect(capRow.textContent).toContain('凌晨全仓并发清池');
+    expect(capRow.textContent).toContain('等待人工审批跳过');
+    expect(capRow.querySelector('.cc-badge-amber')).not.toBeNull();
+    expect(capRow.textContent).toContain('查看问题池 →');
+
+    const busyRow = container.querySelector('[data-testid="automation-run-row-arun_busy"]')!;
+    expect(busyRow.textContent).toContain('凌晨全仓并发清池');
+    expect(busyRow.querySelector('.cc-badge-blue')).not.toBeNull();
+
+    // Switching mode to backlog_drain excludes proj_chat_* from target project selector
+    const modeSelect = container.querySelector('[aria-label="选择自动化模式"]') as HTMLElement;
+    await act(async () => {
+      modeSelect.click();
+    });
+    const drainOpt = Array.from(document.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes('定时并发清池'),
+    ) as HTMLElement;
+    await act(async () => {
+      drainOpt.click();
+    });
+
+    const projSelect = container.querySelector('[aria-label="选择目标项目"]') as HTMLElement;
+    await act(async () => {
+      projSelect.click();
+    });
+    const projOptionTexts = Array.from(document.querySelectorAll('[role="option"]')).map(
+      (el) => el.textContent ?? '',
+    );
+    expect(projOptionTexts.some((t) => t.includes('cc-agent'))).toBe(true);
+    expect(projOptionTexts.some((t) => t.includes('直接对话'))).toBe(false);
+  });
 });

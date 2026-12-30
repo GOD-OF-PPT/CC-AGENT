@@ -1,5 +1,6 @@
 import {
   Fragment,
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -14,6 +15,8 @@ import {
 import { createPortal } from 'react-dom';
 import type { HarnessKind } from '@cc-agent/protocol';
 import { attachTouchScrollGuard, VISUAL_VIEWPORT_EVENT, useBackDismiss } from '../../lib/mobileTouch';
+import { isTopmostModalContainer } from '../../lib/useModalFocus';
+import { hasActiveConfirmArm } from './ConfirmArm';
 import { AlertCircleIcon, CheckIcon, ChevronDownIcon, CloseIcon, MoonIcon, SunIcon } from './icons';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -420,7 +423,8 @@ export function DisabledHint({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
-        if (e.defaultPrevented) return;
+        if (e.defaultPrevented || hasActiveConfirmArm()) return;
+        if (wrapRef.current && !isTopmostModalContainer(wrapRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
         dismissTip();
@@ -573,7 +577,36 @@ export function StudioSelect({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchQueryRef = useRef('');
   const typeaheadRef = useRef<{ buf: string; timer: number | null }>({ buf: '', timer: null });
+  const backdropSwallowCleanupRef = useRef<(() => void) | null>(null);
   const listboxId = useId();
+
+  const armBackdropClickSwallow = useCallback((armedBackdrop: Element) => {
+    backdropSwallowCleanupRef.current?.();
+    let timer: number | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      document.removeEventListener('click', swallowOnce, true);
+      if (backdropSwallowCleanupRef.current === cleanup) {
+        backdropSwallowCleanupRef.current = null;
+      }
+    };
+    const swallowOnce = (clickEvt: MouseEvent) => {
+      if (clickEvt.target === armedBackdrop) {
+        clickEvt.preventDefault();
+        clickEvt.stopPropagation();
+        clickEvt.stopImmediatePropagation();
+      }
+      cleanup();
+    };
+    document.addEventListener('click', swallowOnce, true);
+    timer = window.setTimeout(cleanup, 400);
+    backdropSwallowCleanupRef.current = cleanup;
+  }, []);
+
+  useEffect(() => () => backdropSwallowCleanupRef.current?.(), []);
 
   const isSearchEnabled = searchable === true || (searchable !== false && options.length >= 10);
 
@@ -841,11 +874,17 @@ export function StudioSelect({
       const target = e.target as Node | null;
       if (!target) return;
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      if (triggerRef.current && !isTopmostModalContainer(triggerRef.current)) return;
+      if (target instanceof Element && target.matches('.v3-modal-backdrop')) {
+        armBackdropClickSwallow(target);
+      }
       setOpen(false);
     };
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (e.defaultPrevented || hasActiveConfirmArm()) return;
+        if (triggerRef.current && !isTopmostModalContainer(triggerRef.current)) return;
         e.preventDefault();
         e.stopPropagation();
         if (searchQueryRef.current && document.activeElement === searchInputRef.current) {

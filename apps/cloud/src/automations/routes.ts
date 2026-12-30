@@ -494,6 +494,13 @@ export class AutomationScheduler {
       }
       // Case 2: Standard 5-field periodic cron (checked once per UTC minute, evaluated in auto.timezone)
       if (checkCrons && auto.cronExpr.trim() !== '@once') {
+        const lastRunMs = parseRunAtMs(auto.lastRunAt);
+        if (
+          lastRunMs !== null &&
+          Math.floor(lastRunMs / 60_000) === Math.floor(now.getTime() / 60_000)
+        ) {
+          continue;
+        }
         if (matchesCron(auto.cronExpr, now, auto.timezone || 'Asia/Shanghai')) {
           await this.trigger(auto.id, 'system:cron', undefined, undefined, now).catch(() => {});
           triggered++;

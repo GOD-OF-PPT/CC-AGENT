@@ -20,15 +20,35 @@ export interface WebAuthnConfig {
   origin: string;
 }
 
+function parseHttpOriginUrl(raw?: string): URL | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed;
+    }
+  } catch {
+    // Ignore malformed client Origin headers (e.g. sandboxed iframe `Origin: null`)
+  }
+  return null;
+}
+
 export function resolveWebAuthnConfig(reqUrl: string, hostHeader?: string, originHeader?: string): WebAuthnConfig {
   const envOrigin = process.env.PUBLIC_ORIGIN?.trim();
   const envRpId = process.env.RP_ID?.trim();
-  const parsed = new URL(envOrigin || originHeader || reqUrl);
+  const envParsed = parseHttpOriginUrl(envOrigin);
+  const headerParsed = envParsed ? null : parseHttpOriginUrl(originHeader);
+  const parsed = envParsed ?? headerParsed ?? parseHttpOriginUrl(reqUrl) ?? new URL('http://localhost');
   const rpID = envRpId || (hostHeader ? hostHeader.split(':')[0] : parsed.hostname);
   return {
     rpName: 'CC-AGENT',
     rpID,
-    origin: envOrigin || originHeader || `${parsed.protocol}//${parsed.host}`,
+    origin: envParsed
+      ? envOrigin!
+      : headerParsed
+        ? `${headerParsed.protocol}//${headerParsed.host}`
+        : `${parsed.protocol}//${parsed.host}`,
   };
 }
 

@@ -57,6 +57,7 @@ export interface SelfOptTreeAndBacklogProps {
   onDedupeFindings?: () => Promise<void>;
   onDelegateAllFindings?: (opts: { mode: BacklogDrainMode; maxConcurrency: number }) => Promise<void>;
   onPauseDelegateAllFindings?: () => Promise<void>;
+  onOpenReviewInbox?: () => void;
   onTriggerDimensionScan: (slug: string, title: string, index: number, total: number) => Promise<void>;
 }
 
@@ -86,6 +87,7 @@ export function SelfOptTreeAndBacklog({
   onDedupeFindings,
   onDelegateAllFindings,
   onPauseDelegateAllFindings,
+  onOpenReviewInbox,
   onTriggerDimensionScan,
 }: SelfOptTreeAndBacklogProps) {
   const [nodeFilterKey, setNodeFilterKey] = useState<string | null>(null);
@@ -163,7 +165,25 @@ export function SelfOptTreeAndBacklog({
     findingsSummary?.openPoisonedCount ??
     openPoolAll.filter((f) => f.attemptCount >= 3).length;
   const eligibleOpenCount = Math.max(0, openTotal - openPoisonedCount);
-  const effectiveRunningCount = activeRunningCount > 0 ? activeRunningCount : hasActiveOptRun ? 1 : 0;
+  const activeMegaShards =
+    latestRun && (latestRun.status === 'running' || latestRun.status === 'verifying')
+      ? Array.isArray(latestRun.megaBatchShards) && latestRun.megaBatchShards.length > 0
+        ? latestRun.megaBatchShards
+        : Array.isArray(latestRun.gateReport?.megaBatchShards)
+          ? (latestRun.gateReport!.megaBatchShards as NonNullable<
+              ProjectOptimizationRunItem['megaBatchShards']
+            >)
+          : []
+      : [];
+  const activeMegaShardsCount = activeMegaShards.filter((s) => s.status === 'running').length;
+  const effectiveRunningCount =
+    activeMegaShardsCount > 0
+      ? activeMegaShardsCount
+      : activeRunningCount > 0
+        ? activeRunningCount
+        : hasActiveOptRun
+          ? 1
+          : 0;
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
 
@@ -539,6 +559,17 @@ export function SelfOptTreeAndBacklog({
                     );
                   })}
                 </div>
+                {drainState.pausedReason === 'review_backlog_cap' && onOpenReviewInbox && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="primary"
+                    data-testid="drain-cap-open-reviews-btn"
+                    onClick={onOpenReviewInbox}
+                  >
+                    去审查待确认提案 →
+                  </Button>
+                )}
                 {onPauseDelegateAllFindings && (
                   <Button
                     type="button"
@@ -571,13 +602,47 @@ export function SelfOptTreeAndBacklog({
                 }`}
                 data-testid="findings-drain-receipt"
               >
-                <div className="cc-so-flex-wrap">
-                  <Badge tone={drainState.pausedReason === 'completed' ? 'green' : 'red'}>
-                    {drainState.pausedReason === 'completed' ? '上次委托清池已完成' : '上次委托已自动熔断'}
-                  </Badge>
-                  <span style={{ fontSize: 12, color: 'var(--ink)' }} className="cc-so-wrap">
-                    {drainState.pausedNote}
-                  </span>
+                <div className="cc-so-delegate-row">
+                  <div className="cc-so-flex-wrap" style={{ flex: '1 1 220px' }}>
+                    <Badge tone={drainState.pausedReason === 'completed' ? 'green' : 'red'}>
+                      {drainState.pausedReason === 'completed' ? '上次委托清池已完成' : '上次委托已自动熔断'}
+                    </Badge>
+                    <span style={{ fontSize: 12, color: 'var(--ink)' }} className="cc-so-wrap">
+                      {drainState.pausedNote}
+                    </span>
+                  </div>
+                  {drainState.pausedReason === 'circuit_breaker' && (
+                    <div className="cc-so-flex-wrap cc-so-delegate-recovery">
+                      {openPoisonedCount > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          data-testid="drain-breaker-filter-poisoned-btn"
+                          onClick={() => {
+                            onChangeFindingStatusFilter('open');
+                            setSeverityFilter('poisoned');
+                          }}
+                        >
+                          筛查卡住项 ({openPoisonedCount})
+                        </Button>
+                      )}
+                      {eligibleOpenCount > 0 && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="primary"
+                          data-testid="drain-breaker-retry-btn"
+                          loading={busyScopes.findingOp === 'delegate-all'}
+                          loadingLabel="重启中…"
+                          disabled={anyFindingBusy || !activeProjectId}
+                          onClick={() => void onDelegateAllFindings(presetToPayload(delegatePreset))}
+                        >
+                          重新启动清池 ({eligibleOpenCount})
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -619,25 +684,42 @@ export function SelfOptTreeAndBacklog({
                       分 {plannedDrainRounds} 轮串行 · 每轮 {drainBatchSize} 项
                     </Badge>
                   </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    data-tip={
-                      eligibleOpenCount === 0
-                        ? '当前仅剩多次门禁失败卡住项，请先勾选「批量重新打开」重置或人工审查'
-                        : undefined
-                    }
-                    loading={busyScopes.findingOp === 'delegate-all'}
-                    loadingLabel="委托启动中…"
-                    disabled={anyFindingBusy || !activeProjectId || eligibleOpenCount === 0}
-                    onClick={() => void onDelegateAllFindings(presetToPayload(delegatePreset))}
-                  >
-                    一键委托管家处理全部待修 ({eligibleOpenCount})
-                  </Button>
+                  {eligibleOpenCount === 0 && openPoisonedCount > 0 ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      data-testid="drain-all-poisoned-filter-btn"
+                      onClick={() => {
+                        onChangeFindingStatusFilter('open');
+                        setSeverityFilter('poisoned');
+                      }}
+                    >
+                      筛选全部卡住项 ({openPoisonedCount}) →
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="primary"
+                      data-tip={
+                        eligibleOpenCount === 0
+                          ? '当前仅剩多次门禁失败卡住项，请先勾选「批量重新打开」重置或人工审查'
+                          : undefined
+                      }
+                      loading={busyScopes.findingOp === 'delegate-all'}
+                      loadingLabel="委托启动中…"
+                      disabled={anyFindingBusy || !activeProjectId || eligibleOpenCount === 0}
+                      onClick={() => void onDelegateAllFindings(presetToPayload(delegatePreset))}
+                    >
+                      一键委托管家处理全部待修 ({eligibleOpenCount})
+                    </Button>
+                  )}
                 </div>
                 <div className="cc-so-delegate-hint">
-                  {delegatePreset === 'serial_1'
+                  {eligibleOpenCount === 0 && openPoisonedCount > 0
+                    ? `当前剩余的 ${openPoisonedCount} 项待修均为连续 ≥3 次门禁失败卡住项，已自动跳过空耗调度；请点击「筛选全部卡住项」人工审查、忽略或勾选后「批量重新打开」重置计数。`
+                    : delegatePreset === 'serial_1'
                     ? `单 Worktree 串行分 ${plannedDrainRounds} 轮（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色），同沙箱内串行 1 路稳健修复，零合入冲突；每轮结束后自动串行接力下一轮。`
                     : `单 Worktree 串行分 ${plannedDrainRounds} 轮（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色），同沙箱内并行 ${delegatePreset === 'parallel_3' ? 3 : 2} 路按文件互斥提速修复（同文件自动波次排队防覆盖），每轮统一盲审测试并收口，结束后自动串行接力下一轮。`}
                 </div>

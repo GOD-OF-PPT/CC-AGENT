@@ -46,7 +46,7 @@ export interface JumpPaletteModalProps {
   onOpenAddProject?: () => void;
   onNewThreadInContext?: () => void;
   onOpenSettings: () => void;
-  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'subscriptions' | 'usage') => void;
+  onOpenSecondaryView: (view: 'automations' | 'workflows' | 'subscriptions' | 'usage') => void;
   onToggleSidebar?: () => void;
   onToggleInspector?: () => void;
   onOpenDiffInspector?: () => void;
@@ -324,7 +324,6 @@ export function JumpPaletteModal({
       ...(onRefreshModelsAndQuotas
         ? [{ kind: 'action' as const, key: 'act:refresh-mq', label: '刷新宿主机实时模型与配额', hint: '同步', run: onRefreshModelsAndQuotas }]
         : []),
-      { kind: 'action', key: 'act:board', label: '打开 7 列任务看板', hint: '二级视图', transfersFocus: true, run: () => onOpenSecondaryView('board') },
       { kind: 'action', key: 'act:auto', label: '打开定时自动化与用量', hint: '二级视图', transfersFocus: true, run: () => onOpenSecondaryView('automations') },
       { kind: 'action', key: 'act:wf', label: '打开多步骤工作流', hint: '二级视图', transfersFocus: true, run: () => onOpenSecondaryView('workflows') },
       { kind: 'action', key: 'act:subscriptions', label: '打开 5h / 周订阅额度与 TPS 看板', hint: '额度看板', transfersFocus: true, run: () => onOpenSecondaryView('subscriptions') },

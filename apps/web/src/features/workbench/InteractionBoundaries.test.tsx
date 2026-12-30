@@ -20,7 +20,6 @@ import {
   formatAutomationRunStatus,
   isValidFiveFieldCron,
 } from '../automations/AutomationsUsagePage';
-import { KanbanBoardPage } from '../board/KanbanBoardPage';
 import { PlanApprovalPage } from '../plans/PlanApprovalPage';
 import { DiffReviewView } from '../review/DiffReviewView';
 import { TaskTimelinePage } from '../timeline/TaskTimelinePage';
@@ -473,29 +472,6 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
 
     expect(container.textContent).toContain('加载任务时间线失败');
     expect(container.textContent).toContain('重试加载');
-
-    act(() => root.unmount());
-  });
-
-  it('WS2b: KanbanBoardPage keeps default active filter count at 0 and displays read-only subtitle', () => {
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
-
-    act(() => {
-      root.render(
-        <KanbanBoardPage
-          hosts={[]}
-          projects={[]}
-          tasks={[makeTask({ status: 'running' })]}
-          onOpenTask={vi.fn()}
-          onOpenNewTask={vi.fn()}
-        />,
-      );
-    });
-
-    expect(container.textContent).toContain('自动随任务生命周期流转');
-    expect(container.textContent).not.toContain('清除筛选');
 
     act(() => root.unmount());
   });

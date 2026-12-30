@@ -12,9 +12,10 @@ Distilled from historical CC-AGENT interactive queue, mobile send, archive conve
 - Hide internal system wakeups (`[SUBTASK_EVENT]`, `[CROSS_SESSION]`, `[ACCEPTANCE_]`) from the user-facing `QueueTray`, `Alt+ArrowUp` prompt recall, drag/reorder controls, and clear-all actions.
 - Deliver `[SUBTASK_EVENT]` updates mid-turn via native `session.steer` on harnesses that support steering (e.g., `codex`), or piggyback pending notices on active `cc_agent` MCP tool responses without aborting non-steerable turns.
 
-## 3. Touch/IME Send Responsiveness & Archive Convergence
+## 3. Touch/IME Send Responsiveness, WS-Confirmed Draft Clearing & Archive Convergence
 
 - Never call unconditional `e.preventDefault()` on `pointerdown` of Send, Queue, or Steer buttons — it blocks mobile virtual-keyboard IME composition commit (`e50e2ad`). Fall back to reading the live `<textarea>` DOM value and surface immediate busy feedback.
+- Because Cloud persists and broadcasts the user `message` over WebSocket BEFORE awaiting slow upstream `session.start` (up to 90s on resumed/multimodal turns), clear the Composer draft and settle any optimistic `"正在核对..."` sending receipt as soon as the matching user message arrives via WebSocket/timeline rather than blocking UI convergence on HTTP response (`epi_0431427eba7e`, `t-4d675299`); restore the draft only if the send genuinely fails without being persisted.
 - When settling or archiving an active thread, immediately advance selection to the next thread, update `taskDetail` cache optimistically, guard against stale in-flight refreshes resurrecting the archived row, and persist external session `lifecycleState` (`t-c5b710ef`).
 
 ## 4. Bounded Tail Pagination & Stream Ordering

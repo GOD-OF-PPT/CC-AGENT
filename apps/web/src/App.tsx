@@ -29,7 +29,6 @@ import { FeedbackModal } from './features/feedback/FeedbackModal';
 import { SubscriptionQuotaDashboard } from './features/quotas/SubscriptionQuotaDashboard';
 import { UsageAnalyticsPage } from './features/usage/UsageAnalyticsPage';
 import { LoginPage } from './features/auth/LoginPage';
-import { KanbanBoardPage } from './features/board/KanbanBoardPage';
 import { JumpPaletteModal, type JumpPaletteMode } from './features/modals/JumpPaletteModal';
 import { SettingsModal, type SettingsModalTab } from './features/modals/SettingsModal';
 import { ShortcutsHelpModal } from './features/modals/ShortcutsHelpModal';
@@ -109,7 +108,6 @@ import {
 } from './lib/mobileTouch';
 
 type SecondaryModalView =
-  | 'board'
   | 'automations'
   | 'workflows'
   | 'subscriptions'
@@ -1878,8 +1876,8 @@ export function App() {
     const d1 = secondaryBackdropRef.current ? attachBackdropTouchLock(secondaryBackdropRef.current) : undefined;
     const d2 = secondaryCardRef.current
       ? attachTouchScrollGuard(secondaryCardRef.current, {
-          verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-kanban-col', '.cc-review-tree'],
-          horizontalScrollSelectors: ['.cc-kanban-grid', '.cc-diff-table', '.cc-secondary-tabs', 'pre'],
+          verticalScrollSelectors: ['.v3-secondary-modal-body', '.cc-review-tree'],
+          horizontalScrollSelectors: ['.cc-diff-table', '.cc-secondary-tabs', 'pre'],
         })
       : undefined;
     return () => {
@@ -2919,7 +2917,7 @@ export function App() {
         onToast={showToast}
       />
 
-      {/* Secondary Views Modal (Kanban Board / Automations / Workflows / Full Diff / Plan / Timeline) */}
+      {/* Secondary Views Modal (Automations / Workflows / Subscriptions / Usage / Full Diff / Plan / Timeline) */}
       {secondaryView && (
         <div
           ref={secondaryBackdropRef}
@@ -2931,24 +2929,14 @@ export function App() {
             if (e.target === e.currentTarget) requestCloseSecondaryView();
           }}
         >
-          <div ref={secondaryCardRef} className={`v3-modal-card xl${secondaryView === 'board' ? ' is-board-view' : ''}`}>
+          <div ref={secondaryCardRef} className="v3-modal-card xl">
             <div className="v3-modal-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: '1 1 0%', minWidth: 0, overflowX: 'auto' }}>
-                {secondaryView === 'board' ||
-                secondaryView === 'automations' ||
+                {secondaryView === 'automations' ||
                 secondaryView === 'workflows' ||
                 secondaryView === 'subscriptions' ||
                 secondaryView === 'usage' ? (
                   <div className="v3-segmented cc-secondary-tabs" role="tablist" aria-label="工作台视图">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={secondaryView === 'board'}
-                      className={secondaryView === 'board' ? 'active' : ''}
-                      onClick={() => requestSwitchSecondaryView('board')}
-                    >
-                      任务看板
-                    </button>
                     <button
                       type="button"
                       role="tab"
@@ -3010,26 +2998,7 @@ export function App() {
               </button>
             </div>
             <div className="v3-secondary-modal-body">
-              {secondaryView === 'board' ? (
-                <KanbanBoardPage
-                  hosts={hosts}
-                  projects={projects}
-                  tasks={tasks}
-                  unifiedSessions={unifiedSessions}
-                  onOpenTask={(tid) => {
-                    handleSelectSession({ kind: 'task', id: tid });
-                    setSecondaryView(null);
-                  }}
-                  onOpenExternal={(extId) => {
-                    handleSelectSession({ kind: 'external', id: extId });
-                    setSecondaryView(null);
-                  }}
-                  onOpenNewTask={() => {
-                    setSecondaryView(null);
-                    openNewTaskModal(null);
-                  }}
-                />
-              ) : secondaryView === 'automations' ? (
+              {secondaryView === 'automations' ? (
                 <AutomationsUsagePage
                   projects={projects}
                   hosts={hosts}

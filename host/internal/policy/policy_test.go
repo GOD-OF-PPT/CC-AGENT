@@ -222,6 +222,12 @@ func TestPolicySecurityBoundaryHardening(t *testing.T) {
 		filepath.Join(base, ".ssh", "id_rsa"),
 		filepath.Join(base, ".aws", "credentials"),
 		filepath.Join(base, ".codex", "auth.json"),
+		filepath.Join(base, ".git-credentials"),
+		filepath.Join(base, ".claude.json"),
+		filepath.Join(base, ".kube", "config"),
+		filepath.Join(base, ".docker", "config.json"),
+		filepath.Join(base, ".gnupg", "secring.gpg"),
+		filepath.Join(wt, "prod.kubeconfig"),
 	}
 	for _, sp := range sensitiveFiles {
 		roRes := Evaluate(protocol.PermissionLevelReadOnly, wt, nil, "Read", "", sp)
@@ -265,6 +271,10 @@ func TestPolicySecurityBoundaryHardening(t *testing.T) {
 		"Get-Content .\\remote-connection.txt",
 		"cat ~/.ssh/id_ed25519",
 		"cat ~/.claude/.credentials.json",
+		"cat ~/.git-credentials",
+		"cat ~/.kube/config",
+		"cat ~/.docker/config.json",
+		"cat ~/.claude.json",
 		"cat ~/.npmrc",
 		"cat /proc/self/environ",
 		"printenv",

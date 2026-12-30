@@ -250,6 +250,37 @@ func TestCodexHandleApprovalRPCItemPermissionsGrantRootAndPowerGuard(t *testing.
 	if gotPermCat != "sensitive_read" || gotPermPath != envSecretPath {
 		t.Fatalf("expected sensitive_read + %q to beat out_of_worktree, got cat=%q path=%q", envSecretPath, gotPermCat, gotPermPath)
 	}
+
+	// 7. Unset default permission level ("") and approve_writes MUST prompt with network_install on network escalation (never silently auto-allow)
+	for _, lvl := range []protocol.PermissionLevel{"", protocol.PermissionLevelApproveWrites} {
+		var netCat string
+		asked := 0
+		sesNet := &codexSession{
+			ctx:       context.Background(),
+			permLevel: lvl,
+			params:    adapters.StartParams{SessionID: "ses_net", TaskID: "tsk_net", WorktreePath: wtDir},
+			cb: adapters.SessionCallbacks{
+				EvaluatePolicy: evalPolicy,
+				RequestApproval: func(_ context.Context, req adapters.ApprovalRequest) (adapters.ApprovalResolution, error) {
+					asked++
+					netCat = req.Category
+					return adapters.ApprovalResolution{Decision: protocol.ApprovalDecisionKindDeny}, nil
+				},
+			},
+		}
+		respNet, err := sesNet.handleApprovalRPC(rpc.RawMessage{
+			ID:     json.RawMessage(`"req_net_1"`),
+			Method: "item/permissions/requestApproval",
+			Params: json.RawMessage(`{"reason": "enable network", "permissions": {"network": {"enabled": true}}}`),
+		})
+		if err != nil {
+			t.Fatalf("handleApprovalRPC(level=%q network) failed: %v", lvl, err)
+		}
+		rawNet, _ := json.Marshal(respNet)
+		if asked != 1 || netCat != "network_install" || !strings.Contains(string(rawNet), `"permissions":{}`) {
+			t.Fatalf("level=%q: expected 1 ask/network_install decline, got asked=%d cat=%q resp=%s", lvl, asked, netCat, string(rawNet))
+		}
+	}
 }
 
 func TestCodexMidSessionSetPermissionHotSwitchAndLegacyFallback(t *testing.T) {

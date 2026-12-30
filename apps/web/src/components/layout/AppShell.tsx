@@ -20,7 +20,6 @@ import { formatQuotaRemainingWithUsed, selectHostQuotaOverviewRows } from '../..
 import {
   THEME_PRESETS,
   getThemePresetDefinition,
-  isDharmaLightTheme,
   type ThemePreset,
 } from '../../lib/theme';
 import {
@@ -48,7 +47,6 @@ import {
   CommandIcon,
   ContrastIcon,
   FolderIcon,
-  KanbanIcon,
   MenuIcon,
   MoonIcon,
   NewChatIcon,
@@ -115,7 +113,7 @@ interface AppShellProps {
   onOpenSettings: (tab?: 'hosts' | 'models' | 'quotas' | 'security' | 'appearance') => void;
   onOpenJumpPalette: () => void;
   onOpenShortcutsHelp?: () => void;
-  onOpenSecondaryView: (view: 'board' | 'automations' | 'workflows' | 'subscriptions' | 'usage') => void;
+  onOpenSecondaryView: (view: 'automations' | 'workflows' | 'subscriptions' | 'usage') => void;
   onProbeWs?: () => void;
   onProbeOrReconnect: () => void;
   onJumpToPendingApproval?: () => void;
@@ -834,10 +832,14 @@ export function AppShell({
         mobileSwipeRef.current = null;
         return;
       }
+      if (!isTopmostModalContainer(mainEl)) {
+        mobileSwipeRef.current = null;
+        return;
+      }
       const target = e.target instanceof Element ? e.target : null;
       if (
         target?.closest(
-          'pre, code, table, .cc-file-code, .v3-diff-body, input, textarea, select, [contenteditable="true"], [contenteditable=""], .cc-dock, .v4-mobile-dock-scrim, .v5-mobile-control-sheet, .v3-model-popover, .v3-branch-popover, .v3-modal-backdrop, [data-no-drawer-swipe]',
+          'pre, code, table, .cc-file-code, .v3-diff-body, input, textarea, select, [contenteditable="true"], [contenteditable=""], .cc-dock, .v4-mobile-dock-scrim, .v5-mobile-control-sheet, .v3-model-popover, .v3-branch-popover, .v3-stash-popover, .cc-local-perm-popover, .v3-approval-sheet, .v3-modal-backdrop, [role="dialog"], [data-no-drawer-swipe]',
         )
       ) {
         mobileSwipeRef.current = null;
@@ -1259,35 +1261,6 @@ export function AppShell({
     <div className="session-tools" role="group" aria-label="工作台工具">
       <button
         type="button"
-        className="v4-brand-btn"
-        onClick={() => {
-          onSelectSession({ kind: 'new', projectId: null });
-          closeMobileSidebarIfOpen();
-        }}
-        data-tip="CC-AGENT 主工作台"
-        aria-label="CC-AGENT 主工作台"
-      >
-        <span className="v4-brand-mark" data-brand-emblem="ru-kiln-lotus-seal">
-          <img
-            src="/icons/icon-192.v2.png"
-            alt=""
-            width={28}
-            height={28}
-            className="v4-brand-mark-img"
-            draggable={false}
-          />
-        </span>
-        <span className="v4-brand-title-wrap">
-          <span className="v4-brand-title">CC-AGENT</span>
-          {isDharmaLightTheme(theme, themePreset) && (
-            <span className="dharma-brand-subtitle">
-              {themePreset === 'song_zen' ? '宋韵禅院 · 素笺' : '敦煌金泥 · 写经'}
-            </span>
-          )}
-        </span>
-      </button>
-      <button
-        type="button"
         className={`cc-rail-sub-board-btn ${warningQuotas.length > 0 ? 'is-warn' : ''}`}
         onClick={() => onOpenSecondaryView('subscriptions')}
         data-tip="打开 5h / 周订阅额度与 TPS 吞吐看板"
@@ -1385,9 +1358,9 @@ export function AppShell({
         aria-label={isMobileViewport ? '快捷导航' : '工作台工具栏'}
       >
         {([
-          { id: 'board', Icon: KanbanIcon, label: '看板', name: '任务看板' },
           { id: 'workflows', Icon: WorkflowIcon, label: '工作流', name: '多步骤工作流' },
           { id: 'automations', Icon: ClockIcon, label: '自动化', name: '定时自动化与用量' },
+          { id: 'subscriptions', Icon: ZapIcon, label: '额度', name: '订阅额度看板' },
         ] as const).map(({ id, Icon, label, name }) => (
           <button
             key={id}
@@ -1563,15 +1536,6 @@ export function AppShell({
               )}
             </div>
             <div className="v5-mini-rail-stack">
-              <button
-                type="button"
-                className="v4-rail-icon-btn"
-                data-tip="任务看板"
-                aria-label="任务看板"
-                onClick={() => onOpenSecondaryView('board')}
-              >
-                <KanbanIcon size={15} />
-              </button>
               <button
                 type="button"
                 className="v4-rail-icon-btn"

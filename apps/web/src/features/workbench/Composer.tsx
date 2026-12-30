@@ -51,7 +51,11 @@ import {
 import { getEffortSignalLevel } from '../../components/ui/IconFirst';
 import { Button, StudioSelect } from '../../components/ui/primitives';
 import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
-import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from '../../lib/useModalFocus';
+import {
+  CHILD_DISMISSIBLE_POPOVER_SELECTOR,
+  isTopmostModalContainer,
+  useModalFocus,
+} from '../../lib/useModalFocus';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
 import {
@@ -1329,6 +1333,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         if (e.defaultPrevented || hasActiveConfirmArm()) return;
+        const anchor = stashUseSheet
+          ? stashPopoverRef.current
+          : (stashWrapRef.current ?? stashPopoverRef.current);
+        if (anchor && !isTopmostModalContainer(anchor)) return;
         e.preventDefault();
         e.stopPropagation();
         closeStashMenu(true);
@@ -1396,8 +1404,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       // Keep overflow open if user is interacting with a portaled child popover/sheet or StudioSelect menu
       if (
         target?.closest(
-          '.v3-branch-popover, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet, .v3-model-sheet-backdrop.is-child-sheet, .v5-composer-deck-sheet, .cc-studio-select-menu, .v3-ctx-ring-popover',
-        )
+          '.v3-branch-popover, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet, .v3-model-sheet-backdrop.is-child-sheet, .v5-composer-deck-sheet, .cc-studio-select-menu, .v3-ctx-ring-popover, .cc-local-perm-popover, .v3-tps-popover, .v4-quota-info-popover',
+        ) ||
+        (target && target !== overflowBackdropRef.current && target.closest('.v3-model-sheet-backdrop'))
       ) {
         return;
       }
@@ -1406,9 +1415,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const onKeyCapture = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        const anchor = isMobileTouch
+          ? overflowPopoverRef.current
+          : (overflowWrapRef.current ?? overflowPopoverRef.current);
         if (
           e.defaultPrevented ||
           hasActiveConfirmArm() ||
+          (anchor && !isTopmostModalContainer(anchor)) ||
           document.querySelector(
             `${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v3-model-popover.is-mobile-sheet, .v3-stash-popover.is-mobile-sheet`,
           )
@@ -1449,6 +1462,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const onKeyCapture = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
+        if (
+          e.defaultPrevented ||
+          hasActiveConfirmArm() ||
+          (quickPickerSheetRef.current && !isTopmostModalContainer(quickPickerSheetRef.current))
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         closeQuickPicker(true);
@@ -1929,9 +1949,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         return;
       }
       if (e.key === 'Escape') {
+        const anchor = completionPopoverRef.current ?? textareaRef.current;
         if (
           e.defaultPrevented ||
           hasActiveConfirmArm() ||
+          (anchor && !isTopmostModalContainer(anchor)) ||
           document.querySelector(`${CHILD_DISMISSIBLE_POPOVER_SELECTOR}, .v5-mobile-control-sheet`)
         ) {
           return;

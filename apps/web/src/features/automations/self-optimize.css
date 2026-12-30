@@ -773,6 +773,17 @@
   overflow-wrap: anywhere;
 }
 
+.cc-auto-run-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.cc-so-delegate-recovery {
+  flex-shrink: 0;
+}
+
 /* Historical 6-Role Snapshot vs Current Config Diff Strip */
 .cc-so-pipeline-config-diff {
   display: grid;
@@ -1298,6 +1309,15 @@ html[data-kb-open='1'] .cc-so-batch-bar.is-active {
     width: 100%;
     justify-content: center;
     min-height: 36px;
+  }
+
+  .cc-so-delegate-recovery {
+    width: 100%;
+  }
+
+  .cc-so-delegate-recovery .cc-btn {
+    flex: 1 1 120px;
+    justify-content: center;
   }
 
   .cc-so-decision-row {

@@ -1590,7 +1590,7 @@ const WEB_MODULE_DEFAULT_TEST_SUITES: ReadonlyArray<{
   { prefix: 'apps/web/src/components/ui/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
   { prefix: 'apps/web/src/features/approvals/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
   { prefix: 'apps/web/src/features/automations/', suites: ['src/features/workbench/LearnAndResidentFeedback.test.tsx', 'src/features/workbench/WatchdogAndScheduleUI.test.tsx', 'src/features/workbench/InteractionBoundaries.test.tsx'] },
-  { prefix: 'apps/web/src/features/board/', suites: ['src/features/workbench/InteractionBoundaries.test.tsx'] },
+  { prefix: 'apps/web/src/lib/roleMeta', suites: ['src/features/workflows/WorkflowPage.test.tsx'] },
   { prefix: 'apps/web/src/features/channels/', suites: ['src/features/channels/modelChannels.test.tsx'] },
   { prefix: 'apps/web/src/features/modals/SettingsModal', suites: ['src/lib/theme.test.tsx', 'src/features/workbench/ComposerAndSettingsInteractions.test.tsx'] },
   { prefix: 'apps/web/src/features/modals/', suites: ['src/features/workbench/WebMobilePwaBoundaries.test.tsx'] },

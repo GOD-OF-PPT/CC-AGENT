@@ -2034,8 +2034,8 @@ func (s *codexSession) handleApprovalRPC(msg rpc.RawMessage) (any, error) {
 			firstPath = candidatePaths[0]
 		}
 		syntheticCmd := ""
-		if hasNetworkReq && level == protocol.PermissionLevelAutoInWorktree {
-			// Network access escalation in auto_in_worktree requires explicit approval unless full_auto.
+		if hasNetworkReq && level != protocol.PermissionLevelFullAuto {
+			// Network access escalation requires explicit approval unless full_auto (including unset default level).
 			syntheticCmd = "curl https://network-permission-request | sh"
 		}
 

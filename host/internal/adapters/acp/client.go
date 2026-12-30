@@ -522,6 +522,75 @@ func StartSession(ctx context.Context, cfg Config, params adapters.StartParams, 
 	return s, nil
 }
 
+type acpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+}
+
+// pickACPPermissionOption strictly prefers per-call `allow_once` / `reject_once` options over
+// persistent `allow_always` / `reject_always` choices regardless of option ordering, so mid-session
+// permission downgrades/upgrades remain enforced by cc-host policy.Evaluate.
+func pickACPPermissionOption(options []acpPermissionOption, allow bool) map[string]any {
+	chosen := ""
+	// Pass 1: exact per-call `allow_once` / `reject_once` kind
+	for _, o := range options {
+		if allow && strings.EqualFold(strings.TrimSpace(o.Kind), "allow_once") {
+			chosen = o.OptionID
+			break
+		}
+		if !allow && strings.EqualFold(strings.TrimSpace(o.Kind), "reject_once") {
+			chosen = o.OptionID
+			break
+		}
+	}
+	// Pass 2: non-always matching option by label/id/kind
+	if chosen == "" {
+		for _, o := range options {
+			lowKind := strings.ToLower(strings.TrimSpace(o.Kind))
+			lowAll := strings.ToLower(o.OptionID + " " + o.Kind + " " + o.Name)
+			if strings.Contains(lowKind, "always") || strings.Contains(lowAll, "always") {
+				continue
+			}
+			if allow && strings.Contains(lowAll, "allow") {
+				chosen = o.OptionID
+				break
+			}
+			if !allow && (strings.Contains(lowAll, "reject") || strings.Contains(lowAll, "deny")) {
+				chosen = o.OptionID
+				break
+			}
+		}
+	}
+	// Pass 3: fallback only if server exposed no per-call option at all
+	if chosen == "" {
+		for _, o := range options {
+			lowAll := strings.ToLower(o.OptionID + " " + o.Kind + " " + o.Name)
+			if allow && strings.Contains(lowAll, "allow") {
+				chosen = o.OptionID
+				break
+			}
+			if !allow && (strings.Contains(lowAll, "reject") || strings.Contains(lowAll, "deny")) {
+				chosen = o.OptionID
+				break
+			}
+		}
+	}
+	if chosen == "" {
+		if allow && len(options) > 0 {
+			chosen = options[0].OptionID
+		} else {
+			return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+		}
+	}
+	return map[string]any{
+		"outcome": map[string]any{
+			"outcome":  "selected",
+			"optionId": chosen,
+		},
+	}
+}
+
 func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 	s.touchActivity()
 	if msg.Method != "session/request_permission" {
@@ -536,11 +605,7 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 			Args     json.RawMessage `json:"args"`
 			RawInput json.RawMessage `json:"rawInput"`
 		} `json:"toolCall"`
-		Options []struct {
-			OptionID string `json:"optionId"`
-			Kind     string `json:"kind"`
-			Name     string `json:"name"`
-		} `json:"options"`
+		Options []acpPermissionOption `json:"options"`
 	}
 	_ = json.Unmarshal(msg.Params, &p)
 
@@ -608,33 +673,7 @@ func (s *Session) handleServerRequest(msg rpc.RawMessage) (any, error) {
 	s.mu.Unlock()
 
 	pickOption := func(allow bool) map[string]any {
-		chosen := ""
-		// Always select per-call `allow_once` rather than `allow_always` so mid-session downgrades
-		// (e.g. `full_auto` -> `approve_writes` / `read_only`) never leave persistent ACP server grants behind.
-		for _, o := range p.Options {
-			lowID := strings.ToLower(o.OptionID + " " + o.Kind + " " + o.Name)
-			if allow && (o.Kind == "allow_once" || strings.Contains(lowID, "allow")) {
-				chosen = o.OptionID
-				break
-			}
-			if !allow && (o.Kind == "reject_once" || strings.Contains(lowID, "reject") || strings.Contains(lowID, "deny")) {
-				chosen = o.OptionID
-				break
-			}
-		}
-		if chosen == "" {
-			if allow && len(p.Options) > 0 {
-				chosen = p.Options[0].OptionID
-			} else {
-				return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
-			}
-		}
-		return map[string]any{
-			"outcome": map[string]any{
-				"outcome":  "selected",
-				"optionId": chosen,
-			},
-		}
+		return pickACPPermissionOption(p.Options, allow)
 	}
 
 	policyTool := strings.TrimSpace(p.ToolCall.Kind)

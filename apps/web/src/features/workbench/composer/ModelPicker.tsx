@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from 'react-dom';
 import { CheckIcon, ChevronDownIcon, CloseIcon, RefreshIcon, SignalBarsIcon } from '../../../components/ui/icons';
 import { getEffortSignalLevel, HarnessBadge as V5HarnessBadge } from '../../../components/ui/IconFirst';
+import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
 import type {
   HostItem,
   ModelChannelItem,
@@ -18,6 +19,7 @@ import {
   useBackDismiss,
   useIsMobileTouch,
 } from '../../../lib/mobileTouch';
+import { isTopmostModalContainer, useModalFocus } from '../../../lib/useModalFocus';
 import {
   formatModelOptionLabel,
   resolveChannelModels,
@@ -158,16 +160,54 @@ export function ModelPicker({
   const listRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const wasOpenRef = useRef(false);
+  const backdropSwallowCleanupRef = useRef<(() => void) | null>(null);
+
+  const armBackdropClickSwallow = useCallback((armedBackdrop: Element) => {
+    backdropSwallowCleanupRef.current?.();
+    let timer: number | null = null;
+    const cleanup = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      document.removeEventListener('click', swallowOnce, true);
+      if (backdropSwallowCleanupRef.current === cleanup) {
+        backdropSwallowCleanupRef.current = null;
+      }
+    };
+    const swallowOnce = (clickEvt: MouseEvent) => {
+      if (clickEvt.target === armedBackdrop) {
+        clickEvt.preventDefault();
+        clickEvt.stopPropagation();
+        clickEvt.stopImmediatePropagation();
+      }
+      cleanup();
+    };
+    document.addEventListener('click', swallowOnce, true);
+    timer = window.setTimeout(cleanup, 400);
+    backdropSwallowCleanupRef.current = cleanup;
+  }, []);
+
+  useEffect(() => () => backdropSwallowCleanupRef.current?.(), []);
 
   const closePicker = useCallback(
     (restoreFocus = false) => {
       onOpenChange(false);
-      if (restoreFocus && !isMobileSheet) {
-        window.requestAnimationFrame(() => triggerRef.current?.focus());
+      if (restoreFocus) {
+        window.requestAnimationFrame(() => (triggerRef.current ?? anchorEl)?.focus());
       }
     },
-    [onOpenChange, isMobileSheet],
+    [onOpenChange, anchorEl],
   );
+
+  useModalFocus({
+    open: open && isMobileSheet,
+    containerRef: popoverRef,
+    trapTab: true,
+    handleEscape: false,
+    restoreFocus: false,
+    initialFocusSelector: '.v3-model-row.selected',
+  });
 
   useBackDismiss(open && isMobileSheet, () => closePicker(false), 'model-picker-sheet');
 
@@ -295,9 +335,11 @@ export function ModelPicker({
     return acquireModelSheetBodyLock();
   }, [open, isMobileSheet]);
 
-  // Close on click/tap outside, Escape (capture + IME guard), or Mod+Shift+M toggle
+  // Close on click/tap outside, topmost Escape (capture + IME guard), or Mod+Shift+M toggle
   useEffect(() => {
     if (!open) return;
+    const getLayerAnchor = () =>
+      isMobileSheet ? popoverRef.current : (triggerRef.current ?? anchorEl ?? popoverRef.current);
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -308,10 +350,18 @@ export function ModelPicker({
       ) {
         return;
       }
+      const anchor = getLayerAnchor();
+      if (anchor && !isTopmostModalContainer(anchor)) return;
+      if (target instanceof Element && target.matches('.v3-modal-backdrop')) {
+        armBackdropClickSwallow(target);
+      }
       closePicker(false);
     };
     const onKeyCapture = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (e.defaultPrevented || hasActiveConfirmArm()) return;
+      const anchor = getLayerAnchor();
+      if (anchor && !isTopmostModalContainer(anchor)) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -330,7 +380,7 @@ export function ModelPicker({
       document.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyCapture, true);
     };
-  }, [open, closePicker]);
+  }, [open, isMobileSheet, anchorEl, closePicker, armBackdropClickSwallow]);
 
   // Bulletproof iOS Safari touch-scroll isolation: keep scroll inside model list / harness rail,
   // and block overscroll or non-scrollable drags from bleeding into the background history timeline.

@@ -1727,10 +1727,28 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     });
     expect(onTaskCreated2).toHaveBeenCalledWith(expect.objectContaining({ id: 'task_from_pr_fix' }));
 
-    // Verify .cc-new-host-cli-alert exposes role="alert" when target host lacks selected CLI
+    // Verify non-owning host pills stay locked while a project is bound, and unlock after switching back to free-chat
     const winHostPill = Array.from(
       container.querySelectorAll<HTMLButtonElement>('[aria-label="选择会话落盘宿主机"] button'),
     ).find((b) => b.textContent?.includes('DESKTOP-WIN'))!;
+    expect(winHostPill.disabled).toBe(true);
+    expect(winHostPill.textContent).toContain('已锁定');
+
+    const projectSelectTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="选择项目"]',
+    )!;
+    await act(async () => {
+      projectSelectTrigger.click();
+    });
+    const freeChatOpt = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).find((b) => b.textContent?.includes('自由对话'))!;
+    await act(async () => {
+      freeChatOpt.click();
+    });
+    expect(winHostPill.disabled).toBe(false);
+
+    // Verify .cc-new-host-cli-alert exposes role="alert" when target host lacks selected CLI
     const agyPill = Array.from(
       container.querySelectorAll<HTMLButtonElement>('[aria-label="选择会话模型来源"] button'),
     ).find((b) => b.textContent?.trim() === 'Antigravity')!;

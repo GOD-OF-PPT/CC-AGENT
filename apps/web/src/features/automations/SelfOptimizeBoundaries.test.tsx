@@ -2356,10 +2356,218 @@ describe('Round 12 Self-Optimize Workspace & Backlog/Diff Review UI Boundaries',
         resolveDedupe();
       });
     });
+
+    it('renders direct recovery CTAs for review_backlog_cap, circuit_breaker, and all-poisoned pools, and counts active mega-batch shards accurately', async () => {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = mountRoot(container);
+
+      const onOpenReviewInbox = vi.fn();
+      const onDelegateAllFindings = vi.fn(async () => {});
+      const poisonedFinding = makeFinding({
+        id: 'pof_stuck_1',
+        title: '卡住的高优条目',
+        severity: 'high',
+        attemptCount: 3,
+      });
+      const healthyFinding = makeFinding({
+        id: 'pof_ok_1',
+        title: '正常待修条目',
+        severity: 'medium',
+        attemptCount: 0,
+      });
+
+      // 1. Active single-worktree Mega-Batch with 2 running shards + review_backlog_cap -> shows 并行 2/3 路 & review jump CTA
+      const capStatus = makeBaseSelfOpt({
+        findingsSummary: {
+          total: 2,
+          open: 2,
+          inProgress: 0,
+          resolved: 0,
+          dismissed: 0,
+          openBySurface: { ui_ux: 1, cloud: 1, host: 0, tests: 0, boundary: 0 },
+          openBySeverity: { high: 1, medium: 1, low: 0 },
+          openPoisonedCount: 1,
+        },
+        projectConfig: {
+          ...makeBaseSelfOpt().projectConfig!,
+          backlogDrainState: {
+            active: true,
+            mode: 'parallel',
+            maxConcurrency: 3,
+            batchSize: 50,
+            totalPlannedBatches: 1,
+            currentBatchIndex: 1,
+            startedAt: NOW_ISO,
+            startedBy: 'owner',
+            initialEligibleCount: 1,
+            processedRunsCount: 0,
+            resolvedCount: 0,
+            reviewReadyCount: 3,
+            consecutiveFailures: 0,
+            lastRunId: 'run_mega_active',
+            lastEventAt: NOW_ISO,
+            pausedReason: 'review_backlog_cap',
+            pausedNote: '已有 3 个待确认合入提案等待审查',
+          },
+        },
+      });
+      const activeMegaRun = makeOptimizationRun({
+        id: 'run_mega_active',
+        status: 'running',
+        megaBatch: {
+          enabled: true,
+          findingCount: 2,
+          batchSize: 50,
+          batchIndex: 1,
+          totalPlannedBatches: 1,
+          inWorktreeConcurrency: 3,
+          manifestPath: '.agents/task/mega-batch-manifest.json',
+        },
+        megaBatchShards: [
+          {
+            shardIndex: 0,
+            shardId: 'W1',
+            title: '分片 1',
+            goal: '修复正常待修条目',
+            status: 'running',
+            findingIds: ['pof_ok_1'],
+            allowedFiles: ['a.ts'],
+            targetedTests: [],
+            touchedFiles: [],
+          },
+          {
+            shardIndex: 1,
+            shardId: 'W2',
+            title: '分片 2',
+            goal: '修复卡住条目',
+            status: 'running',
+            findingIds: ['pof_stuck_1'],
+            allowedFiles: ['b.ts'],
+            targetedTests: [],
+            touchedFiles: [],
+          },
+        ],
+      });
+
+      await act(async () => {
+        root.render(
+          <SelfOptTreeAndBacklog
+            {...makeTreeAndBacklogProps({
+              selfOptStatus: capStatus,
+              latestRun: activeMegaRun,
+              hasActiveOptRun: true,
+              activeRunningCount: 1,
+              optimizationFindings: [poisonedFinding, healthyFinding],
+              onOpenReviewInbox,
+              onDelegateAllFindings,
+            })}
+          />,
+        );
+      });
+
+      expect(container.querySelector('[data-testid="findings-drain-banner"]')?.textContent).toContain(
+        '并行 2/3 路',
+      );
+      const jumpReviewsBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="drain-cap-open-reviews-btn"]',
+      )!;
+      expect(jumpReviewsBtn).not.toBeNull();
+      await act(async () => {
+        jumpReviewsBtn.click();
+      });
+      expect(onOpenReviewInbox).toHaveBeenCalledTimes(1);
+
+      // 2. circuit_breaker receipt offers direct retry & filter-poisoned CTAs
+      const breakerStatus = makeBaseSelfOpt({
+        findingsSummary: {
+          total: 2,
+          open: 2,
+          inProgress: 0,
+          resolved: 0,
+          dismissed: 0,
+          openBySurface: { ui_ux: 1, cloud: 1, host: 0, tests: 0, boundary: 0 },
+          openBySeverity: { high: 1, medium: 1, low: 0 },
+          openPoisonedCount: 1,
+        },
+        projectConfig: {
+          ...makeBaseSelfOpt().projectConfig!,
+          backlogDrainState: {
+            active: false,
+            mode: 'parallel',
+            maxConcurrency: 2,
+            batchSize: 50,
+            totalPlannedBatches: 1,
+            currentBatchIndex: 1,
+            startedAt: NOW_ISO,
+            startedBy: 'owner',
+            initialEligibleCount: 1,
+            processedRunsCount: 1,
+            resolvedCount: 0,
+            reviewReadyCount: 0,
+            consecutiveFailures: 3,
+            lastRunId: null,
+            lastEventAt: NOW_ISO,
+            pausedReason: 'circuit_breaker',
+            pausedNote: '连续 3 次启动失败，已自动熔断暂停',
+          },
+        },
+      });
+      await act(async () => {
+        root.render(
+          <SelfOptTreeAndBacklog
+            {...makeTreeAndBacklogProps({
+              selfOptStatus: breakerStatus,
+              optimizationFindings: [poisonedFinding, healthyFinding],
+              onDelegateAllFindings,
+            })}
+          />,
+        );
+      });
+      expect(container.querySelector('[data-testid="drain-breaker-filter-poisoned-btn"]')).not.toBeNull();
+      const retryBreakerBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="drain-breaker-retry-btn"]',
+      )!;
+      expect(retryBreakerBtn).not.toBeNull();
+      await act(async () => {
+        retryBreakerBtn.click();
+      });
+      expect(onDelegateAllFindings).toHaveBeenCalledTimes(1);
+
+      // 3. All remaining open findings poisoned (eligibleOpenCount === 0) -> mobile-visible direct filter CTA
+      const allPoisonedStatus = makeBaseSelfOpt({
+        findingsSummary: {
+          total: 1,
+          open: 1,
+          inProgress: 0,
+          resolved: 0,
+          dismissed: 0,
+          openBySurface: { ui_ux: 1, cloud: 0, host: 0, tests: 0, boundary: 0 },
+          openBySeverity: { high: 1, medium: 0, low: 0 },
+          openPoisonedCount: 1,
+        },
+      });
+      await act(async () => {
+        root.render(
+          <SelfOptTreeAndBacklog
+            {...makeTreeAndBacklogProps({
+              selfOptStatus: allPoisonedStatus,
+              optimizationFindings: [poisonedFinding],
+              onDelegateAllFindings,
+            })}
+          />,
+        );
+      });
+      const filterPoisonedBtn = container.querySelector<HTMLButtonElement>(
+        '[data-testid="drain-all-poisoned-filter-btn"]',
+      )!;
+      expect(filterPoisonedBtn).not.toBeNull();
+      expect(filterPoisonedBtn.textContent).toContain('筛选全部卡住项 (1)');
+    });
   });
 
   describe('5. CSS & Token Contracts (self-optimize.css + 4 Round-12 TSX files)', () => {
-    const automationsDir = path.resolve(process.cwd(), 'src/features/automations');
+    const automationsDir = __dirname;
     const cssPath = path.join(automationsDir, 'self-optimize.css');
     const round12Files = [
       cssPath,

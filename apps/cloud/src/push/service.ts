@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -7,6 +7,34 @@ import type { AuthEnv } from '../auth/middleware.js';
 import { getClientIp } from '../auth/session.js';
 import type { AppDb } from '../db/index.js';
 import { pushSubscriptions, users } from '../db/schema.js';
+import { assertSafePublicEndpoint, SsrfBlockedError } from '../lib/ssrf.js';
+
+const MAX_SENT_LOG_ENTRIES = 200;
+const PUSH_FETCH_TIMEOUT_MS = 10_000;
+
+function isMockPushEndpoint(parsed: URL): boolean {
+  const host = parsed.hostname.toLowerCase();
+  return (
+    (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+    !parsed.username &&
+    !parsed.password &&
+    (host.endsWith('.invalid') || host === 'mock-push.local')
+  );
+}
+
+export async function validatePushEndpoint(rawEndpoint: string): Promise<{ parsed: URL; isMock: boolean }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawEndpoint.trim());
+  } catch {
+    throw new SsrfBlockedError('无效的推送订阅 Endpoint URL');
+  }
+  if (isMockPushEndpoint(parsed)) {
+    return { parsed, isMock: true };
+  }
+  const safe = await assertSafePublicEndpoint(rawEndpoint);
+  return { parsed: safe, isMock: false };
+}
 
 export interface PushNotificationPayload {
   title: string;
@@ -83,11 +111,11 @@ export class PushService {
     for (const sub of subs) {
       let delivered = false;
       try {
-        const endpointUrl = new URL(sub.endpoint);
+        const { parsed: endpointUrl, isMock } = await validatePushEndpoint(sub.endpoint);
         const audience = `${endpointUrl.protocol}//${endpointUrl.host}`;
         const jwt = this.signVapidJwt(audience);
-        // Attempt real HTTP push only for non-local test endpoints
-        if (!endpointUrl.hostname.endsWith('.invalid') && endpointUrl.hostname !== 'mock-push.local') {
+        // Attempt real HTTP push only for verified public HTTPS push endpoints
+        if (!isMock) {
           const resp = await fetch(sub.endpoint, {
             method: 'POST',
             headers: {
@@ -95,6 +123,7 @@ export class PushService {
               Urgency: payload.urgent ? 'high' : 'normal',
               Authorization: `vapid t=${jwt}, k=${this.vapidPublicKey}`,
             },
+            signal: AbortSignal.timeout(PUSH_FETCH_TIMEOUT_MS),
           });
           delivered = resp.ok;
           if (resp.status === 404 || resp.status === 410) {
@@ -105,6 +134,9 @@ export class PushService {
         }
       } catch {
         delivered = false;
+      }
+      if (this.sentLog.length >= MAX_SENT_LOG_ENTRIES) {
+        this.sentLog.splice(0, this.sentLog.length - MAX_SENT_LOG_ENTRIES + 1);
       }
       this.sentLog.push({ endpoint: sub.endpoint, payload, delivered });
     }
@@ -154,6 +186,15 @@ export function createPushRoutes(db: AppDb, pushService: PushService): Hono<Auth
       return c.json({ error: 'Invalid push subscription payload' }, 400);
     }
 
+    try {
+      await validatePushEndpoint(parsed.data.endpoint);
+    } catch (err) {
+      if (err instanceof SsrfBlockedError) {
+        return c.json({ error: err.message, ssrfBlocked: true }, 403);
+      }
+      return c.json({ error: 'Invalid push subscription endpoint' }, 400);
+    }
+
     const id = `psh_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await db
       .insert(pushSubscriptions)
@@ -180,9 +221,12 @@ export function createPushRoutes(db: AppDb, pushService: PushService): Hono<Auth
   });
 
   router.delete('/subscribe', async (c) => {
+    const auth = c.get('auth');
     const endpoint = c.req.query('endpoint')?.trim();
     if (!endpoint) return c.json({ error: 'endpoint required' }, 400);
-    await db.delete(pushSubscriptions).where(eq(pushSubscriptions.endpoint, endpoint));
+    await db
+      .delete(pushSubscriptions)
+      .where(and(eq(pushSubscriptions.userId, auth.userId), eq(pushSubscriptions.endpoint, endpoint)));
     return c.json({ ok: true });
   });
 
