@@ -711,7 +711,9 @@ describe('Send button feedback & Archive session regressions', () => {
     });
     await render(RESIDENT);
     const row = container.querySelector<HTMLElement>('.sec-pinned .v3-thread-row')!;
-    const actions = row.querySelectorAll<HTMLButtonElement>('.v3-thread-action-btn:disabled');
+    const card = row.parentElement!;
+    await act(async () => card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
+    const actions = card.querySelectorAll<HTMLButtonElement>('.v3-thread-action-btn:disabled');
     expect(actions).toHaveLength(2);
     for (const button of actions) {
       expect(button.title).toContain('常驻自进化');
@@ -763,7 +765,7 @@ describe('Send button feedback & Archive session regressions', () => {
     expect(document.querySelectorAll('.v5-cc-tile:disabled[title]')).toHaveLength(2);
     expect(document.querySelector('.v5-mobile-control-sheet')?.textContent).toContain('不能归档或取消置顶');
     await clickButton('.v5-mobile-control-sheet .v3-modal-close-btn');
-    await clickButton('.v3-thread-touch-more-btn');
+    await clickButton('.v3-thread-more-btn');
     expect(document.querySelectorAll('.v3-thread-action-sheet-row:disabled')).toHaveLength(2);
     expect(document.querySelector('.v3-thread-action-sheet')?.textContent).toContain('不能归档或取消置顶');
     expect(updateLifecycleSpy).not.toHaveBeenCalled();
@@ -817,6 +819,7 @@ describe('Send button feedback & Archive session regressions', () => {
     mockViewport(1280, false);
     const { root, updateLifecycleSpy } = await mountWorkspace({ ...TASK_A, pinnedAt: NOW_ISO, pinOrder: -1 });
     updateLifecycleSpy.mockRejectedValueOnce(new ApiError(500, '服务故障'));
+    await clickButton('.sec-pinned .v3-thread-more-btn');
     await clickButton('.sec-pinned [aria-label^="取消置顶"]');
     expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('Alpha 会话');
     expect(document.body.textContent).not.toContain('已取消置顶「');
@@ -836,6 +839,7 @@ describe('Send button feedback & Archive session regressions', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    await clickButton('.sec-active .v3-thread-more-btn');
     const pinButton = container.querySelector<HTMLButtonElement>('.sec-active [aria-label^="置顶会话"]');
     expect(pinButton).toBeTruthy();
     expect(pinButton!.disabled).toBe(false);
@@ -857,6 +861,7 @@ describe('Send button feedback & Archive session regressions', () => {
       await Promise.resolve();
     });
     updateLifecycleSpy.mockRejectedValueOnce(new ApiError(502, '网关错误'));
+    await clickButton('.sec-active .v3-thread-more-btn');
     await clickButton('.sec-active [aria-label^="置顶会话"]');
     expect(container.querySelector('.sec-pinned')).toBeNull();
     expect(container.querySelector('.sec-active .v3-thread-title')?.textContent).toBe('Alpha 会话');
@@ -884,6 +889,7 @@ describe('Send button feedback & Archive session regressions', () => {
       await Promise.resolve();
     });
     updateLifecycleSpy.mockResolvedValueOnce({ ...RESIDENT, title: '仍在置顶' });
+    await clickButton('.sec-pinned .v3-thread-more-btn');
     await clickButton('.sec-pinned [aria-label^="取消置顶"]');
     expect(container.querySelector('.sec-pinned .v3-thread-title')?.textContent).toBe('仍在置顶');
     expect(container.querySelector('.cc-session-bar')?.textContent).toContain('仍在置顶');
@@ -938,6 +944,7 @@ describe('Send button feedback & Archive session regressions', () => {
 
     vi.useFakeTimers();
     try {
+      await clickButton('.sec-active .v3-thread-more-btn');
       await clickButton('.sec-active [aria-label^="置顶会话"]');
       expect(container.querySelector('.sec-pinned [aria-label^="取消置顶"]:disabled')).toBeTruthy();
       expect(container.querySelector('.sec-pinned [aria-label^="结案"]:disabled')).toBeTruthy();

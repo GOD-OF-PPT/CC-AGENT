@@ -1,6 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useId,
@@ -25,6 +26,7 @@ import {
   CopyIcon,
   EditPenIcon,
   FolderIcon,
+  InfoIcon,
   LayersIcon,
   MoreHorizontalIcon,
   PinIcon,
@@ -402,6 +404,7 @@ export function ThreadSidebar({
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const renameSkipBlurRef = useRef(false);
+  const [expandedActionsKey, setExpandedActionsKey] = useState<string | null>(null);
   const [snoozeMenuKey, setSnoozeMenuKey] = useState<string | null>(null);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
   const [showAddProj, setShowAddProj] = useState(false);
@@ -429,6 +432,15 @@ export function ThreadSidebar({
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const isMobileTouch = useIsMobileTouch(860);
+  const closeRowActions = useCallback(() => {
+    setExpandedActionsKey(null);
+    setSnoozeMenuKey(null);
+    setSnoozeMenuPos(null);
+  }, []);
+
+  useEffect(() => {
+    if (collapsed || isMobileTouch) closeRowActions();
+  }, [collapsed, isMobileTouch, closeRowActions]);
   const batchSettleConfirm = useKeyedConfirmArm(3500);
   const { operations, batchPending, restoreAndPin } = useContext(SidebarLifecycleContext);
   const [openProjectPath, setOpenProjectPath] = useState<string | null>(null);
@@ -986,6 +998,7 @@ export function ThreadSidebar({
   }
 
   function handleSelect(item: UnifiedSessionItem) {
+    closeRowActions();
     if (isMobileTouch) setShowFilterRows(false);
     onSelectSession(item.kind === 'task' ? { kind: 'task', id: item.id } : { kind: 'external', id: item.id });
     onCloseMobileDrawer?.();
@@ -1176,9 +1189,11 @@ export function ThreadSidebar({
     const currentTps = rowTps?.currentTps ?? 0;
     const showRowTps = isRunningRow && !showWtProgress && currentTps > 0;
 
-    return (
+    const actionsExpanded = !isMobileTouch && !isRenaming && expandedActionsKey === item.key;
+    const actionsId = `thread-actions-${encodeURIComponent(item.key)}`;
+
+    const selectionRow = (
       <div
-        key={item.key}
         role="button"
         tabIndex={0}
         data-tone={tone}
@@ -1186,7 +1201,7 @@ export function ThreadSidebar({
         aria-label={[item.title, status, item.unread && '未读', projectLabel, item.task?.branchName, item.harness].filter(Boolean).join(' · ')}
         draggable={isFinePointerDevice() && !isRenaming && !lifecycleOperation && mode === 'lifecycle'}
         aria-busy={lifecycleOperation?.slow || undefined}
-        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''} ${draggingThreadKey === item.key ? 'is-dragging' : ''} ${snoozeMenuKey === item.key ? 'has-open-actions' : ''}`}
+        className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''} ${draggingThreadKey === item.key ? 'is-dragging' : ''}`}
         onClick={() => {
           if (rowLongPressFiredRef.current) {
             rowLongPressFiredRef.current = false;
@@ -1244,6 +1259,7 @@ export function ThreadSidebar({
           if (e.target !== e.currentTarget) return;
           if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
             e.preventDefault();
+            closeRowActions();
             setActionSheetKey(item.key);
           } else if (e.key === 'F2' && onRenameSession) {
             e.preventDefault();
@@ -1310,30 +1326,9 @@ export function ThreadSidebar({
                 {item.title}
               </span>
             )}
-            {isMobileTouch && !isRenaming ? (
-              <button
-                type="button"
-                className="v3-thread-touch-more-btn"
-                aria-haspopup="dialog"
-                aria-label={`会话详情与操作 · ${item.title} · ${identity} · ${formatFullTimestamp(item.updatedAt)}`}
-                title="会话详情与操作"
-                onTouchStart={(e) => {
-                  e.stopPropagation();
-                  cancelRowLongPress();
-                }}
-                onTouchEnd={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setActionSheetKey(item.key);
-                }}
-              >
-                <time dateTime={item.updatedAt}>{formatShortTime(item.updatedAt) || '更多'}</time>
-              </button>
-            ) : (
-              <time className="v3-thread-time" dateTime={item.updatedAt} title={formatFullTimestamp(item.updatedAt)}>
-                {formatShortTime(item.updatedAt)}
-              </time>
-            )}
+            <time className="v3-thread-time" dateTime={item.updatedAt} title={formatFullTimestamp(item.updatedAt)}>
+              {formatShortTime(item.updatedAt)}
+            </time>
           </div>
           {item.isResident && <span className="v3-thread-resident">常驻自进化</span>}
           <div className="v3-thread-sub">
@@ -1386,185 +1381,222 @@ export function ThreadSidebar({
             </div>
           )}
         </div>
-        {!isRenaming && (
-          <>
-            <div className={`v3-thread-actions ${snoozeMenuKey === item.key ? 'open' : ''}`}>
-              {showRestart && onRestartThread && (
-                <button
-                  type="button"
-                  className="v3-restart-chip"
-                  disabled={restartingKey === item.key}
-                  aria-label={`重启并恢复会话「${item.title}」 · ${identity}`}
-                  onTouchStart={(e) => {
-                    e.stopPropagation();
-                    cancelRowLongPress();
-                  }}
-                  onTouchEnd={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    runRestartThread(item);
-                  }}
-                >
-                  {restartingKey === item.key ? '重启中…' : '重启'}
-                </button>
-              )}
+      </div>
+    );
+
+    return (
+      <div
+        key={item.key}
+        className="v3-thread-card"
+        onKeyDown={(e) => {
+          if (!actionsExpanded || snoozeMenuKey || ctxMenu || e.defaultPrevented || e.key !== 'Escape') return;
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          e.preventDefault();
+          e.stopPropagation();
+          closeRowActions();
+          e.currentTarget.querySelector<HTMLButtonElement>('.v3-thread-more-btn')?.focus();
+        }}
+      >
+        {selectionRow}
+        <button
+          type="button"
+          className="v3-thread-more-btn"
+          aria-label={`会话详情与操作 · ${item.title} · ${identity}`}
+          aria-haspopup={isMobileTouch ? 'dialog' : undefined}
+          aria-expanded={isMobileTouch ? undefined : actionsExpanded}
+          aria-controls={actionsExpanded ? actionsId : undefined}
+          title="会话详情与操作"
+          disabled={isRenaming}
+          onClick={(event) => {
+            setCtxMenu(null);
+            closeRowActions();
+            if (isMobileTouch) {
+              event.currentTarget.focus();
+              setActionSheetKey(item.key);
+            } else if (!actionsExpanded) {
+              setExpandedActionsKey(item.key);
+            }
+          }}
+        >
+          <MoreHorizontalIcon size={16} />
+        </button>
+        {actionsExpanded && (
+          <div id={actionsId} className="v3-thread-actions">
+            {showRestart && onRestartThread && (
               <button
                 type="button"
-                className="v3-thread-action-btn"
-                aria-label={`会话详情「${item.title}」 · ${identity}`}
-                title="查看会话详情"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setActionSheetKey(item.key);
+                className="v3-restart-chip"
+                disabled={restartingKey === item.key}
+                aria-label={`重启并恢复会话「${item.title}」 · ${identity}`}
+                onTouchStart={(e) => {
+                  e.stopPropagation();
+                  cancelRowLongPress();
                 }}
-              >
-                <MoreHorizontalIcon size={14} />
-              </button>
-              {onRenameSession && (
-                <button
-                  type="button"
-                  className="v3-thread-action-btn"
-                  title="重命名 (双击或 F2)"
-                  aria-label={`重命名会话「${item.title}」`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    startRename(item);
-                  }}
-                >
-                  <EditPenIcon size={11} />
-                </button>
-              )}
-              <button
-                type="button"
-                className="v3-thread-action-btn"
-                title={item.pinned ? '取消置顶' : '置顶会话'}
-                aria-label={item.pinned ? `取消置顶会话「${item.title}」` : `置顶会话「${item.title}」`}
-                aria-pressed={item.pinned}
-                {...controls.pin}
+                onTouchEnd={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onTogglePin(item);
+                  runRestartThread(item);
                 }}
               >
-                {lifecycleOperation?.slow ? (
-                  <span className="v3-spinner cc-sidebar-lifecycle-spinner" />
-                ) : (
-                  <PinIcon size={11} filled={item.pinned} />
-                )}
+                {restartingKey === item.key ? '重启中…' : '重启'}
               </button>
-              {onSnoozeSession && !isSettled && (
-                <div
-                  className="v3-snooze-wrap"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => e.stopPropagation()}
+            )}
+            <button
+              type="button"
+              className="v3-thread-action-btn"
+              aria-label={`会话详情「${item.title}」 · ${identity}`}
+              title="查看会话详情"
+              onClick={(event) => {
+                event.stopPropagation();
+                setActionSheetKey(item.key);
+              }}
+            >
+              <InfoIcon size={14} />
+            </button>
+            {onRenameSession && (
+              <button
+                type="button"
+                className="v3-thread-action-btn"
+                title="重命名 (双击或 F2)"
+                aria-label={`重命名会话「${item.title}」`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  startRename(item);
+                }}
+              >
+                <EditPenIcon size={11} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="v3-thread-action-btn"
+              title={item.pinned ? '取消置顶' : '置顶会话'}
+              aria-label={item.pinned ? `取消置顶会话「${item.title}」` : `置顶会话「${item.title}」`}
+              aria-pressed={item.pinned}
+              {...controls.pin}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePin(item);
+              }}
+            >
+              {lifecycleOperation?.slow ? (
+                <span className="v3-spinner cc-sidebar-lifecycle-spinner" />
+              ) : (
+                <PinIcon size={11} filled={item.pinned} />
+              )}
+            </button>
+            {onSnoozeSession && !isSettled && (
+              <div
+                className="v3-snooze-wrap"
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className={`v3-thread-action-btn ${isSnoozed ? 'active' : ''}`}
+                  title={isSnoozed ? '管理延后提醒' : '延后提醒 Snooze（遇审批/报错自动唤醒）'}
+                  aria-label={isSnoozed ? `管理延后提醒「${item.title}」` : `延后提醒「${item.title}」`}
+                  aria-haspopup="menu"
+                  aria-expanded={snoozeMenuKey === item.key}
+                  onClick={(e) => {
+                    if (snoozeMenuKey === item.key) {
+                      setSnoozeMenuKey(null);
+                      setSnoozeMenuPos(null);
+                      return;
+                    }
+                    snoozeTriggerRef.current = e.currentTarget;
+                    setCtxMenu(null);
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const menuW = 148;
+                    const menuH = isSnoozed ? 148 : 114;
+                    const openUp = window.innerHeight - rect.bottom < menuH + 12;
+                    const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.right - menuW));
+                    const top = openUp ? Math.max(8, rect.top - menuH - 4) : rect.bottom + 4;
+                    setSnoozeMenuPos({ left, top, openUp });
+                    setSnoozeMenuKey(item.key);
+                  }}
                 >
-                  <button
-                    type="button"
-                    className={`v3-thread-action-btn ${isSnoozed ? 'active' : ''}`}
-                    title={isSnoozed ? '管理延后提醒' : '延后提醒 Snooze（遇审批/报错自动唤醒）'}
-                    aria-label={isSnoozed ? `管理延后提醒「${item.title}」` : `延后提醒「${item.title}」`}
-                    aria-haspopup="menu"
-                    aria-expanded={snoozeMenuKey === item.key}
-                    onClick={(e) => {
-                      if (snoozeMenuKey === item.key) {
-                        setSnoozeMenuKey(null);
-                        setSnoozeMenuPos(null);
-                        return;
+                  <ClockIcon size={11} />
+                </button>
+                {snoozeMenuKey === item.key &&
+                  snoozeMenuPos &&
+                  typeof document !== 'undefined' &&
+                  createPortal(
+                    <div
+                      ref={snoozeMenuRef}
+                      className="v3-snooze-menu is-portaled"
+                      role="menu"
+                      aria-label="延后提醒选项"
+                      style={{
+                        position: 'fixed',
+                        left: snoozeMenuPos.left,
+                        top: snoozeMenuPos.top,
+                        right: 'auto',
+                        zIndex: 230,
+                      }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) =>
+                        handlePopupMenuKeyDown(
+                          e,
+                          snoozeMenuRef.current,
+                          () => {
+                            setSnoozeMenuKey(null);
+                            setSnoozeMenuPos(null);
+                          },
+                          snoozeTriggerRef.current,
+                        )
                       }
-                      snoozeTriggerRef.current = e.currentTarget;
-                      setCtxMenu(null);
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const menuW = 148;
-                      const menuH = isSnoozed ? 148 : 114;
-                      const openUp = window.innerHeight - rect.bottom < menuH + 12;
-                      const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, rect.right - menuW));
-                      const top = openUp ? Math.max(8, rect.top - menuH - 4) : rect.bottom + 4;
-                      setSnoozeMenuPos({ left, top, openUp });
-                      setSnoozeMenuKey(item.key);
-                    }}
-                  >
-                    <ClockIcon size={11} />
-                  </button>
-                  {snoozeMenuKey === item.key &&
-                    snoozeMenuPos &&
-                    typeof document !== 'undefined' &&
-                    createPortal(
-                      <div
-                        ref={snoozeMenuRef}
-                        className="v3-snooze-menu is-portaled"
-                        role="menu"
-                        aria-label="延后提醒选项"
-                        style={{
-                          position: 'fixed',
-                          left: snoozeMenuPos.left,
-                          top: snoozeMenuPos.top,
-                          right: 'auto',
-                          zIndex: 230,
-                        }}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => e.stopPropagation()}
-                        onKeyDown={(e) =>
-                          handlePopupMenuKeyDown(
-                            e,
-                            snoozeMenuRef.current,
-                            () => {
-                              setSnoozeMenuKey(null);
-                              setSnoozeMenuPos(null);
-                            },
-                            snoozeTriggerRef.current,
-                          )
-                        }
-                      >
-                        {SNOOZE_PRESET_OPTIONS.map((opt) => (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              onSnoozeSession(item, opt.resolveUntilMs());
-                              setSnoozeMenuKey(null);
-                              setSnoozeMenuPos(null);
-                            }}
-                          >
-                            {opt.menuLabel}
-                          </button>
-                        ))}
-                        {isSnoozed && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              onSnoozeSession(item, null);
-                              setSnoozeMenuKey(null);
-                              setSnoozeMenuPos(null);
-                            }}
-                          >
-                            取消延后
-                          </button>
-                        )}
-                      </div>,
-                      document.body,
-                    )}
-                </div>
-              )}
-              <button
-                type="button"
-                className="v3-thread-action-btn"
-                title={isSettled ? '恢复到活跃' : `结案 Settle (5s 可 ${formatShortcutForOs('⌘Z')} 撤销)`}
-                aria-label={isSettled ? `恢复会话「${item.title}」到活跃` : `结案会话「${item.title}」`}
-                {...controls.settle}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleSettle(item);
-                }}
-              >
-                {isSettled ? <ReplyIcon size={11} /> : <CheckIcon size={11} />}
-              </button>
-            </div>
-          </>
+                    >
+                      {SNOOZE_PRESET_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onSnoozeSession(item, opt.resolveUntilMs());
+                            setSnoozeMenuKey(null);
+                            setSnoozeMenuPos(null);
+                          }}
+                        >
+                          {opt.menuLabel}
+                        </button>
+                      ))}
+                      {isSnoozed && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onSnoozeSession(item, null);
+                            setSnoozeMenuKey(null);
+                            setSnoozeMenuPos(null);
+                          }}
+                        >
+                          取消延后
+                        </button>
+                      )}
+                    </div>,
+                    document.body,
+                  )}
+              </div>
+            )}
+            <button
+              type="button"
+              className="v3-thread-action-btn"
+              title={isSettled ? '恢复到活跃' : `结案 Settle (5s 可 ${formatShortcutForOs('⌘Z')} 撤销)`}
+              aria-label={isSettled ? `恢复会话「${item.title}」到活跃` : `结案会话「${item.title}」`}
+              {...controls.settle}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSettle(item);
+              }}
+            >
+              {isSettled ? <ReplyIcon size={11} /> : <CheckIcon size={11} />}
+            </button>
+          </div>
         )}
       </div>
     );

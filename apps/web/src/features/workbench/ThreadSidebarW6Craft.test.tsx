@@ -178,7 +178,7 @@ describe('W6 sidebar project ordering, keyboard rows & six-theme CSS craft', () 
     expect(titles()).toEqual(['最新空闲', '置顶首位', '置顶后位', '运行中']);
   });
 
-  it('pof_85a5fdfdaa3e: row Enter/Space selects only when the row itself is the event target', async () => {
+  it('pof_85a5fdfdaa3e: row Enter/Space selects while the explicit actions have independent targets', async () => {
     const task = makeTask('keyboard_task', {
       title: '键盘操作会话',
       status: 'failed',
@@ -189,9 +189,11 @@ describe('W6 sidebar project ordering, keyboard rows & six-theme CSS craft', () 
     const { container, selectSpy, pinSpy, settleSpy, restartSpy } = mount(sessions);
     const row = container.querySelector<HTMLElement>('.v3-thread-row');
     expect(row).toBeTruthy();
-    const pinBtn = row!.querySelector<HTMLButtonElement>('button[aria-label^="取消置顶会话"]');
-    const settleBtn = row!.querySelector<HTMLButtonElement>('button[aria-label^="结案会话"]');
-    const restartBtn = row!.querySelector<HTMLButtonElement>('.v3-restart-chip');
+    const card = row!.parentElement!;
+    act(() => card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
+    const pinBtn = card.querySelector<HTMLButtonElement>('button[aria-label^="取消置顶会话"]');
+    const settleBtn = card.querySelector<HTMLButtonElement>('button[aria-label^="结案会话"]');
+    const restartBtn = card.querySelector<HTMLButtonElement>('.v3-restart-chip');
     expect(pinBtn).toBeTruthy();
     expect(settleBtn).toBeTruthy();
     expect(restartBtn).toBeTruthy();

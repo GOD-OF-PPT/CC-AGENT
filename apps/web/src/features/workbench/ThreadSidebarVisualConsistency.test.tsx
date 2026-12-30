@@ -127,8 +127,10 @@ describe('ThreadSidebar Design Language v0 & Batch 2/3 Consistency', () => {
     const row = container.querySelector('.v3-thread-row') as HTMLElement;
     expect(row).toBeTruthy();
 
-    // 1. Inline snooze menu has all 3 presets
-    const inlineSnoozeBtn = row.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement;
+    // 1. Explicit thread actions expose all three snooze presets
+    const card = row.parentElement!;
+    act(() => card.querySelector<HTMLButtonElement>('.v3-thread-more-btn')!.click());
+    const inlineSnoozeBtn = card.querySelector('button[aria-haspopup="menu"]') as HTMLButtonElement;
     act(() => {
       inlineSnoozeBtn.click();
     });

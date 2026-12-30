@@ -1021,7 +1021,7 @@ describe('Web & Mobile PWA interaction boundary regressions', () => {
     expect(sidebar.className).not.toContain('collapsed');
 
     // Open mobile thread action sheet via ⋯ button -> first Escape closes sheet & restores focus, keeping drawer open
-    const moreBtn = container.querySelector<HTMLButtonElement>('.v3-thread-touch-more-btn');
+    const moreBtn = container.querySelector<HTMLButtonElement>('.v3-thread-more-btn');
     expect(moreBtn).toBeTruthy();
     act(() => {
       moreBtn!.focus();
