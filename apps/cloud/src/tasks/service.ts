@@ -869,10 +869,11 @@ export class TaskService {
             throw err;
           }
           const errSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+          const errEventId = `uev_err_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
           await this.db
             .insert(hostEvents)
             .values({
-              id: `uev_err_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+              id: errEventId,
               hostId: updated.hostId,
               seq: errSeq,
               sessionId: null,
@@ -883,6 +884,7 @@ export class TaskService {
             .catch(() => {});
           this.hub.broadcastToClients(
             createWSFrame('host.event', {
+              id: errEventId,
               seq: errSeq,
               hostId: updated.hostId,
               sessionId: null,

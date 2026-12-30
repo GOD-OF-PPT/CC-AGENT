@@ -19,6 +19,7 @@ export interface ExternalPreviewMessage {
   id?: string;
   role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
   text: string;
+  phase?: 'commentary' | 'final_answer';
   timestamp?: string;
   endTimestamp?: string;
   images?: ExternalPreviewImage[];
@@ -1678,6 +1679,7 @@ export function parseExternalTranscript(
     rawContent: string,
     timestamp?: string,
     images?: ExternalPreviewImage[],
+    phase?: string,
   ) => {
     let effectiveContent = rawContent.trim();
     const hasImages = Array.isArray(images) && images.length > 0;
@@ -1757,13 +1759,20 @@ export function parseExternalTranscript(
 
     const redacted = effectiveContent ? redactSecrets(effectiveContent) : '';
     const bounded = redacted.length > 32_000 ? `${redacted.slice(0, 32_000)}\n…(已截断)` : redacted;
+    const normPhase =
+      role === 'assistant' && (phase === 'commentary' || phase === 'final_answer')
+        ? phase
+        : undefined;
 
     // Deduplicate identical recent turn emitted by both response_item and event_msg
-    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 4); i--) {
+    for (let i = messages.length - 1; i >= Math.max(0, messages.length - 6); i--) {
       const prev = messages[i];
       if (prev.role === role && prev.text === bounded) {
         if (hasImages && (!prev.images || prev.images.length === 0)) {
           prev.images = images;
+        }
+        if (normPhase && !prev.phase) {
+          prev.phase = normPhase;
         }
         return;
       }
@@ -1772,6 +1781,7 @@ export function parseExternalTranscript(
     messages.push({
       role,
       text: bounded,
+      ...(normPhase ? { phase: normPhase } : {}),
       timestamp,
       ...(hasImages ? { images } : {}),
     });
@@ -1998,7 +2008,8 @@ export function parseExternalTranscript(
         return;
       }
       const { text, images } = extractContentParts(item.content, contextMeta, setCwd);
-      if (text || images.length > 0) pushDialogue('assistant', text, timestamp, images);
+      const itemPhase = typeof item.phase === 'string' ? item.phase.trim().toLowerCase() : undefined;
+      if (text || images.length > 0) pushDialogue('assistant', text, timestamp, images, itemPhase);
       return;
     }
 
@@ -2730,8 +2741,12 @@ export function parseExternalTranscript(
             contextMeta,
             setCwd,
           );
+          const msgPhase =
+            rawRole === 'assistant' && typeof payload.phase === 'string'
+              ? payload.phase.trim().toLowerCase()
+              : undefined;
           if (text || images.length > 0) {
-            pushDialogue(rawRole, text, ts, images);
+            pushDialogue(rawRole, text, ts, images, msgPhase);
           }
           for (const tc of toolCalls) pushToolCall(tc, ts);
           for (const tr of toolResults) attachToolResult(tr.callId, tr.outputPreview, tr.isError);

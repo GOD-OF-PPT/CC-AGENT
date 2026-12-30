@@ -7180,8 +7180,9 @@ export class McpOrchestrationService {
       disposalPolicy: disposalAction,
       disposalResult: disposalDetail,
     };
+    const receiptEventId = `uev_acc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await db.insert(hostEvents).values({
-      id: `uev_acc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      id: receiptEventId,
       hostId: sourceTask.hostId,
       seq: receiptSeq,
       sessionId: null,
@@ -7195,6 +7196,7 @@ export class McpOrchestrationService {
     });
     this.deps.hub.broadcastToClients(
       createWSFrame('host.event', {
+        id: receiptEventId,
         seq: receiptSeq,
         hostId: sourceTask.hostId,
         sessionId: null,

@@ -364,13 +364,52 @@ export function buildLazyEventDetail(row: {
   };
 }
 
+const INTERNAL_SYSTEM_USER_PROMPT_RE =
+  /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_WAKE|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|PLAN_APPROVED|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|GOAL_CONTINUE|WORKFLOW_[A-Z0-9_]+|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|人工确认回执|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>|<codex_delegation\b|>\s*\*\*主控委托任务\*\*)/i;
+
+const LEGACY_SYNTHETIC_HANDOFF_PREFIX_RE =
+  /^(?:你正在(?:断点接管|接手)(?:本地历史)?会话\s+\S+（(?:原引擎|由)\s*[^\s·）]+\s*切换至\s*[^\s·）]+|你正在断点接管原\s+\S+\s+会话（切换至\s*[^\s）]+）|以下是此前任务的结构化进度账本与交接摘要（由\s*[^\s）]+\s*切换至\s*[^\s）]+）)/;
+
+const LEGACY_SYNTHETIC_HANDOFF_FOLLOWUP_RE =
+  /(?:[请并]?直接执行用户的最新指令|请基于以上上下文直接回复用户最新消息)[：:]\s*\n+([\s\S]+)$/;
+
 /**
- * Cleans legacy ACP `session/load` pre-`ready` replay noise and guarantees exact
- * chronological turn boundaries (synthetic negative seqs) plus strictly monotonic
- * `seq ASC` ordering for every session's positive host events. Duplicate events
- * are removed by `id` and `(sessionId, seq)` before ordering, and negative-seq
- * virtual events never split a positive streaming run into separately sorted
- * fragments.
+ * Unwraps legacy synthetic cross-harness handoff user prompts; returns `null` when the
+ * prompt is purely a system handoff envelope with no real user follow-up instruction.
+ */
+export function unwrapRealUserPromptText(rawText: string | null | undefined): string | null {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) return null;
+  if (LEGACY_SYNTHETIC_HANDOFF_PREFIX_RE.test(trimmed)) {
+    const followMatch = trimmed.match(LEGACY_SYNTHETIC_HANDOFF_FOLLOWUP_RE);
+    const actual = followMatch?.[1]?.trim() || '';
+    if (!actual) return null;
+    return INTERNAL_SYSTEM_USER_PROMPT_RE.test(actual) ? null : actual;
+  }
+  if (INTERNAL_SYSTEM_USER_PROMPT_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function isInternalSystemUserPrompt(rawText: string | null | undefined): boolean {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) return false;
+  return unwrapRealUserPromptText(trimmed) === null;
+}
+
+export interface SortAndFilterTaskEventsOptions {
+  excludeSessionIds?: ReadonlySet<string>;
+  keepErrorSessionIds?: ReadonlySet<string>;
+  readySeqBySessionOverride?: ReadonlyMap<string, number>;
+}
+
+/**
+ * Cleans legacy ACP `session/load` pre-`ready` replay noise, optionally isolates side-channel
+ * sessions (e.g. read-only Supervisor sessions), removes duplicates by `id` and `(sessionId, seq)`,
+ * and guarantees exact chronological turn boundaries (synthetic negative seqs) plus strictly
+ * monotonic `seq ASC` ordering for every session's positive host events without negative-seq
+ * virtual events splitting positive streaming runs.
  */
 export function sortAndFilterTaskEvents<
   T extends {
@@ -381,11 +420,18 @@ export function sortAndFilterTaskEvents<
     payloadJson: unknown;
     createdAt: Date | string;
   },
->(rows: readonly T[], taskHarness?: string): T[] {
+>(
+  rows: readonly T[],
+  taskHarness?: string,
+  opts?: SortAndFilterTaskEventsOptions,
+): T[] {
   if (rows.length === 0) return [];
 
-  // 1. Identify earliest `status: "ready"` seq per ACP (droid / antigravity) session
-  const readySeqBySession = new Map<string, number>();
+  const excludeSessionIds = opts?.excludeSessionIds;
+  const keepErrorSessionIds = opts?.keepErrorSessionIds;
+
+  // 1. Identify earliest `status: "ready"` seq per ACP (droid / antigravity / dsh) session
+  const readySeqBySession = new Map<string, number>(opts?.readySeqBySessionOverride ?? []);
   for (const row of rows) {
     const seqNum = Number(row.seq);
     if (seqNum <= 0 || !row.sessionId || row.eventType !== 'status') continue;
@@ -402,10 +448,22 @@ export function sortAndFilterTaskEvents<
     }
   }
 
+  const hasExclusions = Boolean(excludeSessionIds && excludeSessionIds.size > 0);
   const filtered =
-    readySeqBySession.size === 0
+    readySeqBySession.size === 0 && !hasExclusions
       ? [...rows]
       : rows.filter((row) => {
+          if (hasExclusions && row.sessionId && excludeSessionIds!.has(row.sessionId)) {
+            if (row.eventType === 'error' && keepErrorSessionIds?.has(row.sessionId)) {
+              const p =
+                row.payloadJson && typeof row.payloadJson === 'object'
+                  ? (row.payloadJson as Record<string, unknown>)
+                  : null;
+              if (p?.willRetry === true || p?.will_retry === true) return false;
+              return true;
+            }
+            return false;
+          }
           const seqNum = Number(row.seq);
           if (seqNum <= 0 || !row.sessionId) return true;
           const readySeq = readySeqBySession.get(row.sessionId);
@@ -514,11 +572,47 @@ function hasAttachmentsOrChips(rec: Record<string, unknown>): boolean {
   );
 }
 
+export interface CoalesceTaskEventsOptions {
+  compactUsage?: boolean;
+  rawIdToWireIndex?: Map<string, number>;
+}
+
+function mergeTurnUsagePayloads(
+  prevPayload: Record<string, unknown>,
+  nextPayload: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...prevPayload, ...nextPayload };
+  const prevTu = isPlainRecord(prevPayload.tokenUsage) ? prevPayload.tokenUsage : null;
+  const nextTu = isPlainRecord(nextPayload.tokenUsage) ? nextPayload.tokenUsage : null;
+  if (prevTu && nextTu) {
+    const prevLast = isPlainRecord(prevTu.last) ? prevTu.last : null;
+    const nextLast = isPlainRecord(nextTu.last) ? nextTu.last : null;
+    let combinedLast: Record<string, unknown> | undefined;
+    if (prevLast && nextLast) {
+      combinedLast = { ...prevLast, ...nextLast };
+      for (const k of ['outputTokens', 'output_tokens', 'reasoningOutputTokens', 'reasoning_output_tokens'] as const) {
+        const pv = typeof prevLast[k] === 'number' && Number.isFinite(prevLast[k] as number) ? (prevLast[k] as number) : 0;
+        const nv = typeof nextLast[k] === 'number' && Number.isFinite(nextLast[k] as number) ? (nextLast[k] as number) : 0;
+        if (pv > 0 || nv > 0) {
+          combinedLast[k] = pv + nv;
+        }
+      }
+    }
+    merged.tokenUsage = {
+      ...prevTu,
+      ...nextTu,
+      ...(combinedLast ? { last: combinedLast } : {}),
+    };
+  }
+  return merged;
+}
+
 /**
  * Projects and coalesces contiguous token-by-token streaming runs (`reasoning` chunks
- * and assistant `delta: true` `message` chunks) within the same session & seq sign so
+ * and assistant `delta: true` `message` chunks) within the same session, seq sign & itemId so
  * `GET /api/tasks/:id` stays compact (KB instead of multi-MB) without altering timeline
- * semantics. Preserves `first.id` and advances `seq`/`createdAt` to the run's last event.
+ * semantics. Marks coalesced assistant runs with `coalesced: true` so the client never
+ * glues distinct message items together, and optionally folds per-step `usage` ticks per turn.
  */
 export function coalesceTaskEventsForWire<
   T extends {
@@ -531,15 +625,56 @@ export function coalesceTaskEventsForWire<
   },
 >(
   orderedEvents: readonly T[],
-  rawIdToWireIndex?: Map<string, number>,
+  optsOrMap?: CoalesceTaskEventsOptions | Map<string, number>,
 ): WireTaskEvent[] {
   const out: WireTaskEvent[] = [];
+  const rawIdToWireIndex =
+    optsOrMap instanceof Map ? optsOrMap : optsOrMap?.rawIdToWireIndex;
+  const compactUsage = optsOrMap instanceof Map ? false : Boolean(optsOrMap?.compactUsage);
+  const turnUsageIndexBySession = new Map<string, number>();
 
   for (const e of orderedEvents) {
     const seq = Number(e.seq);
     const createdAt =
       e.createdAt instanceof Date ? e.createdAt.toISOString() : String(e.createdAt);
-    const payload = projectEventPayloadForWire(e.eventType, seq, e.payloadJson);
+    const rawProjected = projectEventPayloadForWire(e.eventType, seq, e.payloadJson);
+    let payload = rawProjected;
+
+    if (
+      e.eventType === 'message' &&
+      isPlainRecord(payload) &&
+      payload.role === 'user'
+    ) {
+      turnUsageIndexBySession.clear();
+    }
+
+    if (compactUsage && e.eventType === 'usage' && isPlainRecord(payload)) {
+      const sk = e.sessionId ?? '';
+      const prevUsageIdx = turnUsageIndexBySession.get(sk);
+      if (prevUsageIdx !== undefined && out[prevUsageIdx] && isPlainRecord(out[prevUsageIdx]!.payload)) {
+        const prevUsage = out[prevUsageIdx]!;
+        prevUsage.payload = mergeTurnUsagePayloads(
+          prevUsage.payload as Record<string, unknown>,
+          payload,
+        );
+        prevUsage.seq = seq;
+        prevUsage.createdAt = createdAt;
+        rawIdToWireIndex?.set(e.id, prevUsageIdx);
+        continue;
+      }
+      turnUsageIndexBySession.set(sk, out.length);
+      out.push({
+        id: e.id,
+        seq,
+        sessionId: e.sessionId,
+        eventType: e.eventType,
+        payload,
+        createdAt,
+      });
+      rawIdToWireIndex?.set(e.id, out.length - 1);
+      continue;
+    }
+
     const prev = out[out.length - 1];
 
     const sameRunBoundary =
@@ -600,31 +735,67 @@ export function coalesceTaskEventsForWire<
       !hasAttachmentsOrChips(prev!.payload) &&
       !hasAttachmentsOrChips(payload)
     ) {
-      const prevText = typeof prev!.payload.text === 'string' ? prev!.payload.text : '';
-      const nextText = typeof payload.text === 'string' ? payload.text : '';
-      const streamStartedAt =
-        typeof prev!.payload.streamStartedAt === 'string'
-          ? prev!.payload.streamStartedAt
-          : prev!.createdAt;
-      const streamFirstTextLen =
-        typeof prev!.payload.streamFirstTextLen === 'number'
-          ? prev!.payload.streamFirstTextLen
-          : prevText.length;
-      const streamChunkCount =
-        (typeof prev!.payload.streamChunkCount === 'number'
-          ? prev!.payload.streamChunkCount
-          : 1) + 1;
-      prev!.payload = {
-        ...prev!.payload,
-        text: prevText + nextText,
-        streamStartedAt,
-        streamFirstTextLen,
-        streamChunkCount,
-      };
-      prev!.seq = seq;
-      prev!.createdAt = createdAt;
-      rawIdToWireIndex?.set(e.id, out.length - 1);
-      continue;
+      const prevItemId =
+        typeof prev!.payload.itemId === 'string' && prev!.payload.itemId.trim()
+          ? prev!.payload.itemId.trim()
+          : null;
+      const nextItemId =
+        typeof payload.itemId === 'string' && payload.itemId.trim()
+          ? payload.itemId.trim()
+          : null;
+      const prevPhase =
+        typeof prev!.payload.phase === 'string' && prev!.payload.phase.trim()
+          ? prev!.payload.phase.trim()
+          : null;
+      const nextPhase =
+        typeof payload.phase === 'string' && payload.phase.trim()
+          ? payload.phase.trim()
+          : null;
+      const itemBoundaryCompatible =
+        (!prevItemId || !nextItemId || prevItemId === nextItemId) &&
+        (!prevPhase || !nextPhase || prevPhase === nextPhase);
+
+      if (itemBoundaryCompatible) {
+        const prevText = typeof prev!.payload.text === 'string' ? prev!.payload.text : '';
+        const nextText = typeof payload.text === 'string' ? payload.text : '';
+        const streamStartedAt =
+          typeof prev!.payload.streamStartedAt === 'string'
+            ? prev!.payload.streamStartedAt
+            : prev!.createdAt;
+        const streamFirstTextLen =
+          typeof prev!.payload.streamFirstTextLen === 'number'
+            ? prev!.payload.streamFirstTextLen
+            : prevText.length;
+        const streamChunkCount =
+          (typeof prev!.payload.streamChunkCount === 'number'
+            ? prev!.payload.streamChunkCount
+            : 1) + 1;
+        const resolvedItemId = nextItemId ?? prevItemId;
+        const resolvedPhase = nextPhase ?? prevPhase;
+        prev!.payload = {
+          ...prev!.payload,
+          text: prevText + nextText,
+          coalesced: true,
+          ...(resolvedItemId ? { itemId: resolvedItemId } : {}),
+          ...(resolvedPhase ? { phase: resolvedPhase } : {}),
+          streamStartedAt,
+          streamFirstTextLen,
+          streamChunkCount,
+        };
+        prev!.seq = seq;
+        prev!.createdAt = createdAt;
+        rawIdToWireIndex?.set(e.id, out.length - 1);
+        continue;
+      }
+    }
+
+    if (
+      e.eventType === 'message' &&
+      isPlainRecord(payload) &&
+      payload.role !== 'user' &&
+      Boolean(payload.delta)
+    ) {
+      payload = { ...payload, coalesced: true };
     }
 
     out.push({

@@ -181,6 +181,91 @@ func extractJSStringArrayFirstTwo(src string, key string) (string, string) {
 	return "", ""
 }
 
+func baseFileNameShort(p string) string {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	cleaned = strings.TrimRight(cleaned, "/")
+	if idx := strings.LastIndexByte(cleaned, '/'); idx >= 0 && idx+1 < len(cleaned) {
+		return cleaned[idx+1:]
+	}
+	return cleaned
+}
+
+func humanizeShellCommandSummary(cmd string) (category, summary string) {
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" {
+		return "command", ""
+	}
+	// Strip leading `rtk proxy ` / `/opt/homebrew/bin/rtk proxy ` wrapper
+	fields := strings.Fields(trimmed)
+	if len(fields) >= 3 && strings.EqualFold(baseFileNameShort(fields[0]), "rtk") && strings.EqualFold(fields[1], "proxy") {
+		idx := strings.Index(trimmed, fields[1])
+		if idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[idx+len(fields[1]):])
+			fields = strings.Fields(trimmed)
+		}
+	}
+	firstBin := ""
+	if len(fields) > 0 {
+		firstBin = strings.ToLower(baseFileNameShort(fields[0]))
+	}
+	hasHeredoc := strings.Contains(trimmed, "<<")
+	if hasHeredoc {
+		switch {
+		case strings.HasPrefix(firstBin, "python"):
+			return "command", "执行 Python 内联脚本"
+		case firstBin == "node" || firstBin == "tsx" || firstBin == "ts-node":
+			return "command", "执行 Node.js 内联脚本"
+		case isShellBinary(firstBin):
+			if strings.Contains(trimmed, "python3 - <<") || strings.Contains(trimmed, "python - <<") {
+				return "command", "执行 Python 内联脚本"
+			}
+			if strings.Contains(trimmed, "node - <<") {
+				return "command", "执行 Node.js 内联脚本"
+			}
+		}
+	}
+	return "command", collapseSingleLineCommand(trimmed, 140)
+}
+
+func humanizeCodexJSReplScript(rawInput string) (category, summary, filePath string, ok bool) {
+	trimmed := strings.TrimSpace(rawInput)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	if strings.Contains(trimmed, "view_image") {
+		p := extractJSQuotedProp(trimmed, "path", "file_path", "filePath", "image_path")
+		if p != "" {
+			return "read", "查看图片 · " + truncateText(baseFileNameShort(p), 80), p, true
+		}
+		return "read", "查看图片", "", true
+	}
+	if strings.Contains(trimmed, "write_stdin") {
+		chars := extractJSQuotedProp(trimmed, "chars", "input")
+		if chars == "" {
+			return "wait", "等待终端命令输出", "", true
+		}
+		return "command", "向终端发送输入", "", true
+	}
+	if strings.Contains(trimmed, "ALL_TOOLS") || strings.Contains(trimmed, "tool_search") || strings.Contains(trimmed, "ToolSearch") {
+		return "search", "检索可用工具", "", true
+	}
+	if strings.Contains(trimmed, `load("write")`) || strings.Contains(trimmed, `load('write')`) || strings.Contains(trimmed, "writeFileSync") || strings.Contains(trimmed, "fs.writeFile") {
+		p := extractJSQuotedProp(trimmed, "path", "file_path", "filePath", "file")
+		if p != "" {
+			return "edit", "写入文件 · " + truncateText(baseFileNameShort(p), 80), p, true
+		}
+		return "edit", "执行 JS 文件写入脚本", "", true
+	}
+	if strings.Contains(trimmed, `load("bat")`) || strings.Contains(trimmed, `load('bat')`) || strings.Contains(trimmed, "readFileSync") || strings.Contains(trimmed, "fs.readFile") {
+		p := extractJSQuotedProp(trimmed, "path", "file_path", "filePath", "file")
+		if p != "" {
+			return "read", "读取文件 · " + truncateText(baseFileNameShort(p), 80), p, true
+		}
+		return "read", "执行 JS 文件读取脚本", "", true
+	}
+	return "", "", "", false
+}
+
 func collapseSingleLineCommand(cmd string, maxRunes int) string {
 	fields := strings.Fields(strings.ReplaceAll(cmd, "\r\n", "\n"))
 	single := strings.Join(fields, " ")
@@ -624,6 +709,15 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 	} else if cmd == "" && rawInput != "" {
 		if extractedCmd := extractJSQuotedProp(rawInput, "cmd", "command", "CommandLine"); extractedCmd != "" {
 			cmd = redact.String(extractedCmd)
+		} else if jsCat, jsSum, jsPath, jsOk := humanizeCodexJSReplScript(rawInput); jsOk {
+			category = jsCat
+			summary = jsSum
+			if jsPath != "" && filePath == "" {
+				filePath = jsPath
+			}
+			if jsCat == "wait" && !isErr {
+				output = ""
+			}
 		} else {
 			mcpMatches := jsMcpRe.FindAllStringSubmatch(rawInput, -1)
 			var primaryMcp string
@@ -656,6 +750,9 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 				}
 			} else if extractedPath := extractJSQuotedProp(rawInput, "file_path", "filePath", "path", "target_file"); extractedPath != "" && filePath == "" {
 				filePath = extractedPath
+			} else if lowToolName == "exec" || lowType == "customtoolcall" {
+				category = "command"
+				summary = "执行内置 JS 脚本"
 			}
 		}
 	}
@@ -706,15 +803,19 @@ func NormalizeCodexItem(raw json.RawMessage) (protocol.CanonicalToolEventPayload
 	}
 
 	if cmd != "" {
-		summary = collapseSingleLineCommand(cmd, 140)
-		category = "command"
-	} else if filePath != "" && category != "phase" && category != "wait" {
+		cmdCat, cmdSum := humanizeShellCommandSummary(cmd)
+		summary = cmdSum
+		category = cmdCat
+	} else if filePath != "" && category != "phase" && category != "wait" && summary == toolName {
 		summary = truncateText(filePath, 140)
 	} else if lowType == "imagegeneration" || lowType == "image_generation" {
 		summary = "生成图像产物"
 		if p := extractMapField(item, "savedPath"); p != "" {
 			filePath = p
 		}
+	} else if (lowToolName == "exec" || lowType == "customtoolcall") && strings.EqualFold(strings.TrimSpace(summary), "exec") {
+		summary = "执行内置 JS 脚本"
+		category = "command"
 	}
 
 	if category == "wait" && !isErr {

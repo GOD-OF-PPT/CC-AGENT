@@ -1068,7 +1068,10 @@ func checkSessionWorkspace(worktreePath string) error {
 		}
 	}
 	real, err := filepath.EvalSymlinks(clean)
-	if err != nil || (real != clean && !(runtime.GOOS == "windows" && strings.EqualFold(real, clean))) {
+	darwinSystemAlias := runtime.GOOS == "darwin" &&
+		(strings.HasPrefix(clean, "/var/") || strings.HasPrefix(clean, "/tmp/")) &&
+		real == "/private"+clean
+	if err != nil || (real != clean && !darwinSystemAlias && !(runtime.GOOS == "windows" && strings.EqualFold(real, clean))) {
 		return errForbiddenWorkspace
 	}
 	for dir := real; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {

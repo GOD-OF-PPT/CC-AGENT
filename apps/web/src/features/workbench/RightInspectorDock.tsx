@@ -224,6 +224,68 @@ export function formatFileRangeChip(
   };
 }
 
+export function normalizeRelativeAssetPath(baseDir: string, relAsset: string): string | null {
+  const stack = baseDir
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean);
+  const parts = relAsset.replace(/\\/g, '/').split('/');
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return stack.length > 0 ? stack.join('/') : null;
+}
+
+export function extractRelativeHtmlImagePaths(rawHtml: string, baseDir: string): string[] {
+  if (!rawHtml) return [];
+  const found = new Set<string>();
+  const imgRe = /<img\b[^>]*?\bsrc=(["'])([^"']+)\1/gi;
+  let m: RegExpExecArray | null;
+  while ((m = imgRe.exec(rawHtml)) !== null) {
+    const trimmed = (m[2] ?? '').trim();
+    if (
+      !trimmed ||
+      /^(?:https?:|data:|blob:|mailto:|javascript:|\/\/|#)/i.test(trimmed) ||
+      !/\.(?:png|jpe?g|gif|webp|svg|bmp|ico)(?:[?#].*)?$/i.test(trimmed)
+    ) {
+      continue;
+    }
+    const cleanRel = trimmed.replace(/[?#].*$/, '');
+    const normalized = normalizeRelativeAssetPath(baseDir, cleanRel);
+    if (normalized) found.add(normalized);
+  }
+  return Array.from(found).slice(0, 16);
+}
+
+export function buildSandboxedHtmlPreviewDoc(
+  rawHtml: string,
+  resolveRelativeImageUrl?: (relPath: string) => string | null,
+): string {
+  if (!rawHtml || !resolveRelativeImageUrl) return rawHtml;
+  return rawHtml.replace(
+    /(<img\b[^>]*?\bsrc=)(["'])([^"']+)\2/gi,
+    (full, prefix: string, quote: string, srcVal: string) => {
+      const trimmed = srcVal.trim();
+      if (
+        !trimmed ||
+        /^(?:https?:|data:|blob:|mailto:|javascript:|\/\/|#)/i.test(trimmed) ||
+        !/\.(?:png|jpe?g|gif|webp|svg|bmp|ico)(?:[?#].*)?$/i.test(trimmed)
+      ) {
+        return full;
+      }
+      const cleanRel = trimmed.replace(/[?#].*$/, '');
+      const resolved = resolveRelativeImageUrl(cleanRel);
+      return resolved ? `${prefix}${quote}${resolved}${quote}` : full;
+    },
+  );
+}
+
 export function inferHighlightLang(filePath: string): string {
   const clean = filePath.replace(/\\/g, '/').trim();
   const base = (clean.split('/').pop() || '').toLowerCase();
@@ -1901,6 +1963,7 @@ export function RightInspectorDock({
 
   const isMarkdownFile = Boolean(selectedFile && /\.md$/i.test(selectedFile));
   const isSvgFile = Boolean(selectedFile && /\.svg$/i.test(selectedFile));
+  const isHtmlFile = Boolean(selectedFile && /\.html?$/i.test(selectedFile));
   const isBinaryImageFile = Boolean(
     fileContent?.isBase64 &&
       (fileContent.mimeType?.startsWith('image/') ||
@@ -1912,14 +1975,79 @@ export function RightInspectorDock({
       ? `data:image/svg+xml;utf8,${encodeURIComponent(fileContent.content)}`
       : null;
 
+  const [htmlInlineImgMap, setHtmlInlineImgMap] = useState<Record<string, string>>({});
+
+  const selectedHtmlBaseDir = useMemo(() => {
+    const curSlash = (selectedFile ?? '').replace(/\\/g, '/');
+    const lastSlash = curSlash.lastIndexOf('/');
+    return lastSlash >= 0 ? curSlash.slice(0, lastSlash) : '';
+  }, [selectedFile]);
+
+  // Preload relative `<img src="...">` assets via authenticated parent `readFile` into inline `data:` URLs
+  // so `<iframe sandbox="allow-scripts">` keeps a strict opaque origin without hitting SameSite=Lax 401s.
+  useEffect(() => {
+    if (!isHtmlFile || !renderMd || !fileContent || fileContent.isBase64) {
+      setHtmlInlineImgMap({});
+      return;
+    }
+    const relPaths = extractRelativeHtmlImagePaths(fileContent.content, selectedHtmlBaseDir);
+    if (relPaths.length === 0) {
+      setHtmlInlineImgMap({});
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      relPaths.map(async (relPath) => {
+        try {
+          const fileRes =
+            target.kind === 'task'
+              ? await tasksApi.readFile(target.task.id, relPath)
+              : target.kind === 'external'
+                ? await externalApi.readFile(target.session.id, relPath)
+                : target.project
+                  ? await projectsApi.readFile(target.project.id, relPath)
+                  : null;
+          if (!fileRes) return null;
+          if (fileRes.isBase64) {
+            return [relPath, `data:${fileRes.mimeType || 'image/png'};base64,${fileRes.content}`] as const;
+          }
+          if (/\.svg$/i.test(relPath)) {
+            return [relPath, `data:image/svg+xml;utf8,${encodeURIComponent(fileRes.content)}`] as const;
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((pairs) => {
+      if (cancelled) return;
+      const next: Record<string, string> = {};
+      for (const p of pairs) {
+        if (p) next[p[0]] = p[1];
+      }
+      setHtmlInlineImgMap(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHtmlFile, renderMd, fileContent, selectedHtmlBaseDir, target]);
+
+  const htmlPreviewSrcDoc = useMemo(() => {
+    if (!isHtmlFile || !renderMd || !fileContent || fileContent.isBase64) return '';
+    return buildSandboxedHtmlPreviewDoc(fileContent.content, (relImg) => {
+      const normalized = normalizeRelativeAssetPath(selectedHtmlBaseDir, relImg);
+      return (normalized && htmlInlineImgMap[normalized]) || null;
+    });
+  }, [isHtmlFile, renderMd, fileContent, selectedHtmlBaseDir, htmlInlineImgMap]);
+
   const highlightedFileLines = useMemo<string[] | null>(() => {
     if (!fileContent || fileContent.isBase64 || isBinaryImageFile) return null;
-    if ((isMarkdownFile || isSvgFile) && renderMd) return null;
+    if ((isMarkdownFile || isSvgFile || isHtmlFile) && renderMd) return null;
     const lang = inferHighlightLang(fileContent.path);
     if (!lang) return null;
     const html = highlightCodeHtml(fileContent.content, lang);
     return html ? splitHighlightedHtmlLines(html) : null;
-  }, [fileContent, isBinaryImageFile, isMarkdownFile, isSvgFile, renderMd]);
+  }, [fileContent, isBinaryImageFile, isMarkdownFile, isSvgFile, isHtmlFile, renderMd]);
 
   const rawFileLines = useMemo(
     () => (fileContent && !fileContent.isBase64 ? (fileContent.content || '（空文件）').split('\n') : []),
@@ -2742,7 +2870,7 @@ export function RightInspectorDock({
                           {formatBytes(fileContent.size)}
                         </span>
                       )}
-                      {(isMarkdownFile || isSvgFile) && (
+                      {(isMarkdownFile || isSvgFile || isHtmlFile) && (
                         <button
                           type="button"
                           className={`cc-mini-btn v5-icon-pill-btn ${!renderMd ? 'active' : ''}`}
@@ -2776,7 +2904,7 @@ export function RightInspectorDock({
                           </button>
                         </>
                       )}
-                      {fileContent && !isBinaryImageFile && !(isMarkdownFile && renderMd) && !(isSvgFile && renderMd) && (
+                      {fileContent && !isBinaryImageFile && !((isMarkdownFile || isSvgFile || isHtmlFile) && renderMd) && (
                         <button
                           type="button"
                           className={`cc-mini-btn ${codeWrap ? 'active' : ''}`}
@@ -2878,6 +3006,14 @@ export function RightInspectorDock({
                               {fileContent.mimeType || (isSvgFile ? 'image/svg+xml' : 'image')} · {formatBytes(fileContent.size)}（点击放大）
                             </div>
                           </div>
+                        ) : isHtmlFile && renderMd && !fileContent.isBase64 ? (
+                          <iframe
+                            className="cc-html-preview-frame"
+                            sandbox="allow-scripts"
+                            referrerPolicy="no-referrer"
+                            srcDoc={htmlPreviewSrcDoc}
+                            title={selectedFile ?? 'HTML 设计稿预览'}
+                          />
                         ) : isMarkdownFile && renderMd ? (
                           <div style={{ padding: '12px 14px' }}>
                             <MarkdownContent

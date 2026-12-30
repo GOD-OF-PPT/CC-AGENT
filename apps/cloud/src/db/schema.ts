@@ -119,6 +119,12 @@ export const hostEvents = pgTable(
     index('idx_host_events_session_type_seq').on(table.sessionId, table.eventType, table.seq),
     index('idx_host_events_task_id').on(table.taskId),
     index('idx_host_events_task_created_seq').on(table.taskId, table.createdAt, table.seq),
+    index('idx_host_events_task_type_created_seq').on(
+      table.taskId,
+      table.eventType,
+      table.createdAt,
+      table.seq,
+    ),
   ],
 );
 

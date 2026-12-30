@@ -919,6 +919,7 @@ type claudeSession struct {
 	reloadOnNextTurn bool
 	streamedText     bool
 	streamedThinking bool
+	msgGen           int
 	inTurn           bool
 	interrupted      bool
 	closed           bool
@@ -1246,6 +1247,7 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 		}
 		var ev struct {
 			Type  string `json:"type"`
+			Index int    `json:"index"`
 			Delta struct {
 				Type     string `json:"type"`
 				Text     string `json:"text"`
@@ -1260,6 +1262,7 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 			s.mu.Lock()
 			s.streamedText = false
 			s.streamedThinking = false
+			s.msgGen++
 			s.mu.Unlock()
 		case "content_block_delta":
 			if s.cb.Emit == nil {
@@ -1270,11 +1273,13 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 				if ev.Delta.Text != "" {
 					s.mu.Lock()
 					s.streamedText = true
+					gen := s.msgGen
 					s.mu.Unlock()
 					s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
-						"role":  "assistant",
-						"delta": true,
-						"text":  redact.String(ev.Delta.Text),
+						"role":   "assistant",
+						"delta":  true,
+						"itemId": fmt.Sprintf("cl_m%d_b%d", gen, ev.Index),
+						"text":   redact.String(ev.Delta.Text),
 					})
 				}
 			case "thinking_delta":
@@ -1302,7 +1307,11 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 			} `json:"content"`
 		}
 		if json.Unmarshal(env.Message, &parsed) == nil && s.cb.Emit != nil {
-			for _, block := range parsed.Content {
+			s.mu.Lock()
+			s.msgGen++
+			gen := s.msgGen
+			s.mu.Unlock()
+			for idx, block := range parsed.Content {
 				switch block.Type {
 				case "text":
 					if block.Text != "" {
@@ -1315,8 +1324,9 @@ func (s *claudeSession) handleLine(msg rpc.RawMessage) {
 						}
 						if !skip {
 							s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
-								"role": "assistant",
-								"text": redact.String(block.Text),
+								"role":   "assistant",
+								"itemId": fmt.Sprintf("cl_a%d_b%d", gen, idx),
+								"text":   redact.String(block.Text),
 							})
 						}
 					}

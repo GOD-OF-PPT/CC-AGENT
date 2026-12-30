@@ -122,7 +122,7 @@ const DEFAULT_CHUNK_READ_BYTES = 1536 * 1024;
 const OLD_HOST_MAX_READ_BYTES = 2 * 1024 * 1024;
 const TRANSCRIPT_CACHE_MAX_ENTRIES = 32;
 const TRANSCRIPT_CACHE_TTL_MS = 5 * 60 * 1000;
-const MAX_EMPTY_CHUNK_HOPS = 8;
+const MAX_EMPTY_CHUNK_HOPS = 32;
 const CACHED_OFFLINE_MESSAGE_CAP = 60;
 const POLL_SCHEDULER_TICK_MS = 15_000;
 const ACTIVE_HOST_POLL_INTERVAL_MS = 15_000;
@@ -1130,12 +1130,6 @@ export class ExternalSessionService {
     const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, task.hostId)).limit(1);
     if (!hostRow) return 0;
 
-    const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
-      maxBytes: 262_144,
-      skipSidecar: true,
-    }).catch(() => null);
-    if (!readRes || readRes.parsed.messages.length === 0) return 0;
-
     const existingEvents = await this.db
       .select({
         eventType: hostEvents.eventType,
@@ -1172,7 +1166,43 @@ export class ExternalSessionService {
       }
     }
 
-    const toInsert = readRes.parsed.messages.filter((m) => {
+    // Adaptive backward chunk read: if a single local Codex Desktop turn wrote >512KiB of tool output,
+    // hop backwards up to 4 chunks so the user's opening prompt at the start of that turn is never cut off.
+    const collectedMessages: ExternalPreviewMessage[] = [];
+    let curEndOffset: number | undefined;
+    const supportsRange = this.hub.hasHostCapability(task.hostId, 'external.read_range');
+    for (let hop = 0; hop < 4; hop++) {
+      const readRes = await this.readExternalTranscript(ext, hostRow, undefined, {
+        ...(curEndOffset !== undefined && curEndOffset > 0 ? { endOffset: curEndOffset } : {}),
+        maxBytes: hop === 0 ? 524_288 : DEFAULT_CHUNK_READ_BYTES,
+        skipSidecar: true,
+      }).catch(() => null);
+      if (!readRes) break;
+      if (readRes.parsed.messages.length > 0) {
+        const dedupOlder = readRes.parsed.messages.filter(
+          (cand) => !collectedMessages.some((ex) => messagesRoughlyMatch(cand, ex)),
+        );
+        collectedMessages.unshift(...dedupOlder);
+      }
+      const earliestMs = readRes.parsed.messages.reduce<number | null>((acc, m) => {
+        const ms = m.timestamp ? Date.parse(m.timestamp) : Number.NaN;
+        if (!Number.isFinite(ms)) return acc;
+        return acc === null || ms < acc ? ms : acc;
+      }, null);
+      if (
+        !supportsRange ||
+        !readRes.hasMoreBefore ||
+        readRes.startOffset <= 0 ||
+        (lastKnownMs > 0 && earliestMs !== null && earliestMs <= lastKnownMs)
+      ) {
+        break;
+      }
+      if (curEndOffset !== undefined && readRes.startOffset >= curEndOffset) break;
+      curEndOffset = readRes.startOffset;
+    }
+    if (collectedMessages.length === 0) return 0;
+
+    const toInsert = collectedMessages.filter((m) => {
       if ((m.role !== 'user' && m.role !== 'assistant') || !m.text?.trim()) return false;
       const mMs = m.timestamp ? Date.parse(m.timestamp) : Number.NaN;
       if (!Number.isFinite(mMs)) return false;
@@ -1197,6 +1227,7 @@ export class ExternalSessionService {
         payloadJson: {
           role: m.role,
           text: m.text,
+          ...(m.phase ? { phase: m.phase } : {}),
           syncedFromLocal: true,
         },
         createdAt,
@@ -3088,7 +3119,11 @@ export class ExternalSessionService {
         return chunk;
       }
       if (chunk.startOffset >= curEndOffset) {
-        break;
+        const stepBack = Math.max(65_536, opts?.maxBytes ?? DEFAULT_CHUNK_READ_BYTES);
+        const forcedNext = Math.max(0, curEndOffset - stepBack);
+        if (forcedNext >= curEndOffset) break;
+        curEndOffset = forcedNext;
+        continue;
       }
       curEndOffset = chunk.startOffset;
     }

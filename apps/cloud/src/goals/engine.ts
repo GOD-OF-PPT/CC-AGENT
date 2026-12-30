@@ -111,6 +111,7 @@ export class GoalEngine {
   private readonly activeEvaluations = new Set<string>();
   private readonly activeVerifications = new Set<string>();
   private readonly pendingTimers = new Map<string, NodeJS.Timeout>();
+  private readonly pendingReevaluations = new Map<string, TaskTurnSettledInfo>();
   private sweepTimer: NodeJS.Timeout | null = null;
   private stopped = false;
 
@@ -154,6 +155,7 @@ export class GoalEngine {
       clearTimeout(timer);
     }
     this.pendingTimers.clear();
+    this.pendingReevaluations.clear();
   }
 
   private scheduleTurnEvaluation(info: TaskTurnSettledInfo): void {
@@ -365,6 +367,7 @@ export class GoalEngine {
         .catch(() => {});
       this.deps.hub.broadcastToClients(
         createWSFrame('host.event', {
+          id: evId,
           seq: virtualSeq,
           hostId: task.hostId,
           taskId: task.id,
@@ -887,7 +890,10 @@ export class GoalEngine {
     manualCommand?: string,
   ): Promise<{ goal: TaskGoalContract; result: GoalVerifyResult } | undefined> {
     if (this.stopped) return;
-    if (this.activeEvaluations.has(info.taskId) || this.activeVerifications.has(info.taskId)) return;
+    if (this.activeEvaluations.has(info.taskId) || this.activeVerifications.has(info.taskId)) {
+      this.pendingReevaluations.set(info.taskId, info);
+      return;
+    }
     this.activeEvaluations.add(info.taskId);
 
     try {
@@ -1459,6 +1465,13 @@ export class GoalEngine {
       }
     } finally {
       this.activeEvaluations.delete(info.taskId);
+      const pendingNext = this.pendingReevaluations.get(info.taskId);
+      if (pendingNext) {
+        this.pendingReevaluations.delete(info.taskId);
+        if (!this.stopped) {
+          this.scheduleTurnEvaluation(pendingNext);
+        }
+      }
     }
   }
 }

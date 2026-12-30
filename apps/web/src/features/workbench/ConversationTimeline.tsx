@@ -456,8 +456,10 @@ const STANDARD_ROLE_LABELS: Record<string, string> = {
 export function buildTimelineBlocks(params: {
   importedHistory?: ExternalPreviewMessage[];
   liveEvents?: TaskDetailResponse['events'];
+  eventGaps?: TaskDetailResponse['eventGaps'];
   sessions?: TaskDetailResponse['sessions'];
   activeTaskRole?: string | null;
+  isRunning?: boolean;
   channelNameById?: ReadonlyMap<string, string>;
   approvals?: TaskDetailResponse['approvals'];
   switches?: TaskDetailResponse['switches'];
@@ -509,6 +511,22 @@ export function buildTimelineBlocks(params: {
   const exactUsageTokensByUserId = new Map<string, number>();
   const streamDecodeByUserId = new Map<string, { decodeTokens: number; decodeMs: number }>();
   const sessionById = new Map((params.sessions ?? []).map((s) => [s.id, s]));
+  const explicitPhaseByBlockId = new Set<string>();
+  const streamMetaByBlockId = new Map<
+    string,
+    { sessionId: string | null; itemId: string | null; phase: string | null; coalesced: boolean }
+  >();
+
+  const isolateSupervisor = (params.activeTaskRole ?? null) !== 'supervisor';
+  const supervisorSessions = (params.sessions ?? []).filter((s) => s.role === 'supervisor');
+  const excludedSupervisorSessionIds = isolateSupervisor
+    ? new Set(supervisorSessions.map((s) => s.id))
+    : new Set<string>();
+  const latestSupervisorSession = supervisorSessions[supervisorSessions.length - 1];
+  const keepFailedSupervisorSessionId =
+    isolateSupervisor && latestSupervisorSession && latestSupervisorSession.status === 'failed'
+      ? latestSupervisorSession.id
+      : null;
 
   const appendExternal = (msgs: ExternalPreviewMessage[], prefix: string) => {
     const extToolIndexByCallId = new Map<string, number>();
@@ -719,13 +737,22 @@ export function buildTimelineBlocks(params: {
         }
       }
       const isDelegated = Boolean(delegated) || /^\s*>\s*\*\*主控委托任务\*\*/.test(finalText);
+      const extPhase =
+        m.role !== 'user' && (m.phase === 'commentary' || m.phase === 'final_answer')
+          ? m.phase
+          : undefined;
+      const extBlockId = `${prefix}-m-${stableKey}`;
+      if (extPhase) {
+        explicitPhaseByBlockId.add(extBlockId);
+      }
       raw.push({
         type: 'message',
-        id: `${prefix}-m-${stableKey}`,
+        id: extBlockId,
         role: m.role === 'user' ? 'user' : 'assistant',
         text: finalText,
         timestamp: m.timestamp,
         harness: m.role === 'assistant' ? params.harness : undefined,
+        ...(extPhase ? { phase: extPhase } : {}),
         isDelegated,
         images: m.images,
       });
@@ -745,12 +772,47 @@ export function buildTimelineBlocks(params: {
 
   if (params.liveEvents && params.liveEvents.length > 0) {
     const orderedEvents = sortEventsChronologically(params.liveEvents);
+    const gapByBeforeEventId = new Map(
+      (params.eventGaps ?? []).map((g) => [g.beforeEventId, g]),
+    );
+    const emittedGapIds = new Set<string>();
     const toolIndexByCallId = new Map<string, number>();
     const structuredIndexByCallId = new Map<string, number>();
     let currentTurnUserId = '__pre_user__';
 
     for (const ev of orderedEvents) {
+      const pendingGap = gapByBeforeEventId.get(ev.id);
+      if (pendingGap && !emittedGapIds.has(pendingGap.id)) {
+        emittedGapIds.add(pendingGap.id);
+        raw.push({
+          type: 'divider',
+          id: pendingGap.id,
+          label: '此处省略了中间历史消息',
+          gapKey: pendingGap.id,
+          canLoadGap: true,
+          timestamp: ev.createdAt,
+        });
+      }
       const p = (ev.payload ?? {}) as Record<string, unknown>;
+      if (ev.sessionId && excludedSupervisorSessionIds.has(ev.sessionId)) {
+        const keepFailedErr =
+          ev.eventType === 'error' &&
+          ev.sessionId === keepFailedSupervisorSessionId &&
+          p.willRetry !== true &&
+          p.will_retry !== true;
+        if (!keepFailedErr) {
+          continue;
+        }
+      }
+      if (
+        isolateSupervisor &&
+        ev.eventType === 'message' &&
+        p.role === 'user' &&
+        typeof p.text === 'string' &&
+        isSupervisorWakeText(p.text)
+      ) {
+        continue;
+      }
       if (ev.eventType === 'message') {
         const role = p.role === 'user' ? 'user' : 'assistant';
         if (role === 'user') {
@@ -807,18 +869,50 @@ export function buildTimelineBlocks(params: {
           p.crossSession && typeof p.crossSession === 'object'
             ? (p.crossSession as CrossSessionEventMeta)
             : undefined;
+        const explicitPhase =
+          role === 'assistant' && (p.phase === 'commentary' || p.phase === 'final_answer')
+            ? p.phase
+            : undefined;
+        const nextItemId =
+          typeof p.itemId === 'string' && p.itemId.trim() ? p.itemId.trim() : null;
+        const nextPhase = explicitPhase ?? null;
+        const isCoalescedWire = p.coalesced === true;
+        const evSessionId = ev.sessionId ?? null;
         const last = raw[raw.length - 1];
-        if (
+        const lastMeta =
+          last && last.type === 'message' ? streamMetaByBlockId.get(last.id) : undefined;
+        const canMergeLiveDelta =
           role === 'assistant' &&
-          p.delta &&
-          last &&
-          last.type === 'message' &&
-          last.role === 'assistant' &&
-          !crossMeta
-        ) {
+          Boolean(p.delta) &&
+          !isCoalescedWire &&
+          Boolean(last && last.type === 'message' && last.role === 'assistant' && !last.crossSession) &&
+          !crossMeta &&
+          Boolean(lastMeta && !lastMeta.coalesced) &&
+          lastMeta!.sessionId === evSessionId &&
+          (!lastMeta!.itemId || !nextItemId || lastMeta!.itemId === nextItemId) &&
+          (!lastMeta!.phase || !nextPhase || lastMeta!.phase === nextPhase);
+
+        if (canMergeLiveDelta && last && last.type === 'message') {
           last.text += text;
           if (ev.createdAt) last.timestamp = ev.createdAt;
+          if (explicitPhase && !last.phase) {
+            last.phase = explicitPhase;
+            explicitPhaseByBlockId.add(last.id);
+          }
+          if (lastMeta) {
+            if (nextItemId && !lastMeta.itemId) lastMeta.itemId = nextItemId;
+            if (nextPhase && !lastMeta.phase) lastMeta.phase = nextPhase;
+          }
         } else {
+          if (explicitPhase) {
+            explicitPhaseByBlockId.add(ev.id);
+          }
+          streamMetaByBlockId.set(ev.id, {
+            sessionId: evSessionId,
+            itemId: nextItemId,
+            phase: nextPhase,
+            coalesced: isCoalescedWire,
+          });
           raw.push({
             type: 'message',
             id: ev.id,
@@ -827,6 +921,7 @@ export function buildTimelineBlocks(params: {
             timestamp: ev.createdAt,
             harness: role === 'assistant' ? params.harness : undefined,
             model: role === 'assistant' ? params.model : undefined,
+            ...(explicitPhase ? { phase: explicitPhase } : {}),
             isSteer: role === 'user' ? Boolean(p.steer) : undefined,
             ...(crossMeta ? { crossSession: crossMeta } : {}),
             chips: role === 'user' && Array.isArray(p.chips) ? (p.chips as ComposerChipItem[]) : undefined,
@@ -1322,23 +1417,49 @@ export function buildTimelineBlocks(params: {
       return `${formatTpsNumber(rate)} tok/s`;
     };
 
-    if (assistantMsgs.length === 1) {
-      const only = assistantMsgs[0]!;
-      only.phase = 'final_answer';
-      const dur = formatDurationBetween(turnUserMsg?.timestamp, only.timestamp);
-      if (dur) only.turnDuration = dur;
-      const tpsStr = computeSliceTurnTps(only);
-      if (tpsStr) only.turnTps = tpsStr;
-    } else if (assistantMsgs.length > 1) {
-      for (let ai = 0; ai < assistantMsgs.length - 1; ai++) {
-        assistantMsgs[ai]!.phase = 'commentary';
-      }
+    if (assistantMsgs.length > 0) {
+      const isActiveRunningTurn = Boolean(params.isRunning) && turnEnd === dedupedRaw.length;
       const lastAsst = assistantMsgs[assistantMsgs.length - 1]!;
-      lastAsst.phase = 'final_answer';
-      const dur = formatDurationBetween(turnUserMsg?.timestamp, lastAsst.timestamp);
-      if (dur) lastAsst.turnDuration = dur;
-      const tpsStr = computeSliceTurnTps(lastAsst);
-      if (tpsStr) lastAsst.turnTps = tpsStr;
+      const lastAsstSliceIdx = slice.lastIndexOf(lastAsst);
+      const hasTrailingErrorOrInterrupt =
+        lastAsstSliceIdx >= 0 &&
+        slice.slice(lastAsstSliceIdx + 1).some(
+          (e) =>
+            e.type === 'error' ||
+            (e.type === 'divider' && e.id.startsWith('host-int-')),
+        );
+      const hasTrailingToolsWhileRunning =
+        isActiveRunningTurn &&
+        lastAsstSliceIdx >= 0 &&
+        slice.slice(lastAsstSliceIdx + 1).some((e) => e.type === 'tool_raw');
+
+      for (let ai = 0; ai < assistantMsgs.length; ai++) {
+        const msg = assistantMsgs[ai]!;
+        if (explicitPhaseByBlockId.has(msg.id) && msg.phase) {
+          continue;
+        }
+        if (ai < assistantMsgs.length - 1) {
+          msg.phase = 'commentary';
+        } else if (hasTrailingErrorOrInterrupt || hasTrailingToolsWhileRunning) {
+          msg.phase = 'commentary';
+        } else {
+          msg.phase = 'final_answer';
+        }
+      }
+
+      let finalDeliverable: Extract<TimelineBlock, { type: 'message' }> | null = null;
+      for (let ai = assistantMsgs.length - 1; ai >= 0; ai--) {
+        if (assistantMsgs[ai]!.phase === 'final_answer') {
+          finalDeliverable = assistantMsgs[ai]!;
+          break;
+        }
+      }
+      if (finalDeliverable) {
+        const dur = formatDurationBetween(turnUserMsg?.timestamp, finalDeliverable.timestamp);
+        if (dur) finalDeliverable.turnDuration = dur;
+        const tpsStr = computeSliceTurnTps(finalDeliverable);
+        if (tpsStr) finalDeliverable.turnTps = tpsStr;
+      }
     }
 
     for (const asst of assistantMsgs) {
@@ -1410,10 +1531,41 @@ export function filterTimelineBlocks(
 ): TimelineBlock[] {
   if (mode === 'showAll') return blocks;
 
+  // In `hideAll` (精简视图), determine which user turns already have a `final_answer`
+  // so intermediate `commentary` blurbs fold away cleanly while active turns with only
+  // commentary stay visible until a final answer arrives.
+  const turnFinalAnswerIds = new Set<string>();
+  if (mode === 'hideAll') {
+    let ts = 0;
+    while (ts < blocks.length) {
+      let te = ts + 1;
+      while (te < blocks.length) {
+        const nb = blocks[te]!;
+        if (nb.type === 'message' && nb.role === 'user') break;
+        te++;
+      }
+      const turnSlice = blocks.slice(ts, te);
+      const hasFinal = turnSlice.some(
+        (x) => x.type === 'message' && x.role === 'assistant' && x.phase === 'final_answer',
+      );
+      if (hasFinal) {
+        for (const x of turnSlice) {
+          if (x.type === 'message' && x.role === 'assistant' && x.phase === 'commentary') {
+            turnFinalAnswerIds.add(x.id);
+          }
+        }
+      }
+      ts = te;
+    }
+  }
+
   const out: TimelineBlock[] = [];
   for (const b of blocks) {
     if (b.type === 'message') {
       if (mode === 'zen' && b.role === 'assistant' && b.phase === 'commentary') {
+        continue;
+      }
+      if (mode === 'hideAll' && turnFinalAnswerIds.has(b.id)) {
         continue;
       }
       out.push(b);
@@ -1539,7 +1691,8 @@ function ToolStepRow({
     Boolean(meta?.command) ||
     (meta?.category !== 'wait' && meta?.category !== 'collab' && /^[\x20-\x7E…]+$/.test(summary));
   const detailSeq = meta?.detailEventSeq ?? item.eventSeq;
-  const needsLazyFetch = Boolean(isExpanded && meta?.outputOmitted && taskId && detailSeq !== undefined && !lazyDetail);
+  // Never auto-fetch 256 KiB lazy tool outputs on `forceExpand` (Cmd+F); only fetch on explicit user click (`expanded`)
+  const needsLazyFetch = Boolean(expanded && meta?.outputOmitted && taskId && detailSeq !== undefined && !lazyDetail);
 
   // Lazy-fetch full tool output on expand with a 200ms delayed spinner (no flicker)
   useEffect(() => {
@@ -1569,9 +1722,9 @@ function ToolStepRow({
     };
   }, [needsLazyFetch, taskId, detailSeq, lazyRetrySeq]);
 
-  // Subscribe to 100ms-coalesced side-channel stdout/stderr while expanded & running (capped at 256 KiB tail)
+  // Subscribe to 100ms-coalesced side-channel stdout/stderr while explicitly expanded & running (capped at 256 KiB tail)
   useEffect(() => {
-    if (!isExpanded || !isRunning || !ws || !taskId || !meta?.callId) return;
+    if (!expanded || !isRunning || !ws || !taskId || !meta?.callId) return;
     const MAX_LIVE_CHARS = 256 * 1024;
     const unsub = ws.subscribeCommandOutput(taskId, meta.callId, (delta) => {
       if (!delta.chunk) return;
@@ -2015,7 +2168,6 @@ function SemanticToolGroup({
               isRunning={isRunning}
               onOpenFilePath={onOpenFilePath}
               onToggleExpand={onToggleExpand}
-              forceExpand={forceExpand}
             />
           ))}
         </div>
@@ -2472,7 +2624,6 @@ function WorkSpanGroup({
               isRunning={isRunning}
               onOpenFilePath={onOpenFilePath}
               onToggleExpand={onToggleExpand}
-              forceExpand={forceExpand}
             />
           ))}
           {unit.resolvedApprovals.map((apBlock) => (
@@ -2666,6 +2817,158 @@ function summarizeGoalContinue(text: string): string {
   return firstLine.replace(/^\[GOAL_CONTINUE[^\]]*\]\s*/i, '').trim() || '目标模式自动续跑';
 }
 
+export function classifySystemFoldedUserBlock(
+  text: string,
+): { tagLabel: string; summary: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (isGoalContinueText(trimmed) || /^\s*\[GOAL_MODE_CONTRACT\b/i.test(trimmed)) {
+    return {
+      tagLabel: '🎯 目标自治续跑',
+      summary: summarizeGoalContinue(trimmed),
+    };
+  }
+  if (isSupervisorWakeText(trimmed)) {
+    return {
+      tagLabel: '督导巡检唤醒',
+      summary: summarizeSupervisorWake(trimmed),
+    };
+  }
+  if (/^\s*\[SUBTASK_(?:EVENT|RESULT)\]/i.test(trimmed)) {
+    const titles = Array.from(trimmed.matchAll(/\btitle="([^"]+)"/g)).map((m) => m[1]!.trim());
+    const statusMatch = trimmed.match(/\bstatus=([a-z0-9_-]+)/i);
+    const statusLabel = statusMatch?.[1] === 'failed' ? '执行失败' : '已完成';
+    if (titles.length > 1) {
+      return {
+        tagLabel: '子任务完工回执',
+        summary: `${titles.length} 个子任务状态更新（${titles[0]} 等）`,
+      };
+    }
+    if (titles.length === 1) {
+      return {
+        tagLabel: '子任务完工回执',
+        summary: `「${titles[0]}」${statusLabel}`,
+      };
+    }
+    const cleanFirst = trimmed
+      .replace(/^\s*\[SUBTASK_(?:EVENT|RESULT)\]\s*/i, '')
+      .split(/\r?\n/)[0]
+      ?.trim();
+    return {
+      tagLabel: '子任务完工回执',
+      summary: cleanFirst ? (cleanFirst.length > 72 ? `${cleanFirst.slice(0, 72)}…` : cleanFirst) : '子任务状态已回传',
+    };
+  }
+  if (/^\s*\[PLAN_APPROVED\]/i.test(trimmed)) {
+    const line = trimmed.replace(/^\s*\[PLAN_APPROVED\]\s*/i, '').split(/\r?\n/)[0]?.trim();
+    return {
+      tagLabel: '执行计划已确认',
+      summary: line ? (line.length > 72 ? `${line.slice(0, 72)}…` : line) : '已确认计划并派发子任务',
+    };
+  }
+  if (/^\s*\[SUPERVISOR_REQUEST_CHANGES\]/i.test(trimmed)) {
+    const line = trimmed.replace(/^\s*\[SUPERVISOR_REQUEST_CHANGES\]\s*/i, '').split(/\r?\n/).find((l) => l.trim())?.trim();
+    return {
+      tagLabel: '督导纠偏建议',
+      summary: line ? (line.length > 72 ? `${line.slice(0, 72)}…` : line) : '查看督导纠偏详情',
+    };
+  }
+  if (
+    /^\s*(?:\[(?:TEAM_ORCHESTRATOR|WORKFLOW_[A-Z0-9_]+|系统自动续接|云端|人工确认回执)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>)/i.test(
+      trimmed,
+    )
+  ) {
+    const line = trimmed
+      .replace(/^\s*(?:\[[^\]]+\]|【[^】]+】|<SYSTEM_MESSAGE>)\s*/i, '')
+      .split(/\r?\n/)
+      .find((l) => l.trim())
+      ?.trim();
+    return {
+      tagLabel: '系统自动调度',
+      summary: line ? (line.length > 72 ? `${line.slice(0, 72)}…` : line) : '系统后台触发指令',
+    };
+  }
+  return null;
+}
+
+const CROSS_SESSION_ENVELOPE_HEAD_RE =
+  /^\[(?:CROSS_SESSION_MESSAGE|ACCEPTANCE_REQUEST|ACCEPTANCE_CHANGES_REQUESTED|ACCEPTANCE_APPROVED_AND_DISPOSED)\b[^\]]*\]\s*$/i;
+
+export function hasCrossSessionEnvelopeHeader(rawText: string): boolean {
+  const firstLine = (rawText ?? '').trimStart().split(/\r?\n/, 1)[0]?.trim() ?? '';
+  return CROSS_SESSION_ENVELOPE_HEAD_RE.test(firstLine);
+}
+
+export function unwrapCrossSessionDisplayBody(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return '';
+  const lines = trimmed.split(/\r?\n/);
+  let idx = 0;
+  if (CROSS_SESSION_ENVELOPE_HEAD_RE.test(lines[0]!.trim())) {
+    idx++;
+    while (idx < lines.length) {
+      const ln = lines[idx]!.trim();
+      if (
+        ln.startsWith('- **发件会话**:') ||
+        ln.startsWith('- **发件分支 / 目录**:') ||
+        ln.startsWith('- **发件会话当前变更**:') ||
+        ln.startsWith('- **回信方式**:')
+      ) {
+        idx++;
+        continue;
+      }
+      if (ln === '') {
+        idx++;
+        break;
+      }
+      break;
+    }
+  }
+  let rest = lines.slice(idx).join('\n').trim();
+  // Strip verbose MCP acceptance protocol instructions appended to `[ACCEPTANCE_REQUEST]` & `[ACCEPTANCE_CHANGES_REQUESTED]`
+  const sopIdx = rest.indexOf('## 你的验收与处置操作规程');
+  if (sopIdx > 0) {
+    rest = rest.slice(0, sopIdx).trim();
+  }
+  rest = rest
+    .replace(
+      /\n+请逐项修复上述问题并在本地运行测试验证。修复完成并结束本回合后[\s\S]*?request_task_acceptance[\s\S]*$/,
+      '',
+    )
+    .trim();
+  return rest || trimmed;
+}
+
+export function extractEmbeddedCodexImageTags(rawText: string): {
+  cleanText: string;
+  imagePaths: string[];
+} {
+  if (!rawText || !/<image\b/i.test(rawText)) {
+    return { cleanText: rawText, imagePaths: [] };
+  }
+  const imagePaths: string[] = [];
+  const seen = new Set<string>();
+  const withExtracted = rawText.replace(
+    /<image\b([^>]*)>[\s\S]*?<\/image>|<image\b([^>]*)\/?>/gi,
+    (_full, attrs1?: string, attrs2?: string) => {
+      const attrs = attrs1 ?? attrs2 ?? '';
+      const pathMatch = attrs.match(/\bpath=(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+      const p = (pathMatch?.[1] ?? pathMatch?.[2] ?? pathMatch?.[3] ?? '').trim();
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        imagePaths.push(p);
+      }
+      return ' ';
+    },
+  );
+  const cleanText = withExtracted
+    .replace(/<\/image>/gi, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { cleanText, imagePaths };
+}
+
 function summarizeSupervisorWake(text: string): string {
   const noteMatch = text.match(/\bnote="([^"]+)"/);
   if (noteMatch?.[1]) return noteMatch[1];
@@ -2750,6 +3053,63 @@ function DelegatedUserBlock({
   );
 }
 
+function CollapsibleCommentaryBody({
+  blockId,
+  text,
+  forceExpand,
+  onOpenFilePath,
+  onZoomImage,
+  resolveLocalImageUrl,
+  onRunCommandInTerminal,
+  onToggleExpand,
+}: {
+  blockId: string;
+  text: string;
+  forceExpand: boolean;
+  onOpenFilePath: (filePath: string, line?: number) => void;
+  onZoomImage: (src: string, alt?: string, filePath?: string) => void;
+  resolveLocalImageUrl?: (filePath: string) => string | null;
+  onRunCommandInTerminal?: (command: string) => void;
+  onToggleExpand?: () => void;
+}) {
+  const lineCount = text.split('\n').length;
+  const shouldFold = text.length > 260 || lineCount > 4;
+  const [expanded, setExpanded] = useState(false);
+  const isCollapsed = shouldFold && !expanded && !forceExpand;
+
+  return (
+    <div className="v3-commentary-body-wrap">
+      <div
+        data-msg-body={blockId}
+        className={isCollapsed ? 'v3-commentary-collapsed' : undefined}
+      >
+        <MarkdownContent
+          text={text}
+          onOpenFilePath={onOpenFilePath}
+          onZoomImage={onZoomImage}
+          resolveLocalImageUrl={resolveLocalImageUrl}
+          onRunCommandInTerminal={onRunCommandInTerminal}
+        />
+      </div>
+      {shouldFold && !forceExpand && (
+        <div className="v3-commentary-fold-bar">
+          <button
+            type="button"
+            className="cc-mini-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleExpand?.();
+              setExpanded((v) => !v);
+            }}
+          >
+            {expanded ? '收起过程说明' : '展开过程说明'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CollapsibleUserBody({
   blockId,
   text,
@@ -2815,6 +3175,7 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
 
 export interface ConversationTimelineProps {
   blocks: TimelineBlock[];
+  turnIndex?: TaskDetailResponse['turnIndex'];
   viewMode: TimelineViewMode;
   threadKey?: string;
   positions?: Map<string, TimelinePosition>;
@@ -2968,6 +3329,7 @@ function CrossSessionBanner({
 
 export function ConversationTimeline({
   blocks,
+  turnIndex,
   viewMode,
   threadKey = 'default',
   positions,
@@ -3394,30 +3756,75 @@ export function ConversationTimeline({
   );
 
   const railItems = useMemo<MessageRailItem[]>(() => {
-    const list: MessageRailItem[] = [];
+    const isInternalUserText = (txt: string): boolean =>
+      isSupervisorWakeText(txt) ||
+      isGoalContinueText(txt) ||
+      /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|PLAN_APPROVED|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|WORKFLOW_[A-Z0-9_]+|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|人工确认回执|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>|<codex_delegation\b|>\s*\*\*主控委托任务\*\*)/i.test(
+        txt,
+      );
+
+    const loadedReplyByUserId = new Map<string, string | undefined>();
+    const loadedUserIds = new Set<string>();
+    const visibleRealUsers: Array<{
+      id: string;
+      preview: string;
+      replyPreview?: string;
+      timeLabel?: string;
+    }> = [];
+
     for (let i = 0; i < visibleBlocks.length; i++) {
       const b = visibleBlocks[i]!;
       if (b.type === 'message' && b.role === 'user') {
+        if (b.isDelegated || b.crossSession || isInternalUserText(b.text)) {
+          continue;
+        }
         let replyPreview: string | undefined;
         for (let j = i + 1; j < visibleBlocks.length; j++) {
           const nb = visibleBlocks[j]!;
-          if (nb.type === 'message' && nb.role === 'user') break;
+          if (nb.type === 'message' && nb.role === 'user' && !nb.isDelegated && !nb.crossSession && !isInternalUserText(nb.text)) {
+            break;
+          }
           if (nb.type === 'message' && nb.role === 'assistant' && nb.text.trim()) {
             replyPreview = stripMarkdownForPreview(nb.text).slice(0, 120);
           }
         }
+        loadedUserIds.add(b.id);
+        loadedReplyByUserId.set(b.id, replyPreview);
         const dayTime = formatDayAwareTime(b.timestamp);
-        list.push({
+        visibleRealUsers.push({
           id: b.id,
           preview: stripMarkdownForPreview(b.text) || '（附件消息）',
           replyPreview,
           timeLabel: dayTime?.short,
-          index: list.length,
         });
       }
     }
-    return list;
-  }, [visibleBlocks]);
+
+    if (turnIndex && turnIndex.length > 0) {
+      return turnIndex.map((t, idx) => {
+        const importedDomId = t.id.startsWith('hist-m-') ? t.id : `hist-m-${t.id}`;
+        const domId = t.source === 'imported' ? importedDomId : t.id;
+        const isLoaded = loadedUserIds.has(domId) || loadedUserIds.has(t.id);
+        const dayTime = formatDayAwareTime(t.timestamp);
+        return {
+          id: domId,
+          preview: stripMarkdownForPreview(t.preview || t.text) || '（附件消息）',
+          replyPreview: loadedReplyByUserId.get(domId) ?? loadedReplyByUserId.get(t.id),
+          timeLabel: dayTime?.short,
+          index: idx,
+          turnNumber: t.turnNumber,
+          isLoaded,
+        };
+      });
+    }
+
+    return visibleRealUsers.map((u, idx) => ({
+      ...u,
+      index: idx,
+      turnNumber: idx + 1,
+      isLoaded: true,
+    }));
+  }, [visibleBlocks, turnIndex]);
 
   const { latestReasoningText, lastUserMessageTs } = useMemo(() => {
     let lastReasoning: string | null = null;
@@ -3487,6 +3894,8 @@ export function ConversationTimeline({
         onOpenChange={setFindOpen}
         containerRef={innerRef}
         contentVersion={visibleBlocks.length}
+        taskId={taskId}
+        onJumpToServerHit={handleJumpInternal}
         canLoadEarlier={hasMoreHistory && Boolean(onLoadMoreHistory)}
         onLoadEarlier={() => void triggerLoadMore('button')}
         loadingEarlier={loadingMoreHistory}
@@ -3930,10 +4339,11 @@ export function ConversationTimeline({
               const dayTime = formatDayAwareTime(block.timestamp);
 
               if (block.role === 'user') {
-                const isWake = isSupervisorWakeText(block.text);
-                const isGoalCont = isGoalContinueText(block.text);
+                const systemFold = !block.crossSession
+                  ? classifySystemFoldedUserBlock(block.text)
+                  : null;
                 if (
-                  (block.isDelegated || isWake || isGoalCont) &&
+                  (block.isDelegated || systemFold !== null) &&
                   !block.crossSession &&
                   !block.chips?.length &&
                   !block.images?.length &&
@@ -3943,14 +4353,8 @@ export function ConversationTimeline({
                     <DelegatedUserBlock
                       blockId={block.id}
                       text={block.text}
-                      tagLabel={isGoalCont ? '🎯 目标自治续跑' : isWake ? '督导巡检唤醒' : '主控委托任务'}
-                      customSummary={
-                        isGoalCont
-                          ? summarizeGoalContinue(block.text)
-                          : isWake
-                            ? summarizeSupervisorWake(block.text)
-                            : undefined
-                      }
+                      tagLabel={systemFold?.tagLabel ?? '主控委托任务'}
+                      customSummary={systemFold?.summary}
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
@@ -3960,6 +4364,23 @@ export function ConversationTimeline({
                     />
                   );
                 }
+
+                const { cleanText: cleanedUserText, imagePaths: embeddedImgPaths } =
+                  extractEmbeddedCodexImageTags(block.text);
+                const displayUserText =
+                  block.crossSession || hasCrossSessionEnvelopeHeader(cleanedUserText)
+                    ? unwrapCrossSessionDisplayBody(cleanedUserText)
+                    : cleanedUserText;
+                const hasExplicitImages =
+                  (Array.isArray(block.images) && block.images.length > 0) ||
+                  (Array.isArray(block.attachments) && block.attachments.some((a) => Boolean(a.dataUrl)));
+                const resolvedEmbeddedImages = !hasExplicitImages
+                  ? embeddedImgPaths.map((p) => ({
+                      filePath: p,
+                      url: resolveLocalImageUrl ? resolveLocalImageUrl(p) : null,
+                      name: p.replace(/\\/g, '/').split('/').pop() || p,
+                    }))
+                  : [];
 
                 const userActionsRevealed = tappedActionBlockId === block.id;
                 return (
@@ -4076,10 +4497,10 @@ export function ConversationTimeline({
                       })}
                     </div>
                   )}
-                  {block.text && (
+                  {displayUserText && (
                     <CollapsibleUserBody
                       blockId={block.id}
-                      text={block.text}
+                      text={displayUserText}
                       forceExpand={findOpen}
                       onOpenFilePath={onOpenFilePath}
                       onZoomImage={onZoomImage}
@@ -4087,6 +4508,42 @@ export function ConversationTimeline({
                       onRunCommandInTerminal={onRunCommandInTerminal}
                       onToggleExpand={detachFollow}
                     />
+                  )}
+                  {resolvedEmbeddedImages.length > 0 && (
+                    <div className="cc-msg-images">
+                      {resolvedEmbeddedImages.map((em, ei) => {
+                        const imgKey = `${block.id}:emimg:${ei}`;
+                        return em.url && !brokenImgKeys[imgKey] ? (
+                          <button
+                            key={ei}
+                            type="button"
+                            className="cc-msg-img-card"
+                            onClick={() => onZoomImage(em.url!, em.name, em.filePath)}
+                            title={`点击放大查看：${em.name}`}
+                          >
+                            <img
+                              src={em.url}
+                              alt={em.name}
+                              onError={() =>
+                                setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))
+                              }
+                            />
+                            <span className="cc-msg-img-name mono">{em.name}</span>
+                          </button>
+                        ) : (
+                          <button
+                            key={ei}
+                            type="button"
+                            className="v3-msg-chip clickable mono"
+                            title={`查看图片文件：${em.filePath}`}
+                            onClick={() => onOpenFilePath(em.filePath)}
+                          >
+                            <PaperclipIcon size={12} />
+                            <span>{em.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
                     <div className="cc-msg-images">
@@ -4197,6 +4654,10 @@ export function ConversationTimeline({
               const isCommentary = block.phase === 'commentary';
               const isStreamingTail = isRunning && block.id === latestAssistantBlockId;
               const assistantActionsRevealed = tappedActionBlockId === block.id;
+              const displayAssistantText =
+                block.text && (block.crossSession || hasCrossSessionEnvelopeHeader(block.text))
+                  ? unwrapCrossSessionDisplayBody(block.text)
+                  : block.text;
 
               return (
                 <article
@@ -4218,7 +4679,7 @@ export function ConversationTimeline({
                       {block.model && <span className="mono">{block.model}</span>}
                     </div>
                   )}
-                  {block.text && (
+                  {displayAssistantText && (
                     <>
                       {!isCommentary && (
                         <div className="v3-msg-assistant-head">
@@ -4226,15 +4687,28 @@ export function ConversationTimeline({
                           {block.model && <span className="v3-msg-model">{block.model}</span>}
                         </div>
                       )}
-                      <div data-msg-body={block.id}>
-                        <MarkdownContent
-                          text={block.text}
+                      {isCommentary ? (
+                        <CollapsibleCommentaryBody
+                          blockId={block.id}
+                          text={displayAssistantText}
+                          forceExpand={findOpen}
                           onOpenFilePath={onOpenFilePath}
                           onZoomImage={onZoomImage}
                           resolveLocalImageUrl={resolveLocalImageUrl}
                           onRunCommandInTerminal={onRunCommandInTerminal}
+                          onToggleExpand={detachFollow}
                         />
-                      </div>
+                      ) : (
+                        <div data-msg-body={block.id}>
+                          <MarkdownContent
+                            text={displayAssistantText}
+                            onOpenFilePath={onOpenFilePath}
+                            onZoomImage={onZoomImage}
+                            resolveLocalImageUrl={resolveLocalImageUrl}
+                            onRunCommandInTerminal={onRunCommandInTerminal}
+                          />
+                        </div>
+                      )}
                     </>
                   )}
                   {Array.isArray(block.images) && block.images.length > 0 && (
@@ -4293,7 +4767,8 @@ export function ConversationTimeline({
 
               const slotRole =
                 block.type === 'message' && block.role === 'user'
-                  ? (block.isDelegated || isSupervisorWakeText(block.text) || isGoalContinueText(block.text)) &&
+                  ? (block.isDelegated ||
+                      (!block.crossSession && classifySystemFoldedUserBlock(block.text) !== null)) &&
                     !block.chips?.length &&
                     !block.images?.length &&
                     !block.attachments?.length

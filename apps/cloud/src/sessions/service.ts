@@ -80,7 +80,7 @@ import {
   type TeamService,
 } from '../teams/routes.js';
 import type { AppDb } from '../db/index.js';
-import { sliceUtf8Bytes } from './wireProjection.js';
+import { isInternalSystemUserPrompt, sliceUtf8Bytes } from './wireProjection.js';
 import {
   approvals,
   artifacts,
@@ -3279,8 +3279,9 @@ export class SessionService {
     payload: Record<string, unknown>,
   ): Promise<void> {
     const virtualSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
+    const evId = `sev_${crypto.randomUUID().replace(/-/g, '')}`;
     await this.db.insert(hostEvents).values({
-      id: `sev_${crypto.randomUUID().replace(/-/g, '')}`,
+      id: evId,
       hostId,
       seq: virtualSeq,
       sessionId,
@@ -3290,6 +3291,7 @@ export class SessionService {
     });
     this.hub.broadcastToClients(
       createWSFrame('host.event', {
+        id: evId,
         seq: virtualSeq,
         hostId,
         sessionId,
@@ -6602,8 +6604,9 @@ export class SessionService {
       action: opts.action,
       text: boundaryText,
     };
+    const evId = `cev_${crypto.randomUUID().replace(/-/g, '')}`;
     await this.db.insert(hostEvents).values({
-      id: `cev_${crypto.randomUUID().replace(/-/g, '')}`,
+      id: evId,
       hostId: task.hostId,
       seq: virtualSeq,
       sessionId: sessionId ?? null,
@@ -6613,6 +6616,7 @@ export class SessionService {
     });
     this.hub.broadcastToClients(
       createWSFrame('host.event', {
+        id: evId,
         seq: virtualSeq,
         hostId: task.hostId,
         sessionId: sessionId ?? undefined,
@@ -6647,27 +6651,91 @@ export class SessionService {
     taskService: TaskService,
     opts: {
       fromEventId?: string;
+      fromSeq?: number;
       title?: string;
       actor: string;
       ip?: string;
       userAgent?: string;
     },
   ): Promise<TaskRow> {
-    const allEvents = await this.db
-      .select()
-      .from(hostEvents)
-      .where(eq(hostEvents.taskId, task.id))
-      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+    const [taskSessions, rawAllEvents] = await Promise.all([
+      this.db.select().from(sessions).where(eq(sessions.taskId, task.id)),
+      this.db
+        .select()
+        .from(hostEvents)
+        .where(eq(hostEvents.taskId, task.id))
+        .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq)),
+    ]);
+
+    const supervisorSessionIds =
+      task.role === 'supervisor'
+        ? new Set<string>()
+        : new Set(taskSessions.filter((s) => s.role === 'supervisor').map((s) => s.id));
+    const allEvents =
+      supervisorSessionIds.size > 0
+        ? rawAllEvents.filter((e) => !e.sessionId || !supervisorSessionIds.has(e.sessionId))
+        : rawAllEvents;
+
+    const rawImported =
+      task.sourceRefJson &&
+      typeof task.sourceRefJson === 'object' &&
+      Array.isArray((task.sourceRefJson as Record<string, unknown>).importedMessages)
+        ? ((task.sourceRefJson as Record<string, unknown>).importedMessages as Array<{
+            id?: string;
+            role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
+            text: string;
+            timestamp?: string;
+          }>)
+        : [];
 
     let slice = allEvents;
+    let importedSlice = rawImported;
+
     if (opts.fromEventId) {
-      const startIdx = allEvents.findIndex((e) => e.id === opts.fromEventId);
-      if (startIdx >= 0) {
+      const requestedId = opts.fromEventId.trim();
+      const wsSeqMatch = requestedId.match(/^ws_(-?\d+)(?:_.*)?$/);
+      const targetSeq =
+        typeof opts.fromSeq === 'number' && Number.isFinite(opts.fromSeq)
+          ? opts.fromSeq
+          : wsSeqMatch
+            ? Number(wsSeqMatch[1])
+            : undefined;
+
+      if (requestedId.startsWith('hist-m-') && rawImported.length > 0) {
+        const impKey = requestedId.slice('hist-m-'.length);
+        const impIdx = rawImported.findIndex(
+          (m, idx) => (m.id && m.id.trim() === impKey) || String(idx) === impKey,
+        );
+        if (impIdx < 0) {
+          throw new Error('未找到目标历史分叉消息锚点，请先加载该段历史后重试');
+        }
+        let impEnd = impIdx + 1;
+        while (impEnd < rawImported.length) {
+          const m = rawImported[impEnd];
+          if (m?.role === 'user' && !isInternalSystemUserPrompt(m.text)) {
+            break;
+          }
+          impEnd++;
+        }
+        importedSlice = rawImported.slice(0, impEnd);
+        slice = [];
+      } else {
+        let startIdx = allEvents.findIndex((e) => e.id === requestedId);
+        if (startIdx < 0 && targetSeq !== undefined) {
+          startIdx = allEvents.findIndex((e) => Number(e.seq) === targetSeq);
+        }
+        if (startIdx < 0) {
+          throw new Error('未找到目标分叉消息锚点，请刷新当前会话后重试');
+        }
         let endIdx = startIdx + 1;
         while (endIdx < allEvents.length) {
           const ev = allEvents[endIdx];
           const p = (ev.payloadJson ?? {}) as Record<string, unknown>;
-          if (ev.eventType === 'message' && p.role === 'user') {
+          if (
+            ev.eventType === 'message' &&
+            p.role === 'user' &&
+            !isInternalSystemUserPrompt(typeof p.text === 'string' ? p.text : '')
+          ) {
             break;
           }
           endIdx++;
@@ -6677,11 +6745,14 @@ export class SessionService {
     }
 
     const lastSliceEvent = slice[slice.length - 1];
+    const lastImportedMsg = slice.length === 0 ? importedSlice[importedSlice.length - 1] : undefined;
     const cutoffMs = lastSliceEvent
       ? lastSliceEvent.createdAt instanceof Date
         ? lastSliceEvent.createdAt.getTime()
         : Date.parse(String(lastSliceEvent.createdAt))
-      : Number.POSITIVE_INFINITY;
+      : lastImportedMsg?.timestamp
+        ? Date.parse(lastImportedMsg.timestamp)
+        : Number.POSITIVE_INFINITY;
 
     const allCheckpoints = await this.db
       .select()
@@ -6694,18 +6765,23 @@ export class SessionService {
     });
 
     const baseBranch = matchedCheckpoint?.refName || task.branchName || task.baseBranch || 'main';
+    const importedHandoffEvents =
+      importedSlice.length > 0 ? convertImportedMessagesToHandoffEvents(importedSlice) : [];
     const handoff = buildDynamicPortableHandoff({
       task,
       fromHarness: task.harness,
       toHarness: task.harness,
-      events: slice.map((e) => ({
-        id: e.id,
-        seq: Number(e.seq),
-        sessionId: e.sessionId,
-        eventType: e.eventType,
-        payloadJson: e.payloadJson,
-        createdAt: e.createdAt,
-      })),
+      events: [
+        ...importedHandoffEvents,
+        ...slice.map((e) => ({
+          id: e.id,
+          seq: Number(e.seq),
+          sessionId: e.sessionId,
+          eventType: e.eventType,
+          payloadJson: e.payloadJson,
+          createdAt: e.createdAt,
+        })),
+      ],
       priorSessions: [],
       diffFiles: [],
       reason: 'Fork',
@@ -7199,8 +7275,9 @@ export class SessionService {
       ...(extra?.crossSession ? { crossSession: extra.crossSession } : {}),
     };
 
+    const evId = `uev_${crypto.randomUUID().replace(/-/g, '')}`;
     await this.db.insert(hostEvents).values({
-      id: `uev_${crypto.randomUUID().replace(/-/g, '')}`,
+      id: evId,
       hostId,
       seq: virtualSeq,
       sessionId,
@@ -7210,6 +7287,7 @@ export class SessionService {
     });
     this.hub.broadcastToClients(
       createWSFrame('host.event', {
+        id: evId,
         seq: virtualSeq,
         hostId,
         sessionId,
@@ -7229,8 +7307,9 @@ export class SessionService {
   ): Promise<void> {
     const virtualSeq = -Date.now() * 1000 - (Math.floor(Math.random() * 899) + 100);
     const payload = { message };
+    const evId = `eev_${crypto.randomUUID().replace(/-/g, '')}`;
     await this.db.insert(hostEvents).values({
-      id: `eev_${crypto.randomUUID().replace(/-/g, '')}`,
+      id: evId,
       hostId,
       seq: virtualSeq,
       sessionId,
@@ -7240,6 +7319,7 @@ export class SessionService {
     });
     this.hub.broadcastToClients(
       createWSFrame('host.event', {
+        id: evId,
         seq: virtualSeq,
         hostId,
         sessionId,

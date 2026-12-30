@@ -1061,6 +1061,7 @@ export class HostHub {
         payloadJson: sanitizePgValue(env.payload ?? {}),
       };
       let insertedEventId: string | null = null;
+      let persistedEventId: string | null = null;
       if (!omitTelemetry) {
         let collision = false;
         try {
@@ -1071,16 +1072,27 @@ export class HostHub {
             .returning({ id: hostEvents.id });
           if (inserted.length === 1) {
             insertedEventId = inserted[0]!.id;
+            persistedEventId = insertedEventId;
           } else {
             // Event was already persisted on an earlier attempt whose listener or watermark write failed.
-            const [prior] = await this.db.select({
+            const [priorRow] = await this.db.select({
+              id: hostEvents.id,
               sessionId: hostEvents.sessionId, taskId: hostEvents.taskId,
               eventType: hostEvents.eventType, payloadJson: hostEvents.payloadJson,
             }).from(hostEvents).where(and(eq(hostEvents.hostId, hostId), eq(hostEvents.seq, seq))).limit(1);
+            const prior = priorRow
+              ? {
+                  sessionId: priorRow.sessionId,
+                  taskId: priorRow.taskId,
+                  eventType: priorRow.eventType,
+                  payloadJson: priorRow.payloadJson,
+                }
+              : undefined;
             if (!isDeepStrictEqual(prior, values)) {
               collision = true;
               throw new Error('Host replay sequence collision');
             }
+            persistedEventId = priorRow?.id ?? null;
           }
         } catch (err) {
           console.error(
@@ -1144,14 +1156,18 @@ export class HostHub {
         this.sendCloudAck(ws, newAck);
       }
       if (!omitTelemetry) {
-        this.broadcastHostEventToClients(frame, env);
+        this.broadcastHostEventToClients(frame, env, persistedEventId ?? undefined);
       }
       pending.delete(seq);
       next = pending.get(newAck + 1);
     }
   }
 
-  private broadcastHostEventToClients(frame: WSFrame, fullEnv: SequencedEventEnvelope): void {
+  private broadcastHostEventToClients(
+    frame: WSFrame,
+    fullEnv: SequencedEventEnvelope,
+    persistedEventId?: string,
+  ): void {
     if (
       (fullEnv.payload as Record<string, unknown> | null | undefined)?.__suppressWireBroadcast ===
       true
@@ -1160,7 +1176,15 @@ export class HostHub {
     }
 
     const slimPayload = projectEventPayloadForWire(fullEnv.eventType, fullEnv.seq, fullEnv.payload);
-    this.broadcastToClients({ ...frame, seq: fullEnv.seq, payload: { ...fullEnv, payload: slimPayload } });
+    this.broadcastToClients({
+      ...frame,
+      seq: fullEnv.seq,
+      payload: {
+        ...fullEnv,
+        ...(persistedEventId ? { id: persistedEventId } : {}),
+        payload: slimPayload,
+      },
+    });
   }
 
   private async handleClientMessage(client: ClientConnection, raw: string): Promise<void> {

@@ -135,7 +135,13 @@ import {
 import { ModelTpsBadge } from './composer/ModelTpsBadge';
 import { PreparedHandoffBanner, StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
 import { formatPromptWithChips } from './composer/composerFormat';
-import { getHistoryForThread } from './composer/promptHistory';
+import { getHistoryForThread, hydrateThreadPromptHistory } from './composer/promptHistory';
+import {
+  buildTurnDirectoryEntries,
+  SupervisorInspectionSheet,
+  TurnDirectorySheet,
+  type TurnDirectoryEntry,
+} from './timeline/TurnDirectorySheet';
 import { extractLatestContextUsage } from './composer/ContextUsageRing';
 import { findPrecedingCheckpoint } from './timeline/MessageActions';
 import type { DockedQuestionDescriptor } from './composer/DockedQuestionTray';
@@ -554,7 +560,11 @@ interface WorkbenchPageProps {
     items: ThreadQueueItem[],
     queueRevision: number | null,
   ) => void;
-  onPrependTaskHistory?: (taskId: string, page: TaskHistoryPageResponse) => void;
+  onPrependTaskHistory?: (
+    taskId: string,
+    page: TaskHistoryPageResponse,
+    meta?: { fillGapId?: string },
+  ) => void;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
   onTakeoverExternal: (
     ext: ExternalSessionItem,
@@ -1927,16 +1937,110 @@ export function WorkbenchPage({
     [resolveLocalImageUrl, handleOpenFileInInspector],
   );
 
-  const handleJumpToBlock = useCallback((blockId: string) => {
+  const [turnDirectoryOpen, setTurnDirectoryOpen] = useState(false);
+  const [supervisorSheetOpen, setSupervisorSheetOpen] = useState(false);
+  const [jumpingTurnId, setJumpingTurnId] = useState<string | null>(null);
+
+  const flashTimelineBlockElement = useCallback((blockId: string): boolean => {
     const root = timelineScrollRef.current;
-    if (!root) return;
-    const selector = `[data-block-id="${typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(blockId) : blockId}"]`;
-    const target = root.querySelector<HTMLElement>(selector);
-    if (!target) return;
+    if (!root) return false;
+    const esc = (v: string) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(v) : v;
+    const target =
+      root.querySelector<HTMLElement>(`[data-block-id="${esc(blockId)}"]`) ??
+      root.querySelector<HTMLElement>(`[data-block-id="${esc(`hist-m-${blockId}`)}"]`);
+    if (!target) return false;
     target.scrollIntoView({ block: 'center', behavior: 'smooth' });
     target.classList.add('v3-block-flash');
     window.setTimeout(() => target.classList.remove('v3-block-flash'), 1800);
+    return true;
   }, []);
+
+  const handleJumpToBlock = useCallback(
+    (blockId: string) => {
+      if (flashTimelineBlockElement(blockId)) {
+        setTurnDirectoryOpen(false);
+        return;
+      }
+      if (!activeTask || selection.kind !== 'task') return;
+      const taskId = activeTask.id;
+      const matchedTurn = matchedDetail?.turnIndex?.find(
+        (t) => t.id === blockId || `hist-m-${t.id}` === blockId,
+      );
+      if (blockId.startsWith('hist-m-') || matchedTurn?.source === 'imported') {
+        setJumpingTurnId(blockId);
+        void (async () => {
+          try {
+            let cursor = matchedDetail?.eventsPagination?.nextCursor ?? null;
+            let hasMore = Boolean(matchedDetail?.eventsPagination?.hasMore);
+            for (let hop = 0; hop < 8 && hasMore && cursor; hop++) {
+              const page = await tasksApi.history(taskId, {
+                before: cursor,
+                limit: 120,
+                minTurns: 6,
+              });
+              onPrependTaskHistory?.(taskId, page);
+              if (page.kind === 'imported' && page.messages.length > 0) {
+                setOlderTaskImportedByTaskId((prev) => ({
+                  ...prev,
+                  [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
+                }));
+              }
+              hasMore = Boolean(page.hasMore && page.nextCursor && page.nextCursor !== cursor);
+              cursor = hasMore ? page.nextCursor : null;
+              await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+              if (flashTimelineBlockElement(blockId)) break;
+            }
+            window.requestAnimationFrame(() => {
+              flashTimelineBlockElement(blockId);
+            });
+            setTurnDirectoryOpen(false);
+          } catch (err) {
+            showTransientNotice(formatUiError(err, '加载该轮历史消息失败'));
+          } finally {
+            setJumpingTurnId(null);
+          }
+        })();
+        return;
+      }
+
+      const rawEventId = blockId.startsWith('ev:') ? blockId.slice(3) : blockId;
+      setJumpingTurnId(blockId);
+      void (async () => {
+        try {
+          const page = await tasksApi.history(taskId, {
+            anchor: `ev:${rawEventId}`,
+            limit: 80,
+            minTurns: 4,
+          });
+          onPrependTaskHistory?.(taskId, page);
+          const resolvedId =
+            page.kind === 'events' && page.anchorEventId ? page.anchorEventId : rawEventId;
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              if (!flashTimelineBlockElement(resolvedId)) {
+                flashTimelineBlockElement(blockId);
+              }
+            });
+          });
+          setTurnDirectoryOpen(false);
+        } catch (err) {
+          showTransientNotice(formatUiError(err, '按需加载并跳转该轮对话失败'));
+        } finally {
+          setJumpingTurnId(null);
+        }
+      })();
+    },
+    [
+      activeTask,
+      selection.kind,
+      matchedDetail?.turnIndex,
+      matchedDetail?.eventsPagination,
+      onPrependTaskHistory,
+      flashTimelineBlockElement,
+      showTransientNotice,
+    ],
+  );
 
   const handleZoomImage = useCallback((src: string, alt?: string, filePath?: string) => {
     setLightbox({ src, alt, filePath, loadError: false });
@@ -3402,8 +3506,12 @@ export function WorkbenchPage({
     setTaskLoadingMore(true);
     setTaskHistoryError(null);
     try {
-      // One user load operation performs exactly one bounded history page request.
-      const response = await tasksApi.history(taskId, { before: cursor, limit: 80 });
+      // One user load operation performs exactly one bounded history page request (guaranteeing >= 4 user turns).
+      const response = await tasksApi.history(taskId, {
+        before: cursor,
+        limit: 120,
+        minTurns: 4,
+      });
       if (taskHistoryReqSeqRef.current !== reqSeq) return false;
       const count = response.kind === 'events' ? response.events.length : response.messages.length;
       const hasMore = Boolean(response.hasMore && response.nextCursor && response.nextCursor !== cursor && count);
@@ -3443,6 +3551,39 @@ export function WorkbenchPage({
     }
   }, [activeTask, matchedDetail?.eventsPagination, onPrependTaskHistory, timelineMode]);
 
+  const handleLoadTaskHistoryGap = useCallback(
+    async (gapId: string): Promise<boolean> => {
+      if (!activeTask) return false;
+      const gap = matchedDetail?.eventGaps?.find((g) => g.id === gapId);
+      if (!gap) return false;
+      const taskId = activeTask.id;
+      const reqSeq = ++taskHistoryReqSeqRef.current;
+      setTaskLoadingMore(true);
+      setTaskHistoryError(null);
+      try {
+        const response = await tasksApi.history(taskId, {
+          before: gap.cursor,
+          after: `ev:${gap.afterEventId}`,
+          limit: 160,
+          minTurns: 6,
+        });
+        if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+        onPrependTaskHistory?.(taskId, response, { fillGapId: gap.id });
+        return response.kind === 'events' ? response.events.length > 0 : response.messages.length > 0;
+      } catch (err) {
+        if (taskHistoryReqSeqRef.current === reqSeq) {
+          setTaskHistoryError(formatUiError(err, '补齐中间历史消息失败'));
+        }
+        return false;
+      } finally {
+        if (taskHistoryReqSeqRef.current === reqSeq) {
+          setTaskLoadingMore(false);
+        }
+      }
+    },
+    [activeTask, matchedDetail?.eventGaps, onPrependTaskHistory],
+  );
+
   const channelNameById = useMemo(
     () => new Map(modelChannels.map((c) => [c.id, c.name])),
     [modelChannels],
@@ -3458,8 +3599,10 @@ export function WorkbenchPage({
     const blocks = buildTimelineBlocks({
       importedHistory,
       liveEvents,
+      eventGaps: matchedDetail?.eventGaps,
       sessions: matchedDetail?.sessions ?? [],
       activeTaskRole: activeTask.role ?? null,
+      isRunning: activeTask.status === 'running',
       channelNameById,
       approvals: matchedDetail?.approvals ?? [],
       switches: matchedDetail?.switches ?? [],
@@ -3580,6 +3723,48 @@ export function WorkbenchPage({
       return blocks;
     });
   }, [selectedExternal, extHistory]);
+
+  // Hydrate Composer prompt history from full server turnIndex (or external preview turns)
+  useEffect(() => {
+    if (composerMode === 'task' && activeTask && matchedDetail?.turnIndex) {
+      hydrateThreadPromptHistory(`task:${activeTask.id}`, matchedDetail.turnIndex);
+    } else if (composerMode === 'external' && selectedExternal) {
+      const extTurns = externalTimelineBlocks
+        .filter(
+          (b): b is Extract<TimelineBlock, { type: 'message' }> =>
+            b.type === 'message' &&
+            b.role === 'user' &&
+            !isInternalSystemUserBlock(b) &&
+            Boolean(b.text.trim()),
+        )
+        .map((b) => ({ text: b.text, timestamp: b.timestamp ?? '' }));
+      if (extTurns.length > 0) {
+        hydrateThreadPromptHistory(`ext:${selectedExternal.id}`, extTurns);
+      }
+    }
+  }, [composerMode, activeTask, matchedDetail?.turnIndex, selectedExternal, externalTimelineBlocks]);
+
+  const turnDirectoryEntries = useMemo<TurnDirectoryEntry[]>(() => {
+    const activeBlocks = composerMode === 'task' ? taskTimelineBlocks : composerMode === 'external' ? externalTimelineBlocks : [];
+    const loadedUserIds = new Set<string>();
+    const fallbackUsers: Array<{ id: string; text: string; timestamp?: string }> = [];
+    for (const b of activeBlocks) {
+      if (b.type === 'message' && b.role === 'user' && !isInternalSystemUserBlock(b)) {
+        loadedUserIds.add(b.id);
+        fallbackUsers.push({ id: b.id, text: b.text, timestamp: b.timestamp });
+      }
+    }
+    return buildTurnDirectoryEntries({
+      turnIndex: composerMode === 'task' ? matchedDetail?.turnIndex : undefined,
+      loadedUserBlockIds: loadedUserIds,
+      fallbackUserBlocks: fallbackUsers,
+    });
+  }, [composerMode, taskTimelineBlocks, externalTimelineBlocks, matchedDetail?.turnIndex]);
+
+  const supervisorWakeCount =
+    composerMode === 'task' && activeTask?.role !== 'supervisor'
+      ? (matchedDetail?.supervisorSummary?.wakeCount ?? 0)
+      : 0;
 
   const [dismissedQuestionKeys, setDismissedQuestionKeys] = useState<Record<string, true>>({});
   const [dockedQuestionFocusSignal, setDockedQuestionFocusSignal] = useState(0);
@@ -5276,6 +5461,34 @@ export function WorkbenchPage({
                     <span>{checkpoints.length}</span>
                   </button>
                 )}
+                {turnDirectoryEntries.length > 0 && (
+                  <button
+                    type="button"
+                    className={`v4-header-ghost-btn mono ${turnDirectoryOpen ? 'is-active' : ''}`}
+                    data-tip={`提问历史目录（共 ${turnDirectoryEntries.length} 轮，点击一键跳转或复用提问）`}
+                    aria-label={`打开提问历史目录（共 ${turnDirectoryEntries.length} 轮）`}
+                    onClick={() => setTurnDirectoryOpen(true)}
+                  >
+                    <ClockIcon size={12} />
+                    <span>{centerWidthBand === 'tight' ? turnDirectoryEntries.length : `提问 ${turnDirectoryEntries.length}`}</span>
+                  </button>
+                )}
+                {supervisorWakeCount > 0 && (
+                  <button
+                    type="button"
+                    className={`v4-header-ghost-btn mono ${supervisorSheetOpen ? 'is-active' : ''}`}
+                    data-tip={`查看已从主对话流剥离的独立督导巡检记录（${supervisorWakeCount} 次）`}
+                    aria-label={`查看独立督导巡检记录（${supervisorWakeCount} 次）`}
+                    onClick={() => setSupervisorSheetOpen(true)}
+                  >
+                    <ShieldIcon size={12} />
+                    {centerWidthBand === 'normal' ? (
+                      <span>督导 {supervisorWakeCount}</span>
+                    ) : (
+                      <span>{supervisorWakeCount}</span>
+                    )}
+                  </button>
+                )}
                 {activeTask.watchdogEnabled && (
                   <button
                     type="button"
@@ -5797,6 +6010,7 @@ export function WorkbenchPage({
             <div className="v3-timeline-area" data-workspace-area="timeline">
               <ConversationTimeline
                 blocks={taskTimelineBlocks}
+                turnIndex={matchedDetail?.turnIndex}
                 viewMode={timelineMode}
                 threadKey={threadDraftKey}
                 positions={readingPositions.current}
@@ -5815,6 +6029,7 @@ export function WorkbenchPage({
                 historyTruncatedByHost={Boolean(matchedDetail?.eventsPagination?.historyTruncatedByHost)}
                 hasLoadedOlderHistory={(taskLoadedOlderByTaskId[activeTask.id] ?? 0) > 0}
                 onLoadMoreHistory={handleLoadMoreTaskHistory}
+                onLoadHistoryGap={handleLoadTaskHistoryGap}
                 ws={ws}
                 emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
                 onDecideApproval={onDecideApproval}
@@ -6018,6 +6233,18 @@ export function WorkbenchPage({
                     />
                   </div>
                   <div className="cc-session-bar-right">
+                    {turnDirectoryEntries.length > 0 && (
+                      <button
+                        type="button"
+                        className={`v4-header-ghost-btn mono ${turnDirectoryOpen ? 'is-active' : ''}`}
+                        data-tip={`提问历史目录（共 ${turnDirectoryEntries.length} 轮，点击跳转或复用提问）`}
+                        aria-label={`打开提问历史目录（共 ${turnDirectoryEntries.length} 轮）`}
+                        onClick={() => setTurnDirectoryOpen(true)}
+                      >
+                        <ClockIcon size={12} />
+                        <span>{centerWidthBand === 'tight' ? turnDirectoryEntries.length : `提问 ${turnDirectoryEntries.length}`}</span>
+                      </button>
+                    )}
                     {renderTimelineFilterBar()}
                     {renderDockSegTrigger()}
                     <button
@@ -7255,6 +7482,44 @@ export function WorkbenchPage({
                 </button>
               )}
 
+              {turnDirectoryEntries.length > 0 && (
+                <button
+                  type="button"
+                  className="cc-mobile-watchdog-bar"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    setTurnDirectoryOpen(true);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <ClockIcon size={15} />
+                    <span>提问历史目录</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    共 {turnDirectoryEntries.length} 轮 →
+                  </span>
+                </button>
+              )}
+
+              {supervisorWakeCount > 0 && (
+                <button
+                  type="button"
+                  className="cc-mobile-watchdog-bar"
+                  onClick={() => {
+                    setMobileSessionSheetOpen(false);
+                    setSupervisorSheetOpen(true);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <ShieldIcon size={15} />
+                    <span>独立督导巡检记录</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 11.5 }}>
+                    {supervisorWakeCount} 次 →
+                  </span>
+                </button>
+              )}
+
               {/* 2x4 Control-Center Icon Grid */}
               {activeSessionItem?.isResident && <ResidentLifecycleHint />}
               <div className="v5-sheet-tile-grid-4">
@@ -7676,6 +7941,30 @@ export function WorkbenchPage({
           </div>,
           document.body,
         )}
+      <TurnDirectorySheet
+        open={turnDirectoryOpen}
+        onClose={() => setTurnDirectoryOpen(false)}
+        items={turnDirectoryEntries}
+        loading={Boolean(detailLoading && !matchedDetail)}
+        jumpingTurnId={jumpingTurnId}
+        isMobileTouch={isMobileTouch}
+        onJumpToTurn={(turn) => handleJumpToBlock(turn.id)}
+        onReusePrompt={(text) => {
+          setPrompt(text);
+          window.requestAnimationFrame(() => {
+            composerApiRef.current?.focus();
+          });
+          showTransientNotice('已将所选历史提问填入输入框');
+        }}
+      />
+
+      <SupervisorInspectionSheet
+        open={supervisorSheetOpen}
+        onClose={() => setSupervisorSheetOpen(false)}
+        taskId={activeTask?.id ?? null}
+        wakeCount={supervisorWakeCount}
+        isMobileTouch={isMobileTouch}
+      />
     </div>
   );
 }

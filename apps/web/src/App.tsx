@@ -200,17 +200,103 @@ function selectionMatchesSession(selection: WorkbenchSelection, item: UnifiedSes
   return selection.kind === item.kind && selection.id === item.id;
 }
 
-type TimelineDetail = TaskDetailResponse & { hydratedIds?: ReadonlyMap<string, string> };
+export type TimelineDetail = TaskDetailResponse & { hydratedIds?: ReadonlyMap<string, string> };
 
-function mergeRefreshedTaskDetail(
-  prev: TimelineDetail | undefined,
+const LIVE_INTERNAL_USER_PROMPT_RE =
+  /^\s*(?:\[(?:SUBTASK_EVENT|SUBTASK_RESULT|SUPERVISOR_WAKE|SUPERVISOR_REQUEST_CHANGES|TEAM_ORCHESTRATOR|PLAN_APPROVED|CROSS_SESSION|ACCEPTANCE_|SKILL:|GOAL_MODE_CONTRACT|GOAL_CONTINUE|WORKFLOW_[A-Z0-9_]+|CC-AGENT PERSONAL ASSISTANT|CC-AGENT SELF-EVOLUTION FOUNDATION|系统自动续接|云端|人工确认回执|ROLE:[A-Z0-9_-]+)|【(?:CC-AGENT 定时|CC-AGENT 自优化管家|通用项目自优化|6\s*角色多\s*Agent\s*自优化|6\s*角色大问题并行修复|全仓深度广度扫描|防技能误触发约束|云端全局定时|云端防停守护|人工确认回执)|<SYSTEM_MESSAGE>|<codex_delegation\b|>\s*\*\*主控委托任务\*\*)/i;
+
+export function mergeRefreshedTaskDetail(
+  prev: TimelineDetail | null | undefined,
   fresh: TaskDetailResponse,
-  buffered: TaskEventItem[],
+  buffered: TaskEventItem[] = [],
 ): TimelineDetail {
-  const { events, preservedOlderPrefix, hydratedIds } = mergeTimelineEvents(
-    prev?.events ?? buffered, fresh.events, prev?.hydratedIds,
-  );
-  const prevPag = prev?.eventsPagination;
+  if (!prev || prev.task.id !== fresh.task.id) {
+    if (buffered.length === 0) return fresh;
+    const { events, hydratedIds } = mergeTimelineEvents(buffered, fresh.events);
+    return { ...fresh, events, hydratedIds };
+  }
+
+  const tm = mergeTimelineEvents(prev.events, fresh.events, prev.hydratedIds);
+  let events = tm.events;
+  let preservedOlderPrefix = tm.preservedOlderPrefix;
+  const hydratedIds = tm.hydratedIds;
+  let nextGaps = [...(prev.eventGaps ?? [])];
+
+  if (fresh.events.length > 0 && prev.events.length > 0) {
+    const freshIds = new Set(fresh.events.map((e) => e.id));
+    const freshNegSeqs = new Set<number>();
+    const freshPosRangeBySession = new Map<string, { min: number; max: number }>();
+    for (const e of fresh.events) {
+      if (e.seq < 0) {
+        freshNegSeqs.add(e.seq);
+      } else if (e.seq > 0) {
+        const sk = e.sessionId ?? '';
+        const cur = freshPosRangeBySession.get(sk);
+        if (!cur) {
+          freshPosRangeBySession.set(sk, { min: e.seq, max: e.seq });
+        } else {
+          if (e.seq < cur.min) cur.min = e.seq;
+          if (e.seq > cur.max) cur.max = e.seq;
+        }
+      }
+    }
+
+    const overlapsFresh = (e: TaskDetailResponse['events'][number]): boolean => {
+      if (freshIds.has(e.id)) return true;
+      if (e.seq < 0 && freshNegSeqs.has(e.seq)) return true;
+      if (e.seq > 0) {
+        const range = freshPosRangeBySession.get(e.sessionId ?? '');
+        if (range && e.seq >= range.min && e.seq <= range.max) return true;
+      }
+      return false;
+    };
+
+    if (!preservedOlderPrefix) {
+      const overlapIdx = prev.events.findIndex(overlapsFresh);
+      if (overlapIdx > 0) {
+        const tmIds = new Set(events.map((e) => e.id));
+        const olderPrefix = prev.events
+          .slice(0, overlapIdx)
+          .filter((e) => !overlapsFresh(e) && !tmIds.has(e.id));
+        if (olderPrefix.length > 0) {
+          events = [...olderPrefix, ...events];
+          preservedOlderPrefix = true;
+        }
+      } else if (overlapIdx === -1 && fresh.eventsPagination?.hasMore) {
+        const prevLast = prev.events[prev.events.length - 1]!;
+        const freshFirst = fresh.events[0]!;
+        const prevLastTs = Date.parse(prevLast.createdAt) || 0;
+        const freshFirstTs = Date.parse(freshFirst.createdAt) || 0;
+        if (prevLastTs > 0 && freshFirstTs >= prevLastTs) {
+          const prevIds = new Set(prev.events.map((e) => e.id));
+          events = [...prev.events, ...events.filter((e) => !prevIds.has(e.id))];
+          preservedOlderPrefix = true;
+          const gapId = `gap:${prevLast.id}->${freshFirst.id}`;
+          if (!nextGaps.some((g) => g.beforeEventId === freshFirst.id || g.id === gapId)) {
+            nextGaps.push({
+              id: gapId,
+              afterEventId: prevLast.id,
+              beforeEventId: freshFirst.id,
+              cursor: `ev:${freshFirst.id}`,
+            });
+          }
+        } else {
+          nextGaps = [];
+        }
+      }
+    }
+  } else {
+    nextGaps = [];
+  }
+
+  if (nextGaps.length > 0) {
+    const mergedIds = new Set(events.map((e) => e.id));
+    nextGaps = nextGaps.filter(
+      (g) => mergedIds.has(g.afterEventId) && mergedIds.has(g.beforeEventId),
+    );
+  }
+
+  const prevPag = prev.eventsPagination;
   const freshPag = fresh.eventsPagination;
   let mergedPagination = freshPag;
   if (preservedOlderPrefix && prevPag) {
@@ -234,6 +320,154 @@ function mergeRefreshedTaskDetail(
     events,
     hydratedIds,
     ...(mergedPagination ? { eventsPagination: mergedPagination } : {}),
+    ...(nextGaps.length > 0 ? { eventGaps: nextGaps } : {}),
+  };
+}
+
+export function applyTaskHistoryPage<T extends TaskDetailResponse>(
+  prev: T | null,
+  taskId: string,
+  page: TaskHistoryPageResponse,
+  meta?: { fillGapId?: string },
+): T | null {
+  if (!prev || prev.task.id !== taskId) return prev;
+  if (page.kind === 'imported') {
+    return {
+      ...prev,
+      eventsPagination: {
+        hasMore: page.hasMore,
+        nextCursor: page.nextCursor,
+        totalEvents: prev.eventsPagination?.totalEvents ?? prev.events.length,
+        historyTruncatedByHost: page.historyTruncatedByHost,
+      },
+    };
+  }
+
+  const existingIds = new Set(prev.events.map((e) => e.id));
+  const incoming = page.events.filter((e) => !existingIds.has(e.id));
+  let nextGaps = [...(prev.eventGaps ?? [])];
+
+  // 1) Filling a mid-timeline gap created by anchor-jump or WS reconnect
+  if (meta?.fillGapId) {
+    const gapIdx = nextGaps.findIndex((g) => g.id === meta.fillGapId);
+    if (gapIdx >= 0) {
+      const gap = nextGaps[gapIdx]!;
+      const beforePos = prev.events.findIndex((e) => e.id === gap.beforeEventId);
+      const nextEvents =
+        incoming.length > 0 && beforePos >= 0
+          ? [...prev.events.slice(0, beforePos), ...incoming, ...prev.events.slice(beforePos)]
+          : incoming.length > 0
+            ? [...incoming, ...prev.events]
+            : prev.events;
+
+      const closed =
+        Boolean(page.gapFilled) ||
+        !page.hasMore ||
+        !page.nextCursor ||
+        incoming.length === 0 ||
+        existingIds.has(page.events[0]?.id ?? '');
+
+      if (closed) {
+        nextGaps.splice(gapIdx, 1);
+      } else {
+        const newBeforeId = incoming[0]!.id;
+        nextGaps[gapIdx] = {
+          ...gap,
+          id: `gap:${gap.afterEventId}->${newBeforeId}`,
+          beforeEventId: newBeforeId,
+          cursor: page.nextCursor!,
+        };
+      }
+      return {
+        ...prev,
+        events: nextEvents,
+        eventGaps: nextGaps.length > 0 ? nextGaps : undefined,
+      };
+    }
+  }
+
+  // 2) Direct jump to an unloaded historical turn (`mode === 'anchor'`)
+  if (page.mode === 'anchor') {
+    if (incoming.length === 0) return prev;
+    const incomingLast = incoming[incoming.length - 1]!;
+    const incomingLastTs = Date.parse(incomingLast.createdAt) || 0;
+    const insertBeforeIdx = prev.events.findIndex(
+      (e) => (Date.parse(e.createdAt) || 0) > incomingLastTs,
+    );
+
+    if (insertBeforeIdx === 0 || prev.events.length === 0) {
+      const nextEvents = [...incoming, ...prev.events];
+      if (
+        page.hasGapAfter &&
+        prev.events.length > 0 &&
+        !page.events.some((e) => e.id === prev.events[0]!.id)
+      ) {
+        const prevFirst = prev.events[0]!;
+        const gapId = `gap:${incomingLast.id}->${prevFirst.id}`;
+        if (!nextGaps.some((g) => g.beforeEventId === prevFirst.id)) {
+          nextGaps.unshift({
+            id: gapId,
+            afterEventId: incomingLast.id,
+            beforeEventId: prevFirst.id,
+            cursor: `ev:${prevFirst.id}`,
+          });
+        }
+      }
+      return {
+        ...prev,
+        events: nextEvents,
+        eventGaps: nextGaps.length > 0 ? nextGaps : undefined,
+        eventsPagination: {
+          hasMore: page.hasMore,
+          nextCursor: page.nextCursor,
+          totalEvents: Math.max(page.totalEvents, prev.eventsPagination?.totalEvents ?? nextEvents.length),
+          historyTruncatedByHost: page.historyTruncatedByHost,
+        },
+      };
+    }
+
+    // Inserted between two existing windows
+    const pos = insertBeforeIdx > 0 ? insertBeforeIdx : prev.events.length;
+    const prevNeighbor = pos > 0 ? prev.events[pos - 1]! : null;
+    const nextNeighbor = pos < prev.events.length ? prev.events[pos]! : null;
+    const nextEvents = [...prev.events.slice(0, pos), ...incoming, ...prev.events.slice(pos)];
+    nextGaps = nextGaps.filter(
+      (g) => !(prevNeighbor && nextNeighbor && g.afterEventId === prevNeighbor.id && g.beforeEventId === nextNeighbor.id),
+    );
+    if (prevNeighbor) {
+      const firstIn = incoming[0]!;
+      nextGaps.push({
+        id: `gap:${prevNeighbor.id}->${firstIn.id}`,
+        afterEventId: prevNeighbor.id,
+        beforeEventId: firstIn.id,
+        cursor: `ev:${firstIn.id}`,
+      });
+    }
+    if (nextNeighbor && page.hasGapAfter && !page.events.some((e) => e.id === nextNeighbor.id)) {
+      nextGaps.push({
+        id: `gap:${incomingLast.id}->${nextNeighbor.id}`,
+        afterEventId: incomingLast.id,
+        beforeEventId: nextNeighbor.id,
+        cursor: `ev:${nextNeighbor.id}`,
+      });
+    }
+    return {
+      ...prev,
+      events: nextEvents,
+      eventGaps: nextGaps.length > 0 ? nextGaps : undefined,
+    };
+  }
+
+  // 3) Standard backward prepend at the top of the timeline
+  return {
+    ...prev,
+    events: incoming.length > 0 ? [...incoming, ...prev.events] : prev.events,
+    eventsPagination: {
+      hasMore: page.hasMore,
+      nextCursor: page.nextCursor,
+      totalEvents: Math.max(page.totalEvents, prev.eventsPagination?.totalEvents ?? 0),
+      historyTruncatedByHost: page.historyTruncatedByHost,
+    },
   };
 }
 
@@ -453,6 +687,7 @@ export function App() {
       { status: 'allowed' | 'denied'; decisionNote?: string | null; resolvedAt?: string | null }
     >(),
   );
+  const knownSupervisorSessionIdsRef = useRef<Set<string>>(new Set());
   const inFlightDetailRef = useRef(new Map<string, { promise: Promise<void>; pending: boolean }>());
   const trailingDetailTimerRef = useRef<number | null>(null);
   const trailingDetailTargetRef = useRef<{ taskId: string; fireAt: number; gapOnly: boolean } | null>(null);
@@ -1288,22 +1523,20 @@ export function App() {
   }, [applyApprovalOverrides, cacheTaskDetail, reconcileLifecycle, scheduleDetailRefresh, setQueueSyncRecord, showToast]);
 
   const handlePrependTaskHistory = useCallback(
-    (taskId: string, page: TaskHistoryPageResponse) => {
+    (taskId: string, page: TaskHistoryPageResponse, meta?: { fillGapId?: string }) => {
       const cached = taskDetailCacheRef.current.get(taskId);
-      if (!cached) return;
-      const existingIds = new Set(cached.events.map((event) => event.id));
-      const older = page.kind === 'events' ? page.events.filter((event) => !existingIds.has(event.id)) : [];
-      const events = older.length ? [...older, ...cached.events] : cached.events;
-      const eventsPagination = {
-        hasMore: page.hasMore,
-        nextCursor: page.nextCursor,
-        totalEvents: page.kind === 'events'
-          ? Math.max(page.totalEvents, cached.eventsPagination?.totalEvents ?? 0)
-          : cached.eventsPagination?.totalEvents ?? cached.events.length,
-        historyTruncatedByHost: page.historyTruncatedByHost,
-      };
-      cacheTaskDetail({ ...cached, events, eventsPagination });
-      setTaskDetail((prev) => prev?.task.id === taskId ? { ...prev, events, eventsPagination } : prev);
+      if (cached) {
+        const nextCached = applyTaskHistoryPage(cached, taskId, page, meta);
+        if (nextCached) cacheTaskDetail(nextCached);
+      }
+      setTaskDetail((prev) => {
+        if (!prev || prev.task.id !== taskId) return prev;
+        const nextDetail = applyTaskHistoryPage(prev, taskId, page, meta);
+        if (nextDetail) {
+          cacheTaskDetail(nextDetail);
+        }
+        return nextDetail;
+      });
     },
     [cacheTaskDetail],
   );
@@ -1661,6 +1894,7 @@ export function App() {
       }
       if (frame.type === 'host.event' && frame.payload) {
         const ev = frame.payload as {
+          id?: string;
           seq?: number;
           sessionId?: string | null;
           taskId?: string | null;
@@ -1678,24 +1912,141 @@ export function App() {
         const id = ev.taskId;
         if (!id || id !== selectedTaskIdRef.current || typeof ev.seq !== 'number' || !Number.isFinite(ev.seq) || !ev.eventType) return;
         const sessionId = ev.sessionId ?? null;
+        const payloadObj = ev.payload ?? {};
+        const createdAt = ev.ts ?? new Date().toISOString();
+        const rawMsgText = typeof payloadObj.text === 'string' ? payloadObj.text : '';
+        const isSupervisorWakePrompt =
+          ev.eventType === 'message' &&
+          payloadObj.role === 'user' &&
+          /^\s*\[SUPERVISOR_WAKE\]/i.test(rawMsgText);
+        if (isSupervisorWakePrompt && sessionId) {
+          knownSupervisorSessionIdsRef.current.add(sessionId);
+        }
+
+        const cached = taskDetailCacheRef.current.get(id);
+        const matchedSession =
+          cached && sessionId ? cached.sessions.find((s) => s.id === sessionId) : undefined;
+        const isKnownLiveSupervisorSession = Boolean(
+          sessionId && knownSupervisorSessionIdsRef.current.has(sessionId),
+        );
+        const isIsolatedSupervisorEvent =
+          cached?.task.role !== 'supervisor' &&
+          (matchedSession?.role === 'supervisor' ||
+            isKnownLiveSupervisorSession ||
+            isSupervisorWakePrompt);
+
+        if (isIsolatedSupervisorEvent) {
+          const isTerminalSupError =
+            ev.eventType === 'error' &&
+            payloadObj.willRetry !== true &&
+            payloadObj.will_retry !== true;
+          if (!isTerminalSupError) {
+            if (isSupervisorWakePrompt && cached) {
+              const prevSum = cached.supervisorSummary ?? { sessionCount: 1, wakeCount: 0 };
+              const hasSes = sessionId ? cached.sessions.some((s) => s.id === sessionId) : true;
+              const nextSessions =
+                !hasSes && sessionId
+                  ? [
+                      ...cached.sessions,
+                      {
+                        id: sessionId,
+                        harness: cached.task.harness,
+                        role: 'supervisor',
+                        model: cached.task.model,
+                        effort: cached.task.effort,
+                        status: 'running',
+                        externalThreadId: null,
+                        parentSessionId: null,
+                        handoffSummary: null,
+                      },
+                    ]
+                  : cached.sessions;
+              const nextSupSummary = {
+                sessionCount: Math.max(1, prevSum.sessionCount + (hasSes ? 0 : 1)),
+                wakeCount: prevSum.wakeCount + 1,
+              };
+              const updatedCached: TimelineDetail = {
+                ...cached,
+                sessions: nextSessions,
+                supervisorSummary: nextSupSummary,
+              };
+              cacheTaskDetail(updatedCached);
+              setTaskDetail((prev) =>
+                prev?.task.id === id
+                  ? { ...prev, sessions: nextSessions, supervisorSummary: nextSupSummary }
+                  : prev,
+              );
+            }
+            return;
+          }
+        }
+
         const frameEvent: TaskEventItem = {
           id: liveEventId(sessionId, ev.seq),
           seq: ev.seq,
           sessionId,
           eventType: ev.eventType,
-          payload: ev.payload ?? {},
-          createdAt: ev.ts ?? new Date().toISOString(),
+          payload: payloadObj,
+          createdAt,
         };
         // Publish the event set synchronously so a same-tick detail response
         // sees every frame, even before React commits the batched state updates.
-        const cached = taskDetailCacheRef.current.get(id);
         const buffered = bufferedEventsRef.current.get(id);
         const current = cached?.events ?? buffered ?? [];
         const { events, gap, hydratedIds } = insertLiveEvent(current, frameEvent, cached?.hydratedIds);
         if (events === current) return;
         if (cached) {
-          cacheTaskDetail({ ...cached, events, hydratedIds });
-          setTaskDetail((prev) => prev?.task.id === id ? { ...prev, events, hydratedIds } : prev);
+          let nextTurnIndex = cached.turnIndex;
+          if (
+            ev.eventType === 'message' &&
+            payloadObj.role === 'user' &&
+            !LIVE_INTERNAL_USER_PROMPT_RE.test(rawMsgText)
+          ) {
+            const cleanText = rawMsgText
+              .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, ' ')
+              .replace(/<\/?image\b[^>]*>/gi, ' ')
+              .trim();
+            const hasAtts =
+              Array.isArray(payloadObj.attachments) && payloadObj.attachments.length > 0;
+            if (cleanText || hasAtts) {
+              const persistedTurnId =
+                typeof ev.id === 'string' && ev.id.trim() ? ev.id.trim() : frameEvent.id;
+              const baseList = cached.turnIndex ?? [];
+              if (!baseList.some((t) => t.id === persistedTurnId || t.seq === ev.seq)) {
+                const display = cleanText || '[图片附件]';
+                const oneLine = display.replace(/\s+/g, ' ').trim();
+                nextTurnIndex = [
+                  ...baseList,
+                  {
+                    id: persistedTurnId,
+                    seq: ev.seq,
+                    turnNumber: baseList.length + 1,
+                    preview: oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine,
+                    text: cleanText.slice(0, 2000),
+                    timestamp: createdAt,
+                    source: 'live' as const,
+                  },
+                ];
+              }
+            }
+          }
+          const nextCached: TimelineDetail = {
+            ...cached,
+            events,
+            hydratedIds,
+            ...(nextTurnIndex ? { turnIndex: nextTurnIndex } : {}),
+          };
+          cacheTaskDetail(nextCached);
+          setTaskDetail((prev) =>
+            prev?.task.id === id
+              ? {
+                  ...prev,
+                  events,
+                  hydratedIds,
+                  ...(nextTurnIndex ? { turnIndex: nextTurnIndex } : {}),
+                }
+              : prev,
+          );
           if (gap) scheduleDetailRefresh(id, 1500, true);
         } else {
           bufferedEventsRef.current.set(id, events);

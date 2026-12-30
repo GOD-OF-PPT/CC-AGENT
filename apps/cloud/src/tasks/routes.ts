@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { HARNESS_KINDS, PERMISSION_LEVELS, WORKTREE_MODES, type HarnessKind } from '@cc-agent/protocol';
-import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -16,6 +16,7 @@ import {
   hostEvents,
   projects,
   sessions,
+  supervisorNotes,
   taskHandoffContracts,
   tasks,
   type PreparedHandoffRecord,
@@ -41,6 +42,7 @@ import {
   collectCodexQuestionReplySecretAnswers,
   sanitizeCodexQuestionReplySecrets,
   sortAndFilterTaskEvents,
+  unwrapRealUserPromptText,
   type WireTaskEvent,
 } from '../sessions/wireProjection.js';
 import type { GoalEngine } from '../goals/engine.js';
@@ -235,16 +237,17 @@ async function loadAcceptanceSummariesByTaskIds(
   return result;
 }
 
-type HostEventRow = typeof hostEvents.$inferSelect;
 interface TaskEventCursorKey {
   createdAt: Date | string;
   seq: number | bigint;
 }
 
-const WIRE_TAIL_MIN_RAW_ROWS = 4000;
-const WIRE_HISTORY_MIN_RAW_ROWS = 4000;
-const WIRE_HISTORY_MAX_RAW_ROWS = 12000;
 const WIRE_FULL_TOTAL_COALESCE_LIMIT = 4000;
+const EVENT_KEYSET_BATCH_SIZE = 4500;
+const EVENT_KEYSET_MAX_BATCHES = 12;
+const INITIAL_MIN_DIALOGUE_TURNS = 12;
+const INITIAL_MIN_WIRE_EVENTS = 160;
+const INITIAL_MAX_WIRE_EVENTS = 900;
 
 function hostEventTsMs(value: Date | string): number {
   if (value instanceof Date) return value.getTime();
@@ -252,12 +255,10 @@ function hostEventTsMs(value: Date | string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-/**
- * Keyset predicate matching wireProjection's `(createdAt ms, seq)` chronological key.
- * Uses an inclusive ms range because JS Date truncates PostgreSQL microseconds down
- * to milliseconds, then breaks ties by seq inside that millisecond.
- */
-function buildTaskEventBeforeCondition(taskId: string, anchor: TaskEventCursorKey) {
+function buildTaskEventBeforeCondition(
+  taskId: string,
+  anchor: TaskEventCursorKey,
+): SQL | undefined {
   const anchorMs = hostEventTsMs(anchor.createdAt);
   const floorDate = new Date(anchorMs);
   const ceilDate = new Date(anchorMs + 1);
@@ -268,109 +269,132 @@ function buildTaskEventBeforeCondition(taskId: string, anchor: TaskEventCursorKe
   );
 }
 
-async function fetchTaskEventRowsBefore(
-  db: AppDb,
-  taskId: string,
-  anchor: TaskEventCursorKey | null,
-  limit: number,
-): Promise<HostEventRow[]> {
-  if (limit <= 0) return [];
-  const where = anchor ? buildTaskEventBeforeCondition(taskId, anchor) : eq(hostEvents.taskId, taskId);
-  return db
-    .select()
-    .from(hostEvents)
-    .where(where)
-    .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
-    .limit(limit);
+export interface TaskTurnIndexItem {
+  id: string;
+  seq: number;
+  turnNumber: number;
+  preview: string;
+  text: string;
+  timestamp: string;
+  source: 'live' | 'imported';
 }
 
-/**
- * Resolves the earliest `status: ready` seq per ACP session via a bounded aggregate
- * query scoped to the sessions present in the current window, instead of loading every
- * status row for the whole task.
- */
-async function loadReadySeqBySession(
+export interface TaskSupervisorSummary {
+  sessionCount: number;
+  wakeCount: number;
+}
+
+export interface TaskSearchHitItem {
+  id: string;
+  role: 'user' | 'assistant';
+  snippet: string;
+  timestamp: string;
+  turnId: string | null;
+  turnNumber: number | null;
+  source: 'live' | 'imported';
+}
+
+function cleanUserPromptDisplayText(raw: string): string {
+  return raw
+    .replace(/<image\b[^>]*>[\s\S]*?<\/image>/gi, ' ')
+    .replace(/<\/?image\b[^>]*>/gi, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function isRealUserWireEvent(ev: WireTaskEvent): boolean {
+  if (ev.eventType !== 'message' || !ev.payload || typeof ev.payload !== 'object') return false;
+  const p = ev.payload as Record<string, unknown>;
+  if (p.role !== 'user') return false;
+  const text = typeof p.text === 'string' ? p.text : '';
+  if (unwrapRealUserPromptText(text) !== null) return true;
+  if (!text.trim() && Array.isArray(p.attachments) && p.attachments.length > 0) return true;
+  return false;
+}
+
+function hasRealUserBoundaryBefore(events: readonly WireTaskEvent[], endExclusive: number): boolean {
+  const cap = Math.min(events.length, Math.max(0, endExclusive));
+  for (let i = cap - 1; i >= 0; i--) {
+    if (isRealUserWireEvent(events[i]!)) return true;
+  }
+  return false;
+}
+
+function resolveTaskSupervisorFilter(
+  task: TaskRow,
+  taskSessions: ReadonlyArray<typeof sessions.$inferSelect>,
+  includeSupervisor?: boolean,
+): {
+  supervisorSessions: Array<typeof sessions.$inferSelect>;
+  supervisorSessionIds: Set<string>;
+  excludeSessionIds: Set<string>;
+  keepErrorSessionIds: Set<string>;
+} {
+  const supervisorSessions = taskSessions.filter((s) => s.role === 'supervisor');
+  const supervisorSessionIds = new Set(supervisorSessions.map((s) => s.id));
+  if (task.role === 'supervisor' || includeSupervisor) {
+    return {
+      supervisorSessions,
+      supervisorSessionIds,
+      excludeSessionIds: new Set<string>(),
+      keepErrorSessionIds: new Set<string>(),
+    };
+  }
+  const latestSup = supervisorSessions[supervisorSessions.length - 1];
+  const keepErrorSessionIds =
+    latestSup && latestSup.status === 'failed'
+      ? new Set<string>([latestSup.id])
+      : new Set<string>();
+  return {
+    supervisorSessions,
+    supervisorSessionIds,
+    excludeSessionIds: supervisorSessionIds,
+    keepErrorSessionIds,
+  };
+}
+
+async function fetchTaskReadySeqMap(
   db: AppDb,
   taskId: string,
-  sessionIds: readonly string[],
-  harness: string,
+  taskHarness: string,
 ): Promise<Map<string, number>> {
+  const statusRows = await db
+    .select({
+      sessionId: hostEvents.sessionId,
+      seq: hostEvents.seq,
+      payloadJson: hostEvents.payloadJson,
+    })
+    .from(hostEvents)
+    .where(and(eq(hostEvents.taskId, taskId), eq(hostEvents.eventType, 'status')));
+
   const readySeqBySession = new Map<string, number>();
-  if (sessionIds.length === 0) return readySeqBySession;
-  for (let i = 0; i < sessionIds.length; i += 200) {
-    const batch = sessionIds.slice(i, i + 200);
-    const rows = await db
-      .select({
-        sessionId: hostEvents.sessionId,
-        readySeq: sql<number | string>`min(${hostEvents.seq})`,
-      })
-      .from(hostEvents)
-      .where(
-        and(
-          eq(hostEvents.taskId, taskId),
-          inArray(hostEvents.sessionId, batch),
-          eq(hostEvents.eventType, 'status'),
-          sql`${hostEvents.seq} > 0`,
-          sql`${hostEvents.payloadJson}->>'status' = 'ready'`,
-          sql`lower(case when jsonb_typeof(${hostEvents.payloadJson}->'harness') = 'string' then ${hostEvents.payloadJson}->>'harness' else ${harness} end) in ('droid', 'antigravity', 'dsh')`,
-        ),
-      )
-      .groupBy(hostEvents.sessionId)
-      .limit(batch.length);
-    for (const row of rows) {
-      if (!row.sessionId) continue;
-      const seqNum = Number(row.readySeq);
-      if (!Number.isFinite(seqNum) || seqNum <= 0) continue;
-      const prev = readySeqBySession.get(row.sessionId);
-      if (prev === undefined || seqNum < prev) {
-        readySeqBySession.set(row.sessionId, seqNum);
-      }
+  for (const row of statusRows) {
+    const seqNum = Number(row.seq);
+    if (seqNum <= 0 || !row.sessionId) continue;
+    const p =
+      row.payloadJson && typeof row.payloadJson === 'object'
+        ? (row.payloadJson as Record<string, unknown>)
+        : null;
+    if (!p || p.status !== 'ready') continue;
+    const h = typeof p.harness === 'string' ? p.harness.toLowerCase() : taskHarness.toLowerCase();
+    if (h !== 'droid' && h !== 'antigravity' && h !== 'dsh') continue;
+    const prev = readySeqBySession.get(row.sessionId);
+    if (prev === undefined || seqNum < prev) {
+      readySeqBySession.set(row.sessionId, seqNum);
     }
   }
   return readySeqBySession;
 }
 
-function filterRowsByReadySeq<T extends { seq: number | bigint; sessionId?: string | null }>(
-  rows: readonly T[],
-  readySeqBySession: ReadonlyMap<string, number>,
-): T[] {
-  if (readySeqBySession.size === 0) return [...rows];
-  return rows.filter((row) => {
-    const seqNum = Number(row.seq);
-    if (seqNum <= 0 || !row.sessionId) return true;
-    const readySeq = readySeqBySession.get(row.sessionId);
-    return readySeq === undefined || seqNum >= readySeq;
-  });
-}
-
-async function coalesceTaskRawWindow(
-  db: AppDb,
-  taskId: string,
-  rowsAsc: readonly HostEventRow[],
-  harness: string,
-): Promise<WireTaskEvent[]> {
-  if (rowsAsc.length === 0) return [];
-  const sessionIds = Array.from(
-    new Set(
-      rowsAsc
-        .map((row) => row.sessionId)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0),
-    ),
-  );
-  const readySeqBySession = await loadReadySeqBySession(db, taskId, sessionIds, harness);
-  const filtered = filterRowsByReadySeq(rowsAsc, readySeqBySession);
-  const ordered = sortAndFilterTaskEvents(filtered, harness);
-  return coalesceTaskEventsForWire(ordered);
-}
-
-/**
- * Exact coalesced wire-event count for small tasks (bounded read); returns null for
- * large tasks so callers never scan the full task to report a total.
- */
 async function getBoundedTotalWireEvents(
   db: AppDb,
   taskId: string,
   harness: string,
+  opts?: {
+    excludeSessionIds?: ReadonlySet<string>;
+    keepErrorSessionIds?: ReadonlySet<string>;
+  },
   fullScanLimit = WIRE_FULL_TOTAL_COALESCE_LIMIT,
 ): Promise<number | null> {
   const [countRow] = await db
@@ -388,27 +412,79 @@ async function getBoundedTotalWireEvents(
     .where(eq(hostEvents.taskId, taskId))
     .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq))
     .limit(fullScanLimit);
-  const coalesced = await coalesceTaskRawWindow(db, taskId, rows, harness);
-  return coalesced.length;
+  const ordered = sortAndFilterTaskEvents(rows, harness, {
+    excludeSessionIds: opts?.excludeSessionIds,
+    keepErrorSessionIds: opts?.keepErrorSessionIds,
+  });
+  return coalesceTaskEventsForWire(ordered, { compactUsage: true }).length;
+}
+
+function computeDynamicDialogueStartIdx(
+  coalesced: readonly WireTaskEvent[],
+  minTurns: number,
+  minWireEvents: number,
+  maxWireEvents: number,
+  endExclusive: number = coalesced.length,
+): { startIdx: number; turnCount: number } {
+  if (endExclusive <= 0) return { startIdx: 0, turnCount: 0 };
+  let turnCount = 0;
+  let wireCount = 0;
+  let idx = endExclusive;
+  while (idx > 0) {
+    idx--;
+    wireCount++;
+    if (isRealUserWireEvent(coalesced[idx]!)) {
+      turnCount++;
+    }
+    if (wireCount >= maxWireEvents) {
+      break;
+    }
+    if (turnCount >= minTurns && wireCount >= minWireEvents) {
+      // Snap backward up to 40 events if we haven't landed cleanly on the turn's opening user prompt
+      if (!isRealUserWireEvent(coalesced[idx]!)) {
+        const snapLimit = Math.max(0, idx - Math.min(40, maxWireEvents - wireCount));
+        for (let s = idx - 1; s >= snapLimit; s--) {
+          if (isRealUserWireEvent(coalesced[s]!)) {
+            turnCount++;
+            idx = s;
+            break;
+          }
+        }
+      }
+      break;
+    }
+  }
+  return { startIdx: idx, turnCount };
 }
 
 async function loadTaskDetailWireEvents(
   db: AppDb,
   taskId: string,
   harness: string,
-  eventsLimit: number,
+  opts: {
+    eventsLimit: number;
+    dynamicDialogueTail: boolean;
+    excludeSessionIds?: ReadonlySet<string>;
+    keepErrorSessionIds?: ReadonlySet<string>;
+  },
 ): Promise<{
   pageEvents: WireTaskEvent[];
   hasMoreEvents: boolean;
   totalEvents: number;
 }> {
-  if (eventsLimit <= 0) {
+  const { eventsLimit, dynamicDialogueTail, excludeSessionIds, keepErrorSessionIds } = opts;
+
+  if (!dynamicDialogueTail && eventsLimit <= 0) {
     const events = await db
       .select()
       .from(hostEvents)
       .where(eq(hostEvents.taskId, taskId))
       .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
-    const allWireEvents = await coalesceTaskRawWindow(db, taskId, events, harness);
+    const orderedEvents = sortAndFilterTaskEvents(events, harness, {
+      excludeSessionIds,
+      keepErrorSessionIds,
+    });
+    const allWireEvents = coalesceTaskEventsForWire(orderedEvents, { compactUsage: true });
     return {
       pageEvents: allWireEvents,
       hasMoreEvents: false,
@@ -416,70 +492,251 @@ async function loadTaskDetailWireEvents(
     };
   }
 
-  const tailCap = Math.max(WIRE_TAIL_MIN_RAW_ROWS, eventsLimit * 60);
-  const maxRawRows = tailCap * 2;
-  const tailDesc = await fetchTaskEventRowsBefore(db, taskId, null, tailCap);
+  let rawAsc: Array<typeof hostEvents.$inferSelect> = [];
+  let oldestRow: TaskEventCursorKey | null = null;
+  let hasMoreDbBefore = true;
+  let readySeqMap: Map<string, number> | undefined;
+  let coalesced: WireTaskEvent[] = [];
+  let hasAnyUserPromptInTask: boolean | undefined;
+  const boundedTailCap = Math.max(4000, eventsLimit * 60);
+  const boundedMaxRawRows = boundedTailCap * 2;
+  const dialogueMaxRawRows = EVENT_KEYSET_BATCH_SIZE * EVENT_KEYSET_MAX_BATCHES;
 
-  if (tailDesc.length < tailCap) {
-    const allWireEvents = await coalesceTaskRawWindow(db, taskId, [...tailDesc].reverse(), harness);
-    const startIdx = Math.max(0, allWireEvents.length - eventsLimit);
-    return {
-      pageEvents: allWireEvents.slice(startIdx),
-      hasMoreEvents: startIdx > 0,
-      totalEvents: allWireEvents.length,
-    };
-  }
-
-  let rowsAsc = [...tailDesc].reverse();
-  let reachedBeginning = false;
-  while (true) {
-    const coalesced = await coalesceTaskRawWindow(db, taskId, rowsAsc, harness);
-    if (coalesced.length > eventsLimit) {
-      const startIdx = coalesced.length - eventsLimit;
-      return {
-        pageEvents: coalesced.slice(startIdx),
-        hasMoreEvents: true,
-        totalEvents: coalesced.length,
-      };
-    }
-    if (reachedBeginning) {
-      const startIdx = Math.max(0, coalesced.length - eventsLimit);
-      return {
-        pageEvents: coalesced.slice(startIdx),
-        hasMoreEvents: startIdx > 0,
-        totalEvents: coalesced.length,
-      };
-    }
-    const oldest = rowsAsc[0];
-    if (!oldest) {
-      reachedBeginning = true;
-      continue;
-    }
-    const remainingBudget = maxRawRows - rowsAsc.length;
+  for (let batch = 0; batch < EVENT_KEYSET_MAX_BATCHES && hasMoreDbBefore; batch++) {
+    const currentCap =
+      dynamicDialogueTail && hasAnyUserPromptInTask !== false
+        ? dialogueMaxRawRows
+        : boundedMaxRawRows;
+    const remainingBudget = currentCap - rawAsc.length;
     if (remainingBudget <= 0) {
-      // Bounded fallback for extreme single-message delta runs: never scan the whole task.
-      const older = await fetchTaskEventRowsBefore(db, taskId, oldest, 1);
-      const startIdx = Math.max(0, coalesced.length - eventsLimit);
-      return {
-        pageEvents: coalesced.slice(startIdx),
-        hasMoreEvents: older.length > 0 || startIdx > 0,
-        totalEvents: coalesced.length,
-      };
+      break;
     }
-    const chunkLimit = Math.min(
+    const batchLimit = Math.min(
       remainingBudget,
-      Math.max(1000, Math.min(tailCap, eventsLimit * 20)),
+      dynamicDialogueTail && hasAnyUserPromptInTask !== false
+        ? EVENT_KEYSET_BATCH_SIZE
+        : batch === 0
+          ? boundedTailCap
+          : Math.max(1000, Math.min(boundedTailCap, eventsLimit * 20)),
     );
-    const olderDesc = await fetchTaskEventRowsBefore(db, taskId, oldest, chunkLimit);
-    if (olderDesc.length === 0) {
-      reachedBeginning = true;
-      continue;
+    const whereClause: SQL | undefined = oldestRow
+      ? buildTaskEventBeforeCondition(taskId, oldestRow)
+      : eq(hostEvents.taskId, taskId);
+
+    const rowsDesc: Array<typeof hostEvents.$inferSelect> = await db
+      .select()
+      .from(hostEvents)
+      .where(whereClause)
+      .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+      .limit(batchLimit);
+
+    if (rowsDesc.length < batchLimit) {
+      hasMoreDbBefore = false;
     }
-    if (olderDesc.length < chunkLimit) {
-      reachedBeginning = true;
+    if (rowsDesc.length > 0) {
+      oldestRow = rowsDesc[rowsDesc.length - 1]!;
+      const batchAsc = rowsDesc.reverse();
+      rawAsc = rawAsc.length === 0 ? batchAsc : [...batchAsc, ...rawAsc];
     }
-    rowsAsc = [...olderDesc.reverse(), ...rowsAsc];
+
+    if (hasMoreDbBefore && !readySeqMap) {
+      readySeqMap = await fetchTaskReadySeqMap(db, taskId, harness);
+    }
+
+    const ordered = sortAndFilterTaskEvents(rawAsc, harness, {
+      excludeSessionIds,
+      keepErrorSessionIds,
+      readySeqBySessionOverride: readySeqMap,
+    });
+    coalesced = coalesceTaskEventsForWire(ordered, { compactUsage: true });
+
+    if (!hasMoreDbBefore) break;
+
+    let useDialogueExpansion = dynamicDialogueTail;
+    if (useDialogueExpansion && !coalesced.some(isRealUserWireEvent)) {
+      if (hasAnyUserPromptInTask === undefined) {
+        const [userProbe] = await db
+          .select({ id: hostEvents.id })
+          .from(hostEvents)
+          .where(
+            and(
+              eq(hostEvents.taskId, taskId),
+              eq(hostEvents.eventType, 'message'),
+              sql`${hostEvents.payloadJson}->>'role' = 'user'`,
+            ),
+          )
+          .limit(1);
+        hasAnyUserPromptInTask = Boolean(userProbe);
+      }
+      if (!hasAnyUserPromptInTask) {
+        useDialogueExpansion = false;
+      }
+    }
+
+    if (!useDialogueExpansion) {
+      if (rawAsc.length >= boundedMaxRawRows) {
+        break;
+      }
+      const tentativeStart = Math.max(0, coalesced.length - eventsLimit);
+      if (
+        coalesced.length > eventsLimit + 1 &&
+        (hasRealUserBoundaryBefore(coalesced, tentativeStart) || coalesced.length >= eventsLimit + 24)
+      ) {
+        break;
+      }
+    } else {
+      const { startIdx, turnCount } = computeDynamicDialogueStartIdx(
+        coalesced,
+        INITIAL_MIN_DIALOGUE_TURNS,
+        INITIAL_MIN_WIRE_EVENTS,
+        INITIAL_MAX_WIRE_EVENTS,
+      );
+      const satisfied =
+        (turnCount >= INITIAL_MIN_DIALOGUE_TURNS &&
+          coalesced.length - startIdx >= INITIAL_MIN_WIRE_EVENTS) ||
+        coalesced.length - startIdx >= INITIAL_MAX_WIRE_EVENTS;
+      if (
+        satisfied &&
+        startIdx > 0 &&
+        (hasRealUserBoundaryBefore(coalesced, startIdx) || startIdx >= 12)
+      ) {
+        break;
+      }
+    }
   }
+
+  let olderExistsBeyondBudget = false;
+  if (hasMoreDbBefore && oldestRow) {
+    const olderProbe = await db
+      .select({ id: hostEvents.id })
+      .from(hostEvents)
+      .where(buildTaskEventBeforeCondition(taskId, oldestRow))
+      .limit(1);
+    olderExistsBeyondBudget = olderProbe.length > 0;
+  } else {
+    hasMoreDbBefore = false;
+  }
+
+  const effectiveDialogueTail =
+    dynamicDialogueTail && (coalesced.some(isRealUserWireEvent) || Boolean(hasAnyUserPromptInTask));
+  const startIdx = effectiveDialogueTail
+    ? computeDynamicDialogueStartIdx(
+        coalesced,
+        INITIAL_MIN_DIALOGUE_TURNS,
+        INITIAL_MIN_WIRE_EVENTS,
+        INITIAL_MAX_WIRE_EVENTS,
+      ).startIdx
+    : Math.max(0, coalesced.length - eventsLimit);
+
+  const pageEvents = coalesced.slice(startIdx);
+  const hasMoreEvents = olderExistsBeyondBudget || startIdx > 0;
+  const totalEvents = olderExistsBeyondBudget
+    ? Math.max(coalesced.length, pageEvents.length + 1)
+    : coalesced.length;
+
+  return {
+    pageEvents,
+    hasMoreEvents,
+    totalEvents,
+  };
+}
+
+async function buildTaskTurnIndexAndSupervisorSummary(
+  db: AppDb,
+  task: TaskRow,
+  supervisorSessions: ReadonlyArray<typeof sessions.$inferSelect>,
+  supervisorSessionIds: ReadonlySet<string>,
+): Promise<{
+  turnIndex: TaskTurnIndexItem[];
+  supervisorSummary: TaskSupervisorSummary;
+}> {
+  const userRows = await db
+    .select({
+      id: hostEvents.id,
+      seq: hostEvents.seq,
+      sessionId: hostEvents.sessionId,
+      createdAt: hostEvents.createdAt,
+      text: sql<string | null>`LEFT(${hostEvents.payloadJson}->>'text', 4000)`,
+      hasAttachments: sql<boolean>`jsonb_typeof(${hostEvents.payloadJson}->'attachments') = 'array' AND jsonb_array_length(${hostEvents.payloadJson}->'attachments') > 0`,
+    })
+    .from(hostEvents)
+    .where(
+      and(
+        eq(hostEvents.taskId, task.id),
+        eq(hostEvents.eventType, 'message'),
+        sql`${hostEvents.payloadJson}->>'role' = 'user'`,
+      ),
+    )
+    .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+
+  const items: TaskTurnIndexItem[] = [];
+  let wakeCount = 0;
+
+  // Include pre-takeover imported real user turns when present in sourceRefJson
+  const sr =
+    task.sourceRefJson && typeof task.sourceRefJson === 'object'
+      ? (task.sourceRefJson as Record<string, unknown>)
+      : null;
+  const importedRaw = Array.isArray(sr?.importedMessages) ? sr!.importedMessages : [];
+  for (let i = 0; i < importedRaw.length; i++) {
+    const m = importedRaw[i];
+    if (!m || typeof m !== 'object') continue;
+    const rec = m as Record<string, unknown>;
+    if (rec.role !== 'user') continue;
+    const rawText = typeof rec.text === 'string' ? rec.text : '';
+    const unwrapped = unwrapRealUserPromptText(rawText);
+    if (!unwrapped) continue;
+    const cleaned = cleanUserPromptDisplayText(unwrapped);
+    const display = cleaned || '[图片附件]';
+    const oneLine = display.replace(/\s+/g, ' ').trim();
+    const rawImpId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : String(i);
+    const canonicalImpId = rawImpId.startsWith('hist-m-') ? rawImpId : `hist-m-${rawImpId}`;
+    items.push({
+      id: canonicalImpId,
+      seq: -(importedRaw.length - i),
+      turnNumber: items.length + 1,
+      preview: oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine,
+      text: cleaned.slice(0, 2000),
+      timestamp:
+        typeof rec.timestamp === 'string' && rec.timestamp
+          ? rec.timestamp
+          : task.createdAt instanceof Date
+            ? task.createdAt.toISOString()
+            : String(task.createdAt),
+      source: 'imported',
+    });
+  }
+
+  for (const row of userRows) {
+    const rawText = row.text ?? '';
+    const isSupSession = Boolean(row.sessionId && supervisorSessionIds.has(row.sessionId));
+    if (isSupSession || /^\s*\[SUPERVISOR_WAKE\]/i.test(rawText)) {
+      wakeCount++;
+      if (task.role !== 'supervisor') continue;
+    }
+    const unwrapped = unwrapRealUserPromptText(rawText);
+    if (!unwrapped && !row.hasAttachments) continue;
+    const cleaned = unwrapped ? cleanUserPromptDisplayText(unwrapped) : '';
+    const display = cleaned || '[图片附件]';
+    const oneLine = display.replace(/\s+/g, ' ').trim();
+    items.push({
+      id: row.id,
+      seq: Number(row.seq),
+      turnNumber: items.length + 1,
+      preview: oneLine.length > 120 ? `${oneLine.slice(0, 120)}…` : oneLine,
+      text: cleaned.slice(0, 2000),
+      timestamp: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+      source: 'live',
+    });
+  }
+
+  return {
+    turnIndex: items,
+    supervisorSummary: {
+      sessionCount: supervisorSessions.length,
+      wakeCount,
+    },
+  };
 }
 
 const composerChipSchema = z.object({
@@ -605,6 +862,7 @@ const resetContextSchema = z.object({
 
 const forkTaskSchema = z.object({
   fromEventId: z.string().min(1).max(120).optional(),
+  fromSeq: z.number().int().optional(),
   title: z.string().min(1).max(200).optional(),
 });
 
@@ -1126,6 +1384,8 @@ export function createTaskRoutes(
     }
 
     const rawEventsLimit = c.req.query('eventsLimit');
+    const includeSupervisor = c.req.query('includeSupervisor') === '1';
+    const dynamicDialogueTail = rawEventsLimit === undefined;
     let eventsLimit = 120;
     if (rawEventsLimit !== undefined) {
       const parsedLimit = Number(rawEventsLimit);
@@ -1134,9 +1394,16 @@ export function createTaskRoutes(
       }
     }
 
+    const taskSessions = await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, id))
+      .orderBy(asc(sessions.startedAt));
+    const supFilter = resolveTaskSupervisorFilter(task, taskSessions, includeSupervisor);
+
     const [
-      taskSessions,
       wireEventsRes,
+      turnIndexRes,
       taskApprovals,
       comments,
       taskArtifacts,
@@ -1145,8 +1412,18 @@ export function createTaskRoutes(
       checkpoints,
       handoffOverview,
     ] = await Promise.all([
-      db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
-      loadTaskDetailWireEvents(db, id, task.harness, eventsLimit),
+      loadTaskDetailWireEvents(db, id, task.harness, {
+        eventsLimit,
+        dynamicDialogueTail,
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+      }),
+      buildTaskTurnIndexAndSupervisorSummary(
+        db,
+        task,
+        supFilter.supervisorSessions,
+        supFilter.supervisorSessionIds,
+      ),
       db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
       db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
       db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
@@ -1160,11 +1437,12 @@ export function createTaskRoutes(
 
     const { pageEvents, hasMoreEvents, totalEvents } = wireEventsRes;
     const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
-    const nextCursor = hasMoreEvents
-      ? `ev:${pageEvents[0]!.id}`
-      : canLoadExternalHistory
-        ? 'ext:initial'
-        : null;
+    const nextCursor =
+      hasMoreEvents && pageEvents.length > 0
+        ? `ev:${pageEvents[0]!.id}`
+        : canLoadExternalHistory
+          ? 'ext:initial'
+          : null;
     const overviewFirst =
       handoffOverview &&
       Array.isArray(handoffOverview.asSource) &&
@@ -1183,11 +1461,13 @@ export function createTaskRoutes(
       sessions: taskSessions,
       events: pageEvents,
       eventsPagination: {
-        hasMore: hasMoreEvents || canLoadExternalHistory,
+        hasMore: Boolean(nextCursor),
         nextCursor,
         totalEvents,
         historyTruncatedByHost: false,
       },
+      turnIndex: turnIndexRes.turnIndex,
+      supervisorSummary: turnIndexRes.supervisorSummary,
       approvals: taskApprovals,
       comments,
       artifacts: taskArtifacts,
@@ -1202,8 +1482,14 @@ export function createTaskRoutes(
   router.get('/:id/history', async (c) => {
     const id = c.req.param('id');
     const before = c.req.query('before')?.trim() || '';
+    const after = c.req.query('after')?.trim() || '';
+    const anchor = c.req.query('anchor')?.trim() || '';
+    const includeSupervisor = c.req.query('includeSupervisor') === '1';
     const rawLimit = Number(c.req.query('limit') ?? 80);
-    const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(200, Math.floor(rawLimit))) : 80;
+    const limit = Number.isFinite(rawLimit) ? Math.max(10, Math.min(320, Math.floor(rawLimit))) : 80;
+    const rawMinTurns = Number(c.req.query('minTurns') ?? 0);
+    const minTurns =
+      Number.isFinite(rawMinTurns) && rawMinTurns > 0 ? Math.min(20, Math.floor(rawMinTurns)) : 0;
     const rawMaxBytes = c.req.query('maxBytes');
     const parsedMaxBytes = rawMaxBytes !== undefined ? Number(rawMaxBytes) : undefined;
     const maxBytes =
@@ -1239,9 +1525,117 @@ export function createTaskRoutes(
       });
     }
 
+    const taskSessions = await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, id))
+      .orderBy(asc(sessions.startedAt));
+    const supFilter = resolveTaskSupervisorFilter(task, taskSessions, includeSupervisor);
     const canLoadExternalHistory = Boolean(externalService?.canTaskHaveEarlierExternalHistory(task));
 
-    const anchorId = before.startsWith('ev:') ? before.slice(3) : '';
+    // Anchor jump mode (`anchor=ev:<eventId>` or `anchor=<eventId>`) for instant turn-directory jump
+    if (anchor) {
+      const targetId = anchor.startsWith('ev:') ? anchor.slice(3) : anchor;
+      const [targetRow] = await db
+        .select({
+          id: hostEvents.id,
+          seq: hostEvents.seq,
+          createdAt: hostEvents.createdAt,
+        })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.taskId, id), eq(hostEvents.id, targetId)))
+        .limit(1);
+
+      if (!targetRow) {
+        return c.json({ error: 'Anchor event not found' }, 404);
+      }
+
+      const targetTs =
+        targetRow.createdAt instanceof Date
+          ? targetRow.createdAt
+          : new Date(String(targetRow.createdAt));
+      const windowStart = new Date(targetTs.getTime() - 5_000);
+
+      const [forwardRows, earlierProbe, readySeqMap] = await Promise.all([
+        db
+          .select()
+          .from(hostEvents)
+          .where(and(eq(hostEvents.taskId, id), gte(hostEvents.createdAt, windowStart)))
+          .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq))
+          .limit(EVENT_KEYSET_BATCH_SIZE),
+        db
+          .select({ id: hostEvents.id })
+          .from(hostEvents)
+          .where(and(eq(hostEvents.taskId, id), lt(hostEvents.createdAt, windowStart)))
+          .limit(1),
+        fetchTaskReadySeqMap(db, id, task.harness),
+      ]);
+
+      const ordered = sortAndFilterTaskEvents(forwardRows, task.harness, {
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+        readySeqBySessionOverride: readySeqMap,
+      });
+      const coalesced = coalesceTaskEventsForWire(ordered, { compactUsage: true });
+      const targetSeq = Number(targetRow.seq);
+      let targetIdx = coalesced.findIndex((e) => e.id === targetId);
+      if (targetIdx < 0 && targetSeq > 0) {
+        targetIdx = coalesced.findIndex((e) => e.seq >= targetSeq);
+      }
+      if (targetIdx < 0) targetIdx = 0;
+
+      // Slice forward covering ~4 user turns (min `limit` wire events, max 280 wire events)
+      const desiredTurns = Math.max(3, minTurns || 4);
+      let sliceEnd = targetIdx;
+      let seenTurns = 0;
+      while (sliceEnd < coalesced.length && sliceEnd - targetIdx < 280) {
+        const ev = coalesced[sliceEnd]!;
+        if (sliceEnd > targetIdx && isRealUserWireEvent(ev)) {
+          seenTurns++;
+          if (seenTurns >= desiredTurns && sliceEnd - targetIdx >= Math.min(limit, 40)) {
+            break;
+          }
+        }
+        sliceEnd++;
+      }
+      if (sliceEnd <= targetIdx) {
+        sliceEnd = Math.min(coalesced.length, targetIdx + Math.max(20, limit));
+      }
+
+      const page = coalesced.slice(targetIdx, sliceEnd);
+      const hasMoreLiveBefore = targetIdx > 0 || earlierProbe.length > 0;
+      const hasGapAfter =
+        sliceEnd < coalesced.length || forwardRows.length === EVENT_KEYSET_BATCH_SIZE;
+      const gapAfterCursor =
+        sliceEnd < coalesced.length
+          ? `ev:${coalesced[sliceEnd]!.id}`
+          : page.length > 0
+            ? `ev:${page[page.length - 1]!.id}`
+            : null;
+      const nextCursor =
+        hasMoreLiveBefore && page.length > 0
+          ? `ev:${page[0]!.id}`
+          : canLoadExternalHistory
+            ? 'ext:initial'
+            : null;
+
+      return c.json({
+        kind: 'events' as const,
+        mode: 'anchor' as const,
+        anchorEventId: coalesced[targetIdx]?.id ?? targetId,
+        events: page,
+        hasMore: Boolean(nextCursor),
+        nextCursor,
+        hasGapAfter,
+        gapAfterCursor: hasGapAfter ? gapAfterCursor : null,
+        totalEvents: coalesced.length,
+        historyTruncatedByHost: false,
+      });
+    }
+
+    const anchorId = before.startsWith('ev:') ? before.slice(3) : before;
+    const afterId = after.startsWith('ev:') ? after.slice(3) : after;
+
     let anchorRow: (TaskEventCursorKey & { id: string }) | null = null;
     if (anchorId) {
       const [found] = await db
@@ -1258,7 +1652,10 @@ export function createTaskRoutes(
 
     if (anchorId && !anchorRow) {
       // Unknown cursor must never be mistaken for reaching the start (which would jump to external history).
-      const totalEvents = await getBoundedTotalWireEvents(db, id, task.harness);
+      const totalEvents = await getBoundedTotalWireEvents(db, id, task.harness, {
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+      });
       return c.json({
         kind: 'events' as const,
         events: [],
@@ -1269,90 +1666,520 @@ export function createTaskRoutes(
       });
     }
 
-    if (!anchorRow) {
-      const tailRes = await loadTaskDetailWireEvents(db, id, task.harness, limit);
-      const nextCursor = tailRes.hasMoreEvents
-        ? `ev:${tailRes.pageEvents[0]!.id}`
-        : canLoadExternalHistory
-          ? 'ext:initial'
-          : null;
+    if (!anchorRow && !afterId && minTurns === 0) {
+      const tailRes = await loadTaskDetailWireEvents(db, id, task.harness, {
+        eventsLimit: limit,
+        dynamicDialogueTail: false,
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+      });
+      const nextCursor =
+        tailRes.hasMoreEvents && tailRes.pageEvents.length > 0
+          ? `ev:${tailRes.pageEvents[0]!.id}`
+          : canLoadExternalHistory
+            ? 'ext:initial'
+            : null;
       return c.json({
         kind: 'events' as const,
         events: tailRes.pageEvents,
-        hasMore: tailRes.hasMoreEvents || canLoadExternalHistory,
+        hasMore: Boolean(nextCursor),
         nextCursor,
+        gapFilled: false,
         totalEvents: tailRes.totalEvents,
         historyTruncatedByHost: false,
       });
     }
 
-    // Bounded keyset pagination: fetch raw rows preceding the anchor in bounded chunks,
-    // coalesce/project only that window, and never read the whole task's host events.
-    const rawBudget = Math.min(
-      WIRE_HISTORY_MAX_RAW_ROWS,
-      Math.max(WIRE_HISTORY_MIN_RAW_ROWS, limit * 60),
-    );
-    let rawRowsAsc: HostEventRow[] = [];
-    let cursorKey: TaskEventCursorKey = anchorRow;
+    const rawBudget =
+      minTurns > 0 || Boolean(afterId)
+        ? EVENT_KEYSET_BATCH_SIZE * 8
+        : Math.min(12_000, Math.max(4_000, limit * 60));
+
+    let rawAsc: Array<typeof hostEvents.$inferSelect> = [];
+    let cursorKey: TaskEventCursorKey | null = anchorRow;
     let reachedBeginning = false;
-    let coalesced: WireTaskEvent[] = [];
-    while (rawRowsAsc.length < rawBudget) {
+    let readySeqMap: Map<string, number> | undefined;
+    let allWireEvents: WireTaskEvent[] = [];
+    let rawIdToWireIndex = new Map<string, number>();
+
+    while (rawAsc.length < rawBudget && !reachedBeginning) {
       const chunkLimit = Math.min(
-        rawBudget - rawRowsAsc.length,
-        Math.max(1000, limit * 20),
+        rawBudget - rawAsc.length,
+        minTurns > 0 || Boolean(afterId)
+          ? EVENT_KEYSET_BATCH_SIZE
+          : Math.max(1000, limit * 20),
       );
-      const fetchedDesc = await fetchTaskEventRowsBefore(db, id, cursorKey, chunkLimit);
-      if (fetchedDesc.length === 0) {
+      const whereClause: SQL | undefined = cursorKey
+        ? buildTaskEventBeforeCondition(id, cursorKey)
+        : eq(hostEvents.taskId, id);
+
+      const rowsDesc: Array<typeof hostEvents.$inferSelect> = await db
+        .select()
+        .from(hostEvents)
+        .where(whereClause)
+        .orderBy(desc(hostEvents.createdAt), desc(hostEvents.seq))
+        .limit(chunkLimit);
+
+      if (rowsDesc.length === 0) {
         reachedBeginning = true;
         break;
       }
-      const fetchedAsc = [...fetchedDesc].reverse();
-      rawRowsAsc = [...fetchedAsc, ...rawRowsAsc];
-      cursorKey = fetchedAsc[0]!;
-      if (fetchedDesc.length < chunkLimit) {
+      if (rowsDesc.length < chunkLimit) {
         reachedBeginning = true;
       }
-      coalesced = await coalesceTaskRawWindow(db, id, rawRowsAsc, task.harness);
-      if (coalesced.length > limit || reachedBeginning) break;
-    }
-    if (rawRowsAsc.length > 0 && coalesced.length === 0) {
-      coalesced = await coalesceTaskRawWindow(db, id, rawRowsAsc, task.harness);
-    }
+      const batchAsc = rowsDesc.reverse();
+      rawAsc = rawAsc.length === 0 ? batchAsc : [...batchAsc, ...rawAsc];
+      cursorKey = rawAsc[0]!;
 
-    let page: WireTaskEvent[] = [];
-    let hasMoreLive = false;
-    if (coalesced.length > limit) {
-      page = coalesced.slice(coalesced.length - limit);
-      hasMoreLive = true;
-    } else {
-      page = coalesced;
-      if (!reachedBeginning) {
-        const oldest = rawRowsAsc[0];
-        if (oldest) {
-          const older = await fetchTaskEventRowsBefore(db, id, oldest, 1);
-          hasMoreLive = older.length > 0;
+      if (!reachedBeginning && !readySeqMap) {
+        readySeqMap = await fetchTaskReadySeqMap(db, id, task.harness);
+      }
+
+      const ordered = sortAndFilterTaskEvents(rawAsc, task.harness, {
+        excludeSessionIds: supFilter.excludeSessionIds,
+        keepErrorSessionIds: supFilter.keepErrorSessionIds,
+        readySeqBySessionOverride: readySeqMap,
+      });
+      rawIdToWireIndex = new Map<string, number>();
+      allWireEvents = coalesceTaskEventsForWire(ordered, {
+        compactUsage: true,
+        rawIdToWireIndex,
+      });
+
+      if (reachedBeginning) break;
+
+      const curEnd = allWireEvents.length;
+      if (afterId) {
+        const afterFoundIdx =
+          allWireEvents.findIndex((e) => e.id === afterId) >= 0
+            ? allWireEvents.findIndex((e) => e.id === afterId)
+            : (rawIdToWireIndex.get(afterId) ?? -1);
+        if (afterFoundIdx >= 0 && afterFoundIdx < curEnd && curEnd - afterFoundIdx <= 480) {
+          break;
+        }
+      }
+
+      if (minTurns > 0) {
+        const { startIdx, turnCount } = computeDynamicDialogueStartIdx(
+          allWireEvents,
+          minTurns,
+          limit,
+          480,
+          curEnd,
+        );
+        const satisfied =
+          (turnCount >= minTurns && curEnd - startIdx >= limit) ||
+          curEnd - startIdx >= 480;
+        if (
+          satisfied &&
+          startIdx > 0 &&
+          (hasRealUserBoundaryBefore(allWireEvents, startIdx) || startIdx >= 12)
+        ) {
+          break;
+        }
+      } else {
+        const tentativeStart = Math.max(0, curEnd - limit);
+        if (
+          curEnd > limit + 1 &&
+          (hasRealUserBoundaryBefore(allWireEvents, tentativeStart) || tentativeStart >= 24)
+        ) {
+          break;
         }
       }
     }
 
+    let olderBeyondBudget = false;
+    if (!reachedBeginning && rawAsc[0]) {
+      const olderProbe = await db
+        .select({ id: hostEvents.id })
+        .from(hostEvents)
+        .where(buildTaskEventBeforeCondition(id, rawAsc[0]))
+        .limit(1);
+      olderBeyondBudget = olderProbe.length > 0;
+    }
+
+    const safeAnchorEnd = allWireEvents.length;
+    let sliceStart =
+      minTurns > 0
+        ? computeDynamicDialogueStartIdx(allWireEvents, minTurns, limit, 480, safeAnchorEnd).startIdx
+        : Math.max(0, safeAnchorEnd - limit);
+
+    let gapFilled = false;
+    if (afterId) {
+      let afterIdx = allWireEvents.findIndex((e) => e.id === afterId);
+      if (afterIdx < 0) {
+        afterIdx = rawIdToWireIndex.get(afterId) ?? -1;
+      }
+      if (afterIdx >= 0 && afterIdx < safeAnchorEnd && sliceStart <= afterIdx + 1) {
+        sliceStart = afterIdx + 1;
+        gapFilled = true;
+      }
+    }
+
+    const page = allWireEvents.slice(sliceStart, safeAnchorEnd);
+    const hasMoreLive = olderBeyondBudget || sliceStart > 0;
     const nextCursorEventId =
-      page.length > 0 ? page[0]!.id : hasMoreLive ? (rawRowsAsc[0]?.id ?? null) : null;
-    const hasMore = (hasMoreLive && Boolean(nextCursorEventId)) || canLoadExternalHistory;
+      page.length > 0 ? page[0]!.id : hasMoreLive ? (rawAsc[0]?.id ?? null) : null;
     const nextCursor =
       hasMoreLive && nextCursorEventId
         ? `ev:${nextCursorEventId}`
         : canLoadExternalHistory
           ? 'ext:initial'
           : null;
-    const exactTotal = await getBoundedTotalWireEvents(db, id, task.harness);
+    const exactTotal = await getBoundedTotalWireEvents(db, id, task.harness, {
+      excludeSessionIds: supFilter.excludeSessionIds,
+      keepErrorSessionIds: supFilter.keepErrorSessionIds,
+    });
 
     return c.json({
       kind: 'events' as const,
       events: page,
-      hasMore,
+      hasMore: Boolean(nextCursor),
       nextCursor,
-      totalEvents: exactTotal ?? coalesced.length,
+      gapFilled,
+      totalEvents:
+        exactTotal ??
+        (olderBeyondBudget
+          ? Math.max(allWireEvents.length, page.length + 1)
+          : allWireEvents.length),
       historyTruncatedByHost: false,
+    });
+  });
+
+  router.get('/:id/search', async (c) => {
+    const id = c.req.param('id');
+    const q = c.req.query('q')?.trim() ?? '';
+    const rawLimit = Number(c.req.query('limit') ?? 40);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 40;
+    const includeSupervisor = c.req.query('includeSupervisor') === '1';
+
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) {
+      return c.json({ error: 'Task not found' }, 404);
+    }
+    if (!q) {
+      return c.json({ items: [] as TaskSearchHitItem[], totalMatches: 0 });
+    }
+
+    const taskSessions = await db
+      .select()
+      .from(sessions)
+      .where(eq(sessions.taskId, id))
+      .orderBy(asc(sessions.startedAt));
+    const supFilter = resolveTaskSupervisorFilter(task, taskSessions, includeSupervisor);
+
+    const [msgRows, readySeqMap] = await Promise.all([
+      db
+        .select({
+          id: hostEvents.id,
+          seq: hostEvents.seq,
+          sessionId: hostEvents.sessionId,
+          createdAt: hostEvents.createdAt,
+          role: sql<string | null>`${hostEvents.payloadJson}->>'role'`,
+          delta: sql<string | null>`${hostEvents.payloadJson}->>'delta'`,
+          itemId: sql<string | null>`${hostEvents.payloadJson}->>'itemId'`,
+          phase: sql<string | null>`${hostEvents.payloadJson}->>'phase'`,
+          text: sql<string | null>`LEFT(${hostEvents.payloadJson}->>'text', 32000)`,
+        })
+        .from(hostEvents)
+        .where(and(eq(hostEvents.taskId, id), eq(hostEvents.eventType, 'message')))
+        .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq)),
+      fetchTaskReadySeqMap(db, id, task.harness),
+    ]);
+
+    interface SearchableDialogueMsg {
+      id: string;
+      role: 'user' | 'assistant';
+      text: string;
+      timestamp: string;
+      turnId: string | null;
+      turnNumber: number | null;
+      source: 'live' | 'imported';
+      sessionId: string | null;
+      seq: number;
+      delta: boolean;
+      itemId: string | null;
+      phase: string | null;
+    }
+
+    const dialogue: SearchableDialogueMsg[] = [];
+    let currentTurnId: string | null = null;
+    let currentTurnNumber = 0;
+
+    const sr =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : null;
+    const importedRaw = Array.isArray(sr?.importedMessages) ? sr!.importedMessages : [];
+    for (let i = 0; i < importedRaw.length; i++) {
+      const m = importedRaw[i];
+      if (!m || typeof m !== 'object') continue;
+      const rec = m as Record<string, unknown>;
+      const role = rec.role === 'user' ? 'user' : 'assistant';
+      const rawText = typeof rec.text === 'string' ? rec.text : '';
+      const rawImpId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : String(i);
+      const msgId = rawImpId.startsWith('hist-m-') ? rawImpId : `hist-m-${rawImpId}`;
+      const ts =
+        typeof rec.timestamp === 'string' && rec.timestamp
+          ? rec.timestamp
+          : task.createdAt instanceof Date
+            ? task.createdAt.toISOString()
+            : String(task.createdAt);
+      if (role === 'user') {
+        const unwrapped = unwrapRealUserPromptText(rawText);
+        if (!unwrapped) continue;
+        const cleaned = cleanUserPromptDisplayText(unwrapped);
+        currentTurnNumber++;
+        currentTurnId = msgId;
+        dialogue.push({
+          id: msgId,
+          role: 'user',
+          text: cleaned,
+          timestamp: ts,
+          turnId: currentTurnId,
+          turnNumber: currentTurnNumber,
+          source: 'imported',
+          sessionId: null,
+          seq: -(importedRaw.length - i),
+          delta: false,
+          itemId: null,
+          phase: null,
+        });
+      } else if (rawText.trim()) {
+        dialogue.push({
+          id: msgId,
+          role: 'assistant',
+          text: rawText,
+          timestamp: ts,
+          turnId: currentTurnId,
+          turnNumber: currentTurnNumber > 0 ? currentTurnNumber : null,
+          source: 'imported',
+          sessionId: null,
+          seq: -(importedRaw.length - i),
+          delta: false,
+          itemId: null,
+          phase: null,
+        });
+      }
+    }
+
+    for (const row of msgRows) {
+      if (row.sessionId && supFilter.excludeSessionIds.has(row.sessionId)) continue;
+      const seqNum = Number(row.seq);
+      if (seqNum > 0 && row.sessionId) {
+        const readySeq = readySeqMap.get(row.sessionId);
+        if (readySeq !== undefined && seqNum < readySeq) continue;
+      }
+      const role = row.role === 'user' ? 'user' : 'assistant';
+      const rawText = row.text ?? '';
+      const ts = row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt);
+      const isDelta = row.delta === 'true';
+
+      if (role === 'user') {
+        const unwrapped = unwrapRealUserPromptText(rawText);
+        if (!unwrapped) continue;
+        const cleaned = cleanUserPromptDisplayText(unwrapped);
+        currentTurnNumber++;
+        currentTurnId = row.id;
+        dialogue.push({
+          id: row.id,
+          role: 'user',
+          text: cleaned,
+          timestamp: ts,
+          turnId: currentTurnId,
+          turnNumber: currentTurnNumber,
+          source: 'live',
+          sessionId: row.sessionId,
+          seq: seqNum,
+          delta: false,
+          itemId: null,
+          phase: null,
+        });
+        continue;
+      }
+
+      const prev = dialogue[dialogue.length - 1];
+      const itemId = row.itemId?.trim() || null;
+      const phase = row.phase?.trim() || null;
+      if (
+        prev &&
+        prev.source === 'live' &&
+        prev.role === 'assistant' &&
+        prev.sessionId === row.sessionId &&
+        ((prev.seq > 0 && seqNum > 0) || (prev.seq <= 0 && seqNum <= 0)) &&
+        isDelta &&
+        (!prev.itemId || !itemId || prev.itemId === itemId) &&
+        (!prev.phase || !phase || prev.phase === phase)
+      ) {
+        if (prev.text.length < 64_000) {
+          prev.text += rawText;
+        }
+        prev.seq = seqNum;
+        if (itemId) prev.itemId = itemId;
+        if (phase) prev.phase = phase;
+        continue;
+      }
+
+      dialogue.push({
+        id: row.id,
+        role: 'assistant',
+        text: rawText,
+        timestamp: ts,
+        turnId: currentTurnId,
+        turnNumber: currentTurnNumber > 0 ? currentTurnNumber : null,
+        source: 'live',
+        sessionId: row.sessionId,
+        seq: seqNum,
+        delta: isDelta,
+        itemId,
+        phase,
+      });
+    }
+
+    const needle = q.toLowerCase();
+    const hits: TaskSearchHitItem[] = [];
+    let totalMatches = 0;
+
+    for (const msg of dialogue) {
+      if (!msg.text) continue;
+      const hay = msg.text.toLowerCase();
+      const hitPos = hay.indexOf(needle);
+      if (hitPos < 0) continue;
+      totalMatches++;
+      if (hits.length >= limit) continue;
+
+      const compact = msg.text.replace(/\s+/g, ' ');
+      const compactLower = compact.toLowerCase();
+      const cIdx = Math.max(0, compactLower.indexOf(needle));
+      const start = Math.max(0, cIdx - 42);
+      const end = Math.min(compact.length, cIdx + needle.length + 78);
+      const prefix = start > 0 ? '…' : '';
+      const suffix = end < compact.length ? '…' : '';
+
+      hits.push({
+        id: msg.id,
+        role: msg.role,
+        snippet: `${prefix}${compact.slice(start, end)}${suffix}`,
+        timestamp: msg.timestamp,
+        turnId: msg.turnId,
+        turnNumber: msg.turnNumber,
+        source: msg.source,
+      });
+    }
+
+    return c.json({ items: hits, totalMatches });
+  });
+
+  router.get('/:id/supervisor-events', async (c) => {
+    const id = c.req.param('id');
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
+    if (!task) {
+      return c.json({ error: 'Task not found' }, 404);
+    }
+
+    const [taskSessions, notes] = await Promise.all([
+      db.select().from(sessions).where(eq(sessions.taskId, id)).orderBy(asc(sessions.startedAt)),
+      db.select().from(supervisorNotes).where(eq(supervisorNotes.taskId, id)).orderBy(desc(supervisorNotes.createdAt)),
+    ]);
+
+    const supSessions = taskSessions.filter((s) => s.role === 'supervisor');
+    if (supSessions.length === 0) {
+      return c.json({ sessions: [], items: [], notes });
+    }
+
+    const supById = new Map(supSessions.map((s) => [s.id, s]));
+    const supIds = supSessions.map((s) => s.id);
+    const rawEvents = await db
+      .select()
+      .from(hostEvents)
+      .where(and(eq(hostEvents.taskId, id), inArray(hostEvents.sessionId, supIds)))
+      .orderBy(asc(hostEvents.createdAt), asc(hostEvents.seq));
+
+    const ordered = sortAndFilterTaskEvents(rawEvents, task.harness);
+    const coalesced = coalesceTaskEventsForWire(ordered, { compactUsage: true });
+
+    interface SupervisorInspectionEntry {
+      id: string;
+      sessionId: string;
+      wakeAt: string;
+      reason: string;
+      note?: string;
+      replyText: string;
+      toolCount: number;
+      errorMessage?: string;
+      harness: string;
+      model: string;
+      status: string;
+    }
+
+    const entries: SupervisorInspectionEntry[] = [];
+    let current: SupervisorInspectionEntry | null = null;
+
+    const ensureEntry = (ev: WireTaskEvent): SupervisorInspectionEntry => {
+      if (current && current.sessionId === (ev.sessionId ?? '')) {
+        return current;
+      }
+      const ses = ev.sessionId ? supById.get(ev.sessionId) : undefined;
+      const created: SupervisorInspectionEntry = {
+        id: ev.id,
+        sessionId: ev.sessionId ?? '',
+        wakeAt: ev.createdAt,
+        reason: 'periodic',
+        replyText: '',
+        toolCount: 0,
+        harness: ses?.harness ?? task.harness,
+        model: ses?.model ?? task.model,
+        status: ses?.status ?? 'ended',
+      };
+      entries.push(created);
+      current = created;
+      return created;
+    };
+
+    for (const ev of coalesced) {
+      const p = ev.payload && typeof ev.payload === 'object' ? (ev.payload as Record<string, unknown>) : {};
+      if (ev.eventType === 'message' && p.role === 'user') {
+        const rawText = typeof p.text === 'string' ? p.text : '';
+        const reasonMatch = rawText.match(/\[SUPERVISOR_WAKE\]\s*reason=([a-z0-9_-]+)/i);
+        const noteMatch = rawText.match(/\bnote="([^"]+)"/i);
+        const ses = ev.sessionId ? supById.get(ev.sessionId) : undefined;
+        current = {
+          id: ev.id,
+          sessionId: ev.sessionId ?? '',
+          wakeAt: ev.createdAt,
+          reason: reasonMatch?.[1] ?? 'periodic',
+          ...(noteMatch?.[1] ? { note: noteMatch[1] } : {}),
+          replyText: '',
+          toolCount: 0,
+          harness: ses?.harness ?? task.harness,
+          model: ses?.model ?? task.model,
+          status: ses?.status ?? 'ended',
+        };
+        entries.push(current);
+      } else if (ev.eventType === 'message' && p.role !== 'user') {
+        const text = typeof p.text === 'string' ? p.text.trim() : '';
+        if (!text) continue;
+        const entry = ensureEntry(ev);
+        entry.replyText = entry.replyText ? `${entry.replyText}\n\n${text}` : text;
+      } else if (ev.eventType === 'tool_call') {
+        const entry = ensureEntry(ev);
+        entry.toolCount++;
+      } else if (ev.eventType === 'error' && p.willRetry !== true && p.will_retry !== true) {
+        const entry = ensureEntry(ev);
+        const errMsg =
+          typeof p.message === 'string'
+            ? p.message
+            : typeof p.error === 'string'
+              ? p.error
+              : '督导巡检执行异常';
+        entry.errorMessage = errMsg;
+      }
+    }
+
+    return c.json({
+      sessions: supSessions,
+      items: entries.reverse(),
+      notes,
     });
   });
 
@@ -2388,6 +3215,7 @@ export function createTaskRoutes(
     try {
       const forked = await sessionService.forkTask(task, taskService, {
         fromEventId: parsed.data.fromEventId,
+        fromSeq: parsed.data.fromSeq,
         title: parsed.data.title,
         actor: auth.user.username,
         ip: getClientIp(c),

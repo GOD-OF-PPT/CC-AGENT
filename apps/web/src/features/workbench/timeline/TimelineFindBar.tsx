@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { hasActiveConfirmArm } from '../../../components/ui/ConfirmArm';
+import { tasksApi, type TaskSearchHitItem } from '../../../lib/api';
 import { isFinePointerDevice, useBackDismiss } from '../../../lib/mobileTouch';
 import { formatShortcutForOs } from '../../../lib/shortcuts';
 import { hasVisibleChildPopover, isTopmostModalContainer } from '../../../lib/useModalFocus';
@@ -30,6 +31,8 @@ export function TimelineFindBar({
   onOpenChange,
   containerRef,
   contentVersion,
+  taskId,
+  onJumpToServerHit,
   canLoadEarlier,
   onLoadEarlier,
   loadingEarlier,
@@ -38,6 +41,8 @@ export function TimelineFindBar({
   onOpenChange: (next: boolean) => void;
   containerRef: RefObject<HTMLDivElement | null>;
   contentVersion: number;
+  taskId?: string | null;
+  onJumpToServerHit?: (blockId: string) => void;
   canLoadEarlier?: boolean;
   onLoadEarlier?: () => void;
   loadingEarlier?: boolean;
@@ -46,6 +51,9 @@ export function TimelineFindBar({
   const [matchCount, setMatchCount] = useState(0);
   const [matchCapped, setMatchCapped] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
+  const [serverHits, setServerHits] = useState<TaskSearchHitItem[]>([]);
+  const [serverTotal, setServerTotal] = useState(0);
+  const [serverSearching, setServerSearching] = useState(false);
 
   const findBarRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -338,6 +346,40 @@ export function TimelineFindBar({
     [cancelPendingScan, clearVisualHighlights],
   );
 
+  // Debounced full-history server dialogue search across unloaded turns (`GET /api/tasks/:id/search`)
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!open || !taskId || trimmed.length < 2) {
+      setServerHits([]);
+      setServerTotal(0);
+      setServerSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setServerSearching(true);
+    const timer = window.setTimeout(() => {
+      tasksApi
+        .search(taskId, trimmed, 30)
+        .then((res) => {
+          if (cancelled) return;
+          setServerHits(res.items ?? []);
+          setServerTotal(res.totalMatches ?? (res.items?.length ?? 0));
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setServerHits([]);
+          setServerTotal(0);
+        })
+        .finally(() => {
+          if (!cancelled) setServerSearching(false);
+        });
+    }, 260);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, taskId, query]);
+
   if (!open) return null;
 
   const stepMatch = (delta: number) => {
@@ -445,7 +487,7 @@ export function TimelineFindBar({
           </button>
         </div>
       </div>
-      {noMatch && canLoadEarlier && onLoadEarlier && (
+      {noMatch && !serverHits.length && !serverSearching && canLoadEarlier && onLoadEarlier && (
         <button
           type="button"
           className="cc-mini-btn v3-find-earlier"
@@ -454,6 +496,36 @@ export function TimelineFindBar({
         >
           {loadingEarlier ? '加载中…' : '加载更早'}
         </button>
+      )}
+      {taskId && query.trim().length >= 2 && (serverSearching || serverHits.length > 0) && (
+        <div className="v3-find-server-strip" role="region" aria-label="全量会话历史检索结果">
+          <div className="mono" style={{ fontSize: 10.5, color: 'var(--dim)' }}>
+            {serverSearching
+              ? '正在检索云端全部历史轮次…'
+              : `全量历史命中 ${serverTotal} 条对话（点击直接按需加载并跳转）`}
+          </div>
+          {serverHits.map((hit) => (
+            <button
+              key={`${hit.id}-${hit.turnNumber ?? 0}`}
+              type="button"
+              className="v3-find-server-hit"
+              onClick={() => {
+                const targetId =
+                  hit.source === 'imported'
+                    ? hit.id.startsWith('hist-m-')
+                      ? hit.id
+                      : `hist-m-${hit.id}`
+                    : hit.id;
+                onJumpToServerHit?.(targetId);
+              }}
+            >
+              <span className="mono" style={{ fontWeight: 600, flexShrink: 0 }}>
+                {hit.turnNumber ? `#${hit.turnNumber}` : '历史'} · {hit.role === 'user' ? '提问' : '回复'}
+              </span>
+              <span className="v3-find-server-hit-snippet">{hit.snippet}</span>
+            </button>
+          ))}
+        </div>
       )}
     </div>
   );

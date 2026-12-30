@@ -882,6 +882,52 @@ export interface LazyEventDetailResponse {
   createdAt: string;
 }
 
+export interface TaskTurnIndexItem {
+  id: string;
+  seq: number;
+  turnNumber: number;
+  preview: string;
+  text: string;
+  timestamp: string;
+  source: 'live' | 'imported';
+}
+
+export interface TaskSupervisorSummary {
+  sessionCount: number;
+  wakeCount: number;
+}
+
+export interface TaskEventGapItem {
+  id: string;
+  afterEventId: string;
+  beforeEventId: string;
+  cursor: string;
+}
+
+export interface TaskSearchHitItem {
+  id: string;
+  role: 'user' | 'assistant';
+  snippet: string;
+  timestamp: string;
+  turnId: string | null;
+  turnNumber: number | null;
+  source: 'live' | 'imported';
+}
+
+export interface TaskSupervisorEntryItem {
+  id: string;
+  sessionId: string;
+  wakeAt: string;
+  reason: string;
+  note?: string;
+  replyText: string;
+  toolCount: number;
+  errorMessage?: string;
+  harness: string;
+  model: string;
+  status: string;
+}
+
 export interface TaskEventsPagination {
   hasMore: boolean;
   nextCursor: string | null;
@@ -892,9 +938,14 @@ export interface TaskEventsPagination {
 export type TaskHistoryPageResponse =
   | {
       kind: 'events';
+      mode?: 'anchor';
+      anchorEventId?: string;
       events: TaskDetailResponse['events'];
       hasMore: boolean;
       nextCursor: string | null;
+      hasGapAfter?: boolean;
+      gapAfterCursor?: string | null;
+      gapFilled?: boolean;
       totalEvents: number;
       historyTruncatedByHost?: boolean;
     }
@@ -931,6 +982,9 @@ export interface TaskDetailResponse {
     createdAt: string;
   }>;
   eventsPagination?: TaskEventsPagination;
+  turnIndex?: TaskTurnIndexItem[];
+  supervisorSummary?: TaskSupervisorSummary;
+  eventGaps?: TaskEventGapItem[];
   approvals: Array<{
     id: string;
     taskId: string;
@@ -1215,15 +1269,51 @@ export const tasksApi = {
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     return apiFetch<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}${qs}`);
   },
-  history(id: string, opts: { before: string; limit?: number }) {
+  history(
+    id: string,
+    opts: {
+      before?: string;
+      after?: string;
+      anchor?: string;
+      limit?: number;
+      minTurns?: number;
+    },
+  ) {
     const sp = new URLSearchParams();
-    sp.set('before', opts.before);
+    if (opts.before) sp.set('before', opts.before);
+    if (opts.after) sp.set('after', opts.after);
+    if (opts.anchor) sp.set('anchor', opts.anchor);
     if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) {
       sp.set('limit', String(Math.floor(opts.limit)));
+    }
+    if (typeof opts.minTurns === 'number' && Number.isFinite(opts.minTurns) && opts.minTurns > 0) {
+      sp.set('minTurns', String(Math.floor(opts.minTurns)));
     }
     return apiFetch<TaskHistoryPageResponse>(
       `/api/tasks/${encodeURIComponent(id)}/history?${sp.toString()}`,
     );
+  },
+  search(id: string, q: string, limit = 40) {
+    const sp = new URLSearchParams();
+    if (q) sp.set('q', q);
+    sp.set('limit', String(Math.floor(limit)));
+    return apiFetch<{ items: TaskSearchHitItem[]; totalMatches: number }>(
+      `/api/tasks/${encodeURIComponent(id)}/search?${sp.toString()}`,
+    );
+  },
+  supervisorEvents(id: string) {
+    return apiFetch<{
+      sessions: TaskDetailResponse['sessions'];
+      items: TaskSupervisorEntryItem[];
+      notes: Array<{
+        id: string;
+        taskId: string;
+        action: string;
+        summary: string;
+        targetRole?: string | null;
+        createdAt: string;
+      }>;
+    }>(`/api/tasks/${encodeURIComponent(id)}/supervisor-events`);
   },
   sendMessage(
     id: string,
@@ -1554,7 +1644,7 @@ export const tasksApi = {
       body: JSON.stringify({ action }),
     });
   },
-  fork(id: string, payload: { fromEventId?: string; title?: string } = {}) {
+  fork(id: string, payload: { fromEventId?: string; fromSeq?: number; title?: string } = {}) {
     return apiFetch<TaskItem>(`/api/tasks/${encodeURIComponent(id)}/fork`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -2126,6 +2216,7 @@ export interface ExternalPreviewMessage {
   id?: string;
   role: 'user' | 'assistant' | 'tool' | 'system' | 'reasoning';
   text: string;
+  phase?: 'commentary' | 'final_answer';
   timestamp?: string;
   endTimestamp?: string;
   images?: ExternalPreviewImage[];

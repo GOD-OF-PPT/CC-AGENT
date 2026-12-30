@@ -1422,6 +1422,8 @@ type codexSession struct {
 	turnActive            bool
 	turnStarting          bool
 	closed                bool
+	agentMsgPhaseByID     map[string]string
+	activeAgentMsgID      string
 }
 
 func isCodexRateLimitText(raw string) bool {
@@ -2307,14 +2309,41 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 	switch msg.Method {
 	case "item/agentMessage/delta":
 		var d struct {
-			Delta string `json:"delta"`
+			ItemID      string `json:"itemId"`
+			ItemIDSnake string `json:"item_id"`
+			ID          string `json:"id"`
+			Phase       string `json:"phase"`
+			Delta       string `json:"delta"`
 		}
 		if json.Unmarshal(msg.Params, &d) == nil && d.Delta != "" {
-			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
+			itemID := strings.TrimSpace(d.ItemID)
+			if itemID == "" {
+				itemID = strings.TrimSpace(d.ItemIDSnake)
+			}
+			if itemID == "" {
+				itemID = strings.TrimSpace(d.ID)
+			}
+			phase := strings.ToLower(strings.TrimSpace(d.Phase))
+			s.mu.Lock()
+			if itemID == "" {
+				itemID = s.activeAgentMsgID
+			}
+			if phase == "" && itemID != "" && s.agentMsgPhaseByID != nil {
+				phase = s.agentMsgPhaseByID[itemID]
+			}
+			s.mu.Unlock()
+			payload := map[string]any{
 				"role":  "assistant",
 				"delta": true,
 				"text":  redact.String(d.Delta),
-			})
+			}
+			if itemID != "" {
+				payload["itemId"] = itemID
+			}
+			if phase == "commentary" || phase == "final_answer" {
+				payload["phase"] = phase
+			}
+			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, payload)
 		}
 	case "item/reasoning/delta", "item/reasoning/summaryTextDelta":
 		var d struct {
@@ -2364,6 +2393,35 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 			}
 		}
 	case "item/started":
+		var st struct {
+			Item struct {
+				ID    string `json:"id"`
+				Type  string `json:"type"`
+				Phase string `json:"phase"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(msg.Params, &st) == nil {
+			lowT := strings.ToLower(strings.TrimSpace(st.Item.Type))
+			if lowT == "agentmessage" || lowT == "agent_message" {
+				id := strings.TrimSpace(st.Item.ID)
+				ph := strings.ToLower(strings.TrimSpace(st.Item.Phase))
+				s.mu.Lock()
+				if s.agentMsgPhaseByID == nil || len(s.agentMsgPhaseByID) > 256 {
+					s.agentMsgPhaseByID = make(map[string]string, 16)
+				}
+				if id != "" {
+					s.activeAgentMsgID = id
+					if ph == "commentary" || ph == "final_answer" {
+						s.agentMsgPhaseByID[id] = ph
+					}
+				}
+				s.mu.Unlock()
+			} else if lowT != "" {
+				s.mu.Lock()
+				s.activeAgentMsgID = ""
+				s.mu.Unlock()
+			}
+		}
 		if norm, ok := adapters.NormalizeCodexItem(msg.Params); ok {
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeToolCall, norm)
 		}
@@ -2465,6 +2523,7 @@ func (s *codexSession) handleNotification(msg rpc.RawMessage) {
 		s.mu.Lock()
 		s.turnActive = false
 		s.turnID = ""
+		s.activeAgentMsgID = ""
 		s.mu.Unlock()
 		if s.cb.OnTurnFinished != nil {
 			s.cb.OnTurnFinished()

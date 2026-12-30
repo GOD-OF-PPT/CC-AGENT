@@ -62,6 +62,8 @@ type Session struct {
 	interrupted      atomic.Bool
 	lastActivityNano atomic.Int64
 	pendingApprovals atomic.Int32
+	msgSegmentSeq    uint64
+	inMsgSegment     bool
 }
 
 var (
@@ -805,13 +807,27 @@ func (s *Session) handleUpdate(msg rpc.RawMessage) {
 		s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeRateLimit, json.RawMessage(msg.Params))
 	}
 
+	if p.Update.SessionUpdate != "agent_message_chunk" && p.Update.SessionUpdate != "usage_update" {
+		s.mu.Lock()
+		s.inMsgSegment = false
+		s.mu.Unlock()
+	}
+
 	switch p.Update.SessionUpdate {
 	case "agent_message_chunk":
 		if p.Update.Content.Text != "" {
+			s.mu.Lock()
+			if !s.inMsgSegment {
+				s.msgSegmentSeq++
+				s.inMsgSegment = true
+			}
+			segID := fmt.Sprintf("acp_msg_%d", s.msgSegmentSeq)
+			s.mu.Unlock()
 			s.cb.Emit(s.params.SessionID, s.params.TaskID, protocol.UnifiedEventTypeMessage, map[string]any{
-				"role":  "assistant",
-				"delta": true,
-				"text":  redact.String(p.Update.Content.Text),
+				"role":   "assistant",
+				"delta":  true,
+				"itemId": segID,
+				"text":   redact.String(p.Update.Content.Text),
 			})
 		}
 	case "agent_thought_chunk":
