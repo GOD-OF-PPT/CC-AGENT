@@ -5670,8 +5670,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 <button
                   type="button"
                   className={`v5-composer-icon-cta primary v5-composer-labeled-cta ${mainSubmitting ? 'is-busy' : ''} ${!effectiveBusy && visuallyEmpty ? 'is-empty' : ''}`}
-                  disabled={effectiveBusy || sendBlocked || visuallyEmpty}
-                  aria-disabled={effectiveBusy || visuallyEmpty ? 'true' : undefined}
+                  disabled={effectiveBusy || sendBlocked}
+                  aria-disabled={effectiveBusy || sendBlocked || visuallyEmpty ? 'true' : undefined}
                   aria-busy={mainSubmitting ? 'true' : undefined}
                   onPointerDown={handleSubmitCtaPointerDown}
                   onClick={() => void dispatchSubmit('auto', false)}

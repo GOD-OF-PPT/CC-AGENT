@@ -936,7 +936,7 @@
   margin-inline-start: 4px;
   border-inline-start: 1px solid var(--entry-line);
 }
-.cc-composer-pod .cc-composer-bar .v5-composer-labeled-cta.is-empty:disabled {
+.cc-composer-pod .cc-composer-bar .v5-composer-labeled-cta.is-empty {
   opacity: .55;
 }
 @media (max-width: 767px) {
