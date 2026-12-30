@@ -241,7 +241,8 @@ func TestFinishWorktreeRefusesSubdirectoryAndUnregisteredCleanup(t *testing.T) {
 }
 
 func TestVerifyWorktreeCommandTimeoutTerminatesChildAndReturns(t *testing.T) {
-	t.Parallel()
+	// Intentionally non-parallel: this test asserts wall-clock process-tree teardown
+	// latency (<=12s) and should not contend with 40+ parallel git-spawning tests on Windows.
 	repo := initTempRepo(t)
 	// The node child keeps stdout open indefinitely; killing only the outer shell
 	// would leave cmd/sh.Wait blocked on the inherited pipe.

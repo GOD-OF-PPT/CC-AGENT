@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -656,8 +657,37 @@ func detachWorktreeEntry(path string, info fs.FileInfo) error {
 	return nil
 }
 
+// canonicalizeAncestorDir resolves symlinks on the nearest existing ancestor
+// directory without dereferencing the leaf path itself, so macOS /var -> /private/var
+// and /tmp -> /private/tmp match `git worktree list --porcelain` while preventing
+// a symlinked worktree leaf from spoofing a registered worktree path.
+func canonicalizeAncestorDir(clean string) string {
+	dir := filepath.Dir(clean)
+	if dir == clean {
+		return clean
+	}
+	tail := []string{filepath.Base(clean)}
+	cur := dir
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
 func normalizedPathKey(path string) string {
-	clean := filepath.Clean(path)
+	clean := canonicalizeAncestorDir(filepath.Clean(path))
 	if runtime.GOOS == "windows" {
 		return strings.ToLower(clean)
 	}
@@ -678,12 +708,12 @@ func isPathWithin(parent, child string) bool {
 
 // Only paths explicitly registered in this repository's `git worktree list`
 // may be removed by cleanup. A project subdirectory is never a worktree.
-func registeredWorktreePaths(repo string) (map[string]bool, error) {
+func registeredWorktreePaths(repo string) (map[string]string, error) {
 	list, err := runGit(repo, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return nil, err
 	}
-	registered := make(map[string]bool)
+	registered := make(map[string]string)
 	for _, field := range strings.Split(list, "\x00") {
 		if name, ok := strings.CutPrefix(field, "worktree "); ok {
 			name = strings.TrimSpace(name)
@@ -693,7 +723,7 @@ func registeredWorktreePaths(repo string) (map[string]bool, error) {
 			if !filepath.IsAbs(name) {
 				name = filepath.Join(repo, name)
 			}
-			registered[normalizedPathKey(name)] = true
+			registered[normalizedPathKey(name)] = name
 		}
 	}
 	return registered, nil
@@ -708,7 +738,7 @@ func cleanupIsolatedWorktreeFailClosed(repo, wt string, opts FinishWorktreeOptio
 	if err != nil {
 		return err
 	}
-	registered := registeredPaths[normalizedPathKey(wt)]
+	registeredPath, registered := registeredPaths[normalizedPathKey(wt)]
 	// Never traverse a directory that Git does not own as a registered worktree;
 	// this prevents recursive junction detachment inside the main repository.
 	if root != nil && !registered {
@@ -729,7 +759,11 @@ func cleanupIsolatedWorktreeFailClosed(repo, wt string, opts FinishWorktreeOptio
 	// A retry can find a missing directory with a still-registered Git worktree.
 	// Only remove that registration, never prune unrelated worktrees.
 	if registered {
-		if _, err := runGit(repo, "worktree", "remove", "--force", wt); err != nil {
+		removeTarget := wt
+		if registeredPath != "" {
+			removeTarget = registeredPath
+		}
+		if _, err := runGit(repo, "worktree", "remove", "--force", removeTarget); err != nil {
 			return fmt.Errorf("worktree cleanup failed: %w", err)
 		}
 	}
@@ -813,7 +847,8 @@ func FinishWorktreeWithOptions(opts FinishWorktreeOptions) (map[string]any, erro
 			return nil, rootErr
 		}
 		registeredPaths, regErr := registeredWorktreePaths(absRepo)
-		isRegisteredWorktree := regErr == nil && registeredPaths[normalizedPathKey(absWT)]
+		_, isRegisteredWorktree := registeredPaths[normalizedPathKey(absWT)]
+		isRegisteredWorktree = regErr == nil && isRegisteredWorktree
 		insideRepo := isPathWithin(absRepo, absWT)
 		insideRegisteredWorktree := false
 		if !insideRepo && regErr == nil {
@@ -1562,8 +1597,10 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 	}
 	execCmd.Dir = absWT
 	execCmd.Env = append(nonInteractiveGitEnv(), "CI=true")
+	var cancelCalled atomic.Bool
 	configureVerifyProcessTree(execCmd)
 	execCmd.Cancel = func() error {
+		cancelCalled.Store(true)
 		terminateVerifyProcessTree(execCmd)
 		return nil
 	}
@@ -1576,7 +1613,7 @@ func VerifyWorktreeCommand(worktreePath, command string, safeCommands []string, 
 
 	exitCode := 0
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
-	if timedOut || errors.Is(runErr, exec.ErrWaitDelay) {
+	if (timedOut || errors.Is(runErr, exec.ErrWaitDelay)) && !cancelCalled.Load() {
 		terminateVerifyProcessTree(execCmd)
 	}
 	if runErr != nil {
