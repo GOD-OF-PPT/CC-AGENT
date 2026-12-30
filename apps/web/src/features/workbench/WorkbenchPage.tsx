@@ -15,6 +15,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { ImagePreview } from './ImagePreview';
 import {
   AlertCircleIcon,
   ArchiveIcon,
@@ -7983,19 +7984,7 @@ export function WorkbenchPage({
               onClick={(e) => e.stopPropagation()}
             >
               <div className="cc-lightbox-bar">
-                <span
-                  className="mono"
-                  style={{
-                    fontSize: 12,
-                    color: 'var(--ink)',
-                    flex: 1,
-                    minWidth: 0,
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                  title={lightbox.alt || '图片预览'}
-                >
+                <span className="cc-lightbox-title mono" title={lightbox.alt || '图片预览'}>
                   {lightbox.alt || '图片预览'}
                 </span>
                 <div className="cc-lightbox-actions">
@@ -8004,6 +7993,7 @@ export function WorkbenchPage({
                       type="button"
                       className="cc-mini-btn"
                       title="在右侧文件面板打开"
+                      aria-label="在右侧文件面板打开"
                       onClick={() => {
                         const fp = lightbox.filePath!;
                         setLightbox(null);
@@ -8023,6 +8013,7 @@ export function WorkbenchPage({
                       )}
                       className="cc-mini-btn"
                       title="下载原图"
+                      aria-label="下载原图"
                     >
                       <DownloadIcon size={13} />
                       <span>下载</span>
@@ -8045,7 +8036,7 @@ export function WorkbenchPage({
                     图片暂时无法加载（文件可能不在当前宿主机、已被移动或超出允许预览目录）
                   </div>
                   <div className="mono" style={{ fontSize: 11.5, color: 'var(--dim)', wordBreak: 'break-all' }}>
-                    {lightbox.filePath || lightbox.alt || lightbox.src}
+                    {lightbox.filePath || lightbox.alt || (/^(data:|blob:)/i.test(lightbox.src) ? '内嵌图片' : lightbox.src)}
                   </div>
                   {(!/^(?:data:|blob:)/i.test(lightbox.src.trim()) || lightbox.filePath) && (
                     <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: 4 }}>
@@ -8085,10 +8076,10 @@ export function WorkbenchPage({
                   )}
                 </div>
               ) : (
-                <img
+                <ImagePreview
+                  key={lightbox.src}
                   src={lightbox.src}
-                  alt={lightbox.alt || 'preview'}
-                  className="cc-lightbox-img"
+                  alt={lightbox.alt || '图片预览'}
                   onError={() =>
                     setLightbox((prev) => (prev ? { ...prev, loadError: true } : null))
                   }
