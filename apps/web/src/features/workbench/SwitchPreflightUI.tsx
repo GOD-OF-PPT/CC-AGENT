@@ -39,14 +39,8 @@ export interface StagedSwitchBannerProps {
 }
 
 export function StagedSwitchBanner({
-  fromHarness,
   targetHarness,
   targetModel,
-  bridgeMcpNames,
-  bridgeSkillSlugs,
-  handoffSource,
-  wasPausedFromRunning,
-  willResumeNativeThread,
   busy,
   resuming,
   resumeError,
@@ -56,9 +50,7 @@ export function StagedSwitchBanner({
   onCancel,
 }: StagedSwitchBannerProps) {
   const targetLabel = HARNESS_DISPLAY_LABELS[targetHarness] ?? targetHarness;
-  const fromLabel =
-    HARNESS_DISPLAY_LABELS[fromHarness as HarnessKind] ?? fromHarness;
-  const hasBridges = bridgeMcpNames.length > 0 || bridgeSkillSlugs.length > 0;
+  const targetDisplay = targetModel ? `${targetLabel} · ${targetModel}` : targetLabel;
   const isActionDisabled = Boolean(busy || resuming);
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const showResumeError = Boolean(!resuming && resumeError && dismissedError !== resumeError);
@@ -99,16 +91,6 @@ export function StagedSwitchBanner({
     });
   };
 
-  const standbyTitle = wasPausedFromRunning
-    ? `已暂停 ${fromLabel} 并携带 Handoff 切至 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''} 待命`
-    : `已携带 Worktree + Handoff 切至 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''} 待命`;
-  const standbySub =
-    handoffSource === 'explicit_skill'
-      ? '（沿用 /handoff 技能交接单，开启干净新会话）'
-      : willResumeNativeThread
-        ? `（自 ${fromLabel} · 将热恢复原生线程 + 离线磁盘对账）`
-        : `（自 ${fromLabel} · 已生成最新 Handoff 快照，开启干净新会话）`;
-
   return (
     <div
       className={`cc-staged-switch-banner${resuming ? ' is-resuming' : ''}`}
@@ -118,30 +100,9 @@ export function StagedSwitchBanner({
         <div className="cc-staged-switch-status" role="status" aria-live="polite">
           <span className="cc-staged-switch-title">
             {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <CheckIcon size={12} />}
-            {resuming
-              ? `正在启动 ${targetLabel}${targetModel ? ` · ${targetModel}` : ''}…`
-              : standbyTitle}
-          </span>
-          <span className="cc-staged-switch-sub">
-            {resuming
-              ? '（正在连接宿主机注入 Worktree 与 Handoff 交接上下文…）'
-              : standbySub}
+            {resuming ? `正在切换至 ${targetDisplay} 并继续…` : `已切换至 ${targetDisplay}`}
           </span>
         </div>
-        {hasBridges && (
-          <span className="cc-staged-switch-bridges">
-            {bridgeMcpNames.map((m) => (
-              <span key={`mcp-${m}`} className="cc-staged-bridge-pill is-mcp">
-                桥接 MCP: {m}
-              </span>
-            ))}
-            {bridgeSkillSlugs.map((s) => (
-              <span key={`skill-${s}`} className="cc-staged-bridge-pill is-skill">
-                镜像 Skill: {s}
-              </span>
-            ))}
-          </span>
-        )}
         {showResumeError && resumeError && (
           <div className="cc-staged-switch-error" role="alert">
             <AlertCircleIcon size={12} />
@@ -159,9 +120,6 @@ export function StagedSwitchBanner({
       </div>
 
       <div className="cc-staged-switch-actions">
-        <span className="cc-staged-switch-hint">
-          {resuming ? '请稍候，无需重复点击' : '输入新任务回车即继续，或'}
-        </span>
         <button
           ref={resumeBtnRef}
           type="button"
@@ -173,10 +131,10 @@ export function StagedSwitchBanner({
           {resuming ? <span className="v3-spinner" aria-hidden="true" /> : <ArrowRightIcon size={11} />}
           <span>
             {resuming
-              ? `正在启动 ${targetLabel} 续跑…`
+              ? '正在继续执行…'
               : resumeError
-                ? '重试续跑'
-                : '直接续跑未完任务'}
+                ? '重试继续'
+                : '继续执行'}
           </span>
         </button>
         {!resuming && resumeError && onForceFreshResume && (
@@ -184,10 +142,9 @@ export function StagedSwitchBanner({
             type="button"
             className="cc-mini-btn"
             disabled={isActionDisabled}
-            title="新建干净线程并携带完整 Handoff 与进度账本继续"
             onClick={onForceFreshResume}
           >
-            新建清爽线程接力
+            重新启动并继续
           </button>
         )}
         {onCancel && (
@@ -196,10 +153,9 @@ export function StagedSwitchBanner({
             type="button"
             className="cc-mini-btn"
             disabled={isActionDisabled}
-            title="取消待命切换，恢复原执行器"
             onClick={onCancel}
           >
-            恢复原引擎
+            取消切换
           </button>
         )}
       </div>
@@ -217,26 +173,22 @@ export interface PreparedHandoffBannerProps {
 }
 
 export function PreparedHandoffBanner({
-  fromHarness,
   focusArgs,
-  tempPath,
-  path,
   busy,
   onOpenSwitcher,
 }: PreparedHandoffBannerProps) {
-  const fromLabel = HARNESS_DISPLAY_LABELS[fromHarness as HarnessKind] ?? fromHarness;
-  const displayPath = tempPath || path || '.agents/task/handoff.md';
   return (
     <div className="cc-staged-switch-banner" role="status" aria-live="polite">
       <div className="cc-staged-switch-meta">
         <span className="cc-staged-switch-title">
           <CheckIcon size={12} />
-          /handoff 技能交接单已就绪
+          /handoff 交接单已就绪
         </span>
-        <span className="cc-staged-switch-sub" title={displayPath}>
-          （来自 {fromLabel}
-          {focusArgs ? ` · 聚焦：${focusArgs}` : ''} · 切换任意引擎并发送新任务时将原样带入）
-        </span>
+        {focusArgs && (
+          <span className="cc-staged-switch-sub">
+            （聚焦：{focusArgs}）
+          </span>
+        )}
       </div>
       <div className="cc-staged-switch-actions">
         <button
@@ -246,7 +198,7 @@ export function PreparedHandoffBanner({
           onClick={onOpenSwitcher}
         >
           <ArrowRightIcon size={11} />
-          <span>切换引擎接力</span>
+          <span>选择模型继续</span>
         </button>
       </div>
     </div>
@@ -420,7 +372,7 @@ export function SwitchPreflightModal({
         <div className="v3-modal-head">
           <h2 id={titleId} className="v3-switch-preflight-title">
             <AlertCircleIcon size={16} />
-            <span>切换至 {targetLabel} 前的环境预检</span>
+            <span>{hasDirectoryConflict ? '工作目录占用确认' : `切换至 ${targetLabel}`}</span>
           </h2>
           <button
             type="button"
@@ -435,23 +387,6 @@ export function SwitchPreflightModal({
         </div>
 
         <div className="v3-switch-preflight-body">
-          {(preflight.autoBridgeMcps.length > 0 ||
-            preflight.autoBridgeSkills.length > 0 ||
-            preflight.ruleFilesToAnchor.length > 0) && (
-            <div className="v3-switch-preflight-box is-bridge">
-              <div className="v3-switch-preflight-box-title">以下能力已自动准备随会话零污染桥接：</div>
-              {preflight.autoBridgeMcps.length > 0 && (
-                <div>• MCP Server：{preflight.autoBridgeMcps.join('、')}</div>
-              )}
-              {preflight.autoBridgeSkills.length > 0 && (
-                <div>• Skill 镜像：{preflight.autoBridgeSkills.join('、')}</div>
-              )}
-              {preflight.ruleFilesToAnchor.length > 0 && (
-                <div>• 规范锚点：{preflight.ruleFilesToAnchor.join('、')}</div>
-              )}
-            </div>
-          )}
-
           {directoryConflicts.length > 0 && (
             <div className="v3-switch-preflight-box is-conflict" role="alert">
               <div className="v3-switch-preflight-box-title">

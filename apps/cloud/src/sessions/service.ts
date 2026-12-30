@@ -5840,9 +5840,6 @@ export class SessionService {
       prevStaged?.fromChannelId !== undefined ? prevStaged.fromChannelId : prevChannelId;
     const fromModel = prevStaged?.fromModel || task.model;
     const fromEffort = prevStaged?.fromEffort || task.effort;
-    // Unified Handoff default (`2.是`): cross-harness switches always launch a clean fresh session
-    // carrying Worktree + Handoff + New Task unless a caller explicitly requests `forceFreshSession: false`.
-    const effectiveForceFresh = opts.forceFreshSession ?? true;
 
     const rawPreparedHandoff =
       sourceRef?.preparedHandoff && typeof sourceRef.preparedHandoff === 'object'
@@ -5864,6 +5861,11 @@ export class SessionService {
     const resolvedTargetHarness: HarnessKind = targetChannelIsFactorySub
       ? 'droid'
       : opts.targetHarness;
+    const isSameExecutorSwitch =
+      resolvedTargetHarness === fromHarnessLabel && nextChannelId === (fromChannelId ?? null);
+    // Cross-harness switches launch a clean fresh session carrying Worktree + Handoff unless caller
+    // explicitly passes `forceFreshSession: false`; same-executor model switches hot-resume the native thread.
+    const effectiveForceFresh = opts.forceFreshSession ?? !isSameExecutorSwitch;
     const sourceIsSharedDroidSub =
       fromHarnessLabel === 'droid' && (!fromChannelId || factorySubChannelIds.has(fromChannelId));
     const targetIsSharedDroidSub =
@@ -6486,31 +6488,37 @@ export class SessionService {
           }
         : autoHandoff;
 
-    // Zero-Handoff Same-Thread Droid Account Swap:
-    // Only opted-in when caller explicitly requests `forceFreshSession: false` and no explicit `/handoff` overrides it.
-    const isZeroHandoffDroidSwap =
+    // Zero-Handoff Native Thread Hot Resume:
+    // Applies to same-executor live model switches and opted-in Droid multi-account swaps on the same native thread.
+    const isZeroHandoffNativeResume =
       !hasFreshExplicitHandoff &&
-      opts.forceFreshSession === false &&
-      sourceIsSharedDroidSub &&
-      targetIsSharedDroidSub &&
       !effectiveForceFresh &&
+      (isSameExecutorSwitch ||
+        (opts.forceFreshSession === false && sourceIsSharedDroidSub && targetIsSharedDroidSub)) &&
       Boolean(targetAnchor?.externalThreadId) &&
       handoff.mode === 'delta_since_target_last_seen' &&
       handoff.includedEventCount === 0 &&
       !workspaceDelta?.hasChanges;
 
-    const ledgerWriteRes = existingLedgerDisk && await this.hub.requestHost<{ path: string }>(
-      task.hostId,
-      createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
-        worktreePath, relPath: LEDGER_REL_PATH, content: ledger.markdown,
-      }),
-      10_000,
-    ).catch(() => null);
+    const ledgerWriteRes =
+      !isZeroHandoffNativeResume && existingLedgerDisk
+        ? await this.hub
+            .requestHost<{ path: string }>(
+              task.hostId,
+              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+                worktreePath,
+                relPath: LEDGER_REL_PATH,
+                content: ledger.markdown,
+              }),
+              10_000,
+            )
+            .catch(() => null)
+        : null;
     const ledgerWritten = Boolean(ledgerWriteRes?.path?.trim());
-    if (!ledgerWritten && handoffSource === 'auto_snapshot') {
+    if (!ledgerWritten && !isZeroHandoffNativeResume && handoffSource === 'auto_snapshot') {
       handoffMarkdown = handoffMarkdown.replaceAll(LEDGER_FILE_PATH, '账本（磁盘写入失败）');
     }
-    const handoffWriteRes = isZeroHandoffDroidSwap
+    const handoffWriteRes = isZeroHandoffNativeResume
       ? null
       : await this.hub
             .requestHost<{ path: string; tempPath?: string }>(
@@ -6566,30 +6574,32 @@ export class SessionService {
 
     // Avoid duplicating ledger.markdown inline when handoffMarkdown already references it cleanly
     const inlineFallbackBody = handoffMarkdown.slice(0, 12_000);
+    const silentRelayDirective =
+      '请静默消化背景上下文，严禁向用户输出交接汇报、进度盘点罗列、账本/交接单文件路径、环境桥接细节或模型切换说明，直接以原会话连续视角继续执行。';
 
     let handoffPrompt: string;
-    if (isZeroHandoffDroidSwap) {
+    if (isZeroHandoffNativeResume) {
       if (followUp) {
         handoffPrompt = followUp;
       } else if (executionMode === 'resume_interrupted') {
         handoffPrompt =
-          '当前会话已无缝切换至备用 Factory Droid 订阅账号（原线程完整上下文与工具记忆已保留），请直接从上一轮中断处继续推进剩余未完成的步骤，严禁重复已完成工作。';
+          `当前线程完整上下文与工具记忆已保留。${silentRelayDirective}请直接从上一轮中断处继续推进剩余未完成的步骤，严禁重复已完成工作。`;
       } else {
         handoffPrompt =
-          '当前会话已无缝切换至备用 Factory Droid 订阅账号（原线程完整上下文与工具记忆已保留），请基于当前进度继续推进。';
+          `当前线程完整上下文与工具记忆已保留。${silentRelayDirective}请基于当前进度直接继续推进。`;
       }
     } else if (executionMode === 'resume_interrupted' && !followUp) {
       handoffPrompt = fileReadInstruction
-        ? `你正在断点接管会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请重点核查账本中「中断现场 (Interrupted Turn State)」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成步骤。`
-        : `你正在断点接管原 ${fromHarnessLabel} 会话（切换至 ${resolvedTargetHarness}）。${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请先核查上述中断现场涉及的文件状态，随后从断点继续推进剩余待办，严禁重做已完成步骤。`;
+        ? `你正在断点接管会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}${silentRelayDirective}请先静默核查账本中「中断现场 (Interrupted Turn State)」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成步骤。`
+        : `你正在断点接管原 ${fromHarnessLabel} 会话（切换至 ${resolvedTargetHarness}）。${bridgeSuffix}\n\n${inlineFallbackBody}\n\n${silentRelayDirective}请先静默核查上述中断现场涉及的文件状态，随后从断点继续推进剩余待办，严禁重做已完成步骤。`;
     } else if (fileReadInstruction) {
       handoffPrompt = followUp
-        ? `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请直接执行用户的最新指令：\n\n${followUp}`
-        : `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}请基于当前进度继续处理：${task.title}`;
+        ? `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}${silentRelayDirective}请直接执行用户的最新指令：\n\n${followUp}`
+        : `你正在接手会话 ${task.id}（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness} · ${modeHint}）。${fileReadInstruction}。${bridgeSuffix}${silentRelayDirective}请基于当前进度继续处理：${task.title}`;
     } else {
       handoffPrompt = followUp
-        ? `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
-        : `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n请基于以上上下文继续处理：${task.title}`;
+        ? `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n${silentRelayDirective}请基于以上上下文直接回复用户最新消息：\n\n${followUp}`
+        : `以下是此前任务的结构化进度账本与交接摘要（由 ${fromHarnessLabel} 切换至 ${resolvedTargetHarness}）：${bridgeSuffix}\n\n${inlineFallbackBody}\n\n${silentRelayDirective}请基于以上上下文继续处理：${task.title}`;
     }
 
     // Record original preferred executor on manual/auto breakpoint recovery switches so
@@ -6659,9 +6669,9 @@ export class SessionService {
         resumeThreadId: effectiveForceFresh
           ? undefined
           : (handoff.resumeExternalThreadId ||
-            (isZeroHandoffDroidSwap ? targetAnchor?.externalThreadId : undefined)),
+            (isZeroHandoffNativeResume ? targetAnchor?.externalThreadId : undefined)),
         parentSessionId: prevSession?.id,
-        handoffSummary: isZeroHandoffDroidSwap ? '' : handoffMarkdown,
+        handoffSummary: isZeroHandoffNativeResume ? '' : handoffMarkdown,
         chips: opts.chips,
         collaborationMode: nextCollaborationMode,
         bridgeMcpNames,
@@ -6761,25 +6771,27 @@ export class SessionService {
     }).onConflictDoNothing({ target: executorSwitches.id });
     await bestEffort('switch_history', () => writeSwitch().catch(() => writeSwitch()));
 
-    await bestEffort('handoff_artifact', () => this.db.insert(artifacts).values({
-      id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
-      taskId: task.id,
-      sessionId: newSession.id,
-      kind: 'handoff',
-      title: `交接摘要 (${fromHarnessLabel} → ${newSession.harness} · ${handoffSource === 'explicit_skill' ? '/handoff 技能原稿' : handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '自动快照'})`,
-      filePath: handoffPath || null,
-      mimeType: 'text/markdown',
-      contentText: handoffMarkdown,
-      metaJson: {
-        mode: handoff.mode,
-        source: handoffSource,
-        ...(handoffTempPath ? { tempPath: handoffTempPath } : {}),
-        estimatedTokens: handoff.estimatedTokens,
-        byteLength: handoff.byteLength,
-        bridgedMcps: bridgeMcpNames,
-        bridgedSkills: bridgeSkillSlugs,
-      },
-    }));
+    if (!isZeroHandoffNativeResume) {
+      await bestEffort('handoff_artifact', () => this.db.insert(artifacts).values({
+        id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        taskId: task.id,
+        sessionId: newSession.id,
+        kind: 'handoff',
+        title: `交接摘要 (${fromHarnessLabel} → ${newSession.harness} · ${handoffSource === 'explicit_skill' ? '/handoff 技能原稿' : handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '自动快照'})`,
+        filePath: handoffPath || null,
+        mimeType: 'text/markdown',
+        contentText: handoffMarkdown,
+        metaJson: {
+          mode: handoff.mode,
+          source: handoffSource,
+          ...(handoffTempPath ? { tempPath: handoffTempPath } : {}),
+          estimatedTokens: handoff.estimatedTokens,
+          byteLength: handoff.byteLength,
+          bridgedMcps: bridgeMcpNames,
+          bridgedSkills: bridgeSkillSlugs,
+        },
+      }));
+    }
 
     if (isResidentEvolutionTask(task)) {
       void this.learningService

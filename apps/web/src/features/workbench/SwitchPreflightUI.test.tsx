@@ -2,6 +2,7 @@
 import { act, createRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tasksApi, type HostItem, type ProjectItem, type StoredHarnessCatalogItem, type TaskDetailResponse, type TaskItem } from '../../lib/api';
 import { Composer, type ComposerHandle } from './Composer';
 import {
   buildTimelineBlocks,
@@ -9,6 +10,7 @@ import {
   stripMarkdownForPreview,
 } from './ConversationTimeline';
 import { PreparedHandoffBanner, StagedSwitchBanner, SwitchPreflightModal } from './SwitchPreflightUI';
+import { WorkbenchPage } from './WorkbenchPage';
 
 describe('Cross-harness standby banner, pre-flight modal, and timeline switch dividers', () => {
   beforeEach(() => {
@@ -16,10 +18,11 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     document.body.innerHTML = '';
   });
 
-  it('renders StagedSwitchBanner with bridged badges, Handoff standby copy, secondary continue action, and restore button', () => {
+  it('renders StagedSwitchBanner concisely without leaking Worktree, Handoff, MCP bridge, or Skill mirror details', () => {
     const onResumeNow = vi.fn();
     const onCancel = vi.fn();
     const container = document.createElement('div');
@@ -42,15 +45,17 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
       );
     });
 
-    expect(container.textContent).toContain('已携带 Worktree + Handoff 切至 Antigravity · gemini-4-neon 待命');
-    expect(container.textContent).toContain('桥接 MCP: tuilan_db');
-    expect(container.textContent).toContain('镜像 Skill: tuilan-recall');
+    expect(container.textContent).toContain('已切换至 Antigravity · gemini-4-neon');
+    expect(container.textContent).not.toContain('Worktree');
+    expect(container.textContent).not.toContain('Handoff');
+    expect(container.textContent).not.toContain('桥接 MCP');
+    expect(container.textContent).not.toContain('镜像 Skill');
 
     const resumeBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('直接续跑未完任务'),
+      b.textContent?.includes('继续执行'),
     );
     const restoreBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('恢复原引擎'),
+      b.textContent?.includes('取消切换'),
     );
     expect(resumeBtn).toBeTruthy();
     expect(restoreBtn).toBeTruthy();
@@ -61,7 +66,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     expect(onResumeNow).toHaveBeenCalledTimes(1);
     expect(onCancel).toHaveBeenCalledTimes(1);
 
-    // Paused-from-running + explicit /handoff variant
+    // Paused-from-running + explicit /handoff variant remains concise as well
     act(() => {
       root.render(
         <StagedSwitchBanner
@@ -77,10 +82,10 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
         />,
       );
     });
-    expect(container.textContent).toContain('已暂停 Codex 并携带 Handoff 切至 Claude Code · opus 待命');
-    expect(container.textContent).toContain('沿用 /handoff 技能交接单，开启干净新会话');
+    expect(container.textContent).toContain('已切换至 Claude Code · opus');
+    expect(container.textContent).not.toContain('开启干净新会话');
 
-    // PreparedHandoffBanner after explicit /handoff
+    // PreparedHandoffBanner after explicit /handoff hides internal temp file paths
     const onOpenSwitcher = vi.fn();
     act(() => {
       root.render(
@@ -92,10 +97,11 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
         />,
       );
     });
-    expect(container.textContent).toContain('/handoff 技能交接单已就绪');
+    expect(container.textContent).toContain('/handoff 交接单已就绪');
     expect(container.textContent).toContain('补全鉴权单测');
+    expect(container.innerHTML).not.toContain('/tmp/cc-agent-handoffs');
     const switchBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('切换引擎接力'),
+      b.textContent?.includes('选择模型继续'),
     );
     expect(switchBtn).toBeTruthy();
     act(() => {
@@ -168,7 +174,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     expect(onSelectAlternative).toHaveBeenCalledWith(expect.objectContaining({ harness: 'droid' }));
   });
 
-  it('renders executor_staged and executor_switched status events as clean timeline dividers', () => {
+  it('suppresses executor_staged and executor_switched plumbing events from timeline dividers', () => {
     const blocks = buildTimelineBlocks({
       harness: 'codex',
       liveEvents: [
@@ -209,9 +215,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     });
 
     const dividers = blocks.filter((b) => b.type === 'divider');
-    expect(dividers).toHaveLength(2);
-    expect(dividers[0].type === 'divider' && dividers[0].label).toContain('自动桥接 MCP ×1, Skill ×1');
-    expect(dividers[1].type === 'divider' && dividers[1].label).toContain('原生增量回切 · 磁盘对账 2 文件');
+    expect(dividers).toHaveLength(0);
   });
 
   it('renders host_interrupted status events as visible timeline dividers', () => {
@@ -643,11 +647,12 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
         />,
       );
     });
-    expect(container.textContent).toContain('正在启动 Codex 续跑…');
-    expect(container.textContent).toContain('正在连接宿主机注入 Worktree 与 Handoff 交接上下文');
+    expect(container.textContent).toContain('正在切换至 Codex · gpt-6.1-sol 并继续…');
+    expect(container.textContent).not.toContain('Worktree');
+    expect(container.textContent).not.toContain('Handoff');
     expect(container.querySelector('.v3-spinner')).toBeTruthy();
     const busyBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('正在启动 Codex 续跑…'),
+      b.textContent?.includes('正在继续执行…'),
     );
     expect(busyBtn?.disabled).toBe(true);
 
@@ -670,7 +675,7 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     });
     expect(container.textContent).toContain('切换启动失败：codex thread start/resume: timeout waiting for thread/fork');
     const freshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('新建清爽线程接力'),
+      b.textContent?.includes('重新启动并继续'),
     );
     expect(freshBtn).toBeTruthy();
     act(() => {
@@ -719,5 +724,327 @@ describe('Cross-harness standby banner, pre-flight modal, and timeline switch di
     expect(errorBlocks[0]!.type === 'error' && errorBlocks[0]!.text).toBe(
       'Upstream gateway rejected request (HTTP 502 Bad Gateway)',
     );
+  });
+
+  it('WorkbenchPage seamless in-session switch: auto-continues running/interrupted tasks without modal or standby banner, and hides standby clutter when idle', async () => {
+    const NOW = '2026-12-30T10:00:00.000Z';
+    const host: HostItem = {
+      id: 'hst_1',
+      name: 'MAC-HOST',
+      os: 'darwin',
+      arch: 'arm64',
+      version: '0.4.40',
+      online: true,
+      lastSeenAt: NOW,
+      lastAckSeq: 1,
+      metrics: {},
+      clis: [
+        { kind: 'codex', installed: true, version: '0.171.0' },
+        { kind: 'antigravity', installed: true, version: '1.0.0' },
+      ],
+      cloneRoot: '/tmp',
+      revokedAt: null,
+      createdAt: NOW,
+    };
+    const project: ProjectItem = {
+      id: 'prj_1',
+      hostId: 'hst_1',
+      name: 'CC-AGENT',
+      repoPath: '/Users/gordon/githome/CC-AGENT',
+      defaultBranch: 'main',
+      safeCommands: [],
+      maxConcurrentTasks: null,
+      createdAt: NOW,
+    };
+    const catalogs: StoredHarnessCatalogItem[] = [
+      {
+        hostId: 'hst_1',
+        harness: 'codex',
+        installed: true,
+        authenticated: true,
+        source: 'live_rpc',
+        defaultModel: 'gpt-6.2-sol',
+        defaultEffort: 'xhigh',
+        models: [
+          { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', efforts: ['high', 'xhigh'], defaultEffort: 'xhigh', isDefault: true },
+          { id: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra', efforts: ['high', 'xhigh'], defaultEffort: 'xhigh' },
+        ],
+        probedAt: NOW,
+        updatedAt: NOW,
+      },
+      {
+        hostId: 'hst_1',
+        harness: 'antigravity',
+        installed: true,
+        authenticated: true,
+        source: 'live_rpc',
+        defaultModel: 'gemini-4-neon',
+        defaultEffort: 'high',
+        models: [
+          { id: 'gemini-4-neon', displayName: 'Gemini 4 Neon', efforts: ['medium', 'high'], defaultEffort: 'high', isDefault: true },
+        ],
+        probedAt: NOW,
+        updatedAt: NOW,
+      },
+    ];
+
+    // Preflight returns non-blocking plugin warnings + auto-bridges: MUST NOT pop SwitchPreflightModal!
+    vi.spyOn(tasksApi, 'switchPreflight').mockResolvedValue({
+      status: 'needs_confirmation',
+      sourceHarness: 'codex',
+      targetHarness: 'antigravity',
+      hostSupportsBridge: true,
+      detectedDependencies: { usedMcpServers: ['tuilan_db'], usedSkills: ['tdd'] },
+      autoBridgeMcps: ['tuilan_db'],
+      autoBridgeSkills: ['tdd'],
+      ruleFilesToAnchor: ['AGENTS.md'],
+      warnings: [
+        {
+          kind: 'non_portable_plugin',
+          name: 'codex-plugin',
+          message: '原引擎 codex 启用的专属插件不可跨引擎迁移',
+        },
+      ],
+      recommendedAlternatives: [],
+    });
+    const switchExecSpy = vi.spyOn(tasksApi, 'switchExecutor').mockResolvedValue({
+      ok: true,
+      sessionId: 'ses_new',
+    } as never);
+
+    const runningTask: TaskItem = {
+      id: 'tsk_seamless_1',
+      projectId: 'prj_1',
+      hostId: 'hst_1',
+      title: '重构支付流程',
+      description: '完成支付校验与单测',
+      status: 'running',
+      mode: 'worktree',
+      branchName: 'agent/tsk_seamless_1',
+      worktreePath: '/tmp/wt-seamless',
+      baseBranch: 'main',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-6.2-sol',
+      effort: 'xhigh',
+      permissionLevel: 'auto_in_worktree',
+      queueOrder: 0,
+      queuedOffline: false,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const runningDetail: TaskDetailResponse = {
+      task: runningTask,
+      sessions: [
+        {
+          id: 'ses_1',
+          harness: 'codex',
+          role: null,
+          channelId: null,
+          model: 'gpt-6.2-sol',
+          effort: 'xhigh',
+          status: 'running',
+          externalThreadId: 'th_codex_1',
+          parentSessionId: null,
+          handoffSummary: null,
+          startedAt: NOW,
+          endedAt: null,
+        },
+      ],
+      events: [
+        {
+          id: 'ev_u1',
+          seq: 1,
+          sessionId: 'ses_1',
+          eventType: 'message',
+          payload: { role: 'user', text: '继续完成支付校验并补齐测试' },
+          createdAt: NOW,
+        },
+      ],
+      approvals: [],
+      artifacts: [],
+      comments: [],
+      switches: [
+        {
+          id: 'sw_old',
+          fromHarness: 'antigravity',
+          toHarness: 'codex',
+          reason: '历史切换',
+          handoffMarkdown: '',
+          createdAt: NOW,
+        },
+      ],
+    };
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <WorkbenchPage
+          selection={{ kind: 'task', id: 'tsk_seamless_1' }}
+          detail={runningDetail}
+          detailLoading={false}
+          hosts={[host]}
+          projects={[project]}
+          tasks={[runningTask]}
+          externalSessions={[]}
+          modelCatalogs={catalogs}
+          modelChannels={[]}
+          selectedHostId="hst_1"
+          ws={null}
+          theme="light"
+          onSelectHost={() => {}}
+          onSelectSession={() => {}}
+          onRefreshWorkspace={async () => {}}
+          onRefreshDetail={async () => {}}
+          onDecideApproval={async () => {}}
+          onTakeoverExternal={async () => {}}
+          onTaskCreated={() => {}}
+          onOpenDiffReview={() => {}}
+          onOpenNewTask={() => {}}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // 1. Cross-harness model switch while running -> bypasses preflight modal & immediately calls switchExecutor with resume_interrupted
+    const trigger = container.querySelector<HTMLButtonElement>('.v3-model-picker-trigger')!;
+    expect(trigger).toBeTruthy();
+    await act(async () => {
+      trigger.click();
+    });
+    const antiTab = Array.from(document.querySelectorAll<HTMLButtonElement>('.v3-model-rail-btn')).find(
+      (b) => b.textContent?.includes('Antigravity'),
+    )!;
+    await act(async () => {
+      antiTab.click();
+    });
+    const neonOpt = Array.from(document.querySelectorAll<HTMLButtonElement>('.v3-model-list [role="option"]')).find(
+      (b) => b.textContent?.includes('gemini-4-neon') || b.textContent?.includes('Gemini 4 Neon'),
+    )!;
+    await act(async () => {
+      neonOpt.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(document.querySelector('.v3-switch-preflight-backdrop')).toBeNull();
+    expect(switchExecSpy).toHaveBeenCalledWith(
+      'tsk_seamless_1',
+      expect.objectContaining({
+        targetHarness: 'antigravity',
+        targetModel: 'gemini-4-neon',
+        executionMode: 'resume_interrupted',
+        bridgeMcpNames: ['tuilan_db'],
+        bridgeSkillSlugs: ['tdd'],
+      }),
+    );
+
+    // 2. Same-harness model switch while running -> hot-resumes native thread (`forceFreshSession: false`) immediately
+    switchExecSpy.mockClear();
+    await act(async () => {
+      trigger.click();
+    });
+    const codexTab = Array.from(document.querySelectorAll<HTMLButtonElement>('.v3-model-rail-btn')).find(
+      (b) => b.textContent?.includes('Codex'),
+    )!;
+    await act(async () => {
+      codexTab.click();
+    });
+    const astraOpt = Array.from(document.querySelectorAll<HTMLButtonElement>('.v3-model-list [role="option"]')).find(
+      (b) => b.textContent?.includes('gpt-6.2-astra') || b.textContent?.includes('GPT-6.2 Astra'),
+    )!;
+    await act(async () => {
+      astraOpt.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(switchExecSpy).toHaveBeenCalledWith(
+      'tsk_seamless_1',
+      expect.objectContaining({
+        targetHarness: 'codex',
+        targetModel: 'gpt-6.2-astra',
+        executionMode: 'resume_interrupted',
+        forceFreshSession: false,
+      }),
+    );
+
+    // 3. Idle task with stagedSwitch -> renders ZERO StagedSwitchBanner, ZERO timeline switch banner, ZERO Worktree/Handoff placeholder
+    const idleStagedTask: TaskItem = {
+      ...runningTask,
+      status: 'review',
+      harness: 'antigravity',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      stagedSwitch: {
+        fromHarness: 'codex',
+        fromChannelId: null,
+        fromModel: 'gpt-6.2-sol',
+        fromEffort: 'xhigh',
+        targetHarness: 'antigravity',
+        targetChannelId: null,
+        targetModel: 'gemini-4-neon',
+        targetEffort: 'high',
+        collaborationMode: 'default',
+        bridgeMcpNames: ['tuilan_db'],
+        bridgeSkillSlugs: ['tdd'],
+        handoffSource: 'auto_snapshot',
+        stagedAt: NOW,
+      },
+    };
+    await act(async () => {
+      root.render(
+        <WorkbenchPage
+          selection={{ kind: 'task', id: 'tsk_seamless_1' }}
+          detail={{
+            ...runningDetail,
+            task: idleStagedTask,
+            sessions: [{ ...runningDetail.sessions[0]!, status: 'completed', endedAt: NOW }],
+            events: [
+              ...runningDetail.events,
+              {
+                id: 'ev_a1',
+                seq: 2,
+                sessionId: 'ses_1',
+                eventType: 'message',
+                payload: { role: 'assistant', text: '第一阶段已完成。' },
+                createdAt: NOW,
+              },
+            ],
+          }}
+          detailLoading={false}
+          hosts={[host]}
+          projects={[project]}
+          tasks={[idleStagedTask]}
+          externalSessions={[]}
+          modelCatalogs={catalogs}
+          modelChannels={[]}
+          selectedHostId="hst_1"
+          ws={null}
+          theme="light"
+          onSelectHost={() => {}}
+          onSelectSession={() => {}}
+          onRefreshWorkspace={async () => {}}
+          onRefreshDetail={async () => {}}
+          onDecideApproval={async () => {}}
+          onTakeoverExternal={async () => {}}
+          onTaskCreated={() => {}}
+          onOpenDiffReview={() => {}}
+          onOpenNewTask={() => {}}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('.cc-staged-switch-banner')).toBeNull();
+    expect(container.querySelector('.v3-model-switch-pill')).toBeNull();
+    expect(container.textContent).not.toContain('沿用同一 worktree');
+    expect(container.textContent).not.toContain('携带当前 Worktree + Handoff');
+
+    act(() => root.unmount());
   });
 });

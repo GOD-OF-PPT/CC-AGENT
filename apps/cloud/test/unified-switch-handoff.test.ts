@@ -719,4 +719,71 @@ describe('Unified Harness Switch & Handoff (1.A Hybrid Standby + Explicit /hando
     expect(optInDelta.data.handoffMode).toBe('delta_since_target_last_seen');
     expect(receivedStarts[receivedStarts.length - 1]!.resumeThreadId).toBe('codex_roundtrip_anchor_02');
   });
+
+  it('Flow 4: seamless mid-session same-harness model switch hot-resumes native thread without writing handoff.md, and cross-harness continuation enforces silent relay directive', async () => {
+    const created = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: {
+        projectId,
+        title: 'Seamless Mid-Run Model Switch',
+        description: '持续实现接口鉴权并跑通单测',
+        mode: 'worktree',
+        harness: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'xhigh',
+        autoStart: true,
+      },
+    });
+    expect(created.status).toBe(201);
+    const taskId = created.data.id;
+    const firstStart = receivedStarts[receivedStarts.length - 1]!;
+
+    // Emit native externalThreadId while running
+    sendHostEvent(taskId, firstStart.sessionId, 'status', {
+      status: 'running',
+      externalThreadId: 'codex_live_thread_77',
+    });
+    sendHostEvent(taskId, firstStart.sessionId, 'message', {
+      role: 'assistant',
+      text: '已完成前半段 schema 定义…',
+      delta: false,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 1. Same-harness model switch (`gpt-6.2-sol` -> `gpt-6.2-astra`) via `resume_interrupted`
+    const handoffsBeforeSame = writtenHandoffs.length;
+    const sameRes = await apiJson<{ ok: true; sessionId: string }>(`/api/tasks/${taskId}/switch-executor`, {
+      method: 'POST',
+      body: {
+        targetHarness: 'codex',
+        targetModel: 'gpt-6.2-astra',
+        targetEffort: 'high',
+        executionMode: 'resume_interrupted',
+      },
+    });
+    expect(sameRes.status).toBe(200);
+    expect(writtenHandoffs.length).toBe(handoffsBeforeSame); // Zero handoff.md disk write!
+
+    const hotResumeStart = receivedStarts[receivedStarts.length - 1]!;
+    expect(hotResumeStart.harness).toBe('codex');
+    expect(hotResumeStart.model).toBe('gpt-6.2-astra');
+    expect(hotResumeStart.resumeThreadId).toBe('codex_live_thread_77');
+    expect(hotResumeStart.initialPrompt).toContain('严禁向用户输出交接汇报');
+
+    // 2. Cross-harness model switch (`codex` -> `claude`) via `resume_interrupted` also carries silent relay directive
+    const crossRes = await apiJson<{ ok: true; sessionId: string }>(`/api/tasks/${taskId}/switch-executor`, {
+      method: 'POST',
+      body: {
+        targetHarness: 'claude',
+        targetModel: 'opus',
+        targetEffort: 'high',
+        executionMode: 'resume_interrupted',
+      },
+    });
+    expect(crossRes.status).toBe(200);
+    const claudeResumeStart = receivedStarts[receivedStarts.length - 1]!;
+    expect(claudeResumeStart.harness).toBe('claude');
+    expect(claudeResumeStart.model).toBe('opus');
+    expect(claudeResumeStart.initialPrompt).toContain('严禁向用户输出交接汇报、进度盘点罗列');
+  });
 });

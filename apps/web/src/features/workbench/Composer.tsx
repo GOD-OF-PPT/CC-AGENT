@@ -319,7 +319,7 @@ const WORKBENCH_SLASH_ACTIONS: ReadonlyArray<WorkbenchSlashAction> = [
   {
     trigger: '/switch',
     name: 'switch',
-    description: '打开同 worktree 执行器切换与模型面板',
+    description: '切换模型并继续执行',
     source: 'workbench',
     action: 'switch',
     taskOnly: true,
@@ -5314,9 +5314,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           }
           if (editingQueueId) {
             return '修改排队指令内容（⏎ 保存修改 · Esc 取消）…';
-          }
-          if (composerMode === 'task' && activeTask?.stagedSwitch) {
-            return `已切至 ${HARNESS_DISPLAY[activeTask.harness] ?? activeTask.harness}（携带当前 Worktree + Handoff），输入新任务回车继续…`;
           }
           if (isRunning && !pendingCrossHarness) {
             return 'AI 运行中：输入后续指令…';

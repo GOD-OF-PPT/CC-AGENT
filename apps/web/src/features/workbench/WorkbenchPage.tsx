@@ -2221,12 +2221,9 @@ export function WorkbenchPage({
     }
     try {
       await tasksApi.updateSettings(taskId, patch);
-      const label = patch.model
-        ? `模型已切换为 ${patch.model}`
-        : patch.effort
-          ? `推理强度已切换为 ${patch.effort}`
-          : `本地权限已切换为：${getLocalPermissionLabel(patch.permissionLevel)}`;
-      showTransientNotice(label);
+      if (patch.permissionLevel) {
+        showTransientNotice(`本地权限已切换为：${getLocalPermissionLabel(patch.permissionLevel)}`);
+      }
       await onRefreshDetail();
       await onRefreshWorkspace();
     } catch (err) {
@@ -2343,7 +2340,7 @@ export function WorkbenchPage({
         setBusy(true);
       }
       if (isCrossExecutorSubmit) {
-        setSubmitBusyLabel('正在预检并切换执行引擎…');
+        setSubmitBusyLabel('正在发送…');
       } else if (opts.dispatchMode === 'steer') {
         setSubmitBusyLabel('正在下发 Steer 纠偏指令…');
       }
@@ -2359,7 +2356,7 @@ export function WorkbenchPage({
           const isUnsupported =
             pfErr && typeof pfErr === 'object' && 'status' in pfErr && (pfErr as { status: number }).status === 404;
           if (!isUnsupported) {
-            setError(`跨引擎切换预检失败，已暂停切换以免误中断占用目录：${formatUiError(pfErr)}`);
+            setError(formatUiError(pfErr, '切换模型失败'));
             setSubmitBusyLabel(null);
             setBusy(false);
             return false;
@@ -2499,19 +2496,7 @@ export function WorkbenchPage({
             queueItemsRef.current.filter((it) => it.id !== optimisticQueueId),
           );
         }
-        if (res.switched) {
-          const targetChannelName = opts.targetChannelId
-            ? modelChannels.find((c) => c.id === opts.targetChannelId)?.name
-            : null;
-          const switchLabel = targetChannelName
-            ? `${targetChannelName} (${opts.targetHarness})`
-            : opts.targetHarness;
-          showTransientNotice(
-            res.handoffMode === 'delta_since_target_last_seen'
-              ? `已通过增量回切切换至 ${switchLabel} 并下发指令`
-              : `已通过 16k Portable Handoff 切换至 ${switchLabel} 并下发指令`,
-          );
-        } else if (opts.dispatchMode === 'steer' || res.steered) {
+        if (!res.switched && (opts.dispatchMode === 'steer' || res.steered)) {
           showTransientNotice(
             res.recordingIncomplete
               ? '宿主机已接收，时间线记录暂未完成'
@@ -2688,14 +2673,6 @@ export function WorkbenchPage({
         }, clearSubmittedDraft);
         if (confirmed === false) return false;
         setStagedExternalSwitch(null);
-        if (isCrossHarness) {
-          const chName = effTargetChannelInput
-            ? modelChannels.find((c) => c.id === effTargetChannelInput)?.name
-            : null;
-          showTransientNotice(
-            `已通过便携账本与环境桥接将本地会话切换至 ${chName ? `${chName} (${effectiveTargetHarness})` : effectiveTargetHarness} 并下发指令`,
-          );
-        }
         if (confirmed === undefined) clearSubmittedDraft();
         return true;
       } catch (err) {
@@ -2858,6 +2835,52 @@ export function WorkbenchPage({
     }
   }
 
+  function shouldAutoContinueTaskOnModelSwitch(): boolean {
+    if (!activeTask || !activeTask.worktreePath) return false;
+    const sessList = matchedDetail?.sessions ?? [];
+    let latestPrimary: (typeof sessList)[number] | null = null;
+    for (let i = sessList.length - 1; i >= 0; i--) {
+      const role = sessList[i]?.role;
+      if (role !== 'supervisor' && role !== 'cross_reviewer' && role !== 'learning_distiller') {
+        latestPrimary = sessList[i] ?? null;
+        break;
+      }
+    }
+    const activelyRunning =
+      activeTask.status === 'running' ||
+      activeTask.status === 'waiting_approval' ||
+      activeTask.status === 'queued' ||
+      latestPrimary?.status === 'running' ||
+      latestPrimary?.status === 'starting' ||
+      latestPrimary?.status === 'waiting_approval';
+    if (activelyRunning) return true;
+
+    const hasUnsentDraft = Boolean(
+      prompt.trim() || attachments.length > 0 || chips.length > 0,
+    );
+    if (hasUnsentDraft) return false;
+
+    if (
+      activeTask.status === 'failed' ||
+      latestPrimary?.status === 'failed' ||
+      latestPrimary?.status === 'interrupted' ||
+      activeTask.stagedSwitch?.wasPausedFromRunning ||
+      activeTask.goal?.status === 'active' ||
+      activeTask.goal?.status === 'verifying'
+    ) {
+      return true;
+    }
+
+    for (let i = taskTimelineBlocks.length - 1; i >= 0; i--) {
+      const b = taskTimelineBlocks[i];
+      if (!b || b.type === 'divider') continue;
+      if (b.type === 'error') return true;
+      if (b.type === 'message') return b.role === 'user';
+      break;
+    }
+    return false;
+  }
+
   async function commitCrossHarnessAction(params: {
     mode: 'task' | 'external';
     intent: 'stage' | 'resume_interrupted';
@@ -2870,13 +2893,6 @@ export function WorkbenchPage({
     interruptConflictingTasks?: boolean;
     forceFreshSession?: boolean;
   }) {
-    const chName = params.targetChannelId
-      ? modelChannels.find((c) => c.id === params.targetChannelId)?.name
-      : null;
-    const switchLabel = chName ? `${chName} (${params.targetHarness})` : params.targetHarness;
-    const bridgeCount = params.bridgeMcpNames.length + params.bridgeSkillSlugs.length;
-    const bridgeNote = bridgeCount > 0 ? `（已自动准备桥接 ${bridgeCount} 项能力）` : '';
-
     if (params.mode === 'external' && selectedExternal) {
       if (params.intent === 'stage') {
         setStagedExternalSwitch({
@@ -2887,14 +2903,13 @@ export function WorkbenchPage({
           bridgeMcpNames: params.bridgeMcpNames,
           bridgeSkillSlugs: params.bridgeSkillSlugs,
         });
-        showTransientNotice(`已切换至 ${switchLabel} 待命${bridgeNote}，发消息或点「立即从断点继续」即可接管`);
         return;
       }
       setBusy(true);
       setStagedResuming(true);
       setStagedResumeError(null);
+      setSubmitBusyLabel('正在切换模型并继续…');
       setError(null);
-      showTransientNotice(`正在唤醒 ${switchLabel} 从断点继续执行…`);
       try {
         const confirmed = await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
           targetHarness: params.targetHarness,
@@ -2909,12 +2924,12 @@ export function WorkbenchPage({
         });
         if (confirmed === false) return;
         setStagedExternalSwitch(null);
-        showTransientNotice(`已切换至 ${switchLabel} 并从断点继续执行${bridgeNote}`);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : '跨执行器切换失败';
+        const msg = err instanceof Error ? err.message : '切换模型失败';
         setError(msg);
         setStagedResumeError(msg);
       } finally {
+        setSubmitBusyLabel(null);
         setStagedResuming(false);
         setBusy(false);
       }
@@ -2927,15 +2942,11 @@ export function WorkbenchPage({
     if (isResume) {
       setStagedResuming(true);
       setStagedResumeError(null);
-      showTransientNotice(
-        params.forceFreshSession
-          ? `正在为 ${switchLabel} 创建清爽新线程并注入进度账本…`
-          : `正在唤醒 ${switchLabel} 从断点继续执行…`,
-      );
+      setSubmitBusyLabel('正在切换模型并继续…');
     }
     setError(null);
     try {
-      const switchRes = await tasksApi.switchExecutor(activeTask.id, {
+      await tasksApi.switchExecutor(activeTask.id, {
         targetHarness: params.targetHarness,
         ...(params.targetChannelId !== undefined ? { targetChannelId: params.targetChannelId } : {}),
         targetModel: params.targetModel || undefined,
@@ -2948,21 +2959,14 @@ export function WorkbenchPage({
         ...(params.forceFreshSession !== undefined ? { forceFreshSession: params.forceFreshSession } : {}),
         reason:
           params.intent === 'stage'
-            ? '输入框切换执行器进入待命模式'
-            : '原执行器中断/限流，切换至目标引擎从断点继续执行',
+            ? '会话内切换模型'
+            : '会话内无感切换模型并继续执行',
       });
       setStagedResumeError(null);
-      showTransientNotice(
-        params.intent === 'stage'
-          ? switchRes.wasPausedFromRunning
-            ? `已暂停原引擎并携带 Handoff 切至 ${switchLabel} 待命${bridgeNote}`
-            : `已携带 Worktree + Handoff 切至 ${switchLabel} 待命${bridgeNote}`
-          : `已切换至 ${switchLabel} 并携带 Handoff 继续执行${bridgeNote}`,
-      );
       await onRefreshDetail();
       await onRefreshWorkspace();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '切换执行器失败';
+      const msg = err instanceof Error ? err.message : '切换模型失败';
       setError(msg);
       if (isResume) {
         setStagedResumeError(msg);
@@ -2971,6 +2975,7 @@ export function WorkbenchPage({
       await onRefreshWorkspace().catch(() => {});
     } finally {
       if (isResume) {
+        setSubmitBusyLabel(null);
         setStagedResuming(false);
       }
       setBusy(false);
@@ -2984,6 +2989,7 @@ export function WorkbenchPage({
     targetModel: string;
     targetEffort: string;
     targetChannelId?: string | null;
+    forceFreshSession?: boolean;
   }) {
     setBusy(true);
     setError(null);
@@ -3008,10 +3014,13 @@ export function WorkbenchPage({
       }
 
       if (preflight?.status === 'blocked') {
-        setError(preflight.blockReason || '当前无法切换至该目标引擎');
+        setError(preflight.blockReason || '当前无法切换至该模型');
         return;
       }
-      if (preflight?.status === 'needs_confirmation' && preflight.warnings.length > 0) {
+      const hasDirectoryConflict = Boolean(
+        preflight?.warnings.some((w) => w.kind === 'directory_occupied'),
+      );
+      if (preflight && hasDirectoryConflict) {
         setPreflightPrompt({
           preflight,
           intent: params.intent,
@@ -3030,7 +3039,7 @@ export function WorkbenchPage({
         bridgeSkillSlugs: preflight?.autoBridgeSkills ?? [],
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '切换预检失败');
+      setError(err instanceof Error ? err.message : '切换模型失败');
     } finally {
       setBusy(false);
     }
@@ -3053,7 +3062,6 @@ export function WorkbenchPage({
           resumeEffortTouchedRef.current = true;
           setResumeEffort(targetEffort);
         }
-        showTransientNotice('已恢复原引擎续聊');
         return;
       }
       await runPreflightAndSwitch({
@@ -3067,8 +3075,21 @@ export function WorkbenchPage({
       return;
     }
     if (!activeTask) return;
+    if (!activeTask.worktreePath) {
+      await tasksApi.updateSettings(activeTask.id, {
+        harness: targetHarness,
+        channelId: targetChannelId ?? null,
+        ...(targetModel ? { model: targetModel } : {}),
+        ...(targetEffort ? { effort: targetEffort } : {}),
+      });
+      await onRefreshDetail();
+      await onRefreshWorkspace();
+      return;
+    }
+    const autoContinue = shouldAutoContinueTaskOnModelSwitch();
     const staged = activeTask.stagedSwitch;
     if (
+      !autoContinue &&
       staged &&
       targetHarness === (staged.fromHarness as HarnessKind) &&
       (targetChannelId ?? null) === (staged.fromChannelId ?? null)
@@ -3082,25 +3103,29 @@ export function WorkbenchPage({
           targetModel: targetModel || staged.fromModel || undefined,
           targetEffort: targetEffort || staged.fromEffort || undefined,
           executionMode: 'stage',
-          reason: '取消待命切换，恢复原引擎',
+          reason: '恢复原模型设置',
         });
-        showTransientNotice('已恢复原引擎');
         await onRefreshDetail();
         await onRefreshWorkspace();
       } catch (err) {
-        setError(err instanceof Error ? err.message : '恢复原引擎失败');
+        setError(err instanceof Error ? err.message : '切换模型失败');
       } finally {
         setBusy(false);
       }
       return;
     }
+    const sameAsActiveOrigin =
+      targetHarness === activeTask.harness &&
+      (targetChannelId ?? null) === (activeTask.channelId ?? null) &&
+      !staged;
     await runPreflightAndSwitch({
       mode: 'task',
-      intent: 'stage',
+      intent: autoContinue ? 'resume_interrupted' : 'stage',
       targetHarness,
       targetModel,
       targetEffort,
       targetChannelId,
+      ...(sameAsActiveOrigin ? { forceFreshSession: false } : {}),
     });
   }
 
@@ -3860,7 +3885,7 @@ export function WorkbenchPage({
       isRunning: activeTask.status === 'running',
       channelNameById,
       approvals: matchedDetail?.approvals ?? [],
-      switches: matchedDetail?.switches ?? [],
+      switches: [],
       checkpoints,
       harness: activeTask.harness,
       model: activeTask.model,
@@ -4473,8 +4498,8 @@ export function WorkbenchPage({
         effort: curEffort,
         anchorEl: anchorEl ?? null,
         bannerText: isAuxSupervisor
-          ? `正在为${roleTag}切换模型 · 选定后将更新团队角色并立即唤醒重试`
-          : `正在为${roleTag}切换恢复模型 · 选定后将立即自动重试`,
+          ? `为${roleTag}选择模型并继续`
+          : '选择模型并继续执行',
         onPicked: async (nextHarness, nextModel, nextEffort, nextChannelId) => {
           const normChannelId = nextChannelId ?? null;
           if (isAuxSupervisor) {
@@ -4488,12 +4513,10 @@ export function WorkbenchPage({
             return;
           }
 
-          const chName = normChannelId ? channelNameById.get(normChannelId) : null;
-          const targetDesc = `${chName || nextHarness} / ${nextModel}`;
           setSwitchingErrorBlockId(failedBlock.id);
           setRecoveryStatusByBlockId((prev) => ({
             ...prev,
-            [failedBlock.id]: `正在切换至 ${targetDesc} 并自动重试…`,
+            [failedBlock.id]: '正在切换并继续…',
           }));
           try {
             if (composerMode === 'task' && activeTask) {
@@ -4512,9 +4535,10 @@ export function WorkbenchPage({
                 await tasksApi.sendMessage(activeTask.id, retryPrompt, undefined, {
                   dispatchMode,
                 });
-                const okMsg = `已切换至 ${targetDesc} 并重新发起执行`;
-                setRecoveryStatusByBlockId((prev) => ({ ...prev, [failedBlock.id]: okMsg }));
-                showTransientNotice(okMsg);
+                setRecoveryStatusByBlockId((prev) => ({
+                  ...prev,
+                  [failedBlock.id]: '已切换并继续执行',
+                }));
                 await onRefreshDetail();
                 await onRefreshWorkspace();
               } else {
@@ -4528,7 +4552,7 @@ export function WorkbenchPage({
                 });
                 setRecoveryStatusByBlockId((prev) => ({
                   ...prev,
-                  [failedBlock.id]: `已切换至 ${targetDesc} 并从断点继续执行`,
+                  [failedBlock.id]: '已切换并继续执行',
                 }));
               }
               return;
@@ -4556,7 +4580,7 @@ export function WorkbenchPage({
                 }
                 setRecoveryStatusByBlockId((prev) => ({
                   ...prev,
-                  [failedBlock.id]: `已切换至 ${targetDesc} 并继续执行`,
+                  [failedBlock.id]: '已切换并继续执行',
                 }));
               } else {
                 await runPreflightAndSwitch({
@@ -4569,7 +4593,7 @@ export function WorkbenchPage({
                 });
                 setRecoveryStatusByBlockId((prev) => ({
                   ...prev,
-                  [failedBlock.id]: `已切换至 ${targetDesc} 并从断点继续执行`,
+                  [failedBlock.id]: '已切换并继续执行',
                 }));
               }
             }
@@ -7181,15 +7205,8 @@ export function WorkbenchPage({
         <Composer
           ref={composerApiRef}
           topBannerSlot={(() => {
-            if (composerMode === 'task' && activeTask?.stagedSwitch) {
+            if (composerMode === 'task' && activeTask?.stagedSwitch && stagedResumeError) {
               const st = activeTask.stagedSwitch;
-              const anchored = activeTask.anchoredHarnesses ?? [];
-              const compKey = `${st.targetHarness}::${st.targetChannelId ? `ch_${st.targetChannelId}` : 'native'}`;
-              const willResumeNativeThread =
-                st.forceFreshSession === false &&
-                Boolean(
-                  anchored.includes(compKey) || (!st.targetChannelId && anchored.includes(st.targetHarness)),
-                );
               return (
                 <StagedSwitchBanner
                   fromHarness={st.fromHarness}
@@ -7199,10 +7216,10 @@ export function WorkbenchPage({
                   bridgeSkillSlugs={st.bridgeSkillSlugs}
                   handoffSource={st.handoffSource}
                   wasPausedFromRunning={st.wasPausedFromRunning}
-                  willResumeNativeThread={willResumeNativeThread}
                   busy={busy}
                   resuming={stagedResuming}
                   resumeError={stagedResumeError}
+                  onClearError={() => setStagedResumeError(null)}
                   onResumeNow={() => {
                     void commitCrossHarnessAction({
                       mode: 'task',
@@ -7296,12 +7313,12 @@ export function WorkbenchPage({
                       )
                     }
                   >
-                    切回待命
+                    切回
                   </button>
                 </div>
               );
             }
-            if (composerMode === 'external' && selectedExternal && stagedExternalSwitch) {
+            if (composerMode === 'external' && selectedExternal && stagedExternalSwitch && stagedResumeError) {
               return (
                 <StagedSwitchBanner
                   fromHarness={selectedExternal.harness}
@@ -7313,6 +7330,7 @@ export function WorkbenchPage({
                   busy={busy}
                   resuming={stagedResuming}
                   resumeError={stagedResumeError}
+                  onClearError={() => setStagedResumeError(null)}
                   onResumeNow={() => {
                     void commitCrossHarnessAction({
                       mode: 'external',
@@ -7401,9 +7419,30 @@ export function WorkbenchPage({
                 );
                 return;
               }
+              if (activeTask && nextModel !== activeTask.model && shouldAutoContinueTaskOnModelSwitch()) {
+                void commitCrossHarnessAction({
+                  mode: 'task',
+                  intent: 'resume_interrupted',
+                  targetHarness: activeTask.harness,
+                  targetChannelId: activeTask.channelId ?? null,
+                  targetModel: nextModel,
+                  targetEffort: nextEffort || activeTask.effort,
+                  bridgeMcpNames: [],
+                  bridgeSkillSlugs: [],
+                  forceFreshSession: false,
+                });
+                return;
+              }
+              if (
+                activeTask &&
+                nextModel === activeTask.model &&
+                (!nextEffort || nextEffort === activeTask.effort)
+              ) {
+                return;
+              }
               void handleLiveTaskSettingPatch({
-                model: nextModel,
-                ...(nextEffort ? { effort: nextEffort } : {}),
+                ...(nextModel !== activeTask?.model ? { model: nextModel } : {}),
+                ...(nextEffort && nextEffort !== activeTask?.effort ? { effort: nextEffort } : {}),
               });
             } else if (composerMode === 'external') {
               if (stagedExternalSwitch) {
@@ -8063,7 +8102,7 @@ export function WorkbenchPage({
       {preflightPrompt && (
         <SwitchPreflightModal
           preflight={preflightPrompt.preflight}
-          actionLabel={preflightPrompt.intent === 'stage' ? '仍切换至待命' : '仍从断点继续执行'}
+          actionLabel={preflightPrompt.intent === 'stage' ? '确认切换' : '切换并继续执行'}
           busy={busy}
           onClose={() => setPreflightPrompt(null)}
           onConfirmProceed={() => {

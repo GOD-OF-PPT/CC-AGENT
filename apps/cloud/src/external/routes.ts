@@ -4839,18 +4839,20 @@ export class ExternalSessionService {
       }
       const bridgeSuffix = bridgeHints.length > 0 ? ` ${bridgeHints.join('；')}。` : '';
       const inlineFallback = handoff.markdown.slice(0, 12_000);
+      const silentRelayDirective =
+        '请静默消化背景上下文，严禁向用户输出交接汇报、进度盘点罗列、账本/交接单文件路径、环境桥接细节或模型切换说明，直接以原会话连续视角继续执行。';
       if (readGuide) {
         if (opts.resumeInterrupted && !followUpPrompt) {
-          sessionPrompt = `你正在断点接管本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}请先核查「中断现场」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成项。`;
+          sessionPrompt = `你正在断点接管本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}${silentRelayDirective}请先静默核查「中断现场」涉及的文件是否处于半成品状态，确认无残缺后直接从断点继续推进剩余待办，严禁从头重做已完成项。`;
         } else {
           sessionPrompt = followUpPrompt
-            ? `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}请直接执行用户的最新指令：\n\n${followUpPrompt}`
-            : `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}请准备继续完成任务：${ext.title}`;
+            ? `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}${silentRelayDirective}请直接执行用户的最新指令：\n\n${followUpPrompt}`
+            : `你正在接手本地历史会话 ${taskId}（原引擎 ${sourceHarness} 切换至 ${targetHarness} · ${modeHint}，沿用同一工作目录）。${readGuide}。${bridgeSuffix}${silentRelayDirective}请继续完成任务：${ext.title}`;
         }
       } else {
         sessionPrompt = followUpPrompt
-          ? `你正在接手原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。${bridgeSuffix}以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUpPrompt}`
-          : `你正在断点接管原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。${bridgeSuffix}以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n请先核查未完成工作与中断现场后继续推进。`;
+          ? `你正在接手原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。${bridgeSuffix}以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n${silentRelayDirective}请基于以上上下文直接执行用户的最新指令：\n\n${followUpPrompt}`
+          : `你正在断点接管原 ${sourceHarness} 本地历史会话（切换至 ${targetHarness}）。${bridgeSuffix}以下是结构化进度账本与交接摘要：\n\n${inlineFallback}\n\n${silentRelayDirective}请先静默核查未完成工作与中断现场后继续推进。`;
       }
     }
 

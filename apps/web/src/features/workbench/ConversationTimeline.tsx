@@ -857,7 +857,7 @@ export function buildTimelineBlocks(params: {
               raw.push({
                 type: 'divider',
                 id: `ho-div-${ev.id}`,
-                label: `已从 ${legacyHandoff.fromHarness} 切换至 ${legacyHandoff.toHarness} · 携带进度账本接续`,
+                label: `已从 ${legacyHandoff.fromHarness} 切换至 ${legacyHandoff.toHarness}`,
                 timestamp: ev.createdAt,
               });
             }
@@ -1164,34 +1164,8 @@ export function buildTimelineBlocks(params: {
         ev.eventType === 'status' &&
         (p.kind === 'executor_staged' || p.kind === 'executor_switched')
       ) {
-        const fromH = typeof p.fromHarness === 'string' ? p.fromHarness : '';
-        const toH = typeof p.toHarness === 'string' ? p.toHarness : '';
-        const mdl = typeof p.model === 'string' && p.model ? ` (${p.model})` : '';
-        const mcps = Array.isArray(p.bridgedMcps) ? p.bridgedMcps.length : 0;
-        const skills = Array.isArray(p.bridgedSkills) ? p.bridgedSkills.length : 0;
-        const bridgeTags: string[] = [];
-        if (mcps > 0) bridgeTags.push(`MCP ×${mcps}`);
-        if (skills > 0) bridgeTags.push(`Skill ×${skills}`);
-        const bridgeNote = bridgeTags.length > 0 ? ` · 自动桥接 ${bridgeTags.join(', ')}` : '';
-        let label = '';
-        if (p.kind === 'executor_staged') {
-          const nativeTag = p.willResumeNativeThread ? ' · 原生线程增量待命' : ' · 待命模式';
-          label = `已切换至 ${toH}${mdl}${nativeTag}${bridgeNote}`;
-        } else {
-          const modeTag =
-            p.handoffMode === 'delta_since_target_last_seen' ? '原生增量回切' : '便携账本交接';
-          const deltaCount =
-            typeof p.offlineChangedFilesCount === 'number' && p.offlineChangedFilesCount > 0
-              ? ` · 磁盘对账 ${p.offlineChangedFilesCount} 文件`
-              : '';
-          label = `${fromH} → ${toH}${mdl} · ${modeTag}${deltaCount}${bridgeNote}`;
-        }
-        raw.push({
-          type: 'divider',
-          id: `sw-ms-${ev.id}`,
-          label,
-          timestamp: ev.createdAt,
-        });
+        // Seamless model switching: internal staging/handoff/bridge mechanics are not surfaced in timeline.
+        continue;
       } else if (ev.eventType === 'status' && p.kind === 'permission_updated') {
         const rawFrom =
           typeof p.from === 'string' && p.from
@@ -4158,12 +4132,7 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'switch') {
-                return (
-                  <div data-block-id={block.id} className="cc-banner cc-banner-info">
-                    已从 <strong>{block.sw.fromHarness}</strong> 切换至{' '}
-                    <strong>{block.sw.toHarness}</strong>（{block.sw.reason}）· 沿用同一 worktree
-                  </div>
-                );
+                return null;
               }
 
               if (block.type === 'approval') {
@@ -4752,13 +4721,6 @@ export function ConversationTimeline({
                       currentTaskId={taskId}
                       onSelectThread={onSelectThread}
                     />
-                  )}
-                  {block.modelSwitchedFrom && (
-                    <div className="v3-model-switch-pill">
-                      <span>模型已切换</span>
-                      <HarnessBadge kind={block.harness ?? harness} />
-                      {block.model && <span className="mono">{block.model}</span>}
-                    </div>
                   )}
                   {displayAssistantText && (
                     <>
