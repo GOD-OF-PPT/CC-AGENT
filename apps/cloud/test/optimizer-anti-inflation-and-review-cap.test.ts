@@ -264,7 +264,7 @@ describe('Self-Optimizer 4 Hard Valves: Anti-Inflation, >200 Dedup, Global Revie
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { mergedHead: 'abcd1234ef56' } },
+                  { ok: true, data: { mergedHead: 'abcd1234ef56', cleaned: true } },
                   { id: frame.id },
                 ),
               ),

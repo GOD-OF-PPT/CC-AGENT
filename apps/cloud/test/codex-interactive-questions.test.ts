@@ -227,6 +227,45 @@ describe('Codex interactive question transcript parsing', () => {
 });
 
 describe('ApprovalService secret redaction and remote resolution', () => {
+  it.each(['isSecret', 'is_secret', 'sensitive', 'password', 'secret'])(
+    'rebuilds mixed receipts from original IDs for %s, even with duplicate labels',
+    (flag) => {
+      const marker = 'synthetic-answer-44';
+      const questions = [
+        { id: 'visible', question: '同题', header: '同名' },
+        { id: 'hidden', prompt: '同题', header: '同名', [flag]: true },
+        { id: 'other', title: '其他', header: '同名' },
+      ];
+      const raw = { toolCall: { rawInput: { questions } } };
+      const note = JSON.stringify({
+        answersById: { visible: ['公开'], hidden: [marker], extra: [marker] },
+        answersByIndex: [
+          { id: 'hidden', index: 1, isSecret: false, question: marker, answers: [marker], extra: marker },
+          { id: 'visible', index: 0, answers: ['公开'], header: marker },
+          { id: 'other', index: 2, answers: [] },
+        ],
+        answers: { 同题: marker, 同名: marker, hidden: marker, extra: marker },
+        summary: '•••••• ' + marker,
+        extra: marker,
+      });
+      const saved = redactSecretQuestionNote(note, raw)!;
+      expect(saved).not.toContain(marker);
+      expect(JSON.parse(saved)).toMatchObject({
+        answersById: { visible: ['公开'], hidden: ['••••••'] },
+        answersByIndex: [
+          { id: 'visible', answers: ['公开'] },
+          { id: 'hidden', answers: ['••••••'], isSecret: true },
+          { id: 'other', answers: [] },
+        ],
+        answers: { 同题: '••••••', 同名: '••••••' },
+      });
+      expect(redactSecretQuestionNote(saved, raw)).toBe(saved);
+      expect(redactSecretQuestionNote(marker, raw)).toBe('••••••');
+      expect(redactSecretQuestionNote('用户跳过提问', raw)).toBe('用户跳过提问');
+      expect(redactSecretQuestionNote(undefined, raw)).toBeNull();
+    },
+  );
+
   it('redacts isSecret question answers in stored note while keeping non-secret answers intact', () => {
     const rawInput = {
       questions: [
@@ -337,7 +376,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
           title: '输入部署密钥',
           rawInput: {
             questions: [
-              { id: 'sec', header: '密钥', question: '输入密钥', isSecret: true, options: null },
+              { id: 'sec', header: '密钥', question: '输入密钥', sensitive: true, options: null },
             ],
           },
         },
@@ -1434,6 +1473,8 @@ describe('ApprovalService secret redaction and remote resolution', () => {
           model: 'gpt-5.4',
         },
       ]);
+      // Keep the pending session older than the simulated disconnect, even after the fixture date.
+      const disconnectAt = new Date('2026-12-25T10:00:00.000Z');
       await db.insert(sessions).values({
         id: 'ses_ft_cli',
         taskId: 'task_ft_cli',
@@ -1441,6 +1482,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
         harness: 'codex',
         model: 'gpt-5.4',
         status: 'running',
+        startedAt: new Date(disconnectAt.getTime() - 60_000),
       });
       await db.insert(approvals).values([
         {
@@ -1517,7 +1559,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       } as unknown as HostHub;
 
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-      vi.setSystemTime(new Date('2026-12-25T10:00:00.000Z'));
+      vi.setSystemTime(disconnectAt);
 
       svc = new SessionService(db, fakeHub, { offlineTaskGraceMs: 60_000 });
       // Let the real timer callbacks finish their milestone writes before inspecting or closing PGlite.
@@ -1709,6 +1751,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
         },
         async requestHost(_hostId: string, frame: WSFrame) {
           sentToHost.push(frame);
+          if (sentToHost.length === 1) throw new Error('synthetic echo ' + JSON.stringify(frame.payload));
           return { ok: true };
         },
       } as unknown as HostHub;
@@ -1741,7 +1784,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
           title: '输入生产签名私钥',
           rawInputJson: {
             questions: [
-              { id: 'q_priv', header: '私钥', question: '请输入私钥', isSecret: true, options: [] },
+              { id: 'q_priv', header: '私钥', question: '请输入私钥', password: true, options: [] },
             ],
           },
           status: 'pending',
@@ -1782,20 +1825,36 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       ]);
 
       // 1. End-to-end secret redaction across Host RPC (plaintext) vs DB, Audit Log, WS & GET /api/approvals (••••••)
-      const secretPlain = 'TOP-SECRET-PRIVATE-KEY-445566';
+      const secretPlain = 'synthetic-answer-http-44';
       const structuredNote = JSON.stringify({
         answers: { 请输入私钥: secretPlain },
         answersById: { q_priv: [secretPlain] },
         answersByIndex: [{ index: 0, id: 'q_priv', header: '私钥', question: '请输入私钥', answers: [secretPlain] }],
         summary: `- 私钥: ${secretPlain}`,
       });
-      const decideRes = await app.request('/api/approvals/apr_sec_http_1/decide', {
+      const submit = () => app.request('/api/approvals/apr_sec_http_1/decide', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ decision: 'allow_once', note: structuredNote }),
       });
+      const failed = await submit();
+      expect(failed.status).toBe(502);
+      expect(await failed.text()).not.toContain(secretPlain);
+      const [pending] = await db.select().from(approvals).where(eq(approvals.id, 'apr_sec_http_1'));
+      expect(pending).toMatchObject({ status: 'pending', decisionNote: null, resolvedAt: null });
+      expect(await db.select().from(auditLogs).where(eq(auditLogs.targetId, 'apr_sec_http_1'))).toHaveLength(0);
+      expect(JSON.stringify(broadcasts)).not.toContain(secretPlain);
+
+      const decideRes = await submit();
+      expect(sentToHost).toHaveLength(2);
+      expect((sentToHost[1]?.payload as { note?: string })?.note).toBe(structuredNote);
       expect(decideRes.status).toBe(200);
-      expect((sentToHost[0]?.payload as { note?: string })?.note).toContain(secretPlain);
+      expect((sentToHost[0]?.payload as { note?: string })?.note).toBe(structuredNote);
+      expect(JSON.stringify(await decideRes.json())).not.toContain(secretPlain);
+      expect(JSON.stringify(broadcasts)).not.toContain(secretPlain);
+      const [stored] = await db.select().from(approvals).where(eq(approvals.id, 'apr_sec_http_1'));
+      expect(stored?.decisionNote).toContain('••••••');
+      expect(stored?.decisionNote).not.toContain(secretPlain);
 
       const [auditRow] = await db
         .select()
@@ -1813,6 +1872,66 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       const listedSec = listJson.items.find((it) => it.id === 'apr_sec_http_1');
       expect(listedSec?.decisionNote).toContain('••••••');
       expect(listedSec?.decisionNote).not.toContain(secretPlain);
+
+      // A refresh can encounter an old receipt created before aliases were recognized.
+      await db.update(approvals).set({ decisionNote: structuredNote }).where(eq(approvals.id, 'apr_sec_http_1'));
+      const replay = await app.request('/api/approvals');
+      expect(replay.status).toBe(200);
+      expect(JSON.stringify(await replay.json())).not.toContain(secretPlain);
+      const duplicate = await submit();
+      expect(duplicate.status).toBe(409);
+      expect(await duplicate.text()).not.toContain(secretPlain);
+      expect(sentToHost).toHaveLength(2);
+      await db.update(approvals).set({ decisionNote: stored!.decisionNote }).where(eq(approvals.id, 'apr_sec_http_1'));
+
+      // Rejection notes go through the same projection, including the learning signal.
+      const signals: unknown[] = [];
+      approvalSvc.setLearningService({
+        async ingestLiveOperationSignal(signal: unknown) { signals.push(signal); },
+      } as unknown as Parameters<ApprovalService['setLearningService']>[0]);
+      await db.insert(approvals).values({
+        id: 'apr_denied_44',
+        taskId: 'task_sec_http',
+        sessionId: 'ses_sec_http',
+        hostId: 'host_e2e_sec_quota',
+        harness: 'codex',
+        rpcRequestId: 'rpc_denied_44',
+        category: 'user_question',
+        title: '拒绝提问',
+        rawInputJson: { input: { questions: [{ id: 'q_priv', question: '同题', secret: true }] } },
+        status: 'pending',
+      });
+      const denied = await app.request('/api/approvals/apr_denied_44/decide', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'deny_with_note', note: secretPlain }),
+      });
+      expect(denied.status).toBe(200);
+      expect(signals).toHaveLength(1);
+      const [rejected] = await db.select().from(approvals).where(eq(approvals.id, 'apr_denied_44'));
+      expect(rejected).toMatchObject({ status: 'denied', decisionNote: '••••••' });
+      await db.update(approvals).set({ decisionNote: secretPlain }).where(eq(approvals.id, 'apr_denied_44'));
+      const denyReplay = await app.request('/api/approvals');
+      expect(denyReplay.status).toBe(200);
+      expect(JSON.stringify(await denyReplay.json())).not.toContain(secretPlain);
+      await db.update(approvals).set({ decisionNote: rejected!.decisionNote }).where(eq(approvals.id, 'apr_denied_44'));
+      const audit = await db.select().from(auditLogs).where(eq(auditLogs.targetId, 'apr_denied_44'));
+      expect(audit).toHaveLength(1);
+      expect(JSON.stringify([signals, audit, broadcasts, await denied.json()])).not.toContain(secretPlain);
+
+      await db.insert(approvals).values({
+        ...rejected!,
+        id: 'apr_skip_44',
+        rpcRequestId: 'rpc_skip_44',
+        status: 'pending',
+        decisionNote: null,
+        resolvedAt: null,
+      });
+      await approvalSvc.decide('apr_skip_44', 'deny', '用户跳过提问', 'owner');
+      const [skipped] = await db.select().from(approvals).where(eq(approvals.id, 'apr_skip_44'));
+      expect(skipped).toMatchObject({ status: 'denied', decisionNote: '用户跳过提问' });
+      expect(JSON.stringify(sentToHost.at(-1)?.payload)).not.toContain(secretPlain);
+      expect(JSON.stringify([signals, broadcasts])).not.toContain(secretPlain);
 
       // 2. Non-terminal rate_limit (willRetry: true) MUST NOT prematurely invalidate pending CLI approval
       await emitHostEvent({

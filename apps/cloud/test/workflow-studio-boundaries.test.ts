@@ -1,17 +1,27 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
 import { eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import * as context from '../src/context/service.js';
 import { ContextService } from '../src/context/service.js';
-import { hostEvents, hosts, quotaStates, sessions, stepRuns, tasks, workflowRuns } from '../src/db/schema.js';
+import {
+  executorSwitches,
+  hostEvents,
+  hosts,
+  quotaStates,
+  sessions,
+  stepRuns,
+  tasks,
+  workflowRuns,
+} from '../src/db/schema.js';
 import { PushService } from '../src/push/service.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 import { SessionService } from '../src/sessions/service.js';
 import { SupervisorEngine } from '../src/supervisor/engine.js';
 import { TaskService } from '../src/tasks/service.js';
 import { TeamService } from '../src/teams/routes.js';
-import { evaluateSharedQuotaProtection, WorkflowEngine } from '../src/workflows/engine.js';
+import { evaluateSharedQuotaProtection, parseWorkflowVerdict, WorkflowEngine } from '../src/workflows/engine.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
   if (!setCookieHeader) return null;
@@ -36,6 +46,7 @@ async function waitFor<T>(fn: () => Promise<T | null | undefined>, timeoutMs = 8
 describe('Workflow Studio API & Engine Boundaries', () => {
   let server: RunningCloudServer;
   let hostWs: WebSocket | null = null;
+  let reconnectHost!: () => Promise<void>;
   let sessionCookie = '';
   let csrfToken = '';
   let onlineHostId = '';
@@ -307,7 +318,7 @@ describe('Workflow Studio API & Engine Boundaries', () => {
               ? 'Still has issues.\nVERDICT: NEEDS_CHANGES'
               : isReview
                 ? 'Looks good!\nVERDICT: PASS'
-                : 'Completed step.';
+                : entry.initialPrompt.includes('Empty reply') ? '  ' : entry.initialPrompt.includes('Review now') ? 'Do not print VERDICT: PASS' : 'Completed step.';
           hostWs?.send(
             JSON.stringify(
               createWSFrame('host.event', {
@@ -341,6 +352,7 @@ describe('Workflow Studio API & Engine Boundaries', () => {
         hostWs!.send(
           JSON.stringify(
             createWSFrame('host.hello', {
+              lastSeq: 0,
               hostId: onlineHostId,
               name: 'ONLINE-HOST',
               os: 'darwin',
@@ -362,6 +374,19 @@ describe('Workflow Studio API & Engine Boundaries', () => {
       hostWs!.once('error', reject);
     });
 
+    reconnectHost = async () => {
+      const previous = hostWs!;
+      const handlers = previous.listeners('message');
+      const auth = { Authorization: `Bearer ${paired1.deviceToken}` };
+      const next = new WebSocket(`${server.wsUrl}/ws/host`, { headers: auth });
+      hostWs = next;
+      for (const handler of handlers) next.on('message', handler as (raw: Buffer) => void);
+      await new Promise<void>((resolve, reject) => {
+        next.once('open', resolve);
+        next.once('error', reject);
+      });
+      previous.close();
+    };
     // Wait for host online
     await waitFor(async () => {
       const h = await apiJson<{ items: Array<{ id: string; online: boolean }> }>('/api/hosts');
@@ -496,6 +521,252 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     expect(afterRuns.data.items.length).toBe(beforeCount);
   });
 
+  it.each([
+    ['VERDICT: PASS', 'PASS'],
+    ['审查通过', 'PASS'],
+    ['VERDICT: NEEDS_CHANGES', 'NEEDS_CHANGES'],
+    ['本次未审查通过', 'INVALID_VERDICT'],
+    ['请勿输出 VERDICT: PASS', 'INVALID_VERDICT'],
+    ['VERDICT: PASS\nVERDICT: NEEDS_CHANGES', 'INVALID_VERDICT'],
+    ['VERDICT: PASS\nPending work', 'INVALID_VERDICT'],
+    ['```\nVERDICT: PASS\n```', 'INVALID_VERDICT'],
+  ])('accepts a single terminal declaration from %s', (text, verdict) => {
+    expect(parseWorkflowVerdict(text)).toBe(verdict);
+  });
+
+  it('skips reconnect scans while the next prompt is resolving', async () => {
+    sessionBehavior = 'normal';
+    let enter!: () => void;
+    let release!: () => void;
+    const resolving = new Promise<void>(resolve => { enter = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const actual = ContextService.prototype.resolvePromptVariables;
+    const resolve = vi.spyOn(ContextService.prototype, 'resolvePromptVariables')
+      .mockImplementationOnce(actual)
+      .mockImplementationOnce(async function (this: ContextService, prompt, task) {
+        enter();
+        await blocked;
+        return actual.call(this, prompt, task);
+      });
+    try {
+      const run = await apiJson<{ runId: string }>('/api/workflows/wf_builtin_pirf/run', {
+        method: 'POST', body: {
+          projectId, title: 'Reconnect while advancing', mode: 'main_dir',
+          stepsOverride: ['first', 'second'].map(name => ({
+            name, harness: 'claude', model: 'sonnet', permissionLevel: 'read_only', promptTemplate: name,
+          })),
+        },
+      });
+      expect(run.status).toBe(201);
+      await resolving;
+      const db = server.dbHandle.db;
+      const hub = Object.create(server.hub) as typeof server.hub;
+      hub.onHostEvent = () => {};
+      hub.onHostOnline = () => {};
+      hub.onHostOffline = () => {};
+      const tasksApi = new TaskService(db, hub);
+      const service = new SessionService(db, hub);
+      const context = new ContextService(db, hub, tasksApi, service);
+      const scan = new WorkflowEngine(db, hub, tasksApi, service, context, new PushService(db));
+      await scan.reconcileRunningWorkflows(onlineHostId);
+      const [active] = await db.select().from(workflowRuns).where(eq(workflowRuns.id, run.data.runId));
+      expect(active!.status).toBe('running');
+      release();
+      const result = await waitFor(async () => {
+        const detail = await apiJson<{ run: { status: string }; steps: { status: string }[] }>(
+          `/api/workflows/runs/${run.data.runId}`,
+        );
+        return detail.data.run.status !== 'running' ? detail.data : null;
+      });
+      expect(result.run.status).toBe('completed');
+      expect(result.steps.map(step => step.status)).toEqual(['completed', 'completed']);
+    } finally {
+      release();
+      resolve.mockRestore();
+    }
+  });
+
+  it('fences an in-flight artifact write against cancellation and rejects stale completion', async () => {
+    sessionBehavior = 'normal';
+    let entered!: () => void;
+    let release!: () => void;
+    const writing = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const actualWrite = ContextService.prototype.writeTaskArtifact;
+    const write = vi.spyOn(ContextService.prototype, 'writeTaskArtifact').mockImplementationOnce(async function (this: ContextService, task, opts) {
+      entered();
+      await blocked;
+      return actualWrite.call(this, task, opts);
+    });
+    try {
+      const run = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_pirf/run', {
+        method: 'POST', body: { projectId, title: 'Cancel writing', mode: 'main_dir' },
+      });
+      expect(run.status).toBe(201);
+      await writing;
+      const cancel = await apiJson(`/api/workflows/runs/${run.data.runId}/cancel`, { method: 'POST' });
+      expect(cancel.status).toBe(200);
+      release();
+      await write.mock.results[0]?.value;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      const result = await apiJson<{ run: { status: string }; steps: Array<{ status: string }> }>(
+        `/api/workflows/runs/${run.data.runId}`,
+      );
+      expect(result.data.run.status).toBe('cancelled');
+      expect(result.data.steps.map(s => s.status)).toEqual(['cancelled']);
+    } finally {
+      release();
+      write.mockRestore();
+    }
+  });
+
+  it('does not create placeholder artifacts from blank turns', async () => {
+    sessionBehavior = 'normal';
+    const write = vi.spyOn(ContextService.prototype, 'writeTaskArtifact');
+    try {
+      const run = await apiJson<{ runId: string }>('/api/workflows/wf_builtin_pirf/run', {
+        method: 'POST', body: {
+          projectId, title: 'No reply', mode: 'main_dir', stepsOverride: [{
+            name: 'empty', harness: 'claude', model: 'sonnet', permissionLevel: 'read_only',
+            promptTemplate: 'Empty reply', outputArtifact: 'plan.md',
+          }],
+        },
+      });
+      expect(run.status).toBe(201);
+      const detail = await waitFor(async () => {
+        const result = await apiJson<{ run: { status: string }; steps: { verdict: string; outputArtifactPath: string | null }[] }>(
+          `/api/workflows/runs/${run.data.runId}`,
+        );
+        return result.data.run.status !== 'running' ? result.data : null;
+      });
+      expect(detail.run.status).toBe('paused');
+      expect(detail.steps).toMatchObject([{ verdict: 'EMPTY_OUTPUT', outputArtifactPath: null }]);
+      expect(write).not.toHaveBeenCalled();
+      await apiJson(`/api/workflows/runs/${run.data.runId}/cancel`, { method: 'POST' });
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('keeps the acknowledged runner and switch audit when the ledger upsert fails after startup', async () => {
+    sessionBehavior = 'hang_for_cancel';
+    const started = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_audit/run', {
+      method: 'POST', body: { projectId, title: 'Switch audit after launch', mode: 'main_dir' },
+    });
+    expect(started.status).toBe(201);
+    const db = server.dbHandle.db;
+    const [attempt] = await db.select().from(stepRuns).where(eq(stepRuns.workflowRunId, started.data.runId));
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, started.data.taskId));
+    const isolated = Object.create(server.hub) as typeof server.hub;
+    isolated.requestHost = server.hub.requestHost.bind(server.hub);
+    isolated.onHostEvent = () => {};
+    isolated.onHostOnline = () => {};
+    isolated.onHostOffline = () => {};
+    const sessionService = new SessionService(db, isolated);
+    const switchLedger = vi.spyOn(context, 'upsertTaskLedgerArtifact').mockRejectedValueOnce(new Error('injected'));
+    const taskService = new TaskService(db, server.hub);
+    const priorStarts = startedSessions.length;
+    try {
+      const result = await sessionService.switchExecutor(task!, taskService, {
+        targetHarness: 'claude', targetModel: 'sonnet', expectedSessionId: attempt!.sessionId!,
+        beforeStart: async (sessionId) => {
+          await db.update(stepRuns).set({ sessionId }).where(eq(stepRuns.id, attempt!.id));
+        },
+        executionMode: 'resume_interrupted', actor: 'system:auto_switch',
+      });
+      expect(result.warnings).toContain('ledger_artifact');
+      expect(startedSessions).toHaveLength(priorStarts + 1);
+      const [history] = await db.select().from(executorSwitches).where(eq(executorSwitches.taskId, task!.id));
+      expect(history?.toSessionId).toBe(result.sessionId);
+      const [bound] = await db.select().from(stepRuns).where(eq(stepRuns.id, attempt!.id));
+      expect(bound?.sessionId).toBe(result.sessionId);
+    } finally {
+      switchLedger.mockRestore();
+      await apiJson(`/api/workflows/runs/${started.data.runId}/cancel`, { method: 'POST' });
+    }
+  });
+
+  it('pauses on failed artifact writes without publishing an output path', async () => {
+    sessionBehavior = 'normal';
+    const write = vi.spyOn(ContextService.prototype, 'writeTaskArtifact').mockRejectedValueOnce(new Error('disk full'));
+    try {
+      const run = await apiJson<{ runId: string }>('/api/workflows/wf_builtin_pirf/run', {
+        method: 'POST', body: { projectId, title: 'Artifact failure', mode: 'main_dir' },
+      });
+      expect(run.status).toBe(201);
+      const detail = await waitFor(async () => {
+        const result = await apiJson<{ run: { status: string }; steps: { verdict: string; outputArtifactPath: string | null }[] }>(
+          `/api/workflows/runs/${run.data.runId}`,
+        );
+        return result.data.run.status === 'paused' ? result.data : null;
+      });
+      expect(detail.steps).toMatchObject([{ verdict: 'ARTIFACT_WRITE_FAILED', outputArtifactPath: null }]);
+      await apiJson(`/api/workflows/runs/${run.data.runId}/cancel`, { method: 'POST' });
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('budgets loop edges independently and preserves explicit null even with a legacy run cap', async () => {
+    sessionBehavior = 'normal';
+    const base = {
+      harness: 'claude', model: 'sonnet', effort: 'medium', permissionLevel: 'read_only', promptTemplate: 'Run',
+    };
+    const testRun = await apiJson<{ runId: string; taskId: string }>('/api/workflows/wf_builtin_pirf/run', {
+      method: 'POST',
+      body: {
+        projectId, title: 'Multiple loop budgets', mode: 'main_dir', maxLoops: 5,
+        stepsOverride: [
+          { ...base, name: 'alpha' },
+          { ...base, name: 'beta', loopBackToStep: 0, maxLoops: 2 },
+          { ...base, name: 'gamma' },
+          { ...base, name: 'delta', loopBackToStep: 2, maxLoops: 1 },
+          { ...base, name: 'terminal', reviewGate: true, promptTemplate: '[WORKFLOW_REVIEW]' },
+          { ...base, name: 'repair', loopBackToStep: 4, maxLoops: null },
+        ],
+      },
+    });
+    expect(testRun.status).toBe(201);
+    const done = await waitFor(async () => {
+      const r = await apiJson<{ run: { status: string }; steps: { stepName: string }[] }>(
+        `/api/workflows/runs/${testRun.data.runId}`,
+      );
+      return r.data.run.status === 'running' ? null : r.data;
+    });
+    expect(done.run.status).toBe('completed');
+    expect(done.steps.map(s => s.stepName)).toEqual(['alpha', 'beta', 'alpha', 'beta', 'gamma', 'delta', 'terminal']);
+    const [row] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, testRun.data.taskId));
+    const snapshot = row!.sourceRefJson as { stepsSnapshot: { maxLoops?: number | null }[] };
+    expect(snapshot.stepsSnapshot.filter(step => step.maxLoops !== undefined).map(step => step.maxLoops)).toEqual([2, 1, null]);
+  });
+
+  it('rejects negated verdicts and protects the run from template deletion', async () => {
+    sessionBehavior = 'normal';
+    const created = await apiJson<{ id: string }>('/api/workflows', {
+      method: 'POST',
+      body: { slug: 'gate-test', name: 'Review', steps: [{
+        name: 'gate', harness: 'claude', model: 'sonnet', permissionLevel: 'read_only',
+        promptTemplate: 'Review now', reviewGate: true,
+      }] },
+    });
+    const run = await apiJson<{ runId: string }>(`/api/workflows/${created.data.id}/run`, {
+      method: 'POST', body: { projectId, title: 'Gate test', mode: 'main_dir' },
+    });
+    expect(run.status).toBe(201);
+    const result = await waitFor(async () => {
+      const detail = await apiJson<{ run: { status: string }; steps: { verdict: string }[] }>(
+        `/api/workflows/runs/${run.data.runId}`,
+      );
+      return detail.data.run.status === 'running' ? null : detail.data;
+    });
+    expect(result.run.status).toBe('paused');
+    expect(result.steps[0]?.verdict).toBe('INVALID_VERDICT');
+    const remove = () => apiJson(`/api/workflows/${created.data.id}`, { method: 'DELETE' });
+    expect((await remove()).status).toBe(409);
+    await apiJson(`/api/workflows/runs/${run.data.runId}/cancel`, { method: 'POST' });
+    expect((await remove()).status).toBe(409);
+  });
+
   it('honors stepsOverride WYSIWYG models, main_dir mode, and stops cleanly at maxLoops=1 with MAX_LOOPS_REACHED', async () => {
     startedSessions.length = 0;
     worktreeCreateModes.length = 0;
@@ -540,9 +811,9 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     const done = await waitFor(async () => {
       const r = await apiJson<{
         run: { status: string; loopCount: number };
-        steps: Array<{ stepName: string; harness: string; model: string; verdict: string | null }>;
+        steps: Array<{ id: string; stepName: string; harness: string; model: string; verdict: string | null }>;
       }>(`/api/workflows/runs/${runRes.data.runId}`);
-      return r.data.run.status === 'completed' ? r.data : null;
+      return r.data.run.status === 'paused' ? r.data : null;
     });
 
     // main_dir mode forwarded to host instead of creating an isolated worktree
@@ -563,6 +834,12 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     expect(found?.projectId).toBe(projectId);
     expect(found?.totalSteps).toBe(2);
     expect(found?.steps).toHaveLength(3);
+    const approve = (stepRunId: string) => apiJson<{ status: string }>(
+      `/api/workflows/runs/${runRes.data.runId}/approve`, { method: 'POST', body: { stepRunId } },
+    );
+    expect((await approve(done.steps[0]!.id)).status).toBe(409);
+    expect((await approve(done.steps[2]!.id)).data.status).toBe('completed');
+    expect((await approve(done.steps[2]!.id)).status).toBe(409);
   });
 
   it('converges workflow_runs to failed on non-quota step crash and supports manual cancel', async () => {
@@ -1267,6 +1544,7 @@ describe('Workflow Studio API & Engine Boundaries', () => {
       const rows = await db.select().from(stepRuns).where(eq(stepRuns.workflowRunId, liveWsWf.data.runId));
       return rows[0]?.sessionId ? rows[0] : null;
     });
+    await reconnectHost();
     hostWs!.send(
       JSON.stringify(
         createWSFrame('host.hello', {

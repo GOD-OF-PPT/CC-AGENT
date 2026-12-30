@@ -44,7 +44,11 @@ import {
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './features/workbench/sessionGrouping';
-import { RESIDENT_LIFECYCLE_REASON } from './features/workbench/ThreadSidebar';
+import {
+  canBatchSettleSession,
+  RESIDENT_LIFECYCLE_REASON,
+  SidebarLifecycleContext,
+} from './features/workbench/ThreadSidebar';
 import { isApprovalConflictOrGoneError } from './features/workbench/timeline/StructuredCards';
 import { WorkbenchPage, type WorkspaceCommandRequest } from './features/workbench/WorkbenchPage';
 import {
@@ -183,8 +187,16 @@ function loadJsonRecord<T>(key: string): Record<string, T> {
   }
 }
 
-type LifecycleChange = { pinned: boolean } | { lifecycleState: 'active' | 'settled' };
-type LifecycleFields = Pick<TaskItem, 'pinnedAt' | 'pinOrder' | 'lifecycleState' | 'isResident' | 'residentKind'>;
+type LifecycleChange = { pinned?: boolean; lifecycleState?: 'active' | 'settled' };
+type LifecycleFields = Partial<Pick<TaskItem, 'pinnedAt' | 'pinOrder' | 'lifecycleState' | 'isResident' | 'residentKind' | 'updatedAt'>>;
+type LifecycleField = keyof LifecycleFields;
+type LifecycleSnapshot = { fields: LifecycleFields; versions: Partial<Record<LifecycleField, number>> };
+type LifecycleOperation = { optimistic: LifecycleFields; label: string; slow: boolean };
+type SelectionReturn = { previous: WorkbenchSelection; fallback: WorkbenchSelection };
+
+function selectionMatchesSession(selection: WorkbenchSelection, item: UnifiedSessionItem) {
+  return selection.kind === item.kind && selection.id === item.id;
+}
 
 type TimelineDetail = TaskDetailResponse & { hydratedIds?: ReadonlyMap<string, string> };
 
@@ -349,6 +361,11 @@ export function App() {
     }),
   );
   const [planTask, setPlanTask] = useState<TaskItem | null>(null);
+  const openPlanTaskIdRef = useRef<string | null>(null);
+  const [queuedPlanRefresh, setQueuedPlanRefresh] = useState<{ taskId: string } | null>(null);
+  const [checkedPlanRefresh, setCheckedPlanRefresh] = useState<{ taskId: string } | null>(null);
+  const [planRefreshCount, setPlanRefreshCount] = useState(0);
+  const [secondaryDirty, setSecondaryDirty] = useState(false);
   const [pendingSecondaryView, setPendingSecondaryView] = useState<{ target: SecondaryModalView } | null>(null);
   const [secondaryBusy, setSecondaryBusy] = useState(false);
   const secondaryGuardRef = useRef({ dirty: false, busy: false });
@@ -410,10 +427,15 @@ export function App() {
   selectedTaskIdRef.current = selectedTaskId;
   const taskDetailCacheRef = useRef(new Map<string, TimelineDetail>());
   const restoredSelectionRef = useRef<WorkbenchSelection | null>(null);
-  const pendingTaskLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
-  const lifecycleChangesRef = useRef(new Map<string, LifecycleFields>());
-  const pendingChangesRef = useRef(new Map<string, { pin?: LifecycleFields; settle?: LifecycleFields }>());
-  const pendingExtLifecycleRef = useRef<Map<string, 'active' | 'settled'>>(new Map());
+  const lifecycleVersionRef = useRef(0);
+  const lifecycleChangesRef = useRef(new Map<string, LifecycleSnapshot>());
+  const lifecycleOperationsRef = useRef(new Map<string, LifecycleOperation>());
+  const lastLifecycleWriteRef = useRef(new Map<string, symbol>());
+  const [lifecycleOperations, setLifecycleOperations] = useState<ReadonlyMap<string, LifecycleOperation>>(new Map());
+  const batchLifecycleRef = useRef(false);
+  const [batchLifecycle, setBatchLifecycle] = useState(false);
+  const externalRefreshSeqRef = useRef(0);
+  const appliedExternalRefreshSeqRef = useRef(0);
   const queueSyncByTaskRef = useRef<Map<string, QueueSyncRecord>>(new Map());
   const checkpointEpochByTaskRef = useRef<Map<string, number>>(new Map());
   const bufferedEventsRef = useRef(new Map<string, TaskEventItem[]>());
@@ -433,6 +455,17 @@ export function App() {
     }
   }, []);
 
+  const recordLifecyclePatch = useCallback((key: string, fields: LifecycleFields) => {
+    const keys = Object.keys(fields);
+    if (!keys.length) return;
+    const previous = lifecycleChangesRef.current.get(key);
+    const version = ++lifecycleVersionRef.current;
+    lifecycleChangesRef.current.set(key, {
+      fields: { ...previous?.fields, ...fields },
+      versions: { ...previous?.versions, ...Object.fromEntries(keys.map((name) => [name, version])) },
+    });
+  }, []);
+
   const applyTaskUpdate = useCallback((id: string, patch: Partial<TaskItem>) => {
     if (Object.keys(patch).length === 0) return;
     const update = (task: TaskItem) => ({ ...task, ...patch });
@@ -447,23 +480,26 @@ export function App() {
     if (patch.pinOrder !== undefined) fields.pinOrder = patch.pinOrder;
     if (patch.isResident !== undefined) fields.isResident = patch.isResident;
     if (patch.residentKind !== undefined) fields.residentKind = patch.residentKind;
-    if (Object.keys(fields).length) {
-      lifecycleChangesRef.current.set(id, { ...lifecycleChangesRef.current.get(id), ...fields });
-    }
-  }, [cacheTaskDetail]);
+    if (patch.updatedAt !== undefined) fields.updatedAt = patch.updatedAt;
+    recordLifecyclePatch(`task:${id}`, fields);
+  }, [cacheTaskDetail, recordLifecyclePatch]);
 
   // A list or detail fetch started before a lifecycle change can finish after its receipt.
-  const reconcileLifecycle = useCallback((task: TaskItem, atStart: LifecycleFields | undefined) => {
-    const latest = lifecycleChangesRef.current.get(task.id);
-    const pending = pendingChangesRef.current.get(task.id);
-    const batchState = pendingTaskLifecycleRef.current.get(task.id);
-    if (latest === atStart && !pending && !batchState) return task;
+  const reconcileLifecycle = useCallback(<T extends TaskItem | ExternalSessionItem,>(
+    item: T, key: string, atStart: number,
+  ): T => {
+    const latest = lifecycleChangesRef.current.get(key);
+    const pending = lifecycleOperationsRef.current.get(key);
+    if (!latest && !pending) return item;
+    const changed = latest && Object.fromEntries(
+      (Object.keys(latest.versions) as LifecycleField[])
+        .filter((field) => (latest.versions[field] ?? 0) > atStart)
+        .map((field) => [field, latest.fields[field]]),
+    );
     return {
-      ...task,
-      ...(latest !== atStart ? latest : undefined),
-      ...pending?.pin,
-      ...pending?.settle,
-      ...(batchState ? { lifecycleState: batchState } : {}),
+      ...item,
+      ...changed,
+      ...pending?.optimistic,
     };
   }, []);
 
@@ -777,6 +813,7 @@ export function App() {
 
   const onSecondaryDraftChange = useCallback((dirty: boolean) => {
     secondaryGuardRef.current.dirty = dirty;
+    setSecondaryDirty(dirty);
   }, []);
   const onSecondaryBusyChange = useCallback((busy: boolean) => {
     secondaryGuardRef.current.busy = busy;
@@ -786,6 +823,9 @@ export function App() {
   const commitSecondaryView = useCallback((next: SecondaryModalView) => {
     if (secondaryGuardRef.current.busy) return;
     secondaryGuardRef.current.dirty = false;
+    setSecondaryDirty(false);
+    setQueuedPlanRefresh(null);
+    setCheckedPlanRefresh(null);
     setPendingSecondaryView(null);
     if (next !== 'automations') {
       setAutomationsHasUnsavedDraft(false);
@@ -796,7 +836,9 @@ export function App() {
       setPendingWorkflowsLeaveTarget(null);
     }
     // Keep the editor bound to its opening task across workspace/detail refreshes.
-    setPlanTask(next === 'plan' ? activeSelectedTask : null);
+    const task = next === 'plan' ? activeSelectedTask : null;
+    openPlanTaskIdRef.current = task?.id ?? null;
+    setPlanTask(task);
     setSecondaryView(next);
   }, [activeSelectedTask]);
 
@@ -849,6 +891,22 @@ export function App() {
       if (scrollBody) scrollBody.scrollTop = 0;
     }
   }, [secondaryView]);
+
+  useEffect(() => {
+    if (secondaryView !== 'plan' || !queuedPlanRefresh || queuedPlanRefresh.taskId !== openPlanTaskIdRef.current
+      || secondaryGuardRef.current.busy || pendingSecondaryView) return;
+    if (secondaryGuardRef.current.dirty) {
+      // Fetch the new version without replacing the editor's current draft or its write precondition.
+      let current = true;
+      void tasksApi.getPlan(queuedPlanRefresh.taskId).then(() => {
+        if (current) setCheckedPlanRefresh(queuedPlanRefresh);
+      }).catch(() => {});
+      return () => { current = false; };
+    }
+    setQueuedPlanRefresh(null);
+    setCheckedPlanRefresh(null);
+    setPlanRefreshCount((count) => count + 1);
+  }, [secondaryView, queuedPlanRefresh, secondaryDirty, secondaryBusy, pendingSecondaryView]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -943,10 +1001,12 @@ export function App() {
   }, [toasts, dismissToast, shortcutsHelpOpen, jumpOpen, secondaryView, settingsOpen, requestCloseSecondaryView]);
 
   const approvalRefreshSeqRef = useRef(0);
+  const appliedWorkspaceRefreshSeqRef = useRef(0);
 
   const refreshWorkspace = useCallback(async () => {
     const approvalRefreshSeq = ++approvalRefreshSeqRef.current;
-    const lifecycleAtStart = new Map(lifecycleChangesRef.current);
+    const externalRefreshSeq = ++externalRefreshSeqRef.current;
+    const lifecycleAtStart = lifecycleVersionRef.current;
     try {
       const [hRes, pRes, tRes, aRes, extRes, mRes, qRes, chRes] = await Promise.all([
         hostsApi.list(),
@@ -958,21 +1018,20 @@ export function App() {
         quotasApi.get().catch(() => null),
         modelChannelsApi.list().catch(() => null),
       ]);
+      if (approvalRefreshSeq < appliedWorkspaceRefreshSeqRef.current) return;
+      appliedWorkspaceRefreshSeqRef.current = approvalRefreshSeq;
       setWorkspaceInit('ready');
       setAuthExpiredNotice(false);
-      const mergedTasks = tRes.items.map((t) => reconcileLifecycle(t, lifecycleAtStart.get(t.id)));
-      const mergedExts =
-        pendingExtLifecycleRef.current.size > 0
-          ? extRes.items.map((ext) => {
-              const override = pendingExtLifecycleRef.current.get(ext.id);
-              return override ? { ...ext, lifecycleState: override } : ext;
-            })
-          : extRes.items;
+      const mergedTasks = tRes.items.map((t) => reconcileLifecycle(t, `task:${t.id}`, lifecycleAtStart));
+      const mergedExts = extRes.items.map((ext) => reconcileLifecycle(ext, `ext:${ext.id}`, lifecycleAtStart));
       setHosts(hRes.items);
       setProjects(pRes.items);
       setTasks(mergedTasks);
       if (approvalRefreshSeq === approvalRefreshSeqRef.current) setApprovals(aRes.items);
-      setExternalSessions(mergedExts);
+      if (externalRefreshSeq >= appliedExternalRefreshSeqRef.current) {
+        appliedExternalRefreshSeqRef.current = externalRefreshSeq;
+        setExternalSessions(mergedExts);
+      }
       if (mRes) setModelCatalogs(mRes.items);
       if (qRes) setQuotas(qRes.items);
       if (chRes) setModelChannels(chRes.items);
@@ -1018,21 +1077,20 @@ export function App() {
     if (externalRefreshTimerRef.current !== null) return;
     externalRefreshTimerRef.current = window.setTimeout(() => {
       externalRefreshTimerRef.current = null;
+      const seq = ++externalRefreshSeqRef.current;
+      const lifecycleAtStart = lifecycleVersionRef.current;
       void externalApi
         .list()
-        .then((res) =>
-          setExternalSessions(
-            pendingExtLifecycleRef.current.size > 0
-              ? res.items.map((ext) => {
-                  const override = pendingExtLifecycleRef.current.get(ext.id);
-                  return override ? { ...ext, lifecycleState: override } : ext;
-                })
-              : res.items,
-          ),
-        )
+        .then(({ items }) => {
+          if (seq < appliedExternalRefreshSeqRef.current) return;
+          appliedExternalRefreshSeqRef.current = seq;
+          setExternalSessions(items.map((ext) =>
+            reconcileLifecycle(ext, `ext:${ext.id}`, lifecycleAtStart),
+          ));
+        })
         .catch(() => {});
     }, delayMs);
-  }, []);
+  }, [reconcileLifecycle]);
 
   const scheduleDetailRefresh = useCallback((id: string, delayMs = 600, gapOnly = false) => {
     const nextFireAt = Date.now() + delayMs;
@@ -1078,11 +1136,12 @@ export function App() {
     };
     const reqQueueEpoch = queueSyncByTaskRef.current.get(id)?.epoch ?? 0;
     const reqCpEpoch = checkpointEpochByTaskRef.current.get(id) ?? 0;
-    const lifecycleAtStart = lifecycleChangesRef.current.get(id);
+    const lifecycleKey = `task:${id}`;
+    const lifecycleAtStart = lifecycleVersionRef.current;
     entry.promise = (async () => {
       try {
         const rawDetail = await tasksApi.detail(id);
-        const d = { ...rawDetail, task: reconcileLifecycle(rawDetail.task, lifecycleAtStart) };
+        const d = { ...rawDetail, task: reconcileLifecycle(rawDetail.task, lifecycleKey, lifecycleAtStart) };
         const existing = taskDetailCacheRef.current.get(id);
         const buffered = bufferedEventsRef.current.get(id) ?? [];
         const merged = mergeRefreshedTaskDetail(existing, d, buffered);
@@ -1207,6 +1266,7 @@ export function App() {
         if (hasConnectedOnce && wasDisconnectedAfterConnect) {
           wasDisconnectedAfterConnect = false;
           scheduleWorkspaceRefresh(250);
+          if (openPlanTaskIdRef.current) setQueuedPlanRefresh({ taskId: openPlanTaskIdRef.current });
           if (selectedTaskIdRef.current) {
             scheduleDetailRefresh(selectedTaskIdRef.current, 250);
           }
@@ -1356,6 +1416,8 @@ export function App() {
           title?: string;
           description?: string;
           status?: TaskItem['status'];
+          planStatus?: string;
+          planUpdatedAt?: string;
           harness?: TaskItem['harness'];
           channelId?: string | null;
           model?: string;
@@ -1375,6 +1437,10 @@ export function App() {
         const hasPreparedHandoffField = Object.prototype.hasOwnProperty.call(p, 'preparedHandoff');
         const hasChannelIdField = Object.prototype.hasOwnProperty.call(p, 'channelId');
         if (p.taskId) {
+          if (p.taskId === openPlanTaskIdRef.current &&
+            (p.planStatus || p.planUpdatedAt || p.status === 'plan_review')) {
+            setQueuedPlanRefresh({ taskId: p.taskId });
+          }
           applyTaskUpdate(p.taskId, {
             ...(typeof p.title === 'string' ? { title: p.title } : {}),
             ...(typeof p.description === 'string' ? { description: p.description } : {}),
@@ -1394,6 +1460,7 @@ export function App() {
             ...(hasGoalField ? { goal: p.goal ?? null } : {}),
             ...(hasStagedSwitchField ? { stagedSwitch: p.stagedSwitch ?? null } : {}),
             ...(hasPreparedHandoffField ? { preparedHandoff: p.preparedHandoff ?? null } : {}),
+            ...lifecycleOperationsRef.current.get(`task:${p.taskId}`)?.optimistic,
           });
         }
         if (
@@ -1410,6 +1477,7 @@ export function App() {
       }
       if (frame.type === 'approval.updated') {
         const p = (frame.payload ?? {}) as { taskId?: string };
+        if (p.taskId && p.taskId === openPlanTaskIdRef.current) setQueuedPlanRefresh({ taskId: p.taskId });
         scheduleWorkspaceRefresh(350);
         if (selectedTaskIdRef.current && (!p.taskId || p.taskId === selectedTaskIdRef.current)) {
           void refreshTaskDetailRef.current(selectedTaskIdRef.current);
@@ -1998,115 +2066,184 @@ export function App() {
     }
   }
 
-  async function changeTaskLifecycle(
+  function setExternalLifecycle(item: UnifiedSessionItem, state: 'active' | 'settled') {
+    recordLifecyclePatch(item.key, { lifecycleState: state });
+    setExternalSessions((prev) => prev.map((ext) =>
+      ext.id === item.id ? { ...ext, lifecycleState: state } : ext,
+    ));
+    setLocalSettledKeys((prev) => {
+      const remaining = prev.filter((key) => key !== item.key);
+      const next = state === 'settled' ? [item.key, ...remaining] : remaining;
+      try {
+        localStorage.setItem('cc_settled_ext_v3', JSON.stringify(next));
+      } catch {
+        // The server remains authoritative when storage is unavailable.
+      }
+      return next;
+    });
+  }
+
+  // Every caller takes the same synchronous lock before applying an optimistic patch.
+  async function writeSessionLifecycle(item: UnifiedSessionItem, change: LifecycleChange, label: string) {
+    const operations = lifecycleOperationsRef.current;
+    const previous: LifecycleFields = {
+      ...(change.pinned !== undefined ? {
+        pinnedAt: item.task?.pinnedAt ?? null, pinOrder: item.task?.pinOrder ?? null,
+      } : {}),
+      ...(change.lifecycleState ? { lifecycleState: item.lifecycleState } : {}),
+    };
+    const optimistic: LifecycleFields = {
+      ...(change.pinned !== undefined ? {
+        pinnedAt: change.pinned ? new Date().toISOString() : null,
+        pinOrder: change.pinned ? item.pinOrder : null,
+      } : {}),
+      ...(change.lifecycleState ? { lifecycleState: change.lifecycleState } : {}),
+    };
+    const operation = { optimistic, label, slow: false };
+    lastLifecycleWriteRef.current.set(item.key, Symbol(item.key));
+    operations.set(item.key, operation);
+    setLifecycleOperations(new Map(operations));
+    const timer = window.setTimeout(() => {
+      if (operations.get(item.key) !== operation) return;
+      operation.slow = true;
+      setLifecycleOperations(new Map(operations));
+    }, 150);
+
+    try {
+      if (item.kind === 'task') {
+        applyTaskUpdate(item.id, optimistic);
+        const updated = await tasksApi.updateLifecycle(item.id, change);
+        const current = unifiedSessionsRef.current.find((session) => session.key === item.key);
+        applyTaskUpdate(item.id, {
+          lifecycleState: updated.lifecycleState,
+          pinnedAt: updated.pinnedAt,
+          pinOrder: updated.pinOrder,
+          isResident: updated.isResident,
+          residentKind: updated.residentKind,
+          ...(current?.task?.title === item.task?.title ? { title: updated.title } : {}),
+          ...(change.lifecycleState === 'active' && updated.lifecycleState === 'active'
+            ? { updatedAt: updated.updatedAt } : {}),
+        });
+        return {
+          confirmed: (change.pinned === undefined || Boolean(updated.pinnedAt) === change.pinned)
+            && (change.lifecycleState === undefined || updated.lifecycleState === change.lifecycleState),
+          title: updated.title,
+          isResident: updated.isResident,
+        };
+      }
+      const lifecycleState = change.lifecycleState!;
+      setExternalLifecycle(item, lifecycleState);
+      const receipt = await externalApi.updateLifecycle(item.id, { lifecycleState });
+      setExternalLifecycle(item, receipt.lifecycleState);
+      return { confirmed: receipt.lifecycleState === lifecycleState, title: item.title, isResident: false };
+    } catch (err) {
+      if (item.kind === 'task') applyTaskUpdate(item.id, previous);
+      else setExternalLifecycle(item, item.lifecycleState);
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+      operations.delete(item.key);
+      setLifecycleOperations(new Map(operations));
+    }
+  }
+
+  function restoreLifecycleSelection(transition: SelectionReturn | undefined) {
+    if (!transition || selectionRef.current !== transition.fallback) return;
+    const previous = transition.previous;
+    if (previous.kind !== 'new') {
+      const key = `${previous.kind === 'task' ? 'task' : 'ext'}:${previous.id}`;
+      if (lifecycleChangesRef.current.get(key)?.fields.lifecycleState === 'settled') return;
+    }
+    restoredSelectionRef.current = transition.previous;
+    updateSelection(transition.previous);
+  }
+
+  async function changeSessionLifecycle(
     item: UnifiedSessionItem,
     change: LifecycleChange,
-    undo?: { returnTo?: WorkbenchSelection },
-  ) {
-    const current = unifiedSessionsRef.current.find((s) => s.key === item.key);
-    if (!current) return;
-    const pin = 'pinned' in change;
-    const archiving = !pin && change.lifecycleState === 'settled';
-    if ((item.isResident || current.isResident) && (archiving || (pin && !change.pinned))) {
+    undo?: { returnTo?: SelectionReturn },
+  ): Promise<boolean> {
+    const current = unifiedSessionsRef.current.find((session) => session.key === item.key);
+    if (!current || lifecycleOperationsRef.current.has(item.key)) return false;
+    const archiving = change.lifecycleState === 'settled';
+    if (current.isResident && (archiving || change.pinned === false)) {
       showToast(RESIDENT_LIFECYCLE_REASON, { tone: 'info' });
-      return;
+      return false;
     }
+    if ((change.pinned === undefined || change.pinned === current.pinned)
+      && (change.lifecycleState === undefined || change.lifecycleState === current.lifecycleState)) return false;
 
-    const previous: LifecycleFields = pin
-      ? { pinnedAt: current.task?.pinnedAt ?? null, pinOrder: current.task?.pinOrder ?? null }
-      : { lifecycleState: current.lifecycleState };
-    const optimistic: LifecycleFields = pin
-      ? { pinnedAt: change.pinned ? new Date().toISOString() : null, pinOrder: change.pinned ? current.pinOrder : null }
-      : { lifecycleState: change.lifecycleState };
-    const action = pin ? 'pin' : 'settle';
-    const pending = pendingChangesRef.current;
-    pending.set(item.id, { ...pending.get(item.id), [action]: optimistic });
-    applyTaskUpdate(item.id, optimistic);
+    const previous = selectionRef.current;
+    const transition = archiving && selectionMatchesSession(previous, current)
+      ? { previous, fallback: pickNextActiveSelection(new Set([item.key]), current.projectId, current.hostId) }
+      : undefined;
+    const verb = change.pinned !== undefined
+      ? (change.pinned ? '置顶' : '取消置顶')
+      : (archiving ? '归档' : '恢复');
+    const request = writeSessionLifecycle(current, change, `${verb}「${current.title}」`);
+    const writeId = lastLifecycleWriteRef.current.get(item.key);
+    if (transition) updateSelection(transition.fallback);
 
-    const previousSelection = selectionRef.current;
-    const wasSelected = previousSelection.kind === 'task' && previousSelection.id === item.id;
-    const nextSelection = archiving && wasSelected
-      ? pickNextActiveSelection(new Set([item.key]), current.projectId, current.hostId)
-      : undo?.returnTo;
-    if (nextSelection) updateSelection(nextSelection);
-
-    const restoreSelection = () => {
-      if (nextSelection && selectionRef.current === nextSelection) {
-        restoredSelectionRef.current = previousSelection;
-        updateSelection(previousSelection);
-      }
-    };
-    const finish = () => {
-      const changes = pending.get(item.id);
-      if (changes?.[action] !== optimistic) return false;
-      delete changes[action];
-      if (!changes.pin && !changes.settle) pending.delete(item.id);
-      return true;
-    };
-    const verb = pin ? (change.pinned ? '置顶' : '取消置顶') : (archiving ? '归档' : '恢复');
-    let updated: TaskItem;
     try {
-      updated = await tasksApi.updateLifecycle(item.id, change);
+      const receipt = await request;
+      if (!receipt.confirmed) {
+        restoreLifecycleSelection(transition);
+        showToast(
+          receipt.isResident ? RESIDENT_LIFECYCLE_REASON : `未能${verb}「${current.title}」，已同步服务端状态`,
+          { tone: 'warning' },
+        );
+        return false;
+      }
+      if (transition && selectionRef.current === transition.fallback) markThreadVisited(transition.fallback);
+      if (undo) {
+        restoreLifecycleSelection(undo.returnTo);
+      } else {
+        const reverse: LifecycleChange = {
+          ...(change.pinned !== undefined ? { pinned: current.pinned } : {}),
+          ...(change.lifecycleState !== undefined ? { lifecycleState: current.lifecycleState } : {}),
+        };
+        showToast(`已${verb}「${receipt.title}」${change.lifecycleState === 'active' && change.pinned === undefined ? '到活跃列表' : ''}`, () => {
+          if (lastLifecycleWriteRef.current.get(item.key) === writeId) {
+            void changeSessionLifecycle(item, reverse, { returnTo: transition });
+          }
+        });
+      }
+      return true;
     } catch (err) {
-      if (!finish()) return;
-      applyTaskUpdate(item.id, previous);
-      restoreSelection();
+      restoreLifecycleSelection(transition);
       showToast(`${verb}「${current.title}」失败，已恢复原状态：${formatUiError(err)}`, {
         tone: 'error',
         actionLabel: '重试',
-        undo: () => void changeTaskLifecycle(item, change, undo),
+        undo: () => {
+          if (lastLifecycleWriteRef.current.get(item.key) === writeId) {
+            void changeSessionLifecycle(item, change, undo);
+          }
+        },
       });
-      return;
-    }
-
-    if (!finish()) return;
-    const remaining = pending.get(item.id);
-    applyTaskUpdate(item.id, { ...updated, ...remaining?.pin, ...remaining?.settle });
-    const confirmed = pin
-      ? Boolean(updated.pinnedAt) === change.pinned
-      : updated.lifecycleState === change.lifecycleState;
-    if (!confirmed) {
-      restoreSelection();
-      showToast(
-        updated.isResident ? RESIDENT_LIFECYCLE_REASON : `未能${verb}「${current.title}」，已同步服务端状态`,
-        { tone: 'warning' },
-      );
-      return;
-    }
-    if (nextSelection && selectionRef.current === nextSelection) markThreadVisited(nextSelection);
-    if (!undo) {
-      const reverse: LifecycleChange = pin ? { pinned: current.pinned } : { lifecycleState: current.lifecycleState };
-      const returnTo = archiving && wasSelected ? previousSelection : undefined;
-      showToast(`已${verb}「${updated.title}」${!pin && !archiving ? '到活跃列表' : ''}`, () => {
-        void changeTaskLifecycle(item, reverse, { returnTo });
-      });
+      return false;
     }
   }
 
   function handleTogglePin(item: UnifiedSessionItem) {
-    const prevPinned = item.pinned;
-    const nextPinned = !prevPinned;
+    if (lifecycleOperationsRef.current.has(item.key)) return;
     if (item.kind === 'task') {
-      void changeTaskLifecycle(item, { pinned: nextPinned });
-    } else {
-      const applyLocal = (val: boolean) => {
-        setLocalPinnedKeys((prev) => {
-          const next = val
-            ? [item.key, ...prev.filter((k) => k !== item.key)]
-            : prev.filter((k) => k !== item.key);
-          try {
-            localStorage.setItem('cc_pinned_sessions', JSON.stringify(next));
-          } catch {
-            // ignore
-          }
-          return next;
-        });
-      };
-      applyLocal(nextPinned);
-      showToast(nextPinned ? `已置顶「${item.title}」` : `已取消置顶「${item.title}」`, () =>
-        applyLocal(prevPinned),
-      );
+      void changeSessionLifecycle(item, { pinned: !item.pinned });
+      return;
     }
+    const applyLocal = (pinned: boolean) => {
+      setLocalPinnedKeys((prev) => {
+        const remaining = prev.filter((key) => key !== item.key);
+        const next = pinned ? [item.key, ...remaining] : remaining;
+        try {
+          localStorage.setItem('cc_pinned_sessions', JSON.stringify(next));
+        } catch {
+          // Ignore unavailable local storage.
+        }
+        return next;
+      });
+    };
+    applyLocal(!item.pinned);
+    showToast(item.pinned ? `已取消置顶「${item.title}」` : `已置顶「${item.title}」`, () => applyLocal(item.pinned));
   }
 
   const pickNextActiveSelection = useCallback(
@@ -2115,8 +2252,9 @@ export function App() {
       preferredProjectId: string | null,
       preferredHostId: string | null,
     ): WorkbenchSelection => {
-      const remainingActive = unifiedSessions.filter(
-        (s) => !excludedKeys.has(s.key) && s.lifecycleState !== 'settled',
+      const remainingActive = unifiedSessionsRef.current.filter(
+        (s) => !excludedKeys.has(s.key) && s.lifecycleState !== 'settled'
+          && lifecycleOperationsRef.current.get(s.key)?.optimistic.lifecycleState !== 'settled',
       );
       const nextItem =
         (preferredProjectId
@@ -2133,75 +2271,20 @@ export function App() {
       }
       return { kind: 'new', projectId: preferredProjectId ?? inheritedProjectId };
     },
-    [unifiedSessions, inheritedProjectId],
+    [inheritedProjectId],
   );
 
   function handleToggleSettle(item: UnifiedSessionItem) {
-    const prevState = item.lifecycleState;
-    const nextState: 'active' | 'settled' = prevState === 'settled' ? 'active' : 'settled';
-    const wasSelected =
-      (selection.kind === 'task' && item.kind === 'task' && selection.id === item.id) ||
-      (selection.kind === 'external' && item.kind === 'external' && selection.id === item.id);
-    const prevSelection = selection;
+    return changeSessionLifecycle(item, { lifecycleState: item.lifecycleState === 'settled' ? 'active' : 'settled' });
+  }
 
+  function handleRestoreAndPin(item: UnifiedSessionItem) {
     if (item.kind === 'task') {
-      void changeTaskLifecycle(item, { lifecycleState: nextState });
+      void changeSessionLifecycle(item, { lifecycleState: 'active', pinned: true });
     } else {
-      const applyLocal = (val: 'active' | 'settled') => {
-        pendingExtLifecycleRef.current.set(item.id, val);
-        setExternalSessions((prev) =>
-          prev.map((ext) => (ext.id === item.id ? { ...ext, lifecycleState: val } : ext)),
-        );
-        setLocalSettledKeys((prev) => {
-          const next =
-            val === 'settled'
-              ? [item.key, ...prev.filter((k) => k !== item.key)]
-              : prev.filter((k) => k !== item.key);
-          try {
-            localStorage.setItem('cc_settled_ext_v3', JSON.stringify(next));
-          } catch {
-            // ignore
-          }
-          return next;
-        });
-        void externalApi
-          .updateLifecycle(item.id, { lifecycleState: val })
-          .then(() => {
-            if (pendingExtLifecycleRef.current.get(item.id) === val) {
-              pendingExtLifecycleRef.current.delete(item.id);
-            }
-          })
-          .catch((err) => {
-            if (pendingExtLifecycleRef.current.get(item.id) === val) {
-              pendingExtLifecycleRef.current.delete(item.id);
-              const rollback: 'active' | 'settled' = val === 'settled' ? 'active' : 'settled';
-              setExternalSessions((prev) =>
-                prev.map((ext) => (ext.id === item.id ? { ...ext, lifecycleState: rollback } : ext)),
-              );
-              setLocalSettledKeys((prev) =>
-                rollback === 'settled'
-                  ? [item.key, ...prev.filter((k) => k !== item.key)]
-                  : prev.filter((k) => k !== item.key),
-              );
-              showToast(`外部会话归档同步失败，已回滚：${formatUiError(err)}`, { tone: 'error' });
-            }
-          });
-      };
-      applyLocal(nextState);
-      if (nextState === 'settled' && wasSelected) {
-        handleSelectSession(
-          pickNextActiveSelection(new Set([item.key]), item.projectId, item.hostId),
-        );
-      }
-      showToast(
-        nextState === 'settled' ? `已归档「${item.title}」` : `已恢复「${item.title}」到活跃列表`,
-        () => {
-          applyLocal(prevState);
-          if (nextState === 'settled' && wasSelected) {
-            handleSelectSession(prevSelection);
-          }
-        },
-      );
+      void changeSessionLifecycle(item, { lifecycleState: 'active' }).then((restored) => {
+        if (restored) handleTogglePin(item);
+      });
     }
   }
 
@@ -2286,128 +2369,76 @@ export function App() {
     [snoozedUntilByKey, showToast],
   );
 
-  const handleBatchSettleCompleted = useCallback(
-    (items: UnifiedSessionItem[]) => {
-      const eligibleItems = items.filter((i) => !i.isResident);
-      if (eligibleItems.length === 0) return;
-      const taskIds = eligibleItems.filter((i) => i.kind === 'task').map((i) => i.id);
-      const extItems = eligibleItems.filter((i) => i.kind === 'external');
-      const extKeys = extItems.map((i) => i.key);
-      const extIds = extItems.map((i) => i.id);
-      const settledKeySet = new Set(eligibleItems.map((i) => i.key));
-      const wasCurrentIncluded =
-        (selection.kind === 'task' && settledKeySet.has(`task:${selection.id}`)) ||
-        (selection.kind === 'external' && settledKeySet.has(`ext:${selection.id}`));
-      const prevSelection = selection;
+  async function runLifecycleBatch(
+    requested: UnifiedSessionItem[],
+    state: 'active' | 'settled',
+    returnTo?: SelectionReturn,
+  ) {
+    if (batchLifecycleRef.current) return;
+    const requestedKeys = new Set(requested.map((item) => item.key));
+    const eligible = unifiedSessionsRef.current.filter((item) =>
+      requestedKeys.has(item.key)
+      && !lifecycleOperationsRef.current.has(item.key)
+      && (state === 'settled' ? canBatchSettleSession(item) : item.lifecycleState === 'settled'),
+    );
+    if (!eligible.length) return;
 
-      const apply = (state: 'active' | 'settled') => {
-        if (taskIds.length > 0) {
-          const idSet = new Set(taskIds);
-          for (const id of taskIds) {
-            pendingTaskLifecycleRef.current.set(id, state);
-          }
-          setTasks((prev) =>
-            prev.map((t) => (idSet.has(t.id) ? { ...t, lifecycleState: state } : t)),
-          );
-          setTaskDetail((prev) =>
-            prev && idSet.has(prev.task.id)
-              ? { ...prev, task: { ...prev.task, lifecycleState: state } }
-              : prev,
-          );
-          void Promise.allSettled(
-            taskIds.map((id) =>
-              tasksApi.updateLifecycle(id, { lifecycleState: state }).finally(() => {
-                if (pendingTaskLifecycleRef.current.get(id) === state) {
-                  pendingTaskLifecycleRef.current.delete(id);
-                }
-              }),
-            ),
-          ).then((results) => {
-            const failedIds = taskIds.filter((_, idx) => results[idx]?.status === 'rejected');
-            if (failedIds.length > 0) {
-              const failSet = new Set(failedIds);
-              const rollback: 'active' | 'settled' = state === 'settled' ? 'active' : 'settled';
-              setTasks((prev) =>
-                prev.map((t) => (failSet.has(t.id) ? { ...t, lifecycleState: rollback } : t)),
-              );
-              showToast(`批量归档中有 ${failedIds.length}/${taskIds.length} 个托管任务同步失败，已回滚`, {
-                tone: 'error',
-              });
-            }
-          });
+    const archiving = state === 'settled';
+    const verb = archiving ? '归档' : '恢复';
+    const previous = selectionRef.current;
+    const selected = archiving && eligible.find((item) => selectionMatchesSession(previous, item));
+    const transition = selected
+      ? {
+          previous,
+          fallback: pickNextActiveSelection(new Set(eligible.map((item) => item.key)), selected.projectId, selected.hostId),
         }
-        if (extKeys.length > 0) {
-          const keySet = new Set(extKeys);
-          const extIdSet = new Set(extIds);
-          for (const id of extIds) {
-            pendingExtLifecycleRef.current.set(id, state);
-          }
-          setExternalSessions((prev) =>
-            prev.map((ext) => (extIdSet.has(ext.id) ? { ...ext, lifecycleState: state } : ext)),
-          );
-          setLocalSettledKeys((prev) => {
-            const next =
-              state === 'settled'
-                ? [...extKeys, ...prev.filter((k) => !keySet.has(k))]
-                : prev.filter((k) => !keySet.has(k));
-            try {
-              localStorage.setItem('cc_settled_ext_v3', JSON.stringify(next));
-            } catch {
-              // ignore
-            }
-            return next;
-          });
-          void Promise.allSettled(
-            extIds.map((id) =>
-              externalApi.updateLifecycle(id, { lifecycleState: state }).finally(() => {
-                if (pendingExtLifecycleRef.current.get(id) === state) {
-                  pendingExtLifecycleRef.current.delete(id);
-                }
-              }),
-            ),
-          ).then((results) => {
-            const failedExts = extItems.filter((_, idx) => results[idx]?.status === 'rejected');
-            if (failedExts.length > 0) {
-              const failIds = new Set(failedExts.map((x) => x.id));
-              const failKeys = new Set(failedExts.map((x) => x.key));
-              const rollback: 'active' | 'settled' = state === 'settled' ? 'active' : 'settled';
-              setExternalSessions((prev) =>
-                prev.map((ext) => (failIds.has(ext.id) ? { ...ext, lifecycleState: rollback } : ext)),
-              );
-              setLocalSettledKeys((prev) =>
-                rollback === 'settled'
-                  ? [...failKeys, ...prev.filter((k) => !failKeys.has(k))]
-                  : prev.filter((k) => !failKeys.has(k)),
-              );
-              showToast(`批量归档中有 ${failedExts.length}/${extIds.length} 个本地会话同步失败，已回滚`, {
-                tone: 'error',
-              });
-            }
-          });
-        }
-      };
-      apply('settled');
-      if (wasCurrentIncluded) {
-        handleSelectSession(
-          pickNextActiveSelection(settledKeySet, inheritedProjectId, selectedHostId),
-        );
-      }
-      showToast(`已清理 ${eligibleItems.length} 个已完成会话到已结案`, () => {
-        apply('active');
-        if (wasCurrentIncluded) {
-          handleSelectSession(prevSelection);
-        }
+      : undefined;
+
+    batchLifecycleRef.current = true;
+    setBatchLifecycle(true);
+    const requests = eligible.map((item) => writeSessionLifecycle(item, { lifecycleState: state }, `批量${verb}`));
+    const writeIds = new Map(eligible.map((item) => [item.key, lastLifecycleWriteRef.current.get(item.key)]));
+    const applicable = (item: UnifiedSessionItem) => lastLifecycleWriteRef.current.get(item.key) === writeIds.get(item.key);
+    if (transition) updateSelection(transition.fallback);
+    const results = await Promise.allSettled(requests);
+    batchLifecycleRef.current = false;
+    setBatchLifecycle(false);
+
+    const successful = eligible.filter((_, index) => {
+      const result = results[index];
+      return result.status === 'fulfilled' && result.value.confirmed;
+    });
+    const successfulKeys = new Set(successful.map((item) => item.key));
+    const failed = eligible.filter((item) => !successfulKeys.has(item.key));
+    const selectedSucceeded = selected && successful.includes(selected);
+    if (selected && applicable(selected) && transition && selectionRef.current === transition.fallback) {
+      if (selectedSucceeded) markThreadVisited(transition.fallback);
+      else restoreLifecycleSelection(transition);
+    }
+    if (returnTo && successful.some((item) => selectionMatchesSession(returnTo.previous, item))) {
+      restoreLifecycleSelection(returnTo);
+    }
+
+    if (failed.length) {
+      showToast(`${failed.length} 个会话${verb}失败`, {
+        tone: 'error',
+        actionLabel: '重试失败项',
+        undo: () => void runLifecycleBatch(failed.filter(applicable), state, returnTo),
       });
-    },
-    [
-      selection,
-      handleSelectSession,
-      pickNextActiveSelection,
-      inheritedProjectId,
-      selectedHostId,
-      showToast,
-    ],
-  );
+    }
+    if (successful.length) {
+      const message = `已${verb} ${successful.length} 个会话`;
+      if (archiving) {
+        showToast(message, () => void runLifecycleBatch(successful.filter(applicable), 'active', selectedSucceeded ? transition : undefined));
+      } else {
+        showToast(message);
+      }
+    }
+  }
+
+  function handleBatchSettleCompleted(items: UnifiedSessionItem[]) {
+    void runLifecycleBatch(items, 'settled');
+  }
 
   const handleDropFilesOnSession = useCallback(
     (item: UnifiedSessionItem, files: File[]) => {
@@ -2695,6 +2726,9 @@ export function App() {
       setPendingWorkflowsLeaveTarget(null);
       setWorkflowsHasUnsavedDraft(false);
       setPlanTask(null);
+      openPlanTaskIdRef.current = null;
+      setQueuedPlanRefresh(null);
+      setCheckedPlanRefresh(null);
       setSecondaryView(null);
       setJumpOpen(false);
       setShortcutsHelpOpen(false);
@@ -2744,10 +2778,20 @@ export function App() {
     );
   }
 
-  const displayedPlanTask = planTask ?? activeSelectedTask;
+  const displayedPlanTask = planTask ? tasks.find((task) => task.id === planTask.id) ?? planTask : null;
+  const selectedSession = unifiedSessions.find((item) => selectionMatchesSession(selection, item));
+  const activeLifecycleSession = selectedSession
+    ? { ...selectedSession, lifecyclePending: lifecycleOperations.has(selectedSession.key) }
+    : null;
+  const slowLifecycleLabels = new Set([...lifecycleOperations.values()].filter((op) => op.slow).map((op) => op.label));
 
   return (
     <TimelineHydrationContext.Provider value={taskDetail?.hydratedIds}>
+      <SidebarLifecycleContext.Provider value={{
+        operations: lifecycleOperations,
+        batchPending: batchLifecycle,
+        restoreAndPin: handleRestoreAndPin,
+      }}>
       <AppShell
         sessionsReady={workspaceInit === 'ready'}
         sessionsError={workspaceError}
@@ -2848,13 +2892,7 @@ export function App() {
           workspaceCommandRequest={workspaceCommandReq}
           onConsumeWorkspaceCommand={handleConsumeWorkspaceCommand}
           onRenameSession={handleRenameSession}
-          activeSessionItem={
-            selection.kind === 'new'
-              ? null
-              : unifiedSessions.find(
-                  (s) => s.kind === selection.kind && s.id === selection.id,
-                ) ?? null
-          }
+          activeSessionItem={activeLifecycleSession}
           onTogglePinSession={handleTogglePin}
           onToggleSettleSession={handleToggleSettle}
           onSnoozeSession={handleSnoozeSession}
@@ -3185,7 +3223,15 @@ export function App() {
                   }}
                 />
               ) : secondaryView === 'plan' && displayedPlanTask ? (
+                <>
+                {queuedPlanRefresh?.taskId === displayedPlanTask.id && secondaryDirty && (
+                  <Banner tone="amber">
+                    {checkedPlanRefresh === queuedPlanRefresh ? '已读取服务端计划更新。' : '收到计划更新。'}
+                    当前草稿已保留，可在计划页刷新并核对新版。
+                  </Banner>
+                )}
                 <PlanApprovalPage
+                  key={planRefreshCount}
                   task={displayedPlanTask}
                   hosts={hosts}
                   quotas={quotas}
@@ -3206,6 +3252,7 @@ export function App() {
                     await refreshTaskDetail(displayedPlanTask.id);
                   }}
                 />
+                </>
               ) : secondaryView === 'timeline' && taskDetail ? (
                 <TaskTimelinePage
                   task={taskDetail.task}
@@ -3543,7 +3590,14 @@ export function App() {
       />
 
       {/* Queued Toned Undo / Action Toast Host */}
+      {slowLifecycleLabels.size > 0 && (
+        <div className="v3-toast cc-lifecycle-progress" role="status">
+          <span className="v3-spinner cc-sidebar-lifecycle-spinner" aria-hidden="true" />
+          <span>{slowLifecycleLabels.size === 1 ? `正在${slowLifecycleLabels.values().next().value}…` : '正在更新会话…'}</span>
+        </div>
+      )}
       <ToastHost toasts={toasts} onDismiss={dismissToast} />
+      </SidebarLifecycleContext.Provider>
     </TimelineHydrationContext.Provider>
   );
 }

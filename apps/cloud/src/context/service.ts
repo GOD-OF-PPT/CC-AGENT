@@ -796,6 +796,7 @@ export async function upsertTaskLedgerArtifact(
   sessionId: string | null,
   ledger: TaskProgressLedgerResult,
   trigger?: LedgerRefreshTrigger,
+  writtenToDisk = false,
 ): Promise<string> {
   const existing = await db
     .select({ id: artifacts.id })
@@ -805,6 +806,8 @@ export async function upsertTaskLedgerArtifact(
     .limit(1);
 
   const metaJson = {
+    stopCause: ledger.stopCause,
+    writtenToDisk,
     completedCount: ledger.completedCount,
     pendingCount: ledger.pendingCount,
     changedFileCount: ledger.changedFileCount,
@@ -822,7 +825,7 @@ export async function upsertTaskLedgerArtifact(
       .set({
         sessionId: sessionId ?? null,
         title: `任务进度账本 (${ledger.completedCount}/${ledger.completedCount + ledger.pendingCount} 项)`,
-        filePath: LEDGER_FILE_PATH,
+        filePath: writtenToDisk ? LEDGER_FILE_PATH : null,
         mimeType: 'text/markdown',
         contentText: ledger.markdown,
         metaJson,
@@ -838,7 +841,7 @@ export async function upsertTaskLedgerArtifact(
     sessionId: sessionId ?? null,
     kind: 'ledger',
     title: `任务进度账本 (${ledger.completedCount}/${ledger.completedCount + ledger.pendingCount} 项)`,
-    filePath: LEDGER_FILE_PATH,
+    filePath: writtenToDisk ? LEDGER_FILE_PATH : null,
     mimeType: 'text/markdown',
     contentText: ledger.markdown,
     metaJson,
@@ -866,6 +869,7 @@ export class ContextService {
         this.scheduleLedgerRefresh(info.taskId, {
           trigger: info.status === 'failed' ? 'turn_failed' : 'turn_completed',
           sessionId: info.sessionId,
+          stopCause: info.stopCause,
         });
       });
     }
@@ -873,7 +877,7 @@ export class ContextService {
 
   private scheduleLedgerRefresh(
     taskId: string,
-    opts: { trigger: LedgerRefreshTrigger; sessionId?: string },
+    opts: { trigger: LedgerRefreshTrigger; sessionId?: string; stopCause?: TaskProgressLedgerResult['stopCause'] },
   ): void {
     const prev = this.ledgerRefreshChains.get(taskId) ?? Promise.resolve();
     const next = prev
@@ -898,7 +902,7 @@ export class ContextService {
 
   async getTaskLedger(task: TaskRow): Promise<{
     exists: boolean;
-    filePath: string;
+    filePath: string | null;
     content: string;
     preservedNotes: string;
     meta: Record<string, unknown>;
@@ -922,7 +926,7 @@ export class ContextService {
     if (content) {
       return {
         exists: true,
-        filePath: LEDGER_FILE_PATH,
+        filePath: diskContent !== null ? LEDGER_FILE_PATH : dbArt?.filePath ?? null,
         content,
         preservedNotes: extractPreservedLedgerNotes(content),
         meta: (dbArt?.metaJson as Record<string, unknown>) ?? {},
@@ -932,10 +936,12 @@ export class ContextService {
     const refreshed = await this.refreshTaskLedger(task, { trigger: 'manual_refresh' });
     return {
       exists: true,
-      filePath: LEDGER_FILE_PATH,
+      filePath: refreshed.writtenToDisk ? LEDGER_FILE_PATH : null,
       content: refreshed.markdown,
       preservedNotes: refreshed.preservedNotes,
       meta: {
+        stopCause: refreshed.stopCause,
+        writtenToDisk: refreshed.writtenToDisk,
         completedCount: refreshed.completedCount,
         pendingCount: refreshed.pendingCount,
         changedFileCount: refreshed.changedFileCount,
@@ -952,6 +958,7 @@ export class ContextService {
       sessionId?: string | null;
       explicitNotes?: string;
       stopReason?: string;
+      stopCause?: TaskProgressLedgerResult['stopCause'];
     },
   ): Promise<TaskProgressLedgerResult & { artifactId: string; writtenToDisk: boolean }> {
     const [recentEvents, priorSessions, taskSwitches, diffSummary, existingDbArt, diskRead] =
@@ -997,7 +1004,7 @@ export class ContextService {
     );
 
     const existingMarkdown =
-      (diskRead?.exists && diskRead.content ? diskRead.content : null) ??
+      (diskRead?.exists ? diskRead.content : null) ??
       existingDbArt[0]?.contentText ??
       null;
 
@@ -1021,10 +1028,12 @@ export class ContextService {
       explicitNotes: opts?.explicitNotes,
       trigger: opts?.trigger ?? 'manual_refresh',
       stopReason: opts?.stopReason,
+      stopCause: opts?.stopCause && opts.sessionId === priorSessions.filter(s => !isSideChannelSessionRole(s.role)).at(-1)?.id
+        ? opts.stopCause : undefined,
     });
 
     let writtenToDisk = false;
-    if (task.worktreePath && this.hub.isHostOnline(task.hostId)) {
+    if (diskRead && task.worktreePath && this.hub.isHostOnline(task.hostId)) {
       const writeRes = await this.hub
         .requestHost<{ path: string; relPath: string }>(
           task.hostId,
@@ -1045,12 +1054,13 @@ export class ContextService {
       opts?.sessionId ?? priorSessions[priorSessions.length - 1]?.id ?? null,
       ledger,
       opts?.trigger,
+      writtenToDisk,
     );
 
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId: task.id,
-        artifact: LEDGER_FILE_PATH,
+        ...(writtenToDisk ? { artifact: LEDGER_FILE_PATH } : {}),
         ledgerUpdated: true,
       }),
     );
@@ -1195,6 +1205,7 @@ export class ContextService {
       20_000,
     );
 
+    if (!res?.path?.trim()) throw new Error('宿主机未确认产物写入');
     const artId = `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await this.db.insert(artifacts).values({
       id: artId,
@@ -1202,7 +1213,7 @@ export class ContextService {
       sessionId: opts.sessionId ?? null,
       kind: opts.kind ?? 'file',
       title: opts.title ?? res.relPath,
-      filePath: res.relPath,
+      filePath: res.relPath || `.agents/task/${opts.relPath}`,
       mimeType: opts.mimeType ?? (opts.isBase64 ? 'application/octet-stream' : 'text/markdown'),
       contentText: opts.isBase64 ? null : opts.content,
       metaJson: opts.metaJson ?? {},
@@ -1532,7 +1543,8 @@ export class ContextService {
       keyFiles,
       constraints: [],
       extraNote: opts.note,
-      ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
+      ledgerPath: task.worktreePath && (await this.readTaskArtifact(task, LEDGER_REL_PATH).catch(() => null))?.exists
+        ? LEDGER_FILE_PATH : undefined,
     });
 
     const sw = await this.sessionService.switchExecutor(task, this.taskService, {

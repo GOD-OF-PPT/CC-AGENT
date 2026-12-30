@@ -85,6 +85,7 @@ export interface HostHelloPayload {
   arch: string;
   version: string;
   defaultCloneRoot?: string;
+  processStartId?: string;
   lastSeq: number;
   clis: CLIProbeInfo[];
   capabilities?: string[];

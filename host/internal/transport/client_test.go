@@ -238,3 +238,151 @@ func TestClientPingHandlerRefreshesReadDeadlineAndAnswersPong(t *testing.T) {
 		t.Fatalf("expected server to receive >=4 pongs, got %d", got)
 	}
 }
+
+func TestClientRebasesStartupAndDrainsReplayBeforeBackpressuredEvent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	const hostID = "hst_replay_order"
+	upgrader := websocket.Upgrader{}
+	hellos := make(chan protocol.HostHelloPayload, 2)
+	writes := make(chan protocol.WSFrame, 5)
+	allowWelcome := make(chan struct{})
+	allowAck := make(chan struct{})
+	var connections atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		n := connections.Add(1)
+		var frame protocol.WSFrame
+		var hello protocol.HostHelloPayload
+		if conn.ReadJSON(&frame) != nil || json.Unmarshal(frame.Payload, &hello) != nil {
+			return
+		}
+		hellos <- hello
+		ack, _ := json.Marshal(protocol.AckFrame{AckSeq: 2})
+		if n == 1 {
+			// A stale ACK before the welcome must leave the startup buffer untouched.
+			_ = conn.WriteJSON(protocol.WSFrame{Type: protocol.WSFrameTypeCloudAck, Payload: ack})
+			return
+		}
+		read := make(chan struct{})
+		go func() {
+			defer close(read)
+			for {
+				var event protocol.WSFrame
+				if conn.ReadJSON(&event) != nil {
+					return
+				}
+				writes <- event
+			}
+		}()
+		select {
+		case <-allowWelcome:
+		case <-ctx.Done():
+			return
+		}
+		welcome, _ := json.Marshal(protocol.CloudWelcomePayload{HostID: hostID, LastAckSeq: 1, ReplayFromSeq: 2})
+		_ = conn.WriteJSON(protocol.WSFrame{Type: protocol.WSFrameTypeCloudWelcome, Payload: welcome})
+		select {
+		case <-allowAck:
+		case <-ctx.Done():
+			return
+		}
+		_ = conn.WriteJSON(protocol.WSFrame{Type: protocol.WSFrameTypeCloudAck, Payload: ack})
+		select {
+		case <-read:
+		case <-ctx.Done():
+		}
+	}))
+	defer srv.Close()
+	defer cancel()
+	ka := DefaultKeepaliveConfig()
+	ka.MaxBuffered = 2
+	ka.BaseBackoff = time.Millisecond
+	client := NewClient(ClientOptions{Config: &config.HostConfig{HostID: hostID, CloudURL: srv.URL}, Keepalive: &ka})
+	for _, value := range []string{"host_started", "offline"} {
+		if _, err := client.SendEvent(ctx, "", "", protocol.UnifiedEventTypeStatus, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- client.Run(ctx) }()
+	var firstID string
+	for i := 0; i < 2; i++ {
+		select {
+		case hello := <-hellos:
+			if hello.LastSeq != 0 || hello.ProcessStartId == "" || (i == 1 && hello.ProcessStartId != firstID) {
+				t.Fatalf("unexpected hello: %+v", hello)
+			}
+			firstID = hello.ProcessStartId
+		case <-ctx.Done():
+			t.Fatal("missing hello")
+		}
+	}
+	sent := make(chan error, 1)
+	go func() {
+		_, err := client.SendEvent(ctx, "", "", protocol.UnifiedEventTypeStatus, "live")
+		sent <- err
+	}()
+	select {
+	case frame := <-writes:
+		t.Fatalf("event sent before welcome: %v", frame)
+	case err := <-sent:
+		t.Fatalf("full buffer accepted live event before ACK: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(allowWelcome)
+	assertEvent := func(seq int64, payload string) {
+		t.Helper()
+		select {
+		case frame := <-writes:
+			var env protocol.SequencedEventEnvelope
+			if err := json.Unmarshal(frame.Payload, &env); err != nil || frame.Seq != seq || env.Seq != seq || string(env.Payload) != payload {
+				t.Fatalf("unexpected event at %d: %+v (%v)", seq, env, err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("missing event %d", seq)
+		}
+	}
+	assertEvent(2, `"host_started"`)
+	assertEvent(3, `"offline"`)
+	close(allowAck)
+	assertEvent(4, `"live"`)
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	<-done
+}
+
+func TestClientInvalidSequenceReceiptsLeaveReplayIntact(t *testing.T) {
+	client := NewClient(ClientOptions{Config: &config.HostConfig{HostID: "hst_receipts"}})
+	if _, err := client.SendEvent(context.Background(), "", "", protocol.UnifiedEventTypeStatus, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, payload := range []string{
+		`{"hostId":"hst_receipts","lastAckSeq":12.5,"replayFromSeq":13}`,
+		`{"hostId":"hst_receipts","lastAckSeq":"1","replayFromSeq":2}`,
+		`{"hostId":"hst_receipts","lastAckSeq":null,"replayFromSeq":1}`,
+		`{"hostId":"hst_receipts","lastAckSeq":9007199254740991,"replayFromSeq":9007199254740992}`,
+		`{"hostId":"hst_receipts","lastAckSeq":650,"replayFromSeq":650}`,
+	} {
+		if err := client.replayOnWelcome(nil, json.RawMessage(payload)); err == nil {
+			t.Fatalf("accepted invalid welcome %s", payload)
+		}
+	}
+	client.highestSent = 1
+	for _, payload := range []string{`{"ackSeq":0}`, `{"ackSeq":1.5}`, `{"ackSeq":"1"}`, `{"ackSeq":2}`} {
+		if err := client.acceptAck(protocol.WSFrame{Payload: json.RawMessage(payload)}, json.RawMessage("1")); err == nil {
+			t.Fatalf("accepted invalid acknowledgement %s", payload)
+		}
+	}
+	if client.replay.AckSeq() != 0 || client.replay.BufferedCount() != 1 {
+		t.Fatal("invalid receipts changed replay state")
+	}
+	if err := client.acceptAck(protocol.WSFrame{}, json.RawMessage("1")); err != nil || client.replay.BufferedCount() != 0 {
+		t.Fatalf("legacy envelope-only ACK did not drain the replay buffer: %v", err)
+	}
+}

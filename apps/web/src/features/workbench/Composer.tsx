@@ -55,6 +55,7 @@ import { hasActiveConfirmArm, useConfirmArm, useKeyedConfirmArm } from '../../co
 import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from '../../lib/useModalFocus';
 import { formatShortcutForOs } from '../../lib/shortcuts';
 import { formatUiError } from '../../lib/uiError';
+import { acceptanceDisposalCopy, isQuestionApproval } from '../approvals/ApprovalSheet';
 import {
   LOCAL_PERMISSION_META,
   orderSupportedPermissionLevels,
@@ -65,7 +66,6 @@ import {
   type DockedQuestionDescriptor,
 } from './composer/DockedQuestionTray';
 import type { StructuredQuestionAnswerPayload } from './timeline/StructuredCards';
-import { extractQuestionsFromApproval } from './timeline/structuredTools';
 import {
   learningsApi,
   projectsApi,
@@ -3974,15 +3974,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {/* Pending Approval Quick-Action Strip above Composer (Stage 3 — strictly excludes user_question) */}
       {(() => {
         const actionPendingApprovals = pendingApprovals.filter(
-          (ap) => ap.category !== 'user_question' && !extractQuestionsFromApproval(ap.rawInputJson),
+          (ap) => !isQuestionApproval(ap),
         );
         if (composerMode !== 'task' || actionPendingApprovals.length === 0) return null;
         const firstAp = actionPendingApprovals[0]!;
-        const isOptMergeApproval =
-          firstAp.category === 'optimization_review' || firstAp.category === 'acceptance_disposal';
+        const disposal = acceptanceDisposalCopy(firstAp);
+        const isOptMergeApproval = firstAp.category === 'optimization_review';
+        const approvalLabel = disposal ? '待确认处置' : isOptMergeApproval ? '待确认合入' : '待审批';
+        const approvalSummary = disposal?.scope ?? firstAp.title;
         return (
           <div
-            className={`v3-pending-approval-bar v3-security-surface ${approvalExpanded ? 'is-expanded' : ''}`}
+            className={`v3-pending-approval-bar v3-security-surface ${approvalExpanded || disposal ? 'is-expanded' : ''}`}
             data-security-surface="true"
             role="region"
             aria-label="待审批快捷条"
@@ -3991,14 +3993,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               type="button"
               className="v3-pending-approval-text-btn"
               aria-expanded={approvalExpanded}
-              title={firstAp.title}
+              title={approvalSummary}
               onClick={() => setApprovalExpanded((v) => !v)}
             >
               <AlertCircleIcon size={13} style={{ flexShrink: 0 }} />
               <span className="v3-pending-approval-text">
-                {isOptMergeApproval ? '待确认合入' : '待审批'} ({actionPendingApprovals.length})：{firstAp.title}
+                {approvalLabel} ({actionPendingApprovals.length})：{approvalSummary}
               </span>
             </button>
+            {disposal && <div style={{ flex: '1 0 100%', color: 'var(--dim)' }}>{disposal.denialEffect}</div>}
             {approvalExpanded && (firstAp.commandText || firstAp.filePath) && (
               <pre className="v3-pending-approval-preview mono">
                 {firstAp.commandText || firstAp.filePath}
@@ -4020,7 +4023,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                   size="sm"
                   variant="danger"
                   loading={approvalBusyId === `${firstAp.id}:deny`}
-                  loadingLabel={isOptMergeApproval ? '驳回中…' : '拒绝中…'}
+                  loadingLabel={disposal || isOptMergeApproval ? '驳回中…' : '拒绝中…'}
                   disabled={approvalBusyId !== null}
                   onClick={async () => {
                     setApprovalBusyId(`${firstAp.id}:deny`);
@@ -4028,13 +4031,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                       await onDecideApproval(firstAp.id, 'deny');
                       setApprovalExpanded(false);
                     } catch (err) {
-                      onError(formatUiError(err, isOptMergeApproval ? '驳回合入提案失败，请重试' : '拒绝审批失败，请重试'));
+                      onError(formatUiError(err, disposal ? '驳回处置失败，请重试' : isOptMergeApproval ? '驳回合入提案失败，请重试' : '拒绝审批失败，请重试'));
                     } finally {
                       setApprovalBusyId(null);
                     }
                   }}
                 >
-                  {isOptMergeApproval ? '驳回丢弃' : '拒绝'}
+                  {disposal?.deny ?? (isOptMergeApproval ? '驳回丢弃' : '拒绝')}
                 </Button>
               )}
               {onJumpToBlock && isMobileTouch && !approvalExpanded ? (
@@ -4053,7 +4056,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                     size="sm"
                     variant="primary"
                     loading={approvalBusyId === `${firstAp.id}:allow`}
-                    loadingLabel={isOptMergeApproval ? '合入中…' : '允许中…'}
+                    loadingLabel={disposal ? '处置中…' : isOptMergeApproval ? '合入中…' : '允许中…'}
                     disabled={approvalBusyId !== null}
                     onClick={async () => {
                       setApprovalBusyId(`${firstAp.id}:allow`);
@@ -4061,13 +4064,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                         await onDecideApproval(firstAp.id, 'allow_once');
                         setApprovalExpanded(false);
                       } catch (err) {
-                        onError(formatUiError(err, isOptMergeApproval ? '批准合入失败，请重试' : '允许审批失败，请重试'));
+                        onError(formatUiError(err, disposal ? '批准处置失败，请重试' : isOptMergeApproval ? '批准合入失败，请重试' : '允许审批失败，请重试'));
                       } finally {
                         setApprovalBusyId(null);
                       }
                     }}
                   >
-                    {isOptMergeApproval ? '批准合入' : '允许本次'}
+                    {disposal?.allow ?? (isOptMergeApproval ? '批准合入' : '允许本次')}
                   </Button>
                 )
               )}

@@ -627,7 +627,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
           hostId,
           taskId: 't_wait_restart_1',
           sessionId: 'ses_wait_restart_1',
-          seq: 5,
+          seq: 1,
           eventType: 'approval_request',
           timestamp: new Date().toISOString(),
           payload: {
@@ -648,7 +648,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       return ap?.status === 'pending' ? ap : null;
     });
 
-    // Reconnect immediately as a fresh cc-host OS process (lastSeq = 0 < lastAckSeq = 5) BEFORE grace timer fires
+    // Reconnect immediately as a legacy cc-host process (lastSeq = 0 < lastAckSeq = 1) before grace expires.
     hostWs.close();
     await waitFor(async () => (!server.hub.isHostOnline(hostId) ? true : null));
     hostWs = await connectHost(0);
@@ -668,7 +668,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
       .select()
       .from(approvals)
       .where(eq(approvals.rpcRequestId, 'rpc_restart_cli_1'));
-    expect(restartedAp?.decisionNote).toBe('已失效（宿主机中断）');
+    expect(restartedAp?.decisionNote).toBe('已失效（宿主机进程已重启）');
     // Stateless mcp_ gate on the same host STILL untouched!
     const [stillPendingMcp] = await server.dbHandle.db
       .select()
@@ -765,7 +765,7 @@ describe('Host Offline Liveness, Stale DB State & Session Reconciliation', () =>
           hostId,
           taskId: 't_wait_quota_1',
           sessionId: 'ses_wait_quota_1',
-          seq: 6,
+          seq: 2,
           eventType: 'rate_limit',
           timestamp: new Date().toISOString(),
           payload: {

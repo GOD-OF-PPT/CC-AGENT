@@ -230,6 +230,15 @@ describe('M1 v3 Unified Thread Lifecycle, Seamless Resume & WS Probe', () => {
     expect(pinned.data.pinnedAt).toBeTruthy();
     expect(pinned.data.pinOrder).toBe(1);
 
+    // Repeated restores and pins preserve both the sort time and the original pin time.
+    const unchanged = await apiJson<{ pinnedAt: string | null; updatedAt: string }>(
+      `/api/tasks/${created.data.id}/lifecycle`,
+      { method: 'PATCH', body: { lifecycleState: 'active', pinned: true, pinOrder: 1 } },
+    );
+    expect(unchanged.status).toBe(200);
+    expect(unchanged.data.updatedAt).toBe(created.data.updatedAt);
+    expect(unchanged.data.pinnedAt).toBe(pinned.data.pinnedAt);
+
     // Settle thread (must NOT artificially bump updatedAt)
     await new Promise((r) => setTimeout(r, 20));
     const settled = await apiJson<{ lifecycleState: string; updatedAt: string }>(
@@ -250,6 +259,19 @@ describe('M1 v3 Unified Thread Lifecycle, Seamless Resume & WS Probe', () => {
     expect(visited.status).toBe(200);
     expect(visited.data.lastVisitedAt).toBeTruthy();
     expect(visited.data.updatedAt).toBe(updatedBeforeVisit);
+
+    const concurrentRestores = await Promise.all(
+      [1, 2].map(() => apiJson<{ lifecycleState: string; updatedAt: string }>(
+        `/api/tasks/${created.data.id}/lifecycle`,
+        { method: 'PATCH', body: { lifecycleState: 'active' } },
+      )),
+    );
+    for (const restored of concurrentRestores) {
+      expect(restored.status).toBe(200);
+      expect(restored.data.lifecycleState).toBe('active');
+      expect(restored.data.updatedAt).not.toBe(updatedBeforeVisit);
+    }
+    expect(concurrentRestores[1].data.updatedAt).toBe(concurrentRestores[0].data.updatedAt);
   });
 
   it('seamlessly resumes external sessions with clean title, originExternalId, and idempotent reuse', async () => {

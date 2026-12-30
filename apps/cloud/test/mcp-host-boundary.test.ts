@@ -238,6 +238,8 @@ describe('host-authenticated MCP task boundary', () => {
     ] as const) {
       expect((await call(name, args)).error?.message, name).toContain('RESOURCE_NOT_FOUND');
     }
+    const conflict = await call('dispatch', { title: 'isolated', worktreeMode: 'worktree', cwd: 'src' });
+    expect(conflict.error?.message).toContain('WORKSPACE_PATH_FORBIDDEN');
     for (const [name, args, taskId] of [
       ['dispatch', { title: 'offline', goal: 'test' }, 'tsk_mcp_owner'],
       ['dispatch', { parentTaskId: 'tsk_mcp_owner', title: 'offline', goal: 'test' }, null],

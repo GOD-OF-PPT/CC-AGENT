@@ -539,7 +539,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 100,
+          seq: 1,
           taskId: taskRes.data.id,
           sessionId: firstSessionId,
           eventType: 'usage',
@@ -551,7 +551,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 101,
+          seq: 2,
           taskId: taskRes.data.id,
           sessionId: firstSessionId,
           eventType: 'status',
@@ -639,7 +639,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 202,
+          seq: 3,
           taskId: chASessions[0]!.taskId,
           sessionId: chASessions[0]!.id,
           eventType: 'usage',
@@ -686,7 +686,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 303,
+          seq: 4,
           taskId: autoTask.data.id,
           sessionId: codexSessionId,
           eventType: 'rate_limit',

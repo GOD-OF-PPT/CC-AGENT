@@ -10097,6 +10097,86 @@ html[data-kb-open='1'] .v3-goal-hud-drawer {
   }
 }
 
+.v3-rail-batch-btn:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.cc-lifecycle-progress {
+  position: fixed;
+  top: max(12px, env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  z-index: 180;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.cc-sidebar-project-meta {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+  padding: 2px 6px;
+  color: var(--ink);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+
+.v3-spinner.cc-sidebar-lifecycle-spinner {
+  flex: 0 0 11px;
+  width: 11px;
+  height: 11px;
+}
+
+.cc-sidebar-project-host {
+  min-width: 0;
+  max-width: 100%;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--well);
+  overflow-wrap: anywhere;
+}
+
+.cc-sidebar-project-path-button {
+  width: fit-content;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--rail);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.cc-sidebar-project-path {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin: 2px 6px 6px;
+  padding: 6px;
+  border-radius: 4px;
+  background: var(--well);
+  color: var(--ink);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.cc-sidebar-project-path code {
+  white-space: pre-wrap;
+}
+
+@media (pointer: coarse) {
+  .cc-sidebar-project-path-button {
+    min-height: 44px;
+  }
+}
+
 .v3-rail-section.sec-needs_you .v3-rail-section-head {
   color: color-mix(in srgb, var(--amber) 65%, var(--ink));
 }
@@ -11683,6 +11763,7 @@ body:has(.v3-terminal-shell.is-fullscreen) .v3-host-notify-stack {
 .v3-approval-note-display {
   font-size: 12px;
   color: var(--dim);
+  overflow-wrap: anywhere;
 }
 
 /* ==========================================================================
@@ -26859,8 +26940,16 @@ html[data-kb-open='1'] .cc-diff-footer-bar {
     box-shadow: 0 -8px 18px -6px rgba(0, 0, 0, 0.14), 0 16px 0 0 var(--bg);
   }
   .cc-plan-mobile-sticky-bar .cc-btn {
-    min-height: 42px;
+    min-height: 44px;
+    min-width: 0;
     flex: 1 1 0;
+    white-space: normal;
+  }
+}
+
+@media (max-width: 400px) {
+  .cc-plan-mobile-sticky-bar > span {
+    flex-basis: 100% !important;
   }
   html[data-kb-open='1'] .cc-plan-mobile-sticky-bar {
     position: static;

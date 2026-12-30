@@ -55,6 +55,50 @@ describe('Structured Task Progress Ledger (.agents/task/ledger.md)', () => {
     updatedAt: new Date('2026-12-15T01:30:00Z'),
   } as unknown as TaskRow;
 
+  it('keeps partial replies pending and isolates current host interruption from previous quota errors', () => {
+    const result = buildTaskProgressLedger({
+      task: { ...sampleTask, status: 'review' },
+      events: [
+        { eventType: 'rate_limit', payloadJson: { message: 'old 429' } },
+        { eventType: 'message', payloadJson: { role: 'user', text: 'finish this' } },
+        { eventType: 'message', payloadJson: { role: 'assistant', text: 'partial' } },
+        { eventType: 'status', payloadJson: { kind: 'host_interrupted', reason: 'host_process_restarted' } },
+      ].map((event, i) => ({ ...event, id: String(i), seq: i, sessionId: 's', createdAt: new Date(i) })),
+    });
+    expect(result.completedCount).toBe(0);
+    expect(result.pendingCount).toBe(1);
+    expect(result.stopCause).toMatchObject({ kind: 'host_interrupted', reason: 'host_process_restarted' });
+    expect(result.markdown).toContain('**中断原因**: host_process_restarted');
+  });
+
+  it('keeps a failed turn pending when the only evidence is a partial answer or an earlier quota warning', () => {
+    const events = [
+      { eventType: 'message', payloadJson: { role: 'user', text: 'old work' } },
+      { eventType: 'rate_limit', payloadJson: { message: 'old 429' } },
+      { eventType: 'message', payloadJson: { role: 'user', text: 'new work' } },
+      { eventType: 'message', payloadJson: { role: 'assistant', text: 'partial draft' } },
+      { eventType: 'status', payloadJson: { status: 'failed', reason: 'host_crash' } },
+    ].map((event, i) => ({ ...event, id: String(i), seq: i, sessionId: 'attempt', createdAt: new Date(i) }));
+    const receipt = buildTaskProgressLedger({ task: sampleTask, events, trigger: 'turn_failed' });
+    expect(receipt.stopCause).toMatchObject({ kind: 'failed', reason: 'host_crash', eventId: '4' });
+    expect(receipt.markdown).toContain('**中断原因**: host_crash');
+    expect(receipt.completedCount).toBe(0);
+    expect(receipt.pendingCount).toBe(2);
+    const noFrame = buildTaskProgressLedger({ task: sampleTask, events: events.slice(2, 4) });
+    expect(noFrame.stopCause?.kind).toBe('failed');
+    expect(noFrame.completedCount).toBe(0);
+    const later = buildTaskProgressLedger({
+      task: { ...sampleTask, status: 'review' },
+      events: [...events, ...[
+        { eventType: 'message', payloadJson: { role: 'user', text: 'continue the current task' } },
+        { eventType: 'message', payloadJson: { role: 'assistant', text: 'verified' } },
+        { eventType: 'status', payloadJson: { status: 'idle', turn: 'completed' } },
+      ].map((event, i) => ({ ...event, id: 'next' + i, seq: i + 5, sessionId: 'attempt', createdAt: new Date(i + 5) }))],
+    });
+    expect(later.stopCause).toBeNull();
+    expect(later.markdown).not.toContain('**中断原因**');
+  });
+
   it('synthesizes structured checklist, live git diff, command results, stop point, and lineage', () => {
     const importedEvents = convertImportedMessagesToHandoffEvents(
       [

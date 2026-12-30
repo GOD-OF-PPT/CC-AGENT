@@ -2270,8 +2270,6 @@ export function WorkbenchPage({
           ? {
               reviewerTaskId:
                 !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
-              disposalPolicy: 'merge_push_deploy' as const,
-              maxRounds: 5,
               triggerMode: 'on_turn_settle' as const,
             }
           : undefined;
@@ -2579,8 +2577,6 @@ export function WorkbenchPage({
         ? {
             reviewerTaskId:
               !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
-            disposalPolicy: 'merge_push_deploy' as const,
-            maxRounds: 5,
             triggerMode: 'on_turn_settle' as const,
           }
         : undefined;
@@ -5629,6 +5625,8 @@ export function WorkbenchPage({
             {(() => {
               const activeContract = matchedDetail?.handoffOverview?.asSource?.find(
                 (c) =>
+                  c.status === 'delivery_failed' ||
+                  c.status === 'dispatching' ||
                   c.status === 'armed' ||
                   c.status === 'in_review' ||
                   c.status === 'approved' ||
@@ -5646,7 +5644,12 @@ export function WorkbenchPage({
                 ? c.sourceTitle || c.sourceTaskId
                 : c.reviewerTitle || c.reviewerTaskId;
               const statusLabel =
-                c.status === 'armed'
+                c.status === 'delivery_failed'
+                  ? `送审失败（已完成 ${c.currentRound}/${c.maxRounds} 轮）：${c.deliveryError || '验收会话未收到请求'}`
+                  : c.status === 'dispatching' ? '正在投递验收请求…'
+                  : c.status === 'approved' && c.pendingApprovalId
+                    ? '验收已通过，等待人工确认提交、合并、推送及部署'
+                    : c.status === 'armed'
                   ? `已挂载完工自动验收契约（上限 ${c.maxRounds} 轮）`
                   : c.status === 'in_review'
                     ? isReviewerView
@@ -5679,6 +5682,24 @@ export function WorkbenchPage({
                       </button>
                     )}
                   </div>
+                  {!isReviewerView && c.status === 'delivery_failed' && (
+                    <button
+                      type="button"
+                      className="v3-mini-btn"
+                      onClick={async () => {
+                        try {
+                          await tasksApi.createHandoffContract(activeTask.id, {
+                            retryContractId: c.id, reviewerTaskId: c.reviewerTaskId, triggerMode: 'immediate',
+                          });
+                          await onRefreshDetail();
+                        } catch (err) {
+                          setError(formatUiError(err, '重试送审失败'));
+                        }
+                      }}
+                    >
+                      重试送审
+                    </button>
+                  )}
                   {!isReviewerView && (c.status === 'armed' || c.status === 'in_review') && (
                     <button
                       type="button"

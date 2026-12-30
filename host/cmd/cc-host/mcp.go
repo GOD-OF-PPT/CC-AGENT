@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -100,6 +101,9 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	readySignaled := false
+	// Stable event IDs survive a lost ACK. Bound the per-stdio replay window.
+	seen := make(map[string]bool)
+	var recent []string
 
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -163,13 +167,33 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 			writeMcpError(out, peek.ID, -32000, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(trimmed)))
 			continue
 		}
-
-		// Ensure compact single-line JSON output
+		// Delivery is acknowledged only after a complete JSON line reaches stdout.
 		var compact bytes.Buffer
-		if err := json.Compact(&compact, trimmed); err == nil {
-			_, _ = out.Write(append(compact.Bytes(), '\n'))
-		} else {
-			_, _ = out.Write(append(trimmed, '\n'))
+		if err := json.Compact(&compact, trimmed); err != nil {
+			writeMcpError(out, peek.ID, -32000, "invalid or truncated MCP response")
+			continue
+		}
+		lineOut, delivered := filterMcpReplays(compact.Bytes(), seen)
+		frame := append(lineOut, '\n')
+		n, err := out.Write(frame)
+		if err != nil {
+			return err
+		}
+		if n != len(frame) {
+			return io.ErrShortWrite
+		}
+		for _, id := range delivered {
+			if !seen[id] {
+				seen[id] = true
+				recent = append(recent, id)
+			}
+		}
+		for len(recent) > 1024 {
+			delete(seen, recent[0])
+			recent = recent[1:]
+		}
+		if peek.Method == "tools/call" && resp.StatusCode < 400 {
+			ackMcpSubtaskEvents(client, req, trimmed)
 		}
 
 		// Signal parent ACP adapter once `tools/list` has been served so async MCP merges
@@ -181,6 +205,84 @@ func runMcpStdioLoop(in io.Reader, out io.Writer, opts mcpStdioOptions) error {
 	}
 
 	return scanner.Err()
+}
+
+// If the cloud repeats a receipt, hide only the events already written by
+// this process. The untouched original receipt is still acknowledged.
+func filterMcpReplays(body []byte, seen map[string]bool) ([]byte, []string) {
+	if !bytes.Contains(body, []byte(`"subtaskReceipt"`)) {
+		return body, nil
+	}
+	var rpc map[string]json.RawMessage
+	var result map[string]json.RawMessage
+	var data map[string]json.RawMessage
+	var ids, prompts []string
+	if json.Unmarshal(body, &rpc) != nil ||
+		json.Unmarshal(rpc["result"], &result) != nil ||
+		json.Unmarshal(result["structuredContent"], &data) != nil ||
+		json.Unmarshal(data["pendingSubtaskEventIds"], &ids) != nil ||
+		json.Unmarshal(data["pendingSubtaskEvents"], &prompts) != nil || len(ids) != len(prompts) {
+		return body, nil
+	}
+	var fresh, events []string
+	for i, id := range ids {
+		if !seen[id] {
+			fresh = append(fresh, id)
+			events = append(events, prompts[i])
+		}
+	}
+	if len(fresh) == len(ids) {
+		return body, ids
+	}
+	delete(data, "subtaskReceipt")
+	delete(data, "pendingSubtaskEventIds")
+	delete(data, "pendingSubtaskEvents")
+	if len(fresh) > 0 {
+		data["pendingSubtaskEventIds"], _ = json.Marshal(fresh)
+		data["pendingSubtaskEvents"], _ = json.Marshal(events)
+	}
+	result["structuredContent"], _ = json.Marshal(data)
+	result["content"], _ = json.Marshal([]map[string]string{
+		{"type": "text", "text": string(result["structuredContent"])},
+	})
+	rpc["result"], _ = json.Marshal(result)
+	filtered, err := json.Marshal(rpc)
+	if err != nil {
+		return body, nil
+	}
+	return filtered, fresh
+}
+
+// A lost ACK leaves the same event IDs available on the next tool call.
+func ackMcpSubtaskEvents(client *http.Client, original *http.Request, body []byte) {
+	var envelope struct {
+		Result struct {
+			Structured struct {
+				Receipt json.RawMessage `json:"subtaskReceipt"`
+			} `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(body, &envelope) != nil || len(envelope.Result.Structured.Receipt) == 0 {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": "subtask-ack", "method": "cc/ackSubtaskEvents",
+		"params": envelope.Result.Structured.Receipt,
+	})
+	if err != nil {
+		return
+	}
+	req, err := http.NewRequest(http.MethodPost, original.URL.String(), bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header = original.Header.Clone()
+	ctx, cancel := context.WithTimeout(original.Context(), 5*time.Second)
+	defer cancel()
+	if resp, err := client.Do(req.WithContext(ctx)); err == nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}
 }
 
 func writeMcpError(out io.Writer, id any, code int, msg string) {

@@ -111,6 +111,8 @@ export interface CreateTaskInput {
   chatOnly?: boolean;
   mode?: WorktreeMode;
   customCwd?: string;
+  /** Reserved by the plan scheduler before any host-side effect. */
+  reservedTaskId?: string;
   baseBranch?: string;
   harness?: HarnessKind;
   channelId?: string | null;
@@ -347,10 +349,13 @@ export class TaskService {
       !explicitProjectId ||
       project.id.startsWith(SCRATCH_CHAT_PROJECT_PREFIX);
 
+    if (input.mode === 'worktree' && (input.customCwd !== undefined || isFreeChat)) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: explicit worktree conflicts with cwd or chat');
+    }
     const customCwd = input.customCwd === undefined ? undefined : await this.resolveCustomCwd(project, input.customCwd);
     const mode: WorktreeMode = isFreeChat || customCwd ? 'main_dir' : (input.mode ?? 'worktree');
     const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
-    const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    const taskId = input.reservedTaskId ?? `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     const resolvedTitle = deriveDefaultTaskTitle(input.title, input.description, isFreeChat);
 
     // Compute queue order
@@ -426,6 +431,7 @@ export class TaskService {
         source: input.source ?? (isFreeChat ? 'chat' : 'manual'),
         sourceRefJson: {
           ...(input.sourceRefJson ?? {}),
+          ...(input.mode === 'worktree' ? { requireWorktree: true } : {}),
           ...(customCwd ? { customCwd } : {}),
           ...(isFreeChat ? { freeChat: true } : {}),
           ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),
@@ -521,6 +527,12 @@ export class TaskService {
     // Older queued subtasks stored their custom directory only in worktreePath.
     const customCwd = existingRef.customCwd ??
       (task.parentTaskId && task.mode === 'main_dir' ? task.worktreePath : null);
+    const requireWorktree = existingRef.requireWorktree === true || (task.parentTaskId && task.mode === 'worktree');
+    if (task.hostId !== project.hostId || task.projectId !== project.id ||
+        (requireWorktree && (task.mode !== 'worktree' || isFreeChat)) ||
+        (customCwd != null && task.mode !== 'main_dir')) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: inconsistent queued workspace mode');
+    }
     if (customCwd != null) {
       if (typeof customCwd !== 'string' || !task.worktreePath?.trim() || task.hostId !== project.hostId ||
           task.projectId !== project.id || normalizeComparablePath(customCwd) !== normalizeComparablePath(task.worktreePath)) {
@@ -553,6 +565,10 @@ export class TaskService {
           }),
         );
         resolvedWorktreePath = wtRes.worktreePath;
+        if (requireWorktree && (wtRes.mode !== 'worktree' ||
+            normalizeComparablePath(resolvedWorktreePath) === normalizeComparablePath(project.repoPath))) {
+          throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: host did not confirm isolated worktree');
+        }
         resolvedBranchName = wtRes.branchName?.trim() || null;
         resolvedBaseBranch = wtRes.baseBranch?.trim() || task.baseBranch;
         if (wtRes.mode === 'main_dir' || wtRes.mode === 'worktree') {
@@ -562,7 +578,7 @@ export class TaskService {
           nextSourceRef = { ...existingRef, nonGitFallback: true };
         }
       } catch (err) {
-        if (!isNotGitRepoError(err)) {
+        if (requireWorktree || !isNotGitRepoError(err)) {
           throw err;
         }
         // Gracefully bind non-Git directories directly in main_dir mode instead of blocking chat/task startup

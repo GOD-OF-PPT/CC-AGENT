@@ -12,7 +12,7 @@ import {
   type PermissionLevel,
   type WorktreeMode,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gt, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, isNotNull, or } from 'drizzle-orm';
 import type { ApprovalService } from '../approvals/routes.js';
 import { recordAudit } from '../audit/service.js';
 import type { AutomationMode, AutomationScheduler } from '../automations/routes.js';
@@ -58,7 +58,12 @@ import { isAutonomousL5SessionContext } from '../learning/rsiKernel.js';
 import type { LearningAndEvolutionService } from '../learning/service.js';
 import { deserializeCatalog, type ModelCatalogService } from '../models/routes.js';
 import type { PushService } from '../push/service.js';
-import { isSideChannelSessionRole, lookupHarnessAnchor, type SessionService } from '../sessions/service.js';
+import {
+  isSideChannelSessionRole,
+  isSystemWakeupQueueRow,
+  lookupHarnessAnchor,
+  type SessionService,
+} from '../sessions/service.js';
 import { coalesceTaskEventsForWire, sortAndFilterTaskEvents } from '../sessions/wireProjection.js';
 import type { TaskService } from '../tasks/service.js';
 import {
@@ -82,7 +87,48 @@ export interface PlanStepItem {
   dependsOn: number[];
   designArtifactId?: string;
   subtaskId?: string | null;
-  status?: 'pending' | 'dispatched' | 'completed' | 'failed';
+  status?: 'pending' | 'dispatching' | 'dispatched' | 'completed' | 'failed';
+  dispatchError?: string;
+  reservedAt?: number;
+}
+
+export function validatePlanGraph(steps: Partial<PlanStepItem>[]): void {
+  if (!steps.length) throw new Error('Plan requires at least one step');
+  const graph = new Map<number, number[]>();
+  steps.forEach((step, index) => {
+    if (!step || typeof step !== 'object') throw new Error('Invalid plan step');
+    const no = step.stepNo === undefined ? index + 1 : step.stepNo;
+    if (!Number.isSafeInteger(no) || no <= 0 || graph.has(no)) throw new Error('Invalid or duplicate stepNo: ' + no);
+    const deps = step.dependsOn === undefined ? [] : step.dependsOn;
+    if (!Array.isArray(deps) || new Set(deps).size !== deps.length ||
+        deps.some(d => !Number.isSafeInteger(d) || d <= 0 || d === no)) {
+      throw new Error('Invalid or duplicate dependency for step ' + no);
+    }
+    graph.set(no, deps);
+  });
+  const visiting = new Set<number>();
+  const done = new Set<number>();
+  function visit(no: number) {
+    if (done.has(no)) return;
+    if (visiting.has(no)) throw new Error('Dependency cycle at step ' + no);
+    const deps = graph.get(no);
+    if (!deps) throw new Error('Missing dependency step ' + no);
+    visiting.add(no);
+    deps.forEach(visit);
+    visiting.delete(no);
+    done.add(no);
+  }
+  for (const no of graph.keys()) visit(no);
+}
+
+function nextVersion(previous?: Date): Date {
+  return new Date(Math.max(Date.now(), (previous?.getTime() ?? 0) + 1));
+}
+
+function checkPlanVersion(plan: TaskPlanRow, expected: string, status = 'pending_review') {
+  if (plan.status !== status || plan.updatedAt.toISOString() !== expected) {
+    throw new Error('PLAN_CONFLICT: 计划版本或状态已变更，请刷新后重试');
+  }
 }
 
 export const HANDOFF_DISPOSAL_POLICIES = [
@@ -390,6 +436,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         taskId: { type: 'string' },
         requireApproval: { type: 'boolean' },
+        expectedUpdatedAt: { type: 'string', description: 'Use the exact revision returned by PLAN_REJECTED. Revised plans always require review.' },
         steps: {
           type: 'array',
           items: {
@@ -1196,6 +1243,18 @@ export class McpOrchestrationService {
       if (method === 'notifications/initialized' || method === 'ping') {
         return { jsonrpc: '2.0', id, result: {} };
       }
+      if (method === 'cc/ackSubtaskEvents') {
+        const caller = ctx.taskId || await this.resolveCallerTaskId(undefined, ctx);
+        const params = req.params ?? {};
+        if (!caller || caller !== params.taskId || typeof params.claimId !== 'string' ||
+            !Array.isArray(params.eventIds) || !params.eventIds.every(id => typeof id === 'string')) {
+          throw new Error('Invalid subtask receipt');
+        }
+        if (ctx.hostId) await this.assertHostScope(ctx.hostId, method, {}, ctx, caller);
+        const acknowledged = await this.acknowledgeSubtaskEvents(caller, params.claimId, params.eventIds);
+        return { jsonrpc: '2.0', id, result: { acknowledged } };
+      }
+
 
       if (method === 'tools/list') {
         return {
@@ -1223,15 +1282,17 @@ export class McpOrchestrationService {
         const out = await this.callTool(name, args, ctx);
         const callerTaskId =
           ctx.taskId || (await this.resolveCallerTaskId(undefined, ctx).catch(() => null)) || undefined;
-        const deliveredEvents = callerTaskId
-          ? await this.drainPendingSubtaskEventsForMcpCaller(callerTaskId, name, ctx.sessionId).catch(
-              () => [],
-            )
-          : [];
-        const finalOut =
-          deliveredEvents.length > 0
-            ? { ...out, pendingSubtaskEvents: deliveredEvents }
-            : out;
+        const piggyback = callerTaskId
+          ? await this.claimSubtaskEvents(callerTaskId, name, ctx.sessionId).catch(() => null)
+          : null;
+        const finalOut = piggyback ? {
+          ...out,
+          pendingSubtaskEvents: piggyback.prompts,
+          ...(piggyback.receipt ? {
+            pendingSubtaskEventIds: piggyback.eventIds,
+            subtaskReceipt: piggyback.receipt,
+          } : {}),
+        } : out;
         return {
           jsonrpc: '2.0',
           id,
@@ -1429,7 +1490,7 @@ export class McpOrchestrationService {
         const rawSteps = Array.isArray(args.steps) ? args.steps : [];
         if (rawSteps.length === 0) throw new Error('submit_plan requires at least one step');
         const requireApproval = args.requireApproval !== false;
-        return this.submitPlan(effectiveTaskId, rawSteps as Partial<PlanStepItem>[], requireApproval, actor, { hostId: ctx.hostId });
+        return this.submitPlan(effectiveTaskId, rawSteps as Partial<PlanStepItem>[], requireApproval, actor, { hostId: ctx.hostId }, typeof args.expectedUpdatedAt === 'string' ? args.expectedUpdatedAt : undefined);
       }
 
       case 'create_task': {
@@ -1470,6 +1531,10 @@ export class McpOrchestrationService {
         ).trim();
         const modeArg: WorktreeMode | undefined =
           rawMode === 'main_dir' || rawMode === 'worktree' ? rawMode : undefined;
+        if (args.cwd !== undefined || (args.worktreeMode !== undefined && args.mode !== undefined && args.worktreeMode !== args.mode) ||
+            ((args.worktreeMode !== undefined || args.mode !== undefined) && !modeArg)) {
+          throw new Error('WORKSPACE_PATH_FORBIDDEN: create_task requires a project and valid worktreeMode');
+        }
 
         const teamTemplateIdArg =
           typeof args.teamTemplateId === 'string' && args.teamTemplateId.trim()
@@ -1609,6 +1674,10 @@ export class McpOrchestrationService {
         const rawMode = typeof args.worktreeMode === 'string' ? args.worktreeMode.trim() : '';
         const worktreeMode: WorktreeMode | undefined =
           rawMode === 'main_dir' || rawMode === 'worktree' ? rawMode : undefined;
+        if (args.mode !== undefined || (args.worktreeMode !== undefined && !worktreeMode)) throw new Error('Invalid worktreeMode');
+        if (worktreeMode === 'worktree' && args.cwd !== undefined) {
+          throw new Error('WORKSPACE_PATH_FORBIDDEN: explicit worktree conflicts with cwd');
+        }
         const channelIdArg =
           args.channelId === null
             ? null
@@ -2366,11 +2435,17 @@ export class McpOrchestrationService {
           );
         }
         const rawPolicy = typeof args.disposalPolicy === 'string' ? args.disposalPolicy.trim() : '';
-        const disposalPolicy: HandoffDisposalPolicy = (
-          HANDOFF_DISPOSAL_POLICIES as readonly string[]
-        ).includes(rawPolicy)
-          ? (rawPolicy as HandoffDisposalPolicy)
-          : DEFAULT_HANDOFF_DISPOSAL_POLICY;
+        if (args.disposalPolicy !== undefined && !(HANDOFF_DISPOSAL_POLICIES as readonly string[]).includes(rawPolicy)) {
+          throw new Error('Invalid disposalPolicy');
+        }
+        if (args.maxRounds !== undefined && (typeof args.maxRounds !== 'number' ||
+            !Number.isInteger(args.maxRounds) || args.maxRounds < 1 || args.maxRounds > 20)) {
+          throw new Error('Invalid maxRounds');
+        }
+        if (args.deployCommand != null && typeof args.deployCommand !== 'string') throw new Error('Invalid deployCommand');
+        if (args.triggerMode !== undefined && args.triggerMode !== 'immediate' && args.triggerMode !== 'on_turn_settle') {
+          throw new Error('Invalid triggerMode');
+        }
         const rawTrigger = typeof args.triggerMode === 'string' ? args.triggerMode.trim() : '';
         const triggerMode: 'immediate' | 'on_turn_settle' =
           rawTrigger === 'on_turn_settle' ? 'on_turn_settle' : 'immediate';
@@ -2395,15 +2470,11 @@ export class McpOrchestrationService {
               : undefined,
           summary: typeof args.summary === 'string' ? args.summary.trim() : undefined,
           criteria: typeof args.criteria === 'string' ? args.criteria.trim() : undefined,
-          disposalPolicy,
-          deployCommand:
-            typeof args.deployCommand === 'string' && args.deployCommand.trim()
-              ? args.deployCommand.trim()
-              : undefined,
-          maxRounds:
-            typeof args.maxRounds === 'number' && Number.isFinite(args.maxRounds)
-              ? Math.max(1, Math.min(20, Math.floor(args.maxRounds)))
-              : DEFAULT_HANDOFF_MAX_ROUNDS,
+          disposalPolicy: args.disposalPolicy === undefined ? undefined : rawPolicy as HandoffDisposalPolicy,
+          deployCommand: typeof args.deployCommand === 'string'
+            ? args.deployCommand.trim() || null
+            : args.deployCommand === null ? null : undefined,
+          maxRounds: args.maxRounds as number | undefined,
           triggerMode,
           actor,
         });
@@ -3679,12 +3750,14 @@ export class McpOrchestrationService {
     requireApproval = true,
     actor = 'orchestrator',
     mcp?: { hostId?: string },
+    expectedUpdatedAt?: string,
   ): Promise<Record<string, unknown>> {
     const { db } = this.deps;
     const [row] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     const task = requireOwned(mcp?.hostId, row, 'Task');
     if (mcp && !requireApproval) this.assertHostOnline(task.hostId);
 
+    validatePlanGraph(rawSteps);
     const normalized: PlanStepItem[] = [];
     for (let i = 0; i < rawSteps.length; i++) {
       const s = rawSteps[i] ?? {};
@@ -3700,7 +3773,7 @@ export class McpOrchestrationService {
         mcp: Boolean(mcp),
       });
       normalized.push({
-        stepNo: typeof s.stepNo === 'number' && s.stepNo > 0 ? Math.floor(s.stepNo) : i + 1,
+        stepNo: s.stepNo ?? i + 1,
         title: (s.title || `步骤 ${i + 1}`).trim(),
         role,
         goal: (s.goal || s.title || '').trim(),
@@ -3708,9 +3781,7 @@ export class McpOrchestrationService {
         channelId: resolved.channelId,
         model: resolved.model,
         effort: resolved.effort,
-        dependsOn: Array.isArray(s.dependsOn)
-          ? s.dependsOn.map((d) => Number(d)).filter((n) => Number.isFinite(n) && n > 0)
-          : [],
+        dependsOn: s.dependsOn ?? [],
         designArtifactId: s.designArtifactId,
         subtaskId: null,
         status: 'pending',
@@ -3718,31 +3789,24 @@ export class McpOrchestrationService {
     }
 
     const planId = `pln_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const now = new Date();
-    const initialStatus = requireApproval ? 'pending_review' : 'approved';
-
-    const [existing] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1);
-    if (mcp && !requireApproval) this.assertHostOnline(task.hostId);
-    if (existing) {
-      await db
-        .update(taskPlans)
-        .set({
-          status: initialStatus,
-          stepsJson: normalized,
-          feedbackNote: null,
-          updatedAt: now,
-        })
-        .where(eq(taskPlans.id, existing.id));
-    } else {
-      await db.insert(taskPlans).values({
-        id: planId,
-        taskId,
-        status: initialStatus,
-        stepsJson: normalized,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
+    const now = await db.transaction(async tx => {
+      await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for('update');
+      const [prior] = await tx.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).for('update');
+      if (prior && !requireApproval) throw new Error('PLAN_CONFLICT: revised plans require review');
+      if (prior) checkPlanVersion(prior, expectedUpdatedAt ?? '', 'rejected');
+      else if (expectedUpdatedAt) throw new Error('PLAN_CONFLICT: missing prior plan');
+      const updatedAt = nextVersion(prior?.updatedAt);
+      const values = {
+        id: planId, taskId, status: 'pending_review', stepsJson: normalized,
+        feedbackNote: null, createdAt: updatedAt, updatedAt,
+      };
+      if (prior) await tx.update(taskPlans).set(values).where(eq(taskPlans.id, prior.id));
+      else await tx.insert(taskPlans).values(values);
+      if (requireApproval) {
+        await tx.update(tasks).set({ status: 'plan_review', updatedAt }).where(eq(tasks.id, taskId));
+      }
+      return updatedAt;
+    });
 
     // Also persist human-readable .agents/task/plan.md if worktree exists
     if (task.worktreePath) {
@@ -3770,12 +3834,8 @@ export class McpOrchestrationService {
     });
 
     if (requireApproval) {
-      await db
-        .update(tasks)
-        .set({ status: 'plan_review', updatedAt: now })
-        .where(eq(tasks.id, taskId));
       this.deps.hub.broadcastToClients(
-        createWSFrame('task.updated', { taskId, status: 'plan_review', planStatus: 'pending_review' }),
+        createWSFrame('task.updated', { taskId, status: 'plan_review', planStatus: 'pending_review', planUpdatedAt: now.toISOString() }),
       );
       await this.deps.pushService
         .notifyOwner({
@@ -3786,14 +3846,14 @@ export class McpOrchestrationService {
         })
         .catch(() => {});
       return {
-        planId: existing?.id ?? planId,
+        planId, updatedAt: now.toISOString(),
         taskId,
         status: 'pending_review',
         steps: normalized,
       };
     }
 
-    const approvedRes = await this.approvePlan(taskId, actor, undefined, undefined, mcp);
+    const approvedRes = await this.approvePlan(taskId, now.toISOString(), actor, undefined, undefined, mcp);
     return approvedRes;
   }
 
@@ -3813,14 +3873,17 @@ export class McpOrchestrationService {
   async updatePlan(
     taskId: string,
     steps: Partial<PlanStepItem>[],
+    expectedUpdatedAt: string,
     actor: string,
   ): Promise<{ plan: TaskPlanRow; steps: PlanStepItem[] }> {
     const { db } = this.deps;
     const [existing] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, taskId)).limit(1);
     if (!existing) throw new Error('Plan not found for task');
 
+    checkPlanVersion(existing, expectedUpdatedAt);
+    validatePlanGraph(steps);
     const normalized: PlanStepItem[] = steps.map((s, idx) => ({
-      stepNo: typeof s.stepNo === 'number' && s.stepNo > 0 ? Math.floor(s.stepNo) : idx + 1,
+      stepNo: s.stepNo ?? idx + 1,
       title: (s.title || `步骤 ${idx + 1}`).trim(),
       role: (STANDARD_ROLES.includes(s.role as StandardRole) ? s.role : 'implementer') as StandardRole,
       goal: (s.goal || '').trim(),
@@ -3828,18 +3891,17 @@ export class McpOrchestrationService {
       channelId: s.channelId ?? null,
       model: s.model,
       effort: s.effort,
-      dependsOn: Array.isArray(s.dependsOn)
-        ? s.dependsOn.map((d) => Number(d)).filter((n) => Number.isFinite(n) && n > 0)
-        : [],
+      dependsOn: s.dependsOn ?? [],
       designArtifactId: s.designArtifactId,
-      subtaskId: s.subtaskId ?? null,
-      status: s.status ?? 'pending',
+      subtaskId: null,
+      status: 'pending',
     }));
 
-    await db
-      .update(taskPlans)
-      .set({ stepsJson: normalized, updatedAt: new Date() })
-      .where(eq(taskPlans.id, existing.id));
+    const [fresh] = await db.update(taskPlans)
+      .set({ stepsJson: normalized, updatedAt: nextVersion(existing.updatedAt) })
+      .where(and(eq(taskPlans.id, existing.id), eq(taskPlans.status, 'pending_review'),
+        eq(taskPlans.updatedAt, existing.updatedAt))).returning();
+    if (!fresh) throw new Error('PLAN_CONFLICT: refresh plan');
 
     const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     if (task?.worktreePath) {
@@ -3866,12 +3928,90 @@ export class McpOrchestrationService {
       detail: { stepsCount: normalized.length },
     });
 
-    const [fresh] = await db.select().from(taskPlans).where(eq(taskPlans.id, existing.id)).limit(1);
+    this.deps.hub.broadcastToClients(createWSFrame('task.updated', {
+      taskId, planStatus: fresh.status, planUpdatedAt: fresh.updatedAt.toISOString(),
+    }));
     return { plan: fresh, steps: normalized };
+  }
+
+  // All scheduler writes merge into the latest locked row. Never hold a transaction
+  // across Host RPC: the child may settle before the start call returns.
+  private async mutateApprovedSteps<T>(
+    planId: string,
+    mutate: (steps: PlanStepItem[]) => T | undefined,
+  ): Promise<T | undefined> {
+    return this.deps.db.transaction(async tx => {
+      const [plan] = await tx.select().from(taskPlans).where(eq(taskPlans.id, planId)).for('update');
+      if (!plan || plan.status !== 'approved') return;
+      const steps = plan.stepsJson as PlanStepItem[];
+      const result = mutate(steps);
+      if (result === undefined) return;
+      await tx.update(taskPlans).set({ stepsJson: steps, updatedAt: nextVersion(plan.updatedAt) })
+        .where(eq(taskPlans.id, planId));
+      return result;
+    });
+  }
+
+  private async dispatchReadySteps(plan: TaskPlanRow, actor: string, mcp?: { hostId?: string }) {
+    const dispatched: string[] = [];
+    const errors: number[] = [];
+    for (const { stepNo } of plan.stepsJson as PlanStepItem[]) {
+      const step = await this.mutateApprovedSteps(plan.id, steps => {
+        const candidate = steps.find(s => s.stepNo === stepNo);
+        if (!candidate || !candidate.dependsOn.every(dep =>
+          steps.some(s => s.stepNo === dep && s.status === 'completed'))) return;
+        const stale = candidate.status === 'dispatching' && Date.now() - (candidate.reservedAt ?? 0) > 120_000;
+        if (candidate.status !== 'pending' && !stale) return;
+        // The reservation is also the child primary key. A lost response can
+        // always be reconciled against the same task, including queued starts.
+        candidate.subtaskId ??= 't-' + crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+        candidate.status = 'dispatching';
+        candidate.reservedAt = Date.now();
+        delete candidate.dispatchError;
+        return candidate;
+      });
+      if (!step) continue;
+      const id = step.subtaskId!;
+      let failure: string | undefined;
+      try {
+        await this.dispatchSubtask({
+          parentTaskId: plan.taskId, reservedTaskId: id, planId: plan.id, mcp,
+          role: step.role, title: step.title, goal: step.goal, harness: step.harness,
+          channelId: step.channelId, model: step.model, effort: step.effort,
+          designArtifactId: step.designArtifactId, stepNo, actor,
+        });
+      } catch (err) {
+        // A child may already be running even when bookkeeping after start failed.
+        const [child] = await this.deps.db.select().from(tasks).where(eq(tasks.id, id));
+        const [session] = await this.deps.db.select().from(sessions)
+          .where(eq(sessions.taskId, id)).orderBy(desc(sessions.startedAt)).limit(1);
+        const started = session && (session.status !== 'failed' || session.externalThreadId);
+        if (!child || (!started && child.status !== 'queued' && child.status !== 'running')) {
+          failure = redactSecrets((err instanceof Error ? err.message : String(err)) || 'Dispatch failed').slice(0, 500);
+        }
+      }
+      await this.mutateApprovedSteps(plan.id, steps => {
+        const current = steps.find(s => s.stepNo === stepNo && s.subtaskId === id);
+        if (!current || current.status !== 'dispatching' || current.reservedAt !== step.reservedAt) return;
+        delete current.reservedAt;
+        current.status = failure ? 'pending' : 'dispatched';
+        if (failure) current.dispatchError = failure;
+        return true;
+      });
+      if (failure) errors.push(stepNo);
+      else dispatched.push(id);
+    }
+    if (errors.length || dispatched.length) {
+      this.deps.hub.broadcastToClients(createWSFrame('task.updated', {
+        taskId: plan.taskId, planStatus: 'approved', dispatchFailedSteps: errors, dispatchedSubtaskIds: dispatched,
+      }));
+    }
+    return { dispatched, errors };
   }
 
   async approvePlan(
     taskId: string,
+    expectedUpdatedAt: string,
     actor: string,
     ip?: string,
     userAgent?: string,
@@ -3885,48 +4025,31 @@ export class McpOrchestrationService {
     if (!task) throw new Error('Task not found');
     if (!plan) throw new Error('No submitted plan found for task');
 
-    const steps = [...((plan.stepsJson ?? []) as PlanStepItem[])];
-    const now = new Date();
-    await db
-      .update(taskPlans)
-      .set({ status: 'approved', updatedAt: now })
-      .where(eq(taskPlans.id, plan.id));
-    await db
-      .update(tasks)
-      .set({ status: 'running', updatedAt: now })
-      .where(eq(tasks.id, taskId));
-
-    const dispatchedSubtaskIds: string[] = [];
-    for (const step of steps) {
-      if ((step.status ?? 'pending') === 'pending' && step.dependsOn.length === 0) {
-        const res = await this.dispatchSubtask({
-          parentTaskId: taskId,
-          mcp,
-          role: step.role,
-          title: step.title,
-          goal: step.goal,
-          harness: step.harness,
-          channelId: step.channelId,
-          model: step.model,
-          effort: step.effort,
-          designArtifactId: step.designArtifactId,
-          stepNo: step.stepNo,
-          actor,
-        });
-        step.subtaskId = String(res.subtaskId);
-        step.status = 'dispatched';
-        dispatchedSubtaskIds.push(step.subtaskId);
-      }
+    const retry = plan.status === 'approved';
+    checkPlanVersion(plan, expectedUpdatedAt, retry ? 'approved' : 'pending_review');
+    const submitted = plan.stepsJson as PlanStepItem[];
+    validatePlanGraph(submitted);
+    if (retry && !submitted.some(step => (step.status === 'pending' ||
+        (step.status === 'dispatching' && Date.now() - (step.reservedAt ?? 0) > 120_000)) &&
+        step.dependsOn.every(no => submitted.some(dep => dep.stepNo === no && dep.status === 'completed')))) {
+      throw new Error('PLAN_CONFLICT: approved plan has no retryable steps');
     }
+    const now = nextVersion(plan.updatedAt);
+    await db.transaction(async tx => {
+      const [saved] = await tx.update(taskPlans)
+        .set({ status: 'approved', updatedAt: now })
+        .where(and(eq(taskPlans.id, plan.id), eq(taskPlans.status, plan.status), eq(taskPlans.updatedAt, plan.updatedAt)))
+        .returning();
+      if (!saved) throw new Error('PLAN_CONFLICT: refresh plan');
+      if (!retry) await tx.update(tasks).set({ status: 'running', updatedAt: now }).where(eq(tasks.id, taskId));
+    });
 
-    await db
-      .update(taskPlans)
-      .set({ stepsJson: steps, updatedAt: new Date() })
-      .where(eq(taskPlans.id, plan.id));
+    const { dispatched: dispatchedSubtaskIds, errors } = await this.dispatchReadySteps(plan, actor, mcp);
+    const { steps, plan: latest } = await this.getPlan(taskId);
 
     await recordAudit(db, {
       actor,
-      action: 'plan.approved',
+      action: retry ? 'plan.dispatch_retried' : 'plan.approved',
       targetType: 'task',
       targetId: taskId,
       detail: { dispatchedSubtaskIds },
@@ -3937,21 +4060,23 @@ export class McpOrchestrationService {
     this.deps.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId,
-        status: 'running',
-        planStatus: 'approved',
+        ...(!retry ? { status: 'running' } : {}),
+        planStatus: 'approved', planUpdatedAt: latest?.updatedAt.toISOString(),
         dispatchedSubtaskIds,
       }),
     );
 
     // Statelessly wake parent orchestrator (D39) if it already has an orchestrator session
-    await this.wakeParentOrchestrator(
+    if (!retry) await this.wakeParentOrchestrator(
       task,
       `[PLAN_APPROVED] 用户已确认计划。已自动并行派发无前置依赖子任务：${dispatchedSubtaskIds.join(', ') || '无'}。后续子任务完成时系统将自动通过 resume 唤醒你。`,
       actor,
     ).catch(() => {});
 
     return {
-      ok: true,
+      ok: errors.length === 0,
+      dispatchFailedSteps: errors,
+      updatedAt: latest?.updatedAt.toISOString(),
       planId: plan.id,
       taskId,
       status: 'approved',
@@ -3963,6 +4088,7 @@ export class McpOrchestrationService {
   async rejectPlan(
     taskId: string,
     feedbackNote: string,
+    expectedUpdatedAt: string,
     actor: string,
     ip?: string,
     userAgent?: string,
@@ -3975,15 +4101,16 @@ export class McpOrchestrationService {
     if (!task) throw new Error('Task not found');
     if (!plan) throw new Error('No submitted plan found for task');
 
-    const now = new Date();
-    await db
-      .update(taskPlans)
-      .set({ status: 'rejected', feedbackNote, updatedAt: now })
-      .where(eq(taskPlans.id, plan.id));
-    await db
-      .update(tasks)
-      .set({ status: 'running', updatedAt: now })
-      .where(eq(tasks.id, taskId));
+    checkPlanVersion(plan, expectedUpdatedAt);
+    const now = nextVersion(plan.updatedAt);
+    await db.transaction(async tx => {
+      const [saved] = await tx.update(taskPlans)
+        .set({ status: 'rejected', feedbackNote, updatedAt: now })
+        .where(and(eq(taskPlans.id, plan.id), eq(taskPlans.status, 'pending_review'),
+          eq(taskPlans.updatedAt, plan.updatedAt))).returning();
+      if (!saved) throw new Error('PLAN_CONFLICT: refresh plan');
+      await tx.update(tasks).set({ status: 'running', updatedAt: now }).where(eq(tasks.id, taskId));
+    });
 
     await recordAudit(db, {
       actor,
@@ -4008,12 +4135,12 @@ export class McpOrchestrationService {
       .catch(() => {});
 
     this.deps.hub.broadcastToClients(
-      createWSFrame('task.updated', { taskId, status: 'running', planStatus: 'rejected' }),
+      createWSFrame('task.updated', { taskId, status: 'running', planStatus: 'rejected', planUpdatedAt: now.toISOString() }),
     );
 
     await this.wakeParentOrchestrator(
       task,
-      `[PLAN_REJECTED] 用户退回了执行计划并提出修改意见：\n${feedbackNote}\n请修订计划后再次调用 submit_plan。`,
+      `[PLAN_REJECTED expectedUpdatedAt="${now.toISOString()}"] 用户退回了执行计划并提出修改意见：\n${feedbackNote}\n请修订计划后再次调用 submit_plan。`,
       actor,
     ).catch(() => {});
 
@@ -4038,6 +4165,8 @@ export class McpOrchestrationService {
     worktreeMode?: WorktreeMode;
     cwd?: string;
     designArtifactId?: string;
+    reservedTaskId?: string;
+    planId?: string;
     stepNo?: number;
     actor: string;
   }): Promise<Record<string, unknown>> {
@@ -4060,11 +4189,29 @@ export class McpOrchestrationService {
     const chosenModel = resolved.model;
     const chosenEffort = resolved.effort;
     const chosenPerm = resolved.permissionLevel;
-    const effectiveMode: WorktreeMode = opts.cwd !== undefined ? 'main_dir' : (opts.worktreeMode ?? 'worktree');
+    if (opts.worktreeMode === 'worktree' && opts.cwd !== undefined) {
+      throw new Error('WORKSPACE_PATH_FORBIDDEN: explicit worktree conflicts with cwd');
+    }
+    const effectiveMode: WorktreeMode = opts.worktreeMode ?? (opts.cwd !== undefined ? 'main_dir' : 'worktree');
 
     // Create child task without auto-starting default session so we can attach multimodal design images if needed
     if (opts.mcp) this.assertHostOnline(proj.hostId);
-    const child = await this.deps.taskService.createTask({
+    const [reserved] = opts.reservedTaskId
+      ? await db.select().from(tasks).where(eq(tasks.id, opts.reservedTaskId))
+      : [];
+    if (reserved && (reserved.parentTaskId !== parent.id || reserved.sourceRefJson.planId !== opts.planId ||
+        reserved.sourceRefJson.stepNo !== opts.stepNo)) throw new Error('Plan child reservation mismatch');
+    if (reserved) {
+      const [started] = await db.select().from(sessions)
+        .where(eq(sessions.taskId, reserved.id)).orderBy(desc(sessions.startedAt)).limit(1);
+      if ((started && (started.status !== 'failed' || started.externalThreadId)) ||
+          reserved.status === 'queued' || reserved.status === 'running') {
+        return { subtaskId: reserved.id, sessionId: started?.id, status: reserved.status };
+      }
+    }
+    const child = reserved ?? await this.deps.taskService.createTask({
+      reservedTaskId: opts.reservedTaskId,
+      sourceRefJson: opts.planId ? { planId: opts.planId, stepNo: opts.stepNo } : undefined,
       projectId: parent.projectId,
       customCwd: opts.cwd,
       title: opts.title,
@@ -4238,34 +4385,14 @@ export class McpOrchestrationService {
       orchSession.endedAt == null &&
       (orchSession.status === 'running' || orchSession.status === 'starting')
     ) {
-      const existingQueued = await db
-        .select()
-        .from(threadQueueItems)
-        .where(
-          and(
-            eq(threadQueueItems.taskId, parentTask.id),
-            inArray(threadQueueItems.status, ['queued', 'paused']),
-          ),
-        )
-        .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
-      const existingSubtaskItem =
-        actor === 'subtask-wakeup'
-          ? existingQueued.find((it) => it.prompt.startsWith('[SUBTASK_EVENT]'))
-          : undefined;
-      const combinedEventMessage = existingSubtaskItem
-        ? `${existingSubtaskItem.prompt}\n\n---\n\n${eventMessage}`
-        : eventMessage;
-
+      // Never append to an event already offered to MCP: its stable ID
+      // identifies exactly one immutable prompt for all delivery paths.
+      // Safe coalescing of unclaimed [SUBTASK_EVENT] rows happens atomically inside enqueueMessage.
       if (orchSession.status === 'running') {
         const steeredLive = await this.deps.sessionService
-          .trySteerSystemEventInPlace(parentTask, orchSession.id, combinedEventMessage)
+          .trySteerSystemEventInPlace(parentTask, orchSession.id, eventMessage)
           .catch(() => false);
         if (steeredLive) {
-          if (existingSubtaskItem) {
-            await this.deps.sessionService
-              .markQueueItemDispatched(parentTask.id, existingSubtaskItem.id)
-              .catch(() => {});
-          }
           await recordAudit(db, {
             actor,
             action: 'orchestrator.wakeup_steered_live',
@@ -4273,28 +4400,21 @@ export class McpOrchestrationService {
             targetId: parentTask.id,
             detail: {
               sessionId: orchSession.id,
-              coalesced: Boolean(existingSubtaskItem),
+              coalesced: false,
               reason: eventMessage.slice(0, 160),
             },
-          });
+          }).catch(() => {});
           return { sessionId: orchSession.id };
         }
       }
 
-      if (existingSubtaskItem) {
-        await this.deps.sessionService.updateQueueItem(parentTask.id, existingSubtaskItem.id, {
-          prompt: combinedEventMessage,
-          status: 'queued',
-        });
-      } else {
-        await this.deps.sessionService.enqueueMessage(
-          parentTask.id,
-          eventMessage,
-          undefined,
-          undefined,
-          { forceQueued: true, systemEvent: true },
-        );
-      }
+      await this.deps.sessionService.enqueueMessage(
+        parentTask.id,
+        eventMessage,
+        undefined,
+        undefined,
+        { forceQueued: true, systemEvent: true },
+      );
       await recordAudit(db, {
         actor,
         action: 'orchestrator.wakeup_queued',
@@ -4302,10 +4422,10 @@ export class McpOrchestrationService {
         targetId: parentTask.id,
         detail: {
           sessionId: orchSession.id,
-          coalesced: Boolean(existingSubtaskItem),
+          coalesced: false,
           reason: eventMessage.slice(0, 160),
         },
-      });
+      }).catch(() => {});
       return { sessionId: orchSession.id };
     }
 
@@ -4353,11 +4473,15 @@ export class McpOrchestrationService {
     return null;
   }
 
-  private async drainPendingSubtaskEventsForMcpCaller(
+  private async claimSubtaskEvents(
     callerTaskId: string,
     toolName: string,
     callerSessionId?: string | null,
-  ): Promise<string[]> {
+  ): Promise<{
+    prompts: string[];
+    eventIds: string[];
+    receipt?: { taskId: string; claimId: string; eventIds: string[] };
+  } | null> {
     const piggybackTools = new Set([
       'list_tasks',
       'wait_result',
@@ -4376,12 +4500,72 @@ export class McpOrchestrationService {
       'delete_schedule',
       'update_goal_progress',
     ]);
-    if (!piggybackTools.has(toolName)) return [];
+    if (!piggybackTools.has(toolName)) return null;
 
-    return this.deps.sessionService.claimSystemEventsForMcpPiggyback(
+    const claimId = crypto.randomUUID();
+    const subtaskEvents = await this.deps.db.transaction(async tx => {
+      const rows = await tx.select().from(threadQueueItems).where(and(
+        eq(threadQueueItems.taskId, callerTaskId),
+        inArray(threadQueueItems.status, ['queued', 'paused', 'mcp_claimed']),
+      )).orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt)).for('update');
+      const pending = rows.filter(row =>
+        isSystemWakeupQueueRow(row) &&
+        row.prompt.trimStart().startsWith('[SUBTASK_EVENT]') &&
+        (row.metaJson as Record<string, unknown> | null)?.explicitQueue !== true,
+      ).slice(0, 32);
+      const claimed: Array<{ id: string; prompt: string }> = [];
+      for (const row of pending) {
+        // A reconnect may reclaim the same event, fencing off a delayed ACK.
+        const [owned] = await tx.update(threadQueueItems).set({
+          status: 'mcp_claimed', updatedAt: nextVersion(row.updatedAt), metaJson: { ...row.metaJson, claimId },
+        }).where(and(eq(threadQueueItems.id, row.id), eq(threadQueueItems.status, row.status),
+          eq(threadQueueItems.updatedAt, row.updatedAt))).returning({ id: threadQueueItems.id, prompt: threadQueueItems.prompt });
+        if (owned) claimed.push(owned);
+      }
+      return claimed;
+    });
+
+    const otherSystemEvents = await this.deps.sessionService.claimSystemEventsForMcpPiggyback(
       callerTaskId,
       callerSessionId,
+      { excludeSubtaskEvents: true },
     );
+
+    const allEvents = [...subtaskEvents, ...otherSystemEvents];
+    if (allEvents.length === 0) return null;
+
+    return {
+      prompts: allEvents.map(event => event.prompt),
+      eventIds: allEvents.map(event => event.id),
+      ...(subtaskEvents.length > 0
+        ? {
+            receipt: {
+              taskId: callerTaskId,
+              claimId,
+              eventIds: subtaskEvents.map(event => event.id),
+            },
+          }
+        : {}),
+    };
+  }
+
+  private async acknowledgeSubtaskEvents(taskId: string, claimId: string, ids: string[]) {
+    if (!ids.length || ids.length > 32) throw new Error('Invalid subtask receipt size');
+    return this.deps.db.transaction(async tx => {
+      const rows = await tx.select().from(threadQueueItems).where(and(
+        eq(threadQueueItems.taskId, taskId), inArray(threadQueueItems.id, ids),
+        eq(threadQueueItems.status, 'mcp_claimed'),
+      )).for('update');
+      const owned = rows.filter(row => row.metaJson.claimId === claimId &&
+        isSystemWakeupQueueRow(row) &&
+        row.prompt.trimStart().startsWith('[SUBTASK_EVENT]')).map(row => row.id);
+      if (owned.length) {
+        await tx.update(threadQueueItems).set({ status: 'dispatched', updatedAt: new Date() })
+          .where(and(inArray(threadQueueItems.id, owned), eq(threadQueueItems.taskId, taskId),
+            eq(threadQueueItems.status, 'mcp_claimed')));
+      }
+      return owned;
+    });
   }
 
   private async handleSubtaskTurnSettled(info: {
@@ -4405,53 +4589,21 @@ export class McpOrchestrationService {
 
     // 1. Update parent plan step & auto-dispatch newly unblocked dependent steps
     const [plan] = await db.select().from(taskPlans).where(eq(taskPlans.taskId, parent.id)).limit(1);
-    const newlyDispatched: string[] = [];
-    if (plan && plan.status === 'approved') {
-      const steps = [...((plan.stepsJson ?? []) as PlanStepItem[])];
-      let touched = false;
-      for (const st of steps) {
-        if (st.subtaskId === child.id) {
-          st.status = info.status === 'failed' ? 'failed' : 'completed';
-          touched = true;
-        }
-      }
-
-      if (info.status !== 'failed') {
-        const completedNos = new Set(steps.filter((s) => s.status === 'completed').map((s) => s.stepNo));
-        for (const st of steps) {
-          if (
-            (st.status ?? 'pending') === 'pending' &&
-            st.dependsOn.length > 0 &&
-            st.dependsOn.every((dep) => completedNos.has(dep))
-          ) {
-            const disp = await this.dispatchSubtask({
-              parentTaskId: parent.id,
-              role: st.role,
-              title: st.title,
-              goal: st.goal,
-              harness: st.harness,
-              channelId: st.channelId,
-              model: st.model,
-              effort: st.effort,
-              designArtifactId: st.designArtifactId,
-              stepNo: st.stepNo,
-              actor: 'plan-dag-scheduler',
-            }).catch(() => null);
-            if (disp && typeof disp.subtaskId === 'string') {
-              st.subtaskId = disp.subtaskId;
-              st.status = 'dispatched';
-              newlyDispatched.push(disp.subtaskId);
-              touched = true;
-            }
-          }
-        }
-      }
-
-      if (touched) {
-        await db
-          .update(taskPlans)
-          .set({ stepsJson: steps, updatedAt: new Date() })
-          .where(eq(taskPlans.id, plan.id));
+    let newlyDispatched: string[] = [];
+    if (plan?.status === 'approved') {
+      const matched = await this.mutateApprovedSteps(plan.id, steps => {
+        const step = steps.find(st => st.subtaskId === child.id);
+        if (!step || step.status === 'completed' || step.status === 'failed') return;
+        delete step.reservedAt;
+        delete step.dispatchError;
+        step.status = info.status === 'failed' ? 'failed' : 'completed';
+        return true;
+      });
+      if (matched) this.deps.hub.broadcastToClients(createWSFrame('task.updated', {
+        taskId: parent.id, planStatus: plan.status, settledSubtaskId: child.id,
+      }));
+      if (matched && info.status === 'idle') {
+        newlyDispatched = (await this.dispatchReadySteps(plan, 'plan-dag-scheduler')).dispatched;
       }
     }
 
@@ -4464,7 +4616,10 @@ export class McpOrchestrationService {
       `status=${info.status === 'failed' ? 'failed' : 'completed'} title="${child.title}"` +
       (newlyDispatched.length > 0 ? ` newlyDispatched=${newlyDispatched.join(',')}` : '') +
       (childSummary ? `\n\n## 子任务最终回复摘要\n${childSummary}` : '');
-    await this.wakeParentOrchestrator(parent, msg, 'subtask-wakeup').catch(() => {});
+    const delivered = await this.wakeParentOrchestrator(parent, msg, 'subtask-wakeup').catch(() => null);
+    if (!delivered) {
+      await this.deps.sessionService.enqueueMessage(parent.id, msg, undefined, undefined, { forceQueued: true });
+    }
   }
 
   private async getLatestAssistantOutput(
@@ -5137,6 +5292,8 @@ export class McpOrchestrationService {
     disposalPolicy?: string | null;
     disposalResult?: Record<string, unknown> | null;
     contextEnvelope?: Record<string, unknown>;
+    /** Fires after the durable queue insert or the host's send receipt. */
+    onAccepted?: (messageId: string) => Promise<void>;
     actor: string;
   }): Promise<Record<string, unknown>> {
     const { db } = this.deps;
@@ -5229,7 +5386,7 @@ export class McpOrchestrationService {
       kind,
       body: opts.message,
       contextEnvelopeJson: envelopeData,
-      deliveryStatus: 'queued',
+      deliveryStatus: 'sending',
     });
 
     if (opts.deliveryMode !== 'queue' && hostOnline && targetBusy) {
@@ -5246,6 +5403,7 @@ export class McpOrchestrationService {
           })
           .catch(() => false);
         if (steeredLive) {
+          await opts.onAccepted?.(messageId);
           await db
             .update(sessionMessages)
             .set({
@@ -5268,7 +5426,7 @@ export class McpOrchestrationService {
               roundNo,
               mode: 'steered_live',
             },
-          });
+          }).catch(() => {});
 
           return {
             ok: true,
@@ -5286,7 +5444,7 @@ export class McpOrchestrationService {
     }
 
     if (shouldQueue) {
-      const queued = await this.deps.sessionService.enqueueMessage(
+      const queueItemId = await this.deps.sessionService.enqueueMessage(
         targetTask.id,
         composedBody,
         undefined,
@@ -5296,11 +5454,23 @@ export class McpOrchestrationService {
           crossSession: crossMeta,
           ...(opts.deliveryMode === 'queue' ? { meta: { explicitQueue: true } } : {}),
         },
-      );
+      ).then(queued => queued.item.id).catch(async err => {
+        // enqueueMessage may fail while notifying clients after the insert.
+        const rows = await db.select({ id: threadQueueItems.id, meta: threadQueueItems.metaJson })
+          .from(threadQueueItems).where(and(eq(threadQueueItems.taskId, targetTask.id),
+            inArray(threadQueueItems.status, ['queued', 'paused', 'dispatching', 'dispatched'])));
+        const persisted = rows.find(({ meta }) =>
+          (meta.crossSession as CrossSessionMessageMeta | undefined)?.messageId === messageId);
+        if (persisted) return persisted.id;
+        await db.update(sessionMessages).set({ deliveryStatus: 'failed' })
+          .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.deliveryStatus, 'sending')));
+        throw err;
+      });
+      await opts.onAccepted?.(messageId);
       await db
         .update(sessionMessages)
-        .set({ queueItemId: queued.item.id })
-        .where(eq(sessionMessages.id, messageId));
+        .set({ queueItemId, deliveryStatus: 'queued' })
+        .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.deliveryStatus, 'sending')));
 
       await recordAudit(db, {
         actor: opts.actor,
@@ -5312,10 +5482,10 @@ export class McpOrchestrationService {
           fromTaskId: fromTask?.id ?? null,
           kind,
           roundNo,
-          queueItemId: queued.item.id,
+          queueItemId,
           reason: !hostOnline ? 'host_offline' : targetBusy ? 'target_busy' : 'explicit_queue',
         },
-      });
+      }).catch(() => {});
 
       this.deps.hub.broadcastToClients(
         createWSFrame('task.updated', {
@@ -5334,7 +5504,7 @@ export class McpOrchestrationService {
         targetTitle: targetTask.title,
         targetHarness: targetTask.harness,
         delivery: 'queued',
-        queueItemId: queued.item.id,
+        queueItemId,
       };
     }
 
@@ -5348,7 +5518,12 @@ export class McpOrchestrationService {
       undefined,
       undefined,
       crossMeta,
-    );
+    ).catch(async err => {
+      await db.update(sessionMessages).set({ deliveryStatus: 'failed' })
+        .where(and(eq(sessionMessages.id, messageId), eq(sessionMessages.deliveryStatus, 'sending')));
+      throw err;
+    });
+    await opts.onAccepted?.(messageId);
     await db
       .update(sessionMessages)
       .set({
@@ -5370,7 +5545,7 @@ export class McpOrchestrationService {
         kind,
         roundNo,
       },
-    });
+    }).catch(() => {});
 
     return {
       ok: true,
@@ -5394,12 +5569,19 @@ export class McpOrchestrationService {
       triggerMode: c.triggerMode,
       criteria: c.criteria,
       disposalPolicy: c.disposalPolicy,
-      deployCommand: c.deployCommand ?? null,
+      deployCommand: c.deployCommand ? redactSecrets(c.deployCommand) : null,
       reworkPolicy: c.reworkPolicy,
       maxRounds: c.maxRounds,
       currentRound: c.currentRound,
       autoCreatedReviewer: c.autoCreatedReviewer,
       status: c.status,
+      deliveryError: c.status === 'delivery_failed' ? c.disposalResultJson?.deliveryError : undefined,
+      disposalScope: {
+        policy: c.disposalPolicy,
+        onHumanApproval: c.disposalPolicy === 'require_human_approval' ? 'merge_push_deploy' : undefined,
+        includesDeploy: ['merge_push_deploy', 'require_human_approval'].includes(c.disposalPolicy),
+        hasDeployOverride: Boolean(c.deployCommand?.trim()),
+      },
       lastSummary: c.lastSummary ?? null,
       verdictSummary: c.verdictSummary ?? null,
       findings: Array.isArray(c.findingsJson) ? c.findingsJson : [],
@@ -5412,6 +5594,7 @@ export class McpOrchestrationService {
 
   async requestTaskAcceptance(opts: {
     sourceTaskId: string;
+    retryContractId?: string;
     sourceSessionId?: string | null;
     reviewerTaskId?: string;
     reviewerHarness?: HarnessKind;
@@ -5440,12 +5623,41 @@ export class McpOrchestrationService {
       .where(
         and(
           eq(taskHandoffContracts.sourceTaskId, sourceTask.id),
-          inArray(taskHandoffContracts.status, ['armed', 'in_review', 'changes_requested']),
+          or(isNotNull(taskHandoffContracts.pendingApprovalId), inArray(taskHandoffContracts.status, [
+            'armed', 'dispatching', 'delivery_failed', 'in_review', 'changes_requested', 'escalated', 'approved',
+          ])),
         ),
       )
       .orderBy(desc(taskHandoffContracts.updatedAt));
 
-    let existing: TaskHandoffContractRow | undefined = existingContracts[0];
+    if (existingContracts.some(c => c.pendingApprovalId || c.status === 'escalated' || c.status === 'approved')) {
+      throw new Error('Acceptance is awaiting human approval; resolve the pending decision first');
+    }
+    if (existingContracts.length > 1) throw new Error('Multiple active acceptance contracts; resolve earlier decisions first');
+    const existing = existingContracts[0];
+    if (opts.retryContractId && (existing?.id !== opts.retryContractId || existing.status !== 'delivery_failed')) {
+      throw new Error('Acceptance delivery changed; refresh before retrying');
+    }
+    if (existing) {
+      if (existing.status === 'in_review' || existing.status === 'dispatching') {
+        throw new Error('Acceptance round already in progress');
+      }
+      if (existing.currentRound >= existing.maxRounds) throw new Error('Acceptance round limit reached');
+      if (opts.disposalPolicy && (!(HANDOFF_DISPOSAL_POLICIES as readonly string[]).includes(existing.disposalPolicy) ||
+          DISPOSAL_POLICY_PRIVILEGE[opts.disposalPolicy] >
+          DISPOSAL_POLICY_PRIVILEGE[existing.disposalPolicy as HandoffDisposalPolicy])) {
+        throw new Error('Cannot escalate disposalPolicy on an active contract');
+      }
+      if (opts.maxRounds !== undefined && (opts.maxRounds > existing.maxRounds || opts.maxRounds <= existing.currentRound)) {
+        throw new Error('Cannot extend or exhaust maxRounds on an active contract');
+      }
+      if (opts.reviewerTaskId && !['auto', existing.reviewerTaskId].includes(opts.reviewerTaskId)) {
+        throw new Error('Cannot replace the assigned reviewer on an active contract');
+      }
+      if (opts.deployCommand !== undefined && opts.deployCommand !== existing.deployCommand) {
+        throw new Error('Cannot override deployCommand on an active contract');
+      }
+    }
     let reviewerTask: TaskRow;
     let autoCreated = false;
 
@@ -5464,24 +5676,9 @@ export class McpOrchestrationService {
         reviewerTask = rev;
         autoCreated = existing.autoCreatedReviewer;
       } else {
-        const resolved = await this.resolveOrCreateReviewerTask(sourceTask, opts.reviewerTaskId, {
-          reviewerHarness: opts.reviewerHarness,
-          reviewerChannelId: opts.reviewerChannelId,
-          reviewerModel: opts.reviewerModel,
-          actor: opts.actor,
-        });
-        reviewerTask = resolved.reviewerTask;
-        autoCreated = resolved.autoCreated;
-        existing = undefined;
+        throw new Error('Assigned reviewer no longer exists');
       }
     } else {
-      // Cancel older uncompleted contracts if switching to a new reviewer
-      for (const old of existingContracts) {
-        await db
-          .update(taskHandoffContracts)
-          .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(taskHandoffContracts.id, old.id));
-      }
       const resolved = await this.resolveOrCreateReviewerTask(sourceTask, opts.reviewerTaskId, {
         reviewerHarness: opts.reviewerHarness,
         reviewerChannelId: opts.reviewerChannelId,
@@ -5490,10 +5687,10 @@ export class McpOrchestrationService {
       });
       reviewerTask = resolved.reviewerTask;
       autoCreated = resolved.autoCreated;
-      existing = undefined;
+
     }
 
-    const now = new Date();
+    const now = nextVersion(existing?.updatedAt);
     const disposalPolicy = opts.disposalPolicy ?? existing?.disposalPolicy ?? DEFAULT_HANDOFF_DISPOSAL_POLICY;
     const maxRounds = opts.maxRounds ?? existing?.maxRounds ?? DEFAULT_HANDOFF_MAX_ROUNDS;
     const triggerMode = opts.triggerMode ?? 'immediate';
@@ -5503,48 +5700,50 @@ export class McpOrchestrationService {
 
     let contract: TaskHandoffContractRow;
     if (existing) {
-      await db
-        .update(taskHandoffContracts)
-        .set({
+      const [refreshed] = await db.update(taskHandoffContracts).set({
+        reviewerTaskId: reviewerTask.id, autoCreatedReviewer: autoCreated, triggerMode, criteria,
+        disposalPolicy, deployCommand, maxRounds, status: 'armed', updatedAt: now,
+        ...(opts.summary ? { lastSummary: opts.summary } : {}),
+      }).where(and(
+        eq(taskHandoffContracts.id, existing.id),
+        eq(taskHandoffContracts.status, existing.status),
+        eq(taskHandoffContracts.currentRound, existing.currentRound),
+        eq(taskHandoffContracts.updatedAt, existing.updatedAt),
+        isNull(taskHandoffContracts.pendingApprovalId),
+      )).returning();
+      if (!refreshed) throw new Error('Acceptance contract changed during resubmission');
+      contract = refreshed;
+    } else {
+      const contractId = `hc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const correlationId = `corr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      await db.transaction(async tx => {
+        // Serialize first creation by source, including different reviewer choices.
+        await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, sourceTask.id)).for('update');
+        const [active] = await tx.select({ id: taskHandoffContracts.id }).from(taskHandoffContracts)
+          .where(and(eq(taskHandoffContracts.sourceTaskId, sourceTask.id),
+            or(isNotNull(taskHandoffContracts.pendingApprovalId), inArray(taskHandoffContracts.status, ['armed', 'dispatching', 'delivery_failed',
+              'in_review', 'changes_requested', 'escalated', 'approved']))));
+        if (active) throw new Error('Acceptance contract already active');
+        await tx.insert(taskHandoffContracts).values({
+          id: contractId,
+          projectId: sourceTask.projectId,
+          hostId: sourceTask.hostId,
+          sourceTaskId: sourceTask.id,
           reviewerTaskId: reviewerTask.id,
+          correlationId,
           triggerMode,
           criteria,
           disposalPolicy,
           deployCommand,
+          reworkPolicy: 'auto_return',
           maxRounds,
-          ...(opts.summary ? { lastSummary: opts.summary } : {}),
-          ...(triggerMode === 'on_turn_settle' ? { status: 'armed' } : {}),
+          currentRound: 0,
+          autoCreatedReviewer: autoCreated,
+          status: 'armed',
+          lastSummary: opts.summary ?? null,
+          createdAt: now,
           updatedAt: now,
-        })
-        .where(eq(taskHandoffContracts.id, existing.id));
-      const [refreshed] = await db
-        .select()
-        .from(taskHandoffContracts)
-        .where(eq(taskHandoffContracts.id, existing.id))
-        .limit(1);
-      contract = refreshed!;
-    } else {
-      const contractId = `hc_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      const correlationId = `corr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-      await db.insert(taskHandoffContracts).values({
-        id: contractId,
-        projectId: sourceTask.projectId,
-        hostId: sourceTask.hostId,
-        sourceTaskId: sourceTask.id,
-        reviewerTaskId: reviewerTask.id,
-        correlationId,
-        triggerMode,
-        criteria,
-        disposalPolicy,
-        deployCommand,
-        reworkPolicy: 'auto_return',
-        maxRounds,
-        currentRound: 0,
-        autoCreatedReviewer: autoCreated,
-        status: 'armed',
-        lastSummary: opts.summary ?? null,
-        createdAt: now,
-        updatedAt: now,
+        });
       });
       const [inserted] = await db
         .select()
@@ -5618,7 +5817,7 @@ export class McpOrchestrationService {
   ): Promise<Record<string, unknown>> {
     const { db } = this.deps;
     const nextRound = contract.currentRound + 1;
-    const now = new Date();
+    if (nextRound > contract.maxRounds) throw new Error('Acceptance round limit reached');
 
     const [diff, latestReply, ledgerFile] = await Promise.all([
       this.deps.taskService
@@ -5649,15 +5848,16 @@ export class McpOrchestrationService {
             .join('\n')
         : '- （当前未检测到未提交文件变更，请结合分支最近提交记录与源码核查）';
 
-    await db
-      .update(taskHandoffContracts)
-      .set({
-        status: 'in_review',
-        currentRound: nextRound,
-        lastSummary: summaryText,
-        updatedAt: now,
-      })
-      .where(eq(taskHandoffContracts.id, contract.id));
+    const [claimed] = await db.update(taskHandoffContracts)
+      .set({ status: 'dispatching', lastSummary: summaryText, updatedAt: nextVersion(contract.updatedAt) })
+      .where(and(
+        eq(taskHandoffContracts.id, contract.id),
+        inArray(taskHandoffContracts.status, ['armed', 'delivery_failed']),
+        eq(taskHandoffContracts.currentRound, contract.currentRound),
+        eq(taskHandoffContracts.updatedAt, contract.updatedAt),
+        isNull(taskHandoffContracts.pendingApprovalId),
+      )).returning();
+    if (!claimed) throw new Error('Acceptance round already claimed or contract changed');
 
     const promptLines = [
       `[ACCEPTANCE_REQUEST contractId=${contract.id} sourceTaskId=${sourceTask.id} round=${nextRound}/${contract.maxRounds}]`,
@@ -5667,7 +5867,7 @@ export class McpOrchestrationService {
       `- **源会话 ID**: \`${sourceTask.id}\` (${sourceTask.harness}/${sourceTask.model})`,
       `- **原始任务目标**: ${sourceTask.description?.trim() || sourceTask.title}`,
       `- **工作目录 / 分支**: \`${sourceTask.worktreePath ?? '—'}\` (分支 \`${sourceTask.branchName ?? sourceTask.baseBranch}\` → 基准 \`${sourceTask.baseBranch}\`)`,
-      `- **通过后自动处置策略**: \`${contract.disposalPolicy}\`${contract.deployCommand ? ` (部署命令: \`${contract.deployCommand}\`)` : ''}`,
+      `- **通过后自动处置策略**: \`${contract.disposalPolicy}\`${contract.deployCommand ? '（含已配置的部署命令）' : ''}`,
       contract.criteria?.trim() ? `- **专项验收标准**: ${contract.criteria.trim()}` : '',
       '',
       '## 实施方交接说明 / 最新总结',
@@ -5683,32 +5883,70 @@ export class McpOrchestrationService {
       `1. **审查代码**：调用 \`cc_agent\` MCP 工具 \`read_task_context(taskId="${sourceTask.id}", filePaths=[...])\` 或 \`get_diff(taskId="${sourceTask.id}")\` 检视真实代码变更（如启用延迟工具加载可先通过 \`ToolSearch\` 搜索 \`cc_agent\` 或 \`submit_acceptance_verdict\`）。`,
       `2. **实跑验证**：调用 \`run_acceptance_check(taskId="${sourceTask.id}", command="...")\` 在源任务 worktree 中执行单测 / 类型检查 / 构建，用真实命令输出说话。`,
       `3. **提交裁决与自动处置**（严禁仅输出文字不调工具）：`,
-      `   - **验收通过**：调用 \`submit_acceptance_verdict(sourceTaskId="${sourceTask.id}", contractId="${contract.id}", verdict="approved", summary="...", commitMessage="...")\`，系统将自动执行 \`${contract.disposalPolicy}\`（提交、合并、推送部署或建 PR）。`,
+      `   - **验收通过**：调用 \`submit_acceptance_verdict(sourceTaskId="${sourceTask.id}", contractId="${contract.id}", verdict="approved", summary="...", commitMessage="...")\`，系统将按契约执行 \`${contract.disposalPolicy}\`。`,
       `   - **发现缺陷需返工**：调用 \`submit_acceptance_verdict(sourceTaskId="${sourceTask.id}", contractId="${contract.id}", verdict="changes_requested", summary="...", findings=[{file, line, severity, detail}])\`，系统将自动唤醒源会话返工并在修复后送回下一轮复验（上限 ${contract.maxRounds} 轮）。`,
     ].filter((l, idx, arr) => !(l === '' && arr[idx - 1] === ''));
 
-    const delivery = await this.sendPeerSessionMessage({
-      fromTaskId: sourceTask.id,
-      fromSessionId: sourceSessionId ?? null,
-      targetTaskOrExtId: reviewerTask.id,
-      message: promptLines.join('\n'),
-      attachMyContext: false,
-      kind: 'acceptance_request',
-      contractId: contract.id,
-      correlationId: contract.correlationId,
-      roundNo: nextRound,
-      maxRounds: contract.maxRounds,
-      disposalPolicy: contract.disposalPolicy,
-      contextEnvelope: {
-        sourceTaskId: sourceTask.id,
-        sourceBranch: sourceTask.branchName,
-        sourceWorktreePath: sourceTask.worktreePath,
-        diffAdditions: diff.totalAdditions,
-        diffDeletions: diff.totalDeletions,
-        changedFileCount: changedFiles.length,
-      },
-      actor,
-    });
+    // Commit the round at the queue/host boundary, before any optional
+    // notification or session bookkeeping can fail and trigger a duplicate.
+    let acceptedId: string | undefined;
+    const onAccepted = async (messageId: string) => {
+      const { deliveryError: _previous, ...result } = contract.disposalResultJson;
+      const [receipt] = await db.update(taskHandoffContracts).set({
+        status: 'in_review', currentRound: nextRound, updatedAt: nextVersion(claimed.updatedAt),
+        disposalResultJson: { ...result, deliveryMessageId: messageId },
+      }).where(and(
+        eq(taskHandoffContracts.id, contract.id), eq(taskHandoffContracts.status, 'dispatching'),
+        eq(taskHandoffContracts.currentRound, contract.currentRound),
+        eq(taskHandoffContracts.updatedAt, claimed.updatedAt),
+      )).returning();
+      if (!receipt) throw new Error('Acceptance contract changed during delivery');
+      acceptedId = messageId;
+    };
+
+    let delivery: Record<string, unknown>;
+    try {
+      delivery = await this.sendPeerSessionMessage({
+        onAccepted,
+        fromTaskId: sourceTask.id,
+        fromSessionId: sourceSessionId ?? null,
+        targetTaskOrExtId: reviewerTask.id,
+        message: promptLines.join('\n'),
+        attachMyContext: false,
+        kind: 'acceptance_request',
+        contractId: contract.id,
+        correlationId: contract.correlationId,
+        roundNo: nextRound,
+        maxRounds: contract.maxRounds,
+        disposalPolicy: contract.disposalPolicy,
+        contextEnvelope: {
+          sourceTaskId: sourceTask.id,
+          sourceBranch: sourceTask.branchName,
+          sourceWorktreePath: sourceTask.worktreePath,
+          diffAdditions: diff.totalAdditions,
+          diffDeletions: diff.totalDeletions,
+          changedFileCount: changedFiles.length,
+        },
+        actor,
+      });
+    } catch (err) {
+      if (acceptedId) {
+        delivery = { ok: true, messageId: acceptedId, delivery: 'accepted' };
+      } else {
+        const reason = redactSecrets((err as Error).message || 'Delivery failed').slice(0, 500);
+        await db.update(taskHandoffContracts).set({
+          status: 'delivery_failed', updatedAt: nextVersion(claimed.updatedAt),
+          disposalResultJson: { ...contract.disposalResultJson, deliveryError: reason },
+        }).where(and(eq(taskHandoffContracts.id, contract.id), eq(taskHandoffContracts.status, 'dispatching'),
+          eq(taskHandoffContracts.currentRound, contract.currentRound), eq(taskHandoffContracts.updatedAt, claimed.updatedAt)));
+        this.deps.hub.broadcastToClients(createWSFrame('task.updated', {
+          taskId: sourceTask.id, handoffContractId: contract.id, handoffStatus: 'delivery_failed',
+        }));
+        throw new Error('Acceptance delivery failed: ' + reason);
+      }
+    }
+
+    if (!acceptedId) throw new Error('Missing acceptance delivery receipt');
 
     this.deps.hub.broadcastToClients(
       createWSFrame('task.updated', {
@@ -5728,7 +5966,7 @@ export class McpOrchestrationService {
 
     return {
       ok: true,
-      contract: this.formatContractSummary(updatedContract ?? { ...contract, status: 'in_review', currentRound: nextRound }),
+      contract: this.formatContractSummary(updatedContract ?? claimed),
       reviewerTask: {
         taskId: reviewerTask.id,
         title: reviewerTask.title,
@@ -5760,8 +5998,9 @@ export class McpOrchestrationService {
       .where(
         and(
           eq(taskHandoffContracts.sourceTaskId, info.taskId),
-          eq(taskHandoffContracts.status, 'armed'),
-          eq(taskHandoffContracts.triggerMode, 'on_turn_settle'),
+          inArray(taskHandoffContracts.status, ['armed', 'delivery_failed']),
+          or(eq(taskHandoffContracts.triggerMode, 'on_turn_settle'),
+            eq(taskHandoffContracts.status, 'delivery_failed')),
         ),
       )
       .orderBy(desc(taskHandoffContracts.updatedAt))
@@ -5770,7 +6009,7 @@ export class McpOrchestrationService {
     const contract = armedList[0];
     if (!contract) return;
 
-    const roundSessionKey = `${exactSessionKey}:r${contract.currentRound}`;
+    const roundSessionKey = `${exactSessionKey}:c${contract.id}:r${contract.currentRound}`;
     if (this.settledHandoffKeys.has(roundSessionKey)) return;
     this.settledHandoffKeys.add(roundSessionKey);
 
@@ -6010,7 +6249,7 @@ export class McpOrchestrationService {
       }
 
       // Re-arm contract for automatic re-review once sourceTask finishes fixing and settles its turn!
-      await db
+      const [rearmed] = await db
         .update(taskHandoffContracts)
         .set({
           status: 'armed',
@@ -6019,7 +6258,9 @@ export class McpOrchestrationService {
           findingsJson: opts.findings,
           updatedAt: new Date(),
         })
-        .where(eq(taskHandoffContracts.id, contract.id));
+        .where(and(eq(taskHandoffContracts.id, contract.id), eq(taskHandoffContracts.status, 'in_review'),
+          eq(taskHandoffContracts.currentRound, roundNo))).returning();
+      if (!rearmed) throw new Error('Acceptance verdict already submitted');
 
       const reworkPrompt = [
         `[ACCEPTANCE_CHANGES_REQUESTED contractId=${contract.id} reviewerTaskId=${contract.reviewerTaskId} round=${roundNo}/${contract.maxRounds}]`,
@@ -6118,44 +6359,51 @@ export class McpOrchestrationService {
     if (effectiveDisposal === 'require_human_approval') {
       const approvalId = `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       const latestSes = await this.deps.sessionService.getLatestSession(sourceTask.id);
-      await db.insert(approvals).values({
-        id: approvalId,
-        taskId: sourceTask.id,
-        sessionId: latestSes?.id ?? `mcp_${sourceTask.id}`,
-        hostId: sourceTask.hostId,
-        harness: sourceTask.harness,
-        rpcRequestId: `mcp_disposal_${approvalId}`,
-        category: 'acceptance_disposal',
-        title: `跨会话验收已通过 · 确认提交合并推送部署 (${sourceTask.title})`,
-        commandText: `${commitMessage}${deployCommand ? `\nDeploy: ${deployCommand}` : ''}`,
-        rawInputJson: {
-          source: 'mcp.acceptance_disposal',
-          contractId: contract.id,
-          sourceTaskId: sourceTask.id,
-          reviewerTaskId: contract.reviewerTaskId,
-          disposalAction: 'merge_push_deploy',
-          commitMessage,
-          prTitle: opts.prTitle,
-          prBody: opts.prBody,
-          deployCommand,
-          verdictSummary: opts.summary,
-        },
-        status: 'pending',
+      await db.transaction(async tx => {
+        await tx.insert(approvals).values({
+          id: approvalId,
+          taskId: sourceTask.id,
+          sessionId: latestSes?.id ?? `mcp_${sourceTask.id}`,
+          hostId: sourceTask.hostId,
+          harness: sourceTask.harness,
+          rpcRequestId: `mcp_disposal_${approvalId}`,
+          category: 'acceptance_disposal',
+          title: `跨会话验收已通过 · 确认提交合并推送部署 (${sourceTask.title})`,
+          commandText: `${commitMessage}${deployCommand ? `\nDeploy: ${deployCommand}` : ''}`,
+          rawInputJson: {
+            source: 'mcp.acceptance_disposal',
+            contractId: contract.id,
+            sourceTaskId: sourceTask.id,
+            reviewerTaskId: contract.reviewerTaskId,
+            currentRound: roundNo,
+            sourceBranch: sourceTask.branchName,
+            targetBranch: sourceTask.baseBranch,
+            disposalAction: 'merge_push_deploy',
+            commitMessage,
+            prTitle: opts.prTitle,
+            prBody: opts.prBody,
+            deployCommand,
+            verdictSummary: opts.summary,
+          },
+          status: 'pending',
+        });
+        const [claimed] = await tx
+          .update(taskHandoffContracts)
+          .set({
+            status: 'approved',
+            verdictSummary: opts.summary,
+            findingsJson: opts.findings,
+            pendingApprovalId: approvalId,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(taskHandoffContracts.id, contract.id), eq(taskHandoffContracts.status, 'in_review'),
+            eq(taskHandoffContracts.currentRound, roundNo), isNull(taskHandoffContracts.pendingApprovalId))).returning();
+        if (!claimed) throw new Error('Acceptance approval already decided or pending');
+        await tx
+          .update(tasks)
+          .set({ status: 'waiting_approval', updatedAt: new Date() })
+          .where(eq(tasks.id, sourceTask.id));
       });
-      await db
-        .update(taskHandoffContracts)
-        .set({
-          status: 'approved',
-          verdictSummary: opts.summary,
-          findingsJson: opts.findings,
-          pendingApprovalId: approvalId,
-          updatedAt: new Date(),
-        })
-        .where(eq(taskHandoffContracts.id, contract.id));
-      await db
-        .update(tasks)
-        .set({ status: 'waiting_approval', updatedAt: new Date() })
-        .where(eq(tasks.id, sourceTask.id));
 
       this.deps.hub.broadcastToClients(
         createWSFrame('approval.updated', {
@@ -6457,43 +6705,47 @@ export class McpOrchestrationService {
     const approvalId = `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const latestSes = await this.deps.sessionService.getLatestSession(sourceTask.id);
 
-    await db.insert(approvals).values({
-      id: approvalId,
-      taskId: sourceTask.id,
-      sessionId: reviewerSessionId ?? latestSes?.id ?? `mcp_${sourceTask.id}`,
-      hostId: sourceTask.hostId,
-      harness: sourceTask.harness,
-      rpcRequestId: `mcp_escalate_${approvalId}`,
-      category: 'ask_human',
-      title: `跨会话验收升级人工裁决 (Round ${roundNo}/${contract.maxRounds})`,
-      commandText: summary.slice(0, 4000),
-      rawInputJson: {
-        source: 'mcp.acceptance_escalated',
-        contractId: contract.id,
-        sourceTaskId: sourceTask.id,
-        reviewerTaskId: contract.reviewerTaskId,
-        roundNo,
-        maxRounds: contract.maxRounds,
-        findings,
-      },
-      status: 'pending',
+    await db.transaction(async tx => {
+      await tx.insert(approvals).values({
+        id: approvalId,
+        taskId: sourceTask.id,
+        sessionId: reviewerSessionId ?? latestSes?.id ?? `mcp_${sourceTask.id}`,
+        hostId: sourceTask.hostId,
+        harness: sourceTask.harness,
+        rpcRequestId: `mcp_escalate_${approvalId}`,
+        category: 'ask_human',
+        title: `跨会话验收升级人工裁决 (Round ${roundNo}/${contract.maxRounds})`,
+        commandText: summary.slice(0, 4000),
+        rawInputJson: {
+          source: 'mcp.acceptance_escalated',
+          contractId: contract.id,
+          sourceTaskId: sourceTask.id,
+          reviewerTaskId: contract.reviewerTaskId,
+          roundNo,
+          maxRounds: contract.maxRounds,
+          findings,
+        },
+        status: 'pending',
+      });
+
+      const [claimed] = await tx
+        .update(taskHandoffContracts)
+        .set({
+          status: 'escalated',
+          verdictSummary: summary,
+          findingsJson: findings,
+          pendingApprovalId: approvalId,
+          updatedAt: now,
+        })
+        .where(and(eq(taskHandoffContracts.id, contract.id), eq(taskHandoffContracts.status, 'in_review'),
+          eq(taskHandoffContracts.currentRound, roundNo), isNull(taskHandoffContracts.pendingApprovalId))).returning();
+      if (!claimed) throw new Error('Acceptance escalation already decided or pending');
+
+      await tx
+        .update(tasks)
+        .set({ status: 'waiting_approval', updatedAt: now })
+        .where(eq(tasks.id, sourceTask.id));
     });
-
-    await db
-      .update(taskHandoffContracts)
-      .set({
-        status: 'escalated',
-        verdictSummary: summary,
-        findingsJson: findings,
-        pendingApprovalId: approvalId,
-        updatedAt: now,
-      })
-      .where(eq(taskHandoffContracts.id, contract.id));
-
-    await db
-      .update(tasks)
-      .set({ status: 'waiting_approval', updatedAt: now })
-      .where(eq(tasks.id, sourceTask.id));
 
     await recordAudit(db, {
       actor,
@@ -6575,7 +6827,7 @@ export class McpOrchestrationService {
 
     if (
       contract.status !== 'approved' ||
-      (contract.pendingApprovalId && contract.pendingApprovalId !== info.approval.id)
+      contract.pendingApprovalId !== info.approval.id || contract.sourceTaskId !== info.approval.taskId
     ) {
       if (info.decision === 'allow_once') {
         const staleNote = `契约当前状态为 ${contract.status}，无法执行处置`;
@@ -6729,6 +6981,10 @@ export class McpOrchestrationService {
       ? await db.select().from(taskHandoffContracts).where(eq(taskHandoffContracts.id, contractId)).limit(1)
       : [];
 
+    if (contractId && (!contract || contract.sourceTaskId !== info.approval.taskId ||
+        contract.status !== 'escalated' || contract.pendingApprovalId !== info.approval.id)) {
+      throw new Error('Acceptance escalation is no longer pending');
+    }
     if (contractId && info.decision === 'deny' && !trimmedNote) {
       const now = new Date();
       if (contract && (contract.status === 'escalated' || contract.pendingApprovalId === info.approval.id)) {
@@ -6801,8 +7057,18 @@ export class McpOrchestrationService {
     } else if (hasActivePrimaryTurn && latestPrimary) {
       await db.update(tasks).set({ status: 'running', updatedAt: new Date() }).where(and(eq(tasks.id, targetTask.id), eq(tasks.status, 'waiting_approval')));
       this.deps.hub.broadcastToClients(createWSFrame('task.updated', { taskId: targetTask.id, status: 'running' }));
-      const steered = await this.deps.sessionService.trySteerSystemEventInPlace(targetTask, latestPrimary.id, decisionPrompt).catch(() => false);
-      if (!steered) {
+      const steered = await this.deps.sessionService
+        .trySteerSystemEventInPlace(targetTask, latestPrimary.id, decisionPrompt, {
+          excludeApprovalId: info.approval.id,
+        })
+        .catch(() => false);
+      if (steered) {
+        void this.deps.sessionService
+          .flushSteerableSystemQueueItems(targetTask.id, latestPrimary.id, {
+            excludeApprovalId: info.approval.id,
+          })
+          .catch(() => {});
+      } else {
         await this.deps.sessionService.enqueueMessage(targetTask.id, decisionPrompt, undefined, undefined, { forceQueued: true, systemEvent: true });
       }
     } else {
@@ -6821,7 +7087,7 @@ export class McpOrchestrationService {
           undefined,
           undefined,
           undefined,
-          { fromApprovalDecision: true },
+          { fromApprovalDecision: true, excludeApprovalId: info.approval.id },
         );
       } catch (err) {
         await rollbackPendingApproval();
@@ -6829,7 +7095,7 @@ export class McpOrchestrationService {
       }
     }
 
-    if (contract && (contract.status === 'escalated' || contract.pendingApprovalId === info.approval.id)) {
+    if (contract && (contract.status === 'escalated' && contract.pendingApprovalId === info.approval.id)) {
       const rearmed = contract.status === 'escalated';
       await db
         .update(taskHandoffContracts)

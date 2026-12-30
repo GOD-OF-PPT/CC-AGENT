@@ -73,14 +73,24 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
 
   async function stopHost(): Promise<void> {
     if (hostProc && hostProc.exitCode === null) {
-      hostProc.kill('SIGTERM');
-      await new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 2500);
-        hostProc!.once('exit', () => {
-          clearTimeout(t);
+      const proc = hostProc;
+      const exited = new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 2500);
+        proc.once('exit', () => {
+          clearTimeout(timer);
           resolve();
         });
       });
+      // On Windows SIGTERM kills only the fixture host. The mock CLIs then
+      // retain their worktree current directories and cleanup fails with EBUSY.
+      if (process.platform === 'win32' && proc.pid && proc.exitCode === null) {
+        await execFileAsync('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F']).catch(() => {
+          if (proc.exitCode === null) proc.kill('SIGTERM');
+        });
+      } else {
+        proc.kill('SIGTERM');
+      }
+      await exited;
     }
     hostProc = null;
   }
@@ -207,7 +217,7 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
     await stopHost();
     await server?.close();
     if (tmpDir && fs.existsSync(tmpDir)) {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 16, retryDelay: 120 });
     }
   });
 
@@ -360,6 +370,7 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
 
     const mcpOut = await new Promise<string>((resolve, reject) => {
       const child = spawn(hostBin, ['mcp-stdio', '--config', cfgPath, '--task', parentTaskId], {
+        env: { ...process.env, CC_HOST_TOKEN: '', CC_CLOUD_URL: '', CC_SESSION_ID: '', CC_CWD: '', CC_MCP_READY_FILE: '' },
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = '';
@@ -381,10 +392,11 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
       .map((l) => JSON.parse(l) as { id: number; result?: Record<string, unknown> });
     expect(parsedMcpResponses).toHaveLength(3);
     expect(JSON.stringify(parsedMcpResponses[1].result)).toContain('submit_plan');
+    expect(parsedMcpResponses[2]).not.toHaveProperty('error');
     expect(JSON.stringify(parsedMcpResponses[2].result)).toContain('pending_review');
 
     // 4. Verify parent task entered `plan_review` (7-column Kanban 计划待确认) & user edits + approves plan
-    const planGet = await apiJson<{ plan: { status: string; steps: Array<{ stepNo: number; title: string; role: string; goal: string; dependsOn: number[] }> } }>(
+    const planGet = await apiJson<{ plan: { status: string; updatedAt: string; steps: Array<{ stepNo: number; title: string; role: string; goal: string; dependsOn: number[] }> } }>(
       `/api/tasks/${parentTaskId}/plan`,
     );
     expect(planGet.status).toBe(200);
@@ -393,15 +405,15 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
     const editedSteps = planGet.data.plan.steps.map((s) =>
       s.stepNo === 2 ? { ...s, title: '前端大盘页实现（用户已确认范围）' } : s,
     );
-    const planPut = await apiJson('/api/tasks/' + parentTaskId + '/plan', {
+    const planPut = await apiJson<{ updatedAt: string }>('/api/tasks/' + parentTaskId + '/plan', {
       method: 'PUT',
-      body: { steps: editedSteps },
+      body: { steps: editedSteps, expectedUpdatedAt: planGet.data.plan.updatedAt },
     });
     expect(planPut.status).toBe(200);
 
     const planApprove = await apiJson<{ ok: boolean; dispatchedSubtaskIds: string[] }>(
       `/api/tasks/${parentTaskId}/plan/approve`,
-      { method: 'POST', body: {} },
+      { method: 'POST', body: { expectedUpdatedAt: planPut.data.updatedAt } },
     );
     expect(planApprove.status).toBe(200);
     expect(planApprove.data.dispatchedSubtaskIds.length).toBeGreaterThanOrEqual(1);
@@ -622,7 +634,14 @@ describe('M4 End-to-End Integration: Section 14 Dual Core Scenarios, MCP Stdio, 
     });
     expect(t1.status).toBe(201);
     await waitFor(async () => {
-      const d = await apiJson<{ task: { status: string } }>(`/api/tasks/${t1.data.id}`);
+      const d = await apiJson<{
+        task: { status: string };
+        sessions: Array<{ status: string }>;
+        approvals: Array<{ status: string }>;
+      }>(`/api/tasks/${t1.data.id}`);
+      if (!d.data.approvals.some((a) => a.status === 'pending')) {
+        throw new Error(`Pending RPC missing, task=${d.data.task.status}, sessions=${d.data.sessions.map((s) => s.status)}`);
+      }
       return d.data.task.status === 'waiting_approval' ? true : null;
     }, 15_000);
 

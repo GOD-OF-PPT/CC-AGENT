@@ -316,6 +316,7 @@ describe('PlanApprovalPage: Subscriptions, Model/Effort Pickers, Save & Approved
           model: 'gpt-6.2-sol',
         }),
       ]),
+      NOW_ISO,
     );
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     expect(container.textContent).not.toContain('有未保存修改');
@@ -433,6 +434,7 @@ describe('PlanApprovalPage: Subscriptions, Model/Effort Pickers, Save & Approved
           subtaskId: 't-34d0d4d0',
         }),
       ]),
+      NOW_ISO,
     );
     expect(switchExecSpy).toHaveBeenCalledWith(
       't-34d0d4d0',

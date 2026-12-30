@@ -256,6 +256,7 @@ describe('Host Workspace Auto-Discovery, Project File Preview & External Session
                 os: 'windows',
                 arch: 'amd64',
                 version: '0.1.0',
+                lastSeq: 0,
                 defaultCloneRoot: 'E:/githome',
                 clis: [
                   {

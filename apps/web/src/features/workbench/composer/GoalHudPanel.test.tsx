@@ -141,6 +141,8 @@ describe('GoalHudPanel acceptance-criteria editor', () => {
       autoRotateContext: true,
       contextRotatePercent: 75,
       consecutiveNoProgress: 0,
+      lastVerifyOk: true,
+      lastVerifyOutput: 'stale success',
       history: [],
       createdAt: '2026-12-25T00:00:00.000Z',
       updatedAt: '2026-12-25T00:00:00.000Z',
@@ -163,12 +165,14 @@ describe('GoalHudPanel acceptance-criteria editor', () => {
 
     const pauseBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('暂停'))!;
     expect(pauseBtn).toBeTruthy();
+    expect(container.querySelector('.v3-goal-hud-verify-chip.ok')).toBeNull();
     await act(async () => {
       pauseBtn.click();
     });
     expect(onGoalAction).toHaveBeenCalledWith({ action: 'pause' });
 
     act(() => (container.querySelector('button.v3-goal-hud-toggle') as HTMLButtonElement).click());
+    expect(container.textContent).not.toContain('查看最近验证命令输出');
     const textarea = container.querySelector('textarea.v3-goal-textarea') as HTMLTextAreaElement;
     const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
     act(() => {

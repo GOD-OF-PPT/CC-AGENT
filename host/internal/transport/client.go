@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,12 @@ type Client struct {
 	onCommand       CommandHandler
 	metricsProvider MetricsProvider
 	onConnected     func()
+	processStartID  string
+
+	eventMu          sync.Mutex
+	eventConn        *websocket.Conn
+	sequenceAssigned bool
+	highestSent      int64
 
 	writeMu             sync.Mutex
 	outboundWindowStart time.Time
@@ -86,6 +93,7 @@ func NewClient(opts ClientOptions) *Client {
 		onCommand:       opts.OnCommand,
 		metricsProvider: opts.MetricsProvider,
 		onConnected:     opts.OnConnected,
+		processStartID:  rand.Text(),
 	}
 }
 
@@ -112,19 +120,106 @@ func BuildWSURL(cloudURL string) (string, error) {
 	return u.String(), nil
 }
 
-// SendEvent appends a sequenced event to the ReplayBuffer before sending over WSS
-// so transient disconnects never drop events.
-func (c *Client) SendEvent(sessionID, taskID string, eventType protocol.UnifiedEventType, payload any) (int64, error) {
-	env, err := c.replay.Append(c.cfg.HostID, sessionID, taskID, eventType, payload)
-	if err != nil {
-		return 0, err
-	}
-	frame, err := makeFrame(protocol.WSFrameTypeHostEvent, env, env.Seq)
-	if err != nil {
+// SendEvent retains events through transport failures and waits for a Cloud
+// acknowledgement when the replay buffer is full. The first welcome assigns
+// the final wire sequence to events queued before the connection.
+func (c *Client) SendEvent(ctx context.Context, sessionID, taskID string, eventType protocol.UnifiedEventType, payload any) (int64, error) {
+	for ctx.Err() == nil {
+		c.eventMu.Lock()
+		env, err := c.replay.Append(c.cfg.HostID, sessionID, taskID, eventType, payload)
+		if errors.Is(err, errReplayBufferFull) {
+			space := c.replay.waitForSpace()
+			c.eventMu.Unlock()
+			if space != nil {
+				select {
+				case <-space:
+				case <-ctx.Done():
+				}
+			}
+			continue
+		}
+		if err == nil && c.eventConn != nil {
+			conn := c.eventConn
+			if writeErr := c.writeEvent(conn, env); writeErr != nil {
+				fmt.Printf("[cc-host] host.event seq %d queued for replay after write failure: %s\n", env.Seq, redact.String(writeErr.Error()))
+				c.eventConn = nil
+				_ = conn.Close()
+			}
+		}
+		c.eventMu.Unlock()
 		return env.Seq, err
 	}
-	_ = c.SendFrame(frame)
-	return env.Seq, nil
+	return 0, ctx.Err()
+}
+
+// writeEvent is called with eventMu held. A failed write may have reached the
+// peer, so the next welcome may confirm any sequence we attempted to send.
+func (c *Client) writeEvent(conn *websocket.Conn, env protocol.SequencedEventEnvelope) error {
+	frame, err := makeFrame(protocol.WSFrameTypeHostEvent, env, env.Seq)
+	if err != nil {
+		return err
+	}
+	c.highestSent = max(c.highestSent, env.Seq)
+	return c.writeJSON(conn, frame)
+}
+
+func (c *Client) replayOnWelcome(conn *websocket.Conn, raw json.RawMessage) error {
+	var welcome struct {
+		protocol.CloudWelcomePayload
+		LastAckSeq    *int64 `json:"lastAckSeq"`
+		ReplayFromSeq *int64 `json:"replayFromSeq"`
+	}
+	if json.Unmarshal(raw, &welcome) != nil || welcome.HostID != c.cfg.HostID ||
+		welcome.LastAckSeq == nil || welcome.ReplayFromSeq == nil {
+		return errors.New("invalid cloud.welcome payload")
+	}
+	ack, from := *welcome.LastAckSeq, *welcome.ReplayFromSeq
+	if ack < 0 || ack > maxEventSeq || from != ack+1 {
+		return errors.New("invalid cloud.welcome sequence range")
+	}
+
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
+	if !c.sequenceAssigned {
+		if err := c.replay.rebase(ack); err != nil {
+			return err
+		}
+		c.sequenceAssigned = true
+		c.highestSent = ack
+	} else if ack < c.replay.AckSeq() || ack > c.highestSent {
+		return fmt.Errorf("cloud.welcome acknowledgement %d is outside sent sequence range [%d, %d]", ack, c.replay.AckSeq(), c.highestSent)
+	} else {
+		c.replay.Ack(ack)
+	}
+
+	for _, ev := range c.replay.ReplayFrom(from) {
+		if err := c.writeEvent(conn, ev); err != nil {
+			return fmt.Errorf("replay host.event seq %d: %w", ev.Seq, err)
+		}
+	}
+	c.eventConn = conn
+	return nil
+}
+
+func (c *Client) acceptAck(frame protocol.WSFrame, frameAck json.RawMessage) error {
+	var ack protocol.AckFrame
+	var envelopeAck int64
+	if len(frameAck) > 0 && (json.Unmarshal(frameAck, &envelopeAck) != nil || envelopeAck <= 0) {
+		return errors.New("invalid cloud.ack envelope sequence")
+	}
+	if len(frame.Payload) == 0 {
+		ack.AckSeq = envelopeAck
+	} else if json.Unmarshal(frame.Payload, &ack) != nil || (envelopeAck > 0 && envelopeAck != ack.AckSeq) {
+		return errors.New("invalid cloud.ack payload")
+	}
+
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
+	if ack.AckSeq <= 0 || ack.AckSeq > c.highestSent {
+		return fmt.Errorf("cloud.ack sequence %d is outside sent sequence range [1, %d]", ack.AckSeq, c.highestSent)
+	}
+	c.replay.Ack(ack.AckSeq)
+	return nil
 }
 
 func (c *Client) SendFrame(frame protocol.WSFrame) error {
@@ -302,17 +397,18 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 		return welcomeReceived.Load() && time.Since(connectedAt) >= stableReset
 	}
 
-	c.connMu.Lock()
-	c.conn = conn
-	c.connMu.Unlock()
-
 	defer func() {
+		_ = conn.Close()
+		c.eventMu.Lock()
+		if c.eventConn == conn {
+			c.eventConn = nil
+		}
+		c.eventMu.Unlock()
 		c.connMu.Lock()
 		if c.conn == conn {
 			c.conn = nil
 		}
 		c.connMu.Unlock()
-		_ = conn.Close()
 	}()
 
 	// Configure Ping/Pong keepalive deadlines (Cloudflare 100s idle safe)
@@ -350,6 +446,12 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 	if clis == nil {
 		clis = []protocol.CLIProbeInfo{}
 	}
+	c.eventMu.Lock()
+	var lastSeq int64
+	if c.sequenceAssigned {
+		lastSeq = c.replay.LastSeq()
+	}
+	c.eventMu.Unlock()
 
 	hello := protocol.HostHelloPayload{
 		HostID:           c.cfg.HostID,
@@ -358,7 +460,8 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 		Arch:             runtime.GOARCH,
 		Version:          c.hostVersion,
 		DefaultCloneRoot: c.cfg.DefaultCloneRoot,
-		LastSeq:          c.replay.LastSeq(),
+		ProcessStartId:   c.processStartID,
+		LastSeq:          lastSeq,
 		CLIs:             clis,
 		Capabilities:     c.capabilities,
 	}
@@ -369,6 +472,9 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 	if err := c.writeJSON(conn, helloFrame); err != nil {
 		return false, err
 	}
+	c.connMu.Lock()
+	c.conn = conn
+	c.connMu.Unlock()
 
 	loopCtx, cancelLoop := context.WithCancel(ctx)
 	defer cancelLoop()
@@ -443,8 +549,11 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 
 	// Read frames until error or close
 	for {
-		var frame protocol.WSFrame
-		if err := conn.ReadJSON(&frame); err != nil {
+		var incoming struct {
+			protocol.WSFrame
+			AckSeq json.RawMessage `json:"ackSeq"`
+		}
+		if err := conn.ReadJSON(&incoming); err != nil {
 			var closeErr *websocket.CloseError
 			if errors.As(err, &closeErr) {
 				if closeErr.Code == CloseCodeTokenRevoked {
@@ -463,32 +572,27 @@ func (c *Client) runOnce(ctx context.Context, wsURL string) (bool, error) {
 			return isHealthy(), err
 		}
 		_ = conn.SetReadDeadline(readDeadline())
+		frame := incoming.WSFrame
 
 		switch frame.Type {
 		case protocol.WSFrameTypeCloudWelcome:
+			if welcomeReceived.Load() {
+				return isHealthy(), errors.New("unexpected second cloud.welcome")
+			}
+			if err := c.replayOnWelcome(conn, frame.Payload); err != nil {
+				return false, err
+			}
 			welcomeReceived.Store(true)
-			var welcome protocol.CloudWelcomePayload
-			if len(frame.Payload) > 0 {
-				_ = json.Unmarshal(frame.Payload, &welcome)
-			}
-			c.replay.Ack(welcome.LastAckSeq)
-			c.replay.AdvanceMinSeq(welcome.LastAckSeq)
-			// Replay any unacknowledged events
-			for _, ev := range c.replay.ReplayFrom(welcome.ReplayFromSeq) {
-				if f, err := makeFrame(protocol.WSFrameTypeHostEvent, ev, ev.Seq); err == nil {
-					_ = c.writeJSON(conn, f)
-				}
-			}
 			if c.onConnected != nil {
 				go c.onConnected()
 			}
 
 		case protocol.WSFrameTypeCloudAck:
-			var ack protocol.AckFrame
-			if len(frame.Payload) > 0 && json.Unmarshal(frame.Payload, &ack) == nil && ack.AckSeq > 0 {
-				c.replay.Ack(ack.AckSeq)
-			} else if frame.AckSeq > 0 {
-				c.replay.Ack(frame.AckSeq)
+			if !welcomeReceived.Load() {
+				return false, errors.New("cloud.ack received before cloud.welcome")
+			}
+			if err := c.acceptAck(frame, incoming.AckSeq); err != nil {
+				return isHealthy(), err
 			}
 
 		default:

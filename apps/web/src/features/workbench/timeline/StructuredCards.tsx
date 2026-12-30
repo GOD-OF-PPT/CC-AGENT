@@ -17,7 +17,7 @@ import { ApiError, tasksApi, type ThreadCheckpointItem } from '../../../lib/api'
 import { copyTextToClipboard, isFinePointerDevice } from '../../../lib/mobileTouch';
 import { formatShortcutForOs, useCopyFeedback } from '../../../lib/shortcuts';
 import { formatUiError } from '../../../lib/uiError';
-import type { InteractiveQuestionItem } from './structuredTools';
+import { isSecretQuestion, maskQuestionAnswer, questionIndex, type InteractiveQuestionItem } from './structuredTools';
 import { classifyTimelineError } from './timelineFormat';
 
 export type ApprovalResolutionKind =
@@ -294,69 +294,71 @@ function stripMarkdownLinksPlain(text: string): string {
 }
 
 function parseResolvedNoteToAnswerMap(
-  note?: string | null,
-  questions?: readonly InteractiveQuestionItem[],
+  note: string | null | undefined,
+  questions: readonly InteractiveQuestionItem[],
 ): { summary: string | null; byIndex: Record<number, string> } {
   const byIndex: Record<number, string> = {};
-  if (!note || !note.trim()) return { summary: null, byIndex };
+  if (!note?.trim()) return { summary: null, byIndex };
   const trimmed = note.trim();
-  if (trimmed.startsWith('{')) {
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      const rawSecrets = new Set<string>();
-      if (Array.isArray(obj.answersByIndex)) {
-        for (const entry of obj.answersByIndex) {
-          if (!entry || typeof entry !== 'object') continue;
-          const e = entry as Record<string, unknown>;
-          const idx = typeof e.index === 'number' ? e.index : -1;
-          const ansList = Array.isArray(e.answers)
-            ? e.answers.map((x) => String(x ?? '').trim()).filter(Boolean)
-            : [];
-          if (idx >= 0 && ansList.length > 0) {
-            const isSec = Boolean(e.isSecret || questions?.[idx]?.isSecret);
-            if (isSec) {
-              for (const rawAns of ansList) {
-                if (rawAns && rawAns !== '••••••') rawSecrets.add(rawAns);
-              }
-            }
-            byIndex[idx] = isSec ? '••••••' : ansList.join('、');
-          }
-        }
-      }
-      const answerLines: string[] = [];
-      if (obj.answers && typeof obj.answers === 'object' && !Array.isArray(obj.answers)) {
-        for (const [k, v] of Object.entries(obj.answers as Record<string, unknown>)) {
-          const rawVal = String(v ?? '').trim();
-          const qIdx =
-            questions?.findIndex(
-              (q) => q.question === k || q.id === k || q.header === k,
-            ) ?? -1;
-          const isSec = qIdx >= 0 && Boolean(questions?.[qIdx]?.isSecret);
-          if (isSec && rawVal && rawVal !== '••••••') {
-            rawSecrets.add(rawVal);
-          }
-          const safeVal = isSec ? '••••••' : rawVal;
-          if (qIdx >= 0 && byIndex[qIdx] === undefined && safeVal) {
-            byIndex[qIdx] = safeVal;
-          }
-          answerLines.push(`- ${k}: ${safeVal}`);
-        }
-      }
-      if (typeof obj.summary === 'string' && obj.summary.trim()) {
-        let safeSummary = obj.summary.trim();
-        for (const secret of rawSecrets) {
-          safeSummary = safeSummary.split(secret).join('••••••');
-        }
-        return { summary: safeSummary, byIndex };
-      }
-      if (answerLines.length > 0) {
-        return { summary: answerLines.join('\n'), byIndex };
-      }
-    } catch {
-      // fall through to plain text
+  const sensitive = questions.some((q) => q.isSecret);
+  const fallback = sensitive ? '••••••' : trimmed;
+  if (!trimmed.startsWith('{')) return { summary: fallback, byIndex };
+
+  // Old receipts may contain plaintext alongside a mask in the same summary.
+  // Resolve each answer against the prompt before allowing it into the preview.
+  try {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    function add(index: number, value: unknown, flagged = false) {
+      if (index < 0 || byIndex[index] !== undefined) return;
+      const values = Array.isArray(value) ? value : [value];
+      const text = values.filter((v): v is string => typeof v === 'string' && !!v.trim()).join('、');
+      if (text) byIndex[index] = flagged || questions[index]?.isSecret ? '••••••' : text;
     }
+    if (Array.isArray(obj.answersByIndex)) {
+      obj.answersByIndex.forEach((entry, position) => {
+        if (!entry || typeof entry !== 'object') return;
+        const row = entry as Record<string, unknown>;
+        const id = typeof row.id === 'string' ? row.id.trim() : undefined;
+        const label = typeof row.question === 'string' ? row.question.trim() : undefined;
+        const index = typeof row.index === 'number' ? row.index : id ? undefined : position;
+        const target = questionIndex(questions, id, label, index);
+        if (id && questions[target]?.id !== id) return;
+        add(target, row.answers, isSecretQuestion(row) || (index !== undefined && Boolean(questions[index]?.isSecret)));
+      });
+    }
+    if (obj.answersById && typeof obj.answersById === 'object') {
+      for (const [id, value] of Object.entries(obj.answersById)) {
+        const index = questions.findIndex((q) => q.id === id.trim());
+        if (index >= 0) add(index, value);
+      }
+    }
+    if (obj.answers && typeof obj.answers === 'object') {
+      for (const [key, value] of Object.entries(obj.answers)) {
+        const matches = questions.filter((q) => q.question === key || q.id === key || q.header === key);
+        if (matches.length === 1) add(questions.indexOf(matches[0]!), value);
+      }
+    }
+    const summary = !sensitive && typeof obj.summary === 'string' ? obj.summary.trim() : fallback;
+    return { summary, byIndex };
+  } catch {
+    return { summary: fallback, byIndex };
   }
-  return { summary: trimmed, byIndex };
+}
+
+/** Drop any legacy free-form note before the timeline indexes a sensitive receipt. */
+export function safeQuestionReceipt(
+  note: string | null,
+  questions: readonly InteractiveQuestionItem[],
+): string | null {
+  if (!note || !questions.some(isSecretQuestion)) return note;
+  const { byIndex } = parseResolvedNoteToAnswerMap(note, questions);
+  if (!Object.keys(byIndex).length) return '••••••';
+  const answersByIndex = questions.map((q, index) => ({
+    index,
+    id: q.id,
+    answers: byIndex[index] ? [byIndex[index]] : [],
+  }));
+  return JSON.stringify({ answersByIndex });
 }
 
 export function TodoCard({ todos }: { todos: ToolTodoItem[] }) {
@@ -555,7 +557,7 @@ export function ProposedPlanCard({
 }
 
 export function QuestionCard({
-  questions,
+  questions: rawQuestions,
   interactive,
   variant = 'inline',
   stepped,
@@ -606,6 +608,11 @@ export function QuestionCard({
   onDismiss?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
+  const questions = useMemo(
+    () => rawQuestions.map((q) => isSecretQuestion(q) ? { ...q, isSecret: true } : q),
+    [rawQuestions],
+  );
+  const hasSecret = questions.some((q) => q.isSecret);
   const [internalDraft, setInternalDraft] = useState<QuestionDraftState>(createEmptyQuestionDraft);
   const draft = controlledDraft ?? internalDraft;
   const [localSubmission, setLocalSubmission] = useState<QuestionSubmission>(null);
@@ -756,20 +763,8 @@ export function QuestionCard({
     const mergedByIndex: Record<number, string> = { ...localResolvedByIdx, ...fromNote.byIndex };
     if (resolvedAnswers && resolvedAnswers.length > 0) {
       resolvedAnswers.forEach((ans, aIdx) => {
-        let matchIdx = -1;
-        if (ans.questionItemId) {
-          matchIdx = questions.findIndex((q) => q.id === ans.questionItemId);
-        }
-        if (matchIdx < 0 && ans.question) {
-          matchIdx = questions.findIndex((q) => q.question === ans.question);
-        }
-        if (matchIdx < 0 && aIdx < questions.length) {
-          matchIdx = aIdx;
-        }
-        if (matchIdx >= 0) {
-          const isSec = Boolean(ans.isSecret || questions[matchIdx]?.isSecret);
-          mergedByIndex[matchIdx] = isSec ? '••••••' : ans.answer;
-        }
+        const matchIdx = questionIndex(questions, ans.questionItemId, ans.question, aIdx);
+        if (matchIdx >= 0) mergedByIndex[matchIdx] = maskQuestionAnswer(questions, ans).answer;
       });
     }
     return {
@@ -861,7 +856,9 @@ export function QuestionCard({
             {resolution.isSystemInvalidationOrRemote &&
               resolution.displayNote &&
               Object.keys(answerByIndex).length === 0 && (
-                <div className="v3-approval-receipt-note">备注：{resolution.displayNote}</div>
+                <div className="v3-approval-receipt-note">
+                  备注：{hasSecret ? resolution.questionLabel : resolution.displayNote}
+                </div>
               )}
             {!resolution.isSystemInvalidationOrRemote &&
               resolvedSummary &&
@@ -870,9 +867,7 @@ export function QuestionCard({
                   className="cc-code-block"
                   style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 11.5 }}
                 >
-                  {questions.some((q) => q.isSecret) && !resolvedSummary.includes('••••••')
-                    ? '••••••'
-                    : resolvedSummary}
+                  {resolvedSummary}
                 </pre>
               )}
           </div>
@@ -1009,6 +1004,7 @@ export function QuestionCard({
   async function runAction(action: QuestionAction) {
     if (isLocked() || disabledReason || submitted) return;
     if (action === 'submit' ? !canSubmit || !hasAnyAnswer : !onSkip) return;
+    if (hasSecret) updateDraft((prev) => ({ ...prev, revealedByIdx: {} }));
     const request: PendingQuestionAction = { status: 'pending', action, startedAt: Date.now() };
     if (!replaceSubmission(submission, request)) return;
     cancelAdvance();
@@ -1024,16 +1020,25 @@ export function QuestionCard({
       }
     } catch (err) {
       const conflict = isApprovalConflictOrGoneError(err);
+      // Keep recovery guidance without displaying a diagnostic that can echo the RPC note.
+      const safeError = hasSecret && err instanceof ApiError
+        ? new ApiError(err.status, `HTTP ${err.status}`, undefined, {
+            isTimeout: err.isTimeout || err.status === 504,
+            isNetwork: err.isNetwork,
+          })
+        : undefined;
       replaceSubmission(request, {
         status: 'failed',
         action,
         conflict,
-        message: formatUiError(
-          err,
-          conflict
-            ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
-            : action === 'submit' ? '提交回答失败，请重试' : '跳过提问失败，请重试',
-        ),
+        message: hasSecret && err instanceof ApiError && err.status === 503
+          ? '目标宿主机当前离线，请确认宿主机在线后重试。'
+          : formatUiError(
+            hasSecret ? safeError : err,
+            conflict
+              ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
+              : action === 'submit' ? '提交回答失败，请重试' : '跳过提问失败，请重试',
+          ),
       });
       return;
     }
@@ -1328,7 +1333,7 @@ export function QuestionCard({
                 <div className={isSecret ? 'v3-q-secret-row' : undefined}>
                   <input
                     ref={q.options.length === 0 && qi === activeQ ? freeInputRef : undefined}
-                    type={isSecret && !revealed ? 'password' : 'text'}
+                    type={isSecret && (!revealed || submitting) ? 'password' : 'text'}
                     className="v3-question-other-input"
                     value={customByIdx[qi] ?? ''}
                     disabled={submitting}

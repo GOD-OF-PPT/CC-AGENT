@@ -112,6 +112,7 @@ export interface ClusterDistillationUpdate {
   scope: LearningScope;
   category: LearningCategory;
   slug: string;
+  arcKeys: string[];
   hitCount: number;
   confidenceDelta: number;
   totalWeight: number;
@@ -207,7 +208,9 @@ export function isSystemWakeupOrProbeNoise(raw: string): boolean {
   const unwrapped = unwrapXmlTags(raw ?? '');
   if (!unwrapped) return true;
   return (
+    SYSTEM_WAKE_PREFIX_RE.test(raw) ||
     SYSTEM_WAKE_PREFIX_RE.test(unwrapped) ||
+    ORCHESTRATOR_RELAY_HEADER_RE.test(raw) ||
     ORCHESTRATOR_RELAY_HEADER_RE.test(unwrapped) ||
     PROBE_NOISE_RE.test(unwrapped)
   );
@@ -317,7 +320,7 @@ export function cleanDialogueTurns(rawTurns: ReadonlyArray<RawDialogueTurn>): {
       droppedNoiseCount++;
       continue;
     }
-    if (raw.role === 'user' && !raw.signalTypeOverride && isSystemWakeupOrProbeNoise(unwrapped)) {
+    if (raw.role === 'user' && isSystemWakeupOrProbeNoise(raw.text)) {
       droppedNoiseCount++;
       continue;
     }
@@ -1075,6 +1078,7 @@ export function distillCorrelatedArcs(
     category: LearningCategory;
     slug: string;
     arcs: CorrelatedLearningArc[];
+    arcKeys: Set<string>;
     projects: Set<string>;
     commitShas: Set<string>;
     totalWeight: number;
@@ -1100,12 +1104,15 @@ export function distillCorrelatedArcs(
         category,
         slug,
         arcs: [],
+        arcKeys: new Set(),
         projects: new Set(),
         commitShas: new Set(),
         totalWeight: 0,
       };
       buckets.set(k, b);
     }
+    if (b.arcKeys.has(arc.dedupKey)) return;
+    b.arcKeys.add(arc.dedupKey);
     b.arcs.push(arc);
     b.totalWeight += arc.signalWeight;
     if (arc.projectName) b.projects.add(arc.projectName.toLowerCase());
@@ -1167,6 +1174,7 @@ export function distillCorrelatedArcs(
       scope: b.scope,
       category: b.category,
       slug: b.slug,
+      arcKeys: [...b.arcKeys],
       hitCount,
       confidenceDelta,
       totalWeight: b.totalWeight,

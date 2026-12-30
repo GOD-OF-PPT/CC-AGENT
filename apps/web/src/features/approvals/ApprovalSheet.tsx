@@ -39,6 +39,35 @@ export interface ApprovalItem {
   resolvedAt: string | null;
 }
 
+export function isQuestionApproval(approval: Pick<ApprovalItem, 'category' | 'rawInputJson'>): boolean {
+  return approval.category === 'user_question' || Boolean(extractQuestionsFromApproval(approval.rawInputJson)?.length);
+}
+
+export function acceptanceDisposalCopy(approval: Pick<ApprovalItem, 'category' | 'rawInputJson'>) {
+  if (approval.category !== 'acceptance_disposal') return null;
+  const raw = approval.rawInputJson && typeof approval.rawInputJson === 'object'
+    ? approval.rawInputJson as Record<string, unknown>
+    : {};
+  // Legacy approvals without a disposalAction use merge_push_deploy on the server.
+  const scope = (() => {
+    switch (raw.disposalAction) {
+      case 'report_only': return '登记验收报告并结束任务';
+      case 'commit': return '提交工作区变更';
+      case 'create_pr': return '提交并推送分支以创建 PR';
+      case 'merge': return '合入目标分支';
+      case 'merge_and_push': return '合入并推送目标分支';
+      default: return '合入并推送目标分支，按配置执行部署';
+    }
+  })();
+  return {
+    scope,
+    allow: `批准${scope}`,
+    deny: '驳回处置',
+    denialDestination: '驳回后源任务回到待审查',
+    denialEffect: '驳回将取消本次处置契约，源任务回到待审查，工作区成果保留。附说明会记录在验收契约中。',
+  };
+}
+
 interface ApprovalCardProps {
   approval: ApprovalItem;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
@@ -198,7 +227,7 @@ export function ApprovalCard({
     }
   }
 
-  const hasQuestions = Boolean(questions && questions.length > 0);
+  const hasQuestions = approval.category === 'user_question' || Boolean(questions?.length);
   const shortcutStateRef = useRef({
     busy,
     showNote,
@@ -290,15 +319,22 @@ export function ApprovalCard({
     );
   }
 
+  if (hasQuestions) return <Banner tone="error">暂时无法读取 Agent 提问，请刷新会话后重试。</Banner>;
+
   const showKeycaps = enableKeyboardShortcuts && isFinePointerDevice();
   const cmdOrFile = approval.commandText || approval.filePath;
-  const isOptimizationMergeReview =
-    approval.category === 'optimization_review' || approval.category === 'acceptance_disposal';
+  const disposal = acceptanceDisposalCopy(approval);
+  const isOptimizationMergeReview = approval.category === 'optimization_review';
+  const isRejection = isOptimizationMergeReview || Boolean(disposal);
+  const rejectLabel = disposal?.deny ?? (isOptimizationMergeReview ? '驳回丢弃' : '拒绝');
   const resolution = classifyApprovalResolution({
     status: approval.status,
     decisionNote: approval.decisionNote,
-    category: approval.category,
+    category: disposal ? undefined : approval.category,
   });
+  const approvalLabel = disposal && !resolution.isSystemInvalidationOrRemote
+    ? approval.status === 'pending' ? '待确认处置' : approval.status === 'allowed' ? '已批准处置' : '已驳回处置'
+    : resolution.approvalLabel;
 
   return (
     <article
@@ -311,7 +347,7 @@ export function ApprovalCard({
           <span className="v3-approval-shield">
             <ShieldIcon size={15} />
           </span>
-          <strong className="v3-approval-title">{approval.title}</strong>
+          <strong className="v3-approval-title">{disposal ? '跨会话验收处置' : approval.title}</strong>
           <HarnessBadge kind={approval.harness} />
           {ageInfo && (
             <span
@@ -328,9 +364,16 @@ export function ApprovalCard({
           )}
         </div>
         <Badge tone={resolution.badgeTone}>
-          {resolution.approvalLabel}
+          {approvalLabel}
         </Badge>
       </div>
+
+      {disposal && (
+        <div className="v3-approval-note-display">
+          <div>{disposal.scope}</div>
+          {approval.status === 'pending' && <div>{disposal.denialEffect}</div>}
+        </div>
+      )}
 
       {approval.filePath && (
         <div style={{ marginBottom: 6 }}>
@@ -427,11 +470,11 @@ export function ApprovalCard({
                 variant="danger"
                 size="sm"
                 loading={activeDecision === 'deny'}
-                loadingLabel={isOptimizationMergeReview ? '驳回中…' : '拒绝中…'}
+                loadingLabel={isRejection ? '驳回中…' : '拒绝中…'}
                 disabled={busy}
                 onClick={() => void act('deny')}
               >
-                {isOptimizationMergeReview ? '驳回丢弃' : '拒绝'}
+                {rejectLabel}
               </Button>
               <Button
                 data-approval-note-toggle="true"
@@ -449,12 +492,12 @@ export function ApprovalCard({
                   }
                 }}
               >
-                {showNote ? '收起说明' : isOptimizationMergeReview ? '附说明驳回' : '附说明拒绝'}
+                {showNote ? '收起说明' : isRejection ? '附说明驳回' : '附说明拒绝'}
                 {showKeycaps && !showNote && <span className="v3-kbd">E</span>}
               </Button>
             </div>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              {!isOptimizationMergeReview &&
+              {!isRejection &&
                 !hasQuestions &&
                 Boolean(onAllowAndUpgradeFullAuto) &&
                 canUpgradeToFullAuto && (
@@ -476,11 +519,11 @@ export function ApprovalCard({
                 variant="primary"
                 size="sm"
                 loading={activeDecision === 'allow_once'}
-                loadingLabel={isOptimizationMergeReview ? '合入中…' : '允许中…'}
+                loadingLabel={disposal ? '处置中…' : isOptimizationMergeReview ? '合入中…' : '允许中…'}
                 disabled={busy}
                 onClick={() => void act('allow_once')}
               >
-                {isOptimizationMergeReview ? '批准合入' : '允许本次'}
+                {disposal?.allow ?? (isOptimizationMergeReview ? '批准合入' : '允许本次')}
                 {showKeycaps && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
               </Button>
             </div>
@@ -505,14 +548,14 @@ export function ApprovalCard({
                 <input
                   ref={noteInputRef}
                   className="cc-input"
-                  aria-label={isOptimizationMergeReview ? '驳回原因' : '拒绝原因'}
+                  aria-label={isRejection ? '驳回原因' : '拒绝原因'}
                   value={note}
                   onChange={(e) => {
                     setNote(e.target.value);
                     if (emptyNoteHint && e.target.value.trim()) setEmptyNoteHint(false);
                   }}
                   placeholder={
-                    isOptimizationMergeReview
+                    disposal ? '输入驳回原因（将记录在本次验收契约中）…' : isOptimizationMergeReview
                       ? '输入驳回原因（将记录到黑名单并反哺自进化记忆）…'
                       : isFinePointerDevice()
                         ? `输入拒绝原因，将作为指令反馈给 Agent（${formatShortcutForOs('⌘⏎')} 发送）…`
@@ -540,14 +583,12 @@ export function ApprovalCard({
                   disabled={busy || !note.trim()}
                   onClick={() => void act('deny_with_note')}
                 >
-                  {isOptimizationMergeReview ? '发送驳回' : '发送拒绝'}
+                  {isRejection ? '发送驳回' : '发送拒绝'}
                 </Button>
               </div>
               {emptyNoteHint && (
                 <FieldHint tone="warn">
-                  {isOptimizationMergeReview
-                    ? '请先填写驳回原因，或直接点击「驳回丢弃」'
-                    : '请先填写拒绝原因，或直接点击「拒绝」'}
+                  {`请先填写${isRejection ? '驳回' : '拒绝'}原因，或直接点击「${rejectLabel}」`}
                 </FieldHint>
               )}
             </>
@@ -647,12 +688,13 @@ export function ApprovalSheet({
       >
         <div className="v3-approval-sheet-head">
           <strong style={{ color: 'var(--ink)', fontSize: 14.5 }}>
-            {approval.category === 'user_question'
+            {isQuestionApproval(approval)
               ? '回答 Agent 提问'
-              : approval.category === 'optimization_review' ||
-                  approval.category === 'acceptance_disposal'
-                ? '确认自优化合入提案'
-                : '确认高危操作'}
+              : approval.category === 'acceptance_disposal'
+                ? '确认验收处置'
+                : approval.category === 'optimization_review'
+                  ? '确认自优化合入提案'
+                  : '确认高危操作'}
           </strong>
           <button
             type="button"

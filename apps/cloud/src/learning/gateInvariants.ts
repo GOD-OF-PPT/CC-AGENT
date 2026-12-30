@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { neutralizeEmbeddedSlashCommands, redactLearningSecrets } from './persona.js';
 
 export interface GateDiffFile {
@@ -6,6 +7,23 @@ export interface GateDiffFile {
   additions?: number;
   deletions?: number;
   patch: string;
+}
+
+export function snapshotDiffHashes(files: readonly GateDiffFile[]): Record<string, string> {
+  return Object.fromEntries(files.map((file) => [
+    file.path,
+    crypto.createHash('sha256').update(file.patch).digest('hex').slice(0, 16),
+  ]));
+}
+
+// A path restored to HEAD disappears from the diff. Compare the union so that
+// removals are subject to exactly the same gate as additions and content edits.
+export function changedDiffPaths(
+  before: Readonly<Record<string, string>>,
+  after: Readonly<Record<string, string>>,
+): string[] {
+  const paths = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...paths].filter((path) => before[path] !== after[path]);
 }
 
 export interface GateCoChangePair {

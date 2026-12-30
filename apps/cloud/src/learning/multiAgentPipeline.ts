@@ -417,10 +417,15 @@ export function repairUnescapedJsonQuotes(input: string): string {
 }
 
 function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>): boolean {
+  const validVerdict =
+    typeof obj.verdict === 'string' && /^(PASS|REWORK)$/i.test(obj.verdict.trim());
+  const stringList = (value: unknown) =>
+    Array.isArray(value) && value.every((entry) => typeof entry === 'string');
   switch (tagName.toUpperCase()) {
     case 'SCAN_REPORT_JSON':
       return (
         typeof obj.verdict === 'string' &&
+        /^(HEALTHY_NOOP|NEEDS_OPTIMIZATION|NEEDS_ARCH_CONSOLIDATION)$/i.test(obj.verdict.trim()) &&
         (Array.isArray(obj.findings) || typeof obj.healthScore === 'number')
       );
     case 'PLAN_SPEC_JSON':
@@ -437,11 +442,20 @@ function matchesTaggedObjectSchema(tagName: string, obj: Record<string, unknown>
     case 'IMPLEMENT_REPORT_JSON':
       return Array.isArray(obj.touchedFiles);
     case 'REVIEW_VERDICT_JSON':
-      return typeof obj.verdict === 'string' && ('scopeOk' in obj || 'antiBandAidOk' in obj);
+      return (
+        validVerdict &&
+        typeof obj.scopeOk === 'boolean' &&
+        typeof obj.antiBandAidOk === 'boolean' &&
+        (obj.hasDeterministicBlocker === undefined || typeof obj.hasDeterministicBlocker === 'boolean') &&
+        (obj.issues === undefined || stringList(obj.issues))
+      );
     case 'TEST_VERDICT_JSON':
       return (
-        typeof obj.verdict === 'string' &&
-        (Array.isArray(obj.executedCommands) || Array.isArray(obj.addedTests))
+        validVerdict &&
+        (stringList(obj.executedCommands) || stringList(obj.addedTests)) &&
+        (obj.executedCommands === undefined || stringList(obj.executedCommands)) &&
+        (obj.addedTests === undefined || stringList(obj.addedTests)) &&
+        (obj.issues === undefined || stringList(obj.issues))
       );
     case 'EVOLVER_FEEDBACK_JSON':
       return typeof obj.nodeHealthScore === 'number';
@@ -498,10 +512,7 @@ export function repairUnclosedTrailingDelimiters(input: string): string | null {
   return stripTrailingCommasOutsideStrings(`${trimmed}${suffix}`);
 }
 
-function parseJsonObjectBodyWithMeta(rawBody: string): {
-  parsed: Record<string, unknown>;
-  repairedTrailing: boolean;
-} | null {
+function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
   let body = rawBody.trim();
   body = body.replace(/^```(?:[a-z0-9_-]+)?\s*/i, '').replace(/\s*```$/i, '').trim();
   const tryParse = (candidate: string): Record<string, unknown> | null => {
@@ -515,59 +526,47 @@ function parseJsonObjectBodyWithMeta(rawBody: string): {
     }
   };
   const direct = tryParse(body);
-  if (direct) return { parsed: direct, repairedTrailing: false };
+  if (direct) return direct;
   const firstBrace = body.indexOf('{');
   const lastBrace = body.lastIndexOf('}');
   const slice =
     firstBrace >= 0 && lastBrace > firstBrace ? body.slice(firstBrace, lastBrace + 1) : body;
   const sliced = tryParse(slice);
-  if (sliced) return { parsed: sliced, repairedTrailing: false };
+  if (sliced) return sliced;
   // Resilient fallback 1: repair unescaped interior ASCII quotes inside Chinese/English prose and trailing commas
   const repairedSlice = repairUnescapedJsonQuotes(slice);
   const repairedParsed = tryParse(repairedSlice);
-  if (repairedParsed) return { parsed: repairedParsed, repairedTrailing: false };
+  if (repairedParsed) return repairedParsed;
   // Resilient fallback 2: repair 1–2 missing outer closing braces/brackets from firstBrace to EOF
   if (firstBrace >= 0) {
     const tailFromFirst = repairUnescapedJsonQuotes(body.slice(firstBrace));
     const closed = repairUnclosedTrailingDelimiters(tailFromFirst);
     if (closed) {
       const closedParsed = tryParse(closed);
-      if (closedParsed) return { parsed: closedParsed, repairedTrailing: true };
+      if (closedParsed) return closedParsed;
     }
   }
   return null;
 }
 
-function parseJsonObjectBody(rawBody: string): Record<string, unknown> | null {
-  return parseJsonObjectBodyWithMeta(rawBody)?.parsed ?? null;
-}
-
 function extractTaggedJsonObject(raw: string, tagName: string): Record<string, unknown> | null {
   if (!raw) return null;
   // 1. XML tags (closed or unclosed at EOF), markdown fenced ```TAG_NAME ... ```, or label + ```json
-  const candidatePatterns: Array<{ re: RegExp; requireSchema: boolean }> = [
-    { re: new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'), requireSchema: false },
-    { re: new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'), requireSchema: false },
-    { re: new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'), requireSchema: true },
-    {
-      re: new RegExp(
-        `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
-        'i',
-      ),
-      requireSchema: false,
-    },
+  const candidatePatterns = [
+    new RegExp(`<${tagName}>([\\s\\S]*?)<\\/${tagName}>`, 'i'),
+    new RegExp('```' + tagName + '\\b[^\\n]*\\n([\\s\\S]*?)(?:```|$)', 'i'),
+    new RegExp(`<${tagName}>([\\s\\S]*)$`, 'i'),
+    new RegExp(
+      `(?:^|\\n)[^\\n]*\\b${tagName}\\b[^\\n]*\\n+\`\`\`(?:json)?\\s*\\n([\\s\\S]*?)(?:\`\`\`|$)`,
+      'i',
+    ),
   ];
-  for (const { re, requireSchema } of candidatePatterns) {
+  for (const re of candidatePatterns) {
     const match = raw.match(re);
-    if (!match?.[1]) continue;
-    const res = parseJsonObjectBodyWithMeta(match[1]);
-    if (!res) continue;
-    // Any trailing-delimiter repair or unclosed-EOF match MUST pass schema validation
-    // so truncated streams can never fabricate false PASS / HEALTHY_NOOP / empty planSpec!
-    if ((requireSchema || res.repairedTrailing) && !matchesTaggedObjectSchema(tagName, res.parsed)) {
-      continue;
-    }
-    return res.parsed;
+    if (!match) continue;
+    const parsed = parseJsonObjectBody(match[1] ?? '');
+    // An explicit invalid artifact must not be replaced by an unrelated fenced example.
+    return parsed && matchesTaggedObjectSchema(tagName, parsed) ? parsed : null;
   }
 
   // 2. Schema-keyed trailing ```json ... ``` fallback (only accepts objects matching tagName's schema)
@@ -1694,16 +1693,13 @@ export function parseDeferredFindingsList(
 export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact | null {
   const obj = extractTaggedJsonObject(raw, 'REVIEW_VERDICT_JSON');
   if (!obj) return null;
-  const rawVerdict = String(obj.verdict ?? '').trim().toUpperCase();
+  const rawVerdict = String(obj.verdict).trim().toUpperCase();
+  if (rawVerdict !== 'PASS' && rawVerdict !== 'REWORK') return null;
   const issues = cleanStringList(obj.issues, 10, 320);
   const coreLoopCompleteOk =
     typeof obj.coreLoopCompleteOk === 'boolean' ? obj.coreLoopCompleteOk : undefined;
   const verdict: 'PASS' | 'REWORK' =
-    rawVerdict === 'REWORK' ||
-    coreLoopCompleteOk === false ||
-    (rawVerdict !== 'PASS' && issues.length > 0)
-      ? 'REWORK'
-      : 'PASS';
+    rawVerdict === 'REWORK' || coreLoopCompleteOk === false ? 'REWORK' : 'PASS';
   const hasDeterministicBlocker =
     typeof obj.hasDeterministicBlocker === 'boolean'
       ? obj.hasDeterministicBlocker
@@ -1737,10 +1733,9 @@ export function parseReviewVerdictFromText(raw: string): ReviewVerdictArtifact |
 export function parseTestVerdictFromText(raw: string): TestVerdictArtifact | null {
   const obj = extractTaggedJsonObject(raw, 'TEST_VERDICT_JSON');
   if (!obj) return null;
-  const rawVerdict = String(obj.verdict ?? '').trim().toUpperCase();
+  const verdict = String(obj.verdict).trim().toUpperCase();
+  if (verdict !== 'PASS' && verdict !== 'REWORK') return null;
   const issues = cleanStringList(obj.issues, 10, 320);
-  const verdict: 'PASS' | 'REWORK' =
-    rawVerdict === 'REWORK' || (rawVerdict !== 'PASS' && issues.length > 0) ? 'REWORK' : 'PASS';
   const deferredFindings = parseDeferredFindingsList(obj.deferredFindings, 4);
   return {
     verdict,

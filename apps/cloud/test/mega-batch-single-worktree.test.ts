@@ -477,7 +477,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { mergedHead: `sha_mega_${wtCount}` } },
+                  { ok: true, data: { mergedHead: `sha_mega_${wtCount}`, cleaned: true } },
                   { id: frame.id },
                 ),
               ),
@@ -1368,7 +1368,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             if (p.action === 'discard') discardedWorktreeCount++;
             ws.send(
               JSON.stringify(
-                createWSFrame('git.response', { ok: true, data: { ok: true } }, { id: f.id }),
+                createWSFrame('git.response', { ok: true, data: { ok: true, cleaned: true } }, { id: f.id }),
               ),
             );
             return;
@@ -1611,7 +1611,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
   it('preserves completed Mega-Batch worktree as review_ready (zero discard) when Gate 4 hits a Host RPC INFRA_ERROR', async () => {
     const server = await startCloudServer({
       port: 0,
-      dbUrl: 'pglite://memory',
+      databaseUrl: 'pglite://memory',
       bootstrapToken: 'mega-g4-infra-bootstrap',
       enableAutoResidentBootstrap: false,
     });
@@ -1785,7 +1785,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             if (p.action === 'discard') discardedWorktreeCount++;
             ws.send(
               JSON.stringify(
-                createWSFrame('git.response', { ok: true, data: { ok: true } }, { id: f.id }),
+                createWSFrame('git.response', { ok: true, data: { ok: true, cleaned: true } }, { id: f.id }),
               ),
             );
             return;

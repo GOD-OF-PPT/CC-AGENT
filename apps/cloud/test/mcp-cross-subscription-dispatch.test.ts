@@ -755,9 +755,15 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     }>('tools/call', {
       name: 'submit_plan', arguments: { steps, requireApproval: false },
     }, parent);
-    expect(approved.error).toBeUndefined();
-    expect(approved.result?.structuredContent.status).toBe('approved');
-    const dispatched = approved.result!.structuredContent.dispatchedSubtaskIds;
+    expect(approved.error?.message).toContain('PLAN_CONFLICT');
+    const consent = await apiJson<{ status: string; dispatchedSubtaskIds: string[] }>(
+      `/api/tasks/${parent}/plan/approve`, {
+        method: 'POST', body: { expectedUpdatedAt: pendingRow!.updatedAt.toISOString() },
+      },
+    );
+    expect(consent.status).toBe(200);
+    expect(consent.data.status).toBe('approved');
+    const dispatched = consent.data.dispatchedSubtaskIds;
     expect(dispatched).toHaveLength(2);
     await waitFor(async () => dispatched.every((id) => startedSessions.some((s) => s.taskId === id)));
     const nativeStart = startedSessions.find((s) => s.taskId === dispatched[0]);

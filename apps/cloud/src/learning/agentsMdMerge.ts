@@ -17,7 +17,7 @@ export function isFullAgentsMdDocument(content: string): boolean {
   if (!trimmed) return false;
   return (
     /^<coding_guidelines>/i.test(trimmed) ||
-    /^<!--/.test(trimmed) ||
+    /^<!-- Auto-bootstrapped by CC-AGENT Personal Assistant -->\s*#\s/i.test(trimmed) ||
     /^---\r?\n/.test(trimmed) ||
     /^#\s/.test(trimmed)
   );
@@ -73,6 +73,7 @@ export function mergeLearningFragmentIntoAgentsMd(
 /** Host `ReadFile` surfaces a missing file as an `os.Stat` error; everything else must abort the write. */
 export function isFileNotFoundError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (/denied|permission|forbidden|timed?\s*out|EACCES|EPERM|unavailable|offline/i.test(msg)) return false;
   return /no such file or directory|cannot find the (?:file|path)|file does not exist|ENOENT/i.test(msg);
 }
 

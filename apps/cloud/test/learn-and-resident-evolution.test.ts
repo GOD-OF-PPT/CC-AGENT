@@ -374,6 +374,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                 os: 'darwin',
                 arch: 'arm64',
                 version: '0.4.23',
+                lastSeq: 0,
                 capabilities: [
                   'skills.catalog',
                   'learning.write',
@@ -1135,7 +1136,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: residentTaskId,
             sessionId: latestSes!.id,
-            seq: 9001,
+            seq: 1,
             eventType: 'status',
             payload: { status: 'ready', harness: latestSes!.harness, model: latestSes!.model },
           }),
@@ -1147,7 +1148,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: residentTaskId,
             sessionId: latestSes!.id,
-            seq: 9002,
+            seq: 2,
             eventType: 'message',
             payload: { role: 'assistant', text: '巡检完成，已修复 GoalHudPanel 缺陷。' },
           }),
@@ -1159,7 +1160,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: residentTaskId,
             sessionId: latestSes!.id,
-            seq: 9003,
+            seq: 3,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1579,7 +1580,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: runRes.data.run.candidateTaskId,
             sessionId: runRes.data.run.sessionId,
-            seq: 9501,
+            seq: 4,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1609,7 +1610,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: failRunRes.data.run.candidateTaskId,
             sessionId: failRunRes.data.run.sessionId,
-            seq: 9601,
+            seq: 5,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1760,7 +1761,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: activeReviewRun!.candidateTaskId,
             sessionId: activeReviewRun!.sessionId,
-            seq: 9701,
+            seq: 6,
             eventType: 'message',
             payload: { role: 'assistant', text: '修复了 review_card 人工确认闭环并补齐单测' },
           }),
@@ -1772,7 +1773,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: activeReviewRun!.candidateTaskId,
             sessionId: activeReviewRun!.sessionId,
-            seq: 9702,
+            seq: 7,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1858,7 +1859,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: rejectRunStart.data.run.candidateTaskId,
             sessionId: rejectRunStart.data.run.sessionId,
-            seq: 9801,
+            seq: 8,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1939,7 +1940,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9901,
+            seq: 9,
             eventType: 'message',
             payload: { role: 'assistant', text: '正在等待旧的中间进度…' },
           }),
@@ -1951,7 +1952,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9902,
+            seq: 10,
             eventType: 'tool_call',
             payload: { toolName: 'run_command', command: 'pnpm typecheck' },
           }),
@@ -1963,7 +1964,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9903,
+            seq: 11,
             eventType: 'message',
             payload: { role: 'assistant', text: '最终收口摘要：全部门禁已通过' },
           }),
@@ -1975,7 +1976,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9904,
+            seq: 12,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -2037,6 +2038,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                   os: 'windows',
                   arch: 'amd64',
                   version: '0.4.29',
+                  lastSeq: 0,
                   capabilities: [
                     'skills.catalog',
                     'learning.write',
@@ -2319,7 +2321,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
               hostId,
               taskId: diffErrRunStart.data.run.candidateTaskId,
               sessionId: diffErrRunStart.data.run.sessionId,
-              seq: 9951,
+              seq: 13,
               eventType: 'status',
               payload: { status: 'idle', turn: 'completed' },
             }),
@@ -2346,18 +2348,59 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             .filter((a) => a.branchName === diffErrRunStart.data.run.branchName),
         ).toHaveLength(0);
 
+        // Unverified infraError diff MUST reject manual merge (4-Gate integrity), while allowing discard.
+        const blockedInfraMerge = await apiJson<{ error?: string }>(
+          `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+          { method: 'POST', body: { action: 'merge' } },
+        );
+        expect(blockedInfraMerge.status).toBe(400);
+        expect(blockedInfraMerge.data.error).toContain('沙箱 Diff 尚未核验');
+
+        const discardInfraHeld = await apiJson<{ run?: { status: string } }>(
+          `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+          { method: 'POST', body: { action: 'discard' } },
+        );
+        expect(discardInfraHeld.status).toBe(200);
+        expect(discardInfraHeld.data.run?.status).toBe('discarded');
+
+        // Single-flight merge lock on a Gate-verified `review_ready` run: concurrent merges return [200, 400].
         mockDiffError = null;
+        await apiJson(`/api/learnings/projects/${secondProjectId}/optimizer`, {
+          method: 'POST',
+          body: { disposalPolicy: 'review_card' },
+        });
+        const lockRunStart = await apiJson<{
+          run: { id: string; candidateTaskId: string; sessionId: string; branchName: string };
+        }>(`/api/learnings/projects/${secondProjectId}/optimize-run`, { method: 'POST', body: {} });
+        expect(lockRunStart.status).toBe(201);
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId: lockRunStart.data.run.candidateTaskId,
+              sessionId: lockRunStart.data.run.sessionId,
+              seq: 14,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+        const lockReady = await waitForOptRunStatus(secondProjectId, lockRunStart.data.run.id, [
+          'review_ready', 'auto_merged', 'gate_failed',
+        ]);
+        expect(lockReady.data.runs.find((r) => r.id === lockRunStart.data.run.id)?.status).toBe('review_ready');
+
         mockFinishDelayMs = 120;
         const mergeCountBefore = finishedWorktreeActions.filter(
-          (a) => a.action === 'merge' && a.branchName === diffErrRunStart.data.run.branchName,
+          (a) => a.action === 'merge' && a.branchName === lockRunStart.data.run.branchName,
         ).length;
         const [mergeA, mergeB] = await Promise.all([
           apiJson<{ run?: { status: string }; error?: string }>(
-            `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+            `/api/learnings/optimization-runs/${lockRunStart.data.run.id}/dispose`,
             { method: 'POST', body: { action: 'merge' } },
           ),
           apiJson<{ run?: { status: string }; error?: string }>(
-            `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+            `/api/learnings/optimization-runs/${lockRunStart.data.run.id}/dispose`,
             { method: 'POST', body: { action: 'merge' } },
           ),
         ]);
@@ -2366,9 +2409,13 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         expect(mergeA.status === 400 ? mergeA.data.error : mergeB.data.error).toContain('正在处理中');
         expect(
           finishedWorktreeActions.filter(
-            (a) => a.action === 'merge' && a.branchName === diffErrRunStart.data.run.branchName,
+            (a) => a.action === 'merge' && a.branchName === lockRunStart.data.run.branchName,
           ).length - mergeCountBefore,
         ).toBe(1);
+        await apiJson(`/api/learnings/projects/${secondProjectId}/optimizer`, {
+          method: 'POST',
+          body: { disposalPolicy: 'auto_merge_low_risk' },
+        });
 
         const discardsBeforeLaunchFail = finishedWorktreeActions.filter((a) => a.action === 'discard').length;
         mockSessionStartError = 'simulated CLI launch crash after worktree creation';

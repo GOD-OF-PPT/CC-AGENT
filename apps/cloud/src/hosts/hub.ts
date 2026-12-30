@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type http from 'node:http';
 import type { Duplex } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import {
   createWSFrame,
   type AckFrame,
@@ -15,17 +16,29 @@ import {
   type SequencedEventEnvelope,
   type WSFrame,
 } from '@cc-agent/protocol';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { WebSocket, WebSocketServer } from 'ws';
+import { recordAudit } from '../audit/service.js';
 import { resolveSessionFromToken, sha256Hex } from '../auth/session.js';
 import { isExhaustedRateLimitEventPayload } from '../context/ledger.js';
 import type { AppDb } from '../db/index.js';
-import { hostEvents, hosts } from '../db/schema.js';
+import { auditLogs, hostEvents, hosts } from '../db/schema.js';
 import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import { projectEventPayloadForWire } from '../sessions/wireProjection.js';
 
 export const CLOSE_CODE_TOKEN_REVOKED = 4001;
 export const CLOSE_CODE_HOST_STOPPED = 4002;
+
+// Keep lastAckSeq + 1 representable, including at the end of the sequence space.
+const MAX_HOST_EVENT_SEQ = Number.MAX_SAFE_INTEGER - 1;
+const MAX_PENDING_HOST_EVENTS = 4096;
+const PROCESS_START_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const HOST_PROCESS_STARTED = 'host.process_started';
+
+function isHostSequence(value: unknown, min: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) &&
+    value >= min && value <= MAX_HOST_EVENT_SEQ;
+}
 
 export interface ClientConnection {
   id: string;
@@ -63,6 +76,11 @@ interface PendingRpc {
   resolve: (frame: WSFrame) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+interface HostEventFrame {
+  frame: WSFrame;
+  env: SequencedEventEnvelope;
 }
 
 function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -115,7 +133,8 @@ export class HostHub {
   private readonly hostNames = new Map<string, string>();
   private readonly hostCapabilities = new Map<string, Set<string>>();
   private readonly hostLastAliveAt = new Map<string, number>();
-  private readonly hostLastAckSeq = new Map<string, number>();
+  private readonly welcomedHostSockets = new WeakSet<WebSocket>();
+  private readonly pendingHostEvents = new WeakMap<WebSocket, Map<number, HostEventFrame>>();
   private readonly hostStatusChains = new Map<string, Promise<void>>();
   private readonly hostEventChains = new Map<string, Promise<void>>();
   private readonly clients = new Map<string, ClientConnection>();
@@ -145,19 +164,22 @@ export class HostHub {
     this.pingTimer.unref?.();
   }
 
-  private enqueueHostDbWrite(hostId: string, fn: () => Promise<void>): Promise<void> {
+  private enqueueHostDbWrite<T>(hostId: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.hostStatusChains.get(hostId) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(fn)
-      .catch(() => {});
+    const write = prev.then(fn);
+    const next = write.then(() => {}, (err) => {
+      // PostgreSQL error details may contain entire rows, including token hashes.
+      const code = (err as { code?: unknown } | null)?.code;
+      const state = typeof code === 'string' && /^[A-Z0-9]{5}$/.test(code) ? ` (SQLSTATE ${code})` : '';
+      console.error(`[cc-cloud] host DB write failed for ${hostId}${state}`);
+    });
     this.hostStatusChains.set(hostId, next);
     void next.finally(() => {
       if (this.hostStatusChains.get(hostId) === next) {
         this.hostStatusChains.delete(hostId);
       }
     });
-    return next;
+    return write;
   }
 
   private enqueueHostEvent(hostId: string, fn: () => Promise<void>): Promise<void> {
@@ -542,7 +564,6 @@ export class HostHub {
     this.hostSockets.clear();
     this.hostCapabilities.clear();
     this.hostLastAliveAt.clear();
-    this.hostLastAckSeq.clear();
     for (const c of this.clients.values()) {
       try {
         c.ws.close(1001, 'server_shutdown');
@@ -696,12 +717,14 @@ export class HostHub {
   }
 
   private async handleHostMessage(hostId: string, ws: WebSocket, raw: string): Promise<void> {
+    if (!this.isCurrentHostSocket(hostId, ws)) return;
     let frame: WSFrame;
     try {
       frame = sanitizePgValue(JSON.parse(raw) as WSFrame);
     } catch {
       return;
     }
+    if (!frame || typeof frame !== 'object') return;
 
     // Correlated RPC responses
     if (
@@ -719,6 +742,7 @@ export class HostHub {
       const pending = this.pendingRpcs.get(frame.id);
       if (pending && pending.hostId === hostId) {
         this.pendingRpcs.delete(frame.id);
+        clearTimeout(pending.timer);
         pending.resolve(frame);
         return;
       }
@@ -726,102 +750,7 @@ export class HostHub {
 
     switch (frame.type) {
       case 'host.hello': {
-        const payload = (frame.payload ?? {}) as Partial<HostHelloPayload>;
-        const [existing] = await this.db.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
-        if (!existing || existing.revokedAt) {
-          ws.close(CLOSE_CODE_TOKEN_REVOKED, 'token_revoked');
-          return;
-        }
-
-        const caps = Array.isArray(payload.capabilities)
-          ? payload.capabilities.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-          : [];
-        if (!this.isCurrentHostSocket(hostId, ws)) {
-          return;
-        }
-        this.hostCapabilities.set(hostId, new Set(caps));
-        const resolvedName = payload.name || existing.name;
-        this.hostNames.set(hostId, resolvedName);
-
-        let persistedLastAckSeq = Number(existing.lastAckSeq ?? 0);
-        const now = new Date();
-        await this.enqueueHostDbWrite(hostId, async () => {
-          if (!this.isCurrentHostSocket(hostId, ws)) return;
-          const [latestHost] = await this.db
-            .select({ lastAckSeq: hosts.lastAckSeq })
-            .from(hosts)
-            .where(eq(hosts.id, hostId))
-            .limit(1);
-          if (latestHost) {
-            persistedLastAckSeq = Math.max(
-              persistedLastAckSeq,
-              Number(latestHost.lastAckSeq ?? 0),
-            );
-          }
-          await this.db
-            .update(hosts)
-            .set({
-              name: resolvedName,
-              os: payload.os || existing.os,
-              arch: payload.arch || existing.arch,
-              version: payload.version || existing.version,
-              clisJson: Array.isArray(payload.clis) ? payload.clis : existing.clisJson,
-              cloneRoot: existing.cloneRoot || payload.defaultCloneRoot || null,
-              online: true,
-              stoppedAt: null,
-              lastSeenAt: now,
-            })
-            .where(eq(hosts.id, hostId));
-        });
-
-        if (!this.isCurrentHostSocket(hostId, ws)) {
-          return;
-        }
-
-        const lastAckSeq = Math.max(
-          this.hostLastAckSeq.get(hostId) ?? 0,
-          persistedLastAckSeq,
-        );
-        this.hostLastAckSeq.set(hostId, lastAckSeq);
-        const reportedLastSeq = Number(payload.lastSeq ?? 0);
-        // A fresh cc-host OS process starts its ReplayBuffer at seq=0 and may buffer
-        // `host_started` as seq=1 before sending `host.hello`, whereas a reconnecting
-        // same process calls AdvanceMinSeq(welcome.LastAckSeq) so reportedLastSeq >= lastAckSeq.
-        const processRestarted =
-          lastAckSeq > 0 &&
-          (reportedLastSeq === 0 || (Number.isFinite(reportedLastSeq) && reportedLastSeq < lastAckSeq));
-        const welcome: CloudWelcomePayload = {
-          hostId,
-          lastAckSeq,
-          replayFromSeq: lastAckSeq + 1,
-          serverTime: now.toISOString(),
-        };
-        if (ws.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        try {
-          ws.send(JSON.stringify(createWSFrame('cloud.welcome', welcome)));
-        } catch {
-          return;
-        }
-
-        this.broadcastToClients(
-          createWSFrame<HostStatusEvent>('host.status', {
-            hostId,
-            name: resolvedName,
-            online: true,
-            lastSeenAt: now.toISOString(),
-            stoppedAt: '',
-            version: payload.version || existing.version,
-            capabilities: caps,
-            clis: Array.isArray(payload.clis) ? payload.clis : undefined,
-          }),
-        );
-
-        // Notify listeners (e.g., offline queue auto-dispatch, zombie session reconciliation)
-        for (const listener of this.hostOnlineListeners) {
-          void Promise.resolve(listener(hostId, { processRestarted })).catch(() => {});
-        }
+        await this.enqueueHostEvent(hostId, () => this.processHostHello(hostId, ws, frame.payload));
         return;
       }
 
@@ -861,14 +790,17 @@ export class HostHub {
       }
 
       case 'host.event': {
-        const env = (frame.payload ?? {}) as Partial<SequencedEventEnvelope>;
-        const seq = Number(env.seq ?? frame.seq ?? 0);
-        if (!Number.isFinite(seq) || seq <= 0) {
+        if (!frame.payload || typeof frame.payload !== 'object' || Array.isArray(frame.payload)) return;
+        const env = frame.payload as Partial<SequencedEventEnvelope>;
+        const seq = env.seq === undefined ? frame.seq : env.seq;
+        if (!isHostSequence(seq, 1) || (frame.seq !== undefined && frame.seq !== seq) ||
+            (env.hostId !== undefined && env.hostId !== hostId)) {
           return;
         }
-        await this.enqueueHostEvent(hostId, () =>
-          this.processHostEventFrame(hostId, ws, frame, env, seq),
-        );
+        await this.enqueueHostEvent(hostId, () => this.processHostEventFrame(hostId, ws, {
+          frame,
+          env: { ...env, hostId, seq, ts: env.ts ?? frame.ts, eventType: env.eventType ?? 'status' },
+        }));
         return;
       }
 
@@ -932,91 +864,206 @@ export class HostHub {
     }
   }
 
-  private async processHostEventFrame(
-    hostId: string,
-    ws: WebSocket,
-    frame: WSFrame,
-    env: Partial<SequencedEventEnvelope>,
-    seq: number,
-  ): Promise<void> {
-    const isBenignRateLimitTelemetry =
-      env.eventType === 'rate_limit' &&
-      !isExhaustedRateLimitEventPayload((env.payload ?? {}) as Record<string, unknown>);
-
-    let alreadyPersisted = false;
-    if (!isBenignRateLimitTelemetry) {
-      try {
-        const inserted = await this.db
-          .insert(hostEvents)
-          .values({
-            id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
-            hostId,
-            seq,
-            sessionId: env.sessionId ?? null,
-            taskId: env.taskId ?? null,
-            eventType: env.eventType ?? 'status',
-            payloadJson: sanitizePgValue(env.payload ?? {}),
-          })
-          .onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] })
-          .returning({ id: hostEvents.id });
-        alreadyPersisted = inserted.length === 0;
-      } catch (err) {
-        // Never let a single malformed host.event crash the server or block cloud.ack
-        // (which would wedge the host's ReplayBuffer into an infinite poison-pill loop).
-        console.error(
-          `[cc-cloud] failed to persist host.event host=${hostId} seq=${seq} type=${env.eventType ?? 'status'}:`,
-          err,
-        );
-      }
-    }
-
-    let nextAck = seq;
-    await this.enqueueHostDbWrite(hostId, async () => {
-      const [h] = await this.db
-        .select({ lastAckSeq: hosts.lastAckSeq })
-        .from(hosts)
-        .where(eq(hosts.id, hostId))
-        .limit(1);
-      nextAck = Math.max(this.hostLastAckSeq.get(hostId) ?? 0, Number(h?.lastAckSeq ?? 0), seq);
-      this.hostLastAckSeq.set(hostId, nextAck);
-      const stillOnline = this.isCurrentHostSocket(hostId, ws);
-      await this.db
-        .update(hosts)
-        .set(
-          stillOnline
-            ? { lastAckSeq: nextAck, lastSeenAt: new Date(), online: true }
-            : { lastAckSeq: nextAck },
-        )
-        .where(eq(hosts.id, hostId));
-    });
-
-    if (ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(
-          JSON.stringify(createWSFrame<AckFrame>('cloud.ack', { ackSeq: nextAck }, { ackSeq: nextAck })),
-        );
-      } catch {
-        // ignore closed socket
-      }
-    }
-
-    if (isBenignRateLimitTelemetry || alreadyPersisted) {
+  private async processHostHello(hostId: string, ws: WebSocket, raw: unknown): Promise<void> {
+    if (!this.isCurrentHostSocket(hostId, ws)) return;
+    const payload = (raw ?? {}) as Partial<HostHelloPayload>;
+    const lastSeq = payload.lastSeq === undefined ? 0 : payload.lastSeq;
+    const { processStartId } = payload;
+    if (this.welcomedHostSockets.has(ws) || !isHostSequence(lastSeq, 0) ||
+        (payload.hostId !== undefined && payload.hostId !== hostId) ||
+        (processStartId !== undefined && (typeof processStartId !== 'string' || !PROCESS_START_ID.test(processStartId)))) {
+      ws.close(1008, 'invalid_host_hello');
       return;
     }
 
-    const fullEnv: SequencedEventEnvelope = {
-      seq,
+    const now = new Date();
+    let handshake;
+    try {
+      handshake = await this.enqueueHostDbWrite(hostId, async () => {
+        if (!this.isCurrentHostSocket(hostId, ws)) return;
+        return this.db.transaction(async (tx) => {
+          const [existing] = await tx.select().from(hosts).where(eq(hosts.id, hostId)).limit(1);
+          if (!this.isCurrentHostSocket(hostId, ws)) return;
+          if (!existing || existing.revokedAt) {
+            ws.close(CLOSE_CODE_TOKEN_REVOKED, 'token_revoked');
+            return;
+          }
+          const lastAckSeq = existing.lastAckSeq;
+          if (!isHostSequence(lastAckSeq, 0)) throw new Error('Invalid persisted host acknowledgement');
+
+          let processRestarted = lastSeq < lastAckSeq;
+          if (processStartId) {
+            // Persist the boot identity before welcome, even if startup replay is interrupted.
+            const [previousStart] = await tx.select({
+              id: sql<string>`${auditLogs.detailJson}->>'processStartId'`,
+            }).from(auditLogs).where(and(
+              eq(auditLogs.action, HOST_PROCESS_STARTED),
+              eq(auditLogs.targetType, 'host'),
+              eq(auditLogs.targetId, hostId),
+            )).orderBy(desc(auditLogs.createdAt)).limit(1);
+            const changed = previousStart?.id !== processStartId;
+            processRestarted = changed && (previousStart !== undefined || lastAckSeq > 0);
+            if (changed) {
+              await recordAudit(tx, {
+                actor: hostId,
+                action: HOST_PROCESS_STARTED,
+                targetType: 'host',
+                targetId: hostId,
+                detail: { processStartId },
+              });
+            }
+          }
+          const name = payload.name || existing.name;
+          const version = payload.version || existing.version;
+          const [updated] = await tx.update(hosts).set({
+            name,
+            os: payload.os || existing.os,
+            arch: payload.arch || existing.arch,
+            version,
+            clisJson: Array.isArray(payload.clis) ? payload.clis : existing.clisJson,
+            cloneRoot: existing.cloneRoot || payload.defaultCloneRoot || null,
+            online: true,
+            stoppedAt: null,
+            lastSeenAt: now,
+          }).where(and(eq(hosts.id, hostId), isNull(hosts.revokedAt))).returning({ id: hosts.id });
+          if (!updated || !this.isCurrentHostSocket(hostId, ws)) throw new Error('Host changed during welcome');
+          return { lastAckSeq, processRestarted, name, version };
+        });
+      });
+    } catch {
+      if (this.isCurrentHostSocket(hostId, ws)) ws.close(1011, 'host_welcome_persistence_failed');
+      return;
+    }
+    if (!handshake || !this.isCurrentHostSocket(hostId, ws)) return;
+
+    const { lastAckSeq, processRestarted, name, version } = handshake;
+    const welcome: CloudWelcomePayload = {
       hostId,
-      sessionId: env.sessionId,
-      taskId: env.taskId,
-      eventType: env.eventType ?? 'status',
-      ts: env.ts ?? frame.ts,
-      payload: env.payload,
+      lastAckSeq,
+      replayFromSeq: lastAckSeq + 1,
+      serverTime: now.toISOString(),
     };
-    for (const listener of this.hostEventListeners) {
-      await Promise.resolve(listener(hostId, fullEnv)).catch(() => {});
+    if (ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    try {
+      ws.send(JSON.stringify(createWSFrame('cloud.welcome', welcome)));
+    } catch {
+      return;
+    }
+    this.welcomedHostSockets.add(ws);
+    const caps = Array.isArray(payload.capabilities)
+      ? payload.capabilities.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    this.hostCapabilities.set(hostId, new Set(caps));
+    this.hostNames.set(hostId, name);
+
+    this.broadcastToClients(createWSFrame<HostStatusEvent>('host.status', {
+      hostId, name, version, capabilities: caps, online: true, stoppedAt: '',
+      lastSeenAt: now.toISOString(),
+      clis: Array.isArray(payload.clis) ? payload.clis : undefined,
+    }));
+    for (const listener of this.hostOnlineListeners) {
+      void Promise.resolve().then(() => listener(hostId, { processRestarted })).catch(() => {});
+    }
+  }
+
+  private async processHostEventFrame(hostId: string, ws: WebSocket, event: HostEventFrame): Promise<void> {
+    let pending = this.pendingHostEvents.get(ws);
+    if (!pending) {
+      pending = new Map();
+      this.pendingHostEvents.set(ws, pending);
     }
 
+    let next: HostEventFrame | undefined = event;
+    while (next && this.isCurrentHostSocket(hostId, ws)) {
+      const { frame, env } = next;
+      const { seq } = env;
+      const omitTelemetry = env.eventType === 'rate_limit' &&
+        !isExhaustedRateLimitEventPayload((env.payload ?? {}) as Record<string, unknown>);
+
+      let receipt;
+      try {
+        receipt = await this.enqueueHostDbWrite(hostId, async () => {
+          if (!this.isCurrentHostSocket(hostId, ws)) return;
+          return this.db.transaction(async (tx) => {
+            const [host] = await tx.select({ lastAckSeq: hosts.lastAckSeq }).from(hosts)
+              .where(and(eq(hosts.id, hostId), isNull(hosts.revokedAt))).limit(1);
+            if (!this.isCurrentHostSocket(hostId, ws)) return;
+            const ack = host?.lastAckSeq;
+            if (!isHostSequence(ack, 0)) throw new Error('Invalid persisted host acknowledgement');
+            if (seq !== ack + 1) return { ack, inserted: false };
+
+            const values = {
+              sessionId: env.sessionId ?? null,
+              taskId: env.taskId ?? null,
+              eventType: env.eventType,
+              payloadJson: env.payload ?? {},
+            };
+            // For filtered telemetry, the persisted watermark is the processing receipt.
+            const inserted = omitTelemetry ? [] : await tx.insert(hostEvents).values({
+              id: `hev_${crypto.randomUUID().replace(/-/g, '')}`,
+              hostId, seq, ...values,
+            }).onConflictDoNothing({ target: [hostEvents.hostId, hostEvents.seq] })
+              .returning({ id: hostEvents.id });
+            if (!omitTelemetry && inserted.length === 0) {
+              // An older Cloud could persist the event before its separate watermark write failed.
+              const [prior] = await tx.select({
+                sessionId: hostEvents.sessionId, taskId: hostEvents.taskId,
+                eventType: hostEvents.eventType, payloadJson: hostEvents.payloadJson,
+              }).from(hostEvents).where(and(eq(hostEvents.hostId, hostId), eq(hostEvents.seq, seq))).limit(1);
+              if (!isDeepStrictEqual(prior, values)) throw new Error('Host replay sequence collision');
+            }
+            if (!this.isCurrentHostSocket(hostId, ws)) throw new Error('Host socket changed during event persistence');
+            const [updated] = await tx.update(hosts).set({ lastAckSeq: seq, lastSeenAt: new Date(), online: true })
+              .where(and(eq(hosts.id, hostId), eq(hosts.lastAckSeq, ack), isNull(hosts.revokedAt)))
+              .returning({ lastAckSeq: hosts.lastAckSeq });
+            if (updated?.lastAckSeq !== seq || !this.isCurrentHostSocket(hostId, ws)) {
+              throw new Error('Host acknowledgement did not persist on the current connection');
+            }
+            return { ack: updated.lastAckSeq, inserted: inserted.length === 1 };
+          });
+        });
+      } catch {
+        if (this.isCurrentHostSocket(hostId, ws)) {
+          console.warn(`[cc-cloud] host event replay required (${hostId}, seq ${seq})`);
+          ws.close(1011, 'host_event_persistence_failed');
+        }
+        return;
+      }
+      if (!receipt) return;
+
+      const { ack, inserted } = receipt;
+      if (seq > ack) {
+        if (!this.isCurrentHostSocket(hostId, ws)) return;
+        if (pending.size >= MAX_PENDING_HOST_EVENTS && !pending.has(seq)) {
+          console.warn(`[cc-cloud] host replay queue full (${hostId}): expected ${ack + 1}, received ${seq}`);
+          ws.close(1011, 'host_replay_gap');
+          return;
+        }
+        if (pending.size === 0) {
+          console.warn(`[cc-cloud] host replay gap (${hostId}): expected ${ack + 1}, received ${seq}`);
+        }
+        if (!pending.has(seq)) pending.set(seq, next);
+        return;
+      }
+      if (this.isCurrentHostSocket(hostId, ws)) {
+        try {
+          ws.send(JSON.stringify(createWSFrame<AckFrame>('cloud.ack', { ackSeq: ack }, { ackSeq: ack })));
+        } catch {
+          ws.terminate();
+        }
+      }
+      if (inserted) await this.publishHostEvent(hostId, frame, env);
+      pending.delete(seq);
+      next = pending.get(ack + 1);
+    }
+  }
+
+  private async publishHostEvent(hostId: string, frame: WSFrame, fullEnv: SequencedEventEnvelope): Promise<void> {
+    for (const listener of this.hostEventListeners) {
+      await Promise.resolve().then(() => listener(hostId, fullEnv)).catch(() => {});
+    }
     if (
       (fullEnv.payload as Record<string, unknown> | null | undefined)?.__suppressWireBroadcast ===
       true
@@ -1024,18 +1071,8 @@ export class HostHub {
       return;
     }
 
-    const slimPayload = projectEventPayloadForWire(fullEnv.eventType, seq, fullEnv.payload);
-    const wireFrame: WSFrame =
-      slimPayload === fullEnv.payload
-        ? frame
-        : {
-            ...frame,
-            payload: {
-              ...fullEnv,
-              payload: slimPayload,
-            },
-          };
-    this.broadcastToClients(wireFrame);
+    const slimPayload = projectEventPayloadForWire(fullEnv.eventType, fullEnv.seq, fullEnv.payload);
+    this.broadcastToClients({ ...frame, seq: fullEnv.seq, payload: { ...fullEnv, payload: slimPayload } });
   }
 
   private async handleClientMessage(client: ClientConnection, raw: string): Promise<void> {
