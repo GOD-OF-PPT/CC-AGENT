@@ -1,5 +1,7 @@
 import type { HarnessKind } from '@cc-agent/protocol';
 import {
+  createContext,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -33,7 +35,7 @@ import {
 } from '../../components/ui/icons';
 import { HarnessBadge, HarnessGlyph } from '../../components/ui/IconFirst';
 import { Button, DisabledHint } from '../../components/ui/primitives';
-import { hasActiveConfirmArm, useConfirmArm } from '../../components/ui/ConfirmArm';
+import { hasActiveConfirmArm, useKeyedConfirmArm } from '../../components/ui/ConfirmArm';
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
@@ -59,6 +61,7 @@ import {
   formatShortTime,
   INDEFINITE_SNOOZE,
   nestChildSessions,
+  normalizeComparePath,
   partitionLifecycleBuckets,
   SIDEBAR_HARNESS_OPTIONS,
   type NestedSessionNode,
@@ -87,7 +90,7 @@ export interface ThreadSidebarProps {
   onSelectSession: (next: WorkbenchSelection) => void;
   onFocusProject?: (projectId: string) => void;
   onTogglePin: (item: UnifiedSessionItem) => void;
-  onToggleSettle: (item: UnifiedSessionItem) => void;
+  onToggleSettle: (item: UnifiedSessionItem) => void | Promise<boolean>;
   onRenameSession?: (item: UnifiedSessionItem, nextTitle: string) => void;
   onSnoozeSession?: (item: UnifiedSessionItem, untilMs: number | null) => void;
   onBatchSettleCompleted?: (items: UnifiedSessionItem[]) => void;
@@ -183,6 +186,57 @@ const DEFAULT_COLLAPSED_SECTIONS: Readonly<Record<string, boolean>> = {
   snoozed: true,
 };
 const THREAD_DRAG_MIME = 'application/x-cc-thread-key';
+
+export const RESIDENT_LIFECYCLE_REASON = '常驻自进化会话需持续接收反馈，不能归档或取消置顶。';
+
+export const SidebarLifecycleContext = createContext<{
+  operations: ReadonlyMap<string, { slow: boolean }>;
+  batchPending: boolean;
+  restoreAndPin?: (item: UnifiedSessionItem) => void;
+}>({ operations: new Map(), batchPending: false });
+
+export function canBatchSettleSession(item: UnifiedSessionItem, nowMs = Date.now()) {
+  return item.lifecycleState === 'active' && !item.isResident && !item.pinned && !item.activeWriting
+    && (item.status === 'completed' || item.status === 'review')
+    && (item.snoozedUntil == null || (item.snoozedUntil !== INDEFINITE_SNOOZE && item.snoozedUntil <= nowMs));
+}
+
+export function residentLifecycleControls(
+  item: (UnifiedSessionItem & { lifecyclePending?: boolean }) | null,
+  pending = item?.lifecyclePending,
+) {
+  const blocked = {
+    disabled: true,
+    title: RESIDENT_LIFECYCLE_REASON,
+    style: { cursor: 'not-allowed', color: 'var(--dim)' },
+  };
+  return {
+    pin: item?.isResident && item.pinned ? blocked : pending ? { disabled: true } : undefined,
+    settle: item?.isResident && item.lifecycleState !== 'settled' ? blocked : pending ? { disabled: true } : undefined,
+  };
+}
+
+export function ResidentLifecycleHint() {
+  return (
+    <div
+      style={{
+        color: 'var(--ink)',
+        fontSize: 12,
+        lineHeight: 1.5,
+        padding: '6px 8px',
+        whiteSpace: 'normal',
+        overflowWrap: 'anywhere',
+      }}
+    >
+      {RESIDENT_LIFECYCLE_REASON}
+    </div>
+  );
+}
+
+function isProtectedDrop(item: UnifiedSessionItem, shelf: 'pinned' | 'active' | 'settled') {
+  return item.isResident && item.lifecycleState !== 'settled' &&
+    (shelf === 'settled' || (shelf === 'active' && item.pinned));
+}
 
 function loadSavedSidebarMode(): 'lifecycle' | 'project' {
   try {
@@ -310,7 +364,9 @@ export function ThreadSidebar({
   const [query, setQuery] = useState('');
   const [harnessFilter, setHarnessFilter] = useState<HarnessKind | null>(null);
   const [inboxOnly, setInboxOnly] = useState(false);
-  const [ctxMenu, setCtxMenu] = useState<{ item: UnifiedSessionItem; x: number; y: number } | null>(null);
+  const [menuPosition, setCtxMenu] = useState<{ key: string; x: number; y: number } | null>(null);
+  const menuItem = menuPosition && unifiedSessions.find((s) => s.key === menuPosition.key);
+  const ctxMenu = menuItem && menuPosition ? { ...menuPosition, item: menuItem } : null;
   const [draggingThreadKey, setDraggingThreadKey] = useState<string | null>(null);
   const [dropZoneHover, setDropZoneHover] = useState<'pinned' | 'active' | 'settled' | null>(null);
   const sidebarAsideRef = useRef<HTMLElement | null>(null);
@@ -356,7 +412,8 @@ export function ThreadSidebar({
   const [pressureOpen, setPressureOpen] = useState(false);
   const [pressureDismissedUntil, setPressureDismissedUntil] = useState(0);
   const [snoozeMenuPos, setSnoozeMenuPos] = useState<{ left: number; top: number; openUp: boolean } | null>(null);
-  const [actionSheetItem, setActionSheetItem] = useState<UnifiedSessionItem | null>(null);
+  const [actionSheetKey, setActionSheetKey] = useState<string | null>(null);
+  const actionSheetItem = actionSheetKey ? unifiedSessions.find((s) => s.key === actionSheetKey) ?? null : null;
   const [restartingKey, setRestartingKey] = useState<string | null>(null);
   const restartingRef = useRef(new Set<string>());
   const [sidebarFeedback, setSidebarFeedback] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
@@ -372,7 +429,9 @@ export function ThreadSidebar({
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const isMobileTouch = useIsMobileTouch(860);
-  const batchSettleConfirm = useConfirmArm(3500);
+  const batchSettleConfirm = useKeyedConfirmArm(3500);
+  const { operations, batchPending, restoreAndPin } = useContext(SidebarLifecycleContext);
+  const [openProjectPath, setOpenProjectPath] = useState<string | null>(null);
 
   function flashSidebarFeedback(text: string, tone: 'info' | 'error' = 'info') {
     setSidebarFeedback({ text, tone });
@@ -391,12 +450,12 @@ export function ThreadSidebar({
     };
   }, []);
 
-  useBackDismiss(Boolean(actionSheetItem), () => setActionSheetItem(null), 'thread-action-sheet');
+  useBackDismiss(Boolean(actionSheetItem), () => setActionSheetKey(null), 'thread-action-sheet');
 
   useModalFocus({
     open: Boolean(actionSheetItem),
     containerRef: actionSheetPanelRef,
-    onClose: () => setActionSheetItem(null),
+    onClose: () => setActionSheetKey(null),
   });
 
   useEffect(() => {
@@ -423,7 +482,7 @@ export function ThreadSidebar({
     return () => {
       for (const fn of cleanups) fn();
     };
-  }, [actionSheetItem]);
+  }, [actionSheetItem?.key]);
 
   useEffect(() => {
     return () => {
@@ -453,7 +512,7 @@ export function ThreadSidebar({
       } catch {
         // ignore
       }
-      setActionSheetItem(item);
+      setActionSheetKey(item.key);
     }, 480);
   }
 
@@ -664,7 +723,7 @@ export function ThreadSidebar({
 
   // Close desktop right-click context menu on outside pointerdown, Escape, or resize
   useEffect(() => {
-    if (!ctxMenu) return;
+    if (!menuPosition) return;
     const raf = window.requestAnimationFrame(() => {
       const first = ctxMenuRef.current?.querySelector<HTMLButtonElement>(
         '[role="menuitem"]:not(:disabled)',
@@ -697,7 +756,7 @@ export function ThreadSidebar({
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);
     };
-  }, [ctxMenu]);
+  }, [menuPosition]);
 
   const activeHosts = useMemo(() => hosts.filter((h) => !h.revokedAt), [hosts]);
   const projectHosts = useMemo(() => {
@@ -711,6 +770,7 @@ export function ThreadSidebar({
     for (const item of unifiedSessions) addHost(item.projectLabel, item.hostId);
     return byName;
   }, [projects, unifiedSessions]);
+  const hostNames = useMemo(() => new Map(hosts.map((host) => [host.id, host.name])), [hosts]);
 
   const baseFiltered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -757,10 +817,18 @@ export function ThreadSidebar({
     setDraggingThreadKey(null);
     if (!key) return;
     const item = unifiedSessions.find((s) => s.key === key);
-    if (!item) return;
+    if (!item || operations.has(item.key)) return;
+    if (isProtectedDrop(item, targetShelf)) {
+      flashSidebarFeedback(RESIDENT_LIFECYCLE_REASON);
+      return;
+    }
     if (targetShelf === 'pinned') {
-      if (item.lifecycleState === 'settled') onToggleSettle(item);
-      if (!item.pinned) onTogglePin(item);
+      if (item.lifecycleState === 'settled') {
+        if (!item.pinned && restoreAndPin) restoreAndPin(item);
+        else void Promise.resolve(onToggleSettle(item)).then((restored) => {
+          if (restored !== false && !item.pinned) onTogglePin(item);
+        });
+      } else if (!item.pinned) onTogglePin(item);
     } else if (targetShelf === 'settled') {
       if (item.lifecycleState !== 'settled') onToggleSettle(item);
     } else if (targetShelf === 'active') {
@@ -785,7 +853,7 @@ export function ThreadSidebar({
   const projectGroups = useMemo(() => {
     const map = new Map<
       string,
-      { groupId: string; projectId: string | null; hostId?: string; name: string; repoPath?: string; rows: UnifiedSessionItem[] }
+      { groupId: string; projectId: string | null; hostId: string; name: string; repoPath?: string; rows: UnifiedSessionItem[] }
     >();
     const q = query.trim().toLowerCase();
 
@@ -803,13 +871,14 @@ export function ThreadSidebar({
 
     for (const item of filtered) {
       if (item.lifecycleState === 'settled') continue;
-      const gid = item.projectId ?? `label:${item.projectLabel}`;
+      const gid = item.projectId
+        ?? `label:${item.hostId}:${normalizeComparePath(item.external?.cwd) || item.projectLabel}`;
       let grp = map.get(gid);
       if (!grp) {
         grp = {
           groupId: gid,
           projectId: item.projectId,
-          hostId: item.projectId ? item.hostId : undefined,
+          hostId: item.hostId,
           name: item.projectLabel,
           repoPath: item.external?.cwd ?? undefined,
           rows: [],
@@ -827,6 +896,12 @@ export function ThreadSidebar({
     });
     for (const grp of list) {
       grp.rows.sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (a.pinned && b.pinned) {
+          const pa = a.pinOrder ?? Number.MAX_SAFE_INTEGER;
+          const pb = b.pinOrder ?? Number.MAX_SAFE_INTEGER;
+          if (pa !== pb) return pa - pb;
+        }
         const aRun = a.status === 'running' || Boolean(a.activeWriting) ? 1 : 0;
         const bRun = b.status === 'running' || Boolean(b.activeWriting) ? 1 : 0;
         if (aRun !== bRun) return bRun - aRun;
@@ -846,8 +921,8 @@ export function ThreadSidebar({
       const bHas = b.rows.length > 0;
       if (aHas !== bHas) return aHas ? -1 : 1;
       if (aHas && bHas) {
-        const aFallback = a.groupId === 'label:默认工作区';
-        const bFallback = b.groupId === 'label:默认工作区';
+        const aFallback = !a.projectId && a.name === '默认工作区';
+        const bFallback = !b.projectId && b.name === '默认工作区';
         if (aFallback !== bFallback) return aFallback ? 1 : -1;
         const aLatest = latestMsOf(a.rows);
         const bLatest = latestMsOf(b.rows);
@@ -1066,6 +1141,8 @@ export function ThreadSidebar({
   function renderSingleRow(item: UnifiedSessionItem, isChild = false) {
     const selected = isSelected(item);
     const isSettled = item.lifecycleState === 'settled';
+    const lifecycleOperation = operations.get(item.key);
+    const controls = residentLifecycleControls(item, Boolean(lifecycleOperation));
     const isSnoozed =
       item.snoozedUntil != null &&
       (item.snoozedUntil === INDEFINITE_SNOOZE || item.snoozedUntil > nowMs);
@@ -1107,7 +1184,8 @@ export function ThreadSidebar({
         data-tone={tone}
         aria-current={selected ? 'true' : undefined}
         aria-label={[item.title, status, item.unread && '未读', projectLabel, item.task?.branchName, item.harness].filter(Boolean).join(' · ')}
-        draggable={isFinePointerDevice() && !isRenaming && mode === 'lifecycle'}
+        draggable={isFinePointerDevice() && !isRenaming && !lifecycleOperation && mode === 'lifecycle'}
+        aria-busy={lifecycleOperation?.slow || undefined}
         className={`v3-thread-row ${selected ? 'selected' : ''} ${item.unread ? 'unread' : ''} ${isRunningRow ? 'is-running' : ''} ${isAttentionRow ? 'is-attention' : ''} ${isIdleRow ? 'is-idle' : ''} ${isSettled ? 'receded' : ''} ${isChild ? 'is-child' : ''} ${isDragTarget ? 'drag-file-target' : ''} ${draggingThreadKey === item.key ? 'is-dragging' : ''} ${snoozeMenuKey === item.key ? 'has-open-actions' : ''}`}
         onClick={() => {
           if (rowLongPressFiredRef.current) {
@@ -1134,13 +1212,15 @@ export function ThreadSidebar({
           setSnoozeMenuKey(null);
           setSnoozeMenuPos(null);
           const menuW = 204;
-          const menuH = onSnoozeSession && item.lifecycleState !== 'settled' ? 320 : 250;
+          const menuH =
+            (onSnoozeSession && item.lifecycleState !== 'settled' ? 320 : 250) +
+            (item.isResident ? 54 : 0);
           const x = Math.max(8, Math.min(window.innerWidth - menuW - 8, e.clientX));
           const y = Math.max(8, Math.min(window.innerHeight - menuH - 8, e.clientY));
-          setCtxMenu({ item, x, y });
+          setCtxMenu({ key: item.key, x, y });
         }}
         onDragStart={(e) => {
-          if (!isFinePointerDevice() || isRenaming) return;
+          if (!isFinePointerDevice() || isRenaming || lifecycleOperation) return;
           e.dataTransfer.setData(THREAD_DRAG_MIME, item.key);
           e.dataTransfer.effectAllowed = 'move';
           setDraggingThreadKey(item.key);
@@ -1164,7 +1244,7 @@ export function ThreadSidebar({
           if (e.target !== e.currentTarget) return;
           if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
             e.preventDefault();
-            setActionSheetItem(item);
+            setActionSheetKey(item.key);
           } else if (e.key === 'F2' && onRenameSession) {
             e.preventDefault();
             startRename(item);
@@ -1244,7 +1324,7 @@ export function ThreadSidebar({
                 onTouchEnd={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setActionSheetItem(item);
+                  setActionSheetKey(item.key);
                 }}
               >
                 <time dateTime={item.updatedAt}>{formatShortTime(item.updatedAt) || '更多'}</time>
@@ -1336,7 +1416,7 @@ export function ThreadSidebar({
                 title="查看会话详情"
                 onClick={(event) => {
                   event.stopPropagation();
-                  setActionSheetItem(item);
+                  setActionSheetKey(item.key);
                 }}
               >
                 <MoreHorizontalIcon size={14} />
@@ -1361,12 +1441,17 @@ export function ThreadSidebar({
                 title={item.pinned ? '取消置顶' : '置顶会话'}
                 aria-label={item.pinned ? `取消置顶会话「${item.title}」` : `置顶会话「${item.title}」`}
                 aria-pressed={item.pinned}
+                {...controls.pin}
                 onClick={(e) => {
                   e.stopPropagation();
                   onTogglePin(item);
                 }}
               >
-                <PinIcon size={11} filled={item.pinned} />
+                {lifecycleOperation?.slow ? (
+                  <span className="v3-spinner cc-sidebar-lifecycle-spinner" />
+                ) : (
+                  <PinIcon size={11} filled={item.pinned} />
+                )}
               </button>
               {onSnoozeSession && !isSettled && (
                 <div
@@ -1470,6 +1555,7 @@ export function ThreadSidebar({
                 className="v3-thread-action-btn"
                 title={isSettled ? '恢复到活跃' : `结案 Settle (5s 可 ${formatShortcutForOs('⌘Z')} 撤销)`}
                 aria-label={isSettled ? `恢复会话「${item.title}」到活跃` : `结案会话「${item.title}」`}
+                {...controls.settle}
                 onClick={(e) => {
                   e.stopPropagation();
                   onToggleSettle(item);
@@ -1515,8 +1601,12 @@ export function ThreadSidebar({
   }
 
   const completedInActive = showFilterRows && mode === 'lifecycle'
-    ? lifecycleGroups.find((section) => section.key === 'active')?.rows.filter((row) => row.status === 'completed') ?? []
+    ? lifecycleGroups
+        .find((section) => section.key === 'active')
+        ?.rows.filter((item) => canBatchSettleSession(item, nowMs) && !operations.has(item.key)) ?? []
     : [];
+  const batchKey = JSON.stringify(completedInActive.map((item) => item.key).sort());
+  const batchArmed = batchSettleConfirm.armedKey === batchKey;
   const hasHostOrHarnessFilter = harnessFilter !== null || Boolean(hostFilterId);
   const hasClearableFilter =
     hasHostOrHarnessFilter || inboxOnly || query.trim().length > 0;
@@ -1898,15 +1988,16 @@ export function ThreadSidebar({
           {completedInActive.length > 0 && onBatchSettleCompleted && (
             <button
               type="button"
-              className={`v3-rail-batch-btn ${batchSettleConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
+              className={`v3-rail-batch-btn ${batchArmed ? 'v3-inline-confirm-danger' : ''}`}
+              disabled={batchPending}
               title={`将 ${completedInActive.length} 条已完成会话一键结案（5s 可 ${formatShortcutForOs('⌘Z')} 撤销）`}
               onClick={() => {
-                batchSettleConfirm.trigger(() => onBatchSettleCompleted(completedInActive));
+                batchSettleConfirm.trigger(batchKey, () => onBatchSettleCompleted(completedInActive));
               }}
             >
-              {batchSettleConfirm.armed
+              {batchArmed
                 ? `确认清理 (${completedInActive.length})？`
-                : '清理已完成'}
+                : `清理已完成 (${completedInActive.length})`}
             </button>
           )}
           {toolsSlot}
@@ -1962,7 +2053,23 @@ export function ThreadSidebar({
                 <span>拖至此处置顶</span>
               </div>
             )}
-            {draggingItem.lifecycleState !== 'settled' ? (
+            {isProtectedDrop(draggingItem, 'settled') ? (
+              <div
+                className="v3-rail-dropzone"
+                aria-disabled="true"
+                style={{ gridColumn: '1 / -1', height: 'auto' }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'none';
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  handleDropThreadOnShelf('settled', e.dataTransfer.getData(THREAD_DRAG_MIME));
+                }}
+              >
+                <ResidentLifecycleHint />
+              </div>
+            ) : draggingItem.lifecycleState !== 'settled' ? (
               <div
                 className={`v3-rail-dropzone ${dropZoneHover === 'settled' ? 'is-over' : ''}`}
                 onDragOver={(e) => {
@@ -2046,6 +2153,11 @@ export function ThreadSidebar({
                     onDragOver={(e) => {
                       if (!droppableShelf || !draggingThreadKey) return;
                       e.preventDefault();
+                      if (draggingItem && isProtectedDrop(draggingItem, droppableShelf)) {
+                        e.dataTransfer.dropEffect = 'none';
+                        setDropZoneHover(null);
+                        return;
+                      }
                       e.dataTransfer.dropEffect = 'move';
                       if (dropZoneHover !== droppableShelf) setDropZoneHover(droppableShelf);
                     }}
@@ -2125,6 +2237,9 @@ export function ThreadSidebar({
           {projectGroups.map((grp) => {
             const key = `p:${grp.groupId}`;
             const isClosed = Boolean(collapsedSections[key]);
+            const showPath = openProjectPath === key;
+            const hostName = hostNames.get(grp.hostId) || grp.hostId;
+            const repoPath = grp.repoPath;
             const nested = nestChildSessions(grp.rows);
             const isCurrent = grp.rows.some(isSelected);
             const host = grp.hostId && (projectHosts.get(grp.name)?.size ?? 0) > 1
@@ -2189,6 +2304,36 @@ export function ThreadSidebar({
                     <PlusIcon size={16} />
                   </button>
                 </div>
+                <div className="cc-sidebar-project-meta">
+                  <span className="cc-sidebar-project-host">{hostName}</span>
+                  {repoPath && (
+                    <button
+                      type="button"
+                      className="cc-sidebar-project-path-button"
+                      aria-label={`查看 ${hostName} 上 ${grp.name} 的项目路径`}
+                      aria-expanded={showPath}
+                      onClick={() => setOpenProjectPath(showPath ? null : key)}
+                    >
+                      {showPath ? '收起路径' : '查看路径'}
+                    </button>
+                  )}
+                </div>
+                {showPath && repoPath && (
+                  <div className="cc-sidebar-project-path">
+                    <code>{repoPath}</code>
+                    <button
+                      type="button"
+                      className="cc-sidebar-project-path-button"
+                      onClick={() => {
+                        void copyTextToClipboard(repoPath).then((ok) =>
+                          flashSidebarFeedback(ok ? '已复制项目路径' : '复制失败，请检查剪贴板权限', ok ? 'info' : 'error'),
+                        );
+                      }}
+                    >
+                      复制路径
+                    </button>
+                  </div>
+                )}
                 {!isClosed &&
                   (grp.rows.length === 0 ? (
                     <button
@@ -2344,7 +2489,13 @@ export function ThreadSidebar({
             role="menu"
             aria-label={`会话操作：${ctxMenu.item.title}`}
             className="v3-thread-ctx-menu"
-            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            style={{
+              left: ctxMenu.x,
+              top: ctxMenu.y,
+              width: 204,
+              maxHeight: `calc(100dvh - ${ctxMenu.y + 8}px)`,
+              overflowY: 'auto',
+            }}
             onKeyDown={(e) =>
               handlePopupMenuKeyDown(
                 e,
@@ -2354,6 +2505,7 @@ export function ThreadSidebar({
               )
             }
           >
+            {ctxMenu.item.isResident && <ResidentLifecycleHint />}
             {ctxMenu.item.projectId && (
               <button
                 type="button"
@@ -2377,6 +2529,7 @@ export function ThreadSidebar({
               type="button"
               role="menuitem"
               className="v3-session-more-item"
+              {...residentLifecycleControls(ctxMenu.item, operations.has(ctxMenu.item.key)).pin}
               onClick={() => {
                 const it = ctxMenu.item;
                 setCtxMenu(null);
@@ -2489,6 +2642,7 @@ export function ThreadSidebar({
               type="button"
               role="menuitem"
               className="v3-session-more-item"
+              {...residentLifecycleControls(ctxMenu.item, operations.has(ctxMenu.item.key)).settle}
               onClick={() => {
                 const it = ctxMenu.item;
                 setCtxMenu(null);
@@ -2513,7 +2667,7 @@ export function ThreadSidebar({
             className="v3-mobile-sheet-backdrop"
             style={{ zIndex: 124 }}
             onClick={(e) => {
-              if (e.target === e.currentTarget) setActionSheetItem(null);
+              if (e.target === e.currentTarget) setActionSheetKey(null);
             }}
           >
             <div ref={actionSheetPanelRef} tabIndex={-1} className="v3-thread-action-sheet">
@@ -2528,19 +2682,20 @@ export function ThreadSidebar({
                   type="button"
                   className="v3-modal-close-btn"
                   aria-label="关闭会话操作"
-                  onClick={() => setActionSheetItem(null)}
+                  onClick={() => setActionSheetKey(null)}
                 >
                   <CloseIcon size={15} />
                 </button>
               </div>
               <div className="v3-thread-action-sheet-list">
+                {actionSheetItem.isResident && <ResidentLifecycleHint />}
                 {actionSheetItem.projectId && (
                   <button
                     type="button"
                     className="v3-thread-action-sheet-row"
                     onClick={() => {
                       const pid = actionSheetItem.projectId;
-                      setActionSheetItem(null);
+                      setActionSheetKey(null);
                       if (onOpenNewTask) {
                         onOpenNewTask(pid);
                       } else {
@@ -2558,7 +2713,7 @@ export function ThreadSidebar({
                     className="v3-thread-action-sheet-row"
                     onClick={() => {
                       const target = actionSheetItem;
-                      setActionSheetItem(null);
+                      setActionSheetKey(null);
                       startRename(target);
                     }}
                   >
@@ -2569,9 +2724,10 @@ export function ThreadSidebar({
                 <button
                   type="button"
                   className="v3-thread-action-sheet-row"
+                  {...residentLifecycleControls(actionSheetItem, operations.has(actionSheetItem.key)).pin}
                   onClick={() => {
                     onTogglePin(actionSheetItem);
-                    setActionSheetItem(null);
+                    setActionSheetKey(null);
                   }}
                 >
                   <PinIcon size={15} filled={actionSheetItem.pinned} />
@@ -2585,7 +2741,7 @@ export function ThreadSidebar({
                       const isBranch = Boolean(actionSheetItem.task?.branchName);
                       const val =
                         actionSheetItem.task?.branchName || actionSheetItem.external?.cwd || '';
-                      setActionSheetItem(null);
+                      setActionSheetKey(null);
                       if (val) {
                         void copyTextToClipboard(val).then((ok) => {
                           flashSidebarFeedback(
@@ -2614,7 +2770,7 @@ export function ThreadSidebar({
                         className="v3-thread-action-sheet-row"
                         onClick={() => {
                           onSnoozeSession(actionSheetItem, opt.resolveUntilMs());
-                          setActionSheetItem(null);
+                          setActionSheetKey(null);
                         }}
                       >
                         <ClockIcon size={15} />
@@ -2627,7 +2783,7 @@ export function ThreadSidebar({
                         className="v3-thread-action-sheet-row"
                         onClick={() => {
                           onSnoozeSession(actionSheetItem, null);
-                          setActionSheetItem(null);
+                          setActionSheetKey(null);
                         }}
                       >
                         <ClockIcon size={15} />
@@ -2646,7 +2802,7 @@ export function ThreadSidebar({
                       aria-label={`重启并恢复会话「${actionSheetItem.title}」 · ${sessionIdentity(actionSheetItem)}`}
                       onClick={() => {
                         const target = actionSheetItem;
-                        setActionSheetItem(null);
+                        setActionSheetKey(null);
                         runRestartThread(target);
                       }}
                     >
@@ -2657,9 +2813,10 @@ export function ThreadSidebar({
                 <button
                   type="button"
                   className="v3-thread-action-sheet-row"
+                  {...residentLifecycleControls(actionSheetItem, operations.has(actionSheetItem.key)).settle}
                   onClick={() => {
                     onToggleSettle(actionSheetItem);
-                    setActionSheetItem(null);
+                    setActionSheetKey(null);
                   }}
                 >
                   {actionSheetItem.lifecycleState === 'settled' ? (

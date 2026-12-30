@@ -722,13 +722,55 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
   router.post('/resident/scan', async (c) => {
     const auth = c.get('auth');
     const body = (await c.req.json().catch(() => ({}))) as { projectId?: string };
+    const requestedProjectId = body.projectId?.trim() || null;
     try {
       const res = await service.triggerGlobalScanNow({
-        projectId: body.projectId?.trim() || null,
+        projectId: requestedProjectId,
         actor: auth.user.username,
         ip: getClientIp(c),
         userAgent: c.req.header('user-agent'),
       });
+      // Scheduling a manual re-run must not silently no-op just because the resident chat
+      // session is busy: fall back to starting/reusing the isolated optimization sandbox.
+      if (res && (res as { status?: string }).status === 'skipped_busy') {
+        const resident = await service
+          .getResidentStatus(requestedProjectId)
+          .catch(() => null);
+        const targetProjectId = requestedProjectId || resident?.project?.id || null;
+        if (targetProjectId) {
+          try {
+            const run = await service.startIsolatedOptimizationRun({
+              projectId: targetProjectId,
+              actor: auth.user.username,
+              ip: getClientIp(c),
+              userAgent: c.req.header('user-agent'),
+            });
+            const gateReport =
+              run.gateReport && typeof run.gateReport === 'object'
+                ? (run.gateReport as Record<string, unknown>)
+                : {};
+            const rawClaimed = gateReport.claimedFindingIds;
+            const claimedFindingIds = Array.isArray(rawClaimed)
+              ? rawClaimed.filter((x): x is string => typeof x === 'string')
+              : [];
+            return c.json(
+              {
+                ...res,
+                status: 'woken',
+                taskId: run.candidateTaskId ?? res.taskId ?? null,
+                optimizationRunId: run.id,
+                disposalPolicy: run.disposalPolicy,
+                claimedFindingIds,
+                runStatus: run.status,
+                run,
+              },
+              201,
+            );
+          } catch (fallbackErr) {
+            return c.json({ error: (fallbackErr as Error).message }, 400);
+          }
+        }
+      }
       return c.json(res, 201);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
@@ -951,6 +993,7 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
     const statusRaw = c.req.query('status')?.trim();
     const surfaceRaw = c.req.query('surface')?.trim();
     const limitRaw = Number(c.req.query('limit') ?? 300);
+    const offsetRaw = Number(c.req.query('offset') ?? 0);
     const status =
       statusRaw === 'open' ||
       statusRaw === 'in_progress' ||
@@ -966,11 +1009,18 @@ export function createLearningRoutes(service: LearningAndEvolutionService): Hono
       surfaceRaw === 'boundary'
         ? surfaceRaw
         : null;
-    const res = await service.listProjectFindings(projectId, {
+    const findingQuery: {
+      status?: 'open' | 'in_progress' | 'resolved' | 'dismissed' | null;
+      surface?: 'ui_ux' | 'cloud' | 'host' | 'tests' | 'boundary' | null;
+      limit: number;
+      offset: number;
+    } = {
       status,
       surface,
       limit: Number.isFinite(limitRaw) ? limitRaw : 300,
-    });
+      offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+    };
+    const res = await service.listProjectFindings(projectId, findingQuery);
     return c.json(res);
   });
 

@@ -404,6 +404,16 @@ export function NewTaskModal({
     userDefault: user?.preferences?.defaultPermissionLevel,
   });
   const showModelPanel = sourceMode !== 'manual' || dispatchMode === 'single';
+  const selectedTeamTemplate = teamTemplates.find((t) => t.id === teamTemplateId);
+  const teamOrchestratorBinding = [...(selectedTeamTemplate?.roles ?? [])]
+    .reverse()
+    .find((r) => r.role === 'orchestrator');
+  const teamOrchestratorPermission =
+    teamOrchestratorBinding?.permissionLevel ?? 'auto_in_worktree';
+  const effectivePermissionLevel =
+    sourceMode === 'manual' && dispatchMode === 'team'
+      ? teamOrchestratorPermission
+      : permissionLevel;
   const selectedHostCli = !selectedChannel
     ? (selectedHost?.clis ?? []).find((c) => c.kind === harness)
     : undefined;
@@ -632,7 +642,7 @@ export function NewTaskModal({
               title: title.trim() || description.trim().slice(0, 48) || '团队协同编码任务',
               description: description.trim(),
               mode,
-              permissionLevel,
+              permissionLevel: teamOrchestratorPermission,
               teamTemplateId,
               role: 'orchestrator',
               watchdogEnabled,
@@ -889,13 +899,19 @@ export function NewTaskModal({
                       )}
                       {sourceMode === 'manual' && (
                         <LocalPermissionPicker
-                          value={permissionLevel}
+                          value={effectivePermissionLevel}
                           supportedModes={CREATION_PERMISSIONS}
                           defaultSettingLevel={permissionDefault.level}
                           defaultSettingSource={permissionDefault.source === 'project' ? 'project' : 'settings'}
                           userGlobalDefault={resolveEffectivePermissionDefault({ userDefault: user?.preferences?.defaultPermissionLevel }).level}
                           compact={isMobileTouch}
                           withinModal
+                          disabled={dispatchMode === 'team'}
+                          disabledReason={
+                            dispatchMode === 'team'
+                              ? '团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。'
+                              : undefined
+                          }
                           onChange={(next) => {
                             permTouchedRef.current = true;
                             setPermissionLevel(next);
@@ -985,7 +1001,7 @@ export function NewTaskModal({
                 <span className="cc-nt-advanced-pills mono">
                   {sourceMode === 'manual' && dispatchMode === 'team' ? '5 角色团队' : '单执行器'}
                   {!isFreeChat ? ` · ${mode === 'worktree' ? 'Worktree' : '主目录'}` : ''}
-                  {` · ${getLocalPermissionLabel(permissionLevel)}`}
+                  {` · ${getLocalPermissionLabel(effectivePermissionLevel)}`}
                   {watchdogEnabled ? ' · 24h 守护' : ''}
                 </span>
               </summary>
@@ -1330,6 +1346,9 @@ export function NewTaskModal({
                             </span>
                           ))}
                         </div>
+                        <FieldHint tone="muted">
+                          团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。
+                        </FieldHint>
                       </div>
                     )}
 

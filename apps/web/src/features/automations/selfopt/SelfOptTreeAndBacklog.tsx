@@ -193,6 +193,18 @@ export function SelfOptTreeAndBacklog({
     openPoolAll.filter((f) => f.attemptCount >= 3).length;
   const eligibleOpenCount = Math.max(0, openTotal - openPoisonedCount);
   const effectiveRunningCount = activeRunningCount > 0 ? activeRunningCount : hasActiveOptRun ? 1 : 0;
+  const activeSandboxFindingsCount =
+    findingsSummary?.activeInProgress ??
+    (hasActiveOptRun ? (findingsSummary?.inProgress ?? 0) : 0);
+  const reviewReadyRunIds = useMemo(
+    () =>
+      new Set(
+        (selfOptStatus?.optimizationRuns ?? [])
+          .filter((r) => r.status === 'review_ready')
+          .map((r) => r.id),
+      ),
+    [selfOptStatus?.optimizationRuns],
+  );
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
 
@@ -510,11 +522,8 @@ export function SelfOptTreeAndBacklog({
       <div className="cc-so-flex-between cc-so-backlog-head">
         <div className="cc-so-flex-wrap">
           <h3>问题池</h3>
-          {(findingsSummary?.inProgress ?? 0) > 0 && (
-            <Badge tone="amber">修复中 {findingsSummary!.inProgress}</Badge>
-          )}
-          {(findingsSummary?.resolved ?? 0) > 0 && (
-            <Badge tone="green">已解决 {findingsSummary!.resolved}</Badge>
+          {activeSandboxFindingsCount > 0 && (
+            <Badge tone="amber">沙箱修复中 {activeSandboxFindingsCount}</Badge>
           )}
         </div>
         {optimizationFindings.length === 0 && (
@@ -597,7 +606,13 @@ export function SelfOptTreeAndBacklog({
               {(
                 [
                   { key: 'open', label: `待修复 (${findingsSummary?.open ?? 0})` },
-                  { key: 'in_progress', label: `修复中 (${findingsSummary?.inProgress ?? 0})` },
+                  {
+                    key: 'in_progress',
+                    label:
+                      activeSandboxFindingsCount > 0
+                        ? `修复中 (${findingsSummary?.inProgress ?? 0})`
+                        : `提案锁定 (${findingsSummary?.inProgress ?? 0})`,
+                  },
                   { key: 'resolved', label: `已解决 (${findingsSummary?.resolved ?? 0})` },
                   { key: 'dismissed', label: `已忽略 (${findingsSummary?.dismissed ?? 0})` },
                   { key: 'all', label: `全部 (${findingsSummary?.total ?? optimizationFindings.length})` },
@@ -737,22 +752,12 @@ export function SelfOptTreeAndBacklog({
                       ? '宿主机离线 · 上线后自动继续'
                       : '管家持续清池调度中'}
                 </Badge>
-                <Badge tone="blue">
+                <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--text-2)' }}>
                   {drainState.mode === 'parallel'
-                    ? `并行 ${effectiveRunningCount}/${drainState.maxConcurrency} 路（单 Worktree 文件互斥）`
-                    : '串行 1 路（单 Worktree 稳健）'}
-                </Badge>
-                <Badge tone="default">
-                  第 {drainState.currentBatchIndex ?? drainState.processedRunsCount + 1}/
-                  {drainState.totalPlannedBatches ?? plannedDrainRounds} 轮 · 每批最多 {drainBatchSize} 项
-                </Badge>
-                <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
-                  剩余可自动修 <strong>{eligibleOpenCount}</strong> 项 · 已调度{' '}
-                  <strong>{drainState.processedRunsCount}</strong> 轮 · 已解决{' '}
-                  <strong>{drainState.resolvedCount}</strong> 项
-                  {drainState.reviewReadyCount > 0 && (
-                    <> · 待确认合入 <strong>{drainState.reviewReadyCount}</strong> 项</>
-                  )}
+                    ? `并行 ${effectiveRunningCount}/${drainState.maxConcurrency} 路`
+                    : '串行 1 路'}
+                  {' · '}已调度 <strong style={{ color: 'var(--ink)' }}>{drainState.processedRunsCount}</strong> 轮
+                  {' · '}剩余待修 <strong style={{ color: 'var(--ink)' }}>{eligibleOpenCount}</strong> 项
                 </span>
               </div>
               <div className="cc-so-flex-wrap">
@@ -797,13 +802,14 @@ export function SelfOptTreeAndBacklog({
                 )}
               </div>
             </div>
-            <div className="cc-so-delegate-hint">
-              {drainState.pausedNote
-                ? drainState.pausedNote
-                : drainState.mode === 'parallel'
-                  ? `单 Worktree 串行轮巡（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色）：同沙箱内并行 ${drainState.maxConcurrency} 路按文件互斥修复，共享文件自动波次排队，本轮完成后自动串行接力下一轮，你可随时离开页面。`
-                  : `单 Worktree 串行轮巡（每轮合并最多 ${drainBatchSize} 项执行 1 次 6 角色）：同沙箱内串行 1 路稳健修复，零跨 Worktree 合入冲突，本轮完成后自动串行接力下一轮，你可随时离开页面。`}
-            </div>
+            {(drainState.pausedReason === 'review_backlog_cap' ||
+              drainState.pausedReason === 'host_offline_waiting') && (
+              <div className="cc-so-delegate-hint">
+                {drainState.pausedReason === 'review_backlog_cap'
+                  ? '请先在「运行与流水线」合入或驳回任一待确认提案，管家将自动恢复清池。'
+                  : drainState.pausedNote || '宿主机恢复在线后将自动接续清池。'}
+              </div>
+            )}
           </div>
         ) : (
           <div className="cc-so-stack" style={{ gap: 6 }}>
@@ -1125,7 +1131,12 @@ export function SelfOptTreeAndBacklog({
                           ? <>预览确认<span className="cc-sr-only">合入</span></>
                           : <><span className="cc-sr-only">全绿</span>自动合入</>}
                       </span>
-                      {finding.status === 'in_progress' && <span className="cc-so-finding-live">修复中</span>}
+                      {finding.status === 'in_progress' &&
+                        ((finding.claimedRunId && reviewReadyRunIds.has(finding.claimedRunId)) || !hasActiveOptRun ? (
+                          <span className="cc-so-finding-ask">提案待确认</span>
+                        ) : (
+                          <span className="cc-so-finding-live">修复中</span>
+                        ))}
                       {finding.status === 'open' && finding.attemptCount >= 3 && <span className="cc-so-finding-alert">需人工审查</span>}
                       {finding.status === 'resolved' && <span className="cc-sr-only">已解决</span>}
                       {finding.status === 'dismissed' && <span className="cc-sr-only">已忽略</span>}

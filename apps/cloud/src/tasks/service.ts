@@ -11,21 +11,24 @@ import {
   type WorktreeReadFileCommand,
   type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
-import { and, asc, eq, inArray, isNull } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, ne, or } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
-import { hostEvents, hosts, projects, tasks, type ProjectRow, type TaskRow } from '../db/schema.js';
+import { hostEvents, hosts, projects, sessions, tasks, teamTemplates, type ProjectRow, type TaskRow } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
 import { resolveInheritedPermissionLevel } from '../lib/defaultPermission.js';
 import {
   inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
+  resolveScopedWorkspaceDirectory,
   resolveWorkspaceFileTargets,
+  WorkspacePathForbiddenError,
 } from '../lib/workspaceFilePath.js';
 import type { TaskGoalContract } from '../goals/types.js';
+import { sanitizePgValue } from '../lib/pgSafeJson.js';
 import { readWorkspaceFileWithFallback } from '../skills/routes.js';
-import type { TeamService } from '../teams/routes.js';
+import { TeamService, TeamTemplateNotFoundError } from '../teams/routes.js';
 
 export type TaskDispatchedHook = (task: TaskRow, project: ProjectRow) => Promise<void> | void;
 
@@ -33,26 +36,25 @@ const WINDOWS_DETACH_JUNCTIONS_JS = [
   'const fs = require("fs");',
   'const path = require("path");',
   'const cp = require("child_process");',
-  'function isTracked(p) {',
-  '  try { cp.execFileSync("git", ["ls-files", "--error-unmatch", p], { stdio: "ignore" }); return true; } catch { return false; }',
+  'function isTrackedSymlink(p) {',
+  '  const name = p.split(path.sep).join("/");',
+  '  const entries = cp.execFileSync("git", ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", name]);',
+  '  return entries.toString().split("\\0").some(e => e.startsWith("120000 ") && e.slice(e.indexOf("\\t") + 1) === name);',
   '}',
   'function detach(p) {',
-  '  try { fs.rmdirSync(p); } catch { try { fs.unlinkSync(p); } catch {} }',
-  '  try { if (fs.lstatSync(p).isSymbolicLink()) process.exit(2); } catch {}',
+  '  fs.unlinkSync(p);',
+  '  if (fs.lstatSync(p, { throwIfNoEntry: false })) throw new Error("Still attached: " + p);',
   '}',
-  'function walk(dir, depth, inNm) {',
-  '  if (depth <= 0) return;',
-  '  let entries; try { entries = fs.readdirSync(dir); } catch { return; }',
-  '  for (const name of entries) {',
-  '    if (name === ".git") continue;',
+  'function walk(dir, inNm) {',
+  '  for (const name of fs.readdirSync(dir)) {',
   '    const full = path.join(dir, name);',
   '    const nextNm = inNm || name === "node_modules";',
-  '    let st; try { st = fs.lstatSync(full); } catch { continue; }',
-  '    if (st.isSymbolicLink()) { if (nextNm || !isTracked(full)) detach(full); continue; }',
-  '    if (st.isDirectory()) walk(full, depth - 1, nextNm);',
+  '    const st = fs.lstatSync(full);',
+  '    if (st.isSymbolicLink()) { if (nextNm || !isTrackedSymlink(full)) detach(full); continue; }',
+  '    if (st.isDirectory()) walk(full, nextNm);',
   '  }',
   '}',
-  'walk(".", 8, false);',
+  'try { walk(".", false); } catch (err) { console.error(err.message); process.exitCode = 2; }',
 ].join('\n');
 
 function buildZeroQuoteWindowsDetachVerifyCmd(rawJs: string): string {
@@ -69,10 +71,9 @@ function buildZeroQuoteWindowsDetachVerifyCmd(rawJs: string): string {
  * accepted by `cc-host` `VerifyWorktreeCommand` (v0.4.19–v0.4.29) via Go's
  * `exec.Command("cmd", "/c", trimmed)` without `syscall.EscapeArg` `\"` quote corruption.
  * Detaches untracked `node_modules` and `sharedDirectories` NTFS directory junctions /
- * symlinks inside a worktree WITHOUT traversing into targets or removing git-tracked
- * symlinks, preventing `git worktree remove --force` on `cc-host < 0.4.30` from wiping
- * main-repo `node_modules` or pnpm workspace packages (e.g. `packages/protocol`).
- * Exits with code 2 if any targeted junction remains attached so callers can fail closed.
+ * symlinks inside a worktree without traversing into targets. Only an exact Git
+ * symlink entry outside node_modules is exempt from detachment.
+ * Exits with code 2 on inspection, removal or post-detach verification failure.
  */
 export const WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD =
   buildZeroQuoteWindowsDetachVerifyCmd(WINDOWS_DETACH_JUNCTIONS_JS);
@@ -110,6 +111,9 @@ export interface CreateTaskInput {
   description?: string;
   chatOnly?: boolean;
   mode?: WorktreeMode;
+  customCwd?: string;
+  /** Reserved by the plan scheduler before any host-side effect. */
+  reservedTaskId?: string;
   baseBranch?: string;
   harness?: HarnessKind;
   channelId?: string | null;
@@ -117,6 +121,7 @@ export interface CreateTaskInput {
   effort?: string;
   permissionLevel?: PermissionLevel;
   autoStart?: boolean;
+  queueAutoStart?: boolean;
   asyncStart?: boolean;
   autoSwitchEnabled?: boolean;
   safeReturnEnabled?: boolean;
@@ -175,7 +180,7 @@ function deriveDefaultTaskTitle(
 export class TaskService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
-  private teamService: TeamService | null = null;
+  private teamService: TeamService;
   private onTaskDispatched: TaskDispatchedHook | null = null;
   private readonly drainingHosts = new Set<string>();
   private readonly dispatchingTasks = new Set<string>();
@@ -183,6 +188,7 @@ export class TaskService {
   constructor(db: AppDb, hub: HostHub) {
     this.db = db;
     this.hub = hub;
+    this.teamService = new TeamService(db);
     this.hub.onHostOnline((hostId) => this.drainConcurrencyQueue(hostId));
   }
 
@@ -196,6 +202,10 @@ export class TaskService {
 
   notifyTaskUpdated(taskId: string, extra?: Record<string, unknown>): void {
     this.hub.broadcastToClients(createWSFrame('task.updated', { taskId, ...(extra ?? {}) }));
+  }
+
+  isTaskDispatching(taskId: string): boolean {
+    return this.dispatchingTasks.has(taskId);
   }
 
   async hasConcurrencyCapacity(hostId: string, projectId: string): Promise<boolean> {
@@ -293,7 +303,227 @@ export class TaskService {
     return created;
   }
 
+  private async resolveCustomCwd(project: ProjectRow, cwd: string): Promise<string> {
+    if (typeof cwd !== 'string' || !cwd.trim() || !project.repoPath?.trim()) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: missing workspace directory');
+    }
+    const worktrees = await this.db.select({ root: tasks.worktreePath }).from(tasks).where(and(
+      eq(tasks.hostId, project.hostId), eq(tasks.projectId, project.id),
+      eq(tasks.mode, 'worktree'), ne(tasks.status, 'cancelled'),
+    ));
+    return resolveScopedWorkspaceDirectory(cwd, project.repoPath, worktrees.map((tree) => tree.root));
+  }
+
+  async rollbackRejectedSubtask(
+    taskId: string,
+    opts?: { reason?: string },
+  ): Promise<{ deleted: boolean; retained: boolean; cleanup?: Record<string, unknown> }> {
+    const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+    if (!task) return { deleted: false, retained: false };
+    const [project] = await this.db
+      .select()
+      .from(projects)
+      .where(eq(projects.id, task.projectId))
+      .limit(1);
+    const worktreePath = task.worktreePath?.trim() || '';
+    const projectRepoPath = project?.repoPath?.trim() || '';
+    const isolatedWorktree =
+      task.mode === 'worktree' &&
+      Boolean(worktreePath) &&
+      (!projectRepoPath ||
+        normalizeComparablePath(worktreePath) !== normalizeComparablePath(projectRepoPath));
+
+    const deleteTaskRows = async () => {
+      await this.db.transaction(async (tx) => {
+        const sessionIds = tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.taskId, taskId));
+        await tx.delete(hostEvents).where(or(eq(hostEvents.taskId, taskId), inArray(hostEvents.sessionId, sessionIds)));
+        // The task foreign key cascades to sessions and their dependent rows.
+        await tx.delete(tasks).where(eq(tasks.id, taskId));
+      });
+    };
+
+    if (!isolatedWorktree) {
+      // main_dir/customCwd rollbacks never created a host-side isolated worktree.
+      await deleteTaskRows();
+      return { deleted: true, retained: false };
+    }
+
+    const reason = opts?.reason?.trim() || 'startup_rollback';
+    const branchName = task.branchName?.trim() || '';
+    const baseBranch = task.baseBranch?.trim() || project?.defaultBranch || 'main';
+    const previousSourceRef =
+      task.sourceRefJson && typeof task.sourceRefJson === 'object'
+        ? (task.sourceRefJson as Record<string, unknown>)
+        : {};
+    const [hostRow] = await this.db
+      .select({ os: hosts.os, version: hosts.version })
+      .from(hosts)
+      .where(eq(hosts.id, task.hostId))
+      .limit(1);
+
+    let hostState = 'unknown';
+    let cleanupError: string | null = null;
+    const hostOnline = this.hub.isHostOnline(task.hostId);
+    const hasVerify = this.hub.hasHostCapability(task.hostId, 'git.worktree.verify');
+    const canGuardedRootCheck =
+      hostOnline && Boolean(projectRepoPath) && !isHostVersionBelow(hostRow?.version, '0.4.30');
+
+    const verifyHostWorktreeState = async (): Promise<void> => {
+      if (!hostOnline || !hasVerify) {
+        cleanupError = cleanupError ?? 'host worktree verification capability unavailable';
+        return;
+      }
+      try {
+        const verifyRes = await this.hub.requestHost<{
+          ok?: boolean;
+          exitCode?: number;
+          timedOut?: boolean;
+          output?: string;
+        }>(
+          task.hostId,
+          createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+            worktreePath,
+            command: 'git status --porcelain',
+            safeCommands: ['git status'],
+            timeoutSeconds: 15,
+          }),
+          20_000,
+        );
+        if (verifyRes?.ok === true && verifyRes.exitCode === 0 && !verifyRes.timedOut) {
+          hostState = (verifyRes.output ?? '').trim() ? 'dirty' : 'clean';
+        } else {
+          cleanupError =
+            cleanupError ??
+            `host worktree inspection failed (exitCode=${verifyRes?.exitCode ?? 'unknown'})`;
+        }
+      } catch (err) {
+        cleanupError =
+          cleanupError ?? `host worktree inspection failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    };
+
+    if (canGuardedRootCheck) {
+      try {
+        const checkRes = await this.hub.requestHost<{ rootExists?: boolean }>(
+          task.hostId,
+          createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
+            repoPath: projectRepoPath,
+            worktreePath,
+            branchName,
+            baseBranch,
+            action: 'guarded_check_root',
+          }),
+          10_000,
+        );
+        if (checkRes?.rootExists === false) {
+          hostState = 'absent';
+        } else if (checkRes?.rootExists === true) {
+          await verifyHostWorktreeState();
+        } else {
+          cleanupError = 'host did not confirm worktree root inspection';
+        }
+      } catch (err) {
+        cleanupError = `host worktree root check failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    } else if (hostOnline && hasVerify) {
+      await verifyHostWorktreeState();
+    } else if (!hostOnline) {
+      cleanupError = 'host offline';
+    } else {
+      cleanupError = 'host worktree verification capability unavailable';
+    }
+
+    let cleaned = false;
+    if (
+      hostOnline &&
+      project &&
+      projectRepoPath &&
+      (hostState === 'clean' || hostState === 'absent')
+    ) {
+      const isWindowsTarget =
+        /^[a-zA-Z]:[\\/]/.test(worktreePath) || /^win/i.test((hostRow?.os ?? '').trim());
+      if (!isWindowsTarget || !isHostVersionBelow(hostRow?.version, '0.4.30')) {
+        try {
+          const finishRes = await this.finishTask(task, 'discard', undefined, 'system:rollback');
+          if (finishRes?.result?.cleaned === true) {
+            cleaned = true;
+          } else {
+            cleanupError = 'host did not confirm worktree cleanup (cleaned=true required)';
+          }
+        } catch (err) {
+          cleanupError = `worktree cleanup failed: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      } else {
+        cleanupError = 'host version too old for safe Windows worktree cleanup';
+      }
+    }
+
+    const checkedAt = new Date().toISOString();
+    const cleanupRecord: Record<string, unknown> = {
+      reason,
+      worktreePath,
+      branchName,
+      baseBranch,
+      hostState,
+      cleaned,
+      ...(cleanupError ? { cleanupError: cleanupError.slice(0, 400) } : {}),
+      checkedAt,
+    };
+
+    if (cleaned) {
+      await recordAudit(this.db, {
+        actor: 'system',
+        action: 'task.rollback.worktree_cleaned',
+        targetType: 'task',
+        targetId: taskId,
+        detail: cleanupRecord,
+      }).catch(() => {});
+      await deleteTaskRows();
+      return { deleted: true, retained: false, cleanup: cleanupRecord };
+    }
+
+    // Host could not confirm a clean removal: retain the task row + worktree/branch association
+    // and diagnostics so modified worktrees are never discarded or orphaned silently.
+    await this.db.transaction(async (tx) => {
+      const sessionIds = tx.select({ id: sessions.id }).from(sessions).where(eq(sessions.taskId, taskId));
+      await tx
+        .delete(hostEvents)
+        .where(or(eq(hostEvents.taskId, taskId), inArray(hostEvents.sessionId, sessionIds)));
+      await tx.delete(sessions).where(eq(sessions.taskId, taskId));
+      await tx
+        .update(tasks)
+        .set({
+          status: 'failed',
+          sourceRefJson: sanitizePgValue({
+            ...previousSourceRef,
+            worktreeRollback: cleanupRecord,
+          }) as Record<string, unknown>,
+          updatedAt: new Date(),
+        })
+        .where(eq(tasks.id, taskId));
+    });
+    await recordAudit(this.db, {
+      actor: 'system',
+      action: 'task.rollback.worktree_retained',
+      targetType: 'task',
+      targetId: taskId,
+      detail: cleanupRecord,
+    }).catch(() => {});
+    this.hub.broadcastToClients(
+      createWSFrame('task.updated', {
+        taskId,
+        status: 'failed',
+        worktreeRollback: cleanupRecord,
+      }),
+    );
+    return { deleted: false, retained: true, cleanup: cleanupRecord };
+  }
+
   async createTask(input: CreateTaskInput): Promise<TaskRow> {
+    const templateRef = input.teamTemplateId?.trim();
+    const template = templateRef ? await this.teamService.getTemplate(templateRef) : null;
+    if (templateRef && !template) throw new TeamTemplateNotFoundError(templateRef);
+    const teamTemplateId = template?.id ?? null;
     const explicitProjectId = input.projectId?.trim() || null;
     const explicitHostId = input.hostId?.trim() || null;
     let project: ProjectRow | undefined;
@@ -321,9 +551,13 @@ export class TaskService {
       !explicitProjectId ||
       project.id.startsWith(SCRATCH_CHAT_PROJECT_PREFIX);
 
-    const mode: WorktreeMode = isFreeChat ? 'main_dir' : (input.mode ?? 'worktree');
+    if (input.mode === 'worktree' && (input.customCwd !== undefined || isFreeChat)) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: explicit worktree conflicts with cwd or chat');
+    }
+    const customCwd = input.customCwd === undefined ? undefined : await this.resolveCustomCwd(project, input.customCwd);
+    const mode: WorktreeMode = isFreeChat || customCwd ? 'main_dir' : (input.mode ?? 'worktree');
     const baseBranch = input.baseBranch?.trim() || project.defaultBranch || 'main';
-    const taskId = `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+    const taskId = input.reservedTaskId ?? `t-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
     const resolvedTitle = deriveDefaultTaskTitle(input.title, input.description, isFreeChat);
 
     // Compute queue order
@@ -335,12 +569,13 @@ export class TaskService {
 
     const hostOnline = this.hub.isHostOnline(project.hostId);
 
-    // Resolve role-based executor when teamTemplateId is supplied without explicit harness override (FR-ROLE-03)
+    // Resolve role-based executor when teamTemplateId is supplied (FR-ROLE-03).
+    // Team role permissions are authoritative across every launch path.
     let resolvedHarness: HarnessKind = input.harness ?? 'codex';
     let resolvedChannelId: string | null = input.channelId?.trim() ? input.channelId.trim() : null;
     let resolvedModel = input.model ?? 'gpt-6.2-sol';
     let resolvedEffort = input.effort ?? 'xhigh';
-    const effectiveRole = input.role ?? (input.teamTemplateId ? 'orchestrator' : null);
+    const effectiveRole = input.role ?? (template ? 'orchestrator' : null);
     const isForcedReadOnlyRole =
       effectiveRole === 'supervisor' || effectiveRole === 'learning_distiller';
     const inheritedPermission = await resolveInheritedPermissionLevel(this.db, {
@@ -348,22 +583,23 @@ export class TaskService {
     });
     let resolvedPermission: PermissionLevel =
       input.permissionLevel ?? (isForcedReadOnlyRole ? 'read_only' : inheritedPermission);
+    const queueAutoStart = input.queueAutoStart ?? (input.autoStart !== false);
+    const queueDispatchOptions: Record<string, unknown> = { autoStart: queueAutoStart };
+    if (input.approveSetupHash) queueDispatchOptions.approveSetupHash = input.approveSetupHash;
+    if (input.skipSetupScript !== undefined) queueDispatchOptions.skipSetupScript = Boolean(input.skipSetupScript);
+    if (input.asyncStart !== undefined) queueDispatchOptions.asyncStart = Boolean(input.asyncStart);
 
-    if (input.teamTemplateId && !input.harness && !resolvedChannelId && this.teamService && effectiveRole) {
-      const resolved = await this.teamService.resolveRoleExecutor(
-        project.hostId,
-        input.teamTemplateId,
-        effectiveRole,
-      );
-      resolvedHarness = resolved.harness;
-      resolvedChannelId = resolved.channelId ?? null;
-      resolvedModel = input.model ?? resolved.model;
-      resolvedEffort = input.effort ?? resolved.effort;
-      resolvedPermission =
-        input.permissionLevel ??
-        (isForcedReadOnlyRole || resolved.permissionLevel === 'read_only'
-          ? 'read_only'
-          : inheritedPermission);
+    if (template && effectiveRole) {
+      const resolved = await this.teamService.resolveTemplateRole(project.hostId, template, effectiveRole);
+      resolvedPermission = isForcedReadOnlyRole ? 'read_only' : resolved.permissionLevel;
+      if (!input.harness && !resolvedChannelId) {
+        resolvedHarness = resolved.harness;
+        resolvedChannelId = resolved.channelId ?? null;
+        resolvedModel = input.model ?? resolved.model;
+        resolvedEffort = input.effort ?? resolved.effort;
+      }
+    } else if (isForcedReadOnlyRole || effectiveRole === 'reviewer') {
+      resolvedPermission = 'read_only';
     }
 
     if (resolvedChannelId && hostOnline && !this.hub.hasHostCapability(project.hostId, 'channels.custom')) {
@@ -375,7 +611,7 @@ export class TaskService {
     // Guard against drainConcurrencyQueue double-dispatching this task while worktree/session init is in flight
     this.dispatchingTasks.add(taskId);
     try {
-      await this.db.insert(tasks).values({
+      const values: typeof tasks.$inferInsert = {
         id: taskId,
         projectId: project.id,
         hostId: project.hostId,
@@ -383,6 +619,7 @@ export class TaskService {
         description: input.description ?? '',
         status: 'queued',
         mode,
+        worktreePath: customCwd ?? null,
         baseBranch,
         harness: resolvedHarness,
         channelId: resolvedChannelId,
@@ -398,14 +635,33 @@ export class TaskService {
         imageBudgetLimit: input.imageBudgetLimit ?? null,
         parentTaskId: input.parentTaskId ?? null,
         role: effectiveRole,
-        teamTemplateId: input.teamTemplateId ?? null,
+        teamTemplateId,
         source: input.source ?? (isFreeChat ? 'chat' : 'manual'),
         sourceRefJson: {
           ...(input.sourceRefJson ?? {}),
+          ...(input.mode === 'worktree' &&
+          (Boolean(input.parentTaskId) ||
+            input.source === 'self_optimize' ||
+            input.sourceRefJson?.requireWorktree === true)
+            ? { requireWorktree: true }
+            : {}),
+          ...(customCwd ? { customCwd } : {}),
           ...(isFreeChat ? { freeChat: true } : {}),
           ...(input.collaborationMode ? { collaborationMode: input.collaborationMode } : {}),
+          queueDispatch: queueDispatchOptions,
         },
-      });
+      };
+      if (teamTemplateId) {
+        // Serialize the final reference check and insert with template deletion.
+        await this.db.transaction(async (tx) => {
+          const [current] = await tx.select({ id: teamTemplates.id }).from(teamTemplates)
+            .where(eq(teamTemplates.id, teamTemplateId)).for('share');
+          if (!current) throw new TeamTemplateNotFoundError(teamTemplateId);
+          await tx.insert(tasks).values(values);
+        });
+      } else {
+        await this.db.insert(tasks).values(values);
+      }
 
       await recordAudit(this.db, {
         actor: input.actor,
@@ -419,7 +675,7 @@ export class TaskService {
           channelId: resolvedChannelId,
           mode,
           role: effectiveRole,
-          teamTemplateId: input.teamTemplateId ?? null,
+          teamTemplateId,
           parentTaskId: input.parentTaskId ?? null,
           queuedOffline: !hostOnline,
         },
@@ -453,7 +709,23 @@ export class TaskService {
         });
       } catch (dispatchErr) {
         // Avoid leaving dead ghost rows in `queued` status when immediate dispatch fails
-        await this.db.delete(tasks).where(eq(tasks.id, taskId)).catch(() => {});
+        const [staleRow] = await this.db
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, taskId))
+          .limit(1);
+        if (
+          staleRow &&
+          staleRow.status === 'queued' &&
+          staleRow.mode === 'worktree' &&
+          staleRow.worktreePath?.trim()
+        ) {
+          await this.rollbackRejectedSubtask(taskId, {
+            reason: dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr),
+          }).catch(() => {});
+        } else {
+          await this.db.delete(tasks).where(and(eq(tasks.id, taskId), eq(tasks.status, 'queued'))).catch(() => {});
+        }
         throw dispatchErr;
       }
     } finally {
@@ -482,7 +754,24 @@ export class TaskService {
     let resolvedMode: WorktreeMode = (task.mode as WorktreeMode) || 'worktree';
     let nextSourceRef: Record<string, unknown> = existingRef;
 
-    if (isFreeChat) {
+    // Older queued subtasks stored their custom directory only in worktreePath.
+    const customCwd = existingRef.customCwd ??
+      (task.parentTaskId && task.mode === 'main_dir' ? task.worktreePath : null);
+    const requireWorktree = existingRef.requireWorktree === true || (task.parentTaskId && task.mode === 'worktree');
+    if (task.hostId !== project.hostId || task.projectId !== project.id ||
+        (requireWorktree && (task.mode !== 'worktree' || isFreeChat)) ||
+        (customCwd != null && task.mode !== 'main_dir')) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: inconsistent queued workspace mode');
+    }
+    if (customCwd != null) {
+      if (typeof customCwd !== 'string' || !task.worktreePath?.trim() || task.hostId !== project.hostId ||
+          task.projectId !== project.id || normalizeComparablePath(customCwd) !== normalizeComparablePath(task.worktreePath)) {
+        throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: invalid queued workspace');
+      }
+      resolvedWorktreePath = await this.resolveCustomCwd(project, customCwd);
+      resolvedBranchName = null;
+      resolvedMode = 'main_dir';
+    } else if (isFreeChat) {
       resolvedWorktreePath = project.repoPath;
       resolvedBranchName = null;
       resolvedMode = 'main_dir';
@@ -506,6 +795,10 @@ export class TaskService {
           }),
         );
         resolvedWorktreePath = wtRes.worktreePath;
+        if (requireWorktree && (wtRes.mode !== 'worktree' ||
+            normalizeComparablePath(resolvedWorktreePath) === normalizeComparablePath(project.repoPath))) {
+          throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: host did not confirm isolated worktree');
+        }
         resolvedBranchName = wtRes.branchName?.trim() || null;
         resolvedBaseBranch = wtRes.baseBranch?.trim() || task.baseBranch;
         if (wtRes.mode === 'main_dir' || wtRes.mode === 'worktree') {
@@ -515,7 +808,7 @@ export class TaskService {
           nextSourceRef = { ...existingRef, nonGitFallback: true };
         }
       } catch (err) {
-        if (!isNotGitRepoError(err)) {
+        if (requireWorktree || !isNotGitRepoError(err)) {
           throw err;
         }
         // Gracefully bind non-Git directories directly in main_dir mode instead of blocking chat/task startup
@@ -533,10 +826,13 @@ export class TaskService {
       }
     }
 
+    if (typeof resolvedWorktreePath !== 'string' || !resolvedWorktreePath.trim()) {
+      throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: missing worktree directory');
+    }
     const now = new Date();
     const shouldStart = autoStartSession && Boolean(this.onTaskDispatched) && task.description.trim() !== '';
     const nextStatus = shouldStart ? 'running' : 'review';
-    await this.db
+    const [updated] = await this.db
       .update(tasks)
       .set({
         mode: resolvedMode,
@@ -548,9 +844,10 @@ export class TaskService {
         queuedOffline: false,
         updatedAt: now,
       })
-      .where(eq(tasks.id, task.id));
+      .where(and(eq(tasks.id, task.id), eq(tasks.status, 'queued')))
+      .returning();
 
-    const [updated] = await this.db.select().from(tasks).where(eq(tasks.id, task.id)).limit(1);
+    if (!updated) throw new Error('Task is no longer queued');
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId: updated.id,
@@ -567,6 +864,10 @@ export class TaskService {
           return updated;
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err ?? '启动会话失败');
+          if (updated.parentTaskId && errMsg.includes('WORKSPACE_PATH_FORBIDDEN')) {
+            await this.rollbackRejectedSubtask(updated.id, { reason: errMsg });
+            throw err;
+          }
           const errSeq = -Date.now() * 1000 - Math.floor(Math.random() * 999);
           await this.db
             .insert(hostEvents)
@@ -609,7 +910,7 @@ export class TaskService {
       if (worktreeOpts?.asyncStart) {
         // Return the running task immediately so the Web UI jumps into the live thread without
         // blocking 2–6s on host CLI boot (while WS streams the user prompt, output, or any error).
-        void runStart();
+        void runStart().catch(() => {});
         return updated;
       }
       return await runStart();
@@ -636,18 +937,35 @@ export class TaskService {
       for (const t of queued) {
         if (!this.hub.isHostOnline(hostId)) break;
         if (this.dispatchingTasks.has(t.id)) continue;
-        const [proj] = await this.db.select().from(projects).where(eq(projects.id, t.projectId)).limit(1);
-        if (!proj) continue;
-        const hasSlot = await this.hasConcurrencyCapacity(hostId, proj.id);
-        if (!hasSlot) continue;
         this.dispatchingTasks.add(t.id);
         try {
-          await this.dispatchTask(t, proj, true);
+          const [proj] = await this.db.select().from(projects).where(eq(projects.id, t.projectId)).limit(1);
+          if (!proj || !(await this.hasConcurrencyCapacity(hostId, proj.id))) continue;
+          const [current] = await this.db.select().from(tasks)
+            .where(and(eq(tasks.id, t.id), eq(tasks.status, 'queued'))).limit(1);
+          if (!current) continue;
+          const ref =
+            current.sourceRefJson && typeof current.sourceRefJson === 'object'
+              ? (current.sourceRefJson as Record<string, unknown>)
+              : {};
+          const queueDispatch =
+            ref.queueDispatch && typeof ref.queueDispatch === 'object'
+              ? (ref.queueDispatch as Record<string, unknown>)
+              : {};
+          const autoStart = queueDispatch.autoStart !== false;
+          const worktreeOpts = {
+            ...(typeof queueDispatch.approveSetupHash === 'string' && queueDispatch.approveSetupHash.trim()
+              ? { approveSetupHash: queueDispatch.approveSetupHash.trim() }
+              : {}),
+            ...(queueDispatch.skipSetupScript === true ? { skipSetupScript: true } : {}),
+            ...(queueDispatch.asyncStart === true ? { asyncStart: true } : {}),
+          };
+          await this.dispatchTask(current, proj, autoStart, worktreeOpts);
         } catch (err) {
           await this.db
             .update(tasks)
             .set({ status: 'failed', updatedAt: new Date() })
-            .where(eq(tasks.id, t.id));
+            .where(and(eq(tasks.id, t.id), eq(tasks.status, 'queued')));
           await recordAudit(this.db, {
             actor: 'system',
             action: 'task.dispatch.failed',
@@ -675,21 +993,91 @@ export class TaskService {
   }
 
   async reorderQueue(taskIds: string[]): Promise<void> {
-    for (let i = 0; i < taskIds.length; i++) {
-      await this.db
-        .update(tasks)
-        .set({ queueOrder: i + 1, updatedAt: new Date() })
-        .where(eq(tasks.id, taskIds[i]));
+    const requestedIds = Array.from(
+      new Set(taskIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean)),
+    );
+    if (requestedIds.length === 0) return;
+
+    const changed: Array<{ taskId: string; queueOrder: number }> = [];
+    await this.db.transaction(async (tx) => {
+      const requestedRows = await tx
+        .select({ id: tasks.id, hostId: tasks.hostId, status: tasks.status })
+        .from(tasks)
+        .where(inArray(tasks.id, requestedIds));
+      const requestedQueued = requestedRows.filter((r) => r.status === 'queued');
+      if (requestedQueued.length === 0) return;
+
+      const affectedHostIds = Array.from(new Set(requestedQueued.map((r) => r.hostId)));
+      const now = new Date();
+      for (const hostId of affectedHostIds) {
+        const queuedRows = await tx
+          .select({ id: tasks.id, queueOrder: tasks.queueOrder, createdAt: tasks.createdAt })
+          .from(tasks)
+          .where(and(eq(tasks.hostId, hostId), eq(tasks.status, 'queued')))
+          .orderBy(asc(tasks.queueOrder), asc(tasks.createdAt), asc(tasks.id));
+        const queuedIds = new Set(queuedRows.map((r) => r.id));
+        const requestedForHost = requestedIds.filter((id) => queuedIds.has(id));
+        const requestedSet = new Set(requestedForHost);
+        const orderedIds = [
+          ...requestedForHost,
+          ...queuedRows.map((r) => r.id).filter((id) => !requestedSet.has(id)),
+        ];
+        const currentById = new Map(queuedRows.map((r) => [r.id, r.queueOrder]));
+        for (let i = 0; i < orderedIds.length; i++) {
+          const id = orderedIds[i]!;
+          const nextOrder = i + 1;
+          if (currentById.get(id) === nextOrder) continue;
+          const updated = await tx
+            .update(tasks)
+            .set({ queueOrder: nextOrder, updatedAt: now })
+            .where(and(eq(tasks.id, id), eq(tasks.status, 'queued')))
+            .returning({ id: tasks.id });
+          if (updated.length > 0) {
+            changed.push({ taskId: id, queueOrder: nextOrder });
+          }
+        }
+      }
+    });
+
+    for (const item of changed) {
+      this.hub.broadcastToClients(
+        createWSFrame('task.updated', {
+          taskId: item.taskId,
+          queueOrder: item.queueOrder,
+          queueReordered: true,
+        }),
+      );
     }
   }
 
-  async getDiff(task: TaskRow) {
+  async getDiff(task: TaskRow): Promise<{
+    files: unknown[];
+    totalAdditions: number;
+    totalDeletions: number;
+    noGitWorkspace?: boolean;
+    noGitReason?: string;
+  }> {
     const ref =
       task.sourceRefJson && typeof task.sourceRefJson === 'object'
         ? (task.sourceRefJson as Record<string, unknown>)
         : null;
-    if (!task.worktreePath || ref?.freeChat === true || ref?.nonGitFallback === true) {
-      return { files: [], totalAdditions: 0, totalDeletions: 0 };
+    if (
+      ref?.freeChat === true ||
+      ref?.nonGitFallback === true ||
+      task.projectId.startsWith(SCRATCH_CHAT_PROJECT_PREFIX)
+    ) {
+      return {
+        files: [],
+        totalAdditions: 0,
+        totalDeletions: 0,
+        noGitWorkspace: true,
+        noGitReason: ref?.freeChat === true || task.projectId.startsWith(SCRATCH_CHAT_PROJECT_PREFIX)
+          ? 'free_chat'
+          : 'non_git_fallback',
+      };
+    }
+    if (!task.worktreePath?.trim()) {
+      throw new Error('任务缺少 Git 工作树路径');
     }
     try {
       return await this.hub.requestHost<{
@@ -705,7 +1093,13 @@ export class TaskService {
       );
     } catch (err) {
       if (isNotGitRepoError(err)) {
-        return { files: [], totalAdditions: 0, totalDeletions: 0 };
+        return {
+          files: [],
+          totalAdditions: 0,
+          totalDeletions: 0,
+          noGitWorkspace: true,
+          noGitReason: (err instanceof Error ? err.message : String(err ?? '')).slice(0, 400),
+        };
       }
       throw err;
     }
@@ -790,10 +1184,13 @@ export class TaskService {
       .from(projects)
       .where(eq(projects.id, task.projectId))
       .limit(1);
-    const effectiveWorktreePath = task.worktreePath || project?.repoPath;
+    const effectiveWorktreePath = task.worktreePath?.trim();
     const effectiveBaseBranch = task.baseBranch || project?.defaultBranch || 'main';
     const effectiveBranchName = task.branchName || effectiveBaseBranch;
     if (!project || !effectiveWorktreePath) {
+      throw new Error('Task worktree is not initialized');
+    }
+    if (task.status === 'queued' && action !== 'discard') {
       throw new Error('Task worktree is not initialized');
     }
 
@@ -815,7 +1212,12 @@ export class TaskService {
       wireAction = action.startsWith('commit') ? 'commit' : 'merge';
     }
 
-    let preCommitSha = '';
+    const finishTarget = {
+      repoPath: project.repoPath,
+      worktreePath: effectiveWorktreePath,
+      branchName: effectiveBranchName,
+      baseBranch: effectiveBaseBranch,
+    };
     const isRemovingWorktree =
       wireAction === 'merge' ||
       wireAction === 'merge_and_push' ||
@@ -826,6 +1228,9 @@ export class TaskService {
       normalizeComparablePath(effectiveWorktreePath) !== normalizeComparablePath(project.repoPath);
 
     if (isRemovingWorktree && isDistinctWorktree) {
+      if (!this.hub.isHostOnline(task.hostId)) {
+        throw new Error('Target host is currently offline');
+      }
       const [hostRow] = await this.db
         .select({ os: hosts.os, version: hosts.version })
         .from(hosts)
@@ -835,88 +1240,67 @@ export class TaskService {
         /^[a-zA-Z]:[\\/]/.test(effectiveWorktreePath) ||
         /^win/i.test((hostRow?.os ?? '').trim());
 
-      if (isWindowsTarget && this.hub.isHostOnline(task.hostId)) {
-        const needsStrictPreDetach = isHostVersionBelow(hostRow?.version, '0.4.30');
-        const supportsVerify = this.hub.hasHostCapability(task.hostId, 'git.worktree.verify');
-
-        if (!supportsVerify) {
-          if (needsStrictPreDetach) {
-            throw new Error(
-              'Refusing to remove Windows worktree on cc-host < 0.4.30 without git.worktree.verify capability; please upgrade cc-host to >= 0.4.30 first',
-            );
+      if (isWindowsTarget) {
+        if (isHostVersionBelow(hostRow?.version, '0.4.30')) {
+          throw new Error('Refusing to remove Windows worktree on cc-host < 0.4.30 without safe junction cleanup');
+        }
+        wireAction = `guarded_${wireAction}`;
+        const preDetach = action === 'discard' && this.hub.hasHostCapability(task.hostId, 'git.worktree.verify');
+        if (preDetach) {
+          // Check support before entering the cwd. Older builds may share the current version number.
+          const root = await this.hub.requestHost<{ rootExists: boolean }>(
+            task.hostId,
+            createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
+              ...finishTarget,
+              action: 'guarded_check_root',
+            }),
+          );
+          if (root?.rootExists === false) {
+            wireAction = 'guarded_discard_missing';
+          } else if (root?.rootExists !== true) {
+            throw new Error('Host did not confirm worktree root inspection');
           }
-        } else {
-          // For merges, commit any dirty candidate edits FIRST while `node_modules` junctions
-          // remain mounted (preserving repos with pre-commit hooks and avoiding aborting mid-detach).
-          if (wireAction !== 'discard') {
-            const preCommitRes = await this.hub.requestHost<Record<string, unknown>>(
-              task.hostId,
-              createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
-                repoPath: project.repoPath,
-                worktreePath: effectiveWorktreePath,
-                branchName: effectiveBranchName,
-                baseBranch: effectiveBaseBranch,
-                action: 'commit',
-                commitMessage,
-              }),
-              60_000,
-            );
-            if (typeof preCommitRes?.commitSha === 'string' && preCommitRes.commitSha.trim()) {
-              preCommitSha = preCommitRes.commitSha.trim();
-            }
-          }
-
-          let detachRes: { ok?: boolean; exitCode?: number; output?: string } | null = null;
-          let detachErr: unknown = null;
-          try {
-            detachRes = await this.hub.requestHost<{
-              ok?: boolean;
-              exitCode?: number;
-              output?: string;
-            }>(
-              task.hostId,
-              createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
-                worktreePath: effectiveWorktreePath,
-                command: WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD,
-                safeCommands: ['node -e'],
-                timeoutSeconds: 25,
-              }),
-              35_000,
-            );
-          } catch (err) {
-            detachErr = err;
-          }
-
-          if (needsStrictPreDetach && (detachErr || !detachRes?.ok || detachRes.exitCode !== 0)) {
-            const detail =
-              detachErr instanceof Error
-                ? detachErr.message
-                : `exitCode=${detachRes?.exitCode ?? 'unknown'} ${String(detachRes?.output ?? '').slice(-200)}`.trim();
-            throw new Error(
-              `Refusing to remove Windows worktree on cc-host < 0.4.30 because NTFS junction pre-detach failed (${detail})`,
-            );
+        }
+        if (preDetach && wireAction === 'guarded_discard') {
+          const detachRes = await this.hub.requestHost<{
+            ok?: boolean;
+            exitCode?: number;
+            timedOut?: boolean;
+            output?: string;
+          }>(
+            task.hostId,
+            createWSFrame<WorktreeVerifyCommand>('git.worktree.verify', {
+              worktreePath: effectiveWorktreePath,
+              command: WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD,
+              safeCommands: ['node -e'],
+              timeoutSeconds: 25,
+            }),
+            35_000,
+          );
+          if (detachRes?.ok !== true || detachRes.exitCode !== 0 || detachRes.timedOut) {
+            const detail = `exitCode=${detachRes?.exitCode ?? 'unknown'} ${String(detachRes?.output ?? '').slice(-200)}`.trim();
+            throw new Error(`NTFS junction pre-detach failed (${detail})`);
           }
         }
       }
     }
 
+    const finishPayload: WorktreeFinishCommand & { mode?: WorktreeMode } = {
+      ...finishTarget,
+      action: wireAction,
+      commitMessage,
+      ...(hostSupportsPushDeploy && wantsPush ? { push: true } : {}),
+      ...(hostSupportsPushDeploy && effectiveDeployCmd ? { deployCommand: effectiveDeployCmd } : {}),
+      mode: task.mode as WorktreeMode,
+    };
     const res = await this.hub.requestHost<Record<string, unknown>>(
       task.hostId,
-      createWSFrame<WorktreeFinishCommand>('git.worktree.finish', {
-        repoPath: project.repoPath,
-        worktreePath: effectiveWorktreePath,
-        branchName: effectiveBranchName,
-        baseBranch: effectiveBaseBranch,
-        action: wireAction,
-        commitMessage,
-        ...(hostSupportsPushDeploy && wantsPush ? { push: true } : {}),
-        ...(hostSupportsPushDeploy && effectiveDeployCmd ? { deployCommand: effectiveDeployCmd } : {}),
-      }),
+      createWSFrame<WorktreeFinishCommand>('git.worktree.finish', finishPayload),
       effectiveDeployCmd || action === 'merge_push_deploy' ? 320_000 : 60_000,
     );
 
-    if (preCommitSha && (typeof res.commitSha !== 'string' || !res.commitSha.trim())) {
-      res.commitSha = preCommitSha;
+    if (isRemovingWorktree && isDistinctWorktree && res?.cleaned !== true) {
+      throw new Error('Host did not confirm worktree cleanup (cleaned=true required)');
     }
 
     if (downgradedPushDeploy) {
@@ -970,7 +1354,7 @@ export class TaskService {
       .from(projects)
       .where(eq(projects.id, task.projectId))
       .limit(1);
-    const effectiveWorktreePath = task.worktreePath || project?.repoPath;
+    const effectiveWorktreePath = task.worktreePath?.trim();
     if (!effectiveWorktreePath) {
       throw new Error('Task worktree is not initialized');
     }
@@ -1001,7 +1385,7 @@ export class TaskService {
         safeCommands: mergedSafeCommands,
         timeoutSeconds: clampedTimeout,
       }),
-      (clampedTimeout + 15) * 1000,
+      (clampedTimeout + 20) * 1000,
     );
   }
 }

@@ -84,7 +84,7 @@ describe('themePreset system (Scheme A Dunhuang + Scheme B Song Zen + Monochrome
     expect(getThemeColorMeta('dark', 'monochrome')).toBe('#111111');
     expect(getThemeColorMeta('light', 'classic')).toBe('#fcf9f2');
     expect(getThemeColorMeta('light', 'song_zen')).toBe('#faf9f5');
-    expect(getThemeColorMeta('dark', 'classic')).toBe('#111318');
+    expect(getThemeColorMeta('dark', 'classic')).toBe('#14120f');
     expect(getThemeColorMeta('dark', 'song_zen')).toBe('#111318');
   });
 

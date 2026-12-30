@@ -94,5 +94,5 @@ export function getThemeColorMeta(theme: ThemeMode, preset: ThemePreset): string
   if (preset === 'song_zen') {
     return theme === 'light' ? '#faf9f5' : '#111318';
   }
-  return theme === 'light' ? '#fcf9f2' : '#111318';
+  return theme === 'light' ? '#fcf9f2' : '#14120f';
 }

@@ -39,6 +39,35 @@ export interface ApprovalItem {
   resolvedAt: string | null;
 }
 
+export function isQuestionApproval(approval: Pick<ApprovalItem, 'category' | 'rawInputJson'>): boolean {
+  return approval.category === 'user_question' || Boolean(extractQuestionsFromApproval(approval.rawInputJson)?.length);
+}
+
+export function acceptanceDisposalCopy(approval: Pick<ApprovalItem, 'category' | 'rawInputJson'>) {
+  if (approval.category !== 'acceptance_disposal') return null;
+  const raw = approval.rawInputJson && typeof approval.rawInputJson === 'object'
+    ? approval.rawInputJson as Record<string, unknown>
+    : {};
+  // Legacy approvals without a disposalAction use merge_push_deploy on the server.
+  const scope = (() => {
+    switch (raw.disposalAction) {
+      case 'report_only': return '登记验收报告并结束任务';
+      case 'commit': return '提交工作区变更';
+      case 'create_pr': return '提交并推送分支以创建 PR';
+      case 'merge': return '合入目标分支';
+      case 'merge_and_push': return '合入并推送目标分支';
+      default: return '合入并推送目标分支，按配置执行部署';
+    }
+  })();
+  return {
+    scope,
+    allow: `批准${scope}`,
+    deny: '驳回处置',
+    denialDestination: '驳回后源任务回到待审查',
+    denialEffect: '驳回将取消本次处置契约，源任务回到待审查，工作区成果保留。附说明会记录在验收契约中。',
+  };
+}
+
 interface ApprovalCardProps {
   approval: ApprovalItem;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
@@ -52,6 +81,8 @@ interface ApprovalCardProps {
   onBusyChange?: (busy: boolean) => void;
 }
 
+const APPROVAL_LOADING_DELAY_MS = 150;
+
 function formatApprovalAge(iso: string | null | undefined): { label: string; isStale: boolean } | null {
   if (!iso) return null;
   const ts = Date.parse(iso);
@@ -62,6 +93,442 @@ function formatApprovalAge(iso: string | null | undefined): { label: string; isS
   if (mins < 60) return { label: `${mins} 分钟前发起`, isStale: mins >= 10 };
   const hours = Math.floor(mins / 60);
   return { label: `${hours} 小时前发起`, isStale: true };
+}
+
+type DisposalActionCopy = {
+  shortLabel: string;
+  scopeLabel: string;
+  primaryLabel: string;
+  loadingLabel: string;
+};
+
+const DISPOSAL_ACTION_COPY: Record<string, DisposalActionCopy> = {
+  merge_push_deploy: {
+    shortLabel: '提交、合并、推送并部署',
+    scopeLabel: '提交变更 → 合并目标分支 → 推送远端 → 执行部署命令',
+    primaryLabel: '批准并提交、合并、推送、部署',
+    loadingLabel: '提交合并推送部署中…',
+  },
+  merge_and_push: {
+    shortLabel: '提交、合并并推送',
+    scopeLabel: '提交变更 → 合并目标分支 → 推送远端',
+    primaryLabel: '批准并提交、合并、推送',
+    loadingLabel: '提交合并推送中…',
+  },
+  merge: {
+    shortLabel: '提交并合并',
+    scopeLabel: '提交变更 → 合并目标分支',
+    primaryLabel: '批准并提交合并',
+    loadingLabel: '提交合并中…',
+  },
+  commit: {
+    shortLabel: '提交变更',
+    scopeLabel: '提交变更到当前分支',
+    primaryLabel: '批准并提交',
+    loadingLabel: '提交中…',
+  },
+  create_pr: {
+    shortLabel: '创建 Pull Request',
+    scopeLabel: '提交变更并创建 Pull Request（不直接合并）',
+    primaryLabel: '批准并创建 PR',
+    loadingLabel: '创建 PR 中…',
+  },
+  report_only: {
+    shortLabel: '仅记录验收结论',
+    scopeLabel: '仅记录验收结论并归档，不改动代码',
+    primaryLabel: '批准并记录验收结论',
+    loadingLabel: '记录中…',
+  },
+};
+
+const DEFAULT_DISPOSAL_COPY: DisposalActionCopy = DISPOSAL_ACTION_COPY.merge_push_deploy!;
+const DISPOSAL_ACTIONS = new Set([
+  'merge_push_deploy',
+  'merge_and_push',
+  'merge',
+  'commit',
+  'create_pr',
+  'report_only',
+]);
+
+function getDisposalActionCopy(action: string | null | undefined): DisposalActionCopy {
+  if (action && DISPOSAL_ACTION_COPY[action]) return DISPOSAL_ACTION_COPY[action]!;
+  return DEFAULT_DISPOSAL_COPY;
+}
+
+export interface AcceptanceReviewFinding {
+  file: string | null;
+  line: number | null;
+  severity: string | null;
+  detail: string;
+}
+
+export interface AcceptanceReviewContext {
+  kind: 'disposal' | 'escalation';
+  contractId: string | null;
+  sourceTaskId: string | null;
+  reviewerTaskId: string | null;
+  roundNo: number | null;
+  maxRounds: number | null;
+  verdictSummary: string | null;
+  disposalAction: string | null;
+  commitMessage: string | null;
+  deployCommand: string | null;
+  prTitle: string | null;
+  prBody: string | null;
+  findings: AcceptanceReviewFinding[];
+}
+
+function readRawInputObject(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return null;
+}
+
+function readNonEmptyString(obj: Record<string, unknown> | null, key: string): string | null {
+  const value = obj?.[key];
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function readPositiveInteger(obj: Record<string, unknown> | null, key: string): number | null {
+  const value = obj?.[key];
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) return Math.trunc(value);
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseAcceptanceFindings(raw: unknown): AcceptanceReviewFinding[] {
+  if (!Array.isArray(raw)) return [];
+  const findings: AcceptanceReviewFinding[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const detail = typeof record.detail === 'string' ? record.detail.trim() : '';
+    const file = typeof record.file === 'string' && record.file.trim() ? record.file.trim() : null;
+    const line = readPositiveInteger(record, 'line');
+    const severity =
+      typeof record.severity === 'string' && record.severity.trim()
+        ? record.severity.trim()
+        : null;
+    if (!file && !detail) continue;
+    findings.push({ file, line, severity, detail });
+  }
+  return findings;
+}
+
+export function deriveAcceptanceReviewContext(
+  approval: ApprovalItem,
+): AcceptanceReviewContext | null {
+  const raw = readRawInputObject(approval.rawInputJson);
+  const source = readNonEmptyString(raw, 'source');
+  const isDisposal = approval.category === 'acceptance_disposal';
+  const isEscalation =
+    approval.category === 'acceptance_escalated' || source === 'mcp.acceptance_escalated';
+  if (!isDisposal && !isEscalation) return null;
+
+  const rawAction = readNonEmptyString(raw, 'disposalAction');
+  const disposalAction = isDisposal
+    ? rawAction && DISPOSAL_ACTIONS.has(rawAction)
+      ? rawAction
+      : 'merge_push_deploy'
+    : null;
+  const commandText = approval.commandText?.trim() ?? '';
+
+  return {
+    kind: isDisposal ? 'disposal' : 'escalation',
+    contractId: readNonEmptyString(raw, 'contractId'),
+    sourceTaskId: readNonEmptyString(raw, 'sourceTaskId'),
+    reviewerTaskId: readNonEmptyString(raw, 'reviewerTaskId'),
+    roundNo: readPositiveInteger(raw, 'roundNo'),
+    maxRounds: readPositiveInteger(raw, 'maxRounds'),
+    verdictSummary:
+      readNonEmptyString(raw, 'verdictSummary') ??
+      (isEscalation && commandText ? commandText : null),
+    disposalAction,
+    commitMessage: readNonEmptyString(raw, 'commitMessage'),
+    deployCommand: readNonEmptyString(raw, 'deployCommand'),
+    prTitle: readNonEmptyString(raw, 'prTitle'),
+    prBody: readNonEmptyString(raw, 'prBody'),
+    findings: parseAcceptanceFindings(raw?.findings ?? raw?.findingsJson),
+  };
+}
+
+function findingSeverityTone(severity: string): 'red' | 'amber' | 'blue' | 'default' {
+  switch (severity.toUpperCase()) {
+    case 'P0':
+      return 'red';
+    case 'P1':
+      return 'amber';
+    case 'P2':
+      return 'blue';
+    default:
+      return 'default';
+  }
+}
+
+function getApprovalSheetHeading(approval: ApprovalItem): string {
+  if (isQuestionApproval(approval)) return '回答 Agent 提问';
+  const acceptance = deriveAcceptanceReviewContext(approval);
+  if (acceptance) {
+    if (acceptance.kind === 'escalation') {
+      if (acceptance.roundNo !== null) {
+        return `人工裁决：跨会话验收升级（第 ${acceptance.roundNo}/${acceptance.maxRounds ?? '?'} 轮）`;
+      }
+      return '人工裁决：跨会话验收升级';
+    }
+    return `确认验收处置：${getDisposalActionCopy(acceptance.disposalAction).shortLabel}`;
+  }
+  if (approval.category === 'optimization_review') return '确认自优化合入提案';
+  return '确认高危操作';
+}
+
+function AcceptanceReviewPanel({
+  context,
+  onOpenFilePath,
+}: {
+  context: AcceptanceReviewContext;
+  onOpenFilePath?: (filePath: string, line?: number) => void;
+}) {
+  const disposalCopy =
+    context.kind === 'disposal' ? getDisposalActionCopy(context.disposalAction) : null;
+  const roundLabel =
+    context.roundNo !== null
+      ? `第 ${context.roundNo}/${context.maxRounds ?? '?'} 轮`
+      : null;
+
+  return (
+    <section
+      aria-label={context.kind === 'disposal' ? '验收处置核对' : '跨会话验收人工裁决核对'}
+      style={{
+        display: 'grid',
+        gap: 8,
+        padding: '10px 12px',
+        borderRadius: 8,
+        border: '1px solid var(--hair)',
+        background: 'var(--well, var(--sec-bg, var(--bg)))',
+        minWidth: 0,
+        maxWidth: '100%',
+        fontSize: 12.5,
+        color: 'var(--ink)',
+      }}
+    >
+      {(roundLabel || context.contractId) && (
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '4px 12px',
+            alignItems: 'center',
+            fontSize: 12,
+            minWidth: 0,
+          }}
+        >
+          {roundLabel && (
+            <span>
+              验收轮次：<strong className="mono">{roundLabel}</strong>
+            </span>
+          )}
+          {context.contractId && (
+            <span style={{ color: 'var(--dim)' }}>
+              契约：
+              <code className="mono" style={{ overflowWrap: 'anywhere' }}>
+                {context.contractId}
+              </code>
+            </span>
+          )}
+        </div>
+      )}
+
+      {(context.sourceTaskId || context.reviewerTaskId) && (
+        <div style={{ display: 'grid', gap: 3, minWidth: 0 }}>
+          {context.sourceTaskId && (
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 6,
+                alignItems: 'baseline',
+                minWidth: 0,
+              }}
+            >
+              <span style={{ color: 'var(--dim)', flexShrink: 0 }}>实现任务</span>
+              <code className="mono" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>
+                {context.sourceTaskId}
+              </code>
+            </div>
+          )}
+          {context.reviewerTaskId && (
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 6,
+                alignItems: 'baseline',
+                minWidth: 0,
+              }}
+            >
+              <span style={{ color: 'var(--dim)', flexShrink: 0 }}>独立验收任务</span>
+              <code className="mono" style={{ overflowWrap: 'anywhere', minWidth: 0 }}>
+                {context.reviewerTaskId}
+              </code>
+            </div>
+          )}
+        </div>
+      )}
+
+      {context.verdictSummary && (
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--dim)', marginBottom: 2 }}>
+            {context.kind === 'disposal' ? '验收结论摘要' : '升级摘要与验收结论'}
+          </div>
+          <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+            {context.verdictSummary}
+          </div>
+        </div>
+      )}
+
+      {context.findings.length > 0 && (
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--dim)', marginBottom: 4 }}>
+            逐项问题与文件行号证据（{context.findings.length}）
+          </div>
+          <ol style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 6, minWidth: 0 }}>
+            {context.findings.map((finding, index) => (
+              <li
+                key={index}
+                style={{ minWidth: 0, overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: 6,
+                    alignItems: 'center',
+                    minWidth: 0,
+                  }}
+                >
+                  {finding.severity && (
+                    <Badge tone={findingSeverityTone(finding.severity)}>{finding.severity}</Badge>
+                  )}
+                  {finding.file ? (
+                    onOpenFilePath ? (
+                      <button
+                        type="button"
+                        className="cc-md-file-chip mono"
+                        aria-label={`打开证据文件 ${finding.file}${finding.line !== null ? ` 第 ${finding.line} 行` : ''}`}
+                        onClick={() => onOpenFilePath(finding.file!, finding.line ?? undefined)}
+                        style={{ maxWidth: '100%', minWidth: 0 }}
+                      >
+                        <FileTextIcon size={11} /> {finding.file}
+                        {finding.line !== null ? `:${finding.line}` : ''}
+                      </button>
+                    ) : (
+                      <span className="cc-md-file-chip mono" style={{ maxWidth: '100%', minWidth: 0 }}>
+                        <FileTextIcon size={11} /> {finding.file}
+                        {finding.line !== null ? `:${finding.line}` : ''}
+                      </span>
+                    )
+                  ) : finding.line !== null ? (
+                    <span className="mono" style={{ color: 'var(--dim)', fontSize: 11 }}>
+                      第 {finding.line} 行
+                    </span>
+                  ) : null}
+                </div>
+                {finding.detail && (
+                  <div style={{ marginTop: 2, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                    {finding.detail}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+
+      {context.kind === 'escalation' && context.findings.length === 0 && (
+        <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>本次升级未附逐项问题清单</div>
+      )}
+
+      {context.kind === 'disposal' && disposalCopy && (
+        <div data-testid="acceptance-disposal-scope" style={{ display: 'grid', gap: 5, minWidth: 0 }}>
+          <div style={{ fontSize: 11.5, color: 'var(--dim)' }}>批准后的实际执行范围</div>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 6,
+              alignItems: 'center',
+              minWidth: 0,
+            }}
+          >
+            <Badge tone="amber">{context.disposalAction}</Badge>
+            <span style={{ overflowWrap: 'anywhere' }}>{disposalCopy.scopeLabel}</span>
+          </div>
+          {context.commitMessage && (
+            <div style={{ minWidth: 0 }}>
+              <span style={{ color: 'var(--dim)' }}>提交信息：</span>
+              <span
+                className="mono"
+                style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+              >
+                {context.commitMessage}
+              </span>
+            </div>
+          )}
+          {context.deployCommand ? (
+            <div style={{ minWidth: 0 }}>
+              <div style={{ color: 'var(--dim)', marginBottom: 2 }}>部署命令</div>
+              <pre className="v3-approval-raw-pre mono" style={{ marginTop: 0 }}>
+                {context.deployCommand}
+              </pre>
+            </div>
+          ) : (
+            context.disposalAction === 'merge_push_deploy' && (
+              <div style={{ color: 'var(--dim)', fontSize: 11.5 }}>
+                未随本审批指定部署命令（宿主机将按项目默认配置执行）
+              </div>
+            )
+          )}
+          {context.prTitle && (
+            <div style={{ minWidth: 0 }}>
+              <span style={{ color: 'var(--dim)' }}>PR 标题：</span>
+              <span style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
+                {context.prTitle}
+              </span>
+            </div>
+          )}
+          {context.prBody && (
+            <div style={{ minWidth: 0 }}>
+              <div style={{ color: 'var(--dim)', marginBottom: 2 }}>PR 描述</div>
+              <div
+                style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+              >
+                {context.prBody}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
 }
 
 export function ApprovalCard({
@@ -79,26 +546,39 @@ export function ApprovalCard({
   const [note, setNote] = useState('');
   const [emptyNoteHint, setEmptyNoteHint] = useState(false);
   const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | 'allow_upgrade' | null>(null);
+  const [showLoadingDecision, setShowLoadingDecision] = useState<ApprovalDecisionKind | 'allow_upgrade' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [alreadyResolvedHint, setAlreadyResolvedHint] = useState(false);
   const decidingRef = useRef<string | null>(null);
   const cardRef = useRef<HTMLElement | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
   const focusTimerRef = useRef<number | null>(null);
+  const loadingTimerRef = useRef<number | null>(null);
+  const inFlightRef = useRef(false);
   const cmdCopy = useCopyFeedback(1600);
   const rawCopy = useCopyFeedback(1600);
   const busy = activeDecision !== null;
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
 
+  const clearLoadingTimer = () => {
+    if (loadingTimerRef.current !== null) {
+      window.clearTimeout(loadingTimerRef.current);
+      loadingTimerRef.current = null;
+    }
+  };
+
   // Reset local state if card instance is ever reused for a different approval ID without keying
   useEffect(() => {
+    clearLoadingTimer();
+    inFlightRef.current = false;
     decidingRef.current = null;
     setShowNote(false);
     setShowRawJson(false);
     setNote('');
     setEmptyNoteHint(false);
     setActiveDecision(null);
+    setShowLoadingDecision(null);
     setError(null);
     setAlreadyResolvedHint(false);
   }, [approval.id]);
@@ -111,6 +591,7 @@ export function ApprovalCard({
     () => () => {
       onBusyChangeRef.current?.(false);
       if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+      if (loadingTimerRef.current !== null) window.clearTimeout(loadingTimerRef.current);
     },
     [],
   );
@@ -130,24 +611,35 @@ export function ApprovalCard({
   }, [approval.rawInputJson]);
 
   async function act(decision: ApprovalDecisionKind) {
-    if (busy || decidingRef.current === approval.id) return;
+    if (busy || inFlightRef.current || decidingRef.current === approval.id) return;
     if (decision === 'deny_with_note' && !note.trim()) {
       setEmptyNoteHint(true);
       noteInputRef.current?.focus();
       return;
     }
-    decidingRef.current = approval.id;
+    const approvalId = approval.id;
+    const noteSnapshot = decision === 'deny_with_note' ? note.trim() : undefined;
+    inFlightRef.current = true;
+    decidingRef.current = approvalId;
     setActiveDecision(decision);
+    setShowLoadingDecision(null);
+    clearLoadingTimer();
+    loadingTimerRef.current = window.setTimeout(() => {
+      loadingTimerRef.current = null;
+      if (inFlightRef.current && decidingRef.current === approvalId) {
+        setShowLoadingDecision(decision);
+      }
+    }, APPROVAL_LOADING_DELAY_MS);
     setError(null);
     setAlreadyResolvedHint(false);
     setEmptyNoteHint(false);
     try {
-      await onDecide(approval.id, decision, decision === 'deny_with_note' ? note.trim() : undefined);
-      if (decidingRef.current !== approval.id) return;
+      await onDecide(approvalId, decision, noteSnapshot);
+      if (decidingRef.current !== approvalId) return;
       setShowNote(false);
       setNote('');
     } catch (err) {
-      if (decidingRef.current !== approval.id) return;
+      if (decidingRef.current !== approvalId) return;
       const isConflictOrGone = isApprovalConflictOrGoneError(err);
       setAlreadyResolvedHint(isConflictOrGone);
       setError(
@@ -159,27 +651,40 @@ export function ApprovalCard({
         ),
       );
     } finally {
-      if (decidingRef.current === approval.id) {
+      if (decidingRef.current === approvalId) {
+        clearLoadingTimer();
+        inFlightRef.current = false;
         decidingRef.current = null;
+        setShowLoadingDecision(null);
         setActiveDecision(null);
       }
     }
   }
 
   async function actAllowAndUpgrade() {
-    if (!onAllowAndUpgradeFullAuto || busy || decidingRef.current === approval.id) return;
-    decidingRef.current = approval.id;
+    if (!onAllowAndUpgradeFullAuto || busy || inFlightRef.current || decidingRef.current === approval.id) return;
+    const approvalId = approval.id;
+    inFlightRef.current = true;
+    decidingRef.current = approvalId;
     setActiveDecision('allow_upgrade');
+    setShowLoadingDecision(null);
+    clearLoadingTimer();
+    loadingTimerRef.current = window.setTimeout(() => {
+      loadingTimerRef.current = null;
+      if (inFlightRef.current && decidingRef.current === approvalId) {
+        setShowLoadingDecision('allow_upgrade');
+      }
+    }, APPROVAL_LOADING_DELAY_MS);
     setError(null);
     setAlreadyResolvedHint(false);
     setEmptyNoteHint(false);
     try {
       await onAllowAndUpgradeFullAuto(approval);
-      if (decidingRef.current !== approval.id) return;
+      if (decidingRef.current !== approvalId) return;
       setShowNote(false);
       setNote('');
     } catch (err) {
-      if (decidingRef.current !== approval.id) return;
+      if (decidingRef.current !== approvalId) return;
       const isConflictOrGone = isApprovalConflictOrGoneError(err);
       setAlreadyResolvedHint(isConflictOrGone);
       setError(
@@ -191,14 +696,17 @@ export function ApprovalCard({
         ),
       );
     } finally {
-      if (decidingRef.current === approval.id) {
+      if (decidingRef.current === approvalId) {
+        clearLoadingTimer();
+        inFlightRef.current = false;
         decidingRef.current = null;
+        setShowLoadingDecision(null);
         setActiveDecision(null);
       }
     }
   }
 
-  const hasQuestions = Boolean(questions && questions.length > 0);
+  const hasQuestions = approval.category === 'user_question' || Boolean(questions?.length);
   const shortcutStateRef = useRef({
     busy,
     showNote,
@@ -290,15 +798,107 @@ export function ApprovalCard({
     );
   }
 
+  if (hasQuestions) return <Banner tone="error">暂时无法读取 Agent 提问，请刷新会话后重试。</Banner>;
+
   const showKeycaps = enableKeyboardShortcuts && isFinePointerDevice();
   const cmdOrFile = approval.commandText || approval.filePath;
-  const isOptimizationMergeReview =
-    approval.category === 'optimization_review' || approval.category === 'acceptance_disposal';
+  const disposal = acceptanceDisposalCopy(approval);
+  const isOptimizationReview = approval.category === 'optimization_review';
+  const acceptanceContext = deriveAcceptanceReviewContext(approval);
+  const isAcceptanceDisposal = acceptanceContext?.kind === 'disposal';
+  const isAcceptanceEscalation = acceptanceContext?.kind === 'escalation';
+  const disposalCopy =
+    acceptanceContext?.kind === 'disposal'
+      ? getDisposalActionCopy(acceptanceContext.disposalAction)
+      : null;
   const resolution = classifyApprovalResolution({
     status: approval.status,
     decisionNote: approval.decisionNote,
-    category: approval.category,
+    category: acceptanceContext ? undefined : approval.category,
   });
+  const displayApprovalLabel = (() => {
+    if (!acceptanceContext) return resolution.approvalLabel;
+    if (resolution.isSystemInvalidationOrRemote) return resolution.approvalLabel;
+    if (acceptanceContext.kind === 'disposal') {
+      if (resolution.kind === 'pending' || resolution.kind === 'readonly_pending') {
+        return '待确认验收处置';
+      }
+      if (resolution.kind === 'allowed') return '已批准验收处置';
+      if (resolution.kind === 'denied') return '已驳回验收处置';
+      return resolution.approvalLabel;
+    }
+    if (resolution.kind === 'pending' || resolution.kind === 'readonly_pending') {
+      return '待人工裁决';
+    }
+    if (resolution.kind === 'allowed') return '已裁决：继续推进';
+    if (resolution.kind === 'denied') return '已裁决：驳回';
+    return resolution.approvalLabel;
+  })();
+  const primaryLabel = disposalCopy
+    ? disposalCopy.primaryLabel
+    : isAcceptanceEscalation
+      ? '批准继续推进'
+      : isOptimizationReview
+        ? '批准合入'
+        : '允许本次';
+  const primaryLoadingLabel = disposalCopy
+    ? disposalCopy.loadingLabel
+    : isAcceptanceEscalation
+      ? '提交裁决中…'
+      : isOptimizationReview
+        ? '合入中…'
+        : '允许中…';
+  const denyLabel = disposalCopy
+    ? '驳回并取消处置'
+    : isAcceptanceEscalation
+      ? '驳回并取消'
+      : isOptimizationReview
+        ? '驳回丢弃'
+        : '拒绝';
+  const denyLoadingLabel =
+    acceptanceContext || isOptimizationReview ? '驳回中…' : '拒绝中…';
+  const denyNoteToggleLabel = showNote
+    ? '收起说明'
+    : isAcceptanceEscalation
+      ? '附说明返工'
+      : isOptimizationReview || isAcceptanceDisposal
+        ? '附说明驳回'
+        : '附说明拒绝';
+  const denyNoteAriaLabel = isAcceptanceEscalation
+    ? '返工指示'
+    : isOptimizationReview || isAcceptanceDisposal
+      ? '驳回原因'
+      : '拒绝原因';
+  const denyNotePlaceholder = isAcceptanceEscalation
+    ? '输入返工与纠偏指示（将发送给实现任务进入下一轮）…'
+    : isAcceptanceDisposal
+      ? '输入驳回原因（将取消本次验收处置，并记录在验收契约中）…'
+      : isOptimizationReview
+        ? '输入驳回原因（将记录到黑名单并反哺自进化记忆）…'
+        : isFinePointerDevice()
+          ? `输入拒绝原因，将作为指令反馈给 Agent（${formatShortcutForOs('⌘⏎')} 发送）…`
+          : '输入拒绝原因，点击右侧按钮发送…';
+  const denyNoteSubmitLabel = isAcceptanceEscalation
+    ? '发送返工指示'
+    : isOptimizationReview || isAcceptanceDisposal
+      ? '发送驳回'
+      : '发送拒绝';
+  const emptyNoteHintLabel = isAcceptanceEscalation
+    ? '请先填写返工指示，或直接点击「驳回并取消」'
+    : isAcceptanceDisposal
+      ? '请先填写驳回原因，或直接点击「驳回并取消处置」'
+      : isOptimizationReview
+        ? '请先填写驳回原因，或直接点击「驳回丢弃」'
+        : '请先填写拒绝原因，或直接点击「拒绝」';
+  const hasAcceptanceScopeInRaw = Boolean(
+    acceptanceContext &&
+      (acceptanceContext.commitMessage ||
+        acceptanceContext.deployCommand ||
+        acceptanceContext.prTitle ||
+        acceptanceContext.prBody),
+  );
+  const showGenericCommandBlock =
+    Boolean(cmdOrFile) && (!acceptanceContext || (isAcceptanceDisposal && !hasAcceptanceScopeInRaw));
 
   return (
     <article
@@ -311,7 +911,7 @@ export function ApprovalCard({
           <span className="v3-approval-shield">
             <ShieldIcon size={15} />
           </span>
-          <strong className="v3-approval-title">{approval.title}</strong>
+          <strong className="v3-approval-title">{disposal ? '跨会话验收处置' : approval.title}</strong>
           <HarnessBadge kind={approval.harness} />
           {ageInfo && (
             <span
@@ -328,9 +928,15 @@ export function ApprovalCard({
           )}
         </div>
         <Badge tone={resolution.badgeTone}>
-          {resolution.approvalLabel}
+          {displayApprovalLabel}
         </Badge>
       </div>
+
+      {disposal && approval.status === 'pending' && (
+        <div className="v3-approval-note-display">
+          <div>{disposal.denialEffect}</div>
+        </div>
+      )}
 
       {approval.filePath && (
         <div style={{ marginBottom: 6 }}>
@@ -338,7 +944,10 @@ export function ApprovalCard({
             <button
               type="button"
               className="cc-md-file-chip mono"
-              onClick={() => onOpenFilePath(approval.filePath!)}
+              disabled={busy}
+              onClick={() => {
+                if (!busy && !inFlightRef.current) onOpenFilePath(approval.filePath!);
+              }}
             >
               <FileTextIcon size={11} /> {approval.filePath}
             </button>
@@ -350,7 +959,11 @@ export function ApprovalCard({
         </div>
       )}
 
-      {cmdOrFile && (
+      {acceptanceContext && (
+        <AcceptanceReviewPanel context={acceptanceContext} onOpenFilePath={onOpenFilePath} />
+      )}
+
+      {showGenericCommandBlock && cmdOrFile && (
         <div className="v3-approval-code-wrap">
           <div className="v3-approval-code-bar">
             <span className="v3-approval-code-kind mono">
@@ -426,12 +1039,12 @@ export function ApprovalCard({
                 type="button"
                 variant="danger"
                 size="sm"
-                loading={activeDecision === 'deny'}
-                loadingLabel={isOptimizationMergeReview ? '驳回中…' : '拒绝中…'}
+                loading={showLoadingDecision === 'deny'}
+                loadingLabel={denyLoadingLabel}
                 disabled={busy}
                 onClick={() => void act('deny')}
               >
-                {isOptimizationMergeReview ? '驳回丢弃' : '拒绝'}
+                {denyLabel}
               </Button>
               <Button
                 data-approval-note-toggle="true"
@@ -440,6 +1053,7 @@ export function ApprovalCard({
                 aria-expanded={showNote}
                 disabled={busy}
                 onClick={() => {
+                  if (busy || inFlightRef.current) return;
                   if (showNote) {
                     setShowNote(false);
                     setEmptyNoteHint(false);
@@ -449,12 +1063,13 @@ export function ApprovalCard({
                   }
                 }}
               >
-                {showNote ? '收起说明' : isOptimizationMergeReview ? '附说明驳回' : '附说明拒绝'}
+                {denyNoteToggleLabel}
                 {showKeycaps && !showNote && <span className="v3-kbd">E</span>}
               </Button>
             </div>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              {!isOptimizationMergeReview &&
+              {!isOptimizationReview &&
+                !acceptanceContext &&
                 !hasQuestions &&
                 Boolean(onAllowAndUpgradeFullAuto) &&
                 canUpgradeToFullAuto && (
@@ -462,7 +1077,7 @@ export function ApprovalCard({
                     type="button"
                     variant="default"
                     size="sm"
-                    loading={activeDecision === 'allow_upgrade'}
+                    loading={showLoadingDecision === 'allow_upgrade'}
                     loadingLabel="切极速中…"
                     disabled={busy}
                     data-tip="允许本次并将当前会话切换为「极速」模式，后续提交/推送/发布命令不再重复询问"
@@ -475,12 +1090,12 @@ export function ApprovalCard({
                 type="button"
                 variant="primary"
                 size="sm"
-                loading={activeDecision === 'allow_once'}
-                loadingLabel={isOptimizationMergeReview ? '合入中…' : '允许中…'}
+                loading={showLoadingDecision === 'allow_once'}
+                loadingLabel={primaryLoadingLabel}
                 disabled={busy}
                 onClick={() => void act('allow_once')}
               >
-                {isOptimizationMergeReview ? '批准合入' : '允许本次'}
+                {primaryLabel}
                 {showKeycaps && <span className="v3-kbd">{formatShortcutForOs('⌘⏎')}</span>}
               </Button>
             </div>
@@ -505,19 +1120,15 @@ export function ApprovalCard({
                 <input
                   ref={noteInputRef}
                   className="cc-input"
-                  aria-label={isOptimizationMergeReview ? '驳回原因' : '拒绝原因'}
+                  aria-label={denyNoteAriaLabel}
                   value={note}
+                  disabled={busy}
                   onChange={(e) => {
+                    if (busy || inFlightRef.current) return;
                     setNote(e.target.value);
                     if (emptyNoteHint && e.target.value.trim()) setEmptyNoteHint(false);
                   }}
-                  placeholder={
-                    isOptimizationMergeReview
-                      ? '输入驳回原因（将记录到黑名单并反哺自进化记忆）…'
-                      : isFinePointerDevice()
-                        ? `输入拒绝原因，将作为指令反馈给 Agent（${formatShortcutForOs('⌘⏎')} 发送）…`
-                        : '输入拒绝原因，点击右侧按钮发送…'
-                  }
+                  placeholder={denyNotePlaceholder}
                   enterKeyHint="send"
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -535,21 +1146,15 @@ export function ApprovalCard({
                   type="button"
                   variant="danger"
                   size="sm"
-                  loading={activeDecision === 'deny_with_note'}
+                  loading={showLoadingDecision === 'deny_with_note'}
                   loadingLabel="发送中…"
                   disabled={busy || !note.trim()}
                   onClick={() => void act('deny_with_note')}
                 >
-                  {isOptimizationMergeReview ? '发送驳回' : '发送拒绝'}
+                  {denyNoteSubmitLabel}
                 </Button>
               </div>
-              {emptyNoteHint && (
-                <FieldHint tone="warn">
-                  {isOptimizationMergeReview
-                    ? '请先填写驳回原因，或直接点击「驳回丢弃」'
-                    : '请先填写拒绝原因，或直接点击「拒绝」'}
-                </FieldHint>
-              )}
+              {emptyNoteHint && <FieldHint tone="warn">{emptyNoteHintLabel}</FieldHint>}
             </>
           )}
         </div>
@@ -647,12 +1252,7 @@ export function ApprovalSheet({
       >
         <div className="v3-approval-sheet-head">
           <strong style={{ color: 'var(--ink)', fontSize: 14.5 }}>
-            {approval.category === 'user_question'
-              ? '回答 Agent 提问'
-              : approval.category === 'optimization_review' ||
-                  approval.category === 'acceptance_disposal'
-                ? '确认自优化合入提案'
-                : '确认高危操作'}
+            {getApprovalSheetHeading(approval)}
           </strong>
           <button
             type="button"

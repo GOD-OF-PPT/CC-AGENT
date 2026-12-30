@@ -141,6 +141,94 @@ function slimObjectFields(
 }
 
 /**
+ * Masks `answer` fields marked as `isSecret` inside `<send_user_message_question_reply>`
+ * XML payloads. This keeps legacy or echoed replies redacted even when the original
+ * question event has scrolled outside the bounded tail window.
+ */
+export function collectCodexQuestionReplySecretAnswers(rawText: string): string[] {
+  if (!rawText || !/<send_user_message_question_reply\b/i.test(rawText)) return [];
+  const secrets = new Set<string>();
+  const re = /<send_user_message_question_reply\b[^>]*>([\s\S]*?)<\/send_user_message_question_reply>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(rawText)) !== null) {
+    const trimmed = match[1]?.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const entries = Array.isArray(parsed) ? parsed : [parsed];
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      if (obj.isSecret !== true && obj.is_secret !== true) continue;
+      const answer = obj.answer;
+      if (Array.isArray(answer)) {
+        for (const item of answer) {
+          const s = String(item ?? '').trim();
+          if (s && s !== '••••••') secrets.add(s);
+        }
+      } else {
+        const s = String(answer ?? '').trim();
+        if (s && s !== '••••••') secrets.add(s);
+      }
+    }
+  }
+  return Array.from(secrets);
+}
+
+export function sanitizeCodexQuestionReplySecrets(rawText: string): {
+  text: string;
+  changed: boolean;
+} {
+  if (!rawText || !/<send_user_message_question_reply\b/i.test(rawText)) {
+    return { text: rawText, changed: false };
+  }
+  let changed = false;
+  const text = rawText.replace(
+    /(<send_user_message_question_reply\b[^>]*>)([\s\S]*?)(<\/send_user_message_question_reply>)/gi,
+    (full, open: string, inner: string, close: string) => {
+      const trimmed = inner.trim();
+      if (!trimmed) return full;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return full;
+      }
+      const wasArray = Array.isArray(parsed);
+      const entries = wasArray ? (parsed as unknown[]) : [parsed];
+      let localChanged = false;
+      const nextEntries = entries.map((entry) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+        const obj = entry as Record<string, unknown>;
+        const isSecret = obj.isSecret === true || obj.is_secret === true;
+        if (!isSecret) return entry;
+        const answer = obj.answer;
+        const alreadyMasked =
+          answer === '••••••' ||
+          (Array.isArray(answer) && answer.length > 0 && answer.every((x) => x === '••••••'));
+        if (!alreadyMasked) localChanged = true;
+        return {
+          ...obj,
+          isSecret: true,
+          answer: Array.isArray(answer) ? ['••••••'] : '••••••',
+        };
+      });
+      if (!localChanged) return full;
+      changed = true;
+      const serialized = JSON.stringify(wasArray ? nextEntries : nextEntries[0]);
+      const leadingWs = inner.match(/^\s*/)?.[0] ?? '';
+      const trailingWs = inner.match(/\s*$/)?.[0] ?? '';
+      return `${open}${leadingWs}${serialized}${trailingWs}${close}`;
+    },
+  );
+  return { text, changed };
+}
+
+/**
  * Projects a persisted event payload into a slim wire representation.
  * Never mutates the original object stored in PostgreSQL `host_events`.
  */
@@ -149,6 +237,17 @@ export function projectEventPayloadForWire(
   seq: number,
   payload: unknown,
 ): unknown {
+  if (eventType === 'message') {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return payload;
+    const rec = payload as Record<string, unknown>;
+    if (rec.role === 'user' && typeof rec.text === 'string') {
+      const sanitized = sanitizeCodexQuestionReplySecrets(rec.text);
+      if (sanitized.changed) {
+        return { ...rec, text: sanitized.text };
+      }
+    }
+    return payload;
+  }
   if (
     eventType !== 'tool_call' &&
     eventType !== 'tool_result' &&
@@ -267,11 +366,15 @@ export function buildLazyEventDetail(row: {
 
 /**
  * Cleans legacy ACP `session/load` pre-`ready` replay noise and guarantees exact
- * chronological turn boundaries (synthetic negative seqs) plus strict monotonic
- * `seq ASC` ordering within each contiguous host-event streaming run.
+ * chronological turn boundaries (synthetic negative seqs) plus strictly monotonic
+ * `seq ASC` ordering for every session's positive host events. Duplicate events
+ * are removed by `id` and `(sessionId, seq)` before ordering, and negative-seq
+ * virtual events never split a positive streaming run into separately sorted
+ * fragments.
  */
 export function sortAndFilterTaskEvents<
   T extends {
+    id?: string | null;
     seq: number | bigint;
     sessionId?: string | null;
     eventType: string;
@@ -318,44 +421,76 @@ export function sortAndFilterTaskEvents<
     return Number.isFinite(parsed) ? parsed : 0;
   };
 
-  // 2. Sort globally by createdAt ASC (tie-break by seq ASC) to position synthetic turn boundaries (< 0)
-  filtered.sort((a, b) => {
-    const dt = tsMs(a.createdAt) - tsMs(b.createdAt);
-    if (dt !== 0) return dt;
-    return Number(a.seq) - Number(b.seq);
+  // 2. Idempotently dedupe by event id and (sessionId, seq) before ordering.
+  const seenIds = new Set<string>();
+  const seenSeqKeys = new Set<string>();
+  const unique: Array<{
+    row: T;
+    index: number;
+    ts: number;
+    seq: number;
+    sessionKey: string;
+  }> = [];
+  filtered.forEach((row, index) => {
+    const rawId = row.id;
+    const id = typeof rawId === 'string' && rawId.length > 0 ? rawId : null;
+    const seq = Number(row.seq);
+    const sessionKey = row.sessionId ?? '';
+    const seqKey = `${sessionKey}\u0000${seq}`;
+    if ((id !== null && seenIds.has(id)) || seenSeqKeys.has(seqKey)) return;
+    if (id !== null) seenIds.add(id);
+    seenSeqKeys.add(seqKey);
+    unique.push({
+      row,
+      index,
+      ts: tsMs(row.createdAt),
+      seq,
+      sessionKey,
+    });
   });
 
-  // 3. Within each contiguous run of positive host seqs between synthetic (< 0) turn boundaries,
-  //    preserve session appearance order and sort strictly by monotonic `seq ASC` so microsecond
-  //    async DB insert jitter never scrambles streaming token chunks.
-  const out: T[] = [];
-  let i = 0;
-  while (i < filtered.length) {
-    if (Number(filtered[i].seq) <= 0) {
-      out.push(filtered[i]);
-      i++;
-      continue;
+  // 3. Chronological skeleton positions negative virtual events and preserves
+  //    window-independent interleaving across distinct sessions (so tail windows
+  //    keep identical coalesced run identities to full history).
+  const chronological = unique.slice().sort((a, b) => {
+    if (a.ts !== b.ts) return a.ts - b.ts;
+    if (a.seq !== b.seq) return a.seq - b.seq;
+    return a.index - b.index;
+  });
+
+  // 4. Sort every positive host event monotonically by seq within each session,
+  //    even across mid-stream negative virtual events (e.g. Steer turns).
+  const positivesBySession = new Map<string, typeof chronological>();
+  for (const item of chronological) {
+    if (item.seq <= 0) continue;
+    let bucket = positivesBySession.get(item.sessionKey);
+    if (!bucket) {
+      bucket = [];
+      positivesBySession.set(item.sessionKey, bucket);
     }
-    let j = i;
-    while (j < filtered.length && Number(filtered[j].seq) > 0) {
-      j++;
-    }
-    const run = filtered.slice(i, j);
-    const sessionOrder = new Map<string, number>();
-    for (const item of run) {
-      const sk = item.sessionId ?? '';
-      if (!sessionOrder.has(sk)) sessionOrder.set(sk, sessionOrder.size);
-    }
-    run.sort((a, b) => {
-      const sa = sessionOrder.get(a.sessionId ?? '') ?? 0;
-      const sb = sessionOrder.get(b.sessionId ?? '') ?? 0;
-      if (sa !== sb) return sa - sb;
-      return Number(a.seq) - Number(b.seq);
+    bucket.push(item);
+  }
+  for (const bucket of positivesBySession.values()) {
+    bucket.sort((a, b) => {
+      if (a.seq !== b.seq) return a.seq - b.seq;
+      if (a.ts !== b.ts) return a.ts - b.ts;
+      return a.index - b.index;
     });
-    out.push(...run);
-    i = j;
   }
 
+  // 5. Replay the chronological slot skeleton: negative events keep their slot,
+  //    and each session's positive slots are filled from that session's seq-sorted stream.
+  const out: T[] = [];
+  const cursors = new Map<string, number>();
+  for (const item of chronological) {
+    if (item.seq <= 0) {
+      out.push(item.row);
+    } else {
+      const idx = cursors.get(item.sessionKey) ?? 0;
+      cursors.set(item.sessionKey, idx + 1);
+      out.push(positivesBySession.get(item.sessionKey)![idx]!.row);
+    }
+  }
   return out;
 }
 
@@ -394,7 +529,10 @@ export function coalesceTaskEventsForWire<
     payloadJson: unknown;
     createdAt: Date | string;
   },
->(orderedEvents: readonly T[]): WireTaskEvent[] {
+>(
+  orderedEvents: readonly T[],
+  rawIdToWireIndex?: Map<string, number>,
+): WireTaskEvent[] {
   const out: WireTaskEvent[] = [];
 
   for (const e of orderedEvents) {
@@ -446,6 +584,7 @@ export function coalesceTaskEventsForWire<
       };
       prev!.seq = seq;
       prev!.createdAt = createdAt;
+      rawIdToWireIndex?.set(e.id, out.length - 1);
       continue;
     }
 
@@ -484,6 +623,7 @@ export function coalesceTaskEventsForWire<
       };
       prev!.seq = seq;
       prev!.createdAt = createdAt;
+      rawIdToWireIndex?.set(e.id, out.length - 1);
       continue;
     }
 
@@ -495,6 +635,7 @@ export function coalesceTaskEventsForWire<
       payload,
       createdAt,
     });
+    rawIdToWireIndex?.set(e.id, out.length - 1);
   }
 
   return out;

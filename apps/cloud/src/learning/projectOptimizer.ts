@@ -11,7 +11,7 @@ import {
   type WorktreeReadFileCommand,
   type WorktreeVerifyCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gt, inArray, ne, or } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, lt, ne, or } from 'drizzle-orm';
 import { recordAudit } from '../audit/service.js';
 import type { AppDb } from '../db/index.js';
 import {
@@ -78,7 +78,9 @@ import {
 } from './featureTree.js';
 import {
   CC_AGENT_DEFAULT_FORBIDDEN_PATTERNS,
+  changedDiffPaths,
   evaluateGate2Invariants,
+  snapshotDiffHashes,
   isSafeRegexPattern,
   type DeclarativeLearningCheckItem,
 } from './gateInvariants.js';
@@ -550,11 +552,80 @@ export interface ProjectOptimizationFindingsSummary {
   total: number;
   open: number;
   inProgress: number;
+  activeInProgress?: number;
+  pendingReview?: number;
   resolved: number;
   dismissed: number;
   openBySurface: Record<OptimizationFindingSurface, number>;
   openBySeverity?: { high: number; medium: number; low: number };
   openPoisonedCount?: number;
+}
+
+function findingCreatedAtMs(value: Date | string | null | undefined): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+const FINDING_SEVERITY_RANK: Record<string, number> = { high: 0, medium: 1, low: 2 };
+
+export function compareOptimizationFindingPriority(
+  a: { severity?: string | null; attemptCount?: number | null; createdAt?: Date | string | null },
+  b: { severity?: string | null; attemptCount?: number | null; createdAt?: Date | string | null },
+): number {
+  const sv =
+    (FINDING_SEVERITY_RANK[String(a.severity ?? '')] ?? 9) -
+    (FINDING_SEVERITY_RANK[String(b.severity ?? '')] ?? 9);
+  if (sv !== 0) return sv;
+  const av = (a.attemptCount ?? 0) - (b.attemptCount ?? 0);
+  if (av !== 0) return av;
+  return findingCreatedAtMs(a.createdAt) - findingCreatedAtMs(b.createdAt);
+}
+
+/**
+ * Associates a scanner-verified finding with an already-claimed feedback finding whose stale
+ * filePaths/featureNodeKey pointed at a different slice. Prefers semantic overlap and falls back
+ * to the single-claim/single-cross-slice explicit feedback run case.
+ */
+export function matchScanFindingToClaimedFeedback(
+  scanFinding: { title: string; description?: string | null; evidence?: string | null },
+  claimedRows: ReadonlyArray<{
+    id: string;
+    title: string;
+    description?: string | null;
+    evidence?: string | null;
+  }>,
+): { row: (typeof claimedRows)[number]; score: number } | null {
+  const scanTokens = extractSemanticTokens(
+    `${scanFinding.title} ${scanFinding.description ?? ''}`.trim(),
+  );
+  if (scanTokens.size === 0) return null;
+  let best: { row: (typeof claimedRows)[number]; score: number } | null = null;
+  const normScanTitle = scanFinding.title.toLowerCase().replace(/\s+/g, '');
+  for (const row of claimedRows) {
+    const claimedTokens = extractSemanticTokens(`${row.title} ${row.description ?? ''}`.trim());
+    if (claimedTokens.size === 0) continue;
+    const jaccard = computeJaccardSimilarity(scanTokens, claimedTokens);
+    let inter = 0;
+    for (const tok of scanTokens) {
+      if (claimedTokens.has(tok)) inter++;
+    }
+    const overlapMin = inter / Math.min(scanTokens.size, claimedTokens.size);
+    const normClaimedTitle = row.title.toLowerCase().replace(/\s+/g, '');
+    const titleContained =
+      normClaimedTitle.length >= 6 &&
+      normScanTitle.length >= 6 &&
+      (normScanTitle.includes(normClaimedTitle) || normClaimedTitle.includes(normScanTitle));
+    const score = titleContained ? 1 : jaccard + overlapMin;
+    const threshold = titleContained ? 0.5 : jaccard >= 0.18 || overlapMin >= 0.34 ? 0.18 : 0;
+    if (threshold > 0 && score >= threshold && (!best || score > best.score)) {
+      best = { row, score };
+    }
+  }
+  return best;
 }
 
 export interface DeclarativeCoChangePair {
@@ -923,12 +994,27 @@ export function computeFindingFingerprint(
   return crypto.createHash('sha256').update(basis).digest('hex').slice(0, 20);
 }
 
-export function extractStructuredFindingsFromText(
+export type StructuredFindingsParseStatus =
+  | 'parsed'
+  | 'empty_output'
+  | 'missing_block'
+  | 'invalid_json'
+  | 'no_valid_entries';
+
+export interface StructuredFindingsParseResult {
+  status: StructuredFindingsParseStatus;
+  items: ParsedOptimizationFindingInput[];
+  rawEntryCount: number;
+}
+
+export function parseStructuredFindingsFromText(
   rawText: string,
   tagName: 'OPTIMIZATION_FINDINGS_JSON' | 'DEFERRED_FINDINGS_JSON',
   defaultDimension = 'detail-and-boundary-completeness',
-): ParsedOptimizationFindingInput[] {
-  if (!rawText) return [];
+): StructuredFindingsParseResult {
+  if (!rawText || !rawText.trim()) {
+    return { status: 'empty_output', items: [], rawEntryCount: 0 };
+  }
   const tryParseJsonArray = (rawBody: string): unknown[] | null => {
     let jsonBody = rawBody.trim();
     const fenceMatch = jsonBody.match(/```(?:[a-z0-9_-]+)?\s*([\s\S]*?)```/i);
@@ -954,10 +1040,12 @@ export function extractStructuredFindingsFromText(
   };
 
   let parsed: unknown[] | null = null;
+  let sawBlock = false;
   const openTag = `<${tagName}>`;
   const closeTag = `</${tagName}>`;
   const openIdx = rawText.toUpperCase().indexOf(openTag.toUpperCase());
   if (openIdx >= 0) {
+    sawBlock = true;
     const bodyStart = openIdx + openTag.length;
     const closeIdx = rawText.toUpperCase().indexOf(closeTag.toUpperCase(), bodyStart);
     parsed = tryParseJsonArray(
@@ -974,9 +1062,12 @@ export function extractStructuredFindingsFromText(
     ];
     for (const re of fencePatterns) {
       const m = rawText.match(re);
-      if (m?.[1]) {
-        parsed = tryParseJsonArray(m[1]);
-        if (parsed) break;
+      if (m) {
+        sawBlock = true;
+        if (m[1]) {
+          parsed = tryParseJsonArray(m[1]);
+          if (parsed) break;
+        }
       }
     }
   }
@@ -1000,7 +1091,13 @@ export function extractStructuredFindingsFromText(
       }
     }
   }
-  if (!Array.isArray(parsed)) return [];
+  if (!Array.isArray(parsed)) {
+    return {
+      status: sawBlock ? 'invalid_json' : 'missing_block',
+      items: [],
+      rawEntryCount: 0,
+    };
+  }
 
   const validSurfaces = new Set<OptimizationFindingSurface>([
     'ui_ux',
@@ -1105,7 +1202,22 @@ export function extractStructuredFindingsFromText(
       filePaths,
     });
   }
-  return out;
+  if (parsed.length > 0 && out.length === 0) {
+    return {
+      status: 'no_valid_entries',
+      items: [],
+      rawEntryCount: parsed.length,
+    };
+  }
+  return { status: 'parsed', items: out, rawEntryCount: parsed.length };
+}
+
+export function extractStructuredFindingsFromText(
+  rawText: string,
+  tagName: 'OPTIMIZATION_FINDINGS_JSON' | 'DEFERRED_FINDINGS_JSON',
+  defaultDimension = 'detail-and-boundary-completeness',
+): ParsedOptimizationFindingInput[] {
+  return parseStructuredFindingsFromText(rawText, tagName, defaultDimension).items;
 }
 
 function convertScanFindingToParsedInput(
@@ -1314,6 +1426,7 @@ export function serializeProjectOptimizationFinding(
 
 export function summarizeOptimizationFindings(
   items: ReadonlyArray<ProjectOptimizationFindingView>,
+  claimedRunStatusById?: ReadonlyMap<string, string>,
 ): ProjectOptimizationFindingsSummary {
   const openBySurface: Record<OptimizationFindingSurface, number> = {
     ui_ux: 0,
@@ -1326,6 +1439,8 @@ export function summarizeOptimizationFindings(
   let open = 0;
   let openPoisonedCount = 0;
   let inProgress = 0;
+  let activeInProgress = 0;
+  let pendingReview = 0;
   let resolved = 0;
   let dismissed = 0;
   for (const f of items) {
@@ -1340,6 +1455,15 @@ export function summarizeOptimizationFindings(
       }
     } else if (f.status === 'in_progress') {
       inProgress++;
+      const runSt =
+        f.claimedRunId && claimedRunStatusById
+          ? claimedRunStatusById.get(f.claimedRunId)
+          : undefined;
+      if (runSt === 'review_ready') {
+        pendingReview++;
+      } else if (!claimedRunStatusById || runSt === 'running' || runSt === 'verifying') {
+        activeInProgress++;
+      }
     } else if (f.status === 'resolved') {
       resolved++;
     } else if (f.status === 'dismissed') {
@@ -1350,6 +1474,8 @@ export function summarizeOptimizationFindings(
     total: items.length,
     open,
     inProgress,
+    activeInProgress,
+    pendingReview,
     resolved,
     dismissed,
     openBySurface,
@@ -1527,6 +1653,14 @@ function formatDiffFilePatch(rec: Record<string, unknown>): string {
       .join('\n');
   }
   return '';
+}
+
+function readDiffBaseline(value: unknown): Record<string, string> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (!Object.values(value).every((hash) => typeof hash === 'string' && /^[a-f0-9]{16}$/.test(hash))) {
+    return null;
+  }
+  return value as Record<string, string>;
 }
 
 function isCcAgentRepo(project: Pick<ProjectRow, 'name' | 'repoPath'>): boolean {
@@ -1907,6 +2041,7 @@ export class ProjectSelfOptimizationEngine {
   private readonly pushService?: PushService;
   private readonly bridge: ProjectOptimizerHostBridge;
   private readonly activeProjectLocks = new Set<string>();
+  private readonly pendingStarts = new Map<string, Promise<ProjectOptimizationRunView>>();
   private readonly verifyingRunIds = new Set<string>();
   private readonly runTurnQueues = new Map<string, Promise<void>>();
   private readonly disposingRunIds = new Set<string>();
@@ -1915,6 +2050,20 @@ export class ProjectSelfOptimizationEngine {
   private readonly projectMergeLocks = new Map<string, Promise<void>>();
   private readonly projectDrainStateLocks = new Map<string, Promise<void>>();
   private stopped = false;
+
+  // Publish the promise before the first DB read. Scheduled and manual launches share
+  // this flight through reconciliation, host handshake, insertion and failure cleanup.
+  private startOnce(projectId: string, launch: () => Promise<ProjectOptimizationRunView>) {
+    const pending = this.pendingStarts.get(projectId);
+    if (pending) return pending;
+    const start = Promise.resolve()
+      .then(launch)
+      .finally(() => {
+        this.pendingStarts.delete(projectId);
+      });
+    this.pendingStarts.set(projectId, start);
+    return start;
+  }
 
   constructor(deps: {
     db: AppDb;
@@ -1936,6 +2085,16 @@ export class ProjectSelfOptimizationEngine {
       this.approvalService.onCustomApprovalDecided((info) =>
         this.handleOptimizationReviewApproval(info),
       );
+    }
+    // Proactively reconcile orphaned `running`/`verifying` runs after Cloud startup and whenever
+    // a host reconnects, instead of waiting for the next panel fetch/timer tick.
+    if (typeof this.hub.onHostOnline === 'function') {
+      this.hub.onHostOnline(() => {
+        void this.reconcileStaleRuns().catch(() => {});
+      });
+      void Promise.resolve()
+        .then(() => this.reconcileStaleRuns())
+        .catch(() => {});
     }
   }
 
@@ -2092,6 +2251,66 @@ export class ProjectSelfOptimizationEngine {
         .where(eq(sessions.id, sessionId))
         .catch(() => {});
     }
+  }
+
+  /**
+   * Discards a candidate worktree task using the `finishTask` cleanup receipt.
+   * Only writes `cancelled` when cleanup succeeds; otherwise keeps the task out of the
+   * cancelled state, marks it failed and persists the cleanup diagnostics for operators.
+   */
+  private async discardCandidateTaskForCleanup(
+    task: TaskRow,
+    reasonTag: string,
+  ): Promise<{ ok: boolean; error: string | null }> {
+    const now = new Date();
+    let cleanupError: string | null = null;
+    if (this.taskService && task.mode === 'worktree') {
+      try {
+        const finishRes = await this.taskService.finishTask(
+          task,
+          'discard',
+          undefined,
+          'system:project-optimizer',
+        );
+        if (finishRes && finishRes.ok === false) {
+          cleanupError = 'TaskService.finishTask returned ok=false';
+        } else if (finishRes?.result?.cleaned === false) {
+          cleanupError = 'Host did not confirm worktree cleanup (cleaned=false)';
+        }
+      } catch (err) {
+        cleanupError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (cleanupError) {
+      const prevSourceRef =
+        task.sourceRefJson && typeof task.sourceRefJson === 'object'
+          ? (task.sourceRefJson as Record<string, unknown>)
+          : {};
+      await this.db
+        .update(tasks)
+        .set({
+          status: 'failed',
+          sourceRefJson: sanitizePgValue({
+            ...prevSourceRef,
+            cleanupFailed: true,
+            cleanupFailureTag: reasonTag,
+            cleanupError: cleanupError.slice(0, 300),
+            cleanupFailedAt: now.toISOString(),
+          }) as Record<string, unknown>,
+          updatedAt: now,
+        })
+        .where(eq(tasks.id, task.id))
+        .catch(() => {});
+      return { ok: false, error: cleanupError };
+    }
+
+    await this.db
+      .update(tasks)
+      .set({ status: 'cancelled', updatedAt: now })
+      .where(eq(tasks.id, task.id))
+      .catch(() => {});
+    return { ok: true, error: null };
   }
 
   private serializeConfig(
@@ -2383,7 +2602,164 @@ export class ProjectSelfOptimizationEngine {
    * interrupted by a host or Cloud restart, preventing permanent single-flight deadlocks
    * while rescuing completed (`idle` / `released` / `completed`) turns into the 4-Gate verifier.
    */
+  private async reconcileOrphanedInProgressFindings(projectId?: string): Promise<number> {
+    if (projectId && this.activeProjectLocks.has(projectId)) return 0;
+
+    let inProgressRows: Array<typeof projectOptimizationFindings.$inferSelect>;
+    if (projectId) {
+      const [proj] = await this.db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, projectId))
+        .limit(1);
+      if (!proj) return 0;
+      const repoKey = canonicalProjectRepoKey(proj);
+      inProgressRows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(
+          and(
+            eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
+            eq(projectOptimizationFindings.status, 'in_progress'),
+          ),
+        )
+        .limit(500);
+    } else {
+      inProgressRows = await this.db
+        .select()
+        .from(projectOptimizationFindings)
+        .where(eq(projectOptimizationFindings.status, 'in_progress'))
+        .limit(500);
+    }
+    if (inProgressRows.length === 0) return 0;
+
+    const claimedRunIds = Array.from(
+      new Set(
+        inProgressRows
+          .map((r) => r.claimedRunId?.trim() || '')
+          .filter((id) => id.length > 0),
+      ),
+    );
+    const runRows =
+      claimedRunIds.length > 0
+        ? await this.db
+            .select({
+              id: projectOptimizationRuns.id,
+              status: projectOptimizationRuns.status,
+              mergedCommitSha: projectOptimizationRuns.mergedCommitSha,
+              gateReportJson: projectOptimizationRuns.gateReportJson,
+            })
+            .from(projectOptimizationRuns)
+            .where(inArray(projectOptimizationRuns.id, claimedRunIds))
+        : [];
+    const runById = new Map(runRows.map((r) => [r.id, r]));
+
+    const nowMs = Date.now();
+    const mergedRunsToResolve = new Map<
+      string,
+      { mergedCommitSha: string | null; gateReportJson: unknown }
+    >();
+    const orphanedToRelease: Array<{ id: string; attemptCount: number | null }> = [];
+
+    for (const row of inProgressRows) {
+      if (this.activeProjectLocks.has(row.projectId)) continue;
+      const runId = row.claimedRunId?.trim() || '';
+      if (runId && (this.verifyingRunIds.has(runId) || this.disposingRunIds.has(runId))) {
+        continue;
+      }
+      const run = runId ? runById.get(runId) : undefined;
+      if (run) {
+        if (
+          run.status === 'running' ||
+          run.status === 'verifying' ||
+          run.status === 'review_ready'
+        ) {
+          continue;
+        }
+        if (run.status === 'auto_merged' || run.status === 'merged_manual') {
+          if (!mergedRunsToResolve.has(run.id)) {
+            mergedRunsToResolve.set(run.id, {
+              mergedCommitSha: run.mergedCommitSha ?? null,
+              gateReportJson: run.gateReportJson,
+            });
+          }
+          continue;
+        }
+        orphanedToRelease.push({ id: row.id, attemptCount: row.attemptCount });
+      } else {
+        // Guard against releasing an in-flight claim before `projectOptimizationRuns` insert finishes
+        if (runId && this.activeProjectLocks.size > 0) {
+          const updatedMs =
+            row.updatedAt instanceof Date
+              ? row.updatedAt.getTime()
+              : Date.parse(String(row.updatedAt));
+          if (Number.isFinite(updatedMs) && nowMs - updatedMs < 2 * 60_000) {
+            continue;
+          }
+        }
+        orphanedToRelease.push({ id: row.id, attemptCount: row.attemptCount });
+      }
+    }
+
+    let reconciledCount = 0;
+    for (const [mRunId, mRun] of mergedRunsToResolve.entries()) {
+      const prevReport =
+        mRun.gateReportJson && typeof mRun.gateReportJson === 'object'
+          ? (mRun.gateReportJson as Record<string, unknown>)
+          : {};
+      const verifiedMeta =
+        prevReport.verifiedDiffMeta && typeof prevReport.verifiedDiffMeta === 'object'
+          ? (prevReport.verifiedDiffMeta as { touchedPaths?: unknown })
+          : null;
+      const gate1Obj =
+        prevReport.gate1Diff && typeof prevReport.gate1Diff === 'object'
+          ? (prevReport.gate1Diff as { touchedFiles?: unknown })
+          : null;
+      const mergedTouched = Array.isArray(verifiedMeta?.touchedPaths)
+        ? (verifiedMeta!.touchedPaths as unknown[]).filter((x): x is string => typeof x === 'string')
+        : Array.isArray(gate1Obj?.touchedFiles)
+          ? (gate1Obj!.touchedFiles as unknown[]).filter((x): x is string => typeof x === 'string')
+          : undefined;
+      const resolvedIds = await this.resolveClaimedFindings(
+        mRunId,
+        mRun.mergedCommitSha,
+        mergedTouched,
+        collectExplicitResolvedFindingIds(prevReport),
+      ).catch(() => []);
+      reconciledCount += Math.max(1, resolvedIds.length);
+    }
+
+    if (orphanedToRelease.length > 0) {
+      const now = new Date();
+      const grouped = new Map<number, string[]>();
+      for (const item of orphanedToRelease) {
+        const nextCount = Math.max(0, (item.attemptCount ?? 1) - 1);
+        const list = grouped.get(nextCount) ?? [];
+        list.push(item.id);
+        grouped.set(nextCount, list);
+      }
+      for (const [nextCount, ids] of grouped.entries()) {
+        await this.db
+          .update(projectOptimizationFindings)
+          .set({
+            status: 'open',
+            claimedRunId: null,
+            attemptCount: nextCount,
+            lastError: '原认领运行已结束，问题已自动释放回待修池',
+            updatedAt: now,
+          })
+          .where(inArray(projectOptimizationFindings.id, ids));
+      }
+      reconciledCount += orphanedToRelease.length;
+    }
+
+    return reconciledCount;
+  }
+
   async reconcileStaleRuns(projectId?: string): Promise<number> {
+    const orphanFindingsReconciled = await this.reconcileOrphanedInProgressFindings(projectId).catch(
+      () => 0,
+    );
     const whereClause = projectId
       ? and(
           eq(projectOptimizationRuns.projectId, projectId),
@@ -2395,10 +2771,10 @@ export class ProjectSelfOptimizationEngine {
       .from(projectOptimizationRuns)
       .where(whereClause)
       .orderBy(desc(projectOptimizationRuns.createdAt))
-      .limit(20);
-    if (activeRuns.length === 0) return 0;
+      .limit(100);
+    if (activeRuns.length === 0) return orphanFindingsReconciled;
 
-    let reconciled = 0;
+    let reconciled = orphanFindingsReconciled;
     const nowMs = Date.now();
     for (const candidateRun of activeRuns) {
       if (this.verifyingRunIds.has(candidateRun.id) || this.activeProjectLocks.has(candidateRun.projectId)) {
@@ -2420,12 +2796,6 @@ export class ProjectSelfOptimizationEngine {
         const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
 
         if (run.status === 'verifying') {
-          if (ageMs < 5 * 60_000) continue;
-          // Wait for an offline host to reconnect within the 45m grace window before re-running
-          // Gate 1–4 verification so a transient disconnect does not force an infra error.
-          if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
-            continue;
-          }
           const [candTask] = run.candidateTaskId
             ? await this.db
                 .select({ id: tasks.id })
@@ -2433,20 +2803,9 @@ export class ProjectSelfOptimizationEngine {
                 .where(eq(tasks.id, run.candidateTaskId))
                 .limit(1)
             : [];
-          if (candTask && run.candidateTaskId) {
-            await this.db
-              .update(projectOptimizationRuns)
-              .set({ status: 'running' })
-              .where(eq(projectOptimizationRuns.id, run.id));
-            this.verifyingRunIds.delete(candidateRun.id);
-            ownsLock = false;
-            void this.handleProjectOptimizerTurnSettled({
-              taskId: run.candidateTaskId,
-              sessionId: run.sessionId ?? undefined,
-              status: 'idle',
-            }).catch(() => {});
-            reconciled++;
-          } else {
+          if (!candTask || !run.candidateTaskId) {
+            // Missing candidate task can never be verified; release claims / converge immediately
+            // even while the host is offline so restarts never leak finding locks.
             await this.releaseClaimedFindings(
               run.id,
               '四重门禁验证因服务重启中断，问题已释放回待修池',
@@ -2471,7 +2830,25 @@ export class ProjectSelfOptimizationEngine {
             await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(run.id)).catch(() => {});
             await this.handleRunSettledForBacklogDrain(run.projectId, run.id).catch(() => {});
             reconciled++;
+            continue;
           }
+          // Wait for an offline host to reconnect within the 45m grace window before re-running
+          // Gate 1–4 verification so a transient disconnect does not force an infra error.
+          if (run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
+            continue;
+          }
+          await this.db
+            .update(projectOptimizationRuns)
+            .set({ status: 'running' })
+            .where(eq(projectOptimizationRuns.id, run.id));
+          this.verifyingRunIds.delete(candidateRun.id);
+          ownsLock = false;
+          void this.handleProjectOptimizerTurnSettled({
+            taskId: run.candidateTaskId,
+            sessionId: run.sessionId ?? undefined,
+            status: 'idle',
+          }).catch(() => {});
+          reconciled++;
           continue;
         }
 
@@ -2638,6 +3015,14 @@ export class ProjectSelfOptimizationEngine {
                 .orderBy(desc(sessions.startedAt))
                 .limit(1)
             : [];
+        const [candidateTaskExists] = run.candidateTaskId
+          ? await this.db
+              .select({ id: tasks.id })
+              .from(tasks)
+              .where(eq(tasks.id, run.candidateTaskId))
+              .limit(1)
+          : [];
+        const candidateTaskMissing = !run.candidateTaskId || !candidateTaskExists;
 
         // Activity-aware stage timeout calculation: for normal 6-role pipelines, 35m/60m per-stage
         // and 120m/160m total; for Single-Worktree Mega-Batches, scaled 45m/95m per-stage and
@@ -2697,7 +3082,7 @@ export class ProjectSelfOptimizationEngine {
 
         const sessionSettledOk =
           ses?.status === 'idle' || ses?.status === 'released' || ses?.status === 'completed';
-        if (sessionSettledOk && run.candidateTaskId) {
+        if (sessionSettledOk && run.candidateTaskId && !candidateTaskMissing) {
           if (!isDiscoveryRun && run.hostId && !this.hub.isHostOnline(run.hostId) && ageMs < 45 * 60_000) {
             continue;
           }
@@ -2727,6 +3112,7 @@ export class ProjectSelfOptimizationEngine {
           !isDiscoveryRun &&
           isMultiAgent &&
           !timedOut &&
+          !candidateTaskMissing &&
           run.candidateTaskId &&
           (!run.hostId || this.hub.isHostOnline(run.hostId))
         ) {
@@ -2742,6 +3128,7 @@ export class ProjectSelfOptimizationEngine {
         }
 
         const sessionDead =
+          candidateTaskMissing ||
           !ses ||
           ses.status === 'interrupted' ||
           ses.status === 'failed' ||
@@ -2751,6 +3138,7 @@ export class ProjectSelfOptimizationEngine {
           continue;
         }
 
+        let cleanupFailure: string | null = null;
         if (run.candidateTaskId) {
           const [candTask] = await this.db
             .select()
@@ -2759,20 +3147,19 @@ export class ProjectSelfOptimizationEngine {
             .limit(1);
           if (candTask) {
             await this.releaseCandidateSessions(candTask, 'optimizer_stale_reconcile');
-            if (
-              this.taskService &&
-              candTask.mode === 'worktree' &&
-              this.hub.isHostOnline(candTask.hostId)
-            ) {
-              await this.taskService
-                .finishTask(candTask, 'discard', undefined, 'system:project-optimizer')
+            if (this.taskService && candTask.mode === 'worktree') {
+              const cleanup = await this.discardCandidateTaskForCleanup(
+                candTask,
+                'optimizer_stale_reconcile',
+              );
+              if (!cleanup.ok) cleanupFailure = cleanup.error;
+            } else {
+              await this.db
+                .update(tasks)
+                .set({ status: 'cancelled', updatedAt: new Date() })
+                .where(eq(tasks.id, candTask.id))
                 .catch(() => {});
             }
-            await this.db
-              .update(tasks)
-              .set({ status: 'cancelled', updatedAt: new Date() })
-              .where(eq(tasks.id, candTask.id))
-              .catch(() => {});
           }
         }
 
@@ -2851,20 +3238,30 @@ export class ProjectSelfOptimizationEngine {
             ...(settledStages.length > 0
               ? { stagesJson: sanitizePgValue(settledStages) as OptimizationStageRecord[] }
               : {}),
-            summary: isDiscoveryRun
-              ? sessionDead
-                ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
-                : '全仓深度扫描超时未结束，已保留既有问题池并释放锁'
-              : sessionDead
-                ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
-                : isMultiAgent
-                  ? '6 角色流水线单阶段超时未结束，已自动回收沙箱并释放巡检锁'
-                  : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁',
+            summary: `${
+              isDiscoveryRun
+                ? sessionDead
+                  ? `全仓深度扫描会话异常中断（${ses?.status ?? 'missing'}），已保留既有问题池并释放锁`
+                  : '全仓深度扫描超时未结束，已保留既有问题池并释放锁'
+                : sessionDead
+                  ? `隔离沙箱会话因宿主机或云端重启中断（${ses?.status ?? 'missing'}），已自动回收并释放巡检锁`
+                  : isMultiAgent
+                    ? '6 角色流水线单阶段超时未结束，已自动回收沙箱并释放巡检锁'
+                    : '隔离沙箱巡检超时未结束，已自动回收并释放巡检锁'
+            }${cleanupFailure ? `；沙箱回收失败（${cleanupFailure.slice(0, 160)}），任务未标记取消并已保留诊断` : ''}`,
             gateReportJson: sanitizePgValue(
               stripEphemeralGateFields({
                 ...gateReportObj,
                 interrupted: true,
                 sessionStatus: ses?.status ?? 'missing',
+                ...(cleanupFailure
+                  ? {
+                      cleanupFailure: {
+                        at: nowDate.toISOString(),
+                        error: cleanupFailure.slice(0, 300),
+                      },
+                    }
+                  : {}),
               }),
             ) as Record<string, unknown>,
             completedAt: nowDate,
@@ -3134,8 +3531,7 @@ export class ProjectSelfOptimizationEngine {
             eq(projectOptimizationRuns.projectId, project.id),
             eq(projectOptimizationRuns.status, 'review_ready'),
           ),
-        )
-        .limit(50),
+        ),
     ]);
     const pendingReviewNodeKeys = new Set(
       pendingReviewRows
@@ -3164,10 +3560,10 @@ export class ProjectSelfOptimizationEngine {
         .where(
           and(
             eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
-            inArray(projectOptimizationFindings.status, ['open', 'in_progress']),
+            eq(projectOptimizationFindings.status, 'open'),
+            lt(projectOptimizationFindings.attemptCount, 3),
           ),
-        )
-        .limit(300),
+        ),
       this.db
         .select({
           id: projectOptimizationRuns.id,
@@ -3548,6 +3944,11 @@ export class ProjectSelfOptimizationEngine {
       this.listFindings(projectId).catch(() => ({
         items: [] as ProjectOptimizationFindingView[],
         summary: summarizeOptimizationFindings([]),
+        total: 0,
+        allTotal: 0,
+        limit: 300,
+        offset: 0,
+        hasMore: false,
       })),
     ]);
     const pendingToolMap = await this.loadPendingToolApprovalsForRuns(runsRaw).catch(
@@ -3569,54 +3970,106 @@ export class ProjectSelfOptimizationEngine {
 
   async listFindings(
     projectId: string,
-    opts?: { status?: OptimizationFindingStatus | null; surface?: OptimizationFindingSurface | null; limit?: number },
+    opts?: {
+      status?: OptimizationFindingStatus | null;
+      surface?: OptimizationFindingSurface | null;
+      limit?: number;
+      offset?: number;
+    },
   ): Promise<{
     items: ProjectOptimizationFindingView[];
     summary: ProjectOptimizationFindingsSummary;
+    total: number;
+    allTotal: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
   }> {
+    const summaryEmpty = summarizeOptimizationFindings([]);
+    const requestedLimit = Number.isFinite(opts?.limit) ? Number(opts?.limit) : 300;
+    const limit = Math.max(1, Math.min(Math.floor(requestedLimit), 500));
+    const requestedOffset = Number.isFinite(opts?.offset) ? Number(opts?.offset) : 0;
+    const offset = Math.max(0, Math.floor(requestedOffset));
     const [project] = await this.db
       .select()
       .from(projects)
       .where(eq(projects.id, projectId))
       .limit(1);
     if (!project) {
-      return { items: [], summary: summarizeOptimizationFindings([]) };
+      return {
+        items: [],
+        summary: summaryEmpty,
+        total: 0,
+        allTotal: 0,
+        limit,
+        offset,
+        hasMore: false,
+      };
     }
     const repoKey = canonicalProjectRepoKey(project);
+    // Summary and list share the exact same full-dataset source so status badges never overcount
+    // rows that are beyond the first page.
     const allRows = await this.db
       .select()
       .from(projectOptimizationFindings)
-      .where(eq(projectOptimizationFindings.canonicalRepoKey, repoKey))
-      .orderBy(desc(projectOptimizationFindings.createdAt))
-      .limit(500);
+      .where(eq(projectOptimizationFindings.canonicalRepoKey, repoKey));
+
+    const claimedRunIds = Array.from(
+      new Set(
+        allRows
+          .filter((r) => r.status === 'in_progress' && Boolean(r.claimedRunId))
+          .map((r) => r.claimedRunId!),
+      ),
+    );
+    const claimedRunRows =
+      claimedRunIds.length > 0
+        ? await this.db
+            .select({
+              id: projectOptimizationRuns.id,
+              status: projectOptimizationRuns.status,
+            })
+            .from(projectOptimizationRuns)
+            .where(inArray(projectOptimizationRuns.id, claimedRunIds))
+        : [];
+    const claimedRunStatusById = new Map(claimedRunRows.map((r) => [r.id, r.status]));
 
     const sevWeight: Record<string, number> = { high: 0, medium: 1, low: 2 };
-    const statusWeight: Record<string, number> = {
-      in_progress: 0,
-      open: 1,
-      resolved: 2,
-      dismissed: 3,
+    const computeFindingSortBucket = (f: ProjectOptimizationFindingView): number => {
+      if (f.status === 'in_progress') {
+        const runSt = f.claimedRunId ? claimedRunStatusById.get(f.claimedRunId) : undefined;
+        return runSt === 'review_ready' ? 2 : 0;
+      }
+      if (f.status === 'open') return 1;
+      if (f.status === 'resolved') return 3;
+      return 4;
     };
     const serializedAll = allRows
       .map(serializeProjectOptimizationFinding)
       .sort((a, b) => {
-        const sw = (statusWeight[a.status] ?? 9) - (statusWeight[b.status] ?? 9);
+        const sw = computeFindingSortBucket(a) - computeFindingSortBucket(b);
         if (sw !== 0) return sw;
         const sv = (sevWeight[a.severity] ?? 9) - (sevWeight[b.severity] ?? 9);
         if (sv !== 0) return sv;
-        return b.createdAt.localeCompare(a.createdAt);
+        const ct = b.createdAt.localeCompare(a.createdAt);
+        if (ct !== 0) return ct;
+        return a.id.localeCompare(b.id);
       });
 
-    const summary = summarizeOptimizationFindings(serializedAll);
+    const summary = summarizeOptimizationFindings(serializedAll, claimedRunStatusById);
     const filtered = serializedAll.filter((f) => {
       if (opts?.status && f.status !== opts.status) return false;
       if (opts?.surface && f.surface !== opts.surface) return false;
       return true;
     });
-    const cap = Math.max(1, Math.min(opts?.limit ?? 300, 500));
+    const items = filtered.slice(offset, offset + limit);
     return {
-      items: filtered.slice(0, cap),
+      items,
       summary,
+      total: filtered.length,
+      allTotal: serializedAll.length,
+      limit,
+      offset,
+      hasMore: offset + items.length < filtered.length,
     };
   }
 
@@ -4097,6 +4550,7 @@ export class ProjectSelfOptimizationEngine {
     runId: string;
     auditDimensionSlug: string;
     explicitFindingIds?: string[] | null;
+    allowMultiClaim?: boolean;
     featureNode?: ProjectFeatureNodeView | null;
     allFeatureNodes?: ReadonlyArray<ProjectFeatureNodeView>;
   }): Promise<ProjectOptimizationFindingView[]> {
@@ -4104,7 +4558,10 @@ export class ProjectSelfOptimizationEngine {
     let candidates: ProjectOptimizationFindingRow[] = [];
 
     if (opts.explicitFindingIds && opts.explicitFindingIds.length > 0) {
-      const cappedIds = opts.explicitFindingIds.slice(0, MAX_MEGA_BATCH_FINDINGS);
+      const cappedIds = opts.explicitFindingIds.slice(
+        0,
+        opts.allowMultiClaim ? MAX_MEGA_BATCH_FINDINGS : 8,
+      );
       const rows = await this.db
         .select()
         .from(projectOptimizationFindings)
@@ -4115,26 +4572,32 @@ export class ProjectSelfOptimizationEngine {
             eq(projectOptimizationFindings.status, 'open'),
           ),
         );
-      // Preserve explicit caller priority order while supporting up to 50 findings in 1 Mega-Batch
-      const orderIdx = new Map(cappedIds.map((id, idx) => [id, idx]));
-      candidates = rows
-        .sort((a, b) => (orderIdx.get(a.id) ?? 9999) - (orderIdx.get(b.id) ?? 9999))
-        .slice(0, MAX_MEGA_BATCH_FINDINGS);
+      if (opts.allowMultiClaim) {
+        // Preserve explicit caller priority order while supporting up to 50 findings in 1 Mega-Batch
+        const orderIdx = new Map(cappedIds.map((id, idx) => [id, idx]));
+        candidates = rows
+          .sort((a, b) => (orderIdx.get(a.id) ?? 9999) - (orderIdx.get(b.id) ?? 9999))
+          .slice(0, MAX_MEGA_BATCH_FINDINGS);
+      } else {
+        // Single-root-cause discipline: even if a manual caller submitted findings spanning multiple
+        // slices/tracks, claim only the highest-priority executable finding from the lead slice.
+        const lead = [...rows].sort(compareOptimizationFindingPriority)[0] ?? null;
+        candidates = lead ? [lead] : [];
+      }
     } else {
-      const openRows = await this.db
+      // Apply the actionable condition (attemptCount < 3) in SQL BEFORE any candidate cap so
+      // paused findings can never push claimable findings out of the candidate window.
+      const eligible = await this.db
         .select()
         .from(projectOptimizationFindings)
         .where(
           and(
             eq(projectOptimizationFindings.canonicalRepoKey, opts.canonicalRepoKey),
             eq(projectOptimizationFindings.status, 'open'),
+            lt(projectOptimizationFindings.attemptCount, 3),
           ),
         )
-        .orderBy(asc(projectOptimizationFindings.createdAt))
-        .limit(80);
-
-      // Anti-poison guard: skip findings that already failed >= 3 unattended gate attempts
-      const eligible = openRows.filter((r) => (r.attemptCount ?? 0) < 3);
+        .orderBy(asc(projectOptimizationFindings.createdAt));
       const sevRank: Record<string, number> = { high: 0, medium: 1, low: 2 };
 
       if (opts.featureNode) {
@@ -4206,9 +4669,10 @@ export class ProjectSelfOptimizationEngine {
         // don't accidentally get mixed with auto-merge backend fixes unless explicitly chosen.
         if (dimMatched.length > 0) {
           const lead = dimMatched[0]!;
-          candidates = dimMatched
-            .filter((r) => r.disposalTrack === lead.disposalTrack)
-            .slice(0, 2);
+          // Claim exactly one highest-priority finding so a single-root-cause plan can never
+          // leave a second cross-slice finding in_progress untouched.
+          const sameTrack = dimMatched.filter((r) => r.disposalTrack === lead.disposalTrack);
+          candidates = [sameTrack[0] ?? lead];
         }
       }
     }
@@ -4225,7 +4689,12 @@ export class ProjectSelfOptimizationEngine {
           attemptCount: (row.attemptCount ?? 0) + 1,
           updatedAt: now,
         })
-        .where(eq(projectOptimizationFindings.id, row.id));
+        .where(
+          and(
+            eq(projectOptimizationFindings.id, row.id),
+            eq(projectOptimizationFindings.status, 'open'),
+          ),
+        );
       claimed.push(
         serializeProjectOptimizationFinding({
           ...row,
@@ -4771,6 +5240,12 @@ export class ProjectSelfOptimizationEngine {
     ip?: string;
     userAgent?: string;
   }): Promise<ProjectOptimizationRunView> {
+    return this.startOnce(opts.projectId, () => this.startBroadDiscoveryScanInner(opts));
+  }
+
+  private async startBroadDiscoveryScanInner(
+    opts: Parameters<ProjectSelfOptimizationEngine['startBroadDiscoveryScan']>[0],
+  ): Promise<ProjectOptimizationRunView> {
     const [project] = await this.db
       .select()
       .from(projects)
@@ -4798,20 +5273,8 @@ export class ProjectSelfOptimizationEngine {
 
     // Single-flight guard shared with sandbox repair runs
     if (this.activeProjectLocks.has(project.id)) {
-      const [active] = await this.db
-        .select()
-        .from(projectOptimizationRuns)
-        .where(
-          and(
-            eq(projectOptimizationRuns.projectId, project.id),
-            inArray(projectOptimizationRuns.status, ['running', 'verifying']),
-          ),
-        )
-        .orderBy(desc(projectOptimizationRuns.createdAt))
-        .limit(1);
-      if (active) return serializeProjectOptimizationRun(active);
+      return this.resolveConcurrentStartLock(project.id);
     }
-
     const [existingActive] = await this.db
       .select()
       .from(projectOptimizationRuns)
@@ -4825,6 +5288,9 @@ export class ProjectSelfOptimizationEngine {
       .limit(1);
     if (existingActive) {
       return serializeProjectOptimizationRun(existingActive);
+    }
+    if (this.activeProjectLocks.has(project.id)) {
+      return this.resolveConcurrentStartLock(project.id);
     }
 
     this.activeProjectLocks.add(project.id);
@@ -5074,18 +5540,28 @@ export class ProjectSelfOptimizationEngine {
       await Promise.resolve(this.bridge.onOptimizationRunUpdated?.(runId)).catch(() => {});
       return serializeProjectOptimizationRun(created!);
     } catch (launchErr) {
+      let cleanupFailure: string | null = null;
       if (!createdRunRow && createdTask) {
         await this.releaseCandidateSessions(createdTask, 'discovery_launch_failed');
         if (this.taskService && createdTask.mode === 'worktree') {
-          await this.taskService
-            .finishTask(createdTask, 'discard', undefined, 'system:project-optimizer')
+          const cleanup = await this.discardCandidateTaskForCleanup(
+            createdTask,
+            'discovery_launch_failed',
+          );
+          if (!cleanup.ok) cleanupFailure = cleanup.error;
+        } else {
+          await this.db
+            .update(tasks)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(eq(tasks.id, createdTask.id))
             .catch(() => {});
         }
-        await this.db
-          .update(tasks)
-          .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(tasks.id, createdTask.id))
-          .catch(() => {});
+      }
+      if (cleanupFailure) {
+        const baseMsg = launchErr instanceof Error ? launchErr.message : String(launchErr);
+        throw new Error(
+          `隔离沙箱启动失败且工作树回收失败（${cleanupFailure.slice(0, 200)}）：${baseMsg}`,
+        );
       }
       throw launchErr;
     } finally {
@@ -5151,19 +5627,54 @@ export class ProjectSelfOptimizationEngine {
           ? prevReport.discoveryPrompt
           : null;
 
-      const fullText =
+      let fullText = '';
+      let textExtractionFailed = false;
+      if (info.status !== 'failed') {
+        try {
+          fullText = await this.extractSessionFullAssistantText(
+            info.taskId,
+            info.sessionId ?? run.sessionId ?? null,
+          );
+        } catch {
+          textExtractionFailed = true;
+        }
+      }
+      const parsedOutcome =
+        info.status === 'failed' || textExtractionFailed
+          ? null
+          : parseStructuredFindingsFromText(fullText, 'OPTIMIZATION_FINDINGS_JSON');
+      const discoveryOutcomeStatus:
+        | 'parsed'
+        | 'session_failed'
+        | 'text_extraction_failed'
+        | StructuredFindingsParseStatus =
         info.status === 'failed'
-          ? ''
-          : await this.extractSessionFullAssistantText(
-              info.taskId,
-              info.sessionId ?? run.sessionId ?? null,
-            ).catch(() => '');
+          ? 'session_failed'
+          : textExtractionFailed
+            ? 'text_extraction_failed'
+            : (parsedOutcome?.status ?? 'empty_output');
 
-      // 1-time fallback retry when broad discovery fails or emits 0-byte empty output
+      const discoveryOutcomeLabel =
+        discoveryOutcomeStatus === 'session_failed'
+          ? '执行异常'
+          : discoveryOutcomeStatus === 'empty_output'
+            ? '空输出'
+            : discoveryOutcomeStatus === 'text_extraction_failed'
+              ? '输出文本提取失败'
+              : discoveryOutcomeStatus === 'missing_block'
+                ? '缺少结构化问题块'
+                : discoveryOutcomeStatus === 'invalid_json'
+                  ? '结构化问题块 JSON 无法解析'
+                  : discoveryOutcomeStatus === 'no_valid_entries'
+                    ? '结构化问题块无可解析条目'
+                    : '输出异常';
+
+      // 1-time fallback retry when broad discovery fails, emits empty output, or has no
+      // extractable structured findings block (a valid empty array `[]` is NOT retried)
       const shouldRetryDiscovery =
         Boolean(project && execProject && candTask && savedPrompt) &&
         retryCount < 1 &&
-        (info.status === 'failed' || fullText.trim().length === 0) &&
+        discoveryOutcomeStatus !== 'parsed' &&
         this.hub.isHostOnline(candTask!.hostId);
 
       if (shouldRetryDiscovery && project && execProject && candTask && savedPrompt) {
@@ -5183,8 +5694,8 @@ export class ProjectSelfOptimizationEngine {
           const nextSlotKey = nextExec
             ? `${execProject.hostId}::${nextExec.harness.toLowerCase()}::${nextExec.channelId || 'native'}::${nextExec.model.toLowerCase()}`
             : null;
-          const allowSameSlotOnEmpty = info.status !== 'failed' && fullText.trim().length === 0;
-          if ((!nextExec || nextSlotKey === failedSlotKey) && allowSameSlotOnEmpty) {
+          const allowSameSlotRetry = info.status !== 'failed';
+          if ((!nextExec || nextSlotKey === failedSlotKey) && allowSameSlotRetry) {
             nextExec = await this.resolveExecutorForRole({
               role: 'scanner',
               cfg,
@@ -5192,7 +5703,7 @@ export class ProjectSelfOptimizationEngine {
               explicitCrossHostIds: new Set<string>(),
             }).catch(() => null);
           }
-          if (nextExec && (allowSameSlotOnEmpty || nextSlotKey !== failedSlotKey)) {
+          if (nextExec && (allowSameSlotRetry || nextSlotKey !== failedSlotKey)) {
             await this.releaseCandidateSessions(candTask, 'discovery_retry');
             const retryStarted = await this.sessionService.startSessionForTask(
               candTask,
@@ -5223,8 +5734,9 @@ export class ProjectSelfOptimizationEngine {
                   ...prevReport,
                   runKind: 'broad_discovery',
                   discoveryRetryCount: retryCount + 1,
+                  lastDiscoveryOutcome: discoveryOutcomeStatus,
                 }) as Record<string, unknown>,
-                summary: `全仓深度扫描遭遇${info.status === 'failed' ? '执行异常' : '空输出'}，已自动切换 ${nextExec.harness}/${nextExec.model} 重试…`,
+                summary: `全仓深度扫描遭遇${discoveryOutcomeLabel}，已自动切换 ${nextExec.harness}/${nextExec.model} 重试…`,
               })
               .where(eq(projectOptimizationRuns.id, run.id));
             return;
@@ -5232,28 +5744,62 @@ export class ProjectSelfOptimizationEngine {
         }
       }
 
+      let cleanupFailure: string | null = null;
       if (candTask) {
         await this.releaseCandidateSessions(candTask, 'discovery_turn_settled');
         if (this.taskService && candTask.mode === 'worktree') {
-          await this.taskService
-            .finishTask(candTask, 'discard', undefined, 'system:project-optimizer')
+          const cleanup = await this.discardCandidateTaskForCleanup(
+            candTask,
+            'discovery_turn_settled',
+          );
+          if (!cleanup.ok) cleanupFailure = cleanup.error;
+        } else {
+          await this.db
+            .update(tasks)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(eq(tasks.id, candTask.id))
             .catch(() => {});
         }
       }
 
       const now = new Date();
+      const aiSummary = this.compactAssistantExcerpt(fullText);
 
-      if (info.status === 'failed' || !project) {
+      if (discoveryOutcomeStatus !== 'parsed' || !project) {
+        const finalFailureKind =
+          discoveryOutcomeStatus !== 'parsed'
+            ? discoveryOutcomeStatus
+            : 'project_missing';
+        const failureSummary =
+          finalFailureKind === 'session_failed'
+            ? '全仓深度扫描会话异常失败，既有问题池未受影响'
+            : finalFailureKind === 'project_missing'
+              ? '全仓深度扫描对应项目已不存在，既有问题池未受影响'
+              : finalFailureKind === 'empty_output'
+                ? `全仓深度扫描未完成：连续输出为空${retryCount > 0 ? `（已重试 ${retryCount} 次仍未取得有效结果）` : ''}，未确认仓库完成检查，既有问题池保持完好`
+                : finalFailureKind === 'text_extraction_failed'
+                  ? `全仓深度扫描未完成：输出文本提取失败${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，既有问题池保持完好`
+                  : finalFailureKind === 'missing_block'
+                    ? `全仓深度扫描未完成：未输出 <OPTIMIZATION_FINDINGS_JSON> 结构化问题块${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，未确认仓库完成检查，既有问题池保持完好`
+                    : finalFailureKind === 'invalid_json'
+                      ? `全仓深度扫描未完成：结构化问题块 JSON 无法解析${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，未确认仓库完成检查，既有问题池保持完好`
+                      : `全仓深度扫描未完成：结构化问题块无可解析条目${retryCount > 0 ? `（已重试 ${retryCount} 次）` : ''}，未确认仓库完成检查，既有问题池保持完好`;
         await this.db
           .update(projectOptimizationRuns)
           .set({
             status: 'gate_failed',
-            summary: '全仓深度扫描会话异常失败，既有问题池未受影响',
+            summary: failureSummary,
             gateReportJson: sanitizePgValue({
               runKind: 'broad_discovery',
-              sessionFailed: true,
+              sessionFailed: finalFailureKind === 'session_failed',
+              discoveryFailureKind: finalFailureKind,
+              discoveryFailureReason: failureSummary,
               discoveredFindingsCount: 0,
               discoveryRetryCount: retryCount,
+              ...(aiSummary ? { aiSummary } : {}),
+              ...(cleanupFailure
+                ? { cleanupFailure: { at: now.toISOString(), error: cleanupFailure.slice(0, 300) } }
+                : {}),
             }) as Record<string, unknown>,
             completedAt: now,
           })
@@ -5261,8 +5807,7 @@ export class ProjectSelfOptimizationEngine {
         return;
       }
 
-      const aiSummary = this.compactAssistantExcerpt(fullText);
-      const parsed = extractStructuredFindingsFromText(fullText, 'OPTIMIZATION_FINDINGS_JSON');
+      const parsed = parsedOutcome?.items ?? [];
       const repoKey = canonicalProjectRepoKey(project);
       const ingested = await this.ingestParsedFindings({
         projectId: project.id,
@@ -5287,7 +5832,7 @@ export class ProjectSelfOptimizationEngine {
           ? `全仓深度扫描完成：新入池 ${ingested.insertedCount} 项待优化问题（${surfaceDesc || '多维度'}）${ingested.skippedDuplicates > 0 ? `，自动去重 ${ingested.skippedDuplicates} 项` : ''}`
           : ingested.skippedDuplicates > 0
             ? `全仓深度扫描完成：识别 ${ingested.skippedDuplicates} 项问题均已在问题池或近期已解决（零重复入池）`
-            : '全仓深度扫描完成：未解析出新的结构化问题条目（既有问题池保持完好）';
+            : '全仓深度扫描完成：本次检查未发现需入池的问题（合法零发现，既有问题池保持完好）';
 
       await this.db
         .update(projectOptimizationRuns)
@@ -5295,12 +5840,17 @@ export class ProjectSelfOptimizationEngine {
           status: 'clean_noop',
           gateReportJson: sanitizePgValue({
             runKind: 'broad_discovery',
+            discoveryOutcome: 'parsed',
+            parsedEntryCount: parsedOutcome?.rawEntryCount ?? 0,
             discoveredFindingsCount: ingested.insertedCount,
             skippedDuplicates: ingested.skippedDuplicates,
             bySurface: ingested.bySurface,
             insertedFindingIds: ingested.insertedIds,
             discoveryRetryCount: retryCount,
             ...(aiSummary ? { aiSummary } : {}),
+            ...(cleanupFailure
+              ? { cleanupFailure: { at: now.toISOString(), error: cleanupFailure.slice(0, 300) } }
+              : {}),
           }) as Record<string, unknown>,
           summary,
           completedAt: now,
@@ -5358,18 +5908,20 @@ export class ProjectSelfOptimizationEngine {
     if (pendingReviewCount >= MAX_PENDING_REVIEW_CARDS_GLOBAL) return false;
 
     const repoKey = canonicalProjectRepoKey(project);
-    const openRows = await this.db
-      .select({ attemptCount: projectOptimizationFindings.attemptCount })
+    // Filter attemptCount < 3 in SQL BEFORE the low-watermark cap; otherwise a prefix of
+    // paused attemptCount >= 3 rows could hide later actionable findings and cause extra refills.
+    const actionableOpenRows = await this.db
+      .select({ id: projectOptimizationFindings.id })
       .from(projectOptimizationFindings)
       .where(
         and(
           eq(projectOptimizationFindings.canonicalRepoKey, repoKey),
           eq(projectOptimizationFindings.status, 'open'),
+          lt(projectOptimizationFindings.attemptCount, 3),
         ),
       )
-      .limit(20);
-    const actionableOpen = openRows.filter((r) => (r.attemptCount ?? 0) < 3).length;
-    if (actionableOpen >= BACKLOG_LOW_WATERMARK) return false;
+      .limit(BACKLOG_LOW_WATERMARK);
+    if (actionableOpenRows.length >= BACKLOG_LOW_WATERMARK) return false;
 
     const [latestDiscovery] = await this.db
       .select({ createdAt: projectOptimizationRuns.createdAt })
@@ -5492,6 +6044,27 @@ export class ProjectSelfOptimizationEngine {
     return { findingId, featureNodeKey, surface };
   }
 
+  private async resolveConcurrentStartLock(
+    projectId: string,
+  ): Promise<ProjectOptimizationRunView> {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const [active] = await this.db
+        .select()
+        .from(projectOptimizationRuns)
+        .where(
+          and(
+            eq(projectOptimizationRuns.projectId, projectId),
+            inArray(projectOptimizationRuns.status, ['running', 'verifying']),
+          ),
+        )
+        .orderBy(desc(projectOptimizationRuns.createdAt))
+        .limit(1);
+      if (active) return serializeProjectOptimizationRun(active);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error('该项目自优化运行正在启动中，请稍后重试');
+  }
+
   /**
    * Module A2-2: Starts an isolated `git worktree` autonomous optimization run for ANY project.
    * Never touches the user's `main_dir` dirty working tree!
@@ -5523,6 +6096,12 @@ export class ProjectSelfOptimizationEngine {
     ip?: string;
     userAgent?: string;
   }): Promise<ProjectOptimizationRunView> {
+    return this.startOnce(opts.projectId, () => this.startIsolatedOptimizationRunInner(opts));
+  }
+
+  private async startIsolatedOptimizationRunInner(
+    opts: Parameters<ProjectSelfOptimizationEngine['startIsolatedOptimizationRun']>[0],
+  ): Promise<ProjectOptimizationRunView> {
     const [project] = await this.db
       .select()
       .from(projects)
@@ -5566,6 +6145,11 @@ export class ProjectSelfOptimizationEngine {
       }
     }
 
+    // Single-flight guard per project
+    if (this.activeProjectLocks.has(project.id)) {
+      return this.resolveConcurrentStartLock(project.id);
+    }
+
     const effectiveMaxConcurrent = Math.max(
       1,
       Math.min(
@@ -5573,22 +6157,6 @@ export class ProjectSelfOptimizationEngine {
         Math.floor(opts.maxConcurrentRuns ?? 1),
       ),
     );
-
-    // Launch serialization guard per project (prevents concurrent launch bursts exceeding slot budget)
-    if (this.activeProjectLocks.has(project.id)) {
-      const [active] = await this.db
-        .select()
-        .from(projectOptimizationRuns)
-        .where(
-          and(
-            eq(projectOptimizationRuns.projectId, project.id),
-            inArray(projectOptimizationRuns.status, ['running', 'verifying']),
-          ),
-        )
-        .orderBy(desc(projectOptimizationRuns.createdAt))
-        .limit(1);
-      if (active) return serializeProjectOptimizationRun(active);
-    }
 
     const existingActiveRows = await this.db
       .select()
@@ -5603,6 +6171,9 @@ export class ProjectSelfOptimizationEngine {
       .limit(effectiveMaxConcurrent + 1);
     if (existingActiveRows.length >= effectiveMaxConcurrent) {
       return serializeProjectOptimizationRun(existingActiveRows[0]!);
+    }
+    if (this.activeProjectLocks.has(project.id)) {
+      return this.resolveConcurrentStartLock(project.id);
     }
 
     this.activeProjectLocks.add(project.id);
@@ -5632,7 +6203,7 @@ export class ProjectSelfOptimizationEngine {
 
       // Ensure Feature Tree and pick target executable leaf (explicit L3 slice > L2 module auto-routes to best L3 slice > L1 domain > finding > cold-zone weighted auto pick)
       const [featureTree, pendingReviewRows] = await Promise.all([
-        this.ensureFeatureTree(project.id, { refreshSignals: true }).catch(() => null),
+        this.ensureFeatureTree(project.id, { refreshSignals: true }),
         this.db
           .select({ featureNodeKey: projectOptimizationRuns.featureNodeKey })
           .from(projectOptimizationRuns)
@@ -5641,9 +6212,7 @@ export class ProjectSelfOptimizationEngine {
               eq(projectOptimizationRuns.projectId, project.id),
               eq(projectOptimizationRuns.status, 'review_ready'),
             ),
-          )
-          .limit(50)
-          .catch(() => [] as Array<{ featureNodeKey: string | null }>),
+          ),
       ]);
       const pendingReviewNodeKeys = new Set(
         pendingReviewRows
@@ -5651,6 +6220,29 @@ export class ProjectSelfOptimizationEngine {
           .filter((k): k is string => typeof k === 'string' && k.trim().length > 0),
       );
       const allNodes = featureTree ? flattenFeatureTreeNodes(featureTree) : [];
+      const activePipelineMode: ProjectPipelineMode =
+        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
+      const explicitFindingRows =
+        opts.findingIds && opts.findingIds.length > 0
+          ? await this.db
+              .select({
+                featureNodeKey: projectOptimizationFindings.featureNodeKey,
+                filePathsJson: projectOptimizationFindings.filePathsJson,
+                auditDimension: projectOptimizationFindings.auditDimension,
+                severity: projectOptimizationFindings.severity,
+                attemptCount: projectOptimizationFindings.attemptCount,
+                createdAt: projectOptimizationFindings.createdAt,
+              })
+              .from(projectOptimizationFindings)
+              .where(
+                inArray(
+                  projectOptimizationFindings.id,
+                  opts.findingIds.slice(0, opts.megaBatchMeta ? MAX_MEGA_BATCH_FINDINGS : 8),
+                ),
+              )
+          : [];
+      const explicitLeadFinding =
+        [...explicitFindingRows].sort(compareOptimizationFindingPriority)[0] ?? null;
       let chosenFeatureNode: ProjectFeatureNodeView | null = null;
       let nodeSelectionReason: string | null = null;
 
@@ -5666,10 +6258,9 @@ export class ProjectSelfOptimizationEngine {
             allowCooldownFallback: true,
             pendingReviewNodeKeys,
           });
-          chosenFeatureNode = pickedChild?.node ?? directMatch.children[0] ?? directMatch;
-          nodeSelectionReason = pickedChild
-            ? `模块定向巡检 → 路由至优先 L3 切片（${pickedChild.reason}）`
-            : '模块定向巡检 → 路由至 L3 切片';
+          if (!pickedChild) throw new Error('No available feature slice in this module');
+          chosenFeatureNode = pickedChild.node;
+          nodeSelectionReason = `模块定向巡检 → 路由至优先 L3 切片（${pickedChild.reason}）`;
         } else {
           chosenFeatureNode = directMatch;
           nodeSelectionReason =
@@ -5703,34 +6294,28 @@ export class ProjectSelfOptimizationEngine {
           null;
         nodeSelectionReason = `用户反馈智能路由（${opts.feedbackMeta.feedbackId}）`;
       } else if (opts.findingIds && opts.findingIds.length > 0) {
-        const [leadFinding] = await this.db
-          .select({
-            featureNodeKey: projectOptimizationFindings.featureNodeKey,
-            filePathsJson: projectOptimizationFindings.filePathsJson,
-          })
-          .from(projectOptimizationFindings)
-          .where(inArray(projectOptimizationFindings.id, opts.findingIds.slice(0, MAX_MEGA_BATCH_FINDINGS)))
-          .limit(1);
-        const leadFiles = Array.isArray(leadFinding?.filePathsJson)
-          ? (leadFinding!.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
+        const leadFiles = Array.isArray(explicitLeadFinding?.filePathsJson)
+          ? (explicitLeadFinding!.filePathsJson as unknown[]).filter((x): x is string => typeof x === 'string')
           : [];
         const fileMatchedKey = matchPathsToFeatureNodeKey(allNodes, leadFiles);
         const rawKey =
-          fileMatchedKey || leadFinding?.featureNodeKey || null;
+          fileMatchedKey || explicitLeadFinding?.featureNodeKey || null;
         const matched = rawKey ? (allNodes.find((n) => n.nodeKey === rawKey) ?? null) : null;
+        const parentNodeKey = matched?.children?.length ? matched.nodeKey : null;
+        const candidates = matched && !parentNodeKey ? [matched] : allNodes;
         chosenFeatureNode =
-          matched && matched.children && matched.children.length > 0
-            ? (selectNextFeatureNodeForScan(allNodes, {
-                parentNodeKey: matched.nodeKey,
-                allowCooldownFallback: true,
-                pendingReviewNodeKeys,
-              })?.node ?? matched.children[0] ?? matched)
-            : (matched ??
-              selectNextFeatureNodeForScan(allNodes, {
-                allowCooldownFallback: true,
-                pendingReviewNodeKeys,
-              })?.node ??
-              null);
+          selectNextFeatureNodeForScan(candidates, {
+            parentNodeKey,
+            allowCooldownFallback: true,
+            pendingReviewNodeKeys,
+          })?.node ?? null;
+        if (!chosenFeatureNode && !isAutoSystemCaller) {
+          // Manual owner-triggered repair of an explicit finding may override slice failure backoff
+          chosenFeatureNode =
+            matched && !parentNodeKey
+              ? matched
+              : (matched?.children?.[0] ?? matched ?? allNodes[0] ?? null);
+        }
         nodeSelectionReason = '围绕待修问题池关联功能节点';
       } else if (allNodes.length > 0) {
         const picked = selectNextFeatureNodeForScan(allNodes, {
@@ -5740,7 +6325,14 @@ export class ProjectSelfOptimizationEngine {
         if (picked) {
           chosenFeatureNode = picked.node;
           nodeSelectionReason = picked.reason;
+        } else if (!isAutoSystemCaller) {
+          // Manual owner-triggered run may explicitly override failure backoff / pending-review dedup
+          chosenFeatureNode = allNodes[0]!;
+          nodeSelectionReason = '人工手动触发巡检（覆盖冷却/退避）';
         }
+      }
+      if (!chosenFeatureNode && activePipelineMode === 'multi_agent_6role') {
+        throw new Error('No available feature node for this scan');
       }
       if (
         isAutoSystemCaller &&
@@ -5759,19 +6351,11 @@ export class ProjectSelfOptimizationEngine {
         ? buildSiblingMicroSpecSummaries(allNodes, chosenFeatureNode)
         : [];
 
-      const activePipelineMode: ProjectPipelineMode =
-        opts.pipelineMode ?? cfg.pipelineMode ?? 'multi_agent_6role';
-
       const dims = this.bridge.getAuditDimensions();
       let explicitDimSlug = opts.auditDimensionSlug ?? null;
       if (!explicitDimSlug && opts.findingIds && opts.findingIds.length > 0) {
-        const [leadFinding] = await this.db
-          .select({ auditDimension: projectOptimizationFindings.auditDimension })
-          .from(projectOptimizationFindings)
-          .where(inArray(projectOptimizationFindings.id, opts.findingIds.slice(0, MAX_MEGA_BATCH_FINDINGS)))
-          .limit(1);
-        if (leadFinding?.auditDimension) {
-          explicitDimSlug = leadFinding.auditDimension;
+        if (explicitLeadFinding?.auditDimension) {
+          explicitDimSlug = explicitLeadFinding.auditDimension;
         }
       }
       if (
@@ -5790,9 +6374,14 @@ export class ProjectSelfOptimizationEngine {
         runId,
         auditDimensionSlug: chosenDim.slug,
         explicitFindingIds: opts.findingIds,
+        allowMultiClaim: Boolean(opts.megaBatchMeta),
         featureNode: activePipelineMode === 'multi_agent_6role' ? chosenFeatureNode : null,
         allFeatureNodes: allNodes,
       }).catch(() => []);
+
+      if (opts.findingIds && opts.findingIds.length > 0 && claimedFindings.length === 0) {
+        throw new Error('所选问题已被其他运行认领、已关闭或不可重复执行，请刷新问题池后重试');
+      }
 
       const nonFrontendSlice = isNonFrontendFeatureSlice(chosenFeatureNode, activeMicroSpecCard);
       const hasFeedbackAttachments = Boolean(opts.attachments && opts.attachments.length > 0);
@@ -6395,18 +6984,28 @@ export class ProjectSelfOptimizationEngine {
           decrementAttemptCount: true,
         }).catch(() => {});
       }
+      let cleanupFailure: string | null = null;
       if (!createdRunRow && createdCandidateTask) {
         await this.releaseCandidateSessions(createdCandidateTask, 'optimizer_launch_failed');
         if (this.taskService && createdCandidateTask.mode === 'worktree') {
-          await this.taskService
-            .finishTask(createdCandidateTask, 'discard', undefined, 'system:project-optimizer')
+          const cleanup = await this.discardCandidateTaskForCleanup(
+            createdCandidateTask,
+            'optimizer_launch_failed',
+          );
+          if (!cleanup.ok) cleanupFailure = cleanup.error;
+        } else {
+          await this.db
+            .update(tasks)
+            .set({ status: 'cancelled', updatedAt: new Date() })
+            .where(eq(tasks.id, createdCandidateTask.id))
             .catch(() => {});
         }
-        await this.db
-          .update(tasks)
-          .set({ status: 'cancelled', updatedAt: new Date() })
-          .where(eq(tasks.id, createdCandidateTask.id))
-          .catch(() => {});
+      }
+      if (cleanupFailure) {
+        const baseMsg = launchErr instanceof Error ? launchErr.message : String(launchErr);
+        throw new Error(
+          `隔离沙箱启动失败且工作树回收失败（${cleanupFailure.slice(0, 200)}）：${baseMsg}`,
+        );
       }
       throw launchErr;
     } finally {
@@ -7784,19 +8383,26 @@ export class ProjectSelfOptimizationEngine {
       }
       try {
         const diff = await this.taskService.getDiff(candidateTask);
-        const diffFiles = (Array.isArray(diff.files) ? diff.files : []).map((f) => {
+        if (!Array.isArray(diff.files)) throw new Error('invalid_diff_files');
+        if (!diff.files.length && (diff.totalAdditions || diff.totalDeletions)) {
+          throw new Error('incomplete_diff_files');
+        }
+        const diffFiles = diff.files.map((f) => {
           const rec = f && typeof f === 'object' ? (f as Record<string, unknown>) : {};
+          const path = rec.path ?? rec.filePath ?? rec.newPath;
+          if (typeof path !== 'string') throw new Error('invalid_diff_path');
           return {
-            path: String(rec.path ?? rec.filePath ?? rec.newPath ?? '')
-              .trim()
-              .replace(/\\/g, '/'),
+            path: path.trim().replace(/\\/g, '/'),
             status: typeof rec.status === 'string' ? rec.status : undefined,
             patch: formatDiffFilePatch(rec),
             additions: Number(rec.additions ?? 0),
             deletions: Number(rec.deletions ?? 0),
           };
         });
-        const touchedPaths = diffFiles.map((f) => f.path).filter(Boolean);
+        const touchedPaths = diffFiles.map((f) => f.path);
+        if (touchedPaths.includes('') || new Set(touchedPaths).size !== touchedPaths.length) {
+          throw new Error('invalid_diff_paths');
+        }
         return {
           diffFiles,
           touchedPaths,
@@ -7814,6 +8420,22 @@ export class ProjectSelfOptimizationEngine {
             (err instanceof Error ? err.message : String(err)).slice(0, 300) || 'get_diff_failed',
         };
       }
+    };
+
+    const holdForDiffInspection = async (error: string) => {
+      await this.db
+        .update(projectOptimizationRuns)
+        .set({
+          status: 'review_ready',
+          pipelineStage: 'settled',
+          summary: `阶段 ${activeStage} 获取沙箱 Diff 异常（${error.slice(0, 120)}），已保留沙箱和原始基线待检查`,
+          gateReportJson: sanitizePgValue(stripEphemeralGateFields({
+            ...prevGateReport,
+            gate1Diff: { passed: false, infraError: true, error, stage: activeStage },
+          })) as Record<string, unknown>,
+          completedAt: new Date(),
+        })
+        .where(eq(projectOptimizationRuns.id, run.id));
     };
 
     const finalizeStage6Disposal = async (
@@ -7852,12 +8474,7 @@ export class ProjectSelfOptimizationEngine {
 
       // Record distilled engineering lesson into `learning_items` (`proposed` project rule) when Evolver surfaced one
       if (evolverFeedback?.lessonTitle && evolverFeedback?.lessonRuleMarkdown) {
-        const slugBase = evolverFeedback.lessonTitle
-          .toLowerCase()
-          .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
-          .replace(/^-|-$/g, '')
-          .slice(0, 48);
-        const slug = `opt-6role-${slugBase || crypto.randomUUID().slice(0, 8)}`;
+        const slug = evolverRuleSlug(evolverFeedback.lessonTitle);
         const validatedDeclCheck =
           evolverFeedback.lessonDeclarativeCheck &&
           isSafeRegexPattern(evolverFeedback.lessonDeclarativeCheck.regex).ok
@@ -8407,11 +9024,22 @@ export class ProjectSelfOptimizationEngine {
           };
         }
         const passedCnt = priorReceiptsForAbort.filter((r) => r.status === 'passed').length;
+        const roleLabelMap: Record<string, string> = {
+          scanner: '扫描',
+          architect: '方案',
+          implementer: '修复',
+          reviewer: '审核',
+          tester: '测试',
+          evolver: '反馈',
+        };
+        const failedRoleLabel = roleLabelMap[failedRole] ?? failedRole;
+        const conciseHoldHeadline = `子功能纵深修复 (${passedCnt}/${priorReceiptsForAbort.length} 片) · S${curEpicIdxForAbort + 1} ${failedRoleLabel}遇阻待审`;
         const holdMsg = `已完成前 ${passedCnt}/${priorReceiptsForAbort.length} 个子功能切片验证，子切片 S${curEpicIdxForAbort + 1} 在阶段 ${failedRole} 遇阻（已保留全部已完成代码转为完整验收卡待人工检视）：${reason.slice(0, 140)}`;
         const holdGateReport = stripEphemeralGateFields({
           ...prevGateReport,
           ...extraGatePatch,
           failedRole,
+          aiSummary: conciseHoldHeadline,
           epicPartialHold: true,
           epicSliceReceipts: priorReceiptsForAbort,
           gate2Invariants: {
@@ -8426,7 +9054,7 @@ export class ProjectSelfOptimizationEngine {
           totalAdditions: persistedAdditions,
           totalDeletions: persistedDeletions,
           gateReport: holdGateReport,
-          aiSummary: holdMsg,
+          aiSummary: conciseHoldHeadline,
           holdReason: holdMsg,
         }).catch(() => null);
         await this.updateFeatureNodeOnOutcome({
@@ -8481,6 +9109,16 @@ export class ProjectSelfOptimizationEngine {
           Array.isArray(diffCounts?.touchedPaths) && diffCounts.touchedPaths.length > 0
             ? diffCounts.touchedPaths
             : Array.from(new Set(megaShardsForAbort.flatMap((s) => s.touchedFiles ?? [])));
+        const roleLabelMap: Record<string, string> = {
+          scanner: '扫描',
+          architect: '方案',
+          implementer: '修复',
+          reviewer: '审核',
+          tester: '测试',
+          evolver: '反馈',
+        };
+        const failedRoleLabel = roleLabelMap[failedRole] ?? failedRole;
+        const conciseHoldHeadline = `大合并并行修复 (${passedMegaShardsCount}/${megaShardsForAbort.length} 分片 · ${megaBatchCtx!.findingCount} 项) · ${failedRoleLabel}阶段遇阻待审`;
         const holdMsg = `已完成 ${passedMegaShardsCount}/${megaShardsForAbort.length} 个大合并并行修复分片（共 ${megaBatchCtx!.findingCount} 项，${persistedTouched} 文件），但在阶段 ${failedRole} 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：${reason.slice(0, 140)}`;
         const existingGate2 =
           extraGatePatch.gate2Invariants && typeof extraGatePatch.gate2Invariants === 'object'
@@ -8490,6 +9128,7 @@ export class ProjectSelfOptimizationEngine {
           ...prevGateReport,
           ...extraGatePatch,
           failedRole,
+          aiSummary: conciseHoldHeadline,
           megaBatchPartialHold: true,
           megaBatchHoldReason: reason.slice(0, 240),
           megaBatchShards: megaShardsForAbort,
@@ -8505,7 +9144,7 @@ export class ProjectSelfOptimizationEngine {
           totalAdditions: persistedAdditions,
           totalDeletions: persistedDeletions,
           gateReport: holdGateReport,
-          aiSummary: holdMsg,
+          aiSummary: conciseHoldHeadline,
           holdReason: holdMsg,
         }).catch(() => null);
         await this.updateFeatureNodeOnOutcome({
@@ -8737,6 +9376,27 @@ export class ProjectSelfOptimizationEngine {
       }
     }
 
+    // Failed feedback sessions also reach disposal and must preserve the verified edits.
+    if (activeStage === 'feedback') {
+      const verified = prevGateReport.verifiedDiffMeta as { fileHashes?: unknown } | null;
+      const baseline = readDiffBaseline(verified?.fileHashes);
+      const probe = await fetchNormalizedDiff();
+      if (probe.diffError || !baseline) {
+        await holdForDiffInspection(probe.diffError || 'missing_verified_diff');
+        return true;
+      }
+      const changed = changedDiffPaths(baseline, snapshotDiffHashes(probe.diffFiles));
+      if (changed.length) {
+        await abortPipelineWithStageFailure(
+          'evolver',
+          'EVOLVER_MUTATED_WORKTREE',
+          '反馈阶段修改了已验证文件，已拦截处置并回收沙箱',
+          { readOnlyMutation: { role: 'evolver', files: changed.slice(0, 12) } },
+        );
+        return true;
+      }
+    }
+
     // ==================== Handle Role Failure with Multi-Slot Upstream Failover ====================
     if (!megaBatchParallelCompleted && info.status === 'failed') {
       if (activeStage === 'feedback') {
@@ -8839,7 +9499,13 @@ export class ProjectSelfOptimizationEngine {
     if (activeStage === 'scanning') {
       let scanReport = parseScanReportFromText(fullAssistantText);
       const probe = await fetchNormalizedDiff();
-      if (scanReport && probe.touchedPaths.length > 0) {
+      if (probe.diffError) {
+        await holdForDiffInspection(probe.diffError);
+        return true;
+      }
+      if (probe.touchedPaths.length > 0) {
+        // Legacy direct edits without a scan artifact still require the caller's four gates.
+        if (!scanReport) return false;
         await abortPipelineWithStageFailure(
           'scanner',
           'SCANNER_MUTATED_WORKTREE',
@@ -8849,10 +9515,6 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
       if (!scanReport) {
-        if (probe.diffError !== null || probe.touchedPaths.length > 0) {
-          // Legacy single-turn mock harness or direct-edit turn -> delegate seamlessly to 4-Gate verifier
-          return false;
-        }
         if (fullAssistantText.trim().length === 0) {
           if (
             await tryRetryStageOnce(
@@ -8908,6 +9570,15 @@ export class ProjectSelfOptimizationEngine {
       let inSliceFindings: ScanReportFinding[] = scanReport.findings;
       let stage1CrossSliceInserted = 0;
       let stage1CrossSliceTitles: string[] = [];
+      const reassociatedClaimedFindings: Array<{
+        findingId: string;
+        title: string;
+        fromFeatureNodeKey: string | null;
+        toFeatureNodeKey: string;
+        fromFilePaths: string[];
+        toFilePaths: string[];
+        scanFindingTitle: string;
+      }> = [];
       const priorDiscoveredStage1 =
         typeof prevGateReport.discoveredFindingsCount === 'number' &&
         Number.isFinite(prevGateReport.discoveredFindingsCount)
@@ -8937,13 +9608,85 @@ export class ProjectSelfOptimizationEngine {
           allNodeViews.length > 0
             ? [featureNode, ...allNodeViews.filter((n) => n.nodeKey !== featureNode.nodeKey)]
             : [];
-        const keptInSlice: ScanReportFinding[] = [];
-        const crossSlice: ScanReportFinding[] = [];
-        for (const f of scanReport.findings) {
-          const matchedKey =
+        const claimedRowsForLink =
+          claimedFindingIds.length > 0
+            ? await this.db
+                .select()
+                .from(projectOptimizationFindings)
+                .where(inArray(projectOptimizationFindings.id, claimedFindingIds))
+                .catch(() => [] as ProjectOptimizationFindingRow[])
+            : [];
+        let unlinkedClaimedRows = [...claimedRowsForLink];
+        const matchedEntries = scanReport.findings.map((f) => ({
+          f,
+          matchedKey:
             orderedNodeViews.length > 0
               ? matchPathsToFeatureNodeKey(orderedNodeViews, f.filePaths)
-              : null;
+              : null,
+        }));
+        const crossCandidateCount = matchedEntries.filter(
+          (e) => e.matchedKey && e.matchedKey !== featureNode.nodeKey,
+        ).length;
+        const keptInSlice: ScanReportFinding[] = [];
+        const crossSlice: ScanReportFinding[] = [];
+        for (const { f, matchedKey } of matchedEntries) {
+          let linkedRow: ProjectOptimizationFindingRow | null = null;
+          if (matchedKey) {
+            const semanticMatch = matchScanFindingToClaimedFeedback(f, unlinkedClaimedRows);
+            if (semanticMatch) {
+              linkedRow = semanticMatch.row as ProjectOptimizationFindingRow;
+            } else if (
+              unlinkedClaimedRows.length === 1 &&
+              crossCandidateCount === 1 &&
+              prevGateReport.explicitFindingRun === true &&
+              matchedKey !== featureNode.nodeKey
+            ) {
+              // Explicit feedback repair run: scanner verified a single cross-slice root cause,
+              // so bind it to the claimed feedback record even when wording differs.
+              linkedRow = unlinkedClaimedRows[0]!;
+            }
+          }
+          if (linkedRow && matchedKey) {
+            const verifiedFiles = Array.from(
+              new Set(
+                f.filePaths
+                  .map((p) => sanitizeRepoRelativePath(p))
+                  .filter((p): p is string => Boolean(p)),
+              ),
+            ).slice(0, 8);
+            const targetFiles = verifiedFiles.length > 0 ? verifiedFiles : f.filePaths;
+            const previousFiles = Array.isArray(linkedRow.filePathsJson)
+              ? (linkedRow.filePathsJson as unknown[]).filter(
+                  (p): p is string => typeof p === 'string',
+                )
+              : [];
+            let reassociated = true;
+            await this.db
+              .update(projectOptimizationFindings)
+              .set({
+                featureNodeKey: matchedKey,
+                filePathsJson: sanitizePgValue(targetFiles) as string[],
+                updatedAt: new Date(),
+              })
+              .where(eq(projectOptimizationFindings.id, linkedRow.id))
+              .catch(() => {
+                reassociated = false;
+              });
+            if (reassociated) {
+              reassociatedClaimedFindings.push({
+                findingId: linkedRow.id,
+                title: linkedRow.title,
+                fromFeatureNodeKey: linkedRow.featureNodeKey ?? null,
+                toFeatureNodeKey: matchedKey,
+                fromFilePaths: previousFiles,
+                toFilePaths: targetFiles,
+                scanFindingTitle: f.title,
+              });
+              unlinkedClaimedRows = unlinkedClaimedRows.filter((r) => r.id !== linkedRow!.id);
+              keptInSlice.push({ ...f, linkedClaimedFindingId: linkedRow.id });
+              continue;
+            }
+          }
           if (matchedKey && matchedKey !== featureNode.nodeKey) {
             crossSlice.push(f);
           } else {
@@ -9112,6 +9855,9 @@ export class ProjectSelfOptimizationEngine {
           ...(scanReport.alreadyFixedFindingIds && scanReport.alreadyFixedFindingIds.length > 0
             ? { megaAlreadyFixedFindingIds: scanReport.alreadyFixedFindingIds }
             : {}),
+          ...(reassociatedClaimedFindings.length > 0
+            ? { reassociatedClaimedFindings }
+            : {}),
           ...(stage1CrossSliceTitles.length > 0
             ? { deferredSameSliceTitles: stage1CrossSliceTitles }
             : {}),
@@ -9133,6 +9879,10 @@ export class ProjectSelfOptimizationEngine {
     // ==================== Stage 2: ② Architect ====================
     if (activeStage === 'planning') {
       const archProbe = await fetchNormalizedDiff();
+      if (archProbe.diffError) {
+        await holdForDiffInspection(archProbe.diffError);
+        return true;
+      }
       if (archProbe.touchedPaths.length > 0) {
         await abortPipelineWithStageFailure(
           'architect',
@@ -9342,7 +10092,9 @@ export class ProjectSelfOptimizationEngine {
           }
         }
 
-        const unselectedCandidates = inSliceCandidates.filter((_, idx) => !coveredIndices.has(idx));
+        const unselectedCandidates = inSliceCandidates.filter(
+          (f, idx) => !coveredIndices.has(idx) && !f.linkedClaimedFindingId,
+        );
         const stage2UnselectedTitles = unselectedCandidates
           .map((f) => neutralizeEmbeddedSlashCommands(f.title.trim()).slice(0, 140))
           .filter(Boolean);
@@ -9604,6 +10356,7 @@ export class ProjectSelfOptimizationEngine {
                 passed: false,
                 infraError: true,
                 error: diffError,
+                stage: activeStage,
               },
             },
           );
@@ -9636,6 +10389,7 @@ export class ProjectSelfOptimizationEngine {
                   infraError: true,
                   ...(missingWorktree ? { missingWorktree: true } : {}),
                   error: diffError,
+                  stage: activeStage,
                 },
               }),
             ) as Record<string, unknown>,
@@ -9739,15 +10493,7 @@ export class ProjectSelfOptimizationEngine {
         return true;
       }
 
-      const preReviewerFileHashes: Record<string, string> = {};
-      for (const df of diffFiles) {
-        if (!df.path) continue;
-        preReviewerFileHashes[df.path] = crypto
-          .createHash('sha256')
-          .update(df.patch)
-          .digest('hex')
-          .slice(0, 16);
-      }
+      const preReviewerFileHashes = snapshotDiffHashes(diffFiles);
       const sliceDeltaDiffFilesStage3 =
         isEpicStage3 && activeEpicSliceIndex > 0
           ? diffFiles.filter(
@@ -9961,21 +10707,8 @@ export class ProjectSelfOptimizationEngine {
           ? (prevGateReport.lastReviewedFileHashes as Record<string, string>)
           : null;
       const prevReworkSource = prevGateReport.lastReworkSource;
-      const computeDeltaFiles = (baselineHashes: Record<string, string>): string[] => {
-        const delta: string[] = [];
-        const currentPathSet = new Set(Object.keys(preReviewerFileHashes));
-        for (const [p, h] of Object.entries(preReviewerFileHashes)) {
-          if (baselineHashes[p] !== h) {
-            delta.push(p);
-          }
-        }
-        for (const prevPath of Object.keys(baselineHashes)) {
-          if (!currentPathSet.has(prevPath)) {
-            delta.push(prevPath);
-          }
-        }
-        return delta;
-      };
+      const computeDeltaFiles = (baselineHashes: Record<string, string>) =>
+        changedDiffPaths(baselineHashes, preReviewerFileHashes);
       const prevReworkIssuesList = Array.isArray(prevGateReport.lastReworkIssues)
         ? (prevGateReport.lastReworkIssues as unknown[])
             .filter((x): x is string => typeof x === 'string')
@@ -10163,37 +10896,24 @@ export class ProjectSelfOptimizationEngine {
       const outOfScopeFiles = Array.isArray(prevGateReport.outOfScopeFiles)
         ? (prevGateReport.outOfScopeFiles as string[])
         : [];
-      const preReviewerHashes =
-        prevGateReport.preReviewerFileHashes &&
-        typeof prevGateReport.preReviewerFileHashes === 'object'
-          ? (prevGateReport.preReviewerFileHashes as Record<string, string>)
-          : null;
+      const preReviewerHashes = readDiffBaseline(prevGateReport.preReviewerFileHashes);
       const postReviewDiff = await fetchNormalizedDiff();
-      if (preReviewerHashes && !postReviewDiff.diffError) {
-        const reviewerMutatedFiles: string[] = [];
-        const currentByPath = new Map<string, string>();
-        for (const df of postReviewDiff.diffFiles) {
-          if (!df.path) continue;
-          const h = crypto.createHash('sha256').update(df.patch).digest('hex').slice(0, 16);
-          currentByPath.set(df.path, h);
-          if (preReviewerHashes[df.path] !== h) {
-            reviewerMutatedFiles.push(df.path);
-          }
-        }
-        for (const prevPath of Object.keys(preReviewerHashes)) {
-          if (!currentByPath.has(prevPath)) {
-            reviewerMutatedFiles.push(prevPath);
-          }
-        }
-        if (reviewerMutatedFiles.length > 0) {
-          await abortPipelineWithStageFailure(
-            'reviewer',
-            'REVIEWER_MUTATED_WORKTREE',
-            `④ 审核 Agent 越权修改了工作区文件（${reviewerMutatedFiles.slice(0, 4).join(', ')}），已拦截中止并回收沙箱`,
-            { readOnlyMutation: { role: 'reviewer', files: reviewerMutatedFiles.slice(0, 12) } },
-          );
-          return true;
-        }
+      if (postReviewDiff.diffError || !preReviewerHashes) {
+        await holdForDiffInspection(postReviewDiff.diffError || 'missing_reviewer_baseline');
+        return true;
+      }
+      const reviewerMutatedFiles = changedDiffPaths(
+        preReviewerHashes,
+        snapshotDiffHashes(postReviewDiff.diffFiles),
+      );
+      if (reviewerMutatedFiles.length > 0) {
+        await abortPipelineWithStageFailure(
+          'reviewer',
+          'REVIEWER_MUTATED_WORKTREE',
+          `④ 审核 Agent 越权修改了工作区文件（${reviewerMutatedFiles.slice(0, 4).join(', ')}），已拦截中止并回收沙箱`,
+          { readOnlyMutation: { role: 'reviewer', files: reviewerMutatedFiles.slice(0, 12) } },
+        );
+        return true;
       }
       const parsedReview = parseReviewVerdictFromText(fullAssistantText);
       if (!parsedReview) {
@@ -10436,7 +11156,7 @@ export class ProjectSelfOptimizationEngine {
             gatePatch: {
               lastReviewVerdict: reviewVerdict,
               lastReviewedRound: reworkRound,
-              lastReviewedFileHashes: preReviewerHashes ?? {},
+              lastReviewedFileHashes: preReviewerHashes,
               lastReworkSource: 'reviewer',
               lastReworkIssues: cappedReworkIssues,
               reviewerReworkRound: nextReviewerRound,
@@ -10565,26 +11285,16 @@ export class ProjectSelfOptimizationEngine {
       }
 
       // Reviewer PASS (native PASS or final-round non-blocker convergence) ->
-      // Bank any secondary deferredFindings into backlog immediately, then snapshot prod hashes & launch ⑤ Tester.
+      // Bank secondary deferred findings before launching the tester.
       const stage4PassDeferredInserted = await ingestReviewerDeferred(
         reviewVerdict.deferredFindings ?? [],
       );
       const totalDiscoveredAfterStage4 = priorDiscoveredStage4 + stage4PassDeferredInserted;
-      const { diffFiles, touchedPaths } = await fetchNormalizedDiff();
-      const preTesterProdHashes: Record<string, string> = {};
-      const approvedAllHashes: Record<string, string> = {};
-      for (const df of diffFiles) {
-        if (!df.path) continue;
-        const hash = crypto
-          .createHash('sha256')
-          .update(df.patch)
-          .digest('hex')
-          .slice(0, 16);
-        approvedAllHashes[df.path] = hash;
-        if (!isTestFilePath(df.path)) {
-          preTesterProdHashes[df.path] = hash;
-        }
-      }
+      // Pass the exact approved snapshot to the tester, even if the host changes mid-handoff.
+      const { touchedPaths } = postReviewDiff;
+      const preTesterProdHashes = Object.fromEntries(
+        Object.entries(preReviewerHashes).filter(([path]) => !isTestFilePath(path)),
+      );
 
       const microSpecTier1Cmds = (activeMicroSpecCard?.tier1VerifyCommands ?? []).filter(
         (c) => !isForbiddenPerSliceSlowE2eCommand(c),
@@ -10661,7 +11371,7 @@ export class ProjectSelfOptimizationEngine {
           reviewVerdict,
           preTesterProdHashes,
           lastApprovedReviewRound: reworkRound,
-          lastApprovedFileHashes: preReviewerHashes ?? approvedAllHashes,
+          lastApprovedFileHashes: preReviewerHashes,
           lastReworkSource: null,
           lastReworkIssues: [],
           ...(promotedFromFinalRoundNonBlocker ? { reviewerFinalRoundPromoted: true } : {}),
@@ -10771,7 +11481,7 @@ export class ProjectSelfOptimizationEngine {
             `⑤ 测试后获取沙箱 Diff 基础设施异常（${diffError.slice(0, 120)}），已零丢弃保留沙箱待人工检视`,
             {
               testVerdict,
-              gate1Diff: { passed: false, infraError: true, error: diffError },
+              gate1Diff: { passed: false, infraError: true, error: diffError, stage: activeStage },
             },
           );
           return true;
@@ -10808,7 +11518,7 @@ export class ProjectSelfOptimizationEngine {
               stripEphemeralGateFields({
                 ...prevGateReport,
                 testVerdict,
-                gate1Diff: { passed: false, infraError: true, error: diffError },
+                gate1Diff: { passed: false, infraError: true, error: diffError, stage: activeStage },
               }),
             ) as Record<string, unknown>,
             completedAt: new Date(),
@@ -10816,20 +11526,14 @@ export class ProjectSelfOptimizationEngine {
           .where(eq(projectOptimizationRuns.id, run.id));
         return true;
       }
-
-      // Guard: ⑤ Tester must NOT modify production files beyond what ④ Reviewer approved
-      const preTesterProdHashes =
-        prevGateReport.preTesterProdHashes && typeof prevGateReport.preTesterProdHashes === 'object'
-          ? (prevGateReport.preTesterProdHashes as Record<string, string>)
-          : {};
-      const testerMutatedProdFiles: string[] = [];
-      for (const df of diffFiles) {
-        if (!df.path || isTestFilePath(df.path)) continue;
-        const hash = crypto.createHash('sha256').update(df.patch).digest('hex').slice(0, 16);
-        if (preTesterProdHashes[df.path] !== hash) {
-          testerMutatedProdFiles.push(df.path);
-        }
+      const before = readDiffBaseline(prevGateReport.preTesterProdHashes);
+      if (!before) {
+        await holdForDiffInspection('missing_tester_baseline');
+        return true;
       }
+      const testedHashes = snapshotDiffHashes(diffFiles);
+      const testerMutatedProdFiles = changedDiffPaths(before, testedHashes)
+        .filter((path) => !isTestFilePath(path));
 
       const diffSnapshot = diffFiles
         .filter((f) => Boolean(f.path))
@@ -11055,6 +11759,7 @@ export class ProjectSelfOptimizationEngine {
         testVerdict,
         diffSnapshot,
         verifiedDiffMeta: {
+          fileHashes: testedHashes,
           touchedPaths,
           totalAdditions,
           totalDeletions,
@@ -13076,26 +13781,36 @@ export class ProjectSelfOptimizationEngine {
       }
     }
 
-    if (!run.candidateTaskId || !this.taskService) {
-      throw new Error('Optimization run has no active worktree task to dispose');
-    }
-    const [candidateTask] = await this.db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, run.candidateTaskId))
-      .limit(1);
-    if (!candidateTask) {
-      throw new Error('Optimization run candidate task no longer exists');
-    }
-
     const trimmedNote = opts?.note?.trim() || '';
+    let candidateTask: TaskRow | null = null;
+    if (run.candidateTaskId) {
+      const [foundTask] = await this.db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, run.candidateTaskId))
+        .limit(1);
+      candidateTask = foundTask ?? null;
+    }
 
     if (action === 'merge') {
+      if (!candidateTask || !this.taskService) {
+        throw new Error(
+          !run.candidateTaskId || !candidateTask
+            ? 'Optimization run candidate task no longer exists'
+            : 'Optimization run has no active worktree task to dispose',
+        );
+      }
+      const report = run.gateReportJson as { gate1Diff?: { infraError?: boolean } } | null;
+      if (report?.gate1Diff?.infraError) {
+        throw new Error('沙箱 Diff 尚未核验，禁止合入');
+      }
+      const mergeTask = candidateTask;
+      const taskService = this.taskService;
       try {
-        await this.releaseCandidateSessions(candidateTask, 'optimizer_manual_merge');
+        await this.releaseCandidateSessions(mergeTask, 'optimizer_manual_merge');
         const res = await this.withProjectMergeLock(run.projectId, () =>
-          this.taskService!.finishTask(
-            candidateTask,
+          taskService.finishTask(
+            mergeTask,
             'merge',
             `chore(self-optimize): apply verified optimization [${run.auditDimension}]`,
             actor,
@@ -13196,10 +13911,21 @@ export class ProjectSelfOptimizationEngine {
         throw new Error(friendly);
       }
     } else {
-      await this.releaseCandidateSessions(candidateTask, 'optimizer_manual_discard');
-      await this.taskService
-        .finishTask(candidateTask, 'discard', undefined, actor, ip, userAgent)
-        .catch(() => {});
+      // Discard must always release claimed findings and converge run state, even when the
+      // candidate task was already recycled/deleted before cleanup.
+      if (candidateTask) {
+        await this.releaseCandidateSessions(candidateTask, 'optimizer_manual_discard');
+        if (this.taskService) {
+          await this.taskService
+            .finishTask(candidateTask, 'discard', undefined, actor, ip, userAgent)
+            .catch(() => {});
+        }
+      } else if (run.candidateTaskId) {
+        await this.releaseCandidateSessions(
+          { id: run.candidateTaskId, hostId: run.hostId || '' },
+          'optimizer_manual_discard',
+        ).catch(() => {});
+      }
 
       if (trimmedNote && !opts?.isBatchCleanup) {
         const reportObj =
@@ -13242,15 +13968,19 @@ export class ProjectSelfOptimizationEngine {
         // When invoked directly from the self-optimization panel (not via ApprovalService.decide,
         // which already ingests review_rejection signals), record a review_rejection signal too.
         if (!opts?.fromApprovalId) {
-          void this.bridge
-            .ingestRejectionSignal?.({
-              hostId: run.hostId || candidateTask.hostId,
-              taskId: candidateTask.id,
-              sessionId: run.sessionId ?? null,
-              harness: run.harness || candidateTask.harness || 'codex',
-              text: `人工驳回自优化合入提案（${run.auditDimension}）：${trimmedNote}`,
-            })
-            .catch(() => {});
+          const signalTaskId = candidateTask?.id ?? run.candidateTaskId ?? null;
+          const signalHostId = run.hostId || candidateTask?.hostId || '';
+          if (signalTaskId && signalHostId) {
+            void this.bridge
+              .ingestRejectionSignal?.({
+                hostId: signalHostId,
+                taskId: signalTaskId,
+                sessionId: run.sessionId ?? null,
+                harness: run.harness || candidateTask?.harness || 'codex',
+                text: `人工驳回自优化合入提案（${run.auditDimension}）：${trimmedNote}`,
+              })
+              .catch(() => {});
+          }
         }
       }
 
@@ -13385,7 +14115,7 @@ export class ProjectSelfOptimizationEngine {
     // Group isomorphic learnings across distinct canonical repositories
     interface Cluster {
       members: typeof eligible;
-      repoKeys: Map<string, string>;
+      sources: ProjectRow[];
       tokens: Set<string>;
       slugStem: string;
     }
@@ -13401,8 +14131,7 @@ export class ProjectSelfOptimizationEngine {
       const stem = normalizeStem(item.slug);
       const tokens = extractSemanticTokens(`${item.title} ${item.fixSummary} ${item.problemSummary}`);
       const projRow = projById.get(item.projectId!);
-      const repoKey = projRow ? canonicalProjectRepoKey(projRow) : `proj:${item.projectId!}`;
-      const repoDisplayName = projRow?.name?.trim() || item.projectId!;
+      if (!projRow) continue;
       let matched: Cluster | null = null;
       for (const cl of clusters) {
         if (cl.members[0]?.kind !== item.kind) continue;
@@ -13414,14 +14143,12 @@ export class ProjectSelfOptimizationEngine {
       }
       if (matched) {
         matched.members.push(item);
-        if (!matched.repoKeys.has(repoKey)) {
-          matched.repoKeys.set(repoKey, repoDisplayName);
-        }
+        matched.sources.push(projRow);
         for (const t of tokens) matched.tokens.add(t);
       } else {
         clusters.push({
           members: [item],
-          repoKeys: new Map([[repoKey, repoDisplayName]]),
+          sources: [projRow],
           tokens,
           slugStem: stem,
         });
@@ -13435,7 +14162,8 @@ export class ProjectSelfOptimizationEngine {
         .trim();
 
     for (const cl of clusters) {
-      if (cl.repoKeys.size < 2) continue;
+      const repoKeys = independentLearningSources(cl.sources);
+      if (repoKeys.size < 2) continue;
       const rep = cl.members[0]!;
       const promotedSlug = `promoted-${cl.slugStem}`.slice(0, 72);
       if (existingGlobalSlugs.has(promotedSlug) || existingGlobalSlugs.has(cl.slugStem)) continue;
@@ -13443,7 +14171,7 @@ export class ProjectSelfOptimizationEngine {
         continue;
       }
 
-      const sourceProjectNames = Array.from(cl.repoKeys.values());
+      const sourceProjectNames = Array.from(repoKeys.values());
       const cleanTitle = stripProjectPaths(rep.title);
       const cleanProblem = stripProjectPaths(rep.problemSummary || `在多个项目（${sourceProjectNames.join(' / ')}）中重复出现的同类问题`);
       const cleanRoot = stripProjectPaths(rep.rootCause || '跨项目复现的通用工程/边界模式');
@@ -13452,7 +14180,7 @@ export class ProjectSelfOptimizationEngine {
       const bodyLines = [
         `# ${isSkill ? '跨项目晋升技能' : '跨项目晋升护栏'}：${cleanTitle}`,
         '',
-        `- **来源项目验证**：${sourceProjectNames.join('、')}（共 ${cl.repoKeys.size} 个独立项目实证有效）`,
+        `- **来源项目验证**：${sourceProjectNames.join('、')}（共 ${repoKeys.size} 个独立项目实证有效）`,
         `- **共性现象**：${cleanProblem}`,
         `- **根因**：${cleanRoot}`,
         `- **通用执行约定**：${cleanFix}`,
@@ -13495,43 +14223,84 @@ export class ProjectSelfOptimizationEngine {
   }
 }
 
-/**
- * Collapses multi-host registrations of the same Git repository (e.g. `CC-AGENT` on Mac and
- * `cc-agent` on Windows, or matching `githubRepo`) into one canonical repository identity so
- * cross-project promotion requires genuinely independent repositories.
- */
-export function canonicalProjectRepoKey(project: {
+// Shared with approval of historical opt-6role-<Chinese slug> proposals. Keep
+// the old normalized key when representable, but never hash a truncated prefix.
+export function evolverRuleSlug(title: string): string {
+  const stem = title.toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-|-$/g, '');
+  const seed = stem && stem.length <= 48 ? 'opt-6role-' + stem : title;
+  return 'opt-6role-' + crypto.createHash('sha256').update(seed).digest('hex').slice(0, 20);
+}
+
+interface RepoIdentity {
   id: string;
   name?: string | null;
   repoPath?: string | null;
   githubRepo?: string | null;
-}): string {
-  const gh = (project.githubRepo ?? '')
+}
+
+function githubIdentity(project: RepoIdentity): string | null {
+  const repo = (project.githubRepo ?? '')
     .trim()
-    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
-    .replace(/^git@github\.com:/i, '')
-    .replace(/\.git$/i, '')
+    .toLowerCase()
+    .replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//, '')
+    .replace(/^(?:ssh:\/\/)?git@github\.com[:/]/, '')
     .replace(/^\/+|\/+$/g, '')
-    .toLowerCase();
-  if (gh) return `gh:${gh}`;
+    .replace(/\.git$/, '');
+  return /^[a-z0-9-]+\/[a-z0-9._-]+$/.test(repo) ? repo : null;
+}
 
-  const normalizeSlug = (raw: string): string =>
-    raw
-      .trim()
-      .replace(/\.git$/i, '')
-      .toLowerCase()
-      .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
-      .replace(/^-+|-+$/g, '');
+function repoAlias(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\.git$/, '')
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
 
-  const nameSlug = normalizeSlug(project.name ?? '');
-  if (nameSlug) return `repo:${nameSlug}`;
+function localRepoAliases(project: RepoIdentity): string[] {
+  const path = (project.repoPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  return [repoAlias(project.name ?? ''), repoAlias(path.slice(path.lastIndexOf('/') + 1))].filter(Boolean);
+}
 
-  const cleanPath = (project.repoPath ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  const base = cleanPath.slice(cleanPath.lastIndexOf('/') + 1);
-  const pathSlug = normalizeSlug(base);
-  if (pathSlug) return `repo:${pathSlug}`;
+// Keep host routing owner-qualified. A local alias is evidence for deduplication only,
+// never authorization to execute on a different owner's checkout.
+export function canonicalProjectRepoKey(project: RepoIdentity): string {
+  const github = githubIdentity(project);
+  if (github) return 'gh:' + github;
+  const [alias] = localRepoAliases(project);
+  return alias ? 'repo:' + alias : 'proj:' + project.id;
+}
 
-  return `proj:${project.id}`;
+export function independentLearningSources(sources: readonly RepoIdentity[]): Map<string, string> {
+  const repos = new Map<string, string>();
+  const knownAliases = new Set<string>();
+  const localGroups: Set<string>[] = [];
+  for (const source of sources) {
+    const remote = githubIdentity(source);
+    const aliases = localRepoAliases(source);
+    if (remote) {
+      repos.set('gh:' + remote, remote);
+      knownAliases.add(repoAlias(remote.split('/')[1]!));
+      for (const alias of aliases) knownAliases.add(alias);
+    } else if (aliases.length) {
+      // A renamed local registration can connect two aliases, in either input order.
+      const group = new Set(aliases);
+      for (let i = localGroups.length - 1; i >= 0; i--) {
+        const existing = localGroups[i]!;
+        if (!aliases.some((alias) => existing.has(alias))) continue;
+        for (const alias of existing) group.add(alias);
+        localGroups.splice(i, 1);
+      }
+      localGroups.push(group);
+    }
+  }
+  for (const group of localGroups) {
+    const aliases = [...group].sort();
+    if (aliases.some((alias) => knownAliases.has(alias))) continue;
+    const alias = aliases[0]!;
+    repos.set('repo:' + alias, alias);
+  }
+  return repos;
 }
 
 function buildPromotedSkillDescription(slug: string, title: string, fixSummary: string): string {

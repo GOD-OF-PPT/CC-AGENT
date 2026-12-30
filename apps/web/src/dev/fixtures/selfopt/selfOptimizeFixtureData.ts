@@ -553,3 +553,122 @@ export const statusSeed: CcAgentSelfOptimizationStatus = {
   featureTree,
   projectLearningCounts: { total: 3, proposed: 1, applied: 2, archived: 0 },
 };
+
+// High-entropy production-replica stress data (reproduces narrow-rail overflow, machine error titles & 8/8 shard clutter)
+export const stressFeatureTree: ProjectFeatureTreeView = {
+  ...featureTree,
+  summary: {
+    ...featureTree.summary,
+    totalNodes: 48,
+    coveredNodes: 30,
+    coveragePercent: 63,
+    totalMicroSpecs: 48,
+    verifiedMicroSpecs: 19,
+    unscannedNodes: 18,
+    healthyCooldownNodes: 2,
+    needsAttentionNodes: 28,
+    consolidateArchNodes: 2,
+    recommendedNextNodeKey: 'host.gitops.worktree-baseline-align',
+    recommendedNextNodeTitle: 'Worktree 远端基线五态无损对齐与 Windows NTFS Junction 安全解绑',
+    recommendedReason: '真实报错/纠偏信号 2 条 · 待修问题 6 项 · 节点待优化',
+  },
+};
+
+const stressShards = [
+  ['W1', 'Cloud 自优化扫描/认领/回收与闭合报告校验 (4 项)', ['apps/cloud/src/learning/projectOptimizer.ts', 'apps/cloud/src/learning/routes.ts'], 4],
+  ['W2', '学习洗炼边界、槽位压缩与 Host GitOps 派生/清理安全 (6 项)', ['apps/cloud/src/learning/service.ts', 'apps/cloud/src/learning/pipeline.ts'], 6],
+  ['W3', 'Cloud 编排/验收/审批/队列事务与工作树回滚 (8 项)', ['apps/cloud/src/sessions/service.ts', 'apps/cloud/src/mcp/server.ts'], 8],
+  ['W4', '任务长历史分页、契约登记/摘要刷新与工作台时间线交互 (6 项)', ['apps/cloud/src/tasks/routes.ts', 'apps/web/src/features/workbench/WorkbenchPage.tsx'], 6],
+  ['W5', '时间线 seq 幂等排序投影与内层滚动手势 (2 项)', ['apps/cloud/src/sessions/wireProjection.ts', 'apps/web/src/features/workbench/timeline/timelineModel.ts'], 2],
+  ['W6', '设置与自优化双视口表单对齐及触控热区收口 (8 项)', ['apps/web/src/features/automations/self-optimize-workspace.css', 'apps/web/src/features/settings/SettingsPage.tsx'], 8],
+  ['W7', 'Host ACP 看门狗会话锁与跨配额池回退稳定性 (8 项)', ['host/internal/adapters/acp/client.go', 'host/internal/gitops/worktree.go'], 8],
+  ['W8', '定向回归测试与不变量守护补齐 (8 项)', ['apps/web/src/features/automations/SelfOptimizeWorkspace.test.tsx', 'apps/cloud/test/mega-batch-single-worktree.test.ts'], 8],
+] as const;
+
+export const stressReviews: ProjectOptimizationRunItem[] = [
+  makeOptimizationRun({
+    id: 'stress-rev-1',
+    createdAt: '2026-12-29T22:34:00Z',
+    completedAt: '2026-12-29T22:50:00Z',
+    touchedFilesCount: 68,
+    additions: 14707,
+    deletions: 1360,
+    usedFallback: true,
+    reworkRound: 1,
+    featureNodeTitle: 'QueueTray 单调修订守卫、拉回编辑与移动端折叠条',
+    microSpecCard: makeMicroSpec('S-1.2.3', 'ui.workbench.queue-tray', '队列折叠条与单调修订守卫'),
+    changeKind: 'bug_boundary',
+    baselineSync: { status: 'diverged', localAhead: 30, remoteAhead: 48 },
+    summary:
+      '已完成 10/10 个大合并并行修复分片（共 50 项，68 文件），但在阶段 tester 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：验证器执行基础设施异常 (command_error:go -C host test -timeout 150s ./cmd/cc-host ./internal/adapters ./internal/adapters/acp ./internal/gitops)，已零丢弃保留',
+    stages: stages(6).map((s, idx) => ({
+      ...s,
+      status: idx === 4 ? 'rework' : 'passed',
+      usedFallback: idx === 0,
+      fallbackReason: idx === 0 ? 'codex 订阅额度耗尽，已自动切至备选池' : undefined,
+    })),
+    megaBatch: {
+      enabled: true,
+      findingCount: 50,
+      inWorktreeConcurrency: 2,
+      batchSize: 50,
+      batchIndex: 24,
+      totalPlannedBatches: 25,
+      manifestPath: '.agents/task/mega-batch-findings.md',
+    },
+    megaBatchShards: stressShards.map(([shardId, title, allowedFiles, count], shardIndex) => ({
+      shardIndex,
+      shardId,
+      title,
+      goal: title,
+      findingIds: Array.from({ length: count }, (_, k) => `f-s-${shardIndex}-${k}`),
+      allowedFiles: [...allowedFiles],
+      targetedTests: [],
+      status: 'passed' as const,
+      touchedFiles: [...allowedFiles],
+    })),
+  }),
+  makeOptimizationRun({
+    id: 'stress-rev-2',
+    createdAt: '2026-12-29T21:10:00Z',
+    completedAt: '2026-12-29T21:28:00Z',
+    touchedFilesCount: 90,
+    additions: 8186,
+    deletions: 3788,
+    summary:
+      '已完成 9/9 个大合并并行修复分片（共 50 项，90 文件），但在阶段 reviewer 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：④ 审核 Agent 连续打回已达返工上限 (2 轮)，已诚实中止：存在超出方案白名单 allowedFiles 的生产文件改动：cc-ckpt-4054179854/index（请还原越界文件或严格收敛在白名单内）',
+    stages: stages(6),
+  }),
+  makeOptimizationRun({
+    id: 'stress-rev-3',
+    createdAt: '2026-12-29T19:40:00Z',
+    completedAt: '2026-12-29T19:58:00Z',
+    touchedFilesCount: 52,
+    additions: 4120,
+    deletions: 890,
+    summary:
+      '已完成 8/8 个大合并并行修复分片（共 50 项，52 文件），但在阶段 tester 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：验证器执行超时，已零丢弃保留待人工检视',
+    stages: stages(6),
+  }),
+];
+
+export const stressDrain = {
+  active: true,
+  mode: 'parallel' as const,
+  maxConcurrency: 2,
+  batchSize: 50,
+  totalPlannedBatches: 25,
+  currentBatchIndex: 24,
+  startedAt: NOW_ISO,
+  startedBy: 'owner',
+  initialEligibleCount: 194,
+  processedRunsCount: 24,
+  resolvedCount: 8,
+  reviewReadyCount: 22,
+  consecutiveFailures: 0,
+  lastRunId: 'stress-rev-1',
+  lastEventAt: NOW_ISO,
+  pausedReason: 'review_backlog_cap' as const,
+  pausedNote:
+    '已有 3 个待确认合入提案等待审查，请先合入或驳回任一提案，管家将自动继续清池（剩余 43 项待修）。',
+};

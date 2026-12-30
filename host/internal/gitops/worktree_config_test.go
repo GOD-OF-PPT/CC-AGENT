@@ -103,6 +103,7 @@ func TestWorktreeIncludeCopyCapsEnforced(t *testing.T) {
 }
 
 func TestWorktreeSetupScriptHashApprovalAndSingleByteInvalidation(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	storePath := filepath.Join(t.TempDir(), "approved_setup_hashes.json")
 
@@ -196,6 +197,9 @@ func TestVerifyWorktreeCommandAllowsProtocolCheckAndSafeCommands(t *testing.T) {
 	if !matchesVerifyPrefix("pnpm check", nil) {
 		t.Fatalf("expected pnpm check in defaultSafeVerifyPrefixes")
 	}
+	if !matchesVerifyPrefix("go -C host test -timeout 150s ./internal/gitops", nil) {
+		t.Fatalf("expected go -C host test in defaultSafeVerifyPrefixes")
+	}
 	if !matchesVerifyPrefix("custom-verify --strict", []string{"custom-verify"}) {
 		t.Fatalf("expected custom-verify matched via safeCommands")
 	}
@@ -211,6 +215,7 @@ func TestVerifyWorktreeCommandAllowsProtocolCheckAndSafeCommands(t *testing.T) {
 }
 
 func TestSharedDirectorySymlinkExcludedFromGitStatusDiffMergeAndListFiles(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("node_modules/\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -310,6 +315,7 @@ func TestSharedDirectorySymlinkExcludedFromGitStatusDiffMergeAndListFiles(t *tes
 }
 
 func TestPnpmWorkspaceSubpackageNodeModulesMirroredWithWorktreeIsolation(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 	if err := os.WriteFile(filepath.Join(repo, "pnpm-workspace.yaml"), []byte("packages:\n  - 'packages/*'\n  - 'apps/*'\n"), 0o644); err != nil {
 		t.Fatal(err)

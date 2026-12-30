@@ -5,6 +5,7 @@ import { Badge, Button, HarnessBadge, StudioSelect } from '../../components/ui/p
 import { useIsMobileTouch } from '../../lib/mobileTouch';
 import { isTopmostModalContainer } from '../../lib/useModalFocus';
 import type { HostItem, ProjectItem, StandardRole, TaskItem } from '../../lib/api';
+import { acceptanceDisposalCopy, isQuestionApproval, type ApprovalItem } from '../approvals/ApprovalSheet';
 import { formatShortTime, type UnifiedSessionItem } from '../workbench/sessionGrouping';
 
 const STANDALONE_HIGHER_OVERLAY_SELECTOR =
@@ -60,27 +61,183 @@ interface KanbanBoardPageProps {
   hosts: HostItem[];
   projects: ProjectItem[];
   tasks: TaskItem[];
+  pendingApprovals?: ApprovalItem[];
+  onOpenApproval?: (approvalId: string) => void;
   unifiedSessions?: UnifiedSessionItem[];
   onOpenTask: (taskId: string) => void;
   onOpenExternal?: (extId: string) => void;
   onOpenNewTask: () => void;
 }
 
+const ACTIVE_ACCEPTANCE_STATUSES = new Set([
+  'armed',
+  'in_review',
+  'changes_requested',
+  'escalated',
+  'approved',
+]);
+
+export interface ResolvedTaskAcceptance {
+  status: string;
+  currentRound: number;
+  maxRounds: number;
+  reviewerTaskId: string | null;
+  reviewerTitle: string | null;
+  reviewerHarness: string | null;
+  reviewerModel: string | null;
+  verdict: string | null;
+  verdictSummary: string | null;
+  escalationReason: string | null;
+  pendingApprovalId: string | null;
+  lastSummary: string | null;
+}
+
+export function resolveTaskAcceptance(task: TaskItem): ResolvedTaskAcceptance | null {
+  const raw = task as unknown as Record<string, unknown>;
+  const base = (task.acceptance ??
+    (raw.handoffContract as ResolvedTaskAcceptanceInput | null | undefined) ??
+    (raw.handoffSummary as ResolvedTaskAcceptanceInput | null | undefined) ??
+    (raw.acceptanceSummary as ResolvedTaskAcceptanceInput | null | undefined) ??
+    null) as ResolvedTaskAcceptanceInput | null;
+  const status =
+    task.handoffStatus ??
+    (typeof raw.acceptanceStatus === 'string' ? raw.acceptanceStatus : null) ??
+    base?.status ??
+    null;
+  if (!status && !base) return null;
+  const effectiveStatus = status ?? base?.status ?? 'armed';
+  const verdictSummary = task.verdictSummary ?? base?.verdictSummary ?? null;
+  const lastSummary = base?.lastSummary ?? null;
+  const escalationReason =
+    task.escalationReason ??
+    base?.escalationReason ??
+    (effectiveStatus === 'escalated' ? verdictSummary || lastSummary : null);
+  return {
+    status: effectiveStatus,
+    currentRound: task.currentRound ?? base?.currentRound ?? 0,
+    maxRounds: task.maxRounds ?? base?.maxRounds ?? 5,
+    reviewerTaskId: task.reviewerTaskId ?? base?.reviewerTaskId ?? null,
+    reviewerTitle:
+      base?.reviewerTitle ?? (typeof raw.reviewerTitle === 'string' ? raw.reviewerTitle : null),
+    reviewerHarness:
+      base?.reviewerHarness ??
+      (typeof raw.reviewerHarness === 'string' ? raw.reviewerHarness : null),
+    reviewerModel:
+      base?.reviewerModel ?? (typeof raw.reviewerModel === 'string' ? raw.reviewerModel : null),
+    verdict: task.verdict ?? null,
+    verdictSummary,
+    escalationReason,
+    pendingApprovalId: base?.pendingApprovalId ?? null,
+    lastSummary,
+  };
+}
+
+interface ResolvedTaskAcceptanceInput {
+  status?: string | null;
+  currentRound?: number | null;
+  maxRounds?: number | null;
+  reviewerTaskId?: string | null;
+  reviewerTitle?: string | null;
+  reviewerHarness?: string | null;
+  reviewerModel?: string | null;
+  verdictSummary?: string | null;
+  escalationReason?: string | null;
+  pendingApprovalId?: string | null;
+  lastSummary?: string | null;
+}
+
+export function hasActiveAcceptance(task: TaskItem): boolean {
+  const acceptance = resolveTaskAcceptance(task);
+  return Boolean(acceptance && ACTIVE_ACCEPTANCE_STATUSES.has(acceptance.status));
+}
+
+export function isAcceptanceReviewTask(task: TaskItem): boolean {
+  if (task.status !== 'review' && task.status !== 'running') return false;
+  const acceptance = resolveTaskAcceptance(task);
+  if (!acceptance) return false;
+  if (task.status === 'review') return ACTIVE_ACCEPTANCE_STATUSES.has(acceptance.status);
+  return acceptance.status === 'in_review' || acceptance.status === 'escalated';
+}
+
+function acceptanceStatusLabel(status: string): string {
+  switch (status) {
+    case 'armed':
+      return '待触发验收';
+    case 'in_review':
+      return '独立验收中';
+    case 'changes_requested':
+      return '需返工修复';
+    case 'approved':
+      return '验收通过';
+    case 'disposed':
+      return '已处置完成';
+    case 'escalated':
+      return '已升级人工裁决';
+    case 'cancelled':
+      return '验收已取消';
+    default:
+      return '验收进行中';
+  }
+}
+
+function acceptanceBadgeTone(status: string): 'default' | 'purple' | 'blue' | 'amber' | 'green' | 'red' {
+  switch (status) {
+    case 'in_review':
+      return 'blue';
+    case 'changes_requested':
+      return 'amber';
+    case 'escalated':
+      return 'red';
+    case 'approved':
+    case 'disposed':
+      return 'green';
+    case 'armed':
+      return 'purple';
+    default:
+      return 'default';
+  }
+}
+
+function verdictStatusLabel(verdict: string | null): string {
+  switch (verdict) {
+    case 'approved':
+      return '通过';
+    case 'changes_requested':
+      return '需返工';
+    case 'escalate':
+      return '升级人工裁决';
+    default:
+      return verdict || '';
+  }
+}
+
 interface ColumnDef {
   key: string;
   label: string;
   tone: 'default' | 'purple' | 'blue' | 'amber' | 'green' | 'red';
-  match: (status: string) => boolean;
+  match: (task: TaskItem) => boolean;
 }
 
 const KANBAN_COLUMNS: ColumnDef[] = [
-  { key: 'queued', label: '待办', tone: 'default', match: (s) => s === 'queued' },
-  { key: 'plan_review', label: '计划待确认', tone: 'purple', match: (s) => s === 'plan_review' },
-  { key: 'running', label: '进行中', tone: 'blue', match: (s) => s === 'running' },
-  { key: 'waiting_approval', label: '待审批', tone: 'amber', match: (s) => s === 'waiting_approval' },
-  { key: 'review', label: '待审查', tone: 'blue', match: (s) => s === 'review' },
-  { key: 'completed', label: '完成', tone: 'green', match: (s) => s === 'completed' },
-  { key: 'failed', label: '失败', tone: 'red', match: (s) => s === 'failed' || s === 'cancelled' },
+  { key: 'queued', label: '待办', tone: 'default', match: (t) => t.status === 'queued' },
+  { key: 'plan_review', label: '计划待确认', tone: 'purple', match: (t) => t.status === 'plan_review' },
+  { key: 'running', label: '进行中', tone: 'blue', match: (t) => t.status === 'running' && !isAcceptanceReviewTask(t) },
+  { key: 'waiting_approval', label: '待审批', tone: 'amber', match: (t) => t.status === 'waiting_approval' },
+  {
+    key: 'review',
+    label: '验收待审查',
+    tone: 'blue',
+    match: (t) => isAcceptanceReviewTask(t),
+  },
+  {
+    key: 'session_ended',
+    label: '会话已结束',
+    tone: 'default',
+    match: (t) => t.status === 'review' && !isAcceptanceReviewTask(t),
+  },
+  { key: 'completed', label: '完成', tone: 'green', match: (t) => t.status === 'completed' },
+  { key: 'failed', label: '失败', tone: 'red', match: (t) => t.status === 'failed' },
+  { key: 'cancelled', label: '已取消', tone: 'default', match: (t) => t.status === 'cancelled' },
 ];
 
 export const ROLE_META: Record<
@@ -124,10 +281,83 @@ export const ROLE_META: Record<
   },
 };
 
+function groupTaskBlockers(tasks: TaskItem[], pendingApprovals: ApprovalItem[] = []) {
+  const parentById = new Map<string, string>();
+  const childCounts = new Map<string, number>();
+  const approvalsByTask = new Map<string, ApprovalItem[]>();
+  const blockersByParent = new Map<string, TaskItem[]>();
+  for (const task of tasks) {
+    if (!task.parentTaskId) continue;
+    parentById.set(task.id, task.parentTaskId);
+    childCounts.set(task.parentTaskId, (childCounts.get(task.parentTaskId) ?? 0) + 1);
+  }
+  for (const approval of pendingApprovals) {
+    if (approval.status !== 'pending' || !approval.id?.trim()) continue;
+    const items = approvalsByTask.get(approval.taskId) ?? [];
+    items.push(approval);
+    approvalsByTask.set(approval.taskId, items);
+  }
+
+  // Walk up from each blocker in board order, including ancestors outside the current filters.
+  for (const task of tasks) {
+    if (task.lifecycleState === 'settled') continue;
+    const needsAttention = task.status === 'waiting_approval' || task.status === 'plan_review';
+    if (!needsAttention && !approvalsByTask.has(task.id)) continue;
+    const visited = new Set([task.id]);
+    let parentId = parentById.get(task.id);
+    while (parentId && !visited.has(parentId)) {
+      visited.add(parentId);
+      const blockers = blockersByParent.get(parentId) ?? [];
+      blockers.push(task);
+      blockersByParent.set(parentId, blockers);
+      parentId = parentById.get(parentId);
+    }
+  }
+  return { childCounts, approvalsByTask, blockersByParent };
+}
+
+function ApprovalActions({
+  approvals,
+  onOpenApproval,
+}: {
+  approvals?: ApprovalItem[];
+  onOpenApproval?: (approvalId: string) => void;
+}) {
+  if (!onOpenApproval || !approvals?.length) return null;
+  return approvals.map((approval) => {
+    const disposal = acceptanceDisposalCopy(approval);
+    const label = isQuestionApproval(approval)
+      ? '回答提问'
+      : disposal ? '确认验收处置' : approval.category === 'optimization_review' ? '确认自优化合入' : '立即审批';
+    const summary = disposal?.scope ?? approval.title;
+    return (
+      <button
+        key={approval.id}
+        type="button"
+        className="v4-kanban-approval"
+        aria-label={`${label} · ${summary} · ${approval.id}`}
+        title={disposal ? `${summary}。${disposal.denialEffect}` : summary}
+        onClick={(event) => {
+          event.currentTarget.focus({ preventScroll: true });
+          onOpenApproval(approval.id);
+        }}
+      >
+        <strong>{label}</strong>
+        <span style={disposal ? { whiteSpace: 'normal', overflowWrap: 'anywhere' } : undefined}>
+          {summary}
+          {disposal && <small style={{ display: 'block' }}>{disposal.denialDestination}</small>}
+        </span>
+      </button>
+    );
+  });
+}
+
 export function KanbanBoardPage({
   hosts,
   projects,
   tasks,
+  pendingApprovals,
+  onOpenApproval,
   unifiedSessions = [],
   onOpenTask,
   onOpenExternal,
@@ -143,6 +373,7 @@ export function KanbanBoardPage({
   const [includeLocalExternal, setIncludeLocalExternal] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [expandedExtCols, setExpandedExtCols] = useState<Record<string, boolean>>({});
+  const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
   const [highlightedColKey, setHighlightedColKey] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -255,19 +486,14 @@ export function KanbanBoardPage({
     });
   }, [unifiedSessions, projectFilter, hostFilter, normalizedSearch]);
 
-  const subtaskCountByParent = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const t of tasks) {
-      if (t.parentTaskId) {
-        map.set(t.parentTaskId, (map.get(t.parentTaskId) ?? 0) + 1);
-      }
-    }
-    return map;
-  }, [tasks]);
+  const { childCounts, approvalsByTask, blockersByParent } = useMemo(
+    () => groupTaskBlockers(tasks, pendingApprovals),
+    [tasks, pendingApprovals],
+  );
 
   const columnsWithItems = useMemo(() => {
     return KANBAN_COLUMNS.map((col) => {
-      const colTasks = filteredTasks.filter((t) => col.match(t.status));
+      const colTasks = filteredTasks.filter((t) => col.match(t));
       const colExternal =
         includeLocalExternal && !roleFilter
           ? externalOnlyItems.filter((ext) =>
@@ -288,7 +514,15 @@ export function KanbanBoardPage({
   const hiddenColCount = columnsWithItems.length - visibleColumns.length;
 
   const urgentSummaryPills = useMemo(() => {
-    const priorityOrder = ['waiting_approval', 'plan_review', 'running', 'review', 'failed'];
+    const priorityOrder = [
+      'waiting_approval',
+      'plan_review',
+      'review',
+      'running',
+      'session_ended',
+      'failed',
+      'cancelled',
+    ];
     return priorityOrder
       .map((key) => columnsWithItems.find((c) => c.col.key === key))
       .filter((c): c is NonNullable<typeof c> => Boolean(c && c.totalCount > 0));
@@ -319,16 +553,16 @@ export function KanbanBoardPage({
       return;
     }
     const targetEl = e.target instanceof HTMLElement ? e.target : null;
-    const card = targetEl?.closest<HTMLButtonElement>('.cc-kanban-card');
+    const card = targetEl?.closest<HTMLElement>('.cc-kanban-card');
     if (!card) return;
     const col = card.closest<HTMLElement>('.cc-kanban-col');
     if (!col) return;
 
-    const colCards = Array.from(col.querySelectorAll<HTMLButtonElement>('.cc-kanban-card:not([disabled])'));
+    const colCards = Array.from(col.querySelectorAll<HTMLElement>('.cc-kanban-card:not([disabled])'));
     const cardIdx = colCards.indexOf(card);
     if (cardIdx < 0) return;
 
-    let nextCard: HTMLButtonElement | null = null;
+    let nextCard: HTMLElement | null = null;
     if (e.key === 'ArrowDown') {
       nextCard = colCards[Math.min(cardIdx + 1, colCards.length - 1)] ?? null;
     } else if (e.key === 'ArrowUp') {
@@ -350,7 +584,7 @@ export function KanbanBoardPage({
         const targetCol = nonEmptyCols[nextColIdx];
         if (targetCol && targetCol !== col) {
           const targetCards = Array.from(
-            targetCol.querySelectorAll<HTMLButtonElement>('.cc-kanban-card:not([disabled])'),
+            targetCol.querySelectorAll<HTMLElement>('.cc-kanban-card:not([disabled])'),
           );
           nextCard = targetCards[Math.min(cardIdx, targetCards.length - 1)] ?? null;
         }
@@ -359,7 +593,11 @@ export function KanbanBoardPage({
 
     e.preventDefault();
     if (nextCard && nextCard !== card) {
-      nextCard.focus();
+      const focusTarget =
+        targetEl === card
+          ? nextCard
+          : nextCard.querySelector<HTMLButtonElement>('.v4-kanban-card-open:not([disabled])') ?? nextCard;
+      focusTarget.focus();
       nextCard.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
   }
@@ -372,7 +610,7 @@ export function KanbanBoardPage({
             <h1 className="v4-kanban-title">并行任务看板</h1>
             {!isMobileTouch && (
               <p className="v4-kanban-sub">
-                7 列自动随任务生命周期流转 · 点击任意卡片进入处理（托管任务独立 Worktree 并发运行）
+                9 列自动随任务生命周期流转 · 区分验收待审查/会话结束/取消 · 点击任意卡片进入处理（托管任务独立 Worktree 并发运行）
               </p>
             )}
           </div>
@@ -584,7 +822,7 @@ export function KanbanBoardPage({
                 className="v4-kanban-filter-chip"
                 onClick={() => setHideEmptyCols(false)}
               >
-                显示全部 7 列
+                显示全部 {KANBAN_COLUMNS.length} 列
               </button>
               <Button type="button" size="sm" variant="primary" onClick={onOpenNewTask}>
                 <PlusIcon size={12} /> 新建任务
@@ -616,46 +854,145 @@ export function KanbanBoardPage({
                   <>
                     {colTasks.map((t) => {
                       const roleInfo = t.role ? ROLE_META[t.role] : null;
-                      const childCount = subtaskCountByParent.get(t.id) ?? 0;
+                      const childCount = childCounts.get(t.id) ?? 0;
+                      const blockers = blockersByParent.get(t.id) ?? [];
+                      const expanded = Boolean(expandedParents[t.id]);
                       const displayTitle = t.title.replace(/^\[接管\]\s*/, '');
+                      const acceptance = resolveTaskAcceptance(t);
+                      const roundText = acceptance
+                        ? acceptance.currentRound > 0
+                          ? `第 ${acceptance.currentRound}/${acceptance.maxRounds || 5} 轮`
+                          : acceptance.status === 'armed'
+                            ? `待触发（上限 ${acceptance.maxRounds || 5} 轮）`
+                            : ''
+                        : '';
+                      const reviewerMeta = acceptance
+                        ? [acceptance.reviewerHarness, acceptance.reviewerModel]
+                            .filter(Boolean)
+                            .join(' / ')
+                        : '';
+                      const reviewerName =
+                        acceptance?.reviewerTitle || acceptance?.reviewerTaskId || '';
+                      const reviewerText = acceptance
+                        ? `${reviewerName || '待分配'}${
+                            acceptance.reviewerTitle && acceptance.reviewerTaskId
+                              ? ` (${acceptance.reviewerTaskId})`
+                              : ''
+                          }${reviewerMeta ? ` · ${reviewerMeta}` : ''}`
+                        : '';
+                      const verdictDetail = acceptance
+                        ? acceptance.verdictSummary ||
+                          (acceptance.verdict && acceptance.verdict !== acceptance.status
+                            ? verdictStatusLabel(acceptance.verdict)
+                            : '')
+                        : '';
+                      const verdictText = acceptance
+                        ? verdictDetail
+                          ? `${acceptanceStatusLabel(acceptance.status)} · ${verdictDetail}`
+                          : acceptanceStatusLabel(acceptance.status)
+                        : '';
+                      const escalationReason = acceptance
+                        ? acceptance.escalationReason ||
+                          (acceptance.status === 'escalated'
+                            ? '验收官升级或达到最大返工轮次'
+                            : null)
+                        : null;
                       return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          className="cc-kanban-card"
-                          onClick={() => onOpenTask(t.id)}
-                        >
-                          <div className="v4-kanban-card-top">
-                            {roleInfo && (
-                              <span
-                                className={`cc-role-avatar ${roleInfo.className}`}
-                                title={roleInfo.label}
-                                aria-label={roleInfo.label}
-                              >
-                                {roleInfo.short}
+                        <article key={t.id} className="cc-kanban-card" tabIndex={-1}>
+                          <button type="button" className="v4-kanban-card-open" onClick={() => onOpenTask(t.id)}>
+                            <span className="v4-kanban-card-top">
+                              {roleInfo && (
+                                <span
+                                  className={`cc-role-avatar ${roleInfo.className}`}
+                                  title={roleInfo.label}
+                                  aria-label={roleInfo.label}
+                                >
+                                  {roleInfo.short}
+                                </span>
+                              )}
+                              <strong className="v4-kanban-card-title">{displayTitle}</strong>
+                            </span>
+
+                            <span className="v4-kanban-card-tags">
+                              <HarnessBadge kind={t.harness} />
+                              {t.teamTemplateId && <Badge tone="purple">团队</Badge>}
+                              {t.queuedOffline && <Badge tone="amber">离线排队</Badge>}
+                              {childCount > 0 && <Badge tone="blue">{childCount} 子任务</Badge>}
+                              {t.parentTaskId && <Badge>子任务</Badge>}
+                              {acceptance && (
+                                <Badge tone={acceptanceBadgeTone(acceptance.status)}>
+                                  {acceptanceStatusLabel(acceptance.status)}
+                                </Badge>
+                              )}
+                              {col.key === 'session_ended' && <Badge>可继续</Badge>}
+                            </span>
+
+                            <span className="v4-kanban-card-foot">
+                              <span className="v4-kanban-card-proj">
+                                {projectNameById.get(t.projectId) || t.projectId}
+                                {hostNameById.get(t.hostId) ? ` · ${hostNameById.get(t.hostId)}` : ''}
                               </span>
-                            )}
-                            <strong className="v4-kanban-card-title">{displayTitle}</strong>
-                          </div>
-
-                          <div className="v4-kanban-card-tags">
-                            <HarnessBadge kind={t.harness} />
-                            {t.teamTemplateId && <Badge tone="purple">团队</Badge>}
-                            {t.queuedOffline && <Badge tone="amber">离线排队</Badge>}
-                            {childCount > 0 && <Badge tone="blue">{childCount} 子任务</Badge>}
-                            {t.parentTaskId && <Badge>子任务</Badge>}
-                          </div>
-
-                          <div className="v4-kanban-card-foot">
-                            <span className="v4-kanban-card-proj">
-                              {projectNameById.get(t.projectId) || t.projectId}
-                              {hostNameById.get(t.hostId) ? ` · ${hostNameById.get(t.hostId)}` : ''}
+                              <span className="v4-kanban-card-branch mono">
+                                {formatShortTime(t.updatedAt)}
+                              </span>
                             </span>
-                            <span className="v4-kanban-card-branch mono">
-                              {formatShortTime(t.updatedAt)}
-                            </span>
-                          </div>
-                        </button>
+                          </button>
+                          {acceptance && (
+                            <div
+                              className="v4-kanban-blockers"
+                              data-testid={`kanban-acceptance-${t.id}`}
+                              aria-label="验收契约摘要"
+                            >
+                              <strong>
+                                验收 · {acceptanceStatusLabel(acceptance.status)}
+                                {roundText ? ` · ${roundText}` : ''}
+                              </strong>
+                              <div className="v4-kanban-blocker">
+                                <span style={{ overflowWrap: 'anywhere' }}>
+                                  验收人：{reviewerText}
+                                </span>
+                                <span style={{ overflowWrap: 'anywhere' }}>
+                                  裁决：{verdictText}
+                                </span>
+                                {escalationReason && (
+                                  <span style={{ overflowWrap: 'anywhere' }}>
+                                    升级原因：{escalationReason}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          <ApprovalActions approvals={approvalsByTask.get(t.id)} onOpenApproval={onOpenApproval} />
+                          {blockers.length > 0 && (
+                            <div className="v4-kanban-blockers">
+                              <strong>阻塞子任务 · {blockers.length}</strong>
+                              {(expanded ? blockers : blockers.slice(0, 2)).map((child) => {
+                                const items = approvalsByTask.get(child.id);
+                                return (
+                                  <div key={child.id} className="v4-kanban-blocker">
+                                    <button type="button" onClick={() => onOpenTask(child.id)}>
+                                      <strong>{child.role ? ROLE_META[child.role].label : '未标角色'}</strong>
+                                      <span>{child.title.replace(/^\[接管\]\s*/, '')}</span>
+                                      {(!items || !onOpenApproval) && (
+                                        <small>{child.status === 'plan_review' ? '计划待确认' : '待审批'}</small>
+                                      )}
+                                    </button>
+                                    <ApprovalActions approvals={items} onOpenApproval={onOpenApproval} />
+                                  </div>
+                                );
+                              })}
+                              {blockers.length > 2 && (
+                                <button
+                                  type="button"
+                                  aria-expanded={expanded}
+                                  onClick={() => setExpandedParents((prev) => ({ ...prev, [t.id]: !expanded }))}
+                                >
+                                  {expanded ? '收起' : `展开其余 ${blockers.length - 2} 项`}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </article>
                       );
                     })}
 

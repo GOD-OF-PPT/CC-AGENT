@@ -981,11 +981,21 @@ export function ModelChannelsPanel({
         setNotice(msg);
         onToast?.(msg);
       } else {
-        setError(`渠道「${ch.name}」探测未通过：${res.error || '未知错误'}`);
+        setError(
+          `渠道「${ch.name}」探测未通过：${formatUiError(
+            res.error,
+            '请检查 Base URL、API Key、模型 ID 与网络连通性后重试',
+          )}`,
+        );
       }
       await onChanged();
     } catch (err) {
-      setError(formatUiError(err, '渠道探测请求失败'));
+      setError(
+        `渠道「${ch.name}」探测失败：${formatUiError(
+          err,
+          '请检查网络连接与宿主机在线状态后重试',
+        )}`,
+      );
     } finally {
       setProbingIds((prev) => {
         const next = new Set(prev);
@@ -1006,7 +1016,9 @@ export function ModelChannelsPanel({
       onToast?.(msg);
       await onChanged();
     } catch (err) {
-      setError(formatUiError(err, '更新渠道状态失败'));
+      setError(
+        `更新渠道「${ch.name}」状态失败：${formatUiError(err, '请稍后重试或确认宿主机在线')}`,
+      );
     } finally {
       setTogglingIds((prev) => {
         const next = new Set(prev);
@@ -1148,7 +1160,7 @@ export function ModelChannelsPanel({
       closeFormImmediately();
       await onChanged();
     } catch (err) {
-      setError(formatUiError(err, '保存模型渠道失败'));
+      setError(formatUiError(err, '保存模型渠道失败，请检查必填项与网络连接后重试'));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -1448,7 +1460,12 @@ export function ModelChannelsPanel({
                             }
                             await onChanged();
                           } catch (err) {
-                            setError(formatUiError(err, '删除渠道失败'));
+                            setError(
+                              `删除渠道「${ch.name}」失败：${formatUiError(
+                                err,
+                                '请确认宿主机在线与权限后重试',
+                              )}`,
+                            );
                           } finally {
                             setDeletingId((cur) => (cur === ch.id ? null : cur));
                           }

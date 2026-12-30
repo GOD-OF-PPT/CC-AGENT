@@ -33,6 +33,7 @@ import {
   type ProjectFeatureNodeItem,
   type ProjectItem,
   type ProjectOptimizationFindingItem,
+  type ProjectOptimizationFindingsSummaryItem,
   type ProjectOptimizationRunDiffResponse,
   type ProjectOptimizationRunItem,
   type QuotaStateItem,
@@ -119,6 +120,27 @@ const TASK_DOMAIN_LABELS: Record<string, string> = {
   arch_plan: '架构 / 规划',
   general: '通用研发',
 };
+
+function summaryCountForStatus(
+  summary: ProjectOptimizationFindingsSummaryItem | null | undefined,
+  status: 'open' | 'in_progress' | 'resolved' | 'dismissed' | 'all',
+): number | undefined {
+  if (!summary) return undefined;
+  if (status === 'open') return summary.open;
+  if (status === 'in_progress') return summary.inProgress;
+  if (status === 'resolved') return summary.resolved;
+  if (status === 'dismissed') return summary.dismissed;
+  return summary.total;
+}
+
+function readClaimedFindingIdsFromRun(run: ProjectOptimizationRunItem): string[] {
+  const report =
+    run.gateReport && typeof run.gateReport === 'object'
+      ? (run.gateReport as Record<string, unknown>)
+      : {};
+  const raw = report.claimedFindingIds;
+  return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : [];
+}
 
 const FIVE_FIELD_CRON_BOUNDS: ReadonlyArray<readonly [number, number]> = [
   [0, 59],
@@ -568,9 +590,34 @@ export function AutomationsUsagePage({
     total: number;
   }>({ pending: 0, distilled: 0, skipped: 0, total: 0 });
   const [foundationStatus, setFoundationStatus] = useState<FoundationStatus | null>(null);
-  const [selfOptStatus, setSelfOptStatus] = useState<CcAgentSelfOptimizationStatus | null>(null);
+  const [selfOptStatusRaw, setSelfOptStatusRaw] = useState<CcAgentSelfOptimizationStatus | null>(null);
+  const [optSnapshotProjectIdState, setOptSnapshotProjectIdState] = useState<string | null>(null);
+  const [optStatusLoading, setOptStatusLoading] = useState(false);
+  const [optStatusError, setOptStatusError] = useState<{
+    projectId: string;
+    message: string;
+  } | null>(null);
   const [residentStatus, setResidentStatus] = useState<ResidentEvolutionStatus | null>(null);
   const [selectedOptProjectId, setSelectedOptProjectId] = useState<string>('');
+  const selectedOptProjectIdRef = useRef<string>('');
+  const optSnapshotProjectId = optSnapshotProjectIdState || selfOptStatusRaw?.project?.id || null;
+  const requestedOptProjectId = (selectedOptProjectId || '').trim();
+  const optSnapshotMatches = Boolean(
+    selfOptStatusRaw &&
+      (!requestedOptProjectId ||
+        !optSnapshotProjectId ||
+        optSnapshotProjectId === requestedOptProjectId),
+  );
+  const optSelectedError =
+    optStatusError &&
+    (!requestedOptProjectId || optStatusError.projectId === requestedOptProjectId)
+      ? optStatusError
+      : null;
+  const optProjectAvailable = Boolean(selfOptStatusRaw && optSnapshotMatches && !optSelectedError);
+  const selfOptStatus = optProjectAvailable ? selfOptStatusRaw : null;
+  const activeOptProjectId = optProjectAvailable
+    ? (requestedOptProjectId || optSnapshotProjectId || '').trim()
+    : '';
   const [expandedDiffRunId, setExpandedDiffRunId] = useState<string | null>(null);
   const [diffSliceFilterByRunId, setDiffSliceFilterByRunId] = useState<Record<string, string>>({});
   const [runDiffsById, setRunDiffsById] = useState<Record<string, ProjectOptimizationRunDiffResponse>>({});
@@ -583,6 +630,19 @@ export function AutomationsUsagePage({
     'open' | 'in_progress' | 'resolved' | 'dismissed' | 'all'
   >('open');
   const [findingSurfaceFilter, setFindingSurfaceFilter] = useState<'all' | OptimizationFindingSurface>('all');
+  const [findingsPage, setFindingsPage] = useState<{
+    projectId: string;
+    status: 'open' | 'in_progress' | 'resolved' | 'dismissed' | 'all';
+    surface: 'all' | OptimizationFindingSurface;
+    items: ProjectOptimizationFindingItem[];
+    summary: ProjectOptimizationFindingsSummaryItem | null;
+    total: number;
+    hasMore: boolean;
+  } | null>(null);
+  const [findingsPageLoading, setFindingsPageLoading] = useState(false);
+  const [findingsPageLoadingMore, setFindingsPageLoadingMore] = useState(false);
+  const [findingsPageError, setFindingsPageError] = useState<string | null>(null);
+  const findingsPageSeqRef = useRef(0);
   const [showAllFindings, setShowAllFindings] = useState(false);
   const [optRunFilter, setOptRunFilter] = useState<'all' | 'ui_ux' | 'broad_discovery' | 'gate_failed'>('all');
   const [showAllOptRuns, setShowAllOptRuns] = useState(false);
@@ -717,20 +777,36 @@ export function AutomationsUsagePage({
     };
   }, [hasUnsavedSelfOptDraft, onDirtyChange]);
 
+  function requireOptProjectId(): string | null {
+    if (!optProjectAvailable || !activeOptProjectId) return null;
+    return activeOptProjectId;
+  }
+
   async function refresh(isManual = false, overrideOptProjectId?: string) {
     if (isManual) setRefreshing(true);
     setError(null);
+    const selectedBefore = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim();
+    const targetOptPid = (overrideOptProjectId ?? selectedBefore).trim() || undefined;
     const reqSeq = ++selfOptFetchSeqRef.current;
-    const targetOptPid = (overrideOptProjectId ?? selectedOptProjectId).trim() || undefined;
+    setOptStatusLoading(true);
+    if (!targetOptPid || targetOptPid === selectedBefore) {
+      setOptStatusError((prev) =>
+        prev && (!targetOptPid || prev.projectId === targetOptPid) ? null : prev,
+      );
+    }
+    const optOutcomePromise = learningsApi
+      .getSelfOptimization(targetOptPid)
+      .then((data) => ({ ok: true as const, data }))
+      .catch((error) => ({ ok: false as const, error }));
     try {
-      const [aRes, uRes, lRes, epRes, mRes, chRes, soRes, subRes] = await Promise.all([
+      const [aRes, uRes, lRes, epRes, mRes, chRes, optOutcome, subRes] = await Promise.all([
         automationsApi.list(),
         usageApi.summary(30),
         learningsApi.list({ scope: 'all' }).catch(() => null),
         learningsApi.episodes({ limit: 30 }).catch(() => null),
         modelsApi.list().catch(() => null),
         modelChannelsApi.list().catch(() => null),
-        learningsApi.getSelfOptimization(targetOptPid).catch(() => null),
+        optOutcomePromise,
         typeof usageApi.subscriptions === 'function'
           ? usageApi
               .subscriptions({ tzOffsetMinutes: new Date().getTimezoneOffset() })
@@ -745,11 +821,50 @@ export function AutomationsUsagePage({
         if (lRes.foundation) setFoundationStatus(lRes.foundation);
         setResidentStatus(lRes.resident ?? null);
       }
-      if (soRes && reqSeq === selfOptFetchSeqRef.current) {
-        setSelfOptStatus(soRes);
-        setPollErrorCount(0);
-        if (!selectedOptProjectId && !overrideOptProjectId && soRes.project?.id) {
-          setSelectedOptProjectId(soRes.project.id);
+      const selectedNow = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim();
+      const optStillRelevant =
+        reqSeq === selfOptFetchSeqRef.current && selectedNow === selectedBefore;
+      if (optStillRelevant) {
+        if (optOutcome.ok && optOutcome.data && typeof optOutcome.data === 'object') {
+          const soRes = optOutcome.data;
+          const responsePid = (soRes.project?.id || targetOptPid || '').trim();
+          if (targetOptPid && soRes.project?.id && soRes.project.id !== targetOptPid) {
+            setOptStatusError({
+              projectId: targetOptPid,
+              message: `服务端返回了其他项目的自优化数据（${soRes.project.id}），请重试`,
+            });
+          } else if (
+            targetOptPid &&
+            soRes.projectConfig === null &&
+            soRes.featureTree === null &&
+            soRes.findingsSummary === null &&
+            (soRes.optimizationRuns?.length ?? 0) === 0 &&
+            (soRes.optimizationFindings?.length ?? 0) === 0
+          ) {
+            setOptStatusError({
+              projectId: targetOptPid,
+              message: '加载该项目自优化数据失败（服务端返回空结果），未展示旧项目卡片，请重试。',
+            });
+          } else {
+            if (!selectedOptProjectIdRef.current && !overrideOptProjectId && responsePid) {
+              selectedOptProjectIdRef.current = responsePid;
+              setSelectedOptProjectId(responsePid);
+            }
+            setSelfOptStatusRaw(soRes);
+            setOptSnapshotProjectIdState(responsePid || targetOptPid || null);
+            setOptStatusError((prev) =>
+              prev && prev.projectId === (targetOptPid || responsePid) ? null : prev,
+            );
+            setPollErrorCount(0);
+          }
+        } else {
+          const errorPid = targetOptPid || selectedNow || '__default__';
+          setOptStatusError({
+            projectId: errorPid,
+            message: optOutcome.ok
+              ? '加载项目自优化数据失败（服务端返回空响应），未展示旧项目卡片，请重试。'
+              : formatUiError(optOutcome.error, '加载项目自优化数据失败'),
+          });
         }
       }
       if (epRes) {
@@ -773,6 +888,7 @@ export function AutomationsUsagePage({
       setLoadFailed(true);
       setError(formatUiError(err, '加载自动化与用量数据失败'));
     } finally {
+      if (reqSeq === selfOptFetchSeqRef.current) setOptStatusLoading(false);
       setInitialLoading(false);
       if (isManual) setRefreshing(false);
     }
@@ -850,6 +966,10 @@ export function AutomationsUsagePage({
   }
 
   useEffect(() => {
+    selectedOptProjectIdRef.current = selectedOptProjectId;
+  }, [selectedOptProjectId]);
+
+  useEffect(() => {
     void refresh(false);
   }, []);
 
@@ -867,11 +987,209 @@ export function AutomationsUsagePage({
     () => optimizationRuns.some((r) => r.status === 'running' || r.status === 'verifying'),
     [optimizationRuns],
   );
+  const localFilteredFindings = useMemo(() => {
+    return optimizationFindings.filter((f) => {
+      if (findingStatusFilter !== 'all' && f.status !== findingStatusFilter) return false;
+      if (findingSurfaceFilter !== 'all' && f.surface !== findingSurfaceFilter) return false;
+      return true;
+    });
+  }, [optimizationFindings, findingStatusFilter, findingSurfaceFilter]);
+  const findingsPageForCurrent = useMemo(() => {
+    if (!findingsPage || !activeOptProjectId) return null;
+    if (findingsPage.projectId !== activeOptProjectId) return null;
+    if (findingsPage.status !== findingStatusFilter) return null;
+    if (findingsPage.surface !== findingSurfaceFilter) return null;
+    return findingsPage;
+  }, [findingsPage, activeOptProjectId, findingStatusFilter, findingSurfaceFilter]);
+  const filteredFindings = findingsPageForCurrent
+    ? findingsPageForCurrent.items
+    : localFilteredFindings;
+  const effectiveOptimizationFindings = findingsPageForCurrent
+    ? findingsPageForCurrent.items
+    : optimizationFindings;
+  const findingsSummary =
+    findingsPageForCurrent?.summary ??
+    selfOptStatus?.findingsSummary ??
+    findingsPage?.summary ??
+    null;
+  const effectiveSelfOptStatus = useMemo(() => {
+    if (!selfOptStatus) return null;
+    if (!findingsPageForCurrent?.summary) return selfOptStatus;
+    return { ...selfOptStatus, findingsSummary: findingsPageForCurrent.summary };
+  }, [selfOptStatus, findingsPageForCurrent]);
+  const findingsFilterTotal = (() => {
+    if (findingsPageForCurrent) return findingsPageForCurrent.total;
+    if (!findingsSummary || findingSurfaceFilter !== 'all') return filteredFindings.length;
+    if (findingStatusFilter === 'open') return findingsSummary.open;
+    if (findingStatusFilter === 'in_progress') return findingsSummary.inProgress;
+    if (findingStatusFilter === 'resolved') return findingsSummary.resolved;
+    if (findingStatusFilter === 'dismissed') return findingsSummary.dismissed;
+    return findingsSummary.total;
+  })();
+  const findingsHasMore = findingsPageForCurrent
+    ? findingsPageForCurrent.hasMore
+    : findingsFilterTotal > filteredFindings.length;
+
+  async function loadFindingsPage(
+    pid: string,
+    nextStatus: 'open' | 'in_progress' | 'resolved' | 'dismissed' | 'all',
+    nextSurface: 'all' | OptimizationFindingSurface,
+    opts?: { append?: boolean; fallbackItems?: ProjectOptimizationFindingItem[] },
+  ) {
+    if (!pid || typeof learningsApi.listProjectFindings !== 'function') return;
+    const seq = ++findingsPageSeqRef.current;
+    const existing =
+      findingsPage &&
+      findingsPage.projectId === pid &&
+      findingsPage.status === nextStatus &&
+      findingsPage.surface === nextSurface
+        ? findingsPage
+        : null;
+    const appendBase = opts?.append
+      ? (existing?.items ?? opts.fallbackItems ?? [])
+      : [];
+    if (opts?.append) setFindingsPageLoadingMore(true);
+    else setFindingsPageLoading(true);
+    setFindingsPageError(null);
+    try {
+      const params: {
+        status?: 'open' | 'in_progress' | 'resolved' | 'dismissed';
+        surface?: OptimizationFindingSurface;
+        limit?: number;
+        offset?: number;
+      } = {
+        limit: Math.min(200, Math.max(80, appendBase.length + 80)),
+        offset: appendBase.length,
+      };
+      if (nextStatus !== 'all') params.status = nextStatus;
+      if (nextSurface !== 'all') params.surface = nextSurface;
+      const res = (await learningsApi.listProjectFindings(
+        pid,
+        params as Parameters<typeof learningsApi.listProjectFindings>[1],
+      )) as {
+        items?: ProjectOptimizationFindingItem[];
+        summary?: ProjectOptimizationFindingsSummaryItem;
+        total?: number;
+        allTotal?: number;
+        hasMore?: boolean;
+      };
+      if (seq !== findingsPageSeqRef.current) return;
+      const currentPid = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim();
+      if (currentPid && currentPid !== pid) return;
+      const incoming = Array.isArray(res?.items) ? res.items : [];
+      let mergedItems = incoming;
+      if (opts?.append && appendBase.length > 0) {
+        const seen = new Set(appendBase.map((f) => f.id));
+        mergedItems = [...appendBase, ...incoming.filter((f) => !seen.has(f.id))];
+      }
+      const summary =
+        res?.summary ??
+        existing?.summary ??
+        selfOptStatusRaw?.findingsSummary ??
+        null;
+      const summaryCount = summaryCountForStatus(summary, nextStatus);
+      const total =
+        typeof res?.total === 'number' && Number.isFinite(res.total)
+          ? res.total
+          : nextSurface === 'all' && typeof summaryCount === 'number'
+            ? summaryCount
+            : mergedItems.length;
+      const hasMore =
+        typeof res?.hasMore === 'boolean'
+          ? res.hasMore
+          : typeof res?.total === 'number'
+            ? mergedItems.length < res.total
+            : mergedItems.length < total;
+      setFindingsPage({
+        projectId: pid,
+        status: nextStatus,
+        surface: nextSurface,
+        items: mergedItems,
+        summary,
+        total,
+        hasMore,
+      });
+    } catch (err) {
+      if (seq !== findingsPageSeqRef.current) return;
+      setFindingsPageError(formatUiError(err, '加载问题池筛选结果失败'));
+    } finally {
+      if (seq === findingsPageSeqRef.current) {
+        setFindingsPageLoading(false);
+        setFindingsPageLoadingMore(false);
+      }
+    }
+  }
+
+  function handleSelectFindingStatus(
+    nextStatus: 'open' | 'in_progress' | 'resolved' | 'dismissed' | 'all',
+  ) {
+    setFindingStatusFilter(nextStatus);
+    setShowAllFindings(false);
+    setFindingsPage(null);
+    setFindingsPageError(null);
+    const pid = activeOptProjectId;
+    if (pid) void loadFindingsPage(pid, nextStatus, findingSurfaceFilter);
+  }
+
+  function handleSelectFindingSurface(nextSurface: 'all' | OptimizationFindingSurface) {
+    setFindingSurfaceFilter(nextSurface);
+    setShowAllFindings(false);
+    setFindingsPage(null);
+    setFindingsPageError(null);
+    const pid = activeOptProjectId;
+    if (pid) void loadFindingsPage(pid, findingStatusFilter, nextSurface);
+  }
+
+  function handleRetryFindings() {
+    const pid = activeOptProjectId;
+    if (!pid) return;
+    const append = Boolean(findingsPageForCurrent && findingsPageForCurrent.items.length > 0);
+    void loadFindingsPage(pid, findingStatusFilter, findingSurfaceFilter, {
+      append,
+      fallbackItems: filteredFindings,
+    });
+  }
+
+  function handleLoadMoreFindings() {
+    const pid = activeOptProjectId;
+    if (!pid) return;
+    void loadFindingsPage(pid, findingStatusFilter, findingSurfaceFilter, {
+      append: true,
+      fallbackItems: filteredFindings,
+    });
+  }
+
+  function handleSelectOptProject(nextPid: string) {
+    const trimmed = nextPid.trim();
+    if (!trimmed || trimmed === (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim()) {
+      return;
+    }
+    selectedOptProjectIdRef.current = trimmed;
+    setSelectedOptProjectId(trimmed);
+    setOptSnapshotProjectIdState((prev) =>
+      prev && prev !== trimmed ? prev : prev || '__stale_prev__',
+    );
+    setOptStatusError(null);
+    setOptStatusLoading(true);
+    setExpandedDiffRunId(null);
+    setRunDiffsById({});
+    setDiffErrorByRunId({});
+    setShowRejectNoteRunId(null);
+    setShowHistoryRejectNoteRunId(null);
+    setPollErrorCount(0);
+    setShowAllFindings(false);
+    setFindingStatusFilter('open');
+    setFindingSurfaceFilter('all');
+    setFindingsPage(null);
+    setFindingsPageError(null);
+    findingsPageSeqRef.current++;
+    void refresh(false, trimmed);
+  }
 
   // Bounded live progress polling while an isolated optimization sandbox is running or verifying
   // Uses monotonic selfOptFetchSeqRef + surfaces degraded state after >= 2 consecutive errors
   useEffect(() => {
-    if (activeTab !== 'self_optimize' || !hasActiveOptRun) {
+    if (activeTab !== 'self_optimize' || !hasActiveOptRun || !optProjectAvailable) {
       setPollErrorCount(0);
       return;
     }
@@ -881,14 +1199,20 @@ export function AutomationsUsagePage({
       if (cancelled || inFlight) return;
       inFlight = true;
       const reqSeq = ++selfOptFetchSeqRef.current;
-      const targetOptPid = selectedOptProjectId.trim() || undefined;
+      const targetOptPid = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim() || undefined;
       void learningsApi
         .getSelfOptimization(targetOptPid)
         .then((soRes) => {
-          if (!cancelled && soRes && reqSeq === selfOptFetchSeqRef.current) {
-            setSelfOptStatus(soRes);
-            setPollErrorCount(0);
-          }
+          if (cancelled || !soRes || reqSeq !== selfOptFetchSeqRef.current) return;
+          const selectedNow = (selectedOptProjectIdRef.current || selectedOptProjectId || '').trim();
+          if (targetOptPid && selectedNow !== targetOptPid) return;
+          if (targetOptPid && soRes.project?.id && soRes.project.id !== targetOptPid) return;
+          const responsePid = (soRes.project?.id || targetOptPid || '').trim();
+          if (selectedNow && responsePid && selectedNow !== responsePid) return;
+          setSelfOptStatusRaw(soRes);
+          setOptSnapshotProjectIdState(responsePid || null);
+          setOptStatusError(null);
+          setPollErrorCount(0);
         })
         .catch(() => {
           if (!cancelled) {
@@ -903,15 +1227,30 @@ export function AutomationsUsagePage({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeTab, hasActiveOptRun, selectedOptProjectId]);
+  }, [activeTab, hasActiveOptRun, selectedOptProjectId, optProjectAvailable]);
 
   async function toggleOptimizationRunDiff(runId: string, forceReload = false) {
     if (!forceReload && expandedDiffRunId === runId) {
       setExpandedDiffRunId(null);
+      // Never keep transient offline host misses in the page cache: reopening after the host
+      // reconnects must re-query the live Commit Diff instead of showing the stale offline card.
+      setRunDiffsById((prev) => {
+        if (!prev[runId]?.offlineHost) return prev;
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
       return;
     }
     setExpandedDiffRunId(runId);
-    if (!forceReload && runDiffsById[runId]) return;
+    if (!forceReload && runDiffsById[runId] && !runDiffsById[runId]?.offlineHost) return;
+    if (!forceReload && runDiffsById[runId]?.offlineHost) {
+      setRunDiffsById((prev) => {
+        const next = { ...prev };
+        delete next[runId];
+        return next;
+      });
+    }
     setLoadingDiffRunId(runId);
     setDiffErrorByRunId((prev) => {
       const next = { ...prev };
@@ -945,6 +1284,11 @@ export function AutomationsUsagePage({
     decision: 'allow_once' | 'deny',
     runId: string,
   ) {
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
     patchSelfOptBusy({ toolApproval: `${runId}:${decision}` });
     setError(null);
     setNotice(null);
@@ -955,7 +1299,7 @@ export function AutomationsUsagePage({
           ? '已批准隔离沙箱继续执行该工具命令，本页将自动同步最新进度'
           : '已拒绝该工具权限请求，沙箱会话已收到反馈',
       );
-      await refresh(false, selectedOptProjectId || selfOptStatus?.project?.id || undefined);
+      await refresh(false, pid);
     } catch (err) {
       setError(formatUiError(err, '处理沙箱工具权限审批失败'));
     } finally {
@@ -967,8 +1311,11 @@ export function AutomationsUsagePage({
     node?: ProjectFeatureNodeItem;
     domain?: ProjectFeatureDomainItem;
   }) {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-    if (!pid) return;
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
     const busyId = opts?.node
       ? `feature-node:${opts.node.nodeKey}`
       : opts?.domain
@@ -987,8 +1334,12 @@ export function AutomationsUsagePage({
         opts?.node?.title ||
         opts?.domain?.domainTitle ||
         '功能树冷区推荐节点';
+      const claimedIds = readClaimedFindingIdsFromRun(res.run);
+      const wasExisting = optimizationRuns.some((r) => r.id === res.run.id);
       setNotice(
-        `已启动 6 角色多 Agent 流水线 · 目标「${targetLabel}」（分支 ${res.run.branchName || res.run.id} · ① 扫描中，健康将秒停并置入冷却期）`,
+        wasExisting
+          ? `已有 6 角色流水线运行 ${res.run.id}（${res.run.status} · 目标「${targetLabel}」）正在执行，未重复启动${claimedIds.length > 0 ? ` · 已认领 ${claimedIds.length} 项（${claimedIds.join(', ')}）` : ''}`
+          : `已启动 6 角色多 Agent 流水线 ${res.run.id} · 目标「${targetLabel}」（分支 ${res.run.branchName || res.run.id}${claimedIds.length > 0 ? ` · 已认领 ${claimedIds.length} 项（${claimedIds.join(', ')}）` : ''} · ① 扫描中，健康将秒停并置入冷却期）`,
       );
       await refresh(false, pid);
     } catch (err) {
@@ -999,8 +1350,11 @@ export function AutomationsUsagePage({
   }
 
   async function handleSyncFeatureTree() {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-    if (!pid) return;
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
     patchSelfOptBusy({ sandboxRun: 'sync-feature-tree' });
     setError(null);
     setNotice(null);
@@ -1018,8 +1372,11 @@ export function AutomationsUsagePage({
   }
 
   async function handleSaveRoleExecutors(next: RoleExecutorOverrides) {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-    if (!pid) return;
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
     patchSelfOptBusy({ roleExecutors: true });
     setError(null);
     setNotice(null);
@@ -1060,15 +1417,21 @@ export function AutomationsUsagePage({
   }
 
   async function handleTriggerBroadDiscovery() {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-    if (!pid) return;
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
     patchSelfOptBusy({ sandboxRun: 'broad-discovery' });
     setError(null);
     setNotice(null);
     try {
       const res = await learningsApi.discoverProjectFindings(pid);
+      const wasExisting = optimizationRuns.some((r) => r.id === res.run.id);
       setNotice(
-        `已启动全仓深度广度扫描（只读模式 · ${res.run.harness}/${res.run.model}），完成后将把界面/交互、Cloud、Host 与边界发现批量写入「功能树与问题池」`,
+        wasExisting
+          ? `已有自优化运行 ${res.run.id}（${res.run.status} · 分支 ${res.run.branchName || res.run.id}）正在执行，未重复启动全仓扫描`
+          : `已启动全仓深度广度扫描 ${res.run.id}（只读模式 · ${res.run.harness}/${res.run.model}），完成后将把界面/交互、Cloud、Host 与边界发现批量写入「功能树与问题池」`,
       );
       await refresh(false, pid);
     } catch (err) {
@@ -1079,8 +1442,12 @@ export function AutomationsUsagePage({
   }
 
   async function handleRepairFindings(findingIds: string[], auditDimensionSlug?: string | null) {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
-    if (!pid || findingIds.length === 0) return;
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
+    if (findingIds.length === 0) return;
     patchSelfOptBusy({ sandboxRun: `repair-finding:${findingIds[0]}` });
     setError(null);
     setNotice(null);
@@ -1089,12 +1456,21 @@ export function AutomationsUsagePage({
         findingIds,
         ...(auditDimensionSlug ? { auditDimensionSlug } : {}),
       });
-      setNotice(
-        res.run.disposalPolicy === 'review_card'
-          ? `已认领 ${findingIds.length} 项问题启动隔离沙箱（${res.run.branchName || res.run.id}），通过四重门禁后将生成可视化 Diff 预览确认卡`
-          : `已认领 ${findingIds.length} 项问题启动隔离沙箱（${res.run.branchName || res.run.id}），四重门禁全绿后自动合入`,
-      );
+      const claimedIds = readClaimedFindingIdsFromRun(res.run);
+      const runIdentity = res.run.branchName || res.run.id;
+      const missingRequested = findingIds.filter((id) => !claimedIds.includes(id));
+      const receiptError =
+        claimedIds.length === 0 || missingRequested.length > 0
+          ? `运行 ${runIdentity}（${res.run.id} · ${res.run.status}）实际认领 ${claimedIds.length} 项${claimedIds.length > 0 ? `：${claimedIds.join(', ')}` : ''}，本次未重复认领所选问题（可能已有活动运行或条目已被认领/关闭）。`
+          : null;
+      const receiptNotice = receiptError
+        ? null
+        : res.run.disposalPolicy === 'review_card'
+          ? `已认领 ${claimedIds.length} 项问题（${claimedIds.join(', ')}）启动隔离沙箱 ${res.run.id}/${runIdentity}，通过四重门禁后将生成可视化 Diff 预览确认卡`
+          : `已认领 ${claimedIds.length} 项问题（${claimedIds.join(', ')}）启动隔离沙箱 ${res.run.id}/${runIdentity}，四重门禁全绿后自动合入`;
       await refresh(false, pid);
+      if (receiptError) setError(receiptError);
+      else if (receiptNotice) setNotice(receiptNotice);
     } catch (err) {
       setError(formatUiError(err, '启动问题池定向沙箱修复失败'));
     } finally {
@@ -1106,13 +1482,21 @@ export function AutomationsUsagePage({
     finding: ProjectOptimizationFindingItem,
     nextStatus: 'open' | 'dismissed',
   ) {
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
     patchSelfOptBusy({ findingOp: finding.id });
     setError(null);
     setNotice(null);
     try {
       await learningsApi.updateOptimizationFinding(finding.id, nextStatus);
       setNotice(nextStatus === 'dismissed' ? `已忽略问题「${finding.title}」` : `已重新打开问题「${finding.title}」`);
-      await refresh(false, selectedOptProjectId || finding.projectId);
+      await refresh(false, pid);
+      if (findingsPageForCurrent || findingsPage) {
+        void loadFindingsPage(pid, findingStatusFilter, findingSurfaceFilter);
+      }
     } catch (err) {
       setError(formatUiError(err, '更新问题池条目状态失败'));
     } finally {
@@ -1124,7 +1508,7 @@ export function AutomationsUsagePage({
     findingIds: string[],
     nextStatus: 'open' | 'dismissed',
   ): Promise<boolean> {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    const pid = requireOptProjectId();
     if (!pid || findingIds.length === 0) return false;
     patchSelfOptBusy({ findingOp: `batch:${nextStatus}` });
     setError(null);
@@ -1135,6 +1519,9 @@ export function AutomationsUsagePage({
       const skipSuffix = res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 项修复中/不可变更条目）` : '';
       setNotice(`已${verb} ${res.updatedCount} 项问题${skipSuffix}`);
       await refresh(false, pid);
+      if (findingsPageForCurrent || findingsPage) {
+        void loadFindingsPage(pid, findingStatusFilter, findingSurfaceFilter);
+      }
       return true;
     } catch (err) {
       setError(formatUiError(err, nextStatus === 'dismissed' ? '批量忽略问题失败' : '批量重新打开问题失败'));
@@ -1148,7 +1535,7 @@ export function AutomationsUsagePage({
     mode: BacklogDrainMode;
     maxConcurrency: number;
   }) {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    const pid = requireOptProjectId();
     if (!pid) return;
     patchSelfOptBusy({ findingOp: 'delegate-all' });
     setError(null);
@@ -1165,7 +1552,7 @@ export function AutomationsUsagePage({
   }
 
   async function handlePauseDelegateAllFindings() {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    const pid = requireOptProjectId();
     if (!pid) return;
     patchSelfOptBusy({ findingOp: 'pause-delegate' });
     setError(null);
@@ -1182,7 +1569,7 @@ export function AutomationsUsagePage({
   }
 
   async function handleDedupeFindings() {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    const pid = requireOptProjectId();
     if (!pid) return;
     patchSelfOptBusy({ findingOp: 'dedupe' });
     setError(null);
@@ -1300,11 +1687,32 @@ export function AutomationsUsagePage({
             {diffErr}
           </Banner>
         ) : !diffData || diffData.cleaned ? (
-          <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-            {diffData?.offlineHost
-              ? '宿主机当前离线，暂无法拉取该历史 Commit 的实时 Diff，宿主机上线后点击重试即可加载并永久缓存。'
-              : '该沙箱工作区已回收清理且无可用变更快照。'}
-          </span>
+          diffData?.offlineHost ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+              }}
+            >
+              <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                宿主机当前离线，暂无法拉取该历史 Commit 的实时 Diff；本次离线结果不会长期缓存，宿主机上线后点击重试即可加载。
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => void toggleOptimizationRunDiff(runId, true)}
+              >
+                重试加载 Diff
+              </Button>
+            </div>
+          ) : (
+            <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+              该沙箱工作区已回收清理且无可用变更快照。
+            </span>
+          )
         ) : diffData.files.length === 0 ? (
           <span style={{ fontSize: 12, color: 'var(--dim)' }}>
             当前记录暂无文件差异。
@@ -1472,6 +1880,11 @@ export function AutomationsUsagePage({
     action: 'merge' | 'discard',
     note?: string,
   ) {
+    const pid = requireOptProjectId();
+    if (!pid) {
+      setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+      return;
+    }
     patchSelfOptBusy({ disposeRun: run.id });
     setError(null);
     setNotice(null);
@@ -1493,7 +1906,7 @@ export function AutomationsUsagePage({
         delete next[run.id];
         return next;
       });
-      await refresh(false, selectedOptProjectId || run.projectId);
+      await refresh(false, pid);
     } catch (err) {
       setError(
         formatUiError(
@@ -1507,7 +1920,7 @@ export function AutomationsUsagePage({
   }
 
   async function handleBatchDiscardPendingReviews() {
-    const pid = selectedOptProjectId || selfOptStatus?.project?.id;
+    const pid = requireOptProjectId();
     if (!pid) return;
     patchSelfOptBusy({ disposeRun: 'batch-discard' });
     setError(null);
@@ -1763,7 +2176,7 @@ export function AutomationsUsagePage({
 
   function applyResidentUpdateToLocalState(updated: ResidentEvolutionStatus) {
     setResidentStatus(updated);
-    setSelfOptStatus((prev) => {
+    setSelfOptStatusRaw((prev) => {
       if (!prev) return prev;
       const sameProject =
         Boolean(prev.projectConfig) &&
@@ -1802,10 +2215,10 @@ export function AutomationsUsagePage({
   }
 
   const managedProjectOptions = useMemo(() => {
-    const selectedId = selectedOptProjectId || selfOptStatus?.project?.id || '';
+    const selectedId = selectedOptProjectId || selfOptStatusRaw?.project?.id || '';
     const showHost = activeHosts.length > 1;
-    if (selfOptStatus?.managedProjects?.length) {
-      return selfOptStatus.managedProjects
+    if (selfOptStatusRaw?.managedProjects?.length) {
+      return selfOptStatusRaw.managedProjects
         .filter(
           (mp) =>
             mp.projectId === selectedId ||
@@ -1833,7 +2246,7 @@ export function AutomationsUsagePage({
           label: `${p.name}${showHost && hName ? ` (${hName})` : ''}`,
         };
       });
-  }, [selfOptStatus?.managedProjects, selfOptStatus?.project?.id, selectedOptProjectId, projects, activeHosts.length, hostById]);
+  }, [selfOptStatusRaw?.managedProjects, selfOptStatusRaw?.project?.id, selectedOptProjectId, projects, activeHosts.length, hostById]);
 
   const boundOptHostId =
     optTaskMeta?.hostId ?? (selfOptStatus?.project ?? residentStatus?.project)?.hostId ?? null;
@@ -3670,8 +4083,66 @@ export function AutomationsUsagePage({
       )}
 
       {activeTab === 'self_optimize' && (() => {
+        if (!optProjectAvailable) {
+          const activeError = optSelectedError ?? optStatusError;
+          return (
+            <div className="cc-so-root" style={{ display: 'grid', gap: 10 }}>
+              {managedProjectOptions.length > 0 && (
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))',
+                    gap: 8,
+                  }}
+                >
+                  <StudioSelect
+                    ariaLabel="选择自优化目标项目"
+                    value={selectedOptProjectId || selfOptStatusRaw?.project?.id || ''}
+                    disabled={isGlobalActionBusy}
+                    searchable
+                    searchPlaceholder="搜索项目名称…"
+                    onChange={(nextPid) => handleSelectOptProject(nextPid)}
+                    options={managedProjectOptions}
+                  />
+                </div>
+              )}
+              {activeError && !optStatusLoading ? (
+                <StatePanel
+                  variant="error"
+                  compact
+                  title="项目自优化数据加载失败"
+                  description={(() => {
+                    const failedPid = activeError.projectId || '';
+                    const failedLabel =
+                      managedProjectOptions.find((o) => o.value === failedPid)?.label ||
+                      (failedPid && failedPid !== '__default__' ? failedPid : '当前项目');
+                    return `${failedLabel}：${activeError.message || '请重试加载该项目自优化数据'}（未展示旧项目的审批与问题卡）`;
+                  })()}
+                  actionLabel="重试加载自优化数据"
+                  onAction={() => {
+                    const errPid = activeError.projectId;
+                    const retryPid =
+                      errPid && errPid !== '__default__'
+                        ? errPid
+                        : selectedOptProjectIdRef.current || selectedOptProjectId || undefined;
+                    setOptStatusError(null);
+                    void refresh(false, retryPid);
+                  }}
+                />
+              ) : (
+                <StatePanel
+                  variant="loading"
+                  compact
+                  title="正在加载项目自优化数据…"
+                  description="切换项目期间已锁定旧项目的审批与问题卡，待新项目快照返回后自动解锁。"
+                />
+              )}
+            </div>
+          );
+        }
+
         const activeOptProject = selfOptStatus?.project ?? residentStatus?.project ?? null;
-        const activeProjectId = selectedOptProjectId || activeOptProject?.id || null;
+        const activeProjectId = activeOptProjectId || selectedOptProjectId || activeOptProject?.id || null;
         const residentProjectId = residentStatus?.project?.id ?? null;
         const isResidentProject =
           !activeProjectId ||
@@ -3838,12 +4309,28 @@ export function AutomationsUsagePage({
               setOptEffort(updated.task.effectiveEffort || updated.task.effort || nextEffort);
             }
             if (updated.project?.id && updated.project.id !== activeProjectId) {
+              selectedOptProjectIdRef.current = updated.project.id;
               setSelectedOptProjectId(updated.project.id);
+              setFindingsPage(null);
+              findingsPageSeqRef.current++;
               const reqSeq = ++selfOptFetchSeqRef.current;
+              setOptStatusLoading(true);
               const freshSo = await learningsApi
                 .getSelfOptimization(updated.project.id)
                 .catch(() => null);
-              if (freshSo && reqSeq === selfOptFetchSeqRef.current) setSelfOptStatus(freshSo);
+              if (reqSeq === selfOptFetchSeqRef.current) {
+                setOptStatusLoading(false);
+                if (freshSo) {
+                  setSelfOptStatusRaw(freshSo);
+                  setOptSnapshotProjectIdState(freshSo.project?.id || updated.project.id);
+                  setOptStatusError(null);
+                } else {
+                  setOptStatusError({
+                    projectId: updated.project.id,
+                    message: '加载切换后项目的自优化数据失败，请重试',
+                  });
+                }
+              }
             }
             const chLabel = nextChannelId ? channelById.get(nextChannelId)?.name : null;
             const hostLabel =
@@ -3878,8 +4365,21 @@ export function AutomationsUsagePage({
           : selfOptStatus?.rotationChain ?? residentStatus?.rotationChain;
 
         return (
-          <SelfOptimizeWorkspace
-            selfOptStatus={selfOptStatus}
+          <>
+            {selfOptSubView === 'explore' && findingsPageError && (
+              <Banner
+                tone="error"
+                action={
+                  <Button type="button" size="sm" onClick={handleRetryFindings}>
+                    重试加载问题池
+                  </Button>
+                }
+              >
+                {findingsPageError}
+              </Banner>
+            )}
+            <SelfOptimizeWorkspace
+            selfOptStatus={effectiveSelfOptStatus}
             residentStatus={residentStatus}
             foundationStatus={foundationStatus}
             learnings={learnings}
@@ -3899,7 +4399,7 @@ export function AutomationsUsagePage({
             pendingReviewRuns={pendingReviewRuns}
             pendingApprovalRuns={pendingApprovalRuns}
             optimizationRuns={optimizationRuns}
-            optimizationFindings={optimizationFindings}
+            optimizationFindings={effectiveOptimizationFindings}
             subView={selfOptSubView}
             onChangeSubView={setSelfOptSubView}
             findingStatusFilter={findingStatusFilter}
@@ -3992,7 +4492,7 @@ export function AutomationsUsagePage({
                         }
                       : prev,
                   );
-                  setSelfOptStatus((prev) =>
+                  setSelfOptStatusRaw((prev) =>
                     prev && prev.rotationChain
                       ? {
                           ...prev,
@@ -4023,15 +4523,7 @@ export function AutomationsUsagePage({
             }
             renderArchiveButton={renderLearningArchiveButton}
             renderRevisionsSection={renderLearningRevisionsSection}
-            onSelectProject={(nextPid) => {
-              setSelectedOptProjectId(nextPid);
-              setShowAllFindings(false);
-              setExpandedDiffRunId(null);
-              setShowRejectNoteRunId(null);
-              setShowHistoryRejectNoteRunId(null);
-              setPollErrorCount(0);
-              void refresh(false, nextPid);
-            }}
+            onSelectProject={handleSelectOptProject}
             onRetryPoll={() => {
               setPollErrorCount(0);
               void refresh(false, activeProjectId ?? undefined);
@@ -4056,8 +4548,11 @@ export function AutomationsUsagePage({
               }
             }}
             onRunPrimarySmartScan={async () => {
-              const pid = activeProjectId;
-              if (!pid) return;
+              const pid = requireOptProjectId();
+              if (!pid) {
+                setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+                return;
+              }
               if (selfOptStatus?.featureTree?.domains?.length) {
                 await handleRunFeatureTree();
                 return;
@@ -4067,8 +4562,12 @@ export function AutomationsUsagePage({
               setNotice(null);
               try {
                 const res = await learningsApi.triggerProjectOptimizationRun(pid);
+                const claimedIds = readClaimedFindingIdsFromRun(res.run);
+                const wasExisting = optimizationRuns.some((r) => r.id === res.run.id);
                 setNotice(
-                  `已启动隔离 Worktree 自优化沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}，完成后自动运行四重门禁）`,
+                  wasExisting
+                    ? `已有隔离 Worktree 沙箱运行 ${res.run.id}（${res.run.status} · 分支 ${res.run.branchName || res.run.id}）正在执行，未重复启动${claimedIds.length > 0 ? ` · 已认领 ${claimedIds.length} 项（${claimedIds.join(', ')}）` : ''}`
+                    : `已启动隔离 Worktree 自优化沙箱 ${res.run.id}（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}${claimedIds.length > 0 ? ` · 已认领 ${claimedIds.length} 项（${claimedIds.join(', ')}）` : ''}，完成后自动运行四重门禁）`,
                 );
                 await refresh(false, pid);
               } catch (err) {
@@ -4078,23 +4577,55 @@ export function AutomationsUsagePage({
               }
             }}
             onTriggerGlobalScan={async () => {
+              const targetPid = requireOptProjectId();
+              if (!targetPid) {
+                setError('当前自优化项目数据尚未加载完成，请等待切换完成或重试加载后再操作');
+                return;
+              }
               patchSelfOptBusy({ sandboxRun: 'trigger-scan' });
               setError(null);
               setNotice(null);
               try {
-                const res = await learningsApi.triggerScan(activeProjectId);
-                if (res.optimizationRunId || res.disposalPolicy === 'review_card') {
-                  setNotice(
+                const res = (await learningsApi.triggerScan(targetPid)) as {
+                  ok: boolean;
+                  runId: string;
+                  status: string;
+                  taskId: string | null;
+                  optimizationRunId?: string;
+                  disposalPolicy?: 'auto_merge_low_risk' | 'review_card';
+                  claimedFindingIds?: string[];
+                  runStatus?: string;
+                  run?: ProjectOptimizationRunItem;
+                };
+                const claimedIds = res.run
+                  ? readClaimedFindingIdsFromRun(res.run)
+                  : Array.isArray(res.claimedFindingIds)
+                    ? res.claimedFindingIds
+                    : [];
+                let receiptError: string | null = null;
+                let receiptNotice: string | null = null;
+                if (res.status === 'failed') {
+                  receiptError = '重新发起自优化失败，请检查常驻管家状态后重试';
+                } else if (
+                  res.status === 'skipped_busy' ||
+                  res.status === 'skipped_offline'
+                ) {
+                  receiptError = `重新发起自优化未执行（状态：${formatRunStatus(res.status)}），请稍后重试`;
+                } else if (res.optimizationRunId || res.disposalPolicy === 'review_card') {
+                  const runLabel = res.optimizationRunId
+                    ? `运行 ${res.optimizationRunId}${res.runStatus ? `（${res.runStatus}）` : ''}`
+                    : '隔离 Worktree 自优化沙箱';
+                  receiptNotice = `${runLabel}${claimedIds.length > 0 ? ` · 已认领 ${claimedIds.length} 项问题（${claimedIds.join(', ')}）` : ''}${
                     res.disposalPolicy === 'review_card'
-                      ? '已启动隔离 Worktree 自优化沙箱：完成修复并通过四重门禁后，将自动在顶部「待你处理」及全局审批中心生成待确认合入提案'
-                      : '已启动隔离 Worktree 自优化沙箱：四重门禁全绿后将自动合入主分支，本页将自动轮询更新进度',
-                  );
+                      ? '：完成修复并通过四重门禁后将生成「待人工确认合入提案」'
+                      : '：四重门禁全绿后将自动合入主分支，本页将自动轮询更新进度'
+                  }`;
                 } else {
-                  setNotice(
-                    `已触发 CC-AGENT ${selfOptStatus?.auditDimensions?.length ?? 6} 维全局自优化扫描（状态：${formatRunStatus(res.status)}）`,
-                  );
+                  receiptNotice = `已触发 CC-AGENT ${selfOptStatus?.auditDimensions?.length ?? 6} 维全局自优化扫描（状态：${formatRunStatus(res.status)}）`;
                 }
-                await refresh(false, activeProjectId ?? undefined);
+                await refresh(false, targetPid);
+                if (receiptError) setError(receiptError);
+                else if (receiptNotice) setNotice(receiptNotice);
               } catch (err) {
                 setError(formatUiError(err, '触发全局自优化扫描失败'));
               } finally {
@@ -4111,18 +4642,23 @@ export function AutomationsUsagePage({
             onDelegateAllFindings={handleDelegateAllFindings}
             onPauseDelegateAllFindings={handlePauseDelegateAllFindings}
             onTriggerDimensionScan={async (slug, title, index, total) => {
-              if (!activeProjectId) return;
+              const pid = requireOptProjectId();
+              if (!pid) return;
               patchSelfOptBusy({ sandboxRun: `dim-scan:${slug}` });
               setError(null);
               setNotice(null);
               try {
-                const res = await learningsApi.triggerProjectOptimizationRun(activeProjectId, {
+                const res = await learningsApi.triggerProjectOptimizationRun(pid, {
                   auditDimensionSlug: slug,
                 });
+                const wasExisting = optimizationRuns.some((r) => r.id === res.run.id);
+                const claimedIds = readClaimedFindingIdsFromRun(res.run);
                 setNotice(
-                  `已定向启动「维度 ${index + 1}/${total} · ${title}」隔离沙箱（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}）`,
+                  wasExisting
+                    ? `已有隔离沙箱运行 ${res.run.id}（${res.run.status}）正在执行，未重复启动「${title}」`
+                    : `已定向启动「维度 ${index + 1}/${total} · ${title}」隔离沙箱 ${res.run.id}（分支 ${res.run.branchName || res.run.id} · ${res.run.harness}/${res.run.model}${claimedIds.length > 0 ? ` · 已认领 ${claimedIds.length} 项（${claimedIds.join(', ')}）` : ''}）`,
                 );
-                await refresh(false, activeProjectId);
+                await refresh(false, pid);
               } catch (err) {
                 setError(formatUiError(err, `定向启动维度「${title}」巡检失败`));
               } finally {
@@ -4141,19 +4677,20 @@ export function AutomationsUsagePage({
             onChangeRejectNote={(runId, val) =>
               setRejectNoteByRunId((prev) => ({ ...prev, [runId]: val }))
             }
-            onChangeFindingStatusFilter={setFindingStatusFilter}
-            onChangeFindingSurfaceFilter={setFindingSurfaceFilter}
+            onChangeFindingStatusFilter={handleSelectFindingStatus}
+            onChangeFindingSurfaceFilter={handleSelectFindingSurface}
             onToggleShowAllFindings={() => setShowAllFindings((prev) => !prev)}
             onChangeOptRunFilter={setOptRunFilter}
             onToggleShowAllOptRuns={() => setShowAllOptRuns((prev) => !prev)}
             onChangeSelfOptFilter={setSelfOptFilter}
             onUpdateDisposalPolicy={async (val) => {
-              if (!activeProjectId) return;
+              const pid = requireOptProjectId();
+              if (!pid) return;
               patchSelfOptBusy({ policySave: 'update-proj-policy' });
               setError(null);
               setNotice(null);
               try {
-                await learningsApi.upsertProjectOptimizer(activeProjectId, {
+                await learningsApi.upsertProjectOptimizer(pid, {
                   disposalPolicy: val,
                   enabled: true,
                 });
@@ -4162,7 +4699,7 @@ export function AutomationsUsagePage({
                     ? '已设为「全绿自动合入」：四重门禁全绿即自动合入主分支'
                     : '已设为「待确认提案卡」：四重门禁通过后等待你一键合入',
                 );
-                await refresh(false, activeProjectId);
+                await refresh(false, pid);
               } catch (err) {
                 setError(formatUiError(err, '更新项目自优化合入策略失败'));
               } finally {
@@ -4170,12 +4707,13 @@ export function AutomationsUsagePage({
               }
             }}
             onUpdateUiDisposalPolicy={async (val) => {
-              if (!activeProjectId) return;
+              const pid = requireOptProjectId();
+              if (!pid) return;
               patchSelfOptBusy({ policySave: 'update-ui-policy' });
               setError(null);
               setNotice(null);
               try {
-                await learningsApi.upsertProjectOptimizer(activeProjectId, {
+                await learningsApi.upsertProjectOptimizer(pid, {
                   uiDisposalPolicy: val,
                   enabled: true,
                 });
@@ -4184,7 +4722,7 @@ export function AutomationsUsagePage({
                     ? '已设为「显性 UI 变更生成预览确认卡」：前端界面/交互升级过门禁后等你一眼审查 Diff 再合入'
                     : '已设为「显性 UI 变更全绿自动合入」：显性界面与交互升级通过四重门禁后将直接自动合入主分支',
                 );
-                await refresh(false, activeProjectId);
+                await refresh(false, pid);
               } catch (err) {
                 setError(formatUiError(err, '更新显性 UI 变更策略失败'));
               } finally {
@@ -4192,15 +4730,16 @@ export function AutomationsUsagePage({
               }
             }}
             onToggleProjectEnabled={async () => {
-              if (!activeProjectId) return;
+              const pid = requireOptProjectId();
+              if (!pid) return;
               const nextEnabled = !(selfOptStatus?.projectConfig?.enabled ?? true);
               patchSelfOptBusy({ policySave: 'toggle-proj-opt' });
               setError(null);
               setNotice(null);
               try {
-                await learningsApi.upsertProjectOptimizer(activeProjectId, { enabled: nextEnabled });
+                await learningsApi.upsertProjectOptimizer(pid, { enabled: nextEnabled });
                 setNotice(nextEnabled ? '已为当前项目启用定时自优化管家' : '已暂停当前项目的定时自优化');
-                await refresh(false, activeProjectId);
+                await refresh(false, pid);
               } catch (err) {
                 setError(formatUiError(err, '切换项目自优化开关失败'));
               } finally {
@@ -4208,16 +4747,17 @@ export function AutomationsUsagePage({
               }
             }}
             onSynthesizeBench={async () => {
-              if (!activeProjectId) return;
+              const pid = requireOptProjectId();
+              if (!pid) return;
               patchSelfOptBusy({ policySave: 'synth-bench' });
               setError(null);
               setNotice(null);
               try {
-                const res = await learningsApi.synthesizeProjectBench(activeProjectId);
+                const res = await learningsApi.synthesizeProjectBench(pid);
                 setNotice(
                   `已合成项目热力图与不变量基准（分析 ${res.config.hotspotSummary.commitsAnalyzed} 次提交，验证命令 ${res.config.verifyCommands.length} 条）`,
                 );
-                await refresh(false, activeProjectId);
+                await refresh(false, pid);
               } catch (err) {
                 setError(formatUiError(err, '合成项目历史基准失败'));
               } finally {
@@ -4332,6 +4872,41 @@ export function AutomationsUsagePage({
             onOpenFoundationTab={() => handleSelectSectionTab('evolution')}
             onOpenTask={onOpenTask}
           />
+            {selfOptSubView === 'explore' && (findingsPageLoading || findingsHasMore) && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  background: 'var(--well)',
+                  border: '1px solid var(--hair)',
+                }}
+              >
+                <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>
+                  {findingsPageLoading
+                    ? '正在从服务端按当前状态与维度筛选问题条目…'
+                    : `当前已加载 ${filteredFindings.length} / 共 ${findingsFilterTotal} 条匹配问题`}
+                </span>
+                {findingsHasMore && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    data-testid="findings-load-more"
+                    loading={findingsPageLoadingMore}
+                    loadingLabel="加载中…"
+                    onClick={handleLoadMoreFindings}
+                  >
+                    继续加载（已加载 {filteredFindings.length} / 共 {findingsFilterTotal} 条）
+                  </Button>
+                )}
+              </div>
+            )}
+          </>
         );
       })()}
 

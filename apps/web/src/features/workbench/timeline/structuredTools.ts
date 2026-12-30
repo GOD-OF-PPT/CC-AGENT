@@ -59,6 +59,56 @@ function parseTodosArray(raw: unknown): ToolTodoItem[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+export function isSecretQuestion(value: object): boolean {
+  const q = value as Record<string, unknown>;
+  return q.isSecret === true || q.is_secret === true || q.sensitive === true ||
+    q.password === true || q.secret === true;
+}
+
+// A repeated prompt/header is not an identity. Only fall back to an unambiguous label.
+export function questionIndex(
+  questions: readonly InteractiveQuestionItem[],
+  id?: string,
+  label?: string,
+  index?: number,
+): number {
+  if (id) {
+    const byId = questions.findIndex((q) => q.id === id);
+    if (byId >= 0) return byId;
+  }
+  if (index !== undefined) {
+    const atIndex = questions[index];
+    if (atIndex && (!label || atIndex.question === label || atIndex.header === label)) return index;
+  }
+  if (!label) return -1;
+  const matches = questions.filter((q) => q.question === label || q.header === label || q.id === label);
+  return matches.length === 1 ? questions.indexOf(matches[0]!) : -1;
+}
+
+// Canonical tool results can omit flags carried by the raw input or the initial call.
+export function inheritQuestionSensitivity(
+  questions: InteractiveQuestionItem[],
+  original?: readonly InteractiveQuestionItem[],
+): InteractiveQuestionItem[] {
+  if (!original?.some(isSecretQuestion)) return questions;
+  return questions.map((q, index) => {
+    const source = original[questionIndex(original, q.id, q.question, index)];
+    if (source && isSecretQuestion(source)) return { ...q, isSecret: true };
+    return q;
+  });
+}
+
+export function maskQuestionAnswer(
+  questions: readonly InteractiveQuestionItem[],
+  answer: ToolQuestionAnswerItem,
+): ToolQuestionAnswerItem {
+  const index = questionIndex(questions, answer.questionItemId, answer.question);
+  const secret = isSecretQuestion(answer) || (index >= 0
+    ? questions[index]?.isSecret
+    : questions.some((q) => q.isSecret));
+  return secret ? { ...answer, answer: '••••••', isSecret: true } : answer;
+}
+
 function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const items: InteractiveQuestionItem[] = [];
@@ -99,19 +149,14 @@ function parseQuestionsArray(raw: unknown): InteractiveQuestionItem[] | undefine
         : typeof obj.is_other === 'boolean'
           ? obj.is_other
           : undefined;
-    const isSecret =
-      typeof obj.isSecret === 'boolean'
-        ? obj.isSecret
-        : typeof obj.is_secret === 'boolean'
-          ? obj.is_secret
-          : undefined;
+    const isSecret = isSecretQuestion(obj);
     items.push({
       ...(id ? { id } : {}),
       question,
       ...(header ? { header } : {}),
       ...(multiSelect !== undefined ? { multiSelect } : {}),
       ...(isOther !== undefined ? { isOther } : {}),
-      ...(isSecret !== undefined ? { isSecret } : {}),
+      ...(isSecret || obj.isSecret === false || obj.is_secret === false ? { isSecret } : {}),
       options,
     });
   }
@@ -132,7 +177,7 @@ function parseQuestionAnswersArray(raw: unknown): ToolQuestionAnswerItem[] | und
         : undefined;
     const question =
       typeof o.question === 'string' && o.question.trim() ? o.question.trim() : undefined;
-    const isSecret = o.isSecret === true;
+    const isSecret = isSecretQuestion(o);
     items.push({
       ...(questionItemId ? { questionItemId } : {}),
       ...(question ? { question } : {}),
@@ -159,19 +204,32 @@ export function extractAsyncCallIdFromQuestionItemId(questionItemId?: string): s
 export function formatCodexAsyncQuestionReply(
   callId: string | undefined,
   questions: readonly InteractiveQuestionItem[],
-  answersByIndex: ReadonlyArray<{ index: number; question: string; answers: string[] }>,
+  answersByIndex: ReadonlyArray<{
+    index: number;
+    question: string;
+    answers: string[];
+    isSecret?: boolean;
+  }>,
+  options?: { redactSecrets?: boolean },
 ): string {
-  const entries: Array<{ questionItemId?: string; question: string; answer: string }> = [];
+  const entries: Array<{
+    questionItemId?: string;
+    question: string;
+    answer: string;
+    isSecret?: boolean;
+  }> = [];
   questions.forEach((q, idx) => {
     const row = answersByIndex.find((r) => r.index === idx);
     const ans = (row?.answers ?? []).map((x) => x.trim()).filter(Boolean).join('、');
     if (!ans) return;
+    const isSecret = Boolean(q.isSecret || row?.isSecret);
     const questionItemId =
       q.id || (callId ? JSON.stringify(['request_user_input_async', callId, idx]) : undefined);
     entries.push({
       ...(questionItemId ? { questionItemId } : {}),
       question: q.question,
-      answer: ans,
+      answer: isSecret && options?.redactSecrets ? '••••••' : ans,
+      ...(isSecret ? { isSecret: true } : {}),
     });
   });
   return `<send_user_message_question_reply>\n${JSON.stringify(entries)}\n</send_user_message_question_reply>`;
@@ -222,7 +280,7 @@ export function parseCodexQuestionReplyDisplay(rawText: string): ParsedClientQue
             ? String(o.answer).trim()
             : '';
     if (!answer) continue;
-    const isSecret = o.isSecret === true;
+    const isSecret = isSecretQuestion(o);
     if (questionItemId) {
       const cid = extractAsyncCallIdFromQuestionItemId(questionItemId);
       if (cid) callIdSet.add(cid);
@@ -250,6 +308,141 @@ export function parseCodexQuestionReplyDisplay(rawText: string): ParsedClientQue
     callIds: Array.from(callIdSet),
     displayText: parts.join('\n\n').trim(),
   };
+}
+
+/**
+ * Mirrors the server-side `user_question` decision-note redaction so the Web client can
+ * converge approval receipts locally when detail refresh fails after a successful decision.
+ */
+export function redactQuestionDecisionNoteForLocal(
+  note: string | undefined,
+  rawInputJson: unknown,
+): string | null {
+  if (!note) return note ?? null;
+  const questions = extractQuestionsFromApproval(rawInputJson) ?? [];
+  const secretIndices = new Set<number>();
+  const secretIds = new Set<string>();
+  const secretLabels = new Set<string>();
+  questions.forEach((q, idx) => {
+    if (!q.isSecret) return;
+    secretIndices.add(idx);
+    if (q.id) secretIds.add(q.id);
+    if (q.question) secretLabels.add(q.question);
+    if (q.header) secretLabels.add(q.header);
+  });
+  const trimmed = note.trim();
+  if (!trimmed) return note;
+  if (!trimmed.startsWith('{')) return secretIndices.size > 0 ? '••••••' : note;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return secretIndices.size > 0 ? '••••••' : note;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return secretIndices.size > 0 ? '••••••' : note;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const clone: Record<string, unknown> = { ...obj };
+  const rawSecrets = new Set<string>();
+  let didRedact = false;
+  const rememberSecret = (value: unknown) => {
+    const s = String(value ?? '').trim();
+    if (s && s !== '••••••') rawSecrets.add(s);
+  };
+  if (Array.isArray(clone.answersByIndex)) {
+    clone.answersByIndex = clone.answersByIndex.map((entry, idx) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+      const item = { ...(entry as Record<string, unknown>) };
+      const itemIndex = typeof item.index === 'number' ? item.index : idx;
+      const itemId = typeof item.id === 'string' ? item.id : '';
+      const itemLabel =
+        typeof item.question === 'string'
+          ? item.question
+          : typeof item.header === 'string'
+            ? item.header
+            : '';
+      const isSecret =
+        isSecretQuestion(item) ||
+        secretIndices.has(itemIndex) ||
+        (itemId !== '' && secretIds.has(itemId)) ||
+        (itemLabel !== '' && secretLabels.has(itemLabel));
+      if (isSecret) {
+        if (Array.isArray(item.answers)) {
+          for (const ans of item.answers) rememberSecret(ans);
+        } else {
+          rememberSecret(item.answer);
+        }
+        const alreadyMasked =
+          (item.answer === undefined || item.answer === '••••••') &&
+          (!Array.isArray(item.answers) ||
+            item.answers.every((ans) => String(ans ?? '').trim() === '••••••'));
+        if (!alreadyMasked) didRedact = true;
+        item.answers = ['••••••'];
+        item.answer = '••••••';
+        item.isSecret = true;
+      }
+      return item;
+    });
+  }
+  if (
+    clone.answersById &&
+    typeof clone.answersById === 'object' &&
+    !Array.isArray(clone.answersById)
+  ) {
+    const nextById: Record<string, unknown> = {
+      ...(clone.answersById as Record<string, unknown>),
+    };
+    for (const key of Object.keys(nextById)) {
+      const value = nextById[key];
+      const values = Array.isArray(value) ? value : [value];
+      const isSec =
+        secretIds.has(key) ||
+        values.some((v) => rawSecrets.has(String(v ?? '').trim()));
+      if (!isSec) continue;
+      for (const v of values) rememberSecret(v);
+      nextById[key] = ['••••••'];
+      didRedact = true;
+    }
+    clone.answersById = nextById;
+  }
+  if (clone.answers && typeof clone.answers === 'object' && !Array.isArray(clone.answers)) {
+    const nextAnswers: Record<string, unknown> = {
+      ...(clone.answers as Record<string, unknown>),
+    };
+    for (const key of Object.keys(nextAnswers)) {
+      const value = nextAnswers[key];
+      const rawVal = String(value ?? '').trim();
+      if (secretLabels.has(key) || (rawVal !== '' && rawSecrets.has(rawVal))) {
+        rememberSecret(value);
+        nextAnswers[key] = '••••••';
+        didRedact = true;
+        continue;
+      }
+      if (typeof value === 'string' && rawSecrets.size > 0) {
+        let replaced = value;
+        for (const secret of rawSecrets) {
+          replaced = replaced.split(secret).join('••••••');
+        }
+        if (replaced !== value) {
+          nextAnswers[key] = replaced;
+          didRedact = true;
+        }
+      }
+    }
+    clone.answers = nextAnswers;
+  }
+  if (typeof clone.summary === 'string') {
+    let safeSummary = clone.summary;
+    for (const secret of rawSecrets) {
+      safeSummary = safeSummary.split(secret).join('••••••');
+    }
+    if (safeSummary !== clone.summary) {
+      clone.summary = safeSummary;
+      didRedact = true;
+    }
+  }
+  return didRedact ? JSON.stringify(clone) : note;
 }
 
 /**
@@ -716,12 +909,10 @@ export function extractStructuredTool(
   }
 
   // 2. AskUserQuestion / Codex request_user_input(_async)
-  const questions =
-    parseQuestionsArray(norm?.questions) ??
-    parseQuestionsArray(raw.questions) ??
-    parseQuestionsArray(rawInput.questions);
-
-  if (questions && questions.length > 0) {
+  const original = parseQuestionsArray(rawInput.questions) ?? extractQuestionsFromApproval(raw) ?? undefined;
+  const parsed = parseQuestionsArray(norm?.questions) ?? parseQuestionsArray(raw.questions) ?? original;
+  if (parsed?.length) {
+    const questions = inheritQuestionSensitivity(parsed, original);
     const rawDelivery = norm?.questionDelivery ?? raw.questionDelivery;
     const questionDelivery: 'blocking' | 'async' | undefined =
       rawDelivery === 'async' ||
@@ -739,7 +930,7 @@ export function extractStructuredTool(
       kind: 'question',
       questions,
       ...(questionDelivery ? { questionDelivery } : {}),
-      ...(resolvedAnswers ? { resolvedAnswers } : {}),
+      ...(resolvedAnswers ? { resolvedAnswers: resolvedAnswers.map((a) => maskQuestionAnswer(questions, a)) } : {}),
       additions,
       deletions,
     };

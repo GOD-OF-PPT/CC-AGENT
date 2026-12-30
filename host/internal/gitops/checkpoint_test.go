@@ -32,6 +32,7 @@ func initTestRepo(t *testing.T) string {
 }
 
 func TestCaptureCheckpointZeroTouchHeadAndStatus(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 
 	// Create a mix of staged, unstaged, and untracked changes to simulate a live developer workspace
@@ -89,6 +90,7 @@ func TestCaptureCheckpointZeroTouchHeadAndStatus(t *testing.T) {
 }
 
 func TestCheckpointDiffExternalNoiseAndAtomicRewind(t *testing.T) {
+	t.Parallel()
 	repo := initTestRepo(t)
 
 	// Add .gitignore for node_modules and write an ignored file + .agents/task/handoff.md

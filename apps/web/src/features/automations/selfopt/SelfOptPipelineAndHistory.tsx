@@ -12,6 +12,7 @@ import {
   deriveRunEpicSliceReceipts,
   deriveRunModuleTagsFallback,
   deriveRunTouchedFilesFallback,
+  formatCompactRunHeadline,
   formatDateTimeSafe,
   formatModuleTagMeta,
   formatOptRunStatus,
@@ -202,13 +203,13 @@ export function SelfOptPipelineAndHistory({
 
   const latestOpt = optimizationRuns[0] ?? null;
   const showConfirmStrip =
-    selfOptStatus?.projectConfig?.disposalPolicy === 'review_card' ||
     hasActiveOptRun ||
-    pendingReviewRuns.length > 0;
+    pendingReviewRuns.length > 0 ||
+    latestOpt?.status === 'gate_failed';
 
   return (
     <div ref={rootRef} className="cc-so-stack">
-      {/* Compact 4-stage lifecycle progress bar (integrated above 6-Role Pipeline) */}
+      {/* Compact 1-line lifecycle progress stepper (hidden when completely idle — H14) */}
       {showConfirmStrip && (() => {
         const stageIdx =
           pendingReviewRuns.length > 0
@@ -232,30 +233,30 @@ export function SelfOptPipelineAndHistory({
         const failedCmd = Array.isArray(g4?.results) ? g4!.results.find((r) => !r.ok) : null;
 
         return (
-          <div className="cc-so-panel cc-so-pipeline-card" data-testid="optimization-confirm-pipeline">
-            <div className="cc-so-flex-wrap">
-              <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
+          <div className="cc-so-panel cc-so-pipeline-card cc-so-confirm-stepper" data-testid="optimization-confirm-pipeline">
+            <div className="cc-so-flex-wrap" style={{ gap: '4px 10px' }}>
+              <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--text-2)' }}>
                 人工确认闭环流程：
               </span>
               {stages.map((st) => {
                 const isCurrent = stageIdx === st.idx;
                 const isDone = stageIdx > st.idx;
                 return (
-                  <Badge
+                  <span
                     key={st.idx}
-                    tone={isCurrent ? 'purple' : isDone ? 'green' : 'default'}
+                    className={`cc-so-confirm-step${isCurrent ? ' is-current' : isDone ? ' is-done' : ''}`}
                   >
                     {isDone ? `✓ ${st.label}` : st.label}
-                  </Badge>
+                  </span>
                 );
               })}
-              {hasActiveOptRun && <Badge tone="amber">实时轮询同步中…</Badge>}
+              {hasActiveOptRun && <Badge tone="amber">实时同步中…</Badge>}
             </div>
             {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'gate_failed' && (
               <Banner tone="amber">
                 <div className="cc-so-stack" style={{ gap: 4 }}>
                   <span>
-                    最近一次隔离巡检（{latestOpt.auditDimension}）未进入人工确认：{latestOpt.summary}
+                    最近一次隔离巡检（{latestOpt.auditDimension}）未进入人工确认：{formatCompactRunHeadline(latestOpt).headline}
                   </span>
                   {failedCmd?.excerpt && (
                     <code className="mono cc-so-code-chip">
@@ -265,11 +266,6 @@ export function SelfOptPipelineAndHistory({
                   )}
                 </div>
               </Banner>
-            )}
-            {pendingReviewRuns.length === 0 && !hasActiveOptRun && latestOpt?.status === 'clean_noop' && (
-              <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-                最近一次隔离巡检（{latestOpt.auditDimension}）判定仓库健康无需修改，已置入冷却期。
-              </span>
             )}
           </div>
         );
@@ -344,6 +340,7 @@ export function SelfOptPipelineAndHistory({
               const epicSlices = deriveRunEpicSliceReceipts(run);
               const touchedFiles = deriveRunTouchedFilesFallback(run);
               const aiSummaryText = deriveRunAiSummaryFallback(run);
+              const { headline: historyHeadline, detail: historyDetail } = formatCompactRunHeadline(run);
               const canViewDiff =
                 run.runKind !== 'broad_discovery' &&
                 (run.touchedFilesCount > 0 ||
@@ -384,7 +381,7 @@ export function SelfOptPipelineAndHistory({
                       <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                         {run.auditDimension} · {run.harness}/{run.model}
                       </code>
-                      <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} />
+                      <SixRoleMiniBadges stages={run.stages} reworkRound={run.reworkRound} runStatus={run.status} compact />
                       {modTags.map((tag) => {
                         const tm = formatModuleTagMeta(tag);
                         return (
@@ -592,12 +589,15 @@ export function SelfOptPipelineAndHistory({
                   )}
 
                   <div style={{ color: 'var(--text)', lineHeight: 1.5 }} className="cc-so-wrap">
-                    {aiSummaryText || run.summary}
+                    {historyHeadline || aiSummaryText || run.summary}
                   </div>
-                  {aiSummaryText && run.summary && !run.summary.includes(aiSummaryText.slice(0, 24)) && (
-                    <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }} className="cc-so-wrap">
-                      执行状态：{run.summary}
-                    </div>
+                  {historyDetail && historyDetail !== historyHeadline && (
+                    <details style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
+                      <summary style={{ cursor: 'pointer' }}>展开完整执行诊断说明</summary>
+                      <div style={{ marginTop: 4 }} className="cc-so-wrap">
+                        {historyDetail}
+                      </div>
+                    </details>
                   )}
 
                   {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (

@@ -8,7 +8,7 @@ import {
   isTopmostModalContainer,
 } from '../../../lib/useModalFocus';
 import { SixRoleMiniBadges } from '../FeatureTreePipelinePanels';
-import { deriveRunEpicSliceReceipts, type SelfOptBusyScopes } from './types';
+import { deriveRunEpicSliceReceipts, formatCompactRunHeadline, type SelfOptBusyScopes } from './types';
 
 function isElementVisible(el: HTMLElement): boolean {
   if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
@@ -403,6 +403,7 @@ export function SelfOptActionInbox({
             const passedEpicCount = epicSlices.filter((s) => s.status === 'passed').length;
             const isEpicPartialHold = Boolean(report.epicPartialHold);
             const activeSliceFilter = activeDiffSliceByRunId?.[run.id] || 'all';
+            const { headline: reviewHeadline } = formatCompactRunHeadline(run);
             const mergeDisabled = anyDisposeBusy || hostOffline;
             const mergeDisabledTip = hostOffline
               ? '宿主机当前离线，暂不可合入主分支（上线后可操作）'
@@ -442,7 +443,7 @@ export function SelfOptActionInbox({
                 <div className="cc-so-review-head">
                   <FileTextIcon size={16} className="cc-so-review-glyph" aria-hidden="true" />
                   <div>
-                    <strong>{run.aiSummary || aiSummary || run.summary || '待确认验收'}</strong>
+                    <strong>{reviewHeadline}</strong>
                     <span>{run.touchedFilesCount} 个文件 · <span className="cc-so-review-tally">+{run.additions} / -{run.deletions}</span></span>
                   </div>
                   <Button

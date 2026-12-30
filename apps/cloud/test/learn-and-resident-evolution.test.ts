@@ -1,4 +1,5 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
@@ -160,8 +161,17 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
 
   it('merges AGENTS.md rule fragments idempotently instead of overwriting the curated document', () => {
     expect(isFullAgentsMdDocument('<coding_guidelines>\n# Rules\n</coding_guidelines>')).toBe(true);
-    expect(isFullAgentsMdDocument('# CC-AGENT Rules\n- a')).toBe(true);
-    expect(isFullAgentsMdDocument('<!-- Auto-bootstrapped by CC-AGENT Personal Assistant -->\n# X')).toBe(true);
+    expect(isFullAgentsMdDocument('# CC-AGENT Rules\n\n## 1. Architecture\n- a')).toBe(true);
+    expect(
+      isFullAgentsMdDocument('<!-- Auto-bootstrapped by CC-AGENT Personal Assistant -->\n# X\n\n## 1. A\n- a'),
+    ).toBe(true);
+    expect(isFullAgentsMdDocument('---\nname: demo\n---\n\n# Demo')).toBe(true);
+    // Single-prefix rule fragments must never be mistaken for full documents
+    expect(isFullAgentsMdDocument('<!-- learned rule note -->\n- **Rule**: a single bullet')).toBe(false);
+    expect(isFullAgentsMdDocument('---\n- **Rule**: a single bullet')).toBe(false);
+    expect(isFullAgentsMdDocument('<coding_guidelines>\n- **Rule**: unclosed fragment')).toBe(false);
+    expect(isFullAgentsMdDocument('# CC-AGENT Rules\n- a')).toBe(false);
+    expect(isFullAgentsMdDocument('<!-- Auto-bootstrapped by CC-AGENT Personal Assistant -->\n# X')).toBe(false);
     expect(isFullAgentsMdDocument('- **Rule**: a single bullet')).toBe(false);
     expect(isFullAgentsMdDocument('## 2. Section\n- bullet')).toBe(false);
     expect(isFullAgentsMdDocument('   ')).toBe(false);
@@ -373,6 +383,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                 os: 'darwin',
                 arch: 'arm64',
                 version: '0.4.23',
+                lastSeq: 0,
                 capabilities: [
                   'skills.catalog',
                   'learning.write',
@@ -538,8 +549,8 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                       ok: true,
                       data:
                         p.action === 'merge'
-                          ? { merged: true, commitSha: 'cafe12345678' }
-                          : { discarded: true },
+                          ? { merged: true, commitSha: 'cafe12345678', cleaned: true }
+                          : { discarded: true, cleaned: true },
                     },
                     { id: frame.id },
                   ),
@@ -1134,7 +1145,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: residentTaskId,
             sessionId: latestSes!.id,
-            seq: 9001,
+            seq: 1,
             eventType: 'status',
             payload: { status: 'ready', harness: latestSes!.harness, model: latestSes!.model },
           }),
@@ -1146,7 +1157,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: residentTaskId,
             sessionId: latestSes!.id,
-            seq: 9002,
+            seq: 2,
             eventType: 'message',
             payload: { role: 'assistant', text: '巡检完成，已修复 GoalHudPanel 缺陷。' },
           }),
@@ -1158,7 +1169,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: residentTaskId,
             sessionId: latestSes!.id,
-            seq: 9003,
+            seq: 3,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1578,7 +1589,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: runRes.data.run.candidateTaskId,
             sessionId: runRes.data.run.sessionId,
-            seq: 9501,
+            seq: 4,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1608,7 +1619,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: failRunRes.data.run.candidateTaskId,
             sessionId: failRunRes.data.run.sessionId,
-            seq: 9601,
+            seq: 5,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1759,7 +1770,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: activeReviewRun!.candidateTaskId,
             sessionId: activeReviewRun!.sessionId,
-            seq: 9701,
+            seq: 6,
             eventType: 'message',
             payload: { role: 'assistant', text: '修复了 review_card 人工确认闭环并补齐单测' },
           }),
@@ -1771,7 +1782,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: activeReviewRun!.candidateTaskId,
             sessionId: activeReviewRun!.sessionId,
-            seq: 9702,
+            seq: 7,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1857,7 +1868,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: rejectRunStart.data.run.candidateTaskId,
             sessionId: rejectRunStart.data.run.sessionId,
-            seq: 9801,
+            seq: 8,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -1938,7 +1949,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9901,
+            seq: 9,
             eventType: 'message',
             payload: { role: 'assistant', text: '正在等待旧的中间进度…' },
           }),
@@ -1950,7 +1961,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9902,
+            seq: 10,
             eventType: 'tool_call',
             payload: { toolName: 'run_command', command: 'pnpm typecheck' },
           }),
@@ -1962,7 +1973,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9903,
+            seq: 11,
             eventType: 'message',
             payload: { role: 'assistant', text: '最终收口摘要：全部门禁已通过' },
           }),
@@ -1974,7 +1985,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             hostId,
             taskId: nextAfterReconcile.data.run.candidateTaskId,
             sessionId: nextAfterReconcile.data.run.sessionId,
-            seq: 9904,
+            seq: 12,
             eventType: 'status',
             payload: { status: 'idle', turn: 'completed' },
           }),
@@ -2036,6 +2047,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                   os: 'windows',
                   arch: 'amd64',
                   version: '0.4.29',
+                  lastSeq: 0,
                   capabilities: [
                     'skills.catalog',
                     'learning.write',
@@ -2074,6 +2086,14 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
                     },
                     { id: frame.id },
                   ),
+                ),
+              );
+              return;
+            }
+            if (frame.type === 'git.worktree.files') {
+              ws.send(
+                JSON.stringify(
+                  createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id }),
                 ),
               );
               return;
@@ -2318,7 +2338,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
               hostId,
               taskId: diffErrRunStart.data.run.candidateTaskId,
               sessionId: diffErrRunStart.data.run.sessionId,
-              seq: 9951,
+              seq: 13,
               eventType: 'status',
               payload: { status: 'idle', turn: 'completed' },
             }),
@@ -2345,18 +2365,59 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
             .filter((a) => a.branchName === diffErrRunStart.data.run.branchName),
         ).toHaveLength(0);
 
+        // Unverified infraError diff MUST reject manual merge (4-Gate integrity), while allowing discard.
+        const blockedInfraMerge = await apiJson<{ error?: string }>(
+          `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+          { method: 'POST', body: { action: 'merge' } },
+        );
+        expect(blockedInfraMerge.status).toBe(400);
+        expect(blockedInfraMerge.data.error).toContain('沙箱 Diff 尚未核验');
+
+        const discardInfraHeld = await apiJson<{ run?: { status: string } }>(
+          `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+          { method: 'POST', body: { action: 'discard' } },
+        );
+        expect(discardInfraHeld.status).toBe(200);
+        expect(discardInfraHeld.data.run?.status).toBe('discarded');
+
+        // Single-flight merge lock on a Gate-verified `review_ready` run: concurrent merges return [200, 400].
         mockDiffError = null;
+        await apiJson(`/api/learnings/projects/${secondProjectId}/optimizer`, {
+          method: 'POST',
+          body: { disposalPolicy: 'review_card' },
+        });
+        const lockRunStart = await apiJson<{
+          run: { id: string; candidateTaskId: string; sessionId: string; branchName: string };
+        }>(`/api/learnings/projects/${secondProjectId}/optimize-run`, { method: 'POST', body: {} });
+        expect(lockRunStart.status).toBe(201);
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId: lockRunStart.data.run.candidateTaskId,
+              sessionId: lockRunStart.data.run.sessionId,
+              seq: 14,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+        const lockReady = await waitForOptRunStatus(secondProjectId, lockRunStart.data.run.id, [
+          'review_ready', 'auto_merged', 'gate_failed',
+        ]);
+        expect(lockReady.data.runs.find((r) => r.id === lockRunStart.data.run.id)?.status).toBe('review_ready');
+
         mockFinishDelayMs = 120;
         const mergeCountBefore = finishedWorktreeActions.filter(
-          (a) => a.action === 'merge' && a.branchName === diffErrRunStart.data.run.branchName,
+          (a) => a.action === 'merge' && a.branchName === lockRunStart.data.run.branchName,
         ).length;
         const [mergeA, mergeB] = await Promise.all([
           apiJson<{ run?: { status: string }; error?: string }>(
-            `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+            `/api/learnings/optimization-runs/${lockRunStart.data.run.id}/dispose`,
             { method: 'POST', body: { action: 'merge' } },
           ),
           apiJson<{ run?: { status: string }; error?: string }>(
-            `/api/learnings/optimization-runs/${diffErrRunStart.data.run.id}/dispose`,
+            `/api/learnings/optimization-runs/${lockRunStart.data.run.id}/dispose`,
             { method: 'POST', body: { action: 'merge' } },
           ),
         ]);
@@ -2365,9 +2426,13 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         expect(mergeA.status === 400 ? mergeA.data.error : mergeB.data.error).toContain('正在处理中');
         expect(
           finishedWorktreeActions.filter(
-            (a) => a.action === 'merge' && a.branchName === diffErrRunStart.data.run.branchName,
+            (a) => a.action === 'merge' && a.branchName === lockRunStart.data.run.branchName,
           ).length - mergeCountBefore,
         ).toBe(1);
+        await apiJson(`/api/learnings/projects/${secondProjectId}/optimizer`, {
+          method: 'POST',
+          body: { disposalPolicy: 'auto_merge_low_risk' },
+        });
 
         const discardsBeforeLaunchFail = finishedWorktreeActions.filter((a) => a.action === 'discard').length;
         mockSessionStartError = 'simulated CLI launch crash after worktree creation';
@@ -2471,7 +2536,7 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
       }
     });
 
-    it('runs commit -> git.worktree.verify -> merge on Windows worktrees, fails closed on cc-host < 0.4.30, and skips main_dir/POSIX', async () => {
+    it('keeps Windows mounts through merge, verifies before discard, and skips pre-detach for main_dir/POSIX', async () => {
       const { TaskService, WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD } = await import(
         '../src/tasks/service.js'
       );
@@ -2497,10 +2562,10 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
           if (frame.type === 'git.worktree.verify') {
             return verifyResult;
           }
-          if (frame.type === 'git.worktree.finish' && frame.payload.action === 'commit') {
-            return { action: 'commit', commitSha: 'pre1234' };
+          if (frame.payload.action === 'guarded_check_root') {
+            return { rootExists: true };
           }
-          return { action: frame.payload.action, commitSha: '', mergedHead: 'mrg5678' };
+          return { action: frame.payload.action, commitSha: 'pre1234', mergedHead: 'mrg5678', cleaned: true };
         },
       };
 
@@ -2572,34 +2637,36 @@ describe('Internalized /learn Skill, Resident Feedback Session & Periodic Global
         })
         .returning();
 
-      // 1. Windows distinct worktree merge -> commit -> verify(detach) -> merge, preserving preCommitSha
+      // 1. A legacy host cannot merge safely while keeping dependencies mounted.
       calls.length = 0;
+      await expect(svc.finishTask(winTask!, 'merge', 'feat: guard', 'test')).rejects.toThrow(/cc-host < 0\.4\.30/);
+      expect(calls).toEqual([]);
+      await server.dbHandle.db.update(hostsTable).set({ version: '0.4.30' }).where(eq(hostsTable.id, winHostId));
       const mergeOut = await svc.finishTask(winTask!, 'merge', 'feat: guard', 'test');
       expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? 'verify')}`)).toEqual([
-        'git.worktree.finish:commit',
-        'git.worktree.verify:verify',
-        'git.worktree.finish:merge',
+        'git.worktree.finish:guarded_merge',
       ]);
-      expect(calls[1]!.payload.command).toBe(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD);
-      expect(calls[1]!.payload.safeCommands).toEqual(['node -e']);
       expect(mergeOut.result.commitSha).toBe('pre1234');
       expect(mergeOut.result.mergedHead).toBe('mrg5678');
 
-      // 2. Windows distinct worktree discard -> verify(detach) -> discard (no commit)
+      // 2. Check the root before entering the worktree for pre-detach.
       calls.length = 0;
       await svc.finishTask(winTask!, 'discard', undefined, 'test');
       expect(calls.map((c) => `${c.type}:${String(c.payload.action ?? 'verify')}`)).toEqual([
+        'git.worktree.finish:guarded_check_root',
         'git.worktree.verify:verify',
-        'git.worktree.finish:discard',
+        'git.worktree.finish:guarded_discard',
       ]);
+      expect(calls[1]!.payload.command).toBe(WINDOWS_DETACH_UNTRACKED_JUNCTIONS_VERIFY_CMD);
+      expect(calls[1]!.payload.safeCommands).toEqual(['node -e']);
 
-      // 3. Fail-closed on cc-host < 0.4.30 when pre-detach returns non-zero exit code
+      // 3. A non-zero exit code blocks discard even on cc-host >= 0.4.30.
       calls.length = 0;
       verifyResult = { ok: false, exitCode: 2, output: 'junction remained attached' };
       await expect(svc.finishTask(winTask!, 'discard', undefined, 'test')).rejects.toThrow(
-        /Refusing to remove Windows worktree on cc-host < 0\.4\.30/,
+        /NTFS junction pre-detach failed \(exitCode=2/,
       );
-      expect(calls.map((c) => c.type)).toEqual(['git.worktree.verify']);
+      expect(calls.map((c) => c.type)).toEqual(['git.worktree.finish', 'git.worktree.verify']);
       verifyResult = { ok: true, exitCode: 0, output: '' };
 
       // 4. Skips pre-detach on main_dir even on Windows

@@ -2438,27 +2438,49 @@ export function matchPathsToFeatureNodeKey(
   filePaths: ReadonlyArray<string>,
 ): string | null {
   if (nodes.length === 0 || filePaths.length === 0) return null;
-  const scoreByNode = new Map<string, number>();
+  const perFileNodeScores: Array<Map<string, number>> = [];
+  const aggregateByNode = new Map<string, number>();
 
   for (const rawPath of filePaths) {
     const clean = normalizeRelPath(rawPath).toLowerCase();
     if (!clean) continue;
-    let bestKey: string | null = null;
-    let bestScore = 0;
-
+    const nodeScores = new Map<string, number>();
     for (const node of nodes) {
       const prefixes = [...node.webPaths, ...node.cloudPaths, ...node.hostPaths];
       const depthBonus = node.depth === 3 || Boolean(node.parentNodeKey) ? 8 : 0;
+      let nodeBest = 0;
       for (const rawPref of prefixes) {
         const pref = normalizeRelPath(rawPref).toLowerCase();
         if (!pref) continue;
         if (clean === pref || clean.startsWith(pref)) {
           const matchScore = pref.length + depthBonus;
-          if (matchScore > bestScore) {
-            bestScore = matchScore;
-            bestKey = node.nodeKey;
-          }
+          if (matchScore > nodeBest) nodeBest = matchScore;
         }
+      }
+      if (nodeBest > 0) {
+        nodeScores.set(node.nodeKey, nodeBest);
+        aggregateByNode.set(node.nodeKey, (aggregateByNode.get(node.nodeKey) ?? 0) + nodeBest);
+      }
+    }
+    if (nodeScores.size > 0) perFileNodeScores.push(nodeScores);
+  }
+
+  const scoreByNode = new Map<string, number>();
+  for (const nodeScores of perFileNodeScores) {
+    let bestScore = 0;
+    for (const score of nodeScores.values()) {
+      if (score > bestScore) bestScore = score;
+    }
+    let bestKey: string | null = null;
+    let bestAggregate = -1;
+    // Ties on a single path are broken by cross-file evidence, then by node order so the
+    // caller-supplied active slice still wins exact prefix ties.
+    for (const [key, score] of nodeScores.entries()) {
+      if (score !== bestScore) continue;
+      const agg = aggregateByNode.get(key) ?? 0;
+      if (agg > bestAggregate) {
+        bestAggregate = agg;
+        bestKey = key;
       }
     }
     if (bestKey) {
@@ -2553,7 +2575,14 @@ export function selectNextFeatureNodeForScan(
   let fellBackToCooldown = false;
   if (pool.length === 0) {
     if (opts?.allowCooldownFallback === false) return null;
-    pool = filtered;
+    pool = filtered.filter(
+      (n) =>
+        n.healthStatus === 'healthy_cooldown' &&
+        !pendingReviewKeys?.has(n.nodeKey) &&
+        !n.consecFailCount &&
+        Date.parse(n.cooldownUntil ?? '') > nowMs,
+    );
+    if (pool.length === 0) return null;
     fellBackToCooldown = true;
   }
 

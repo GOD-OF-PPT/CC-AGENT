@@ -179,6 +179,7 @@ import {
   type UnifiedSessionItem,
   type WorkbenchSelection,
 } from './sessionGrouping';
+import { ResidentLifecycleHint, residentLifecycleControls } from './ThreadSidebar';
 import {
   formatFileRangeChip,
   WorkspaceInspectorDock,
@@ -637,6 +638,7 @@ export function WorkbenchPage({
   onOpenJumpPalette,
   onCollapseSidebarForInspector,
 }: WorkbenchPageProps) {
+  const lifecycleControls = residentLifecycleControls(activeSessionItem);
   const [prompt, setPrompt] = useState('');
   const [chips, setChips] = useState<ComposerChipItem[]>([]);
   const promptRef = useRef(prompt);
@@ -2245,8 +2247,6 @@ export function WorkbenchPage({
           ? {
               reviewerTaskId:
                 !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
-              disposalPolicy: 'merge_push_deploy' as const,
-              maxRounds: 5,
               triggerMode: 'on_turn_settle' as const,
             }
           : undefined;
@@ -2554,8 +2554,6 @@ export function WorkbenchPage({
         ? {
             reviewerTaskId:
               !acceptChip.value || acceptChip.value === 'auto' ? null : acceptChip.value,
-            disposalPolicy: 'merge_push_deploy' as const,
-            maxRounds: 5,
             triggerMode: 'on_turn_settle' as const,
           }
         : undefined;
@@ -3376,59 +3374,45 @@ export function WorkbenchPage({
   }, [activeTask, olderTaskImportedByTaskId]);
 
   const handleLoadMoreTaskHistory = useCallback(async (): Promise<boolean> => {
-    if (!activeTask || !matchedDetail?.eventsPagination?.hasMore || !matchedDetail.eventsPagination.nextCursor) {
+    const pagination = matchedDetail?.eventsPagination;
+    if (!activeTask || !pagination?.hasMore || !pagination.nextCursor) {
       return false;
     }
     const taskId = activeTask.id;
+    const cursor = pagination.nextCursor;
     const reqSeq = ++taskHistoryReqSeqRef.current;
     setTaskLoadingMore(true);
     setTaskHistoryError(null);
     try {
-      let cursor: string | null = matchedDetail.eventsPagination.nextCursor;
-      let hasMore = Boolean(matchedDetail.eventsPagination.hasMore);
+      // One user load operation performs exactly one bounded history page request.
+      const response = await tasksApi.history(taskId, { before: cursor, limit: 80 });
+      if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+      const count = response.kind === 'events' ? response.events.length : response.messages.length;
+      const hasMore = Boolean(response.hasMore && response.nextCursor && response.nextCursor !== cursor && count);
+      const page = hasMore ? response : { ...response, hasMore: false, nextCursor: null };
+      onPrependTaskHistory?.(taskId, page);
+
       let addedAny = false;
       let sawVisible = false;
-
-      for (let hop = 0; hop < 3 && hasMore && cursor; hop++) {
-        const response = await tasksApi.history(taskId, { before: cursor, limit: 80 });
-        if (taskHistoryReqSeqRef.current !== reqSeq) return false;
-        const count = response.kind === 'events' ? response.events.length : response.messages.length;
-        hasMore = Boolean(response.hasMore && response.nextCursor && response.nextCursor !== cursor && count);
-        cursor = hasMore ? response.nextCursor : null;
-        const page = hasMore ? response : { ...response, hasMore, nextCursor: null };
-
-        if (page.kind === 'events') {
-          onPrependTaskHistory?.(taskId, page);
-          if (page.events.length > 0) {
-            addedAny = true;
-            if (batchHasVisibleItemsForMode(page.events, timelineMode)) {
-              sawVisible = true;
-            }
-          }
-        } else {
-          onPrependTaskHistory?.(taskId, page);
-          if (page.messages.length > 0) {
-            addedAny = true;
-            setOlderTaskImportedByTaskId((prev) => ({
-              ...prev,
-              [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
-            }));
-            if (batchHasVisibleItemsForMode(page.messages, timelineMode)) {
-              sawVisible = true;
-            }
-          }
+      if (page.kind === 'events') {
+        if (page.events.length > 0) {
+          addedAny = true;
+          sawVisible = batchHasVisibleItemsForMode(page.events, timelineMode);
         }
-        if (sawVisible || !hasMore || !cursor) {
-          break;
-        }
+      } else if (page.messages.length > 0) {
+        addedAny = true;
+        setOlderTaskImportedByTaskId((prev) => ({
+          ...prev,
+          [taskId]: mergePrependExternalMessages(page.messages, prev[taskId] ?? []),
+        }));
+        sawVisible = batchHasVisibleItemsForMode(page.messages, timelineMode);
       }
 
-      if (taskHistoryReqSeqRef.current !== reqSeq) return false;
       setTaskLoadedOlderByTaskId((prev) => ({
         ...prev,
         [taskId]: (prev[taskId] ?? 0) + 1,
       }));
-      return addedAny;
+      return addedAny && sawVisible;
     } catch (err) {
       if (taskHistoryReqSeqRef.current === reqSeq) {
         setTaskHistoryError(formatUiError(err, '加载更早的历史消息失败'));
@@ -3661,6 +3645,31 @@ export function WorkbenchPage({
     dismissedQuestionKeys,
   ]);
 
+  const skippedQuestionBlockIds = useMemo<readonly string[]>(() => {
+    const ids: string[] = [];
+    if (composerMode === 'task' && activeTask) {
+      const prefix = `taskq:${activeTask.id}:`;
+      for (const b of taskTimelineBlocks) {
+        if (b.type !== 'question') continue;
+        if (dismissedQuestionKeys[`${prefix}${b.callId || b.id}`]) ids.push(b.id);
+      }
+    } else if (composerMode === 'external' && selectedExternal) {
+      const prefix = `extq:${selectedExternal.id}:`;
+      for (const b of externalTimelineBlocks) {
+        if (b.type !== 'question') continue;
+        if (dismissedQuestionKeys[`${prefix}${b.callId || b.id}`]) ids.push(b.id);
+      }
+    }
+    return ids;
+  }, [
+    composerMode,
+    activeTask,
+    selectedExternal,
+    taskTimelineBlocks,
+    externalTimelineBlocks,
+    dismissedQuestionKeys,
+  ]);
+
   const handleSubmitDockedQuestion = useCallback(
     async (desc: DockedQuestionDescriptor, payload: StructuredQuestionAnswerPayload) => {
       if (desc.source === 'approval' && desc.approvalId) {
@@ -3669,10 +3678,23 @@ export function WorkbenchPage({
         return;
       }
 
-      const wireText =
+      const hasSecretAnswer = payload.answersByIndex.some(
+        (row) =>
+          row.answers.some((ans) => ans.trim().length > 0 && ans.trim() !== '••••••') &&
+          Boolean(row.isSecret || desc.questions[row.index]?.isSecret),
+      );
+      const rawWireText =
         desc.harness === 'codex'
           ? formatCodexAsyncQuestionReply(desc.callId, desc.questions, payload.answersByIndex)
           : payload.summary;
+      // Persist/broadcast only the redacted visible reply; raw secret answers travel solely
+      // through the Host wire override for Codex async question replies.
+      const wireText =
+        desc.harness === 'codex' && hasSecretAnswer
+          ? formatCodexAsyncQuestionReply(desc.callId, desc.questions, payload.answersByIndex, {
+              redactSecrets: true,
+            })
+          : rawWireText;
 
       const safePreviewAnswers = payload.answersByIndex
         .map((row) =>
@@ -3698,7 +3720,12 @@ export function WorkbenchPage({
         });
         try {
           const dispatchMode = activeTask.status === 'running' ? 'steer' : 'auto';
-          await tasksApi.sendMessage(activeTask.id, wireText, undefined, { dispatchMode });
+          await tasksApi.sendMessage(activeTask.id, wireText, undefined, {
+            dispatchMode,
+            ...(desc.harness === 'codex' && hasSecretAnswer
+              ? { wirePromptOverride: rawWireText }
+              : {}),
+          });
           showTransientNotice(
             dispatchMode === 'steer' ? '已实时插入提问回答' : '已提交提问回答',
           );
@@ -3732,7 +3759,7 @@ export function WorkbenchPage({
             resumeEffortTouchedRef.current ||
             Boolean(extPreview?.contextMeta?.detectedEffort || selectedExternal.detectedEffort);
           const confirmed = await onTakeoverExternal(extPreview?.item ?? selectedExternal, {
-            initialPrompt: wireText,
+            initialPrompt: rawWireText,
             model: shouldSendExplicitModel ? resumeModel : undefined,
             effort: shouldSendExplicitEffort ? resumeEffort : undefined,
             permissionLevel: resumePerm,
@@ -3770,7 +3797,7 @@ export function WorkbenchPage({
         return;
       }
       setDismissedQuestionKeys((prev) => ({ ...prev, [desc.key]: true }));
-      showTransientNotice('已忽略该提问（仍可在对话流中查看）');
+      showTransientNotice('已跳过该提问（对话流中显示为已跳过）');
     },
     [onDecideApproval, showTransientNotice],
   );
@@ -5252,6 +5279,7 @@ export function WorkbenchPage({
                   </Button>
                 )}
                 {activeSessionItem &&
+                  !activeSessionItem.isResident &&
                   onToggleSettleSession &&
                   (activeTask.status === 'review' ||
                     activeTask.status === 'completed' ||
@@ -5294,6 +5322,7 @@ export function WorkbenchPage({
                   </button>
                   {headerMoreOpen && (
                     <div className="v3-session-more-menu" role="menu">
+                      {activeSessionItem?.isResident && <ResidentLifecycleHint />}
                       {!(activeTask.status === 'cancelled' && !activeTask.watchdogEnabled) && (
                         <button
                           type="button"
@@ -5341,6 +5370,7 @@ export function WorkbenchPage({
                           type="button"
                           className="v3-session-more-item"
                           role="menuitem"
+                          {...lifecycleControls.pin}
                           onClick={() => {
                             setHeaderMoreOpen(false);
                             onTogglePinSession(activeSessionItem);
@@ -5384,6 +5414,7 @@ export function WorkbenchPage({
                           type="button"
                           className="v3-session-more-item"
                           role="menuitem"
+                          {...lifecycleControls.settle}
                           onClick={() => {
                             setHeaderMoreOpen(false);
                             onToggleSettleSession(activeSessionItem);
@@ -5605,6 +5636,8 @@ export function WorkbenchPage({
             {(() => {
               const activeContract = matchedDetail?.handoffOverview?.asSource?.find(
                 (c) =>
+                  c.status === 'delivery_failed' ||
+                  c.status === 'dispatching' ||
                   c.status === 'armed' ||
                   c.status === 'in_review' ||
                   c.status === 'approved' ||
@@ -5622,7 +5655,12 @@ export function WorkbenchPage({
                 ? c.sourceTitle || c.sourceTaskId
                 : c.reviewerTitle || c.reviewerTaskId;
               const statusLabel =
-                c.status === 'armed'
+                c.status === 'delivery_failed'
+                  ? `送审失败（已完成 ${c.currentRound}/${c.maxRounds} 轮）：${c.deliveryError || '验收会话未收到请求'}`
+                  : c.status === 'dispatching' ? '正在投递验收请求…'
+                  : c.status === 'approved' && c.pendingApprovalId
+                    ? '验收已通过，等待人工确认提交、合并、推送及部署'
+                    : c.status === 'armed'
                   ? `已挂载完工自动验收契约（上限 ${c.maxRounds} 轮）`
                   : c.status === 'in_review'
                     ? isReviewerView
@@ -5655,6 +5693,24 @@ export function WorkbenchPage({
                       </button>
                     )}
                   </div>
+                  {!isReviewerView && c.status === 'delivery_failed' && (
+                    <button
+                      type="button"
+                      className="v3-mini-btn"
+                      onClick={async () => {
+                        try {
+                          await tasksApi.createHandoffContract(activeTask.id, {
+                            retryContractId: c.id, reviewerTaskId: c.reviewerTaskId, triggerMode: 'immediate',
+                          });
+                          await onRefreshDetail();
+                        } catch (err) {
+                          setError(formatUiError(err, '重试送审失败'));
+                        }
+                      }}
+                    >
+                      重试送审
+                    </button>
+                  )}
                   {!isReviewerView && (c.status === 'armed' || c.status === 'in_review') && (
                     <button
                       type="button"
@@ -5807,6 +5863,7 @@ export function WorkbenchPage({
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                skippedQuestionBlockIds={skippedQuestionBlockIds}
                 onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}
@@ -5968,6 +6025,7 @@ export function WorkbenchPage({
                       </button>
                       {headerMoreOpen && (
                         <div className="v3-session-more-menu" role="menu">
+                          {activeSessionItem?.isResident && <ResidentLifecycleHint />}
                           {onRenameSession && (
                             <button
                               type="button"
@@ -5988,6 +6046,7 @@ export function WorkbenchPage({
                               type="button"
                               className="v3-session-more-item"
                               role="menuitem"
+                              {...lifecycleControls.pin}
                               onClick={() => {
                                 setHeaderMoreOpen(false);
                                 onTogglePinSession(activeSessionItem);
@@ -6031,6 +6090,7 @@ export function WorkbenchPage({
                               type="button"
                               className="v3-session-more-item"
                               role="menuitem"
+                              {...lifecycleControls.settle}
                               onClick={() => {
                                 setHeaderMoreOpen(false);
                                 onToggleSettleSession(activeSessionItem);
@@ -6236,6 +6296,7 @@ export function WorkbenchPage({
                 onRunCommandInTerminal={handleRunCommandInTerminal}
                 onJumpToBlock={handleJumpToBlock}
                 activeDockedQuestionBlockId={activeDockedQuestion?.blockId ?? null}
+                skippedQuestionBlockIds={skippedQuestionBlockIds}
                 onFocusDockedQuestion={handleFocusDockedQuestion}
                 findOpen={timelineFindOpen}
                 onFindOpenChange={setTimelineFindOpen}
@@ -7179,6 +7240,7 @@ export function WorkbenchPage({
               )}
 
               {/* 2x4 Control-Center Icon Grid */}
+              {activeSessionItem?.isResident && <ResidentLifecycleHint />}
               <div className="v5-sheet-tile-grid-4">
                 <button
                   type="button"
@@ -7230,6 +7292,7 @@ export function WorkbenchPage({
                   type="button"
                   className={`v5-cc-tile ${activeSessionItem?.pinned ? 'accent' : ''}`}
                   disabled={!activeSessionItem || !onTogglePinSession}
+                  {...lifecycleControls.pin}
                   onClick={() => {
                     setMobileSessionSheetOpen(false);
                     if (activeSessionItem && onTogglePinSession) {
@@ -7284,6 +7347,7 @@ export function WorkbenchPage({
                   type="button"
                   className="v5-cc-tile"
                   disabled={!activeSessionItem || !onToggleSettleSession}
+                  {...lifecycleControls.settle}
                   onClick={() => {
                     setMobileSessionSheetOpen(false);
                     if (activeSessionItem && onToggleSettleSession) {

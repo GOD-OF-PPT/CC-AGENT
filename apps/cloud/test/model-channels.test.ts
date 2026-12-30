@@ -9,6 +9,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import { inferChannelModelEffortLadder } from '../src/channels/service.js';
 import { executorSwitches, modelCatalogs, modelChannels, quotaStates, sessions, tasks } from '../src/db/schema.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
@@ -38,6 +39,12 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
   const syntheticHeaderSecret = ['hdr', 'SECRET', 'VAL', '7788'].join('_');
 
   const receivedProbes: ChannelProbeCommand[] = [];
+  let hostProbeHardcodedEfforts: Array<{
+    id: string;
+    displayName: string;
+    efforts: string[];
+    defaultEffort: string;
+  }> | null = null;
   const receivedStarts: Array<{
     sessionId?: string;
     harness?: string;
@@ -166,7 +173,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
           const report: ChannelProbeReportPayload = {
             ok: true,
             latencyMs: 37,
-            discoveredModels: [
+            discoveredModels: hostProbeHardcodedEfforts ?? [
               { id: 'deepseek-reasoner', displayName: 'DeepSeek Reasoner' },
               { id: 'deepseek-chat', displayName: 'DeepSeek Chat' },
             ],
@@ -539,7 +546,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 100,
+          seq: 1,
           taskId: taskRes.data.id,
           sessionId: firstSessionId,
           eventType: 'usage',
@@ -551,7 +558,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 101,
+          seq: 2,
           taskId: taskRes.data.id,
           sessionId: firstSessionId,
           eventType: 'status',
@@ -639,7 +646,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 202,
+          seq: 3,
           taskId: chASessions[0]!.taskId,
           sessionId: chASessions[0]!.id,
           eventType: 'usage',
@@ -686,7 +693,7 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     modernHostWs!.send(
       JSON.stringify(
         createWSFrame('host.event', {
-          seq: 303,
+          seq: 4,
           taskId: autoTask.data.id,
           sessionId: codexSessionId,
           eventType: 'rate_limit',
@@ -970,5 +977,109 @@ describe('Custom Model Channels E2E: Encryption, SSRF Guard, Host Probe, Handoff
     expect(persistedHub?.models.map((m) => m.id)).toEqual(
       expect.arrayContaining(['gpt-6.2-sol', 'deepseek-reasoner', 'deepseek-chat']),
     );
+  });
+
+  it('normalizes host-probed effort ladders by carrierHarness so Codex/DSH never persist illegal max/medium tiers', async () => {
+    hostProbeHardcodedEfforts = [
+      {
+        id: 'claude-opus-4-6',
+        displayName: 'Claude Opus 4.6',
+        efforts: ['low', 'medium', 'high', 'max'],
+        defaultEffort: 'high',
+      },
+      {
+        id: 'deepseek-reasoner',
+        displayName: 'DeepSeek Reasoner',
+        efforts: ['off', 'low', 'medium', 'high'],
+        defaultEffort: 'high',
+      },
+    ];
+    try {
+      // Codex carrier: host wire-only ladder has `max`, which Codex rejects -> xhigh ladder.
+      const codexCreate = await apiJson<{ id: string }>('/api/model-channels', {
+        method: 'POST',
+        body: {
+          name: 'Codex Host-Probed Channel',
+          wireProtocol: 'anthropic_messages',
+          carrierHarness: 'codex',
+          authMode: 'bearer',
+          baseUrl: 'https://codex-host-probe.example/v1',
+        },
+      });
+      expect(codexCreate.status).toBe(201);
+
+      const codexProbe = await apiJson<ChannelProbeReportPayload & { executedVia: string }>(
+        '/api/model-channels/probe',
+        {
+          method: 'POST',
+          body: {
+            channelId: codexCreate.data.id,
+            preferredHostId: modernHostId,
+            verifyInference: true,
+          },
+        },
+      );
+      expect(codexProbe.status).toBe(200);
+      expect(codexProbe.data.executedVia).toBe(`host:${modernHostId}`);
+      const codexClaude = codexProbe.data.discoveredModels.find((m) => m.id === 'claude-opus-4-6');
+      expect(codexClaude?.efforts).toEqual(
+        inferChannelModelEffortLadder('claude-opus-4-6', 'codex', 'anthropic_messages').efforts,
+      );
+      expect(codexClaude?.efforts).not.toContain('max');
+      expect(codexClaude?.efforts).toContain('xhigh');
+
+      const [codexRow] = await server.dbHandle.db
+        .select()
+        .from(modelChannels)
+        .where(eq(modelChannels.id, codexCreate.data.id));
+      const codexPersisted = codexRow!.modelsJson.find((m) => m.id === 'claude-opus-4-6');
+      expect(codexPersisted?.efforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+
+      // DSH carrier: host wire-only ladders contain `medium`/`off`, which DSH rejects -> [low, high, max].
+      const dshCreate = await apiJson<{ id: string }>('/api/model-channels', {
+        method: 'POST',
+        body: {
+          name: 'DSH Host-Probed Channel',
+          wireProtocol: 'openai_chat_completions',
+          carrierHarness: 'dsh',
+          authMode: 'bearer',
+          baseUrl: 'https://dsh-host-probe.example/v1',
+        },
+      });
+      expect(dshCreate.status).toBe(201);
+
+      const dshProbe = await apiJson<ChannelProbeReportPayload & { executedVia: string }>(
+        '/api/model-channels/probe',
+        {
+          method: 'POST',
+          body: {
+            channelId: dshCreate.data.id,
+            preferredHostId: modernHostId,
+            verifyInference: true,
+          },
+        },
+      );
+      expect(dshProbe.status).toBe(200);
+      expect(dshProbe.data.executedVia).toBe(`host:${modernHostId}`);
+      for (const id of ['claude-opus-4-6', 'deepseek-reasoner']) {
+        const probed = dshProbe.data.discoveredModels.find((m) => m.id === id);
+        expect(probed?.efforts).toEqual(
+          inferChannelModelEffortLadder(id, 'dsh', 'openai_chat_completions').efforts,
+        );
+        expect(probed?.efforts).toEqual(['low', 'high', 'max']);
+        expect(probed?.efforts).not.toContain('medium');
+      }
+
+      const [dshRow] = await server.dbHandle.db
+        .select()
+        .from(modelChannels)
+        .where(eq(modelChannels.id, dshCreate.data.id));
+      for (const id of ['claude-opus-4-6', 'deepseek-reasoner']) {
+        const persisted = dshRow!.modelsJson.find((m) => m.id === id);
+        expect(persisted?.efforts).toEqual(['low', 'high', 'max']);
+      }
+    } finally {
+      hostProbeHardcodedEfforts = null;
+    }
   });
 });

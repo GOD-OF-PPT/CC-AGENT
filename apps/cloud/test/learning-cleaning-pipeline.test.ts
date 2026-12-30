@@ -1,7 +1,21 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { and, eq, inArray } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
+import {
+  auditLogs,
+  externalSessions,
+  hostEvents,
+  learningEpisodes,
+  learningItems,
+  learningRevisions,
+  projects,
+} from '../src/db/schema.js';
+import {
+  isFullAgentsMdDocument,
+  mergeLearningFragmentIntoAgentsMd,
+} from '../src/learning/agentsMdMerge.js';
 import {
   buildPersonalAssistantWirePreamble,
   FUNCTIONAL_ARCHETYPE_BASELINES,
@@ -23,6 +37,7 @@ import {
   extractSolverCandidateLesson,
   isAutonomousL5SessionContext,
 } from '../src/learning/rsiKernel.js';
+import { LearningAndEvolutionService } from '../src/learning/service.js';
 import { startCloudServer, type RunningCloudServer } from '../src/server.js';
 
 function extractCookie(setCookieHeader: string | null, name: string): string | null {
@@ -37,6 +52,11 @@ function extractCookie(setCookieHeader: string | null, name: string): string | n
 
 describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn Engine', () => {
   it('shares one system-wakeup detector between the cleaning pipeline and live signal inspection', () => {
+    const forced = cleanDialogueTurns([
+      { role: 'user', text: '[SUBTASK_EVENT] child failed', signalTypeOverride: 'mid_turn_steer' },
+      { role: 'user', text: 'Keep the users manually entered context intact.', signalTypeOverride: 'mid_turn_steer' },
+    ]);
+    expect(forced.turns.map((t) => t.signalTypeOverride)).toEqual(['mid_turn_steer']);
     const wakeups = [
       '[云端 Wave 5 零Jest 10 分钟巡检] 请调用 wait_result(...) 核查是否报错或卡住',
       '[SUBTASK_EVENT] child t-1 failed',
@@ -133,6 +153,73 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
     ).not.toBe(
       canonicalProjectRepoKey({ id: 'prj_other', name: 'BrandNewSaaS', repoPath: '/tmp/BrandNewSaaS' }),
     );
+  });
+
+  it('only treats document-scale AGENTS.md payloads as full docs so comment/divider-led fragments merge safely', () => {
+    expect(
+      isFullAgentsMdDocument(
+        '<coding_guidelines>\n# Rules\n\n## 1. Architecture\n- keep\n</coding_guidelines>',
+      ),
+    ).toBe(true);
+    expect(isFullAgentsMdDocument('# Rules\n\n## 1. Architecture\n- keep')).toBe(true);
+    expect(isFullAgentsMdDocument('---\nname: demo\n---\n\n# Demo')).toBe(true);
+    expect(isFullAgentsMdDocument('<!-- learned note -->\n- **Rule**: single')).toBe(false);
+    expect(isFullAgentsMdDocument('---\n- **Rule**: single')).toBe(false);
+    expect(isFullAgentsMdDocument('<coding_guidelines>\n- **Rule**: unclosed')).toBe(false);
+    expect(isFullAgentsMdDocument('# Single Title\n- **Rule**: one heading only')).toBe(false);
+
+    const curated = '<coding_guidelines>\n# Rules\n\n## 1. A\n- **Existing**: keep.\n</coding_guidelines>\n';
+    const fragment = '<!-- learned note -->\n- **New Rule**: merge me.';
+    const merged = mergeLearningFragmentIntoAgentsMd(curated, fragment);
+    expect(merged.changed).toBe(true);
+    expect(merged.content).toContain('- **Existing**: keep.');
+    expect(merged.content).toContain(fragment);
+    expect(merged.content.trim().endsWith('</coding_guidelines>')).toBe(true);
+  });
+
+  it('keeps assistant attempts authoritative and never mines system/tool messages as user corrections', () => {
+    const cleaned = cleanDialogueTurns([
+      {
+        role: 'user',
+        text: '移动端 375px 弹窗排版错位报错了，请修复',
+        sessionId: 's_hist_unit_1',
+        projectName: 'CC-AGENT',
+        timestamp: '2026-12-25T01:00:00Z',
+      },
+      {
+        role: 'system',
+        text: '不对，系统内部报错提示，不应被当成用户纠偏',
+        sessionId: 's_hist_unit_1',
+      },
+      {
+        role: 'tool',
+        text: '不对，tool output failed 报错',
+        sessionId: 's_hist_unit_1',
+        toolError: true,
+      },
+      {
+        role: 'assistant',
+        text: '已定位弹窗样式并在 375px 下补全溢出兜底。',
+        sessionId: 's_hist_unit_1',
+        timestamp: '2026-12-25T01:02:00Z',
+      },
+    ]);
+    expect(cleaned.droppedNoiseCount).toBe(1);
+    const arcs = correlateInteractionArcs(cleaned.turns, { sourceKind: 'cloud_history' });
+    expect(arcs).toHaveLength(1);
+    expect(arcs[0]!.agentAttemptSummary).toContain('已定位弹窗样式');
+    expect(arcs[0]!.agentAttemptSummary).not.toContain('tool output');
+    expect(arcs[0]!.interventions.join(' ')).not.toContain('系统内部报错');
+    expect(arcs[0]!.interventions.join(' ')).not.toContain('tool output');
+
+    const noiseOnly = correlateInteractionArcs(
+      cleanDialogueTurns([
+        { role: 'system', text: '不对，系统报错请修复', sessionId: 's_hist_unit_noise' },
+        { role: 'tool', text: '不对，工具报错 failed', sessionId: 's_hist_unit_noise', toolError: true },
+      ]).turns,
+      { sourceKind: 'cloud_history' },
+    );
+    expect(noiseOnly).toHaveLength(0);
   });
 
   it('Stage 1-3 unit: strips wakeups/logs, redacts secrets, correlates multi-turn arcs + git commits, and promotes cross-project clusters', () => {
@@ -468,6 +555,8 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       permissionLevel?: string;
     }> = [];
     const writtenFiles: Array<{ scope?: string; repoPath?: string; relPath: string; content: string }> = [];
+    let hostEventSeq = 0;
+    let extraEventSeq = 100000;
 
     async function apiJson<T>(
       pathname: string,
@@ -490,6 +579,18 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         data: (text ? JSON.parse(text) : null) as T,
         setCookie: res.headers.get('set-cookie'),
       };
+    }
+
+    function learningService(requestHost = vi.fn()) {
+      return new LearningAndEvolutionService({
+        db: server.dbHandle.db,
+        hub: {
+          isHostOnline: () => true,
+          hasHostCapability: () => true,
+          requestHost,
+        } as never,
+        sessionService: { onTaskTurnSettled: vi.fn() } as never,
+      });
     }
 
     beforeAll(async () => {
@@ -559,6 +660,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
                 os: 'darwin',
                 arch: 'arm64',
                 version: '0.4.24',
+                lastSeq: 0,
                 capabilities: ['skills.catalog', 'learning.write', 'learning.write_global', 'session.steer'],
                 clis: [
                   { kind: 'codex', installed: true, credentialPresent: true },
@@ -793,7 +895,7 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       );
 
       // Verify idempotency: re-ingesting identical corpus adds 0 duplicate episodes
-      const reIngest = await apiJson<{ persistedEpisodes: number }>(
+      const reIngest = await apiJson<{ persistedEpisodes: number; updatedLearningCount: number }>(
         '/api/learnings/pipeline/ingest-corpus',
         {
           method: 'POST',
@@ -815,6 +917,11 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       );
       expect(reIngest.status).toBe(200);
       expect(reIngest.data.persistedEpisodes).toBe(0);
+      expect(reIngest.data.updatedLearningCount).toBe(0);
+      const live = learningService();
+      await expect(live.ingestLiveOperationSignal({
+        text: '[SUBTASK_EVENT] child completed', signalTypeOverride: 'mid_turn_steer',
+      })).resolves.toEqual({ captured: 0, episodeIds: [] });
 
       // 2. Start a task on a BRAND-NEW unrelated project -> Turn 1 wire prompt MUST include Personal Assistant Profile & Guardrails, while visible bubble stays clean!
       const newTask = await apiJson<{ id: string }>('/api/tasks', {
@@ -1061,6 +1168,26 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
         },
       ]);
 
+      const batchIds = Array.from({ length: 6 }, (_, i) => `ep_half_${i}`);
+      const externalId = 'ep_external';
+      const outsidePendingId = 'ep_outside_pending';
+      await server.dbHandle.db.insert(learningEpisodes).values([
+        ...[...batchIds, externalId].map((id) => ({
+          id,
+          dedupKey: id,
+          signalType: 'user_correction',
+          signalWeight: 20,
+          userExcerpt: id,
+        })),
+        {
+          id: outsidePendingId,
+          dedupKey: outsidePendingId,
+          signalType: 'user_correction',
+          signalWeight: 1,
+          userExcerpt: outsidePendingId,
+        },
+      ]);
+
       const refineAiRes = await apiJson<{
         triggered: boolean;
         reason: string;
@@ -1113,23 +1240,71 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(aiDistillStart!.prompt).toContain('(id=lrn_');
       expect(aiDistillStart!.prompt).not.toMatch(/(?:^|[\s(`])\/handoff\b/i);
 
-      // 6a-noop. Zero-Loss No-Op Protection: if the distiller session settles to idle with 0 MCP calls
-      //          (e.g., hijacked or interrupted), pending episodes MUST remain `pending` (NEVER falsely marked `skipped`)!
       const foundationTaskId = aiDistillStart!.taskId!;
       expect(foundationTaskId.startsWith('t-foundation-')).toBe(true);
-      hostWs!.send(
-        JSON.stringify(
-          createWSFrame('host.event', {
-            hostId,
-            taskId: foundationTaskId,
-            sessionId: refineAiRes.data.sessionId!,
-            seq: 5001,
-            eventType: 'status',
-            payload: { status: 'idle', turn: 'completed' },
-          }),
-        ),
+      async function callLearningTool(
+        name: string,
+        args: Record<string, unknown>,
+        sessionId: string,
+        taskId = foundationTaskId,
+      ) {
+        const res = await apiJson<{ result: { structuredContent: { updatedCount?: number } } }>(
+          '/api/mcp/host',
+          {
+            method: 'POST',
+            headers: { ...mcpHeaders, 'x-cc-task-id': taskId, 'x-cc-session-id': sessionId },
+            body: { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name, arguments: args } },
+          },
+        );
+        expect(res.status).toBe(200);
+        return res.data.result.structuredContent;
+      }
+
+      async function settleDistiller(sessionId: string, action: string) {
+        hostWs!.send(
+          JSON.stringify(
+            createWSFrame('host.event', {
+              hostId,
+              taskId: foundationTaskId,
+              sessionId,
+              seq: ++hostEventSeq,
+              eventType: 'status',
+              payload: { status: 'idle', turn: 'completed' },
+            }),
+          ),
+        );
+        return vi.waitFor(async () => {
+          const [audit] = await server.dbHandle.db
+            .select()
+            .from(auditLogs)
+            .where(and(eq(auditLogs.targetId, sessionId), eq(auditLogs.action, action)));
+          expect(audit).toBeDefined();
+          return audit!.detailJson;
+        });
+      }
+
+      // A different session on the carrier and a different task cannot credit this turn.
+      const firstSession = refineAiRes.data.sessionId!;
+      const proposal = {
+        scope: 'global',
+        kind: 'rule',
+        slug: 'verify-export-columns',
+        title: '导出前核对列名',
+        fixSummary: '核对列名与报表定义',
+        apply: false,
+      };
+      await callLearningTool('record_learning', proposal, firstSession, newTask.data.id);
+      await callLearningTool(
+        'consume_learning_episodes',
+        { action: 'mark', episodeIds: [externalId], status: 'skipped' },
+        'other-session',
       );
-      await new Promise((r) => setTimeout(r, 140));
+      const noop = await settleDistiller(firstSession, 'learning.ai_distill_noop_preserved');
+      expect(noop).toMatchObject({
+        explicitlyTriaged: 0,
+        mcpWriteCount: 0,
+        remainingPending: refineAiRes.data.candidateCount - 1,
+      });
       const pendingAfterNoOp = await apiJson<{
         items: Array<{ id: string; userExcerpt: string; status: string }>;
       }>('/api/learnings/episodes?status=pending');
@@ -1142,6 +1317,127 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(foundationAfterNoOp.data.aiRefinement.running).toBe(false);
       expect(foundationAfterNoOp.data.config.lastRefineStatus).toBe('failed');
       expect(foundationAfterNoOp.data.config.lastRefineNote ?? '').toContain('未调用');
+      expect(foundationAfterNoOp.data.config.lastRefineNote ?? '').toContain(
+        `已处理 0/${refineAiRes.data.candidateCount} 条物料，保留待炼 ${refineAiRes.data.candidateCount - 1} 条`,
+      );
+
+      const half = await apiJson<{ sessionId: string; candidateCount: number }>(
+        '/api/learnings/foundation/refine-ai',
+        { method: 'POST', body: { batchSize: 6, maxBatches: 3 } },
+      );
+      expect(half.data.candidateCount).toBe(6);
+      const mark = (episodeIds: string[], status: string) =>
+        callLearningTool(
+          'consume_learning_episodes',
+          { action: 'mark', episodeIds, status },
+          half.data.sessionId,
+        );
+      await mark(batchIds.slice(0, 2), 'distilled');
+      await mark([batchIds[2]!, batchIds[0]!], 'skipped');
+      // Out-of-batch episodes MUST be strictly ignored by an active distiller batch (strict batch scoping).
+      const outsideMark = await mark([outsidePendingId, 'missing-episode'], 'skipped');
+      expect(outsideMark.updatedCount).toBe(0);
+      expect(outsideMark.ignoredOutOfBatchCount).toBe(2);
+      const completed = await settleDistiller(half.data.sessionId, 'learning.ai_distill_completed');
+      expect(completed).toMatchObject({ explicitlyTriaged: 3, mcpWriteCount: 2, remainingPending: 3 });
+      const rows = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(inArray(learningEpisodes.id, batchIds))
+        .orderBy(learningEpisodes.id);
+      expect(rows.map((row) => row.status)).toEqual([
+        'distilled', 'distilled', 'skipped', 'pending', 'pending', 'pending',
+      ]);
+      expect(rows.slice(3).every((row) => row.distilledAt === null)).toBe(true);
+      const [outsideRow] = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(eq(learningEpisodes.id, outsidePendingId));
+      expect(outsideRow?.status).toBe('pending');
+
+      const nextSession = await vi.waitFor(async () => {
+        const res = await apiJson<{ aiRefinement: { sessionId: string | null } }>('/api/learnings/foundation');
+        expect(res.data.aiRefinement.sessionId).toBeTruthy();
+        return res.data.aiRefinement.sessionId!;
+      });
+      await callLearningTool('record_learning', proposal, nextSession);
+      const recordOnly = await settleDistiller(nextSession, 'learning.ai_distill_completed');
+      expect(recordOnly).toMatchObject({ explicitlyTriaged: 0, mcpWriteCount: 1 });
+      const stopped = await apiJson<{
+        config: { lastRefineStatus: string | null; lastRefineNote: string };
+        aiRefinement: { running: boolean };
+      }>('/api/learnings/foundation');
+      expect(stopped.data.aiRefinement.running).toBe(false);
+      expect(stopped.data.config.lastRefineStatus).toBe('completed');
+      expect(stopped.data.config.lastRefineNote).toContain(`已处理 0/${recordOnly.episodeCount} 条物料`);
+      expect(stopped.data.config.lastRefineNote).toContain(`保留待炼 ${recordOnly.episodeCount} 条`);
+
+      // 6a-fallback. Zero-tool no-op with a viable fallback executor MUST dispatch a new fallback
+      // session instead of only exercising the no-available-candidate failure tail.
+      await server.dbHandle.db
+        .delete(quotaStatesTable)
+        .where(eq(quotaStatesTable.id, 'qs_test_droid_exhausted'));
+      const retryFallback = await apiJson<{
+        triggered: boolean;
+        sessionId?: string;
+        candidateCount: number;
+        executor?: { harness: string; usedFallback: boolean; fallbackSlotIndex?: number | null };
+      }>('/api/learnings/foundation/refine-ai', {
+        method: 'POST',
+        body: { batchSize: 5, maxBatches: 1 },
+      });
+      expect(retryFallback.status).toBe(202);
+      expect(retryFallback.data.triggered).toBe(true);
+      expect(retryFallback.data.candidateCount).toBeGreaterThanOrEqual(1);
+      expect(retryFallback.data.executor?.usedFallback).toBe(true);
+      expect(retryFallback.data.executor?.fallbackSlotIndex).toBe(1);
+      expect(retryFallback.data.executor?.harness).toBe('droid');
+      const retryFirstSession = retryFallback.data.sessionId!;
+      const aiDistillPromptMarker = '[CC-AGENT SELF-EVOLUTION FOUNDATION — AI REFINEMENT (SYSTEM 1)]';
+      const promptCountBeforeRetry = sentPrompts.filter((p) => p.prompt.includes(aiDistillPromptMarker)).length;
+      const retryNoop = await settleDistiller(retryFirstSession, 'learning.ai_distill_noop_preserved');
+      expect(retryNoop).toMatchObject({
+        explicitlyTriaged: 0,
+        mcpWriteCount: 0,
+        retryCount: 1,
+        preservedPending: true,
+      });
+      expect((retryNoop as { nextExecutor?: { harness?: string } }).nextExecutor?.harness).toBe('claude');
+      const retriedSession = await vi.waitFor(
+        async () => {
+          const res = await apiJson<{ aiRefinement: { running: boolean; sessionId: string | null } }>(
+            '/api/learnings/foundation',
+          );
+          expect(res.data.aiRefinement.running).toBe(true);
+          expect(res.data.aiRefinement.sessionId).toBeTruthy();
+          expect(res.data.aiRefinement.sessionId).not.toBe(retryFirstSession);
+          return res.data.aiRefinement.sessionId!;
+        },
+        { timeout: 3000 },
+      );
+      expect(
+        sentPrompts.filter((p) => p.prompt.includes(aiDistillPromptMarker)).length,
+      ).toBe(promptCountBeforeRetry + 1);
+      expect(sentPrompts[sentPrompts.length - 1]?.harness).toBe('claude');
+      await callLearningTool(
+        'consume_learning_episodes',
+        { action: 'mark', episodeIds: [batchIds[3]!], status: 'skipped' },
+        retriedSession,
+      );
+      const retriedCompleted = await settleDistiller(retriedSession, 'learning.ai_distill_completed');
+      expect(retriedCompleted).toMatchObject({ explicitlyTriaged: 1, mcpWriteCount: 1 });
+      await server.dbHandle.db
+        .insert(quotaStatesTable)
+        .values({
+          id: 'qs_test_droid_exhausted',
+          hostId,
+          harness: 'droid',
+          modelKey: 'droid-account',
+          status: 'exhausted',
+          usedPercent: 100,
+          source: 'active_rpc',
+        })
+        .onConflictDoNothing();
 
       // 6a-cron. Cloud-persisted `auto_foundation_default` schedule: toggling autoRefineEnabled provisions it
       //          and manual trigger executes `runScheduledFoundationAutomation` & writes `automation_runs`.
@@ -1590,6 +1886,843 @@ describe('4-Stage Dialogue Cleaning, Causal Correlation & Dual-Foundation /learn
       expect(finalFound.status).toBe(200);
       expect(finalFound.data.slotBudget.turn1CoreMax).toBe(14);
       expect(finalFound.data.slotBudget.turn1CoreUsed).toBeLessThanOrEqual(14);
+
+      // Empty queue boundary: settle any scheduled in-flight distill session, then verify that
+      // when no pending (or reclaimable distilled) episodes remain, AI semantic distillation
+      // returns deterministic no_pending_episodes without dispatching.
+      const foundationBeforeEmpty = await apiJson<{
+        aiRefinement: { running: boolean; sessionId: string | null };
+      }>('/api/learnings/foundation');
+      expect(foundationBeforeEmpty.status).toBe(200);
+      if (foundationBeforeEmpty.data.aiRefinement.running && foundationBeforeEmpty.data.aiRefinement.sessionId) {
+        await settleDistiller(
+          foundationBeforeEmpty.data.aiRefinement.sessionId,
+          'learning.ai_distill_noop_preserved',
+        );
+      }
+      const allEpisodes = await apiJson<{
+        items: Array<{ id: string; status: string }>;
+      }>('/api/learnings/episodes?limit=200');
+      expect(allEpisodes.status).toBe(200);
+      const activeEpisodeIds = allEpisodes.data.items
+        .filter((ep) => ep.status === 'pending' || ep.status === 'distilled')
+        .map((ep) => ep.id);
+      if (activeEpisodeIds.length > 0) {
+        const cleared = await callLearningTool(
+          'consume_learning_episodes',
+          { action: 'mark', episodeIds: activeEpisodeIds, status: 'skipped' },
+          'empty-boundary-session',
+        );
+        expect(cleared.updatedCount).toBe(activeEpisodeIds.length);
+      }
+      const emptyRefine = await apiJson<{
+        triggered: boolean;
+        reason: string;
+        candidateCount: number;
+      }>('/api/learnings/foundation/refine-ai', { method: 'POST', body: { maxBatches: 1 } });
+      expect(emptyRefine.status).toBe(200);
+      expect(emptyRefine.data).toMatchObject({
+        triggered: false,
+        reason: 'no_pending_episodes',
+        candidateCount: 0,
+      });
+    });
+
+    it('isolates L5 revisions until review, and atomically versions changes and rollbacks', async () => {
+      const service = learningService();
+      const db = server.dbHandle.db;
+      const rule = {
+        scope: 'global' as const, kind: 'rule' as const, slug: 'atomic-review-test',
+        title: 'Audit delivery counters', contentMarkdown: 'original', fixSummary: 'preserve original',
+        declarativeCheck: { regex: 'original' }, actor: 'human', apply: true,
+        skipSemanticMerge: true, writeMode: 'metadata_only' as const,
+      };
+      const { item } = await service.recordLearning(rule);
+      await server.dbHandle.ensureSchema();
+      const revision = await service.recordLearning({
+        ...rule, actor: 'system:foundation-distill', contentMarkdown: 'changed', declarativeCheck: { regex: 'changed' },
+      });
+      expect(revision.item.id).not.toBe(item.id);
+      expect(revision.item.status).toBe('proposed');
+      const current = async () => (await db.select().from(learningItems).where(eq(learningItems.id, item.id)))[0]!;
+      expect(await current()).toMatchObject({
+        currentRevisionId: item.currentRevisionId, status: 'applied',
+        declarativeCheckJson: { regex: 'original' }, contentMarkdown: 'original',
+      });
+      const semantic = await service.recordLearning({
+        ...rule, slug: 'audit-delivery-counters-recheck', skipSemanticMerge: false, apply: false,
+        contentMarkdown: 'second proposal',
+      });
+      expect(semantic.item.status).toBe('proposed');
+      expect(semantic.item.id).not.toBe(item.id);
+      await service.applyLearning(revision.item.id, 'human');
+      await expect(service.applyLearning(semantic.item.id, 'human')).rejects.toThrow('review');
+      await expect(service.applyLearning(revision.item.id, 'human')).rejects.toThrow('pending');
+      expect(await current()).toMatchObject({ contentMarkdown: 'changed', declarativeCheckJson: { regex: 'changed' } });
+      const before = await current();
+      await server.dbHandle.executeRaw(`
+        CREATE FUNCTION fail_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected snapshot failure'; END $$;
+        CREATE TRIGGER reject_revision BEFORE INSERT ON learning_revisions
+        FOR EACH ROW WHEN (NEW.learning_item_id = '${item.id}') EXECUTE FUNCTION fail_snapshot();
+      `);
+      try {
+        await expect(service.recordLearning({ ...rule, contentMarkdown: 'uncommitted' })).rejects.toThrow();
+        await expect(service.rollbackRevision(item.id, null, 'human')).rejects.toThrow();
+        expect(await current()).toEqual(before);
+      } finally {
+        await server.dbHandle.executeRaw('DROP TRIGGER reject_revision ON learning_revisions');
+        await server.dbHandle.executeRaw('DROP FUNCTION fail_snapshot()');
+      }
+      await Promise.all(['third', 'fourth'].map((contentMarkdown) => service.recordLearning({ ...rule, contentMarkdown })));
+      const versions = await db.select().from(learningRevisions)
+        .where(eq(learningRevisions.learningItemId, item.id)).orderBy(learningRevisions.versionNo);
+      expect(versions.map((v) => v.versionNo)).toEqual([1, 2, 3, 4]);
+      expect((await current()).currentRevisionId).toBe(versions[3]!.id);
+      expect(versions[3]!.parentRevisionId).toBe(versions[2]!.id);
+      await service.rollbackRevision(item.id, versions[0]!.id, 'human');
+      expect(await current()).toMatchObject({ contentMarkdown: 'original', declarativeCheckJson: { regex: 'original' } });
+    });
+
+    it('keeps project seed content and pointer together across refresh failure and recovery', async () => {
+      const { projects } = await import('../src/db/schema.js');
+      const db = server.dbHandle.db;
+      const [project] = await db.select().from(projects).where(eq(projects.id, ccProjectId));
+      const service = learningService();
+      await service.seedFoundationalLearnings(project!);
+      const [seed] = await db.select().from(learningItems)
+        .where(and(eq(learningItems.scopeKey, ccProjectId), eq(learningItems.slug, 'pg-json-sanitization-and-hub-isolation')));
+      expect(seed?.currentRevisionId).toBeTruthy();
+      await db.update(learningItems).set({ contentMarkdown: 'prior release', sourceSessionId: null })
+        .where(eq(learningItems.id, seed!.id));
+      await server.dbHandle.executeRaw(`
+        CREATE FUNCTION fail_seed() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'seed snapshot failure'; END $$;
+        CREATE TRIGGER reject_seed BEFORE INSERT ON learning_revisions
+        FOR EACH ROW WHEN (NEW.mutation_kind = 'seed') EXECUTE FUNCTION fail_seed();
+      `);
+      const read = async () => (await db.select().from(learningItems).where(eq(learningItems.id, seed!.id)))[0]!;
+      try {
+        await expect(service.seedFoundationalLearnings(project!)).rejects.toThrow();
+        expect(await read()).toMatchObject({ currentRevisionId: seed!.currentRevisionId, contentMarkdown: 'prior release' });
+      } finally {
+        await server.dbHandle.executeRaw('DROP TRIGGER reject_seed ON learning_revisions');
+        await server.dbHandle.executeRaw('DROP FUNCTION fail_seed()');
+      }
+      await service.seedFoundationalLearnings(project!);
+      const row = await read();
+      expect(row.contentMarkdown).toEqual(seed!.contentMarkdown);
+      expect(row.currentRevisionId).not.toEqual(seed!.currentRevisionId);
+    });
+
+    it('maps only exact legacy six-role proposals when approved, with a deterministic ASCII path', async () => {
+      const { projects } = await import('../src/db/schema.js');
+      const db = server.dbHandle.db;
+      const [project] = await db.select().from(projects).where(eq(projects.id, ccProjectId));
+      const writes: string[] = [];
+      const host = vi.fn(async (_id, frame) => {
+        if (frame.type === 'git.learning.write') writes.push(frame.payload.relPath);
+        return { syncedFiles: [] };
+      });
+      const service = learningService(host);
+      const slug = 'opt-6role-审批中文条目';
+      const rule = {
+        id: 'legacy-proof', scope: 'project', scopeKey: ccProjectId, kind: 'rule', category: 'project_rule',
+        projectId: ccProjectId, hostId: project!.hostId, title: 'Review old proposal', slug,
+        status: 'proposed', contentMarkdown: '# Confirm pending changes',
+        targetPath: '.agents/rules/' + slug + '.md',
+      };
+      await db.insert(learningItems).values(rule);
+      await expect(service.applyLearning(rule.id, 'human')).rejects.toThrow();
+      expect(writes).toEqual([]);
+      await db.update(learningItems).set({
+        evidenceJson: [{ source: 'evolver_6role', runId: 'old-run' }],
+      }).where(eq(learningItems.id, rule.id));
+      const { item } = await service.applyLearning(rule.id, 'human');
+      expect(item.targetPath).toMatch(/^\.agents\/rules\/opt-6role-[a-z0-9-]+\.md$/);
+      expect(writes).toEqual([item.targetPath]);
+      const applied = await service.applyLearning(rule.id, 'human');
+      expect(applied.item.targetPath).toBe(item.targetPath);
+      expect(writes).toEqual([item.targetPath, item.targetPath]);
+    });
+
+    it('rolls back arc credit and item score when episode settlement fails, then scores once', async () => {
+      const service = learningService();
+      const db = server.dbHandle.db;
+      const def = GLOBAL_FOUNDATIONAL_LEARNINGS[0]!;
+      const [rule] = await db.select().from(learningItems).where(eq(learningItems.slug, def.slug));
+      const episode = {
+        id: 'ep-rollback-test', dedupKey: 'unit-delivery-1', signalType: 'user_correction',
+        clusterKey: def.slug, scopeHint: 'global', categoryHint: def.category,
+        signalWeight: 2, userExcerpt: 'Keep the evidence behind this instruction.',
+        arcJson: { secondaryClusters: [{ scope: 'global', category: def.category, slug: def.slug }] },
+      };
+      await db.insert(learningEpisodes).values(episode);
+      const readCount = async () => (await db.select().from(learningItems).where(eq(learningItems.id, rule!.id)))[0]!.hitCount;
+      await server.dbHandle.executeRaw(`
+        CREATE FUNCTION fail_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'injected status failure'; END $$;
+        CREATE TRIGGER refuse_completion BEFORE UPDATE ON learning_episodes
+        FOR EACH ROW WHEN (NEW.id = 'ep-rollback-test') EXECUTE FUNCTION fail_mark();
+      `);
+      const refine = () => service.distillPendingEpisodes({ limit: 200 });
+      try {
+        await expect(refine()).rejects.toThrow();
+        expect(await readCount()).toBe(rule!.hitCount);
+      } finally {
+        await server.dbHandle.executeRaw('DROP TRIGGER refuse_completion ON learning_episodes');
+        await server.dbHandle.executeRaw('DROP FUNCTION fail_mark()');
+      }
+      await Promise.all([refine(), refine()]);
+      expect(await readCount()).toBe(rule!.hitCount + 1);
+      await db.update(learningEpisodes).set({ status: 'pending' }).where(eq(learningEpisodes.id, episode.id));
+      await refine();
+      expect(await readCount()).toBe(rule!.hitCount + 1);
+    });
+
+    it('refuses ambiguous and changed AGENTS.md reads before bootstrap', async () => {
+      const project = { id: 'test-project', hostId, repoPath: '/project', name: 'Demo' };
+      const request = vi.fn();
+      const service = learningService(request);
+      const bootstrap = () => service.autoBootstrapProjectIfNeeded(project as never);
+      request.mockRejectedValueOnce(new Error('permission denied'));
+      await expect(bootstrap()).rejects.toThrow('permission denied');
+      request.mockRejectedValueOnce(new Error('read timed out'));
+      await expect(bootstrap()).rejects.toThrow('timed out');
+      request.mockResolvedValueOnce({}).mockResolvedValueOnce({ exists: false });
+      await expect(bootstrap()).rejects.toThrow();
+      request.mockResolvedValueOnce({ content: '# Manual edit' });
+      await expect(bootstrap()).resolves.toMatchObject({ action: 'preserved_existing' });
+      expect(request.mock.calls.every(([, frame]) => frame.type === 'git.worktree.read_file')).toBe(true);
+    });
+
+    it('keeps the same material across start and settlement failures, then stops on exhaustion', async () => {
+      const { hosts, selfEvolutionConfig } = await import('../src/db/schema.js');
+      const db = server.dbHandle.db;
+      const service = learningService();
+      const peer = 'w3-backup';
+      const primary = 'w3-primary';
+      const cli = [{ kind: 'codex', installed: true, credentialPresent: true }];
+      await db.insert(hosts).values([primary, peer].map((id) => ({
+        id, name: id, os: 'linux', arch: 'amd64', version: '1', tokenHash: id, clisJson: cli,
+      })));
+      const [cfg] = await db.select().from(selfEvolutionConfig);
+      const spec = { harness: 'codex' as const, model: 'gpt-5.4', effort: 'high', channelId: null };
+      await db.update(selfEvolutionConfig).set({
+        ...spec, hostId: primary, autoPoolFallbackEnabled: false, fallbackExecutorsJson: [{ ...spec, hostId: peer }],
+      });
+      const id = 'ep-start-retry';
+      await db.insert(learningEpisodes).values({
+        id, dedupKey: id, signalType: 'user_correction', signalWeight: 30, userExcerpt: 'Preserve this material',
+      });
+      const start = vi.fn().mockRejectedValueOnce(new Error('429')).mockImplementation(async (_task, _project, args) => {
+        expect(service['activeAiDistillState']?.sessionId).toBe(args.sessionId);
+        return { id: args.sessionId };
+      });
+      Object.assign(service['sessionService'], { startSessionForTask: start });
+      const dispatch = () => service.dispatchAiSemanticDistillation({ batchSize: 5, maxBatches: 1 });
+      const settle = async () => {
+        const state = service['activeAiDistillState']!;
+        const info = { hostId: state.hostId, taskId: state.taskId, sessionId: state.sessionId, status: 'failed' as const };
+        await Promise.all([service['handleAiDistillTurnSettled'](info), service['handleAiDistillTurnSettled'](info)]);
+      };
+      try {
+        const result = await dispatch();
+        expect(result.executor?.hostId).toBe(peer);
+        expect(start.mock.calls.map(([task]) => task.hostId)).toEqual([primary, peer]);
+        await settle();
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(service['activeAiDistillState']).toBeNull();
+        start.mockClear();
+        service['hub'].isHostOnline = (id) => id !== primary;
+        expect((await dispatch()).executor?.hostId).toBe(peer);
+        expect(start).toHaveBeenCalledTimes(1);
+        await settle();
+        service['hub'].isHostOnline = (id) => id !== primary && id !== peer;
+        expect(await dispatch()).toMatchObject({ triggered: false, reason: 'executor_unavailable' });
+        expect(start).toHaveBeenCalledTimes(1);
+        service['hub'].isHostOnline = () => true;
+        start.mockClear();
+        await dispatch();
+        start.mockRejectedValueOnce(new Error('503'));
+        await settle();
+        expect(start).toHaveBeenCalledTimes(2);
+        expect(service['activeAiDistillState']).toBeNull();
+        const [final] = await db.select().from(selfEvolutionConfig);
+        expect(final?.lastRefineStatus).toBe('failed');
+        expect((await db.select().from(learningEpisodes).where(eq(learningEpisodes.id, id)))[0]!.status).toBe('pending');
+      } finally {
+        await db.update(selfEvolutionConfig).set(cfg!);
+        await db.delete(learningEpisodes).where(eq(learningEpisodes.id, id));
+        await db.delete(hosts).where(inArray(hosts.id, [primary, peer]));
+      }
+    });
+
+    it('harvests equal-time transcripts across batches and retries read and ingestion gaps', async () => {
+      const db = server.dbHandle.db;
+      const version = new Date('2026-01-03T00:00:00Z');
+      const rows = Array.from({ length: 13 }, (_, i) => ({
+        id: 'ext-retry-' + i, hostId, harness: 'codex', externalId: 'w3-' + i,
+        title: 'sample', updatedAtExt: version,
+      }));
+      await db.insert(externalSessions).values(rows);
+      let failRead = true;
+      const request = vi.fn(async (_host, frame) => {
+        if (frame.payload.externalId === 'w3-0' && failRead) throw new Error('read timed out');
+        return { content: JSON.stringify({ type: 'response_item', payload: {
+          type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Always verify the report columns before export.' }],
+        } }) };
+      });
+      const service = learningService(request);
+      const ingest = vi.spyOn(service, 'ingestDialogueCorpus').mockRejectedValueOnce(new Error('ingest failed'));
+      const read = () => service['harvestIncrementalExternalTranscripts'](hostId, 'test');
+      const receipts = async () => (await db.select().from(externalSessions)
+        .where(inArray(externalSessions.id, rows.map((row) => row.id)))).filter((ep) => ep.harvestedAtExt);
+      await expect(read()).rejects.toThrow('ingest failed');
+      expect(await receipts()).toHaveLength(0);
+      ingest.mockResolvedValue({} as never);
+      await read();
+      await read();
+      expect(await receipts()).toHaveLength(12);
+      failRead = false;
+      await read();
+      expect(await receipts()).toHaveLength(13);
+    });
+
+    async function callMcpTool<T = Record<string, unknown>>(
+      name: string,
+      args: Record<string, unknown>,
+      sessionId: string,
+      taskId?: string,
+    ): Promise<T> {
+      const res = await apiJson<{ result: { structuredContent: T } }>('/api/mcp/host', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${deviceToken}`,
+          ...(taskId ? { 'x-cc-task-id': taskId } : {}),
+          'x-cc-session-id': sessionId,
+        },
+        body: { jsonrpc: '2.0', id: 70, method: 'tools/call', params: { name, arguments: args } },
+      });
+      expect(res.status).toBe(200);
+      return res.data.result.structuredContent;
+    }
+
+    const foundationCarrierTaskId = () =>
+      `t-foundation-${hostId.replace(/^hst_/, '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || 'host'}`;
+
+    async function insertPendingEpisode(id: string, weight = 20) {
+      await server.dbHandle.db.insert(learningEpisodes).values({
+        id,
+        dedupKey: id,
+        signalType: 'user_correction',
+        signalWeight: weight,
+        userExcerpt: id,
+        status: 'pending',
+      });
+    }
+
+    async function settleDistillerSessionAndWait(
+      sessionId: string,
+      taskId: string,
+      expectedAction: string,
+    ) {
+      hostWs!.send(
+        JSON.stringify(
+          createWSFrame('host.event', {
+            hostId,
+            taskId,
+            sessionId,
+            seq: ++hostEventSeq,
+            eventType: 'status',
+            payload: { status: 'idle', turn: 'completed' },
+          }),
+        ),
+      );
+      return vi.waitFor(
+        async () => {
+          const [audit] = await server.dbHandle.db
+            .select()
+            .from(auditLogs)
+            .where(and(eq(auditLogs.targetId, sessionId), eq(auditLogs.action, expectedAction)))
+            .limit(1);
+          expect(audit).toBeDefined();
+          return audit!.detailJson as Record<string, unknown>;
+        },
+        { timeout: 4000 },
+      );
+    }
+
+    it('merges comment-led AGENTS.md fragments into curated project rules and keeps CLAUDE/GEMINI sync on the merged document', async () => {
+      const [customProj] = await server.dbHandle.db
+        .select()
+        .from(projects)
+        .where(eq(projects.repoPath, '/Users/gordon/githome/custom-existing-repo'))
+        .limit(1);
+      expect(customProj).toBeTruthy();
+
+      const fragment =
+        '<!-- learned note -->\n- **Rule**: merge comment-led fragments instead of replacing AGENTS.md.';
+      const res = await apiJson<{
+        sync?: { writtenToHost: boolean; syncedFiles: string[] };
+      }>('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'project',
+          projectId: customProj!.id,
+          category: 'project_rule',
+          kind: 'rule',
+          slug: 'comment-led-agents-fragment-merge',
+          title: '注释开头规则片段不得覆盖整份 AGENTS.md',
+          fixSummary: '片段仅合并',
+          targetPath: 'AGENTS.md',
+          contentMarkdown: fragment,
+          apply: true,
+        },
+      });
+      expect(res.status).toBe(201);
+      expect(res.data.sync?.writtenToHost).toBe(true);
+      expect(res.data.sync?.syncedFiles).toEqual(['CLAUDE.md', 'GEMINI.md']);
+
+      const lastWrite = [...writtenFiles]
+        .reverse()
+        .find((w) => w.repoPath === customProj!.repoPath && w.relPath === 'AGENTS.md');
+      expect(lastWrite).toBeTruthy();
+      expect(lastWrite!.content).toContain('# Existing Custom Repo Rules');
+      expect(lastWrite!.content).toContain('Do not overwrite me.');
+      expect(lastWrite!.content).toContain(fragment);
+      expect(lastWrite!.content.length).toBeGreaterThan(fragment.length);
+    });
+
+    it('single-flights overlapping AI distill launches and reconciles an in-flight session after cloud restart', async () => {
+      const marker = '[CC-AGENT SELF-EVOLUTION FOUNDATION — AI REFINEMENT (SYSTEM 1)]';
+      await insertPendingEpisode('ep_restart_1');
+      await insertPendingEpisode('ep_restart_2');
+
+      const promptsBefore = sentPrompts.filter((p) => p.prompt.includes(marker)).length;
+      const [refA, refB] = await Promise.all([
+        apiJson<{
+          triggered: boolean;
+          reason: string;
+          sessionId?: string;
+          candidateCount: number;
+        }>('/api/learnings/foundation/refine-ai', {
+          method: 'POST',
+          body: { batchSize: 5, maxBatches: 1 },
+        }),
+        apiJson<{
+          triggered: boolean;
+          reason: string;
+          sessionId?: string;
+          candidateCount: number;
+        }>('/api/learnings/foundation/refine-ai', {
+          method: 'POST',
+          body: { batchSize: 5, maxBatches: 1 },
+        }),
+      ]);
+      expect([refA.status, refB.status].sort()).toEqual([200, 202]);
+      const dispatched = [refA.data, refB.data].find((r) => r.triggered);
+      const rejected = [refA.data, refB.data].find((r) => !r.triggered);
+      expect(dispatched).toBeTruthy();
+      expect(dispatched!.reason).toBe('dispatched');
+      expect(dispatched!.sessionId).toBeTruthy();
+      expect(rejected).toMatchObject({
+        triggered: false,
+        reason: 'already_running',
+        sessionId: dispatched!.sessionId,
+      });
+      expect(sentPrompts.filter((p) => p.prompt.includes(marker)).length).toBe(promptsBefore + 1);
+
+      // Simulate a Cloud restart: a fresh service instance has no in-memory active state, but
+      // must reconcile the live learning_distiller session from DB/audit and refuse duplicate dispatch.
+      const restarted = new LearningAndEvolutionService({
+        db: server.dbHandle.db,
+        hub: server.hub,
+        sessionService: {
+          onTaskTurnSettled: () => {},
+        } as unknown as ConstructorParameters<typeof LearningAndEvolutionService>[0]['sessionService'],
+      });
+      const restartedStatus = await restarted.getFoundationStatus();
+      expect(restartedStatus.aiRefinement.running).toBe(true);
+      expect(restartedStatus.aiRefinement.sessionId).toBe(dispatched!.sessionId);
+      const duplicateDispatch = await restarted.dispatchAiSemanticDistillation({
+        batchSize: 5,
+        maxBatches: 1,
+      });
+      expect(duplicateDispatch).toMatchObject({
+        triggered: false,
+        reason: 'already_running',
+        sessionId: dispatched!.sessionId,
+      });
+      expect(sentPrompts.filter((p) => p.prompt.includes(marker)).length).toBe(promptsBefore + 1);
+
+      const settled = await settleDistillerSessionAndWait(
+        dispatched!.sessionId!,
+        foundationCarrierTaskId(),
+        'learning.ai_distill_noop_preserved',
+      );
+      expect(settled).toMatchObject({ explicitlyTriaged: 0, mcpWriteCount: 0 });
+      await vi.waitFor(async () => {
+        const res = await apiJson<{ aiRefinement: { running: boolean } }>('/api/learnings/foundation');
+        expect(res.data.aiRefinement.running).toBe(false);
+      });
+      await server.dbHandle.db
+        .update(learningEpisodes)
+        .set({ status: 'skipped', distilledAt: new Date() })
+        .where(inArray(learningEpisodes.id, ['ep_restart_1', 'ep_restart_2']));
+    });
+
+    it('credits mcpWriteCount only to trusted Host/MCP calls, not public sourceTaskId/sourceSessionId metadata', async () => {
+      await insertPendingEpisode('ep_trusted_write_1');
+      const dispatchRes = await apiJson<{ triggered: boolean; sessionId?: string }>(
+        '/api/learnings/foundation/refine-ai',
+        { method: 'POST', body: { batchSize: 5, maxBatches: 1 } },
+      );
+      expect(dispatchRes.status).toBe(202);
+      expect(dispatchRes.data.triggered).toBe(true);
+      const sessionId = dispatchRes.data.sessionId!;
+      const carrierTaskId = foundationCarrierTaskId();
+
+      // Public HTTP learning creation may persist source ids as metadata, but cannot forge MCP credit.
+      const publicRes = await apiJson<{
+        item: { sourceTaskId: string | null; sourceSessionId: string | null };
+      }>('/api/learnings', {
+        method: 'POST',
+        body: {
+          scope: 'global',
+          category: 'defect_guardrail',
+          kind: 'rule',
+          slug: 'public-source-metadata-no-credit',
+          title: '公开来源元数据不计入洗炼写入',
+          fixSummary: '仅可信 MCP 调用计入',
+          contentMarkdown: '# Guard\n- metadata only',
+          sourceTaskId: carrierTaskId,
+          sourceSessionId: sessionId,
+          apply: false,
+        },
+      });
+      expect(publicRes.status).toBe(201);
+      expect(publicRes.data.item.sourceTaskId).toBe(carrierTaskId);
+      expect(publicRes.data.item.sourceSessionId).toBe(sessionId);
+
+      const mcpRecord = await callMcpTool<{ item: { id: string } }>(
+        'record_learning',
+        {
+          scope: 'global',
+          category: 'defect_guardrail',
+          kind: 'rule',
+          slug: 'trusted-mcp-write-credit',
+          title: '可信 MCP 写入计入洗炼进度',
+          fixSummary: '仅 Host/MCP 调用计入',
+          contentMarkdown: '# Guard\n- mcp counted',
+          apply: false,
+        },
+        sessionId!,
+        carrierTaskId,
+      );
+      expect(mcpRecord.item.id).toBeTruthy();
+
+      const completed = await settleDistillerSessionAndWait(
+        sessionId!,
+        carrierTaskId,
+        'learning.ai_distill_completed',
+      );
+      expect(completed).toMatchObject({ explicitlyTriaged: 0, mcpWriteCount: 1 });
+      await server.dbHandle.db
+        .update(learningEpisodes)
+        .set({ status: 'skipped', distilledAt: new Date() })
+        .where(eq(learningEpisodes.id, 'ep_trusted_write_1'));
+    });
+
+    it('waits for accepted in-flight same-session writes before settling distillation progress', async () => {
+      const raceService = new LearningAndEvolutionService({
+        db: server.dbHandle.db,
+        hub: server.hub,
+        sessionService: {
+          onTaskTurnSettled: () => {},
+        } as unknown as ConstructorParameters<typeof LearningAndEvolutionService>[0]['sessionService'],
+      });
+      const makeState = (sessionId: string, taskId: string, episodeIds: string[]) => ({
+        sessionId,
+        taskId,
+        hostId,
+        projectId: newProjectId,
+        episodeIds,
+        triagedEpisodeIds: new Set<string>(),
+        requestedExecutor: {
+          hostId,
+          harness: 'codex' as const,
+          channelId: null,
+          model: 'gpt-5.4',
+          effort: 'high',
+        },
+        actualExecutor: {
+          hostId,
+          hostName: null,
+          harness: 'codex' as const,
+          channelId: null,
+          channelName: null,
+          model: 'gpt-5.4',
+          effort: 'high',
+          usedFallback: false,
+          fallbackSlotIndex: 0,
+          fallbackReason: null,
+        },
+        excludedKeys: new Set<string>(),
+        retryCount: 0,
+        maxRetries: 0,
+        mcpWriteCount: 0,
+        remainingBatches: 0,
+        batchSize: 5,
+        actor: 'system:ai-distiller',
+        startedAt: new Date().toISOString(),
+        pendingWrites: new Set<Promise<void>>(),
+      });
+
+      // Consume-update returns after settlement started waiting: must still be counted.
+      const epRaceId = 'ep_race_inflight_consume';
+      await insertPendingEpisode(epRaceId);
+      const consumeState = makeState('ses_race_consume', 't-foundation-race-consume', [epRaceId]);
+      (raceService as unknown as { activeAiDistillState: unknown }).activeAiDistillState = consumeState;
+      const consumePromise = raceService.consumeLearningEpisodes({
+        action: 'mark',
+        episodeIds: [epRaceId],
+        status: 'distilled',
+        actor: 'host:race-test',
+        sourceTaskId: 't-foundation-race-consume',
+        sourceSessionId: 'ses_race_consume',
+      });
+      const settleConsumePromise = (
+        raceService as unknown as {
+          handleAiDistillTurnSettled(info: {
+            hostId: string;
+            taskId: string;
+            sessionId: string;
+            sessionRole: string;
+            status: 'idle';
+          }): Promise<void>;
+        }
+      ).handleAiDistillTurnSettled({
+        hostId,
+        taskId: 't-foundation-race-consume',
+        sessionId: 'ses_race_consume',
+        sessionRole: 'learning_distiller',
+        status: 'idle',
+      });
+      await Promise.all([consumePromise, settleConsumePromise]);
+      const [consumeAudit] = await server.dbHandle.db
+        .select()
+        .from(auditLogs)
+        .where(
+          and(
+            eq(auditLogs.targetId, 'ses_race_consume'),
+            eq(auditLogs.action, 'learning.ai_distill_completed'),
+          ),
+        )
+        .limit(1);
+      expect(consumeAudit).toBeDefined();
+      expect(consumeAudit!.detailJson).toMatchObject({
+        explicitlyTriaged: 1,
+        mcpWriteCount: 1,
+        remainingPending: 0,
+      });
+
+      // record_learning returns after settlement started waiting: must still increment mcpWriteCount.
+      const raceCarrierTaskId = foundationCarrierTaskId();
+      const recordState = makeState('ses_race_record', raceCarrierTaskId, []);
+      (raceService as unknown as { activeAiDistillState: unknown }).activeAiDistillState = recordState;
+      const recordPromise = raceService.recordLearning({
+        scope: 'global',
+        category: 'defect_guardrail',
+        kind: 'rule',
+        slug: 'race-inflight-record-credit',
+        title: '在途写入结算竞态不遗漏计数',
+        fixSummary: '结算前有界等待已受理写入',
+        contentMarkdown: '# Race\n- counted',
+        apply: false,
+        actor: 'host:race-test',
+        sourceTaskId: raceCarrierTaskId,
+        sourceSessionId: 'ses_race_record',
+      });
+      const settleRecordPromise = (
+        raceService as unknown as {
+          handleAiDistillTurnSettled(info: {
+            hostId: string;
+            taskId: string;
+            sessionId: string;
+            sessionRole: string;
+            status: 'idle';
+          }): Promise<void>;
+        }
+      ).handleAiDistillTurnSettled({
+        hostId,
+        taskId: raceCarrierTaskId,
+        sessionId: 'ses_race_record',
+        sessionRole: 'learning_distiller',
+        status: 'idle',
+      });
+      await Promise.all([recordPromise, settleRecordPromise]);
+      const [recordAudit] = await server.dbHandle.db
+        .select()
+        .from(auditLogs)
+        .where(
+          and(
+            eq(auditLogs.targetId, 'ses_race_record'),
+            eq(auditLogs.action, 'learning.ai_distill_completed'),
+          ),
+        )
+        .limit(1);
+      expect(recordAudit).toBeDefined();
+      expect(recordAudit!.detailJson).toMatchObject({
+        explicitlyTriaged: 0,
+        mcpWriteCount: 1,
+      });
+    });
+
+    it('replays historical assistant attempts, separates role mapping, and preserves attempts on arc re-import', async () => {
+      const histSessionId = `sess_hist_${Date.now()}`;
+      const histUserText =
+        '不对，移动端 375px 弹窗排版错位报错了，请修复导出弹窗样式并补全兜底';
+      const histAssistantText = '已重构导出弹窗样式，并为 375px 窄屏补充了溢出兜底与对比度修复。';
+      const baseMs = Date.now() - 60_000;
+      const histUserTs = new Date(baseMs).toISOString();
+      await server.dbHandle.db.insert(hostEvents).values([
+        {
+          id: `hev_hist_u_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'user', text: histUserText },
+          createdAt: new Date(baseMs),
+        },
+        {
+          id: `hev_hist_sys_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'system', text: '不对，系统内部报错，绝不应作为用户纠偏' },
+          createdAt: new Date(baseMs + 1000),
+        },
+        {
+          id: `hev_hist_tool_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'tool', text: '不对，tool output 报错 failed' },
+          createdAt: new Date(baseMs + 2000),
+        },
+        {
+          id: `hev_hist_a_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'assistant', delta: true, text: histAssistantText.slice(0, 12) },
+          createdAt: new Date(baseMs + 3000),
+        },
+        {
+          id: `hev_hist_a2_${histSessionId}`,
+          hostId,
+          seq: ++extraEventSeq,
+          sessionId: histSessionId,
+          taskId: null,
+          eventType: 'message',
+          payloadJson: { role: 'assistant', delta: true, text: histAssistantText.slice(12) },
+          createdAt: new Date(baseMs + 3500),
+        },
+      ]);
+
+      const runRes = await apiJson('/api/learnings/pipeline/run', {
+        method: 'POST',
+        body: { includeExternalTranscripts: false, triggerAiDistill: false },
+      });
+      expect(runRes.status).toBe(200);
+
+      const histRows = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(
+          and(
+            eq(learningEpisodes.sessionId, histSessionId),
+            eq(learningEpisodes.sourceKind, 'cloud_history'),
+          ),
+        );
+      expect(histRows.length).toBeGreaterThanOrEqual(1);
+      const histEp = histRows[0]!;
+      const histArc = histEp.arcJson as Record<string, unknown>;
+      expect(String(histArc.agentAttemptSummary ?? '')).toContain('已重构导出弹窗样式');
+      expect(String(histArc.agentAttemptSummary ?? '')).not.toContain('tool output');
+      expect(histEp.userExcerpt).not.toContain('系统内部报错');
+      expect(histEp.userExcerpt).not.toContain('tool output');
+      expect(
+        (Array.isArray(histArc.interventions) ? histArc.interventions : []).join(' '),
+      ).not.toContain('系统内部报错');
+      expect(
+        (Array.isArray(histArc.interventions) ? histArc.interventions : []).join(' '),
+      ).not.toContain('tool output');
+      const cloudHistoryRows = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(eq(learningEpisodes.sourceKind, 'cloud_history'));
+      expect(
+        cloudHistoryRows.some(
+          (row) =>
+            row.userExcerpt.includes('系统内部报错') || row.userExcerpt.includes('tool output'),
+        ),
+      ).toBe(false);
+
+      // Re-importing the same arc without an assistant reply must not blank the stored attempt summary.
+      const reimport = await apiJson<{ persistedEpisodes: number }>(
+        '/api/learnings/pipeline/ingest-corpus',
+        {
+          method: 'POST',
+          body: {
+            sourceKind: 'cloud_history',
+            projectId: newProjectId,
+            projectName: 'MyBrandNewSaaS',
+            syncGlobalSkills: false,
+            turns: [
+              {
+                role: 'user',
+                text: histUserText,
+                sessionId: histSessionId,
+                timestamp: histUserTs,
+              },
+            ],
+          },
+        },
+      );
+      expect(reimport.status).toBe(200);
+      const [histEpAfter] = await server.dbHandle.db
+        .select()
+        .from(learningEpisodes)
+        .where(
+          and(
+            eq(learningEpisodes.sessionId, histSessionId),
+            eq(learningEpisodes.sourceKind, 'cloud_history'),
+          ),
+        )
+        .limit(1);
+      expect(histEpAfter).toBeTruthy();
+      expect(
+        String((histEpAfter!.arcJson as Record<string, unknown>).agentAttemptSummary ?? ''),
+      ).toContain('已重构导出弹窗样式');
+      await server.dbHandle.db
+        .update(learningEpisodes)
+        .set({ status: 'skipped', distilledAt: new Date() })
+        .where(
+          and(
+            eq(learningEpisodes.sessionId, histSessionId),
+            eq(learningEpisodes.sourceKind, 'cloud_history'),
+          ),
+        );
     });
   });
 });

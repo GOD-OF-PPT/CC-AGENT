@@ -62,6 +62,7 @@ import {
   ErrorRecoveryCard,
   ProposedPlanCard,
   QuestionCard,
+  safeQuestionReceipt,
   TodoCard,
   TurnRollupCard,
   type ErrorQuickFallbackOption,
@@ -74,6 +75,8 @@ import {
   extractMarkdownQuestions,
   extractQuestionsFromApproval,
   extractStructuredTool,
+  inheritQuestionSensitivity,
+  maskQuestionAnswer,
   parseCodexQuestionReplyDisplay,
   type InteractiveQuestionItem,
 } from './timeline/structuredTools';
@@ -464,6 +467,45 @@ export function buildTimelineBlocks(params: {
   showHistoryDivider?: boolean;
 }): TimelineBlock[] {
   const raw: RawTimelineEntry[] = [];
+
+  function displayQuestionReply(text: string, indexByCallId: Map<string, number>): string {
+    const reply = parseCodexQuestionReplyDisplay(text);
+    if (!reply) return text;
+
+    // Apply the same mask to the receipt and user message, including imported history.
+    const answers = reply.answers.map((answer) => {
+      const callId = extractAsyncCallIdFromQuestionItemId(answer.questionItemId);
+      const targetIndex = callId ? indexByCallId.get(callId) : undefined;
+      let target = targetIndex !== undefined ? raw[targetIndex] : undefined;
+      if (target?.type !== 'question') {
+        let byLabel: RawTimelineEntry | undefined;
+        for (let i = raw.length - 1; i >= 0; i--) {
+          const entry = raw[i];
+          if (entry?.type !== 'question') continue;
+          if ((callId && entry.callId === callId) ||
+              (answer.questionItemId && entry.questions.some((q) => q.id === answer.questionItemId))) {
+            target = entry;
+            break;
+          }
+          if (!byLabel && answer.question && entry.questions.some((q) => q.question === answer.question)) {
+            byLabel = entry;
+          }
+        }
+        target ??= byLabel;
+      }
+      if (target?.type !== 'question') return answer;
+      const safe = maskQuestionAnswer(target.questions, answer);
+      const merged = target.resolvedAnswers ?? [];
+      const duplicate = merged.some((item) => safe.questionItemId
+        ? item.questionItemId === safe.questionItemId
+        : item.question === safe.question && item.answer === safe.answer);
+      if (!duplicate) target.resolvedAnswers = [...merged, safe];
+      return safe;
+    });
+    return answers.length === 1
+      ? `已回答提问：${answers[0]!.answer}`
+      : `已回答提问：\n${answers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
+  }
   const exactUsageTokensByUserId = new Map<string, number>();
   const streamDecodeByUserId = new Map<string, { decodeTokens: number; decodeMs: number }>();
   const sessionById = new Map((params.sessions ?? []).map((s) => [s.id, s]));
@@ -534,17 +576,16 @@ export function buildTimelineBlocks(params: {
             callId && extStructuredIndexByCallId.has(callId)
               ? raw[extStructuredIndexByCallId.get(callId)!]
               : undefined;
-          const prevAnswers = prevEntry?.type === 'question' ? prevEntry.resolvedAnswers : undefined;
+          const previous = prevEntry?.type === 'question' ? prevEntry : undefined;
+          const questions = inheritQuestionSensitivity(structuredExt.questions, previous?.questions);
+          const answers = structuredExt.resolvedAnswers ?? previous?.resolvedAnswers;
           const nextEntry: RawTimelineEntry = {
             type: 'question',
             id: `${prefix}-q-${stableKey}`,
             callId,
-            questions: structuredExt.questions,
+            questions,
             questionDelivery: structuredExt.questionDelivery,
-            resolvedAnswers:
-              structuredExt.resolvedAnswers && structuredExt.resolvedAnswers.length > 0
-                ? structuredExt.resolvedAnswers
-                : prevAnswers,
+            resolvedAnswers: answers?.map((answer) => maskQuestionAnswer(questions, answer)),
             source: 'native',
             timestamp: m.timestamp,
           };
@@ -657,68 +698,7 @@ export function buildTimelineBlocks(params: {
       const delegated = extractClientCodexDelegation(m.text);
       let finalText = delegated ? delegated.formatted : m.text;
       if (m.role === 'user' && finalText) {
-        const parsedReply = parseCodexQuestionReplyDisplay(finalText);
-        if (parsedReply) {
-          const maskedAnswers: ToolQuestionAnswerItem[] = parsedReply.answers.map((a) => ({ ...a }));
-          const applyToQuestionEntry = (entry: Extract<RawTimelineEntry, { type: 'question' }>, subset: ToolQuestionAnswerItem[]) => {
-            const normalized = subset.map((ans) => {
-              const matchedQ = entry.questions.find(
-                (q) =>
-                  (ans.questionItemId && q.id === ans.questionItemId) ||
-                  (ans.question && q.question === ans.question),
-              );
-              if (matchedQ?.isSecret) {
-                ans.answer = '••••••';
-                ans.isSecret = true;
-              }
-              return { ...ans };
-            });
-            const merged = [...(entry.resolvedAnswers ?? [])];
-            for (const item of normalized) {
-              if (
-                !merged.some(
-                  (x) =>
-                    (item.questionItemId && x.questionItemId === item.questionItemId) ||
-                    (item.question && x.question === item.question && x.answer === item.answer),
-                )
-              ) {
-                merged.push(item);
-              }
-            }
-            entry.resolvedAnswers = merged;
-          };
-          let matchedAny = false;
-          for (const cid of parsedReply.callIds) {
-            const qIdx = extStructuredIndexByCallId.get(cid);
-            const target = qIdx !== undefined ? raw[qIdx] : undefined;
-            if (target?.type === 'question') {
-              const sub = maskedAnswers.filter(
-                (a) => !a.questionItemId || extractAsyncCallIdFromQuestionItemId(a.questionItemId) === cid,
-              );
-              applyToQuestionEntry(target, sub.length > 0 ? sub : maskedAnswers);
-              matchedAny = true;
-            }
-          }
-          if (!matchedAny) {
-            for (let ri = raw.length - 1; ri >= 0; ri--) {
-              const cand = raw[ri];
-              if (cand?.type !== 'question') continue;
-              if (cand.resolvedAnswers && cand.resolvedAnswers.length > 0) continue;
-              if (
-                maskedAnswers.some(
-                  (a) => a.question && cand.questions.some((q) => q.question === a.question),
-                )
-              ) {
-                applyToQuestionEntry(cand, maskedAnswers);
-                break;
-              }
-            }
-          }
-          finalText =
-            maskedAnswers.length === 1
-              ? `已回答提问：${maskedAnswers[0]!.answer}`
-              : `已回答提问：\n${maskedAnswers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
-        }
+        finalText = displayQuestionReply(finalText, extStructuredIndexByCallId);
       }
       if (m.role === 'user' && finalText) {
         const legacyHandoff = parseLegacySyntheticHandoffUserText(finalText);
@@ -778,72 +758,7 @@ export function buildTimelineBlocks(params: {
         }
         let text = String(p.text ?? '');
         if (role === 'user' && text) {
-          const parsedReply = parseCodexQuestionReplyDisplay(text);
-          if (parsedReply) {
-            const maskedAnswers: ToolQuestionAnswerItem[] = parsedReply.answers.map((a) => ({ ...a }));
-            const applyToQuestionEntry = (
-              entry: Extract<RawTimelineEntry, { type: 'question' }>,
-              subset: ToolQuestionAnswerItem[],
-            ) => {
-              const normalized = subset.map((ans) => {
-                const matchedQ = entry.questions.find(
-                  (q) =>
-                    (ans.questionItemId && q.id === ans.questionItemId) ||
-                    (ans.question && q.question === ans.question),
-                );
-                if (matchedQ?.isSecret) {
-                  ans.answer = '••••••';
-                  ans.isSecret = true;
-                }
-                return { ...ans };
-              });
-              const merged = [...(entry.resolvedAnswers ?? [])];
-              for (const item of normalized) {
-                if (
-                  !merged.some(
-                    (x) =>
-                      (item.questionItemId && x.questionItemId === item.questionItemId) ||
-                      (item.question && x.question === item.question && x.answer === item.answer),
-                  )
-                ) {
-                  merged.push(item);
-                }
-              }
-              entry.resolvedAnswers = merged;
-            };
-            let matchedAny = false;
-            for (const cid of parsedReply.callIds) {
-              const qIdx = structuredIndexByCallId.get(cid);
-              const target = qIdx !== undefined ? raw[qIdx] : undefined;
-              if (target?.type === 'question') {
-                const sub = maskedAnswers.filter(
-                  (a) => !a.questionItemId || extractAsyncCallIdFromQuestionItemId(a.questionItemId) === cid,
-                );
-                applyToQuestionEntry(target, sub.length > 0 ? sub : maskedAnswers);
-                matchedAny = true;
-              }
-            }
-            if (!matchedAny) {
-              for (let ri = raw.length - 1; ri >= 0; ri--) {
-                const cand = raw[ri];
-                if (cand?.type !== 'question') continue;
-                if (cand.resolvedAnswers && cand.resolvedAnswers.length > 0) continue;
-                const callIdMatch =
-                  Boolean(cand.callId) && parsedReply.callIds.includes(cand.callId!);
-                const textMatch = maskedAnswers.some(
-                  (a) => a.question && cand.questions.some((q) => q.question === a.question),
-                );
-                if (callIdMatch || textMatch) {
-                  applyToQuestionEntry(cand, maskedAnswers);
-                  break;
-                }
-              }
-            }
-            text =
-              maskedAnswers.length === 1
-                ? `已回答提问：${maskedAnswers[0]!.answer}`
-                : `已回答提问：\n${maskedAnswers.map((a, i) => `${i + 1}. ${a.answer}`).join('\n')}`;
-          }
+          text = displayQuestionReply(text, structuredIndexByCallId);
         }
         if (role === 'user' && text) {
           const legacyHandoff = parseLegacySyntheticHandoffUserText(text);
@@ -994,17 +909,16 @@ export function buildTimelineBlocks(params: {
             norm.callId && structuredIndexByCallId.has(norm.callId)
               ? raw[structuredIndexByCallId.get(norm.callId)!]
               : undefined;
-          const prevAnswers = prevEntry?.type === 'question' ? prevEntry.resolvedAnswers : undefined;
+          const previous = prevEntry?.type === 'question' ? prevEntry : undefined;
+          const questions = inheritQuestionSensitivity(structured.questions, previous?.questions);
+          const answers = structured.resolvedAnswers ?? previous?.resolvedAnswers;
           const nextEntry: RawTimelineEntry = {
             type: 'question',
             id: `q-${ev.id}`,
             callId: norm.callId,
-            questions: structured.questions,
+            questions,
             questionDelivery: structured.questionDelivery,
-            resolvedAnswers:
-              structured.resolvedAnswers && structured.resolvedAnswers.length > 0
-                ? structured.resolvedAnswers
-                : prevAnswers,
+            resolvedAnswers: answers?.map((answer) => maskQuestionAnswer(questions, answer)),
             source: 'native',
             timestamp: ev.createdAt,
           };
@@ -1254,9 +1168,15 @@ export function buildTimelineBlocks(params: {
   if (Array.isArray(params.approvals)) {
     for (const ap of params.approvals) {
       const ts = Date.parse(ap.requestedAt);
+      const questions = ap.decisionNote && ap.status === 'allowed'
+        ? extractQuestionsFromApproval(ap.rawInputJson)
+        : null;
+      const approval = questions
+        ? { ...ap, decisionNote: safeQuestionReceipt(ap.decisionNote, questions) }
+        : ap;
       auxEntries.push({
         ts: Number.isFinite(ts) ? ts : Number.MAX_SAFE_INTEGER,
-        entry: { type: 'approval', id: `ap-${ap.id}`, approval: ap, timestamp: ap.requestedAt },
+        entry: { type: 'approval', id: `ap-${ap.id}`, approval, timestamp: ap.requestedAt },
       });
     }
   }
@@ -2948,6 +2868,8 @@ export interface ConversationTimelineProps {
   onRunCommandInTerminal?: (command: string) => void;
   onJumpToBlock?: (blockId: string) => void;
   activeDockedQuestionBlockId?: string | null;
+  /** Question blocks the user explicitly skipped from the docked tray; rendered as skipped receipts. */
+  skippedQuestionBlockIds?: readonly string[];
   onFocusDockedQuestion?: () => void;
   findOpen?: boolean;
   onFindOpenChange?: (open: boolean) => void;
@@ -3090,6 +3012,7 @@ export function ConversationTimeline({
   onRunCommandInTerminal,
   onJumpToBlock,
   activeDockedQuestionBlockId = null,
+  skippedQuestionBlockIds = [],
   onFocusDockedQuestion,
   findOpen: controlledFindOpen,
   onFindOpenChange,
@@ -3111,6 +3034,7 @@ export function ConversationTimeline({
   const scrollRef = externalScrollRef ?? internalScrollRef;
   const innerRef = useRef<HTMLDivElement | null>(null);
   const suspendFollowRef = useRef(false);
+  const releaseFollowRafRef = useRef<number | null>(null);
   const loadLockRef = useRef<object | null>(null);
   const lastLoadDoneAtRef = useRef(0);
   const hasSettledThreadRef = useRef(false);
@@ -3134,6 +3058,10 @@ export function ConversationTimeline({
   );
   const visibleBlocksRef = useRef(visibleBlocks);
   visibleBlocksRef.current = visibleBlocks;
+  const skippedQuestionBlockIdSet = useMemo(
+    () => new Set(skippedQuestionBlockIds),
+    [skippedQuestionBlockIds],
+  );
 
   const firstBlockId = visibleBlocks[0]?.id ?? null;
   const lastBlock = visibleBlocks[visibleBlocks.length - 1];
@@ -3195,6 +3123,10 @@ export function ConversationTimeline({
     if (jumpMissTimerRef.current !== null) window.clearTimeout(jumpMissTimerRef.current);
     hasSettledThreadRef.current = false;
     prependSnapshotRef.current = null;
+    if (releaseFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(releaseFollowRafRef.current);
+      releaseFollowRafRef.current = null;
+    }
     suspendFollowRef.current = false;
     loadLockRef.current = null;
     lastLoadDoneAtRef.current = 0;
@@ -3203,6 +3135,16 @@ export function ConversationTimeline({
       prependSnapshotRef.current = null;
     };
   }, [threadKey]);
+
+  useEffect(
+    () => () => {
+      if (releaseFollowRafRef.current !== null) {
+        window.cancelAnimationFrame(releaseFollowRafRef.current);
+        releaseFollowRafRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (loading || hasSettledThreadRef.current) return;
@@ -3280,11 +3222,16 @@ export function ConversationTimeline({
     if (!snap) return;
     if (snap.threadKey !== threadKey) {
       prependSnapshotRef.current = null;
+      if (releaseFollowRafRef.current !== null) {
+        window.cancelAnimationFrame(releaseFollowRafRef.current);
+        releaseFollowRafRef.current = null;
+      }
       suspendFollowRef.current = false;
       return;
     }
     const curFirstId = visibleBlocks[0]?.id ?? null;
-    // A live tail arrival is not a page prepend. Keep the request's anchor until the head changes.
+    // A live tail arrival is not a page prepend. Keep the request's anchor until the head changes
+    // (or until an in-flight middle-gap fill finishes).
     if (curFirstId === snap.prevFirstBlockId && (!snap.gapKey || loadingMoreHistory)) {
       if (loadingMoreHistory && scrollRef.current) {
         restoreReadingAnchor(scrollRef.current, snap.anchor);
@@ -3301,10 +3248,15 @@ export function ConversationTimeline({
         }
       }
     }
-    const frame = window.requestAnimationFrame(() => {
+    // Keep the release RAF outside React's effect cleanup: a streaming commit in the same frame
+    // re-runs this effect with snapshot already cleared and must not cancel the follow release.
+    if (releaseFollowRafRef.current !== null) {
+      window.cancelAnimationFrame(releaseFollowRafRef.current);
+    }
+    releaseFollowRafRef.current = window.requestAnimationFrame(() => {
+      releaseFollowRafRef.current = null;
       if (!prependSnapshotRef.current) suspendFollowRef.current = false;
     });
-    return () => window.cancelAnimationFrame(frame);
   }, [visibleBlocks, threadKey, scrollRef, loadingMoreHistory]);
 
   // Trigger older history loading when user scrolls near top, or wheels/pulls up while already at top
@@ -3506,12 +3458,13 @@ export function ConversationTimeline({
       const b = visibleBlocks[i]!;
       if (b.type === 'message' && b.role === 'user') return null;
       if (b.type === 'question') {
+        if (skippedQuestionBlockIdSet.has(b.id)) continue;
         if (b.resolvedAnswers && b.resolvedAnswers.length > 0) return null;
         return b.id;
       }
     }
     return null;
-  }, [visibleBlocks, onSendDirect]);
+  }, [visibleBlocks, onSendDirect, skippedQuestionBlockIdSet]);
 
   const scrollBlockToTop = useCallback(
     (blockId: string) => {
@@ -3882,7 +3835,8 @@ export function ConversationTimeline({
               }
 
               if (block.type === 'question') {
-                const isDocked = block.id === activeDockedQuestionBlockId;
+                const isSkipped = skippedQuestionBlockIdSet.has(block.id);
+                const isDocked = !isSkipped && block.id === activeDockedQuestionBlockId;
                 if (isDocked) {
                   const previewLabel = (
                     block.questions[0]?.header ||
@@ -3909,19 +3863,22 @@ export function ConversationTimeline({
                     </div>
                   );
                 }
-                const isActiveQuestion = block.id === interactiveQuestionBlockId;
+                const isActiveQuestion = !isSkipped && block.id === interactiveQuestionBlockId;
                 return (
                   <div data-block-id={block.id}>
                     <QuestionCard
                       questions={block.questions}
                       interactive={isActiveQuestion}
                       resolvedStatus={
-                        isActiveQuestion
-                          ? 'pending'
-                          : block.resolvedAnswers && block.resolvedAnswers.length > 0
-                            ? 'allowed'
-                            : 'expired'
+                        isSkipped
+                          ? 'denied'
+                          : isActiveQuestion
+                            ? 'pending'
+                            : block.resolvedAnswers && block.resolvedAnswers.length > 0
+                              ? 'allowed'
+                              : 'expired'
                       }
+                      resolvedNote={isSkipped ? '用户跳过提问' : undefined}
                       resolvedAnswers={block.resolvedAnswers}
                       disabledReason={
                         isRunning && isActiveQuestion && block.questionDelivery !== 'async'

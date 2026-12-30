@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { hasActiveConfirmArm, useConfirmArm } from '../../../components/ui/ConfirmArm';
-import { Button } from '../../../components/ui/primitives';
+import { Banner, Button } from '../../../components/ui/primitives';
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -261,7 +261,17 @@ export function GoalHudPanel({
 
   if (!isVisible) return null;
 
-  const statusMeta = taskGoal ? STATUS_META[taskGoal.status] : null;
+  const verificationConfigured = Boolean(taskGoal?.verifyCommand?.trim());
+  const verificationRunning = taskGoal?.status === 'verifying';
+  const unverifiedCompletion = verificationConfigured && taskGoal?.status === 'completed' &&
+    (taskGoal.lastVerifyOk !== true || taskGoal.history.at(-1)?.verifyExitCode !== 0);
+  const statusMeta = taskGoal ? STATUS_META[unverifiedCompletion ? 'blocked' : taskGoal.status] : null;
+  const showVerifyResult = verificationConfigured && !verificationRunning && !unverifiedCompletion;
+  const lastVerifyOk = showVerifyResult ? taskGoal?.lastVerifyOk : null;
+  const verifyOutput = showVerifyResult ? taskGoal?.lastVerifyOutput : null;
+  const goalReason = unverifiedCompletion
+    ? '当前目标缺少通过的验证结果，请重试验证'
+    : taskGoal?.lastDecisionReason || taskGoal?.objective;
 
   async function runTaskAction(payload: GoalActionPayload): Promise<boolean> {
     if (!onGoalAction) return false;
@@ -421,20 +431,20 @@ export function GoalHudPanel({
               <span className="v3-goal-hud-metric mono">
                 验收 {progress.passed}/{progress.total}
               </span>
-              {taskGoal.verifyCommand && (
+              {verificationConfigured && (
                 <span
                   className={`v3-goal-hud-verify-chip mono ${
-                    taskGoal.lastVerifyOk === true
+                    lastVerifyOk === true
                       ? 'ok'
-                      : taskGoal.lastVerifyOk === false
+                      : lastVerifyOk === false
                         ? 'fail'
                         : ''
                   }`}
                   title={`硬验证门禁：${taskGoal.verifyCommand}`}
                 >
-                  {taskGoal.lastVerifyOk === true
+                  {lastVerifyOk === true
                     ? '✓ '
-                    : taskGoal.lastVerifyOk === false
+                    : lastVerifyOk === false
                       ? '✕ '
                       : '⌘ '}
                   {taskGoal.verifyCommand}
@@ -442,9 +452,9 @@ export function GoalHudPanel({
               )}
               <span
                 className="v3-goal-hud-reason"
-                title={taskGoal.lastDecisionReason || taskGoal.objective}
+                title={goalReason}
               >
-                {taskGoal.lastDecisionReason || taskGoal.objective}
+                {goalReason}
               </span>
             </>
           ) : (
@@ -479,14 +489,14 @@ export function GoalHudPanel({
                   <PlayIcon size={11} /> 继续推进
                 </button>
               )}
-              {taskGoal.verifyCommand && taskGoal.status !== 'verifying' && (
+              {verificationConfigured && !verificationRunning && (
                 <button
                   type="button"
                   className="cc-mini-btn"
                   disabled={controlsDisabled}
                   onClick={() => void runTaskAction({ action: 'verify_now' })}
                 >
-                  立即验证
+                  {lastVerifyOk === false || unverifiedCompletion ? '重试验证' : '立即验证'}
                 </button>
               )}
               <button
@@ -572,6 +582,9 @@ export function GoalHudPanel({
           className="v3-goal-hud-drawer"
           data-escape-trap="true"
         >
+          {goalReason && (lastVerifyOk === false || unverifiedCompletion) && (
+            <Banner tone="amber">{goalReason}</Banner>
+          )}
           <div className="v3-goal-hud-field">
             <label className="v3-goal-hud-label">目标总纲（留空时自动以发送的首条指令作为目标）</label>
             <textarea
@@ -735,7 +748,7 @@ export function GoalHudPanel({
             </div>
           </div>
 
-          {taskGoal?.lastVerifyOutput && (
+          {verifyOutput && (
             <div className="v3-goal-verify-log-wrap">
               <button
                 type="button"
@@ -745,7 +758,7 @@ export function GoalHudPanel({
                 {showVerifyLog ? '收起验证输出' : '查看最近验证命令输出'}
               </button>
               {showVerifyLog && (
-                <pre className="v3-goal-verify-log mono">{taskGoal.lastVerifyOutput}</pre>
+                <pre className="v3-goal-verify-log mono">{verifyOutput}</pre>
               )}
             </div>
           )}

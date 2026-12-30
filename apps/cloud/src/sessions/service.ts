@@ -31,11 +31,13 @@ import {
   type WorktreeFileMatch,
   type WriteHandoffCommand,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, gt, gte, inArray, isNull, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, notExists, sql } from 'drizzle-orm';
+import { expirePendingCliApprovals, settleWaitingApprovalTask } from '../approvals/routes.js';
 import { recordAudit } from '../audit/service.js';
 import type { ModelChannelService } from '../channels/service.js';
 import {
   buildTaskProgressLedger,
+  type LedgerStopCause,
   isExhaustedRateLimitEventPayload,
   LEDGER_FILE_PATH,
   LEDGER_REL_PATH,
@@ -468,13 +470,7 @@ export function isSystemWakeupQueueRow(row: { prompt: string; metaJson?: unknown
       ((row.metaJson as Record<string, unknown>).crossSession ||
         (row.metaJson as Record<string, unknown>).systemEvent === true),
   );
-  if (hasSystemMeta) return true;
-  const p = row.prompt.trimStart();
-  return (
-    p.startsWith('[SUBTASK_EVENT]') ||
-    p.startsWith('[CROSS_SESSION') ||
-    p.startsWith('[ACCEPTANCE_')
-  );
+  return hasSystemMeta;
 }
 
 type QueueItemContent = { prompt: string; chips: ComposerChipPayload[] };
@@ -507,6 +503,7 @@ export interface TaskTurnSettledInfo {
   sessionId?: string;
   sessionRole?: string | null;
   status: 'idle' | 'failed';
+  stopCause?: LedgerStopCause;
 }
 
 export type TaskTurnSettledListener = (info: TaskTurnSettledInfo) => Promise<void> | void;
@@ -585,6 +582,13 @@ export function isCodexResumeOrForkTimeoutError(errMsg: string): boolean {
 
 export { isExhaustedRateLimitEventPayload };
 
+export class SessionHandoffAbortedError extends Error {
+  constructor(reason = 'SESSION_HANDOFF_ABORTED') {
+    super(reason);
+    this.name = 'SessionHandoffAbortedError';
+  }
+}
+
 export class SessionService {
   private readonly db: AppDb;
   private readonly hub: HostHub;
@@ -641,13 +645,16 @@ export class SessionService {
     this.hub.onHostOnline((hostId, meta) => {
       this.cancelOfflineHostReconcile(hostId);
       const processRestarted = Boolean(meta?.processRestarted);
+      const restartBoundary = new Date();
       void (async () => {
         await this.reconcileZombieTasks(hostId, {
           hostProcessRestarted: processRestarted,
+          restartBoundary,
         });
         if (!processRestarted) {
           await this.reconcileLiveHostSessions(hostId);
         }
+        await this.resumeHostWakeups(hostId);
       })().catch(() => {});
     });
     this.hub.onHostOffline((hostId, meta) => {
@@ -759,10 +766,14 @@ export class SessionService {
         .catch(() => {});
     }
 
-    await this.db
+    const now = new Date();
+    const released = await this.db
       .update(sessions)
-      .set({ status: 'released', endedAt: new Date() })
-      .where(and(eq(sessions.id, sessionId), eq(sessions.status, 'idle'), isNull(sessions.endedAt)));
+      .set({ status: 'released', endedAt: now })
+      .where(and(eq(sessions.id, sessionId), eq(sessions.status, 'idle'), isNull(sessions.endedAt)))
+      .returning({ id: sessions.id });
+    if (!released.length) return;
+    await this.expireReleasedSessionApprovals(taskId, sessionId, now);
 
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
@@ -872,6 +883,9 @@ export class SessionService {
       .set({ status: 'released', endedAt: now })
       .where(eq(sessions.id, sessionId));
 
+    await expirePendingCliApprovals(
+      this.db, this.hub, { taskId, sessionId }, '已失效（宿主机会话已释放）', now,
+    );
     await this.recordSessionWatermark(taskId, sessionId).catch(() => {});
 
     if (!isSideChannelSessionRole(sessionRole)) {
@@ -886,7 +900,8 @@ export class SessionService {
           currentTask &&
           currentTask.status !== 'plan_review' &&
           currentTask.status !== 'completed' &&
-          currentTask.status !== 'cancelled'
+          currentTask.status !== 'cancelled' &&
+          !(await this.hasPendingBlockingApproval(taskId))
         ) {
           await this.db
             .update(tasks)
@@ -1030,7 +1045,7 @@ export class SessionService {
    * 1. Closes and stamps endedAt on unended failed/interrupted/completed/released ghost sessions.
    * 2. Closes and releases unended idle Antigravity/Droid ACP sessions.
    * 3. Deduplicates tasks that accidentally accumulated >1 running/starting primary session.
-   * 4. Repairs tasks stuck at status='review'/'failed' that still have a surviving running primary session.
+   * 4. Repairs tasks with a surviving primary session, preserving pending approval gates.
    */
   async reconcileLiveHostSessions(hostId: string): Promise<{
     closedGhosts: number;
@@ -1088,6 +1103,7 @@ export class SessionService {
           .update(sessions)
           .set({ endedAt: now })
           .where(eq(sessions.id, s.id));
+        await this.expireReleasedSessionApprovals(s.taskId, s.id, now);
         closedGhosts += 1;
         continue;
       }
@@ -1098,6 +1114,7 @@ export class SessionService {
           .update(sessions)
           .set({ status: 'released', endedAt: now })
           .where(eq(sessions.id, s.id));
+        await this.expireReleasedSessionApprovals(s.taskId, s.id, now);
         closedIdleAcp += 1;
         continue;
       }
@@ -1121,6 +1138,9 @@ export class SessionService {
           .update(sessions)
           .set({ status: 'interrupted', endedAt: now })
           .where(eq(sessions.id, dup.id));
+        await expirePendingCliApprovals(
+          this.db, this.hub, { sessionId: dup.id }, '已失效（宿主机会话已结束）', now,
+        );
         dedupedRunning += 1;
       }
 
@@ -1129,7 +1149,9 @@ export class SessionService {
         .from(tasks)
         .where(and(eq(tasks.id, taskId), isNull(tasks.archivedAt)))
         .limit(1);
-      if (t && (t.status === 'review' || t.status === 'failed')) {
+      if (t?.status === 'waiting_approval' && list.length > 1) {
+        repairedTasks += await settleWaitingApprovalTask(this.db, this.hub, taskId, 'running', now);
+      } else if (t && (t.status === 'review' || t.status === 'failed')) {
         await this.db
           .update(tasks)
           .set({ status: 'running', updatedAt: now })
@@ -1141,28 +1163,28 @@ export class SessionService {
       }
     }
 
-    // Auto-unpause any paused system [SUBTASK_EVENT] wakeups on active tasks of this host
-    // so an earlier transient turn error never permanently stalls orchestrator follow-ups.
-    const hostTaskRows = await this.db
-      .select({ id: tasks.id, status: tasks.status })
-      .from(tasks)
-      .where(and(eq(tasks.hostId, hostId), isNull(tasks.archivedAt)));
-    for (const ht of hostTaskRows) {
-      const unpaused = await this.unpauseSubtaskEventQueueItems(ht.id).catch(() => 0);
-      if (ht.status === 'running') {
-        void this.flushSteerableSystemQueueItems(ht.id).catch(() => {});
-      } else if (ht.status !== 'waiting_approval') {
-        if (
-          unpaused > 0 ||
-          (ht.status === 'review' &&
-            (await this.hasQueuedSystemWakeupItems(ht.id).catch(() => false)))
-        ) {
-          void this.drainNextQueuedItem(ht.id).catch(() => {});
-        }
+    return { closedGhosts, closedIdleAcp, dedupedRunning, repairedTasks };
+  }
+
+  // Failed deliveries return to queued. Scan after both live and restarted host
+  // reconciliation, including idle parents without a surviving session.
+  private async resumeHostWakeups(hostId: string): Promise<void> {
+    if (!this.hub.isHostOnline(hostId)) return;
+    const rows = await this.db
+      .select({ taskId: tasks.id, status: tasks.status, prompt: threadQueueItems.prompt, metaJson: threadQueueItems.metaJson })
+      .from(threadQueueItems)
+      .innerJoin(tasks, eq(tasks.id, threadQueueItems.taskId))
+      .where(and(eq(tasks.hostId, hostId), isNull(tasks.archivedAt),
+        inArray(threadQueueItems.status, ['paused', 'queued', 'dispatching', 'mcp_claimed'])));
+    const parents = new Map(rows.filter(isSystemWakeupQueueRow).map((row) => [row.taskId, row.status]));
+    for (const [taskId, status] of parents) {
+      await this.unpauseSubtaskEventQueueItems(taskId).catch(() => 0);
+      if (status === 'running') {
+        void this.flushSteerableSystemQueueItems(taskId).catch(() => {});
+      } else if (status !== 'waiting_approval') {
+        void this.drainNextQueuedItem(taskId, 'queue-auto-drain', undefined, undefined, true).catch(() => {});
       }
     }
-
-    return { closedGhosts, closedIdleAcp, dedupedRunning, repairedTasks };
   }
 
   private cancelOfflineHostReconcile(hostId: string): void {
@@ -1229,34 +1251,29 @@ export class SessionService {
     }
     const now = new Date();
     const liveSessions = await this.db
-      .select({ id: sessions.id, taskId: sessions.taskId, role: sessions.role })
+      .select({ id: sessions.id, taskId: sessions.taskId })
       .from(sessions)
       .where(
         and(
           eq(sessions.hostId, hostId),
+          lt(sessions.startedAt, now), isNull(sessions.endedAt),
           inArray(sessions.status, ['starting', 'running', 'waiting_approval']),
         ),
       );
-    const interruptedSessionByTask = new Map<string, string>();
     if (liveSessions.length > 0) {
       for (const s of liveSessions) {
         this.clearSessionTimers(s.id);
-        if (!isSideChannelSessionRole(s.role) && !interruptedSessionByTask.has(s.taskId)) {
-          interruptedSessionByTask.set(s.taskId, s.id);
-        }
       }
-      await this.db
-        .update(sessions)
+      if (this.hub.isHostOnline(hostId)) return { interruptedSessions: 0, reconciledTasks: 0 };
+      await this.db.update(sessions)
         .set({ status: 'interrupted', endedAt: now })
-        .where(
-          inArray(
-            sessions.id,
-            liveSessions.map((s) => s.id),
-          ),
-        );
+        .where(and(inArray(sessions.id, liveSessions.map(s => s.id)), isNull(sessions.endedAt),
+          inArray(sessions.status, ['starting', 'running', 'waiting_approval'])));
     }
 
-    const { affectedTaskIds: expiredApprovalTasks } = await this.expirePendingCliApprovals(
+    if (this.hub.isHostOnline(hostId)) return { interruptedSessions: 0, reconciledTasks: 0 };
+    const { affectedTaskIds: expiredApprovalTasks } = await expirePendingCliApprovals(
+      this.db, this.hub,
       { hostId },
       '已失效（宿主机中断）',
       now,
@@ -1277,11 +1294,15 @@ export class SessionService {
       if (t.status === 'waiting_approval' && (await this.hasPendingBlockingApproval(t.id))) {
         continue;
       }
-      await this.db
-        .update(tasks)
-        .set({ status: 'review', updatedAt: now })
-        .where(eq(tasks.id, t.id));
-      await this.recordExecutorMilestoneEvent(hostId, t.id, interruptedSessionByTask.get(t.id) ?? null, {
+      if (this.hub.isHostOnline(hostId)) break;
+      const latest = await this.getLatestSession(t.id);
+      if (latest && (latest.status !== 'interrupted' || latest.startedAt >= now)) continue;
+      const [changed] = await this.db.update(tasks).set({ status: 'review', updatedAt: now })
+        .where(and(eq(tasks.id, t.id), eq(tasks.status, t.status),
+          notExists(this.db.select().from(sessions).where(and(eq(sessions.taskId, t.id),
+            isNull(sessions.endedAt), inArray(sessions.status, ['running', 'starting', 'waiting_approval'])))))).returning();
+      if (!changed) continue;
+      await this.recordExecutorMilestoneEvent(hostId, t.id, latest?.id ?? null, {
         kind: 'host_interrupted',
         reason,
         text: expiredApprovalTasks.has(t.id)
@@ -1296,6 +1317,7 @@ export class SessionService {
           reason,
         }),
       );
+      this.notifyInterruptedTurn(hostId, t.id, latest?.id, reason);
       reconciledTasks += 1;
     }
 
@@ -1316,7 +1338,7 @@ export class SessionService {
    */
   async reconcileZombieTasks(
     hostId?: string,
-    opts?: { hostProcessRestarted?: boolean },
+    opts?: { hostProcessRestarted?: boolean; restartBoundary?: Date },
   ): Promise<{
     interruptedOrphans: number;
     prunedZombies: number;
@@ -1325,45 +1347,33 @@ export class SessionService {
   }> {
     const LIVE_SESSION_STATUSES = new Set(['starting', 'running', 'waiting_approval']);
     let interruptedOrphans = 0;
-    const restartedSessionByTask = new Map<string, string>();
+    const restartedSessionByTask = new Set<string>();
     const restartedApprovalTaskIds = new Set<string>();
 
     if (opts?.hostProcessRestarted && hostId) {
       const now = new Date();
-      const liveRows = await this.db
-        .select({ id: sessions.id, taskId: sessions.taskId, role: sessions.role })
-        .from(sessions)
-        .where(
-          and(
-            eq(sessions.hostId, hostId),
-            inArray(sessions.status, ['starting', 'running', 'waiting_approval']),
-          ),
+      // A process restart also drops idle handles. Release them for normal
+      // thread reattachment without reporting an interrupted turn.
+      const retired = await this.db.update(sessions)
+        .set({
+          status: sql`case when ${sessions.status} = 'idle' then 'released' else 'interrupted' end`,
+          endedAt: now,
+        })
+        .where(and(
+          eq(sessions.hostId, hostId),
+          lt(sessions.startedAt, opts.restartBoundary ?? now),
+          isNull(sessions.endedAt),
+          inArray(sessions.status, [...LIVE_SESSION_STATUSES, 'idle']),
+        ))
+        .returning({ id: sessions.id, taskId: sessions.taskId, role: sessions.role, status: sessions.status });
+      for (const r of retired) {
+        this.clearSessionTimers(r.id);
+        if (r.status === 'interrupted') interruptedOrphans++;
+        if (!isSideChannelSessionRole(r.role)) restartedSessionByTask.add(r.taskId);
+        const { affectedTaskIds } = await expirePendingCliApprovals(
+          this.db, this.hub, { sessionId: r.id }, '已失效（宿主机进程已重启）', now,
         );
-      if (liveRows.length > 0) {
-        for (const r of liveRows) {
-          this.clearSessionTimers(r.id);
-          if (!isSideChannelSessionRole(r.role) && !restartedSessionByTask.has(r.taskId)) {
-            restartedSessionByTask.set(r.taskId, r.id);
-          }
-        }
-        await this.db
-          .update(sessions)
-          .set({ status: 'interrupted', endedAt: now })
-          .where(
-            inArray(
-              sessions.id,
-              liveRows.map((r) => r.id),
-            ),
-          );
-        interruptedOrphans = liveRows.length;
-      }
-      const { affectedTaskIds } = await this.expirePendingCliApprovals(
-        { hostId },
-        '已失效（宿主机中断）',
-        now,
-      );
-      for (const tid of affectedTaskIds) {
-        restartedApprovalTaskIds.add(tid);
+        for (const id of affectedTaskIds) restartedApprovalTaskIds.add(id);
       }
     }
 
@@ -1565,7 +1575,8 @@ export class SessionService {
               .set({ status: 'failed' })
               .where(eq(sessions.id, s.id));
             s.status = 'failed';
-            await this.expirePendingCliApprovals(
+            await expirePendingCliApprovals(
+              this.db, this.hub,
               { taskId: t.id, sessionId: s.id },
               '已失效（会话异常终止）',
             );
@@ -1576,14 +1587,12 @@ export class SessionService {
       const primarySessions = taskSessions.filter((s) => !isSideChannelSessionRole(s.role));
       const inspectSessions = primarySessions.length > 0 ? primarySessions : taskSessions;
       const hasLiveSession = inspectSessions.some((s) => LIVE_SESSION_STATUSES.has(s.status));
-      if (!hasLiveSession) {
-        const { expiredCount } = await this.expirePendingCliApprovals(
+      if (!hasLiveSession && (!opts?.hostProcessRestarted || restartedSessionByTask.has(t.id))) {
+        await expirePendingCliApprovals(
+          this.db, this.hub,
           { taskId: t.id },
           opts?.hostProcessRestarted ? '已失效（宿主机中断）' : '已失效（宿主机会话已结束）',
         );
-        if (opts?.hostProcessRestarted && expiredCount > 0) {
-          restartedApprovalTaskIds.add(t.id);
-        }
       }
 
       if (t.status !== 'running' && t.status !== 'waiting_approval') continue;
@@ -1598,20 +1607,27 @@ export class SessionService {
         return bMs - aMs;
       });
       const latest = sortedSessions[0];
+      if (opts?.restartBoundary && latest && latest.startedAt >= opts.restartBoundary) continue;
       const nextStatus = latest?.status === 'failed' ? 'failed' : 'review';
-      await this.db
+      if (latest && !await this.isLatestPrimarySession(t.id, latest.id)) continue;
+      if (opts?.hostProcessRestarted && latest?.status === 'interrupted' &&
+          !restartedSessionByTask.has(t.id)) continue;
+      const [changed] = await this.db
         .update(tasks)
         .set({ status: nextStatus, updatedAt: new Date() })
-        .where(eq(tasks.id, t.id));
+        .where(and(eq(tasks.id, t.id), eq(tasks.status, t.status),
+          notExists(this.db.select().from(sessions).where(and(eq(sessions.taskId, t.id),
+            isNull(sessions.endedAt), inArray(sessions.status, [...LIVE_SESSION_STATUSES])))))).returning();
+      if (!changed) continue;
       if (
         opts?.hostProcessRestarted &&
         hostId &&
-        (restartedSessionByTask.has(t.id) || restartedApprovalTaskIds.has(t.id))
+        latest && restartedSessionByTask.has(t.id) && latest.status === 'interrupted'
       ) {
         await this.recordExecutorMilestoneEvent(
           hostId,
           t.id,
-          restartedSessionByTask.get(t.id) ?? latest?.id ?? null,
+          latest?.id ?? null,
           {
             kind: 'host_interrupted',
             reason: 'host_process_restarted',
@@ -1620,12 +1636,23 @@ export class SessionService {
               : '宿主机 cc-host 已重启，本轮执行已中断；发送任意消息可继续恢复',
           },
         ).catch(() => {});
+        this.notifyInterruptedTurn(t.hostId, t.id, latest?.id, 'host_process_restarted');
       }
       this.hub.broadcastToClients(createWSFrame('task.updated', { taskId: t.id, status: nextStatus }));
       reconciledStatuses++;
     }
 
     return { interruptedOrphans, prunedZombies, dedupedTasks, reconciledStatuses };
+  }
+
+  private notifyInterruptedTurn(hostId: string, taskId: string, sessionId: string | undefined, reason: string) {
+    if (!sessionId) return;
+    for (const listener of this.turnSettledListeners) {
+      void Promise.resolve().then(() => listener({
+        hostId, taskId, sessionId, status: 'failed',
+        stopCause: { kind: 'host_interrupted', reason, sessionId },
+      })).catch(() => {});
+    }
   }
 
   onTaskTurnSettled(listener: TaskTurnSettledListener): void {
@@ -1659,6 +1686,8 @@ export class SessionService {
     project: ProjectRow,
     opts: {
       sessionId?: string;
+      beforeStart?: (sessionId: string) => Promise<void>;
+      assertOwner?: (sessionId: string) => Promise<void>;
       harness?: HarnessKind;
       channelId?: string | null;
       role?: string | null;
@@ -1680,6 +1709,9 @@ export class SessionService {
       bridgeMcpNames?: string[];
       bridgeSkillSlugs?: string[];
       crossSession?: CrossSessionMessageMeta;
+      systemEvent?: boolean;
+      deferPrompt?: boolean;
+      excludeApprovalId?: string;
       /** Optional richer dialogue history (e.g. from external takeover transcript) for missing-session hydration fallback. */
       fallbackHistoryMessages?: Array<{ role: 'user' | 'assistant'; text: string }>;
       /** Internal marker when an explicit `/handoff [focus]` turn is being launched on this session. */
@@ -1696,6 +1728,8 @@ export class SessionService {
     const sessionId = opts.sessionId ?? `ses_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const channelId = opts.channelId !== undefined ? opts.channelId : (task.channelId ?? null);
     let harness = (opts.harness ?? task.harness) as HarnessKind;
+    const systemEvent = Boolean(opts.systemEvent || opts.crossSession || opts.role === 'learning_distiller' ||
+      (opts.role === 'orchestrator' && opts.parentSessionId && opts.userVisiblePrompt === undefined));
     const role = opts.role !== undefined ? opts.role : (task.role ?? null);
     let model = opts.model !== undefined ? opts.model : task.model;
     const effort = opts.effort ?? task.effort;
@@ -1721,6 +1755,8 @@ export class SessionService {
       runtimeChannel = resolved.runtime;
     }
 
+    await opts.beforeStart?.(sessionId);
+    await opts.assertOwner?.(sessionId);
     if (!isSideChannelSessionRole(role)) {
       await this.teardownPriorTaskSessions(task, 'system', {
         excludeSessionId: sessionId,
@@ -1728,6 +1764,7 @@ export class SessionService {
       }).catch(() => {});
     }
 
+    await opts.assertOwner?.(sessionId);
     await this.db.insert(sessions).values({
       id: sessionId,
       taskId: task.id,
@@ -1747,15 +1784,15 @@ export class SessionService {
     // Persist initial user prompt (including image/file attachment previews) into host_events
     const rawPrompt = opts.initialPrompt ?? task.description;
     const handoffInv =
-      opts.userVisiblePrompt !== null
+      !systemEvent && opts.userVisiblePrompt !== null
         ? extractHandoffSkillInvocation(rawPrompt, opts.chips)
         : { invoked: false, focusArgs: '', displayPrompt: rawPrompt };
     const learnInv =
-      !handoffInv.invoked && opts.userVisiblePrompt !== null
+      !systemEvent && !handoffInv.invoked && opts.userVisiblePrompt !== null
         ? extractLearnSkillInvocation(rawPrompt, opts.chips)
         : { invoked: false, focusArgs: '', displayPrompt: rawPrompt };
     const goalSlash =
-      !handoffInv.invoked && !learnInv.invoked && opts.userVisiblePrompt !== null
+      !systemEvent && !handoffInv.invoked && !learnInv.invoked && opts.userVisiblePrompt !== null
         ? extractGoalSlashCommand(rawPrompt)
         : { invoked: false, objective: '' };
     const baseWirePrompt = handoffInv.invoked
@@ -1787,6 +1824,7 @@ export class SessionService {
           })}`
         : baseWirePrompt;
     if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role) && prompt) {
+      await opts.assertOwner?.(sessionId);
       await this.db
         .update(tasks)
         .set({ status: 'running', updatedAt: new Date() })
@@ -1818,7 +1856,7 @@ export class SessionService {
             ? learnInv.displayPrompt
             : prompt;
     if (
-      !opts.skipInitialUserEvent &&
+      !systemEvent && !opts.deferPrompt && !opts.skipInitialUserEvent &&
       opts.userVisiblePrompt !== null &&
       ((visiblePrompt && visiblePrompt.trim() !== '') || (opts.attachments && opts.attachments.length > 0))
     ) {
@@ -1833,6 +1871,7 @@ export class SessionService {
           chips: opts.chips,
           worktreePath: task.worktreePath,
           crossSession: opts.crossSession,
+          systemEvent: Boolean(systemEvent),
         },
       );
     }
@@ -1896,12 +1935,16 @@ export class SessionService {
       effectiveBridgeSkills = effectiveBridgeSkills.filter((s) => !isHarnessInternalBuiltinSkillSlug(s));
     }
 
-    const requestSessionStart = (
+    const requestSessionStart = async (
       chosenModel: string,
       resumeThreadId: string | undefined,
       wireInitialPrompt: string | undefined,
-    ) =>
-      this.hub.requestHost<{
+    ) => {
+      await opts.assertOwner?.(sessionId);
+      if (opts.assertOwner && !await this.isLatestPrimarySession(task.id, sessionId)) {
+        throw new Error('执行器已被后续会话接替');
+      }
+      return this.hub.requestHost<{
         sessionId: string;
         externalThreadId?: string;
       }>(
@@ -1929,6 +1972,7 @@ export class SessionService {
         }),
         90_000,
       );
+    };
 
     if (
       !isSideChannelSessionRole(role) &&
@@ -1943,6 +1987,7 @@ export class SessionService {
     }
 
     const personalPreamble =
+      !systemEvent &&
       !opts.resumeThreadId &&
       !handoffInv.invoked &&
       !learnInv.invoked &&
@@ -2053,6 +2098,7 @@ export class SessionService {
       if (
         !isSideChannelSessionRole(role) &&
         !opts.skipInitialUserEvent &&
+        !systemEvent &&
         opts.userVisiblePrompt !== null &&
         visiblePrompt?.trim()
       ) {
@@ -2071,16 +2117,27 @@ export class SessionService {
           .catch(() => {});
       }
 
+      if ((systemEvent || opts.deferPrompt) && !opts.skipInitialUserEvent && opts.userVisiblePrompt !== null && visiblePrompt?.trim()) {
+        await this.recordUserMessageEvent(task.hostId, task.id, sessionId, visiblePrompt, opts.attachments, {
+          systemEvent, crossSession: opts.crossSession, worktreePath: task.worktreePath,
+        }).catch(() => {});
+      }
       const resolvedExtThreadId = resp.externalThreadId || effectiveResumeThreadId || null;
-      await this.db
+      const [started] = await this.db
         .update(sessions)
         .set({
           model: effectiveModel,
           externalThreadId: resolvedExtThreadId,
           status: prompt ? 'running' : 'idle',
         })
-        .where(eq(sessions.id, sessionId));
+        .where(and(eq(sessions.id, sessionId), eq(sessions.status, 'starting'), isNull(sessions.endedAt)))
+        .returning({ id: sessions.id });
 
+      if (!started || (!isSideChannelSessionRole(role) && !await this.isLatestPrimarySession(task.id, sessionId))) {
+        const [settled] = await this.db.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1);
+        if (!settled) throw new Error('会话已失效');
+        return settled;
+      }
       if (resolvedExtThreadId && !isSideChannelSessionRole(role)) {
         await this.updateTaskHarnessAnchor(task.id, harness, {
           channelId,
@@ -2094,10 +2151,24 @@ export class SessionService {
         }).catch(() => {});
       }
 
-      if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role)) {
+      if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role) &&
+          await this.isLatestPrimarySession(task.id, sessionId)) {
+        if (opts.assertOwner) {
+          try {
+            await opts.assertOwner(sessionId);
+          } catch {
+            // The host can respond after cancellation. Close only this attempt.
+            await this.hub.requestHost(task.hostId, createWSFrame<SessionCloseCommand>('session.close', {
+              taskId: task.id, sessionId, reason: 'workflow_cancelled',
+            }), 5_000).catch(() => {});
+            await this.db.update(sessions).set({ status: 'interrupted', endedAt: new Date() })
+              .where(and(eq(sessions.id, sessionId), isNull(sessions.endedAt)));
+            return (await this.db.select().from(sessions).where(eq(sessions.id, sessionId)))[0]!;
+          }
+        }
         const nextTaskStatus = prompt ? 'running' : 'review';
         const reactivateSettled = nextTaskStatus === 'running' && task.lifecycleState === 'settled';
-        await this.db
+        const [updatedTask] = await this.db
           .update(tasks)
           .set({
             harness,
@@ -2108,38 +2179,63 @@ export class SessionService {
             ...(opts.collaborationMode ? { collaborationMode: opts.collaborationMode } : {}),
             ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
             stagedSwitchJson: null,
-            status: nextTaskStatus,
+            // A blocking request can arrive before session.start returns. Check in the write itself.
+            status: sql`case when exists (${this.pendingBlockingApprovalQuery(task.id, opts.excludeApprovalId)})
+              then 'waiting_approval' else ${nextTaskStatus} end`,
             updatedAt: new Date(),
           })
-          .where(eq(tasks.id, task.id));
-        this.hub.broadcastToClients(
-          createWSFrame('task.updated', {
-            taskId: task.id,
-            sessionId,
-            status: nextTaskStatus,
-            ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
-            harness,
-            channelId,
-            model: effectiveModel,
-            effort,
-          }),
-        );
+          .where(eq(tasks.id, task.id))
+          .returning({ status: tasks.status });
+        if (updatedTask) {
+          this.hub.broadcastToClients(
+            createWSFrame('task.updated', {
+              taskId: task.id,
+              sessionId,
+              status: updatedTask.status,
+              ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
+              harness,
+              channelId,
+              model: effectiveModel,
+              effort,
+            }),
+          );
+        }
       }
       if (prompt && !isSideChannelSessionRole(role)) {
-        void this.flushSteerableSystemQueueItems(task.id, sessionId).catch(() => {});
+        void this.flushSteerableSystemQueueItems(task.id, sessionId, {
+          excludeApprovalId: opts.excludeApprovalId,
+        }).catch(() => {});
       }
     } catch (err) {
-      await this.db
+      const classified = classifySessionError(err);
+      const failure = Object.assign(new Error(classified.message, { cause: err }), {
+        sessionId, reason: classified.message, classification: classified, status: classified.status,
+      });
+      const [failedStart] = await this.db
         .update(sessions)
         .set({ status: 'failed', endedAt: new Date() })
-        .where(eq(sessions.id, sessionId));
-      if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role)) {
-        const classified = classifySessionError(err);
-        await this.db
-          .update(tasks)
-          .set({ status: 'failed', updatedAt: new Date() })
-          .where(eq(tasks.id, task.id));
-        await this.recordSessionErrorEvent(task.hostId, task.id, sessionId, classified.message).catch(() => {});
+        .where(and(eq(sessions.id, sessionId), eq(sessions.status, 'starting'), isNull(sessions.endedAt))).returning();
+      if (!failedStart) {
+        const [existing] = await this.db.select().from(sessions).where(eq(sessions.id, sessionId)).limit(1);
+        if (existing && ['running', 'idle'].includes(existing.status)) return existing;
+        throw failure;
+      }
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId: task.id, sessionId }, '已失效（会话异常终止）',
+      );
+      await this.recordSessionErrorEvent(task.hostId, task.id, sessionId, classified.message).catch(() => {});
+      if (role === 'learning_distiller') throw failure;
+      if (opts.assertOwner) {
+        try {
+          await opts.assertOwner(sessionId);
+        } catch {
+          throw failure;
+        }
+      }
+      if (!opts.preserveTaskStatus && !isSideChannelSessionRole(role) &&
+          await this.isLatestPrimarySession(task.id, sessionId)) {
+        await this.db.update(tasks).set({ status: 'failed', updatedAt: new Date() })
+          .where(and(eq(tasks.id, task.id), inArray(tasks.status, ['starting', 'running', 'review'])));
         this.hub.broadcastToClients(
           createWSFrame('task.updated', { taskId: task.id, status: 'failed' }),
         );
@@ -2164,7 +2260,13 @@ export class SessionService {
     chips?: ComposerChipPayload[],
     collaborationMode?: 'plan' | 'default',
     crossSession?: CrossSessionMessageMeta,
-    internalOpts?: { wirePromptOverride?: string; fromApprovalDecision?: boolean },
+    internalOpts?: {
+      wirePromptOverride?: string;
+      fromApprovalDecision?: boolean;
+      excludeApprovalId?: string;
+      fromQueue?: boolean;
+      systemEvent?: boolean;
+    },
   ): Promise<{ sessionId: string }> {
     const [project] = await this.db
       .select()
@@ -2173,19 +2275,16 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
-    await this.resolvePendingMcpAskHumanOnDirectReply(task.id, actor, {
-      crossSession,
-      wirePromptOverride: internalOpts?.wirePromptOverride,
-      fromApprovalDecision: internalOpts?.fromApprovalDecision,
-    }).catch(() => {});
+    const systemEvent = Boolean(internalOpts?.systemEvent || internalOpts?.fromApprovalDecision || internalOpts?.wirePromptOverride || crossSession ||
+      ['subtask-wakeup', 'system-wakeup', 'acceptance-decision', 'system:subtask_wakeup'].includes(actor));
     await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
-    const handoffInv = extractHandoffSkillInvocation(prompt, chips);
-    const learnInv = !handoffInv.invoked
+    const handoffInv = extractHandoffSkillInvocation(systemEvent ? '' : prompt, systemEvent ? undefined : chips);
+    const learnInv = !systemEvent && !handoffInv.invoked
       ? extractLearnSkillInvocation(prompt, chips)
       : { invoked: false, focusArgs: '', displayPrompt: prompt };
     const goalSlash =
-      !handoffInv.invoked && !learnInv.invoked
+      !systemEvent && !handoffInv.invoked && !learnInv.invoked
         ? extractGoalSlashCommand(prompt)
         : { invoked: false, objective: '' };
     const activeGoalContract = task.goalJson as TaskGoalContract | null | undefined;
@@ -2223,7 +2322,7 @@ export class SessionService {
     // Auto-title placeholder free-chat & blank-started orchestrator sessions from the user's first message
     const trimmedPrompt = visiblePrompt.trim();
     if (
-      trimmedPrompt &&
+      !systemEvent && trimmedPrompt &&
       (task.title === '自由对话' ||
         task.title === '新对话' ||
         task.title === '新会话' ||
@@ -2259,6 +2358,7 @@ export class SessionService {
         executionMode: 'execute',
         forceFreshSession: staged.forceFreshSession ?? true,
         followUpPrompt: prompt,
+        systemEvent,
         attachments,
         chips,
         collaborationMode: collaborationMode ?? staged.collaborationMode,
@@ -2313,6 +2413,7 @@ export class SessionService {
       }
       const created = await this.startSessionForTask(task, project, {
         initialPrompt: effectiveInitialPrompt,
+        deferPrompt: internalOpts?.fromQueue,
         userVisiblePrompt: visiblePrompt,
         attachments,
         resumeThreadId: latest?.externalThreadId ?? undefined,
@@ -2320,6 +2421,8 @@ export class SessionService {
         chips,
         collaborationMode,
         crossSession,
+        systemEvent,
+        excludeApprovalId: internalOpts?.excludeApprovalId,
         explicitHandoffFocusArgs: handoffInv.invoked ? handoffInv.focusArgs : undefined,
       });
       return { sessionId: created.id };
@@ -2332,11 +2435,10 @@ export class SessionService {
       prevAct.idleSinceAt = undefined;
       prevAct.postIdleLiveEvents = 0;
     }
-    await this.recordUserMessageEvent(task.hostId, task.id, latest.id, visiblePrompt, attachments, {
-      chips,
-      worktreePath: task.worktreePath,
-      crossSession,
+    const recordPrompt = () => this.recordUserMessageEvent(task.hostId, task.id, latest.id, visiblePrompt, attachments, {
+      chips, worktreePath: task.worktreePath, crossSession, systemEvent,
     });
+    if (!systemEvent && !internalOpts?.fromQueue) await recordPrompt();
     if (handoffInv.invoked) {
       await this.markPendingExplicitHandoff(task.id, latest.id, task.harness, handoffInv.focusArgs).catch(() => {});
     }
@@ -2353,7 +2455,8 @@ export class SessionService {
         }),
         30_000,
       );
-    } catch {
+    } catch (sendError) {
+      if (systemEvent || internalOpts?.fromQueue) throw sendError;
       // Session process may have exited after Host restart -> stateless resume (FR-HOST-04 / D39)
       const resumed = await this.startSessionForTask(task, project, {
         initialPrompt: wirePrompt,
@@ -2365,15 +2468,21 @@ export class SessionService {
         skipInitialUserEvent: true,
         collaborationMode,
         crossSession,
+        systemEvent,
+        excludeApprovalId: internalOpts?.excludeApprovalId,
         explicitHandoffFocusArgs: handoffInv.invoked ? handoffInv.focusArgs : undefined,
       });
       return { sessionId: resumed.id };
     }
 
-    await this.db
+    if (systemEvent || internalOpts?.fromQueue) await recordPrompt().catch(() => {});
+    if (!(await this.isLatestPrimarySession(task.id, latest.id))) return { sessionId: latest.id };
+    const [advanced] = await this.db
       .update(sessions)
       .set({ status: 'running' })
-      .where(eq(sessions.id, latest.id));
+      .where(and(eq(sessions.id, latest.id), isNull(sessions.endedAt), eq(sessions.status, latest.status)))
+      .returning({ id: sessions.id });
+    if (!advanced) return { sessionId: latest.id };
     const reactivateSettled = task.lifecycleState === 'settled';
     await this.db
       .update(tasks)
@@ -2390,7 +2499,9 @@ export class SessionService {
         ...(reactivateSettled ? { lifecycleState: 'active' } : {}),
       }),
     );
-    void this.flushSteerableSystemQueueItems(task.id, latest.id).catch(() => {});
+    void this.flushSteerableSystemQueueItems(task.id, latest.id, {
+      excludeApprovalId: internalOpts?.excludeApprovalId,
+    }).catch(() => {});
 
     await recordAudit(this.db, {
       actor,
@@ -2400,9 +2511,9 @@ export class SessionService {
       detail: { sessionId: latest.id, length: prompt.length, attachments: attachments?.length ?? 0 },
       ip,
       userAgent,
-    });
+    }).catch(() => {});
 
-    if (visiblePrompt?.trim() && !internalOpts?.wirePromptOverride) {
+    if (!systemEvent && visiblePrompt?.trim() && !internalOpts?.wirePromptOverride) {
       void this.learningService
         ?.ingestLiveOperationSignal({
           projectId: task.projectId,
@@ -2420,11 +2531,12 @@ export class SessionService {
     return { sessionId: latest.id };
   }
 
-  async interruptTask(task: TaskRow, actor: string): Promise<void> {
+  async interruptTask(task: TaskRow, actor: string, expectedSessionId?: string): Promise<void> {
     const latest = await this.getLatestSession(task.id);
+    if (expectedSessionId && latest?.id !== expectedSessionId) return;
     if (!latest) {
       const now = new Date();
-      await this.expirePendingCliApprovals({ taskId: task.id }, '已失效（任务已手动中断）', now);
+      await expirePendingCliApprovals(this.db, this.hub, { taskId: task.id }, '已失效（任务已手动中断）', now);
       if (
         (task.status === 'running' || task.status === 'waiting_approval') &&
         !(await this.hasPendingBlockingApproval(task.id))
@@ -2490,7 +2602,8 @@ export class SessionService {
       .update(sessions)
       .set(closedOnHost ? { status: 'interrupted', endedAt: now } : { status: 'interrupted' })
       .where(eq(sessions.id, latest.id));
-    await this.expirePendingCliApprovals({ taskId: task.id }, '已失效（任务已手动中断）', now);
+    await expirePendingCliApprovals(this.db, this.hub, { taskId: task.id }, '已失效（任务已手动中断）', now);
+    if (!await this.isLatestPrimarySession(task.id, latest.id)) return;
     const keepWaitingMcpGate =
       task.status === 'waiting_approval' && (await this.hasPendingBlockingApproval(task.id));
     if (!keepWaitingMcpGate) {
@@ -2533,8 +2646,19 @@ export class SessionService {
     sessionId?: string;
     releasedCount?: number;
   }> {
+    if (reason === 'task_cancelled') {
+      // Task cancellation owns every pending approval for the task,
+      // regardless of session or category, or whether a latest session still exists.
+      await this.expireCancelledTaskApprovals(task.id);
+    }
+
     const latest = await this.getLatestSession(task.id);
     if (!latest || latest.status === 'released' || latest.endedAt != null) {
+      if (reason === 'task_cancelled') {
+        await this.expireCancelledTaskApprovals(task.id);
+      } else if (latest) {
+        await this.expireReleasedSessionApprovals(task.id, latest.id);
+      }
       return { ok: true, released: false, alreadyReleased: true, sessionId: latest?.id };
     }
 
@@ -2549,10 +2673,16 @@ export class SessionService {
       if (reason === 'user_requested') {
         throw Object.assign(new Error('宿主机当前离线，无法远程释放本地会话锁。'), { status: 503 });
       }
+      const now = new Date();
       await this.db
         .update(sessions)
-        .set({ status: 'released', endedAt: new Date() })
+        .set({ status: 'released', endedAt: now })
         .where(eq(sessions.id, latest.id));
+      if (reason === 'task_cancelled') {
+        await this.expireCancelledTaskApprovals(task.id, now);
+      } else {
+        await this.expireReleasedSessionApprovals(task.id, latest.id, now);
+      }
       return { ok: true, released: false, sessionId: latest.id };
     }
 
@@ -2565,29 +2695,53 @@ export class SessionService {
           { status: 409 },
         );
       }
+      if (reason === 'task_cancelled') {
+        const now = new Date();
+        await this.db
+          .update(sessions)
+          .set({ status: 'released', endedAt: now })
+          .where(eq(sessions.id, latest.id));
+        await this.expireCancelledTaskApprovals(task.id, now);
+        return { ok: true, released: false, sessionId: latest.id };
+      }
       return { ok: true, released: false, sessionId: latest.id };
     }
 
     this.clearSessionTimers(latest.id);
-    const resp = await this.hub.requestHost<{
+    let resp: {
       released?: boolean;
       alreadyClosed?: boolean;
       releasedCount?: number;
-    }>(
-      task.hostId,
-      createWSFrame<SessionCloseCommand>('session.close', {
-        sessionId: latest.id,
-        taskId: task.id,
-        reason,
-      }),
-      10_000,
-    );
+    };
+    try {
+      resp = await this.hub.requestHost<{
+        released?: boolean;
+        alreadyClosed?: boolean;
+        releasedCount?: number;
+      }>(
+        task.hostId,
+        createWSFrame<SessionCloseCommand>('session.close', {
+          sessionId: latest.id,
+          taskId: task.id,
+          reason,
+        }),
+        10_000,
+      );
+    } catch (err) {
+      if (reason !== 'task_cancelled') throw err;
+      resp = { released: false, alreadyClosed: false, releasedCount: 0 };
+    }
 
     const now = new Date();
     await this.db
       .update(sessions)
       .set({ status: 'released', endedAt: now })
       .where(eq(sessions.id, latest.id));
+    if (reason === 'task_cancelled') {
+      await this.expireCancelledTaskApprovals(task.id, now);
+    } else {
+      await this.expireReleasedSessionApprovals(task.id, latest.id, now);
+    }
 
     const releasedCount = resp.releasedCount ?? (resp.alreadyClosed ? 0 : 1);
     if (releasedCount > 0) {
@@ -2694,7 +2848,11 @@ export class SessionService {
           endedAt: now,
         })
         .where(eq(sessions.id, s.id));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId, sessionId: s.id }, '已失效（宿主机会话已释放）', now,
+      );
     }
+    await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
     if (closedCount > 0) {
       await this.updateHostActiveSessionsHint(hostId, (prev) => Math.max(0, prev - closedCount));
     }
@@ -2777,6 +2935,12 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'released', endedAt: now })
         .where(inArray(sessions.id, releasedSessionIds));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { sessionIds: releasedSessionIds }, '已失效（宿主机会话已释放）', now,
+      );
+      for (const taskId of affectedTaskIds) {
+        await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
+      }
     }
 
     const releasedCount = resp.releasedCount ?? releasedSessionIds.length;
@@ -3067,46 +3231,37 @@ export class SessionService {
           endedAt: now,
         })
         .where(eq(sessions.id, s.id));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId: task.id, sessionId: s.id },
+        opts?.reason === 'executor_switch' ? 'superseded_by_executor_switch' : '已失效（宿主机会话已释放）',
+        now,
+      );
     }
   }
 
-  private async expirePendingCliApprovals(
-    filter: { hostId?: string; taskId?: string; sessionId?: string },
-    decisionNote: string,
-    now = new Date(),
-  ): Promise<{ expiredCount: number; affectedTaskIds: Set<string> }> {
-    const clauses = [eq(approvals.status, 'pending')];
-    if (filter.hostId) clauses.push(eq(approvals.hostId, filter.hostId));
-    if (filter.taskId) clauses.push(eq(approvals.taskId, filter.taskId));
-    if (filter.sessionId) clauses.push(eq(approvals.sessionId, filter.sessionId));
+  private async expireReleasedSessionApprovals(taskId: string, sessionId?: string, now = new Date()) {
+    await expirePendingCliApprovals(
+      this.db,
+      this.hub,
+      sessionId ? { taskId, sessionId } : { taskId },
+      '已失效（宿主机会话已释放）',
+      now,
+    );
+    await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
+  }
 
-    const pendingRows = await this.db
-      .select({
+  private async expireCancelledTaskApprovals(taskId: string, now = new Date()) {
+    const note = '已失效（宿主机会话已释放）';
+    const expired = await this.db
+      .update(approvals)
+      .set({ status: 'denied', decisionNote: note, resolvedAt: now })
+      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending')))
+      .returning({
         id: approvals.id,
         taskId: approvals.taskId,
         sessionId: approvals.sessionId,
-        rpcRequestId: approvals.rpcRequestId,
-      })
-      .from(approvals)
-      .where(and(...clauses));
-
-    const cliRows = pendingRows.filter((r) => !r.rpcRequestId.startsWith('mcp_'));
-    const affectedTaskIds = new Set<string>();
-    let expiredCount = 0;
-
-    for (const row of cliRows) {
-      const claimed = await this.db
-        .update(approvals)
-        .set({
-          status: 'denied',
-          decisionNote,
-          resolvedAt: now,
-        })
-        .where(and(eq(approvals.id, row.id), eq(approvals.status, 'pending')))
-        .returning({ id: approvals.id });
-      if (claimed.length === 0) continue;
-      expiredCount += 1;
-      affectedTaskIds.add(row.taskId);
+      });
+    for (const row of expired) {
       this.hub.broadcastToClients(
         createWSFrame('approval.updated', {
           approvalId: row.id,
@@ -3114,17 +3269,16 @@ export class SessionService {
           sessionId: row.sessionId,
           status: 'denied',
           decision: 'deny',
-          note: decisionNote,
-          decisionNote,
+          note,
+          decisionNote: note,
         }),
       );
     }
-
-    return { expiredCount, affectedTaskIds };
+    await settleWaitingApprovalTask(this.db, this.hub, taskId, 'review', now);
   }
 
   private async supersedePendingApprovals(taskId: string): Promise<void> {
-    await this.expirePendingCliApprovals({ taskId }, 'superseded_by_executor_switch');
+    await expirePendingCliApprovals(this.db, this.hub, { taskId }, 'superseded_by_executor_switch');
   }
 
   private async recordExecutorMilestoneEvent(
@@ -3267,68 +3421,45 @@ export class SessionService {
     return this.withTaskQueueLock(taskId, () => this.listQueueLocked(taskId, opts));
   }
 
-  async hasPendingBlockingApproval(taskId: string): Promise<boolean> {
-    const [row] = await this.db
-      .select({ id: approvals.id })
-      .from(approvals)
-      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending'), ne(approvals.category, 'optimization_review')))
-      .limit(1);
-    return Boolean(row);
+  async hasQueuedAcceptanceRequest(taskId: string): Promise<boolean> {
+    return this.withTaskQueueLock(taskId, async () => {
+      const rows = await this.db
+        .select({ metaJson: threadQueueItems.metaJson })
+        .from(threadQueueItems)
+        .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')));
+      return rows.some((row) => {
+        const meta =
+          row.metaJson && typeof row.metaJson === 'object'
+            ? (row.metaJson as Record<string, unknown>)
+            : null;
+        const cross = meta?.crossSession;
+        return (
+          Boolean(cross) &&
+          typeof cross === 'object' &&
+          (cross as Record<string, unknown>).kind === 'acceptance_request'
+        );
+      });
+    });
   }
 
-  private async resolvePendingMcpAskHumanOnDirectReply(
-    taskId: string,
-    actor: string,
-    opts?: { crossSession?: CrossSessionMessageMeta; wirePromptOverride?: string; fromApprovalDecision?: boolean },
-  ): Promise<void> {
-    const cleanActor = (actor ?? '').trim();
-    if (
-      !cleanActor ||
-      cleanActor.startsWith('system') ||
-      cleanActor === 'queue-auto-drain' ||
-      cleanActor === 'mcp-orchestrator' ||
-      cleanActor.startsWith('host:') ||
-      opts?.crossSession ||
-      opts?.wirePromptOverride ||
-      opts?.fromApprovalDecision
-    ) {
-      return;
-    }
-
-    const pendingRows = await this.db
-      .select({ id: approvals.id, rpcRequestId: approvals.rpcRequestId, rawInputJson: approvals.rawInputJson })
+  private pendingBlockingApprovalQuery(taskId: string, excludeApprovalId?: string) {
+    return this.db
+      .select({ id: approvals.id })
       .from(approvals)
-      .where(and(eq(approvals.taskId, taskId), eq(approvals.status, 'pending'), eq(approvals.category, 'ask_human')));
-    const mcpAskRows = pendingRows.filter((r) => r.rpcRequestId.startsWith('mcp_'));
-    if (mcpAskRows.length === 0) return;
+      .where(
+        and(
+          eq(approvals.taskId, taskId),
+          eq(approvals.status, 'pending'),
+          ne(approvals.category, 'optimization_review'),
+          excludeApprovalId ? ne(approvals.id, excludeApprovalId) : undefined,
+        ),
+      )
+      .limit(1);
+  }
 
-    const now = new Date();
-    const note = '用户已在对话中直接回复';
-    await this.db
-      .update(approvals)
-      .set({ status: 'allowed', decisionNote: note, resolvedAt: now })
-      .where(and(inArray(approvals.id, mcpAskRows.map((r) => r.id)), eq(approvals.status, 'pending')));
-
-    for (const row of mcpAskRows) {
-      const raw = row.rawInputJson && typeof row.rawInputJson === 'object' ? (row.rawInputJson as Record<string, unknown>) : null;
-      const contractId = typeof raw?.contractId === 'string' ? raw.contractId.trim() : '';
-      if (contractId) {
-        const [contract] = await this.db.select().from(taskHandoffContracts).where(eq(taskHandoffContracts.id, contractId)).limit(1);
-        if (contract && (contract.status === 'escalated' || contract.pendingApprovalId === row.id)) {
-          await this.db
-            .update(taskHandoffContracts)
-            .set({
-              ...(contract.status === 'escalated'
-                ? { status: 'armed', maxRounds: Math.max(contract.maxRounds, contract.currentRound + 1) }
-                : {}),
-              pendingApprovalId: null,
-              updatedAt: now,
-            })
-            .where(eq(taskHandoffContracts.id, contract.id));
-        }
-      }
-      this.hub.broadcastToClients(createWSFrame('approval.updated', { approvalId: row.id, taskId, status: 'allowed', decision: 'allow_once', note }));
-    }
+  async hasPendingBlockingApproval(taskId: string, excludeApprovalId?: string): Promise<boolean> {
+    const [row] = await this.pendingBlockingApprovalQuery(taskId, excludeApprovalId);
+    return Boolean(row);
   }
 
   async isTaskActivelyBusy(taskId: string): Promise<boolean> {
@@ -3389,6 +3520,7 @@ export class SessionService {
     return this.withTaskQueueLock(taskId, async () => {
       const existingRows = await this.db
         .select({
+          id: threadQueueItems.id,
           position: threadQueueItems.position,
           prompt: threadQueueItems.prompt,
           metaJson: threadQueueItems.metaJson,
@@ -3407,11 +3539,32 @@ export class SessionService {
         : existingRows.some((it) => !isSystemWakeupQueueRow(it) && it.status === 'paused');
       const id = `tqi_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
       const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+      // Only aggregate trusted callbacks that have never been leased to a transport.
+      // If MCP has already offered this ID, a new child needs its own receipt.
+      const system = Boolean(opts?.systemEvent || opts?.forceQueued);
       const metaJson: Record<string, unknown> = {
         ...(opts?.meta ?? {}),
-        ...(opts?.systemEvent ? { systemEvent: true } : {}),
+        ...(system ? { systemEvent: true } : {}),
         ...(opts?.crossSession ? { crossSession: opts.crossSession } : {}),
       };
+      if (system && !opts?.crossSession && prompt.trimStart().startsWith('[SUBTASK_EVENT]')) {
+        const candidate = existingRows.find(row =>
+          row.status === 'queued' && row.metaJson.systemEvent === true && !row.metaJson.claimId &&
+          !row.metaJson.crossSession && row.prompt.startsWith('[SUBTASK_EVENT]') &&
+          row.prompt.length + prompt.length < 16_000,
+        );
+        if (candidate) {
+          const [merged] = await this.db.update(threadQueueItems)
+            .set({ prompt: `${candidate.prompt}\n\n${prompt.trim()}`, updatedAt: now })
+            .where(and(eq(threadQueueItems.id, candidate.id), eq(threadQueueItems.taskId, taskId),
+              eq(threadQueueItems.status, 'queued'), eq(threadQueueItems.prompt, candidate.prompt),
+              sql`${threadQueueItems.metaJson}->>'claimId' IS NULL`)).returning();
+          if (merged) {
+            const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
+            return { queued: true, item: formatQueueRow(merged), items: snapshot.items, queueRevision: snapshot.queueRevision };
+          }
+        }
+      }
 
       await this.db.insert(threadQueueItems).values({
         id,
@@ -3463,15 +3616,17 @@ export class SessionService {
       const [existing] = await this.db
         .select()
         .from(threadQueueItems)
-        .where(and(target, patch.expectedContent ? pending : undefined))
+        .where(and(target, pending))
         .limit(1);
-      if (!existing || (patch.expectedContent && !queueContentMatches(existing, patch.expectedContent))) {
+      const editable = existing && !isSystemWakeupQueueRow(existing) &&
+        (existing.status === 'queued' || existing.status === 'paused');
+      if (!editable || (patch.expectedContent && !queueContentMatches(existing, patch.expectedContent))) {
         const snap = await this.readQueueSnapshotLocked(taskId);
         return {
           item: null,
           items: snap.items,
           queueRevision: snap.queueRevision,
-          ...(patch.expectedContent ? { conflict: existing ? 'changed' as const : 'left_queue' as const } : {}),
+          ...(patch.expectedContent ? { conflict: editable ? 'changed' as const : 'left_queue' as const } : {}),
         };
       }
 
@@ -3493,9 +3648,12 @@ export class SessionService {
       const [updated] = await this.db
         .update(threadQueueItems)
         .set(updates)
-        .where(patch.expectedContent
-          ? and(target, pending, eq(threadQueueItems.prompt, existing.prompt), eq(threadQueueItems.chipsJson, existing.chipsJson))
-          : target)
+        .where(and(
+          target,
+          eq(threadQueueItems.status, existing.status),
+          patch.expectedContent ? eq(threadQueueItems.prompt, existing.prompt) : undefined,
+          patch.expectedContent ? eq(threadQueueItems.chipsJson, existing.chipsJson) : undefined,
+        ))
         .returning({ id: threadQueueItems.id });
       if (!updated && patch.expectedContent) {
         const snap = await this.readQueueSnapshotLocked(taskId);
@@ -3532,7 +3690,7 @@ export class SessionService {
       await this.db
         .update(threadQueueItems)
         .set({ status: 'queued', updatedAt: now })
-        .where(inArray(threadQueueItems.id, ids));
+        .where(and(inArray(threadQueueItems.id, ids), eq(threadQueueItems.status, 'paused')));
       await this.broadcastQueueUpdateLocked(taskId, revision);
       return ids.length;
     });
@@ -3556,11 +3714,11 @@ export class SessionService {
   ): Promise<{ items: ThreadQueueItemPayload[]; queueRevision: number }> {
     return this.withTaskQueueLock(taskId, async () => {
       const [existing] = await this.db
-        .select({ id: threadQueueItems.id, status: threadQueueItems.status })
+        .select()
         .from(threadQueueItems)
         .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)))
         .limit(1);
-      if (!existing || existing.status === 'cancelled') {
+      if (!existing || !['queued', 'paused'].includes(existing.status) || isSystemWakeupQueueRow(existing)) {
         const snap = await this.readQueueSnapshotLocked(taskId);
         return { items: snap.items, queueRevision: snap.queueRevision };
       }
@@ -3568,7 +3726,8 @@ export class SessionService {
       await this.db
         .update(threadQueueItems)
         .set({ status: 'cancelled', updatedAt: now })
-        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId)));
+        .where(and(eq(threadQueueItems.id, itemId), eq(threadQueueItems.taskId, taskId),
+          eq(threadQueueItems.status, existing.status)));
       const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
       return { items: snapshot.items, queueRevision: snapshot.queueRevision };
     });
@@ -3682,7 +3841,7 @@ export class SessionService {
       await this.db
         .update(threadQueueItems)
         .set({ status: 'cancelled', updatedAt: now })
-        .where(inArray(threadQueueItems.id, userIds));
+        .where(and(inArray(threadQueueItems.id, userIds), inArray(threadQueueItems.status, ['queued', 'paused'])));
       const snapshot = await this.broadcastQueueUpdateLocked(taskId, revision);
       return { items: snapshot.items, queueRevision: snapshot.queueRevision };
     });
@@ -3707,7 +3866,7 @@ export class SessionService {
       await this.db
         .update(threadQueueItems)
         .set({ status: 'paused', updatedAt: now })
-        .where(inArray(threadQueueItems.id, ids));
+        .where(and(inArray(threadQueueItems.id, ids), eq(threadQueueItems.status, 'queued')));
       await this.broadcastQueueUpdateLocked(taskId, revision);
     });
   }
@@ -3740,11 +3899,30 @@ export class SessionService {
     return { dispatched, items: snap.items, queueRevision: snap.queueRevision };
   }
 
+  private readonly drainingQueues = new Set<string>();
+
   async drainNextQueuedItem(
     taskId: string,
     actor = 'queue-auto-drain',
     ip?: string,
     userAgent?: string,
+    systemOnly = false,
+  ): Promise<boolean> {
+    if (this.drainingQueues.has(taskId)) return false;
+    this.drainingQueues.add(taskId);
+    try {
+      return await this.dispatchQueuedItem(taskId, actor, ip, userAgent, systemOnly);
+    } finally {
+      this.drainingQueues.delete(taskId);
+    }
+  }
+
+  private async dispatchQueuedItem(
+    taskId: string,
+    actor = 'queue-auto-drain',
+    ip?: string,
+    userAgent?: string,
+    systemOnly = false,
   ): Promise<boolean> {
     if (await this.hasPendingBlockingApproval(taskId)) {
       return false;
@@ -3753,25 +3931,38 @@ export class SessionService {
       const queuedRows = await this.db
         .select()
         .from(threadQueueItems)
-        .where(and(eq(threadQueueItems.taskId, taskId), eq(threadQueueItems.status, 'queued')))
+        .where(and(eq(threadQueueItems.taskId, taskId), inArray(threadQueueItems.status, ['queued', 'dispatching', 'mcp_claimed'])))
         .orderBy(asc(threadQueueItems.position), asc(threadQueueItems.createdAt));
       // Prioritize completed system/subtask wakeup callbacks before user premoves so the agent sees latest child state first.
-      const nextItem = queuedRows.find((r) => isSystemWakeupQueueRow(r)) ?? queuedRows[0];
+      const eligible = queuedRows.filter(row => row.status === 'queued' ||
+        (row.status === 'mcp_claimed' && Date.now() - row.updatedAt.getTime() > 60_000) ||
+        (row.status === 'dispatching' && Date.now() - row.updatedAt.getTime() > 180_000));
+      if (queuedRows.some(row => row.status === 'dispatching' && !eligible.includes(row))) return null;
+      const nextItem = eligible.find(isSystemWakeupQueueRow) ?? (systemOnly ? undefined : eligible[0]);
       if (!nextItem) return null;
 
       const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-      if (!task) return null;
+      if (!task || task.archivedAt || task.status === 'cancelled' || task.status === 'completed' ||
+          await this.isTaskActivelyBusy(taskId)) return null;
 
       const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
-      await this.db
-        .update(threadQueueItems)
-        .set({ status: 'dispatched', updatedAt: now })
-        .where(eq(threadQueueItems.id, nextItem.id));
-      await this.broadcastQueueUpdateLocked(taskId, revision);
-      return { nextItem, task };
+      const claimId = crypto.randomUUID();
+      const [owned] = await this.db.update(threadQueueItems)
+        .set({ status: 'dispatching', updatedAt: now, metaJson: { ...nextItem.metaJson, claimId } })
+        .where(and(eq(threadQueueItems.id, nextItem.id), eq(threadQueueItems.status, nextItem.status),
+          eq(threadQueueItems.updatedAt, nextItem.updatedAt)))
+        .returning({ id: threadQueueItems.id });
+      if (!owned) return null;
+      await this.broadcastQueueUpdateLocked(taskId, revision).catch(() => {});
+      return { nextItem, task, claimTime: now, claimId };
     });
     if (!claimed) return false;
-    const { nextItem, task } = claimed;
+    const { nextItem, task, claimTime, claimId } = claimed;
+    const ownsClaim = and(
+      eq(threadQueueItems.id, nextItem.id), eq(threadQueueItems.taskId, taskId),
+      eq(threadQueueItems.status, 'dispatching'), eq(threadQueueItems.updatedAt, claimTime),
+      sql`${threadQueueItems.metaJson}->>'claimId' = ${claimId}`,
+    );
 
     const chips = Array.isArray(nextItem.chipsJson)
       ? (nextItem.chipsJson as ComposerChipPayload[])
@@ -3787,28 +3978,37 @@ export class SessionService {
         : undefined;
     const composedPrompt = formatPromptWithChips(nextItem.prompt, chips, task.harness as HarnessKind);
 
-    const sent = await this.sendMessage(
-      task,
-      composedPrompt,
-      attachments,
-      actor,
-      ip,
-      userAgent,
-      chips,
-      undefined,
-      crossSession,
-    );
-    if (crossSession?.messageId) {
-      await this.db
-        .update(sessionMessages)
-        .set({
-          deliveryStatus: 'delivered',
-          toSessionId: sent.sessionId,
-          deliveredAt: new Date(),
-        })
-        .where(eq(sessionMessages.id, crossSession.messageId))
-        .catch(() => {});
+    let sent: { sessionId: string };
+    try {
+      if (await this.isTaskActivelyBusy(taskId) || await this.hasPendingBlockingApproval(taskId)) {
+        throw new Error('任务已进入新回合或正在等待审批，保留排队消息');
+      }
+      sent = await this.sendMessage(
+        task, composedPrompt, attachments, actor, ip, userAgent, chips, undefined, crossSession,
+        { fromQueue: true, systemEvent: isSystemWakeupQueueRow(nextItem) },
+      );
+    } catch (err) {
+      await this.withTaskQueueLock(taskId, async () => {
+        const { revision, now } = await this.advanceQueueRevisionLocked(taskId);
+        await this.db.update(threadQueueItems).set({ status: 'queued', updatedAt: now })
+          .where(ownsClaim);
+        await this.broadcastQueueUpdateLocked(taskId, revision).catch(() => {});
+      });
+      throw err;
     }
+    await this.db.transaction(async tx => {
+      const [confirmed] = await tx.update(threadQueueItems).set({ status: 'dispatched', updatedAt: new Date() })
+        .where(ownsClaim)
+        .returning({ id: threadQueueItems.id });
+      if (!confirmed) throw new Error('队列领取已失效');
+      if (crossSession?.messageId) {
+        await tx.update(sessionMessages).set({
+          deliveryStatus: 'delivered', queueItemId: nextItem.id, toSessionId: sent.sessionId, deliveredAt: new Date(),
+        }).where(and(eq(sessionMessages.id, crossSession.messageId),
+          eq(sessionMessages.toTaskId, taskId), inArray(sessionMessages.deliveryStatus, ['sending', 'queued']),
+        ));
+      }
+    });
     void this.learningService
       ?.onResidentQueueItemDispatched(nextItem.id, task.id, sent.sessionId)
       .catch(() => {});
@@ -3832,10 +4032,17 @@ export class SessionService {
     task: TaskRow,
     sessionId: string,
     prompt: string,
-    opts?: { crossSession?: CrossSessionMessageMeta; ignoreBlockingApproval?: boolean },
+    opts?: {
+      crossSession?: CrossSessionMessageMeta;
+      ignoreBlockingApproval?: boolean;
+      excludeApprovalId?: string;
+    },
   ): Promise<boolean> {
     if (!this.hub.isHostOnline(task.hostId)) return false;
-    if (!opts?.ignoreBlockingApproval && (await this.hasPendingBlockingApproval(task.id))) {
+    if (
+      !opts?.ignoreBlockingApproval &&
+      (await this.hasPendingBlockingApproval(task.id, opts?.excludeApprovalId))
+    ) {
       return false;
     }
     if (!(await this.harnessSupportsActiveSteer(task.hostId, task.harness))) return false;
@@ -3874,19 +4081,24 @@ export class SessionService {
       }
       await this.recordUserMessageEvent(task.hostId, task.id, sessionId, prompt, undefined, {
         steer: true,
+        systemEvent: true,
         worktreePath: task.worktreePath,
         crossSession: opts?.crossSession,
-      });
+      }).catch(() => {});
       return true;
     } catch {
       return false;
     }
   }
 
-  async flushSteerableSystemQueueItems(taskId: string, preferredSessionId?: string): Promise<number> {
+  async flushSteerableSystemQueueItems(
+    taskId: string,
+    preferredSessionId?: string,
+    opts?: { excludeApprovalId?: string },
+  ): Promise<number> {
     const [initialTask] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
     if (!initialTask || !this.hub.isHostOnline(initialTask.hostId)) return 0;
-    if (await this.hasPendingBlockingApproval(taskId)) return 0;
+    if (await this.hasPendingBlockingApproval(taskId, opts?.excludeApprovalId)) return 0;
     if (!(await this.harnessSupportsActiveSteer(initialTask.hostId, initialTask.harness))) return 0;
 
     const latest = await this.getLatestSession(taskId);
@@ -3904,7 +4116,7 @@ export class SessionService {
 
     let flushed = 0;
     while (true) {
-      if (await this.hasPendingBlockingApproval(taskId)) break;
+      if (await this.hasPendingBlockingApproval(taskId, opts?.excludeApprovalId)) break;
       const claimed = await this.withTaskQueueLock(taskId, async () => {
         const queuedRows = await this.db
           .select()
@@ -3952,6 +4164,7 @@ export class SessionService {
 
       const steered = await this.trySteerSystemEventInPlace(task, targetSessionId, composedPrompt, {
         crossSession,
+        excludeApprovalId: opts?.excludeApprovalId,
       });
       if (!steered) {
         await this.withTaskQueueLock(taskId, async () => {
@@ -3984,7 +4197,8 @@ export class SessionService {
   async claimSystemEventsForMcpPiggyback(
     taskId: string,
     callerSessionId?: string | null,
-  ): Promise<string[]> {
+    opts?: { excludeSubtaskEvents?: boolean },
+  ): Promise<Array<{ id: string; prompt: string }>> {
     const claimed = await this.withTaskQueueLock(taskId, async () => {
       const rows = await this.db
         .select()
@@ -3999,6 +4213,9 @@ export class SessionService {
 
       const eligible = rows.filter((r) => {
         if (!isSystemWakeupQueueRow(r)) return false;
+        if (opts?.excludeSubtaskEvents && r.prompt.trimStart().startsWith('[SUBTASK_EVENT]')) {
+          return false;
+        }
         const meta =
           r.metaJson && typeof r.metaJson === 'object'
             ? (r.metaJson as Record<string, unknown>)
@@ -4044,11 +4261,16 @@ export class SessionService {
           toSessionId: resolvedSessionId,
           deliveredAt: new Date(),
         })
-        .where(inArray(sessionMessages.id, crossMsgIds))
+        .where(
+          and(
+            inArray(sessionMessages.id, crossMsgIds),
+            inArray(sessionMessages.deliveryStatus, ['sending', 'queued']),
+          ),
+        )
         .catch(() => {});
     }
 
-    return claimed.map((r) => r.prompt);
+    return claimed.map((r) => ({ id: r.id, prompt: r.prompt }));
   }
 
   async steerMessage(
@@ -4068,7 +4290,6 @@ export class SessionService {
       .limit(1);
     if (!project) throw new Error('Project not found');
 
-    await this.resolvePendingMcpAskHumanOnDirectReply(task.id, actor).catch(() => {});
     await this.unpauseSubtaskEventQueueItems(task.id).catch(() => {});
 
     // If a cross-harness switch was staged in standby mode (待命模式), consume it via Steer too!
@@ -4240,6 +4461,9 @@ export class SessionService {
         .update(sessions)
         .set({ status: 'interrupted', endedAt: new Date() })
         .where(eq(sessions.id, latest.id));
+      await expirePendingCliApprovals(
+        this.db, this.hub, { taskId: task.id, sessionId: latest.id }, '已失效（会话已中断）',
+      );
       await this.recordSessionWatermark(task.id, latest.id);
     }
 
@@ -4293,7 +4517,9 @@ export class SessionService {
         .from(threadQueueItems)
         .where(target)
         .limit(1);
-      if (!row) throw new Error('Queue item not found');
+      if (!row || isSystemWakeupQueueRow(row)) {
+        throw new Error('队列项已被领取或由系统管理');
+      }
       if (expectedContent && !queueContentMatches(row, expectedContent)) throw new Error('Queue item has changed');
 
       const priorStatus = row.status;
@@ -4301,11 +4527,14 @@ export class SessionService {
       const [claimed] = await this.db
         .update(threadQueueItems)
         .set({ status: 'promoted', updatedAt: now })
-        .where(expectedContent
-          ? and(target, eq(threadQueueItems.prompt, row.prompt), eq(threadQueueItems.chipsJson, row.chipsJson))
-          : target)
+        .where(and(
+          target,
+          eq(threadQueueItems.status, row.status),
+          expectedContent ? eq(threadQueueItems.prompt, row.prompt) : undefined,
+          expectedContent ? eq(threadQueueItems.chipsJson, row.chipsJson) : undefined,
+        ))
         .returning({ id: threadQueueItems.id });
-      if (!claimed) throw new Error('Queue item has changed');
+      if (!claimed) throw new Error('队列项已被领取或内容已有更新');
       await this.broadcastQueueUpdateLocked(task.id, revision);
       return { row, priorStatus };
     });
@@ -4362,7 +4591,7 @@ export class SessionService {
         await this.db
           .update(threadQueueItems)
           .set({ status: priorStatus, updatedAt: now })
-          .where(eq(threadQueueItems.id, row.id));
+          .where(and(eq(threadQueueItems.id, row.id), eq(threadQueueItems.status, 'promoted')));
         await this.broadcastQueueUpdateLocked(task.id, revision);
       }).catch(() => {});
       throw err;
@@ -5184,7 +5413,14 @@ export class SessionService {
       targetContextWindowTokens?: number;
       forceFreshSession?: boolean;
       recordSwitchHistory?: boolean;
+      /** Bind replacement ownership before the Host can emit the first token. */
+      expectedSessionId?: string;
+      systemEvent?: boolean;
+      beforeStart?: (sessionId: string) => Promise<void>;
+      assertOwner?: (sessionId: string) => Promise<void>;
       interruptConflictingTasks?: boolean;
+      /** Re-checked immediately before launching the new session; returns true to abort without starting it. */
+      shouldAbortSessionStart?: () => Promise<boolean> | boolean;
       actor: string;
       ip?: string;
       userAgent?: string;
@@ -5192,6 +5428,9 @@ export class SessionService {
   ): Promise<{
     sessionId: string;
     staged?: boolean;
+    ledgerWritten?: boolean;
+    ledgerStored?: boolean;
+    warnings?: string[];
     handoffPath: string;
     handoffTempPath?: string;
     handoffSource?: 'explicit_skill' | 'auto_snapshot';
@@ -5204,6 +5443,9 @@ export class SessionService {
   }> {
     if (!task.worktreePath) {
       throw new Error('Task worktree is not initialized');
+    }
+    if (opts.shouldAbortSessionStart && (await opts.shouldAbortSessionStart())) {
+      throw new SessionHandoffAbortedError('SESSION_HANDOFF_ABORTED: workflow run cancelled before handoff');
     }
     const worktreePath = task.worktreePath;
     const [project] = await this.db
@@ -5237,6 +5479,9 @@ export class SessionService {
       (task.collaborationMode === 'plan' ? 'plan' : 'default');
 
     const prevSession = await this.getLatestSession(task.id);
+    if (opts.expectedSessionId && prevSession?.id !== opts.expectedSessionId) {
+      throw new Error('执行器已变更，本次切换已失效');
+    }
     const wasPausedFromRunning =
       task.status === 'running' ||
       prevSession?.status === 'running' ||
@@ -5521,6 +5766,8 @@ export class SessionService {
       let stageHandoffSource: 'explicit_skill' | 'auto_snapshot' | undefined;
       let stageHandoffMarkdown = '';
       let stageHandoffPath = '';
+      let stageLedgerWritten = false;
+      let stageLedgerStored = false;
       let stageHandoffTempPath = '';
       let stageEstimatedTokens = 0;
 
@@ -5528,7 +5775,7 @@ export class SessionService {
         const diffFiles = Array.isArray(diffSummary.files)
           ? (diffSummary.files as Array<{ path?: string; additions?: number; deletions?: number }>)
           : [];
-        const [taskSwitches, existingLedgerArt, imageArtList] = await Promise.all([
+        const [taskSwitches, existingLedgerArt, imageArtList, disk] = await Promise.all([
           this.db
             .select()
             .from(executorSwitches)
@@ -5546,6 +5793,13 @@ export class SessionService {
             .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'image')))
             .orderBy(desc(artifacts.createdAt))
             .limit(12),
+          this.hub.requestHost<{ exists: boolean; content: string }>(
+            task.hostId,
+            createWSFrame<ArtifactReadCommand>('git.artifact.read', {
+              worktreePath, relPath: LEDGER_REL_PATH, asBase64: false,
+            }),
+            5_000,
+          ).catch(() => null),
         ]);
 
         const ledger = buildTaskProgressLedger({
@@ -5555,7 +5809,7 @@ export class SessionService {
           priorSessions,
           switches: taskSwitches,
           diffFiles,
-          existingLedgerMarkdown: existingLedgerArt[0]?.contentText ?? null,
+          existingLedgerMarkdown: disk?.exists ? disk.content : existingLedgerArt[0]?.contentText ?? null,
           trigger: 'executor_switch',
         });
 
@@ -5596,8 +5850,22 @@ export class SessionService {
           stageEstimatedTokens = autoStageHandoff.estimatedTokens;
         }
 
-        const [stageWriteRes] = await Promise.all([
-          this.hub
+        // A failed read leaves ownership of the notes unknown. Never overwrite that file.
+        const ledgerWrite = disk && await this.hub.requestHost<{ path: string }>(
+          task.hostId,
+          createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+            worktreePath, relPath: LEDGER_REL_PATH, content: ledger.markdown,
+          }),
+          5_000,
+        ).catch(() => null);
+        stageLedgerWritten = Boolean(ledgerWrite?.path?.trim());
+        stageLedgerStored = await upsertTaskLedgerArtifact(
+          this.db, task.id, prevSession?.id ?? null, ledger, 'executor_switch', stageLedgerWritten,
+        ).then(() => true, () => false);
+        if (!stageLedgerWritten && stageHandoffSource === 'auto_snapshot') {
+          stageHandoffMarkdown = stageHandoffMarkdown.replaceAll(LEDGER_FILE_PATH, '账本（磁盘写入失败）');
+        }
+        const stageWriteRes = await this.hub
             .requestHost<{ path: string; tempPath?: string }>(
               task.hostId,
               createWSFrame<WriteHandoffCommand>('git.write_handoff', {
@@ -5607,30 +5875,9 @@ export class SessionService {
               }),
               5_000,
             )
-            .catch(() => null),
-          this.hub
-            .requestHost<{ path: string }>(
-              task.hostId,
-              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
-                worktreePath,
-                relPath: LEDGER_REL_PATH,
-                content: ledger.markdown,
-              }),
-              5_000,
-            )
-            .catch(() => null),
-          upsertTaskLedgerArtifact(this.db, task.id, prevSession?.id ?? null, ledger, 'executor_switch').catch(
-            () => {},
-          ),
-        ]);
-
-        stageHandoffPath =
-          stageWriteRes?.path ||
-          (hasFreshExplicitHandoff ? rawPreparedHandoff?.path ?? '' : '') ||
-          '.agents/task/handoff.md';
-        stageHandoffTempPath =
-          stageWriteRes?.tempPath ||
-          (hasFreshExplicitHandoff ? rawPreparedHandoff?.tempPath ?? '' : '');
+            .catch(() => null);
+        stageHandoffPath = stageWriteRes?.path?.trim() ?? '';
+        stageHandoffTempPath = stageWriteRes?.tempPath?.trim() ?? '';
       }
 
       const stagedState: StagedSwitchState | null =
@@ -5767,6 +6014,8 @@ export class SessionService {
       return {
         sessionId: '',
         staged: !isRevertingToSource,
+        ledgerWritten: stageLedgerWritten,
+        ledgerStored: stageLedgerStored,
         handoffPath: stageHandoffPath,
         ...(stageHandoffTempPath ? { handoffTempPath: stageHandoffTempPath } : {}),
         ...(stageHandoffSource ? { handoffSource: stageHandoffSource } : {}),
@@ -5926,7 +6175,7 @@ export class SessionService {
       switches: taskSwitches,
       diffFiles,
       existingLedgerMarkdown:
-        (existingLedgerDisk?.exists && existingLedgerDisk.content ? existingLedgerDisk.content : null) ??
+        (existingLedgerDisk?.exists ? existingLedgerDisk.content : null) ??
         existingLedgerArt[0]?.contentText ??
         null,
       trigger: executionMode === 'resume_interrupted' ? 'turn_failed' : 'executor_switch',
@@ -5964,7 +6213,7 @@ export class SessionService {
     const handoffSource: 'explicit_skill' | 'auto_snapshot' = hasFreshExplicitHandoff
       ? 'explicit_skill'
       : 'auto_snapshot';
-    const handoffMarkdown =
+    let handoffMarkdown =
       hasFreshExplicitHandoff && rawPreparedHandoff ? rawPreparedHandoff.markdown : autoHandoff.markdown;
     const handoff =
       hasFreshExplicitHandoff && rawPreparedHandoff
@@ -5991,23 +6240,20 @@ export class SessionService {
       handoff.includedEventCount === 0 &&
       !workspaceDelta?.hasChanges;
 
-    const [handoffWriteRes, ledgerWriteRes] = isZeroHandoffDroidSwap
-      ? [
-          null,
-          await this.hub
-            .requestHost<{ path: string }>(
-              task.hostId,
-              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
-                worktreePath,
-                relPath: LEDGER_REL_PATH,
-                content: ledger.markdown,
-              }),
-              10_000,
-            )
-            .catch(() => null),
-        ]
-      : await Promise.all([
-          this.hub
+    const ledgerWriteRes = existingLedgerDisk && await this.hub.requestHost<{ path: string }>(
+      task.hostId,
+      createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
+        worktreePath, relPath: LEDGER_REL_PATH, content: ledger.markdown,
+      }),
+      10_000,
+    ).catch(() => null);
+    const ledgerWritten = Boolean(ledgerWriteRes?.path?.trim());
+    if (!ledgerWritten && handoffSource === 'auto_snapshot') {
+      handoffMarkdown = handoffMarkdown.replaceAll(LEDGER_FILE_PATH, '账本（磁盘写入失败）');
+    }
+    const handoffWriteRes = isZeroHandoffDroidSwap
+      ? null
+      : await this.hub
             .requestHost<{ path: string; tempPath?: string }>(
               task.hostId,
               createWSFrame<WriteHandoffCommand>('git.write_handoff', {
@@ -6016,26 +6262,12 @@ export class SessionService {
                 taskId: task.id,
               }),
             )
-            .catch(() => null),
-          this.hub
-            .requestHost<{ path: string }>(
-              task.hostId,
-              createWSFrame<ArtifactWriteCommand>('git.artifact.write', {
-                worktreePath,
-                relPath: LEDGER_REL_PATH,
-                content: ledger.markdown,
-              }),
-              10_000,
-            )
-            .catch(() => null),
-        ]);
-    const handoffPath = handoffWriteRes?.path ?? '';
-    const handoffTempPath = handoffWriteRes?.tempPath ?? '';
+            .catch(() => null);
+    const handoffPath = handoffWriteRes?.path?.trim() ?? '';
+    const handoffTempPath = handoffWriteRes?.tempPath?.trim() ?? '';
     const handoffDisplayRef = handoffTempPath
-      ? `\`${handoffTempPath}\`（工作区镜像：\`.agents/task/handoff.md\`）`
-      : '`.agents/task/handoff.md`';
-    const ledgerWritten = Boolean(ledgerWriteRes?.path);
-
+      ? `\`${handoffTempPath}\`${handoffPath ? '（工作区副本：`' + handoffPath + '`）' : ''}`
+      : handoffPath ? `\`${handoffPath}\`` : '';
     const modeHint =
       handoffSource === 'explicit_skill'
         ? '/handoff 权威技能交接单（已保留原稿，全新干净会话）'
@@ -6063,7 +6295,7 @@ export class SessionService {
 
     const hasHandoffFile = Boolean(handoffPath || handoffTempPath);
     const fileReadInstruction =
-      handoff.mode === 'delta_since_target_last_seen' && hasHandoffFile
+      handoff.mode === 'delta_since_target_last_seen' && hasHandoffFile && ledgerWritten
         ? `请先阅读 ${handoffDisplayRef} 中的离线增量变更与磁盘对账清单（全局进度见 \`.agents/task/ledger.md\`）`
         : ledgerWritten && hasHandoffFile
           ? `请先阅读结构化进度账本 \`${LEDGER_FILE_PATH}\` 掌握全局进度、中断现场与待办（权威交接详情见 ${handoffDisplayRef}）`
@@ -6144,9 +6376,19 @@ export class SessionService {
       }
     }
 
+    if (opts.shouldAbortSessionStart && (await opts.shouldAbortSessionStart())) {
+      throw new SessionHandoffAbortedError('SESSION_HANDOFF_ABORTED: workflow run cancelled before session start');
+    }
+
     let newSession: SessionRow;
     try {
+      if (opts.expectedSessionId && (await this.getLatestSession(task.id))?.id !== opts.expectedSessionId) {
+        throw new Error('执行器已变更，本次切换已失效');
+      }
       newSession = await this.startSessionForTask(task, project, {
+        systemEvent: opts.systemEvent,
+        beforeStart: opts.beforeStart,
+        assertOwner: opts.assertOwner,
         harness: resolvedTargetHarness,
         channelId: nextChannelId,
         model: nextModel,
@@ -6171,7 +6413,7 @@ export class SessionService {
       // so the user can retry or switch to another engine cleanly without losing handoff context.
       const isCrossExecutor =
         opts.targetHarness !== fromHarnessLabel || nextChannelId !== prevChannelId;
-      if (prevStaged || isCrossExecutor) {
+      if ((prevStaged || isCrossExecutor) && !opts.expectedSessionId) {
         const recoveryStaged: StagedSwitchState = {
           fromHarness: fromHarnessLabel,
           fromChannelId,
@@ -6208,7 +6450,16 @@ export class SessionService {
       throw startErr;
     }
 
-    await this.recordExecutorMilestoneEvent(task.hostId, task.id, newSession.id, {
+    // Once session.start is acknowledged, no ancillary failure may masquerade as a failed start.
+    const warnings: string[] = [];
+    const bestEffort = async (name: string, action: () => Promise<unknown>) => {
+      try {
+        await action();
+      } catch {
+        warnings.push(name);
+      }
+    };
+    await bestEffort('milestone', () => this.recordExecutorMilestoneEvent(task.hostId, task.id, newSession.id, {
       kind: 'executor_switched',
       fromHarness: fromHarnessLabel,
       toHarness: newSession.harness,
@@ -6222,7 +6473,7 @@ export class SessionService {
       offlineChangedFilesCount: workspaceDelta?.hasChanges
         ? workspaceDelta.modified.length + workspaceDelta.added.length + workspaceDelta.deleted.length
         : 0,
-    });
+    }));
 
     // Clear consumed preparedHandoff / pendingExplicitHandoff from sourceRefJson now that the new session owns it
     if (sourceRef && ('preparedHandoff' in sourceRef || 'pendingExplicitHandoff' in sourceRef)) {
@@ -6236,10 +6487,8 @@ export class SessionService {
         .catch(() => {});
     }
 
-    await upsertTaskLedgerArtifact(this.db, task.id, newSession.id, ledger, 'executor_switch');
-
     const swId = `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    await this.db.insert(executorSwitches).values({
+    const writeSwitch = () => this.db.insert(executorSwitches).values({
       id: swId,
       taskId: task.id,
       fromSessionId: prevSession?.id ?? null,
@@ -6250,15 +6499,16 @@ export class SessionService {
       toChannelId: nextChannelId,
       reason,
       handoffMarkdown,
-    });
+    }).onConflictDoNothing({ target: executorSwitches.id });
+    await bestEffort('switch_history', () => writeSwitch().catch(() => writeSwitch()));
 
-    await this.db.insert(artifacts).values({
+    await bestEffort('handoff_artifact', () => this.db.insert(artifacts).values({
       id: `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
       taskId: task.id,
       sessionId: newSession.id,
       kind: 'handoff',
       title: `交接摘要 (${fromHarnessLabel} → ${newSession.harness} · ${handoffSource === 'explicit_skill' ? '/handoff 技能原稿' : handoff.mode === 'delta_since_target_last_seen' ? '增量回切' : '自动快照'})`,
-      filePath: handoffPath || '.agents/task/handoff.md',
+      filePath: handoffPath || null,
       mimeType: 'text/markdown',
       contentText: handoffMarkdown,
       metaJson: {
@@ -6270,7 +6520,7 @@ export class SessionService {
         bridgedMcps: bridgeMcpNames,
         bridgedSkills: bridgeSkillSlugs,
       },
-    });
+    }));
 
     if (isResidentEvolutionTask(task)) {
       void this.learningService
@@ -6285,7 +6535,12 @@ export class SessionService {
         .catch(() => {});
     }
 
-    await recordAudit(this.db, {
+    const ledgerStored = await upsertTaskLedgerArtifact(
+      this.db, task.id, newSession.id, ledger, 'executor_switch', ledgerWritten,
+    ).then(() => true, () => false);
+    if (!ledgerStored) warnings.push('ledger_artifact');
+    if (!ledgerWritten) warnings.push('ledger_disk');
+    await bestEffort('audit', () => recordAudit(this.db, {
       actor: opts.actor,
       action: 'task.executor.switched',
       targetType: 'task',
@@ -6297,6 +6552,9 @@ export class SessionService {
         toModel: newSession.model,
         executionMode,
         reason,
+        warnings,
+        ledgerStored,
+        ledgerWritten,
         handoffPath,
         ...(handoffTempPath ? { handoffTempPath } : {}),
         handoffSource,
@@ -6307,7 +6565,7 @@ export class SessionService {
       },
       ip: opts.ip,
       userAgent: opts.userAgent,
-    });
+    }));
 
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
@@ -6326,6 +6584,9 @@ export class SessionService {
     return {
       sessionId: newSession.id,
       staged: false,
+      warnings,
+      ledgerStored,
+      ledgerWritten,
       handoffPath,
       ...(handoffTempPath ? { handoffTempPath } : {}),
       handoffSource,
@@ -6909,6 +7170,7 @@ export class SessionService {
     attachments?: AttachmentPayload[],
     extra?: {
       steer?: boolean;
+      systemEvent?: boolean;
       chips?: ComposerChipPayload[];
       worktreePath?: string | null;
       crossSession?: CrossSessionMessageMeta;
@@ -6986,6 +7248,7 @@ export class SessionService {
       text,
       ...(savedAttachments ? { attachments: savedAttachments } : {}),
       ...(extra?.steer ? { steer: true } : {}),
+      ...(extra?.systemEvent || extra?.crossSession ? { systemEvent: true, origin: 'system' } : {}),
       ...(extra?.chips && extra.chips.length > 0 ? { chips: extra.chips } : {}),
       ...(extra?.crossSession ? { crossSession: extra.crossSession } : {}),
     };
@@ -7130,8 +7393,7 @@ export class SessionService {
       .where(eq(sessions.taskId, taskId))
       .orderBy(desc(sessions.startedAt), desc(sessions.id));
     const latestPrimary = rows.find((r) => !isSideChannelSessionRole(r.role));
-    if (!latestPrimary) return true;
-    return latestPrimary.id === sessionId;
+    return latestPrimary?.id === sessionId;
   }
 
   private async settleFailedTurn(
@@ -7152,17 +7414,19 @@ export class SessionService {
 
     if (env.sessionId) {
       this.clearSessionTimers(env.sessionId);
-      await this.db
-        .update(sessions)
-        .set({ status: 'failed' })
-        .where(eq(sessions.id, env.sessionId));
+      const [settled] = await this.db.update(sessions).set({ status: 'failed' })
+        .where(and(eq(sessions.id, env.sessionId), eq(sessions.hostId, hostId),
+          env.taskId ? eq(sessions.taskId, env.taskId) : undefined,
+          inArray(sessions.status, ['starting', 'running', 'waiting_approval', 'idle']))).returning();
+      if (!settled) return;
     }
 
     if (!env.taskId) return;
 
     const sessionRole = sessionRow?.role ?? null;
     if (env.sessionId || !isSideChannelSessionRole(sessionRole)) {
-      await this.expirePendingCliApprovals(
+      await expirePendingCliApprovals(
+        this.db, this.hub,
         env.sessionId ? { taskId: env.taskId, sessionId: env.sessionId } : { taskId: env.taskId },
         opts?.reason === 'rate_limit'
           ? '已失效（会话配额耗尽已终止）'
@@ -7177,7 +7441,8 @@ export class SessionService {
 
     if (!isSideChannelSessionRole(sessionRole)) {
       const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
-      if (isLatest) {
+      if (!isLatest) return;
+      {
         const [currentTask] = await this.db
           .select({ status: tasks.status, autoSwitchEnabled: tasks.autoSwitchEnabled })
           .from(tasks)
@@ -7198,19 +7463,27 @@ export class SessionService {
             await this.db
               .update(tasks)
               .set({ status: 'failed', updatedAt: new Date() })
-              .where(eq(tasks.id, env.taskId));
+              .where(and(eq(tasks.id, env.taskId), eq(tasks.status, currentTask.status)));
             this.hub.broadcastToClients(
               createWSFrame('task.updated', { taskId: env.taskId, status: 'failed' }),
             );
           }
 
-          if (!(opts?.reason === 'rate_limit' && currentTask.autoSwitchEnabled)) {
+          if (await this.isLatestPrimarySession(env.taskId, env.sessionId) && !(opts?.reason === 'rate_limit' && currentTask.autoSwitchEnabled)) {
             await this.pauseQueuedItems(env.taskId, { includeSystem: true }).catch(() => {});
           }
         }
       }
     }
 
+    if (!isSideChannelSessionRole(sessionRole) && !await this.isLatestPrimarySession(env.taskId, env.sessionId)) return;
+    const reason = typeof opts?.reason === 'string' && /^[a-z][a-z0-9_-]{0,80}$/i.test(opts.reason)
+      ? opts.reason : 'failed';
+    if (env.sessionId && !isSideChannelSessionRole(sessionRole)) {
+      await this.recordExecutorMilestoneEvent(hostId, env.taskId, env.sessionId, {
+        kind: 'turn_failed', status: 'failed', reason,
+      }).catch(() => {});
+    }
     for (const listener of this.turnSettledListeners) {
       void Promise.resolve(
         listener({
@@ -7219,6 +7492,11 @@ export class SessionService {
           sessionId: env.sessionId,
           sessionRole,
           status: 'failed',
+          stopCause: {
+            kind: reason === 'rate_limit' ? 'rate_limit' : 'failed',
+            reason,
+            sessionId: env.sessionId,
+          },
         }),
       ).catch(() => {});
     }
@@ -7438,6 +7716,8 @@ export class SessionService {
     if (needsSessionMeta && env.sessionId) {
       const [row] = await this.db
         .select({
+          taskId: sessions.taskId,
+          hostId: sessions.hostId,
           role: sessions.role,
           harness: sessions.harness,
           channelId: sessions.channelId,
@@ -7447,6 +7727,9 @@ export class SessionService {
         .from(sessions)
         .where(eq(sessions.id, env.sessionId))
         .limit(1);
+      if (!row || row.hostId !== hostId || (env.taskId && env.taskId !== row.taskId)) return;
+      if (!env.taskId) env = { ...env, taskId: row.taskId };
+      if (!isSideChannelSessionRole(row.role) && !await this.isLatestPrimarySession(row.taskId, env.sessionId)) return;
       sessionRow = row ?? null;
     }
 
@@ -7479,7 +7762,7 @@ export class SessionService {
           return;
         }
         await this.settleFailedTurn(hostId, env, sessionRow, {
-          reason: typeof payload.reason === 'string' ? payload.reason : undefined,
+          reason: typeof payload.reason === 'string' ? payload.reason : errMsg || undefined,
         });
         return;
       }
@@ -7640,6 +7923,11 @@ export class SessionService {
         const releaseReason = typeof payload.reason === 'string' ? payload.reason : 'idle_timeout';
         if (env.sessionId) {
           this.clearSessionTimers(env.sessionId);
+          await expirePendingCliApprovals(
+            this.db, this.hub,
+            { taskId: env.taskId, sessionId: env.sessionId },
+            '已失效（宿主机会话已释放）',
+          ).catch(() => {});
         }
 
         const wasInterruptedMidAutonomousTurn =
@@ -7700,13 +7988,6 @@ export class SessionService {
           }
         }
 
-        if (env.taskId && env.sessionId) {
-          await this.expirePendingCliApprovals(
-            { taskId: env.taskId, sessionId: env.sessionId },
-            '已失效（宿主机会话已释放）',
-          ).catch(() => {});
-        }
-
         if (!isSideChannelSessionRole(sessionRole)) {
           const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
           if (isLatest) {
@@ -7762,7 +8043,8 @@ export class SessionService {
 
       if (env.taskId && statusStr === 'idle') {
         if (env.sessionId) {
-          await this.expirePendingCliApprovals(
+          await expirePendingCliApprovals(
+            this.db, this.hub,
             { taskId: env.taskId, sessionId: env.sessionId },
             '已失效（本轮对话已结束）',
           ).catch(() => {});
@@ -7784,8 +8066,8 @@ export class SessionService {
         // or if the task has already transitioned to plan_review / completed / cancelled.
         // Preserve `waiting_approval` and hold queued items when a stateless MCP human gate (`ask_human`) is pending.
         if (!isSideChannelSessionRole(sessionRole)) {
-          const isLatest = await this.isLatestPrimarySession(env.taskId, env.sessionId);
-          if (isLatest) {
+          if (!await this.isLatestPrimarySession(env.taskId, env.sessionId)) return;
+          {
             const [currentTaskRows, hasPendingApproval] = await Promise.all([
               this.db
                 .select({ status: tasks.status })
@@ -7806,7 +8088,7 @@ export class SessionService {
                 await this.db
                   .update(tasks)
                   .set({ status: nextStatus, updatedAt: new Date() })
-                  .where(eq(tasks.id, env.taskId));
+                  .where(and(eq(tasks.id, env.taskId), eq(tasks.status, currentTask.status)));
                 this.hub.broadcastToClients(
                   createWSFrame('task.updated', { taskId: env.taskId, status: nextStatus }),
                 );
@@ -7826,6 +8108,7 @@ export class SessionService {
               }
             }
             await this.capturePendingExplicitHandoffIfAny(hostId, env.taskId, env.sessionId).catch(() => {});
+            if (!await this.isLatestPrimarySession(env.taskId, env.sessionId)) return;
             await this.unpauseSubtaskEventQueueItems(env.taskId).catch(() => {});
             if (!hasPendingApproval) {
               void this.drainNextQueuedItem(env.taskId).catch(() => {});
@@ -7834,7 +8117,7 @@ export class SessionService {
         }
 
         await this.usageService?.recordEstimatedTurnIfMissing(hostId, env.taskId, env.sessionId).catch(() => {});
-
+        if (!isSideChannelSessionRole(sessionRole) && !await this.isLatestPrimarySession(env.taskId, env.sessionId)) return;
         for (const listener of this.turnSettledListeners) {
           void Promise.resolve(
             listener({

@@ -1297,23 +1297,13 @@ export class ModelChannelService {
           25_000,
         );
         if (Array.isArray(hostReport.discoveredModels) && hostReport.discoveredModels.length > 0) {
-          hostReport.discoveredModels = hostReport.discoveredModels.map((m) => {
-            if (!m.efforts || m.efforts.length === 0 || isLegacyGenericThreeTierEfforts(m.efforts)) {
-              const inferred = inferChannelModelEffortLadder(
-                m.id,
-                carrierHarness as CarrierHarnessKind,
-                concreteWire,
-              );
-              return {
-                ...m,
-                efforts: inferred.efforts,
-                defaultEffort: inferred.efforts.includes(m.defaultEffort || '')
-                  ? m.defaultEffort
-                  : inferred.defaultEffort,
-              };
-            }
-            return m;
-          });
+          hostReport.discoveredModels = hostReport.discoveredModels.map((m) =>
+            normalizeHostProbedModelEfforts(
+              m,
+              carrierHarness as CarrierHarnessKind,
+              concreteWire,
+            ),
+          );
         }
         return hostReport;
       }
@@ -1581,6 +1571,32 @@ function isLegacyGenericThreeTierEfforts(efforts?: readonly string[] | null): bo
     efforts[1]?.trim().toLowerCase() === 'medium' &&
     efforts[2]?.trim().toLowerCase() === 'high'
   );
+}
+
+/**
+ * Host probes only see wireProtocol (not carrierHarness), so their inferred ladders may include
+ * tiers rejected by the carrier CLI (`max` on Codex, `medium` on DSH) or miss carrier-only tiers
+ * (`off` on Droid). Reconcile every host-probed model to the same carrier-aware ladder used by
+ * direct Cloud probing so Host and Cloud channels store identical effort ladders.
+ */
+function normalizeHostProbedModelEfforts(
+  model: ModelCatalogEntry,
+  carrierHarness: CarrierHarnessKind | undefined,
+  wireProtocol: ChannelWireProtocol,
+): ModelCatalogEntry {
+  const rawEfforts = Array.isArray(model.efforts)
+    ? model.efforts.map((e) => (typeof e === 'string' ? e.trim() : '')).filter(Boolean)
+    : [];
+  const inferred = inferChannelModelEffortLadder(model.id, carrierHarness, wireProtocol);
+  const matchesCanonical =
+    rawEfforts.length === inferred.efforts.length &&
+    rawEfforts.every((e, idx) => e.toLowerCase() === inferred.efforts[idx]?.toLowerCase());
+  const efforts = matchesCanonical ? rawEfforts : inferred.efforts;
+  const defaultEffort =
+    model.defaultEffort && efforts.includes(model.defaultEffort)
+      ? model.defaultEffort
+      : inferred.defaultEffort;
+  return { ...model, efforts, defaultEffort };
 }
 
 function inferChannelModelEffortLadderDetailed(

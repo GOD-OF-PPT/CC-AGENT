@@ -78,6 +78,19 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
     expect(pick?.reason).toContain('未覆盖冷区优先');
     expect(pick?.reason).toContain('真实报错/纠偏信号');
 
+    const cooling = views[0]!;
+    const backedOff = { ...views[1]!, consecFailCount: 1, cooldownUntil: cooling.cooldownUntil };
+    const pending = new Set([views[2]!.nodeKey]);
+    const blocked = [backedOff, views[2]!, { ...backedOff, consecFailCount: 2 }];
+    expect(selectNextFeatureNodeForScan(blocked, { pendingReviewNodeKeys: pending })).toBeNull();
+    expect(selectNextFeatureNodeForScan([cooling], {
+      pendingReviewNodeKeys: new Set([cooling.nodeKey]),
+    })).toBeNull();
+    expect(selectNextFeatureNodeForScan([...blocked, cooling], {
+      allowCooldownFallback: true, pendingReviewNodeKeys: pending,
+    })?.node).toBe(cooling);
+    expect(selectNextFeatureNodeForScan([cooling], { allowCooldownFallback: false })).toBeNull();
+
     // Longest-prefix matching accurately maps paths across web/cloud/host
     expect(
       matchPathsToFeatureNodeKey(views, ['apps/web/src/features/usage/UsageAnalyticsPage.tsx']),
@@ -304,6 +317,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
             JSON.stringify(
               createWSFrame('host.hello', {
                 hostId,
+                lastSeq: 0,
                 name: 'FT-TEST-HOST',
                 os: 'darwin',
                 arch: 'arm64',
@@ -383,7 +397,7 @@ describe('Feature Tree Entrypoint & 6-Role Multi-Agent Self-Optimization Pipelin
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { action: p.action, mergedHead: 'feed9999aaaa' } },
+                  { ok: true, data: { action: p.action, mergedHead: 'feed9999aaaa', cleaned: true } },
                   { id: frame.id },
                 ),
               ),

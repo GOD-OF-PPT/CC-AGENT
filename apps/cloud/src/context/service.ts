@@ -34,9 +34,11 @@ import { sliceUtf8Bytes, sortAndFilterTaskEvents } from '../sessions/wireProject
 import type { TaskService } from '../tasks/service.js';
 import {
   buildTaskProgressLedger,
+  clipTextPreservingTail,
   extractPreservedLedgerNotes,
   LEDGER_FILE_PATH,
   LEDGER_REL_PATH,
+  renderAcceptanceCriteriaLines,
   type LedgerRefreshTrigger,
   type TaskProgressLedgerResult,
 } from './ledger.js';
@@ -508,14 +510,25 @@ export function buildDynamicPortableHandoff(
 
   // Priority 1: Header + Timestamp/Freshness Disclaimer + Next Session Focus + Suggested Skills
   const hasLedgerRef = Boolean(input.ledgerPath);
+  const safeTaskTitle = redactHandoffSensitive(input.task.title);
+  const rawTaskGoal = redactHandoffSensitive(input.task.description?.trim() || input.task.title);
+  const taskGoalBudget = hasLedgerRef
+    ? Math.max(900, Math.min(8_000, Math.floor(maxBudgetBytes * 0.13)))
+    : Math.max(1_200, Math.min(14_000, Math.floor(maxBudgetBytes * 0.22)));
+  const taskGoalExcerpt = clipTextPreservingTail(rawTaskGoal, taskGoalBudget);
   const goalAnchorText = hasLedgerRef
-    ? `${redactHandoffSensitive(input.task.title)}（完整任务目标、进度清单与改动汇总见 \`${input.ledgerPath}\`，此处不重复复制）`
-    : sliceUtf8Bytes(
-        redactHandoffSensitive(input.task.description?.trim() || input.task.title),
-        Math.floor(maxBudgetBytes * 0.22),
-      ).text;
+    ? `${safeTaskTitle}（完整任务目标、进度清单与改动汇总见 \`${input.ledgerPath}\`；以下保留当前任务目标与末尾验收条款）\n${taskGoalExcerpt}`
+    : taskGoalExcerpt;
 
-  const suggestedSkillList = Array.from(discoveredSkills);
+  // Long follow-up instructions must never crowd out the task goal / acceptance criteria:
+  // render one bounded copy at the header and keep the footer as a short pointer instead of duplicating it.
+  const rawFocusPrompt = input.followUpPrompt?.trim()
+    ? redactHandoffSensitive(input.followUpPrompt.trim())
+    : '';
+  const focusBudget = Math.max(480, Math.min(6_000, Math.floor(maxBudgetBytes * 0.1)));
+  const focusText = rawFocusPrompt ? clipTextPreservingTail(rawFocusPrompt, focusBudget) : '';
+
+  const suggestedSkillList = Array.from(discoveredSkills).slice(0, 16);
   const artifactRefLines: string[] = [];
   if (input.ledgerPath) {
     artifactRefLines.push(`- 结构化进度账本: \`${input.ledgerPath}\`（权威基准，涵盖目标、Checklist、验证与保留决策）`);
@@ -524,7 +537,7 @@ export function buildDynamicPortableHandoff(
     artifactRefLines.push(`- Pull Request: ${input.task.prUrl}`);
   }
 
-  const headerLines = [
+  const headerCoreLines = [
     mode === 'delta_since_target_last_seen'
       ? `# Handoff Document — 增量回切 (${input.task.id} · delta_since_target_last_seen)`
       : `# Handoff Document — 便携交接 (${input.task.id})`,
@@ -534,15 +547,19 @@ export function buildDynamicPortableHandoff(
     `- **交接方向**: ${input.fromHarness} → ${input.toHarness}${input.targetModel ? ` (${input.targetModel})` : ''}`,
     `- **模式**: \`${mode}\`${resumeExternalThreadId ? ` · 原生续聊 \`${resumeExternalThreadId}\`` : ''}`,
     `- **分支 / Worktree**: \`${input.task.branchName ?? input.task.baseBranch}\` (\`${input.task.worktreePath ?? ''}\`)`,
-    input.reason ? `- **原因**: ${redactHandoffSensitive(input.reason)}` : '',
+    input.reason ? `- **原因**: ${clipTextPreservingTail(redactHandoffSensitive(input.reason), 600)}` : '',
     '',
-    input.followUpPrompt?.trim() ? '## Next Session Focus' : '',
-    input.followUpPrompt?.trim() ? redactHandoffSensitive(input.followUpPrompt.trim()) : '',
-    input.followUpPrompt?.trim() ? '' : '',
     '## 任务目标与约束',
     goalAnchorText,
     '- 严禁执行系统关机/重启命令；`.agents/task/` 已自动排除出 git 提交。',
     '',
+  ].filter((l, i, arr) => !(l === '' && arr[i - 1] === ''));
+
+  const focusLines = focusText
+    ? ['## Next Session Focus', focusText, '']
+    : [];
+
+  const headerTailLines = [
     '## Suggested Skills',
     suggestedSkillList.length > 0
       ? suggestedSkillList.map((s) => `- \`${s}\`（接手后优先调用该 Skill）`).join('\n')
@@ -645,24 +662,42 @@ export function buildDynamicPortableHandoff(
     visualAssetLines.push('');
   }
 
-  // Priority 3: Changed Files & Error Diagnostics (reference ledger.md without duplicating long diff lists when ledgerPath is set)
+  // Priority 1.8: Goal Mode contract & acceptance criteria — prioritized ahead of dialogue and diff details.
   const goalSectionLines: string[] = [];
   if (input.task.goalJson) {
     const g = input.task.goalJson;
-    const passed = g.acceptanceCriteria.filter((c) => c.passes).length;
+    const criteria = Array.isArray(g.acceptanceCriteria) ? g.acceptanceCriteria : [];
+    const passed = criteria.filter((c) => c.passes).length;
+    const objectiveBudget = Math.max(600, Math.min(4_000, Math.floor(maxBudgetBytes * 0.07)));
+    const criteriaBudget = Math.max(900, Math.min(9_000, Math.floor(maxBudgetBytes * 0.14)));
+    const safeCriteria = criteria.map((c) => ({
+      id: c.id,
+      title: redactHandoffSensitive(c.title ?? ''),
+      passes: c.passes,
+      evidence: c.evidence ? redactHandoffSensitive(c.evidence) : undefined,
+    }));
     goalSectionLines.push(
-      `## 目标模式契约 (Goal Mode · ${g.status} · 第 ${g.currentIteration}/${g.maxIterations} 轮 · 验收 ${passed}/${g.acceptanceCriteria.length})`,
-      `- **锁定目标**: ${redactHandoffSensitive(g.objective.slice(0, 1200))}`,
-      ...(g.verifyCommand ? [`- **硬验证门禁**: \`${g.verifyCommand}\``] : []),
-      ...g.acceptanceCriteria.map(
-        (c) =>
-          `- [${c.passes ? 'x' : ' '}] \`${c.id}\` ${redactHandoffSensitive(c.title)}${c.evidence ? `（证据：${redactHandoffSensitive(c.evidence)}）` : ''}`,
-      ),
+      `## 目标模式契约 (Goal Mode · ${g.status} · 第 ${g.currentIteration}/${g.maxIterations} 轮 · 验收 ${passed}/${criteria.length})`,
+      `- **锁定目标**: ${clipTextPreservingTail(redactHandoffSensitive(g.objective ?? ''), objectiveBudget)}`,
+      ...(g.verifyCommand
+        ? [`- **硬验证门禁**: \`${clipTextPreservingTail(redactHandoffSensitive(g.verifyCommand), 600)}\``]
+        : []),
+      ...renderAcceptanceCriteriaLines(safeCriteria, criteriaBudget),
       '',
     );
   }
 
-  const diffSectionLines: string[] = [...goalSectionLines, '## 变更文件与错误诊断'];
+  // Highest-priority block: task goal + goal-mode acceptance contract precede Next Session Focus,
+  // skills, diff/dialogue, so a long follow-up prompt can never evict the current task's requirements.
+  const priorityLines = [
+    ...headerCoreLines,
+    ...goalSectionLines,
+    ...focusLines,
+    ...headerTailLines,
+  ];
+
+  // Priority 3: Changed Files & Error Diagnostics (reference ledger.md without duplicating long diff lists when ledgerPath is set)
+  const diffSectionLines: string[] = ['## 变更文件与错误诊断'];
   const changed = Array.isArray(input.diffFiles) ? input.diffFiles : [];
   if (changed.length > 0) {
     if (hasLedgerRef) {
@@ -698,22 +733,57 @@ export function buildDynamicPortableHandoff(
     cmdSectionLines.push('## 最近命令输出尾部', `> \`${latestCmdSummary}\``, '```text', latestCmdTail, '```', '');
   }
 
-  // Footer instructions
+  // Footer instructions (point back to the bounded Next Session Focus instead of duplicating it)
   const footerLines = [
     '## 接手指令',
-    input.followUpPrompt?.trim()
-      ? redactHandoffSensitive(input.followUpPrompt.trim())
+    focusText
+      ? '请以上方 `## Next Session Focus` 中的接手指令为准，在满足当前任务目标与全部验收条款后再收口。'
       : '请基于当前 worktree 状态与上述交接上下文继续推进任务，避免重复已完成改动。',
     '',
   ];
 
+  // Goal + acceptance criteria are the highest priority; fit secondary sections only from remaining budget.
+  const priorityBaseBytes = Buffer.byteLength(
+    [...priorityLines, ...footerLines].join('\n'),
+    'utf8',
+  );
+  const secondaryCandidates = [
+    { key: 'diff', lines: diffSectionLines, priority: 5 },
+    { key: 'delta', lines: deltaReconcileLines, priority: 4 },
+    { key: 'bridge', lines: bridgeSectionLines, priority: 3 },
+    { key: 'visual', lines: visualAssetLines, priority: 2 },
+    { key: 'cmd', lines: cmdSectionLines, priority: 1 },
+  ];
+  let secondaryBudget = Math.max(0, maxBudgetBytes - priorityBaseBytes - 128);
+  const keptSecondary = new Map<string, string[]>();
+  for (const candidate of [...secondaryCandidates].sort((a, b) => b.priority - a.priority)) {
+    if (candidate.lines.length === 0) continue;
+    const text = candidate.lines.join('\n');
+    const bytes = Buffer.byteLength(text, 'utf8') + 1;
+    if (bytes <= secondaryBudget) {
+      keptSecondary.set(candidate.key, candidate.lines);
+      secondaryBudget -= bytes;
+    } else if (secondaryBudget > 120) {
+      const trimmed = sliceUtf8Bytes(text, secondaryBudget - 1).text;
+      if (trimmed.trim()) {
+        keptSecondary.set(candidate.key, [trimmed]);
+        secondaryBudget = 0;
+      }
+    }
+  }
+  const keptDelta = keptSecondary.get('delta') ?? [];
+  const keptBridge = keptSecondary.get('bridge') ?? [];
+  const keptVisual = keptSecondary.get('visual') ?? [];
+  const keptDiff = keptSecondary.get('diff') ?? [];
+  const keptCmd = keptSecondary.get('cmd') ?? [];
+
   const baseBlock = [
-    ...headerLines,
-    ...deltaReconcileLines,
-    ...bridgeSectionLines,
-    ...visualAssetLines,
-    ...diffSectionLines,
-    ...cmdSectionLines,
+    ...priorityLines,
+    ...keptDelta,
+    ...keptBridge,
+    ...keptVisual,
+    ...keptDiff,
+    ...keptCmd,
     ...footerLines,
   ].join('\n');
   const baseBytes = Buffer.byteLength(baseBlock, 'utf8');
@@ -750,13 +820,13 @@ export function buildDynamicPortableHandoff(
         ];
 
   const assembled = [
-    ...headerLines,
-    ...deltaReconcileLines,
-    ...bridgeSectionLines,
-    ...visualAssetLines,
+    ...priorityLines,
+    ...keptDelta,
+    ...keptBridge,
+    ...keptVisual,
     ...dialogueSection,
-    ...diffSectionLines,
-    ...cmdSectionLines,
+    ...keptDiff,
+    ...keptCmd,
     ...footerLines,
   ].join('\n');
 
@@ -796,6 +866,7 @@ export async function upsertTaskLedgerArtifact(
   sessionId: string | null,
   ledger: TaskProgressLedgerResult,
   trigger?: LedgerRefreshTrigger,
+  writtenToDisk = false,
 ): Promise<string> {
   const existing = await db
     .select({ id: artifacts.id })
@@ -805,6 +876,8 @@ export async function upsertTaskLedgerArtifact(
     .limit(1);
 
   const metaJson = {
+    stopCause: ledger.stopCause,
+    writtenToDisk,
     completedCount: ledger.completedCount,
     pendingCount: ledger.pendingCount,
     changedFileCount: ledger.changedFileCount,
@@ -822,7 +895,7 @@ export async function upsertTaskLedgerArtifact(
       .set({
         sessionId: sessionId ?? null,
         title: `任务进度账本 (${ledger.completedCount}/${ledger.completedCount + ledger.pendingCount} 项)`,
-        filePath: LEDGER_FILE_PATH,
+        filePath: writtenToDisk ? LEDGER_FILE_PATH : null,
         mimeType: 'text/markdown',
         contentText: ledger.markdown,
         metaJson,
@@ -838,7 +911,7 @@ export async function upsertTaskLedgerArtifact(
     sessionId: sessionId ?? null,
     kind: 'ledger',
     title: `任务进度账本 (${ledger.completedCount}/${ledger.completedCount + ledger.pendingCount} 项)`,
-    filePath: LEDGER_FILE_PATH,
+    filePath: writtenToDisk ? LEDGER_FILE_PATH : null,
     mimeType: 'text/markdown',
     contentText: ledger.markdown,
     metaJson,
@@ -866,83 +939,95 @@ export class ContextService {
         this.scheduleLedgerRefresh(info.taskId, {
           trigger: info.status === 'failed' ? 'turn_failed' : 'turn_completed',
           sessionId: info.sessionId,
+          stopCause: info.stopCause,
         });
       });
     }
   }
 
-  private scheduleLedgerRefresh(
-    taskId: string,
-    opts: { trigger: LedgerRefreshTrigger; sessionId?: string },
-  ): void {
+  private enqueueLedgerOperation<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
     const prev = this.ledgerRefreshChains.get(taskId) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-        if (!task || task.archivedAt || !task.worktreePath) return;
-        const ref =
-          task.sourceRefJson && typeof task.sourceRefJson === 'object'
-            ? (task.sourceRefJson as Record<string, unknown>)
-            : null;
-        if (ref?.freeChat === true) return;
-        await this.refreshTaskLedger(task, opts).catch(() => {});
-      });
-    const tracked = next.finally(() => {
-      if (this.ledgerRefreshChains.get(taskId) === tracked) {
+    const run = prev.catch(() => {}).then(operation);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.ledgerRefreshChains.set(taskId, tail);
+    void tail.finally(() => {
+      if (this.ledgerRefreshChains.get(taskId) === tail) {
         this.ledgerRefreshChains.delete(taskId);
       }
     });
-    this.ledgerRefreshChains.set(taskId, tracked);
+    return run;
+  }
+
+  private scheduleLedgerRefresh(
+    taskId: string,
+    opts: { trigger: LedgerRefreshTrigger; sessionId?: string; stopCause?: TaskProgressLedgerResult['stopCause'] },
+  ): void {
+    void this.enqueueLedgerOperation(taskId, async () => {
+      const [task] = await this.db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      if (!task || task.archivedAt || !task.worktreePath) return;
+      const ref =
+        task.sourceRefJson && typeof task.sourceRefJson === 'object'
+          ? (task.sourceRefJson as Record<string, unknown>)
+          : null;
+      if (ref?.freeChat === true) return;
+      await this.refreshTaskLedgerUnlocked(task, opts).catch(() => {});
+    }).catch(() => {});
   }
 
   async getTaskLedger(task: TaskRow): Promise<{
     exists: boolean;
-    filePath: string;
+    filePath: string | null;
     content: string;
     preservedNotes: string;
     meta: Record<string, unknown>;
   }> {
-    // Prefer live workspace ledger.md (captures direct edits made by agents or users)
-    let diskContent: string | null = null;
-    if (task.worktreePath && this.hub.isHostOnline(task.hostId)) {
-      const readRes = await this.readTaskArtifact(task, LEDGER_REL_PATH, false).catch(() => null);
-      if (readRes?.exists && readRes.content.trim()) {
-        diskContent = readRes.content;
+    return this.enqueueLedgerOperation(task.id, async () => {
+      // Prefer live workspace ledger.md (captures direct edits made by agents or users)
+      let diskContent: string | null = null;
+      if (task.worktreePath && this.hub.isHostOnline(task.hostId)) {
+        const readRes = await this.readTaskArtifact(task, LEDGER_REL_PATH, false).catch(() => null);
+        if (readRes?.exists && readRes.content.trim()) {
+          diskContent = readRes.content;
+        }
       }
-    }
-    const [dbArt] = await this.db
-      .select()
-      .from(artifacts)
-      .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'ledger')))
-      .orderBy(desc(artifacts.createdAt))
-      .limit(1);
+      const [dbArt] = await this.db
+        .select()
+        .from(artifacts)
+        .where(and(eq(artifacts.taskId, task.id), eq(artifacts.kind, 'ledger')))
+        .orderBy(desc(artifacts.createdAt))
+        .limit(1);
 
-    const content = diskContent ?? dbArt?.contentText ?? '';
-    if (content) {
+      const content = diskContent ?? dbArt?.contentText ?? '';
+      if (content) {
+        return {
+          exists: true,
+          filePath: diskContent !== null ? LEDGER_FILE_PATH : dbArt?.filePath ?? null,
+          content,
+          preservedNotes: extractPreservedLedgerNotes(content),
+          meta: (dbArt?.metaJson as Record<string, unknown>) ?? {},
+        };
+      }
+
+      const refreshed = await this.refreshTaskLedgerUnlocked(task, { trigger: 'manual_refresh' });
       return {
         exists: true,
-        filePath: LEDGER_FILE_PATH,
-        content,
-        preservedNotes: extractPreservedLedgerNotes(content),
-        meta: (dbArt?.metaJson as Record<string, unknown>) ?? {},
+        filePath: refreshed.writtenToDisk ? LEDGER_FILE_PATH : null,
+        content: refreshed.markdown,
+        preservedNotes: refreshed.preservedNotes,
+        meta: {
+          stopCause: refreshed.stopCause,
+          writtenToDisk: refreshed.writtenToDisk,
+          completedCount: refreshed.completedCount,
+          pendingCount: refreshed.pendingCount,
+          changedFileCount: refreshed.changedFileCount,
+          turnCount: refreshed.turnCount,
+          estimatedTokens: refreshed.estimatedTokens,
+        },
       };
-    }
-
-    const refreshed = await this.refreshTaskLedger(task, { trigger: 'manual_refresh' });
-    return {
-      exists: true,
-      filePath: LEDGER_FILE_PATH,
-      content: refreshed.markdown,
-      preservedNotes: refreshed.preservedNotes,
-      meta: {
-        completedCount: refreshed.completedCount,
-        pendingCount: refreshed.pendingCount,
-        changedFileCount: refreshed.changedFileCount,
-        turnCount: refreshed.turnCount,
-        estimatedTokens: refreshed.estimatedTokens,
-      },
-    };
+    });
   }
 
   async refreshTaskLedger(
@@ -952,6 +1037,20 @@ export class ContextService {
       sessionId?: string | null;
       explicitNotes?: string;
       stopReason?: string;
+      stopCause?: TaskProgressLedgerResult['stopCause'];
+    },
+  ): Promise<TaskProgressLedgerResult & { artifactId: string; writtenToDisk: boolean }> {
+    return this.enqueueLedgerOperation(task.id, () => this.refreshTaskLedgerUnlocked(task, opts));
+  }
+
+  private async refreshTaskLedgerUnlocked(
+    task: TaskRow,
+    opts?: {
+      trigger?: LedgerRefreshTrigger;
+      sessionId?: string | null;
+      explicitNotes?: string;
+      stopReason?: string;
+      stopCause?: TaskProgressLedgerResult['stopCause'];
     },
   ): Promise<TaskProgressLedgerResult & { artifactId: string; writtenToDisk: boolean }> {
     const [recentEvents, priorSessions, taskSwitches, diffSummary, existingDbArt, diskRead] =
@@ -997,7 +1096,7 @@ export class ContextService {
     );
 
     const existingMarkdown =
-      (diskRead?.exists && diskRead.content ? diskRead.content : null) ??
+      (diskRead?.exists ? diskRead.content : null) ??
       existingDbArt[0]?.contentText ??
       null;
 
@@ -1021,10 +1120,12 @@ export class ContextService {
       explicitNotes: opts?.explicitNotes,
       trigger: opts?.trigger ?? 'manual_refresh',
       stopReason: opts?.stopReason,
+      stopCause: opts?.stopCause && opts.sessionId === priorSessions.filter(s => !isSideChannelSessionRole(s.role)).at(-1)?.id
+        ? opts.stopCause : undefined,
     });
 
     let writtenToDisk = false;
-    if (task.worktreePath && this.hub.isHostOnline(task.hostId)) {
+    if (diskRead && task.worktreePath && this.hub.isHostOnline(task.hostId)) {
       const writeRes = await this.hub
         .requestHost<{ path: string; relPath: string }>(
           task.hostId,
@@ -1045,12 +1146,13 @@ export class ContextService {
       opts?.sessionId ?? priorSessions[priorSessions.length - 1]?.id ?? null,
       ledger,
       opts?.trigger,
+      writtenToDisk,
     );
 
     this.hub.broadcastToClients(
       createWSFrame('task.updated', {
         taskId: task.id,
-        artifact: LEDGER_FILE_PATH,
+        ...(writtenToDisk ? { artifact: LEDGER_FILE_PATH } : {}),
         ledgerUpdated: true,
       }),
     );
@@ -1062,10 +1164,12 @@ export class ContextService {
     task: TaskRow,
     notes: string,
   ): Promise<TaskProgressLedgerResult & { artifactId: string; writtenToDisk: boolean }> {
-    return this.refreshTaskLedger(task, {
-      trigger: 'notes_updated',
-      explicitNotes: notes,
-    });
+    return this.enqueueLedgerOperation(task.id, () =>
+      this.refreshTaskLedgerUnlocked(task, {
+        trigger: 'notes_updated',
+        explicitNotes: notes,
+      }),
+    );
   }
 
   private async handleHostEvent(_hostId: string, env: SequencedEventEnvelope): Promise<void> {
@@ -1195,6 +1299,7 @@ export class ContextService {
       20_000,
     );
 
+    if (!res?.path?.trim()) throw new Error('宿主机未确认产物写入');
     const artId = `art_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     await this.db.insert(artifacts).values({
       id: artId,
@@ -1202,7 +1307,7 @@ export class ContextService {
       sessionId: opts.sessionId ?? null,
       kind: opts.kind ?? 'file',
       title: opts.title ?? res.relPath,
-      filePath: res.relPath,
+      filePath: res.relPath || `.agents/task/${opts.relPath}`,
       mimeType: opts.mimeType ?? (opts.isBase64 ? 'application/octet-stream' : 'text/markdown'),
       contentText: opts.isBase64 ? null : opts.content,
       metaJson: opts.metaJson ?? {},
@@ -1532,7 +1637,8 @@ export class ContextService {
       keyFiles,
       constraints: [],
       extraNote: opts.note,
-      ledgerPath: task.worktreePath ? LEDGER_FILE_PATH : undefined,
+      ledgerPath: task.worktreePath && (await this.readTaskArtifact(task, LEDGER_REL_PATH).catch(() => null))?.exists
+        ? LEDGER_FILE_PATH : undefined,
     });
 
     const sw = await this.sessionService.switchExecutor(task, this.taskService, {

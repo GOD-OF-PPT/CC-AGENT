@@ -3,7 +3,8 @@ import {
   type RuntimeChannelConfig,
   type WSFrame,
 } from '@cc-agent/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { TaskService } from '../src/tasks/service.js';
 import { WebSocket } from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { createDb } from '../src/db/index.js';
@@ -512,7 +513,23 @@ describe('Orchestration Gap Closures: Workflow+TeamTemplate+LiveCatalog+CustomCh
     expect(parentStart.initialPrompt).toContain('Build feature X with team');
 
     // Submit & approve a plan step for implementer (bound to customChannelId)
-    const subRes = await apiJson<{ result?: { taskId?: string } }>('/api/mcp', {
+    for (const steps of [
+      [{ stepNo: 1 }, { stepNo: 1 }],
+      [{ stepNo: 1, dependsOn: [2] }],
+      [{ stepNo: 1, dependsOn: [1] }],
+      [{ stepNo: 1, dependsOn: [2] }, { stepNo: 2, dependsOn: [1] }],
+      [{ stepNo: 1 }, { stepNo: 2, dependsOn: [1, 1] }],
+    ]) {
+      const invalid = await apiJson<{ error: { message: string } }>('/api/mcp', {
+        method: 'POST',
+        body: {
+          jsonrpc: '2.0', id: 23, method: 'tools/call',
+          params: { name: 'submit_plan', arguments: { taskId: parent.data.id, steps } },
+        },
+      });
+      expect(invalid.data.error.message).toMatch(/duplicate|dependency|cycle/i);
+    }
+    const subRes = await apiJson<{ result?: { structuredContent?: { updatedAt: string } } }>('/api/mcp', {
       method: 'POST',
       body: {
         jsonrpc: '2.0',
@@ -531,10 +548,17 @@ describe('Orchestration Gap Closures: Workflow+TeamTemplate+LiveCatalog+CustomCh
 
     const appRes = await apiJson<{ dispatchedSubtaskIds: string[] }>(`/api/tasks/${parent.data.id}/plan/approve`, {
       method: 'POST',
-      body: {},
+      body: { expectedUpdatedAt: subRes.data.result!.structuredContent!.updatedAt },
     });
     expect(appRes.status).toBe(200);
     const childId = appRes.data.dispatchedSubtaskIds[0]!;
+    const stalePlan = { expectedUpdatedAt: subRes.data.result!.structuredContent!.updatedAt };
+    for (const action of ['approve', 'reject']) {
+      const res = await apiJson(`/api/tasks/${parent.data.id}/plan/${action}`, {
+        method: 'POST', body: { ...stalePlan, feedbackNote: 'late decision' },
+      });
+      expect(res.status).toBe(409);
+    }
 
     const childStart = await waitFor(async () =>
       startedSessions.find((s) => s.taskId === childId),
@@ -579,6 +603,55 @@ describe('Orchestration Gap Closures: Workflow+TeamTemplate+LiveCatalog+CustomCh
     expect(supStart.permissionLevel).toBe('read_only');
     expect(supStart.channel?.channelId).toBe(customChannelId);
     expect(supStart.initialPrompt).toContain('post_note');
+  });
+
+  it('reserves sibling IDs before start, survives a lost child receipt and retries only the failed step', async () => {
+    const parent = await apiJson<{ id: string }>('/api/tasks', {
+      method: 'POST',
+      body: { projectId, title: 'Partial dispatch', description: 'Split work', teamTemplateId: customTeamId, role: 'orchestrator' },
+    });
+    const taskId = parent.data.id;
+    const submit = await apiJson<{ result: { structuredContent: { updatedAt: string } } }>('/api/mcp', {
+      method: 'POST',
+      body: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: {
+        name: 'submit_plan', arguments: { taskId, steps: [1, 2].map(stepNo => ({
+          stepNo, title: 'parallel ' + stepNo, role: 'implementer', goal: 'Run', dependsOn: [],
+        })) },
+      } },
+    });
+    const url = '/api/tasks/' + taskId + '/plan';
+    const approve = (expectedUpdatedAt: string) => apiJson<{
+      dispatchedSubtaskIds: string[]; dispatchFailedSteps: number[];
+    }>(url + '/approve', { method: 'POST', body: { expectedUpdatedAt } });
+    const create = TaskService.prototype.createTask;
+    const createSpy = vi.spyOn(TaskService.prototype, 'createTask')
+      .mockImplementationOnce(async function (this: TaskService, input) {
+        await create.call(this, input);
+        throw new Error('Receipt lost after child creation');
+      })
+      .mockRejectedValueOnce(new Error('Channel temporarily unavailable'));
+    try {
+      const result = await approve(submit.data.result.structuredContent.updatedAt);
+      expect(result.status).toBe(200);
+      // The first child is persisted even if the host has yet to start its session.
+      const read = () => apiJson<{
+        plan: { updatedAt: string; steps: Array<{ subtaskId: string; status: string; dispatchError?: string }> };
+        subtasks: Array<{ id: string }>;
+      }>(url);
+      const partial = (await read()).data;
+      const [first, second] = partial.plan.steps;
+      expect(partial.subtasks.map(t => t.id)).toEqual([first!.subtaskId]);
+      expect(second!.dispatchError).toMatch(/channel temporarily unavailable/i);
+      expect(result.data.dispatchFailedSteps).toContain(2);
+      const retried = await approve(partial.plan.updatedAt);
+      expect(retried.status).toBe(200);
+      expect(retried.data.dispatchFailedSteps).toEqual([]);
+      const after = (await read()).data;
+      expect(after.subtasks.map(t => t.id).sort()).toEqual([first!.subtaskId, second!.subtaskId].sort());
+      expect(after.plan.steps.every(st => st.status !== 'pending')).toBe(true);
+    } finally {
+      createSpy.mockRestore();
+    }
   });
 });
 

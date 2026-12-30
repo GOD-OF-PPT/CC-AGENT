@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ApiError,
   tasksApi,
   teamsApi,
   usageApi,
@@ -15,9 +16,10 @@ import {
   type StoredHarnessCatalogItem,
   type SubscriptionQuotaDashboardResponse,
   type TaskItem,
+  type TeamTemplateItem,
 } from '../../lib/api';
 import { inferModelEffortLadder, resolveChannelModels } from '../../lib/modelCatalog';
-import { WorkflowPage } from './WorkflowPage';
+import { WorkflowPage, remapWorkflowLoops } from './WorkflowPage';
 
 const NOW_ISO = '2026-12-22T03:00:00.000Z';
 
@@ -219,6 +221,66 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
   afterEach(() => {
     vi.restoreAllMocks();
     document.body.innerHTML = '';
+  });
+
+  it('retargets loop edges by source identity, including duplicate labels and an explicit null limit', async () => {
+    const items = (await workflowsApi.list()).items[0]!.steps;
+    const [a, b, c, d] = items;
+    const first = { ...a!, name: 'Duplicate' };
+    const target = { ...b!, name: 'Duplicate' };
+    const gate = { ...c!, loopBackToStep: 1, maxLoops: null };
+    const fix = { ...d!, loopBackToStep: 0, maxLoops: 1 };
+    const previous = [first, target, gate, fix];
+    const moved = remapWorkflowLoops(previous, [target, first, gate, fix]);
+    expect(moved[2]).toMatchObject({ loopBackToStep: 0, maxLoops: null });
+    expect(moved[3]).toMatchObject({ loopBackToStep: 1, maxLoops: 1 });
+    const removed = remapWorkflowLoops(previous, [first, gate, fix]);
+    expect(removed[1]?.loopBackToStep).toBeUndefined();
+    expect(removed[1]?.maxLoops).toBeUndefined();
+    expect(removed[2]).toMatchObject({ loopBackToStep: 0, maxLoops: 1 });
+    const shifted = remapWorkflowLoops(previous, [target, gate, fix]);
+    expect(shifted[1]).toMatchObject({ loopBackToStep: 0, maxLoops: null });
+  });
+
+  it('submits each launch edge with its own configured budget and no blanket run override', async () => {
+    const wf = (await workflowsApi.list()).items[0]!;
+    const first = { ...wf.steps[1]!, name: 'First repair', loopBackToStep: 0, maxLoops: 5 };
+    const second = { ...wf.steps[3]!, name: 'Second repair', loopBackToStep: 2, maxLoops: null };
+    vi.mocked(workflowsApi.list).mockResolvedValue({ items: [
+      { ...wf, steps: [wf.steps[0]!, first, wf.steps[2]!, second] },
+    ] });
+    const run = vi.spyOn(workflowsApi, 'run').mockResolvedValue({
+      runId: 'loop-test', taskId: 'loop-task', workflowId: wf.id, status: 'running',
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <WorkflowPage
+            projects={[MOCK_PROJECT]}
+            hosts={[MOCK_HOST]}
+            modelCatalogs={MOCK_CATALOGS}
+            modelChannels={[MOCK_CHANNEL]}
+            onOpenTask={vi.fn()}
+            onWorkflowStarted={vi.fn()}
+          />,
+        );
+        await Promise.resolve();
+      });
+      const goal = container.querySelector('textarea[aria-label="工作流任务目标"]') as HTMLTextAreaElement;
+      await act(async () => { setTextareaValue(goal, 'verify budgets'); });
+      const submit = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.includes('运行此工作流'));
+      expect(submit).toBeDefined();
+      await act(async () => { submit!.click(); await Promise.resolve(); });
+      expect(run).toHaveBeenCalledOnce();
+      const payload = run.mock.calls[0]![1];
+      expect(payload).not.toHaveProperty('maxLoops');
+      expect(payload.stepsOverride?.map(s => s.maxLoops)).toEqual([undefined, 5, undefined, null]);
+    } finally {
+      await act(async () => root.unmount());
+    }
   });
 
   it('provides true StudioSelect model pickers on step cards, blocks empty goal, passes WYSIWYG stepsOverride/maxLoops/mode on run, and warns on missing mcp.inject', async () => {
@@ -1097,6 +1159,304 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
     expect(onWorkflowStarted).toHaveBeenCalledWith('t-orch-1', true);
 
     act(() => root.unmount());
+  });
+
+  describe('团队草稿与远端版本', () => {
+    let root: ReturnType<typeof createRoot>;
+    let base: TeamTemplateItem;
+    let custom: TeamTemplateItem;
+    const button = (text: string) =>
+      Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes(text))!;
+    const input = (label: string) => document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+    const click = async (text: string) => act(async () => button(text).click());
+    async function select(label: string, value: string) {
+      await act(async () => input(label).click());
+      const option = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+        .find((el) => el.textContent?.includes(value))!;
+      await act(async () => option.click());
+    }
+    async function editCustom() {
+      await click('团队与流水线库');
+      await click('自定义团队');
+      await select('编排者 权限级别', '只读');
+    }
+
+    beforeEach(async () => {
+      base = (await teamsApi.list()).items[0];
+      custom = { ...base, id: 'tpl_custom', slug: 'custom', name: '自定义团队', isDefault: false };
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, custom] });
+      root = createRoot(document.body.appendChild(document.createElement('div')));
+      await act(async () => {
+        root.render(
+          <WorkflowPage projects={[MOCK_PROJECT]} hosts={[MOCK_HOST]} modelCatalogs={MOCK_CATALOGS}
+            modelChannels={[MOCK_CHANNEL]} onOpenTask={vi.fn()} />,
+        );
+      });
+    });
+
+    afterEach(() => act(() => root.unmount()));
+
+    it('保存角色绑定成功后提交期望版本并清除脏态', async () => {
+      await editCustom();
+      const updated: TeamTemplateItem = {
+        ...custom,
+        updatedAt: '2026-12-23T03:00:00.000Z',
+        roles: custom.roles.map((r) => r.role === 'orchestrator' ? { ...r, permissionLevel: 'read_only' as const } : r),
+      };
+      const update = vi.spyOn(teamsApi, 'update').mockResolvedValue(updated);
+      await click('保存角色绑定');
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(update).toHaveBeenCalledWith(custom.id, expect.objectContaining({
+        expectedUpdatedAt: NOW_ISO,
+        roles: expect.arrayContaining([expect.objectContaining({ role: 'orchestrator', permissionLevel: 'read_only' })]),
+      }));
+      expect(document.body.textContent).not.toContain('未保存');
+      expect(document.body.textContent).toContain('已保存');
+      expect(button('删除团队')).toBeDefined();
+    });
+
+    it('刷新未编辑模板时采用新角色，删除后回退默认团队且不触发 PUT', async () => {
+      const update = vi.spyOn(teamsApi, 'update');
+      await click('团队与流水线库');
+      await click('自定义团队');
+      const latest = { ...custom, updatedAt: '2026-12-23T03:00:00.000Z',
+        roles: custom.roles.map((r) => ({ ...r, label: '远端角色' })) };
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, latest] });
+      await click('刷新列表');
+      expect(document.body.textContent).toContain('远端角色');
+      expect(document.body.textContent).not.toContain('未保存');
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base] });
+      await click('刷新列表');
+      expect(document.body.textContent).toContain('默认编码团队');
+      expect(document.body.textContent).not.toContain('远端角色');
+      expect(button('删除团队')).toBeUndefined();
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('dedupes legacy duplicate role bindings deterministically (last wins) after refresh', async () => {
+      const update = vi.spyOn(teamsApi, 'update');
+      await click('团队与流水线库');
+      await click('自定义团队');
+      const dupCustom: TeamTemplateItem = {
+        ...custom,
+        updatedAt: '2026-12-23T03:10:00.000Z',
+        roles: [
+          ...custom.roles,
+          { ...custom.roles[0]!, label: '旧编排', model: 'opus', permissionLevel: 'full_auto' },
+          { ...custom.roles[0]!, label: '新编排', model: 'sonnet', permissionLevel: 'read_only' },
+        ],
+      };
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, dupCustom] });
+      await click('刷新列表');
+
+      const cards = document.querySelectorAll('[data-testid^="team-role-card-"]');
+      expect(cards).toHaveLength(custom.roles.length);
+      const orchCard = document.querySelector('[data-testid="team-role-card-orchestrator"]')!;
+      expect(orchCard.textContent).toContain('新编排');
+      expect(orchCard.textContent).not.toContain('旧编排');
+      expect(input('新编排 权限级别').textContent).toContain('只读');
+      expect(update).not.toHaveBeenCalled();
+    });
+
+    it('只改第二步 Prompt 后刷新并另存，保留库内 sonnet 草稿与流水线 Prompt', async () => {
+      const step = document.querySelector('[data-testid="workflow-step-1"]')!;
+      await act(async () => step.querySelector<HTMLButtonElement>('[aria-expanded]')!.click());
+      const prompt = '按 {{plan}} 实施并给出自测结果';
+      await act(async () => setTextareaValue(step.querySelector('textarea')!, prompt));
+      await click('团队与流水线库');
+      await select('编排者 模型', 'sonnet');
+      await click('刷新列表');
+      await click('启动流水线');
+      expect(input('步骤 1 规划 模型').textContent).toContain('sonnet');
+      const roles = base.roles.map((r) => r.role === 'orchestrator' ? { ...r, model: 'sonnet' } : r);
+      const create = vi.spyOn(teamsApi, 'create').mockResolvedValue({ ...custom, roles });
+      await click('另存为团队预设');
+      await click('保存新预设');
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ roles }));
+      expect(step.querySelector('textarea')!.value).toBe(prompt);
+      expect(input('步骤 1 规划 模型').textContent).toContain('sonnet');
+      expect(document.body.textContent).not.toContain('未保存');
+    });
+
+    it('另存只合并明确微调的模型和权限，重复角色的未编辑步骤不覆盖修改', async () => {
+      await select('步骤 1 规划 模型', 'sonnet');
+      await select('步骤 4 修复 模型', 'deepseek-chat');
+      const step = document.querySelector('[data-testid="workflow-step-1"]')!;
+      await act(async () => step.querySelector<HTMLButtonElement>('[aria-expanded]')!.click());
+      await select('步骤 2 权限级别', '只读');
+      const roles = base.roles.map((r) => {
+        if (r.role === 'orchestrator') return { ...r, model: 'sonnet' };
+        if (r.role === 'implementer') return { ...r, model: 'deepseek-chat', permissionLevel: 'read_only' as const };
+        return r;
+      });
+      const create = vi.spyOn(teamsApi, 'create').mockResolvedValue({ ...custom, roles });
+      await click('另存为团队预设');
+      await click('保存新预设');
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ roles }));
+    });
+
+    it('三处切换均须确认，删除冲突保留草稿并阻止套用预设，另存只提交原草稿', async () => {
+      await editCustom();
+      await click('默认编码团队');
+      expect(button('确认放弃修改并切至')).toBeDefined();
+      await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+      await click('启动流水线');
+      await select('选择团队预设', '默认编码团队');
+      expect(input('选择团队预设').textContent).toContain('自定义团队');
+      await click('取消');
+      await click('总控沟通会话');
+      await select('选择总控团队预设', '默认编码团队');
+      expect(input('选择总控团队预设').textContent).toContain('自定义团队');
+      await click('取消');
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base] });
+      await click('刷新列表');
+      expect(button('创建并进入总控会话').disabled).toBe(true);
+      expect(button('强制覆盖保存')).toBeUndefined();
+      await click('全自动按步流水线');
+      expect(button('运行此工作流').disabled).toBe(true);
+      const create = vi.spyOn(teamsApi, 'create').mockResolvedValue({ ...custom, id: 'tpl_copy', name: '独立副本' });
+      await click('另存为新团队');
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({
+        roles: expect.arrayContaining([expect.objectContaining({ role: 'orchestrator', permissionLevel: 'read_only' })]),
+      }));
+      expect(input('选择团队预设').textContent).toContain('独立副本');
+      expect(document.body.textContent).not.toContain('未保存');
+    });
+
+    it('总控遇到 409 时保留标题和目标，强制保存使用冲突快照版本，二次冲突可加载最新', async () => {
+      await editCustom();
+      await click('启动流水线');
+      await click('总控沟通会话');
+      const goal = document.querySelector<HTMLTextAreaElement>('[aria-label="总控会话首条指令"]')!;
+      const title = input('总控会话标题');
+      await act(async () => {
+        setTextareaValue(goal, '保留目标');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(title, '保留标题');
+        title.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const latest = { ...custom, updatedAt: '2026-12-23T03:00:00.000Z' };
+      const newer = { ...custom, updatedAt: '2026-12-24T03:00:00.000Z' };
+      const conflict = (snapshot: TeamTemplateItem) => new ApiError(409, 'TEAM_TEMPLATE_VERSION_CONFLICT', {
+        error: 'TEAM_TEMPLATE_VERSION_CONFLICT', latest: snapshot,
+      });
+      const update = vi.spyOn(teamsApi, 'update')
+        .mockRejectedValueOnce(conflict(latest)).mockRejectedValueOnce(conflict(newer));
+      const start = vi.spyOn(tasksApi, 'create');
+      await click('启动总控沟通会话');
+      expect(update).toHaveBeenCalledWith(custom.id, expect.objectContaining({ expectedUpdatedAt: NOW_ISO }));
+      expect(button('启动总控沟通会话').disabled).toBe(true);
+      await act(async () => {
+        goal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+      });
+      expect(start).not.toHaveBeenCalled();
+      expect(title.value).toBe('保留标题');
+      expect(goal.value).toBe('保留目标');
+      await click('强制覆盖保存');
+      expect(update).toHaveBeenLastCalledWith(custom.id, expect.objectContaining({
+        expectedUpdatedAt: latest.updatedAt,
+        roles: expect.arrayContaining([expect.objectContaining({ role: 'orchestrator', permissionLevel: 'read_only' })]),
+      }));
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, newer] });
+      await click('加载最新配置');
+      expect(button('启动总控沟通会话').disabled).toBe(false);
+      expect(document.body.textContent).not.toContain('未保存');
+      expect(goal.value).toBe('保留目标');
+    });
+
+    it('启动前发现预设已变更时保留任务目标，确认切换后才放弃草稿', async () => {
+      await editCustom();
+      await click('启动流水线');
+      const goal = document.querySelector<HTMLTextAreaElement>('[aria-label="工作流任务目标"]')!;
+      await act(async () => setTextareaValue(goal, '保留流水线目标'));
+      const run = vi.spyOn(workflowsApi, 'run');
+      const remote = { ...custom, updatedAt: '2026-12-23T03:00:00.000Z' };
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, remote] });
+      await click('运行此工作流');
+      expect(run).not.toHaveBeenCalled();
+      expect(button('运行此工作流').disabled).toBe(true);
+      await select('选择团队预设', '默认编码团队');
+      await click('确认放弃修改并切至');
+      expect(input('选择团队预设').textContent).toContain('默认编码团队');
+      expect(document.body.textContent).not.toContain('未保存');
+      expect(goal.value).toBe('保留流水线目标');
+    });
+
+    it('内联团队名隔离 Esc 和 IME 229，网络失败保留表单并允许重试', async () => {
+      await editCustom();
+      await click('新建团队');
+      const name = input('新建团队模板名称');
+      const create = vi.spyOn(teamsApi, 'create').mockRejectedValue(new ApiError(0, '网络中断', undefined, { isNetwork: true }));
+      await act(async () => {
+        name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', keyCode: 229, bubbles: true }));
+      });
+      expect(create).not.toHaveBeenCalled();
+      await click('创建并切换');
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(name.value).toContain('自定义团队');
+      expect(button('创建并切换').disabled).toBe(false);
+      expect(document.body.textContent).toContain('未保存修改');
+      const parent = vi.fn();
+      window.addEventListener('keydown', parent);
+      try {
+        await act(async () => {
+          name.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        });
+        expect(parent).not.toHaveBeenCalled();
+        expect(input('新建团队模板名称')).toBeNull();
+      } finally {
+        window.removeEventListener('keydown', parent);
+      }
+    });
+
+    it('总控启动遇 404 时保留标题目标与草稿，可放弃草稿回退默认团队', async () => {
+      await editCustom();
+      await click('启动流水线');
+      await click('总控沟通会话');
+      const goal = document.querySelector<HTMLTextAreaElement>('[aria-label="总控会话首条指令"]')!;
+      const title = input('总控会话标题');
+      await act(async () => {
+        setTextareaValue(goal, '保留已删总控目标');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(title, '保留已删总控标题');
+        title.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const update = vi.spyOn(teamsApi, 'update').mockRejectedValue(new ApiError(404, 'Team template not found'));
+      const start = vi.spyOn(tasksApi, 'create');
+      await click('启动总控沟通会话');
+      expect(update).toHaveBeenCalledWith(custom.id, expect.objectContaining({ expectedUpdatedAt: NOW_ISO }));
+      expect(start).not.toHaveBeenCalled();
+      expect(button('启动总控沟通会话').disabled).toBe(true);
+      expect(title.value).toBe('保留已删总控标题');
+      expect(goal.value).toBe('保留已删总控目标');
+      expect(document.body.textContent).toContain('已被删除，当前角色草稿已保留');
+      expect(button('强制覆盖保存')).toBeUndefined();
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base] });
+      await click('放弃草稿并加载默认团队');
+      expect(input('选择总控团队预设').textContent).toContain('默认编码团队');
+      expect(button('启动总控沟通会话').disabled).toBe(false);
+      expect(document.body.textContent).not.toContain('未保存');
+      expect(title.value).toBe('保留已删总控标题');
+      expect(goal.value).toBe('保留已删总控目标');
+    });
+
+    it('删除单飞，使用中拒绝保留草稿，保存 404 后不再提交到默认团队', async () => {
+      await editCustom();
+      const remove = vi.spyOn(teamsApi, 'delete').mockRejectedValue(new ApiError(409, 'TEAM_TEMPLATE_IN_USE'));
+      await click('删除团队');
+      const confirm = button('确认删除');
+      await act(async () => {
+        confirm.click();
+        confirm.click();
+      });
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(document.body.textContent).toContain('无法删除');
+      expect(document.body.textContent).toContain('未保存修改');
+      const update = vi.spyOn(teamsApi, 'update').mockRejectedValue(new ApiError(404, 'Team template not found'));
+      await click('保存角色绑定');
+      expect(update).toHaveBeenCalledWith(custom.id, expect.objectContaining({ expectedUpdatedAt: NOW_ISO }));
+      expect(button('保存角色绑定').disabled).toBe(true);
+      expect(button('删除团队')).toBeUndefined();
+      expect(document.body.textContent).toContain('当前角色草稿已保留');
+    });
   });
 
   it('guards WorkflowExecutorPicker custom model input against IME Enter and isolates Escape from parent modals', async () => {

@@ -481,6 +481,7 @@ export type HandoffDisposalPolicy =
   | 'report_only';
 
 export interface HandoffContractPayload {
+  retryContractId?: string;
   reviewerTaskId?: string | null;
   reviewerHarness?: HarnessKind;
   reviewerModel?: string;
@@ -509,8 +510,17 @@ export interface HandoffContractSummaryItem {
   maxRounds: number;
   currentRound: number;
   autoCreatedReviewer: boolean;
+  deliveryError?: string;
+  disposalScope?: {
+    policy: HandoffDisposalPolicy;
+    onHumanApproval?: HandoffDisposalPolicy;
+    includesDeploy: boolean;
+    hasDeployOverride: boolean;
+  };
   status:
     | 'armed'
+    | 'delivery_failed'
+    | 'dispatching'
     | 'in_review'
     | 'changes_requested'
     | 'approved'
@@ -759,6 +769,42 @@ export interface GoalActionPayload extends Omit<GoalConfigInput, 'enabled'> {
   reviveNow?: boolean;
 }
 
+export interface TaskAcceptanceSummary {
+  id: string;
+  sourceTaskId: string;
+  reviewerTaskId: string;
+  reviewerTitle?: string | null;
+  reviewerHarness?: HarnessKind | null;
+  reviewerModel?: string | null;
+  reviewerStatus?: string | null;
+  correlationId?: string;
+  triggerMode?: 'immediate' | 'on_turn_settle' | string;
+  criteria?: string;
+  disposalPolicy?: HandoffDisposalPolicy | string;
+  deployCommand?: string | null;
+  reworkPolicy?: string;
+  maxRounds?: number;
+  currentRound?: number;
+  autoCreatedReviewer?: boolean;
+  status?:
+    | 'armed'
+    | 'in_review'
+    | 'changes_requested'
+    | 'approved'
+    | 'disposed'
+    | 'escalated'
+    | 'cancelled'
+    | string;
+  lastSummary?: string | null;
+  verdictSummary?: string | null;
+  findings?: unknown[];
+  disposalResult?: Record<string, unknown>;
+  pendingApprovalId?: string | null;
+  escalationReason?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface TaskItem {
   id: string;
   projectId: string;
@@ -766,6 +812,15 @@ export interface TaskItem {
   title: string;
   description: string;
   status: TaskStatus;
+  acceptance?: TaskAcceptanceSummary | null;
+  handoffContractId?: string | null;
+  handoffStatus?: string | null;
+  currentRound?: number | null;
+  maxRounds?: number | null;
+  reviewerTaskId?: string | null;
+  verdict?: string | null;
+  verdictSummary?: string | null;
+  escalationReason?: string | null;
   mode: WorktreeMode;
   branchName: string | null;
   worktreePath: string | null;
@@ -1184,6 +1239,8 @@ export const tasksApi = {
     options?: {
       chips?: ComposerChipItem[];
       dispatchMode?: 'auto' | 'queue' | 'steer';
+      /** Raw Host wire prompt while `prompt` stays the redacted visible event text. */
+      wirePromptOverride?: string;
       targetHarness?: HarnessKind;
       targetChannelId?: string | null;
       targetModel?: string;
@@ -1209,6 +1266,7 @@ export const tasksApi = {
       body: JSON.stringify({
         prompt,
         attachments,
+        ...(options?.wirePromptOverride ? { wirePromptOverride: options.wirePromptOverride } : {}),
         ...(options?.chips && options.chips.length > 0 ? { chips: options.chips } : {}),
         ...(options?.dispatchMode ? { dispatchMode: options.dispatchMode } : {}),
         ...(options?.targetHarness ? { targetHarness: options.targetHarness } : {}),
@@ -1660,22 +1718,22 @@ export const tasksApi = {
   getPlan(id: string) {
     return apiFetch<TaskPlanResponse>(`/api/tasks/${encodeURIComponent(id)}/plan`);
   },
-  updatePlan(id: string, steps: PlanStepItem[]) {
-    return apiFetch<{ ok: true; id: string; status: string; steps: PlanStepItem[] }>(
+  updatePlan(id: string, steps: PlanStepItem[], expectedUpdatedAt: string) {
+    return apiFetch<{ ok: true; id: string; updatedAt?: string; status: string; steps: PlanStepItem[] }>(
       `/api/tasks/${encodeURIComponent(id)}/plan`,
-      { method: 'PUT', body: JSON.stringify({ steps }) },
+      { method: 'PUT', body: JSON.stringify({ steps, expectedUpdatedAt }) },
     );
   },
-  approvePlan(id: string) {
-    return apiFetch<{ ok: true; planId: string; status: string; dispatchedSubtaskIds: string[] }>(
+  approvePlan(id: string, expectedUpdatedAt: string) {
+    return apiFetch<{ ok: true; planId: string; status: string; dispatchFailedSteps?: number[]; dispatchedSubtaskIds: string[] }>(
       `/api/tasks/${encodeURIComponent(id)}/plan/approve`,
-      { method: 'POST', body: JSON.stringify({}) },
+      { method: 'POST', body: JSON.stringify({ expectedUpdatedAt }) },
     );
   },
-  rejectPlan(id: string, feedbackNote: string) {
+  rejectPlan(id: string, feedbackNote: string, expectedUpdatedAt: string) {
     return apiFetch<{ ok: true; planId: string; status: string }>(
       `/api/tasks/${encodeURIComponent(id)}/plan/reject`,
-      { method: 'POST', body: JSON.stringify({ feedbackNote }) },
+      { method: 'POST', body: JSON.stringify({ feedbackNote, expectedUpdatedAt }) },
     );
   },
   getTimeline(id: string) {
@@ -3134,7 +3192,8 @@ export interface PlanStepItem {
   dependsOn: number[];
   designArtifactId?: string;
   subtaskId?: string | null;
-  status?: 'pending' | 'dispatched' | 'completed' | 'failed';
+  status?: 'pending' | 'dispatching' | 'dispatched' | 'completed' | 'failed';
+  dispatchError?: string;
 }
 
 export interface TaskPlanResponse {
@@ -3225,7 +3284,7 @@ export const teamsApi = {
       body: JSON.stringify(payload),
     });
   },
-  update(id: string, payload: { name?: string; description?: string; roles?: RoleBindingItem[] }) {
+  update(id: string, payload: { name?: string; description?: string; roles?: RoleBindingItem[]; expectedUpdatedAt?: string }) {
     return apiFetch<TeamTemplateItem>(`/api/team-templates/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
@@ -3644,6 +3703,8 @@ export interface ProjectOptimizationFindingsSummaryItem {
   total: number;
   open: number;
   inProgress: number;
+  activeInProgress?: number;
+  pendingReview?: number;
   resolved: number;
   dismissed: number;
   openBySurface: Record<OptimizationFindingSurface, number>;

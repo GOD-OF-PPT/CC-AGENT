@@ -250,6 +250,11 @@ describe('M1 End-to-End Integration (Worktrees, Offline Queue, 4 Harnesses, Appr
     const hostsList = await apiJson<{ items: Array<{ id: string }> }>('/api/hosts');
     hostId = hostsList.data.items[0].id;
 
+    // Project registration requires the host online for the remote directory probe;
+    // bring it up once to register the repo, then take it back OFFLINE for the offline queue scenario.
+    startHost();
+    await waitFor(async () => (server.hub.isHostOnline(hostId) ? true : null), 10_000);
+
     // Register local git repo as Project
     const projRes = await apiJson<{ id: string }>('/api/projects', {
       method: 'POST',
@@ -262,6 +267,9 @@ describe('M1 End-to-End Integration (Worktrees, Offline Queue, 4 Harnesses, Appr
     });
     expect(projRes.status).toBe(201);
     projectId = projRes.data.id;
+
+    await stopHost();
+    await waitFor(async () => (!server.hub.isHostOnline(hostId) ? true : null), 5_000);
   });
 
   afterAll(async () => {

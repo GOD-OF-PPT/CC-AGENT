@@ -199,6 +199,107 @@ export function deriveRunAiSummaryFallback(run: ProjectOptimizationRunItem): str
   return raw || null;
 }
 
+const STAGE_ROLE_HUMAN_LABELS: Record<string, string> = {
+  scanner: '扫描',
+  architect: '方案',
+  implementer: '代码修复',
+  reviewer: '审核',
+  tester: '测试验证',
+  evolver: '反馈收口',
+};
+
+function summarizeMachineBlockerReason(rawReason: string): string {
+  const text = rawReason.trim();
+  if (/command_error:|基础设施异常/i.test(text)) return '基础设施异常待检视';
+  if (/allowedFiles|白名单/i.test(text)) return '存在白名单越界改动';
+  if (/超时|timed?\s*out/i.test(text)) return '执行超时待检视';
+  if (/返工上限|REWORK_LIMIT/i.test(text)) return '达返工上限待收口';
+  const stripped = text
+    .replace(/\([^)]*command_error:[^)]*\)/gi, '')
+    .replace(/[（(][^）)]*已零丢弃[^）)]*[）)]/g, '')
+    .replace(/^[①②③④⑤⑥]\s*/, '')
+    .split(/[：:；;，,]/)[0]
+    ?.trim();
+  if (!stripped) return '遇阻待人工检视';
+  return stripped.length > 18 ? `${stripped.slice(0, 17)}…` : stripped;
+}
+
+/**
+ * Splits verbose or machine-diagnostic optimization run summaries into a concise
+ * human-readable headline (`<= 45` chars) plus full expandable diagnostic detail.
+ */
+export function formatCompactRunHeadline(run: ProjectOptimizationRunItem): {
+  headline: string;
+  detail: string | null;
+} {
+  const aiText = deriveRunAiSummaryFallback(run);
+  const rawSummary = (run.summary || '').trim();
+  const primaryRaw = (aiText || rawSummary).trim();
+  if (!primaryRaw) {
+    return { headline: '待确认优化提案', detail: null };
+  }
+
+  // Pattern 1: Mega-Batch partial-hold boilerplate
+  const megaHoldMatch =
+    /^已完成\s*(\d+\/\d+)\s*个大合并并行修复分片（共\s*(\d+)\s*项[，,]\s*\d+\s*文件），但在阶段\s*([a-z_]+)\s*遇阻[^：:]*[：:]\s*(.+)$/i.exec(
+      primaryRaw,
+    );
+  if (megaHoldMatch) {
+    const [, shardRatio, findingCount, roleKey, reasonTail] = megaHoldMatch;
+    const roleLabel = STAGE_ROLE_HUMAN_LABELS[roleKey!.toLowerCase()] ?? roleKey;
+    const shortReason = summarizeMachineBlockerReason(reasonTail || '');
+    return {
+      headline: `大合并修复 (${shardRatio} 分片 · ${findingCount} 项) · ${roleLabel}${shortReason}`,
+      detail: rawSummary || primaryRaw,
+    };
+  }
+
+  // Pattern 2: Multi-slice Epic partial-hold boilerplate
+  const epicHoldMatch =
+    /^已完成前\s*(\d+\/\d+)\s*个子功能切片验证，子切片\s*(S\d+)\s*在阶段\s*([a-z_]+)\s*遇阻[^：:]*[：:]\s*(.+)$/i.exec(
+      primaryRaw,
+    );
+  if (epicHoldMatch) {
+    const [, sliceRatio, sliceId, roleKey, reasonTail] = epicHoldMatch;
+    const roleLabel = STAGE_ROLE_HUMAN_LABELS[roleKey!.toLowerCase()] ?? roleKey;
+    const shortReason = summarizeMachineBlockerReason(reasonTail || '');
+    return {
+      headline: `子功能纵深修复 (${sliceRatio} 片) · ${sliceId} ${roleLabel}${shortReason}`,
+      detail: rawSummary || primaryRaw,
+    };
+  }
+
+  // Pattern 3: Raw CLI / path / internal field leakage or overly verbose diagnostic string
+  const hasMachineNoise =
+    /command_error:|allowedFiles|cc-ckpt-|已零丢弃保留|\.\.\/|\.\/internal\/|\/tmp\//i.test(
+      primaryRaw,
+    );
+  if (hasMachineNoise || primaryRaw.length > 72) {
+    const cleaned = primaryRaw
+      .replace(/[（(]\s*command_error:[^）)]+[）)]/gi, '')
+      .replace(/command_error:\S+/gi, '验证命令异常')
+      .replace(/[（(]已零丢弃保留[^）)]*[）)]/g, '')
+      .replace(/，?已零丢弃保留[^，。；:\n]*/g, '')
+      .trim();
+    const firstClause = cleaned.split(/[：:]/)[0]?.trim() || cleaned;
+    const headline =
+      firstClause.length > 48 ? `${firstClause.slice(0, 47).trim()}…` : firstClause;
+    return {
+      headline,
+      detail: rawSummary || primaryRaw,
+    };
+  }
+
+  const hasExtraRaw =
+    Boolean(rawSummary) &&
+    rawSummary !== primaryRaw &&
+    !rawSummary.includes(primaryRaw.slice(0, 20));
+  return {
+    headline: primaryRaw,
+    detail: hasExtraRaw ? rawSummary : null,
+  };
+}
+
 export function deriveRunEpicSliceReceipts(
   run: ProjectOptimizationRunItem | null | undefined,
 ): EpicSliceExecutionReceiptItem[] {

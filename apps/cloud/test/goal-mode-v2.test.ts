@@ -1,6 +1,6 @@
 import { createWSFrame, type WSFrame } from '@cc-agent/protocol';
 import { eq } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import { generateTotpCode } from '../src/auth/totp.js';
 import { tasks } from '../src/db/schema.js';
@@ -109,18 +109,19 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
     let sessionCookie = '';
     let csrfToken = '';
     let projectId = '';
-    let nextSeq = 100;
+    let nextSeq = 0;
 
     const sessionPromptsByTask = new Map<string, string[]>();
     const sessionStartsByTask = new Map<string, number>();
     const goalFilesByWorktree = new Map<string, string>();
     const diffStateByTask = new Map<string, { files: Array<{ path: string; status: string; additions: number; deletions: number }> }>();
-    let verifyMockResult: { ok: boolean; exitCode: number; output: string } = {
+    let verifyMockResult: { ok: boolean; exitCode: number; output: string; timedOut?: boolean } = {
       ok: true,
       exitCode: 0,
       output: 'All tests passed',
     };
     const verifyInvocations: string[] = [];
+    let verifyReplyGate: Promise<void> | undefined;
 
     async function apiJson<T>(
       pathname: string,
@@ -220,6 +221,7 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
                 os: 'darwin',
                 arch: 'arm64',
                 version: '0.4.21',
+                lastSeq: 0,
                 capabilities: [
                   'git.artifact.read',
                   'git.artifact.write',
@@ -312,11 +314,11 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
           } else if (frame.type === 'git.worktree.verify') {
             const cmd = String(p.command ?? '');
             verifyInvocations.push(cmd);
-            ws.send(
-              JSON.stringify(
-                createWSFrame('git.response', { ok: true, data: verifyMockResult }, { id: frame.id }),
-              ),
+            const reply = JSON.stringify(
+              createWSFrame('git.response', { ok: true, data: verifyMockResult }, { id: frame.id }),
             );
+            if (verifyReplyGate) void verifyReplyGate.then(() => ws.send(reply));
+            else ws.send(reply);
           } else if (frame.type === 'git.write_handoff') {
             ws.send(
               JSON.stringify(
@@ -489,7 +491,10 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
 
       const afterRound4 = await waitFor(async () => {
         const d = await apiJson<{ task: { goal: TaskGoalContract | null } }>(`/api/tasks/${taskId}`);
-        return d.data.task.goal?.currentIteration === 4 ? d.data.task.goal : null;
+        const latestPrompt = (sessionPromptsByTask.get(taskId) ?? []).at(-1) ?? '';
+        return d.data.task.goal?.currentIteration === 4 && latestPrompt.includes('Expected 200 got 500')
+          ? d.data.task.goal
+          : null;
       });
       expect(afterRound4.status).toBe('active');
       expect(afterRound4.lastVerifyOk).toBe(false);
@@ -508,6 +513,98 @@ describe('Goal Mode 2.0: Pure Contract Helpers & End-to-End Event-Driven GoalEng
       });
       expect(completedGoal.lastVerifyOk).toBe(true);
       expect(completedGoal.completedAt).toBeTruthy();
+    });
+
+    it('keeps the hard gate blocked on an old host and exposes fresh timeout, offline, and retry results', async () => {
+      const created = await apiJson<{ id: string; goal: TaskGoalContract }>('/api/tasks', {
+        method: 'POST',
+        body: {
+          projectId, title: 'Hard verification retry', description: '/goal Verify this change',
+          harness: 'codex', model: 'gpt-5.4',
+          goal: { enabled: true, verifyCommand: 'pnpm test', maxIterations: 6 },
+        },
+      });
+      const taskId = created.data.id;
+      const detail = await apiJson<{ sessions: Array<{ id: string }> }>(`/api/tasks/${taskId}`);
+      const sesId = detail.data.sessions[0]!.id;
+      const goalPath = `/api/tasks/${taskId}/goal`;
+      const runManualVerification = () => apiJson<{
+        goal: TaskGoalContract;
+        verifyResult: { ok: boolean; exitCode: number | null; output: string; timedOut?: boolean };
+      }>(goalPath, { method: 'PUT', body: { action: 'verify_now' } });
+
+      await server.dbHandle.db.update(tasks).set({
+        goalJson: { ...created.data.goal, lastVerifyOk: true, lastVerifyOutput: 'old success' },
+      }).where(eq(tasks.id, taskId));
+      goalFilesByWorktree.set(`/tmp/wt-${taskId}`, JSON.stringify({
+        acceptanceCriteria: [{ ...created.data.goal.acceptanceCriteria[0], passes: true, evidence: 'Test captured' }],
+      }));
+      const hasCapability = server.hub.hasHostCapability.bind(server.hub);
+      const oldHost = vi.spyOn(server.hub, 'hasHostCapability')
+        .mockImplementation((id, capability) => capability !== 'git.worktree.verify' && hasCapability(id, capability));
+      const invocationsBefore = verifyInvocations.length;
+      try {
+        emitHostEvent(taskId, sesId, 'message', { role: 'assistant', text: 'All evidence done.\n<!-- GOAL_COMPLETE -->' });
+        emitHostEvent(taskId, sesId, 'status', { status: 'idle' });
+        const blocked = await waitFor(async () => {
+          const { data } = await apiJson<{ goal: TaskGoalContract }>(goalPath);
+          return data.goal.status === 'blocked' ? data.goal : null;
+        });
+        expect(blocked.lastDecisionReason).toContain('缺少验证能力');
+        expect(blocked.lastVerifyOk).toBe(false);
+        expect(blocked.lastVerifyOutput).not.toContain('old success');
+        expect(verifyInvocations).toHaveLength(invocationsBefore);
+      } finally {
+        oldHost.mockRestore();
+      }
+
+      const online = vi.spyOn(server.hub, 'isHostOnline').mockReturnValue(false);
+      try {
+        const offline = await runManualVerification();
+        expect(offline.data.goal.lastDecisionReason).toContain('宿主机恢复在线');
+        expect(offline.data.verifyResult.exitCode).toBeNull();
+      } finally {
+        online.mockRestore();
+      }
+      verifyMockResult = { ok: false, exitCode: 124, timedOut: true, output: 'command timed out' };
+      const timedOut = await runManualVerification();
+      expect(timedOut.data.goal).toMatchObject({ status: 'blocked', lastVerifyOk: false, lastVerifyOutput: 'command timed out' });
+      expect(timedOut.data.goal.lastDecisionReason).toContain('执行超时');
+      expect(timedOut.data.verifyResult).toEqual(verifyMockResult);
+
+      verifyMockResult = { ok: false, exitCode: 17, output: 'suite failed' };
+      const failure = await runManualVerification();
+      expect(failure.data.goal).toMatchObject({ status: 'blocked', lastVerifyOk: false });
+      expect(failure.data.goal.lastDecisionReason).toContain('exit 17');
+      expect(failure.data.verifyResult).toEqual(verifyMockResult);
+
+      verifyMockResult = { ok: true, exitCode: 0, output: 'current pass' };
+      const success = await runManualVerification();
+      expect(success.data.goal).toMatchObject({ status: 'completed', lastVerifyOk: true, lastVerifyOutput: 'current pass' });
+      expect(verifyInvocations).toHaveLength(invocationsBefore + 3);
+
+      const change = await apiJson<{ goal: TaskGoalContract }>(goalPath, {
+        method: 'PUT', body: { action: 'update', verifyCommand: 'pnpm typecheck' },
+      });
+      expect(change.data.goal).toMatchObject({
+        status: 'active', verifyCommand: 'pnpm typecheck', lastVerifyOk: null, lastVerifyOutput: null, completedAt: null,
+      });
+      let releaseReply!: () => void;
+      verifyReplyGate = new Promise((resolve) => { releaseReply = resolve; });
+      const superseded = runManualVerification();
+      try {
+        await waitFor(async () => verifyInvocations.at(-1) === 'pnpm typecheck');
+        const newer = await apiJson<{ goal: TaskGoalContract }>(goalPath, {
+          method: 'PUT', body: { action: 'update', verifyCommand: 'pnpm lint' },
+        });
+        expect(newer.status).toBe(200);
+      } finally {
+        verifyReplyGate = undefined;
+        releaseReply();
+      }
+      expect((await superseded).status).toBe(400);
+      const { data } = await apiJson<{ goal: TaskGoalContract }>(goalPath);
+      expect(data.goal).toMatchObject({ status: 'active', verifyCommand: 'pnpm lint', lastVerifyOk: null });
     });
 
     it('trips Anti-Thrash circuit breaker after 3 consecutive zero-progress rounds and auto-pauses on manual interrupt', async () => {

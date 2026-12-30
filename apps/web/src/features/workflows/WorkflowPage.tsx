@@ -1,8 +1,10 @@
 import type { HarnessKind, PermissionLevel } from '@cc-agent/protocol';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
+  ApiError,
   tasksApi,
   teamsApi,
+  apiFetch,
   usageApi,
   workflowsApi,
   type ExecutorFallbackItem,
@@ -214,13 +216,28 @@ const WORKFLOW_RUN_STATUS_LABELS: Record<string, string> = {
   queued: '排队中',
 };
 
+const REVIEW_REASONS: Record<string, string> = {
+  INVALID_VERDICT: '缺少明确裁决',
+  NEEDS_CHANGES: '需要修改',
+  MAX_LOOPS_REACHED: '达到循环上限',
+  SAFETY_LIMIT: '达到自动执行保护上限',
+};
+
 export function formatWorkflowRunStatusLabel(
   run: Pick<WorkflowRunItem, 'status' | 'steps'>,
 ): string {
   if (run.status !== 'paused') {
+    if (run.status === 'completed' && run.steps?.some(step => step.verdict === 'MANUAL_PASS')) return '已完成人工放行';
     return WORKFLOW_RUN_STATUS_LABELS[run.status] ?? run.status;
   }
   const latestPaused = [...(run.steps ?? [])].reverse().find((s) => s.status === 'paused');
+  if (latestPaused?.verdict && REVIEW_REASONS[latestPaused.verdict]) {
+    return `待复核（${REVIEW_REASONS[latestPaused.verdict]}）`;
+  }
+  if (latestPaused?.verdict === 'EMPTY_OUTPUT') return '已暂停（步骤输出为空）';
+  if (latestPaused?.verdict === 'ARTIFACT_WRITE_FAILED') return '已暂停（产物写入失败）';
+  if (latestPaused?.verdict === 'SWITCH_FAILED') return '已暂停（切换失败）';
+  if (latestPaused?.verdict === 'START_FAILED') return '已暂停（启动失败）';
   if (latestPaused?.verdict === 'QUOTA_EXHAUSTED') {
     return '已暂停（额度耗尽）';
   }
@@ -363,8 +380,29 @@ const MAX_LOOPS_OPTIONS: StudioSelectOption[] = [
   { value: '3', label: '最多 3 轮（推荐）' },
   { value: '5', label: '最多 5 轮' },
   { value: '10', label: '最多 10 轮' },
-  { value: 'unlimited', label: '不限轮次（慎用）' },
+  { value: 'unlimited', label: '不限轮次（50 轮后暂停复核）' },
 ];
+
+function loopEdgesLabel(steps: WorkflowStepDef[], index: number) {
+  return steps.filter(step => typeof step.loopBackToStep === 'number').length === 1
+    ? '选择审查修复循环上限' : `步骤 ${index + 1} 循环上限`;
+}
+
+function loopOptions(value?: number | null) {
+  if (typeof value !== 'number' || MAX_LOOPS_OPTIONS.some(o => o.value === String(value))) return MAX_LOOPS_OPTIONS;
+  return [...MAX_LOOPS_OPTIONS, { value: String(value), label: `最多 ${value} 轮` }];
+}
+
+export function remapWorkflowLoops(previous: WorkflowStepDef[], next: WorkflowStepDef[]) {
+  return next.map((step, index) => {
+    if (typeof step.loopBackToStep !== 'number') return step;
+    const target = previous[step.loopBackToStep];
+    const newIndex = target ? next.indexOf(target) : -1;
+    return newIndex >= 0 && newIndex < index
+      ? { ...step, loopBackToStep: newIndex }
+      : { ...step, loopBackToStep: undefined, maxLoops: undefined };
+  });
+}
 
 const PROMPT_VARIABLES = [
   { token: '{{task_title}}', label: '任务标题' },
@@ -783,7 +821,7 @@ function pickRecommendedFallbackForStep(
 
   // 1. Team Role configured fallbacks
   if (step.role) {
-    const rb = rolesDraft.find((r) => r.role === step.role);
+    const rb = [...rolesDraft].reverse().find((r) => r.role === step.role);
     const roleFbHit = tryFallbackList(rb?.fallbacks);
     if (roleFbHit) return roleFbHit;
   }
@@ -1035,6 +1073,16 @@ function pickAvailableBuiltinTarget(
   };
 }
 
+function dedupeTeamRoles(roles: RoleBindingItem[]): RoleBindingItem[] {
+  const byRole = new Map<StandardRole, RoleBindingItem>();
+  for (const role of roles) {
+    if (!role?.role) continue;
+    // Last binding wins, matching Cloud TeamService.resolveTemplateRole.
+    byRole.set(role.role as StandardRole, role);
+  }
+  return Array.from(byRole.values());
+}
+
 function buildEffectiveLaunchSteps(
   wf: WorkflowItem | null,
   useTeamBindings: boolean,
@@ -1048,6 +1096,8 @@ function buildEffectiveLaunchSteps(
   const roleByKey = new Map(teamRoles.map((r) => [r.role, r]));
   return wf.steps.map((step) => {
     const isPinned = !opts?.ignorePinned && Boolean(step.pinnedExecutor);
+    const roleBindForPermission =
+      !isPinned && useTeamBindings && step.role ? roleByKey.get(step.role as StandardRole) : undefined;
     const roleBind =
       !isPinned && useTeamBindings && step.role && !step.channelId
         ? roleByKey.get(step.role as StandardRole)
@@ -1086,7 +1136,11 @@ function buildEffectiveLaunchSteps(
       model,
       effort,
       fallbacks: inheritedFallbacks,
-      permissionLevel: step.permissionLevel ?? roleBind?.permissionLevel ?? 'auto_in_worktree',
+      permissionLevel:
+        roleBindForPermission?.permissionLevel ??
+        step.permissionLevel ??
+        roleBind?.permissionLevel ??
+        'auto_in_worktree',
     };
   });
 }
@@ -1116,6 +1170,33 @@ function formatDurationShort(startIso: string | null | undefined, endIso: string
   const hrs = Math.floor(mins / 60);
   return `${hrs}h${mins % 60}m`;
 }
+
+interface TeamRoleDraftState {
+  templateId: string;
+  baseUpdatedAt: string;
+  name: string;
+  roles: RoleBindingItem[];
+  conflict: 'updated' | 'deleted' | null;
+}
+
+interface TeamState {
+  templates: TeamTemplateItem[];
+  selectedId: string;
+  draft: TeamRoleDraftState | null;
+}
+
+function reconcileTeams(state: TeamState, templates: TeamTemplateItem[]): TeamState {
+  const current = templates.find((t) => t.id === (state.draft?.templateId ?? state.selectedId));
+  if (state.draft) {
+    const conflict = !current ? 'deleted' : current.updatedAt !== state.draft.baseUpdatedAt ? 'updated' : null;
+    return { templates, selectedId: state.draft.templateId, draft: { ...state.draft, conflict } };
+  }
+  const selected = current ?? templates.find((t) => t.isDefault) ?? templates[0];
+  return { templates, selectedId: selected?.id ?? '', draft: null };
+}
+
+type TeamAction = 'save' | 'create' | 'saveAs' | 'delete' | 'reload' | 'launch';
+type LaunchStepEdit = Partial<Omit<RoleBindingItem, 'role' | 'label'> & Pick<WorkflowStepDef, 'promptTemplate' | 'maxLoops'>>;
 
 function slugifyCustomName(prefix: string, name: string): string {
   const ascii = name
@@ -2137,7 +2218,9 @@ export function WorkflowPage({
   // Server data
   const [items, setItems] = useState<WorkflowItem[]>([]);
   const [runs, setRuns] = useState<WorkflowRunItem[]>([]);
-  const [teamTemplates, setTeamTemplates] = useState<TeamTemplateItem[]>([]);
+  const [teamState, setTeamState] = useState<TeamState>({ templates: [], selectedId: '', draft: null });
+  const { templates: teamTemplates, selectedId: selectedTeamId, draft: roleDraft } = teamState;
+  const teamRevision = useRef(0);
   const [subscriptionCards, setSubscriptionCards] = useState<SubscriptionQuotaCardItem[]>([]);
   const [initialLoading, setInitialLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -2147,11 +2230,10 @@ export function WorkflowPage({
   const [launchMode, setLaunchMode] = useState<'pipeline' | 'orchestrator'>('pipeline');
   const [orchestratorBlueprintWfId, setOrchestratorBlueprintWfId] = useState<string>('__none__');
   const [selectedWfId, setSelectedWfId] = useState<string>('');
-  const [selectedTeamId, setSelectedTeamId] = useState<string>('');
   const [useTeamBindings, setUseTeamBindings] = useState(true);
-  const [launchSteps, setLaunchSteps] = useState<WorkflowStepDef[]>([]);
-  const [stepsCustomized, setStepsCustomized] = useState(false);
-  const [customizedStepIndices, setCustomizedStepIndices] = useState<number[]>([]);
+  const [stepEdits, setStepEdits] = useState<Record<number, LaunchStepEdit>>({});
+  const [ignoreSavedPinned, setIgnoreSavedPinned] = useState(false);
+  const stepsCustomized = ignoreSavedPinned || Object.keys(stepEdits).length > 0;
   const [savingStepOrch, setSavingStepOrch] = useState(false);
   const [resettingStepOrch, setResettingStepOrch] = useState(false);
   const [syncingStepsToTeam, setSyncingStepsToTeam] = useState(false);
@@ -2162,17 +2244,14 @@ export function WorkflowPage({
   const [emptyLaunchHostId, setEmptyLaunchHostId] = useState<string | null>(null);
   const [isolationMode, setIsolationMode] = useState<'worktree' | 'main_dir'>('worktree');
   const [isolationTouched, setIsolationTouched] = useState(false);
-  const [maxLoopsChoice, setMaxLoopsChoice] = useState<string>('3');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [autoSwitch, setAutoSwitch] = useState(true);
   const [safeReturn, setSafeReturn] = useState(true);
   const [autoJumpOnStart, setAutoJumpOnStart] = useState(true);
-  const [runningWf, setRunningWf] = useState(false);
   const [lastStartedTaskId, setLastStartedTaskId] = useState<string | null>(null);
   const [saveAsTeamOpen, setSaveAsTeamOpen] = useState(false);
   const [saveAsTeamName, setSaveAsTeamName] = useState('');
-  const [savingAsTeam, setSavingAsTeam] = useState(false);
   const [pendingOrchTeamSwitch, setPendingOrchTeamSwitch] = useState<TeamTemplateItem | null>(null);
   const goalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const saveAsTeamCreatorRef = useRef<HTMLDivElement | null>(null);
@@ -2190,13 +2269,12 @@ export function WorkflowPage({
   const [resumingRunId, setResumingRunId] = useState<string | null>(null);
 
   // Team library editor state
-  const [editingRoles, setEditingRoles] = useState<RoleBindingItem[] | null>(null);
-  const [savingTeam, setSavingTeam] = useState(false);
-  const [deletingTeamId, setDeletingTeamId] = useState<string | null>(null);
+  const teamLock = useRef(false);
+  const [teamBusy, setTeamBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<TeamAction | null>(null);
   const [teamSavedMsg, setTeamSavedMsg] = useState<string | null>(null);
   const [newTeamOpen, setNewTeamOpen] = useState(false);
   const [newTeamName, setNewTeamName] = useState('');
-  const [creatingTeam, setCreatingTeam] = useState(false);
   const [addingFallbackRoleIdx, setAddingFallbackRoleIdx] = useState<number | null>(null);
   const [fallbackDraft, setFallbackDraft] = useState<{
     hostId: string | null;
@@ -2231,9 +2309,11 @@ export function WorkflowPage({
   const deleteWfConfirm = useKeyedConfirmArm(3500);
   const deleteStepConfirm = useKeyedConfirmArm(3500);
   const wfCancelConfirm = useConfirmArm(3500);
+  const approveConfirm = useKeyedConfirmArm(3500);
 
   async function refresh(isInitial = false) {
     const seq = ++refreshSeqRef.current;
+    const revision = ++teamRevision.current;
     if (isInitial) {
       setInitialLoading(true);
     } else {
@@ -2251,32 +2331,16 @@ export function WorkflowPage({
       if (seq !== refreshSeqRef.current) return;
       setItems(wfRes.items);
       setRuns(runRes.items);
-      setTeamTemplates(teamRes.items);
       if (subDashRes && Array.isArray(subDashRes.items)) {
         setSubscriptionCards(subDashRes.items);
+      }
+      if (revision === teamRevision.current) {
+        setTeamState((prev) => reconcileTeams(prev, teamRes.items));
+        setTeamSavedMsg(null);
       }
       setSelectedWfId((prev) =>
         prev && wfRes.items.some((w) => w.id === prev) ? prev : (wfRes.items[0]?.id ?? ''),
       );
-      setSelectedTeamId((prev) => {
-        const nextId =
-          prev && teamRes.items.some((t) => t.id === prev) ? prev : (teamRes.items[0]?.id ?? '');
-        const found = teamRes.items.find((t) => t.id === nextId);
-        const prevFound = teamTemplates.find((t) => t.id === nextId);
-        if (found) {
-          setEditingRoles((cur) => {
-            const hasLocalUnsavedEdits =
-              Boolean(cur && prevFound) &&
-              serializeRolesForDiff(cur!) !== serializeRolesForDiff(prevFound!.roles);
-            if (cur && hasLocalUnsavedEdits) return cur;
-            return found.roles.map((r) => ({
-              ...r,
-              fallbacks: (r.fallbacks ?? []).map((f) => ({ ...f })),
-            }));
-          });
-        }
-        return nextId;
-      });
     } catch (err) {
       if (seq !== refreshSeqRef.current) return;
       setLoadFailed(true);
@@ -2303,18 +2367,40 @@ export function WorkflowPage({
     () => items.find((w) => w.id === selectedWfId) ?? items[0] ?? null,
     [items, selectedWfId],
   );
-  const activeTeam = useMemo(
-    () => teamTemplates.find((t) => t.id === selectedTeamId) ?? teamTemplates[0] ?? null,
-    [teamTemplates, selectedTeamId],
-  );
+  const activeTeam = teamTemplates.find((t) => t.id === selectedTeamId);
+  const teamName = activeTeam?.name ?? roleDraft?.name;
   const rolesDraft = useMemo(
-    () => editingRoles ?? activeTeam?.roles ?? [],
-    [editingRoles, activeTeam],
+    () => dedupeTeamRoles(roleDraft?.roles ?? activeTeam?.roles ?? []),
+    [roleDraft, activeTeam],
   );
-  const isRolesDirty = useMemo(() => {
-    if (!activeTeam || !editingRoles) return false;
-    return serializeRolesForDiff(editingRoles) !== serializeRolesForDiff(activeTeam.roles);
-  }, [activeTeam, editingRoles]);
+  const isRolesDirty = roleDraft !== null;
+  const conflict = roleDraft?.conflict;
+  const launchBlocked = teamBusy || refreshing || Boolean(conflict && (launchMode === 'orchestrator' || useTeamBindings));
+  const pendingTeam = teamTemplates.find((t) => t.id === teamSwitchConfirm.armedKey);
+  const teamOptions = teamTemplates.map((t) => ({
+    value: t.id,
+    label: `${t.name}${t.isDefault ? '（默认）' : ''}`,
+  }));
+
+  function onTeamNameKeyDown(
+    e: ReactKeyboardEvent<HTMLInputElement>,
+    submit: () => void,
+    cancel: () => void,
+    containerEl: HTMLElement | null,
+  ) {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || (e.key !== 'Escape' && e.key !== 'Enter')) return;
+    if (e.key === 'Escape') {
+      if (hasActiveConfirmArm()) return;
+      if (hasVisibleWorkflowChildPopover()) return;
+      if (!isWorkflowInlineTopmost(containerEl)) return;
+      if (shouldYieldToOtherEscapeTrap(containerEl)) return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (teamBusy) return;
+    if (e.key === 'Escape') cancel();
+    else submit();
+  }
 
   const isWfDraftDirty = useMemo(() => {
     if (!wfEditorOpen) return false;
@@ -2406,13 +2492,13 @@ export function WorkflowPage({
       if (shouldYieldToOtherEscapeTrap(saveAsTeamCreatorRef.current)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (savingAsTeam) return;
+      if (teamBusy) return;
       restoreSaveAsTeamFocusRef.current = true;
       setSaveAsTeamOpen(false);
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [saveAsTeamOpen, savingAsTeam]);
+  }, [saveAsTeamOpen, teamBusy]);
 
   // Escape isolation for newTeam inline creator (busy Escape absorb + focus restore)
   useEffect(() => {
@@ -2426,13 +2512,13 @@ export function WorkflowPage({
       if (shouldYieldToOtherEscapeTrap(newTeamCreatorRef.current)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (creatingTeam) return;
+      if (teamBusy) return;
       setNewTeamOpen(false);
       newTeamTriggerWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [newTeamOpen, creatingTeam]);
+  }, [newTeamOpen, teamBusy]);
 
   // Escape isolation for Team Library role fallback adder (focus restore)
   useEffect(() => {
@@ -2466,13 +2552,13 @@ export function WorkflowPage({
       if (shouldYieldToOtherEscapeTrap(orchSwitchConfirmRef.current)) return;
       e.preventDefault();
       e.stopPropagation();
-      if (savingTeam) return;
+      if (teamBusy) return;
       setPendingOrchTeamSwitch(null);
       orchTeamSelectWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
     };
     window.addEventListener('keydown', onKeyCapture, true);
     return () => window.removeEventListener('keydown', onKeyCapture, true);
-  }, [pendingOrchTeamSwitch, savingTeam]);
+  }, [pendingOrchTeamSwitch, teamBusy]);
 
   const selectedProject = useMemo(
     () => realProjects.find((p) => p.id === projectId) ?? realProjects[0] ?? null,
@@ -2531,14 +2617,8 @@ export function WorkflowPage({
     Array.isArray(targetHost?.capabilities) &&
     !targetHost!.capabilities!.includes('mcp.inject');
 
-  // Recompute launchSteps when workflow / team selection / team draft changes (unless customized directly on launch cards)
-  useEffect(() => {
-    if (!activeWf) {
-      setLaunchSteps([]);
-      return;
-    }
-    if (stepsCustomized) return;
-    setLaunchSteps(
+  const launchSteps = useMemo(
+    () =>
       buildEffectiveLaunchSteps(
         activeWf,
         useTeamBindings,
@@ -2546,9 +2626,10 @@ export function WorkflowPage({
         modelCatalogs,
         targetHostId,
         channelById,
-      ),
-    );
-  }, [activeWf, useTeamBindings, rolesDraft, modelCatalogs, targetHostId, channelById, stepsCustomized]);
+        { ignorePinned: ignoreSavedPinned },
+      ).map((step, idx) => ({ ...step, ...stepEdits[idx] })),
+    [activeWf, useTeamBindings, rolesDraft, modelCatalogs, targetHostId, channelById, ignoreSavedPinned, stepEdits],
+  );
 
   // Sync default isolation mode & maxLoops when switching workflow template
   useEffect(() => {
@@ -2557,14 +2638,6 @@ export function WorkflowPage({
       const allReadOnly =
         activeWf.steps.length > 0 && activeWf.steps.every((s) => s.permissionLevel === 'read_only');
       setIsolationMode(allReadOnly ? 'main_dir' : 'worktree');
-    }
-    const loopStep = activeWf.steps.find((s) => typeof s.loopBackToStep === 'number');
-    if (loopStep) {
-      if (typeof loopStep.maxLoops === 'number' && loopStep.maxLoops >= 1) {
-        setMaxLoopsChoice(String(loopStep.maxLoops));
-      } else {
-        setMaxLoopsChoice('3');
-      }
     }
   }, [activeWf?.id]);
 
@@ -2667,7 +2740,10 @@ export function WorkflowPage({
     ],
   );
   const orchestratorRoleIdx = useMemo(() => {
-    const idx = rolesDraft.findIndex((r) => r.role === 'orchestrator');
+    let idx = -1;
+    rolesDraft.forEach((r, i) => {
+      if (r.role === 'orchestrator') idx = i;
+    });
     return idx >= 0 ? idx : 0;
   }, [rolesDraft]);
   const orchestratorIssue = rolesDraft.length > 0 ? (roleIssues[orchestratorRoleIdx] ?? null) : null;
@@ -2678,8 +2754,8 @@ export function WorkflowPage({
 
   function applySelectWorkflowForLaunch(wfId: string) {
     setSelectedWfId(wfId);
-    setStepsCustomized(false);
-    setCustomizedStepIndices([]);
+    setStepEdits({});
+    setIgnoreSavedPinned(false);
     setStepOrchSavedMsg(null);
     setPendingScenarioWfId(null);
     setIsolationTouched(false);
@@ -2696,36 +2772,30 @@ export function WorkflowPage({
     applySelectWorkflowForLaunch(wfId);
   }
 
-  function updateLaunchStep(idx: number, patch: Partial<WorkflowStepDef>) {
-    setStepsCustomized(true);
-    setCustomizedStepIndices((prev) => (prev.includes(idx) ? prev : [...prev, idx]));
+  function updateLaunchStep(idx: number, patch: LaunchStepEdit) {
     setStepOrchSavedMsg(null);
     setFormError(null);
-    setLaunchSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+    const cur = launchSteps[idx];
+    if (!cur) return;
+    const changes = Object.fromEntries(
+      Object.entries(patch).filter(([key, value]) => cur[key as keyof LaunchStepEdit] !== value),
+    );
+    if (Object.keys(changes).length) {
+      setStepEdits((prev) => ({ ...prev, [idx]: { ...prev[idx], ...changes } }));
+    }
   }
 
   function resetLaunchStepsToPreset() {
-    setStepsCustomized(false);
-    setCustomizedStepIndices([]);
+    setStepEdits({});
+    setIgnoreSavedPinned(false);
     setStepOrchSavedMsg(null);
     setPendingScenarioWfId(null);
     setExpandedStepIdx(null);
     setFormError(null);
-    if (activeWf) {
-      setLaunchSteps(
-        buildEffectiveLaunchSteps(
-          activeWf,
-          useTeamBindings,
-          rolesDraft,
-          modelCatalogs,
-          targetHostId,
-          channelById,
-        ),
-      );
-    }
   }
 
   function buildUpdatedTeamRolesFromLaunchSteps(baseRolesInput: readonly RoleBindingItem[]): RoleBindingItem[] {
+    const editedIndices = new Set(Object.keys(stepEdits).map((k) => Number(k)));
     const baseRoles: RoleBindingItem[] = baseRolesInput.map((r) => ({
       ...r,
       fallbacks: [...(r.fallbacks ?? [])],
@@ -2736,7 +2806,7 @@ export function WorkflowPage({
         .filter((idx) => idx >= 0);
       if (matchingIndices.length === 0) return rb;
       const preferredIdx =
-        [...matchingIndices].reverse().find((idx) => customizedStepIndices.includes(idx)) ??
+        [...matchingIndices].reverse().find((idx) => editedIndices.has(idx)) ??
         matchingIndices[0]!;
       const matchedStep = launchSteps[preferredIdx];
       if (!matchedStep) return rb;
@@ -2763,8 +2833,6 @@ export function WorkflowPage({
     if (launchSteps.length === 0) {
       return { steps: null, error: '当前流水线至少需要 1 个步骤' };
     }
-    const resolvedMaxLoops =
-      maxLoopsChoice === 'unlimited' ? null : Math.max(1, Number.parseInt(maxLoopsChoice, 10) || 3);
     for (let i = 0; i < launchSteps.length; i++) {
       const s = launchSteps[i]!;
       if (!s.name.trim()) {
@@ -2790,7 +2858,7 @@ export function WorkflowPage({
       ...(s.outputArtifact?.trim() ? { outputArtifact: s.outputArtifact.trim() } : {}),
       ...(s.reviewGate ? { reviewGate: true } : {}),
       ...(typeof s.loopBackToStep === 'number'
-        ? { loopBackToStep: s.loopBackToStep, maxLoops: resolvedMaxLoops }
+        ? { loopBackToStep: s.loopBackToStep, maxLoops: s.maxLoops === undefined ? 3 : s.maxLoops }
         : {}),
       fallbacks: Array.isArray(s.fallbacks) ? s.fallbacks.map((f) => ({ ...f })) : [],
       pinnedExecutor: true,
@@ -2811,8 +2879,8 @@ export function WorkflowPage({
     try {
       const updated = await workflowsApi.saveSteps(activeWf.id, { steps: cleanSteps });
       setItems((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
-      setStepsCustomized(false);
-      setCustomizedStepIndices([]);
+      setStepEdits({});
+      setIgnoreSavedPinned(false);
       setPendingScenarioWfId(null);
       setStepOrchSavedMsg('已保存');
       setNotice(`已保存「${updated.name}」的步骤模型编排配置`);
@@ -2834,8 +2902,8 @@ export function WorkflowPage({
     try {
       const updated = await workflowsApi.resetSteps(activeWf.id);
       setItems((prev) => prev.map((w) => (w.id === updated.id ? updated : w)));
-      setStepsCustomized(false);
-      setCustomizedStepIndices([]);
+      setStepEdits({});
+      setIgnoreSavedPinned(false);
       setStepOrchSavedMsg(null);
       setNotice(`已将「${updated.name}」恢复为模板默认绑定`);
     } catch (err) {
@@ -2846,8 +2914,8 @@ export function WorkflowPage({
   }
 
   async function handleSyncStepsToActiveTeam() {
-    if (!activeTeam || syncingStepsToTeam) return;
-    const updatedRoles = buildUpdatedTeamRolesFromLaunchSteps(activeTeam.roles);
+    if (!activeTeam || syncingStepsToTeam || teamBusy || conflict) return;
+    const updatedRoles = buildUpdatedTeamRolesFromLaunchSteps(rolesDraft);
     for (const rb of updatedRoles) {
       if (!rb.model?.trim()) {
         setError(`角色「${rb.label || rb.role}」尚未选择模型，无法同步到团队预设`);
@@ -2870,9 +2938,16 @@ export function WorkflowPage({
     setError(null);
     setFormError(null);
     try {
-      const updatedTeam = await teamsApi.update(activeTeam.id, { roles: updatedRoles });
-      setTeamTemplates((prev) => prev.map((t) => (t.id === updatedTeam.id ? updatedTeam : t)));
-      setEditingRoles(updatedTeam.roles.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] })));
+      const updatedTeam = await teamsApi.update(activeTeam.id, {
+        roles: updatedRoles,
+        expectedUpdatedAt: roleDraft?.baseUpdatedAt ?? activeTeam.updatedAt,
+      });
+      teamRevision.current++;
+      setTeamState((prev) => ({
+        ...prev,
+        templates: prev.templates.map((t) => (t.id === updatedTeam.id ? updatedTeam : t)),
+        draft: null,
+      }));
       if (activeWf && (hasRoleStepDivergence || hasSavedPinnedSteps)) {
         const { steps: cleanSteps } = buildCleanPersistedLaunchSteps();
         if (cleanSteps) {
@@ -2881,8 +2956,8 @@ export function WorkflowPage({
         }
       }
       setUseTeamBindings(true);
-      setStepsCustomized(false);
-      setCustomizedStepIndices([]);
+      setStepEdits({});
+      setIgnoreSavedPinned(false);
       setStepOrchSavedMsg('已同步');
       setNotice(`已将当前步骤角色配置同步保存至团队预设「${updatedTeam.name}」`);
     } catch (err) {
@@ -2906,7 +2981,7 @@ export function WorkflowPage({
         e.preventDefault();
         if (canSaveSteps && !savingStepOrch && !syncingStepsToTeam && !resettingStepOrch) {
           void handleSaveLaunchStepOrchestration();
-        } else if (canSaveRoles && !savingTeam) {
+        } else if (canSaveRoles && !teamBusy && !refreshing && !conflict) {
           void handleSaveTeamTemplate();
         }
       }
@@ -2990,7 +3065,77 @@ export function WorkflowPage({
     updateRoleField(roleIdx, { ...avail, hostId: null });
   }
 
+  async function runTeamAction(action: TeamAction, failure: string, operation: () => Promise<void>) {
+    if (teamLock.current || refreshing) return;
+    teamLock.current = true;
+    setTeamBusy(true);
+    setError(null);
+    setNotice(null);
+    teamSwitchConfirm.disarm();
+    deleteTeamConfirm.disarm();
+    const timer = window.setTimeout(() => setPendingAction(action), 150);
+    try {
+      await operation();
+    } catch (err) {
+      const teamWrite = action === 'save' || action === 'delete' || (action === 'launch' && !!roleDraft);
+      if (err instanceof ApiError && err.status === 409 && err.message === 'TEAM_TEMPLATE_IN_USE') {
+        setError('该团队仍有未结束的任务，无法删除。请先结束或归档相关任务后重试。');
+      } else if (err instanceof ApiError && (
+        (teamWrite && err.status === 404) || err.message.startsWith('TEAM_TEMPLATE_NOT_FOUND')
+      )) {
+        teamRevision.current++;
+        setTeamState((prev) => reconcileTeams(
+          { ...prev, draft: roleDraft },
+          prev.templates.filter((t) => t.id !== selectedTeamId),
+        ));
+        if (!roleDraft) setError('该团队已被删除，请重新选择团队。');
+      } else if (err instanceof ApiError && err.status === 409 && err.message === 'TEAM_TEMPLATE_VERSION_CONFLICT') {
+        const latest = (err.body as { latest?: TeamTemplateItem } | null)?.latest;
+        if (!roleDraft) setError('团队配置已更新，请查看最新配置后重试。');
+        teamRevision.current++;
+        setTeamState((prev) => {
+          if (latest?.id !== selectedTeamId) {
+            return prev.draft ? { ...prev, draft: { ...prev.draft, conflict: 'updated' } } : prev;
+          }
+          return reconcileTeams(prev, prev.templates.map((t) => t.id === selectedTeamId ? latest : t));
+        });
+      } else {
+        setError(formatUiError(err, failure));
+      }
+    } finally {
+      window.clearTimeout(timer);
+      setPendingAction(null);
+      setTeamBusy(false);
+      teamLock.current = false;
+    }
+  }
+
+  async function persistTeamRoles(team: TeamTemplateItem, force = false) {
+    const { roles: cleanRoles, error: validationErr } = buildCleanTeamRolesPayload(rolesDraft);
+    if (validationErr || !cleanRoles) {
+      throw new Error(validationErr ?? '角色配置校验未通过');
+    }
+    const templateId = roleDraft?.templateId ?? team.id;
+    const expectedUpdatedAt = force ? team.updatedAt : roleDraft?.baseUpdatedAt ?? team.updatedAt;
+    const updated = await teamsApi.update(templateId, { roles: cleanRoles, expectedUpdatedAt });
+    const effectiveRoles =
+      Array.isArray(updated?.roles) && updated.roles.length > 0 ? updated.roles : cleanRoles;
+    const mergedUpdated: TeamTemplateItem = {
+      ...team,
+      ...updated,
+      roles: effectiveRoles,
+    };
+    teamRevision.current++;
+    setTeamState((prev) => ({
+      ...prev,
+      templates: prev.templates.map((t) => (t.id === templateId ? mergedUpdated : t)),
+      draft: null,
+    }));
+    return mergedUpdated;
+  }
+
   async function handleLaunchOrchestratorSession() {
+    if (launchBlocked || !activeTeam) return;
     setFormError(null);
     setError(null);
     setNotice(null);
@@ -3043,33 +3188,16 @@ export function WorkflowPage({
         ? (items.find((w) => w.id === orchestratorBlueprintWfId) ?? null)
         : null;
 
-    setRunningWf(true);
-    try {
-      if (isRolesDirty && activeTeam) {
-        const { roles: cleanRoles, error: roleValidationErr } = buildCleanTeamRolesPayload(rolesDraft);
-        if (roleValidationErr || !cleanRoles) {
-          setFormError(roleValidationErr ?? '角色配置校验未通过');
-          setRunningWf(false);
-          return;
-        }
-        const updatedTeam = await teamsApi.update(activeTeam.id, { roles: cleanRoles });
-        const effectiveRoles =
-          Array.isArray(updatedTeam?.roles) && updatedTeam.roles.length > 0
-            ? updatedTeam.roles
-            : cleanRoles;
-        const mergedUpdated: TeamTemplateItem = {
-          ...activeTeam,
-          ...updatedTeam,
-          roles: effectiveRoles,
-        };
-        setTeamTemplates((prev) => prev.map((t) => (t.id === mergedUpdated.id ? mergedUpdated : t)));
-        setEditingRoles(
-          effectiveRoles.map((r) => ({
-            ...r,
-            fallbacks: (r.fallbacks ?? []).map((f) => ({ ...f })),
-          })),
-        );
+    if (roleDraft) {
+      const { error: roleValidationErr } = buildCleanTeamRolesPayload(rolesDraft);
+      if (roleValidationErr) {
+        setFormError(roleValidationErr);
+        return;
       }
+    }
+
+    await runTeamAction('launch', '创建总控沟通会话失败', async () => {
+      if (roleDraft) await persistTeamRoles(activeTeam);
       const created = await tasksApi.create({
         projectId: selectedProject.id,
         title: derivedTitle,
@@ -3084,7 +3212,7 @@ export function WorkflowPage({
             }
           : {}),
         permissionLevel: orchRole?.permissionLevel ?? 'auto_in_worktree',
-        teamTemplateId: activeTeam?.id ?? 'tpl_default_coding_team',
+        teamTemplateId: roleDraft?.templateId ?? activeTeam.id,
         role: 'orchestrator',
         autoSwitchEnabled: autoSwitch,
         safeReturnEnabled: safeReturn,
@@ -3111,11 +3239,7 @@ export function WorkflowPage({
         onWorkflowStarted(created.id, hasInitialPrompt ? autoJumpOnStart : true);
       }
       await refresh();
-    } catch (err) {
-      setError(formatUiError(err, '创建总控沟通会话失败'));
-    } finally {
-      setRunningWf(false);
-    }
+    });
   }
 
   async function handleSaveStepsAsNewTeam() {
@@ -3124,40 +3248,38 @@ export function WorkflowPage({
       setError('请填写新团队预设名称');
       return;
     }
-    const updatedRoles = buildUpdatedTeamRolesFromLaunchSteps(activeTeam?.roles ?? []);
+    const roleEdits = new Map<string, Partial<RoleBindingItem>>();
+    const prompts: Record<number, LaunchStepEdit> = {};
+    launchSteps.forEach((step, idx) => {
+      const { promptTemplate, ...fields } = stepEdits[idx] ?? {};
+      if (promptTemplate !== undefined) prompts[idx] = { promptTemplate };
+      if (step.role && Object.keys(fields).length > 0) {
+        const nextFields = { ...fields };
+        if (nextFields.channelId) nextFields.hostId = null;
+        roleEdits.set(step.role, { ...roleEdits.get(step.role), ...nextFields });
+      }
+    });
+    const updatedRoles = rolesDraft.map((rb) => ({ ...rb, ...roleEdits.get(rb.role) }));
     for (const rb of updatedRoles) {
       if (!rb.model?.trim()) {
         setError(`角色「${rb.label || rb.role}」尚未选择模型，无法另存为团队预设`);
         return;
       }
     }
-    setSavingAsTeam(true);
-    setError(null);
-    try {
-      const created = await teamsApi.create({
-        slug: slugifyCustomName('team', trimmed),
-        name: trimmed,
-        description: `基于工作流「${activeWf?.name ?? '自定义'}」微调保存`,
-        roles: updatedRoles,
-      });
+    await runTeamAction('saveAs', '另存为团队预设失败', async () => {
+      const created = await createTeam(trimmed, updatedRoles, `基于工作流「${activeWf?.name ?? '自定义'}」微调保存`);
+      restoreSaveAsTeamFocusRef.current = false;
       setSaveAsTeamOpen(false);
       setSaveAsTeamName('');
-      setSelectedTeamId(created.id);
-      setEditingRoles(created.roles.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] })));
       setUseTeamBindings(true);
-      setStepsCustomized(false);
-      setCustomizedStepIndices([]);
+      setIgnoreSavedPinned(false);
+      setStepEdits(prompts);
       setNotice(`已另存为团队预设「${created.name}」并设为当前套用预设`);
-      await refresh();
-    } catch (err) {
-      setError(formatUiError(err, '另存为团队预设失败'));
-    } finally {
-      setSavingAsTeam(false);
-    }
+    });
   }
 
   async function handleRunWorkflow() {
-    if (!activeWf) return;
+    if (!activeWf || launchBlocked) return;
     setFormError(null);
     setError(null);
     setNotice(null);
@@ -3196,21 +3318,30 @@ export function WorkflowPage({
         ?.slice(0, 64) ||
       `${activeWf.name} 任务`;
     const derivedDesc = description.trim() || title.trim();
-    const resolvedMaxLoops =
-      maxLoopsChoice === 'unlimited' ? null : Math.max(1, Number.parseInt(maxLoopsChoice, 10) || 3);
-    const effectiveStepsPayload = launchSteps.map((s) =>
-      typeof s.loopBackToStep === 'number' ? { ...s, maxLoops: resolvedMaxLoops } : s,
+    const effectiveStepsPayload = launchSteps.map(step =>
+      typeof step.loopBackToStep === 'number' && step.maxLoops === undefined
+        ? { ...step, maxLoops: 3 }
+        : step,
     );
+    const loopEdges = effectiveStepsPayload.filter(step => typeof step.loopBackToStep === 'number');
 
-    setRunningWf(true);
-    try {
+    await runTeamAction('launch', '启动工作流失败', async () => {
+      if (useTeamBindings && roleDraft) {
+        // Pipeline steps are overrides. Check the source template without publishing the draft.
+        const { items } = await teamsApi.list();
+        const next = reconcileTeams(teamState, items);
+        if (next.draft?.conflict) {
+          setTeamState(next);
+          return;
+        }
+      }
       const res = await workflowsApi.run(activeWf.id, {
         projectId: selectedProject.id,
         title: derivedTitle,
         description: derivedDesc,
         teamTemplateId: useTeamBindings && activeTeam ? activeTeam.id : null,
         mode: isolationMode,
-        ...(hasLoopStep ? { maxLoops: resolvedMaxLoops } : {}),
+        ...(loopEdges.length === 1 ? { maxLoops: loopEdges[0]!.maxLoops } : {}),
         stepsOverride: effectiveStepsPayload,
         autoSwitchEnabled: autoSwitch,
         safeReturnEnabled: safeReturn,
@@ -3225,11 +3356,7 @@ export function WorkflowPage({
         onWorkflowStarted(res.taskId, autoJumpOnStart);
       }
       await refresh();
-    } catch (err) {
-      setError(formatUiError(err, '启动工作流失败'));
-    } finally {
-      setRunningWf(false);
-    }
+    });
   }
 
   async function handleCancelRun(runId: string) {
@@ -3260,6 +3387,40 @@ export function WorkflowPage({
     }
   }
 
+  function canRetryRun(run: WorkflowRunItem) {
+    const attempt = run.steps?.[run.steps.length - 1];
+    return attempt?.verdict !== 'SAFETY_LIMIT' && attempt?.verdict !== 'MAX_LOOPS_REACHED';
+  }
+
+  function reviewAction(run: WorkflowRunItem) {
+    const step = run.steps?.[run.steps.length - 1];
+    if (run.status !== 'paused' || step?.status !== 'paused' || !step.verdict || !REVIEW_REASONS[step.verdict]) {
+      return null;
+    }
+    const approve = async () => {
+      setResumingRunId(run.id);
+      setError(null);
+      try {
+        await apiFetch(`/api/workflows/runs/${encodeURIComponent(run.id)}/approve`, {
+          method: 'POST', body: JSON.stringify({ stepRunId: step.id }),
+        });
+        setNotice(`已人工放行「${step.stepName}」，工作流已完成`);
+        await refresh();
+      } catch (err) {
+        setError(formatUiError(err, '人工放行失败'));
+        await refresh();
+      } finally {
+        setResumingRunId(null);
+      }
+    };
+    return (
+      <Button type="button" size="sm" variant="default" loading={resumingRunId === run.id}
+        onClick={() => approveConfirm.trigger(step.id, () => void approve())}>
+        {approveConfirm.armedKey === step.id ? '确认放行并结束？' : '人工放行'}
+      </Button>
+    );
+  }
+
   function handleRerunFromHistory(run: WorkflowRunItem) {
     setEmptyLaunchHostId(null);
     if (items.some((w) => w.id === run.workflowId)) {
@@ -3277,40 +3438,85 @@ export function WorkflowPage({
   }
 
   // Team Library handlers
-  function applyTeamSelection(tpl: TeamTemplateItem) {
-    setSelectedTeamId(tpl.id);
-    setEditingRoles(tpl.roles.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] })));
+  function applyTeamSelection(id: string) {
+    setTeamState((prev) => ({ ...prev, selectedId: id, draft: null }));
     setTeamSavedMsg(null);
     setAddingFallbackRoleIdx(null);
     setPendingOrchTeamSwitch(null);
+    teamSwitchConfirm.disarm();
+    deleteTeamConfirm.disarm();
   }
 
-  function handleSelectTeam(tpl: TeamTemplateItem) {
-    if (tpl.id === activeTeam?.id) return;
-    if (isRolesDirty) {
-      teamSwitchConfirm.trigger(tpl.id, () => applyTeamSelection(tpl));
+  function handleSelectTeam(id: string) {
+    if (teamLock.current) return;
+    if (id === '__none__') {
+      teamSwitchConfirm.disarm();
+      setStepOrchSavedMsg(null);
+      setPendingScenarioWfId(null);
+      setUseTeamBindings(false);
+      setStepEdits({});
+      setIgnoreSavedPinned(hasSavedPinnedSteps);
       return;
     }
-    applyTeamSelection(tpl);
+    const found = teamTemplates.find((t) => t.id === id);
+    if (!found) return;
+    if (activeView === 'launch' && launchMode === 'orchestrator') {
+      if (id === selectedTeamId) return;
+      if (roleDraft) {
+        setPendingOrchTeamSwitch(found);
+        return;
+      }
+      applyTeamSelection(id);
+      return;
+    }
+    const select = () => {
+      if (id !== selectedTeamId) applyTeamSelection(id);
+      else teamSwitchConfirm.disarm();
+      if (activeView === 'launch' && launchMode === 'pipeline') {
+        setUseTeamBindings(true);
+        setStepEdits({});
+        setStepOrchSavedMsg(null);
+        setPendingScenarioWfId(null);
+        setIgnoreSavedPinned(hasSavedPinnedSteps);
+      }
+    };
+    if (roleDraft && id !== selectedTeamId) teamSwitchConfirm.trigger(id, select);
+    else select();
   }
 
   function updateRoleField(idx: number, patch: Partial<RoleBindingItem>) {
+    if (teamLock.current || !rolesDraft[idx]) return;
+    const roles = rolesDraft.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    if (serializeRolesForDiff(roles) === serializeRolesForDiff(rolesDraft)) return;
+    teamSwitchConfirm.disarm();
     setTeamSavedMsg(null);
-    setEditingRoles((prev) => {
-      const base = prev ?? activeTeam?.roles ?? [];
-      return base.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    setTeamState((prev) => {
+      if (prev.selectedId !== selectedTeamId) return prev;
+      if (
+        activeTeam &&
+        !roleDraft?.conflict &&
+        serializeRolesForDiff(roles) === serializeRolesForDiff(activeTeam.roles)
+      ) {
+        return { ...prev, draft: null };
+      }
+      if (prev.draft) return { ...prev, draft: { ...prev.draft, roles } };
+      if (!activeTeam) return prev;
+      return {
+        ...prev,
+        draft: {
+          templateId: activeTeam.id,
+          baseUpdatedAt: activeTeam.updatedAt,
+          name: activeTeam.name,
+          roles,
+          conflict: null,
+        },
+      };
     });
   }
 
   function removeRoleFallback(roleIdx: number, fbIdx: number) {
-    setTeamSavedMsg(null);
-    setEditingRoles((prev) => {
-      const base = prev ?? activeTeam?.roles ?? [];
-      return base.map((r, i) =>
-        i === roleIdx
-          ? { ...r, fallbacks: (r.fallbacks ?? []).filter((_, j) => j !== fbIdx) }
-          : r,
-      );
+    updateRoleField(roleIdx, {
+      fallbacks: (rolesDraft[roleIdx].fallbacks ?? []).filter((_, j) => j !== fbIdx),
     });
   }
 
@@ -3422,89 +3628,74 @@ export function WorkflowPage({
     return { roles: cleanRoles, error: null };
   }
 
-  async function handleSaveTeamTemplate(afterSaveSwitchToTeam?: TeamTemplateItem | null) {
-    if (!activeTeam || savingTeam) return;
-    const { roles: cleanRoles, error: validationErr } = buildCleanTeamRolesPayload(rolesDraft);
-    if (validationErr || !cleanRoles) {
-      setError(validationErr ?? '角色配置校验未通过');
+  async function handleSaveTeamTemplate(
+    force = false,
+    afterSaveSwitchToTeam?: TeamTemplateItem | null,
+  ) {
+    if (!activeTeam || (conflict && !force)) return;
+    const { error: validationErr } = buildCleanTeamRolesPayload(rolesDraft);
+    if (validationErr) {
+      setError(validationErr);
       return;
     }
-    setSavingTeam(true);
-    setError(null);
     setFormError(null);
-    setNotice(null);
     setTeamSavedMsg(null);
-    try {
-      const updated = await teamsApi.update(activeTeam.id, { roles: cleanRoles });
-      const effectiveRoles =
-        Array.isArray(updated?.roles) && updated.roles.length > 0 ? updated.roles : cleanRoles;
-      const mergedUpdated: TeamTemplateItem = {
-        ...activeTeam,
-        ...updated,
-        roles: effectiveRoles,
-      };
-      setTeamTemplates((prev) => prev.map((t) => (t.id === mergedUpdated.id ? mergedUpdated : t)));
-      setEditingRoles(
-        effectiveRoles.map((r) => ({
-          ...r,
-          fallbacks: (r.fallbacks ?? []).map((f) => ({ ...f })),
-        })),
-      );
+    await runTeamAction('save', '保存团队模板失败', async () => {
+      const mergedUpdated = await persistTeamRoles(activeTeam, force);
       setPendingOrchTeamSwitch(null);
-      setTeamSavedMsg('已保存');
       setNotice(`已更新团队模板「${mergedUpdated.name}」的 5 角色执行器与降级链配置`);
+      setTeamSavedMsg('已保存');
       if (afterSaveSwitchToTeam && afterSaveSwitchToTeam.id !== mergedUpdated.id) {
-        applyTeamSelection(afterSaveSwitchToTeam);
+        applyTeamSelection(afterSaveSwitchToTeam.id);
       }
-    } catch (err) {
-      setError(formatUiError(err, '保存团队模板失败'));
-    } finally {
-      setSavingTeam(false);
-    }
+    });
   }
 
-  async function handleCreateTeamTemplate() {
-    const trimmed = newTeamName.trim();
+  async function createTeam(name: string, roles: RoleBindingItem[], description: string) {
+    const created = await teamsApi.create({ slug: slugifyCustomName('team', name), name, description, roles });
+    teamRevision.current++;
+    setTeamState((prev) => ({ templates: [created, ...prev.templates], selectedId: created.id, draft: null }));
+    setTeamSavedMsg(null);
+    setAddingFallbackRoleIdx(null);
+    return created;
+  }
+
+  async function handleCreateTeamTemplate(fromConflict = false) {
+    const trimmed = fromConflict ? `${teamName?.slice(0, 115)} · 副本` : newTeamName.trim();
     if (!trimmed) {
       setError('请填写新团队模板名称');
       return;
     }
-    setCreatingTeam(true);
-    setError(null);
-    try {
-      const created = await teamsApi.create({
-        slug: slugifyCustomName('team', trimmed),
-        name: trimmed,
-        description: `基于「${activeTeam?.name ?? '默认编码团队'}」创建`,
-        roles: rolesDraft.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] })),
-      });
-      setNewTeamOpen(false);
-      setNewTeamName('');
-      setSelectedTeamId(created.id);
-      setEditingRoles(created.roles.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] })));
+    await runTeamAction('create', '创建团队模板失败', async () => {
+      const created = await createTeam(trimmed, rolesDraft, `基于「${teamName}」创建`);
+      if (!fromConflict) {
+        setNewTeamOpen(false);
+        setNewTeamName('');
+      }
       setNotice(`已新建团队模板「${created.name}」`);
-      await refresh();
-    } catch (err) {
-      setError(formatUiError(err, '创建团队模板失败'));
-    } finally {
-      setCreatingTeam(false);
-    }
+    });
+  }
+
+  async function handleReloadTeam() {
+    await runTeamAction('reload', '加载最新配置失败', async () => {
+      const { items } = await teamsApi.list();
+      teamRevision.current++;
+      setTeamState((prev) => reconcileTeams({ ...prev, draft: null }, items));
+      setAddingFallbackRoleIdx(null);
+      setStepEdits({});
+      setIgnoreSavedPinned(false);
+    });
   }
 
   async function handleDeleteTeamTemplate(tpl: TeamTemplateItem) {
-    if (deletingTeamId) return;
-    setDeletingTeamId(tpl.id);
-    setError(null);
-    try {
+    await runTeamAction('delete', '删除团队模板失败', async () => {
       await teamsApi.delete(tpl.id);
+      teamRevision.current++;
+      setTeamState((prev) => reconcileTeams({ ...prev, draft: null }, prev.templates.filter((t) => t.id !== tpl.id)));
+      setTeamSavedMsg(null);
+      setAddingFallbackRoleIdx(null);
       setNotice(`已删除团队模板「${tpl.name}」`);
-      setEditingRoles(null);
-      await refresh();
-    } catch (err) {
-      setError(formatUiError(err, '删除团队模板失败'));
-    } finally {
-      setDeletingTeamId(null);
-    }
+    });
   }
 
   // Custom Workflow Builder handlers
@@ -3605,34 +3796,29 @@ export function WorkflowPage({
     ]);
   }
 
+  function applyDraftOrder(next: WorkflowStepDef[]) {
+    const mapped = remapWorkflowLoops(wfDraftSteps, next);
+    const cleared = mapped.find((step, i) =>
+      step.loopBackToStep === undefined && next[i]?.loopBackToStep !== undefined,
+    );
+    if (cleared) setError(`「${cleared.name}」的回跳目标已删除或移到后面，请重新选择目标。`);
+    setWfDraftSteps(mapped);
+  }
+
   function moveDraftStep(idx: number, dir: -1 | 1) {
     const nextIdx = idx + dir;
     if (nextIdx < 0 || nextIdx >= wfDraftSteps.length) return;
     deleteStepConfirm.disarm();
-    setWfDraftSteps((prev) => {
-      const next = [...prev];
-      const [item] = next.splice(idx, 1);
-      next.splice(nextIdx, 0, item!);
-      return next.map((s, i) =>
-        typeof s.loopBackToStep === 'number' && s.loopBackToStep >= i
-          ? { ...s, loopBackToStep: undefined }
-          : s,
-      );
-    });
+    const next = [...wfDraftSteps];
+    const [item] = next.splice(idx, 1);
+    next.splice(nextIdx, 0, item!);
+    applyDraftOrder(next);
   }
 
   function removeDraftStep(idx: number) {
     if (wfDraftSteps.length <= 1) return;
     deleteStepConfirm.disarm();
-    setWfDraftSteps((prev) =>
-      prev
-        .filter((_, i) => i !== idx)
-        .map((s, i) =>
-          typeof s.loopBackToStep === 'number' && s.loopBackToStep >= i
-            ? { ...s, loopBackToStep: undefined }
-            : s,
-        ),
-    );
+    applyDraftOrder(wfDraftSteps.filter((_, i) => i !== idx));
   }
 
   async function handleSaveCustomWorkflow() {
@@ -3676,7 +3862,7 @@ export function WorkflowPage({
         ...(s.outputArtifact?.trim() ? { outputArtifact: s.outputArtifact.trim() } : {}),
         ...(s.reviewGate ? { reviewGate: true } : {}),
         ...(typeof s.loopBackToStep === 'number'
-          ? { loopBackToStep: s.loopBackToStep, maxLoops: s.maxLoops ?? 3 }
+          ? { loopBackToStep: s.loopBackToStep, maxLoops: s.maxLoops === undefined ? 3 : s.maxLoops }
           : {}),
         fallbacks: Array.isArray(s.fallbacks) ? s.fallbacks.map((f) => ({ ...f })) : [],
         pinnedExecutor: true,
@@ -3702,7 +3888,8 @@ export function WorkflowPage({
       }
       setWfEditorOpen(false);
       setEditingWfId(null);
-      setStepsCustomized(false);
+      setStepEdits({});
+      setIgnoreSavedPinned(false);
       await refresh();
     } catch (err) {
       setError(formatUiError(err, '保存工作流失败'));
@@ -3720,7 +3907,8 @@ export function WorkflowPage({
       setNotice(`已删除自定义工作流「${wf.name}」`);
       if (selectedWfId === wf.id) {
         setSelectedWfId('');
-        setStepsCustomized(false);
+        setStepEdits({});
+        setIgnoreSavedPinned(false);
       }
       await refresh();
     } catch (err) {
@@ -3738,7 +3926,9 @@ export function WorkflowPage({
     if (runFilter === 'ended_error') return runs.filter((r) => r.status === 'failed' || r.status === 'cancelled');
     return runs;
   }, [runs, runFilter]);
-  const visibleRuns = showAllRuns ? filteredRuns : filteredRuns.slice(0, 20);
+  const visibleRuns = showAllRuns ? filteredRuns : filteredRuns.filter((run, index) =>
+    index < 20 || ['running', 'queued', 'paused'].includes(run.status),
+  );
 
   return (
     <div className="cc-wf-shell">
@@ -3802,7 +3992,7 @@ export function WorkflowPage({
           <Button
             type="button"
             size="sm"
-            disabled={refreshing || initialLoading}
+            disabled={refreshing || initialLoading || teamBusy}
             onClick={() => void refresh()}
           >
             <RefreshIcon size={12} className={refreshing ? 'v3-spin-icon' : ''} />
@@ -3812,6 +4002,37 @@ export function WorkflowPage({
       </div>
 
       {/* Global Alerts */}
+      {conflict && (
+        <Banner tone="amber" className="cc-wf-team-recovery">
+          <strong>团队「{teamName}」已被{conflict === 'deleted' ? '删除' : '其他人更新'}，当前角色草稿已保留。</strong>
+          <div className="cc-wf-team-actions">
+            <Button size="sm" variant="primary" disabled={teamBusy} loading={pendingAction === 'create'}
+              loadingLabel="另存中…" onClick={() => void handleCreateTeamTemplate(true)}>
+              另存为新团队
+            </Button>
+            {conflict === 'updated' && activeTeam && (
+              <Button size="sm" disabled={teamBusy} loading={pendingAction === 'save'}
+                loadingLabel="保存中…" onClick={() => void handleSaveTeamTemplate(true)}>
+                强制覆盖保存
+              </Button>
+            )}
+            <Button size="sm" disabled={teamBusy} loading={pendingAction === 'reload'}
+              loadingLabel="加载中…" onClick={() => void handleReloadTeam()}>
+              {conflict === 'deleted' ? '放弃草稿并加载默认团队' : '加载最新配置并放弃草稿'}
+            </Button>
+          </div>
+        </Banner>
+      )}
+      {activeView === 'launch' && launchMode === 'pipeline' && pendingTeam && roleDraft && (
+        <Banner tone="amber" className="cc-wf-team-recovery">
+          <div className="cc-wf-team-actions">
+            <Button size="sm" variant="danger" onClick={() => handleSelectTeam(pendingTeam.id)}>
+              确认放弃修改并切至 {pendingTeam.name}？
+            </Button>
+            <Button size="sm" onClick={teamSwitchConfirm.disarm}>取消</Button>
+          </div>
+        </Banner>
+      )}
       {error && !(!activeWf && loadFailed) && (
         <Banner tone="error" onDismiss={() => setError(null)}>
           {error}
@@ -3864,7 +4085,8 @@ export function WorkflowPage({
                   </span>
                 </div>
                 <div className="cc-wf-active-strip-actions">
-                  {r.status === 'paused' && (
+                  {reviewAction(r)}
+                  {r.status === 'paused' && canRetryRun(r) && (
                     <Button
                       type="button"
                       size="sm"
@@ -4037,14 +4259,15 @@ export function WorkflowPage({
                 subtitle="总控「编排者」将直接与你对话，并按下方 5 角色分工调用 submit_plan / dispatch 统筹派单。"
                 action={
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    {isRolesDirty ? (
+                    {isRolesDirty && !conflict ? (
                       <>
                         <Badge tone="amber">已微调分工</Badge>
                         <Button
                           type="button"
                           size="sm"
                           variant="primary"
-                          loading={savingTeam}
+                          disabled={teamBusy || refreshing}
+                          loading={pendingAction === 'save'}
                           loadingLabel="保存中…"
                           onClick={() => void handleSaveTeamTemplate()}
                         >
@@ -4075,20 +4298,11 @@ export function WorkflowPage({
                     <span className="cc-label">5 角色团队预设</span>
                     <StudioSelect
                       ariaLabel="选择总控团队预设"
-                      value={activeTeam?.id ?? ''}
-                      onChange={(val) => {
-                        const found = teamTemplates.find((t) => t.id === val);
-                        if (!found || found.id === activeTeam?.id) return;
-                        if (isRolesDirty) {
-                          setPendingOrchTeamSwitch(found);
-                          return;
-                        }
-                        applyTeamSelection(found);
-                      }}
-                      options={teamTemplates.map((t) => ({
-                        value: t.id,
-                        label: `${t.name}${t.isDefault ? '（默认）' : ''}`,
-                      }))}
+                      value={selectedTeamId}
+                      placeholder={teamName ?? '暂无团队预设'}
+                      disabled={teamBusy || !teamTemplates.length}
+                      onChange={handleSelectTeam}
+                      options={teamOptions}
                     />
                   </div>
                   <div className="cc-field">
@@ -4121,25 +4335,28 @@ export function WorkflowPage({
                       </span>
                     </div>
                     <div className="cc-wf-step-alert-actions">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="primary"
-                        loading={savingTeam}
-                        loadingLabel="保存中…"
-                        onClick={() => void handleSaveTeamTemplate(pendingOrchTeamSwitch)}
-                      >
-                        保存并切换
-                      </Button>
+                      {!conflict && activeTeam && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="primary"
+                          disabled={teamBusy || refreshing}
+                          loading={pendingAction === 'save'}
+                          loadingLabel="保存中…"
+                          onClick={() => void handleSaveTeamTemplate(false, pendingOrchTeamSwitch)}
+                        >
+                          保存并切换
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         size="sm"
                         variant="danger"
-                        disabled={savingTeam}
+                        disabled={teamBusy}
                         onClick={() => {
                           const target = pendingOrchTeamSwitch;
                           setPendingOrchTeamSwitch(null);
-                          applyTeamSelection(target);
+                          applyTeamSelection(target.id);
                         }}
                       >
                         放弃微调并切换
@@ -4148,13 +4365,13 @@ export function WorkflowPage({
                         type="button"
                         size="sm"
                         variant="ghost"
-                        disabled={savingTeam}
+                        disabled={teamBusy}
                         onClick={() => {
                           setPendingOrchTeamSwitch(null);
                           orchTeamSelectWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
                         }}
                       >
-                        保留当前微调
+                        取消
                       </Button>
                     </div>
                   </div>
@@ -4174,13 +4391,13 @@ export function WorkflowPage({
                         {teamSavedMsg}
                       </span>
                     ) : null}
-                    {isRolesDirty && activeTeam && (
+                    {isRolesDirty && !conflict && activeTeam && (
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
-                        disabled={savingTeam}
-                        onClick={() => applyTeamSelection(activeTeam)}
+                        disabled={teamBusy}
+                        onClick={() => applyTeamSelection(activeTeam.id)}
                       >
                         放弃修改
                       </Button>
@@ -4189,11 +4406,11 @@ export function WorkflowPage({
                       type="button"
                       size="sm"
                       variant={isRolesDirty ? 'primary' : 'default'}
-                      loading={savingTeam}
+                      loading={pendingAction === 'save'}
                       loadingLabel="保存中…"
-                      disabled={!isRolesDirty || savingTeam}
+                      disabled={!isRolesDirty || teamBusy || refreshing || Boolean(conflict)}
                       onClick={() => void handleSaveTeamTemplate()}
-                      title={`将当前 5 角色订阅、模型与降级链保存至团队预设「${activeTeam?.name ?? '默认编码团队'}」（${formatShortcutForOs('⌘S')}）`}
+                      title={`将当前 5 角色订阅、模型与降级链保存至团队预设「${teamName ?? '默认编码团队'}」（${formatShortcutForOs('⌘S')}）`}
                     >
                       <CheckIcon size={12} />
                       保存 5 角色配置
@@ -4201,7 +4418,7 @@ export function WorkflowPage({
                   </div>
                 }
               >
-                <div className="cc-wf-team-grid">
+                <div className="cc-wf-team-grid" inert={teamBusy}>
                   {rolesDraft
                     .map((rb, origIdx) => ({ rb, origIdx }))
                     .sort((a, b) => (a.rb.role === 'orchestrator' ? -1 : b.rb.role === 'orchestrator' ? 1 : a.origIdx - b.origIdx))
@@ -4216,7 +4433,7 @@ export function WorkflowPage({
                         : null;
                       return (
                         <div
-                          key={rb.role}
+                          key={`${selectedTeamId}:${rb.role}`}
                           data-testid={`orchestrator-role-card-${rb.role}`}
                           className={`cc-wf-role-card${
                             rIssue?.severity === 'error'
@@ -4482,6 +4699,7 @@ export function WorkflowPage({
                       ref={goalTextareaRef}
                       className="cc-input"
                       aria-label="总控会话首条指令"
+                      readOnly={teamBusy}
                       style={{ minHeight: 84, padding: 10, resize: 'vertical' }}
                       value={description}
                       onChange={(e) => {
@@ -4490,7 +4708,7 @@ export function WorkflowPage({
                       }}
                       onKeyDown={(e) => {
                         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !runningWf) {
+                        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !launchBlocked) {
                           e.preventDefault();
                           void handleLaunchOrchestratorSession();
                         }
@@ -4504,6 +4722,7 @@ export function WorkflowPage({
                     <input
                       className="cc-input"
                       aria-label="总控会话标题"
+                      readOnly={teamBusy}
                       value={title}
                       onChange={(e) => {
                         setTitle(e.target.value);
@@ -4547,10 +4766,11 @@ export function WorkflowPage({
                         type="button"
                         variant="primary"
                         size="sm"
-                        loading={runningWf}
+                        loading={pendingAction === 'launch'}
                         loadingLabel="正在创建…"
                         disabled={
-                          runningWf ||
+                          launchBlocked ||
+                          !activeTeam ||
                           realProjects.length === 0 ||
                           Boolean(emptyLaunchHost) ||
                           hostOffline ||
@@ -4685,68 +4905,15 @@ export function WorkflowPage({
             <div className="cc-wf-preset-bar">
               <div className="cc-wf-preset-left">
                 <span className="cc-wf-preset-label">批量套用团队预设</span>
-                <div className="cc-wf-preset-select-wrap">
+                <div className="cc-wf-preset-select-wrap" style={{ minWidth: 0 }}>
                   <StudioSelect
                     ariaLabel="选择团队预设"
-                    value={useTeamBindings && activeTeam ? activeTeam.id : '__none__'}
-                    onChange={(val) => {
-                      setStepOrchSavedMsg(null);
-                      setPendingScenarioWfId(null);
-                      if (val === '__none__') {
-                        setUseTeamBindings(false);
-                        if (hasSavedPinnedSteps && activeWf) {
-                          setLaunchSteps(
-                            buildEffectiveLaunchSteps(
-                              activeWf,
-                              false,
-                              rolesDraft,
-                              modelCatalogs,
-                              targetHostId,
-                              channelById,
-                              { ignorePinned: true },
-                            ),
-                          );
-                          setStepsCustomized(true);
-                          setCustomizedStepIndices(activeWf.steps.map((_, i) => i));
-                        } else {
-                          setStepsCustomized(false);
-                          setCustomizedStepIndices([]);
-                        }
-                      } else {
-                        const found = teamTemplates.find((t) => t.id === val);
-                        const nextRoles = found
-                          ? found.roles.map((r) => ({ ...r, fallbacks: [...(r.fallbacks ?? [])] }))
-                          : rolesDraft;
-                        if (found) {
-                          setSelectedTeamId(found.id);
-                          setEditingRoles(nextRoles);
-                        }
-                        setUseTeamBindings(true);
-                        if (hasSavedPinnedSteps && activeWf) {
-                          setLaunchSteps(
-                            buildEffectiveLaunchSteps(
-                              activeWf,
-                              true,
-                              nextRoles,
-                              modelCatalogs,
-                              targetHostId,
-                              channelById,
-                              { ignorePinned: true },
-                            ),
-                          );
-                          setStepsCustomized(true);
-                          setCustomizedStepIndices(activeWf.steps.map((_, i) => i));
-                        } else {
-                          setStepsCustomized(false);
-                          setCustomizedStepIndices([]);
-                        }
-                      }
-                    }}
+                    value={useTeamBindings && selectedTeamId ? selectedTeamId : '__none__'}
+                    placeholder={teamName}
+                    disabled={teamBusy}
+                    onChange={handleSelectTeam}
                     options={[
-                      ...teamTemplates.map((t) => ({
-                        value: t.id,
-                        label: `套用：${t.name}${t.isDefault ? '（默认）' : ''}`,
-                      })),
+                      ...teamOptions.map((t) => ({ ...t, label: `套用：${t.label}` })),
                       { value: '__none__', label: '不套用预设（按流水线步骤默认）' },
                     ]}
                   />
@@ -4782,9 +4949,9 @@ export function WorkflowPage({
                           type="button"
                           size="sm"
                           variant="default"
-                          disabled={savingStepOrch || syncingStepsToTeam}
+                          disabled={savingStepOrch || syncingStepsToTeam || teamBusy}
                           onClick={() => {
-                            setSaveAsTeamName(`${activeTeam?.name ?? '编码团队'} · 自定义`);
+                            setSaveAsTeamName(`${teamName ?? '编码团队'} · 自定义`);
                             setSaveAsTeamOpen(true);
                           }}
                         >
@@ -4818,23 +4985,28 @@ export function WorkflowPage({
                   className="cc-input"
                   aria-label="新团队预设名称"
                   autoFocus
+                  readOnly={teamBusy}
                   value={saveAsTeamName}
+                  onKeyDownCapture={(e) =>
+                    onTeamNameKeyDown(
+                      e,
+                      () => void handleSaveStepsAsNewTeam(),
+                      () => {
+                        restoreSaveAsTeamFocusRef.current = true;
+                        setSaveAsTeamOpen(false);
+                      },
+                      saveAsTeamCreatorRef.current,
+                    )
+                  }
                   placeholder="例如：Codex 主力 + DeepSeek 审查队"
                   onChange={(e) => setSaveAsTeamName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === 'Enter' && !savingAsTeam) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      void handleSaveStepsAsNewTeam();
-                    }
-                  }}
                 />
                 <Button
                   type="button"
                   size="sm"
                   variant="primary"
-                  loading={savingAsTeam}
+                  disabled={teamBusy || refreshing}
+                  loading={pendingAction === 'saveAs'}
                   loadingLabel="保存中…"
                   onClick={() => void handleSaveStepsAsNewTeam()}
                 >
@@ -4844,7 +5016,7 @@ export function WorkflowPage({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  disabled={savingAsTeam}
+                  disabled={teamBusy}
                   onClick={() => {
                     restoreSaveAsTeamFocusRef.current = true;
                     setSaveAsTeamOpen(false);
@@ -4863,7 +5035,7 @@ export function WorkflowPage({
             action={
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 {stepsCustomized ? (
-                  <Badge tone="amber">未保存修改</Badge>
+                  <Badge tone="amber">待保存编排</Badge>
                 ) : stepOrchSavedMsg ? (
                   <span style={{ fontSize: 12, color: 'var(--green)' }} role="status">
                     {stepOrchSavedMsg}
@@ -5196,17 +5368,19 @@ export function WorkflowPage({
                   />
                 </div>
 
-                {hasLoopStep && (
-                  <div className="cc-field">
-                    <span className="cc-label">审查修复循环上限</span>
+                {launchSteps.map((step, index) => typeof step.loopBackToStep === 'number' && (
+                  <div key={index} className="cc-field" style={{ minWidth: 0 }}>
+                    <span className="cc-label">步骤 {index + 1} · {step.name} 循环上限</span>
                     <StudioSelect
-                      ariaLabel="选择审查修复循环上限"
-                      value={maxLoopsChoice}
-                      onChange={setMaxLoopsChoice}
-                      options={MAX_LOOPS_OPTIONS}
+                      ariaLabel={loopEdgesLabel(launchSteps, index)}
+                      value={step.maxLoops === null ? 'unlimited' : String(step.maxLoops ?? 3)}
+                      onChange={value => updateLaunchStep(index, {
+                        maxLoops: value === 'unlimited' ? null : Number(value),
+                      })}
+                      options={loopOptions(step.maxLoops)}
                     />
                   </div>
-                )}
+                ))}
               </div>
 
               {realProjects.length === 0 ? (
@@ -5254,6 +5428,7 @@ export function WorkflowPage({
                   ref={goalTextareaRef}
                   className="cc-input"
                   aria-label="工作流任务目标"
+                  readOnly={teamBusy}
                   style={{ minHeight: 88, padding: 10, resize: 'vertical' }}
                   value={description}
                   onChange={(e) => {
@@ -5262,7 +5437,7 @@ export function WorkflowPage({
                   }}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !runningWf) {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !launchBlocked) {
                       e.preventDefault();
                       void handleRunWorkflow();
                     }
@@ -5276,6 +5451,7 @@ export function WorkflowPage({
                 <input
                   className="cc-input"
                   aria-label="工作流任务标题"
+                  readOnly={teamBusy}
                   value={title}
                   onChange={(e) => {
                     setTitle(e.target.value);
@@ -5317,10 +5493,10 @@ export function WorkflowPage({
                     type="button"
                     variant="primary"
                     size="sm"
-                    loading={runningWf}
+                    loading={pendingAction === 'launch'}
                     loadingLabel="正在启动…"
                     disabled={
-                      runningWf ||
+                      launchBlocked ||
                       realProjects.length === 0 ||
                       Boolean(emptyLaunchHost) ||
                       hostOffline ||
@@ -5406,7 +5582,8 @@ export function WorkflowPage({
                         {projName && <Badge tone="default">{projName}</Badge>}
                       </div>
                       <div className="cc-wf-run-actions">
-                        {r.status === 'paused' && (
+                        {reviewAction(r)}
+                        {r.status === 'paused' && canRetryRun(r) && (
                           <Button
                             type="button"
                             size="sm"
@@ -5484,13 +5661,17 @@ export function WorkflowPage({
                                 >
                                   {sr.verdict === 'PASS'
                                     ? 'PASS'
-                                    : sr.verdict === 'MAX_LOOPS_REACHED'
-                                      ? '达上限转复核'
-                                      : sr.verdict === 'QUOTA_EXHAUSTED'
-                                        ? '额度耗尽已暂停'
-                                        : sr.verdict === 'INTERRUPTED'
-                                          ? '中断待恢复'
-                                          : '打回修复'}
+                                    : sr.verdict === 'MANUAL_PASS'
+                                      ? '人工放行'
+                                      : sr.verdict === 'EMPTY_OUTPUT'
+                                        ? '无有效输出'
+                                        : sr.verdict === 'ARTIFACT_WRITE_FAILED'
+                                          ? '产物写入失败'
+                                          : sr.verdict === 'QUOTA_EXHAUSTED'
+                                            ? '额度耗尽已暂停'
+                                            : sr.verdict === 'INTERRUPTED'
+                                              ? '中断待恢复'
+                                              : REVIEW_REASONS[sr.verdict] ?? sr.verdict}
                                 </span>
                               )}
                             </span>
@@ -5541,9 +5722,9 @@ export function WorkflowPage({
             </div>
           </div>
 
-          {librarySubtab === 'teams' && activeTeam ? (
+          {librarySubtab === 'teams' && teamName ? (
             <Card
-              title={`5 角色团队预设 · ${activeTeam.name}`}
+              title={`5 角色团队预设 · ${teamName}`}
               subtitle="为编排 / 设计 / 实施 / 审查 / 监督角色配置默认执行器、模型、推理强度、权限及可视化备选降级链。"
               action={
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -5556,8 +5737,9 @@ export function WorkflowPage({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      disabled={teamBusy}
                       onClick={() => {
-                        setNewTeamName(`${activeTeam.name} · 副本`);
+                        setNewTeamName(`${teamName.slice(0, 115)} · 副本`);
                         setNewTeamOpen((v) => !v);
                       }}
                     >
@@ -5565,14 +5747,14 @@ export function WorkflowPage({
                       新建团队
                     </Button>
                   </span>
-                  {!activeTeam.isDefault && (
+                  {activeTeam && !activeTeam.isDefault && !conflict && (
                     <Button
                       type="button"
                       size="sm"
                       variant="danger"
-                      loading={deletingTeamId === activeTeam.id}
+                      disabled={teamBusy || refreshing}
+                      loading={pendingAction === 'delete'}
                       loadingLabel="删除中…"
-                      disabled={Boolean(deletingTeamId) || savingTeam}
                       onClick={() =>
                         deleteTeamConfirm.trigger(activeTeam.id, () => void handleDeleteTeamTemplate(activeTeam))
                       }
@@ -5580,13 +5762,13 @@ export function WorkflowPage({
                       {deleteTeamConfirm.armedKey === activeTeam.id ? '确认删除？' : '删除团队'}
                     </Button>
                   )}
-                  {isRolesDirty && (
+                  {isRolesDirty && !conflict && (
                     <Button
                       type="button"
                       size="sm"
                       variant="ghost"
-                      disabled={savingTeam}
-                      onClick={() => applyTeamSelection(activeTeam)}
+                      disabled={teamBusy}
+                      onClick={() => applyTeamSelection(selectedTeamId)}
                     >
                       重置
                     </Button>
@@ -5595,9 +5777,9 @@ export function WorkflowPage({
                     type="button"
                     size="sm"
                     variant={isRolesDirty ? 'primary' : 'default'}
-                    loading={savingTeam}
+                    loading={pendingAction === 'save'}
                     loadingLabel="保存中…"
-                    disabled={savingTeam}
+                    disabled={teamBusy || refreshing || !!conflict}
                     onClick={() => void handleSaveTeamTemplate()}
                   >
                     保存角色绑定
@@ -5605,8 +5787,8 @@ export function WorkflowPage({
                 </div>
               }
             >
-              <div style={{ display: 'grid', gap: 12 }}>
-                {teamTemplates.length > 1 && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12 }}>
+                {(teamTemplates.length > 1 || (roleDraft && teamTemplates.length > 0)) && (
                   <div className="v3-segmented" role="tablist" aria-label="选择团队模板" style={{ justifySelf: 'start' }}>
                     {teamTemplates.map((tpl) => {
                       const armed = teamSwitchConfirm.armedKey === tpl.id;
@@ -5615,9 +5797,10 @@ export function WorkflowPage({
                           key={tpl.id}
                           type="button"
                           role="tab"
-                          aria-selected={tpl.id === activeTeam.id}
-                          className={tpl.id === activeTeam.id ? 'active' : ''}
-                          onClick={() => handleSelectTeam(tpl)}
+                          aria-selected={tpl.id === selectedTeamId}
+                          className={tpl.id === selectedTeamId ? 'active' : ''}
+                          disabled={teamBusy}
+                          onClick={() => handleSelectTeam(tpl.id)}
                         >
                           {armed ? `确认放弃修改并切至 ${tpl.name}？` : tpl.name}
                         </button>
@@ -5636,23 +5819,28 @@ export function WorkflowPage({
                       className="cc-input"
                       aria-label="新建团队模板名称"
                       autoFocus
+                      readOnly={teamBusy}
                       value={newTeamName}
+                      onKeyDownCapture={(e) =>
+                        onTeamNameKeyDown(
+                          e,
+                          () => void handleCreateTeamTemplate(),
+                          () => {
+                            setNewTeamOpen(false);
+                            newTeamTriggerWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
+                          },
+                          newTeamCreatorRef.current,
+                        )
+                      }
                       placeholder="例如：夜间 BYOK 省钱团队"
                       onChange={(e) => setNewTeamName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === 'Enter' && !creatingTeam) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          void handleCreateTeamTemplate();
-                        }
-                      }}
                     />
                     <Button
                       type="button"
                       size="sm"
                       variant="primary"
-                      loading={creatingTeam}
+                      disabled={teamBusy || refreshing}
+                      loading={pendingAction === 'create'}
                       loadingLabel="创建中…"
                       onClick={() => void handleCreateTeamTemplate()}
                     >
@@ -5662,7 +5850,7 @@ export function WorkflowPage({
                       type="button"
                       size="sm"
                       variant="ghost"
-                      disabled={creatingTeam}
+                      disabled={teamBusy}
                       onClick={() => {
                         setNewTeamOpen(false);
                         newTeamTriggerWrapRef.current?.querySelector<HTMLButtonElement>('button')?.focus();
@@ -5673,7 +5861,7 @@ export function WorkflowPage({
                   </div>
                 )}
 
-                <div className="cc-wf-team-grid">
+                <div className="cc-wf-team-grid" inert={teamBusy}>
                   {rolesDraft.map((rb, idx) => {
                     const meta = ROLE_META[rb.role];
                     const roleIssue = roleIssues[idx];
@@ -5685,7 +5873,7 @@ export function WorkflowPage({
                       : null;
                     return (
                       <div
-                        key={rb.role}
+                        key={`${selectedTeamId}:${rb.role}`}
                         data-testid={`team-role-card-${rb.role}`}
                         className={`cc-wf-role-card${
                           roleIssue?.severity === 'error'
@@ -5911,6 +6099,8 @@ export function WorkflowPage({
                 </div>
               </div>
             </Card>
+          ) : librarySubtab === 'teams' ? (
+            <StatePanel variant="empty" title="暂无团队预设" actionLabel="刷新列表" onAction={() => void refresh()} />
           ) : (
             /* Custom Workflow Library + Step Builder */
             <div style={{ display: 'grid', gap: 12 }}>
@@ -5983,12 +6173,13 @@ export function WorkflowPage({
                                 variant="danger"
                                 loading={deletingWfId === wf.id}
                                 loadingLabel="删除中…"
-                                disabled={Boolean(deletingWfId)}
+                                disabled={Boolean(deletingWfId) || Boolean(('hasRuns' in wf && wf.hasRuns) || runs.some((r) => r.workflowId === wf.id))}
                                 onClick={() =>
                                   deleteWfConfirm.trigger(wf.id, () => void handleDeleteCustomWorkflow(wf))
                                 }
                               >
-                                {armed ? '确认删除？' : '删除'}
+                                {('hasRuns' in wf && wf.hasRuns) || runs.some((r) => r.workflowId === wf.id)
+                                  ? '已有运行记录' : armed ? '确认删除？' : '删除'}
                               </Button>
                             </>
                           )}
@@ -6206,7 +6397,7 @@ export function WorkflowPage({
                                         idx,
                                         v === 'none'
                                           ? { loopBackToStep: undefined, maxLoops: undefined }
-                                          : { loopBackToStep: Number(v), maxLoops: s.maxLoops ?? 3 },
+                                          : { loopBackToStep: Number(v), maxLoops: s.maxLoops === undefined ? 3 : s.maxLoops },
                                       )
                                     }
                                     options={earlierLoopOptions}
@@ -6217,13 +6408,13 @@ export function WorkflowPage({
                                     <span className="cc-label">默认循环上限</span>
                                     <StudioSelect
                                       ariaLabel={`模板步骤 ${idx + 1} 循环上限`}
-                                      value={s.maxLoops == null ? 'unlimited' : String(s.maxLoops)}
+                                      value={s.maxLoops === null ? 'unlimited' : String(s.maxLoops ?? 3)}
                                       onChange={(v) =>
                                         updateDraftStep(idx, {
                                           maxLoops: v === 'unlimited' ? null : Number(v),
                                         })
                                       }
-                                      options={MAX_LOOPS_OPTIONS}
+                                      options={loopOptions(s.maxLoops)}
                                     />
                                   </div>
                                 )}

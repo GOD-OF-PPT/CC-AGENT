@@ -1,10 +1,26 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { VISUAL_VIEWPORT_EVENT } from '../../../lib/mobileTouch';
 
 const FOLLOW_THRESHOLD_PX = 80;
+export const TimelineHydrationContext = createContext<ReadonlyMap<string, string> | undefined>(undefined);
+
+function hydratedBlockId(id: string, aliases: ReadonlyMap<string, string> | undefined): string {
+  // Structured blocks (e.g. q- and mdq-) retain their prefix across hydration.
+  const start = id.indexOf('ws_');
+  if (start < 0 || !aliases) return id;
+  let target = id.slice(start);
+  // Several earlier deltas may arrive in a single React batch before hydration.
+  for (let i = 0; i < aliases.size; i++) {
+    const next = aliases.get(target);
+    if (!next || next === target) break;
+    target = next;
+  }
+  return id.slice(0, start) + target;
+}
+
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 const INNER_SCROLLABLE_SELECTOR =
-  '.v3-tool-pre, .v3-inline-diff-lines, .cc-md-pre, .cc-md-table-wrap, .v3-text-modal-pre, .v3-mermaid-svg';
+  '.v3-tool-pre, .v3-inline-diff-lines, .cc-md-pre, .cc-md-table-wrap, .v3-text-modal-pre, .v3-mermaid-svg, .v3-reasoning-body-scroll';
 
 export function isInnerScrollableHandlingGesture(
   target: EventTarget | null,
@@ -142,6 +158,7 @@ export function useTimelineFollow(params: {
   const [anchorMissing, setAnchorMissing] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [firstUnreadBlockId, setFirstUnreadBlockId] = useState<string | null>(null);
+  const hydratedIds = useContext(TimelineHydrationContext);
 
   const followingRef = useRef(true);
   const anchorRef = useRef<ReadingAnchor | null>(null);
@@ -248,10 +265,12 @@ export function useTimelineFollow(params: {
     const el = scrollRef.current;
     if (!el || loading || blockCount === 0) return;
     const prevCount = prevCountRef.current;
-    const prevFirst = prevFirstBlockIdRef.current;
-    const prevLast = prevLastBlockIdRef.current;
+    const prevFirst = prevFirstBlockIdRef.current && hydratedBlockId(prevFirstBlockIdRef.current, hydratedIds);
+    const prevLast = prevLastBlockIdRef.current && hydratedBlockId(prevLastBlockIdRef.current, hydratedIds);
     const tailGrew = tailTextLength > prevTailLengthRef.current;
-    const prevMeaningful = prevMeaningfulIdsRef.current;
+    const prevMeaningful = hydratedIds?.size
+      ? prevMeaningfulIdsRef.current.map((id) => hydratedBlockId(id, hydratedIds))
+      : prevMeaningfulIdsRef.current;
     const curIds = meaningfulIds ?? [];
     const wasRestoring = restoringRef.current;
 
@@ -260,6 +279,16 @@ export function useTimelineFollow(params: {
     prevLastBlockIdRef.current = lastBlockId;
     prevTailLengthRef.current = tailTextLength;
     prevMeaningfulIdsRef.current = curIds;
+
+    if (hydratedIds?.size) {
+      setFirstUnreadBlockId((id) => id && hydratedBlockId(id, hydratedIds));
+      if (anchorRef.current?.blockId) {
+        const nextAnchorId = hydratedBlockId(anchorRef.current.blockId, hydratedIds);
+        if (nextAnchorId !== anchorRef.current.blockId) {
+          anchorRef.current = { ...anchorRef.current, blockId: nextAnchorId };
+        }
+      }
+    }
 
     if (wasRestoring && anchorRef.current) {
       const anchor = anchorRef.current;
@@ -272,8 +301,12 @@ export function useTimelineFollow(params: {
       restoringRef.current = false;
     }
 
-    const isPurePrepend = prevCount > 0 && blockCount > prevCount &&
-      lastBlockId === prevLast && firstBlockId !== prevFirst;
+    const isPurePrepend =
+      prevCount > 0 &&
+      blockCount > prevCount &&
+      prevLast !== null &&
+      lastBlockId === prevLast &&
+      firstBlockId !== prevFirst;
     if (isPurePrepend) return;
 
     const appended = computeNewlyAppendedIds(prevMeaningful, curIds);
@@ -289,7 +322,19 @@ export function useTimelineFollow(params: {
       setUnreadCount((count) => count + appended.length);
       setFirstUnreadBlockId((id) => id ?? appended[0]!);
     }
-  }, [threadKey, loading, blockCount, firstBlockId, lastBlockId, tailTextLength, meaningfulIds, scrollRef, scrollToBottomNow, suspendFollowRef]);
+  }, [
+    threadKey,
+    loading,
+    blockCount,
+    firstBlockId,
+    lastBlockId,
+    tailTextLength,
+    meaningfulIds,
+    hydratedIds,
+    scrollRef,
+    scrollToBottomNow,
+    suspendFollowRef,
+  ]);
 
   // Listen to scroll + upward wheel/touch gestures to immediately detach auto-follow
   useEffect(() => {

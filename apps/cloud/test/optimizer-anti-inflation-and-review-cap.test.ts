@@ -109,31 +109,7 @@ describe('Self-Optimizer 4 Hard Valves: Anti-Inflation, >200 Dedup, Global Revie
       });
       const { hostId, deviceToken } = pair.data;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'ValvesRepo', repoPath: '/repos/valves-repo', defaultBranch: 'main' },
-      });
-      const projectId = projRes.data.id;
-      const repoKey = canonicalProjectRepoKey({
-        id: projectId,
-        name: 'ValvesRepo',
-        repoPath: '/repos/valves-repo',
-      });
-
-      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
-        method: 'POST',
-        body: {
-          enabled: true,
-          executionMode: 'isolated_worktree',
-          disposalPolicy: 'auto_merge_low_risk',
-          uiDisposalPolicy: 'review_card',
-          pipelineMode: 'multi_agent_6role',
-          verifyCommands: ['pnpm lint:invariants'],
-          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
-        },
-      });
-
-      // Mock Host WS supporting scripted 6-role runs + controllable verify infra error
+      // Mock Host WS supporting scripted 6-role runs + controllable verify infra error (online before POST /api/projects)
       let wtCount = 0;
       let evSeq = 1;
       let verifyShouldThrowInfraError = false;
@@ -188,6 +164,10 @@ describe('Self-Optimizer 4 Hard Valves: Anti-Inflation, >200 Dedup, Global Revie
           const frame = JSON.parse(String(raw)) as WSFrame<Record<string, unknown>>;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'git.worktree.create') {
@@ -264,7 +244,7 @@ describe('Self-Optimizer 4 Hard Valves: Anti-Inflation, >200 Dedup, Global Revie
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { mergedHead: 'abcd1234ef56' } },
+                  { ok: true, data: { mergedHead: 'abcd1234ef56', cleaned: true } },
                   { id: frame.id },
                 ),
               ),
@@ -335,6 +315,31 @@ describe('Self-Optimizer 4 Hard Valves: Anti-Inflation, >200 Dedup, Global Revie
             }, 25);
           }
         });
+      });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'ValvesRepo', repoPath: '/repos/valves-repo', defaultBranch: 'main' },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'ValvesRepo',
+        repoPath: '/repos/valves-repo',
+      });
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm lint:invariants'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+        },
       });
 
       // ==================== VALVE 2: >200-Row Dedup Fix + Inventory Dedupe API ====================

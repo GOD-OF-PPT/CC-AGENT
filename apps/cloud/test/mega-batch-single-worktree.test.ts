@@ -241,51 +241,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       });
       const { hostId, deviceToken } = pair.data;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'MegaRepo', repoPath: '/repos/mega-repo', defaultBranch: 'main' },
-      });
-      const projectId = projRes.data.id;
-
-      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
-        method: 'POST',
-        body: {
-          enabled: true,
-          executionMode: 'isolated_worktree',
-          disposalPolicy: 'auto_merge_low_risk',
-          uiDisposalPolicy: 'auto_merge_low_risk',
-          pipelineMode: 'multi_agent_6role',
-          verifyCommands: ['pnpm lint:invariants'],
-          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
-        },
-      });
-
-      const repoKey = canonicalProjectRepoKey({
-        id: projectId,
-        name: 'MegaRepo',
-        repoPath: '/repos/mega-repo',
-      });
-
-      // Seed 52 eligible open findings (Round 1 MUST take exactly 50; Round 2 MUST take remaining 2!)
-      const valuesSql: string[] = [];
-      for (let i = 1; i <= 52; i++) {
-        const file =
-          i <= 20
-            ? 'apps/cloud/src/alpha.ts'
-            : i <= 40
-              ? 'apps/cloud/src/beta.ts'
-              : i <= 50
-                ? 'apps/cloud/src/alpha.ts'
-                : 'apps/cloud/src/gamma.ts';
-        valuesSql.push(
-          `('pof_m${i}', '${projectId}', '${repoKey}', 'cloud-reliability', 'cloud', '${i <= 50 ? 'high' : 'low'}', 'fp_m${i}', '大问题条目 #${i}', '详细描述 #${i}', '${file}:${i}', '["${file}"]', 'auto_fix', 'open', 0)`,
-        );
-      }
-      await server.dbHandle.executeRaw(
-        `INSERT INTO project_optimization_findings (id, project_id, canonical_repo_key, audit_dimension, surface, severity, fingerprint, title, description, evidence, file_paths_json, disposal_track, status, attempt_count) VALUES ${valuesSql.join(',')};`,
-      );
-
-      // Track Mock Host WS frames
+      // Track Mock Host WS frames (connect online before POST /api/projects)
       let wtCount = 0;
       const writtenArtifacts: Array<{ relPath: string; content: string }> = [];
       const startedSessions: Array<{
@@ -339,6 +295,10 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
           const frame = JSON.parse(raw.toString()) as WSFrame<Record<string, unknown>>;
           if (frame.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (frame.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: frame.id })));
             return;
           }
           if (frame.type === 'git.worktree.create') {
@@ -477,7 +437,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
               JSON.stringify(
                 createWSFrame(
                   'git.response',
-                  { ok: true, data: { mergedHead: `sha_mega_${wtCount}` } },
+                  { ok: true, data: { mergedHead: `sha_mega_${wtCount}`, cleaned: true } },
                   { id: frame.id },
                 ),
               ),
@@ -485,6 +445,51 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
           }
         });
       });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'MegaRepo', repoPath: '/repos/mega-repo', defaultBranch: 'main' },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'auto_merge_low_risk',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm lint:invariants'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+        },
+      });
+
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'MegaRepo',
+        repoPath: '/repos/mega-repo',
+      });
+
+      // Seed 52 eligible open findings (Round 1 MUST take exactly 50; Round 2 MUST take remaining 2!)
+      const valuesSql: string[] = [];
+      for (let i = 1; i <= 52; i++) {
+        const file =
+          i <= 20
+            ? 'apps/cloud/src/alpha.ts'
+            : i <= 40
+              ? 'apps/cloud/src/beta.ts'
+              : i <= 50
+                ? 'apps/cloud/src/alpha.ts'
+                : 'apps/cloud/src/gamma.ts';
+        valuesSql.push(
+          `('pof_m${i}', '${projectId}', '${repoKey}', 'cloud-reliability', 'cloud', '${i <= 50 ? 'high' : 'low'}', 'fp_m${i}', '大问题条目 #${i}', '详细描述 #${i}', '${file}:${i}', '["${file}"]', 'auto_fix', 'open', 0)`,
+        );
+      }
+      await server.dbHandle.executeRaw(
+        `INSERT INTO project_optimization_findings (id, project_id, canonical_repo_key, audit_dimension, surface, severity, fingerprint, title, description, evidence, file_paths_json, disposal_track, status, attempt_count) VALUES ${valuesSql.join(',')};`,
+      );
 
       const emitAssistantAndIdle = (taskId: string, sessionId: string, text: string) => {
         hostWs!.send(
@@ -661,7 +666,14 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
         `<EVOLVER_FEEDBACK_JSON>{"nodeHealthScore":93,"summary":"单 Worktree 50 项大问题 6 角色收口完成","lessonTitle":null,"lessonRootCause":null,"lessonFixSummary":null,"lessonRuleMarkdown":null,"lessonDeclarativeCheck":null,"deferredFindings":[]}</EVOLVER_FEEDBACK_JSON>`,
       );
 
-      // Wait for Round 2 to auto-launch serially in a fresh worktree (`wtCount === 2`)
+      // Wait for Round 2 to auto-launch serially in a fresh worktree (`wtCount === 2`).
+      // Wait until Round 2's session starts before polling GET /optimizer so reconcileStaleRuns
+      // cannot race between finding claim and project_optimization_runs insert.
+      for (let i = 0; i < 120; i++) {
+        if (startedSessions.length >= 9) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await new Promise((r) => setTimeout(r, 150));
       let round2Run: { id: string; status: string } | undefined;
       for (let i = 0; i < 80; i++) {
         const opt = await apiJson<{
@@ -811,31 +823,6 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       });
       const { hostId, deviceToken } = pair.data;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'MegaTimeoutRepo', repoPath: '/repos/mega-timeout', defaultBranch: 'main' },
-      });
-      const projectId = projRes.data.id;
-      const repoKey = canonicalProjectRepoKey({
-        id: projectId,
-        name: 'MegaTimeoutRepo',
-        repoPath: '/repos/mega-timeout',
-      });
-
-      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
-        method: 'POST',
-        body: {
-          enabled: true,
-          executionMode: 'isolated_worktree',
-          disposalPolicy: 'auto_merge_low_risk',
-          uiDisposalPolicy: 'review_card',
-          pipelineMode: 'multi_agent_6role',
-          verifyCommands: ['pnpm lint:invariants'],
-          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
-          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
-        },
-      });
-
       const startedSessions: Array<{ taskId: string; sessionId: string }> = [];
       const closedSessionIds: string[] = [];
       const closedSessionFrames: Array<{ sessionId?: string; taskId?: string; reason?: string }> = [];
@@ -877,6 +864,10 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
           const f = JSON.parse(String(raw)) as WSFrame<Record<string, unknown>>;
           if (f.type === 'cloud.welcome') {
             resolve();
+            return;
+          }
+          if (f.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: f.id })));
             return;
           }
           if (f.type === 'git.worktree.create') {
@@ -1013,6 +1004,32 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             );
           }
         });
+      });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'MegaTimeoutRepo', repoPath: '/repos/mega-timeout', defaultBranch: 'main' },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'MegaTimeoutRepo',
+        repoPath: '/repos/mega-timeout',
+      });
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm lint:invariants'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
+        },
       });
 
       // Seed 6 open findings (triggers Single-Worktree Mega-Batch >= 4)
@@ -1266,31 +1283,6 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       });
       const { hostId, deviceToken } = pair.data;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'ZeroLossRepo', repoPath: '/repos/zero-loss', defaultBranch: 'main' },
-      });
-      const projectId = projRes.data.id;
-      const repoKey = canonicalProjectRepoKey({
-        id: projectId,
-        name: 'ZeroLossRepo',
-        repoPath: '/repos/zero-loss',
-      });
-
-      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
-        method: 'POST',
-        body: {
-          enabled: true,
-          executionMode: 'isolated_worktree',
-          disposalPolicy: 'auto_merge_low_risk',
-          uiDisposalPolicy: 'review_card',
-          pipelineMode: 'multi_agent_6role',
-          verifyCommands: ['pnpm lint:invariants'],
-          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
-          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
-        },
-      });
-
       const startedSessions: Array<{ taskId: string; sessionId: string }> = [];
       let discardedWorktreeCount = 0;
       let worktreeHasEdits = false;
@@ -1333,6 +1325,10 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             resolve();
             return;
           }
+          if (f.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: f.id })));
+            return;
+          }
           if (f.type === 'git.worktree.create') {
             ws.send(
               JSON.stringify(
@@ -1368,7 +1364,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             if (p.action === 'discard') discardedWorktreeCount++;
             ws.send(
               JSON.stringify(
-                createWSFrame('git.response', { ok: true, data: { ok: true } }, { id: f.id }),
+                createWSFrame('git.response', { ok: true, data: { ok: true, cleaned: true } }, { id: f.id }),
               ),
             );
             return;
@@ -1434,6 +1430,32 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             );
           }
         });
+      });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'ZeroLossRepo', repoPath: '/repos/zero-loss', defaultBranch: 'main' },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'ZeroLossRepo',
+        repoPath: '/repos/zero-loss',
+      });
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm lint:invariants'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
+        },
       });
 
       for (let i = 1; i <= 6; i++) {
@@ -1682,31 +1704,6 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
       });
       const { hostId, deviceToken } = pair.data;
 
-      const projRes = await apiJson<{ id: string }>('/api/projects', {
-        method: 'POST',
-        body: { hostId, name: 'cc-agent', repoPath: 'E:\\githome\\cc-agent', defaultBranch: 'main' },
-      });
-      const projectId = projRes.data.id;
-      const repoKey = canonicalProjectRepoKey({
-        id: projectId,
-        name: 'cc-agent',
-        repoPath: 'E:\\githome\\cc-agent',
-      });
-
-      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
-        method: 'POST',
-        body: {
-          enabled: true,
-          executionMode: 'isolated_worktree',
-          disposalPolicy: 'auto_merge_low_risk',
-          uiDisposalPolicy: 'review_card',
-          pipelineMode: 'multi_agent_6role',
-          verifyCommands: ['pnpm protocol:check'],
-          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
-          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
-        },
-      });
-
       const startedSessions: Array<{ taskId: string; sessionId: string }> = [];
       const observedVerifyCommands: string[] = [];
       let discardedWorktreeCount = 0;
@@ -1750,6 +1747,10 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             resolve();
             return;
           }
+          if (f.type === 'git.worktree.files') {
+            ws.send(JSON.stringify(createWSFrame('git.response', { ok: true, data: [] }, { id: f.id })));
+            return;
+          }
           if (f.type === 'git.worktree.create') {
             ws.send(
               JSON.stringify(
@@ -1785,7 +1786,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             if (p.action === 'discard') discardedWorktreeCount++;
             ws.send(
               JSON.stringify(
-                createWSFrame('git.response', { ok: true, data: { ok: true } }, { id: f.id }),
+                createWSFrame('git.response', { ok: true, data: { ok: true, cleaned: true } }, { id: f.id }),
               ),
             );
             return;
@@ -1867,6 +1868,32 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
             );
           }
         });
+      });
+
+      const projRes = await apiJson<{ id: string }>('/api/projects', {
+        method: 'POST',
+        body: { hostId, name: 'cc-agent', repoPath: 'E:\\githome\\cc-agent', defaultBranch: 'main' },
+      });
+      expect(projRes.status).toBe(201);
+      const projectId = projRes.data.id;
+      const repoKey = canonicalProjectRepoKey({
+        id: projectId,
+        name: 'cc-agent',
+        repoPath: 'E:\\githome\\cc-agent',
+      });
+
+      await apiJson(`/api/learnings/projects/${projectId}/optimizer`, {
+        method: 'POST',
+        body: {
+          enabled: true,
+          executionMode: 'isolated_worktree',
+          disposalPolicy: 'auto_merge_low_risk',
+          uiDisposalPolicy: 'review_card',
+          pipelineMode: 'multi_agent_6role',
+          verifyCommands: ['pnpm protocol:check'],
+          primaryExecutor: { harness: 'codex', channelId: null, model: 'gpt-5.4', effort: 'high' },
+          fallbackExecutors: [{ harness: 'claude', channelId: null, model: 'claude-sonnet-4-6', effort: 'high' }],
+        },
       });
 
       for (let i = 1; i <= 4; i++) {
