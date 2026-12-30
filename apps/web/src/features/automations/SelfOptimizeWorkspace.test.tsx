@@ -2333,4 +2333,118 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     });
     expect(detailsEl.open).toBe(false);
   });
+
+  it('enforces Run & Pipeline Density Diet (H18-H20): keeps settled stage detail & history gate/file drawers collapsed by default, strips raw enum codes & command_error from surfaces, and toggles stage detail on demand', async () => {
+    const settledRun = {
+      id: 'por_settled_26',
+      projectId: 'proj_cc',
+      hostId: 'host_mac',
+      candidateTaskId: 't_settled_26',
+      sessionId: 'ses_26',
+      auditDimension: 'web-visible-ui-ux',
+      featureNodeKey: 'workspace.sidebar-navigation',
+      featureNodeTitle: 'V6 三层桌面侧栏、会话置顶归档与滚动角标收敛',
+      branchName: 'evo/round-26',
+      worktreePath: '/tmp/wt-26',
+      harness: 'codex',
+      channelId: null,
+      model: 'gpt-6.2-sol',
+      usedFallback: true,
+      status: 'merged_manual',
+      disposalPolicy: 'review_card' as const,
+      touchedFilesCount: 61,
+      additions: 4107,
+      deletions: 1166,
+      mergedCommitSha: '184f54e9',
+      summary:
+        '已完成 11/11 个大合并并行修复分片（共 43 项，61 文件），但在阶段 tester 遇阻（已零丢弃保留完整 Worktree 转为待确认验收卡）：验证器执行基础设施异常 (command_error:pnpm --filter @cc-agent/cloud exec vitest run test/codex-quota-metadata.test.ts), 已零丢弃保留大合并 Worktree 待人工检视/复验',
+      stages: [
+        { role: 'scanner' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-6.2-sol', durationMs: 475_000, verdict: 'NEEDS_OPTIMIZATION' },
+        { role: 'architect' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-6.2-sol', usedFallback: true, durationMs: 515_000, verdict: 'bug_boundary:MEGA_11' },
+        { role: 'implementer' as const, status: 'passed' as const, round: 0, harness: 'codex', model: 'gpt-6.2-sol', durationMs: 4_182_000, verdict: 'TOUCHED_57_FILES' },
+        { role: 'reviewer' as const, status: 'passed' as const, round: 0, harness: 'droid', model: 'deepseek-v4.1-flash-1214', durationMs: 880_000, verdict: 'PASS' },
+        {
+          role: 'tester' as const,
+          status: 'failed' as const,
+          round: 0,
+          harness: 'droid',
+          model: 'deepseek-v4.1-flash-1214',
+          durationMs: 1_276_000,
+          verdict: 'INFRA_ERROR',
+          summary:
+            '验证器执行基础设施异常 (command_error:pnpm --filter @cc-agent/cloud exec vitest run test/codex-quota-metadata.test.ts), 已零丢弃保留大合并 Worktree 待人工检视/复验',
+        },
+        { role: 'evolver' as const, status: 'skipped' as const, round: 0 },
+      ],
+      gateReport: {
+        gate1Diff: { passed: true, touchedFiles: ['apps/web/src/features/workbench/ThreadSidebar.tsx'] },
+        gate2Invariants: { passed: true, violations: [] },
+        gate3Budget: { passed: true },
+        gate4Verifiers: { passed: false, results: [] },
+      },
+      createdAt: '2026-12-30T06:33:00Z',
+      completedAt: '2026-12-30T08:10:00Z',
+    };
+
+    const so = makeBaseSelfOpt({
+      optimizationRuns: [settledRun],
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: [],
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: so.projectLearningCounts,
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const pipeEl = container.querySelector('[data-testid="optimization-six-role-pipeline"]')!;
+    // H19: No raw uppercase backend enum tokens on the 6 step buttons
+    expect(pipeEl.textContent).not.toContain('NEEDS_OPTIMIZATION');
+    expect(pipeEl.textContent).not.toContain('bug_boundary:MEGA_11');
+    expect(pipeEl.textContent).not.toContain('TOUCHED_57_FILES');
+    expect(pipeEl.textContent).not.toContain('INFRA_ERROR');
+
+    // H20: Settled merged_manual snapshot starts with stage detail collapsed
+    expect(container.querySelector('[data-testid="six-role-stage-detail"]')).toBeNull();
+
+    // Clicking tester step opens human-translated verdict & folds command_error inside inline diagnostic details
+    const testerStep = container.querySelector<HTMLButtonElement>('[data-testid="six-role-step-tester"]')!;
+    await act(async () => {
+      testerStep.click();
+    });
+    const detailEl = container.querySelector('[data-testid="six-role-stage-detail"]')!;
+    expect(detailEl).toBeTruthy();
+    expect(detailEl.textContent).toContain('验证环境异常');
+    expect(detailEl.textContent).not.toContain('INFRA_ERROR');
+    const diagDetails = detailEl.querySelector<HTMLDetailsElement>('details.cc-so-inline-diag')!;
+    expect(diagDetails).toBeTruthy();
+    expect(diagDetails.open).toBe(false);
+
+    // Clicking tester step again collapses stage detail on settled runs
+    await act(async () => {
+      testerStep.click();
+    });
+    expect(container.querySelector('[data-testid="six-role-stage-detail"]')).toBeNull();
+
+    // H19: History row keeps gate badges & file chips inside collapsed details drawer by default
+    const histRow = container.querySelector('[data-testid="opt-run-row-por_settled_26"]')!;
+    const histDetails = histRow.querySelector<HTMLDetailsElement>('details.cc-so-history-details')!;
+    expect(histDetails.open).toBe(false);
+    expect(histRow.querySelector('.cc-so-history-title')?.textContent).not.toContain('command_error:');
+  });
 });

@@ -19,10 +19,23 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     };
   }
 
+  function isInsideClosedDetails(el) {
+    let cur = el;
+    while (cur && cur !== root) {
+      const parent = cur.parentElement;
+      if (parent && parent.tagName === 'DETAILS' && !parent.hasAttribute('open')) {
+        if (cur.tagName !== 'SUMMARY') return true;
+      }
+      cur = parent;
+    }
+    return false;
+  }
+
   function isVisible(el) {
     if (!(el instanceof HTMLElement)) return false;
     if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
     if (el.classList.contains('cc-sr-only')) return false;
+    if (isInsideClosedDetails(el)) return false;
     const cs = window.getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
       return false;
@@ -110,6 +123,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
   const overflowElements = [];
   const siblingCollisions = [];
   const verticalImbalanceViolations = [];
+  const densityViolations = [];
   const truncatedSamples = [];
   const smallTouchTargets = [];
   const contrastViolations = [];
@@ -405,11 +419,35 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       if (depth > maxBorderNestingDepth) maxBorderNestingDepth = depth;
     }
 
-    // Direct text node checks: font size & WCAG contrast
-    const hasDirectText = Array.from(el.childNodes).some(
-      (n) => n.nodeType === Node.TEXT_NODE && (n.textContent || '').trim().length > 0,
-    );
+    // Direct text node checks: font size, information-density machine leaks & WCAG contrast
+    const directText = Array.from(el.childNodes)
+      .filter((n) => n.nodeType === Node.TEXT_NODE)
+      .map((n) => (n.textContent || '').trim())
+      .filter(Boolean)
+      .join(' ');
+    const hasDirectText = directText.length > 0;
     if (hasDirectText) {
+      const openDetailsAncestor = el.closest('details[open]');
+      const inSummaryOfOpenDetails =
+        openDetailsAncestor &&
+        el.closest('summary') &&
+        el.closest('summary').parentElement === openDetailsAncestor;
+      const inDiagnosticDrawer = Boolean(
+        (openDetailsAncestor && !inSummaryOfOpenDetails) || el.closest('pre, .cc-so-inline-diag'),
+      );
+      if (!inDiagnosticDrawer && densityViolations.length < 20) {
+        const machineRe =
+          /command_error:|\b(?:NEEDS_OPTIMIZATION|INFRA_ERROR|HEALTHY_NOOP|REWORK_LIMIT|NO_CHANGES)\b|\bTOUCHED_\d+_FILES\b|\b[a-z_]+:MEGA_\d+\b|\ballowedFiles\b|cc-ckpt-\d+/;
+        const hit = directText.match(machineRe);
+        if (hit) {
+          densityViolations.push({
+            kind: 'machine_token_leak',
+            el: describeEl(el),
+            token: hit[0],
+          });
+        }
+      }
+
       const fs = Math.round(parseFloat(cs.fontSize) * 10) / 10;
       const key = String(fs);
       fontSizeCounts[key] = (fontSizeCounts[key] || 0) + 1;
@@ -438,6 +476,56 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     }
   }
 
+  // Structural density checks (H18-H19): stacked boxed disclosures & history row tag-cloud explosion
+  const panelCards = root.querySelectorAll(
+    '.cc-so-panel, [data-testid="optimization-six-role-pipeline"]',
+  );
+  for (const card of panelCards) {
+    if (!(card instanceof HTMLElement) || !isVisible(card)) continue;
+    if (card.classList.contains('cc-so-tree-panel')) continue;
+    const cardWidth = card.getBoundingClientRect().width;
+    if (cardWidth < 320) continue;
+    const closedBoxedDetails = Array.from(card.querySelectorAll('details:not([open])')).filter(
+      (d) => {
+        if (!(d instanceof HTMLElement) || !isVisible(d)) return false;
+        if (d.parentElement?.closest('details:not([open])')) return false;
+        const boxTarget =
+          d.parentElement &&
+          d.parentElement !== card &&
+          d.parentElement.getBoundingClientRect().height <= d.getBoundingClientRect().height + 20
+            ? d.parentElement
+            : d;
+        const dRect = boxTarget.getBoundingClientRect();
+        if (dRect.width < cardWidth * 0.55) return false;
+        const selfBg = parseRgba(window.getComputedStyle(d).backgroundColor);
+        const wrapBg = parseRgba(window.getComputedStyle(boxTarget).backgroundColor);
+        return Boolean((selfBg && selfBg.a > 0.05) || (wrapBg && wrapBg.a > 0.05));
+      },
+    );
+    if (closedBoxedDetails.length >= 3 && densityViolations.length < 20) {
+      densityViolations.push({
+        kind: 'stacked_boxed_disclosures',
+        el: describeEl(card),
+        count: closedBoxedDetails.length,
+      });
+    }
+  }
+
+  const historyRows = root.querySelectorAll('[data-testid^="opt-run-row-"]');
+  for (const row of historyRows) {
+    if (!(row instanceof HTMLElement) || !isVisible(row)) continue;
+    const visibleChips = Array.from(
+      row.querySelectorAll('.cc-badge, .cc-so-code-chip'),
+    ).filter((chip) => chip instanceof HTMLElement && isVisible(chip) && !chip.closest('details[open]'));
+    if (visibleChips.length >= 6 && densityViolations.length < 20) {
+      densityViolations.push({
+        kind: 'history_row_clutter',
+        el: describeEl(row),
+        visibleChipCount: visibleChips.length,
+      });
+    }
+  }
+
   return {
     viewportWidth,
     isMobileViewport,
@@ -449,6 +537,8 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     siblingCollisions,
     verticalImbalanceCount: verticalImbalanceViolations.length,
     verticalImbalanceViolations,
+    densityViolationsCount: densityViolations.length,
+    densityViolations,
     truncatedTextCount: truncatedSamples.length,
     truncatedSamples,
     smallTouchTargetsCount: smallTouchTargets.length,

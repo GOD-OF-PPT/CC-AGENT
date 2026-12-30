@@ -17,7 +17,12 @@ import type {
   RoleExecutorOverrides,
   StoredHarnessCatalogItem,
 } from '../../lib/api';
-import { formatDateTimeSafe, formatOptRunStatus } from './selfopt/types';
+import {
+  formatCompactStageSummary,
+  formatDateTimeSafe,
+  formatHumanStageVerdict,
+  formatOptRunStatus,
+} from './selfopt/types';
 import {
   EFFORT_LABELS,
   formatModelOptionLabel,
@@ -433,18 +438,22 @@ export function SixRolePipelinePanel({
     stages.find((s) => s.status === 'rework' || s.status === 'failed')?.role ??
     [...stages].reverse().find((s) => s.status === 'passed')?.role ??
     'scanner';
+  const isLiveRun = run.status === 'running' || run.status === 'verifying';
+  const autoOpenStageDetail =
+    isLiveRun || run.status === 'review_ready' || run.status === 'gate_failed';
   const [selectedRole, setSelectedRole] = useState<OptimizationAgentRole>(defaultRole);
+  const [stageDetailOpen, setStageDetailOpen] = useState<boolean>(autoOpenStageDetail);
   const stepBtnRefs = useRef<Partial<Record<OptimizationAgentRole, HTMLButtonElement | null>>>({});
 
   useEffect(() => {
     setSelectedRole(defaultRole);
-  }, [run.id, run.pipelineStage, run.reworkRound]);
+    setStageDetailOpen(autoOpenStageDetail);
+  }, [run.id, run.status, run.pipelineStage, run.reworkRound, defaultRole, autoOpenStageDetail]);
 
   if (stages.length === 0) return null;
 
   const activeRec = stageMap.get(selectedRole) ?? null;
   const baselineBadge = formatBaselineBadge(run.baselineSync);
-  const isLiveRun = run.status === 'running' || run.status === 'verifying';
   const runStatusMeta = formatOptRunStatus(run.status, run.runKind);
   const runCreatedText = formatDateTimeSafe(run.createdAt);
   const isHealthyEarlyStop =
@@ -507,50 +516,208 @@ export function SixRolePipelinePanel({
     });
   const showCurrentConfigDiffStrip =
     !isLiveRun && hasSavedConfig && (hasModelDiffFromSavedConfig || configUpdatedAfterRun);
+  const megaShouldAutoOpen = isLiveRun || megaShards.some((sh) => sh.status !== 'passed');
+  const epicShouldAutoOpen = isLiveRun || epicSlices.some((sl) => sl.status !== 'passed');
+  const parsedStageSummary = formatCompactStageSummary(activeRec?.summary);
+
+  const renderMegaShardsDisclosure = () =>
+    megaBatch && megaShards.length > 0 ? (
+      <details
+        data-testid="six-role-mega-shards-strip"
+        className="cc-so-inline-disclosure"
+        open={megaShouldAutoOpen}
+      >
+        <summary>
+          <span>
+            并行修复分片（合并 {megaBatch.findingCount} 项 · 已完成 {passedMegaCount}/{megaShards.length} 片）
+          </span>
+          {isLiveRun && runningMegaCount > 0 && (
+            <Badge tone="purple">
+              在跑 {runningMegaCount}/{megaBatch.inWorktreeConcurrency} 路
+            </Badge>
+          )}
+        </summary>
+        <div className="cc-so-fold-strip-grid">
+          {megaShards.map((sh) => {
+            const tone =
+              sh.status === 'passed'
+                ? 'green'
+                : sh.status === 'running'
+                  ? 'purple'
+                  : sh.status === 'failed'
+                    ? 'amber'
+                    : 'default';
+            const statusText =
+              sh.status === 'passed'
+                ? '✓ 已完成'
+                : sh.status === 'running'
+                  ? `⚡ 并行中${sh.workerSlot ? ` #${sh.workerSlot}` : ''}`
+                  : sh.status === 'failed'
+                    ? '⚠ 失败已保留其余'
+                    : '待波次';
+            return (
+              <div
+                key={sh.shardId}
+                data-testid={`six-role-mega-shard-${sh.shardId}`}
+                className={`cc-so-mega-shard-card${
+                  sh.status === 'running'
+                    ? ' is-running'
+                    : sh.status === 'failed'
+                      ? ' is-failed'
+                      : ''
+                }`}
+              >
+                <div className="cc-so-flex-between">
+                  <div className="cc-so-flex-wrap">
+                    <Badge tone={tone}>{statusText}</Badge>
+                    <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
+                      {sh.shardId}
+                    </code>
+                  </div>
+                  <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
+                    {sh.findingIds.length} 项
+                  </span>
+                </div>
+                <div
+                  style={{
+                    fontSize: 'var(--fs-meta)',
+                    fontWeight: 600,
+                    color: 'var(--ink)',
+                    overflowWrap: 'break-word',
+                  }}
+                >
+                  {sh.title}
+                </div>
+                {sh.allowedFiles.length > 0 && (
+                  <div className="mono cc-so-shard-files">
+                    {sh.allowedFiles.slice(0, 3).map((fp, idx) => (
+                      <Fragment key={fp}>
+                        {idx > 0 ? ', ' : null}
+                        {renderSlashBreakablePath(fp)}
+                      </Fragment>
+                    ))}
+                    {sh.allowedFiles.length > 3 ? ` +${sh.allowedFiles.length - 3}` : ''}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </details>
+    ) : null;
+
+  const renderEpicSlicesDisclosure = () =>
+    epicSlices.length >= 2 ? (
+      <details
+        data-testid="six-role-epic-slices-strip"
+        className="cc-so-inline-disclosure"
+        open={epicShouldAutoOpen}
+      >
+        <summary>
+          <span>
+            子功能切片（已完成 {passedEpicCount}/{epicSlices.length} 片）
+          </span>
+          {typeof run.activeEpicSliceIndex === 'number' && isLiveRun && (
+            <Badge tone="purple">
+              当前切片 S{run.activeEpicSliceIndex + 1}/{epicSlices.length}
+            </Badge>
+          )}
+        </summary>
+        <div className="cc-so-fold-strip-grid">
+          {epicSlices.map((sl) => {
+            const tone =
+              sl.status === 'passed'
+                ? 'green'
+                : sl.status === 'running'
+                  ? 'purple'
+                  : sl.status === 'blocked'
+                    ? 'amber'
+                    : 'default';
+            const statusText =
+              sl.status === 'passed'
+                ? '✓ 已通过'
+                : sl.status === 'running'
+                  ? '⚡ 执行中'
+                  : sl.status === 'blocked'
+                    ? '⚠ 遇阻待检视'
+                    : '待接续';
+            return (
+              <div
+                key={sl.sliceId}
+                data-testid={`six-role-epic-slice-${sl.sliceId}`}
+                className={`cc-so-epic-slice-card${
+                  sl.status === 'running'
+                    ? ' is-running'
+                    : sl.status === 'blocked'
+                      ? ' is-blocked'
+                      : ''
+                }`}
+              >
+                <div className="cc-so-flex-between">
+                  <div className="cc-so-flex-wrap">
+                    <Badge tone={tone}>{statusText}</Badge>
+                    <code className="mono" style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
+                      {sl.sliceId}
+                    </code>
+                  </div>
+                  {(sl.additions > 0 || sl.deletions > 0) && (
+                    <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
+                      <span style={{ color: 'var(--green)' }}>+{sl.additions}</span>/
+                      <span style={{ color: 'var(--red)' }}>-{sl.deletions}</span>
+                    </span>
+                  )}
+                </div>
+                <div
+                  className="cc-so-wrap"
+                  style={{ fontSize: 'var(--fs-meta)', fontWeight: 500, color: 'var(--text)', lineHeight: 1.4 }}
+                >
+                  {sl.title}
+                </div>
+                {sl.coreLoopChecklist.length > 0 && (
+                  <div
+                    className="cc-so-wrap"
+                    style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)', lineHeight: 1.35 }}
+                  >
+                    主闭环：{sl.coreLoopChecklist.slice(0, 2).join('；')}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </details>
+    ) : null;
 
   return (
     <div
       data-testid="optimization-six-role-pipeline"
       className="cc-so-panel cc-so-pipeline-card"
     >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 6,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-          <span style={{ fontSize: 'var(--fs-body)', fontWeight: 600, color: 'var(--ink)' }}>
-            6 角色多 Agent 关注点分离流水线
-          </span>
+      {/* Band 1: Calm Single-Line Header */}
+      <div className="cc-so-pipeline-header">
+        <div className="cc-so-pipeline-title-row">
+          <span className="cc-so-pipeline-heading">6 角色流水线</span>
+          {run.featureNodeTitle && (
+            <span className="cc-so-pipeline-target">{run.featureNodeTitle}</span>
+          )}
           {isLiveRun ? (
             <Badge tone="purple">实时运行中</Badge>
           ) : (
             <Badge tone={runStatusMeta.tone}>
-              上次运行快照 · {runCreatedText} · {runStatusMeta.label}
+              上次运行快照 · {runStatusMeta.label}
             </Badge>
           )}
-          {anyStageUsedFallback && (
-            <Badge tone="amber">含配额/异常回退</Badge>
+          {anyStageUsedFallback && <Badge tone="amber">含配额/异常回退</Badge>}
+          {(run.reworkRound ?? 0) > 0 && (
+            <span className="cc-so-pipeline-quiet-tag">审测返工 {run.reworkRound}/2</span>
           )}
-          {megaBatch && (
-            <Badge tone="purple">
-              大问题合并 {megaBatch.findingCount} 项
-              {megaBatch.batchIndex && megaBatch.totalPlannedBatches
-                ? ` · 第 ${megaBatch.batchIndex}/${megaBatch.totalPlannedBatches} 轮`
-                : ''}
-            </Badge>
-          )}
-          {epicSlices.length >= 2 && (
-            <Badge tone="purple">
-              完整功能拆链 {passedEpicCount}/{epicSlices.length} 子功能
-            </Badge>
-          )}
-          {isHealthyEarlyStop && (
-            <Badge tone="green">健康秒停 · 跳过后 4 角色</Badge>
+          {isHealthyEarlyStop && <Badge tone="green">健康秒停</Badge>}
+          {baselineBadge && (
+            baselineBadge.tone === 'red' ? (
+              <Badge tone="red">{baselineBadge.label}</Badge>
+            ) : (
+              <span className="cc-sr-only">{baselineBadge.label}</span>
+            )
           )}
         </div>
         {run.candidateTaskId && onOpenTask && (
@@ -560,252 +727,26 @@ export function SixRolePipelinePanel({
             variant="ghost"
             onClick={() => onOpenTask(run.candidateTaskId!)}
           >
-            查看沙箱完整日志 →
+            沙箱日志 →
           </Button>
         )}
       </div>
 
-      {(run.featureNodeTitle ||
-        run.microSpecCard ||
-        run.changeKind ||
-        (run.reworkRound ?? 0) > 0 ||
-        baselineBadge) && (
-        <div className="cc-so-pipeline-submeta">
-          {run.featureNodeTitle && <span>{run.featureNodeTitle}</span>}
-          {run.microSpecCard && <span>微规格卡 {run.microSpecCard.cardId}</span>}
-          {run.changeKind && (
-            <span>
-              {run.changeKind === 'ui_ux'
-                ? '显性 UI 升级'
-                : run.changeKind === 'arch_consolidation'
-                  ? '架构收敛重构'
-                  : run.changeKind === 'test_gap'
-                    ? '定向测试补齐'
-                    : '底层缺陷边界'}
-            </span>
-          )}
-          {(run.reworkRound ?? 0) > 0 && <span>审测返工 {run.reworkRound}/2</span>}
-          {baselineBadge && (
-            <Badge tone={baselineBadge.tone}>{baselineBadge.label}</Badge>
-          )}
-        </div>
-      )}
+      {/* Live-only expanded shards/slices stay visible during active execution */}
+      {megaShouldAutoOpen && renderMegaShardsDisclosure()}
+      {epicShouldAutoOpen && renderEpicSlicesDisclosure()}
 
-      {/* Honest Config-vs-Snapshot Notice — compact 1-line disclosure by default (H14) */}
-      {showCurrentConfigDiffStrip && (
-        <div className="cc-so-config-diff-bar" data-testid="six-role-current-config-diff">
-          <details className="cc-so-config-diff-details">
-            <summary>
-              当前已保存 6 角色配置（下轮运行生效） · 展开配置明细
-            </summary>
-            <div className="cc-so-config-diff-body">
-              <span>
-                {configUpdatedAfterRun && anyStageUsedFallback
-                  ? `下方为 ${runCreatedText} 历史快照（当时曾触发额度/异常回退）；你在 ${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的最新配置将在下一次沙箱运行生效。`
-                  : configUpdatedAfterRun
-                    ? `下方为 ${runCreatedText} 历史快照；你在 ${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的最新配置将在下一次运行生效。`
-                    : `下方历史运行曾因额度耗尽或启动异常自动回退至备选模型，并非配置失效；下轮运行将优先使用以下最新配置：`}
-              </span>
-              <div className="cc-so-pipeline-role-chips">
-                {configuredRoleModels.map((cfgRole) => (
-                  <span key={cfgRole.role} className="cc-so-pipeline-role-chip">
-                    <span style={{ color: 'var(--quiet)' }}>{SIX_ROLE_DISPLAY[cfgRole.role].shortLabel}</span>
-                    <code className="mono">{cfgRole.label || '继承主模型'}</code>
-                  </span>
-                ))}
-              </div>
-            </div>
-          </details>
-          {onOpenConfig && (
-            <Button type="button" size="sm" variant="ghost" onClick={onOpenConfig}>
-              调整策略与模型 →
-            </Button>
-          )}
-        </div>
-      )}
-
-      {/* Mega-Batch Single-Worktree Parallel Shard Progress Strip — collapsed to 1-line summary when 100% passed & settled (H14) */}
-      {megaBatch && megaShards.length > 0 && (
-        <details
-          data-testid="six-role-mega-shards-strip"
-          className="cc-so-fold-strip"
-          open={isLiveRun || megaShards.some((sh) => sh.status !== 'passed')}
-        >
-          <summary>
-            <span>
-              单 Worktree 同沙箱并行修复分片（合并 {megaBatch.findingCount} 项 · 并行 {megaBatch.inWorktreeConcurrency} 路 · 已完成 {passedMegaCount}/{megaShards.length} 片）
-            </span>
-            {isLiveRun && runningMegaCount > 0 && (
-              <Badge tone="purple">
-                在跑 {runningMegaCount}/{megaBatch.inWorktreeConcurrency} 路
-              </Badge>
-            )}
-          </summary>
-          <div className="cc-so-fold-strip-grid">
-            {megaShards.map((sh) => {
-              const tone =
-                sh.status === 'passed'
-                  ? 'green'
-                  : sh.status === 'running'
-                    ? 'purple'
-                    : sh.status === 'failed'
-                      ? 'amber'
-                      : 'default';
-              const statusText =
-                sh.status === 'passed'
-                  ? '✓ 已完成'
-                  : sh.status === 'running'
-                    ? `⚡ 并行中${sh.workerSlot ? ` #${sh.workerSlot}` : ''}`
-                    : sh.status === 'failed'
-                      ? '⚠ 失败已保留其余'
-                      : '待波次';
-              return (
-                <div
-                  key={sh.shardId}
-                  data-testid={`six-role-mega-shard-${sh.shardId}`}
-                  className={`cc-so-mega-shard-card${
-                    sh.status === 'running'
-                      ? ' is-running'
-                      : sh.status === 'failed'
-                        ? ' is-failed'
-                        : ''
-                  }`}
-                >
-                  <div className="cc-so-flex-between">
-                    <div className="cc-so-flex-wrap">
-                      <Badge tone={tone}>{statusText}</Badge>
-                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-                        {sh.shardId}
-                      </code>
-                    </div>
-                    <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
-                      {sh.findingIds.length} 项
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 'var(--fs-meta)',
-                      fontWeight: 600,
-                      color: 'var(--ink)',
-                      overflowWrap: 'break-word',
-                    }}
-                  >
-                    {sh.title}
-                  </div>
-                  {sh.allowedFiles.length > 0 && (
-                    <div className="mono cc-so-shard-files">
-                      {sh.allowedFiles.slice(0, 3).map((fp, idx) => (
-                        <Fragment key={fp}>
-                          {idx > 0 ? ', ' : null}
-                          {renderSlashBreakablePath(fp)}
-                        </Fragment>
-                      ))}
-                      {sh.allowedFiles.length > 3 ? ` +${sh.allowedFiles.length - 3}` : ''}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </details>
-      )}
-
-      {/* Multi-Slice Epic Progress Strip — collapsed when settled & 100% passed */}
-      {epicSlices.length >= 2 && (
-        <details
-          data-testid="six-role-epic-slices-strip"
-          className="cc-so-fold-strip"
-          open={isLiveRun || epicSlices.some((sl) => sl.status !== 'passed')}
-        >
-          <summary>
-            <span>
-              同沙箱子功能纵深交付链（已完成 {passedEpicCount}/{epicSlices.length} 片 · 汇总生成单张完整验收卡）
-            </span>
-            {typeof run.activeEpicSliceIndex === 'number' && isLiveRun && (
-              <Badge tone="purple">
-                当前切片 S{run.activeEpicSliceIndex + 1}/{epicSlices.length}
-              </Badge>
-            )}
-          </summary>
-          <div className="cc-so-fold-strip-grid">
-            {epicSlices.map((sl) => {
-              const tone =
-                sl.status === 'passed'
-                  ? 'green'
-                  : sl.status === 'running'
-                    ? 'purple'
-                    : sl.status === 'blocked'
-                      ? 'amber'
-                      : 'default';
-              const statusText =
-                sl.status === 'passed'
-                  ? '✓ 已通过'
-                  : sl.status === 'running'
-                    ? '⚡ 执行中'
-                    : sl.status === 'blocked'
-                      ? '⚠ 遇阻待检视'
-                      : '待接续';
-              return (
-                <div
-                  key={sl.sliceId}
-                  data-testid={`six-role-epic-slice-${sl.sliceId}`}
-                  className={`cc-so-epic-slice-card${
-                    sl.status === 'running'
-                      ? ' is-running'
-                      : sl.status === 'blocked'
-                        ? ' is-blocked'
-                        : ''
-                  }`}
-                >
-                  <div className="cc-so-flex-between">
-                    <div className="cc-so-flex-wrap">
-                      <Badge tone={tone}>{statusText}</Badge>
-                      <code className="mono" style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
-                        {sl.sliceId}
-                      </code>
-                    </div>
-                    {(sl.additions > 0 || sl.deletions > 0) && (
-                      <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-                        <span style={{ color: 'var(--green)' }}>+{sl.additions}</span>/
-                        <span style={{ color: 'var(--red)' }}>-{sl.deletions}</span>
-                      </span>
-                    )}
-                  </div>
-                  <div
-                    className="cc-so-wrap"
-                    style={{ fontSize: 'var(--fs-meta)', fontWeight: 500, color: 'var(--text)', lineHeight: 1.4 }}
-                  >
-                    {sl.title}
-                  </div>
-                  {sl.coreLoopChecklist.length > 0 && (
-                    <div
-                      className="cc-so-wrap"
-                      style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)', lineHeight: 1.35 }}
-                    >
-                      主闭环：{sl.coreLoopChecklist.slice(0, 2).join('；')}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </details>
-      )}
-
+      {/* Band 2: Crisp Single-Row 6-Role Stepper (H19 — zero repeated model paths & zero raw enum codes) */}
       <div
         role="group"
         aria-label="6 角色流水线阶段"
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 126px), 1fr))',
-          gap: 6,
-          minWidth: 0,
-        }}
+        className="cc-so-six-role-grid"
       >
         {SIX_ROLE_ORDER.map((role, roleIdx) => {
           const rec = stageMap.get(role);
           const st = rec?.status ?? 'pending';
           const isSelected = selectedRole === role;
+          const isPressed = stageDetailOpen && isSelected;
           const dur = formatDurationShort(rec?.durationMs);
           return (
             <button
@@ -815,14 +756,14 @@ export function SixRolePipelinePanel({
               }}
               type="button"
               data-testid={`six-role-step-${role}`}
-              aria-pressed={isSelected}
+              aria-pressed={isPressed}
               tabIndex={isSelected ? 0 : -1}
               data-tip={
                 rec?.usedFallback
                   ? rec.fallbackReason || '原选模型配额耗尽或不可用，已按轮转链自动回退'
                   : undefined
               }
-              className={`cc-so-six-role-step${isSelected ? ' is-selected' : ''}${
+              className={`cc-so-six-role-step${isPressed ? ' is-selected' : ''}${
                 st === 'running'
                   ? ' is-running'
                   : st === 'rework'
@@ -831,7 +772,14 @@ export function SixRolePipelinePanel({
                       ? ' is-failed'
                       : ''
               }`}
-              onClick={() => setSelectedRole(role)}
+              onClick={() => {
+                if (stageDetailOpen && isSelected && !autoOpenStageDetail) {
+                  setStageDetailOpen(false);
+                } else {
+                  setSelectedRole(role);
+                  setStageDetailOpen(true);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 let nextRole: OptimizationAgentRole | null = null;
@@ -847,75 +795,33 @@ export function SixRolePipelinePanel({
                 if (!nextRole) return;
                 e.preventDefault();
                 setSelectedRole(nextRole);
+                setStageDetailOpen(true);
                 stepBtnRefs.current[nextRole]?.focus();
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
-                  {formatStageGlyph(st)} {SIX_ROLE_DISPLAY[role].shortLabel}
-                </span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                  {rec?.usedFallback && (
-                    <span className="cc-so-fallback-pill">回退</span>
-                  )}
-                  {dur && (
-                    <span className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
-                      {dur}
-                    </span>
-                  )}
-                </span>
-              </div>
-              <div
-                className="mono"
-                style={{
-                  fontSize: 'var(--fs-meta)',
-                  color: 'var(--dim)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                }}
-              >
-                {rec?.model ? `${rec.harness || ''}/${rec.model}` : st === 'skipped' ? '已跳过' : '待执行'}
-              </div>
-              {rec?.verdict && (
-                <div style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {rec.verdict}
-                </div>
-              )}
+              <span className="cc-so-step-label">
+                {formatStageGlyph(st)} {SIX_ROLE_DISPLAY[role].shortLabel}
+              </span>
+              <span className="cc-so-step-tail">
+                {rec?.usedFallback && <span className="cc-so-fallback-pill">回退</span>}
+                {dur && <span className="mono cc-so-step-dur">{dur}</span>}
+              </span>
             </button>
           );
         })}
       </div>
 
-      {run.microSpecCard && (
-        <details
-          data-testid="pipeline-active-micro-spec"
-          style={{
-            padding: '6px 8px',
-            borderRadius: 6,
-            background: 'var(--well)',
-            border: '1px solid var(--hair)',
-            fontSize: 'var(--fs-meta)',
-          }}
-        >
-          <summary style={{ cursor: 'pointer', fontWeight: 600, color: 'var(--ink)' }}>
-            查看本轮锚定微规格卡（{run.microSpecCard.cardId} · {run.microSpecCard.title}）
-          </summary>
-          <div style={{ marginTop: 6 }}>
-            <MicroSpecCardBody card={run.microSpecCard} />
-          </div>
-        </details>
-      )}
-
-      {activeRec && (
-        <div
-          data-testid="six-role-stage-detail"
-          className="cc-so-stage-detail"
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <strong style={{ color: 'var(--ink)' }}>{SIX_ROLE_DISPLAY[selectedRole].fullLabel}</strong>
-              <Badge tone={formatStageTone(activeRec.status)}>{activeRec.verdict || activeRec.status}</Badge>
+      {/* On-demand Stage Detail (auto-opened only for live/review/failed runs; collapsed by default on settled snapshots — H20) */}
+      {stageDetailOpen && activeRec && (
+        <div data-testid="six-role-stage-detail" className="cc-so-stage-detail">
+          <div className="cc-so-flex-between">
+            <div className="cc-so-flex-wrap">
+              <strong style={{ color: 'var(--ink)' }}>
+                {SIX_ROLE_DISPLAY[selectedRole].fullLabel.replace(/\s*\([^)]+\)$/, '')}
+              </strong>
+              <Badge tone={formatStageTone(activeRec.status)}>
+                {formatHumanStageVerdict(activeRec.verdict, activeRec.status)}
+              </Badge>
               {activeRec.model && (
                 <code className="mono" style={{ fontSize: 'var(--fs-meta)', color: 'var(--quiet)' }}>
                   {activeRec.harness}/{activeRec.model}
@@ -923,9 +829,16 @@ export function SixRolePipelinePanel({
                 </code>
               )}
             </div>
-            <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-              {SIX_ROLE_DISPLAY[selectedRole].hint}
-            </span>
+            {!autoOpenStageDetail && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => setStageDetailOpen(false)}
+              >
+                收起
+              </Button>
+            )}
           </div>
           {activeRec.usedFallback && (
             <div className="cc-so-triage-warn">
@@ -933,40 +846,88 @@ export function SixRolePipelinePanel({
             </div>
           )}
           <div style={{ color: 'var(--text)', lineHeight: 1.5, overflowWrap: 'anywhere' }}>
-            {activeRec.summary ||
+            {parsedStageSummary.headline ||
               (activeRec.status === 'running'
                 ? '该角色正在独立上下文中执行…'
                 : activeRec.status === 'pending'
                   ? '等待前置角色流转'
                   : '无额外摘要')}
           </div>
+          {parsedStageSummary.diagnostic && (
+            <details className="cc-so-inline-diag">
+              <summary>展开命令诊断明细</summary>
+              <code className="mono cc-so-diag-pre">{parsedStageSummary.diagnostic}</code>
+            </details>
+          )}
           {activeRec.artifactJson && Object.keys(activeRec.artifactJson).length > 0 && (
-            <details style={{ marginTop: 2 }}>
-              <summary style={{ cursor: 'pointer', fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-                展开结构化角色产物 JSON
-              </summary>
-              <pre
-                className="mono"
-                style={{
-                  margin: '6px 0 0',
-                  padding: '6px 8px',
-                  borderRadius: 5,
-                  background: 'var(--raised)',
-                  border: '1px solid var(--hair)',
-                  fontSize: 'var(--fs-meta)',
-                  lineHeight: 1.45,
-                  maxHeight: 200,
-                  overflow: 'auto',
-                  whiteSpace: 'pre-wrap',
-                  overflowWrap: 'anywhere',
-                }}
-              >
+            <details className="cc-so-inline-diag">
+              <summary>展开结构化角色产物 JSON</summary>
+              <pre className="mono cc-so-diag-pre">
                 {JSON.stringify(activeRec.artifactJson, null, 2)}
               </pre>
             </details>
           )}
         </div>
       )}
+
+      {/* Band 3: Unified Quiet Inline Footer Row (H18 — consolidates timestamp + settled disclosures without stacked grey boxes) */}
+      <div className="cc-so-pipeline-footer">
+        <span className="cc-so-pipeline-timestamp">
+          {runCreatedText}
+          {megaBatch
+            ? ` · 合并 ${megaBatch.findingCount} 项${
+                megaBatch.batchIndex && megaBatch.totalPlannedBatches
+                  ? ` (第 ${megaBatch.batchIndex}/${megaBatch.totalPlannedBatches} 轮)`
+                  : ''
+              }`
+            : ''}
+        </span>
+
+        {showCurrentConfigDiffStrip && (
+          <div className="cc-so-inline-config-wrap" data-testid="six-role-current-config-diff">
+            <details className="cc-so-inline-disclosure">
+              <summary>当前已保存 6 角色配置（下轮运行生效）</summary>
+              <div className="cc-so-config-diff-body">
+                <span>
+                  {configUpdatedAfterRun && anyStageUsedFallback
+                    ? `上方为 ${runCreatedText} 历史快照（曾触发额度回退）；${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的配置将在下轮生效。`
+                    : configUpdatedAfterRun
+                      ? `上方为 ${runCreatedText} 历史快照；${formatDateTimeSafe(projectConfig?.updatedAt)} 保存的配置将在下轮生效。`
+                      : `历史运行曾触发自动回退；下轮运行将优先使用以下最新配置：`}
+                </span>
+                <div className="cc-so-pipeline-role-chips">
+                  {configuredRoleModels.map((cfgRole) => (
+                    <span key={cfgRole.role} className="cc-so-pipeline-role-chip">
+                      <span style={{ color: 'var(--quiet)' }}>{SIX_ROLE_DISPLAY[cfgRole.role].shortLabel}</span>
+                      <code className="mono">{cfgRole.label || '继承主模型'}</code>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </details>
+            {onOpenConfig && (
+              <Button type="button" size="sm" variant="ghost" onClick={onOpenConfig}>
+                调整策略与模型 →
+              </Button>
+            )}
+          </div>
+        )}
+
+        {!megaShouldAutoOpen && renderMegaShardsDisclosure()}
+        {!epicShouldAutoOpen && renderEpicSlicesDisclosure()}
+
+        {run.microSpecCard && (
+          <details
+            data-testid="pipeline-active-micro-spec"
+            className="cc-so-inline-disclosure"
+          >
+            <summary>微规格卡 {run.microSpecCard.cardId}</summary>
+            <div style={{ marginTop: 6 }}>
+              <MicroSpecCardBody card={run.microSpecCard} />
+            </div>
+          </details>
+        )}
+      </div>
     </div>
   );
 }

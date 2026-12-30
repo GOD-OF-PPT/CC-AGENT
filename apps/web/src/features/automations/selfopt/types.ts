@@ -208,14 +208,113 @@ const STAGE_ROLE_HUMAN_LABELS: Record<string, string> = {
   evolver: '反馈收口',
 };
 
+const AUDIT_DIMENSION_HUMAN_LABELS: Record<string, string> = {
+  'global-broad-discovery': '全仓广度扫描',
+  'web-visible-ui-ux': '界面与交互',
+  'ui-ux': '界面与交互',
+  'cloud-reliability': '云端可靠性',
+  'host-adapters-safety': '宿主机与安全',
+  'cross-subscription-quota': '多订阅与配额',
+  'learning-distillation-eval': '记忆蒸馏与评测',
+  'test-coverage-boundaries': '测试与边界',
+  interaction: '交互流程',
+  data: '数据与状态',
+  host: '宿主机与恢复',
+  boundary: '安全与边界',
+  verification: '测试与验收',
+};
+
+export function formatHumanAuditDimension(slug?: string | null): string {
+  const key = (slug ?? '').trim();
+  if (!key) return '常规巡检';
+  return AUDIT_DIMENSION_HUMAN_LABELS[key] ?? key;
+}
+
+export function formatHumanStageVerdict(
+  verdict?: string | null,
+  status?: string | null,
+): string {
+  const raw = (verdict ?? '').trim();
+  if (raw) {
+    const upper = raw.toUpperCase();
+    if (upper === 'PASS' || upper === 'PASSED') return '已通过';
+    if (upper === 'HEALTHY_NOOP') return '健康免修';
+    if (upper === 'NEEDS_OPTIMIZATION') return '发现待修项';
+    if (upper === 'NO_CHANGES') return '无需改动';
+    if (upper === 'INFRA_ERROR') return '验证环境异常';
+    if (upper === 'REWORK' || upper === 'REWORK_LIMIT') return '打回返工';
+    if (upper === 'TIMEOUT') return '执行超时';
+    if (upper === 'BLOCKED') return '执行遇阻';
+    const touchedMatch = /^TOUCHED_(\d+)_FILES$/i.exec(raw);
+    if (touchedMatch) return `改动 ${touchedMatch[1]} 文件`;
+    const megaMatch = /^([a-z_]+):MEGA_(\d+)$/i.exec(raw);
+    if (megaMatch) return `并行切分 ${megaMatch[2]} 片`;
+    if (raw === 'ui_ux') return '界面与交互';
+    if (raw === 'bug_boundary') return '缺陷与边界';
+    if (raw === 'arch_consolidation') return '架构收敛';
+    if (raw === 'test_gap') return '测试补齐';
+    if (!/^[A-Z0-9_:]{4,}$/.test(raw)) return raw;
+  }
+  switch (status) {
+    case 'passed':
+      return '已通过';
+    case 'running':
+      return '执行中';
+    case 'rework':
+      return '待返工';
+    case 'failed':
+      return '未通过';
+    case 'skipped':
+      return '已跳过';
+    default:
+      return '待执行';
+  }
+}
+
+export function formatCompactStageSummary(rawSummary?: string | null): {
+  headline: string;
+  diagnostic: string | null;
+} {
+  const text = (rawSummary ?? '').trim();
+  if (!text) return { headline: '', diagnostic: null };
+  const hasMachineNoise =
+    /command_error:|\ballowedFiles\b|cc-ckpt-\d+|\b(?:NEEDS_OPTIMIZATION|INFRA_ERROR|HEALTHY_NOOP|REWORK_LIMIT|NO_CHANGES)\b|\bTOUCHED_\d+_FILES\b/i.test(
+      text,
+    );
+  if (!hasMachineNoise && text.length <= 96) {
+    return { headline: text, diagnostic: null };
+  }
+  const cleaned = text
+    .replace(/\s*[（(][^）)]*command_error:[\s\S]*?[）)]/gi, '')
+    .replace(/command_error:[^\n，,；;）)]+/gi, '验证命令执行异常')
+    .replace(/\ballowedFiles\b/g, '方案白名单')
+    .replace(/cc-ckpt-\d+(?:\/\S+)?/g, '临时检查点文件')
+    .replace(/\s*[，,]?\s*已零丢弃保留[^。；\n]*/g, '（已保留工作区待复验）')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const headline =
+    cleaned.length > 64 ? `${cleaned.slice(0, 63).trim()}…` : cleaned || '阶段执行异常，展开查看诊断明细';
+  return {
+    headline,
+    diagnostic: text,
+  };
+}
+
+function stripBalancedCommandError(input: string): string {
+  return input
+    .replace(/\s*[（(][^）)]*command_error:[\s\S]*?[）)]/gi, '')
+    .replace(/command_error:\S+/gi, '验证命令异常')
+    .replace(/\ballowedFiles\b/g, '白名单')
+    .replace(/cc-ckpt-\d+(?:\/\S+)?/g, '检查点文件');
+}
+
 function summarizeMachineBlockerReason(rawReason: string): string {
   const text = rawReason.trim();
   if (/command_error:|基础设施异常/i.test(text)) return '基础设施异常待检视';
   if (/allowedFiles|白名单/i.test(text)) return '存在白名单越界改动';
   if (/超时|timed?\s*out/i.test(text)) return '执行超时待检视';
   if (/返工上限|REWORK_LIMIT/i.test(text)) return '达返工上限待收口';
-  const stripped = text
-    .replace(/\([^)]*command_error:[^)]*\)/gi, '')
+  const stripped = stripBalancedCommandError(text)
     .replace(/[（(][^）)]*已零丢弃[^）)]*[）)]/g, '')
     .replace(/^[①②③④⑤⑥]\s*/, '')
     .split(/[：:；;，,]/)[0]
@@ -239,9 +338,22 @@ export function formatCompactRunHeadline(run: ProjectOptimizationRunItem): {
     return { headline: '待确认优化提案', detail: null };
   }
 
+  // Pattern 0: Broad discovery verbose git-SHA preamble ("在 `ee4c4c3` 的干净工作区完成只读扫描，核实 9 条待优化项。...")
+  const broadMatch =
+    /^在\s*[`'"]?[0-9a-f]{6,12}[`'"]?\s*的干净工作区完成只读扫描[，,]\s*([^。；\n]+)(?:[。；\n]\s*(.+))?$/i.exec(
+      primaryRaw,
+    );
+  if (broadMatch) {
+    const core = broadMatch[1]!.trim();
+    return {
+      headline: `完成全仓只读扫描 · ${core}`,
+      detail: primaryRaw,
+    };
+  }
+
   // Pattern 1: Mega-Batch partial-hold boilerplate
   const megaHoldMatch =
-    /^已完成\s*(\d+\/\d+)\s*个大合并并行修复分片（共\s*(\d+)\s*项[，,]\s*\d+\s*文件），但在阶段\s*([a-z_]+)\s*遇阻[^：:]*[：:]\s*(.+)$/i.exec(
+    /^已完成\s*(\d+\/\d+)\s*个大合并并行修复分片（共\s*(\d+)\s*项[，,]\s*\d+\s*个?文件）[，,]\s*但在阶段\s*([a-z_]+)\s*遇阻[\s\S]*?[：:]\s*(.+)$/i.exec(
       primaryRaw,
     );
   if (megaHoldMatch) {
@@ -256,7 +368,7 @@ export function formatCompactRunHeadline(run: ProjectOptimizationRunItem): {
 
   // Pattern 2: Multi-slice Epic partial-hold boilerplate
   const epicHoldMatch =
-    /^已完成前\s*(\d+\/\d+)\s*个子功能切片验证，子切片\s*(S\d+)\s*在阶段\s*([a-z_]+)\s*遇阻[^：:]*[：:]\s*(.+)$/i.exec(
+    /^已完成前\s*(\d+\/\d+)\s*个子功能切片验证[，,]\s*子切片\s*(S\d+)\s*在阶段\s*([a-z_]+)\s*遇阻[\s\S]*?[：:]\s*(.+)$/i.exec(
       primaryRaw,
     );
   if (epicHoldMatch) {
@@ -274,14 +386,12 @@ export function formatCompactRunHeadline(run: ProjectOptimizationRunItem): {
     /command_error:|allowedFiles|cc-ckpt-|已零丢弃保留|\.\.\/|\.\/internal\/|\/tmp\//i.test(
       primaryRaw,
     );
-  if (hasMachineNoise || primaryRaw.length > 72) {
-    const cleaned = primaryRaw
-      .replace(/[（(]\s*command_error:[^）)]+[）)]/gi, '')
-      .replace(/command_error:\S+/gi, '验证命令异常')
+  if (hasMachineNoise || primaryRaw.length > 64) {
+    const cleaned = stripBalancedCommandError(primaryRaw)
       .replace(/[（(]已零丢弃保留[^）)]*[）)]/g, '')
-      .replace(/，?已零丢弃保留[^，。；:\n]*/g, '')
+      .replace(/[，,]?\s*已零丢弃保留[^，。；:\n]*/g, '')
       .trim();
-    const firstClause = cleaned.split(/[：:]/)[0]?.trim() || cleaned;
+    const firstClause = cleaned.split(/[：:。]/)[0]?.trim() || cleaned;
     const headline =
       firstClause.length > 48 ? `${firstClause.slice(0, 47).trim()}…` : firstClause;
     return {
