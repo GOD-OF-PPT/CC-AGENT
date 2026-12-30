@@ -4154,6 +4154,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     isMobileTouch && dockedQuestion && onSubmitDockedQuestion && !dockedQuestionCollapsed,
   );
 
+  const showQueueReceipt = browserOffline || (composerMode === 'task' && queueReconnectRequired) ||
+    Boolean(currentSendReceipt || partialQueueSend) || isWaitingApproval ||
+    (composerMode === 'task' && !queueReady && !activeQueueDraft);
+  const queueCapability = showRunningActions && !pendingCrossHarness && !runningSteerIntent &&
+    !editingQueueId && !showQueueReceipt && !isHostOffline && !shellMode ? (
+      <span className="cc-composer-capability" role="status" title={queueOnlyHint}>
+        <span aria-hidden="true">仅支持排队</span>
+        <span className="cc-sr-only">{queueOnlyHint}</span>
+      </span>
+    ) : null;
+  const contextUsageControl = composerMode === 'task' && contextUsage && !editingQueueId && !moveCtxRingToOverflow ? (
+    <ContextUsageRing
+      usage={contextUsage}
+      taskId={activeTask?.id}
+      busy={busy}
+      onOpenUsageAnalytics={onOpenUsageAnalytics}
+      onCompact={onResetContext ? () => armContextConfirm('compact') : undefined}
+    />
+  ) : null;
+
   return (
     <div
       ref={composerRootRef}
@@ -4722,13 +4742,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           onUndoRemove={onUndoQueueRemove}
         />
       )}
-      <div
-        className={`cc-composer-pod ${shellMode ? 'is-shell-mode' : ''} ${
-          hidePodForMobileQuestion ? 'is-question-collapsed' : ''
-        } ${
-          editingQueueId ? 'is-editing-queue' : ''
-        }`}
-      >
+      <div className={`cc-composer-deck${hidePodForMobileQuestion ? ' is-question-collapsed' : ''}`}>
       <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
           <div className="cc-composer-exec-group">
             <ModelPicker
@@ -4816,6 +4830,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             {!useToolsForModes && (
               <div className="cc-composer-mode-group">{secondaryControls}</div>
             )}
+            {isMobileTouch && contextUsageControl && (
+              <div className="cc-composer-context">{contextUsageControl}</div>
+            )}
           </div>
       </div>
       {activeQueueDraft && (
@@ -4876,8 +4893,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </button>
         </div>
       )}
-      {(browserOffline || (composerMode === 'task' && queueReconnectRequired) || currentSendReceipt ||
-        partialQueueSend || isWaitingApproval || (isRunning && !pendingCrossHarness && !runningSteerIntent) || (composerMode === 'task' && !queueReady && !activeQueueDraft)) && (
+      {showQueueReceipt && (
         <div className="cc-composer-queue-receipt cc-queue-recovery" role="status">
           {browserOffline ? (
             <><strong>浏览器已离线</strong><span>草稿保留在本机，联网后会核对队列。</span></>
@@ -4924,8 +4940,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             </>
           ) : isWaitingApproval ? (
             <><strong>当前回合等待审批</strong><span>可以加入队列，审批完成后再插队。</span></>
-          ) : isRunning && !runningSteerIntent ? (
-            <span>{queueOnlyHint}</span>
           ) : (
             <span>正在同步队列…</span>
           )}
@@ -4969,6 +4983,64 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           </button>
         </div>
       )}
+      {/* Plan Mode Active Indicator Strip (Stage 7) */}
+      {planMode && !editingQueueId && (
+        <div className="v3-plan-mode-banner" role="status">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+            <CheckIcon size={12} /> 计划模式已开启：发送时将自动附加只读调研与分步规划约束
+          </span>
+          {onTogglePlanMode && (
+            <button type="button" className="cc-mini-btn" onClick={onTogglePlanMode}>
+              关闭
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Goal Mode 2.0 Live HUD & Interactive Acceptance Criteria Configurator */}
+      <GoalHudPanel
+        composerMode={composerMode}
+        taskId={activeTask?.id ?? null}
+        taskGoal={activeTaskGoal}
+        draftGoal={effectiveDraftGoal}
+        busy={effectiveBusy}
+        openConfigurator={goalConfiguratorOpen}
+        onCloseConfigurator={() => setGoalConfiguratorOpen(false)}
+        onChangeDraftGoal={setEffectiveDraftGoal}
+        onGoalAction={onGoalAction}
+      />
+
+      {/* Long-Text Paste Indicator Bar (< 32 KiB inline drafts) */}
+      {isLongPrompt && (
+        <div className="cc-longtext-bar">
+          <span className="mono cc-longtext-label">
+            <FileTextIcon size={12} /> 长文本草稿 · {promptLineCount} 行 · {prompt.length.toLocaleString()} 字符
+          </span>
+          <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="cc-mini-btn"
+              onClick={() => setCompactLongText((v) => !v)}
+            >
+              {compactLongText ? '展开编辑' : '折叠紧凑框'}
+            </button>
+            <button
+              type="button"
+              className={`cc-mini-btn ${clearDraftConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
+              onClick={() =>
+                clearDraftConfirm.trigger(() => {
+                  syncPromptAndCaret('', 0);
+                  setCompactLongText(false);
+                })
+              }
+            >
+              {clearDraftConfirm.armed ? '确认清空？' : '清空'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className={`cc-composer-pod${shellMode ? ' is-shell-mode' : ''}${editingQueueId ? ' is-editing-queue' : ''}`}>
       {/* Structured Context Chips Strip (`@file`, `folder`, `@会话`, `引用`, `回复`, `/skill`) */}
       {chips.length > 0 && (
         <div className="v3-chip-strip" aria-label="已附加结构化上下文引用">
@@ -5170,63 +5242,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
       )}
 
-      {/* Plan Mode Active Indicator Strip (Stage 7) */}
-      {planMode && !editingQueueId && (
-        <div className="v3-plan-mode-banner" role="status">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <CheckIcon size={12} /> 计划模式已开启：发送时将自动附加只读调研与分步规划约束
-          </span>
-          {onTogglePlanMode && (
-            <button type="button" className="cc-mini-btn" onClick={onTogglePlanMode}>
-              关闭
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Goal Mode 2.0 Live HUD & Interactive Acceptance Criteria Configurator */}
-      <GoalHudPanel
-        composerMode={composerMode}
-        taskId={activeTask?.id ?? null}
-        taskGoal={activeTaskGoal}
-        draftGoal={effectiveDraftGoal}
-        busy={effectiveBusy}
-        openConfigurator={goalConfiguratorOpen}
-        onCloseConfigurator={() => setGoalConfiguratorOpen(false)}
-        onChangeDraftGoal={setEffectiveDraftGoal}
-        onGoalAction={onGoalAction}
-      />
-
-      {/* Long-Text Paste Indicator Bar (< 32 KiB inline drafts) */}
-      {isLongPrompt && (
-        <div className="cc-longtext-bar">
-          <span className="mono cc-longtext-label">
-            <FileTextIcon size={12} /> 长文本草稿 · {promptLineCount} 行 · {prompt.length.toLocaleString()} 字符
-          </span>
-          <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="cc-mini-btn"
-              onClick={() => setCompactLongText((v) => !v)}
-            >
-              {compactLongText ? '展开编辑' : '折叠紧凑框'}
-            </button>
-            <button
-              type="button"
-              className={`cc-mini-btn ${clearDraftConfirm.armed ? 'v3-inline-confirm-danger' : ''}`}
-              onClick={() =>
-                clearDraftConfirm.trigger(() => {
-                  syncPromptAndCaret('', 0);
-                  setCompactLongText(false);
-                })
-              }
-            >
-              {clearDraftConfirm.armed ? '确认清空？' : '清空'}
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Textarea (ALWAYS first textarea in Workbench DOM when queue isn't inline-editing!) */}
       <textarea
         ref={textareaRef}
@@ -5313,9 +5328,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       {activeQueueDraft && activeQueueDraft.attachmentCount > 0 && (
         <span className="cc-queue-attachment-note">已有 {activeQueueDraft.attachmentCount} 个附件 · 随原消息保留</span>
       )}
+      </div>
+      {isMobileTouch && queueCapability}
       <div
         ref={composerBarRef}
-        className={`cc-composer-bar${isMobileTouch ? ' is-touch' : ''}${barWidth < 326 ? ' is-mini' : ''} ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
+        className={`cc-composer-bar cc-composer-actions${isMobileTouch ? ' is-touch' : ''}${barWidth < 326 ? ' is-mini' : ''} ${isCompactBar ? 'is-compact' : ''} ${isNarrowBar ? 'is-narrow' : ''}${
           editingQueueId ? ' is-editing-queue-bar' : ''
         }${
           showRunningActions ? ' is-running-draft-bar' : ''
@@ -5599,15 +5616,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         </div>
 
         <div className="cc-composer-right">
-          {composerMode === 'task' && contextUsage && !editingQueueId && !moveCtxRingToOverflow && (
-            <ContextUsageRing
-              usage={contextUsage}
-              taskId={activeTask?.id}
-              busy={busy}
-              onOpenUsageAnalytics={onOpenUsageAnalytics}
-              onCompact={onResetContext ? () => armContextConfirm('compact') : undefined}
-            />
-          )}
+          {!isMobileTouch && queueCapability}
+          {!isMobileTouch && contextUsageControl}
           {historyIdx !== null && !isNarrowBar && (
             <span className="mono v3-history-badge" data-tip="使用 ↑/↓ 浏览历史，Esc 恢复当前草稿">
               #{historyIdx + 1}

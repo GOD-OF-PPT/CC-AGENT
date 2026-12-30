@@ -1,19 +1,37 @@
-/* The measured toolbar can be narrower than the viewport when a side panel is open. */
-.cc-ide-composer .cc-composer-pod {
+/* Keep the floating writing deck aligned with its queue and keyboard hints. */
+.cc-ide-composer { --composer-width: 740px; }
+.cc-composer-deck {
   --entry-paper: color-mix(in srgb, var(--raised) 84%, var(--composer-bg));
   --entry-quiet: color-mix(in srgb, var(--ink) 12%, var(--dim));
   --entry-control: color-mix(in srgb, var(--ink) 4%, var(--entry-paper));
   --entry-line: color-mix(in srgb, var(--ink) 10%, transparent);
-  --entry-edge: color-mix(in srgb, var(--accent) 34%, var(--line));
+  --entry-edge: color-mix(in srgb, var(--dim) 50%, var(--raised));
   --control-height: 32px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--composer-width);
+  min-width: 0;
+  margin-inline: auto;
+  padding: 8px 10px;
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--ink) 5%, var(--bg));
+  box-shadow: 0 1px 6px rgb(28 32 40 / 7%);
 }
 
-:root[data-theme] .cc-ide-composer:not(.drag-over) .cc-composer-pod:not(.is-shell-mode, .is-editing-queue, .is-question-collapsed) {
-  padding: 11px 12px 10px;
-  border-radius: 17px;
+.cc-composer-deck > .cc-composer-pod {
+  margin: 0;
+}
+
+:root[data-theme] .cc-ide-composer:not(.drag-over) .cc-composer-deck > .cc-composer-pod:not(.is-shell-mode, .is-editing-queue) {
+  padding: 9px 11px 8px;
+  border-radius: 12px;
   background: var(--entry-paper);
   border-color: var(--entry-edge);
-  box-shadow: 0 3px 14px #36260b0b, 0 1px 2px #38240608;
+  box-shadow: none;
 }
 :root[data-theme] .cc-ide-composer .cc-composer-pod:has(.cc-composer-input:focus-visible) {
   border-color: color-mix(in srgb, var(--accent) 64%, var(--line));
@@ -21,16 +39,15 @@
 }
 
 .cc-ide-composer .cc-composer-pod .cc-composer-input:not(.compact) {
-  min-height: 58px;
-  padding: 5px 6px;
+  min-height: 64px;
+  padding: 2px 3px;
   color: var(--ink);
   font: 400 15px/24px var(--font-sans);
   letter-spacing: .005em;
 }
 .cc-ide-composer .cc-composer-input::placeholder { color: var(--dim); }
 
-.cc-composer-pod:has(> .cc-composer-input:first-child + .cc-composer-bar:last-child) { row-gap: 0; }
-.cc-composer-pod .cc-composer-bar { align-items: center; gap: 5px; margin-top: 0; padding-top: 0; border-top: 0; }
+.cc-composer-deck .cc-composer-bar { align-items: center; gap: 5px; margin-top: 0; padding-top: 0; border-top: 0; }
 .cc-composer-bar :is(.cc-composer-left, .cc-composer-right, .cc-composer-exec-group, .cc-composer-tools-group) {
   align-items: center;
   min-width: 0;
@@ -51,28 +68,28 @@
 .cc-composer-bar .cc-composer-right { flex: none; gap: 9px; margin-inline-start: auto; }
 .cc-composer-bar .cc-composer-sep { height: 16px; margin-inline: 5px; background: var(--entry-line); }
 .cc-composer-bar .cc-composer-tools-group { flex: none; gap: 3px; }
-.cc-composer-pod .cc-composer-bar :is(.cc-mini-btn, .v3-model-picker-trigger, .v3-ctx-ring-btn) {
+.cc-composer-deck .cc-composer-bar :is(.cc-mini-btn, .v3-model-picker-trigger, .v3-ctx-ring-btn) {
   min-height: var(--control-height);
   border-radius: 8px;
 }
-.cc-composer-pod .cc-composer-bar :is(.cc-mini-btn, .v3-model-picker-trigger):not(.active, .is-recording) {
+.cc-composer-deck .cc-composer-bar :is(.cc-mini-btn, .v3-model-picker-trigger):not(.active, .is-recording) {
   border-color: transparent;
   box-shadow: none;
 }
-.cc-composer-pod .cc-composer-bar :is(.cc-mini-btn:not(.active, .is-recording, .cc-local-perm-trigger), .v3-ctx-ring-btn:not(.is-warning, .is-over)) {
+.cc-composer-deck .cc-composer-bar :is(.cc-mini-btn:not(.active, .is-recording, .cc-local-perm-trigger), .v3-ctx-ring-btn:not(.is-warning, .is-over)) {
   color: var(--entry-quiet);
   background: transparent;
 }
-.cc-composer-pod .cc-composer-bar :is(.cc-composer-plan-pill, .cc-composer-goal-pill, .cc-composer-tools-trigger) {
+.cc-composer-deck .cc-composer-bar :is(.cc-composer-plan-pill, .cc-composer-goal-pill, .cc-composer-tools-trigger) {
   height: var(--control-height);
   padding-inline: 7px !important;
   gap: 5px;
   font: 470 13px/18px var(--font-sans);
 }
-.cc-composer-pod .cc-composer-bar .v5-icon-pill-btn { min-width: var(--control-height); padding: 0 !important; }
-.cc-composer-pod .cc-composer-bar .v3-model-picker-wrap { display: flex; flex: 0 1 auto; min-width: 0; }
-.cc-composer-pod .cc-composer-bar .cc-composer-exec-group { overflow: visible; }
-.cc-composer-pod .cc-composer-bar .v3-model-picker-trigger {
+.cc-composer-deck .cc-composer-bar .v5-icon-pill-btn { min-width: var(--control-height); padding: 0 !important; }
+.cc-composer-deck .cc-composer-bar .v3-model-picker-wrap { display: flex; flex: 0 1 auto; min-width: 0; }
+.cc-composer-deck .cc-composer-bar .cc-composer-exec-group { overflow: visible; }
+.cc-composer-deck .cc-composer-bar .v3-model-picker-trigger {
   display: inline-flex;
   align-items: center;
   justify-content: flex-start;
@@ -103,11 +120,11 @@
 .cc-composer-bar .v3-model-trigger-mark { display: inline-flex; align-items: center; }
 .cc-composer-bar .v3-model-picker-trigger .v3-model-trigger-caret { color: var(--dim); }
 .cc-composer-bar .v3-model-picker-trigger .v5-signal-bars { color: var(--accent); }
-.cc-composer-pod .cc-composer-bar .v3-model-picker-trigger:is([aria-expanded='true'], .is-multi, .v3-select-pending) {
+.cc-composer-deck .cc-composer-bar .v3-model-picker-trigger:is([aria-expanded='true'], .is-multi, .v3-select-pending) {
   background-color: var(--accent-soft);
   color: color-mix(in srgb, var(--accent) 72%, var(--ink));
 }
-.cc-composer-pod .cc-composer-bar .cc-local-perm-trigger {
+.cc-composer-deck .cc-composer-bar .cc-local-perm-trigger {
   flex: none;
   height: var(--control-height);
   gap: 5px;
@@ -115,25 +132,25 @@
   border-radius: 8px;
   font: 500 13px/18px var(--font-sans);
 }
-.cc-composer-pod .cc-composer-bar .cc-local-perm-trigger:not(.active) { background: transparent; }
+.cc-composer-deck .cc-composer-bar .cc-local-perm-trigger:not(.active) { background: transparent; }
 .cc-composer-bar .cc-local-perm-trigger-label { font: inherit; font-weight: 520; }
 .cc-composer-bar .cc-local-perm-trigger:is(.tone-turbo, .tone-verified) .cc-local-perm-trigger-label { font-weight: 640; }
 .cc-composer-bar .cc-local-perm-trigger-chev { color: currentColor; }
-.cc-composer-pod .cc-composer-bar .cc-mini-btn:is(.active, .is-recording) { font-weight: 560; }
+.cc-composer-deck .cc-composer-bar .cc-mini-btn:is(.active, .is-recording) { font-weight: 560; }
 
 .cc-composer-bar .v3-ctx-ring-btn { border: 0; box-shadow: none; border-radius: 7px; }
 .cc-composer-bar .v3-ctx-ring-btn .v3-ctx-ring-pct {
   font: 480 12px/16px var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
-.cc-composer-pod .cc-composer-bar .v5-composer-icon-cta.round {
+.cc-composer-deck .cc-composer-bar .v5-composer-icon-cta.round {
   width: 34px;
   min-width: 34px;
   height: 34px;
   border-radius: 50%;
   box-shadow: none;
 }
-.cc-composer-pod .cc-composer-bar .v5-composer-icon-cta.primary:not(.is-empty) {
+.cc-composer-deck .cc-composer-bar .v5-composer-icon-cta.primary:not(.is-empty) {
   color: var(--on-primary);
   background: var(--primary);
   border-color: transparent;
@@ -159,10 +176,10 @@
 }
 .cc-composer-bar button { touch-action: manipulation; }
 @media (hover: hover) and (pointer: fine) {
-  .cc-composer-pod .cc-composer-bar :is(.cc-mini-btn, .v3-model-picker-trigger, .v3-ctx-ring-btn):hover:not(:disabled) {
+  .cc-composer-deck .cc-composer-bar :is(.cc-mini-btn, .v3-model-picker-trigger, .v3-ctx-ring-btn):hover:not(:disabled) {
     background: var(--hover);
   }
-  .cc-composer-pod .cc-composer-bar .v5-composer-icon-cta.primary:hover:not(:disabled, .is-empty) {
+  .cc-composer-deck .cc-composer-bar .v5-composer-icon-cta.primary:hover:not(:disabled, .is-empty) {
     background: var(--primary-hover);
   }
 }
@@ -173,21 +190,21 @@
 }
 .cc-composer-bar.is-compact .cc-composer-right { gap: 5px; }
 .cc-composer-bar.is-compact .v3-model-picker-trigger { max-width: 206px; }
-.cc-composer-pod .cc-composer-bar.is-narrow .cc-composer-left { flex: 1 1 auto; width: auto; }
-.cc-composer-pod .cc-composer-bar.is-narrow .cc-composer-exec-group { flex: 1 1 auto; max-width: none; }
-.cc-composer-pod .cc-composer-bar.is-narrow .v3-model-picker-wrap { min-width: 44px; flex: 1 1 80px; }
-.cc-composer-pod .cc-composer-bar.is-narrow .v3-model-picker-trigger {
+.cc-composer-deck .cc-composer-bar.is-narrow .cc-composer-left { flex: 1 1 auto; width: auto; }
+.cc-composer-deck .cc-composer-bar.is-narrow .cc-composer-exec-group { flex: 1 1 auto; max-width: none; }
+.cc-composer-deck .cc-composer-bar.is-narrow .v3-model-picker-wrap { min-width: 44px; flex: 1 1 80px; }
+.cc-composer-deck .cc-composer-bar.is-narrow .v3-model-picker-trigger {
   min-width: 44px;
   max-width: 100%;
   width: 100%;
 }
-.cc-composer-pod .cc-composer-bar:is(.is-running-draft-bar, .is-editing-queue-bar, .is-dictating-bar):is(.is-compact, .is-touch) {
+.cc-composer-deck .cc-composer-bar:is(.is-running-draft-bar, .is-editing-queue-bar, .is-dictating-bar):is(.is-compact, .is-touch) {
   flex-wrap: wrap;
 }
-.cc-composer-pod .cc-composer-bar:is(.is-running-draft-bar, .is-editing-queue-bar, .is-dictating-bar):is(.is-compact, .is-touch) .cc-composer-left {
-  flex: 1 0 100%;
+.cc-composer-deck .cc-composer-bar:is(.is-running-draft-bar, .is-editing-queue-bar, .is-dictating-bar):is(.is-compact, .is-touch) .cc-composer-left {
+  flex: 1 1 auto;
 }
-.cc-composer-pod .cc-composer-bar:is(.is-running-draft-bar, .is-editing-queue-bar, .is-dictating-bar):is(.is-compact, .is-touch) .cc-composer-right {
+.cc-composer-deck .cc-composer-bar:is(.is-running-draft-bar, .is-editing-queue-bar, .is-dictating-bar):is(.is-compact, .is-touch) .cc-composer-right {
   margin-inline-start: auto;
   flex-wrap: wrap;
   max-width: 100%;
@@ -202,11 +219,11 @@
   padding-inline: 10px;
 }
 
-.cc-composer-pod .cc-composer-bar.is-running-draft-bar .v5-composer-labeled-cta {
+.cc-composer-deck .cc-composer-bar.is-running-draft-bar .v5-composer-labeled-cta {
   box-shadow: none;
   font-weight: 650;
 }
-.cc-composer-pod .cc-composer-bar.is-running-draft-bar .v5-composer-labeled-cta.soft:not(:disabled) {
+.cc-composer-deck .cc-composer-bar.is-running-draft-bar .v5-composer-labeled-cta.soft:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 8%, var(--entry-paper));
   color: color-mix(in srgb, var(--accent) 68%, var(--ink));
   border-color: transparent;
@@ -216,12 +233,15 @@
 }
 
 @media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
-  .cc-ide-composer .cc-composer-pod {
+  .cc-composer-deck {
     --control-height: 44px;
-    border-radius: 16px;
+    padding: 5px 4px;
+    gap: 4px;
+    border-radius: 13px;
   }
-  :root[data-theme] .cc-ide-composer:not(.drag-over) .cc-composer-pod:not(.is-shell-mode, .is-editing-queue, .is-question-collapsed) {
-    padding: 9px 5px 4px !important;
+  :root[data-theme] .cc-ide-composer:not(.drag-over) .cc-composer-deck > .cc-composer-pod:not(.is-shell-mode, .is-editing-queue) {
+    padding: 8px 10px !important;
+    border-radius: 12px !important;
   }
   .cc-ide-composer .cc-composer-pod .cc-composer-input:not(.compact) {
     min-height: 67px;
@@ -229,18 +249,18 @@
     font-size: 16px;
     line-height: 24px;
   }
-  .cc-composer-pod .cc-composer-bar.is-touch { gap: 0 !important; }
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-left,
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-tools-group,
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-exec-group,
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-right { gap: 0; overflow: visible; }
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-exec-group { flex: 1 1 auto; }
-  .cc-composer-pod .cc-composer-bar.is-touch .v3-model-picker-wrap {
+  .cc-composer-deck .cc-composer-bar.is-touch { gap: 0 !important; }
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-composer-left,
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-composer-tools-group,
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-composer-exec-group,
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-composer-right { gap: 0; overflow: visible; }
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-composer-exec-group { flex: 1 1 auto; }
+  .cc-composer-deck .cc-composer-bar.is-touch .v3-model-picker-wrap {
     min-width: 44px;
     flex: 1 1 80px;
     overflow: visible;
   }
-  .cc-composer-pod .cc-composer-bar.is-touch .v3-model-picker-trigger {
+  .cc-composer-deck .cc-composer-bar.is-touch .v3-model-picker-trigger {
     width: 100%;
     min-width: 44px !important;
     max-width: 248px;
@@ -250,27 +270,27 @@
     padding-inline: 3px !important;
     font-size: 13px;
   }
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-local-perm-trigger {
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-local-perm-trigger {
     min-width: 44px;
     padding-inline: 3px;
     gap: 3px;
     min-height: 44px !important;
   }
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-local-perm-trigger-chev { display: none; }
-  .cc-composer-pod .cc-composer-bar.is-touch :is(.cc-mini-btn, .v5-composer-icon-cta, .v3-ctx-ring-btn) {
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-local-perm-trigger-chev { display: none; }
+  .cc-composer-deck .cc-composer-bar.is-touch :is(.cc-mini-btn, .v5-composer-icon-cta, .v3-ctx-ring-btn) {
     min-height: 44px !important;
     min-width: 44px;
   }
-  .cc-composer-pod .cc-composer-bar.is-touch .v5-composer-icon-cta.round { width: 44px; height: 44px; }
+  .cc-composer-deck .cc-composer-bar.is-touch .v5-composer-icon-cta.round { width: 44px; height: 44px; }
   .cc-composer-input.compact { font-size: 16px; }
 }
 @media (max-width: 359px) {
-  .cc-composer-pod .cc-composer-bar.is-touch .v3-model-picker-trigger :is(.v3-model-trigger-mark, .v3-model-trigger-caret) { display: none; }
+  .cc-composer-deck .cc-composer-bar.is-touch .v3-model-picker-trigger :is(.v3-model-trigger-mark, .v3-model-trigger-caret) { display: none; }
 }
 
 /* Reserve the narrowest width for the model name and permission label. */
 .cc-composer-bar.is-touch.is-narrow .v3-model-picker-trigger .v5-signal-bars { display: none; }
-.cc-composer-pod .cc-composer-bar.is-touch.is-mini .cc-composer-exec-group .cc-local-perm-trigger {
+.cc-composer-deck .cc-composer-bar.is-touch.is-mini .cc-composer-exec-group .cc-local-perm-trigger {
   max-width: 44px;
   justify-content: center;
   width: 44px;
@@ -279,7 +299,7 @@
   gap: 2px;
   font-size: 12px;
 }
-.cc-composer-pod .cc-composer-bar.is-touch.is-mini .v3-model-picker-trigger .v3-model-trigger-text {
+.cc-composer-deck .cc-composer-bar.is-touch.is-mini .v3-model-picker-trigger .v3-model-trigger-text {
   font-size: 12px;
   letter-spacing: -.02em;
 }
@@ -287,7 +307,7 @@
   display: none;
 }
 
-.cc-composer-pod .cc-composer-bar .v5-composer-icon-cta.danger {
+.cc-composer-deck .cc-composer-bar .v5-composer-icon-cta.danger {
   width: 34px;
   height: 34px;
   min-width: 34px;
@@ -297,7 +317,7 @@
   border: 0;
   border-radius: 50%;
 }
-.cc-composer-pod .cc-composer-bar .v5-composer-icon-cta.danger.is-armed {
+.cc-composer-deck .cc-composer-bar .v5-composer-icon-cta.danger.is-armed {
   background: var(--red);
   color: var(--on-primary);
   border-radius: 10px;
@@ -306,15 +326,15 @@
   gap: 3px;
 }
 
-.cc-composer-pod .cc-composer-bar.is-touch .v5-composer-icon-cta.danger { min-width: 44px; min-height: 44px; }
-.cc-composer-pod .cc-composer-bar.is-touch .v5-composer-labeled-cta { min-height: 44px; }
-.cc-composer-pod .cc-composer-bar.is-running-draft-bar.is-touch .cc-composer-right {
-  width: 100%;
-  padding-top: 6px;
-  border-top: 1px solid var(--entry-line);
+.cc-composer-deck .cc-composer-bar.is-touch .v5-composer-icon-cta.danger { min-width: 44px; min-height: 44px; }
+.cc-composer-deck .cc-composer-bar.is-touch .v5-composer-labeled-cta { min-height: 44px; }
+.cc-composer-deck .cc-composer-bar.is-running-draft-bar.is-touch .cc-composer-right {
+  width: auto;
+  padding-top: 0;
+  border-top: 0;
   gap: 5px;
 }
-.cc-composer-pod .cc-composer-bar.is-touch .cc-composer-right > .v5-composer-labeled-cta { font-size: 14px; }
+.cc-composer-deck .cc-composer-bar.is-touch .cc-composer-right > .v5-composer-labeled-cta { font-size: 14px; }
 .cc-composer-bar.is-running-draft-bar.is-touch .cc-composer-right .cc-run-label {
   color: color-mix(in srgb, var(--accent) 65%, var(--ink));
   font: 650 12px/20px var(--font-sans);
@@ -326,16 +346,16 @@
 .cc-composer-bar.is-touch .cc-local-perm-trigger > svg:first-child { width: 14px; }
 .cc-composer-bar .cc-composer-tools-group .cc-mini-btn > svg { width: 16px; height: 16px; }
 .cc-composer-bar .v3-model-picker-trigger:is(.is-multi, .v3-select-pending) { font-weight: 600; }
-.cc-composer-pod .cc-composer-bar.is-touch .v3-model-picker-trigger { border: 0; }
-.cc-composer-pod .cc-composer-bar.is-touch.is-mini .v3-model-picker-trigger {
+.cc-composer-deck .cc-composer-bar.is-touch .v3-model-picker-trigger { border: 0; }
+.cc-composer-deck .cc-composer-bar.is-touch.is-mini .v3-model-picker-trigger {
   padding: 0 !important;
   gap: 0;
 }
-.cc-composer-pod .cc-composer-bar.is-touch.is-compact .cc-composer-left { min-width: 0; }
-.cc-composer-pod .cc-composer-bar.is-touch:not(.is-narrow) .v3-model-picker-wrap { flex: 0 1 auto; }
-.cc-composer-pod .cc-composer-bar.is-touch .v3-ctx-ring-btn { padding: 0 3px; min-height: 44px; }
-.cc-composer-pod .cc-composer-bar.is-touch .cc-composer-tools-trigger .cc-icon { width: 19px; height: 19px; }
-.cc-composer-pod .cc-composer-bar.is-touch .v5-composer-icon-cta.primary.round:not(.is-busy) {
+.cc-composer-deck .cc-composer-bar.is-touch.is-compact .cc-composer-left { min-width: 0; }
+.cc-composer-deck .cc-composer-bar.is-touch:not(.is-narrow) .v3-model-picker-wrap { flex: 0 1 auto; }
+.cc-composer-deck .cc-composer-bar.is-touch .v3-ctx-ring-btn { padding: 0 3px; min-height: 44px; }
+.cc-composer-deck .cc-composer-bar.is-touch .cc-composer-tools-trigger .cc-icon { width: 19px; height: 19px; }
+.cc-composer-deck .cc-composer-bar.is-touch .v5-composer-icon-cta.primary.round:not(.is-busy) {
   background: var(--primary);
   color: var(--on-primary);
   border: 3px solid var(--entry-paper);
@@ -343,43 +363,43 @@
   min-width: 44px;
   height: 44px;
 }
-.cc-composer-pod .cc-composer-bar .v5-composer-icon-cta.primary.round.is-empty:not(.is-busy) {
+.cc-composer-deck .cc-composer-bar .v5-composer-icon-cta.primary.round.is-empty:not(.is-busy) {
   color: var(--entry-paper);
   background: color-mix(in srgb, var(--ink) 36%, var(--entry-paper));
   opacity: 1;
 }
-.cc-composer-pod .cc-composer-bar.is-touch .cc-local-perm-trigger { max-width: 104px; white-space: nowrap; }
-.cc-composer-pod .cc-composer-bar.is-touch .cc-local-perm-trigger:is(.tone-turbo, .tone-verified) {
+.cc-composer-deck .cc-composer-bar.is-touch .cc-local-perm-trigger { max-width: 104px; white-space: nowrap; }
+.cc-composer-deck .cc-composer-bar.is-touch .cc-local-perm-trigger:is(.tone-turbo, .tone-verified) {
   min-width: 52px;
 }
-.cc-composer-pod .cc-composer-bar.is-touch.is-mini .cc-local-perm-trigger:is(.tone-turbo, .tone-verified) {
+.cc-composer-deck .cc-composer-bar.is-touch.is-mini .cc-local-perm-trigger:is(.tone-turbo, .tone-verified) {
   min-width: 44px;
 }
 
-.cc-composer-pod .cc-composer-bar.is-touch.is-mini .cc-local-perm-trigger > svg:first-child {
+.cc-composer-deck .cc-composer-bar.is-touch.is-mini .cc-local-perm-trigger > svg:first-child {
   max-width: 13px;
   width: 13px;
 }
 
-.cc-composer-pod .cc-composer-bar.is-touch.is-mini .cc-composer-exec-group .v3-model-picker-trigger {
+.cc-composer-deck .cc-composer-bar.is-touch.is-mini .cc-composer-exec-group .v3-model-picker-trigger {
   font-size: 12px;
   letter-spacing: -.012em;
 }
 
-.cc-composer-pod .cc-composer-bar.is-touch .cc-composer-tools-trigger { padding: 0 !important; }
+.cc-composer-deck .cc-composer-bar.is-touch .cc-composer-tools-trigger { padding: 0 !important; }
 
-.cc-composer-pod .cc-composer-bar.is-compact .v3-model-trigger-text { font-weight: 480; }
-.cc-composer-pod .cc-composer-bar.is-touch .cc-composer-sep { display: none; }
-.cc-composer-pod .cc-composer-bar.is-touch .cc-local-perm-trigger:is(.tone-turbo, .tone-verified):not(.active) {
+.cc-composer-deck .cc-composer-bar.is-compact .v3-model-trigger-text { font-weight: 480; }
+.cc-composer-deck .cc-composer-bar.is-touch .cc-composer-sep { display: none; }
+.cc-composer-deck .cc-composer-bar.is-touch .cc-local-perm-trigger:is(.tone-turbo, .tone-verified):not(.active) {
   color: color-mix(in srgb, var(--accent) 78%, var(--ink));
 }
-.cc-composer-pod .cc-composer-bar .cc-composer-right .v3-ctx-ring-btn {
+.cc-composer-deck .cc-composer-bar .cc-composer-right .v3-ctx-ring-btn {
   background: none;
   letter-spacing: normal;
 }
 @media (max-width: 860px) {
-  .cc-composer-pod .cc-composer-bar.is-touch .v5-composer-icon-cta { border-radius: 11px; }
-  .cc-composer-pod .cc-composer-bar.is-touch .cc-composer-right .v5-composer-icon-cta.round {
+  .cc-composer-deck .cc-composer-bar.is-touch .v5-composer-icon-cta { border-radius: 11px; }
+  .cc-composer-deck .cc-composer-bar.is-touch .cc-composer-right .v5-composer-icon-cta.round {
     border-radius: 50%;
   }
 }
@@ -907,14 +927,45 @@
   overflow-wrap: anywhere;
 }
 
-/* B composer: execution parameters, writing area, then writing and delivery actions. */
-.cc-composer-pod > .cc-composer-bar.cc-composer-parameters {
-  padding: 3px 6px;
-  background: var(--entry-control);
-  border-bottom: 1px solid var(--entry-line);
-  border-radius: 10px 10px 0 0;
+/* Keep configuration and delivery outside the writing border. */
+.cc-composer-deck > .cc-composer-bar.cc-composer-parameters {
+  padding-inline: 2px;
+  background: transparent;
+  border: 0;
 }
-.cc-composer-pod > .cc-composer-parameters .cc-composer-exec-group {
+.cc-composer-deck > .cc-composer-parameters .v3-model-picker-trigger {
+  background: var(--entry-control);
+}
+.cc-composer-context {
+  flex: none;
+  display: flex;
+  align-items: center;
+}
+.cc-composer-context .v3-ctx-ring-btn {
+  min-height: 44px;
+  min-width: 44px;
+}
+.cc-composer-capability {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: end;
+  align-self: flex-end;
+  color: var(--dim);
+  font: 450 12px/18px var(--font-sans);
+  white-space: nowrap;
+}
+.cc-composer-capability::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+}
+.cc-composer-right > .cc-composer-capability { align-self: center; }
+
+.cc-composer-deck > .cc-composer-parameters .cc-composer-exec-group {
   width: 100%;
   min-width: 0;
   max-width: none;
@@ -932,11 +983,11 @@
   padding-inline-start: 6px;
   color: var(--entry-quiet);
 }
-.cc-composer-pod > .cc-composer-parameters .cc-local-perm-trigger {
+.cc-composer-deck > .cc-composer-parameters .cc-local-perm-trigger {
   margin-inline-start: 4px;
-  border-inline-start: 1px solid var(--entry-line);
+  border-inline-start: 0;
 }
-.cc-composer-pod .cc-composer-bar .v5-composer-labeled-cta.is-empty {
+.cc-composer-deck .cc-composer-bar .v5-composer-labeled-cta.is-empty {
   color: var(--entry-quiet);
   background: var(--entry-control);
   border-color: var(--entry-line);
@@ -944,20 +995,20 @@
   opacity: 1;
 }
 @media (max-width: 767px) {
-  .cc-composer-pod > .cc-composer-bar.cc-composer-parameters {
+  .cc-composer-deck > .cc-composer-bar.cc-composer-parameters {
     padding: 0 2px;
   }
-  .cc-composer-pod > .cc-composer-parameters .v3-model-picker-trigger .cc-model-effort-indicator .v5-signal-bars {
+  .cc-composer-deck > .cc-composer-parameters .v3-model-picker-trigger .cc-model-effort-indicator .v5-signal-bars {
     display: inline-block;
   }
-  .cc-composer-pod > .cc-composer-parameters .cc-local-perm-trigger {
+  .cc-composer-deck > .cc-composer-parameters .cc-local-perm-trigger {
     min-width: 44px;
   }
-  .cc-composer-pod > .cc-composer-bar.is-touch .cc-composer-tools-trigger {
+  .cc-composer-deck > .cc-composer-bar.is-touch .cc-composer-tools-trigger {
     padding-inline: 6px !important;
   }
 }
-.cc-composer-pod > .cc-composer-parameters:not(.is-touch) .v3-model-picker-trigger {
+.cc-composer-deck > .cc-composer-parameters:not(.is-touch) .v3-model-picker-trigger {
   max-width: min(34vw, 320px);
 }
 .cc-composer-parameters.is-touch .cc-model-effort-indicator {
@@ -1038,9 +1089,10 @@
   .cc-composer-queue-receipt .cc-mini-btn { min-height: 44px; }
 }
 
+.cc-ide-composer .cc-composer-hint-strip { max-width: var(--composer-width); }
 .cc-ide-composer .v3-queue-tray {
   width: 100%;
-  max-width: 752px;
+  max-width: var(--composer-width);
   margin-inline: auto;
 }
 .v3-queue-collapse-badge {
@@ -1068,11 +1120,11 @@
   font-size: var(--fs-xs, 12px);
   white-space: nowrap;
 }
-.cc-composer-pod .cc-composer-bar .cc-edit-reference {
+.cc-composer-deck .cc-composer-bar .cc-edit-reference {
   gap: 8px;
   overflow: visible;
 }
-.cc-composer-pod .cc-composer-bar.is-editing-queue-bar .cc-composer-left {
+.cc-composer-deck .cc-composer-bar.is-editing-queue-bar .cc-composer-left {
   margin-inline-start: 0;
   padding-inline-start: 5px;
 }
@@ -1093,4 +1145,36 @@
     margin-inline-start: 0;
     padding-inline-start: 0;
   }
+}
+
+
+.cc-center-pane .v3-timeline-scroll.is-following {
+  padding-bottom: 12px !important;
+}
+.cc-center-pane .v3-timeline-scroll.is-following .v3-timeline-inner {
+  padding-bottom: 16px !important;
+}
+.cc-composer-deck .cc-composer-queue-receipt,
+.cc-composer-deck .v3-composer-queue-edit-bar {
+  margin: 0;
+  padding: 3px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--dim);
+}
+.cc-composer-deck .cc-queue-recovery strong { color: var(--ink); }
+
+@media (max-width: 860px), (pointer: coarse) and (max-height: 560px) {
+  .cc-composer-deck .cc-composer-parameters.is-touch .v3-model-picker-trigger .v3-model-trigger-caret {
+    display: inline-flex;
+  }
+  .cc-composer-deck .cc-composer-parameters.is-touch .cc-model-effort-indicator {
+    padding-inline: 3px 0;
+  }
+  .cc-composer-deck .cc-composer-actions.is-touch .cc-add-attachment { margin-inline-end: 0; }
+  .cc-composer-deck .cc-composer-actions.is-touch .cc-add-attachment::after { display: none; }
+  .cc-composer-deck .cc-composer-actions.is-touch .cc-edit-reference { min-width: 44px !important; }
+  .cc-composer-deck .cc-composer-actions.is-touch .cc-composer-tools-trigger > span,
+  .cc-composer-deck .cc-composer-actions.is-touch .cc-edit-reference > span { display: none; }
+  .cc-composer-deck > .cc-composer-capability { padding-inline-end: 2px; }
 }

@@ -3968,7 +3968,7 @@ export function ConversationTimeline({
         loadingEarlier={showHistoryLoader}
       />
 
-      <div ref={scrollRef} className={`v3-timeline-scroll ${effectiveViewMode === 'zen' ? 'zen' : ''}`}>
+      <div ref={scrollRef} className={`v3-timeline-scroll${effectiveViewMode === 'zen' ? ' zen' : ''}${isFollowing ? ' is-following' : ''}`}>
         <div ref={innerRef} className="v3-timeline-inner">
           {!loading &&
             (showHistoryLoader ? (

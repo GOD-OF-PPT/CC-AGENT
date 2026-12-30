@@ -557,8 +557,11 @@ describe('V6 Information Hierarchy & Reachability Overhaul (Sidebar, Settings 4-
     expect(textarea.placeholder).not.toContain('Esc×2');
 
     const pod = textarea.closest('.cc-composer-pod')!;
-    const parameters = pod.querySelector(':scope > .cc-composer-parameters');
-    const tools = pod.querySelector('.cc-composer-tools-group');
+    const deck = pod.closest('.cc-composer-deck');
+    expect(deck).not.toBeNull();
+    const parameters = deck!.querySelector(':scope > .cc-composer-parameters');
+    const tools = deck!.querySelector(':scope > .cc-composer-actions .cc-composer-tools-group');
+    expect(pod.querySelector('.cc-composer-bar')).toBeNull();
     expect(parameters).not.toBeNull();
     expect(tools).not.toBeNull();
     expect(parameters!.querySelector('.cc-composer-exec-group')).not.toBeNull();

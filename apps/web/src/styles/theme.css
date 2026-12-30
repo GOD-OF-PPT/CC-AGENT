@@ -8801,7 +8801,7 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   color: var(--quiet);
   white-space: nowrap;
 }
-.cc-composer-pod .v3-model-cross-hits .cc-mini-btn,
+.cc-composer-deck .v3-model-cross-hits .cc-mini-btn,
 .v3-model-cross-hits .cc-mini-btn {
   border: 1px solid var(--line);
   background: var(--surface);
@@ -8810,14 +8810,14 @@ body.v3-mobile-dock-open .v3-host-notify-stack {
   padding: 0 9px;
 }
 @media (hover: hover) {
-  .cc-composer-pod .v3-model-cross-hits .cc-mini-btn:hover,
+  .cc-composer-deck .v3-model-cross-hits .cc-mini-btn:hover,
   .v3-model-cross-hits .cc-mini-btn:hover {
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent);
   }
 }
-.cc-composer-pod .v3-model-empty .cc-mini-btn,
+.cc-composer-deck .v3-model-empty .cc-mini-btn,
 .v3-model-empty .cc-mini-btn {
   border: 1px solid var(--line);
   background: var(--raised);
@@ -12857,14 +12857,14 @@ body,
   color: var(--quiet);
 }
 
-.cc-composer-pod .cc-composer-bar {
+.cc-composer-deck .cc-composer-bar {
   margin-top: 2px;
   padding-top: 2px;
 }
 
 /* Custom SVG chevron on native <select> — zero browser black triangles */
 select.cc-inline-select,
-.cc-composer-pod .cc-composer-bar select.cc-inline-select,
+.cc-composer-deck .cc-composer-bar select.cc-inline-select,
 .cc-composer-bar.is-compact select.cc-inline-select {
   appearance: none !important;
   -webkit-appearance: none !important;
@@ -12876,10 +12876,10 @@ select.cc-inline-select,
   background-size: 11px;
 }
 
-.cc-composer-pod .cc-mini-btn,
-.cc-composer-pod .v3-model-picker-trigger,
-.cc-composer-pod select.cc-inline-select,
-.cc-composer-pod .v3-branch-trigger {
+.cc-composer-deck .cc-mini-btn,
+.cc-composer-deck .v3-model-picker-trigger,
+.cc-composer-deck select.cc-inline-select,
+.cc-composer-deck .v3-branch-trigger {
   border-color: transparent;
   background-color: transparent;
   color: var(--dim);
@@ -12887,7 +12887,7 @@ select.cc-inline-select,
   box-shadow: none;
 }
 
-.cc-composer-pod .v3-model-picker-trigger {
+.cc-composer-deck .v3-model-picker-trigger {
   color: var(--ink);
   font-weight: 550;
   background-image: none;
@@ -12895,18 +12895,18 @@ select.cc-inline-select,
 }
 
 @media (hover: hover) {
-  .cc-composer-pod .cc-mini-btn:hover,
-  .cc-composer-pod .v3-model-picker-trigger:hover,
-  .cc-composer-pod select.cc-inline-select:hover,
-  .cc-composer-pod .v3-branch-trigger:hover {
+  .cc-composer-deck .cc-mini-btn:hover,
+  .cc-composer-deck .v3-model-picker-trigger:hover,
+  .cc-composer-deck select.cc-inline-select:hover,
+  .cc-composer-deck .v3-branch-trigger:hover {
     background-color: var(--hover);
     border-color: transparent;
     color: var(--ink);
   }
 }
 
-.cc-composer-pod .cc-mini-btn.active,
-.cc-composer-pod .v3-plan-mode-btn.active {
+.cc-composer-deck .cc-mini-btn.active,
+.cc-composer-deck .v3-plan-mode-btn.active {
   background-color: var(--accent-soft);
   color: var(--accent);
 }
@@ -13189,7 +13189,7 @@ select.cc-input {
   outline-offset: 1px;
 }
 
-.cc-composer-pod .cc-studio-select.is-inline {
+.cc-composer-deck .cc-studio-select.is-inline {
   border-color: transparent;
   background: transparent;
   color: var(--dim);
@@ -13199,14 +13199,14 @@ select.cc-input {
   max-width: 144px;
 }
 
-.cc-composer-pod .cc-studio-select.is-inline.is-open {
+.cc-composer-deck .cc-studio-select.is-inline.is-open {
   background: var(--hover);
   border-color: transparent;
   color: var(--ink);
 }
 
 @media (hover: hover) {
-  .cc-composer-pod .cc-studio-select.is-inline:hover:not(:disabled) {
+  .cc-composer-deck .cc-studio-select.is-inline:hover:not(:disabled) {
     background: var(--hover);
     border-color: transparent;
     color: var(--ink);
@@ -14825,7 +14825,7 @@ article.cc-kanban-card button:focus-visible {
   box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-pod);
 }
 
-.cc-composer-pod .cc-composer-bar {
+.cc-composer-deck .cc-composer-bar {
   border-top: 1px solid var(--hair);
   padding-top: 6px;
   margin-top: 4px;
@@ -16139,15 +16139,15 @@ article.cc-kanban-card button:focus-visible {
   box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-pod);
 }
 
-[data-theme-preset='monochrome'] .cc-composer-pod .cc-mini-btn,
-[data-theme-preset='monochrome'] .cc-composer-pod .v3-model-picker-trigger,
-[data-theme-preset='monochrome'] .cc-composer-pod select.cc-inline-select,
-[data-theme-preset='monochrome'] .cc-composer-pod .v3-branch-trigger {
+[data-theme-preset='monochrome'] .cc-composer-deck .cc-mini-btn,
+[data-theme-preset='monochrome'] .cc-composer-deck .v3-model-picker-trigger,
+[data-theme-preset='monochrome'] .cc-composer-deck select.cc-inline-select,
+[data-theme-preset='monochrome'] .cc-composer-deck .v3-branch-trigger {
   border-radius: 4px;
 }
 
-[data-theme-preset='monochrome'] .cc-composer-pod .cc-mini-btn.active,
-[data-theme-preset='monochrome'] .cc-composer-pod .v3-plan-mode-btn.active {
+[data-theme-preset='monochrome'] .cc-composer-deck .cc-mini-btn.active,
+[data-theme-preset='monochrome'] .cc-composer-deck .v3-plan-mode-btn.active {
   background: var(--primary);
   color: var(--on-primary);
 }
@@ -17407,7 +17407,7 @@ article.cc-kanban-card button:focus-visible {
 [data-theme-preset='monochrome'] .v5-h-icon-chip {
   border-radius: 5px !important;
 }
-[data-theme-preset='monochrome'] .cc-composer-pod .v5-icon-pill-btn.active {
+[data-theme-preset='monochrome'] .cc-composer-deck .v5-icon-pill-btn.active {
   background: var(--primary) !important;
   border-color: var(--primary) !important;
   color: var(--on-primary) !important;
@@ -18055,8 +18055,8 @@ article.cc-kanban-card button:focus-visible {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-pod:has(.v3-stash-popover, .v3-overflow-popover, .is-fixed-clamped),
-.cc-composer-pod:has(.is-fixed-clamped) {
+:root[data-theme='light']:not([data-theme-preset='monochrome']) .cc-composer-deck:has(.v3-stash-popover, .v3-overflow-popover, .is-fixed-clamped),
+.cc-composer-deck:has(.is-fixed-clamped) {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -21206,7 +21206,7 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
   .v4-quota-panel,
   .v3-pending-approval-text-btn,
   .v3-model-picker-trigger,
-  .cc-composer-pod .v3-model-picker-trigger,
+  .cc-composer-deck .v3-model-picker-trigger,
   select.cc-inline-select,
   select.cc-input {
     min-height: 44px !important;
@@ -21365,7 +21365,7 @@ html[data-kb-open='1'] .v3-model-popover.is-mobile-sheet .v3-model-list {
     min-height: 44px !important;
   }
 
-  .cc-composer-pod .v3-model-picker-trigger {
+  .cc-composer-deck .v3-model-picker-trigger {
     height: 44px !important;
     min-height: 44px !important;
   }
@@ -24387,7 +24387,7 @@ textarea.cc-input {
 .cc-composer-pod {
   position: relative;
 }
-.cc-composer-pod.is-question-collapsed {
+.cc-composer-deck.is-question-collapsed {
   display: none !important;
 }
 .v3-model-picker-trigger {
@@ -28742,7 +28742,7 @@ html[data-kb-open='1'] .cc-diff-footer-bar {
   white-space: nowrap;
 }
 
-.cc-composer-pod .v3-composer-queue-edit-bar .cc-mini-btn {
+.cc-composer-deck .v3-composer-queue-edit-bar .cc-mini-btn {
   height: 22px;
   padding: 0 7px;
   font-size: 11px;
@@ -28752,16 +28752,16 @@ html[data-kb-open='1'] .cc-diff-footer-bar {
 }
 
 @media (hover: hover) {
-  .cc-composer-pod .v3-composer-queue-edit-bar .cc-mini-btn:hover:not(:disabled) {
+  .cc-composer-deck .v3-composer-queue-edit-bar .cc-mini-btn:hover:not(:disabled) {
     background: var(--surface);
     color: var(--ink);
   }
 }
 
 /* Composer / QueueTray / GoalHudPanel / Stash / QuickPicker keyboard focus-visible outlines */
-.cc-composer-pod .cc-mini-btn:focus-visible,
-.cc-composer-pod .v3-model-picker-trigger:focus-visible,
-.cc-composer-pod .v3-branch-trigger:focus-visible,
+.cc-composer-deck .cc-mini-btn:focus-visible,
+.cc-composer-deck .v3-model-picker-trigger:focus-visible,
+.cc-composer-deck .v3-branch-trigger:focus-visible,
 .v5-composer-icon-cta:focus-visible,
 .cc-composer-feedback-close:focus-visible,
 .cc-composer-hint-triggers button:focus-visible,
@@ -28843,7 +28843,7 @@ html[data-kb-open='1'] .cc-diff-footer-bar {
 
   .v3-queue-head-toggle,
   .v3-queue-text.is-expandable,
-  .cc-composer-pod .v3-composer-queue-edit-bar .cc-mini-btn {
+  .cc-composer-deck .v3-composer-queue-edit-bar .cc-mini-btn {
     min-width: 44px;
     min-height: 44px;
   }

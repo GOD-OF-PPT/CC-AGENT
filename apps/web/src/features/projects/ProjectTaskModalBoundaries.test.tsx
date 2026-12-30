@@ -1244,6 +1244,12 @@ describe('NewTaskModal — Submit Guards, Team Mode, Error Recovery & Touch Boun
     expect(cliAlert?.getAttribute('role')).toBe('alert');
 
     const promptInput = container.querySelector<HTMLTextAreaElement>('.cc-nt-prompt-input')!;
+    const writing = promptInput.closest('.cc-composer-pod')!;
+    const deck = writing.closest('.cc-composer-deck')!;
+    expect(deck.querySelector(':scope > .cc-composer-parameters')).toBeTruthy();
+    expect(deck.querySelector(':scope > .cc-composer-actions [aria-label="发送首条消息"]')).toBeTruthy();
+    expect(writing.querySelector('.cc-composer-bar')).toBeNull();
+
     const form = container.querySelector<HTMLFormElement>('form.cc-nt-modal-form')!;
     act(() => {
       dispatchKeyDown(promptInput, 'Enter', { metaKey: true });

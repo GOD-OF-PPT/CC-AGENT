@@ -871,104 +871,105 @@ export function NewTaskModal({
             </div>
 
             <div className="cc-ide-composer cc-nt-composer">
-              <div className="cc-composer-pod">
-                <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
-                    <div className="cc-composer-exec-group">
-                      {showModelPanel && (
-                        <ModelPicker
-                          open={modelPickerOpen}
-                          onOpenChange={setModelPickerOpen}
-                          composerMode="new"
-                          activeHost={selectedHost}
-                          modelCatalogs={modelCatalogs}
-                          modelChannels={modelChannels}
-                          quotas={quotas}
-                          modelsRefreshing={modelsRefreshing}
-                          onRefreshModels={onRefreshModels}
-                          onProbeChannelModels={onProbeChannelModels}
-                          effectiveHarness={harness}
-                          effectiveChannelId={channelId}
-                          effectiveModel={model}
-                          effectiveEffort={effort}
-                          disableMultiSelect
-                          withinModal
-                          pendingCrossHarness={false}
-                          onSelectModel={handleSelectModel}
-                          onChangeEffort={setEffort}
-                        />
-                      )}
-                      {sourceMode === 'manual' && (
-                        <LocalPermissionPicker
-                          value={effectivePermissionLevel}
-                          supportedModes={CREATION_PERMISSIONS}
-                          defaultSettingLevel={permissionDefault.level}
-                          defaultSettingSource={permissionDefault.source === 'project' ? 'project' : 'settings'}
-                          userGlobalDefault={resolveEffectivePermissionDefault({ userDefault: user?.preferences?.defaultPermissionLevel }).level}
-                          compact={isMobileTouch}
-                          withinModal
-                          disabled={dispatchMode === 'team'}
-                          disabledReason={
-                            dispatchMode === 'team'
-                              ? '团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。'
-                              : undefined
-                          }
-                          onChange={(next) => {
-                            permTouchedRef.current = true;
-                            setPermissionLevel(next);
-                          }}
-                        />
-                      )}
-                    </div>
-                </div>
-                {sourceMode === 'manual' && (
-                  <textarea
-                    ref={promptRef}
-                    className="cc-composer-input cc-nt-prompt-input"
-                    aria-label="任务目标或初始消息（选填）"
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && !submitInFlightRef.current && !effectiveMissingCli) {
-                        e.preventDefault();
-                        formRef.current?.requestSubmit();
-                      }
-                    }}
-                    placeholder="描述你想做的事…"
-                    aria-describedby="cc-nt-composer-help"
-                  />
-                )}
-                <div className={`cc-composer-bar${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
-                  <div className="cc-composer-left">
-                    {sourceMode === 'manual' && (
-                      <button
-                        type="button"
-                        className={`cc-mini-btn v5-icon-pill-btn${listening ? ' is-recording' : ''}`}
-                        aria-label={listening ? '停止听写' : '语音听写'}
-                        aria-pressed={listening}
-                        onClick={triggerVoiceInput}
-                      >
-                        <MicIcon size={16} />
-                      </button>
-                    )}
-
+              {(showModelPanel || sourceMode === 'manual') && (
+                <div className="cc-composer-deck">
+                  <div className={`cc-composer-bar cc-composer-parameters${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
+                      <div className="cc-composer-exec-group">
+                        {showModelPanel && (
+                          <ModelPicker
+                            open={modelPickerOpen}
+                            onOpenChange={setModelPickerOpen}
+                            composerMode="new"
+                            activeHost={selectedHost}
+                            modelCatalogs={modelCatalogs}
+                            modelChannels={modelChannels}
+                            quotas={quotas}
+                            modelsRefreshing={modelsRefreshing}
+                            onRefreshModels={onRefreshModels}
+                            onProbeChannelModels={onProbeChannelModels}
+                            effectiveHarness={harness}
+                            effectiveChannelId={channelId}
+                            effectiveModel={model}
+                            effectiveEffort={effort}
+                            disableMultiSelect
+                            withinModal
+                            pendingCrossHarness={false}
+                            onSelectModel={handleSelectModel}
+                            onChangeEffort={setEffort}
+                          />
+                        )}
+                        {sourceMode === 'manual' && (
+                          <LocalPermissionPicker
+                            value={effectivePermissionLevel}
+                            supportedModes={CREATION_PERMISSIONS}
+                            defaultSettingLevel={permissionDefault.level}
+                            defaultSettingSource={permissionDefault.source === 'project' ? 'project' : 'settings'}
+                            userGlobalDefault={resolveEffectivePermissionDefault({ userDefault: user?.preferences?.defaultPermissionLevel }).level}
+                            compact={isMobileTouch}
+                            withinModal
+                            disabled={dispatchMode === 'team'}
+                            disabledReason={
+                              dispatchMode === 'team'
+                                ? '团队模式权限由所选模板的编排者角色绑定决定，单任务表单不会覆盖。'
+                                : undefined
+                            }
+                            onChange={(next) => {
+                              permTouchedRef.current = true;
+                              setPermissionLevel(next);
+                            }}
+                          />
+                        )}
+                      </div>
                   </div>
                   {sourceMode === 'manual' && (
-                    <div className="cc-composer-right">
-                      <button
-                        type="button"
-                        className={`v5-composer-icon-cta primary v5-composer-labeled-cta${description.trim() ? '' : ' is-empty'}`}
-                        aria-label="发送首条消息"
-                        disabled={!description.trim() || busy || !hostId || effectiveMissingCli || (dispatchMode === 'team' && isFreeChat)}
-                        onClick={() => formRef.current?.requestSubmit()}
-                      >
-                        <span>发送</span>
-                        <ArrowUpIcon size={16} />
-                      </button>
+                    <div className="cc-composer-pod">
+                      <textarea
+                        ref={promptRef}
+                        className="cc-composer-input cc-nt-prompt-input"
+                        aria-label="任务目标或初始消息（选填）"
+                        value={description}
+                        onChange={(e) => setDescription(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !busy && !submitInFlightRef.current && !effectiveMissingCli) {
+                            e.preventDefault();
+                            formRef.current?.requestSubmit();
+                          }
+                        }}
+                        placeholder="描述你想做的事…"
+                        aria-describedby="cc-nt-composer-help"
+                      />
+                    </div>
+                  )}
+                  {sourceMode === 'manual' && (
+                    <div className={`cc-composer-bar cc-composer-actions${isMobileTouch ? ' is-touch is-narrow' : ''}`}>
+                      <div className="cc-composer-left">
+                        <button
+                          type="button"
+                          className={`cc-mini-btn v5-icon-pill-btn${listening ? ' is-recording' : ''}`}
+                          aria-label={listening ? '停止听写' : '语音听写'}
+                          aria-pressed={listening}
+                          onClick={triggerVoiceInput}
+                        >
+                          <MicIcon size={16} />
+                        </button>
+                      </div>
+                      <div className="cc-composer-right">
+                        <button
+                          type="button"
+                          className={`v5-composer-icon-cta primary v5-composer-labeled-cta${description.trim() ? '' : ' is-empty'}`}
+                          aria-label="发送首条消息"
+                          disabled={!description.trim() || busy || !hostId || effectiveMissingCli || (dispatchMode === 'team' && isFreeChat)}
+                          onClick={() => formRef.current?.requestSubmit()}
+                        >
+                          <span>发送</span>
+                          <ArrowUpIcon size={16} />
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
-              </div>
+              )}
               {sourceMode === 'manual' && (
                 <div className="cc-composer-hint-strip" id="cc-nt-composer-help">
                   <span>留空可直接进入会话</span>
