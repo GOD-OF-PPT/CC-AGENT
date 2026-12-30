@@ -453,6 +453,9 @@ describe('Send button feedback & Archive session regressions', () => {
       emitUpdate: (payload: Partial<TaskItem> & { taskId?: string; planStatus?: string }) => getSocket().onmessage?.({
         data: JSON.stringify({ type: 'task.updated', payload: { taskId: firstTask.id, ...payload } }),
       }),
+      emitFrame: (type: string, payload: Record<string, unknown>) => getSocket().onmessage?.({
+        data: JSON.stringify({ type, payload }),
+      }),
     };
   }
 
@@ -1067,6 +1070,162 @@ describe('Send button feedback & Archive session regressions', () => {
     expect(feedback!.value).toBe('保留本地意见');
     expect(container.textContent).toContain('已读取服务端计划更新');
     expect(container.textContent).toContain('当前草稿已保留');
+    await act(async () => root.unmount());
+  });
+
+  it('clears text and image draft immediately when WS host.event confirms user message during slow send, suppressing "正在核对发送状态"', async () => {
+    vi.useFakeTimers();
+    try {
+      mockViewport(1280, false);
+      const task = { ...TASK_A, id: 't_ws_confirm', status: 'review' as const };
+      const key = `task:${task.id}`;
+      const promptText = '会话卡片会导致点击冲突，当我只想选中会话查看正文时会误触发操作按钮';
+      const imgAtt = {
+        id: 'img_conflict_1',
+        name: 'image.png',
+        mimeType: 'image/png',
+        size: 7980,
+        dataBase64: 'iVBORw0KGgo=',
+      };
+      saveThreadTextAndChips(key, promptText, []);
+      saveThreadAttachmentsImmediate(key, [imgAtt]);
+
+      let rejectSend!: (err: unknown) => void;
+      vi.spyOn(tasksApi, 'sendMessage').mockImplementation(
+        () =>
+          new Promise((_, reject) => {
+            rejectSend = reject;
+          }),
+      );
+
+      const { root, emitFrame, emitUpdate } = await mountWorkspace(task);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const input = () => container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')!;
+      expect(input().value).toBe(promptText);
+      expect(container.textContent).toContain('image.png');
+
+      await clickButton('button[aria-label="发送"]');
+
+      // Cloud immediately persists user message + transitions task to running while session.start is still slow
+      const nowIso = new Date().toISOString();
+      await act(async () => {
+        emitUpdate({ taskId: task.id, status: 'running' });
+        emitFrame('host.event', {
+          id: 'uev_confirmed_1',
+          seq: -Date.now(),
+          hostId: HOST.id,
+          sessionId: 'sess_1',
+          taskId: task.id,
+          eventType: 'message',
+          ts: nowIso,
+          payload: {
+            role: 'user',
+            text: promptText,
+            attachments: [
+              {
+                name: 'image.png',
+                mimeType: 'image/png',
+                dataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+              },
+            ],
+          },
+        });
+        await Promise.resolve();
+      });
+
+      // Draft text + image attachment must already be cleared cleanly
+      expect(input().value).toBe('');
+      expect(loadThreadTextAndChips(key).prompt).toBe('');
+      expect(await loadThreadAttachments(key)).toEqual([]);
+      expect(container.querySelector('.cc-att-remove')).toBeNull();
+
+      // Even after 6s (past the old 5s receiptTimer), NO "正在核对发送状态" or "查询队列" banner may appear
+      await act(async () => {
+        vi.advanceTimersByTime(6000);
+      });
+      expect(container.textContent).not.toContain('正在核对发送状态');
+      expect(container.textContent).not.toContain('草稿已保留');
+      expect(container.textContent).not.toContain('查询队列');
+
+      // Even if the slow HTTP request subsequently times out with 408, confirmed send stays clean & unblocked
+      await act(async () => {
+        rejectSend(new ApiError(408, '请求超时', undefined, { isTimeout: true }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(container.textContent).not.toContain('正在核对发送状态');
+      expect(container.textContent).not.toContain('上次发送未收到回执');
+      expect(container.textContent).not.toContain('请求超时');
+
+      await act(async () => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('auto-reconciles a 504 send timeout against fresh task detail and clears leftover draft when server already persisted it', async () => {
+    mockViewport(1280, false);
+    const task = { ...TASK_A, id: 't_504_reconcile', status: 'review' as const };
+    const key = `task:${task.id}`;
+    const promptText = '超时但服务端已落库的消息';
+    const imgAtt = {
+      id: 'img_504_1',
+      name: 'image.png',
+      mimeType: 'image/png',
+      size: 1200,
+      dataBase64: 'iVBORw0KGgo=',
+    };
+    saveThreadTextAndChips(key, promptText, []);
+    saveThreadAttachmentsImmediate(key, [imgAtt]);
+
+    const { root } = await mountWorkspace(task);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Server persisted the message before proxy timed out with 504
+    const persistedEvent = {
+      id: 'uev_after_504',
+      seq: -Date.now(),
+      sessionId: 'sess_504',
+      eventType: 'message',
+      createdAt: new Date().toISOString(),
+      payload: {
+        role: 'user',
+        text: promptText,
+        attachments: [{ name: 'image.png', mimeType: 'image/png' }],
+      },
+    };
+    vi.spyOn(tasksApi, 'detail').mockResolvedValue({
+      task: { ...task, status: 'running' },
+      sessions: [],
+      events: [persistedEvent],
+      approvals: [],
+      artifacts: [],
+      comments: [],
+      switches: [],
+      queueItems: [],
+      checkpoints: [],
+    });
+    vi.spyOn(tasksApi, 'listQueue').mockResolvedValue({ items: [], paused: false, queueRevision: 1 });
+    vi.spyOn(tasksApi, 'sendMessage').mockRejectedValue(new ApiError(504, 'Gateway Timeout'));
+
+    await clickButton('button[aria-label="发送"]');
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector<HTMLTextAreaElement>('textarea.cc-composer-input')?.value).toBe('');
+    expect(await loadThreadAttachments(key)).toEqual([]);
+    expect(container.textContent).not.toContain('正在核对发送状态');
+    expect(container.textContent).not.toContain('上次发送未收到回执');
     await act(async () => root.unmount());
   });
 });

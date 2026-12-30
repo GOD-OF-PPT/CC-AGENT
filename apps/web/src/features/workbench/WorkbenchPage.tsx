@@ -135,6 +135,17 @@ import {
 } from './composer/GoalHudPanel';
 import { Composer, type ComposerAttachment, type ComposerHandle } from './Composer';
 import {
+  buildPromptCandidates,
+  clearSendMarker,
+  collectBaselineUserEvents,
+  isSendInFlightInTab,
+  matchesPersistedQueueItem,
+  matchesPersistedUserEvent,
+  readSendMarker,
+  writeSendMarker,
+  type SendMarkerPayload,
+} from './composer/sendReceipt';
+import {
   areQueueItemsEqual,
   isSystemQueueItem,
   readQueueRevision,
@@ -761,6 +772,29 @@ export function WorkbenchPage({
     chips?: ComposerChipItem[];
     timestamp: string;
   } | null>(null);
+  const [confirmedSendSignal, setConfirmedSendSignal] = useState<{
+    threadKey: string;
+    seq: number;
+  } | null>(null);
+  const pendingTaskSendRef = useRef<
+    Map<
+      string,
+      {
+        threadKey: string;
+        taskId: string;
+        sentAt: number;
+        promptCandidates: string[];
+        attachmentNames: string[];
+        attachmentCount: number;
+        dispatchMode: 'auto' | 'queue' | 'steer';
+        baselineUserEventIds: Set<string>;
+        baselineQueueIds: Set<string>;
+        clearDraftOnce: () => void;
+        confirmed: boolean;
+      }
+    >
+  >(new Map());
+  const matchedDetailRef = useRef<TaskDetailResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [submitBusyLabel, setSubmitBusyLabel] = useState<string | null>(null);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
@@ -1466,6 +1500,7 @@ export function WorkbenchPage({
 
   const matchedDetail =
     selection.kind === 'task' && detail?.task.id === selection.id ? detail : null;
+  matchedDetailRef.current = matchedDetail;
   const activeTask =
     selection.kind === 'task'
       ? matchedDetail?.task ?? tasks.find((t) => t.id === selection.id) ?? null
@@ -2224,6 +2259,12 @@ export function WorkbenchPage({
         attachments: readThreadAttachmentsSnapshot(submitThreadKey),
       };
     };
+    let draftCleared = false;
+    const clearDraftOnce = () => {
+      if (draftCleared) return;
+      draftCleared = true;
+      clearSubmittedDraft();
+    };
     const clearSubmittedDraft = () => {
       const current = currentDraft();
       const clearText = current.prompt === prompt || current.prompt === currentPrompt;
@@ -2326,11 +2367,50 @@ export function WorkbenchPage({
           return false;
         }
       }
+      const submitTaskId = activeTask.id;
+      const submitSentAt = Date.now();
+      const baselineUsers =
+        matchedDetailRef.current?.task.id === submitTaskId
+          ? collectBaselineUserEvents(matchedDetailRef.current.events)
+          : { ids: new Set<string>(), lastId: null };
+      const baselineQueueIds = new Set(
+        queueItemsRef.current
+          .filter((it) => !it.id.startsWith('opt_q_'))
+          .map((it) => it.id),
+      );
+      const submitAttachmentNames = attachments.map((file) => file.name);
+      const submitPromptCandidates = buildPromptCandidates([
+        currentPrompt,
+        basePrompt,
+        finalSendText,
+      ]);
+      const pendingSendRecord = {
+        threadKey: submitThreadKey,
+        taskId: submitTaskId,
+        sentAt: submitSentAt,
+        promptCandidates: submitPromptCandidates,
+        attachmentNames: submitAttachmentNames,
+        attachmentCount: attachments.length,
+        dispatchMode: opts.dispatchMode,
+        baselineUserEventIds: baselineUsers.ids,
+        baselineQueueIds,
+        clearDraftOnce,
+        confirmed: false,
+      };
+      pendingTaskSendRef.current.set(submitTaskId, pendingSendRecord);
+      writeSendMarker(submitThreadKey, {
+        sentAt: submitSentAt,
+        promptCandidates: submitPromptCandidates,
+        attachmentNames: submitAttachmentNames,
+        attachmentCount: attachments.length,
+        dispatchMode: opts.dispatchMode,
+        baselineLastUserEventId: baselineUsers.lastId,
+      });
+
       const useOptimistic =
         opts.dispatchMode !== 'queue' &&
         (!opts.targetHarness || opts.targetHarness === activeTask.harness) &&
         sameTargetChannel;
-      const submitTaskId = activeTask.id;
       const optimisticId = `opt-${Date.now()}`;
       const optimisticQueueId = useOptimisticQueue
         ? `opt_q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
@@ -2448,7 +2528,12 @@ export function WorkbenchPage({
             );
           }
         }
-        clearSubmittedDraft();
+        pendingSendRecord.confirmed = true;
+        if (pendingTaskSendRef.current.get(submitTaskId) === pendingSendRecord) {
+          pendingTaskSendRef.current.delete(submitTaskId);
+        }
+        clearSendMarker(submitThreadKey);
+        clearDraftOnce();
         if (res.queued && isStillOnSubmitThread()) {
           showTransientNotice(activeHost?.online === false ? '已排队，等待宿主机上线' : '已加入排队');
         }
@@ -2484,7 +2569,37 @@ export function WorkbenchPage({
         } else if (useOptimistic) {
           setOptimisticTurn((cur) => (cur?.id === optimisticId ? null : cur));
         }
-        if (err instanceof ApiError && ([0, 408, 429, 502, 503, 504].includes(err.status))) throw err;
+        const alreadyPersisted =
+          pendingSendRecord.confirmed ||
+          (matchedDetailRef.current?.task.id === submitTaskId &&
+            matchesPersistedUserEvent(matchedDetailRef.current.events, pendingSendRecord)) ||
+          matchesPersistedQueueItem(queueItemsRef.current, pendingSendRecord);
+        if (alreadyPersisted) {
+          pendingSendRecord.confirmed = true;
+          clearDraftOnce();
+          clearSendMarker(submitThreadKey);
+          if (pendingTaskSendRef.current.get(submitTaskId) === pendingSendRecord) {
+            pendingTaskSendRef.current.delete(submitTaskId);
+          }
+          setConfirmedSendSignal((prev) => ({ threadKey: submitThreadKey, seq: (prev?.seq ?? 0) + 1 }));
+          if (err instanceof ApiError && [0, 408, 502, 503, 504].includes(err.status)) {
+            void onRefreshDetail().catch(() => {});
+            return true;
+          }
+          if (isStillOnSubmitThread()) setError(formatUiError(err, '发送指令失败'));
+          return false;
+        }
+        if (err instanceof ApiError && ([0, 408, 429, 502, 503, 504].includes(err.status))) {
+          if (err.status === 429 && pendingTaskSendRef.current.get(submitTaskId) === pendingSendRecord) {
+            pendingTaskSendRef.current.delete(submitTaskId);
+            clearSendMarker(submitThreadKey);
+          }
+          throw err;
+        }
+        if (pendingTaskSendRef.current.get(submitTaskId) === pendingSendRecord) {
+          pendingTaskSendRef.current.delete(submitTaskId);
+        }
+        clearSendMarker(submitThreadKey);
         if (isStillOnSubmitThread()) setError(formatUiError(err, '发送指令失败'));
         return false;
       } finally {
@@ -3010,6 +3125,145 @@ export function WorkbenchPage({
       targetEffort,
       targetChannelId,
     });
+  }
+
+  function clearDraftMatchingSendMarker(targetThreadKey: string, marker: SendMarkerPayload) {
+    const isCurrentThread = prevDraftKeyRef.current === targetThreadKey;
+    const current =
+      isCurrentThread && attachmentsOwnerKeyRef.current === targetThreadKey
+        ? liveDraftRef.current
+        : {
+            ...loadThreadTextAndChips(targetThreadKey),
+            attachments: readThreadAttachmentsSnapshot(targetThreadKey),
+          };
+    const trimmedPrompt = current.prompt.trim();
+    const shouldClearText =
+      trimmedPrompt.length > 0 &&
+      (marker.promptCandidates.includes(trimmedPrompt) ||
+        marker.promptCandidates.some((c) => c.length > 0 && c === trimmedPrompt));
+    if (shouldClearText) {
+      saveThreadTextAndChips(targetThreadKey, '', []);
+      if (isCurrentThread) {
+        setPrompt('');
+        setChips([]);
+      }
+    }
+    if (marker.attachmentCount > 0 && current.attachments?.length) {
+      const remainingNames = new Set(marker.attachmentNames);
+      const remaining =
+        remainingNames.size > 0
+          ? current.attachments.filter((file) => !remainingNames.has(file.name))
+          : [];
+      if (remaining.length !== current.attachments.length) {
+        saveThreadAttachmentsImmediate(targetThreadKey, remaining);
+        if (attachmentsOwnerKeyRef.current === targetThreadKey) {
+          setAttachments(remaining);
+        }
+      }
+    }
+  }
+
+  // Real-time auto-confirmation: the instant Cloud persists & broadcasts the user message
+  // (or real queue item), clear the submitted draft and suppress any "checking send status" banner
+  // even while a slow session.start/session.send RPC is still in-flight.
+  useEffect(() => {
+    if (!activeTask) return;
+    const taskId = activeTask.id;
+    const tKey = `task:${taskId}`;
+    const events = matchedDetail?.task.id === taskId ? matchedDetail.events : undefined;
+    const pending = pendingTaskSendRef.current.get(taskId);
+    if (pending && !pending.confirmed) {
+      const matched =
+        matchesPersistedUserEvent(events, pending) ||
+        matchesPersistedQueueItem(queueItems, pending);
+      if (matched) {
+        pending.confirmed = true;
+        pending.clearDraftOnce();
+        clearSendMarker(tKey);
+        if (!isSendInFlightInTab(tKey) && pendingTaskSendRef.current.get(taskId) === pending) {
+          pendingTaskSendRef.current.delete(taskId);
+        }
+        setConfirmedSendSignal((prev) => ({ threadKey: tKey, seq: (prev?.seq ?? 0) + 1 }));
+        setOptimisticTurn((cur) => (cur?.taskId === taskId ? null : cur));
+      }
+      return;
+    }
+    if (!pending && !isSendInFlightInTab(tKey)) {
+      const marker = readSendMarker(tKey);
+      if (
+        marker &&
+        (matchesPersistedUserEvent(events, marker) || matchesPersistedQueueItem(queueItems, marker))
+      ) {
+        clearDraftMatchingSendMarker(tKey, marker);
+        clearSendMarker(tKey);
+        setConfirmedSendSignal((prev) => ({ threadKey: tKey, seq: (prev?.seq ?? 0) + 1 }));
+      }
+    }
+  }, [activeTask?.id, matchedDetail, queueItems]);
+
+  async function handleReconcileComposerSendStatus(
+    targetThreadKey?: string,
+  ): Promise<'confirmed' | 'not_found' | 'error'> {
+    const taskId = targetThreadKey?.startsWith('task:')
+      ? targetThreadKey.slice('task:'.length)
+      : activeTask?.id;
+    if (!taskId) return 'not_found';
+    const tKey = `task:${taskId}`;
+    const pending = pendingTaskSendRef.current.get(taskId);
+    const marker = pending ? null : readSendMarker(tKey);
+    const criteria = pending ?? marker;
+    const checkMatch = (
+      events: TaskDetailResponse['events'] | undefined,
+      qItems: ThreadQueueItem[] | undefined,
+    ) => {
+      if (!criteria) return false;
+      return matchesPersistedUserEvent(events, criteria) || matchesPersistedQueueItem(qItems, criteria);
+    };
+    const confirmNow = () => {
+      if (pending) {
+        pending.confirmed = true;
+        pending.clearDraftOnce();
+        pendingTaskSendRef.current.delete(taskId);
+      } else if (marker) {
+        clearDraftMatchingSendMarker(tKey, marker);
+      }
+      clearSendMarker(tKey);
+      setConfirmedSendSignal((prev) => ({ threadKey: tKey, seq: (prev?.seq ?? 0) + 1 }));
+      setOptimisticTurn((cur) => (cur?.taskId === taskId ? null : cur));
+    };
+
+    if (
+      matchedDetailRef.current?.task.id === taskId &&
+      checkMatch(matchedDetailRef.current.events, queueItemsRef.current)
+    ) {
+      confirmNow();
+      return 'confirmed';
+    }
+
+    try {
+      const [freshDetail, freshQueue] = await Promise.all([
+        tasksApi.detail(taskId),
+        tasksApi.listQueue(taskId).catch(() => null),
+      ]);
+      if (freshQueue) {
+        applyAuthoritativeQueueSnapshot(taskId, freshQueue.items, readQueueRevision(freshQueue), {
+          notifyParent: true,
+        });
+      }
+      const latestQueue =
+        freshQueue?.items ??
+        (Array.isArray(freshDetail.queueItems) ? freshDetail.queueItems : queueItemsRef.current);
+      if (checkMatch(freshDetail.events, latestQueue)) {
+        confirmNow();
+        if (activeTaskIdRef.current === taskId) {
+          void onRefreshDetail().catch(() => {});
+        }
+        return 'confirmed';
+      }
+      return 'not_found';
+    } catch {
+      return 'error';
+    }
   }
 
   async function handleRefreshComposerQueue(): Promise<ThreadQueueItem[]> {
@@ -7200,6 +7454,8 @@ export function WorkbenchPage({
           queueItems={prevQueueSyncTaskIdRef.current === activeTask?.id ? queueItems : []}
           queueReady={hasMatchedDetail}
           onRefreshQueue={activeTask ? handleRefreshComposerQueue : undefined}
+          onReconcileSendStatus={activeTask ? handleReconcileComposerSendStatus : undefined}
+          confirmedSendSignal={confirmedSendSignal}
           onUpdateQueueItem={handleUpdateQueueItem}
           onReorderQueueIds={handleReorderQueueIds}
           onMergeQueueItems={handleMergeQueueItems}

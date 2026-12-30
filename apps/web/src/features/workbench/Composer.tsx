@@ -95,6 +95,15 @@ import {
   type ThreadQueueItem,
 } from '../../lib/api';
 import {
+  buildPromptCandidates,
+  clearSendMarker,
+  isSendInFlightInTab,
+  markSendInFlight,
+  readSendMarker,
+  unmarkSendInFlight,
+  writeSendMarker,
+} from './composer/sendReceipt';
+import {
   buildGoalConfigFromDraft,
   DEFAULT_DRAFT_GOAL_STATE,
   GoalHudPanel,
@@ -547,6 +556,8 @@ export interface ComposerProps {
   queueItems: ThreadQueueItem[];
   queueReady?: boolean;
   onRefreshQueue?: () => Promise<ThreadQueueItem[]>;
+  onReconcileSendStatus?: (targetThreadKey?: string) => Promise<'confirmed' | 'not_found' | 'error'>;
+  confirmedSendSignal?: { threadKey: string; seq: number } | null;
   onUpdateQueueItem?: (
     itemId: string,
     nextPrompt: string,
@@ -675,6 +686,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     queueItems,
     queueReady = true,
     onRefreshQueue,
+    onReconcileSendStatus,
+    confirmedSendSignal = null,
     onUpdateQueueItem,
     onReorderQueueIds,
     onReorderQueueItems,
@@ -742,22 +755,89 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const queueCheckLock = useRef(false);
   const [queueConflictThread, setQueueConflictThread] = useState<string | null>(null);
   const [partialQueueSends, setPartialQueueSends] = useState<Record<string, { itemId: string; saved: QueueItemContent }>>({});
-  const [sendReceipt, setSendReceipt] = useState<Record<string, 'slow' | 'unknown' | 'checked' | 'rateLimited'>>({});
-  useEffect(() => {
+  const [sendReceipt, setSendReceipt] = useState<Record<string, 'slow' | 'checking' | 'unknown' | 'checked' | 'rateLimited'>>({});
+  const confirmedInFlightRef = useRef(new Set<string>());
+  const reconcileSendStatusRef = useRef(onReconcileSendStatus);
+  reconcileSendStatusRef.current = onReconcileSendStatus;
+  const reconcileLockByThreadRef = useRef(new Set<string>());
+
+  function setThreadSendReceiptForKey(
+    targetKey: string,
+    receipt?: 'slow' | 'checking' | 'unknown' | 'checked' | 'rateLimited',
+  ) {
+    if (!receipt || receipt === 'rateLimited' || receipt === 'checked') {
+      clearSendMarker(targetKey);
+    }
+    setSendReceipt((previous) => {
+      if (!receipt && !(targetKey in previous)) return previous;
+      if (receipt && previous[targetKey] === receipt) return previous;
+      const next = { ...previous };
+      if (receipt) next[targetKey] = receipt;
+      else delete next[targetKey];
+      return next;
+    });
+  }
+
+  async function reconcileSendReceipt(targetKey: string) {
+    if (browserOffline || reconcileLockByThreadRef.current.has(targetKey)) return;
+    const reconcileFn = reconcileSendStatusRef.current;
+    if (!reconcileFn) {
+      await checkQueue();
+      return;
+    }
+    reconcileLockByThreadRef.current.add(targetKey);
+    setQueueChecking(true);
+    setThreadSendReceiptForKey(targetKey, 'checking');
     try {
-      if (sessionStorage.getItem(`cc_send_in_flight:${threadKey}`)) {
-        setSendReceipt((previous) => previous[threadKey] ? previous : { ...previous, [threadKey]: 'unknown' });
+      const outcome = await reconcileFn(targetKey);
+      if (outcome === 'confirmed') {
+        setThreadSendReceiptForKey(targetKey);
+      } else if (outcome === 'not_found') {
+        setThreadSendReceiptForKey(targetKey, 'checked');
+      } else {
+        setThreadSendReceiptForKey(targetKey, 'unknown');
       }
     } catch {
-      // A blocked storage backend still supports the current page's receipt.
+      setThreadSendReceiptForKey(targetKey, 'unknown');
+    } finally {
+      reconcileLockByThreadRef.current.delete(targetKey);
+      setQueueChecking(false);
     }
-  }, [threadKey]);
+  }
+
+  useEffect(() => {
+    if (!confirmedSendSignal) return;
+    const { threadKey: confirmedKey } = confirmedSendSignal;
+    if (isSendInFlightInTab(confirmedKey)) {
+      confirmedInFlightRef.current.add(confirmedKey);
+    }
+    clearSendMarker(confirmedKey);
+    setSendReceipt((previous) => {
+      const cur = previous[confirmedKey];
+      if (!cur || cur === 'rateLimited') return previous;
+      const next = { ...previous };
+      delete next[confirmedKey];
+      return next;
+    });
+  }, [confirmedSendSignal]);
+
+  useEffect(() => {
+    if (isSendInFlightInTab(threadKey)) return;
+    const marker = readSendMarker(threadKey);
+    if (!marker) return;
+    if (!browserOffline && reconcileSendStatusRef.current) {
+      void reconcileSendReceipt(threadKey);
+    } else {
+      setSendReceipt((previous) => previous[threadKey] ? previous : { ...previous, [threadKey]: 'unknown' });
+    }
+  }, [threadKey, browserOffline]);
+
   const [rateLimitUntil, setRateLimitUntil] = useState<Record<string, number>>({});
   const [editWaitingThread, setEditWaitingThread] = useState<string | null>(null);
   const partialQueueSend = partialQueueSends[threadKey];
   const currentSendReceipt = sendReceipt[threadKey];
   const sendBlocked = browserOffline || (composerMode === 'task' && queueReconnectRequired) ||
-    currentSendReceipt === 'unknown' || currentSendReceipt === 'checked' || currentSendReceipt === 'rateLimited';
+    currentSendReceipt === 'checking' || currentSendReceipt === 'unknown' || currentSendReceipt === 'rateLimited';
 
   const queueDraftRef = useRef(activeQueueDraft);
   queueDraftRef.current = activeQueueDraft;
@@ -1165,30 +1245,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const canSteerCurrentQueueRef = useRef(canSteerQueueEdit);
   canSteerCurrentQueueRef.current = canSteerQueueEdit;
 
-  function storeSendMarker(inFlight: boolean) {
-    try {
-      const key = `cc_send_in_flight:${threadKey}`;
-      if (inFlight) sessionStorage.setItem(key, '1');
-      else sessionStorage.removeItem(key);
-    } catch {
-      // The current page retains the receipt in memory.
-    }
-  }
-
-  function setThreadSendReceipt(receipt?: 'slow' | 'unknown' | 'checked' | 'rateLimited') {
-    if (!receipt || receipt === 'rateLimited') storeSendMarker(false);
-    setSendReceipt((previous) => {
-      const next = { ...previous };
-      if (receipt) next[threadKey] = receipt;
-      else delete next[threadKey];
-      return next;
-    });
+  function setThreadSendReceipt(receipt?: 'slow' | 'checking' | 'unknown' | 'checked' | 'rateLimited') {
+    setThreadSendReceiptForKey(threadKey, receipt);
   }
 
   function deferForRateLimit(delay: number) {
-    setRateLimitUntil((previous) => ({ ...previous, [threadKey]: Date.now() + delay }));
-    setThreadSendReceipt('rateLimited');
-    window.setTimeout(() => setThreadSendReceipt(), Math.min(delay, 2147483647));
+    const targetKey = threadKey;
+    setRateLimitUntil((previous) => ({ ...previous, [targetKey]: Date.now() + delay }));
+    setThreadSendReceiptForKey(targetKey, 'rateLimited');
+    window.setTimeout(() => setThreadSendReceiptForKey(targetKey), Math.min(delay, 2147483647));
   }
 
   function setPartialQueueSend(next?: { itemId: string; saved: QueueItemContent }) {
@@ -3141,11 +3206,29 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       interruptSendConfirm.disarm();
     }
 
+    const submitKey = threadKey;
+    if (sendReceipt[submitKey] === 'checked') {
+      setThreadSendReceiptForKey(submitKey);
+    }
     submitLockRef.current = true;
     setLocalSubmittingMode(backgroundLaunch ? 'bg' : dispatchMode);
-    if (onRefreshQueue) storeSendMarker(true);
+    confirmedInFlightRef.current.delete(submitKey);
+    markSendInFlight(submitKey);
+    if (onRefreshQueue) {
+      writeSendMarker(submitKey, {
+        sentAt: Date.now(),
+        promptCandidates: buildPromptCandidates([effectivePromptForSubmit, submittedPrompt]),
+        attachmentNames: attachments.map((att) => att.name),
+        attachmentCount: attachments.length,
+        dispatchMode,
+      });
+    }
     const receiptTimer = onRefreshQueue
-      ? window.setTimeout(() => setThreadSendReceipt('slow'), 5000)
+      ? window.setTimeout(() => {
+          if (!confirmedInFlightRef.current.has(submitKey)) {
+            setThreadSendReceiptForKey(submitKey, 'slow');
+          }
+        }, 5000)
       : undefined;
     try {
       const result = await onSubmit({
@@ -3164,11 +3247,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           : {}),
       });
 
-      setThreadSendReceipt();
+      setThreadSendReceiptForKey(submitKey);
       if (result !== false) {
         if (submittedPrompt || submittedChips.length > 0) {
           recordPromptHistory({
-            threadKey,
+            threadKey: submitKey,
             prompt: submittedPrompt,
             chips: submittedChips,
           });
@@ -3184,16 +3267,24 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       }
     } catch (err) {
       const status = err instanceof ApiError ? err.status : undefined;
-      if (onRefreshQueue && status !== undefined && [0, 408, 502, 503, 504].includes(status)) {
-        setThreadSendReceipt('unknown');
+      if (confirmedInFlightRef.current.has(submitKey)) {
+        setThreadSendReceiptForKey(submitKey);
+      } else if (onRefreshQueue && status !== undefined && [0, 408, 502, 503, 504].includes(status)) {
+        if (!browserOffline && visibleThreadKeyRef.current === submitKey && reconcileSendStatusRef.current) {
+          void reconcileSendReceipt(submitKey);
+        } else {
+          setThreadSendReceiptForKey(submitKey, 'unknown');
+        }
       } else if (err instanceof ApiError && status === 429 && err.retryAfterMs) {
         deferForRateLimit(err.retryAfterMs);
       } else {
-        setThreadSendReceipt();
-        if (visibleThreadKeyRef.current === threadKey) onError(formatUiError(err, '发送失败，请检查网络连接后重试'));
+        setThreadSendReceiptForKey(submitKey);
+        if (visibleThreadKeyRef.current === submitKey) onError(formatUiError(err, '发送失败，请检查网络连接后重试'));
       }
     } finally {
       if (receiptTimer !== undefined) window.clearTimeout(receiptTimer);
+      unmarkSendInFlight(submitKey);
+      confirmedInFlightRef.current.delete(submitKey);
       submitLockRef.current = false;
       setLocalSubmittingMode(null);
     }
@@ -4794,14 +4885,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <><strong>连接已恢复，等待核对队列</strong><button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void checkQueue()}>查询队列</button></>
           ) : currentSendReceipt === 'rateLimited' ? (
             <><strong>请求过于频繁，草稿已保留</strong><span>可在 {new Date(rateLimitUntil[threadKey] ?? 0).toLocaleTimeString()} 后重试。</span></>
+          ) : currentSendReceipt === 'slow' ? (
+            <span>发送较慢，正在等待服务端响应…</span>
+          ) : currentSendReceipt === 'checking' ? (
+            <span>正在核对发送状态…</span>
+          ) : currentSendReceipt === 'checked' ? (
+            <>
+              <strong>未在时间线或队列中找到上一条消息</strong>
+              <span>草稿已保留，可直接重新发送。</span>
+              <div>
+                <button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void reconcileSendReceipt(threadKey)}>重新核对</button>
+                <button type="button" className="cc-mini-btn" onClick={() => setThreadSendReceipt()}>关闭</button>
+              </div>
+            </>
           ) : currentSendReceipt ? (
             <>
-              <strong>{currentSendReceipt === 'checked' ? '已更新队列，请确认上一条消息' : '正在核对发送状态'}</strong>
-              <span>草稿已保留。请查看队列和时间线，确认后再发送。</span>
+              <strong>上次发送未收到回执</strong>
+              <span>草稿已保留。请核对时间线和队列，确认后再发送。</span>
               <div>
-                <button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void checkQueue()}>查询队列</button>
-                {currentSendReceipt === 'checked' && <button type="button" className="cc-mini-btn"
-                  onClick={() => setThreadSendReceipt()}>已核对</button>}
+                <button type="button" className="cc-mini-btn" disabled={queueChecking} onClick={() => void reconcileSendReceipt(threadKey)}>重新核对</button>
+                <button type="button" className="cc-mini-btn" onClick={() => setThreadSendReceipt()}>直接继续</button>
               </div>
             </>
           ) : partialQueueSend ? (
