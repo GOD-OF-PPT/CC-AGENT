@@ -2827,7 +2827,10 @@ export class SessionService {
       .from(sessions)
       .where(and(eq(sessions.taskId, taskId), isNull(sessions.endedAt)))
       .orderBy(desc(sessions.startedAt));
-    if (openSessions.length === 0) return 0;
+    if (openSessions.length === 0) {
+      await this.expireReleasedSessionApprovals(taskId);
+      return 0;
+    }
 
     const hostOnline = this.hub.isHostOnline(hostId);
     const supportsSessionClose =

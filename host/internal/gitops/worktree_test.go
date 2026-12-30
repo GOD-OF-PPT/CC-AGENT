@@ -143,6 +143,8 @@ func TestVerifyWorktreeCommandValidatesShellParsedArgs(t *testing.T) {
 		`git log -n 1 '--output=pwn.txt'`,
 		`git show HEAD --output=pwn.txt`,
 		`pnpm --filter web exec rm -rf /`,
+		`pnpm --filter web exec vitest run -u`,
+		`pnpm --filter web exec tsc`,
 		`pnpm --filter web run deploy`,
 		`pnpm --filter=web install`,
 	} {
@@ -153,6 +155,8 @@ func TestVerifyWorktreeCommandValidatesShellParsedArgs(t *testing.T) {
 	for _, cmd := range []string{
 		`pnpm --filter web test`,
 		`pnpm --filter=web run typecheck`,
+		`pnpm --filter @cc-agent/cloud exec vitest run test/foo.test.ts`,
+		`pnpm --filter @cc-agent/web exec tsc --noEmit`,
 		`pnpm -F web build`,
 		`git status`,
 		`git show --stat HEAD`,

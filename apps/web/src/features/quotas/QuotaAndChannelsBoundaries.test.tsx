@@ -631,7 +631,10 @@ describe('ModelChannelsPanel Escape Stacking, BackDismiss LIFO, IME 229, Safe % 
     act(() => {
       dispatchKeyDown(window, 'Escape');
     });
-    expect(document.body.querySelector('.v3-confirm-modal-backdrop')).toBeTruthy();
+    const discardBackdrop = document.body.querySelector<HTMLElement>('.v3-confirm-modal-backdrop');
+    expect(discardBackdrop).toBeTruthy();
+    // jsdom does not load theme.css where .v3-confirm-modal-backdrop sets z-index: 152.
+    discardBackdrop!.style.zIndex = '152';
     expect(container.querySelector('.v3-channel-form-card')).toBeTruthy();
     expect(onCloseSettings).not.toHaveBeenCalled();
 

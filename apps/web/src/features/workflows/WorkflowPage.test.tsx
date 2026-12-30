@@ -1165,6 +1165,7 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
     let root: ReturnType<typeof createRoot>;
     let base: TeamTemplateItem;
     let custom: TeamTemplateItem;
+    let openTask: ReturnType<typeof vi.fn>;
     const button = (text: string) =>
       Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes(text))!;
     const input = (label: string) => document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
@@ -1184,12 +1185,13 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
     beforeEach(async () => {
       base = (await teamsApi.list()).items[0];
       custom = { ...base, id: 'tpl_custom', slug: 'custom', name: '自定义团队', isDefault: false };
+      openTask = vi.fn();
       vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, custom] });
       root = createRoot(document.body.appendChild(document.createElement('div')));
       await act(async () => {
         root.render(
           <WorkflowPage projects={[MOCK_PROJECT]} hosts={[MOCK_HOST]} modelCatalogs={MOCK_CATALOGS}
-            modelChannels={[MOCK_CHANNEL]} onOpenTask={vi.fn()} />,
+            modelChannels={[MOCK_CHANNEL]} onOpenTask={openTask} />,
         );
       });
     });
@@ -1231,6 +1233,70 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
       expect(document.body.textContent).not.toContain('远端角色');
       expect(button('删除团队')).toBeUndefined();
       expect(update).not.toHaveBeenCalled();
+    });
+
+    it('删除单次在途锁住团队切换，409 显示占用任务并允许针对原团队重试', async () => {
+      await editCustom();
+      let rejectDelete!: (error: ApiError) => void;
+      const deletion = vi.spyOn(teamsApi, 'delete')
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectDelete = reject; }))
+        .mockResolvedValueOnce({ ok: true });
+      await click('删除团队');
+      const confirm = button('确认删除？');
+      await act(async () => {
+        confirm.click();
+        confirm.click();
+      });
+      expect(deletion).toHaveBeenCalledTimes(1);
+      expect(button('删除团队').disabled).toBe(true);
+      expect(button('默认编码团队').disabled).toBe(true);
+      await act(async () => rejectDelete(new ApiError(409, 'TEAM_TEMPLATE_IN_USE', {
+        activeTaskCount: 2,
+        activeTaskIds: ['task_active_1', 'task_active_2'],
+      })));
+
+      expect(button('打开任务 task_active_1')).toBeDefined();
+      expect(button('打开任务 task_active_2')).toBeDefined();
+      await click('打开任务 task_active_2');
+      expect(openTask).not.toHaveBeenCalled();
+      await click('继续编辑');
+      expect(input('编排者 权限级别').textContent).toContain('只读');
+      await click('打开任务 task_active_2');
+      await click('放弃草稿并打开任务');
+      expect(openTask).toHaveBeenCalledExactlyOnceWith('task_active_2');
+
+      await click('重试删除团队');
+      expect(deletion.mock.calls).toEqual([[custom.id], [custom.id]]);
+      expect(button('打开任务 task_active_1')).toBeUndefined();
+      expect(document.body.textContent).toContain(`5 角色团队预设 · ${base.name}`);
+    });
+
+    it('备选执行器草稿跟随原角色重排，模板删除后关闭表单', async () => {
+      await click('团队与流水线库');
+      await click('自定义团队');
+      const roleCard = (role: string) => document.querySelector(`[data-testid="team-role-card-${role}"]`)!;
+      const openAdder = async (role: string) => {
+        const trigger = Array.from(roleCard(role).querySelectorAll('button'))
+          .find((b) => b.textContent?.includes('+ 添加备选'))!;
+        await act(async () => trigger.click());
+      };
+      await openAdder('orchestrator');
+      const original = input('编排者 新增备选 模型');
+      expect(original).toBeTruthy();
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base, { ...custom, roles: [...custom.roles].reverse() }] });
+      await click('刷新列表');
+      expect(roleCard('orchestrator').contains(original)).toBe(true);
+      expect(roleCard('reviewer').querySelector('.cc-wf-fallback-adder')).toBeNull();
+      await click('添加到降级链');
+      expect(roleCard('orchestrator').querySelector('.cc-wf-fallback-chip')).toBeTruthy();
+      expect(roleCard('reviewer').querySelector('.cc-wf-fallback-chip')).toBeNull();
+
+      await click('重置');
+      await openAdder('orchestrator');
+      vi.mocked(teamsApi.list).mockResolvedValue({ items: [base] });
+      await click('刷新列表');
+      expect(document.body.textContent).toContain(`5 角色团队预设 · ${base.name}`);
+      expect(document.querySelector('.cc-wf-fallback-adder')).toBeNull();
     });
 
     it('dedupes legacy duplicate role bindings deterministically (last wins) after refresh', async () => {
@@ -1293,6 +1359,62 @@ describe('WorkflowPage Studio Redesign: Model Selection, Scenarios & Boundary Gu
       await click('另存为团队预设');
       await click('保存新预设');
       expect(create).toHaveBeenCalledWith(expect.objectContaining({ roles }));
+    });
+
+    it('另存失败保留原位重试，并在成功时保留两次请求期间继续编辑的 Prompt', async () => {
+      const step = document.querySelector('[data-testid="workflow-step-1"]')!;
+      await act(async () => step.querySelector<HTMLButtonElement>('[aria-expanded]')!.click());
+      const prompt = step.querySelector('textarea')!;
+      await act(async () => setTextareaValue(prompt, '提交时的 Prompt'));
+      await select('步骤 1 规划 模型', 'sonnet');
+      await select('选择审查修复循环上限', '最多 5 轮');
+      let rejectCreate!: (error: ApiError) => void;
+      let resolveCreate!: (team: TeamTemplateItem) => void;
+      const create = vi.spyOn(teamsApi, 'create')
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectCreate = reject; }))
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveCreate = resolve; }));
+      await click('另存为团队预设');
+      const name = input('新团队预设名称').value;
+      await click('保存新预设');
+      await act(async () => setTextareaValue(prompt, '第一次请求期间编辑'));
+      await act(async () => rejectCreate(new ApiError(500, '保存失败')));
+      expect(prompt.value).toBe('第一次请求期间编辑');
+      expect(input('新团队预设名称').value).toBe(name);
+      expect(button('保存新预设').disabled).toBe(false);
+
+      await click('保存新预设');
+      await act(async () => setTextareaValue(prompt, '重试期间编辑的 Prompt'));
+      await select('步骤 1 规划 模型', 'opus');
+      const submitted = create.mock.calls[1]![0];
+      expect(submitted.roles[0]!.model).toBe('sonnet');
+      expect(submitted.roles[1]).not.toHaveProperty('promptTemplate');
+      expect(submitted.roles[1]).not.toHaveProperty('maxLoops');
+      await act(async () => resolveCreate({ ...custom, name, roles: submitted.roles }));
+      expect(prompt.value).toBe('重试期间编辑的 Prompt');
+      expect(input('选择团队预设').textContent).toContain(name);
+      expect(input('步骤 1 规划 模型').textContent).toContain('opus');
+      expect(input('选择审查修复循环上限').textContent).toContain('最多 5 轮');
+      expect(button('保存步骤编排').disabled).toBe(false);
+    });
+
+    it('另存回执保留已切换工作流的预设和 Prompt', async () => {
+      await select('步骤 1 规划 模型', 'sonnet');
+      let resolveCreate!: (team: TeamTemplateItem) => void;
+      vi.spyOn(teamsApi, 'create').mockImplementationOnce(
+        () => new Promise((resolve) => { resolveCreate = resolve; }),
+      );
+      await click('另存为团队预设');
+      await click('保存新预设');
+      await click('只读代码审查');
+      await click('放弃修改并切换');
+      const step = document.querySelector('[data-testid="workflow-step-0"]')!;
+      await act(async () => step.querySelector<HTMLButtonElement>('[aria-expanded]')!.click());
+      const prompt = step.querySelector('textarea')!;
+      await act(async () => setTextareaValue(prompt, '切换后开始编辑'));
+      await act(async () => resolveCreate(custom));
+      expect(prompt.value).toBe('切换后开始编辑');
+      expect(input('选择团队预设').textContent).toContain(base.name);
+      expect(document.body.textContent).toContain(`已另存为团队预设「${custom.name}」`);
     });
 
     it('三处切换均须确认，删除冲突保留草稿并阻止套用预设，另存只提交原草稿', async () => {

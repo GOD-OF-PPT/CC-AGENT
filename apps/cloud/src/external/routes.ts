@@ -19,7 +19,7 @@ import {
   type WriteHandoffCommand,
   type WSFrame,
 } from '@cc-agent/protocol';
-import { and, asc, desc, eq, isNotNull, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, isNotNull, isNull, ne } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { recordAudit } from '../audit/service.js';
@@ -54,6 +54,7 @@ import {
   sessions,
   tasks,
   type HarnessThreadAnchor,
+  type ProjectRow,
   type TaskRow,
 } from '../db/schema.js';
 import type { HostHub } from '../hosts/hub.js';
@@ -71,6 +72,7 @@ import {
   inferHostUserHomeDir,
   resolveCliGeneratedMediaDirs,
   resolveCodexWorktreesDir,
+  resolveScopedWorkspaceDirectory,
   resolveWorkspaceFileTargets,
   WorkspaceFileNotFoundError,
   WorkspacePathForbiddenError,
@@ -725,6 +727,14 @@ export function matchProjectForCwd<T extends { id: string; name: string; repoPat
     }
   }
   return undefined;
+}
+
+function resolveTakeoverDirectory(cwd: string, project: ProjectRow, hostTasks: TaskRow[]): string {
+  const worktreeRoots = hostTasks
+    .filter((task) => task.projectId === project.id && task.hostId === project.hostId &&
+      task.mode === 'worktree' && task.status !== 'cancelled')
+    .map((task) => task.worktreePath);
+  return resolveScopedWorkspaceDirectory(cwd, project.repoPath, worktreeRoots);
 }
 
 export function normalizePathKey(rawPath: string, isWin: boolean): string {
@@ -3991,7 +4001,7 @@ export class ExternalSessionService {
       ip?: string;
       userAgent?: string;
     },
-  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }> {
+  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string; cwd: string | null }> {
     if (!this.sessionService) {
       throw new Error('Session service is not attached');
     }
@@ -4052,7 +4062,7 @@ export class ExternalSessionService {
       ip?: string;
       userAgent?: string;
     },
-  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string }> {
+  ): Promise<{ taskId: string; sessionId: string; harness: HarnessKind; externalThreadId: string; cwd: string | null }> {
     if (!this.sessionService) {
       throw new Error('Session service is not attached');
     }
@@ -4116,8 +4126,51 @@ export class ExternalSessionService {
         foundExistingTask = undefined;
       }
     }
+
+    const cancelledTaskError = () => new Error('TASK_CANCELLED: cannot take over a cancelled task');
+    if (foundExistingTask?.status === 'cancelled') throw cancelledTaskError();
+
+    // Anchor overrides to the linked project or the scanned directory. A caller's
+    // override can select a directory within that scope but cannot establish it.
+    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
+    const hostProjects = await this.db.select().from(projects).where(eq(projects.hostId, ext.hostId));
+    const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
+    const projectId = foundExistingTask?.projectId ?? opts.projectId;
+    const scannedCwd = ext.cwd?.trim();
+    const originalCwd = scannedCwd || hostRow?.cloneRoot?.trim() || '.';
+    let project = projectId
+      ? hostProjects.find((candidate) => candidate.id === projectId)
+      : matchProjectForCwd(originalCwd, hostProjects, isWin);
+    if (projectId && !project) throw new Error('HOST_BOUNDARY: project is not registered on the external session host');
+
+    let overrideCwd: string | undefined;
+    if (opts.cwdOverride != null) {
+      if (!projectId) {
+        if (!scannedCwd || !/^(?:[/\\]|[A-Za-z]:[/\\])/.test(scannedCwd)) {
+          throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: missing scanned workspace directory');
+        }
+        const candidates = project ? [project, ...hostProjects.filter((p) => p.id !== project?.id)] : hostProjects;
+        project = candidates.find((candidate) => {
+          if (candidate.id.startsWith('proj_chat_')) return false;
+          try {
+            resolveTakeoverDirectory(scannedCwd, candidate, candidateTasks);
+            return true;
+          } catch (err) {
+            if (!(err instanceof WorkspacePathForbiddenError)) throw err;
+            return false;
+          }
+        });
+      }
+      if (!project || project.id.startsWith('proj_chat_')) {
+        throw new WorkspacePathForbiddenError('WORKSPACE_PATH_FORBIDDEN: no trusted project for cwd override');
+      }
+      overrideCwd = resolveTakeoverDirectory(opts.cwdOverride, project, candidateTasks);
+    }
+
     if (foundExistingTask) {
+      if (!project) throw new Error('Project not found');
       let existingTask = foundExistingTask;
+      const stillActive = and(eq(tasks.id, existingTask.id), ne(tasks.status, 'cancelled'));
       const updates: Record<string, unknown> = {};
       if (existingTask.lifecycleState === 'settled') {
         updates.lifecycleState = 'active';
@@ -4136,14 +4189,14 @@ export class ExternalSessionService {
           updates.role = opts.role;
         }
       }
-      const overrideCwd = opts.cwdOverride?.trim();
       if (overrideCwd && overrideCwd !== existingTask.worktreePath) {
         updates.worktreePath = overrideCwd;
       }
       if (Object.keys(updates).length > 0) {
         updates.updatedAt = new Date();
-        await this.db.update(tasks).set(updates).where(eq(tasks.id, existingTask.id));
-        existingTask = { ...existingTask, ...(updates as Partial<typeof existingTask>) };
+        const [updated] = await this.db.update(tasks).set(updates).where(stillActive).returning();
+        if (!updated) throw cancelledTaskError();
+        existingTask = updated;
       }
       const followUp = opts.initialPrompt?.trim();
       let sessionId = '';
@@ -4151,12 +4204,11 @@ export class ExternalSessionService {
         isCrossHarness &&
         (existingTask.harness !== targetHarness || (existingTask.channelId ?? null) !== targetChannelId)
       ) {
-        const [projRow] = await this.db
-          .select()
-          .from(projects)
-          .where(eq(projects.id, existingTask.projectId))
-          .limit(1);
-        if (!projRow) throw new Error('Project not found');
+        const assertReusable = async () => {
+          const [current] = await this.db.select({ id: tasks.id }).from(tasks).where(stillActive).limit(1);
+          if (!current) throw cancelledTaskError();
+        };
+        await assertReusable();
         const [recentEvents, priorSessions, diffRes] = await Promise.all([
           this.db
             .select()
@@ -4174,13 +4226,14 @@ export class ExternalSessionService {
                   existingTask.hostId,
                   createWSFrame<WorktreeDiffCommand>('git.worktree.diff', {
                     worktreePath: existingTask.worktreePath,
-                    baseBranch: existingTask.baseBranch || projRow.defaultBranch || 'main',
+                    baseBranch: existingTask.baseBranch || project.defaultBranch || 'main',
                   }),
                   8_000,
                 )
                 .catch(() => null)
             : Promise.resolve(null),
         ]);
+        await assertReusable();
         const prevSession = priorSessions[priorSessions.length - 1];
         if (prevSession) {
           await this.sessionService.recordSessionWatermark(existingTask.id, prevSession.id).catch(() => {});
@@ -4363,7 +4416,7 @@ export class ExternalSessionService {
             ? `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：${existingBridgeSuffix}\n\n${inlineFallback}\n\n请基于以上上下文直接执行用户的最新指令：\n\n${followUp}`
             : `以下是此前由 ${existingTask.harness} 执行的结构化进度账本与交接摘要：${existingBridgeSuffix}\n\n${inlineFallback}\n\n请简述当前进度并准备继续执行。`;
 
-        const newSession = await this.sessionService.startSessionForTask(existingTask, projRow, {
+        const newSession = await this.sessionService.startSessionForTask(existingTask, project, {
           harness: targetHarness,
           channelId: targetChannelId,
           model: nextModel,
@@ -4378,9 +4431,9 @@ export class ExternalSessionService {
           collaborationMode: opts.collaborationMode,
           bridgeMcpNames: existingBridgeMcps,
           bridgeSkillSlugs: existingBridgeSkills,
+          assertOwner: assertReusable,
         });
-        await upsertTaskLedgerArtifact(this.db, existingTask.id, newSession.id, ledger, 'executor_switch');
-        await this.db
+        const [updated] = await this.db
           .update(tasks)
           .set({
             harness: newSession.harness,
@@ -4390,7 +4443,10 @@ export class ExternalSessionService {
             status: 'running',
             updatedAt: new Date(),
           })
-          .where(eq(tasks.id, existingTask.id));
+          .where(stillActive)
+          .returning({ id: tasks.id });
+        if (!updated) throw cancelledTaskError();
+        await upsertTaskLedgerArtifact(this.db, existingTask.id, newSession.id, ledger, 'executor_switch');
         await this.db.insert(executorSwitches).values({
           id: `sw_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
           taskId: existingTask.id,
@@ -4424,6 +4480,7 @@ export class ExternalSessionService {
           sessionId: newSession.id,
           harness: targetHarness,
           externalThreadId: newSession.externalThreadId || ext.externalId,
+          cwd: existingTask.worktreePath,
         };
       }
       if (followUp) {
@@ -4445,6 +4502,7 @@ export class ExternalSessionService {
         sessionId,
         harness: existingTask.harness as HarnessKind,
         externalThreadId: ext.externalId,
+        cwd: existingTask.worktreePath,
       };
     }
 
@@ -4478,20 +4536,7 @@ export class ExternalSessionService {
       throw new TakeoverConflictError(lockReason);
     }
 
-    // Resolve or auto-register project for this host + cwd
-    const [hostRow] = await this.db.select().from(hosts).where(eq(hosts.id, ext.hostId)).limit(1);
-    const isWin = hostRow?.os?.toLowerCase().includes('win') ?? false;
-    const targetCwd = opts.cwdOverride?.trim() || ext.cwd?.trim() || hostRow?.cloneRoot?.trim() || '.';
-
-    let project = opts.projectId
-      ? (await this.db.select().from(projects).where(eq(projects.id, opts.projectId)).limit(1))[0]
-      : undefined;
-
-    if (!project) {
-      const hostProjects = await this.db.select().from(projects).where(eq(projects.hostId, ext.hostId));
-      project = matchProjectForCwd(targetCwd, hostProjects, isWin);
-    }
-
+    const targetCwd = overrideCwd ?? originalCwd;
     if (!project) {
       const projId = `prj_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
       const baseName = baseNameOfPath(targetCwd) || path.basename(targetCwd.replace(/[\\/]+$/, '')) || 'external-workspace';
@@ -4910,6 +4955,7 @@ export class ExternalSessionService {
       sessionId: sessionRow.id,
       harness: targetHarness,
       externalThreadId: sessionRow.externalThreadId || ext.externalId,
+      cwd: targetCwd,
     };
   }
 }
@@ -5324,6 +5370,7 @@ export function createExternalSessionRoutes(
       });
       return c.json({ ok: true, ...res }, 201);
     } catch (err) {
+      if (err instanceof WorkspacePathForbiddenError) return c.json({ error: err.message }, 403);
       if (err instanceof TakeoverConflictError) {
         return c.json(
           {

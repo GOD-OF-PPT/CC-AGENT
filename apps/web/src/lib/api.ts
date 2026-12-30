@@ -194,19 +194,21 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
     effectiveSignal = controller.signal;
     if (externalSignal) {
       if (externalSignal.aborted) {
-        controller.abort();
+        controller.abort(externalSignal.reason);
       } else {
-        onExternalAbort = () => controller?.abort();
+        onExternalAbort = () => controller?.abort(externalSignal.reason);
         externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
     timer = setTimeout(() => {
+      if (controller?.signal.aborted) return;
       timedOut = true;
       controller?.abort();
     }, timeoutMs);
   }
 
   let res: Response;
+  let text: string;
   try {
     res = await fetch(path, {
       ...restInit,
@@ -215,12 +217,14 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
       credentials: 'include',
       ...(effectiveSignal ? { signal: effectiveSignal } : {}),
     });
+    text = await res.text();
   } catch (err) {
     if (timedOut) {
       throw new ApiError(408, '请求超时，请检查网络或宿主机连接后重试', undefined, {
         isTimeout: true,
       });
     }
+    if (externalSignal?.aborted) throw externalSignal.reason;
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw err;
     }
@@ -234,7 +238,6 @@ export async function apiFetch<T>(path: string, init: ApiFetchInit = {}): Promis
     }
   }
 
-  const text = await res.text();
   let data: unknown = null;
   if (text) {
     try {
@@ -1111,6 +1114,7 @@ export const projectsApi = {
       mimeType?: string;
     }>(`/api/projects/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
       timeoutMs: 15_000,
+      cache: 'no-store',
     });
   },
   rawFileUrl(id: string, filePath: string) {
@@ -1495,6 +1499,7 @@ export const tasksApi = {
       mimeType?: string;
     }>(`/api/tasks/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
       timeoutMs: 15_000,
+      cache: 'no-store',
     });
   },
   rawFileUrl(id: string, filePath: string) {
@@ -1743,9 +1748,10 @@ export const tasksApi = {
       { method: 'POST', body: JSON.stringify(payload) },
     );
   },
-  readArtifact(id: string, relPath: string, asBase64 = false) {
+  readArtifact(id: string, relPath: string, asBase64 = false, signal?: AbortSignal) {
     return apiFetch<{ path: string; relPath: string; exists: boolean; content: string; size: number }>(
       `/api/tasks/${encodeURIComponent(id)}/artifacts/read?path=${encodeURIComponent(relPath)}&base64=${asBase64}`,
+      { signal, cache: 'no-store' },
     );
   },
   writeArtifact(id: string, payload: { relPath: string; content: string; kind?: string; title?: string; isBase64?: boolean }) {
@@ -2342,6 +2348,7 @@ export const externalApi = {
       mimeType?: string;
     }>(`/api/external-sessions/${encodeURIComponent(id)}/file-content?path=${encodeURIComponent(filePath)}`, {
       timeoutMs: 15_000,
+      cache: 'no-store',
     });
   },
   rawFileUrl(id: string, filePath: string) {

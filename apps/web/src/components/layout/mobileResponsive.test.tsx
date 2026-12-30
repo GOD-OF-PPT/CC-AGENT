@@ -281,9 +281,12 @@ describe('iPhone Safari & mobile responsive layout', () => {
     const css = fs.readFileSync(path.resolve(__dirname, '../../styles/theme.css'), 'utf8').replace(/\r\n/g, '\n');
     const dharmaCss = fs.readFileSync(path.resolve(__dirname, '../../styles/dharma-light.css'), 'utf8').replace(/\r\n/g, '\n');
 
-    // Hover-reveal of .v3-thread-actions and monochrome .v3-thread-sub must be strictly gated behind fine hover
+    // Hover-reveal of .v3-thread-actions and monochrome row hover must be gated behind fine hover,
+    // while monochrome rows reserve the metadata line unconditionally so hover never shifts the list.
     expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\.v3-thread-row:hover \.v3-thread-actions \{/);
-    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\[data-theme-preset='monochrome'\] \.v3-thread-row\.is-idle:not\(:hover\):not\(\.selected\)/);
+    expect(css).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*\[data-theme-preset='monochrome'\] \.v3-thread-row:hover \{/);
+    expect(css).toMatch(/\[data-theme-preset='monochrome'\] \.v3-thread-row \.v3-thread-sub \{\s*min-block-size: 17px;/);
+    expect(css).not.toMatch(/\[data-theme-preset='monochrome'\] \.v3-thread-row\.is-idle:not\(:hover\):not\(\.selected\)\s*\{[^}]*padding/);
     expect(css).toMatch(/@media \(hover: none\), \(pointer: coarse\) \{\s*\.v3-thread-actions:not\(\.open\) \{\s*display: none !important;/);
     expect(dharmaCss).toMatch(/@media \(hover: hover\) and \(pointer: fine\) \{\s*:root\[data-theme='light'\]:not\(\[data-theme-preset='monochrome'\]\) \.v3-thread-row:hover:not\(\.selected\)/);
 

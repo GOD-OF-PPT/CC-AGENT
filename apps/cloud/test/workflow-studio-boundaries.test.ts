@@ -1463,6 +1463,76 @@ describe('Workflow Studio API & Engine Boundaries', () => {
     sesSvc.stop();
   });
 
+  it('pauses a workflow only once when two host restart reconciliations overlap', async () => {
+    const db = server.dbHandle.db;
+    const taskId = 'task_restart_single_flight';
+    const runId = 'wf_restart_single_flight';
+    const sessionId = 'ses_restart_single_flight';
+    const stepId = 'step_restart_single_flight';
+    const restartBoundary = new Date();
+    await db.insert(tasks).values({
+      id: taskId, hostId: offlineHostId, projectId: offlineProjectId, title: 'Restart single flight', status: 'running',
+    });
+    await db.insert(workflowRuns).values({ id: runId, workflowId: 'wf_builtin_audit', taskId });
+    await db.insert(sessions).values({
+      id: sessionId, taskId, hostId: offlineHostId, harness: 'codex', status: 'running',
+      startedAt: new Date(restartBoundary.getTime() - 1000),
+    });
+    await db.insert(stepRuns).values({
+      id: stepId, workflowRunId: runId, sessionId, stepIndex: 0, stepName: 'Audit', harness: 'codex',
+    });
+
+    const hub = Object.create(server.hub) as typeof server.hub;
+    hub.onHostEvent = () => {};
+    hub.onHostOnline = () => {};
+    hub.onHostOffline = () => {};
+    const broadcast = vi.fn();
+    hub.broadcastToClients = broadcast;
+    const taskSvc = new TaskService(db, hub);
+    const sesSvc = new SessionService(db, hub);
+    const ctxSvc = new ContextService(db, hub, taskSvc, sesSvc);
+    const engine = new WorkflowEngine(db, hub, taskSvc, sesSvc, ctxSvc, new PushService(db));
+    const options = { hostProcessRestarted: true, restartBoundary };
+
+    let enterPause!: () => void;
+    let releasePause!: () => void;
+    const pausing = new Promise<void>(resolve => { enterPause = resolve; });
+    const blocked = new Promise<void>(resolve => { releasePause = resolve; });
+    const transact = db.transaction.bind(db);
+    // Hold the first reconciliation before its transaction so the second still sees the running row.
+    const transaction = vi.spyOn(db, 'transaction').mockImplementationOnce(async (...args) => {
+      enterPause();
+      await blocked;
+      return transact(...args);
+    });
+    const first = engine.reconcileRunningWorkflows(offlineHostId, options);
+    try {
+      await Promise.race([pausing, first]);
+      expect(engine['reconcilingRunIds'].has(runId)).toBe(true);
+      const second = engine.reconcileRunningWorkflows(offlineHostId, options);
+      expect(await second).toEqual({ rehydrated: 0, pausedInterrupted: 0, advancedSettled: 0 });
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(broadcast).not.toHaveBeenCalled();
+
+      releasePause();
+      expect(await first).toEqual({ rehydrated: 0, pausedInterrupted: 1, advancedSettled: 0 });
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(broadcast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        type: 'task.updated', payload: expect.objectContaining({ taskId, workflowRunId: runId, workflowStatus: 'paused' }),
+      }));
+      const [run] = await db.select().from(workflowRuns).where(eq(workflowRuns.id, runId));
+      const [step] = await db.select().from(stepRuns).where(eq(stepRuns.id, stepId));
+      expect(run?.status).toBe('paused');
+      expect(step).toMatchObject({ status: 'paused', verdict: 'INTERRUPTED' });
+      expect(engine['reconcilingRunIds'].has(runId)).toBe(false);
+    } finally {
+      releasePause();
+      await first.catch(() => {});
+      transaction.mockRestore();
+      sesSvc.stop();
+    }
+  });
+
   it('pauses running workflows when cc-host OS process restarts (processRestarted=true) even before SessionService marks sessions interrupted, and supports 1-click resume', async () => {
     const db = server.dbHandle.db;
     sessionBehavior = 'hang_for_cancel';

@@ -1313,7 +1313,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
             name: 'takeover_external_session',
             arguments: {
               externalId: '01a252fd-4dfd-7910-85d3-eed25d8087d1',
-              cwd: 'C:\\work\\tuilan-wt-39',
+              cwd: 'C:\\work\\repo\\tuilan-wt-39',
               prompt: '请在 Antigravity 上继续完成第 39 项修复与验收',
             },
           },
@@ -1325,7 +1325,7 @@ describe('Cross-Harness Relay Boundaries (Packages 1–4 Exhaustive Verification
       expect(takeoverRes.data.result?.structuredContent?.harness).toBe('antigravity');
       const [child39Row] = await server.dbHandle.db.select().from(tasks).where(eq(tasks.id, child39Id!)).limit(1);
       expect(child39Row?.parentTaskId).toBe(parentTaskId);
-      expect(child39Row?.worktreePath).toBe('C:\\work\\tuilan-wt-39');
+      expect(child39Row?.worktreePath).toBe('C:\\work\\repo\\tuilan-wt-39');
 
       // 4c. dispatch without explicit harness -> MUST inherit parent's antigravity harness & bridged MCPs/skills!
       const dispatchRes = await apiJson<{
@@ -2122,7 +2122,7 @@ describe('ACP v0.4.14 Extended Turn, Prior-Session Teardown, Reconnect Cleanup &
           method: 'tools/call',
           params: {
             name: 'dispatch',
-            arguments: { role: 'coder', title: '子任务 A', goal: '完成 A', worktreeMode: 'main_dir' },
+            arguments: { role: 'implementer', title: '子任务 A', goal: '完成 A', worktreeMode: 'main_dir' },
           },
         },
       },

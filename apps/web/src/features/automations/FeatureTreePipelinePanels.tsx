@@ -1,5 +1,5 @@
 import type { HarnessKind } from '@cc-agent/protocol';
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, Fragment, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useConfirmArm } from '../../components/ui/ConfirmArm';
 import { Badge, Banner, Button, StudioSelect } from '../../components/ui/primitives';
 import type {
@@ -971,6 +971,12 @@ export function SixRolePipelinePanel({
   );
 }
 
+type ModuleExpansion = Record<string, Record<string, boolean>>;
+
+export const FeatureModuleExpansionContext = createContext<
+  [ModuleExpansion, Dispatch<SetStateAction<ModuleExpansion>>] | null
+>(null);
+
 export function FeatureTreePanel({
   featureTree,
   latestRun,
@@ -996,7 +1002,11 @@ export function FeatureTreePanel({
 }) {
   const [expandedDomains, setExpandedDomains] = useState<Record<string, boolean>>({});
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({});
-  const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({});
+  const localModuleExpansion = useState<ModuleExpansion>({});
+  const [moduleExpansion, setModuleExpansion] =
+    useContext(FeatureModuleExpansionContext) ?? localModuleExpansion;
+  const { projectId } = featureTree;
+  const expandedModules = moduleExpansion[projectId];
   const [expandedSpecBatches, setExpandedSpecBatches] = useState<Record<string, boolean>>({});
   const [expandedSliceSpecs, setExpandedSliceSpecs] = useState<Record<string, boolean>>({});
   const [treeSearch, setTreeSearch] = useState('');
@@ -1037,7 +1047,6 @@ export function FeatureTreePanel({
       setTreeSearchFocused(false);
       setTreeStatusFilter('all');
       setExpandedNodes({});
-      setExpandedModules({});
       setExpandedSpecBatches({});
       setExpandedSliceSpecs({});
       setExpandedDomains(getPriorityDomainMap());
@@ -1105,6 +1114,26 @@ export function FeatureTreePanel({
       .filter((dom) => dom.nodes.length > 0);
   }, [featureTree.domains, treeSearch, treeStatusFilter]);
 
+  useEffect(() => {
+    setModuleExpansion((prev) => {
+      const current = prev[projectId];
+      let next: Record<string, boolean> | undefined;
+      for (const dom of featureTree.domains) {
+        for (const mod of dom.nodes) {
+          const children = mod.children ?? [];
+          if (
+            children.length > 0 &&
+            children.some((c) => c.healthStatus === 'running' || c.healthStatus === 'consolidate_arch') &&
+            current?.[mod.nodeKey] === undefined
+          ) {
+            next ??= { ...current };
+            next[mod.nodeKey] = true;
+          }
+        }
+      }
+      return next ? { ...prev, [projectId]: next } : prev;
+    });
+  }, [featureTree.domains, projectId, setModuleExpansion]);
   const allExpanded =
     featureTree.domains.length > 0 &&
     featureTree.domains.every((d) => Boolean(expandedDomains[d.domainKey]));
@@ -1362,12 +1391,12 @@ export function FeatureTreePanel({
                       const children = node.children ?? [];
                       const specBatch = node.microSpecBatch ?? (node.microSpec ? [node.microSpec] : []);
                       const hasChildren = children.length > 0;
-                      const slicesOpen = Boolean(expandedModules[node.nodeKey]);
+                      const slicesOpen = Boolean(expandedModules?.[node.nodeKey]);
                       const batchOpen = Boolean(expandedSpecBatches[node.nodeKey]);
                       const anyChildRunning = children.some((c) => c.healthStatus === 'running');
                       const isNodeRunning = node.healthStatus === 'running' || anyChildRunning;
                       const isNodeDetailOpen =
-                        Boolean(expandedNodes[node.nodeKey]) || batchOpen || slicesOpen;
+                        Boolean(expandedNodes[node.nodeKey]) || batchOpen;
                       const childByKey = new Map(children.map((c) => [c.nodeKey, c]));
                       const signalTone = isNodeRunning
                         ? 'live'
@@ -1408,9 +1437,12 @@ export function FeatureTreePanel({
                                     ...prev,
                                     [node.nodeKey]: false,
                                   }));
-                                  setExpandedModules((prev) => ({
+                                  setModuleExpansion((prev) => ({
                                     ...prev,
-                                    [node.nodeKey]: false,
+                                    [projectId]: {
+                                      ...prev[projectId],
+                                      [node.nodeKey]: false,
+                                    },
                                   }));
                                 }
                               }}
@@ -1525,12 +1557,22 @@ export function FeatureTreePanel({
                                     variant="ghost"
                                     aria-expanded={slicesOpen}
                                     data-testid={`toggle-sub-slices-${node.nodeKey}`}
-                                    onClick={() =>
-                                      setExpandedModules((prev) => ({
+                                    onClick={() => {
+                                      const nextSlicesOpen = !slicesOpen;
+                                      if (nextSlicesOpen) {
+                                        setExpandedNodes((prev) => ({
+                                          ...prev,
+                                          [node.nodeKey]: true,
+                                        }));
+                                      }
+                                      setModuleExpansion((prev) => ({
                                         ...prev,
-                                        [node.nodeKey]: !prev[node.nodeKey],
-                                      }))
-                                    }
+                                        [projectId]: {
+                                          ...prev[projectId],
+                                          [node.nodeKey]: nextSlicesOpen,
+                                        },
+                                      }));
+                                    }}
                                   >
                                     {slicesOpen ? '收起 L3 切片' : `展开 L3 切片 (${children.length})`}
                                   </Button>
@@ -1586,7 +1628,7 @@ export function FeatureTreePanel({
                           </div>
                         )}
 
-                        {hasChildren && slicesOpen && (
+                        {isNodeDetailOpen && hasChildren && slicesOpen && (
                           <div
                             data-testid={`feature-sub-slices-${node.nodeKey}`}
                             style={{

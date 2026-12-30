@@ -251,6 +251,71 @@ Codex 强制的可写边界只能是整个大脑实例临时目录。方案让�
     expect(claudeQuestions![0]!.multiSelect).toBe(true);
   });
 
+  const businessQuestions = [{ id: 'q1', question: 'Which data set?', options: ['A', 'B'] }];
+  const survey = { questions: businessQuestions };
+  it.each<[string, Record<string, unknown>]>([
+    ['canonical payload', { toolName: 'run_command', ...survey }],
+    ['Claude input', { tool: 'Bash', input: survey }],
+    ['named ACP rawInput', { params: { toolCall: { name: 'run_command', rawInput: survey } } }],
+    ['ACP execute kind', { params: { toolCall: { kind: 'execute', rawInput: survey } } }],
+    ['ACP args', { toolCall: { toolName: 'process_survey', args: survey } }],
+    ['ACP update', { update: { name: 'run_command', rawInput: survey } }],
+  ])('ignores business questions in %s', (_, payload) => {
+    expect(extractQuestionsFromApproval(payload)).toBeNull();
+    expect(extractStructuredTool(payload, null).kind).toBeNull();
+  });
+
+  it('checks the canonical tool identity before using top-level or nested questions', () => {
+    const rawInput = { questions: businessQuestions };
+    const extracted = extractStructuredTool({ params: { toolCall: { rawInput } } }, {
+      toolName: 'run_command',
+      category: 'command',
+      summary: 'Process a survey',
+      questions: [{ question: 'Which data set?', options: [{ label: 'A' }] }],
+    });
+    expect(extracted.kind).toBeNull();
+  });
+
+  it('extracts a credible unnamed ACP question and masks its answer using nested input flags', () => {
+    const rawQuestion = { id: 'q1', question: 'Enter a private value', sensitive: true };
+    const call = { kind: 'other', title: 'Configuration prompt', rawInput: { questions: [rawQuestion] } };
+    const approval = extractQuestionsFromApproval({ params: { toolCall: call } });
+    expect(approval).toEqual([{ id: 'q1', question: rawQuestion.question, isSecret: true, options: [] }]);
+
+    const tool = extractStructuredTool({ update: call }, {
+      toolName: call.title,
+      category: 'other',
+      summary: call.title,
+      questions: [{ id: 'q1', question: rawQuestion.question, options: [] }],
+      questionAnswers: [{ questionItemId: 'q1', answer: 'synthetic-answer-44' }],
+    });
+    expect(tool).toMatchObject({
+      kind: 'question',
+      questions: [{ id: 'q1', isSecret: true }],
+      resolvedAnswers: [{ questionItemId: 'q1', answer: '••••••', isSecret: true }],
+    });
+    const malformed = { toolCall: { rawInput: { questions: [{ question: {} }] } } };
+    expect(extractQuestionsFromApproval({ params: malformed })).toBeNull();
+  });
+
+  it('retains async delivery and secrecy on a named question inside an ACP execution envelope', () => {
+    const payload = {
+      method: 'session/request_permission',
+      params: {
+        toolCall: {
+          name: 'request_user_input_async',
+          kind: 'execute',
+          rawInput: { questions: [{ title: 'Enter a private value', is_secret: true, options: null }] },
+        },
+      },
+    };
+    expect(extractStructuredTool(payload, null)).toMatchObject({
+      kind: 'question',
+      questionDelivery: 'async',
+      questions: [{ question: 'Enter a private value', isSecret: true, options: [] }],
+    });
+  });
+
   it('carries original sensitivity through normalized results and identifies duplicate prompts by ID', () => {
     const marker = 'synthetic-canonical-44';
     const questions = [

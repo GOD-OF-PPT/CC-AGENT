@@ -2185,6 +2185,18 @@ describe('ApprovalService secret redaction and remote resolution', () => {
     const hostId = 'host_release_cleanup';
     let hostOnline = true;
     let idleReleaseSessionIds: string[] = [];
+    const broadcastToClients = vi.fn();
+    const requestHost = vi.fn(async (_hostId: string, frame: WSFrame) => {
+      if ((frame.payload as { idleOnly?: boolean })?.idleOnly) {
+        return {
+          released: true,
+          releasedCount: idleReleaseSessionIds.length,
+          releasedSessionIds: idleReleaseSessionIds,
+          skippedBusyCount: 0,
+        };
+      }
+      return { ok: true };
+    });
     const fakeHub = {
       onHostEvent() {},
       onHostOnline() {},
@@ -2195,18 +2207,8 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       hasHostCapability() {
         return true;
       },
-      broadcastToClients() {},
-      async requestHost(_hostId: string, frame: WSFrame) {
-        if ((frame.payload as { idleOnly?: boolean })?.idleOnly) {
-          return {
-            released: true,
-            releasedCount: idleReleaseSessionIds.length,
-            releasedSessionIds: idleReleaseSessionIds,
-            skippedBusyCount: 0,
-          };
-        }
-        return { ok: true };
-      },
+      broadcastToClients,
+      requestHost,
     } as unknown as HostHub;
     const svc = new SessionService(db, fakeHub);
     try {
@@ -2218,6 +2220,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
         version: '0.4.25',
         tokenHash: 'hash_release_cleanup',
         online: true,
+        metricsJson: { activeSessions: 4 },
       });
       await db.insert(projects).values({
         id: 'proj_release_cleanup',
@@ -2231,6 +2234,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
         taskId: string;
         sessionId: string;
         sessionStatus: string;
+        endedAt?: Date;
         rpcId: string;
         withMcp: boolean;
       }) => {
@@ -2250,6 +2254,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
           harness: 'codex',
           model: 'gpt-5.4',
           status: opts.sessionStatus,
+          endedAt: opts.endedAt,
         });
         await db.insert(approvals).values({
           id: `${opts.taskId}_cli`,
@@ -2358,6 +2363,7 @@ describe('ApprovalService secret redaction and remote resolution', () => {
       hostOnline = true;
       expect(await svc.closeAllSessionsForTask('task_close_cli', hostId, 'task_finished')).toBe(1);
       expect(await svc.closeAllSessionsForTask('task_close_mcp', hostId, 'task_finished')).toBe(1);
+      expect(requestHost).toHaveBeenCalledTimes(2);
       for (const [taskId, sessionId, expectedTaskStatus] of [
         ['task_close_cli', 'ses_close_cli', 'review'],
         ['task_close_mcp', 'ses_close_mcp', 'waiting_approval'],
@@ -2375,7 +2381,50 @@ describe('ApprovalService secret redaction and remote resolution', () => {
         }
       }
 
-      // 4. releaseIdleHostSessions sweeps pending non-mcp_ approvals for released session IDs only
+      // 4. closeAllSessionsForTask also sweeps stale approvals when all sessions have ended.
+      const endedAt = new Date('2026-01-01T00:00:00Z');
+      requestHost.mockClear();
+      for (const [taskId, withMcp, expectedTaskStatus] of [
+        ['task_close_ended_cli', false, 'review'],
+        ['task_close_ended_mcp', true, 'waiting_approval'],
+      ] as const) {
+        const sessionId = `ses_${taskId}`;
+        await seedTask({
+          taskId,
+          sessionId,
+          sessionStatus: 'released',
+          endedAt,
+          rpcId: `rpc_${taskId}`,
+          withMcp,
+        });
+
+        broadcastToClients.mockClear();
+        expect(await svc.closeAllSessionsForTask(taskId, hostId)).toBe(0);
+        const [cliAp] = await db.select().from(approvals).where(eq(approvals.id, `${taskId}_cli`));
+        expect(cliAp).toMatchObject({
+          status: 'denied',
+          decisionNote: '已失效（宿主机会话已释放）',
+          resolvedAt: expect.any(Date),
+        });
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+        expect(task?.status).toBe(expectedTaskStatus);
+        if (withMcp) {
+          const [mcpAp] = await db.select().from(approvals).where(eq(approvals.id, `${taskId}_mcp`));
+          expect(mcpAp).toMatchObject({ status: 'pending', resolvedAt: null });
+        }
+        const [session] = await db.select().from(sessions).where(eq(sessions.id, sessionId));
+        expect(session).toMatchObject({ status: 'released', endedAt });
+
+        expect(broadcastToClients).toHaveBeenCalledTimes(withMcp ? 1 : 2);
+        broadcastToClients.mockClear();
+        expect(await svc.closeAllSessionsForTask(taskId, hostId)).toBe(0);
+        expect(broadcastToClients).not.toHaveBeenCalled();
+      }
+      expect(requestHost).not.toHaveBeenCalled();
+      const [host] = await db.select().from(hosts).where(eq(hosts.id, hostId));
+      expect(host?.metricsJson).toMatchObject({ activeSessions: 2 });
+
+      // 5. releaseIdleHostSessions sweeps pending non-mcp_ approvals for released session IDs only
       await seedTask({
         taskId: 'task_idle_cli',
         sessionId: 'ses_idle_cli',

@@ -15,7 +15,8 @@ import { formatUiError } from '../../lib/uiError';
 import { useModalFocus } from '../../lib/useModalFocus';
 import {
   classifyApprovalResolution,
-  isApprovalConflictOrGoneError,
+  ApprovalReadback,
+  approvalDecisionConflict,
   QuestionCard,
 } from '../workbench/timeline/StructuredCards';
 import { extractQuestionsFromApproval } from '../workbench/timeline/structuredTools';
@@ -37,6 +38,7 @@ export interface ApprovalItem {
   decisionNote: string | null;
   requestedAt: string;
   resolvedAt: string | null;
+  readbackPending?: boolean;
 }
 
 export function isQuestionApproval(approval: Pick<ApprovalItem, 'category' | 'rawInputJson'>): boolean {
@@ -78,6 +80,7 @@ interface ApprovalCardProps {
   /** Enable Y / N / E / Cmd+Enter keyboard acceleration (enabled inside ApprovalSheet) */
   enableKeyboardShortcuts?: boolean;
   onDismiss?: () => void;
+  onRefreshApproval?: (id: string, taskId: string) => Promise<void>;
   onBusyChange?: (busy: boolean) => void;
 }
 
@@ -539,6 +542,7 @@ export function ApprovalCard({
   onOpenFilePath,
   enableKeyboardShortcuts = false,
   onDismiss,
+  onRefreshApproval,
   onBusyChange,
 }: ApprovalCardProps) {
   const [showNote, setShowNote] = useState(false);
@@ -548,7 +552,11 @@ export function ApprovalCard({
   const [activeDecision, setActiveDecision] = useState<ApprovalDecisionKind | 'allow_upgrade' | null>(null);
   const [showLoadingDecision, setShowLoadingDecision] = useState<ApprovalDecisionKind | 'allow_upgrade' | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [alreadyResolvedHint, setAlreadyResolvedHint] = useState(false);
+  const [conflict, setConflict] = useState<ReturnType<typeof approvalDecisionConflict>>(null);
+  const terminalConflict = conflict === 'remote' || conflict === 'expired';
+  const canDecide = approval.status === 'pending' && !terminalConflict;
+  const pendingError = approval.status === 'pending' ? error : null;
+  const refreshApproval = onRefreshApproval ? () => onRefreshApproval(approval.id, approval.taskId) : undefined;
   const decidingRef = useRef<string | null>(null);
   const cardRef = useRef<HTMLElement | null>(null);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
@@ -580,7 +588,7 @@ export function ApprovalCard({
     setActiveDecision(null);
     setShowLoadingDecision(null);
     setError(null);
-    setAlreadyResolvedHint(false);
+    setConflict(null);
   }, [approval.id]);
 
   useEffect(() => {
@@ -610,8 +618,9 @@ export function ApprovalCard({
     }
   }, [approval.rawInputJson]);
 
-  async function act(decision: ApprovalDecisionKind) {
-    if (busy || inFlightRef.current || decidingRef.current === approval.id) return;
+  async function act(decision: ApprovalDecisionKind | 'allow_upgrade') {
+    if (!canDecide || busy || inFlightRef.current || decidingRef.current === approval.id) return;
+    if (decision === 'allow_upgrade' && !onAllowAndUpgradeFullAuto) return;
     if (decision === 'deny_with_note' && !note.trim()) {
       setEmptyNoteHint(true);
       noteInputRef.current?.focus();
@@ -631,68 +640,22 @@ export function ApprovalCard({
       }
     }, APPROVAL_LOADING_DELAY_MS);
     setError(null);
-    setAlreadyResolvedHint(false);
+    setConflict(null);
     setEmptyNoteHint(false);
     try {
-      await onDecide(approvalId, decision, noteSnapshot);
+      if (decision === 'allow_upgrade') await onAllowAndUpgradeFullAuto?.(approval);
+      else await onDecide(approvalId, decision, noteSnapshot);
       if (decidingRef.current !== approvalId) return;
       setShowNote(false);
       setNote('');
     } catch (err) {
       if (decidingRef.current !== approvalId) return;
-      const isConflictOrGone = isApprovalConflictOrGoneError(err);
-      setAlreadyResolvedHint(isConflictOrGone);
+      const decisionConflict = approvalDecisionConflict(err);
+      setConflict(decisionConflict);
       setError(
-        formatUiError(
+        decisionConflict === 'in_flight' ? '另一端正在提交这条审批，请稍后刷新或原位重试。' : formatUiError(
           err,
-          isConflictOrGone
-            ? '该审批可能已在其他端处理或已失效，请关闭后查看最新状态。'
-            : '审批操作提交失败，请检查网络连接',
-        ),
-      );
-    } finally {
-      if (decidingRef.current === approvalId) {
-        clearLoadingTimer();
-        inFlightRef.current = false;
-        decidingRef.current = null;
-        setShowLoadingDecision(null);
-        setActiveDecision(null);
-      }
-    }
-  }
-
-  async function actAllowAndUpgrade() {
-    if (!onAllowAndUpgradeFullAuto || busy || inFlightRef.current || decidingRef.current === approval.id) return;
-    const approvalId = approval.id;
-    inFlightRef.current = true;
-    decidingRef.current = approvalId;
-    setActiveDecision('allow_upgrade');
-    setShowLoadingDecision(null);
-    clearLoadingTimer();
-    loadingTimerRef.current = window.setTimeout(() => {
-      loadingTimerRef.current = null;
-      if (inFlightRef.current && decidingRef.current === approvalId) {
-        setShowLoadingDecision('allow_upgrade');
-      }
-    }, APPROVAL_LOADING_DELAY_MS);
-    setError(null);
-    setAlreadyResolvedHint(false);
-    setEmptyNoteHint(false);
-    try {
-      await onAllowAndUpgradeFullAuto(approval);
-      if (decidingRef.current !== approvalId) return;
-      setShowNote(false);
-      setNote('');
-    } catch (err) {
-      if (decidingRef.current !== approvalId) return;
-      const isConflictOrGone = isApprovalConflictOrGoneError(err);
-      setAlreadyResolvedHint(isConflictOrGone);
-      setError(
-        formatUiError(
-          err,
-          isConflictOrGone
-            ? '该审批可能已在其他端处理或已失效，请关闭后查看最新状态。'
-            : '允许并切换极速模式失败，请检查网络连接后重试',
+          decision === 'allow_upgrade' ? '允许并切换极速模式失败，请检查网络连接后重试' : '审批操作提交失败，请检查网络连接',
         ),
       );
     } finally {
@@ -723,7 +686,7 @@ export function ApprovalCard({
   // Keyboard accelerated security decision flow inside ApprovalSheet (⌘⏎ allow, E explain, Esc close).
   // Uses refs so toggling `showNote` or typing into `note` never re-registers after parent useModalFocus.
   useEffect(() => {
-    if (!enableKeyboardShortcuts || approval.status !== 'pending' || hasQuestions) {
+    if (!enableKeyboardShortcuts || !canDecide || hasQuestions) {
       return;
     }
     const onKey = (e: KeyboardEvent) => {
@@ -774,7 +737,7 @@ export function ApprovalCard({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [enableKeyboardShortcuts, approval.status, approval.id, hasQuestions]);
+  }, [enableKeyboardShortcuts, canDecide, approval.id, hasQuestions]);
 
   if (questions && questions.length > 0) {
     return (
@@ -786,7 +749,9 @@ export function ApprovalCard({
         stepped={questions.length > 1}
         resolvedNote={approval.decisionNote}
         onOpenFilePath={onOpenFilePath}
-        onDismiss={onDismiss}
+        onRefreshApproval={refreshApproval}
+        approvalRequest
+        readbackPending={approval.readbackPending}
         onBusyChange={onBusyChange}
         onSubmitStructured={async (payload) => {
           await onDecide(approval.id, 'allow_once', JSON.stringify(payload));
@@ -812,8 +777,10 @@ export function ApprovalCard({
       ? getDisposalActionCopy(acceptanceContext.disposalAction)
       : null;
   const resolution = classifyApprovalResolution({
-    status: approval.status,
-    decisionNote: approval.decisionNote,
+    status: approval.status === 'pending' && terminalConflict ? 'denied' : approval.status,
+    decisionNote: approval.status === 'pending' && terminalConflict
+      ? conflict === 'remote' ? '已在远端/桌面端处理' : '已失效'
+      : approval.decisionNote,
     category: acceptanceContext ? undefined : approval.category,
   });
   const displayApprovalLabel = (() => {
@@ -985,20 +952,18 @@ export function ApprovalCard({
         </div>
       )}
 
-      {error && (
+      {(pendingError || approval.readbackPending) && (
         <div style={{ marginTop: 8 }}>
           <Banner
             tone="error"
-            onDismiss={() => setError(null)}
+            onDismiss={approval.readbackPending || terminalConflict ? undefined : () => setError(null)}
             action={
-              alreadyResolvedHint && onDismiss ? (
-                <Button type="button" size="sm" onClick={onDismiss}>
-                  关闭并查看最新状态
-                </Button>
+              refreshApproval && (conflict || approval.readbackPending) ? (
+                <ApprovalReadback onRefresh={refreshApproval} />
               ) : undefined
             }
           >
-            {error}
+            {pendingError ?? '审批已结束，正在同步最新状态。'}
           </Banner>
         </div>
       )}
@@ -1031,7 +996,7 @@ export function ApprovalCard({
         </div>
       )}
 
-      {approval.status === 'pending' ? (
+      {canDecide ? (
         <div className="v3-approval-actions-wrap">
           <div className="v3-approval-actions v3-approval-actions-split">
             <div className="v3-approval-actions-reject">
@@ -1081,7 +1046,7 @@ export function ApprovalCard({
                     loadingLabel="切极速中…"
                     disabled={busy}
                     data-tip="允许本次并将当前会话切换为「极速」模式，后续提交/推送/发布命令不再重复询问"
-                    onClick={() => void actAllowAndUpgrade()}
+                    onClick={() => void act('allow_upgrade')}
                   >
                     <ShieldAlertIcon size={13} /> 允许并切为极速
                   </Button>
@@ -1171,6 +1136,7 @@ export function ApprovalSheet({
   approval,
   onClose,
   onDecide,
+  onRefreshApproval,
   onAllowAndUpgradeFullAuto,
   canUpgradeToFullAuto = true,
   onOpenFilePath,
@@ -1178,6 +1144,7 @@ export function ApprovalSheet({
   approval: ApprovalItem | null;
   onClose: () => void;
   onDecide: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onRefreshApproval?: (id: string, taskId: string) => Promise<void>;
   onAllowAndUpgradeFullAuto?: (approval: ApprovalItem) => Promise<void>;
   canUpgradeToFullAuto?: boolean;
   onOpenFilePath?: (filePath: string, line?: number) => void;
@@ -1271,6 +1238,7 @@ export function ApprovalSheet({
             approval={approval}
             enableKeyboardShortcuts
             onBusyChange={setCardBusy}
+            onRefreshApproval={onRefreshApproval}
             onDismiss={() => {
               if (!cardBusy) onClose();
             }}

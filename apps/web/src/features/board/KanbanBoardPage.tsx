@@ -281,6 +281,10 @@ export const ROLE_META: Record<
   },
 };
 
+function getRoleMeta(role: TaskItem['role']) {
+  return role && Object.hasOwn(ROLE_META, role) ? ROLE_META[role] : undefined;
+}
+
 function groupTaskBlockers(tasks: TaskItem[], pendingApprovals: ApprovalItem[] = []) {
   const parentById = new Map<string, string>();
   const childCounts = new Map<string, number>();
@@ -853,7 +857,7 @@ export function KanbanBoardPage({
                 ) : (
                   <>
                     {colTasks.map((t) => {
-                      const roleInfo = t.role ? ROLE_META[t.role] : null;
+                      const roleInfo = getRoleMeta(t.role);
                       const childCount = childCounts.get(t.id) ?? 0;
                       const blockers = blockersByParent.get(t.id) ?? [];
                       const expanded = Boolean(expandedParents[t.id]);
@@ -971,7 +975,7 @@ export function KanbanBoardPage({
                                 return (
                                   <div key={child.id} className="v4-kanban-blocker">
                                     <button type="button" onClick={() => onOpenTask(child.id)}>
-                                      <strong>{child.role ? ROLE_META[child.role].label : '未标角色'}</strong>
+                                      <strong>{getRoleMeta(child.role)?.label ?? (child.role ? '未知角色' : '未标角色')}</strong>
                                       <span>{child.title.replace(/^\[接管\]\s*/, '')}</span>
                                       {(!items || !onOpenApproval) && (
                                         <small>{child.status === 'plan_review' ? '计划待确认' : '待审批'}</small>

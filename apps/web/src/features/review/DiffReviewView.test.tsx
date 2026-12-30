@@ -4,6 +4,7 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, tasksApi, type TaskItem } from '../../lib/api';
+import { getDiffPreview } from './diffPreviewBudget';
 import { DiffReviewView } from './DiffReviewView';
 
 const NOW_ISO = '2026-12-25T10:00:00.000Z';
@@ -63,6 +64,51 @@ afterEach(() => {
 });
 
 describe('DiffReviewView load-error StatePanel & unsaved draft protection', () => {
+  it('keeps the configured row limit and shares one character budget across rows', () => {
+    const lines = Array.from({ length: 1600 }, (_, i) => ({ kind: 'add', oldLine: 0, newLine: i + 1, text: 'x' }));
+    expect(getDiffPreview(lines, 1500).hiddenLineCount).toBe(100);
+    expect(getDiffPreview(lines, 300).hiddenLineCount).toBe(1300);
+
+    const prefix = { ...lines[0]!, text: 'x'.repeat(3598) };
+    const last = { ...lines[1]!, text: 'x🌿y' };
+    const preview = getDiffPreview([prefix, last], 300);
+    expect(preview.lines).toEqual([prefix, { ...last, text: 'x' }]);
+    expect(preview.hiddenLineCount).toBe(0);
+    expect(preview.clippedLine).toEqual({ ...last, text: 'x' });
+  });
+
+  it('bounds rendered code in unified and split previews and keeps the clipped line anchor', async () => {
+    const text = 'export '.repeat(600);
+    const file = {
+      ...SAMPLE_FILES[0]!,
+      lines: [{ kind: 'context' as const, oldLine: 15, newLine: 27, text }],
+    };
+    vi.spyOn(tasksApi, 'diff').mockResolvedValue({ files: [file], totalAdditions: 0, totalDeletions: 0 });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const renderedCode = () => Array.from(container.querySelectorAll('.cc-diff-code'), (el) => el.textContent);
+
+    try {
+      await act(async () => {
+        root.render(<DiffReviewView task={makeTask()} comments={[]} onRefresh={async () => {}} />);
+      });
+      expect(renderedCode().map((line) => line?.length)).toEqual([3600]);
+      act(() => findButton(container, '分栏')!.click());
+      expect(renderedCode().map((line) => line?.length)).toEqual([1800, 1800]);
+
+      act(() => container.querySelector<HTMLButtonElement>('[aria-label="在旧第 15 行添加评论"]')!.click());
+      const draft = container.querySelector<HTMLTextAreaElement>('textarea.cc-input')!;
+      act(() => setTextareaValue(draft, '保留原行批注'));
+      act(() => findButton(container, '展开完整 Diff')!.click());
+      expect(renderedCode()).toEqual([text, text]);
+      expect(container.querySelector<HTMLTextAreaElement>('textarea.cc-input')?.value).toBe('保留原行批注');
+      expect(file.lines[0]?.text).toBe(text);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it('renders error StatePanel instead of misleading empty state on loadDiff failure, supports retry, and preserves loaded files on refresh failure', async () => {
     const diffSpy = vi
       .spyOn(tasksApi, 'diff')

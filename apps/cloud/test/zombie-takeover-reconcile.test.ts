@@ -40,6 +40,23 @@ describe('Zombie duplicate Codex takeover reconciliation, concurrency lock & hos
   let maxConcurrentCheckLocks = 0;
   let checkLockBatchDeadline = 0;
 
+  async function mcpTakeover(externalSessionId: string, args: Record<string, unknown>) {
+    const response = await fetch(`${server.url}/api/mcp/host`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${deviceToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: externalSessionId, method: 'tools/call', params: {
+          name: 'takeover_external_session',
+          arguments: { externalSessionId, prompt: 'Review the current work', harness: 'codex', ...args },
+        },
+      }),
+    });
+    return response.json() as Promise<{
+      error?: { message: string };
+      result?: { structuredContent: { taskId: string; cwd: string } };
+    }>;
+  }
+
   async function apiJson<T>(
     pathname: string,
     opts: { method?: string; body?: unknown } = {},
@@ -431,6 +448,76 @@ describe('Zombie duplicate Codex takeover reconciliation, concurrency lock & hos
     const taskRes = await apiJson<{ items: Array<{ id: string; originExternalId?: string | null }> }>('/api/tasks');
     const matched = taskRes.data.items.filter((t) => t.originExternalId === extThreadId);
     expect(matched).toHaveLength(1);
+  });
+
+  it('rejects reuse of a cancelled task before changing it or starting another executor', async () => {
+    const db = server.dbHandle.db;
+    const extId = 'ext_w9_cancelled';
+    const thread = 'w9-cancelled-thread';
+    const cwd = 'E:\\githome\\tuilan-code-recall-poc';
+    const taskId = 't-w9-cancelled';
+    await db.insert(externalSessions).values({
+      id: extId, hostId, harness: 'codex', externalId: thread, cwd,
+      title: 'Cancelled external session', updatedAtExt: new Date(),
+    });
+    const [cancelled] = await db.insert(tasks).values({
+      id: taskId, projectId, hostId, title: 'Cancelled external task', status: 'cancelled',
+      lifecycleState: 'settled', originExternalId: thread, worktreePath: cwd, harness: 'codex',
+    }).returning();
+    const before = sessionStartCount;
+    const result = await mcpTakeover(extId, { harness: 'claude', cwd: 'src' });
+    expect(result.error?.message).toContain('TASK_CANCELLED');
+    expect((await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]).toEqual(cancelled);
+    expect(await db.select().from(sessions).where(eq(sessions.taskId, taskId))).toHaveLength(0);
+    expect(sessionStartCount).toBe(before);
+  });
+
+  it('checks the same registered project scope before creating or reusing takeover tasks', async () => {
+    const db = server.dbHandle.db;
+    const repo = 'E:\\githome\\tuilan-code-recall-poc';
+    const ownTree = 'E:\\githome\\.cc-worktrees\\tuilan-code-recall-poc-t-1';
+    const otherRepo = `${repo}-admin`;
+    const otherTree = 'E:\\githome\\.cc-worktrees\\tuilan-code-recall-poc-admin-t-2';
+    const extId = 'ext_w9_cwd';
+    await db.insert(projects).values({ id: 'prj_w9_other', hostId, name: 'Admin', repoPath: otherRepo });
+    await db.insert(tasks).values([
+      { id: 't-w9-tree', projectId, hostId, title: 'Own worktree', mode: 'worktree', worktreePath: ownTree },
+      { id: 't-w9-admin', projectId: 'prj_w9_other', hostId, title: 'Admin worktree', mode: 'worktree', worktreePath: otherTree },
+    ]);
+    await db.insert(externalSessions).values([
+      {
+        id: extId, hostId, harness: 'codex', externalId: 'w9-cwd-thread', cwd: `${ownTree}\\src`,
+        title: 'Registered worktree session', updatedAtExt: new Date(),
+      },
+      {
+        id: 'ext_w9_unregistered', hostId, harness: 'codex', externalId: 'w9-unregistered-thread', cwd: 'E:\\outside',
+        title: 'Unregistered workspace session', updatedAtExt: new Date(),
+      },
+    ]);
+    const projectCount = (await db.select({ id: projects.id }).from(projects)).length;
+    const taskCount = (await db.select({ id: tasks.id }).from(tasks)).length;
+    const starts = sessionStartCount;
+    for (const cwd of [otherRepo, `${otherTree}\\src`, `${repo}\\.git`, '..\\other', 123, '  ']) {
+      expect((await mcpTakeover(extId, { cwd })).error?.message).toContain('WORKSPACE_PATH_FORBIDDEN');
+    }
+    expect((await mcpTakeover('ext_w9_unregistered', { cwd: repo })).error?.message).toContain('WORKSPACE_PATH_FORBIDDEN');
+    expect(await db.select({ id: projects.id }).from(projects)).toHaveLength(projectCount);
+    expect(await db.select({ id: tasks.id }).from(tasks)).toHaveLength(taskCount);
+    expect(sessionStartCount).toBe(starts);
+
+    const cwd = `${ownTree}\\src`;
+    const created = await mcpTakeover(extId, { cwd });
+    expect(created.error).toBeUndefined();
+    const receipt = created.result!.structuredContent;
+    expect(receipt.cwd).toBe(cwd);
+    const [task] = await db.select().from(tasks).where(eq(tasks.id, receipt.taskId));
+    expect(task).toMatchObject({ projectId, worktreePath: cwd });
+    expect(sessionStartCount).toBe(starts + 1);
+
+    const reused = await mcpTakeover(extId, { cwd: otherTree, harness: 'claude' });
+    expect(reused.error?.message).toContain('WORKSPACE_PATH_FORBIDDEN');
+    expect((await db.select().from(tasks).where(eq(tasks.id, receipt.taskId)))[0]).toEqual(task);
+    expect(sessionStartCount).toBe(starts + 1);
   });
 
   it('reconciles orphaned running sessions/tasks to review when cc-host restarts as a fresh OS process (lastSeq=0 while lastAckSeq>0)', async () => {

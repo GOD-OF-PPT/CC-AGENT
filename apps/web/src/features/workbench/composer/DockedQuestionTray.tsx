@@ -27,6 +27,7 @@ export interface DockedQuestionDescriptor {
   externalActiveWriting?: boolean;
   /** For managed async questions: whether session is actively streaming (uses Steer) */
   isRunning?: boolean;
+  onRefreshApproval?: () => Promise<void>;
 }
 
 export interface DockedQuestionTrayProps {
@@ -70,7 +71,7 @@ function saveTray(key: string, next: TrayState) {
   if (trays.size > MAX_PERSISTED_QUESTION_ENTRIES) {
     for (const [id, entry] of trays) {
       if (trays.size <= MAX_PERSISTED_QUESTION_ENTRIES) break;
-      if (id !== key && !entry.submission) trays.delete(id);
+      if (id !== key && (!entry.submission || entry.submission.status === 'succeeded')) trays.delete(id);
     }
   }
   listeners.forEach((listener) => listener());
@@ -79,9 +80,11 @@ function saveTray(key: string, next: TrayState) {
 function replaceSubmission(key: string, previous: QuestionSubmission, next: QuestionSubmission) {
   const current = getTray(key);
   if (current.submission !== previous) return false;
-  // A successful request owns the draft it sent. Clearing an error keeps the draft.
-  const succeeded = previous?.status === 'pending' && next === null;
-  saveTray(key, succeeded ? emptyTray : { ...current, submission: next });
+  saveTray(key, {
+    ...current,
+    draft: next?.status === 'succeeded' ? emptyTray.draft : current.draft,
+    submission: next,
+  });
   return true;
 }
 
@@ -96,6 +99,10 @@ export function DockedQuestionTray({
 }: DockedQuestionTrayProps) {
   const { draft, collapsed, submission } = useSyncExternalStore(subscribe, () => getTray(question.key));
   const busy = submission?.status === 'pending';
+  const completion = submission?.status === 'succeeded' ? submission.action : null;
+  const closed = submission?.status === 'failed' &&
+    (submission.conflict === 'remote' || submission.conflict === 'expired');
+  const statusLabel = closed ? '提问已结束' : completion === 'skip' ? '已跳过' : completion ? '已回答' : '待你回答';
   const trayPanelId = useId();
   const trayRef = useRef<HTMLDivElement | null>(null);
   const collapsedBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -143,7 +150,7 @@ export function DockedQuestionTray({
     }
     if (pendingFocusTargetRef.current === 'card') {
       pendingFocusTargetRef.current = null;
-      trayRef.current?.querySelector<HTMLElement>('.v3-question-card')?.focus();
+      trayRef.current?.querySelector<HTMLElement>('.v3-question-card, .v3-approval-receipt-head')?.focus();
     }
   }, [collapsed, focusSignal, question.key]);
 
@@ -175,7 +182,11 @@ export function DockedQuestionTray({
     const firstRaw = question.questions[0]?.header || question.questions[0]?.question || '待你回答';
     const firstClean = firstRaw.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim();
     return (
-      <div className="v3-q-collapsed-pill" role="region" aria-label="已收起的待回答提问">
+      <div
+        className="v3-q-collapsed-pill"
+        role="region"
+        aria-label={closed || completion ? `已收起的提问 · ${statusLabel}` : '已收起的待回答提问'}
+      >
         <button
           ref={collapsedBtnRef}
           type="button"
@@ -191,13 +202,14 @@ export function DockedQuestionTray({
           <span className="v3-q-badge-mark" aria-hidden="true">?</span>
           <span className="v3-q-collapsed-body">
             <span className="v3-q-collapsed-meta">
-              待你回答 · {question.questions.length} 题
-              {answeredCount > 0 ? ` · 已选 ${answeredCount}/${question.questions.length}` : ''}
+              {statusLabel}
+              {' · '}{question.questions.length} 题
+              {!closed && !completion && answeredCount > 0 ? ` · 已选 ${answeredCount}/${question.questions.length}` : ''}
             </span>
             <span className="v3-q-collapsed-preview">{firstClean}</span>
           </span>
           <span className="v3-q-collapsed-action">
-            <span className="v3-q-collapsed-action-full">展开作答</span>
+            <span className="v3-q-collapsed-action-full">{closed || completion ? '查看状态' : '展开作答'}</span>
             <span className="v3-q-collapsed-action-short">展开</span>
             <ChevronRightIcon size={11} />
           </span>
@@ -234,6 +246,8 @@ export function DockedQuestionTray({
         variant="docked"
         stepped={question.questions.length > 1}
         bannerNotice={bannerNotice}
+        approvalRequest={question.source === 'approval'}
+        onRefreshApproval={question.onRefreshApproval}
         draft={draft}
         submission={{
           value: submission,
@@ -241,7 +255,7 @@ export function DockedQuestionTray({
         }}
         onChangeDraft={(updater) => {
           const current = getTray(question.key);
-          if (current.submission?.status === 'pending') return;
+          if (current.submission?.status === 'pending' || current.submission?.status === 'succeeded') return;
           saveTray(question.key, { ...current, draft: updater(current.draft) });
         }}
         onOpenFilePath={onOpenFilePath}

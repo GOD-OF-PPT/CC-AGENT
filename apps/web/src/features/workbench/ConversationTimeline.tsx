@@ -58,6 +58,7 @@ import { AssistantMessageActions, UserMessageActions } from './timeline/MessageA
 import { MessageRail, type MessageRailItem } from './timeline/MessageRail';
 import { SelectionToolbar } from './timeline/SelectionToolbar';
 import {
+  ApprovalReadback,
   classifyApprovalResolution,
   ErrorRecoveryCard,
   ProposedPlanCard,
@@ -186,7 +187,7 @@ export type TimelineBlock =
   | {
       type: 'approval';
       id: string;
-      approval: TaskDetailResponse['approvals'][number];
+      approval: ApprovalItem;
       timestamp?: string;
     }
   | {
@@ -212,6 +213,7 @@ export type TimelineBlock =
       type: 'question';
       id: string;
       callId?: string;
+      sessionId?: string | null;
       questions: InteractiveQuestionItem[];
       questionDelivery?: 'blocking' | 'async';
       resolvedAnswers?: ToolQuestionAnswerItem[];
@@ -450,6 +452,15 @@ const STANDARD_ROLE_LABELS: Record<string, string> = {
   supervisor: '监督者',
 };
 
+function approvalQuestionCallId(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const input = raw as Record<string, unknown>;
+  for (const id of [input.itemId, input.callId, input.toolUseId, input.toolUseID, input.tool_use_id]) {
+    if (typeof id === 'string' && id) return id;
+  }
+  return approvalQuestionCallId(input.params ?? input.toolCall ?? input.input);
+}
+
 /**
  * Normalizes imported/external preview messages + live task events into semantic blocks.
  */
@@ -461,7 +472,7 @@ export function buildTimelineBlocks(params: {
   activeTaskRole?: string | null;
   isRunning?: boolean;
   channelNameById?: ReadonlyMap<string, string>;
-  approvals?: TaskDetailResponse['approvals'];
+  approvals?: ApprovalItem[];
   switches?: TaskDetailResponse['switches'];
   checkpoints?: ThreadCheckpointItem[];
   harness: HarnessKind;
@@ -470,32 +481,46 @@ export function buildTimelineBlocks(params: {
 }): TimelineBlock[] {
   const raw: RawTimelineEntry[] = [];
 
-  function displayQuestionReply(text: string, indexByCallId: Map<string, number>): string {
+  function displayQuestionReply(text: string, indexByCallId: Map<string, number>, sessionId?: string | null): string {
     const reply = parseCodexQuestionReplyDisplay(text);
     if (!reply) return text;
 
     // Apply the same mask to the receipt and user message, including imported history.
     const answers = reply.answers.map((answer) => {
       const callId = extractAsyncCallIdFromQuestionItemId(answer.questionItemId);
-      const targetIndex = callId ? indexByCallId.get(callId) : undefined;
+      const targetIndex = callId ? indexByCallId.get(sessionId === undefined ? callId : JSON.stringify([sessionId, callId])) : undefined;
       let target = targetIndex !== undefined ? raw[targetIndex] : undefined;
       if (target?.type !== 'question') {
         let byLabel: RawTimelineEntry | undefined;
         for (let i = raw.length - 1; i >= 0; i--) {
           const entry = raw[i];
-          if (entry?.type !== 'question') continue;
+          if (entry?.type !== 'question' || (sessionId != null && entry.sessionId !== sessionId)) continue;
           if ((callId && entry.callId === callId) ||
               (answer.questionItemId && entry.questions.some((q) => q.id === answer.questionItemId))) {
             target = entry;
             break;
           }
-          if (!byLabel && answer.question && entry.questions.some((q) => q.question === answer.question)) {
+          if (!byLabel && !callId && answer.question && entry.questions.some(
+            (q) => q.question === answer.question && (!answer.questionItemId || !q.id),
+          )) {
             byLabel = entry;
           }
         }
         target ??= byLabel;
       }
-      if (target?.type !== 'question') return answer;
+      if (target?.type !== 'question') {
+        // A resumed session can display an earlier reply without owning that question's receipt.
+        for (const entry of raw) {
+          if (entry.type !== 'question') continue;
+          if ((callId && entry.callId === callId) || entry.questions.some((q) =>
+            (answer.questionItemId && q.id === answer.questionItemId) || q.question === answer.question,
+          )) {
+            const safe = maskQuestionAnswer(entry.questions, answer);
+            if (safe.isSecret) return safe;
+          }
+        }
+        return maskQuestionAnswer([], answer);
+      }
       const safe = maskQuestionAnswer(target.questions, answer);
       const merged = target.resolvedAnswers ?? [];
       const duplicate = merged.some((item) => safe.questionItemId
@@ -820,7 +845,7 @@ export function buildTimelineBlocks(params: {
         }
         let text = String(p.text ?? '');
         if (role === 'user' && text) {
-          text = displayQuestionReply(text, structuredIndexByCallId);
+          text = displayQuestionReply(text, structuredIndexByCallId, ev.sessionId);
         }
         if (role === 'user' && text) {
           const legacyHandoff = parseLegacySyntheticHandoffUserText(text);
@@ -980,7 +1005,8 @@ export function buildTimelineBlocks(params: {
           ...(structured.deletions !== undefined ? { deletions: structured.deletions } : {}),
         };
 
-        // Dedicated structured interactive cards (`todo`, `question`, `plan`), deduped by callId
+        const callKey = norm.callId ? JSON.stringify([ev.sessionId, norm.callId]) : undefined;
+        // Call IDs are scoped to their originating session.
         if (structured.kind === 'todo' && structured.todos) {
           const nextEntry: RawTimelineEntry = {
             type: 'todo',
@@ -989,41 +1015,42 @@ export function buildTimelineBlocks(params: {
             todos: structured.todos,
             timestamp: ev.createdAt,
           };
-          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
-            const idx = structuredIndexByCallId.get(norm.callId)!;
+          if (callKey && structuredIndexByCallId.has(callKey)) {
+            const idx = structuredIndexByCallId.get(callKey)!;
             raw[idx] = nextEntry;
           } else {
             const nextIdx = raw.length;
             raw.push(nextEntry);
-            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+            if (callKey) structuredIndexByCallId.set(callKey, nextIdx);
           }
           continue;
         }
         if (structured.kind === 'question' && structured.questions) {
           const prevEntry =
-            norm.callId && structuredIndexByCallId.has(norm.callId)
-              ? raw[structuredIndexByCallId.get(norm.callId)!]
+            callKey && structuredIndexByCallId.has(callKey)
+              ? raw[structuredIndexByCallId.get(callKey)!]
               : undefined;
           const previous = prevEntry?.type === 'question' ? prevEntry : undefined;
           const questions = inheritQuestionSensitivity(structured.questions, previous?.questions);
           const answers = structured.resolvedAnswers ?? previous?.resolvedAnswers;
           const nextEntry: RawTimelineEntry = {
             type: 'question',
-            id: `q-${ev.id}`,
+            id: previous?.id ?? `q-${ev.id}`,
             callId: norm.callId,
+            sessionId: ev.sessionId,
             questions,
-            questionDelivery: structured.questionDelivery,
+            questionDelivery: structured.questionDelivery ?? previous?.questionDelivery,
             resolvedAnswers: answers?.map((answer) => maskQuestionAnswer(questions, answer)),
             source: 'native',
             timestamp: ev.createdAt,
           };
-          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
-            const idx = structuredIndexByCallId.get(norm.callId)!;
+          if (callKey && structuredIndexByCallId.has(callKey)) {
+            const idx = structuredIndexByCallId.get(callKey)!;
             raw[idx] = nextEntry;
           } else {
             const nextIdx = raw.length;
             raw.push(nextEntry);
-            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+            if (callKey) structuredIndexByCallId.set(callKey, nextIdx);
           }
           continue;
         }
@@ -1035,19 +1062,19 @@ export function buildTimelineBlocks(params: {
             planMarkdown: structured.planMarkdown,
             timestamp: ev.createdAt,
           };
-          if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
-            const idx = structuredIndexByCallId.get(norm.callId)!;
+          if (callKey && structuredIndexByCallId.has(callKey)) {
+            const idx = structuredIndexByCallId.get(callKey)!;
             raw[idx] = nextEntry;
           } else {
             const nextIdx = raw.length;
             raw.push(nextEntry);
-            if (norm.callId) structuredIndexByCallId.set(norm.callId, nextIdx);
+            if (callKey) structuredIndexByCallId.set(callKey, nextIdx);
           }
           continue;
         }
 
         // If an earlier event with the same callId already created a structured card, skip noisy raw result
-        if (norm.callId && structuredIndexByCallId.has(norm.callId)) {
+        if (callKey && structuredIndexByCallId.has(callKey)) {
           continue;
         }
 
@@ -1483,17 +1510,27 @@ export function buildTimelineBlocks(params: {
       };
     }
 
-    const hasApprovalQuestion = slice.some(
-      (e) =>
-        e.type === 'approval' &&
-        (e.approval.category === 'user_question' ||
-          Boolean(extractQuestionsFromApproval(e.approval.rawInputJson))),
-    );
-    const hasAnyNativeQuestion =
-      hasApprovalQuestion || slice.some((e) => e.type === 'question');
+    const approvalQuestions = slice.flatMap((entry) => {
+      if (entry.type !== 'approval') return [];
+      const questions = extractQuestionsFromApproval(entry.approval.rawInputJson);
+      return entry.approval.category === 'user_question' || questions
+        ? [{ sessionId: entry.approval.sessionId, callId: approvalQuestionCallId(entry.approval.rawInputJson), questions }]
+        : [];
+    });
+    const hasAnyNativeQuestion = approvalQuestions.length > 0 || slice.some((e) => e.type === 'question');
 
     for (const entry of slice) {
-      if (hasApprovalQuestion && entry.type === 'question') {
+      if (entry.type === 'question' && approvalQuestions.some((approval) => {
+        if (approval.sessionId !== entry.sessionId) return false;
+        if (approval.callId && entry.callId) return approval.callId === entry.callId;
+        if (entry.questionDelivery === 'async' || approval.questions?.length !== entry.questions.length) return false;
+        return approval.questions.every((question, i) => {
+          const native = entry.questions[i]!;
+          return (!question.id || !native.id || question.id === native.id) &&
+            question.question === native.question &&
+            JSON.stringify(question.options.map((o) => o.label)) === JSON.stringify(native.options.map((o) => o.label));
+        });
+      })) {
         continue;
       }
       enrichedRaw.push(entry);
@@ -1583,7 +1620,7 @@ export function filterTimelineBlocks(
       continue;
     }
     if (b.type === 'approval') {
-      if (b.approval.status === 'pending' || mode !== 'zen') {
+      if (b.approval.status === 'pending' || b.approval.readbackPending || mode !== 'zen') {
         out.push(b);
       }
       continue;
@@ -3172,6 +3209,7 @@ function CollapsibleUserBody({
 
 const LOAD_MORE_TOP_THRESHOLD_PX = 160;
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+const HISTORY_LOADING_DELAY_MS = 150;
 
 export interface ConversationTimelineProps {
   blocks: TimelineBlock[];
@@ -3199,6 +3237,7 @@ export interface ConversationTimelineProps {
   onLoadHistoryGap?: (key: string) => Promise<boolean>;
   onRefreshHistory?: () => void;
   onDecideApproval?: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onRefreshApproval?: (id: string, taskId: string) => Promise<void>;
   onAllowAndUpgradeFullAuto?: (approval: ApprovalItem) => Promise<void>;
   canUpgradeToFullAuto?: boolean;
   onOpenFilePath: (filePath: string, line?: number) => void;
@@ -3353,6 +3392,7 @@ export function ConversationTimeline({
   onLoadHistoryGap,
   onRefreshHistory,
   onDecideApproval,
+  onRefreshApproval,
   onAllowAndUpgradeFullAuto,
   canUpgradeToFullAuto = true,
   onOpenFilePath,
@@ -3398,6 +3438,14 @@ export function ConversationTimeline({
   const suspendFollowRef = useRef(false);
   const releaseFollowRafRef = useRef<number | null>(null);
   const loadLockRef = useRef<object | null>(null);
+  const [localHistoryLoad, setLocalHistoryLoad] = useState<{ threadKey: string; startedAt: number } | null>(null);
+  const historyLoad = localHistoryLoad?.threadKey === threadKey
+    ? localHistoryLoad
+    : loadingMoreHistory ? threadKey : null;
+  const [visibleHistoryLoad, setVisibleHistoryLoad] = useState<typeof historyLoad>(null);
+  const historyBusy = historyLoad !== null;
+  const showHistoryLoader = historyBusy && visibleHistoryLoad === historyLoad;
+  const retryHistoryGapRef = useRef<string | undefined>(undefined);
   const lastLoadDoneAtRef = useRef(0);
   const hasSettledThreadRef = useRef(false);
   const prependSnapshotRef = useRef<{
@@ -3492,11 +3540,27 @@ export function ConversationTimeline({
     suspendFollowRef.current = false;
     loadLockRef.current = null;
     lastLoadDoneAtRef.current = 0;
+    retryHistoryGapRef.current = undefined;
+    setLocalHistoryLoad(null);
     return () => {
       loadLockRef.current = null;
       prependSnapshotRef.current = null;
     };
   }, [threadKey]);
+
+  useEffect(() => {
+    if (historyLoad === null) {
+      setVisibleHistoryLoad(null);
+      return;
+    }
+    const elapsed = typeof historyLoad === 'object' ? Date.now() - historyLoad.startedAt : 0;
+    if (elapsed >= HISTORY_LOADING_DELAY_MS) {
+      setVisibleHistoryLoad(historyLoad);
+      return;
+    }
+    const timer = window.setTimeout(() => setVisibleHistoryLoad(historyLoad), HISTORY_LOADING_DELAY_MS - elapsed);
+    return () => window.clearTimeout(timer);
+  }, [historyLoad]);
 
   useEffect(
     () => () => {
@@ -3527,6 +3591,8 @@ export function ConversationTimeline({
       }
       const request = {};
       loadLockRef.current = request;
+      retryHistoryGapRef.current = gapKey;
+      setLocalHistoryLoad({ threadKey, startedAt: Date.now() });
       suspendFollowRef.current = true;
       detachFollow();
 
@@ -3554,6 +3620,7 @@ export function ConversationTimeline({
       } finally {
         if (loadLockRef.current !== request) return;
         loadLockRef.current = null;
+        setLocalHistoryLoad(null);
         lastLoadDoneAtRef.current = Date.now();
         if (failedOrEmpty) {
           if (prependSnapshotRef.current === capturedSnap) {
@@ -3594,8 +3661,8 @@ export function ConversationTimeline({
     const curFirstId = visibleBlocks[0]?.id ?? null;
     // A live tail arrival is not a page prepend. Keep the request's anchor until the head changes
     // (or until an in-flight middle-gap fill finishes).
-    if (curFirstId === snap.prevFirstBlockId && (!snap.gapKey || loadingMoreHistory)) {
-      if (loadingMoreHistory && scrollRef.current) {
+    if (curFirstId === snap.prevFirstBlockId && (!snap.gapKey || historyBusy)) {
+      if (historyBusy && scrollRef.current) {
         restoreReadingAnchor(scrollRef.current, snap.anchor);
       }
       return;
@@ -3619,7 +3686,7 @@ export function ConversationTimeline({
       releaseFollowRafRef.current = null;
       if (!prependSnapshotRef.current) suspendFollowRef.current = false;
     });
-  }, [visibleBlocks, threadKey, scrollRef, loadingMoreHistory]);
+  }, [visibleBlocks, threadKey, scrollRef, historyBusy, showHistoryLoader]);
 
   // Trigger older history loading when user scrolls near top, or wheels/pulls up while already at top
   useEffect(() => {
@@ -3898,13 +3965,13 @@ export function ConversationTimeline({
         onJumpToServerHit={handleJumpInternal}
         canLoadEarlier={hasMoreHistory && Boolean(onLoadMoreHistory)}
         onLoadEarlier={() => void triggerLoadMore('button')}
-        loadingEarlier={loadingMoreHistory}
+        loadingEarlier={showHistoryLoader}
       />
 
       <div ref={scrollRef} className={`v3-timeline-scroll ${effectiveViewMode === 'zen' ? 'zen' : ''}`}>
         <div ref={innerRef} className="v3-timeline-inner">
           {!loading &&
-            (loadingMoreHistory ? (
+            (showHistoryLoader ? (
               <div className="v3-history-bar is-loading" role="status" aria-live="polite">
                 <span className="v3-spinner" />
                 <span>正在加载更早的历史消息…</span>
@@ -3912,11 +3979,12 @@ export function ConversationTimeline({
             ) : historyError ? (
               <div className="v3-history-bar is-error" role="alert">
                 <span>{historyError}</span>
-                {onLoadMoreHistory && (
+                {(retryHistoryGapRef.current ? onLoadHistoryGap : onLoadMoreHistory) && (
                   <button
                     type="button"
                     className="v3-history-btn"
-                    onClick={() => void triggerLoadMore('button')}
+                    disabled={historyBusy}
+                    onClick={() => void triggerLoadMore('button', retryHistoryGapRef.current)}
                   >
                     重试加载
                   </button>
@@ -3927,6 +3995,7 @@ export function ConversationTimeline({
                 <button
                   type="button"
                   className="v3-history-btn"
+                  disabled={historyBusy}
                   onClick={() => void triggerLoadMore('button')}
                 >
                   ↑ 加载更早的历史消息
@@ -4052,13 +4121,13 @@ export function ConversationTimeline({
                       <button
                         type="button"
                         className="v3-history-btn"
-                        disabled={loadingMoreHistory}
+                        disabled={historyBusy}
                         onClick={() => {
                           if (block.canLoadGap) void triggerLoadMore('button', block.gapKey);
                           else onRefreshHistory?.();
                         }}
                       >
-                        {loadingMoreHistory ? '加载中…' : block.canLoadGap ? '加载缺页' : '重新同步'}
+                        {showHistoryLoader ? '加载中…' : block.canLoadGap ? '加载缺页' : '重新同步'}
                       </button>
                     )}
                   </div>
@@ -4099,6 +4168,7 @@ export function ConversationTimeline({
 
               if (block.type === 'approval') {
                 const ap = block.approval;
+                const refreshApproval = onRefreshApproval ? () => onRefreshApproval(ap.id, ap.taskId) : undefined;
                 const apQuestions = extractQuestionsFromApproval(ap.rawInputJson);
                 if (apQuestions && apQuestions.length > 0) {
                   if (ap.status === 'pending' && block.id === activeDockedQuestionBlockId) {
@@ -4143,6 +4213,9 @@ export function ConversationTimeline({
                         }
                         stepped={apQuestions.length > 1}
                         resolvedNote={ap.decisionNote}
+                        approvalRequest
+                        readbackPending={ap.readbackPending}
+                        onRefreshApproval={refreshApproval}
                         forceExpand={findOpen}
                         onOpenFilePath={onOpenFilePath}
                         onSubmitStructured={
@@ -4170,6 +4243,7 @@ export function ConversationTimeline({
                         <ApprovalCard
                           approval={ap}
                           onDecide={onDecideApproval}
+                          onRefreshApproval={onRefreshApproval}
                           onAllowAndUpgradeFullAuto={onAllowAndUpgradeFullAuto}
                           canUpgradeToFullAuto={canUpgradeToFullAuto}
                         />
@@ -4189,6 +4263,7 @@ export function ConversationTimeline({
                       onToggleExpand={detachFollow}
                       forceExpand={findOpen}
                     />
+                    {ap.readbackPending && refreshApproval && <ApprovalReadback onRefresh={refreshApproval} />}
                   </div>
                 );
               }

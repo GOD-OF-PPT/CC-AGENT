@@ -4,7 +4,12 @@ import path from 'node:path';
 import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConfirmModal } from '../../components/ui/ConfirmArm';
+import {
+  ConfirmModal,
+  hasActiveConfirmArm,
+  useConfirmArm,
+  useKeyedConfirmArm,
+} from '../../components/ui/ConfirmArm';
 import { DisabledHint, StudioSelect } from '../../components/ui/primitives';
 import {
   ApiError,
@@ -17,9 +22,11 @@ import {
 } from '../../lib/api';
 import { useModalFocus } from '../../lib/useModalFocus';
 import type { WsPhaseSnapshot } from '../../lib/wsSupervisor';
+import { ModelChannelsPanel } from '../channels/ModelChannelsPanel';
 import type { UnifiedSessionItem } from '../workbench/sessionGrouping';
 import { JumpPaletteModal } from './JumpPaletteModal';
 import { SettingsModal, type SettingsModalTab } from './SettingsModal';
+import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 
 const NOW_ISO = '2026-12-28T08:00:00.000Z';
 
@@ -513,6 +520,135 @@ describe('Round 5 Global Modals & Primitives Boundaries', () => {
   });
 
   describe('SettingsModal + useModalFocus Layer-Scoped Escape, Back Stack & Controls', () => {
+    it('dismisses higher overlays before either armed confirmation or a dirty channel form', () => {
+      type Overlay = 'jump' | 'shortcuts' | 'confirm';
+      const closeUpper = vi.fn();
+      const closeLower = vi.fn();
+      const remove = vi.fn();
+      const host = makeHost();
+
+      function StackedControls({ overlay }: { overlay?: Overlay }) {
+        const lowerRef = useRef<HTMLElement | null>(null);
+        const single = useConfirmArm(30_000);
+        const keyed = useKeyedConfirmArm(30_000);
+        useModalFocus({ open: true, containerRef: lowerRef, onClose: closeLower });
+        return (
+          <>
+            <style>{[
+              '.v3-jump-backdrop, .v3-shortcuts-backdrop { z-index: 142 }',
+              '.v3-confirm-modal-backdrop { z-index: 152 }',
+            ].join(' ')}</style>
+            <JumpPaletteModal
+              open={overlay === 'jump'}
+              unifiedSessions={[]}
+              onClose={closeUpper}
+              onSelectSession={vi.fn()}
+              onOpenNewTask={vi.fn()}
+              onOpenSettings={vi.fn()}
+              onOpenSecondaryView={vi.fn()}
+              onToggleTheme={vi.fn()}
+            />
+            <ShortcutsHelpModal open={overlay === 'shortcuts'} onClose={closeUpper} />
+            <ConfirmModal
+              open={overlay === 'confirm'}
+              title="上层确认"
+              description="确认当前操作"
+              onCancel={closeUpper}
+              onConfirm={vi.fn()}
+            />
+            <section ref={lowerRef} className="v3-settings-backdrop" style={{ zIndex: 100 }}>
+              <button
+                type="button"
+                data-arm="single"
+                aria-pressed={single.armed}
+                onClick={() => single.trigger(remove)}
+              >
+                删除
+              </button>
+              <button
+                type="button"
+                data-arm="keyed"
+                aria-pressed={keyed.armedKey === 'channel'}
+                onClick={() => keyed.trigger('channel', remove)}
+              >
+                删除渠道
+              </button>
+              <ModelChannelsPanel hosts={[host]} channels={[]} onChanged={vi.fn()} />
+            </section>
+          </>
+        );
+      }
+
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = mountRoot(container);
+      const renderOverlay = (overlay?: Overlay) => act(() => root.render(<StackedControls overlay={overlay} />));
+      const pressEscape = (target: EventTarget = window) => act(() => {
+        dispatchKeyDown(target, 'Escape');
+      });
+      const channelDiscard = () => document.body.querySelector('[aria-label="放弃未保存的渠道修改？"]');
+      renderOverlay();
+      const singleButton = container.querySelector<HTMLButtonElement>('[data-arm="single"]')!;
+      const keyedButton = container.querySelector<HTMLButtonElement>('[data-arm="keyed"]')!;
+      const addChannel = Array.from(container.querySelectorAll('button')).find((el) =>
+        el.textContent?.includes('添加自定义渠道'),
+      )!;
+      act(() => addChannel.click());
+      const name = container.querySelector<HTMLInputElement>('.v3-channel-form-card input[required]')!;
+      act(() => {
+        setInputValue(name, '未保存的渠道');
+        singleButton.click();
+        keyedButton.click();
+      });
+
+      for (const [index, overlay] of (['jump', 'shortcuts', 'confirm'] as const).entries()) {
+        renderOverlay(overlay);
+        expect(hasActiveConfirmArm()).toBe(false);
+        if (overlay === 'shortcuts') {
+          const search = container.querySelector<HTMLInputElement>('.v3-shortcuts-search-bar input')!;
+          act(() => {
+            search.focus();
+            setInputValue(search, '快捷键');
+          });
+          pressEscape(search);
+          expect(search.value).toBe('');
+          expect(closeUpper).toHaveBeenCalledTimes(index);
+        }
+        pressEscape();
+        expect(closeUpper).toHaveBeenCalledTimes(index + 1);
+        expect(singleButton.getAttribute('aria-pressed')).toBe('true');
+        expect(keyedButton.getAttribute('aria-pressed')).toBe('true');
+        expect(container.contains(name)).toBe(true);
+        expect(name.value).toBe('未保存的渠道');
+        expect(channelDiscard()).toBeNull();
+      }
+
+      renderOverlay();
+      act(() => {
+        dispatchKeyDown(window, 'Escape', { isComposing: true });
+        dispatchKeyDown(window, 'Escape', { keyCode: 229 });
+      });
+      expect(singleButton.getAttribute('aria-pressed')).toBe('true');
+      expect(keyedButton.getAttribute('aria-pressed')).toBe('true');
+      pressEscape();
+      expect(singleButton.getAttribute('aria-pressed')).toBe('false');
+      expect(keyedButton.getAttribute('aria-pressed')).toBe('true');
+      pressEscape();
+      expect(keyedButton.getAttribute('aria-pressed')).toBe('false');
+
+      const protocolSelect = container.querySelector<HTMLButtonElement>('[aria-label="上游接口协议"]')!;
+      act(() => protocolSelect.click());
+      expect(protocolSelect.getAttribute('aria-expanded')).toBe('true');
+      pressEscape();
+      expect(protocolSelect.getAttribute('aria-expanded')).toBe('false');
+      expect(channelDiscard()).toBeNull();
+
+      pressEscape();
+      expect(channelDiscard()).toBeTruthy();
+      expect(closeLower).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    });
+
     it('preserves settings-modal on mobile Back stack when dirty (opens discard ConfirmModal), remains Back-dismissible after 留在此页 & clean, and restores external trigger focus', async () => {
       restoreViewport?.();
       restoreViewport = mockViewport(390, 'coarse');

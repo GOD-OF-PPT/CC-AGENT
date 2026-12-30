@@ -2138,12 +2138,13 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     document.body.appendChild(container);
     const root = createRoot(container);
 
-    // 2. ApprovalSheet (command approval): 504 timeout preserves user rejection note draft; 409 surfaces convergence button
+    // 2. ApprovalSheet (command approval): 504 timeout preserves user rejection note draft; terminal 409 locks actions and offers readback
     let nextErr: Error | null = new ApiError(
       504,
       '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。',
     );
     const onClose = vi.fn();
+    const onRefreshApproval = vi.fn(async () => {});
     const onDecide = vi.fn(async () => {
       if (nextErr) throw nextErr;
     });
@@ -2154,6 +2155,7 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
           approval={makeApproval({ id: 'apr_504_test', title: '高危数据库迁移' })}
           onDecide={onDecide}
           onClose={onClose}
+          onRefreshApproval={onRefreshApproval}
         />,
       );
     });
@@ -2187,25 +2189,35 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     expect(container.textContent).toContain('超时');
     expect(container.textContent).not.toContain('关闭并查看最新状态');
 
-    // Now simulate 409 dead session -> surfaces "关闭并查看最新状态" button
+    // Now simulate terminal 409 dead session -> actions converge to read-only readback, never close silently
     nextErr = new ApiError(
       409,
       '宿主机会话已结束或中断，该审批单已失效；请关闭弹层并在对话中发送消息继续恢复。',
+      { code: 'session_inactive' },
     );
     await act(async () => {
       sendDenyBtn.click();
       await Promise.resolve();
     });
     expect(container.textContent).toContain('该审批单已失效');
-    const closeAndRefreshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('关闭并查看最新状态'),
+    expect(container.textContent).not.toContain('关闭并查看最新状态');
+    expect(
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('发送拒绝')),
+    ).toBeUndefined();
+    const refreshApprovalBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('刷新状态'),
     );
-    expect(closeAndRefreshBtn).toBeTruthy();
-    act(() => closeAndRefreshBtn!.click());
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(refreshApprovalBtn).toBeTruthy();
+    await act(async () => {
+      refreshApprovalBtn!.click();
+      await Promise.resolve();
+    });
+    expect(onRefreshApproval).toHaveBeenCalledWith('apr_504_test', 'task_1');
+    expect(onClose).not.toHaveBeenCalled();
 
-    // 3. QuestionCard inside ApprovalSheet: 503 preserves draft & masks secret; 409 offers convergence CTA; remote & interrupted render honest receipts
+    // 3. QuestionCard inside ApprovalSheet: 503 preserves draft & masks secret; terminal 409 converges to receipt + readback; remote & interrupted render honest receipts
     const onCloseQ = vi.fn();
+    const onRefreshQ = vi.fn(async () => {});
     let qAttempt = 0;
     const onDecideQ = vi.fn(async () => {
       qAttempt += 1;
@@ -2213,7 +2225,9 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
         throw new ApiError(503, '目标宿主机当前离线，审批尚未投递，请确认 cc-host 在线后原位重试。');
       }
       if (qAttempt === 2) {
-        throw new ApiError(409, '该审批或提问已在远端处理或不再挂起，当前卡片已同步最新状态。');
+        throw new ApiError(409, '该审批或提问已在远端处理或不再挂起，当前卡片已同步最新状态。', {
+          code: 'approval_not_pending',
+        });
       }
     });
 
@@ -2240,6 +2254,7 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
           })}
           onDecide={onDecideQ}
           onClose={onCloseQ}
+          onRefreshApproval={onRefreshQ}
         />,
       );
     });
@@ -2270,17 +2285,25 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     );
     expect(container.textContent).toContain('离线');
 
-    // Attempt 2 (409 remote resolved): shows "关闭并查看最新状态" button inside QuestionCard error alert
+    // Attempt 2 (409 remote resolved): converges to read-only receipt with readback instead of a dismiss-only CTA
     await act(async () => {
       submitQBtn().click();
       await Promise.resolve();
     });
-    const qCloseCta = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('关闭并查看最新状态'),
+    expect(onCloseQ).not.toHaveBeenCalled();
+    expect(container.querySelector('.v3-question-other-input')).toBeNull();
+    expect(container.querySelector('.v3-question-receipt')?.textContent).toContain('已在远端处理');
+    expect(container.textContent).not.toContain('关闭并查看最新状态');
+    const qRefreshBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('刷新状态'),
     );
-    expect(qCloseCta).toBeTruthy();
-    act(() => qCloseCta!.click());
-    expect(onCloseQ).toHaveBeenCalledTimes(1);
+    expect(qRefreshBtn).toBeTruthy();
+    await act(async () => {
+      qRefreshBtn!.click();
+      await Promise.resolve();
+    });
+    expect(onRefreshQ).toHaveBeenCalledWith('apr_q_flow', 'task_1');
+    expect(onCloseQ).not.toHaveBeenCalled();
 
     // Verify QuestionCard honest receipts for remote_resolved and host_interrupted
     act(() => {
@@ -2679,7 +2702,7 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     act(() => root.unmount());
   });
 
-  it('WS7-Composer-Dock: enforces Empty zero-residue on Pending Approval Strip & DockedQuestionTray, locks loading state, preserves secret draft on 503/504, collapses on 409, and transitions docked timeline anchors cleanly alongside bounded pagination', async () => {
+  it('WS7-Composer-Dock: enforces Empty zero-residue on Pending Approval Strip & DockedQuestionTray, locks loading state, preserves secret draft on 503/504, converges terminal 409 to a read-only receipt, and transitions docked timeline anchors cleanly alongside bounded pagination', async () => {
     vi.spyOn(skillsApi, 'list').mockResolvedValue({ items: [] } as never);
 
     const container = document.createElement('div');
@@ -2704,9 +2727,12 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
         throw new ApiError(504, '等待宿主机确认审批超时，已保留待处理状态与输入草稿，请稍后重试。');
       }
       if (submitDockedAttempt === 2) {
-        throw new ApiError(409, '宿主机会话已结束或中断，该审批单已失效；请关闭弹层并在对话中发送消息继续恢复。');
+        throw new ApiError(409, '宿主机会话已结束或中断，该审批单已失效；请关闭弹层并在对话中发送消息继续恢复。', {
+          code: 'session_inactive',
+        });
       }
     });
+    const refreshDockedQuestion = vi.fn(async () => {});
 
     const renderComposer = (opts: {
       pendingApprovals?: ApprovalItem[];
@@ -2835,7 +2861,7 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     expect(container.querySelector('.v3-pending-approval-bar')).not.toBeNull();
     void resolveQuickApprove;
 
-    // 3. Active DockedQuestionTray: 504 timeout preserves secret draft; 409 offers "关闭并查看最新状态" collapse; empty transition leaves zero residue
+    // 3. Active DockedQuestionTray: 504 timeout preserves secret draft; terminal 409 converges to read-only receipt; empty transition leaves zero residue
     const dockedDesc: DockedQuestionDescriptor = {
       key: 'ap:apr_dock_q1_unique',
       blockId: 'ap-apr_dock_q1',
@@ -2844,6 +2870,7 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
       harness: 'codex',
       title: '需要部署密钥',
       questions: [{ id: 'q_sec_dock', header: '密钥', question: '输入发布密钥', options: [], isSecret: true }],
+      onRefreshApproval: refreshDockedQuestion,
     };
     act(() => {
       renderComposer({ pendingApprovals: [pendingQuestionAp], dockedQuestion: dockedDesc });
@@ -2881,23 +2908,28 @@ describe('WS0-WS4 Boundary & Micro-Interaction Cues Regressions', () => {
     ).find((b) => b.textContent?.includes('重试提交'));
     expect(dockRetrySubmitBtn).toBeTruthy();
 
-    // 409 session_inactive via one-click in-place retry -> keeps draft, offers only "关闭并查看最新状态", collapses tray into pill
+    // 409 session_inactive via one-click in-place retry -> terminal read-only receipt with readback, no repeat submit
     await act(async () => {
       dockRetrySubmitBtn!.click();
       await Promise.resolve();
     });
+    expect(container.querySelector('.v3-docked-question-tray .v3-question-other-input')).toBeNull();
+    expect(container.querySelector('.v3-docked-question-tray .v3-question-receipt')?.textContent).toContain('已失效');
+    expect(container.querySelector('.v3-q-submit-error')).toBeNull();
     expect(
-      container.querySelector<HTMLInputElement>('.v3-docked-question-tray .v3-question-other-input')?.value,
-    ).toBe('dock-secret-token-888');
-    expect(container.querySelector('.v3-q-submit-error')?.textContent).not.toContain('重试提交');
-    const dock409CloseBtn = Array.from(
-      container.querySelectorAll<HTMLButtonElement>('.v3-q-submit-error button'),
-    ).find((b) => b.textContent?.includes('关闭并查看最新状态'));
-    expect(dock409CloseBtn).toBeTruthy();
-    act(() => {
-      dock409CloseBtn!.click();
+      Array.from(container.querySelectorAll<HTMLButtonElement>('.v3-docked-question-tray button')).find((b) =>
+        b.textContent?.includes('重试提交'),
+      ),
+    ).toBeUndefined();
+    const dockRefreshBtn = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('.v3-question-receipt button'),
+    ).find((b) => b.textContent?.includes('刷新状态'));
+    expect(dockRefreshBtn).toBeTruthy();
+    await act(async () => {
+      dockRefreshBtn!.click();
+      await Promise.resolve();
     });
-    expect(container.querySelector('.v3-q-collapsed-pill')).not.toBeNull();
+    expect(refreshDockedQuestion).toHaveBeenCalledTimes(1);
 
     // Parent state syncs empty pendingApprovals & null dockedQuestion -> ZERO residue remains in DOM
     act(() => {

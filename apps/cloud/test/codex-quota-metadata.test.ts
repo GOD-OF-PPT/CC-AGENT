@@ -857,9 +857,10 @@ describe('Switch preflight channel quota isolation', () => {
   });
 });
 
-describe('Workflow passive 429 vs quota.report first-report concurrency', () => {
+describe('Workflow passive 429 quota windows and report admission', () => {
   const hostId = 'wf-quota-host';
   const taskId = 'task_wf_quota_1';
+  const factoryTaskId = 'task_wf_factory_quota';
   const now = Date.parse('2026-12-27T00:00:00Z');
   const day = 24 * 60 * 60 * 1000;
   const free: QuotaSnapshotItem = {
@@ -874,6 +875,12 @@ describe('Workflow passive 429 vs quota.report first-report concurrency', () => 
       accountMetaSampledAt: new Date(now).toISOString(),
       windowDurationMins: 10080,
     },
+  };
+  const paid: QuotaSnapshotItem = {
+    ...free,
+    source: 'active_push',
+    usedPercent: 41,
+    detail: { planType: 'plus', sampledAt: new Date(now).toISOString() },
   };
 
   let handle: DbHandle;
@@ -893,7 +900,11 @@ describe('Workflow passive 429 vs quota.report first-report concurrency', () => 
       {} as unknown as ContextService,
       { async notifyOwner() {} } as unknown as PushService,
     );
-  const dispatchRateLimitEvent = (engine: WorkflowEngine) =>
+  const dispatchRateLimitEvent = (
+    engine: WorkflowEngine,
+    timing: Record<string, unknown> = { retryAfter: 3600 },
+    targetTaskId = taskId,
+  ) =>
     (
       engine as unknown as {
         handleHostEvent: (hostId: string, env: unknown) => Promise<void>;
@@ -901,10 +912,10 @@ describe('Workflow passive 429 vs quota.report first-report concurrency', () => 
     ).handleHostEvent(hostId, {
       seq: 1,
       hostId,
-      taskId,
+      taskId: targetTaskId,
       eventType: 'rate_limit',
       ts: new Date(now).toISOString(),
-      payload: { message: 'HTTP 429 Too Many Requests: quota exceeded', retryAfter: 3600 },
+      payload: { message: 'HTTP 429 Too Many Requests: quota exceeded', ...timing },
     });
 
   beforeAll(async () => {
@@ -934,6 +945,16 @@ describe('Workflow passive 429 vs quota.report first-report concurrency', () => 
       harness: 'codex',
       model: 'gpt-6.2-sol',
     });
+    await handle.db.insert(tasks).values({
+      id: factoryTaskId,
+      projectId: 'prj_wf_quota_1',
+      hostId,
+      title: 'Factory Core quota task',
+      status: 'running',
+      harness: 'droid',
+      channelId: 'factory-relay',
+      model: 'qwen3.5-plus',
+    });
     const hub = {
       setHostFrameHandler(handler: HostFrameHandler) {
         receive = handler;
@@ -956,6 +977,56 @@ describe('Workflow passive 429 vs quota.report first-report concurrency', () => 
 
   afterAll(async () => {
     await handle.close();
+  });
+
+  it('blocks contradictory Free RPC after a 429 with an expired paid reset until trusted recovery', async () => {
+    await report({ ...paid, resetAt: new Date(now - 1000).toISOString() });
+    await dispatchRateLimitEvent(makeEngine(), {});
+
+    vi.setSystemTime(now + day + 1000);
+    await report(free);
+    expect(await row()).toMatchObject({
+      status: 'exhausted', source: 'passive_event', usedPercent: 100, resetAt: null,
+      detailJson: { planType: 'plus', rpcMismatch: { ignoredPlanType: 'free' } },
+    });
+
+    await report({ ...paid, source: 'active_rpc', usedPercent: 11 });
+    expect(await row()).toMatchObject({
+      status: 'normal', source: 'active_rpc', usedPercent: 11, detailJson: paid.detail,
+    });
+  });
+
+  it.each([
+    ['prefers a new reset over retry and the previous window', { resetAt: new Date(now + 2000).toISOString(), retryAfter: 5 }, now + 2000],
+    ['uses retry after an expired reset', { resetAt: new Date(now - 1).toISOString(), retryAfter: 5 }, now + 5000],
+    ['falls through invalid fields to a valid retry alias', { reset_at: 'invalid', retryAfter: Infinity, retry_after: 6 }, now + 6000],
+    ['keeps the same pool’s future reset when the retry delay overflows', { retryAfter: Number.MAX_VALUE }, now + day],
+  ] as const)('%s', async (_name, timing, expectedReset) => {
+    await report({ ...paid, resetAt: new Date(now + day).toISOString() });
+    await dispatchRateLimitEvent(makeEngine(), timing);
+    expect(await row()).toMatchObject({
+      status: 'exhausted', source: 'passive_event', resetAt: new Date(expectedReset),
+    });
+  });
+
+  it.each([
+    ['keeps the window unknown when only Standard has a future reset', now - 1000, {}, null],
+    ['keeps the previous Core reset while it is still future', now + 2000, {}, now + 2000],
+    ['overrides the previous Core reset with a valid retry delay', now + 2000, { retryAfter: 5 }, now + 5000],
+  ] as const)('Factory Core 429 %s', async (_name, previousReset, timing, expectedReset) => {
+    const standard = { exhausted: false, primaryResetAt: new Date(now + day).toISOString() };
+    await report({
+      harness: 'droid', modelKey: 'channel:factory-relay', status: 'normal', source: 'active_push',
+      resetAt: standard.primaryResetAt,
+      detail: { factoryPools: { standard, core: { exhausted: false, primaryResetAt: new Date(previousReset).toISOString() } } },
+    });
+
+    await dispatchRateLimitEvent(makeEngine(), timing, factoryTaskId);
+    const resetAt = expectedReset === null ? null : new Date(expectedReset);
+    expect(await row()).toMatchObject({
+      status: 'exhausted', source: 'passive_event', resetAt,
+      detailJson: { factoryPools: { standard, core: { exhausted: true, primaryResetAt: resetAt?.toISOString() ?? null } } },
+    });
   });
 
   it('re-reads and merges the Free first report when the workflow 429 insert conflicts', async () => {

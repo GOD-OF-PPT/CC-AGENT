@@ -75,19 +75,46 @@ function humanizeSystemDecisionNote(rawNote: string): string | null {
   return rawNote;
 }
 
-export function isApprovalConflictOrGoneError(err: unknown): boolean {
+export function approvalDecisionConflict(err: unknown): 'in_flight' | 'remote' | 'expired' | null {
   if (err instanceof ApiError) {
-    if (err.status === 404 || err.status === 409) return true;
-    return /already\s+resolved|already\s+decided|Approval not found|已失效|已在远端|已不存在|not\s+active|not\s+pending/i.test(
-      err.message || '',
-    );
+    const body = err.body && typeof err.body === 'object' ? err.body as { code?: unknown } : null;
+    if (body?.code === 'approval_in_flight') return 'in_flight';
+    if (body?.code === 'session_inactive' || err.status === 404) return 'expired';
+    if (body?.code === 'approval_not_pending') return 'remote';
   }
   if (err instanceof Error) {
-    return /already\s+resolved|already\s+decided|Approval not found|not\s+active|not\s+pending/i.test(
-      err.message || '',
-    );
+    if (/Approval not found|已失效|已不存在|session.*not\s+active/i.test(err.message)) return 'expired';
+    if (/already\s+(?:resolved|decided)|已在远端|审批已处理|not\s+pending/i.test(err.message)) return 'remote';
   }
-  return false;
+  return null;
+}
+
+export function ApprovalReadback({ onRefresh }: { onRefresh: () => Promise<void> }) {
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  async function refresh() {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      await onRefresh();
+    } catch (err) {
+      setError(formatUiError(err, '刷新审批状态失败，请重试'));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Button type="button" size="sm" disabled={busy} onClick={() => void refresh()}>
+        {busy ? '刷新中…' : error ? '重试刷新状态' : '刷新状态'}
+      </Button>
+      {error && <span role="alert">{error}</span>}
+    </>
+  );
 }
 
 export function classifyApprovalResolution(
@@ -258,7 +285,8 @@ type QuestionAction = 'submit' | 'skip';
 type PendingQuestionAction = { status: 'pending'; action: QuestionAction; startedAt: number };
 export type QuestionSubmission =
   | PendingQuestionAction
-  | { status: 'failed'; action: QuestionAction; message: string; conflict: boolean }
+  | { status: 'failed'; action: QuestionAction; message: string; conflict: ReturnType<typeof approvalDecisionConflict> }
+  | { status: 'succeeded'; action: QuestionAction; answers: Record<number, string> }
   | null;
 
 const QUESTION_LOADING_DELAY_MS = 150;
@@ -603,7 +631,9 @@ export function QuestionCard({
   onSubmitStructured,
   onSkip,
   onRequestCollapse,
-  onDismiss,
+  onRefreshApproval,
+  readbackPending = false,
+  approvalRequest = false,
   onBusyChange,
 }: {
   questions: InteractiveQuestionItem[];
@@ -632,7 +662,9 @@ export function QuestionCard({
   ) => Promise<void>;
   onSkip?: () => Promise<void>;
   onRequestCollapse?: () => void;
-  onDismiss?: () => void;
+  onRefreshApproval?: () => Promise<void>;
+  readbackPending?: boolean;
+  approvalRequest?: boolean;
   onBusyChange?: (busy: boolean) => void;
 }) {
   const questions = useMemo(
@@ -647,6 +679,11 @@ export function QuestionCard({
   const submission = controlledSubmission ? controlledSubmission.value : localSubmission;
   const pending = submission?.status === 'pending' ? submission : null;
   const failure = submission?.status === 'failed' ? submission : null;
+  const receipt = submission?.status === 'succeeded' ? submission : null;
+  const submitted = Boolean(receipt);
+  const localSkipped = receipt?.action === 'skip';
+  const terminalConflict = (!resolvedStatus || resolvedStatus === 'pending') &&
+    (failure?.conflict === 'remote' || failure?.conflict === 'expired');
   const submitting = pending !== null;
   const [loadingRequest, setLoadingRequest] = useState<PendingQuestionAction | null>(null);
   const loadingAction = pending === loadingRequest ? pending?.action : undefined;
@@ -664,7 +701,9 @@ export function QuestionCard({
   }
 
   function isLocked() {
-    return submitting || submissionRef.current?.status === 'pending';
+    const latest = submissionRef.current;
+    return submitting || latest?.status === 'pending' || latest?.status === 'succeeded' ||
+      (latest?.status === 'failed' && (latest.conflict === 'remote' || latest.conflict === 'expired'));
   }
 
   const updateDraft = (updater: (prev: QuestionDraftState) => QuestionDraftState) => {
@@ -684,10 +723,7 @@ export function QuestionCard({
   const activeQ = Math.max(0, Math.min(draft.activeQ, Math.max(0, questions.length - 1)));
   const isStepped = stepped ?? (variant === 'docked' && questions.length > 1);
 
-  const [submitted, setSubmitted] = useState(false);
-  const [localSkipped, setLocalSkipped] = useState(false);
   const [receiptOpen, setReceiptOpen] = useState(false);
-  const [localResolvedByIdx, setLocalResolvedByIdx] = useState<Record<number, string>>({});
   const [recommendFeedback, setRecommendFeedback] = useState<{
     message: string;
     undo?: {
@@ -720,12 +756,9 @@ export function QuestionCard({
       window.clearTimeout(advanceTimerRef.current);
       advanceTimerRef.current = null;
     }
-    setSubmitted(false);
-    setLocalSkipped(false);
     submissionRef.current = null;
     setLocalSubmission(null);
     setReceiptOpen(false);
-    setLocalResolvedByIdx({});
     setRecommendFeedback(null);
     setValidationError(null);
     setValidationQi(null);
@@ -828,7 +861,7 @@ export function QuestionCard({
 
   const { resolvedSummary, answerByIndex, noteHasSecret } = useMemo(() => {
     const fromNote = parseResolvedNoteToAnswerMap(resolvedNote, questions);
-    const mergedByIndex: Record<number, string> = { ...localResolvedByIdx, ...fromNote.byIndex };
+    const mergedByIndex: Record<number, string> = { ...receipt?.answers, ...fromNote.byIndex };
     if (resolvedAnswers && resolvedAnswers.length > 0) {
       resolvedAnswers.forEach((ans, aIdx) => {
         const matchIdx = questionIndex(questions, ans.questionItemId, ans.question, aIdx);
@@ -840,7 +873,7 @@ export function QuestionCard({
       answerByIndex: mergedByIndex,
       noteHasSecret: fromNote.hasSecret,
     };
-  }, [resolvedNote, resolvedAnswers, questions, localResolvedByIdx]);
+  }, [resolvedNote, resolvedAnswers, questions, receipt]);
 
   const hasResolvedAnswers = Boolean(resolvedAnswers && resolvedAnswers.length > 0);
   const hasAnyResolvedAnswer = hasResolvedAnswers || Object.keys(answerByIndex).length > 0;
@@ -848,19 +881,22 @@ export function QuestionCard({
     ? localSkipped
       ? 'denied'
       : 'allowed'
-    : resolvedStatus;
+    : terminalConflict ? 'denied' : resolvedStatus;
+  const effectiveNote = terminalConflict
+    ? failure?.conflict === 'remote' ? '已在远端/桌面端处理' : '已失效'
+    : resolvedNote;
   const resolution = useMemo(
     () =>
       classifyApprovalResolution({
         status: effectiveStatus,
-        decisionNote: resolvedNote,
+        decisionNote: effectiveNote,
         isQuestion: true,
         hasAnswers: hasAnyResolvedAnswer || (submitted && !localSkipped),
         localSkipped,
       }),
-    [effectiveStatus, resolvedNote, hasAnyResolvedAnswer, submitted, localSkipped],
+    [effectiveStatus, effectiveNote, hasAnyResolvedAnswer, submitted, localSkipped],
   );
-  const isAnswered = !interactive || submitted || hasResolvedAnswers;
+  const isAnswered = !interactive || submitted || hasResolvedAnswers || terminalConflict;
   const showReceiptBody = forceExpand || receiptOpen;
 
   if (isAnswered) {
@@ -890,6 +926,10 @@ export function QuestionCard({
             {firstAnsPreview ? ` · ${firstAnsPreview}` : ''}
           </span>
         </button>
+        {(terminalConflict || readbackPending) && onRefreshApproval && (
+          <ApprovalReadback onRefresh={onRefreshApproval} />
+        )}
+        {headerActions}
         {showReceiptBody && (
           <div className="v3-question-receipt-body">
             {questions.map((q, qi) => {
@@ -1166,7 +1206,7 @@ export function QuestionCard({
         await onSendDirect(payload.summary);
       }
     } catch (err) {
-      const conflict = isApprovalConflictOrGoneError(err);
+      const conflict = approvalRequest ? approvalDecisionConflict(err) : null;
       // Keep recovery guidance without displaying a diagnostic that can echo the RPC note.
       const safeError = hasSecret && err instanceof ApiError
         ? new ApiError(err.status, `HTTP ${err.status}`, undefined, {
@@ -1178,28 +1218,25 @@ export function QuestionCard({
         status: 'failed',
         action,
         conflict,
-        message: hasSecret && err instanceof ApiError && err.status === 503
+        message: conflict === 'in_flight'
+          ? '另一端正在提交这条提问，请稍后刷新或重试。'
+          : hasSecret && err instanceof ApiError && err.status === 503
           ? '目标宿主机当前离线，请确认宿主机在线后重试。'
           : formatUiError(
             hasSecret ? safeError : err,
-            conflict
-              ? '该提问可能已在其他端处理或宿主机会话已结束，请关闭后查看最新状态。'
-              : action === 'submit' ? '提交回答失败，请重试' : '跳过提问失败，请重试',
+            action === 'submit' ? '提交回答失败，请重试' : '跳过提问失败，请重试',
           ),
       });
       return;
     }
 
-    if (!replaceSubmission(request, null)) return;
     const nextLocal: Record<number, string> = {};
     for (const row of payload?.answersByIndex ?? []) {
       if (row.answers.length > 0) {
         nextLocal[row.index] = row.isSecret ? '••••••' : row.answers.join('、');
       }
     }
-    setLocalResolvedByIdx(nextLocal);
-    setLocalSkipped(action === 'skip');
-    setSubmitted(true);
+    replaceSubmission(request, { status: 'succeeded', action, answers: nextLocal });
   }
 
   function handleSkip() {
@@ -1616,18 +1653,8 @@ export function QuestionCard({
       {failure && (
         <div className="v3-q-submit-error" role="alert">
           <span className="v3-q-submit-error-text">{failure.message}</span>
-          {failure.conflict && (onDismiss || onRequestCollapse) && (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => {
-                (onDismiss ?? onRequestCollapse)?.();
-              }}
-            >
-              关闭并查看最新状态
-            </Button>
-          )}
-          {!failure.conflict && !disabledReason &&
+          {failure.conflict === 'in_flight' && onRefreshApproval && <ApprovalReadback onRefresh={onRefreshApproval} />}
+          {!disabledReason &&
             (failure.action === 'skip' ? onSkip : canSubmit && hasAnyAnswer) && (
               <Button type="button" size="sm" onClick={() => void runAction(failure.action)}>
                 重试{failure.action === 'skip' ? '跳过' : '提交'}

@@ -44,6 +44,7 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
   let chFactorySubId = '';
 
   const artifactWrites: Array<{ worktreePath: string; relPath: string; content: string; afterStart: boolean }> = [];
+  const liveModelUpdates: Array<{ sessionId: string; model: string; effort: string; channelId?: string }> = [];
   const startedSessions: Array<{
     taskId: string;
     sessionId: string;
@@ -288,6 +289,10 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
             ),
           ),
         );
+      } else if (frame.type === 'git.worktree.diff') {
+        hostWs!.send(JSON.stringify(createWSFrame('git.response', {
+          ok: true, data: { files: [], totalAdditions: 0, totalDeletions: 0 },
+        }, { id: frame.id })));
       } else if (frame.type === 'git.artifact.write') {
         const { worktreePath, relPath, content } = frame.payload;
         artifactWrites.push({
@@ -343,6 +348,22 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
             ),
           );
         }, 20);
+      } else if (frame.type === 'session.set_permission' || frame.type === 'session.set_model' || frame.type === 'session.send') {
+        if (frame.type === 'session.set_model') {
+          const { sessionId, model, effort, channel } = frame.payload;
+          liveModelUpdates.push({ sessionId, model, effort, channelId: channel?.channelId });
+        }
+        hostWs!.send(JSON.stringify(createWSFrame('session.response', {
+          ok: true, data: { sessionId: frame.payload.sessionId },
+        }, { id: frame.id })));
+      } else if (frame.type === 'git.artifact.read') {
+        hostWs!.send(JSON.stringify(createWSFrame('git.response', {
+          ok: true, data: { exists: false },
+        }, { id: frame.id })));
+      } else if (frame.type === 'git.write_handoff') {
+        hostWs!.send(JSON.stringify(createWSFrame('git.response', {
+          ok: true, data: {},
+        }, { id: frame.id })));
       }
     });
 
@@ -422,6 +443,7 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
           {
             id: 'gpt-5.4-alt',
             displayName: 'GPT-5.4 Alt Team',
+            efforts: ['medium', 'xhigh'],
             defaultEffort: 'xhigh',
             isDefault: true,
           },
@@ -650,6 +672,9 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
       ['dispatch', { cwd: '/Users/dev/repos/cross-sub-repo/../cross-sub-repo-evil' }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { cwd: '/Users/dev/repos/.cc-worktrees/unregistered-t-1' }, 'WORKSPACE_PATH_FORBIDDEN'],
       ['dispatch', { cwd: 123 }, 'WORKSPACE_PATH_FORBIDDEN'],
+      ['dispatch', { role: 'tester' }, 'INVALID_ROLE'],
+      ['dispatch', { role: '__proto__' }, 'INVALID_ROLE'],
+      ['dispatch', { role: 123 }, 'INVALID_ROLE'],
       ['dispatch', { model: 'gemini-4-carbon' }, 'MODEL_NOT_FOUND'],
       ['dispatch', { model: '   ' }, 'MODEL_NOT_FOUND'],
       ['dispatch', { model: 123 }, 'MODEL_NOT_FOUND'],
@@ -661,6 +686,7 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
       ['dispatch', { channelId: 'native:antigravity', harness: 'claude', model: 'opus' }, 'MODEL_NOT_FOUND'],
       ['dispatch', { channelId: 'codex-alt', model: 'gpt-5.4' }, 'MODEL_NOT_FOUND'],
       ['create_task', { harness: 'codex', model: 'unknown-id' }, 'MODEL_NOT_FOUND'],
+      ['create_task', { role: 'tester' }, 'INVALID_ROLE'],
       ['create_task', { model: 42 }, 'MODEL_NOT_FOUND'],
       ['create_task', { harness: 'bogus' }, 'RESOURCE_NOT_FOUND'],
       ['create_task', { channelId: 'native:bogus' }, 'RESOURCE_NOT_FOUND'],
@@ -685,6 +711,69 @@ describe('MCP Cross-Subscription Discovery & Dispatch from Regular Codex Session
     }
     expect(await db.select({ id: tasks.id }).from(tasks)).toEqual(before);
     expect(startedSessions).toHaveLength(starts);
+  });
+
+  it('checks explicit message models in the actual destination subscription before updating or switching', async () => {
+    const db = server.dbHandle.db;
+    const worktreePath = '/Users/dev/repos/cross-sub-repo';
+    const callerId = 'w9-send-caller';
+    const targetTaskId = 'w9-send-target';
+    await db.insert(tasks).values({
+      id: callerId, projectId, hostId, title: 'W9 caller', permissionLevel: 'full_auto',
+    });
+    const [original] = await db.insert(tasks).values({
+      id: targetTaskId, projectId, hostId, title: 'W9 target', status: 'review', mode: 'main_dir',
+      worktreePath, harness: 'codex', channelId: chCodexAltId, model: 'gpt-5.4-alt', effort: 'low',
+    }).returning();
+    const send = (args: Record<string, unknown>, taskId = targetTaskId) => hostMcpCall<{
+      structuredContent: { harness: string; model: string; switched: boolean };
+    }>('tools/call', {
+      name: 'send_task_message', arguments: { targetTaskId: taskId, prompt: 'Review the result', ...args },
+    }, callerId);
+    const before = startedSessions.length;
+    for (const args of [
+      { model: 'gpt-5.4' }, // Found on native Codex only, while the target uses the alternate channel.
+      { channelId: 'native:codex', model: 'gpt-5.4-alt' },
+      { harness: 'claude', model: 'gpt-5.4-alt' },
+      { harness: 'antigravity', channelId: 'codex-alt', model: 'gpt-5.4-alt' },
+      { model: '   ' },
+    ]) {
+      expect((await send(args)).error?.message).toContain('MODEL_NOT_FOUND');
+    }
+    expect((await db.select().from(tasks).where(eq(tasks.id, targetTaskId)))[0]).toEqual(original);
+    expect(await db.select().from(sessions).where(eq(sessions.taskId, targetTaskId))).toHaveLength(0);
+    expect(startedSessions).toHaveLength(before);
+
+    const sent = await send({ model: 'gpt-5.4-alt', effort: 'max' });
+    expect(sent.error).toBeUndefined();
+    expect(sent.result?.structuredContent).toMatchObject({ harness: 'codex', model: 'gpt-5.4-alt', switched: false });
+    const live = startedSessions.at(-1);
+    expect(live).toMatchObject({ taskId: targetTaskId, harness: 'codex', model: 'gpt-5.4-alt', effort: 'xhigh' });
+    expect((await db.select().from(tasks).where(eq(tasks.id, targetTaskId)))[0])
+      .toMatchObject({ channelId: chCodexAltId, model: 'gpt-5.4-alt', effort: 'xhigh' });
+
+    await waitFor(async () => {
+      const [session] = await db.select().from(sessions).where(eq(sessions.taskId, targetTaskId));
+      return session?.status === 'idle' ? session.id : undefined;
+    });
+    const updated = await send({ model: 'gpt-5.4-alt', effort: 'low' });
+    expect(updated.error).toBeUndefined();
+    expect(updated.result?.structuredContent).toMatchObject({ model: 'gpt-5.4-alt', switched: false });
+    expect(liveModelUpdates.at(-1)).toMatchObject({
+      sessionId: live?.sessionId, channelId: chCodexAltId, model: 'gpt-5.4-alt', effort: 'medium',
+    });
+
+    const switchTaskId = 'w9-send-switch';
+    await db.insert(tasks).values({
+      id: switchTaskId, projectId, hostId, title: 'W9 switch', status: 'review', mode: 'main_dir',
+      worktreePath, harness: 'codex', model: 'gpt-5.4', effort: 'high',
+    });
+    const switched = await send({ channelId: 'codex-alt', model: 'gpt-5.4-alt', effort: 'max' }, switchTaskId);
+    expect(switched.error).toBeUndefined();
+    expect(switched.result?.structuredContent)
+      .toMatchObject({ harness: 'codex', channelId: chCodexAltId, model: 'gpt-5.4-alt', switched: true });
+    expect(startedSessions.find((entry) => entry.taskId === switchTaskId))
+      .toMatchObject({ harness: 'codex', model: 'gpt-5.4-alt', effort: 'xhigh', channel: { channelId: chCodexAltId } });
   });
 
   it('validates all MCP plan executors before saving a plan or starting any step', async () => {

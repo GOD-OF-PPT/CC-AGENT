@@ -1,18 +1,43 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from './primitives';
 import { CloseIcon } from './icons';
 import { attachBackdropTouchLock, attachTouchScrollGuard, useBackDismiss } from '../../lib/mobileTouch';
+import { getTopmostModalLayer, isTopmostModalContainer } from '../../lib/modalLayers';
 
-let activeConfirmArmCount = 0;
+const activeConfirmArms = new Set<RefObject<HTMLElement | null>>();
 
-/**
- * Returns true while any inline two-step `useConfirmArm` / `useKeyedConfirmArm`
- * control is currently armed and waiting for Escape to disarm it.
- * Parent modals and sheets use this to avoid closing before the armed control disarms.
- */
+/** Returns true while an inline confirmation in the topmost layer can consume Escape. */
 export function hasActiveConfirmArm(): boolean {
-  return activeConfirmArmCount > 0;
+  if (activeConfirmArms.size === 0) return false;
+  const topLayer = getTopmostModalLayer();
+  for (const arm of activeConfirmArms) {
+    if (arm.current === topLayer) return true;
+  }
+  return false;
+}
+
+function useConfirmArmEscape(
+  armed: boolean,
+  layerRef: RefObject<HTMLElement | null>,
+  disarm: () => void,
+) {
+  useEffect(() => {
+    if (!armed) return;
+    activeConfirmArms.add(layerRef);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (layerRef.current !== getTopmostModalLayer()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      disarm();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      activeConfirmArms.delete(layerRef);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [armed, layerRef, disarm]);
 }
 
 /**
@@ -23,6 +48,7 @@ export function hasActiveConfirmArm(): boolean {
 export function useConfirmArm(timeoutMs = 3500) {
   const [armed, setArmed] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const layerRef = useRef<HTMLElement | null>(null);
 
   const disarm = useCallback(() => {
     setArmed(false);
@@ -33,6 +59,7 @@ export function useConfirmArm(timeoutMs = 3500) {
   }, []);
 
   const arm = useCallback(() => {
+    layerRef.current = getTopmostModalLayer();
     setArmed(true);
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
@@ -43,23 +70,7 @@ export function useConfirmArm(timeoutMs = 3500) {
     }, timeoutMs);
   }, [timeoutMs]);
 
-  useEffect(() => {
-    if (!armed) return;
-    activeConfirmArmCount += 1;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        disarm();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      activeConfirmArmCount = Math.max(0, activeConfirmArmCount - 1);
-      window.removeEventListener('keydown', onKey, true);
-    };
-  }, [armed, disarm]);
+  useConfirmArmEscape(armed, layerRef, disarm);
 
   useEffect(() => {
     return () => {
@@ -91,6 +102,7 @@ export function useConfirmArm(timeoutMs = 3500) {
 export function useKeyedConfirmArm(timeoutMs = 3500) {
   const [armedKey, setArmedKey] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
+  const layerRef = useRef<HTMLElement | null>(null);
 
   const disarm = useCallback(() => {
     setArmedKey(null);
@@ -103,6 +115,7 @@ export function useKeyedConfirmArm(timeoutMs = 3500) {
   const trigger = useCallback(
     (key: string, action: () => void | Promise<void>) => {
       if (armedKey !== key) {
+        layerRef.current = getTopmostModalLayer();
         setArmedKey(key);
         if (timerRef.current !== null) {
           window.clearTimeout(timerRef.current);
@@ -119,23 +132,7 @@ export function useKeyedConfirmArm(timeoutMs = 3500) {
     [armedKey, disarm, timeoutMs],
   );
 
-  useEffect(() => {
-    if (armedKey === null) return;
-    activeConfirmArmCount += 1;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        disarm();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => {
-      activeConfirmArmCount = Math.max(0, activeConfirmArmCount - 1);
-      window.removeEventListener('keydown', onKey, true);
-    };
-  }, [armedKey, disarm]);
+  useConfirmArmEscape(armedKey !== null, layerRef, disarm);
 
   useEffect(() => {
     return () => {
@@ -209,6 +206,7 @@ export function ConfirmModal({
 
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (!isTopmostModalContainer(cardRef.current)) return;
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
         e.preventDefault();

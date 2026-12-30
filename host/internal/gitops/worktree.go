@@ -1197,6 +1197,31 @@ func isSafePnpmScript(name string) bool {
 	}
 }
 
+func isSafePnpmExecCommand(execArgs []string) bool {
+	if len(execArgs) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(execArgs[0])) {
+	case "vitest":
+		for _, a := range execArgs[1:] {
+			low := strings.ToLower(strings.TrimSpace(a))
+			if low == "-u" || low == "--update" || strings.HasPrefix(low, "--update=") {
+				return false
+			}
+		}
+		return true
+	case "tsc":
+		for _, a := range execArgs[1:] {
+			if strings.EqualFold(strings.TrimSpace(a), "--noemit") {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 // validatePnpmFilteredCommand constrains what may run after `pnpm --filter/-F`.
 // Previously the bare `pnpm --filter ` prefix permitted `exec`, `dlx`, `add`, etc.
 func validatePnpmFilteredCommand(tokens []string) (filtered bool, err error) {
@@ -1244,6 +1269,12 @@ func validatePnpmFilteredCommand(tokens []string) (filtered bool, err error) {
 		if sub == "run" || sub == "run-script" {
 			if len(cmdTokens) < 2 || !isSafePnpmScript(cmdTokens[1]) {
 				return true, errors.New("pnpm --filter run must target an allowlisted verification script")
+			}
+			return true, nil
+		}
+		if sub == "exec" {
+			if len(cmdTokens) < 2 || !isSafePnpmExecCommand(cmdTokens[1:]) {
+				return true, errors.New("pnpm --filter exec must target an allowlisted read-only verifier (vitest or tsc --noEmit)")
 			}
 			return true, nil
 		}

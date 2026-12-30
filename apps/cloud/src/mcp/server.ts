@@ -192,6 +192,13 @@ function assertMcpExecutor(args: { harness?: unknown; model?: unknown }): void {
   }
 }
 
+function parseMcpRole(value: unknown): StandardRole | undefined {
+  if (value === undefined) return undefined;
+  const role = STANDARD_ROLES.find((candidate) => candidate === value);
+  if (!role) throw new Error(`INVALID_ROLE: expected one of ${STANDARD_ROLES.join(', ')}`);
+  return role;
+}
+
 function publicClis(clis: unknown[]) {
   return (clis as CLIProbeInfo[])
     .filter((cli) => cli?.kind)
@@ -503,7 +510,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
           enum: ['worktree', 'main_dir'],
           description: '工作区模式（默认 worktree 隔离分支；共享主目录传 main_dir）。',
         },
-        role: { type: 'string' },
+        role: { type: 'string', enum: [...STANDARD_ROLES] },
         teamTemplateId: { type: 'string' },
       },
     },
@@ -1413,7 +1420,7 @@ export class McpOrchestrationService {
     if (ctx.hostId) {
       await this.assertHostScope(ctx.hostId, toolName, args, ctx, effectiveTaskId);
     }
-    if (toolName === 'dispatch' || toolName === 'create_task') {
+    if (toolName === 'dispatch' || toolName === 'create_task' || toolName === 'send_task_message') {
       assertMcpExecutor(args);
     }
     const actor = ctx.actor || 'mcp-orchestrator';
@@ -1593,7 +1600,7 @@ export class McpOrchestrationService {
           typeof args.teamTemplateId === 'string' && args.teamTemplateId.trim()
             ? args.teamTemplateId.trim()
             : undefined;
-        const roleArg = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : undefined;
+        const roleArg = parseMcpRole(args.role);
 
         const channelRef = await this.resolveChannelReference(args.channelId);
         const rawHarness =
@@ -1734,7 +1741,7 @@ export class McpOrchestrationService {
         const parentTaskId =
           (typeof args.parentTaskId === 'string' && args.parentTaskId.trim()) || effectiveTaskId;
         if (!parentTaskId) throw new Error('dispatch requires parentTaskId');
-        const role = (typeof args.role === 'string' ? args.role : 'implementer') as StandardRole;
+        const role = parseMcpRole(args.role) ?? 'implementer';
         const title = typeof args.title === 'string' ? args.title : `${role} subtask`;
         const goal = typeof args.goal === 'string' ? args.goal : title;
         if (args.cwd !== undefined && (typeof args.cwd !== 'string' || !args.cwd.trim())) {
@@ -1920,12 +1927,11 @@ export class McpOrchestrationService {
               : sameAsParent
                 ? parentTask?.effort
                 : undefined;
-        const role = (
-          typeof args.role === 'string' && STANDARD_ROLES.includes(args.role as StandardRole)
-            ? args.role
-            : 'implementer'
-        ) as StandardRole;
-        const cwdOverride = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : null;
+        const role = parseMcpRole(args.role) ?? 'implementer';
+        const cwdOverride = args.cwd;
+        if (cwdOverride !== undefined && (typeof cwdOverride !== 'string' || !cwdOverride.trim())) {
+          throw new Error('WORKSPACE_PATH_FORBIDDEN: expected a non-empty workspace directory');
+        }
 
         const taken = await this.deps.externalService.takeover(extRow.id, {
           force: true,
@@ -1971,7 +1977,7 @@ export class McpOrchestrationService {
           model: targetModel ?? null,
           externalId: extRow.externalId,
           title: extRow.title,
-          cwd: cwdOverride ?? extRow.cwd ?? null,
+          cwd: taken.cwd,
           status: 'running',
         };
       }
@@ -2033,22 +2039,44 @@ export class McpOrchestrationService {
             parentTask.harness === effectiveHarness &&
             sendChRef.kind === 'omitted',
         );
-        const desiredModel =
-          typeof args.model === 'string' && args.model.trim()
-            ? args.model.trim()
-            : sendChRef.kind === 'channel'
-              ? sendChRef.defaultModel
-              : alignWithParent
-                ? parentTask?.model
-                : undefined;
-        const desiredEffort =
-          typeof args.effort === 'string' && args.effort.trim()
-            ? args.effort.trim()
-            : sendChRef.kind === 'channel'
-              ? sendChRef.defaultEffort
-              : alignWithParent
-                ? parentTask?.effort
-                : undefined;
+        const executorChanged = effectiveHarness !== targetTask.harness;
+        const targetChannelId = sendChRef.kind === 'channel'
+          ? sendChRef.row.id
+          : sendChRef.kind === 'native'
+            ? null
+            : executorChanged
+              ? alignWithParent ? parentTask?.channelId ?? null : null
+              : targetTask.channelId ?? null;
+        const channelChanged = targetChannelId !== (targetTask.channelId ?? null);
+        const explicitModel = typeof args.model === 'string' ? args.model.trim() : '';
+        const explicitEffort = typeof args.effort === 'string' ? args.effort.trim() : '';
+        let desiredModel = sendChRef.kind === 'channel' ? sendChRef.defaultModel :
+          alignWithParent ? parentTask?.model : undefined;
+        let desiredEffort = explicitEffort || (sendChRef.kind === 'channel' ? sendChRef.defaultEffort :
+          alignWithParent ? parentTask?.effort : undefined);
+        // Pin the catalog lookup to the same subscription that will receive the message.
+        // An omitted channel must not let the resolver fall back to a different subscription.
+        if (explicitModel) {
+          const channel = sendChRef.kind === 'omitted'
+            ? await this.resolveChannelReference(targetChannelId)
+            : sendChRef;
+          const selected = await this.resolveMcpModel(
+            targetTask.hostId, channel, desiredHarness || effectiveHarness, explicitModel,
+            explicitEffort || (executorChanged || channelChanged
+              ? (alignWithParent ? parentTask?.effort ?? '' : '')
+              : targetTask.effort),
+          );
+          desiredModel = selected.model;
+          desiredEffort = selected.effort;
+        }
+
+        const staged = targetTask.stagedSwitchJson;
+        const latest = explicitModel && !executorChanged && !channelChanged && !staged
+          ? await this.deps.sessionService.getLatestSession(targetTask.id)
+          : undefined;
+        const needsSwitch = executorChanged || channelChanged || Boolean(explicitModel && (
+          staged || (latest && (latest.harness !== effectiveHarness || (latest.channelId ?? null) !== targetChannelId))
+        ));
 
         let effectiveTarget = targetTask;
         if (parentTask?.permissionLevel === 'full_auto' && targetTask.permissionLevel !== 'full_auto') {
@@ -2062,24 +2090,17 @@ export class McpOrchestrationService {
           effectiveTarget = { ...effectiveTarget, permissionLevel: 'full_auto' };
         }
 
-        const explicitChannelId: string | null | undefined =
-          sendChRef.kind === 'channel'
-            ? sendChRef.row.id
-            : sendChRef.kind === 'native'
-              ? null
-              : undefined;
-
-        if (effectiveHarness !== effectiveTarget.harness) {
+        if (needsSwitch) {
           const switched = await this.deps.sessionService.switchExecutor(effectiveTarget, this.deps.taskService, {
             targetHarness: effectiveHarness,
-            targetChannelId:
-              explicitChannelId !== undefined
-                ? explicitChannelId
-                : alignWithParent
-                  ? (parentTask?.channelId ?? null)
-                  : null,
+            targetChannelId,
             targetModel: desiredModel,
             targetEffort: desiredEffort,
+            ...(!executorChanged && !channelChanged && staged ? {
+              forceFreshSession: staged.forceFreshSession,
+              bridgeMcpNames: staged.bridgeMcpNames,
+              bridgeSkillSlugs: staged.bridgeSkillSlugs,
+            } : {}),
             executionMode: 'execute',
             followUpPrompt: prompt,
             reason: `主控任务同步子会话至 ${effectiveHarness}`,
@@ -2090,43 +2111,32 @@ export class McpOrchestrationService {
             taskId: effectiveTarget.id,
             sessionId: switched.sessionId,
             harness: effectiveHarness,
+            channelId: targetChannelId,
             model: desiredModel ?? null,
             switched: true,
           };
         }
 
-        const channelChanged =
-          explicitChannelId !== undefined && explicitChannelId !== (effectiveTarget.channelId ?? null);
         if (
           (desiredModel && desiredModel !== effectiveTarget.model) ||
-          (desiredEffort && desiredEffort !== effectiveTarget.effort) ||
-          channelChanged
+          (desiredEffort && desiredEffort !== effectiveTarget.effort)
         ) {
           const nextModel = desiredModel || effectiveTarget.model;
           const nextEffort = desiredEffort || effectiveTarget.effort;
-          const nextChannelId =
-            explicitChannelId !== undefined ? explicitChannelId : effectiveTarget.channelId;
           await db
             .update(tasks)
             .set({
-              channelId: nextChannelId,
               model: nextModel,
               effort: nextEffort,
               updatedAt: new Date(),
             })
             .where(eq(tasks.id, effectiveTarget.id));
-          if (
-            (desiredModel && desiredModel !== effectiveTarget.model) ||
-            (desiredEffort && desiredEffort !== effectiveTarget.effort)
-          ) {
-            await this.deps.sessionService.applyLiveSettings(effectiveTarget, {
-              model: desiredModel,
-              effort: desiredEffort,
-            });
-          }
+          await this.deps.sessionService.applyLiveSettings(effectiveTarget, {
+            model: desiredModel,
+            effort: desiredEffort,
+          });
           effectiveTarget = {
             ...effectiveTarget,
-            channelId: nextChannelId,
             model: nextModel,
             effort: nextEffort,
           };
@@ -2982,7 +2992,11 @@ export class McpOrchestrationService {
     }
   }
 
-  private async readAgentCatalogs(targetHost: typeof hosts.$inferSelect | undefined, selfTask?: TaskRow) {
+  private async readAgentCatalogs(
+    targetHost: typeof hosts.$inferSelect | undefined,
+    selfTask?: TaskRow,
+    channelCarrier?: { channelId: string; harness: HarnessKind },
+  ) {
     const { db } = this.deps;
     const resolvedHostId = targetHost?.id;
     const hostOnline = Boolean(targetHost && this.deps.hub.isHostOnline(targetHost.id));
@@ -3150,7 +3164,11 @@ export class McpOrchestrationService {
 
     for (const ch of channels.filter((c) => c.enabled)) {
       const isFactorySub = ch.wireProtocol === 'factory_subscription';
-      const effectiveHarness = (isFactorySub ? 'droid' : ch.carrierHarness) as HarnessKind;
+      const effectiveHarness = isFactorySub
+        ? 'droid'
+        : channelCarrier?.channelId === ch.id
+          ? channelCarrier.harness
+          : ch.carrierHarness as HarnessKind;
       let chModels: ChannelModelDef[] = Array.isArray(ch.modelsJson) ? ch.modelsJson : [];
       let modelsVerifiedOnHost = true;
       if (isFactorySub && chModels.length === 0) {
@@ -3252,14 +3270,15 @@ export class McpOrchestrationService {
   ) {
     const [host] = await this.deps.db.select().from(hosts).where(eq(hosts.id, hostId));
     if (!host || host.revokedAt) throw new Error('RESOURCE_NOT_FOUND: Host not found');
-    const { subscriptions } = await this.readAgentCatalogs(host);
+    const channelCarrier = channel.kind === 'channel' && harness && SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness)
+      ? { channelId: channel.row.id, harness }
+      : undefined;
+    const { subscriptions } = await this.readAgentCatalogs(host, undefined, channelCarrier);
     const matches = subscriptions.filter((s) => s.models.some((entry) => entry.id === model));
     const native = matches.filter((s) => !s.channelId);
     let candidates: Array<(typeof subscriptions)[number]> = [];
     if (channel.kind === 'channel') {
-      const canOverride = harness && channel.row.wireProtocol !== 'factory_subscription' &&
-        SUPPORTED_CHANNEL_CARRIER_HARNESSES.has(harness);
-      candidates = matches.filter((s) => s.channelId === channel.row.id && (!harness || s.harness === harness || canOverride));
+      candidates = matches.filter((s) => s.channelId === channel.row.id && (!harness || s.harness === harness));
     } else if (channel.kind === 'native') {
       const target = channel.nativeHarness ?? harness ?? source?.harness ?? 'codex';
       candidates = native.filter((s) => s.harness === target && (!harness || harness === target));
@@ -3963,9 +3982,8 @@ export class McpOrchestrationService {
     for (let i = 0; i < rawSteps.length; i++) {
       const s = rawSteps[i] ?? {};
       if (mcp) assertMcpExecutor(s);
-      const role = (STANDARD_ROLES.includes(s.role as StandardRole)
-        ? s.role
-        : 'implementer') as StandardRole;
+      const role = (mcp ? parseMcpRole(s.role) : STANDARD_ROLES.find((candidate) => candidate === s.role))
+        ?? 'implementer';
       const resolved = await this.resolveChildExecutor(task, role, {
         harness: s.harness as HarnessKind | undefined,
         channelId: s.channelId,

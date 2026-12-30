@@ -511,6 +511,10 @@ export type WorkspaceCommandRequest =
   | { kind: 'timeline_mode'; mode: 'showAll' | 'zen'; seq: number }
   | { kind: 'seed_new_prompt'; prompt: string; seq: number };
 
+function managedQuestionKey(taskId: string, question: Extract<TimelineBlock, { type: 'question' }>) {
+  return JSON.stringify(['taskq', taskId, question.sessionId ?? null, question.callId ?? question.id]);
+}
+
 interface WorkbenchPageProps {
   user?: AuthUser | null;
   onUserUpdated?: (user: AuthUser) => void;
@@ -571,6 +575,7 @@ interface WorkbenchPageProps {
     meta?: { fillGapId?: string },
   ) => void;
   onDecideApproval: (id: string, decision: ApprovalDecisionKind, note?: string) => Promise<void>;
+  onRefreshApproval?: (id: string, taskId: string) => Promise<void>;
   onTakeoverExternal: (
     ext: ExternalSessionItem,
     opts?: TakeoverSubmitOptions,
@@ -638,6 +643,7 @@ export function WorkbenchPage({
   onSyncTaskQueue,
   onPrependTaskHistory,
   onDecideApproval,
+  onRefreshApproval,
   onTakeoverExternal,
   onTaskCreated,
   onTaskCreatedInBackground,
@@ -848,6 +854,7 @@ export function WorkbenchPage({
     Record<string, ExternalPreviewMessage[]>
   >({});
   const taskHistoryReqSeqRef = useRef(0);
+  const taskPageBusyRef = useRef(false);
 
   const threadDraftKey =
     selection.kind === 'task'
@@ -1388,7 +1395,6 @@ export function WorkbenchPage({
     const request = ++extPageSeqRef.current;
     extPageBusyRef.current = true;
     setExtLoadingMore(true);
-    setExtHistoryError(null);
     try {
       let cursor: string | null = target.nextCursor;
       const seenCursors = new Set(target.cursors);
@@ -1411,6 +1417,7 @@ export function WorkbenchPage({
       });
       cache.set(extId, merged);
       setExtPreview(merged);
+      setExtHistoryError(null);
       if (!windowKey) setExtLoadedOlderCount((n) => n + Math.max(1, collected.length));
       return collected.length > 0;
     } catch (err) {
@@ -1445,6 +1452,7 @@ export function WorkbenchPage({
 
   useEffect(() => {
     taskHistoryReqSeqRef.current++;
+    taskPageBusyRef.current = false;
     setTaskLoadingMore(false);
     setTaskHistoryError(null);
   }, [selection.kind, selection.kind === 'task' ? selection.id : null]);
@@ -3474,14 +3482,14 @@ export function WorkbenchPage({
 
   const handleLoadMoreTaskHistory = useCallback(async (): Promise<boolean> => {
     const pagination = matchedDetail?.eventsPagination;
-    if (!activeTask || !pagination?.hasMore || !pagination.nextCursor) {
+    if (taskPageBusyRef.current || !activeTask || !pagination?.hasMore || !pagination.nextCursor) {
       return false;
     }
     const taskId = activeTask.id;
     const cursor = pagination.nextCursor;
     const reqSeq = ++taskHistoryReqSeqRef.current;
+    taskPageBusyRef.current = true;
     setTaskLoadingMore(true);
-    setTaskHistoryError(null);
     try {
       // One user load operation performs exactly one bounded history page request (guaranteeing >= 4 user turns).
       const response = await tasksApi.history(taskId, {
@@ -3490,6 +3498,7 @@ export function WorkbenchPage({
         minTurns: 4,
       });
       if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+      setTaskHistoryError(null);
       const count = response.kind === 'events' ? response.events.length : response.messages.length;
       const hasMore = Boolean(response.hasMore && response.nextCursor && response.nextCursor !== cursor && count);
       const page = hasMore ? response : { ...response, hasMore: false, nextCursor: null };
@@ -3523,6 +3532,7 @@ export function WorkbenchPage({
       return false;
     } finally {
       if (taskHistoryReqSeqRef.current === reqSeq) {
+        taskPageBusyRef.current = false;
         setTaskLoadingMore(false);
       }
     }
@@ -3530,13 +3540,13 @@ export function WorkbenchPage({
 
   const handleLoadTaskHistoryGap = useCallback(
     async (gapId: string): Promise<boolean> => {
-      if (!activeTask) return false;
+      if (taskPageBusyRef.current || !activeTask) return false;
       const gap = matchedDetail?.eventGaps?.find((g) => g.id === gapId);
       if (!gap) return false;
       const taskId = activeTask.id;
       const reqSeq = ++taskHistoryReqSeqRef.current;
+      taskPageBusyRef.current = true;
       setTaskLoadingMore(true);
-      setTaskHistoryError(null);
       try {
         const response = await tasksApi.history(taskId, {
           before: gap.cursor,
@@ -3545,6 +3555,7 @@ export function WorkbenchPage({
           minTurns: 6,
         });
         if (taskHistoryReqSeqRef.current !== reqSeq) return false;
+        setTaskHistoryError(null);
         onPrependTaskHistory?.(taskId, response, { fillGapId: gap.id });
         return response.kind === 'events' ? response.events.length > 0 : response.messages.length > 0;
       } catch (err) {
@@ -3554,6 +3565,7 @@ export function WorkbenchPage({
         return false;
       } finally {
         if (taskHistoryReqSeqRef.current === reqSeq) {
+          taskPageBusyRef.current = false;
           setTaskLoadingMore(false);
         }
       }
@@ -3760,6 +3772,7 @@ export function WorkbenchPage({
             harness: ap.harness,
             title: ap.title,
             questions: qs,
+            onRefreshApproval: onRefreshApproval ? () => onRefreshApproval(ap.id, ap.taskId) : undefined,
           };
         }
       }
@@ -3772,7 +3785,7 @@ export function WorkbenchPage({
           b.source === 'native' &&
           (!b.resolvedAnswers || b.resolvedAnswers.length === 0)
         ) {
-          const key = `taskq:${activeTask.id}:${b.callId || b.id}`;
+          const key = managedQuestionKey(activeTask.id, b);
           if (dismissedQuestionKeys[key]) continue;
           return {
             key,
@@ -3818,6 +3831,7 @@ export function WorkbenchPage({
     composerMode,
     activeTask,
     pendingApprovals,
+    onRefreshApproval,
     taskTimelineBlocks,
     externalTimelineBlocks,
     selectedExternal,
@@ -3828,10 +3842,9 @@ export function WorkbenchPage({
   const skippedQuestionBlockIds = useMemo<readonly string[]>(() => {
     const ids: string[] = [];
     if (composerMode === 'task' && activeTask) {
-      const prefix = `taskq:${activeTask.id}:`;
       for (const b of taskTimelineBlocks) {
         if (b.type !== 'question') continue;
-        if (dismissedQuestionKeys[`${prefix}${b.callId || b.id}`]) ids.push(b.id);
+        if (dismissedQuestionKeys[managedQuestionKey(activeTask.id, b)]) ids.push(b.id);
       }
     } else if (composerMode === 'external' && selectedExternal) {
       const prefix = `extq:${selectedExternal.id}:`;
@@ -6010,6 +6023,7 @@ export function WorkbenchPage({
                 ws={ws}
                 emptyText={`任务已就绪（${activeTask.branchName || activeTask.mode}），在下方输入指令即可继续对话。`}
                 onDecideApproval={onDecideApproval}
+                onRefreshApproval={onRefreshApproval}
                 onAllowAndUpgradeFullAuto={onAllowAndUpgradeFullAuto}
                 canUpgradeToFullAuto={activeTask.permissionLevel !== 'full_auto'}
                 onOpenFilePath={handleOpenFileFromChat}

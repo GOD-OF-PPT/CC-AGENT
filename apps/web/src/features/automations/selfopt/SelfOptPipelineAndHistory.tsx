@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, type ReactNode } from 'react';
 import { Badge, Banner, Button } from '../../../components/ui/primitives';
 import { hasActiveConfirmArm, useKeyedConfirmArm } from '../../../components/ui/ConfirmArm';
 import type {
@@ -7,6 +7,8 @@ import type {
 } from '../../../lib/api';
 import { hasVisibleChildPopover, isTopmostModalContainer } from '../../../lib/useModalFocus';
 import { SixRoleMiniBadges, SixRolePipelinePanel } from '../FeatureTreePipelinePanels';
+import { OptimizationGateBadges, OptimizationMergeBlocked } from './SelfOptActionInbox';
+import { getOptimizationMergeBlock, getOptimizationReviewGates, OptimizationReviewDiffContext } from './learningHelpers';
 import {
   deriveRunAiSummaryFallback,
   deriveRunEpicSliceReceipts,
@@ -89,6 +91,7 @@ export function SelfOptPipelineAndHistory({
   const prevHistoryRejectRunIdRef = useRef<string | null>(null);
   const discardConfirm = useKeyedConfirmArm(3500);
   const forceMergeConfirm = useKeyedConfirmArm(4000);
+  const reviewDiff = useContext(OptimizationReviewDiffContext);
 
   const filteredOptRuns = optimizationRuns.filter((r) => {
     if (optRunFilter === 'ui_ux') {
@@ -180,7 +183,10 @@ export function SelfOptPipelineAndHistory({
     }
     if (forceMergeConfirm.armedKey !== null) {
       const armedRunId = forceMergeConfirm.armedKey.replace(/^hmerge:/, '');
-      if (hostOffline || !visibleReviewIds.has(armedRunId)) forceMergeConfirm.disarm();
+      const armedRun = visibleOptRuns.find((run) => run.id === armedRunId && run.status === 'review_ready');
+      if (hostOffline || !armedRun || getOptimizationMergeBlock(getOptimizationReviewGates(armedRun), reviewDiff?.getBlock(armedRunId))) {
+        forceMergeConfirm.disarm();
+      }
     }
   }, [
     anyDisposeBusy,
@@ -190,6 +196,7 @@ export function SelfOptPipelineAndHistory({
     discardConfirm.disarm,
     forceMergeConfirm.armedKey,
     forceMergeConfirm.disarm,
+    reviewDiff,
   ]);
 
   const sixRoleRun =
@@ -341,6 +348,10 @@ export function SelfOptPipelineAndHistory({
               const touchedFiles = deriveRunTouchedFilesFallback(run);
               const aiSummaryText = deriveRunAiSummaryFallback(run);
               const { headline: historyHeadline, detail: historyDetail } = formatCompactRunHeadline(run);
+              const reviewGates = getOptimizationReviewGates(run);
+              const mergeBlock = run.status === 'review_ready'
+                ? getOptimizationMergeBlock(reviewGates, reviewDiff?.getBlock(run.id))
+                : undefined;
               const canViewDiff =
                 run.runKind !== 'broad_discovery' &&
                 (run.touchedFilesCount > 0 ||
@@ -358,7 +369,7 @@ export function SelfOptPipelineAndHistory({
                 passed?: boolean;
               } | null;
               const hasRiskWarning =
-                gate2?.passed === false ||
+                reviewGates.some(({ result }) => result === 'failed') ||
                 gate4?.passed === false ||
                 run.baselineSync?.status === 'diverged';
 
@@ -458,13 +469,13 @@ export function SelfOptPipelineAndHistory({
                             data-tip={
                               hostOffline
                                 ? '宿主机当前离线，暂不可合入主分支'
-                                : hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
+                                : mergeBlock ?? (hasRiskWarning && forceMergeConfirm.armedKey === `hmerge:${run.id}`
                                   ? '含门禁告警或分叉，4 秒内再次点击确认合入，按 Esc 取消'
-                                  : undefined
+                                  : undefined)
                             }
                             loading={isDisposeBusy}
                             loadingLabel="合入中…"
-                            disabled={anyDisposeBusy || hostOffline}
+                            disabled={anyDisposeBusy || hostOffline || Boolean(mergeBlock)}
                             onClick={() => {
                               if (hasRiskWarning) {
                                 forceMergeConfirm.trigger(`hmerge:${run.id}`, () =>
@@ -598,6 +609,15 @@ export function SelfOptPipelineAndHistory({
                         {historyDetail}
                       </div>
                     </details>
+                  )}
+
+                  {run.runKind !== 'broad_discovery' && (
+                    <div className="cc-so-flex-wrap"><OptimizationGateBadges gates={reviewGates} /></div>
+                  )}
+                  {mergeBlock && (
+                    <OptimizationMergeBlocked message={mergeBlock} onRetry={
+                      reviewDiff && !isDiffOpen && loadingDiffRunId !== run.id ? () => reviewDiff.retry(run.id) : undefined
+                    } />
                   )}
 
                   {Array.isArray(gate2?.violations) && gate2!.violations.length > 0 && (

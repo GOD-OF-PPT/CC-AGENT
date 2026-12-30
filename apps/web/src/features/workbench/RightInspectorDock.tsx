@@ -54,6 +54,7 @@ import {
 import type { ThemePreset } from '../../lib/theme';
 import type { CloudWSClient } from '../../lib/ws';
 import { DesignGalleryView } from '../artifacts/DesignGalleryView';
+import { clippedDiffCodeStyle, clippedDiffRowStyle, getDiffPreview } from '../review/diffPreviewBudget';
 import { TerminalView } from '../terminal/TerminalView';
 
 export type InspectorTab = 'files' | 'diff' | 'artifacts' | 'subtasks' | 'details' | 'terminal';
@@ -580,6 +581,7 @@ export function RightInspectorDock({
   const [remoteSearching, setRemoteSearching] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<{
+    attempt: number;
     path: string;
     content: string;
     size: number;
@@ -589,6 +591,7 @@ export function RightInspectorDock({
   } | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [failedImageAttempt, setFailedImageAttempt] = useState<number | null>(null);
   const [renderMd, setRenderMd] = useState(true);
   const [codeWrap, setCodeWrap] = useState(true);
   const fileCopy = useCopyFeedback(1600);
@@ -1036,6 +1039,7 @@ export function RightInspectorDock({
   const loadFile = useCallback(
     async (relPath: string) => {
       const reqSeq = ++fileReqSeqRef.current;
+      const isCurrent = () => fileReqSeqRef.current === reqSeq && targetKeyRef.current === targetKey;
       const workspaceRoot = workspaceRootRef.current;
       const immediateLoc = resolvePreviewFileLocation(relPath, workspaceRoot);
       setSelectedFile(immediateLoc.isExternal ? immediateLoc.fullPath : relPath);
@@ -1074,6 +1078,7 @@ export function RightInspectorDock({
           setFileRootPathLabel(null);
         }
         setFileContent({
+          attempt: reqSeq,
           path: res.path,
           content: res.content,
           size: res.size,
@@ -1086,21 +1091,21 @@ export function RightInspectorDock({
       try {
         if (targetKind === 'task' && targetTaskId) {
           const res = await tasksApi.readFile(targetTaskId, relPath);
-          if (fileReqSeqRef.current !== reqSeq) return;
+          if (!isCurrent()) return;
           applyLoadedFile(res);
         } else if (targetKind === 'external' && targetExtId) {
           const res = await externalApi.readFile(targetExtId, relPath);
-          if (fileReqSeqRef.current !== reqSeq) return;
+          if (!isCurrent()) return;
           applyLoadedFile(res);
         } else if (targetProjectId) {
           const res = await projectsApi.readFile(targetProjectId, relPath);
-          if (fileReqSeqRef.current !== reqSeq) return;
+          if (!isCurrent()) return;
           applyLoadedFile(res);
         } else {
           setFileError('当前会话未绑定可读取的宿主机或项目，无法预览文件');
         }
       } catch (err) {
-        if (fileReqSeqRef.current !== reqSeq) return;
+        if (!isCurrent()) return;
         setFileContent(null);
         const formatted = formatUiError(err, `读取文件失败：${relPath}`);
         const rawDetail = err instanceof Error ? err.message.trim() : '';
@@ -1110,12 +1115,12 @@ export function RightInspectorDock({
             : formatted;
         setFileError(displayMsg);
       } finally {
-        if (fileReqSeqRef.current === reqSeq) {
+        if (isCurrent()) {
           setFileLoading(false);
         }
       }
     },
-    [targetKind, targetTaskId, targetProjectId, targetExtId, fileCopy.reset],
+    [targetKind, targetTaskId, targetProjectId, targetExtId, targetKey, fileCopy.reset],
   );
 
   const loadDiffNow = useCallback(
@@ -1621,10 +1626,11 @@ export function RightInspectorDock({
     setCollapsedFiles((prev) => ({ ...prev, [targetPath]: false }));
     const file = diffFilesRef.current.find((f) => f.path === targetPath);
     const safeLines = Array.isArray(file?.lines) ? file!.lines : [];
-    const anchorInFirstWindow = safeLines
-      .slice(0, DEFAULT_DIFF_VISIBLE_LINES)
-      .some((ln) => (ln.newLine || ln.oldLine || 0) === anchorLine);
-    if (!anchorInFirstWindow && safeLines.length > DEFAULT_DIFF_VISIBLE_LINES) {
+    const preview = getDiffPreview(safeLines, DEFAULT_DIFF_VISIBLE_LINES);
+    const anchorInFirstWindow = preview.lines.some((ln) =>
+      (ln.newLine || ln.oldLine) === anchorLine && (ln.kind === 'del' ? 'old' : 'new') === draftRange.side,
+    );
+    if (!anchorInFirstWindow && preview.hiddenLineCount > 0) {
       setExpandedDiffLines((prev) => ({ ...prev, [targetPath]: true }));
     }
     window.requestAnimationFrame(() => {
@@ -2227,10 +2233,12 @@ export function RightInspectorDock({
         if (collapsedFiles[visibleFile.path]) return true;
         const anchorLine = draftRange.endLine ?? draftRange.startLine;
         const safeLines = Array.isArray(visibleFile.lines) ? visibleFile.lines : [];
-        const shown = expandedDiffLines[visibleFile.path]
-          ? safeLines
-          : safeLines.slice(0, DEFAULT_DIFF_VISIBLE_LINES);
-        return !shown.some((ln) => (ln.newLine || ln.oldLine || 0) === anchorLine);
+        const shown = getDiffPreview(safeLines, DEFAULT_DIFF_VISIBLE_LINES, {
+          expanded: expandedDiffLines[visibleFile.path],
+        }).lines;
+        return !shown.some((ln) =>
+          (ln.newLine || ln.oldLine) === anchorLine && (ln.kind === 'del' ? 'old' : 'new') === draftRange.side,
+        );
       })(),
   );
   const draftFileStillInDiff = Boolean(
@@ -2989,23 +2997,38 @@ export function RightInspectorDock({
                           </div>
                         )}
                         {previewImageDataUrl && (isBinaryImageFile || renderMd) ? (
-                          <div className="cc-img-preview-stage">
-                            <button
-                              type="button"
-                              className="cc-img-preview-btn"
-                              onClick={() => onZoomImage?.(previewImageDataUrl, selectedFile ?? undefined)}
-                              title="点击全屏放大查看"
-                            >
-                              <img
-                                src={previewImageDataUrl}
-                                alt={selectedFile ?? 'image'}
-                                className="cc-img-preview-el"
-                              />
-                            </button>
-                            <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
-                              {fileContent.mimeType || (isSvgFile ? 'image/svg+xml' : 'image')} · {formatBytes(fileContent.size)}（点击放大）
+                          fileContent.attempt === failedImageAttempt ? (
+                            <div style={{ padding: 12, display: 'grid', gap: 8 }}>
+                              <Banner tone="error">图片数据损坏或格式不支持预览</Banner>
+                              <button type="button" className="cc-mini-btn" onClick={() => void loadFile(selectedFile)}>
+                                重新读取图片
+                              </button>
                             </div>
-                          </div>
+                          ) : (
+                            <div className="cc-img-preview-stage">
+                              <button
+                                type="button"
+                                className="cc-img-preview-btn"
+                                onClick={() => onZoomImage?.(previewImageDataUrl, selectedFile ?? undefined)}
+                                title="点击全屏放大查看"
+                              >
+                                <img
+                                  key={fileContent.attempt}
+                                  src={previewImageDataUrl}
+                                  alt={selectedFile ?? 'image'}
+                                  className="cc-img-preview-el"
+                                  onError={() => {
+                                    if (fileReqSeqRef.current === fileContent.attempt && targetKeyRef.current === targetKey) {
+                                      setFailedImageAttempt(fileContent.attempt);
+                                    }
+                                  }}
+                                />
+                              </button>
+                              <div className="mono" style={{ fontSize: 11, color: 'var(--dim)' }}>
+                                {fileContent.mimeType || (isSvgFile ? 'image/svg+xml' : 'image')} · {formatBytes(fileContent.size)}（点击放大）
+                              </div>
+                            </div>
+                          )
                         ) : isHtmlFile && renderMd && !fileContent.isBase64 ? (
                           <iframe
                             className="cc-html-preview-frame"
@@ -3913,10 +3936,9 @@ export function RightInspectorDock({
                     const isCollapsed = Boolean(collapsedFiles[f.path]);
                     const isExpandedAll = Boolean(expandedDiffLines[f.path]);
                     const safeLines = Array.isArray(f.lines) ? f.lines : [];
-                    const shownLines = isExpandedAll
-                      ? safeLines
-                      : safeLines.slice(0, DEFAULT_DIFF_VISIBLE_LINES);
-                    const hiddenLineCount = safeLines.length - shownLines.length;
+                    const { lines: shownLines, clippedLine, hiddenLineCount } = getDiffPreview(safeLines, DEFAULT_DIFF_VISIBLE_LINES, {
+                      expanded: isExpandedAll,
+                    });
                     return (
                       <div
                         key={f.path}
@@ -3981,6 +4003,15 @@ export function RightInspectorDock({
                             </button>
                           </div>
                         </div>
+                        {!isCollapsed && (hiddenLineCount > 0 || clippedLine) && (
+                          <button
+                            type="button"
+                            className="v3-diff-expand-btn"
+                            onClick={() => setExpandedDiffLines((prev) => ({ ...prev, [f.path]: true }))}
+                          >
+                            {clippedLine ? '末行正文已截断，展开完整 Diff' : `展开剩余 ${hiddenLineCount} 行 Diff（共 ${safeLines.length} 行）`}
+                          </button>
+                        )}
                         {!isCollapsed && (
                           <div className={`cc-diff-table cc-dock-diff-table ${isExpandedAll ? 'is-expanded' : ''}`}>
                             {shownLines.map((ln, idx) => {
@@ -4011,7 +4042,7 @@ export function RightInspectorDock({
                                 <Fragment key={idx}>
                                   <div
                                     className={`cc-diff-row ${ln.kind} ${inSelectedRange ? 'v3-diff-row-selected' : ''}`}
-                                    style={{ cursor: lineNum > 0 ? 'pointer' : 'default' }}
+                                    style={{ cursor: lineNum > 0 ? 'pointer' : 'default', ...(ln === clippedLine ? clippedDiffRowStyle : undefined) }}
                                     title={
                                       lineNum > 0
                                         ? `点击标注 L${lineNum}（按住 Shift 点击可框选多行范围）`
@@ -4023,7 +4054,7 @@ export function RightInspectorDock({
                                     <span className="cc-diff-sig">
                                       {ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ' '}
                                     </span>
-                                    <span className="cc-diff-code">{ln.text}</span>
+                                    <span className="cc-diff-code" style={ln === clippedLine ? clippedDiffCodeStyle : undefined}>{ln.text}</span>
                                     {lineNum > 0 && (
                                       <button
                                         type="button"
@@ -4222,17 +4253,6 @@ export function RightInspectorDock({
                                 </Fragment>
                               );
                             })}
-                            {hiddenLineCount > 0 && (
-                              <button
-                                type="button"
-                                className="v3-diff-expand-btn"
-                                onClick={() =>
-                                  setExpandedDiffLines((prev) => ({ ...prev, [f.path]: true }))
-                                }
-                              >
-                                展开剩余 {hiddenLineCount} 行 Diff（共 {safeLines.length} 行）
-                              </button>
-                            )}
                           </div>
                         )}
                       </div>

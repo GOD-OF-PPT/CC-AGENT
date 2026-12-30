@@ -60,6 +60,82 @@ describe('DesignGalleryView zero-stub artifact actions & preview guards', () => 
     vi.restoreAllMocks();
   });
 
+  it('loads a path-only artifact and rereads it in the same dialog after timeout and decode failure', async () => {
+    const art = { ...IMAGE_ARTIFACTS[0]!, filePath: '.agents/task/assets/design.png', metaJson: {} };
+    const data = { path: art.filePath, relPath: art.filePath, exists: true, content: 'Zmlyc3Q=', size: 5 };
+    const read = vi.spyOn(tasksApi, 'readArtifact')
+      .mockRejectedValueOnce(new ApiError(408, 'Request timed out', undefined, { isTimeout: true }))
+      .mockResolvedValueOnce(data)
+      .mockResolvedValueOnce({ ...data, content: 'c2Vjb25k', size: 6 });
+    const onRefresh = vi.fn(async () => {});
+    const dialog = () => document.querySelector('[aria-label="设计稿全屏预览"]');
+
+    await act(async () => root.render(<DesignGalleryView taskId="task_path" artifacts={[art]} onRefresh={onRefresh} />));
+    expect(read).not.toHaveBeenCalled();
+    await act(async () => findBtn(container, '方案 A')!.click());
+    const opened = dialog()!;
+    expect(opened.textContent).toContain('超时');
+    await act(async () => findBtn(opened, '重新读取图片')!.click());
+    expect(dialog()).toBe(opened);
+    const broken = opened.querySelector('img')!;
+    expect(broken.getAttribute('src')).toContain(data.content);
+    act(() => broken.dispatchEvent(new Event('error')));
+    expect(opened.textContent).toContain('图片数据损坏');
+    await act(async () => findBtn(opened, '重新读取图片')!.click());
+    act(() => broken.dispatchEvent(new Event('error')));
+    expect(opened.querySelector('img')?.getAttribute('src')).toContain('c2Vjb25k');
+    expect(container.querySelector('.v3-design-card img')?.getAttribute('src')).toContain('c2Vjb25k');
+    expect(read.mock.calls.map(([task, path, base64]) => [task, path, base64])).toEqual(
+      Array.from({ length: 3 }, () => ['task_path', art.filePath, true]),
+    );
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('unlocks image decoding when refreshing different bytes under the same artifact ID', async () => {
+    const art = IMAGE_ARTIFACTS[0]!;
+    const replacement = { ...art, metaJson: { ...art.metaJson, dataBase64: 'cmVwbGFjZWQ=' } };
+    const render = (artifacts: TaskDetailResponse['artifacts']) =>
+      root.render(<DesignGalleryView taskId="task_replace" artifacts={artifacts} onRefresh={onRefresh} />);
+    const onRefresh = vi.fn(async () => render([replacement]));
+    await act(async () => render([art]));
+    const broken = container.querySelector('img')!;
+    act(() => broken.dispatchEvent(new Event('error')));
+    expect(container.querySelector('img')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新设计稿"]')!.click());
+    act(() => broken.dispatchEvent(new Event('error')));
+    expect(container.querySelector('img')?.getAttribute('src')).toContain('cmVwbGFjZWQ=');
+  });
+
+  it('ignores completed reads from a replaced path and a previous task with the same artifact ID', async () => {
+    const oldPath = { ...IMAGE_ARTIFACTS[0]!, filePath: '.agents/task/assets/old.png', metaJson: {} };
+    const newPath = { ...oldPath, filePath: '.agents/task/assets/new.png' };
+    const oldResult = createDeferred<Awaited<ReturnType<typeof tasksApi.readArtifact>>>();
+    const newResult = createDeferred<Awaited<ReturnType<typeof tasksApi.readArtifact>>>();
+    const read = vi.spyOn(tasksApi, 'readArtifact')
+      .mockReturnValueOnce(oldResult.promise)
+      .mockReturnValueOnce(newResult.promise);
+    const onRefresh = vi.fn(async () => {});
+    const render = (taskId: string, artifact: (typeof IMAGE_ARTIFACTS)[number]) =>
+      root.render(<DesignGalleryView taskId={taskId} artifacts={[artifact]} onRefresh={onRefresh} />);
+
+    await act(async () => render('task_a', oldPath));
+    act(() => findBtn(container, '方案 A')!.click());
+    expect(document.body.textContent).toContain('正在读取图片');
+    await act(async () => render('task_a', newPath));
+    expect(read.mock.calls[0]?.[3]?.aborted).toBe(true);
+    expect(read).toHaveBeenNthCalledWith(2, 'task_a', newPath.filePath, true, expect.any(AbortSignal));
+    await act(async () => oldResult.resolve({ path: oldPath.filePath!, relPath: oldPath.filePath!, exists: true, content: 'b2xk', size: 3 }));
+    expect(document.body.textContent).toContain('正在读取图片');
+
+    await act(async () => render('task_b', IMAGE_ARTIFACTS[0]!));
+    expect(read.mock.calls[1]?.[3]?.aborted).toBe(true);
+    act(() => findBtn(container, '方案 A')!.click());
+    await act(async () => newResult.reject(new ApiError(503, 'Host offline')));
+    const opened = document.querySelector('[aria-label="设计稿全屏预览"]')!;
+    expect(opened.querySelector('img')?.getAttribute('src')).toContain('iVBORw0KGgo=');
+    expect(opened.querySelector('[role="alert"]')).toBeNull();
+  });
+
   it('guides empty state, routes refresh/adopt/implement/generate through real APIs with error rollback, and locks busy/Escape guards', async () => {
     const onRefresh = vi
       .fn()
