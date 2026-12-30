@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Badge, Button, Card, StatePanel } from '../../../components/ui/primitives';
+import { Badge, Button, StatePanel } from '../../../components/ui/primitives';
 import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import type { LearningItem } from '../../../lib/api';
-import { extractLearningPreview, formatLearningImpactText } from './learningHelpers';
+import { formatLearningImpactText } from './learningHelpers';
 import type { SelfOptBusyScopes } from './types';
 
 export interface SelfOptProjectLearningsProps {
@@ -19,10 +19,11 @@ export interface SelfOptProjectLearningsProps {
   renderRevisionsSection: (item: LearningItem) => ReactNode;
 }
 
+const DEFAULT_PAGE_SIZE = 12;
+
 export function SelfOptProjectLearnings({
   learnings,
   currentProjectId,
-  currentProjectName,
   filter,
   busyScopes,
   onChangeFilter,
@@ -34,6 +35,7 @@ export function SelfOptProjectLearnings({
 }: SelfOptProjectLearningsProps) {
   const [scopeMode, setScopeMode] = useState<'current_project' | 'all_projects'>('current_project');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [showAll, setShowAll] = useState(false);
   const batchArchiveConfirm = useConfirmArm(3500);
 
   const allProjectLearnings = useMemo(
@@ -79,9 +81,14 @@ export function SelfOptProjectLearnings({
     [activeLearnings, filter],
   );
 
-  // Clear selection when switching project
+  const pagedLearnings = showAll
+    ? visibleLearnings
+    : visibleLearnings.slice(0, DEFAULT_PAGE_SIZE);
+
+  // Clear selection & pagination when switching project
   useEffect(() => {
     setSelectedIds(new Set());
+    setShowAll(false);
     batchArchiveConfirm.disarm();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentProjectId]);
@@ -227,283 +234,273 @@ export function SelfOptProjectLearnings({
   }
 
   return (
-    <Card
-      title={`${currentProjectName} 平台自优化规范与专属诊断技能库 (${activeLearnings.length})`}
-    >
-      <div className="cc-so-stack cc-so-learnings">
-        <div className="cc-so-flex-between">
-          <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--dim)' }}>
-            沉淀于仓库自身的工程规范（<code className="mono">AGENTS.md / .agents/rules/</code>，同步 CLAUDE/GEMINI）与专属诊断技能
-          </span>
-          <div className="cc-so-flex-wrap">
-            {hasOtherProjectLearnings && (
-              <div className="v3-segmented cc-so-subtabs" role="group" aria-label="项目范围切换">
-                <button
-                  type="button"
-                  className={scopeMode === 'current_project' ? 'active' : ''}
-                  aria-pressed={scopeMode === 'current_project'}
-                  onClick={() => setScopeMode('current_project')}
-                >
-                  仅当前项目 ({currentProjectLearnings.length})
-                </button>
-                <button
-                  type="button"
-                  className={scopeMode === 'all_projects' ? 'active' : ''}
-                  aria-pressed={scopeMode === 'all_projects'}
-                  onClick={() => setScopeMode('all_projects')}
-                >
-                  全部项目 ({allProjectLearnings.length})
-                </button>
-              </div>
-            )}
-            <div className="v3-segmented cc-so-subtabs" role="group" aria-label="筛选 CC-AGENT 项目沉淀" style={{ flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className={filter === 'all' ? 'active' : ''}
-                aria-pressed={filter === 'all'}
-                onClick={() => onChangeFilter('all')}
-              >
-                全部项目沉淀
-              </button>
-              <button
-                type="button"
-                className={filter === 'proposed' ? 'active' : ''}
-                aria-pressed={filter === 'proposed'}
-                onClick={() => onChangeFilter('proposed')}
-              >
-                待审批 ({proposedCount})
-              </button>
-              <button
-                type="button"
-                className={filter === 'project_rule' ? 'active' : ''}
-                aria-pressed={filter === 'project_rule'}
-                onClick={() => onChangeFilter('project_rule')}
-              >
-                架构与交互规范
-              </button>
-              <button
-                type="button"
-                className={filter === 'project_skill' ? 'active' : ''}
-                aria-pressed={filter === 'project_skill'}
-                onClick={() => onChangeFilter('project_skill')}
-              >
-                专属诊断技能
-              </button>
-            </div>
-          </div>
+    <div className="cc-so-panel cc-so-stack cc-so-learnings">
+      {/* Row 1: Calm Single-Line Pill Filter Toolbar (H1 / H22) */}
+      <div className="cc-so-learning-toolbar">
+        <div
+          className="cc-so-learning-filter-pills"
+          role="group"
+          aria-label="筛选 CC-AGENT 项目沉淀"
+        >
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-pressed={filter === 'all'}
+            onClick={() => onChangeFilter('all')}
+          >
+            全部 ({activeLearnings.length})
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-pressed={filter === 'proposed'}
+            onClick={() => onChangeFilter('proposed')}
+          >
+            待审批 ({proposedCount})
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-pressed={filter === 'project_rule'}
+            onClick={() => onChangeFilter('project_rule')}
+          >
+            规范<span className="cc-sr-only">（架构与交互规范）</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-pressed={filter === 'project_skill'}
+            onClick={() => onChangeFilter('project_skill')}
+          >
+            技能<span className="cc-sr-only">（专属诊断技能）</span>
+          </Button>
         </div>
 
-        {/* Pending Approval Guide Banner */}
-        {proposedCount > 0 && (
-          <div className="cc-so-triage-banner is-amber" data-testid="project-learnings-triage-banner">
-            <div className="cc-so-flex-between">
-              <span style={{ fontSize: 'var(--fs-meta)', color: 'var(--ink)' }}>
-                有 <strong>{proposedCount}</strong> 条项目规范提案等待审批（L5 后台巡检默认只提议，经确认后写入仓库）。
+        <div className="cc-so-learning-filter-pills">
+          {hasOtherProjectLearnings && (
+            <div
+              className="cc-so-learning-filter-pills"
+              role="group"
+              aria-label="项目范围切换"
+            >
+              <Button
+                type="button"
+                size="sm"
+                variant={scopeMode === 'current_project' ? 'default' : 'ghost'}
+                aria-pressed={scopeMode === 'current_project'}
+                onClick={() => setScopeMode('current_project')}
+              >
+                当前项目 ({currentProjectLearnings.length})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={scopeMode === 'all_projects' ? 'default' : 'ghost'}
+                aria-pressed={scopeMode === 'all_projects'}
+                onClick={() => setScopeMode('all_projects')}
+              >
+                全部项目 ({allProjectLearnings.length})
+              </Button>
+            </div>
+          )}
+          {proposedCount > 0 && onOpenResidentSession && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={onOpenResidentSession}
+            >
+              去管家预审 →
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* Row 2: Quiet Selection Strip (transparent until active) */}
+      {visibleLearnings.length > 0 && (
+        <div
+          className={`cc-so-batch-bar${selectedAllIds.length > 0 ? ' is-active' : ''}`}
+          data-testid="project-learnings-batch-bar"
+        >
+          <div className="cc-so-batch-select-strip">
+            <label className="cc-so-check-label">
+              <input
+                type="checkbox"
+                className="cc-so-checkbox"
+                aria-label="全选当前项目规范列表"
+                checked={allVisibleSelected}
+                onChange={toggleSelectAllVisible}
+              />
+              <span>
+                {allVisibleSelected
+                  ? `已全选 (${visibleLearnings.length})`
+                  : `全选当前列表 (${visibleLearnings.length})`}
               </span>
-              <div className="cc-so-flex-wrap">
-                {filter !== 'proposed' && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => onChangeFilter('proposed')}
-                  >
-                    仅看待审批 ({proposedCount})
-                  </Button>
-                )}
-                {onOpenResidentSession && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={onOpenResidentSession}
-                  >
-                    去管家会话预审 →
-                  </Button>
-                )}
-              </div>
-            </div>
-            <div className="cc-so-triage-guide">
-              每张卡片已直出「<strong>什么问题 → 要写入什么内容 → 生效影响</strong>」，勾选后可一键<strong>批量应用到仓库</strong>（自动安全合并并保留回滚快照）或<strong>批量归档</strong>。
-            </div>
-          </div>
-        )}
-
-        {/* Quick-Select & Batch Action Bar */}
-        {visibleLearnings.length > 0 && (
-          <div
-            className={`cc-so-batch-bar${selectedAllIds.length > 0 ? ' is-active' : ''}`}
-            data-testid="project-learnings-batch-bar"
-          >
-            <div className="cc-so-batch-select-strip">
-              <label className="cc-so-check-label">
-                <input
-                  type="checkbox"
-                  className="cc-so-checkbox"
-                  aria-label="全选当前项目规范列表"
-                  checked={allVisibleSelected}
-                  onChange={toggleSelectAllVisible}
-                />
-                <span>
-                  {allVisibleSelected
-                    ? `已全选 (${visibleLearnings.length})`
-                    : `全选当前列表 (${visibleLearnings.length})`}
-                </span>
-              </label>
-              {visibleProposedIds.length > 0 && visibleProposedIds.length < visibleLearnings.length && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => selectSpecific(visibleProposedIds)}
-                >
-                  仅选待审 ({visibleProposedIds.length})
-                </Button>
-              )}
-              {visibleGateProposedIds.length > 0 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => selectSpecific(visibleGateProposedIds)}
-                >
-                  选可执行门禁 ({visibleGateProposedIds.length})
-                </Button>
-              )}
-              {visibleHighConfProposedIds.length > 0 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => selectSpecific(visibleHighConfProposedIds)}
-                >
-                  选高置信度 ≥85% ({visibleHighConfProposedIds.length})
-                </Button>
-              )}
-              {selectedAllIds.length > 0 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  onClick={clearSelection}
-                >
-                  清空选择
-                </Button>
-              )}
-            </div>
-
+            </label>
+            {visibleProposedIds.length > 0 && visibleProposedIds.length < visibleLearnings.length && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => selectSpecific(visibleProposedIds)}
+              >
+                仅选待审 ({visibleProposedIds.length})
+              </Button>
+            )}
+            {visibleGateProposedIds.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => selectSpecific(visibleGateProposedIds)}
+              >
+                选可执行门禁 ({visibleGateProposedIds.length})
+              </Button>
+            )}
+            {visibleHighConfProposedIds.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => selectSpecific(visibleHighConfProposedIds)}
+              >
+                选高置信度 ≥85% ({visibleHighConfProposedIds.length})
+              </Button>
+            )}
             {selectedAllIds.length > 0 && (
-              <div className="cc-so-batch-actions">
-                <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
-                  已选 {selectedAllIds.length} 条
-                  {hiddenSelectedCount > 0 ? `（含其他筛选 ${hiddenSelectedCount} 条）` : ''}
-                </span>
-                {selectedProposedIds.length > 0 && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="primary"
-                    loading={busyScopes.learningOp === 'batch:apply'}
-                    loadingLabel="批量应用中…"
-                    disabled={anyLearningBusy}
-                    onClick={() => void handleBatchAction(selectedProposedIds, 'apply')}
-                  >
-                    批量应用到仓库 ({selectedProposedIds.length})
-                  </Button>
-                )}
-                {selectedAllIds.length > 0 && onBatchLearningAction && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant={batchArchiveConfirm.armed ? 'danger' : 'ghost'}
-                    data-tip={
-                      batchArchiveConfirm.armed
-                        ? '3.5 秒内再次点击确认批量归档，按 Esc 取消'
-                        : undefined
-                    }
-                    loading={busyScopes.learningOp === 'batch:archive'}
-                    loadingLabel="批量归档中…"
-                    disabled={anyLearningBusy}
-                    onClick={() =>
-                      batchArchiveConfirm.trigger(() =>
-                        handleBatchAction(selectedAllIds, 'archive'),
-                      )
-                    }
-                  >
-                    {batchArchiveConfirm.armed
-                      ? `确认归档 ${selectedAllIds.length} 条？`
-                      : `批量归档 (${selectedAllIds.length})`}
-                  </Button>
-                )}
-              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={clearSelection}
+              >
+                清空选择
+              </Button>
             )}
           </div>
-        )}
 
-        {visibleLearnings.length === 0 ? (
-          activeLearnings.length > 0 && filter !== 'all' ? (
-            <StatePanel
-              variant="filtered-empty"
-              title={
-                filter === 'proposed' ? '当前没有待审批的项目规范提案' : '当前筛选下暂无匹配的项目沉淀'
-              }
-              description={
-                filter === 'proposed'
-                  ? '所有项目规范提案均已审批或归档，可切换查看全部项目沉淀。'
-                  : '可切换查看全部项目沉淀以检视已生效或待审批条目。'
-              }
-              actionLabel="查看全部项目沉淀"
-              onAction={() => onChangeFilter('all')}
-            />
-          ) : (
-            <StatePanel
-              variant="empty"
-              title={filter === 'proposed' ? '当前没有待审批的项目规范提案' : '暂无项目自优化规范'}
-              description={
-                filter === 'proposed'
-                  ? '所有项目规范提案均已审批或归档。'
-                  : '启动巡检或向管家提报问题，修复后将自动沉淀至本库。'
-              }
-            />
-          )
-        ) : (
-          <div className="cc-so-stack" style={{ gap: 8 }}>
-            {visibleLearnings.map((item) => {
-              const checked = selectedIds.has(item.id);
-              const { preview, truncated } = extractLearningPreview(item.contentMarkdown, 3);
-              const impact = formatLearningImpactText(item);
-              const problemText = item.problemSummary || item.rootCause;
-              return (
-                <div
-                  key={item.id}
-                  data-testid={`project-learning-card-${item.id}`}
-                  className={`cc-so-well cc-so-triage-card${checked ? ' is-selected' : ''}`}
+          {selectedAllIds.length > 0 && (
+            <div className="cc-so-batch-actions">
+              <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
+                已选 {selectedAllIds.length} 条
+                {hiddenSelectedCount > 0 ? `（含其他筛选 ${hiddenSelectedCount} 条）` : ''}
+              </span>
+              {selectedProposedIds.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  loading={busyScopes.learningOp === 'batch:apply'}
+                  loadingLabel="批量应用中…"
+                  disabled={anyLearningBusy}
+                  onClick={() => void handleBatchAction(selectedProposedIds, 'apply')}
                 >
-                  {/* Row 1: Checkbox + Title + Status + Actions */}
-                  <div className="cc-so-triage-card-head">
-                    <div className="cc-so-triage-title-wrap">
-                      <label className="cc-so-check-hit">
-                        <input
-                          type="checkbox"
-                          className="cc-so-checkbox"
-                          aria-label={`选择规范 ${item.title}`}
-                          checked={checked}
-                          onChange={() => toggleSelectOne(item.id)}
-                        />
-                      </label>
-                      <div className="cc-so-flex-wrap" style={{ flex: '1 1 0%', minWidth: 0 }}>
-                        <strong className="cc-so-triage-title cc-so-wrap">{item.title}</strong>
-                        <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
-                          {item.status === 'applied' ? '已生效' : '待确认'}
-                        </Badge>
-                      </div>
+                  批量应用到仓库 ({selectedProposedIds.length})
+                </Button>
+              )}
+              {selectedAllIds.length > 0 && onBatchLearningAction && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={batchArchiveConfirm.armed ? 'danger' : 'ghost'}
+                  data-tip={
+                    batchArchiveConfirm.armed
+                      ? '3.5 秒内再次点击确认批量归档，按 Esc 取消'
+                      : undefined
+                  }
+                  loading={busyScopes.learningOp === 'batch:archive'}
+                  loadingLabel="批量归档中…"
+                  disabled={anyLearningBusy}
+                  onClick={() =>
+                    batchArchiveConfirm.trigger(() =>
+                      handleBatchAction(selectedAllIds, 'archive'),
+                    )
+                  }
+                >
+                  {batchArchiveConfirm.armed
+                    ? `确认归档 ${selectedAllIds.length} 条？`
+                    : `批量归档 (${selectedAllIds.length})`}
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Row 3: Compact 2-Line Scannable Review List + On-Demand Details */}
+      {visibleLearnings.length === 0 ? (
+        activeLearnings.length > 0 && filter !== 'all' ? (
+          <StatePanel
+            variant="filtered-empty"
+            title={
+              filter === 'proposed' ? '当前没有待审批的项目规范提案' : '当前筛选下暂无匹配的项目沉淀'
+            }
+            description={
+              filter === 'proposed'
+                ? '所有项目规范提案均已审批或归档，可切换查看全部项目沉淀。'
+                : '可切换查看全部项目沉淀以检视已生效或待审批条目。'
+            }
+            actionLabel="查看全部项目沉淀"
+            onAction={() => onChangeFilter('all')}
+          />
+        ) : (
+          <StatePanel
+            variant="empty"
+            title={filter === 'proposed' ? '当前没有待审批的项目规范提案' : '暂无项目自优化规范'}
+            description={
+              filter === 'proposed'
+                ? '所有项目规范提案均已审批或归档。'
+                : '启动巡检或向管家提报问题，修复后将自动沉淀至本库。'
+            }
+          />
+        )
+      ) : (
+        <div className="cc-so-learning-list">
+          {pagedLearnings.map((item) => {
+            const checked = selectedIds.has(item.id);
+            const impact = formatLearningImpactText(item);
+            const isSkill = item.category === 'project_skill' || item.kind === 'skill';
+            const oneLineSummary = item.fixSummary || item.problemSummary || item.rootCause || '';
+            const problemText = item.problemSummary || item.rootCause;
+
+            return (
+              <div
+                key={item.id}
+                data-testid={`project-learning-card-${item.id}`}
+                className={`cc-so-learning-row${checked ? ' is-selected' : ''}`}
+              >
+                <label className="cc-so-check-hit">
+                  <input
+                    type="checkbox"
+                    className="cc-so-checkbox"
+                    aria-label={`选择规范 ${item.title}`}
+                    checked={checked}
+                    onChange={() => toggleSelectOne(item.id)}
+                  />
+                </label>
+
+                <div className="cc-so-learning-body">
+                  {/* Line 1: Full-width Title + Status + Subtle Outline Actions (zero primary CTA wall) */}
+                  <div className="cc-so-learning-head">
+                    <div className="cc-so-learning-title-group">
+                      <strong className="cc-so-learning-title">{item.title}</strong>
+                      <Badge tone={item.status === 'applied' ? 'default' : 'amber'}>
+                        {item.status === 'applied' ? '已生效' : '待确认'}
+                      </Badge>
+                      {isSkill && <Badge tone="blue">技能</Badge>}
+                      {impact.hasGate && <Badge tone="green">可执行门禁</Badge>}
                     </div>
-                    <div className="cc-so-flex-wrap" style={{ flexShrink: 0 }}>
+
+                    <div className="cc-so-learning-actions">
                       {item.status === 'proposed' && (
                         <Button
                           type="button"
                           size="sm"
-                          variant="primary"
+                          variant="default"
                           loading={busyScopes.learningOp === `apply:${item.id}`}
                           loadingLabel="应用中…"
                           disabled={anyLearningBusy}
@@ -516,122 +513,101 @@ export function SelfOptProjectLearnings({
                     </div>
                   </div>
 
-                  {/* Row 2: Structured 3-Part Decision Summary (Problem -> Rule -> Impact) */}
-                  <div className="cc-so-decision-grid">
-                    {problemText && (
-                      <div className="cc-so-decision-row">
-                        <span className="cc-so-decision-label">问题</span>
-                        <div className="cc-so-decision-val cc-so-wrap">
-                          <span>{item.problemSummary || item.rootCause}</span>
-                          {item.problemSummary && item.rootCause && (
-                            <span style={{ color: 'var(--dim)' }}>（根因：{item.rootCause}）</span>
-                          )}
-                        </div>
-                      </div>
+                  {/* Line 2: 1-2 Line Concise Summary */}
+                  {oneLineSummary && (
+                    <div className="cc-so-learning-summary">{oneLineSummary}</div>
+                  )}
+
+                  {/* Line 3: Target Path + Confidence + On-Demand Inline Disclosures */}
+                  <div className="cc-so-learning-sub">
+                    <code className="mono cc-so-learning-path">{item.targetPath}</code>
+                    {typeof item.confidence === 'number' && (
+                      <span>置信度 {item.confidence}%</span>
                     )}
 
-                    <div className="cc-so-decision-row">
-                      <span className="cc-so-decision-label">拟写入</span>
-                      <div className="cc-so-decision-val">
-                        <div className="cc-so-flex-wrap">
-                          <code className="mono cc-so-code-chip-panel">{item.targetPath}</code>
-                          {item.fixSummary && (
-                            <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
-                              {item.fixSummary}
-                            </span>
+                    <details className="cc-so-inline-disclosure cc-so-learning-details">
+                      <summary>提案详情</summary>
+                      <div className="cc-so-learning-details-body">
+                        {problemText && (
+                          <div className="cc-so-wrap">
+                            <strong style={{ color: 'var(--text-1)' }}>问题：</strong>
+                            <span>{item.problemSummary || item.rootCause}</span>
+                            {item.problemSummary && item.rootCause && (
+                              <span style={{ color: 'var(--text-3)' }}>（根因：{item.rootCause}）</span>
+                            )}
+                          </div>
+                        )}
+                        {item.fixSummary && (
+                          <div className="cc-so-wrap">
+                            <strong style={{ color: 'var(--text-1)' }}>拟写入：</strong>
+                            <span>{item.fixSummary}</span>
+                          </div>
+                        )}
+                        {item.contentMarkdown && (
+                          <pre className="mono cc-so-rule-preview">{item.contentMarkdown}</pre>
+                        )}
+                        <div className="cc-so-flex-wrap" style={{ color: 'var(--text-3)' }}>
+                          <span>{impact.impactNote}</span>
+                          <span>· 层级：{impact.tierLabel}</span>
+                          <span>
+                            · 效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
+                            {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
+                          </span>
+                          {typeof item.hitCount === 'number' && item.hitCount > 1 && (
+                            <span>· 关联强化 ×{item.hitCount}</span>
                           )}
                         </div>
-                        {preview && (
-                          <pre className="mono cc-so-rule-preview">{preview}</pre>
+                        {Array.isArray(item.evidence) && item.evidence.length > 0 && (
+                          <div className="cc-so-stack" style={{ gap: 4 }}>
+                            <span style={{ color: 'var(--text-3)' }}>
+                              关联实证摘录 ({item.evidence.length} 条)
+                            </span>
+                            {item.evidence.map((ev, idx) => (
+                              <div
+                                key={`${ev.arcId}_${idx}`}
+                                className="cc-so-wrap"
+                                style={{
+                                  padding: '5px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--surface)',
+                                }}
+                              >
+                                <span style={{ color: 'var(--text-3)', marginRight: 6 }}>
+                                  [{ev.projectName || ev.sourceKind}
+                                  {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
+                                </span>
+                                {ev.excerpt}
+                              </div>
+                            ))}
+                          </div>
                         )}
                       </div>
-                    </div>
-
-                    <div className="cc-so-decision-row">
-                      <span className="cc-so-decision-label">影响</span>
-                      <div className="cc-so-decision-val cc-so-flex-wrap">
-                        <Badge tone="blue">
-                          {item.category === 'project_skill' || item.kind === 'skill' ? '专属技能' : '项目规范'}
-                        </Badge>
-                        {impact.hasGate && <Badge tone="green">可执行门禁</Badge>}
-                        <span style={{ color: 'var(--dim)' }}>{impact.impactNote}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Row 3: Quiet Metadata Strip */}
-                  <div className="cc-so-meta-strip">
-                    <span>层级：{impact.tierLabel}</span>
-                    <span>
-                      效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
-                      {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
-                    </span>
-                    {typeof item.hitCount === 'number' && item.hitCount > 1 && (
-                      <span>关联强化 ×{item.hitCount}</span>
-                    )}
-                    {typeof item.confidence === 'number' && <span>置信度 {item.confidence}%</span>}
-                  </div>
-
-                  {Array.isArray(item.evidence) && item.evidence.length > 0 && (
-                    <details style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
-                      <summary style={{ cursor: 'pointer' }}>
-                        关联实证摘录 ({item.evidence.length} 条真实历史操作弧)
-                      </summary>
-                      <div className="cc-so-stack" style={{ gap: 4, marginTop: 6 }}>
-                        {item.evidence.map((ev, idx) => (
-                          <div
-                            key={`${ev.arcId}_${idx}`}
-                            className="cc-so-wrap"
-                            style={{
-                              padding: '6px 8px',
-                              borderRadius: 6,
-                              background: 'var(--raised)',
-                              border: '1px solid var(--hair)',
-                              fontSize: 'var(--fs-num)',
-                            }}
-                          >
-                            <span style={{ color: 'var(--quiet)', marginRight: 6 }}>
-                              [{ev.projectName || ev.sourceKind}
-                              {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
-                            </span>
-                            {ev.excerpt}
-                          </div>
-                        ))}
-                      </div>
                     </details>
-                  )}
 
-                  {item.contentMarkdown && (
-                    <details style={{ fontSize: 'var(--fs-num)', color: 'var(--dim)' }}>
-                      <summary style={{ cursor: 'pointer' }}>
-                        {truncated ? '展开查看完整沉淀正文' : '查看沉淀正文'}
-                      </summary>
-                      <pre
-                        className="mono"
-                        style={{
-                          margin: '6px 0 0',
-                          padding: 8,
-                          borderRadius: 6,
-                          background: 'var(--raised)',
-                          border: '1px solid var(--hair)',
-                          overflowX: 'auto',
-                          whiteSpace: 'pre-wrap',
-                          overflowWrap: 'anywhere',
-                          fontSize: 'var(--fs-meta)',
-                        }}
-                      >
-                        {item.contentMarkdown}
-                      </pre>
-                    </details>
-                  )}
-
-                  {renderRevisionsSection(item)}
+                    {renderRevisionsSection(item)}
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </Card>
+              </div>
+            );
+          })}
+
+          {visibleLearnings.length > DEFAULT_PAGE_SIZE && (
+            <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 4 }}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                aria-expanded={showAll}
+                onClick={() => setShowAll((prev) => !prev)}
+              >
+                {showAll
+                  ? '收起列表'
+                  : `展开更多规范（共 ${visibleLearnings.length} 条）`}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

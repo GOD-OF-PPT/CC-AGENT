@@ -529,6 +529,49 @@ export const learnings: LearningItem[] = learningSeeds.map((item) => ({
   createdAt: NOW_ISO, updatedAt: NOW_ISO, ...item,
 }));
 
+export const stressLearnings: LearningItem[] = Array.from({ length: 16 }, (_, idx) => {
+  const isProposed = idx < 12;
+  const isSkill = idx % 4 === 3;
+  const hasGate = idx % 3 === 0;
+  return {
+    id: `stress-lrn-${idx + 1}`,
+    projectId: idx === 15 ? 'proj_pay' : 'proj_cc',
+    hostId: 'host_mac',
+    sourceTaskId: null,
+    sourceSessionId: null,
+    scope: 'project',
+    kind: isSkill ? 'skill' : 'rule',
+    category: isSkill ? 'project_skill' : 'project_rule',
+    status: isProposed ? 'proposed' : 'applied',
+    slug: `cross-host-target-validation-${idx + 1}`,
+    title:
+      idx === 0
+        ? '跨主机项目落盘目标选择与归属可达性双端一致性校验'
+        : idx === 1
+          ? '多列网格窄信号轨类名作用域隔离与防单字竖排挤压护栏'
+          : `自优化工程规范与交互边界守卫 #${idx + 1}`,
+    targetPath: isSkill
+      ? `.agents/skills/cross-host-audit-${idx + 1}/SKILL.md`
+      : `.agents/rules/cross-host-project-target-validation-${idx + 1}.md`,
+    problemSummary:
+      '新建会话选择 Windows 或其他宿主机落盘时，说明了跨机限制却没有在前端拦截非法目标，也没有让后端对目标宿主机、项目归属和可用状态做一致校验，用户可以提交无法执行的配置。',
+    rootCause:
+      '跨主机落盘被当作说明性能力处理，目标选择器、项目登记和任务创建没有共享同一份可用宿主机/项目约束。',
+    fixSummary:
+      '把跨主机落盘建模为受约束的目标选择流程：前端根据实时宿主机能力禁用非法组合并给出原因，后端在创建与执行前重复校验并返回结构化错误。',
+    contentMarkdown:
+      '# Cross-Host Project Target Validation\n- Treat "save or run this project/session on another host" as a constrained workflow, not explanatory copy.\n- Validate target host online status, project ownership, and path reachability on both client and server.',
+    confidence: idx < 2 ? 90 : 78,
+    utilityScore: 0.82,
+    exposureCount: 4,
+    hitCount: idx === 0 ? 3 : 1,
+    declarativeCheck: hasGate ? { kind: 'forbid_regex', pattern: 'node:fs' } : undefined,
+    appliedAt: isProposed ? null : NOW_ISO,
+    createdAt: NOW_ISO,
+    updatedAt: NOW_ISO,
+  };
+});
+
 const dimensions = [
   ['ui-ux', '显性界面交互', '检查窄屏、触控与键盘路径'],
   ['interaction', '功能流程', '跟踪用户操作的完整生命周期'],

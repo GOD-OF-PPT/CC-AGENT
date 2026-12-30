@@ -2447,4 +2447,84 @@ describe('SelfOptimizeWorkspace interaction chains & 6-dimension boundary guards
     expect(histDetails.open).toBe(false);
     expect(histRow.querySelector('.cc-so-history-title')?.textContent).not.toContain('command_error:');
   });
+
+  it('enforces Learnings Review Diet & Zero Vertical Crush (H21-H22): paginates >12 rows, folds Markdown previews into collapsed details by default, avoids per-row primary CTA pollution, and keeps batch select across all matching rows', async () => {
+    const fifteenRules = Array.from({ length: 15 }, (_, idx) => ({
+      id: `lrn_diet_${idx + 1}`,
+      scope: 'project' as const,
+      projectId: 'proj_cc',
+      hostId: 'host_mac',
+      sourceTaskId: null,
+      sourceSessionId: null,
+      kind: 'rule' as const,
+      category: 'project_rule' as const,
+      status: 'proposed' as const,
+      slug: `rule-diet-${idx + 1}`,
+      title: `跨主机落盘目标选择一致性规范 #${idx + 1}`,
+      targetPath: `.agents/rules/rule-diet-${idx + 1}.md`,
+      problemSummary: '跨主机落盘未做前后端双端校验',
+      rootCause: '目标选择器未共享约束',
+      fixSummary: '前后端统一校验宿主机在线态与项目归属',
+      contentMarkdown: '# Rule Preview\n- Enforce dual-side validation.',
+      confidence: 88,
+      appliedAt: null,
+      createdAt: '2026-12-30T08:00:00Z',
+      updatedAt: '2026-12-30T08:00:00Z',
+    }));
+
+    const so = makeBaseSelfOpt();
+    vi.spyOn(learningsApi, 'list').mockResolvedValue({
+      items: fifteenRules,
+      resident: {
+        provisioned: true,
+        project: so.project,
+        task: so.task,
+        automation: so.automation,
+        nextAuditDimension: so.nextAuditDimension,
+        learningCounts: { applied: 0, proposed: 15, archived: 0, total: 15 },
+      },
+    });
+    vi.spyOn(learningsApi, 'getSelfOptimization').mockResolvedValue(so);
+
+    await act(async () => {
+      root.render(
+        <AutomationsUsagePage
+          projects={[]}
+          initialTab="self_optimize"
+          onOpenTask={vi.fn()}
+        />,
+      );
+    });
+
+    const learnSubTab = Array.from(
+      container.querySelectorAll('[data-testid="self-opt-subtabs"] button[role="tab"]'),
+    ).find((b) => b.textContent?.includes('规范与技能')) as HTMLButtonElement;
+    await act(async () => {
+      learnSubTab.click();
+    });
+
+    // Default page caps at 12 rows with expand button
+    expect(container.querySelectorAll('[data-testid^="project-learning-card-"]')).toHaveLength(12);
+    const firstRow = container.querySelector('[data-testid="project-learning-card-lrn_diet_1"]')!;
+    // No findings-list triage-title-wrap class collision; Markdown details closed by default
+    expect(firstRow.querySelector('.cc-so-triage-title-wrap')).toBeNull();
+    const details = firstRow.querySelector<HTMLDetailsElement>('details.cc-so-learning-details')!;
+    expect(details.open).toBe(false);
+    // Single-row apply button uses non-primary outline variant (zero primary CTA wall)
+    const applyBtn = Array.from(firstRow.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('应用到仓库'),
+    )!;
+    expect(applyBtn.className).not.toContain('cc-btn-primary');
+
+    // Select-all still selects all 15 filtered items across pages so batch apply is 1-click
+    const selectAll = container.querySelector<HTMLInputElement>(
+      'input[aria-label="全选当前项目规范列表"]',
+    )!;
+    await act(async () => {
+      selectAll.click();
+    });
+    const batchBar = container.querySelector('[data-testid="project-learnings-batch-bar"]')!;
+    expect(batchBar.textContent).toContain('已选 15 条');
+    expect(batchBar.textContent).toContain('批量应用到仓库 (15)');
+  });
 });

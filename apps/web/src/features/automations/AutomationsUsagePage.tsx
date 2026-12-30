@@ -2076,13 +2076,13 @@ export function AutomationsUsagePage({
     const revisions = revisionsByLearningId[item.id];
     return (
       <details
-        style={{ fontSize: 11.5, color: 'var(--dim)' }}
+        className="cc-so-inline-disclosure"
         onToggle={(e) => {
           if (!e.currentTarget.open) return;
           void loadLearningRevisions(item.id, false);
         }}
       >
-        <summary style={{ cursor: 'pointer' }}>版本谱系与一键回滚</summary>
+        <summary>版本谱系与一键回滚</summary>
         <div style={{ display: 'grid', gap: 4, marginTop: 6 }}>
           {isLoading ? (
             <span>正在加载版本树…</span>

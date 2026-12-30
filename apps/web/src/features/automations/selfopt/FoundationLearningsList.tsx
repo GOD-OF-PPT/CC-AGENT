@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Badge, Button, StatePanel } from '../../../components/ui/primitives';
 import { useConfirmArm } from '../../../components/ui/ConfirmArm';
 import type { LearningItem } from '../../../lib/api';
-import { extractLearningPreview, formatLearningImpactText } from './learningHelpers';
+import { formatLearningImpactText } from './learningHelpers';
 
 export type FoundationFilter =
   | 'all'
@@ -23,14 +23,16 @@ export interface FoundationLearningsListProps {
   renderRevisionsSection: (item: LearningItem) => ReactNode;
 }
 
+const DEFAULT_PAGE_SIZE = 12;
+
 function categoryLabel(item: LearningItem): string {
   switch (item.category) {
     case 'persona_style':
       return '个人风格';
     case 'expression_defect':
-      return '表达缺陷转译';
+      return '表达转译';
     case 'defect_guardrail':
-      return '工程盲区护栏';
+      return '盲区护栏';
     case 'portable_skill':
       return '跨项目技能';
     default:
@@ -49,6 +51,7 @@ export function FoundationLearningsList({
   renderRevisionsSection,
 }: FoundationLearningsListProps) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [showAll, setShowAll] = useState(false);
   const batchArchiveConfirm = useConfirmArm(3500);
 
   const globalActiveLearnings = useMemo(
@@ -74,6 +77,10 @@ export function FoundationLearningsList({
         }),
     [globalActiveLearnings, filter],
   );
+
+  const pagedLearnings = showAll
+    ? visibleLearnings
+    : visibleLearnings.slice(0, DEFAULT_PAGE_SIZE);
 
   // Prune stale IDs whenever learnings refresh
   useEffect(() => {
@@ -205,85 +212,74 @@ export function FoundationLearningsList({
   }
 
   return (
-    <div className="cc-so-root cc-so-stack">
-      <div className="cc-so-flex-between">
-        <span style={{ fontSize: 12, color: 'var(--dim)' }}>
-          全局个人助手基座自动注入所有项目首轮会话；L5 后台洗炼与跨项目晋升默认进入待审批，人工确认后生效并同步至宿主机 <code className="mono">~/.agents/</code>
-        </span>
-        <div className="v3-segmented cc-so-subtabs" role="group" aria-label="筛选底座记忆分类" style={{ flexWrap: 'wrap' }}>
-          <button
+    <div className="cc-so-root cc-so-stack cc-so-learnings">
+      <div className="cc-so-learning-toolbar">
+        <div
+          className="cc-so-learning-filter-pills"
+          role="group"
+          aria-label="筛选底座记忆分类"
+        >
+          <Button
             type="button"
-            className={filter === 'all' ? 'active' : ''}
+            size="sm"
+            variant="ghost"
             aria-pressed={filter === 'all'}
             onClick={() => onChangeFilter('all')}
           >
-            全部底座
-          </button>
-          <button
+            全部 ({globalActiveLearnings.length})
+          </Button>
+          <Button
             type="button"
-            className={filter === 'proposed' ? 'active' : ''}
+            size="sm"
+            variant="ghost"
             aria-pressed={filter === 'proposed'}
             onClick={() => onChangeFilter('proposed')}
           >
             待审批 ({globalProposedCount})
-          </button>
-          <button
+            {globalProposedCount > 0 && (
+              <span className="cc-sr-only">
+                有 {globalProposedCount} 条 L5 自进化提案等待人工审批
+              </span>
+            )}
+          </Button>
+          <Button
             type="button"
-            className={filter === 'persona_style' ? 'active' : ''}
+            size="sm"
+            variant="ghost"
             aria-pressed={filter === 'persona_style'}
             onClick={() => onChangeFilter('persona_style')}
           >
             个人风格
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
-            className={filter === 'expression_defect' ? 'active' : ''}
+            size="sm"
+            variant="ghost"
             aria-pressed={filter === 'expression_defect'}
             onClick={() => onChangeFilter('expression_defect')}
           >
-            表达缺陷转译
-          </button>
-          <button
+            表达转译
+          </Button>
+          <Button
             type="button"
-            className={filter === 'defect_guardrail' ? 'active' : ''}
+            size="sm"
+            variant="ghost"
             aria-pressed={filter === 'defect_guardrail'}
             onClick={() => onChangeFilter('defect_guardrail')}
           >
-            工程盲区护栏
-          </button>
-          <button
+            盲区护栏
+          </Button>
+          <Button
             type="button"
-            className={filter === 'portable_skill' ? 'active' : ''}
+            size="sm"
+            variant="ghost"
             aria-pressed={filter === 'portable_skill'}
             onClick={() => onChangeFilter('portable_skill')}
           >
             跨项目技能
-          </button>
+          </Button>
         </div>
       </div>
-
-      {globalProposedCount > 0 && (
-        <div className="cc-so-triage-banner is-amber" data-testid="foundation-learnings-triage-banner">
-          <div className="cc-so-flex-between">
-            <span style={{ fontSize: 12, color: 'var(--ink)' }}>
-              有 <strong>{globalProposedCount}</strong> 条 L5 自进化提案等待人工审批（未审批前不会自动注入或改写宿主机规则）。
-            </span>
-            {filter !== 'proposed' && (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => onChangeFilter('proposed')}
-              >
-                仅看待审批 ({globalProposedCount})
-              </Button>
-            )}
-          </div>
-          <div className="cc-so-triage-guide">
-            每张卡片已直出「<strong>现象/问题 → 拟写入规则 → 全局影响</strong>」，勾选后可一键<strong>批量全局生效</strong>或<strong>批量归档</strong>。
-          </div>
-        </div>
-      )}
 
       {visibleLearnings.length > 0 && (
         <div
@@ -349,7 +345,7 @@ export function FoundationLearningsList({
 
           {selectedAllIds.length > 0 && (
             <div className="cc-so-batch-actions">
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--ink)' }}>
+              <span style={{ fontSize: 'var(--fs-meta)', fontWeight: 600, color: 'var(--ink)' }}>
                 已选 {selectedAllIds.length} 条
                 {hiddenSelectedCount > 0 ? `（含其他筛选 ${hiddenSelectedCount} 条）` : ''}
               </span>
@@ -418,175 +414,149 @@ export function FoundationLearningsList({
           />
         )
       ) : (
-        <div className="cc-so-stack" style={{ gap: 8 }}>
-          {visibleLearnings.map((item) => {
+        <div className="cc-so-learning-list">
+          {pagedLearnings.map((item) => {
             const checked = selectedIds.has(item.id);
-            const { preview, truncated } = extractLearningPreview(item.contentMarkdown, 3);
             const impact = formatLearningImpactText(item);
+            const oneLineSummary = item.fixSummary || item.problemSummary || item.rootCause || '';
             const problemText = item.problemSummary || item.rootCause;
+
             return (
               <div
                 key={item.id}
                 data-testid={`foundation-learning-card-${item.id}`}
-                className={`cc-so-well cc-so-triage-card${checked ? ' is-selected' : ''}`}
+                className={`cc-so-learning-row${checked ? ' is-selected' : ''}`}
               >
-                {/* Row 1: Checkbox + Title + Status + Actions */}
-                <div className="cc-so-triage-card-head">
-                  <div className="cc-so-triage-title-wrap">
-                    <label className="cc-so-check-hit">
-                      <input
-                        type="checkbox"
-                        className="cc-so-checkbox"
-                        aria-label={`选择底座记忆 ${item.title}`}
-                        checked={checked}
-                        onChange={() => toggleSelectOne(item.id)}
-                      />
-                    </label>
-                    <div className="cc-so-flex-wrap" style={{ flex: '1 1 0%', minWidth: 0 }}>
-                      <strong className="cc-so-triage-title cc-so-wrap">{item.title}</strong>
-                      <Badge tone={item.status === 'applied' ? 'green' : 'amber'}>
+                <label className="cc-so-check-hit">
+                  <input
+                    type="checkbox"
+                    className="cc-so-checkbox"
+                    aria-label={`选择底座记忆 ${item.title}`}
+                    checked={checked}
+                    onChange={() => toggleSelectOne(item.id)}
+                  />
+                </label>
+
+                <div className="cc-so-learning-body">
+                  <div className="cc-so-learning-head">
+                    <div className="cc-so-learning-title-group">
+                      <strong className="cc-so-learning-title">{item.title}</strong>
+                      <Badge tone={item.status === 'applied' ? 'default' : 'amber'}>
                         {item.status === 'applied' ? '已生效' : '待确认'}
                       </Badge>
-                    </div>
-                  </div>
-                  <div className="cc-so-flex-wrap" style={{ flexShrink: 0 }}>
-                    {item.status === 'proposed' && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="primary"
-                        loading={busyKey === `apply:${item.id}`}
-                        loadingLabel="应用中…"
-                        disabled={anyBusy}
-                        onClick={() => void onApplySingle(item)}
-                      >
-                        全局生效
-                      </Button>
-                    )}
-                    {renderArchiveButton(item)}
-                  </div>
-                </div>
-
-                {/* Row 2: Structured 3-Part Decision Summary */}
-                <div className="cc-so-decision-grid">
-                  {problemText && (
-                    <div className="cc-so-decision-row">
-                      <span className="cc-so-decision-label">现象</span>
-                      <div className="cc-so-decision-val cc-so-wrap">
-                        <span>{item.problemSummary || item.rootCause}</span>
-                        {item.problemSummary && item.rootCause && (
-                          <span style={{ color: 'var(--dim)' }}>（根因：{item.rootCause}）</span>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="cc-so-decision-row">
-                    <span className="cc-so-decision-label">拟写入</span>
-                    <div className="cc-so-decision-val">
-                      <div className="cc-so-flex-wrap">
-                        <code className="mono cc-so-code-chip-panel">{item.targetPath}</code>
-                        {item.fixSummary && (
-                          <span className="cc-so-wrap" style={{ color: 'var(--text)' }}>
-                            {item.fixSummary}
-                          </span>
-                        )}
-                      </div>
-                      {preview && <pre className="mono cc-so-rule-preview">{preview}</pre>}
-                    </div>
-                  </div>
-
-                  <div className="cc-so-decision-row">
-                    <span className="cc-so-decision-label">影响</span>
-                    <div className="cc-so-decision-val cc-so-flex-wrap">
-                      <Badge tone="purple">自进化底座</Badge>
-                      <Badge
-                        tone={
-                          item.category === 'expression_defect'
-                            ? 'blue'
-                            : item.category === 'defect_guardrail'
-                              ? 'amber'
-                              : 'default'
-                        }
-                      >
-                        {categoryLabel(item)}
-                      </Badge>
+                      <Badge tone="blue">{categoryLabel(item)}</Badge>
                       {impact.hasGate && <Badge tone="green">可执行门禁</Badge>}
-                      <span style={{ color: 'var(--dim)' }}>{impact.impactNote}</span>
+                    </div>
+
+                    <div className="cc-so-learning-actions">
+                      {item.status === 'proposed' && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="default"
+                          loading={busyKey === `apply:${item.id}`}
+                          loadingLabel="应用中…"
+                          disabled={anyBusy}
+                          onClick={() => void onApplySingle(item)}
+                        >
+                          全局生效
+                        </Button>
+                      )}
+                      {renderArchiveButton(item)}
                     </div>
                   </div>
-                </div>
 
-                {/* Row 3: Quiet Meta Strip */}
-                <div className="cc-so-meta-strip">
-                  <span>层级：{impact.tierLabel}</span>
-                  <span>
-                    效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
-                    {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
-                  </span>
-                  {typeof item.hitCount === 'number' && item.hitCount > 1 && (
-                    <span>关联强化 ×{item.hitCount}</span>
+                  {oneLineSummary && (
+                    <div className="cc-so-learning-summary">{oneLineSummary}</div>
                   )}
-                  {typeof item.confidence === 'number' && <span>置信度 {item.confidence}%</span>}
-                </div>
 
-                {Array.isArray(item.evidence) && item.evidence.length > 0 && (
-                  <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                    <summary style={{ cursor: 'pointer' }}>
-                      关联实证摘录 ({item.evidence.length} 条真实历史操作弧)
-                    </summary>
-                    <div className="cc-so-stack" style={{ gap: 4, marginTop: 6 }}>
-                      {item.evidence.map((ev, idx) => (
-                        <div
-                          key={`${ev.arcId}_${idx}`}
-                          className="cc-so-wrap"
-                          style={{
-                            padding: '6px 8px',
-                            borderRadius: 6,
-                            background: 'var(--raised)',
-                            border: '1px solid var(--hair)',
-                            fontSize: 11.5,
-                          }}
-                        >
-                          <span style={{ color: 'var(--quiet)', marginRight: 6 }}>
-                            [{ev.projectName || ev.sourceKind}
-                            {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
+                  <div className="cc-so-learning-sub">
+                    <code className="mono cc-so-learning-path">{item.targetPath}</code>
+                    {typeof item.confidence === 'number' && (
+                      <span>置信度 {item.confidence}%</span>
+                    )}
+
+                    <details className="cc-so-inline-disclosure cc-so-learning-details">
+                      <summary>提案详情</summary>
+                      <div className="cc-so-learning-details-body">
+                        {problemText && (
+                          <div className="cc-so-wrap">
+                            <strong style={{ color: 'var(--text-1)' }}>现象：</strong>
+                            <span>{item.problemSummary || item.rootCause}</span>
+                            {item.problemSummary && item.rootCause && (
+                              <span style={{ color: 'var(--text-3)' }}>（根因：{item.rootCause}）</span>
+                            )}
+                          </div>
+                        )}
+                        {item.fixSummary && (
+                          <div className="cc-so-wrap">
+                            <strong style={{ color: 'var(--text-1)' }}>拟写入：</strong>
+                            <span>{item.fixSummary}</span>
+                          </div>
+                        )}
+                        {item.contentMarkdown && (
+                          <pre className="mono cc-so-rule-preview">{item.contentMarkdown}</pre>
+                        )}
+                        <div className="cc-so-flex-wrap" style={{ color: 'var(--text-3)' }}>
+                          <span>{impact.impactNote}</span>
+                          <span>· 层级：{impact.tierLabel}</span>
+                          <span>
+                            · 效用 {Math.round((item.utilityScore ?? 0.6) * 100)}%
+                            {(item.exposureCount ?? 0) > 0 ? ` · 曝光 ${item.exposureCount}` : ''}
                           </span>
-                          {ev.excerpt}
+                          {typeof item.hitCount === 'number' && item.hitCount > 1 && (
+                            <span>· 关联强化 ×{item.hitCount}</span>
+                          )}
                         </div>
-                      ))}
-                    </div>
-                  </details>
-                )}
+                        {Array.isArray(item.evidence) && item.evidence.length > 0 && (
+                          <div className="cc-so-stack" style={{ gap: 4 }}>
+                            <span style={{ color: 'var(--text-3)' }}>
+                              关联实证摘录 ({item.evidence.length} 条)
+                            </span>
+                            {item.evidence.map((ev, idx) => (
+                              <div
+                                key={`${ev.arcId}_${idx}`}
+                                className="cc-so-wrap"
+                                style={{
+                                  padding: '5px 8px',
+                                  borderRadius: 6,
+                                  background: 'var(--surface)',
+                                }}
+                              >
+                                <span style={{ color: 'var(--text-3)', marginRight: 6 }}>
+                                  [{ev.projectName || ev.sourceKind}
+                                  {ev.commitSha ? ` · ${ev.commitSha}` : ''}]
+                                </span>
+                                {ev.excerpt}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </details>
 
-                {item.contentMarkdown && (
-                  <details style={{ fontSize: 11.5, color: 'var(--dim)' }}>
-                    <summary style={{ cursor: 'pointer' }}>
-                      {truncated ? '展开查看完整沉淀正文' : '查看沉淀正文'}
-                    </summary>
-                    <pre
-                      className="mono"
-                      style={{
-                        margin: '6px 0 0',
-                        padding: 8,
-                        borderRadius: 6,
-                        background: 'var(--raised)',
-                        border: '1px solid var(--hair)',
-                        overflowX: 'auto',
-                        whiteSpace: 'pre-wrap',
-                        overflowWrap: 'anywhere',
-                        fontSize: 11,
-                      }}
-                    >
-                      {item.contentMarkdown}
-                    </pre>
-                  </details>
-                )}
-
-                {renderRevisionsSection(item)}
+                    {renderRevisionsSection(item)}
+                  </div>
+                </div>
               </div>
             );
           })}
+
+          {visibleLearnings.length > DEFAULT_PAGE_SIZE && (
+            <div style={{ display: 'flex', justifyContent: 'center', paddingTop: 4 }}>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                aria-expanded={showAll}
+                onClick={() => setShowAll((prev) => !prev)}
+              >
+                {showAll
+                  ? '收起列表'
+                  : `展开更多记忆（共 ${visibleLearnings.length} 条）`}
+              </Button>
+            </div>
+          )}
         </div>
       )}
     </div>

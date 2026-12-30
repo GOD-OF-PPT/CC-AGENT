@@ -31,13 +31,22 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     return false;
   }
 
+  function hasZeroOpacityAncestor(el) {
+    let cur = el;
+    while (cur && cur instanceof HTMLElement && cur !== root.parentElement) {
+      if (Number(window.getComputedStyle(cur).opacity) === 0) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function isVisible(el) {
     if (!(el instanceof HTMLElement)) return false;
     if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
     if (el.classList.contains('cc-sr-only')) return false;
     if (isInsideClosedDetails(el)) return false;
     const cs = window.getComputedStyle(el);
-    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) {
+    if (cs.display === 'none' || cs.visibility === 'hidden' || hasZeroOpacityAncestor(el)) {
       return false;
     }
     const rect = el.getBoundingClientRect();
@@ -123,6 +132,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
   const overflowElements = [];
   const siblingCollisions = [];
   const verticalImbalanceViolations = [];
+  const verticalTextCrushViolations = [];
   const densityViolations = [];
   const truncatedSamples = [];
   const smallTouchTargets = [];
@@ -419,7 +429,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       if (depth > maxBorderNestingDepth) maxBorderNestingDepth = depth;
     }
 
-    // Direct text node checks: font size, information-density machine leaks & WCAG contrast
+    // Direct text node checks: font size, vertical single-char crush, information-density machine leaks & WCAG contrast
     const directText = Array.from(el.childNodes)
       .filter((n) => n.nodeType === Node.TEXT_NODE)
       .map((n) => (n.textContent || '').trim())
@@ -427,6 +437,22 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       .join(' ');
     const hasDirectText = directText.length > 0;
     if (hasDirectText) {
+      const compactLen = directText.replace(/\s+/g, '').length;
+      const isVerticalCrush =
+        compactLen >= 3 &&
+        !isFloatingOverlay(el) &&
+        cs.writingMode === 'horizontal-tb' &&
+        ((rect.width < 34 && rect.height >= 34) ||
+          (compactLen >= 4 && rect.width < 46 && rect.height >= Math.max(52, rect.width * 1.65)));
+      if (isVerticalCrush && verticalTextCrushViolations.length < 15) {
+        verticalTextCrushViolations.push({
+          el: describeEl(el),
+          width: Math.round(rect.width * 10) / 10,
+          height: Math.round(rect.height * 10) / 10,
+          textLen: compactLen,
+        });
+      }
+
       const openDetailsAncestor = el.closest('details[open]');
       const inSummaryOfOpenDetails =
         openDetailsAncestor &&
@@ -526,6 +552,38 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     }
   }
 
+  const repeatedRowPrimaryCtas = Array.from(
+    root.querySelectorAll(
+      '[data-testid^="project-learning-card-"] .cc-btn-primary, [data-testid^="foundation-learning-card-"] .cc-btn-primary, [data-testid^="opt-run-row-"] .cc-btn-primary',
+    ),
+  ).filter((btn) => btn instanceof HTMLElement && isVisible(btn));
+  if ((repeatedRowPrimaryCtas.length >= 2 || primaryCtaCount >= 6) && densityViolations.length < 20) {
+    densityViolations.push({
+      kind: 'excessive_primary_ctas',
+      count: Math.max(primaryCtaCount, repeatedRowPrimaryCtas.length),
+    });
+  }
+
+  const learningRows = root.querySelectorAll(
+    '[data-testid^="project-learning-card-"], [data-testid^="foundation-learning-card-"]',
+  );
+  for (const row of learningRows) {
+    if (!(row instanceof HTMLElement) || !isVisible(row)) continue;
+    if (row.querySelector('details[open]')) continue;
+    const hasExposedPre = Array.from(row.querySelectorAll('pre')).some(
+      (p) => p instanceof HTMLElement && isVisible(p),
+    );
+    const rowH = row.getBoundingClientRect().height;
+    if ((hasExposedPre || (!isMobileViewport && rowH > 150)) && densityViolations.length < 20) {
+      densityViolations.push({
+        kind: 'learning_card_wall',
+        el: describeEl(row),
+        heightPx: Math.round(rowH),
+        hasExposedPre,
+      });
+    }
+  }
+
   return {
     viewportWidth,
     isMobileViewport,
@@ -537,6 +595,8 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     siblingCollisions,
     verticalImbalanceCount: verticalImbalanceViolations.length,
     verticalImbalanceViolations,
+    verticalTextCrushCount: verticalTextCrushViolations.length,
+    verticalTextCrushViolations,
     densityViolationsCount: densityViolations.length,
     densityViolations,
     truncatedTextCount: truncatedSamples.length,

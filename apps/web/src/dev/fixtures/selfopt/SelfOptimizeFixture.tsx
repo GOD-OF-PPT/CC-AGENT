@@ -21,6 +21,7 @@ import {
   statusSeed,
   stressDrain,
   stressFeatureTree,
+  stressLearnings,
   stressReviews,
 } from './selfOptimizeFixtureData';
 
@@ -79,6 +80,7 @@ export const scenarios: SelfOptimizeScenario[] = [
   { id: 'dismissed', title: '分拣 · 已忽略条目与重开', view: 'explore', findingStatus: 'dismissed' },
   { id: 'stress-overview', title: '高熵压力 · 长错误摘要与 8/8 分片快照', view: 'overview', highEntropy: true },
   { id: 'settled-overview', title: '高熵稳态 · 已合入快照与多维运行记录', view: 'overview', settledHighEntropy: true },
+  { id: 'stress-learnings', title: '高熵审阅 · 16 条长规范提案与跨项目筛选', view: 'learnings', highEntropy: true },
   { id: 'stress-explore', title: '高熵压力 · 分叉徽章与清池上限双栏防撞', view: 'explore', highEntropy: true },
 ];
 
@@ -142,7 +144,9 @@ export function SelfOptimizeFixture({
           : [layoutReview, secondReview],
   );
   const [currentRun, setCurrentRun] = useState(scenario.approving ? approval : scenario.active ? live : null);
-  const [rules, setRules] = useState<LearningItem[]>(scenario.empty ? [] : learnings);
+  const [rules, setRules] = useState<LearningItem[]>(
+    scenario.empty ? [] : scenario.highEntropy ? stressLearnings : learnings,
+  );
   const [drainState, setDrainState] = useState<BacklogDrainStateItem | null>(
     scenario.highEntropy
       ? stressDrain

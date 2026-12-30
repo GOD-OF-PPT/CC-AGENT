@@ -318,7 +318,7 @@ export function SelfOptPipelineAndHistory({
                   key={rf.key}
                   type="button"
                   size="sm"
-                  variant={optRunFilter === rf.key ? 'primary' : 'ghost'}
+                  variant="ghost"
                   aria-pressed={optRunFilter === rf.key}
                   onClick={() => onChangeOptRunFilter(rf.key)}
                 >

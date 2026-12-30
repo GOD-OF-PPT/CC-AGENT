@@ -47,6 +47,9 @@
       "path": "apps/web/src/features/automations/selfopt/SelfOptProjectLearnings.tsx"
     },
     {
+      "path": "apps/web/src/features/automations/selfopt/FoundationLearningsList.tsx"
+    },
+    {
       "path": "apps/web/src/features/automations/selfopt/SelfOptOnboardingCard.tsx"
     }
   ]
