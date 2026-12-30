@@ -1611,7 +1611,7 @@ describe('Single-Worktree 50-Finding Serial Mega-Batch & In-Worktree Parallel 6-
   it('preserves completed Mega-Batch worktree as review_ready (zero discard) when Gate 4 hits a Host RPC INFRA_ERROR', async () => {
     const server = await startCloudServer({
       port: 0,
-      dbUrl: 'pglite://memory',
+      databaseUrl: 'pglite://memory',
       bootstrapToken: 'mega-g4-infra-bootstrap',
       enableAutoResidentBootstrap: false,
     });
