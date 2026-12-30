@@ -33,6 +33,8 @@ export interface FixtureState {
   title: string;
   description?: string;
   category?: string;
+  /** Marks high-entropy production-scale stress states (`fuzz.ts` / real snapshot payloads) */
+  stress?: boolean;
   viewport?: FixtureViewportKind;
   frameStyle?: CSSProperties;
   render: () => ReactNode;

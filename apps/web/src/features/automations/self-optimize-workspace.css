@@ -1298,7 +1298,7 @@
   gap: 4px 6px;
   min-width: 0;
 }
-.cc-so-workspace :is(.cc-so-learning-filter-pills, [aria-label="筛选沙箱执行记录"]) .cc-btn[aria-pressed="true"] {
+.cc-so-workspace :is(.cc-so-learning-filter-pills, .cc-so-filter-panel, .cc-so-tree-panel, [aria-label="筛选沙箱执行记录"]) .cc-btn[aria-pressed="true"] {
   background: color-mix(in srgb, var(--accent) 10%, var(--surface));
   border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
   color: var(--text-1);

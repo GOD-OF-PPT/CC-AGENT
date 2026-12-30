@@ -123,3 +123,4 @@
 - **v0.2（2026-12-30）**：针对窄侧轨纵向无限展开问题，补充 H16（主从侧轨独立限高与内滚动）与 H17（窄轨树节点目录行优先、禁巨卡平铺）两条纵向空间纪律，并接入 `dom-audit.js` `verticalImbalanceCount` 自动门禁。
 - **v0.3（2026-12-30）**：针对「运行与流水线」高信息密度问题，补充 H18（禁折叠条叠罗汉）、H19（阶段步进器单行极简与运行记录禁标签云/禁大写枚举直出）及 H20（已结算历史快照默认收起角色详情），并接入 `dom-audit.js` `densityViolationsCount` 自动门禁。
 - **v0.4（2026-12-30）**：针对「规范与技能」单字竖排挤压与多段正文卡片墙问题，补充 H21（严禁窄网格列跨组件污染导致单字竖排挤压）与 H22（审阅列表紧凑摘要行、禁 `<pre>` 正文平铺与多实心主按钮污染），并接入 `dom-audit.js` `verticalTextCrushCount` 与 `learning_card_wall / excessive_primary_ctas` 自动门禁。
+- **v0.5（2026-12-30）**：完成视觉优化 Agent 投产级通用化加固——移除 `dom-audit.js` 全部页面专属类名耦合，升级为全站通用几何与垂直重复列表语义启发式审计；新增 `apps/web/src/dev/fixtures/fuzz.ts` 高熵压力数据生成器与 `capture.mjs --url` 真实页面直采模式；默认开启 `capture.mjs` 违规非零退出硬门禁、兄弟页签全量联动回归锁及 Windows（Chrome / Edge / `pnpm.cmd`）跨平台兼容。

@@ -27,6 +27,7 @@ export const fixture: FixtureModule = {
   states: productionScenarios.map((scenario) => ({
     id: 'b-' + scenario.id,
     title: scenario.title,
+    stress: Boolean(scenario.highEntropy || scenario.settledHighEntropy || scenario.denseRun),
     frameStyle: scenario.id === 'dense-panel' ? { maxWidth: 744, marginInline: 'auto' } : undefined,
     render: () => <SelfOptimizeFixture key={scenario.id} scenario={scenario} />,
   })),

@@ -1,5 +1,10 @@
 import { useEffect, type ReactNode } from 'react';
 import { AppShell } from '../../components/layout/AppShell';
+import {
+  FUZZ_LONG_CJK_TITLE,
+  FUZZ_UNBROKEN_MODEL_TOKEN,
+  fuzzList,
+} from '../../dev/fixtures/fuzz';
 import type { FixtureModule } from '../../dev/fixtures/registry';
 import type {
   AuthUser,
@@ -262,6 +267,36 @@ const MOCK_SESSIONS: UnifiedSessionItem[] = [
   },
 ];
 
+const STRESS_SESSIONS: UnifiedSessionItem[] = [
+  ...MOCK_SESSIONS,
+  ...fuzzList<UnifiedSessionItem>(
+    ({ index }) => ({
+      key: `task:t-stress-${index}`,
+      kind: 'task',
+      id: `t-stress-${index}`,
+      hostId: index % 2 === 0 ? 'h-mac' : 'h-win',
+      projectId: index % 3 === 0 ? 'p-cpa' : index % 2 === 0 ? 'p-cc-mac' : 'p-cc-win',
+      projectLabel: index % 3 === 0 ? 'cpa-domain' : 'CC-AGENT',
+      harness: index % 3 === 0 ? 'claude' : 'codex',
+      title:
+        index % 2 === 0
+          ? `[#${index + 1}] ${FUZZ_LONG_CJK_TITLE}`
+          : `[#${index + 1}] ${FUZZ_UNBROKEN_MODEL_TOKEN}`,
+      subtitle: index % 3 === 0 ? 'cpa-domain' : 'CC-AGENT',
+      updatedAt: '2026-12-29T12:00:00.000Z',
+      status: index % 5 === 0 ? 'failed' : index % 4 === 0 ? 'running' : 'completed',
+      lifecycleState: index > 14 ? 'settled' : 'active',
+      pinned: false,
+      pinOrder: null,
+      unread: index % 3 === 0,
+      originKind: 'managed',
+      isWorktree: index % 2 === 0,
+      task: makeTaskMeta(`t-stress-${index}`, `feat/stress-branch-${index}-${FUZZ_UNBROKEN_MODEL_TOKEN.slice(0, 28)}`) as TaskItem,
+    }),
+    24,
+  ),
+];
+
 const MOCK_TPS: Record<string, ModelTpsSnapshot> = {
   't-running': {
     tps: 68.4,
@@ -468,6 +503,14 @@ export const fixture: FixtureModule = {
       title: '内联快速登记项目表单',
       render: () => (
         <SidebarFixtureStage mode="lifecycle" omitOpenAddProject autoClickQuickAdd />
+      ),
+    },
+    {
+      id: 'stress-high-entropy',
+      title: '高熵压力 · 30+ 超长标题与无空格标识会话',
+      stress: true,
+      render: () => (
+        <SidebarFixtureStage mode="lifecycle" sessions={STRESS_SESSIONS} sessionsReady={true} />
       ),
     },
   ],

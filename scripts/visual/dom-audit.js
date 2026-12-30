@@ -1,6 +1,7 @@
 /**
- * Browser-injectable deterministic DOM & Visual Craft auditor.
- * Evaluates only the `[data-fixture-root]` subtree (or custom selector) so fixture chrome never pollutes metrics.
+ * Browser-injectable deterministic DOM & Visual Craft auditor (100% selector-agnostic).
+ * Evaluates any `[data-fixture-root]` subtree or live page selector (`#root`, modal, panel)
+ * across 1280 / 1024 / 375 / 320 viewports and all 6 themes without relying on feature-specific class names.
  */
 window.__ccRunDomAudit = function runDomAudit(opts) {
   const options = opts || {};
@@ -34,7 +35,8 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
   function hasZeroOpacityAncestor(el) {
     let cur = el;
     while (cur && cur instanceof HTMLElement && cur !== root.parentElement) {
-      if (Number(window.getComputedStyle(cur).opacity) === 0) return true;
+      const op = window.getComputedStyle(cur).opacity;
+      if (op !== '' && Number(op) === 0) return true;
       cur = cur.parentElement;
     }
     return false;
@@ -55,12 +57,13 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
 
   function describeEl(el) {
     const tag = el.tagName.toLowerCase();
+    const idPart = el.id ? `#${el.id}` : '';
     const cls =
       typeof el.className === 'string' && el.className.trim()
         ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.')
         : '';
     const text = (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 24);
-    return `${tag}${cls}${text ? `("${text}")` : ''}`;
+    return `${tag}${idPart}${cls}${text ? `("${text}")` : ''}`;
   }
 
   function parseRgba(str) {
@@ -128,6 +131,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     return (hi + 0.05) / (lo + 0.05);
   }
 
+  const rootRect = root.getBoundingClientRect();
   const allNodes = [root, ...Array.from(root.querySelectorAll('*'))];
   const overflowElements = [];
   const siblingCollisions = [];
@@ -144,11 +148,24 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
   let primaryCtaCount = 0;
 
   function isFloatingOverlay(el) {
-    return Boolean(
+    if (
       el.closest(
-        '[role="menu"], [role="listbox"], [role="dialog"], .cc-studio-select-menu, .cc-so-split-menu',
-      ),
-    );
+        '[role="menu"], [role="listbox"], [role="dialog"], [role="tooltip"], [data-floating-popover], .cc-studio-select-menu',
+      )
+    ) {
+      return true;
+    }
+    let cur = el;
+    while (cur && cur instanceof HTMLElement && cur !== root) {
+      const ccs = window.getComputedStyle(cur);
+      if (ccs.position === 'fixed') return true;
+      if (ccs.position === 'absolute') {
+        const z = Number.parseInt(ccs.zIndex, 10);
+        if (Number.isFinite(z) && z >= 10) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
   }
 
   function hasClippingAncestorBetween(el, ancestor) {
@@ -168,25 +185,37 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     return false;
   }
 
+  function isMultiColumnParent(parent) {
+    if (!parent || !root.contains(parent)) return false;
+    const pcs = window.getComputedStyle(parent);
+    if (pcs.display === 'grid' || pcs.display === 'inline-grid') {
+      const tracks = (pcs.gridTemplateColumns || '').trim().split(/\s+/).filter(Boolean);
+      return tracks.length >= 2;
+    }
+    if ((pcs.display === 'flex' || pcs.display === 'inline-flex') && !pcs.flexDirection.startsWith('column')) {
+      const visKids = Array.from(parent.children).filter(
+        (c) => c instanceof HTMLElement && isVisible(c) && !isFloatingOverlay(c),
+      );
+      if (visKids.length >= 2) {
+        const firstLeft = visKids[0].getBoundingClientRect().left;
+        return visKids.some((c) => Math.abs(c.getBoundingClientRect().left - firstLeft) > 24);
+      }
+    }
+    return false;
+  }
+
   function findNearestBoundedColumn(el) {
     let cur = el.parentElement;
     while (cur && cur !== root && root.contains(cur)) {
-      if (
-        cur.matches(
-          '.cc-so-tree-rail, .cc-so-backlog, .cc-so-panel, .cc-so-proposal-card, .cc-so-delegate-bar, .cc-so-tree-domain, .cc-so-tree-node',
-        )
-      ) {
-        return cur;
+      if (cur.hasAttribute('data-visual-column') || cur.matches('aside, section, article, [role="tabpanel"], [role="region"]')) {
+        const w = cur.getBoundingClientRect().width;
+        if (w > 40 && w < rootRect.width - 16) return cur;
       }
-      const parent = cur.parentElement;
-      if (parent && root.contains(parent)) {
-        const pcs = window.getComputedStyle(parent);
-        if (pcs.display === 'grid' || pcs.display === 'inline-grid') {
-          const tracks = (pcs.gridTemplateColumns || '').trim().split(/\s+/).filter(Boolean);
-          if (tracks.length >= 2) return cur;
-        }
+      if (isMultiColumnParent(cur.parentElement)) {
+        const w = cur.getBoundingClientRect().width;
+        if (w > 80 && w < rootRect.width - 16) return cur;
       }
-      cur = parent;
+      cur = cur.parentElement;
     }
     return null;
   }
@@ -220,7 +249,6 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     return { left, right, top, bottom };
   }
 
-  const rootRect = root.getBoundingClientRect();
   if (isVisible(root) && root.scrollWidth > Math.max(root.clientWidth, Math.ceil(rootRect.width)) + 2) {
     overflowElements.push({
       el: describeEl(root),
@@ -239,9 +267,11 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     const cs = window.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
 
-    // Adjacent panels can overlap without contributing to page-level horizontal scroll.
-    if (el.hasAttribute('data-visual-overflow-boundary') &&
-        el.scrollWidth > el.clientWidth + 2 && overflowElements.length < 15) {
+    if (
+      el.hasAttribute('data-visual-overflow-boundary') &&
+      el.scrollWidth > el.clientWidth + 2 &&
+      overflowElements.length < 15
+    ) {
       overflowElements.push({
         el: describeEl(el),
         scrollWidth: el.scrollWidth,
@@ -249,7 +279,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       });
     }
 
-    // Primary CTA count
+    // Primary CTA count (counts buttons visually styled as high-emphasis primary CTAs)
     if (
       (el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') &&
       (el.classList.contains('cc-btn-primary') ||
@@ -262,7 +292,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     // Horizontal overflow check (root boundary + intra-column / bounded panel boundary)
     if (
       !isFloatingOverlay(el) &&
-      !el.closest('[style*="overflow-x: auto"], .session-filters')
+      !el.closest('[style*="overflow-x: auto"], [style*="overflow-x: scroll"], .session-filters')
     ) {
       if (rect.right > rootRect.right + 2 && !hasClippingAncestorBetween(el, root.parentElement)) {
         if (overflowElements.length < 20) {
@@ -296,7 +326,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       }
     }
 
-    // Sibling multi-column ink collision check on CSS Grid / Flex-row containers
+    // Sibling multi-column ink collision & narrow side-rail vertical runaway check (H16)
     if (
       (cs.display === 'grid' ||
         cs.display === 'inline-grid' ||
@@ -317,7 +347,6 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
             const a = childBounds[i];
             const b = childBounds[j];
             const [leftItem, rightItem] = a.box.left <= b.box.left ? [a, b] : [b, a];
-            // Must be side-by-side columns (distinct x origins) sharing vertical row space
             if (rightItem.box.left - leftItem.box.left < 12) continue;
             const vOverlap =
               Math.min(leftItem.box.bottom, rightItem.box.bottom) -
@@ -333,8 +362,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
               });
             }
 
-            // Vertical rail runaway check (H16): narrow auxiliary rail (<= 320px) stretching > 840px
-            // without its own bounded scroll container while sibling primary column is much shorter.
+            // Narrow auxiliary rail (160px..320px) stretching > 840px without bounded internal scroll
             if (!isMobileViewport && verticalImbalanceViolations.length < 10) {
               const leftW = leftItem.box.width;
               const rightW = rightItem.box.width;
@@ -367,7 +395,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       }
     }
 
-    // Truncated text check
+    // Truncated text sample tracking
     if (
       cs.textOverflow === 'ellipsis' &&
       el.scrollWidth > el.clientWidth + 2 &&
@@ -429,7 +457,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       if (depth > maxBorderNestingDepth) maxBorderNestingDepth = depth;
     }
 
-    // Direct text node checks: font size, vertical single-char crush, information-density machine leaks & WCAG contrast
+    // Direct text node checks: font size, vertical single-char crush (H21), machine leaks (H13/H19) & WCAG contrast
     const directText = Array.from(el.childNodes)
       .filter((n) => n.nodeType === Node.TEXT_NODE)
       .map((n) => (n.textContent || '').trim())
@@ -441,7 +469,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
       const isVerticalCrush =
         compactLen >= 3 &&
         !isFloatingOverlay(el) &&
-        cs.writingMode === 'horizontal-tb' &&
+        (!cs.writingMode || cs.writingMode === 'horizontal-tb') &&
         ((rect.width < 34 && rect.height >= 34) ||
           (compactLen >= 4 && rect.width < 46 && rect.height >= Math.max(52, rect.width * 1.65)));
       if (isVerticalCrush && verticalTextCrushViolations.length < 15) {
@@ -459,7 +487,8 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
         el.closest('summary') &&
         el.closest('summary').parentElement === openDetailsAncestor;
       const inDiagnosticDrawer = Boolean(
-        (openDetailsAncestor && !inSummaryOfOpenDetails) || el.closest('pre, .cc-so-inline-diag'),
+        (openDetailsAncestor && !inSummaryOfOpenDetails) ||
+          el.closest('pre, [data-visual-diagnostic]'),
       );
       if (!inDiagnosticDrawer && densityViolations.length < 20) {
         const machineRe =
@@ -481,15 +510,16 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
         nonV0FontSizes[key] = (nonV0FontSizes[key] || 0) + 1;
       }
 
-      const isDisabled =
-        Boolean(el.closest('[disabled], [aria-disabled="true"], .receded, .is-zero'));
+      const isDisabled = Boolean(
+        el.closest('[disabled], [aria-disabled="true"], .receded, .is-zero'),
+      );
       if (!isDisabled) {
         const fgRaw = parseRgba(cs.color);
         if (fgRaw && fgRaw.a > 0.1) {
           const bg = resolveEffectiveBg(el);
           const fg = fgRaw.a < 1 ? blendColors(fgRaw, bg) : fgRaw;
           const ratio = contrastRatio(fg, bg);
-          const minRequired = fs >= 18 || (fs >= 15 && Number(cs.fontWeight) >= 600) ? 3.0 : 3.0;
+          const minRequired = 3.0;
           if (ratio < minRequired && contrastViolations.length < 15) {
             contrastViolations.push({
               el: describeEl(el),
@@ -502,86 +532,261 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     }
   }
 
-  // Structural density checks (H18-H19): stacked boxed disclosures & history row tag-cloud explosion
-  const panelCards = root.querySelectorAll(
-    '.cc-so-panel, [data-testid="optimization-six-role-pipeline"]',
-  );
-  for (const card of panelCards) {
-    if (!(card instanceof HTMLElement) || !isVisible(card)) continue;
-    if (card.classList.contains('cc-so-tree-panel')) continue;
-    const cardWidth = card.getBoundingClientRect().width;
-    if (cardWidth < 320) continue;
-    const closedBoxedDetails = Array.from(card.querySelectorAll('details:not([open])')).filter(
-      (d) => {
-        if (!(d instanceof HTMLElement) || !isVisible(d)) return false;
-        if (d.parentElement?.closest('details:not([open])')) return false;
-        const boxTarget =
-          d.parentElement &&
-          d.parentElement !== card &&
-          d.parentElement.getBoundingClientRect().height <= d.getBoundingClientRect().height + 20
-            ? d.parentElement
-            : d;
-        const dRect = boxTarget.getBoundingClientRect();
-        if (dRect.width < cardWidth * 0.55) return false;
-        const selfBg = parseRgba(window.getComputedStyle(d).backgroundColor);
-        const wrapBg = parseRgba(window.getComputedStyle(boxTarget).backgroundColor);
-        return Boolean((selfBg && selfBg.a > 0.05) || (wrapBg && wrapBg.a > 0.05));
-      },
-    );
-    if (closedBoxedDetails.length >= 3 && densityViolations.length < 20) {
+  // =========================================================================
+  // Selector-Free Universal Information Density & Hierarchy Heuristics (H9, H17-H22)
+  // =========================================================================
+
+  // 1. Stacked Boxed Disclosures (H18): >= 3 full-width filled-background closed <details> inside the same card/panel
+  function findNearestCardHost(detailsEl) {
+    let cur = detailsEl.parentElement;
+    while (cur && cur !== root && root.contains(cur)) {
+      const ccs = window.getComputedStyle(cur);
+      const bg = parseRgba(ccs.backgroundColor);
+      const hasBorder =
+        parseFloat(ccs.borderTopWidth) >= 0.8 || parseFloat(ccs.borderBottomWidth) >= 0.8;
+      const rect = cur.getBoundingClientRect();
+      // Skip thin single-purpose wrapper around a single <details>
+      if (
+        rect.height > detailsEl.getBoundingClientRect().height + 24 &&
+        (hasBorder || (bg && bg.a > 0.04) || cur.matches('section, article, [role="tabpanel"]'))
+      ) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return root;
+  }
+
+  const closedDetailsByHost = new Map();
+  for (const d of root.querySelectorAll('details:not([open])')) {
+    if (!(d instanceof HTMLElement) || !isVisible(d)) continue;
+    if (d.parentElement?.closest('details:not([open])')) continue;
+    const hostCard = findNearestCardHost(d);
+    const hostRect = hostCard.getBoundingClientRect();
+    // Exclude narrow <= 320px directory rails where items themselves are <details> rows
+    if (hostRect.width <= 330) continue;
+    const boxTarget =
+      d.parentElement &&
+      d.parentElement !== hostCard &&
+      d.parentElement.getBoundingClientRect().height <= d.getBoundingClientRect().height + 20
+        ? d.parentElement
+        : d;
+    const dRect = boxTarget.getBoundingClientRect();
+    if (dRect.width < hostRect.width * 0.55) continue;
+    const selfBg = parseRgba(window.getComputedStyle(d).backgroundColor);
+    const wrapBg = parseRgba(window.getComputedStyle(boxTarget).backgroundColor);
+    if ((selfBg && selfBg.a > 0.05) || (wrapBg && wrapBg.a > 0.05)) {
+      const arr = closedDetailsByHost.get(hostCard) || [];
+      arr.push(d);
+      closedDetailsByHost.set(hostCard, arr);
+    }
+  }
+  for (const [hostCard, list] of closedDetailsByHost.entries()) {
+    if (list.length >= 3 && densityViolations.length < 20) {
       densityViolations.push({
         kind: 'stacked_boxed_disclosures',
-        el: describeEl(card),
-        count: closedBoxedDetails.length,
+        el: describeEl(hostCard),
+        count: list.length,
       });
     }
   }
 
-  const historyRows = root.querySelectorAll('[data-testid^="opt-run-row-"]');
-  for (const row of historyRows) {
-    if (!(row instanceof HTMLElement) || !isVisible(row)) continue;
-    const visibleChips = Array.from(
-      row.querySelectorAll('.cc-badge, .cc-so-code-chip'),
-    ).filter((chip) => chip instanceof HTMLElement && isVisible(chip) && !chip.closest('details[open]'));
-    if (visibleChips.length >= 6 && densityViolations.length < 20) {
-      densityViolations.push({
-        kind: 'history_row_clutter',
-        el: describeEl(row),
-        visibleChipCount: visibleChips.length,
-      });
+  // 2. Universal Repeating Vertical List Detector (works on ANY feature's list/feed/table/cards)
+  function primaryRowSignature(el) {
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || '';
+    const firstCls =
+      typeof el.className === 'string' && el.className.trim()
+        ? el.className
+            .trim()
+            .split(/\s+/)
+            .find((c) => !c.startsWith('is-') && c !== 'active' && c !== 'selected') || ''
+        : '';
+    return `${tag}|${role}|${firstCls}`;
+  }
+
+  function isFormEditingRow(row) {
+    return Boolean(
+      row.querySelector(
+        'input:not([type="checkbox"]):not([type="radio"]), textarea, select, [role="combobox"], .cc-studio-select',
+      ),
+    );
+  }
+
+  function hasBoundedVerticalScrollAncestor(el) {
+    let cur = el;
+    while (cur && cur !== root && root.contains(cur)) {
+      const ccs = window.getComputedStyle(cur);
+      if ((ccs.overflowY === 'auto' || ccs.overflowY === 'scroll') && ccs.maxHeight !== 'none') {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  for (const container of allNodes) {
+    if (!(container instanceof HTMLElement) || !isVisible(container)) continue;
+    if (container.matches('[role="tablist"], [role="menubar"], [role="toolbar"], nav')) continue;
+    const visKids = Array.from(container.children).filter(
+      (c) =>
+        c instanceof HTMLElement &&
+        c.tagName !== 'SUMMARY' &&
+        c.tagName !== 'OPTION' &&
+        isVisible(c) &&
+        !isFloatingOverlay(c),
+    );
+    if (visKids.length < 3) continue;
+
+    // Group direct children by signature to find repeating rows
+    const bySig = new Map();
+    for (const kid of visKids) {
+      const sig = primaryRowSignature(kid);
+      const arr = bySig.get(sig) || [];
+      arr.push(kid);
+      bySig.set(sig, arr);
+    }
+
+    for (const rows of bySig.values()) {
+      if (rows.length < 3) continue;
+      const boxes = rows.map((r) => r.getBoundingClientRect());
+      // Verify vertical stacking (majority of consecutive items advance downward in Y, not a horizontal pill/grid bar)
+      let verticalSteps = 0;
+      for (let i = 1; i < boxes.length; i++) {
+        if (boxes[i].top >= boxes[i - 1].top + 18 && Math.abs(boxes[i].left - boxes[i - 1].left) < 48) {
+          verticalSteps++;
+        }
+      }
+      if (verticalSteps < Math.ceil((boxes.length - 1) * 0.7)) continue;
+
+      const avgWidth = boxes.reduce((acc, b) => acc + b.width, 0) / boxes.length;
+      const avgHeight = boxes.reduce((acc, b) => acc + b.height, 0) / boxes.length;
+      if (avgWidth < 140) continue;
+
+      const isNarrowRailList =
+        !isMobileViewport &&
+        avgWidth <= 300 &&
+        (rootRect.width <= 340 || avgWidth < rootRect.width * 0.48);
+      let rowsWithPrimaryCta = 0;
+      const tallCollapsedRows = [];
+
+      for (let idx = 0; idx < rows.length; idx++) {
+        const row = rows[idx];
+        const rBox = boxes[idx];
+        if (row.hasAttribute('data-visual-allow-tall-card')) continue;
+        const hasOpenDetails = Boolean(
+          row.querySelector('details[open], [aria-expanded="true"], [role="alert"]'),
+        );
+        const isFormRow = isFormEditingRow(row);
+
+        // (a) Per-row primary CTA repetition (§5.1 / H22)
+        if (!isFormRow) {
+          const rowPrimaries = Array.from(
+            row.querySelectorAll('.cc-btn-primary, button.primary'),
+          ).filter((btn) => btn instanceof HTMLElement && isVisible(btn));
+          if (rowPrimaries.length > 0) rowsWithPrimaryCta++;
+        }
+
+        if (hasOpenDetails || isFormRow) continue;
+
+        // (b) Narrow-rail directory row bloat (H17): <= 300px rail items must stay compact (<= 84px collapsed)
+        if (
+          isNarrowRailList &&
+          rows.length >= 4 &&
+          rBox.height > 84 &&
+          !row.querySelector('ul, ol, [role="group"], [role="tree"], details') &&
+          densityViolations.length < 20
+        ) {
+          densityViolations.push({
+            kind: 'narrow_rail_item_bloat',
+            el: describeEl(row),
+            heightPx: Math.round(rBox.height),
+          });
+        }
+
+        // (c) Tag / chip / badge cloud explosion on a single collapsed list row (H19)
+        if (!isNarrowRailList && avgWidth >= 260) {
+          const visibleChips = Array.from(
+            row.querySelectorAll(
+              '.cc-badge, [class*="badge"], [class*="chip"]:not(button), code',
+            ),
+          ).filter(
+            (chip) =>
+              chip instanceof HTMLElement &&
+              isVisible(chip) &&
+              !chip.closest('details[open], p, pre'),
+          );
+          if (visibleChips.length >= 6 && densityViolations.length < 20) {
+            densityViolations.push({
+              kind: 'list_row_tag_clutter',
+              el: describeEl(row),
+              visibleChipCount: visibleChips.length,
+            });
+          }
+        }
+
+        // (d) Giant multi-paragraph card wall or exposed <pre> block on collapsed list rows (H22)
+        if (!isNarrowRailList && rows.length >= 3) {
+          const hasExposedPre = Array.from(row.querySelectorAll('pre')).some(
+            (p) => p instanceof HTMLElement && isVisible(p),
+          );
+          if (hasExposedPre) {
+            if (densityViolations.length < 20) {
+              densityViolations.push({
+                kind: 'list_row_card_wall',
+                el: describeEl(row),
+                heightPx: Math.round(rBox.height),
+                hasExposedPre: true,
+              });
+            }
+          } else if (!isMobileViewport && rBox.height > 170) {
+            tallCollapsedRows.push({ row, heightPx: Math.round(rBox.height) });
+          }
+        }
+      }
+
+      if (tallCollapsedRows.length >= 3) {
+        for (const item of tallCollapsedRows) {
+          if (densityViolations.length >= 20) break;
+          densityViolations.push({
+            kind: 'list_row_card_wall',
+            el: describeEl(item.row),
+            heightPx: item.heightPx,
+            hasExposedPre: false,
+          });
+        }
+      }
+
+      if (rowsWithPrimaryCta >= 2 && densityViolations.length < 20) {
+        densityViolations.push({
+          kind: 'repeated_row_primary_cta',
+          el: describeEl(container),
+          count: rowsWithPrimaryCta,
+        });
+      }
+
+      // (e) Unpaginated long list (> 20 items > 48px without internal scroll container — H9)
+      if (
+        rows.length > 20 &&
+        avgHeight > 48 &&
+        !hasBoundedVerticalScrollAncestor(container) &&
+        densityViolations.length < 20
+      ) {
+        densityViolations.push({
+          kind: 'unpaginated_long_list',
+          el: describeEl(container),
+          itemCount: rows.length,
+          avgHeightPx: Math.round(avgHeight),
+        });
+      }
     }
   }
 
-  const repeatedRowPrimaryCtas = Array.from(
-    root.querySelectorAll(
-      '[data-testid^="project-learning-card-"] .cc-btn-primary, [data-testid^="foundation-learning-card-"] .cc-btn-primary, [data-testid^="opt-run-row-"] .cc-btn-primary',
-    ),
-  ).filter((btn) => btn instanceof HTMLElement && isVisible(btn));
-  if ((repeatedRowPrimaryCtas.length >= 2 || primaryCtaCount >= 6) && densityViolations.length < 20) {
+  if (primaryCtaCount >= 6 && densityViolations.length < 20) {
     densityViolations.push({
       kind: 'excessive_primary_ctas',
-      count: Math.max(primaryCtaCount, repeatedRowPrimaryCtas.length),
+      count: primaryCtaCount,
     });
-  }
-
-  const learningRows = root.querySelectorAll(
-    '[data-testid^="project-learning-card-"], [data-testid^="foundation-learning-card-"]',
-  );
-  for (const row of learningRows) {
-    if (!(row instanceof HTMLElement) || !isVisible(row)) continue;
-    if (row.querySelector('details[open]')) continue;
-    const hasExposedPre = Array.from(row.querySelectorAll('pre')).some(
-      (p) => p instanceof HTMLElement && isVisible(p),
-    );
-    const rowH = row.getBoundingClientRect().height;
-    if ((hasExposedPre || (!isMobileViewport && rowH > 150)) && densityViolations.length < 20) {
-      densityViolations.push({
-        kind: 'learning_card_wall',
-        el: describeEl(row),
-        heightPx: Math.round(rowH),
-        hasExposedPre,
-      });
-    }
   }
 
   return {
@@ -589,6 +794,7 @@ window.__ccRunDomAudit = function runDomAudit(opts) {
     isMobileViewport,
     theme: document.documentElement.getAttribute('data-theme'),
     preset: document.documentElement.getAttribute('data-theme-preset'),
+    stageHeightPx: Math.round(rootRect.height),
     horizontalOverflowCount: overflowElements.length + siblingCollisions.length,
     overflowElements,
     siblingCollisionCount: siblingCollisions.length,

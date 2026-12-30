@@ -642,7 +642,7 @@ export function SelfOptTreeAndBacklog({
                   key={st.key}
                   type="button"
                   size="sm"
-                  variant={findingStatusFilter === st.key ? 'primary' : 'ghost'}
+                  variant={findingStatusFilter === st.key ? 'default' : 'ghost'}
                   aria-pressed={findingStatusFilter === st.key}
                   onClick={() => onChangeFindingStatusFilter(st.key)}
                 >
@@ -664,7 +664,7 @@ export function SelfOptTreeAndBacklog({
                   key={sf.key}
                   type="button"
                   size="sm"
-                  variant={findingSurfaceFilter === sf.key ? 'primary' : 'ghost'}
+                  variant={findingSurfaceFilter === sf.key ? 'default' : 'ghost'}
                   aria-pressed={findingSurfaceFilter === sf.key}
                   onClick={() => onChangeFindingSurfaceFilter(sf.key)}
                 >
@@ -686,7 +686,7 @@ export function SelfOptTreeAndBacklog({
                   key={sev.key}
                   type="button"
                   size="sm"
-                  variant={severityFilter === sev.key ? 'primary' : 'ghost'}
+                  variant={severityFilter === sev.key ? 'default' : 'ghost'}
                   aria-pressed={severityFilter === sev.key}
                   onClick={() => setSeverityFilter(sev.key)}
                 >

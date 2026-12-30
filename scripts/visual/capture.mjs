@@ -58,6 +58,8 @@ const MIME_TYPES = {
 function parseArgs(argv) {
   const args = {
     fixture: null,
+    url: null,
+    rootSelector: null,
     states: null,
     viewports: ['desktop', '1024', '375', '320'],
     themes: [
@@ -70,12 +72,18 @@ function parseArgs(argv) {
     skipInteractions: false,
     filmstrip: true,
     reducedMotion: false,
+    allowViolations: false,
+    allowPartialStates: false,
   };
 
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--fixture' && argv[i + 1]) args.fixture = argv[++i];
     else if (a.startsWith('--fixture=')) args.fixture = a.slice('--fixture='.length);
+    else if (a === '--url' && argv[i + 1]) args.url = argv[++i];
+    else if (a.startsWith('--url=')) args.url = a.slice('--url='.length);
+    else if (a === '--root-selector' && argv[i + 1]) args.rootSelector = argv[++i];
+    else if (a.startsWith('--root-selector=')) args.rootSelector = a.slice('--root-selector='.length);
     else if (a === '--states' && argv[i + 1]) args.states = argv[++i].split(',').filter(Boolean);
     else if (a.startsWith('--states=')) args.states = a.slice('--states='.length).split(',').filter(Boolean);
     else if (a === '--viewports' && argv[i + 1]) args.viewports = argv[++i].split(',').filter(Boolean);
@@ -92,18 +100,31 @@ function parseArgs(argv) {
     else if (a === '--skip-interactions') args.skipInteractions = true;
     else if (a === '--no-filmstrip') args.filmstrip = false;
     else if (a === '--reduced-motion') args.reducedMotion = true;
+    else if (a === '--baseline' || a === '--allow-violations' || a === '--report-only') {
+      args.allowViolations = true;
+    } else if (a === '--allow-partial-states') {
+      args.allowPartialStates = true;
+    }
   }
 
-  if (!args.fixture) {
+  if (!args.fixture && !args.url) {
     console.error(
-      'Usage: capture.mjs --fixture <fixture-id|all> [--states a,b] [--viewports desktop,1024,375,320] [--themes all|dark:song_zen] [--out <dir>] [--compare-before <dir>] [--reuse-build]',
+      'Usage: capture.mjs (--fixture <fixture-id|all> | --url <http://...>) [--root-selector <sel>] [--states a,b] [--viewports desktop,1024,375,320] [--themes all|dark:song_zen] [--out <dir>] [--compare-before <dir>] [--baseline] [--reuse-build]',
+    );
+    process.exit(1);
+  }
+
+  if (args.states && args.compareBefore && !args.allowPartialStates && !args.allowViolations) {
+    console.error(
+      '[visual:capture] BLOCKED: Final verification (--compare-before) cannot filter --states because sibling tabs/views in the same fixture must be regression-tested together. Omit --states (or pass --allow-partial-states for intermediate debugging).',
     );
     process.exit(1);
   }
 
   if (!args.out) {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    args.out = path.join(ROOT, '.agents/task/visual', `${stamp}-${args.fixture}`);
+    const label = args.fixture || 'live-url';
+    args.out = path.join(ROOT, '.agents/task/visual', `${stamp}-${label}`);
   }
   return args;
 }
@@ -153,6 +174,8 @@ function resolveChromiumExecutable() {
         path.join(dir, 'chrome-mac/Chromium.app/Contents/MacOS/Chromium'),
         path.join(dir, 'chrome-headless-shell-linux64/chrome-headless-shell'),
         path.join(dir, 'chrome-linux/chrome'),
+        path.join(dir, 'chrome-headless-shell-win64/chrome-headless-shell.exe'),
+        path.join(dir, 'chrome-win64/chrome.exe'),
         path.join(dir, 'chrome-win/chrome.exe'),
       ];
       for (const c of candidates) {
@@ -161,9 +184,25 @@ function resolveChromiumExecutable() {
     }
   }
 
+  const winRoots = [
+    process.env.PROGRAMFILES,
+    process.env['PROGRAMFILES(X86)'],
+    process.env.LOCALAPPDATA,
+  ].filter(Boolean);
+  const winCandidates = [];
+  for (const wr of winRoots) {
+    winCandidates.push(
+      path.join(wr, 'Google/Chrome/Application/chrome.exe'),
+      path.join(wr, 'Chromium/Application/chrome.exe'),
+      path.join(wr, 'Microsoft/Edge/Application/msedge.exe'),
+    );
+  }
+
   const systemCandidates = [
+    ...winCandidates,
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
     '/usr/bin/chromium-browser',
     '/usr/bin/chromium',
     '/usr/bin/google-chrome',
@@ -180,9 +219,14 @@ function startStaticFixturesServer(distDir) {
       const parsed = new URL(req.url || '/', 'http://127.0.0.1');
       let reqPath = decodeURIComponent(parsed.pathname);
       if (reqPath === '/' || reqPath === '/index.html') reqPath = '/fixtures.html';
-      const safePath = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, '');
-      let fullPath = path.join(distDir, safePath);
-      if (!fullPath.startsWith(distDir)) {
+      const safeRel = path
+        .normalize(reqPath)
+        .replace(/^([/\\])+/, '')
+        .replace(/^(\.\.([/\\]|$))+/, '');
+      const resolvedDist = path.resolve(distDir);
+      let fullPath = path.resolve(resolvedDist, safeRel);
+      const relCheck = path.relative(resolvedDist, fullPath);
+      if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
@@ -345,12 +389,29 @@ class CdpBrowser {
     try {
       this.ws.close();
     } catch {}
-    try {
-      this.proc.kill('SIGTERM');
-    } catch {}
-    try {
-      fs.rmSync(this.userDataDir, { recursive: true, force: true });
-    } catch {}
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      this.proc.once('exit', done);
+      try {
+        this.proc.kill('SIGTERM');
+      } catch {
+        done();
+      }
+      setTimeout(done, 800);
+    });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.rmSync(this.userDataDir, { recursive: true, force: true });
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    }
   }
 }
 
@@ -549,32 +610,149 @@ async function performInteraction(page, inter) {
   return true;
 }
 
-async function main() {
-  const args = parseArgs(process.argv);
-
-  if (!args.reuseBuild || !fs.existsSync(path.join(DIST_FIXTURES_DIR, 'fixtures.html'))) {
-    console.log('[visual:capture] Building fixtures bundle...');
+function runPnpmFixturesBuild() {
+  console.log('[visual:capture] Building fixtures bundle...');
+  if (process.platform === 'win32') {
+    execFileSync(
+      process.env.ComSpec || 'cmd.exe',
+      ['/d', '/s', '/c', 'pnpm --filter @cc-agent/web run fixtures:build'],
+      { cwd: ROOT, stdio: 'inherit' },
+    );
+  } else {
     execFileSync('pnpm', ['--filter', '@cc-agent/web', 'run', 'fixtures:build'], {
       cwd: ROOT,
       stdio: 'inherit',
     });
   }
+}
+
+function summarizeAndEnforceAuditGate(report, args) {
+  const totals = {
+    captures: report.captures.length,
+    overflow: 0,
+    siblingCollision: 0,
+    verticalImbalance: 0,
+    verticalTextCrush: 0,
+    density: 0,
+    contrast: 0,
+    smallTouch: 0,
+    tooltipXor: 0,
+    interactionLoss: 0,
+  };
+  const violationLines = [];
+
+  for (const cap of report.captures) {
+    const a = cap.audit || {};
+    const ctx = `[${cap.fixtureId}/${cap.stateId} @ ${cap.viewport} ${cap.preset}-${cap.theme}]`;
+    totals.overflow += a.horizontalOverflowCount || 0;
+    totals.siblingCollision += a.siblingCollisionCount || 0;
+    totals.verticalImbalance += a.verticalImbalanceCount || 0;
+    totals.verticalTextCrush += a.verticalTextCrushCount || 0;
+    totals.density += a.densityViolationsCount || 0;
+    totals.contrast += a.contrastViolationsCount || 0;
+    totals.smallTouch += a.smallTouchTargetsCount || 0;
+    totals.tooltipXor += a.tooltipXorViolationsCount || 0;
+
+    if (violationLines.length < 16) {
+      for (const item of a.overflowElements || []) {
+        violationLines.push(`${ctx} overflow (${item.kind || 'scroll'}): ${item.el}`);
+      }
+      for (const item of a.siblingCollisions || []) {
+        violationLines.push(`${ctx} sibling_collision (${item.overlapPx}px): ${item.leftCol} <-> ${item.rightCol}`);
+      }
+      for (const item of a.verticalImbalanceViolations || []) {
+        violationLines.push(`${ctx} vertical_rail_runaway (H16): ${item.rail} ${item.railHeightPx}px vs main ${item.mainHeightPx}px`);
+      }
+      for (const item of a.verticalTextCrushViolations || []) {
+        violationLines.push(`${ctx} vertical_text_crush (H21): ${item.el} (${item.width}x${item.height}px)`);
+      }
+      for (const item of a.densityViolations || []) {
+        violationLines.push(`${ctx} density_${item.kind}: ${item.el || ''} ${item.token || item.count || item.visibleChipCount || item.heightPx || ''}`.trim());
+      }
+      for (const item of a.smallTouchTargets || []) {
+        violationLines.push(`${ctx} small_touch_target (<44px): ${item.el} (${item.width}x${item.height}px)`);
+      }
+      for (const item of a.contrastViolations || []) {
+        violationLines.push(`${ctx} contrast (${item.ratio}:1): ${item.el}`);
+      }
+      for (const item of a.tooltipXorViolations || []) {
+        violationLines.push(`${ctx} tooltip_xor: ${item}`);
+      }
+    }
+  }
+
+  for (const comp of report.comparisons || []) {
+    if (comp.inventoryDiff && !comp.inventoryDiff.nonDecreasingOk) {
+      totals.interactionLoss += comp.inventoryDiff.removed.length;
+      if (violationLines.length < 16) {
+        violationLines.push(
+          `[${comp.fixtureId}/${comp.stateId} @ ${comp.viewport}] non_decreasing_violation (只增不减): removed ${comp.inventoryDiff.removed.join(', ')}`,
+        );
+      }
+    }
+  }
+
+  const totalFailures =
+    totals.overflow +
+    totals.verticalImbalance +
+    totals.verticalTextCrush +
+    totals.density +
+    totals.contrast +
+    totals.smallTouch +
+    totals.tooltipXor +
+    totals.interactionLoss;
+
+  report.gateSummary = { ...totals, totalFailures, passed: totalFailures === 0 };
+
+  console.log(
+    `[visual:capture] Gate Summary (${totals.captures} captures): overflow=${totals.overflow} (col=${totals.siblingCollision}) | vertRail=${totals.verticalImbalance} | vertCrush=${totals.verticalTextCrush} | density=${totals.density} | contrast=${totals.contrast} | touch<44=${totals.smallTouch} | xor=${totals.tooltipXor} | removedActions=${totals.interactionLoss}`,
+  );
+
+  if (totalFailures > 0) {
+    const header = args.allowViolations
+      ? `[visual:capture] Baseline recorded ${totalFailures} pre-existing violation(s) (--baseline mode, exit 0):`
+      : `[visual:capture] AUDIT GATE FAILED with ${totalFailures} violation(s):`;
+    console.error(header);
+    for (const line of violationLines.slice(0, 14)) {
+      console.error(`  - ${line}`);
+    }
+    if (!args.allowViolations) {
+      process.exitCode = 1;
+    }
+  } else {
+    console.log('[visual:capture] ✓ ALL VISUAL & DENSITY GATES PASSED');
+  }
+}
+
+async function main() {
+  const args = parseArgs(process.argv);
+
+  if (args.states && !args.allowViolations) {
+    console.warn(
+      '[visual:capture] WARNING: Running with partial --states filter. Final S5 sign-off MUST omit --states to verify all sibling tabs and stress states together.',
+    );
+  }
+
+  if (!args.url && (!args.reuseBuild || !fs.existsSync(path.join(DIST_FIXTURES_DIR, 'fixtures.html')))) {
+    runPnpmFixturesBuild();
+  }
 
   const executablePath = resolveChromiumExecutable();
   if (!executablePath) {
-    throw new Error('No Chromium or Chrome binary found on system or Playwright cache.');
+    throw new Error('No Chromium, Chrome, or Edge binary found on system or Playwright cache.');
   }
 
   fs.mkdirSync(args.out, { recursive: true });
   const imgDir = path.join(args.out, 'images');
   fs.mkdirSync(imgDir, { recursive: true });
 
-  const { server, baseUrl } = await startStaticFixturesServer(DIST_FIXTURES_DIR);
+  const serverInfo = args.url ? null : await startStaticFixturesServer(DIST_FIXTURES_DIR);
   const browser = await CdpBrowser.launch(executablePath);
 
   const report = {
     createdAt: new Date().toISOString(),
-    fixtureFilter: args.fixture,
+    fixtureFilter: args.fixture || args.url,
+    partialStatesFilterUsed: Boolean(args.states),
     executablePath,
     captures: [],
     interactions: [],
@@ -583,116 +761,167 @@ async function main() {
   };
 
   try {
-    const probePage = await browser.newPage(VIEWPORT_SPECS.desktop, args.reducedMotion);
-    await probePage.goto(`${baseUrl}/fixtures.html`);
-    await probePage.waitForReady('#root');
-    const catalog = await probePage.evaluate('window.__CC_FIXTURE_CATALOG__ || null');
-    await probePage.close();
-
-    const targetFixtures = readFixturesFromCatalogOrThrow(catalog, args.fixture);
-
-    for (const vpKey of args.viewports) {
-      const vp = VIEWPORT_SPECS[vpKey];
-      if (!vp) throw new Error(`Unknown viewport: ${vpKey}`);
-      const page = await browser.newPage(vp, args.reducedMotion);
-
-      for (const fx of targetFixtures) {
-        const states = args.states
-          ? fx.states.filter((s) => args.states.includes(s.id))
-          : fx.states;
-
-        for (const st of states) {
-          if (st.viewport === 'desktop' && vp.isMobile) continue;
-          if (st.viewport === 'mobile' && !vp.isMobile) continue;
-
-          for (const th of args.themes) {
-            const url = `${baseUrl}/fixtures.html?fixture=${encodeURIComponent(fx.fixtureId)}&state=${encodeURIComponent(st.id)}&theme=${th.theme}&preset=${th.preset}&bare=1`;
-            await page.goto(url);
-            await page.waitForReady('[data-fixture-ready="1"]');
-            await page.evaluate(DOM_AUDIT_SCRIPT);
-            await page.evaluate(INTERACTION_SCRIPT);
-
-            const rootSel = fx.auditRootSelector || '[data-fixture-root]';
-            const audit = await page.evaluate(
-              `window.__ccRunDomAudit({ rootSelector: ${JSON.stringify(rootSel)} })`,
-            );
-            const inventory = await page.evaluate(
-              `window.__ccCollectInteractionInventory(${JSON.stringify(rootSel)})`,
-            );
-
-            const fileName = `${fx.fixtureId}__${st.id}__${vpKey}__${th.preset}-${th.theme}.png`;
-            const relImg = `images/${fileName}`;
-            await page.screenshotStage(path.join(args.out, relImg));
-
-            report.captures.push({
-              fixtureId: fx.fixtureId,
-              stateId: st.id,
-              stateTitle: st.title,
-              viewport: vpKey,
-              theme: th.theme,
-              preset: th.preset,
-              image: relImg,
-              audit,
-              inventory,
-            });
-          }
+    if (args.url) {
+      const rootSel = args.rootSelector || '#root';
+      for (const vpKey of args.viewports) {
+        const vp = VIEWPORT_SPECS[vpKey];
+        if (!vp) throw new Error(`Unknown viewport: ${vpKey}`);
+        const page = await browser.newPage(vp, args.reducedMotion);
+        for (const th of args.themes) {
+          await page.goto(args.url);
+          await page.waitForReady(rootSel);
+          await page.evaluate(
+            `document.documentElement.setAttribute('data-theme', ${JSON.stringify(th.theme)}); document.documentElement.setAttribute('data-theme-preset', ${JSON.stringify(th.preset)});`,
+          );
+          await new Promise((r) => setTimeout(r, 60));
+          await page.evaluate(DOM_AUDIT_SCRIPT);
+          await page.evaluate(INTERACTION_SCRIPT);
+          const audit = await page.evaluate(
+            `window.__ccRunDomAudit({ rootSelector: ${JSON.stringify(rootSel)} })`,
+          );
+          const inventory = await page.evaluate(
+            `window.__ccCollectInteractionInventory(${JSON.stringify(rootSel)})`,
+          );
+          const fileName = `live-url__page__${vpKey}__${th.preset}-${th.theme}.png`;
+          const relImg = `images/${fileName}`;
+          await page.screenshotStage(path.join(args.out, relImg), rootSel);
+          report.captures.push({
+            fixtureId: 'live-url',
+            stateId: 'page',
+            stateTitle: args.url,
+            viewport: vpKey,
+            theme: th.theme,
+            preset: th.preset,
+            image: relImg,
+            audit,
+            inventory,
+          });
         }
+        await page.close();
+      }
+    } else {
+      const { baseUrl } = serverInfo;
+      const probePage = await browser.newPage(VIEWPORT_SPECS.desktop, args.reducedMotion);
+      await probePage.goto(`${baseUrl}/fixtures.html`);
+      await probePage.waitForReady('#root');
+      const catalog = await probePage.evaluate('window.__CC_FIXTURE_CATALOG__ || null');
+      await probePage.close();
 
-        if (!args.skipInteractions && Array.isArray(fx.interactions)) {
-          const defaultTh = args.themes[0] || { theme: 'dark', preset: 'song_zen' };
-          for (const inter of fx.interactions) {
-            const reqVp = inter.viewport || 'desktop';
-            if (reqVp !== vpKey) continue;
-
-            const url = `${baseUrl}/fixtures.html?fixture=${encodeURIComponent(fx.fixtureId)}&state=${encodeURIComponent(inter.stateId)}&theme=${defaultTh.theme}&preset=${defaultTh.preset}&bare=1`;
-            await page.goto(url);
-            await page.waitForReady('[data-fixture-ready="1"]');
-
-            const ok = await performInteraction(page, inter);
-            if (!ok) continue;
-
-            if (args.filmstrip && inter.filmstrip) {
-              const steps = inter.filmstrip.steps || 5;
-              const dur = inter.filmstrip.durationMs || 200;
-              const frames = [];
-              for (let s = 0; s < steps; s++) {
-                const t = Math.round((dur * s) / Math.max(1, steps - 1));
-                await page.evaluate(`(() => {
-                  for (const anim of document.getAnimations()) {
-                    anim.pause();
-                    anim.currentTime = ${t};
-                  }
-                })()`);
-                const fName = `film__${fx.fixtureId}__${inter.id}__${vpKey}__t${t}ms.png`;
-                await page.screenshotViewport(path.join(imgDir, fName));
-                frames.push({ timeMs: t, image: `images/${fName}` });
-              }
-              report.filmstrips.push({
-                fixtureId: fx.fixtureId,
-                interactionId: inter.id,
-                title: inter.title,
-                viewport: vpKey,
-                frames,
-              });
-            } else {
-              await new Promise((r) => setTimeout(r, 120));
-            }
-
-            const frameFile = `inter__${fx.fixtureId}__${inter.id}__${vpKey}__${defaultTh.preset}-${defaultTh.theme}.png`;
-            await page.screenshotViewport(path.join(imgDir, frameFile));
-            report.interactions.push({
-              fixtureId: fx.fixtureId,
-              interactionId: inter.id,
-              title: inter.title,
-              stateId: inter.stateId,
-              viewport: vpKey,
-              image: `images/${frameFile}`,
-            });
-          }
+      const targetFixtures = readFixturesFromCatalogOrThrow(catalog, args.fixture);
+      for (const fx of targetFixtures) {
+        const hasStress = (fx.states || []).some(
+          (s) => s.stress || /stress|dense/i.test(s.id) || s.category === 'stress',
+        );
+        if (!hasStress && (fx.states || []).length >= 3 && fx.kind !== 'pattern-wall') {
+          console.warn(
+            `[visual:capture] WARNING: Fixture "${fx.fixtureId}" has no high-entropy stress state (import apps/web/src/dev/fixtures/fuzz.ts to prevent toy-data blindness!).`,
+          );
         }
       }
 
-      await page.close();
+      for (const vpKey of args.viewports) {
+        const vp = VIEWPORT_SPECS[vpKey];
+        if (!vp) throw new Error(`Unknown viewport: ${vpKey}`);
+        const page = await browser.newPage(vp, args.reducedMotion);
+
+        for (const fx of targetFixtures) {
+          const states = args.states
+            ? fx.states.filter((s) => args.states.includes(s.id))
+            : fx.states;
+
+          for (const st of states) {
+            if (st.viewport === 'desktop' && vp.isMobile) continue;
+            if (st.viewport === 'mobile' && !vp.isMobile) continue;
+
+            for (const th of args.themes) {
+              const url = `${baseUrl}/fixtures.html?fixture=${encodeURIComponent(fx.fixtureId)}&state=${encodeURIComponent(st.id)}&theme=${th.theme}&preset=${th.preset}&bare=1`;
+              await page.goto(url);
+              await page.waitForReady('[data-fixture-ready="1"]');
+              await page.evaluate(DOM_AUDIT_SCRIPT);
+              await page.evaluate(INTERACTION_SCRIPT);
+
+              const rootSel = fx.auditRootSelector || '[data-fixture-root]';
+              const audit = await page.evaluate(
+                `window.__ccRunDomAudit({ rootSelector: ${JSON.stringify(rootSel)} })`,
+              );
+              const inventory = await page.evaluate(
+                `window.__ccCollectInteractionInventory(${JSON.stringify(rootSel)})`,
+              );
+
+              const fileName = `${fx.fixtureId}__${st.id}__${vpKey}__${th.preset}-${th.theme}.png`;
+              const relImg = `images/${fileName}`;
+              await page.screenshotStage(path.join(args.out, relImg));
+
+              report.captures.push({
+                fixtureId: fx.fixtureId,
+                stateId: st.id,
+                stateTitle: st.title,
+                viewport: vpKey,
+                theme: th.theme,
+                preset: th.preset,
+                image: relImg,
+                audit,
+                inventory,
+              });
+            }
+          }
+
+          if (!args.skipInteractions && Array.isArray(fx.interactions)) {
+            const defaultTh = args.themes[0] || { theme: 'dark', preset: 'song_zen' };
+            for (const inter of fx.interactions) {
+              const reqVp = inter.viewport || 'desktop';
+              if (reqVp !== vpKey) continue;
+
+              const url = `${baseUrl}/fixtures.html?fixture=${encodeURIComponent(fx.fixtureId)}&state=${encodeURIComponent(inter.stateId)}&theme=${defaultTh.theme}&preset=${defaultTh.preset}&bare=1`;
+              await page.goto(url);
+              await page.waitForReady('[data-fixture-ready="1"]');
+
+              const ok = await performInteraction(page, inter);
+              if (!ok) continue;
+
+              if (args.filmstrip && inter.filmstrip) {
+                const steps = inter.filmstrip.steps || 5;
+                const dur = inter.filmstrip.durationMs || 200;
+                const frames = [];
+                for (let s = 0; s < steps; s++) {
+                  const t = Math.round((dur * s) / Math.max(1, steps - 1));
+                  await page.evaluate(`(() => {
+                    for (const anim of document.getAnimations()) {
+                      anim.pause();
+                      anim.currentTime = ${t};
+                    }
+                  })()`);
+                  const fName = `film__${fx.fixtureId}__${inter.id}__${vpKey}__t${t}ms.png`;
+                  await page.screenshotViewport(path.join(imgDir, fName));
+                  frames.push({ timeMs: t, image: `images/${fName}` });
+                }
+                report.filmstrips.push({
+                  fixtureId: fx.fixtureId,
+                  interactionId: inter.id,
+                  title: inter.title,
+                  viewport: vpKey,
+                  frames,
+                });
+              } else {
+                await new Promise((r) => setTimeout(r, 120));
+              }
+
+              const frameFile = `inter__${fx.fixtureId}__${inter.id}__${vpKey}__${defaultTh.preset}-${defaultTh.theme}.png`;
+              await page.screenshotViewport(path.join(imgDir, frameFile));
+              report.interactions.push({
+                fixtureId: fx.fixtureId,
+                interactionId: inter.id,
+                title: inter.title,
+                stateId: inter.stateId,
+                viewport: vpKey,
+                image: `images/${frameFile}`,
+              });
+            }
+          }
+        }
+
+        await page.close();
+      }
     }
 
     if (args.compareBefore && fs.existsSync(path.join(args.compareBefore, 'report.json'))) {
@@ -735,6 +964,7 @@ async function main() {
       }
     }
 
+    summarizeAndEnforceAuditGate(report, args);
     fs.writeFileSync(path.join(args.out, 'report.json'), JSON.stringify(report, null, 2));
     fs.writeFileSync(path.join(args.out, 'index.html'), renderReportHtml(report));
     console.log(
@@ -742,7 +972,7 @@ async function main() {
     );
   } finally {
     await browser.close();
-    server.close();
+    if (serverInfo?.server) serverInfo.server.close();
   }
 }
 

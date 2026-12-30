@@ -1274,7 +1274,7 @@ export function FeatureTreePanel({
                 key={st.key}
                 type="button"
                 size="sm"
-                variant={treeStatusFilter === st.key ? 'primary' : 'ghost'}
+                variant={treeStatusFilter === st.key ? 'default' : 'ghost'}
                 aria-pressed={treeStatusFilter === st.key}
                 onClick={() => setTreeStatusFilter(st.key)}
               >
