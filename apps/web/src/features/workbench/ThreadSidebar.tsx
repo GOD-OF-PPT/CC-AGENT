@@ -988,8 +988,8 @@ export function ThreadSidebar({
   function handleSelect(item: UnifiedSessionItem) {
     closeRowActions();
     if (isMobileTouch) setShowFilterRows(false);
-    onSelectSession(item.kind === 'task' ? { kind: 'task', id: item.id } : { kind: 'external', id: item.id });
     onCloseMobileDrawer?.();
+    onSelectSession(item.kind === 'task' ? { kind: 'task', id: item.id } : { kind: 'external', id: item.id });
   }
 
   function startRename(item: UnifiedSessionItem) {

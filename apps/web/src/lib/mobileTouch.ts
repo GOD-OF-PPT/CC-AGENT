@@ -33,6 +33,29 @@ export function isMobileTouchViewport(breakpoint = 860): boolean {
   return window.innerWidth <= breakpoint || !isFinePointerDevice();
 }
 
+export function isStandalonePwaDisplayMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof navigator !== 'undefined' && (navigator as Navigator & { standalone?: boolean }).standalone === true) {
+    return true;
+  }
+  return Boolean(
+    typeof window.matchMedia === 'function' &&
+      window.matchMedia('(display-mode: standalone)').matches,
+  );
+}
+
+export function isIosStandalonePwa(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const nav = navigator as Navigator & { standalone?: boolean };
+  if (nav.standalone === true) return true;
+  const ua = nav.userAgent || '';
+  const isIosDevice =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (nav.platform === 'MacIntel' && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 1);
+  if (!isIosDevice) return false;
+  return isStandalonePwaDisplayMode();
+}
+
 export function useIsMobileTouch(breakpoint = 860): boolean {
   const [mobile, setMobile] = useState<boolean>(() => isMobileTouchViewport(breakpoint));
 
@@ -209,6 +232,23 @@ function cancelPendingSentinelCleanup(): void {
   }
 }
 
+function clearSentinelStateInPlace(): void {
+  try {
+    if (!window.history?.replaceState) return;
+    const cur =
+      window.history.state && typeof window.history.state === 'object'
+        ? { ...(window.history.state as Record<string, unknown>) }
+        : null;
+    if (cur) {
+      delete cur.__ccBackSentinel;
+      delete cur.__ccBackSentinelEpoch;
+    }
+    window.history.replaceState(cur && Object.keys(cur).length > 0 ? cur : null, '');
+  } catch {
+    // ignore sandboxed history restrictions
+  }
+}
+
 function scheduleSentinelCleanup(): void {
   if (typeof window === 'undefined') return;
   cancelPendingSentinelCleanup();
@@ -219,6 +259,13 @@ function scheduleSentinelCleanup(): void {
     if (sentinelDepth > 0 && sentinelPushed && hasSentinelState()) {
       sentinelPushed = false;
       sentinelDepth = Math.max(0, sentinelDepth - 1);
+      // Never call history.back() at root depth (history.length <= 1) in standalone PWA mode,
+      // which can blank or exit the standalone WebView container.
+      if (isStandalonePwaDisplayMode() && (window.history?.length ?? 0) <= 1) {
+        clearSentinelStateInPlace();
+        maybeDetachPopListener();
+        return;
+      }
       suppressNextSentinelPop = true;
       try {
         window.history.back();
@@ -313,7 +360,9 @@ export function useBackDismiss(
 
   useEffect(() => {
     if (!open || typeof window === 'undefined' || !window.history?.pushState) return;
-    if (!isMobileTouchViewport()) return;
+    // iOS standalone Home-Screen PWAs have no hardware/browser Back button; skipping pushState/history.back()
+    // prevents edge-swipe + programmatic history.back() races from popping past start_url into a white screen.
+    if (!isMobileTouchViewport() || isIosStandalonePwa()) return;
     cancelPendingSentinelCleanup();
     const entry: BackDismissEntry = {
       id: ++backDismissSeq,

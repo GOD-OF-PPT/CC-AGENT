@@ -4599,6 +4599,8 @@ export function ConversationTimeline({
                             <img
                               src={em.url}
                               alt={em.name}
+                              loading="lazy"
+                              decoding="async"
                               onError={() =>
                                 setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))
                               }
@@ -4639,6 +4641,8 @@ export function ConversationTimeline({
                             <img
                               src={img.dataUrl}
                               alt={`历史图片 ${ii + 1}`}
+                              loading="lazy"
+                              decoding="async"
                               onError={() => setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))}
                             />
                           </button>
@@ -4666,6 +4670,8 @@ export function ConversationTimeline({
                               <img
                                 src={att.dataUrl}
                                 alt={att.name || 'attachment'}
+                                loading="lazy"
+                                decoding="async"
                                 onError={() => setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))}
                               />
                               <span className="cc-msg-img-name mono">{att.name || 'image'}</span>
@@ -4805,6 +4811,8 @@ export function ConversationTimeline({
                             <img
                               src={img.dataUrl}
                               alt={`历史图片 ${ii + 1}`}
+                              loading="lazy"
+                              decoding="async"
                               onError={() => setBrokenImgKeys((prev) => ({ ...prev, [imgKey]: true }))}
                             />
                           </button>

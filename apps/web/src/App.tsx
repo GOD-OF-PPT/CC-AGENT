@@ -5,7 +5,7 @@ import type {
   ModelsReportPayload,
   PermissionLevel,
 } from '@cc-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell, checkMobileDrawerMode } from './components/layout/AppShell';
 import {
   HostOfflineNotifications,
@@ -119,6 +119,7 @@ import { CHILD_DISMISSIBLE_POPOVER_SELECTOR, useModalFocus } from './lib/useModa
 import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
+  isMobileTouchViewport,
   useBackDismiss,
   useVisualViewport,
 } from './lib/mobileTouch';
@@ -705,9 +706,11 @@ export function App() {
     const cache = taskDetailCacheRef.current;
     cache.delete(next.task.id);
     cache.set(next.task.id, next);
-    if (cache.size > 16) {
+    const maxCached = isMobileTouchViewport() ? 3 : 16;
+    while (cache.size > maxCached) {
       const oldestKey = cache.keys().next().value;
-      if (oldestKey) cache.delete(oldestKey);
+      if (!oldestKey) break;
+      cache.delete(oldestKey);
     }
   }, []);
 
@@ -879,18 +882,31 @@ export function App() {
   );
 
   const updateSelection = useCallback((next: WorkbenchSelection) => {
+    const prevTaskId = selectedTaskIdRef.current;
     selectionRef.current = next;
-    selectedTaskIdRef.current = next.kind === 'task' ? next.id : null;
-    setDetailError(null);
-    if (next.kind === 'task') {
-      const cached = taskDetailCacheRef.current.get(next.id) ?? null;
-      setTaskDetail(cached);
-      setDetailLoading(!cached);
-    } else {
-      setTaskDetail(null);
-      setDetailLoading(false);
+    const nextTaskId = next.kind === 'task' ? next.id : null;
+    selectedTaskIdRef.current = nextTaskId;
+    const isMobile = isMobileTouchViewport();
+    if (prevTaskId && prevTaskId !== nextTaskId && isMobile) {
+      bufferedEventsRef.current.delete(prevTaskId);
     }
-    setSelection(next);
+    const commitSelection = () => {
+      setDetailError(null);
+      if (next.kind === 'task') {
+        const cached = taskDetailCacheRef.current.get(next.id) ?? null;
+        setTaskDetail(cached);
+        setDetailLoading(!cached);
+      } else {
+        setTaskDetail(null);
+        setDetailLoading(false);
+      }
+      setSelection(next);
+    };
+    if (isMobile) {
+      startTransition(commitSelection);
+    } else {
+      commitSelection();
+    }
   }, []);
 
   const offlineHostIds = useMemo(
@@ -1496,7 +1512,9 @@ export function App() {
     const lifecycleAtStart = lifecycleVersionRef.current;
     entry.promise = (async () => {
       try {
-        const rawDetail = await tasksApi.detail(id);
+        const rawDetail = isMobileTouchViewport()
+          ? await tasksApi.detail(id, { mobile: true })
+          : await tasksApi.detail(id);
         const d = {
           ...rawDetail,
           approvals: applyApprovalOverrides(rawDetail.approvals, id),

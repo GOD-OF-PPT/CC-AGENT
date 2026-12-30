@@ -534,3 +534,32 @@ func TestListFilesRejectsMissingAndNonDirectoryRoots(t *testing.T) {
 		t.Fatalf("unexpected valid listing: %+v", files)
 	}
 }
+
+func TestComputeDiffEnforcesWireLineAndByteBudget(t *testing.T) {
+	t.Parallel()
+	repo := initTestRepo(t)
+	var bigBuilder strings.Builder
+	for i := 0; i < 4000; i++ {
+		bigBuilder.WriteString("const addedLinePayloadForDiffBudgetVerification = 1234567890;\n")
+	}
+	if err := os.WriteFile(filepath.Join(repo, "huge.ts"), []byte(bigBuilder.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ComputeDiff(repo, "")
+	if err != nil {
+		t.Fatalf("ComputeDiff: %v", err)
+	}
+	if res.TotalAdditions != 4000 || res.TotalDeletions != 0 {
+		t.Fatalf("expected exact 4000 additions preserved, got +%d -%d", res.TotalAdditions, res.TotalDeletions)
+	}
+	if len(res.Files) != 1 || res.Files[0].Additions != 4000 {
+		t.Fatalf("unexpected file stats: %+v", res.Files)
+	}
+	if len(res.Files[0].Lines) > maxDiffLinesPerFile+1 {
+		t.Fatalf("expected per-file lines capped to %d+1, got %d", maxDiffLinesPerFile, len(res.Files[0].Lines))
+	}
+	last := res.Files[0].Lines[len(res.Files[0].Lines)-1]
+	if last.Kind != "hunk" || !strings.Contains(last.Text, "已折叠") {
+		t.Fatalf("expected trailing truncation hunk notice, got %+v", last)
+	}
+}

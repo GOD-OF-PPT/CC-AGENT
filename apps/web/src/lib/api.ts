@@ -1276,10 +1276,16 @@ export const tasksApi = {
       body: JSON.stringify(payload),
     });
   },
-  detail(id: string, opts?: { eventsLimit?: number }) {
+  detail(id: string, opts?: { eventsLimit?: number; mobile?: boolean; includePayloads?: boolean }) {
     const sp = new URLSearchParams();
     if (typeof opts?.eventsLimit === 'number' && Number.isFinite(opts.eventsLimit)) {
       sp.set('eventsLimit', String(Math.floor(opts.eventsLimit)));
+    }
+    if (opts?.mobile) {
+      sp.set('mobile', '1');
+    }
+    if (opts?.includePayloads) {
+      sp.set('includePayloads', '1');
     }
     const qs = sp.toString() ? `?${sp.toString()}` : '';
     return apiFetch<TaskDetailResponse>(`/api/tasks/${encodeURIComponent(id)}${qs}`);

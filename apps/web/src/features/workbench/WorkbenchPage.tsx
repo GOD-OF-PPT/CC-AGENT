@@ -56,6 +56,7 @@ import {
   attachBackdropTouchLock,
   attachTouchScrollGuard,
   copyTextToClipboard,
+  isMobileTouchViewport,
   useBackDismiss,
   useIsMobileTouch,
 } from '../../lib/mobileTouch';
@@ -1398,15 +1399,19 @@ export function WorkbenchPage({
     }
     setExtError(null);
     try {
-      const res = await externalApi.preview(extId, { limit: 80 });
+      const res = await externalApi.preview(extId, {
+        limit: isMobileTouchViewport() ? 40 : 80,
+      });
       if (extReqSeqRef.current !== reqSeq || res.item.id !== extId) return;
       const cache = extPreviewCacheRef.current;
       const mergedRes = refreshExternalHistory(cache.get(extId), res);
       cache.delete(extId);
       cache.set(extId, mergedRes);
-      if (cache.size > 24) {
+      const maxCached = isMobileTouchViewport() ? 4 : 24;
+      while (cache.size > maxCached) {
         const oldestKey = cache.keys().next().value;
-        if (oldestKey) cache.delete(oldestKey);
+        if (!oldestKey) break;
+        cache.delete(oldestKey);
       }
       setExtPreview(mergedRes);
       setExtStaleError(null);
@@ -5066,9 +5071,10 @@ export function WorkbenchPage({
     );
   }
 
-  // Quietly sync live uncommitted Diff summary for the active task so topbar Diff pill shows +add / -del (Codex Desktop style)
+  // Quietly sync live uncommitted Diff summary for the active task so desktop topbar Diff pill shows +add / -del.
+  // Skip automatic full-diff pulls on mobile/touch viewports to prevent background payload & heap spikes on session click.
   useEffect(() => {
-    if (!activeTask || !activeHost?.online) {
+    if (!activeTask || !activeHost?.online || isMobileTouch) {
       setLiveDiffSummary(null);
       return;
     }
@@ -5094,7 +5100,7 @@ export function WorkbenchPage({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeTask?.id, activeTask?.status, checkpoints.length, activeHost?.online]);
+  }, [activeTask?.id, activeTask?.status, checkpoints.length, activeHost?.online, isMobileTouch]);
 
   const handleDockDiffStatsChange = useCallback(
     (stats: { files: number; add: number; del: number } | null) => {

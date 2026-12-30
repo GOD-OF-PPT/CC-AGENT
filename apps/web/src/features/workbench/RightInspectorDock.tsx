@@ -605,6 +605,7 @@ export function RightInspectorDock({
   const fileCodePreRef = useRef<HTMLPreElement | null>(null);
   const dirReqSeqRef = useRef(0);
   const dirLoadedScopeRef = useRef<string | null>(null);
+  const inFlightDirScopeRef = useRef<string | null>(null);
   const fileReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
   const diffActionSeqRef = useRef(0);
@@ -973,9 +974,13 @@ export function RightInspectorDock({
   }, [pendingDraftSwitch !== null]);
 
   const loadDirectory = useCallback(
-    async (nextSubPath: string) => {
-      const reqSeq = ++dirReqSeqRef.current;
+    async (nextSubPath: string, opts?: { force?: boolean }) => {
       const scopeKey = `${targetKeyRef.current}::${nextSubPath}`;
+      if (!opts?.force && inFlightDirScopeRef.current === scopeKey) {
+        return;
+      }
+      const reqSeq = ++dirReqSeqRef.current;
+      inFlightDirScopeRef.current = scopeKey;
       setFilesLoading(true);
       setFilesError(null);
       try {
@@ -1021,6 +1026,7 @@ export function RightInspectorDock({
         setFilesError(formatUiError(err, '无法读取宿主机目录'));
       } finally {
         if (dirReqSeqRef.current === reqSeq) {
+          inFlightDirScopeRef.current = null;
           setFilesLoading(false);
         }
       }
@@ -1201,6 +1207,7 @@ export function RightInspectorDock({
     prevTargetKeyRef.current = targetKey;
     dirReqSeqRef.current++;
     dirLoadedScopeRef.current = null;
+    inFlightDirScopeRef.current = null;
     fileReqSeqRef.current++;
     diffReqSeqRef.current++;
     diffActionSeqRef.current++;
@@ -1277,7 +1284,7 @@ export function RightInspectorDock({
     setLedgerNotesDraft('');
     setLedgerNotesLoadedForTask(null);
     setRootPathLabel(defaultRootLabel);
-    if (activeTab === 'files') {
+    if (!hidden && activeTab === 'files') {
       void loadDirectory('');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1323,10 +1330,11 @@ export function RightInspectorDock({
     onFilesLoaded(paths);
   }, [entries, onFilesLoaded]);
 
-  // Reload directory when switching into 'files' tab if not yet loaded for current scope
+  // Reload directory when switching into 'files' tab (or un-hiding dock) if not yet loaded for current scope
   useEffect(() => {
     const scopeKey = `${targetKey}::${subPath}`;
     if (
+      !hidden &&
       activeTab === 'files' &&
       entries.length === 0 &&
       dirLoadedScopeRef.current !== scopeKey &&
@@ -1335,7 +1343,7 @@ export function RightInspectorDock({
     ) {
       void loadDirectory(subPath);
     }
-  }, [activeTab, entries.length, filesLoading, filesError, loadDirectory, subPath, targetKey]);
+  }, [hidden, activeTab, entries.length, filesLoading, filesError, loadDirectory, subPath, targetKey]);
 
   // Open file (and optional target line) requested by clicking a file chip inside chat Markdown
   useEffect(() => {
@@ -1416,11 +1424,11 @@ export function RightInspectorDock({
     };
   }, [fileFilter, targetKind, targetTaskId, targetProjectId]);
 
-  // Load inline git diff when Diff tab is active on a Task
+  // Load inline git diff when Diff tab is visible and active on a Task
   useEffect(() => {
-    if (activeTab !== 'diff' || !activeTaskId) return;
+    if (hidden || activeTab !== 'diff' || !activeTaskId) return;
     void loadDiffNow();
-  }, [activeTab, activeTaskId, loadDiffNow]);
+  }, [hidden, activeTab, activeTaskId, loadDiffNow]);
 
   const visibleEntries = useMemo(() => {
     const q = fileFilter.trim().toLowerCase();
@@ -2605,7 +2613,7 @@ export function RightInspectorDock({
                 } else if (activeTab === 'files' && isMobileDrillDetail && selectedFile) {
                   void loadFile(selectedFile);
                 } else if (activeTab === 'files') {
-                  void loadDirectory(subPath);
+                  void loadDirectory(subPath, { force: true });
                 } else {
                   onRefreshDetail?.();
                 }

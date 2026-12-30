@@ -158,6 +158,7 @@ function LocalImagePreviewCard({
         alt={label}
         className="cc-md-local-img"
         loading="lazy"
+        decoding="async"
         onError={() => {
           setFailed(true);
           onLoadFailed?.();
@@ -229,12 +230,28 @@ function ExternalMarkdownImage({
         onClick={() => onZoomImage(effectiveSrc, alt)}
         title={`点击放大查看：${alt}`}
       >
-        <img src={effectiveSrc} alt={alt} className="cc-md-img" onError={() => setFailed(true)} />
+        <img
+          src={effectiveSrc}
+          alt={alt}
+          className="cc-md-img"
+          loading="lazy"
+          decoding="async"
+          onError={() => setFailed(true)}
+        />
       </button>
     );
   }
 
-  return <img src={effectiveSrc} alt={alt} className="cc-md-img" onError={() => setFailed(true)} />;
+  return (
+    <img
+      src={effectiveSrc}
+      alt={alt}
+      className="cc-md-img"
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
+    />
+  );
 }
 
 const IMAGE_VARIANT_SHORTHAND_RE = /(?:^|[-_])\d{2,4}\/\d{2,4}\.(?:png|jpe?g|gif|webp|bmp|ico|svg)$/i;

@@ -16,6 +16,13 @@
     <link rel="preload" href="/fonts/geist-latin.v1.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/geist-mono-latin.v1.woff2" as="font" type="font/woff2" crossorigin />
     <title>CC-AGENT — AI Coding Console</title>
+    <style>
+      html, body { margin: 0; background-color: #faf9f5; }
+      html[data-theme="dark"], html[data-theme="dark"] body { background-color: #111318; color-scheme: dark; }
+      html[data-theme="dark"][data-theme-preset="monochrome"], html[data-theme="dark"][data-theme-preset="monochrome"] body { background-color: #111111; }
+      html[data-theme="light"][data-theme-preset="monochrome"], html[data-theme="light"][data-theme-preset="monochrome"] body { background-color: #ffffff; }
+      html[data-theme="light"][data-theme-preset="classic"], html[data-theme="light"][data-theme-preset="classic"] body { background-color: #fcf9f2; }
+    </style>
     <script>
       (function () {
         try {
@@ -26,24 +33,25 @@
             savedPreset === 'monochrome' || savedPreset === 'classic' || savedPreset === 'song_zen'
               ? savedPreset
               : 'song_zen';
+          var bg =
+            p === 'monochrome'
+              ? t === 'light'
+                ? '#ffffff'
+                : '#111111'
+              : p === 'song_zen'
+                ? t === 'light'
+                  ? '#faf9f5'
+                  : '#111318'
+                : t === 'light'
+                  ? '#fcf9f2'
+                  : '#111318';
           document.documentElement.setAttribute('data-theme', t);
           document.documentElement.setAttribute('data-theme-preset', p);
+          document.documentElement.style.backgroundColor = bg;
+          document.documentElement.style.colorScheme = t;
           var m = document.querySelector('meta[name="theme-color"]');
           if (m) {
-            m.setAttribute(
-              'content',
-              p === 'monochrome'
-                ? t === 'light'
-                  ? '#ffffff'
-                  : '#111111'
-                : p === 'song_zen'
-                  ? t === 'light'
-                    ? '#faf9f5'
-                    : '#111318'
-                  : t === 'light'
-                    ? '#fcf9f2'
-                    : '#111318'
-            );
+            m.setAttribute('content', bg);
           }
         } catch (e) {}
       })();

@@ -264,13 +264,55 @@ func ComputeDiff(worktreePath, baseBranch string) (*DiffResult, error) {
 	return summarizeDiff(files), nil
 }
 
+const (
+	maxDiffLinesPerFile   = 2500
+	maxTotalDiffLines     = 15000
+	maxTotalDiffTextBytes = 2 * 1024 * 1024
+)
+
 func summarizeDiff(files []protocol.GitDiffFile) *DiffResult {
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 
 	var totalAdd, totalDel int64
-	for _, f := range files {
-		totalAdd += f.Additions
-		totalDel += f.Deletions
+	var keptLines int
+	var keptBytes int
+	for i := range files {
+		totalAdd += files[i].Additions
+		totalDel += files[i].Deletions
+		lines := files[i].Lines
+		if len(lines) == 0 {
+			continue
+		}
+		if keptLines >= maxTotalDiffLines || keptBytes >= maxTotalDiffTextBytes {
+			files[i].Lines = []protocol.GitDiffLine{}
+			continue
+		}
+		limit := len(lines)
+		if limit > maxDiffLinesPerFile {
+			limit = maxDiffLinesPerFile
+		}
+		if rem := maxTotalDiffLines - keptLines; limit > rem {
+			limit = rem
+		}
+		end := 0
+		for end < limit {
+			lineBytes := len(lines[end].Text) + 32
+			if keptBytes+lineBytes > maxTotalDiffTextBytes && end > 0 {
+				break
+			}
+			keptBytes += lineBytes
+			keptLines++
+			end++
+		}
+		if end < len(lines) {
+			trimmed := make([]protocol.GitDiffLine, end, end+1)
+			copy(trimmed, lines[:end])
+			trimmed = append(trimmed, protocol.GitDiffLine{
+				Kind: "hunk",
+				Text: fmt.Sprintf("@@ ... 其余 %d 行已折叠以保护内存，可在文件目录查看完整文件 @@", len(lines)-end),
+			})
+			files[i].Lines = trimmed
+		}
 	}
 	return &DiffResult{
 		Files:          files,

@@ -250,6 +250,53 @@ const EVENT_KEYSET_MAX_BATCHES = 12;
 const INITIAL_MIN_DIALOGUE_TURNS = 12;
 const INITIAL_MIN_WIRE_EVENTS = 160;
 const INITIAL_MAX_WIRE_EVENTS = 900;
+const MOBILE_INITIAL_MIN_DIALOGUE_TURNS = 5;
+const MOBILE_INITIAL_MIN_WIRE_EVENTS = 72;
+const MOBILE_INITIAL_MAX_WIRE_EVENTS = 220;
+const INLINE_ATTACHMENT_DATA_URL_LIMIT = 32_768;
+
+function externalizeTaskEventAttachments(
+  taskId: string,
+  events: readonly WireTaskEvent[],
+): WireTaskEvent[] {
+  let anyChanged = false;
+  const mapped = events.map((ev) => {
+    if (ev.eventType !== 'message' || !ev.payload || typeof ev.payload !== 'object') {
+      return ev;
+    }
+    const payload = ev.payload as Record<string, unknown>;
+    if (!Array.isArray(payload.attachments) || payload.attachments.length === 0) {
+      return ev;
+    }
+    let attChanged = false;
+    const nextAttachments = payload.attachments.map((rawAtt, idx) => {
+      if (!rawAtt || typeof rawAtt !== 'object') return rawAtt;
+      const att = rawAtt as Record<string, unknown>;
+      const dataUrl = typeof att.dataUrl === 'string' ? att.dataUrl : '';
+      if (
+        dataUrl.length > INLINE_ATTACHMENT_DATA_URL_LIMIT &&
+        /^data:image\/(?!svg\+xml)[a-z0-9.+-]+;base64,/i.test(dataUrl)
+      ) {
+        attChanged = true;
+        return {
+          ...att,
+          dataUrl: `/api/tasks/${encodeURIComponent(taskId)}/events/${encodeURIComponent(ev.id)}/attachments/${idx}`,
+        };
+      }
+      return rawAtt;
+    });
+    if (!attChanged) return ev;
+    anyChanged = true;
+    return {
+      ...ev,
+      payload: {
+        ...payload,
+        attachments: nextAttachments,
+      },
+    };
+  });
+  return anyChanged ? mapped : (events as WireTaskEvent[]);
+}
 
 function hostEventTsMs(value: Date | string): number {
   if (value instanceof Date) return value.getTime();
@@ -466,6 +513,7 @@ async function loadTaskDetailWireEvents(
   opts: {
     eventsLimit: number;
     dynamicDialogueTail: boolean;
+    mobileCompact?: boolean;
     excludeSessionIds?: ReadonlySet<string>;
     keepErrorSessionIds?: ReadonlySet<string>;
   },
@@ -474,7 +522,10 @@ async function loadTaskDetailWireEvents(
   hasMoreEvents: boolean;
   totalEvents: number;
 }> {
-  const { eventsLimit, dynamicDialogueTail, excludeSessionIds, keepErrorSessionIds } = opts;
+  const { eventsLimit, dynamicDialogueTail, mobileCompact, excludeSessionIds, keepErrorSessionIds } = opts;
+  const minDialogueTurns = mobileCompact ? MOBILE_INITIAL_MIN_DIALOGUE_TURNS : INITIAL_MIN_DIALOGUE_TURNS;
+  const minWireEvents = mobileCompact ? MOBILE_INITIAL_MIN_WIRE_EVENTS : INITIAL_MIN_WIRE_EVENTS;
+  const maxWireEvents = mobileCompact ? MOBILE_INITIAL_MAX_WIRE_EVENTS : INITIAL_MAX_WIRE_EVENTS;
 
   if (!dynamicDialogueTail && eventsLimit <= 0) {
     const events = await db
@@ -589,14 +640,14 @@ async function loadTaskDetailWireEvents(
     } else {
       const { startIdx, turnCount } = computeDynamicDialogueStartIdx(
         coalesced,
-        INITIAL_MIN_DIALOGUE_TURNS,
-        INITIAL_MIN_WIRE_EVENTS,
-        INITIAL_MAX_WIRE_EVENTS,
+        minDialogueTurns,
+        minWireEvents,
+        maxWireEvents,
       );
       const satisfied =
-        (turnCount >= INITIAL_MIN_DIALOGUE_TURNS &&
-          coalesced.length - startIdx >= INITIAL_MIN_WIRE_EVENTS) ||
-        coalesced.length - startIdx >= INITIAL_MAX_WIRE_EVENTS;
+        (turnCount >= minDialogueTurns &&
+          coalesced.length - startIdx >= minWireEvents) ||
+        coalesced.length - startIdx >= maxWireEvents;
       if (
         satisfied &&
         startIdx > 0 &&
@@ -624,9 +675,9 @@ async function loadTaskDetailWireEvents(
   const startIdx = effectiveDialogueTail
     ? computeDynamicDialogueStartIdx(
         coalesced,
-        INITIAL_MIN_DIALOGUE_TURNS,
-        INITIAL_MIN_WIRE_EVENTS,
-        INITIAL_MAX_WIRE_EVENTS,
+        minDialogueTurns,
+        minWireEvents,
+        maxWireEvents,
       ).startIdx
     : Math.max(0, coalesced.length - eventsLimit);
 
@@ -1011,7 +1062,19 @@ const implementImageSchema = z.object({
   prompt: z.string().max(10_000).optional(),
 });
 
-function formatTask(t: TaskRow, acceptance?: AcceptanceSummary | null) {
+function slimSourceRefForList(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const rec = raw as Record<string, unknown>;
+  if (!('importedMessages' in rec)) return raw;
+  const { importedMessages: _omitted, ...rest } = rec;
+  return rest;
+}
+
+function formatTask(
+  t: TaskRow,
+  acceptance?: AcceptanceSummary | null,
+  opts?: { slimList?: boolean },
+) {
   return {
     id: t.id,
     projectId: t.projectId,
@@ -1043,7 +1106,7 @@ function formatTask(t: TaskRow, acceptance?: AcceptanceSummary | null) {
     queueOrder: t.queueOrder,
     queuedOffline: t.queuedOffline,
     source: t.source,
-    sourceRef: t.sourceRefJson,
+    sourceRef: opts?.slimList ? slimSourceRefForList(t.sourceRefJson) : t.sourceRefJson,
     prUrl: t.prUrl,
     prNumber: t.prNumber,
     autoSwitchEnabled: t.autoSwitchEnabled,
@@ -1174,9 +1237,12 @@ export function createTaskRoutes(
       return true;
     });
 
+    const includePayloads = c.req.query('includePayloads') === '1';
     const acceptanceByTaskId = await loadAcceptanceSummariesByTaskIds(db, filtered);
     return c.json({
-      items: filtered.map((t) => formatTask(t, acceptanceByTaskId.get(t.id) ?? null)),
+      items: filtered.map((t) =>
+        formatTask(t, acceptanceByTaskId.get(t.id) ?? null, { slimList: !includePayloads }),
+      ),
     });
   });
 
@@ -1396,6 +1462,8 @@ export function createTaskRoutes(
 
     const rawEventsLimit = c.req.query('eventsLimit');
     const includeSupervisor = c.req.query('includeSupervisor') === '1';
+    const includePayloads = c.req.query('includePayloads') === '1';
+    const mobileCompact = c.req.query('mobile') === '1';
     const dynamicDialogueTail = rawEventsLimit === undefined;
     let eventsLimit = 120;
     if (rawEventsLimit !== undefined) {
@@ -1406,7 +1474,27 @@ export function createTaskRoutes(
     }
 
     const taskSessions = await db
-      .select()
+      .select({
+        id: sessions.id,
+        taskId: sessions.taskId,
+        hostId: sessions.hostId,
+        harness: sessions.harness,
+        channelId: sessions.channelId,
+        role: sessions.role,
+        model: sessions.model,
+        effort: sessions.effort,
+        permissionLevel: sessions.permissionLevel,
+        externalThreadId: sessions.externalThreadId,
+        status: sessions.status,
+        parentSessionId: sessions.parentSessionId,
+        handoffSummary: includePayloads
+          ? sessions.handoffSummary
+          : sql<string | null>`NULL`,
+        lastSeenEventSeq: sessions.lastSeenEventSeq,
+        tokenUsageJson: sessions.tokenUsageJson,
+        startedAt: sessions.startedAt,
+        endedAt: sessions.endedAt,
+      })
       .from(sessions)
       .where(eq(sessions.taskId, id))
       .orderBy(asc(sessions.startedAt));
@@ -1426,6 +1514,7 @@ export function createTaskRoutes(
       loadTaskDetailWireEvents(db, id, task.harness, {
         eventsLimit,
         dynamicDialogueTail,
+        mobileCompact,
         excludeSessionIds: supFilter.excludeSessionIds,
         keepErrorSessionIds: supFilter.keepErrorSessionIds,
       }),
@@ -1437,8 +1526,43 @@ export function createTaskRoutes(
       ),
       db.select().from(approvals).where(eq(approvals.taskId, id)).orderBy(desc(approvals.requestedAt)),
       db.select().from(diffComments).where(eq(diffComments.taskId, id)).orderBy(asc(diffComments.createdAt)),
-      db.select().from(artifacts).where(eq(artifacts.taskId, id)).orderBy(desc(artifacts.createdAt)),
-      db.select().from(executorSwitches).where(eq(executorSwitches.taskId, id)).orderBy(asc(executorSwitches.createdAt)),
+      db
+        .select({
+          id: artifacts.id,
+          taskId: artifacts.taskId,
+          sessionId: artifacts.sessionId,
+          kind: artifacts.kind,
+          title: artifacts.title,
+          filePath: artifacts.filePath,
+          mimeType: artifacts.mimeType,
+          contentText: includePayloads
+            ? artifacts.contentText
+            : sql<string | null>`CASE WHEN ${artifacts.kind} = 'image' THEN ${artifacts.contentText} ELSE NULL END`,
+          metaJson: artifacts.metaJson,
+          createdAt: artifacts.createdAt,
+        })
+        .from(artifacts)
+        .where(eq(artifacts.taskId, id))
+        .orderBy(desc(artifacts.createdAt)),
+      db
+        .select({
+          id: executorSwitches.id,
+          taskId: executorSwitches.taskId,
+          fromSessionId: executorSwitches.fromSessionId,
+          toSessionId: executorSwitches.toSessionId,
+          fromHarness: executorSwitches.fromHarness,
+          toHarness: executorSwitches.toHarness,
+          fromChannelId: executorSwitches.fromChannelId,
+          toChannelId: executorSwitches.toChannelId,
+          reason: executorSwitches.reason,
+          handoffMarkdown: includePayloads
+            ? executorSwitches.handoffMarkdown
+            : sql<string>`''`,
+          createdAt: executorSwitches.createdAt,
+        })
+        .from(executorSwitches)
+        .where(eq(executorSwitches.taskId, id))
+        .orderBy(asc(executorSwitches.createdAt)),
       sessionService
         ? sessionService.getQueueSnapshot(id)
         : Promise.resolve({ items: [], paused: false, queueRevision: 0 }),
@@ -1467,10 +1591,14 @@ export function createTaskRoutes(
       acceptance = fallbackMap.get(task.id) ?? null;
     }
 
+    const wirePageEvents = includePayloads
+      ? pageEvents
+      : externalizeTaskEventAttachments(id, pageEvents);
+
     return c.json({
       task: formatTask(task, acceptance),
       sessions: taskSessions,
-      events: pageEvents,
+      events: wirePageEvents,
       eventsPagination: {
         hasMore: Boolean(nextCursor),
         nextCursor,
@@ -1634,7 +1762,7 @@ export function createTaskRoutes(
         kind: 'events' as const,
         mode: 'anchor' as const,
         anchorEventId: coalesced[targetIdx]?.id ?? targetId,
-        events: page,
+        events: externalizeTaskEventAttachments(id, page),
         hasMore: Boolean(nextCursor),
         nextCursor,
         hasGapAfter,
@@ -1692,7 +1820,7 @@ export function createTaskRoutes(
             : null;
       return c.json({
         kind: 'events' as const,
-        events: tailRes.pageEvents,
+        events: externalizeTaskEventAttachments(id, tailRes.pageEvents),
         hasMore: Boolean(nextCursor),
         nextCursor,
         gapFilled: false,
@@ -1844,7 +1972,7 @@ export function createTaskRoutes(
 
     return c.json({
       kind: 'events' as const,
-      events: page,
+      events: externalizeTaskEventAttachments(id, page),
       hasMore: Boolean(nextCursor),
       nextCursor,
       gapFilled,
@@ -1855,6 +1983,47 @@ export function createTaskRoutes(
           : allWireEvents.length),
       historyTruncatedByHost: false,
     });
+  });
+
+  router.get('/:id/events/:eventId/attachments/:attIdx', async (c) => {
+    const id = c.req.param('id');
+    const eventId = c.req.param('eventId');
+    const attIdx = Number(c.req.param('attIdx'));
+    if (!Number.isInteger(attIdx) || attIdx < 0) {
+      return c.json({ error: 'Invalid attachment index' }, 400);
+    }
+    const [row] = await db
+      .select({ payloadJson: hostEvents.payloadJson })
+      .from(hostEvents)
+      .where(and(eq(hostEvents.taskId, id), eq(hostEvents.id, eventId)))
+      .limit(1);
+    if (!row || !row.payloadJson || typeof row.payloadJson !== 'object') {
+      return c.json({ error: 'Event attachment not found' }, 404);
+    }
+    const payload = row.payloadJson as Record<string, unknown>;
+    const list = Array.isArray(payload.attachments) ? payload.attachments : [];
+    const att = list[attIdx];
+    if (!att || typeof att !== 'object') {
+      return c.json({ error: 'Event attachment not found' }, 404);
+    }
+    const attRec = att as Record<string, unknown>;
+    const dataUrl = typeof attRec.dataUrl === 'string' ? attRec.dataUrl : '';
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(dataUrl);
+    if (!match) {
+      return c.json({ error: 'Attachment is not an inline image' }, 404);
+    }
+    const fileName =
+      typeof attRec.name === 'string' && attRec.name.trim() ? attRec.name.trim() : 'attachment.png';
+    const resp = buildRawImageResponse({
+      path: fileName,
+      content: match[2]!,
+      isBase64: true,
+      mimeType: match[1]!,
+    });
+    if (!resp) {
+      return c.json({ error: 'Unsupported image attachment type' }, 415);
+    }
+    return resp;
   });
 
   router.get('/:id/search', async (c) => {
